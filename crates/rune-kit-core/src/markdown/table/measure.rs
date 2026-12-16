@@ -411,7 +411,8 @@ impl Renderer<'_> {
                 .hash(&mut kh);
             if self.inline_text.is_some() {
                 let flow = self.flow.get();
-                (self.base_hash(), flow.lists, flow.quoted).hash(&mut kh);
+                let tw = self.s.text_width.map(crate::markdown::style::hash::f32_bits);
+                (self.base_hash(), tw, flow.lists, flow.quoted).hash(&mut kh);
             }
             let prefix_key = kh.finish128();
             let cached = caches.borrow_mut().prefix_widths.get(&prefix_key).cloned().filter(|c| {

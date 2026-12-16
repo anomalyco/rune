@@ -46,6 +46,7 @@ fn pack_dir_meta(dir: Option<rune::Direction>, has_table: bool) -> u8 {
         None => 0,
         Some(rune::Direction::Ltr) => 1,
         Some(rune::Direction::Rtl) => 2,
+        Some(rune::Direction::Auto) => 3,
     };
     d | if has_table { EXT_HAS_TABLE } else { 0 }
 }
@@ -127,7 +128,7 @@ pub(super) struct PreItem {
     diff_n: u16,
     task_n: u16,
     pub(super) flags: u8,
-    /// Bits `0..2`: `Option<rune::Direction>` (`0` = None, `1` = Ltr, `2` = Rtl); bit `2`: `EXT_HAS_TABLE`.
+    /// Bits `0..2`: `Option<rune::Direction>` (`0` = None, `1` = Ltr, `2` = Rtl, `3` = Auto); bit `2`: `EXT_HAS_TABLE`.
     dir_meta: u8,
 }
 
@@ -180,7 +181,7 @@ impl PreRow {
 }
 
 impl PreItem {
-    fn new(
+    pub(super) fn new(
         digest: (u64, u64),
         flags: u8,
         dir: Option<rune::Direction>,
@@ -201,9 +202,11 @@ impl PreItem {
     #[inline]
     pub(super) fn dir(&self) -> Option<rune::Direction> {
         match self.dir_meta & DIR_MASK {
+            0 => None,
             1 => Some(rune::Direction::Ltr),
             2 => Some(rune::Direction::Rtl),
-            _ => None,
+            3 => Some(rune::Direction::Auto),
+            _ => unreachable!(),
         }
     }
 

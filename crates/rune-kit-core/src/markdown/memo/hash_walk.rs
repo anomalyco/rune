@@ -76,6 +76,8 @@ impl Renderer<'_> {
     #[inline]
     pub(in crate::markdown) fn block_reads_text_width(&self, flags: u8, has_table: bool) -> bool {
         has_table
+            // `InlineTextCtx::style()` exposes `text_width` to memoizable `on_inline_text` hooks.
+            || self.inline_text.is_some()
             || (flags & HAS_CODE != 0
                 && (self.code_frame.as_ref().is_some_and(|w| w.frame.is_some())
                     || self.renderers.is_some()
@@ -227,7 +229,7 @@ impl Renderer<'_> {
     fn hash_block_direct(&self, root_b: &Block, root_map: Option<&BlockMap>, h: &mut PairHasher) -> bool {
         enum Step<'a> { Block(&'a Block, Option<&'a BlockMap>), Len(usize) }
         let mut stack = vec![Step::Block(root_b, root_map)];
-        let mut reads_text_width = false;
+        let mut reads_text_width = self.block_reads_text_width(0, false);
         while let Some(step) = stack.pop() {
             match step {
                 Step::Len(n) => n.hash(h),
@@ -411,6 +413,9 @@ impl Renderer<'_> {
         if !self.can_memo_inline_text() { return None; }
         let mut h = PairHasher::new();
         (4u8, self.base_hash(), cell_role, key, extra, font, color, pad.map(f32::to_bits), table_dir).hash(&mut h);
+        if self.inline_text.is_some() {
+            self.s.text_width.map(f32_bits).hash(&mut h);
+        }
         match pre.filter(|p| self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
@@ -492,7 +497,8 @@ impl Renderer<'_> {
             .hash(&mut h);
         if self.inline_text.is_some() {
             let flow = self.flow.get();
-            (self.base_hash(), self.s.table_head_text, self.s.text, flow.lists, flow.quoted).hash(&mut h);
+            let tw = self.s.text_width.map(f32_bits);
+            (self.base_hash(), tw, self.s.table_head_text, self.s.text, flow.lists, flow.quoted).hash(&mut h);
         }
         Some(h.finish128())
     }
@@ -513,7 +519,8 @@ impl Renderer<'_> {
             .hash(&mut h);
         if self.inline_text.is_some() {
             let flow = self.flow.get();
-            (self.base_hash(), is_head, cell_color, flow.lists, flow.quoted).hash(&mut h);
+            let tw = self.s.text_width.map(f32_bits);
+            (self.base_hash(), tw, is_head, cell_color, flow.lists, flow.quoted).hash(&mut h);
         }
         match pre.filter(|p| cells.len() <= n && self.can_use_pre(p.flags, &p.links)) {
             Some(p) => {

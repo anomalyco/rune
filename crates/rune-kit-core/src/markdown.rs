@@ -349,7 +349,8 @@ impl Markdown {
             }
             let renderer_gen = if has_fence || may_have_math { renderers::renderer_generation() } else { 0 };
             // `can_cache` already excludes `code_frame`, `renderers`, active global fence/math hooks,
-            // and built-in math, so only windowed height estimates and GFM tables read `text_width`.
+            // and built-in math (including entity/backslash-escaped fence labels), so only windowed
+            // height estimates and GFM tables read `text_width`.
             let include_text_width = self.windowed || src_ref.contains('|');
             let h = rune::memo::digest(&(
                 (

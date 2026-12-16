@@ -499,3 +499,151 @@ fn streaming_open_diff_fence_builds_only_changed_tail_lines() {
     oneshot_closed_rt.frame(0.0);
     assert_eq!(snapshot(&rt), snapshot(&oneshot_closed_rt), "closed diff must match one-shot");
 }
+
+#[test]
+fn direction_auto_escaped_math_fence_and_inline_text_width_invalidation() {
+    // 1. All four `Option<rune::Direction>` variants (including `Auto`) round-trip with `has_table`.
+    for dir in [
+        None,
+        Some(rune::Direction::Ltr),
+        Some(rune::Direction::Rtl),
+        Some(rune::Direction::Auto),
+    ] {
+        for has_table in [false, true] {
+            let item = memo::PreItem::new(
+                (1, 2),
+                0,
+                dir,
+                has_table,
+                Box::default(),
+                (0, 0, 0),
+                Box::default(),
+            );
+            assert_eq!(item.dir(), dir);
+            assert_eq!(item.has_table(), has_table);
+        }
+    }
+
+    // 2. Entity-encoded and backslash-escaped fence labels count as potential math fences, while
+    // plain `rust`/`diff` fences whose bodies contain `&` or `\` keep hitting the root memo.
+    assert!(renderers::may_have_math_fence("```m&#97;th\nx + 1\n```\n"));
+    assert!(renderers::may_have_math_fence("```\\math\nx + 1\n```\n"));
+    assert!(renderers::may_have_math_fence("~~~l&#x61;tex\nx + 1\n~~~\n"));
+    assert!(!renderers::may_have_math_fence("```rust\nlet x = &y;\nlet s = \"\\math\";\n```\n"));
+    assert!(!renderers::may_have_math_fence("```diff\n-old & a\n+new\n```\n"));
+
+    const RUST_AMP: &str = "```rust\nlet resize_amp_x = &y;\n```\n";
+    let mut rust_rt = Runtime::new(
+        640.0f32,
+        |w: &f32, _: &mut Cx<f32>| {
+            let st = MarkdownStyle::neutral(true).text_width(*w);
+            col().w(*w).child(Markdown::new(RUST_AMP).render(&st).key("md"))
+        },
+        (700.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rust_rt.frame(0.0);
+    RENDERS.with(|n| n.set(0));
+    rust_rt.update(|s, _| *s = 320.0);
+    rust_rt.frame(1.0 / 60.0);
+    assert_eq!(RENDERS.with(Cell::get), 0, "rust fence with `&` in body must still hit root memo");
+
+    #[cfg(feature = "math")]
+    {
+        const ENTITY_MATH: &str = "```m&#97;th\nx + 1\n```\n";
+        let mut math_rt = Runtime::new(
+            640.0f32,
+            |w: &f32, _: &mut Cx<f32>| {
+                let st = MarkdownStyle::neutral(true).text_width(*w);
+                col().w(*w).child(Markdown::new(ENTITY_MATH).render(&st).key("md"))
+            },
+            (700.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        math_rt.frame(0.0);
+        RENDERS.with(|n| n.set(0));
+        math_rt.update(|s, _| *s = 240.0);
+        math_rt.frame(1.0 / 60.0);
+        assert!(
+            RENDERS.with(Cell::get) > 0,
+            "entity-encoded math fence must bypass root memo on width change",
+        );
+    }
+
+    // 3. Memoizable `on_inline_text` hooks observe `ctx.style().text_width`, so settled blocks and
+    // table cells stay cached at the same width and invalidate when `text_width` changes.
+    let s_wide = MarkdownStyle::neutral(true).text_width(640.0);
+    let md_inl = Markdown::new("hi").on_inline_text(|_, _| InlineDecorations::new());
+    let r_inl = test_renderer(&md_inl, &s_wide, Rc::default(), Rc::default());
+    assert!(r_inl.block_reads_text_width(0, false));
+
+    struct InlineState {
+        width: f32,
+        tick: usize,
+        para_calls: Rc<Cell<usize>>,
+        para_seen: Rc<Cell<Option<u32>>>,
+        cell_calls: Rc<Cell<usize>>,
+        cell_seen: Rc<Cell<Option<u32>>>,
+    }
+    let para_calls = Rc::new(Cell::new(0));
+    let para_seen = Rc::new(Cell::new(None));
+    let cell_calls = Rc::new(Cell::new(0));
+    let cell_seen = Rc::new(Cell::new(None));
+    let mut inl_rt = Runtime::new(
+        InlineState {
+            width: 640.0,
+            tick: 0,
+            para_calls: para_calls.clone(),
+            para_seen: para_seen.clone(),
+            cell_calls: cell_calls.clone(),
+            cell_seen: cell_seen.clone(),
+        },
+        |s: &InlineState, _: &mut Cx<InlineState>| {
+            let _ = s.tick;
+            let pc = s.para_calls.clone();
+            let ps = s.para_seen.clone();
+            let cc = s.cell_calls.clone();
+            let cs = s.cell_seen.clone();
+            let st = MarkdownStyle::neutral(true).text_width(s.width);
+            col().w(s.width).child(
+                Markdown::new(
+                    "Settled inline width.\n\n| H | B |\n|---|---|\n| CellVal | x |\n\nTail",
+                )
+                .streaming(true)
+                .streaming_motion(false)
+                .on_inline_text_key(1u64)
+                .on_inline_text(move |ctx, content| {
+                    if content.starts_with("Settled inline width") {
+                        pc.set(pc.get() + 1);
+                        ps.set(ctx.style().text_width.map(f32::to_bits));
+                    } else if content.contains("CellVal") {
+                        cc.set(cc.get() + 1);
+                        cs.set(ctx.style().text_width.map(f32::to_bits));
+                    }
+                    InlineDecorations::new()
+                })
+                .render(&st)
+                .key("md"),
+            )
+        },
+        (700.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    inl_rt.frame(0.0);
+    assert_eq!((para_calls.get(), para_seen.get()), (1, Some(640.0f32.to_bits())));
+    assert!(cell_calls.get() >= 1 && cell_seen.get() == Some(640.0f32.to_bits()));
+
+    para_calls.set(0);
+    cell_calls.set(0);
+    inl_rt.update(|s, _| s.tick += 1);
+    inl_rt.frame(1.0 / 60.0);
+    assert_eq!(para_calls.get(), 0, "same text_width keeps memoized inline-text paragraph");
+    assert_eq!(cell_calls.get(), 0, "same text_width keeps memoized inline-text table cell");
+
+    para_calls.set(0);
+    cell_calls.set(0);
+    inl_rt.update(|s, _| s.width = 320.0);
+    inl_rt.frame(2.0 / 60.0);
+    assert_eq!((para_calls.get(), para_seen.get()), (1, Some(320.0f32.to_bits())));
+    assert!(cell_calls.get() >= 1 && cell_seen.get() == Some(320.0f32.to_bits()));
+}
