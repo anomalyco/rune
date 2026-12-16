@@ -2,13 +2,13 @@
 //!
 //! Desktop window modules (`event_loop`, `handler`, `handler/lifecycle`, `app_events`,
 //! `app_events/exit`, `displays/watch`, `handle`, `startup`, `cpu_first/frame_host/setup`,
-//! `host`, `host/any_host/turn`, `host/app`, `host/create`, `host/draw/reacquire`,
-//! `host/events`, `host/init`, `host/lifecycle/close`, `host/lifecycle/show`,
-//! `host/render/submit`, `session_lock`, `surface/native`, `macos`, `linux/cpu_frame`,
-//! `win32/cpu_frame`, and `win32/cpu_frame/backend`) call through [`WindowShellHooks`] instead of
-//! calling `tray`, `handoff`, `desktop_pointer`, `power::PowerWatch`, `open_url::instance`,
-//! `open_url::incoming`, `session_lock`, `shortcuts`, `taskbar`, `system_material`, or
-//! `native_view` helpers directly. While
+//! `host`, `host/any_host/turn`, `host/app`, `host/app/typed`, `host/create`,
+//! `host/draw/reacquire`, `host/events`, `host/init`, `host/lifecycle/close`,
+//! `host/lifecycle/show`, `host/render/submit`, `host/shared`, `session_lock`, `surface/native`,
+//! `macos`, `linux/cpu_frame`, `win32/cpu_frame`, and `win32/cpu_frame/backend`) call through
+//! [`WindowShellHooks`] instead of calling `tray`, `handoff`, `desktop_pointer`,
+//! `power::PowerWatch`, `open_url::instance`, `open_url::incoming`, `session_lock`, `shortcuts`,
+//! `taskbar`, `system_material`, or `native_view` helpers directly. While
 //! `window` and those shell modules live in the same crate, the first call lazily invokes
 //! `crate::open_url::instance::ensure_window_shell_hooks()`; once `rune-shell` splits out above
 //! `rune-host`, the shell crate calls [`register`] directly (or leaves the table unregistered for
@@ -42,7 +42,7 @@ pub(crate) use crate::native_view::linux::NativeViews as LinuxNativeViews;
 pub(crate) use crate::native_view::macos::NativeViews as MacosNativeViews;
 #[cfg(target_os = "windows")]
 pub(crate) use crate::native_view::windows::NativeViews as WindowsNativeViews;
-pub(crate) use crate::open_url::incoming::Listeners as IncomingListeners;
+pub(crate) use crate::open_url::incoming::{Listeners as IncomingListeners, OnOpenArgs};
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
 use crate::platform::win32::dcomp_handover::Handover;
 use crate::runtime::RuntimeCore;
