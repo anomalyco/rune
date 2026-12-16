@@ -186,7 +186,9 @@ impl<S: DispatchState> Drop for DispatchGuard<'_, S> {
     }
 }
 
-/// Drains all currently ready callbacks in order, outside `state`, on one thread at a time.
+/// Drains currently ready callbacks in order, outside `state`, on one thread at a time. When
+/// `up_to` is `Some(max)`, stops once the front callback serial exceeds `max`, leaving
+/// higher-serial callbacks queued for their own waiters or `PollType::Poll`.
 ///
 /// Claiming and releasing `State::dispatch` under `state` atomically with inspecting `callbacks`
 /// ensures a callback pushed or retired while another thread is finishing its loop is never
@@ -195,6 +197,7 @@ fn dispatch_ready<S: DispatchState>(
     state: &Mutex<S>,
     lost: &Mutex<Lost>,
     tracker: &CallbackRetireTracker,
+    up_to: Option<u64>,
 ) {
     let me = std::thread::current().id();
     let mut guard = DispatchGuard {
@@ -210,10 +213,9 @@ fn dispatch_ready<S: DispatchState>(
                 return;
             }
             let is_lost = lost.lock().message.is_some();
-            let ready = view
-                .callbacks
-                .front()
-                .is_some_and(|(at, _)| is_lost || *at <= view.retired);
+            let ready = view.callbacks.front().is_some_and(|(at, _)| {
+                (is_lost || *at <= view.retired) && up_to.is_none_or(|max| *at <= max)
+            });
             if ready && let Some((at, callback)) = view.callbacks.pop_front() {
                 if !guard.active {
                     *view.running += 1;
@@ -309,8 +311,9 @@ fn wait_callbacks_through<S: DispatchState>(
             }
             CallbackWait::Drain => {
                 // No thread owns dispatch (for example, after a prior dispatcher panicked
-                // mid-batch); drain ready callbacks before re-checking.
-                dispatch_ready(state, lost, tracker);
+                // mid-batch); drain ready callbacks through `target` only so higher-serial
+                // callbacks stay queued for their own waiters or `PollType::Poll`.
+                dispatch_ready(state, lost, tracker, Some(target));
             }
         }
     }
@@ -513,7 +516,7 @@ impl Shared {
     /// device every one runs, as WebGPU's "lose the device" completes what waits on it: work-done
     /// callbacks as done, mappings failing (their data can't be right).
     pub(in super::super) fn dispatch(&self) {
-        dispatch_ready(&self.state, &self.lost, &self.callback_retires);
+        dispatch_ready(&self.state, &self.lost, &self.callback_retires, None);
     }
 
     fn wait_callbacks_through(&self, target: u64, deadline: Option<Instant>) -> bool {

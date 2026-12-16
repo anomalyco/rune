@@ -62,7 +62,7 @@ impl Harness {
     }
 
     fn dispatch(&self) {
-        dispatch_ready(&self.state, &self.lost, &self.tracker);
+        dispatch_ready(&self.state, &self.lost, &self.tracker, None);
     }
 
     fn wait(&self, target: u64, deadline: Option<Instant>) -> bool {
@@ -478,7 +478,7 @@ fn priority_zero_lost_callback_wakes_lower_waiter_before_next_higher_serial() {
 #[test]
 fn panic_on_higher_serial_wakes_lower_waiter_for_priority_zero_lost() {
     let h = Harness::new(5);
-    let lost_ran = Arc::new(AtomicBool::new(false));
+    let order = Arc::new(Mutex::new(Vec::new()));
     let (enter_tx, enter_rx) = mpsc::channel();
     let (rel_tx, rel_rx) = mpsc::channel::<()>();
 
@@ -497,11 +497,14 @@ fn panic_on_higher_serial_wakes_lower_waiter_for_priority_zero_lost() {
     {
         let mut st = h.state.lock();
         h.lost.lock().message = Some("simulated device loss".to_owned());
-        let lost_flag = Arc::clone(&lost_ran);
-        st.callbacks.push_front((
-            0,
-            Callback::Done(Box::new(move || lost_flag.store(true, Ordering::Release))),
-        ));
+        let o0 = Arc::clone(&order);
+        st.callbacks.push_front((0, Callback::Done(Box::new(move || o0.lock().push(0u64)))));
+        let o1 = Arc::clone(&order);
+        st.callbacks.push_back((1, Callback::Done(Box::new(move || o1.lock().push(1u64)))));
+        let o5 = Arc::clone(&order);
+        st.callbacks.push_back((5, Callback::Done(Box::new(move || o5.lock().push(5u64)))));
+        let o6 = Arc::clone(&order);
+        st.callbacks.push_back((6, Callback::Done(Box::new(move || o6.lock().push(6u64)))));
     }
 
     let (wait_tx, wait_rx) = mpsc::channel();
@@ -518,8 +521,24 @@ fn panic_on_higher_serial_wakes_lower_waiter_for_priority_zero_lost() {
     rel_tx.send(()).expect("release cb5");
     assert!(t_a.join().expect("join panicking dispatcher"));
     assert!(wait_rx.recv_timeout(BOUND).expect("waiter finished"));
-    assert!(lost_ran.load(Ordering::Acquire));
     t_b.join().expect("join waiter");
+
+    // Recovery drain stops after priority-0 and <= target, leaving later serials queued cleanly.
+    assert_eq!(*order.lock(), vec![0, 1]);
+    {
+        let st = h.state.lock();
+        assert_eq!(st.running, 0);
+        assert!(st.dispatch.is_none());
+        assert_eq!(st.callbacks.len(), 2);
+        assert!(!st.queue_empty());
+    }
+
+    assert!(h.wait(5, None));
+    assert_eq!(*order.lock(), vec![0, 1, 5]);
+    assert!(!h.state.lock().queue_empty());
+
+    h.dispatch();
+    assert_eq!(*order.lock(), vec![0, 1, 5, 6]);
     assert!(h.state.lock().queue_empty());
 }
 
