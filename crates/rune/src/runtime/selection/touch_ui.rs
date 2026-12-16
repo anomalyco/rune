@@ -16,81 +16,9 @@ use crate::runtime::turn::Turn;
 pub(crate) use cx_tx::{TOUCH_SELECTION, TouchHandleOp, touch_selection_moved};
 pub(in crate::runtime) use drag::HandleDrag;
 
-/// Which handle of a touch selection is being manipulated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchSelectionHandle {
-    /// Leading end of a non-empty selection (smaller offset / earlier in tree order).
-    Start,
-    /// Trailing end of a non-empty selection (larger offset / later in tree order).
-    End,
-    /// Collapsed caret of an editable focused text field.
-    Caret,
-}
+pub use rune_el::runtime::touch_ui::{TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot};
+pub(crate) use rune_el::runtime::touch_ui::{Handle, HandleAnchor};
 
-pub(crate) use self::TouchSelectionHandle as Handle;
-
-/// Where a caret stands at one end of a selection, along with whether it lies inside its
-/// enclosing clip rect and viewport.
-///
-/// Coordinates are in post-zoom window points when returned by
-/// [`Runtime::touch_selection_snapshot`](crate::Runtime::touch_selection_snapshot) and in pre-zoom
-/// logical view points when returned by
-/// [`Cx::touch_selection_snapshot`](crate::Cx::touch_selection_snapshot).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct TouchHandleAnchor {
-    pub x: f32,
-    pub top: f32,
-    pub bottom: f32,
-    pub visible: bool,
-}
-
-pub(crate) use self::TouchHandleAnchor as HandleAnchor;
-
-impl TouchHandleAnchor {
-    pub(crate) const fn hidden() -> Self {
-        Self { x: 0.0, top: 0.0, bottom: 0.0, visible: false }
-    }
-}
-
-/// Active touch selection mode exposed to a native host (e.g. Android/iOS handles + toolbar).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchSelectionKind {
-    /// Editable focused text field with a collapsed caret.
-    FieldCaret,
-    /// Focused text field (editable or read-only) with a non-empty range selection.
-    FieldRange,
-    /// `El::selectable` text (or `El::selection_group`) with a non-empty range selection.
-    SelectableRange,
-}
-
-/// Snapshot of the active selection's clipped handle geometry and toolbar avoidance rect.
-///
-/// Coordinates (`start`, `end`, and `content_rect`) are in post-zoom window points when returned
-/// by [`Runtime::touch_selection_snapshot`](crate::Runtime::touch_selection_snapshot) and in
-/// pre-zoom logical view points when returned by
-/// [`Cx::touch_selection_snapshot`](crate::Cx::touch_selection_snapshot).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TouchSelectionSnapshot {
-    pub kind: TouchSelectionKind,
-    /// Start handle for a range, or the caret anchor for `FieldCaret`.
-    pub start: HandleAnchor,
-    /// End handle for a range, or `None` for `FieldCaret`.
-    pub end: Option<HandleAnchor>,
-    /// Visible bounding box `[left, top, right, bottom]` of the selection in the snapshot's
-    /// coordinate space (post-zoom window points for
-    /// [`Runtime::touch_selection_snapshot`](crate::Runtime::touch_selection_snapshot), pre-zoom
-    /// view points for [`Cx::touch_selection_snapshot`](crate::Cx::touch_selection_snapshot);
-    /// `[0.0; 4]` when clipped completely out of sight).
-    pub content_rect: [f32; 4],
-    /// Whether the target allows edits (Cut and Paste).
-    pub editable: bool,
-    /// Whether a non-empty, non-secure selection exists (Copy; and Cut when `editable`).
-    pub can_copy: bool,
-    /// Whether Select All can select text in the active target.
-    pub can_select_all: bool,
-    /// Monotonic revision bumped on touch taps / field-menu opens / caret handle releases.
-    pub revision: u64,
-}
 
 fn union_rect(acc: Option<[f32; 4]>, r: [f32; 4]) -> Option<[f32; 4]> {
     if r[2] <= r[0] || r[3] <= r[1] {

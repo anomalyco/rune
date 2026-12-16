@@ -28,15 +28,7 @@ pub(in crate::runtime) use hold::{HoldEffect, HoldEvent, HoldState, step_hold};
 pub(in crate::runtime) use raw::RawTouchAction;
 use super::*;
 
-/// A host's touch phase, as winit reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchPhase {
-    Started,
-    Moved,
-    Ended,
-    /// The system took the touch (a gesture of its own): nothing it pressed is clicked.
-    Cancelled,
-}
+pub use rune_el::runtime::touch::TouchPhase;
 
 /// What touches are doing: the touch contact state machine, its hold timer sub-machine, and
 /// the viewport a touch holds or flung.

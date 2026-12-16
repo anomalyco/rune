@@ -295,6 +295,7 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
                         std::mem::forget(submenu);
                     }
                 }
+                _ => {}
             }
         }
         Some(hmenu)

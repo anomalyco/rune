@@ -188,7 +188,7 @@ mod live {
         let friendly = key.get_string("").ok();
         let name = handler_name_from_registry(friendly.as_deref(), scheme, Some(&exe));
         let is_current_app = current_exe.is_some_and(|cur| windows_paths_match(&exe, cur));
-        Ok(Some(UrlSchemeHandler { name, path: Some(exe), id: Some(id_label), is_current_app }))
+        Ok(Some(UrlSchemeHandler::from_parts(name, Some(exe), Some(id_label), is_current_app)))
     }
 
     fn query_status_sync(scheme: &str) -> Result<UrlSchemeStatus, UrlSchemeError> {
@@ -211,7 +211,7 @@ mod live {
                 current_exe.as_ref(),
             )?,
         };
-        Ok(UrlSchemeStatus { handler, can_claim })
+        Ok(UrlSchemeStatus::from_parts(handler, can_claim))
     }
 
     /// Points `scheme` at this executable for the user, as an installer would.

@@ -95,7 +95,7 @@ fn constructors_call_and_physical_input_checked_cast_decline() {
         assert_eq!(p.window(), PointerPress { x: 13.0, y: 14.0 });
         s.downcast::<Good>().log.push("ptr-erased");
     });
-    let ev = PointerEvent { x: 3.0, y: 4.0, window_x: 13.0, window_y: 14.0, ..PointerEvent::default() };
+    let ev = { let mut _v = PointerEvent::default(); _v.x = 3.0; _v.y = 4.0; _v.window_x = 13.0; _v.window_y = 14.0; _v };
     ptr_new.call(StateAccess::new(States::one(&mut good)), ev, &mut tx);
     ptr_erased.call(StateAccess::new(States::one(&mut good)), ev, &mut tx);
 
@@ -124,7 +124,7 @@ fn constructors_call_and_physical_input_checked_cast_decline() {
     });
     assert!(wheel_h.call(
         StateAccess::new(States::one(&mut good)),
-        WheelEvent { dy: -10.0, ..WheelEvent::default() },
+        { let mut _v = WheelEvent::default(); _v.dy = -10.0; _v },
         &mut tx,
     ));
 
@@ -543,7 +543,7 @@ fn new_chains_preserve_order_reborrow_and_live_local_meet_semantics() {
     }
 
     let edit = TextEdit::default();
-    let ev = PointerEvent { x: 7.0, y: 9.0, window_x: 17.0, window_y: 19.0, ..PointerEvent::default() };
+    let ev = { let mut _v = PointerEvent::default(); _v.x = 7.0; _v.y = 9.0; _v.window_x = 17.0; _v.window_y = 19.0; _v };
 
     for (first, second, want_live, want_local) in [
         (0, 0, true, false),

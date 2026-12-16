@@ -3,7 +3,7 @@ use crate::{App, AppSpec};
 
 mod display;
 mod erased;
-mod limits;
+pub(crate) mod limits;
 mod options;
 mod resize_edges;
 mod shared;
@@ -787,3 +787,6 @@ impl<S: 'static> WindowSpec<S> {
 #[cfg(test)]
 #[path = "spec_tests.rs"]
 mod tests;
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) use display::resize_direction;

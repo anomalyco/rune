@@ -14,6 +14,7 @@ fn item_summary(menu: &crate::PopupMenu) -> Vec<(&str, &str, bool)> {
             PopupEntry::Item(i) => (i.id(), i.title(), i.is_enabled()),
             PopupEntry::Separator => ("---", "", false),
             PopupEntry::Submenu { title, .. } => ("submenu", title.as_str(), true),
+            _ => unreachable!("unexpected PopupEntry variant"),
         })
         .collect()
 }

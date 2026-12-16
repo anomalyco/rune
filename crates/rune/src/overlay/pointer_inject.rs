@@ -109,7 +109,7 @@ pub(super) const fn button_mask(button: PointerButton) -> u8 {
         PointerButton::Middle => 1 << 2,
         PointerButton::Back => 1 << 3,
         PointerButton::Forward => 1 << 4,
-        PointerButton::Other(_) => 1 << 5,
+        PointerButton::Other(_) | _ => 1 << 5,
     }
 }
 
@@ -331,7 +331,7 @@ impl OverlayCore {
             PointerInput::Up { button, .. } => OwnershipEvent::Up { source, button },
             PointerInput::Wheel { .. } => OwnershipEvent::Wheel(source),
             PointerInput::Leave => OwnershipEvent::Leave(source),
-            PointerInput::Cancel => OwnershipEvent::Cancel(source),
+            PointerInput::Cancel | _ => OwnershipEvent::Cancel(source),
         };
         let effects = self.pointer_owner.step(ow_event);
         if effects.is_empty() { return; }
@@ -420,6 +420,7 @@ impl OverlayCore {
                     WheelDelta::Points { dx, dy } => winit::event::MouseScrollDelta::PixelDelta(
                         winit::dpi::PhysicalPosition::new(f64::from(dx), f64::from(dy)),
                     ),
+                    _ => winit::event::MouseScrollDelta::LineDelta(0.0, 0.0),
                 };
                 if host_events::wheel_from_delta(app.rt_mut(), winit_delta, phase, 1.0, mods)
                     != host_events::WheelOutcome::Ignored
@@ -443,6 +444,7 @@ impl OverlayCore {
                 };
                 if !handled { self.release_frame_hold(); }
             }
+            _ => {}
         }
     }
 

@@ -15,7 +15,7 @@ default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-she
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
 # `devtools`, `tooling`, `hot`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json"]
+json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -87,9 +87,9 @@ webgl = []
 # Disable with `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) so
 # lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
 # backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
-headless = []
-devtools = ["dep:rune-preview", "dep:rustc-demangle", "headless", "json"]
-tooling = ["devtools", "headless"]
+headless = ["rune-el/headless"]
+devtools = ["dep:rune-preview", "dep:rustc-demangle", "headless", "json", "rune-el/devtools"]
+tooling = ["devtools", "headless", "rune-el/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
@@ -99,7 +99,7 @@ keys-overlay = ["tooling"]
 # browser `Intl.Segmenter` delegation.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["tooling", "rune-render/frame-profile"]
+frame-profile = ["tooling", "rune-render/frame-profile", "rune-el/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
 alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites"]
 # OS peripheral desktop-shell modules and platform backends: printing, login items, native message
@@ -110,9 +110,9 @@ alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-rend
 # sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
 # `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
 # instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
-desktop-shell = []
+desktop-shell = ["rune-el/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
-native-file-dialog = ["desktop-shell", "dbus"]
+native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog"]
 hot = ["dep:subsecond", "devtools"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
 # `[NSCursor set]` from a background app; this sets WindowServer's private per-connection
@@ -138,7 +138,7 @@ windows-system-material = ["desktop-shell"]
 # disable with `default-features = false` when an app never shows a `NativeSurface` or plays/records
 # media so `rune-media` and its native surface/video pipeline are not linked. `SurfaceFit`,
 # `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
-media = ["dep:rune-media", "rune-render/media"]
+media = ["dep:rune-media", "rune-render/media", "rune-el/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
 # windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
@@ -271,13 +271,13 @@ hunspell = ["spellcheck", "rune-spell?/hunspell"]
 # Platform spellchecking (`rune::spell`, `El::spellcheck`) via `rune-spell`. On by default and
 # implied by `hunspell`. Disable with `default-features = false` so lean builds omit `rune-spell`
 # and fall back to a no-op stub module.
-spellcheck = ["dep:rune-spell"]
+spellcheck = ["dep:rune-spell", "rune-el/spellcheck"]
 # Rich and single-line text-field editing (`TextEdit`, `SecretInput`, undo history, IME
 # composition, and HTML import/export) via `rune-edit`. On by default; disable with
 # `default-features = false` so lean builds omit `rune-edit`, leave `EDIT_HOOK` unregistered,
 # and compile a minimal stub module while keeping `Key`, `KeyEvent`, `Mods`, and `KeyPlatform`
 # from `rune-core`.
-text-edit = ["dep:rune-edit"]
+text-edit = ["dep:rune-edit", "rune-el/text-edit"]
 # Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
 # headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
 # absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests
@@ -294,7 +294,7 @@ wayland-csd-title = ["wayland-csd-frame"]
 # Wayland session's global shortcuts return `ShortcutError::Unsupported` (X11 shortcuts keep
 # working with the `x11` feature) and `Credentials::system` returns `CredentialError::Unsupported`.
 # No effect on other platforms.
-dbus = ["dep:rune-dbus"]
+dbus = ["dep:rune-dbus", "rune-el/dbus"]
 # Linux and the BSDs: X11 windows (winit's X11 backend), the XWayland overlay fallback, X11 global
 # shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (libxcb),
 # and the clipboard through arboard. Off, none of them are built and no X library is linked:
@@ -325,16 +325,16 @@ wgpu-metal-fallback = []
 # (`crates/rune/src/a11y/**` and `rune-a11y`). Enabled by `default`, implied by `accessibility`,
 # and enabled in unit-test builds. Disable with `default-features = false` so lean builds omit
 # `rune-a11y` and compile no-op stubs (`a11y_stub.rs`).
-a11y-tree = ["dep:rune-a11y"]
+a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree"]
 # Every window and overlay exposes its elements to the OS accessibility API through `rune-a11y`:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
-accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android"]
+accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android", "rune-el/accessibility"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
 # Enable from `[dev-dependencies]` only.
-test-support = []
+test-support = ["rune-el/test-support"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
 test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render/test-gpu-counters"]
 # GPU-free noop backend for Linux surface-failure and device-loss tests.
@@ -350,6 +350,7 @@ procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 rune-core = { workspace = true }
 rune-edit = { workspace = true, optional = true }
+rune-el = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-media = { workspace = true, optional = true }
@@ -421,6 +422,7 @@ rune-render = { workspace = true, features = ["test-hooks"] }
 serde_json = { workspace = true }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }
+rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 # Experimental skrifa + rune-svg oracle in `examples/text_quality.rs`.
 rune-svg = { workspace = true }
 skrifa = { workspace = true }

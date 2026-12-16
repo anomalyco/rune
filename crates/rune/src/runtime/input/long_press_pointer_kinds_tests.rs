@@ -54,7 +54,7 @@ fn touch_only_long_press_fires_for_touch_and_keeps_mouse_and_pen_clicks_and_drag
     assert!(rt.state.long_presses.is_empty());
 
     // 2. Pen hold past 0.5 s does not arm long press and still fires on_press on release.
-    let pen_metrics = PointerMetrics { pressure: Some(0.5), ..PointerMetrics::default() };
+    let pen_metrics = { let mut _v = PointerMetrics::default(); _v.pressure = Some(0.5); _v };
     rt.pointer_down_with(60.0, 60.0, PointerKind::Pen, 7, Some(pen_metrics));
     assert_eq!(rt.next_wake(), None);
     rt.frame(0.75);
@@ -130,7 +130,7 @@ fn pen_only_mouse_only_and_empty_pointer_kind_masks_filter_precisely() {
 
     let mut rt = Runtime::new(S::default(), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
-    let pen_m = PointerMetrics { pressure: Some(0.4), ..PointerMetrics::default() };
+    let pen_m = { let mut _v = PointerMetrics::default(); _v.pressure = Some(0.4); _v };
 
     // Pen-only target: ignores mouse and touch, fires for pen.
     rt.pointer_down(50.0, 50.0);
@@ -596,9 +596,9 @@ fn pen_only_long_press_preserves_telemetry_across_intervening_mouse_move_within_
     let mut rt = Runtime::new(S::default(), view, (160.0, 120.0), Env::default());
     rt.frame(0.0);
 
-    let m0 = PointerMetrics { pressure: Some(0.35), ..PointerMetrics::default() };
-    let m1 = PointerMetrics { pressure: Some(0.75), ..PointerMetrics::default() };
-    let stray_pen = PointerMetrics { pressure: Some(0.95), ..PointerMetrics::default() };
+    let m0 = { let mut _v = PointerMetrics::default(); _v.pressure = Some(0.35); _v };
+    let m1 = { let mut _v = PointerMetrics::default(); _v.pressure = Some(0.75); _v };
+    let stray_pen = { let mut _v = PointerMetrics::default(); _v.pressure = Some(0.95); _v };
 
     // 1. Pen hold with stray Mouse move and stray second Pen move within slop preserves pen
     //    telemetry so pen-only on_long_press and on_long_press_drag fire without dropping.

@@ -81,7 +81,7 @@ pub(in crate::window) fn take_clamped_frame_request(
     app_min: Option<(f32, f32)>,
 ) -> Option<(crate::window::frame::FrameRequest, (f32, f32))> {
     if let Some(limits) = rt.host.window_size_limits.take() {
-        limits.apply_to_options(options);
+        crate::window::spec::limits::apply_to_options(limits, options);
     }
     if let Some(ratio) = rt.host.window_aspect_ratio.take() {
         *aspect_ratio = ratio;

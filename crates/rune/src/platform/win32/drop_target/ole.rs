@@ -119,6 +119,7 @@ mod win {
             DropDescriptionKind::Link => DROPIMAGE_LINK,
             DropDescriptionKind::Label => DROPIMAGE_LABEL,
             DropDescriptionKind::Warning => DROPIMAGE_WARNING,
+            _ => DROPIMAGE_NONE,
         }
     }
 

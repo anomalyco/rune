@@ -37,7 +37,7 @@ use std::task::{Context, Poll, Waker};
 pub(crate) mod linux;
 #[cfg(all(feature = "desktop-shell", any(test, target_os = "macos")))]
 mod macos;
-pub(crate) mod token;
+pub(crate) use rune_el::open_url::scheme::token;
 #[cfg(all(feature = "desktop-shell", any(test, target_os = "windows")))]
 mod windows;
 #[cfg(all(feature = "desktop-shell", any(test, target_os = "linux")))]
@@ -48,192 +48,8 @@ mod tests;
 
 pub use token::UrlSchemeRestoreToken;
 
-/// Why a URL scheme query, claim, registration, or restore operation failed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UrlSchemeError {
-    /// Not a valid URL scheme (must be an ASCII letter followed by ASCII letters, digits, `+`,
-    /// `-`, or `.`, without `:` or `//`, up to 256 bytes) or a malformed restore token.
-    Invalid,
-    /// This platform or build cannot perform the requested URL scheme operation (for example web,
-    /// iOS, Android, a macOS build not running from an `.app` bundle, macOS before 12, or Linux
-    /// without XDG/HOME directories).
-    Unsupported(String),
-    /// The system refused or failed, the restore token did not match, or the app ended before the
-    /// request ran.
-    Failed(String),
-}
-
-impl fmt::Display for UrlSchemeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid => f.write_str("not a URL scheme"),
-            Self::Unsupported(why) => write!(f, "can't handle a URL scheme here: {why}"),
-            Self::Failed(why) => write!(f, "URL scheme operation failed: {why}"),
-        }
-    }
-}
-
-impl std::error::Error for UrlSchemeError {}
-
-/// Current system default-handler status for a URL scheme, returned by
-/// [`AppHandle::url_scheme_status`](crate::AppHandle::url_scheme_status).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct UrlSchemeStatus {
-    /// The application currently registered as the default handler for the scheme, if any.
-    pub handler: Option<UrlSchemeHandler>,
-    /// Whether this build and environment can claim the scheme at runtime.
-    pub can_claim: bool,
-}
-
-/// Information about the application currently registered to handle a URL scheme.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct UrlSchemeHandler {
-    /// Human-readable application name (for example `CFBundleDisplayName` on macOS, `.desktop`
-    /// `Name=` on Linux, or registry/executable name on Windows), when available.
-    pub name: Option<String>,
-    /// Path to the handler's `.app` bundle (macOS), executable or `.desktop` file (Linux), or
-    /// executable (Windows), when available.
-    pub path: Option<PathBuf>,
-    /// Platform identifier for the handler (macOS bundle identifier, Linux desktop file ID such as
-    /// `org.example.App.desktop`, or Windows registry key), when available.
-    pub id: Option<String>,
-    /// `true` when this handler refers to the currently running application.
-    pub is_current_app: bool,
-}
-
-/// Outcome of [`AppHandle::restore_url_scheme`](crate::AppHandle::restore_url_scheme) or
-/// [`AppHandle::unregister_url_scheme`](crate::AppHandle::unregister_url_scheme).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UrlSchemeRestore {
-    /// The previous handler was restored or this app's per-user registration was removed.
-    Restored,
-    /// Another application is currently the default handler for the scheme, so the system
-    /// registration was left untouched.
-    NotCurrentDefault,
-}
-
-const MAX_LEN: usize = 256;
-
-/// Whether `scheme` has RFC 3986's scheme characters: a letter first, then letters, digits,
-/// `+`, `-` or `.` (no `:` or `//`).
-pub(crate) fn is_scheme(scheme: &str) -> bool {
-    !scheme.is_empty()
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-/// `scheme` lowercased, when it's a URL scheme (RFC 3986: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
-pub(crate) fn check(scheme: &str) -> Result<String, UrlSchemeError> {
-    if scheme.len() <= MAX_LEN && is_scheme(scheme) {
-        Ok(scheme.to_ascii_lowercase())
-    } else {
-        Err(UrlSchemeError::Invalid)
-    }
-}
-
-struct Slot<T> {
-    result: Option<Result<T, UrlSchemeError>>,
-    waker: Option<Waker>,
-}
-
-impl<T> Default for Slot<T> {
-    fn default() -> Self {
-        Self { result: None, waker: None }
-    }
-}
-
-/// Where an async URL scheme operation's answer goes; any thread may send it, once.
-pub(crate) struct Reply<T>(Arc<Mutex<Slot<T>>>);
-
-impl<T> Clone for Reply<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl<T> Reply<T> {
-    pub(crate) fn send(&self, result: Result<T, UrlSchemeError>) {
-        let waker = {
-            let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.result.is_some() {
-                return;
-            }
-            slot.result = Some(result);
-            slot.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-fn poll_slot<T>(slot: &Arc<Mutex<Slot<T>>>, cx: &mut Context<'_>) -> Poll<Result<T, UrlSchemeError>> {
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.result.take() {
-        Some(result) => Poll::Ready(result),
-        None => {
-            guard.waker = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-}
-
-/// A URL scheme operation queued on a `Tx` by an `AppHandle` method.
-#[derive(Clone)]
-pub(crate) enum Request {
-    Register {
-        scheme: String,
-        reply: Reply<()>,
-    },
-    Status {
-        scheme: String,
-        reply: Reply<UrlSchemeStatus>,
-    },
-    Claim {
-        scheme: String,
-        reply: Reply<UrlSchemeRestoreToken>,
-    },
-    Restore {
-        scheme: String,
-        previous: Option<UrlSchemeRestoreToken>,
-        reply: Reply<UrlSchemeRestore>,
-    },
-}
-
-impl Request {
-    fn fail_dropped(self) {
-        let err = || UrlSchemeError::Failed("the app ended before the request ran".into());
-        match self {
-            Self::Register { reply, .. } => reply.send(Err(err())),
-            Self::Status { reply, .. } => reply.send(Err(err())),
-            Self::Claim { reply, .. } => reply.send(Err(err())),
-            Self::Restore { reply, .. } => reply.send(Err(err())),
-        }
-    }
-}
-
-impl fmt::Debug for Request {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Register { scheme, .. } => {
-                f.debug_struct("Register").field("scheme", scheme).finish_non_exhaustive()
-            }
-            Self::Status { scheme, .. } => {
-                f.debug_struct("Status").field("scheme", scheme).finish_non_exhaustive()
-            }
-            Self::Claim { scheme, .. } => {
-                f.debug_struct("Claim").field("scheme", scheme).finish_non_exhaustive()
-            }
-            Self::Restore { scheme, previous, .. } => f
-                .debug_struct("Restore")
-                .field("scheme", scheme)
-                .field("has_previous", &previous.is_some())
-                .finish_non_exhaustive(),
-        }
-    }
-}
+pub use rune_el::open_url::scheme::{UrlSchemeError, UrlSchemeHandler, UrlSchemeRestore, UrlSchemeStatus};
+pub(crate) use rune_el::open_url::scheme::{Reply, Request, Slot, check, is_scheme, MAX_LEN, poll_slot};
 
 /// Holds a queued request inside an `AppHandle::update_if` closure; answers `Failed` if the
 /// update is dropped without running.
@@ -420,12 +236,7 @@ impl<S: 'static> crate::AppHandle<S> {
 /// Constructs a synthetic `UrlSchemeHandler` representing the running app for headless runs.
 pub(crate) fn headless_current_handler() -> UrlSchemeHandler {
     let id = crate::tooling::app_id().map(str::to_owned);
-    UrlSchemeHandler {
-        name: id.clone().or_else(|| Some("current-app".to_owned())),
-        path: None,
-        id,
-        is_current_app: true,
-    }
+    UrlSchemeHandler::from_parts(id.clone().or_else(|| Some("current-app".to_owned())), None, id, true)
 }
 
 /// Handles a URL scheme request against `host`'s headless in-memory state without touching the OS.
@@ -438,7 +249,7 @@ pub(crate) fn dispatch_headless(host: &mut crate::runtime::HostState, request: R
         }
         Request::Status { scheme, reply } => {
             let handler = host.headless_url_scheme_handler(&scheme).cloned();
-            reply.send(Ok(UrlSchemeStatus { handler, can_claim: true }));
+            reply.send(Ok(UrlSchemeStatus::from_parts(handler, true)));
         }
         Request::Claim { scheme, reply } => {
             let previous = host
@@ -523,7 +334,7 @@ pub(crate) fn dispatch_native(request: Request) {
                 reply.send(Err(UrlSchemeError::Unsupported(MSG.into())));
             }
             Request::Status { reply, .. } => {
-                reply.send(Ok(UrlSchemeStatus { handler: None, can_claim: false }));
+                reply.send(Ok(UrlSchemeStatus::from_parts(None, false)));
             }
             Request::Claim { reply, .. } => {
                 reply.send(Err(UrlSchemeError::Unsupported(MSG.into())));

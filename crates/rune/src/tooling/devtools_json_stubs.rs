@@ -186,8 +186,4 @@ pub(crate) mod playground {
         name
     }
 
-    impl crate::Tx {
-        pub(crate) fn close_playground(&mut self) {}
-        pub(crate) fn toggle_playground(&mut self) {}
-    }
 }

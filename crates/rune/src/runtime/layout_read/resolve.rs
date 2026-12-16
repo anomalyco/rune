@@ -31,7 +31,7 @@ impl types::TreeState {
 
 impl RuntimeCore {
     /// Node `i`'s laid-out rect `[x, y, w, h]` in window points, after its viewports' scrolling.
-    pub(super) fn laid_out(&self, nodes: &[Node], i: usize) -> [f32; 4] {
+    pub(in crate::runtime) fn laid_out(&self, nodes: &[Node], i: usize) -> [f32; 4] {
         self.placed(nodes, i, true)
     }
 

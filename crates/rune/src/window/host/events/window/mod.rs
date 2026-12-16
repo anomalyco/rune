@@ -574,10 +574,9 @@ impl Host {
                 // Vendored winit updates `preferred_theme` in `set_theme`, so `WM_SETTINGCHANGE`
                 // skips overridden windows; keep the restore in case a queued `ThemeChanged`
                 // raced `set_theme`.
-                if let Some(explicit) = self
-                    .color_scheme
-                    .effective_for_window(crate::window::app_color_scheme())
-                    .winit_theme()
+                if let Some(explicit) = crate::window::color_scheme::winit_theme(
+                    self.color_scheme.effective_for_window(crate::window::app_color_scheme()),
+                )
                 {
                     l.window.set_theme(Some(explicit));
                 }

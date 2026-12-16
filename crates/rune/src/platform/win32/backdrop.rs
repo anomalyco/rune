@@ -240,6 +240,7 @@ pub(crate) const fn dwm_backdrop_value(backdrop: WindowBackdrop) -> i32 {
         WindowBackdrop::Mica => DWMSBT_MAINWINDOW,
         WindowBackdrop::MicaAlt => DWMSBT_TABBEDWINDOW,
         WindowBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+        _ => DWMSBT_NONE,
     }
 }
 

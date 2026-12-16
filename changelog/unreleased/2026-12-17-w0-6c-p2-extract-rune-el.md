@@ -1,0 +1,1 @@
+- Extract `rune-el` (`crates/rune-el`) out of `crates/rune` (element trees, transactions, view contexts, memoization, and pure POD specs) with zero dependency on `rune-gpu`, `rune-render`, `rune-media`, `rune-window`, `wasm-bindgen`, or `rune-objc`, keeping all `rune::*` public APIs re-exported identically.

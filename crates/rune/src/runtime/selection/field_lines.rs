@@ -2,22 +2,8 @@
 //! app can align a gutter, per-line notes or rules with the field's own lines.
 use super::*;
 
-/// One visual line of a `text_input`, as [`Runtime::text_line`] and
-/// [`Tx::text_line`](crate::Tx::text_line) read it from the last layout. Bytes index the
-/// field's [`TextEdit`](crate::TextEdit) text.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct TextLine {
-    /// The line's box `[x, y, w, h]` in window points at its laid-out place, after scrolling:
-    /// `y` and `h` are the line's, `x` and `w` span the field's laid-out text.
-    pub rect: [f32; 4],
-    /// The line's first byte.
-    pub start: usize,
-    /// The previous visual line's first byte; `None` on the first line.
-    pub prev: Option<usize>,
-    /// The next visual line's first byte; `None` on the last line.
-    pub next: Option<usize>,
-}
+pub use rune_el::runtime::field_lines::TextLine;
+
 
 /// Whether the visual line starting at display byte `start` begins a model line. A line that
 /// starts inside a drawn replacement (a pill, or the IME preedit) continues the one above, so
@@ -194,12 +180,7 @@ impl RuntimeCore {
         // Line starts take a display boundary's leading model byte, so a concealed range at the
         // line's start reports the line's own first byte and not the bytes it hides.
         let model = |d: usize| map.display_to_model_start(d).min(e.text.len());
-        Some(TextLine {
-            rect: [x, y + y0, text_width(flow.full_width()) / s, (y1 - y0).max(0.0)],
-            start: model(start),
-            prev: prev.map(model),
-            next: next.map(model),
-        })
+        Some(TextLine::from_parts([x, y + y0, text_width(flow.full_width()) / s, (y1 - y0).max(0.0)], model(start), prev.map(model), next.map(model)))
     }
 
     fn input_caret_display_index(

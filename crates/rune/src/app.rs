@@ -328,6 +328,7 @@ pub struct App<S: 'static> {
 
 impl<S: 'static> App<S> {
     pub fn new(spec: AppSpec<S>) -> Self {
+        crate::ensure_el_hooks();
         if spec.on_key.is_some() {
             rune_core::render_used::mark_layer_isolation();
         }

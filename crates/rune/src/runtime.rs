@@ -511,6 +511,7 @@ impl<S: 'static> Runtime<S> {
     /// rt.frame(0.0);
     /// ```
     pub fn new(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env) -> Self {
+        crate::ensure_el_hooks();
         let mut text = TextSystem::default();
         // Standalone runtimes are headless/deterministic like `App::headless_runtime`, so
         // `FontSmoothing::On` does not query macOS `AppleFontSmoothing` (avoiding the
@@ -525,6 +526,7 @@ impl<S: 'static> Runtime<S> {
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
     pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
+        crate::ensure_el_hooks();
         rune_render::layers::register_layer_effects();
         let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
         rt.core_mut().host.foreground_lease.arm();
@@ -634,3 +636,10 @@ mod prefix_layout_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg_attr(all(not(test), any(target_arch = "wasm32", target_os = "macos")), allow(dead_code))]
+pub(crate) use cx::edr_headroom::from_display_hdr_info as cx_edr_from_display_hdr_info;
+
+#[path = "runtime/selection/rects.rs"]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod selection_rects_host;

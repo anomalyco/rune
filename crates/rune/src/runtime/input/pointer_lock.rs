@@ -37,20 +37,7 @@ pub(crate) struct PointerDesire {
     pub programmatic: Option<PointerMode>,
 }
 
-/// Buffered raw relative motion (summed logical points) and mouse button events collected while
-/// programmatic pointer mode is active (`Tx::take_raw_pointer_motion`,
-/// `Tx::take_raw_pointer_buttons`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct RawPointerInput {
-    pub(crate) motion: [f32; 2],
-    pub(crate) buttons: Vec<PointerButtonEvent>,
-}
-
-impl RawPointerInput {
-    #[inline] pub(crate) fn is_empty(&self) -> bool { self.motion == [0.0, 0.0] && self.buttons.is_empty() }
-    #[inline] pub(crate) fn take_motion(&mut self) -> [f32; 2] { std::mem::take(&mut self.motion) }
-    #[inline] pub(crate) fn take_buttons(&mut self) -> Vec<PointerButtonEvent> { std::mem::take(&mut self.buttons) }
-}
+pub(crate) use rune_el::runtime::pointer_lock::RawPointerInput;
 
 /// Unified declarative pointer-lock and programmatic pointer-mode state owned by `PointerState`.
 #[derive(Debug)]

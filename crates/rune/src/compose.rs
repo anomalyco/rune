@@ -264,6 +264,7 @@ impl Drop for OffscreenGuard {
 /// while an offscreen automation turn runs. Re-entrant and panic-safe.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn suppress_offscreen_dialogs() -> OffscreenGuard {
+    crate::ensure_el_hooks();
     OffscreenGuard::enter(&OFFSCREEN_DIALOGS_SUPPRESSED)
 }
 

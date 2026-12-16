@@ -600,7 +600,7 @@ fn resize_edge_maps_to_winit_direction_and_default_cursors() {
         (ResizeEdge::SouthWest, ResizeDirection::SouthWest, Cursor::ResizeNesw),
     ];
     for (edge, direction, cursor) in cases {
-        assert_eq!(ResizeDirection::from(edge), direction);
+        assert_eq!(crate::windows::resize_direction(edge), direction);
         assert_eq!(edge.cursor(), cursor);
     }
 }
@@ -616,7 +616,7 @@ fn window_options_attributes_with_theme_sets_preferred_theme_without_changing_de
         (640.0, 480.0),
         None,
         true,
-        crate::ColorScheme::System.winit_theme(),
+        crate::window::color_scheme::winit_theme(crate::ColorScheme::System),
     );
     assert_eq!(system.preferred_theme, None);
 
@@ -625,7 +625,7 @@ fn window_options_attributes_with_theme_sets_preferred_theme_without_changing_de
         (640.0, 480.0),
         None,
         true,
-        crate::ColorScheme::Light.winit_theme(),
+        crate::window::color_scheme::winit_theme(crate::ColorScheme::Light),
     );
     assert_eq!(light.preferred_theme, Some(Theme::Light));
 
@@ -634,7 +634,7 @@ fn window_options_attributes_with_theme_sets_preferred_theme_without_changing_de
         (640.0, 480.0),
         None,
         true,
-        crate::ColorScheme::Dark.winit_theme(),
+        crate::window::color_scheme::winit_theme(crate::ColorScheme::Dark),
     );
     assert_eq!(dark.preferred_theme, Some(Theme::Dark));
 }

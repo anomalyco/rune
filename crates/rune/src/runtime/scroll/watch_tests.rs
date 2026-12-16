@@ -70,7 +70,7 @@ fn it_is_told_at_first_then_only_when_the_offset_moves() {
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(told.get(), first + 1);
-    assert_eq!(TOLD.with(|t| t.get()), ScrollPos { offset: [0.0, 10.0], max: [0.0, 800.0], viewport: [300.0, 200.0], drawn: [300.0, 200.0], direction: Direction::Ltr, source: ScrollSource::Direct });
+    assert_eq!(TOLD.with(|t| t.get()), ScrollPos::from_parts([0.0, 10.0], [0.0, 800.0], [300.0, 200.0], [300.0, 200.0], Direction::Ltr, ScrollSource::Direct));
 }
 
 #[test]
@@ -183,7 +183,7 @@ impl Dev {
 }
 
 fn pos(y: f32) -> ScrollPos {
-    ScrollPos { offset: [0.0, y], max: [0.0, 800.0], viewport: [300.0, 200.0], drawn: [300.0, 200.0], direction: Direction::Ltr, source: ScrollSource::None }
+    ScrollPos::from_parts([0.0, y], [0.0, 800.0], [300.0, 200.0], [300.0, 200.0], Direction::Ltr, ScrollSource::None)
 }
 
 /// Two handlers built separately, whose allocations stay alive for the walk.
@@ -292,8 +292,8 @@ fn watch_step_ignores_source_changes_when_geometry_is_unchanged() {
     let handlers = handlers();
     let h = &handlers[0];
     let mut watch = Watch::default();
-    let direct = ScrollPos { source: ScrollSource::Direct, ..pos(20.0) };
-    let settled = ScrollPos { source: ScrollSource::None, ..pos(20.0) };
+    let direct = { let mut _v = pos(20.0); _v.source = ScrollSource::Direct; _v };
+    let settled = { let mut _v = pos(20.0); _v.source = ScrollSource::None; _v };
     assert_eq!(
         step(&mut watch, Event::Seen { at: direct, handler: Some(h), by_hand: true }).into_iter().collect::<Vec<_>>(),
         [Effect::Tell { at: direct, scrolled: false }],

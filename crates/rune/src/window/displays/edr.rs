@@ -277,7 +277,7 @@ fn query_window_edr(
             win.and_then(|w| w.surface.as_ref())
                 .zip(gpu)
                 .and_then(|(surface, (gpu, _))| {
-                    EdrHeadroom::from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
+                    crate::runtime::cx_edr_from_display_hdr_info(&surface.display_hdr_info(&gpu.adapter))
                 });
         EdrSample::from_query(has_surface && gpu.is_some(), sample)
     }

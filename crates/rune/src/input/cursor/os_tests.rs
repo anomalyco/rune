@@ -71,7 +71,7 @@ fn every_cursor_variant_maps_to_winit_and_css_names() {
             Cursor::Progress => (CursorIcon::Progress, "progress"),
             Cursor::Wait => (CursorIcon::Wait, "wait"),
             Cursor::Hidden => (CursorIcon::Default, "none"),
-            Cursor::Image(_) => (CursorIcon::Default, "image"),
+            Cursor::Image(_) | _ => (CursorIcon::Default, "image"),
         }
     };
     for cursor in all {

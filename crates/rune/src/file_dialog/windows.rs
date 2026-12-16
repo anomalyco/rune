@@ -530,7 +530,7 @@ fn run_dialog(
                 // SAFETY: `item` is a live `IShellItem` on this STA thread.
                 vec![unsafe { shell_item_path(&item)? }]
             };
-            Ok(DialogAnswer::Choice(Some(FileDialogChoice { paths, filter_index: None, checked })))
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice::from_parts(paths, None, checked))))
         }
         FileDialogKind::Save => {
             // SAFETY: STA COM is initialized on this thread.
@@ -570,7 +570,7 @@ fn run_dialog(
             };
             // SAFETY: `dialog` completed with `S_OK` on this STA thread.
             let checked = unsafe { read_checkbox_states(&dialog, &checkboxes) };
-            Ok(DialogAnswer::Choice(Some(FileDialogChoice { paths: vec![path], filter_index, checked })))
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice::from_parts(vec![path], filter_index, checked))))
         }
     }
 }

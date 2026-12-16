@@ -94,7 +94,7 @@ impl RuntimeCore {
             Err(UserPresenceError::NotEnrolled) => "not-enrolled",
             Err(UserPresenceError::Cancelled) => "cancel",
             Err(UserPresenceError::LockedOut) => "locked-out",
-            Err(UserPresenceError::Failed(_)) => "failed",
+            Err(UserPresenceError::Failed(_)) | Err(_) => "failed",
         };
         self.trace_event(format_args!("user-presence:answer:{label}"));
         f(app.states(), result, one);

@@ -32,15 +32,7 @@ fn key_input(key: PhysicalKeyCode) -> PhysicalInput {
 
 fn sample_input_press() -> InputPress {
     let point = PointerPress { x: 24.0, y: 12.0 };
-    let pointer = PointerEvent {
-        x: 14.0,
-        y: 6.0,
-        w: 120.0,
-        h: 24.0,
-        window_x: 24.0,
-        window_y: 12.0,
-        ..PointerEvent::default()
-    };
+    let pointer = { let mut _v = PointerEvent::default(); _v.x = 14.0; _v.y = 6.0; _v.w = 120.0; _v.h = 24.0; _v.window_x = 24.0; _v.window_y = 12.0; _v };
     InputPress::new(point, pointer, Some(3), Some(3), Mods::default(), 1)
 }
 
@@ -375,13 +367,7 @@ fn chain_on_pointer_move_local_order_flag_meet_and_runtime() {
         }
     }
 
-    let ev = PointerEvent {
-        x: 5.0,
-        y: 8.0,
-        window_x: 15.0,
-        window_y: 18.0,
-        ..PointerEvent::default()
-    };
+    let ev = { let mut _v = PointerEvent::default(); _v.x = 5.0; _v.y = 8.0; _v.window_x = 15.0; _v.window_y = 18.0; _v };
 
     for (first, second, want_live, want_local) in [
         (0, 0, true, false),

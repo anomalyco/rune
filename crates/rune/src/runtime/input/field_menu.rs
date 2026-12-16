@@ -16,34 +16,7 @@ mod edit_action;
 #[cfg(any(target_os = "ios", target_os = "windows", test))]
 pub(crate) use edit_action::EditAction;
 
-/// What a field menu's items act on once one is picked.
-pub(crate) struct FieldMenu {
-    path: Box<str>,
-    /// The misspelled word the menu offers suggestions for: its byte range and text.
-    word: Option<(usize, usize, Box<str>)>,
-    suggestions: Box<[Box<str>]>,
-    toggle: Option<(bool, crate::el::WindowFocusFn)>,
-    /// The dictionaries checking text when the menu opened, and what keeps a new choice.
-    languages: Option<(Box<[Box<str>]>, crate::el::LanguagesFn)>,
-    /// App customization hook (`El::field_menu`) for non-built-in item picks.
-    custom_pick: Option<(crate::el::FieldMenuPickFn, crate::FieldMenuContext)>,
-}
-
-impl FieldMenu {
-    pub(in crate::runtime) fn path(&self) -> &str { &self.path }
-
-    #[cfg(test)]
-    pub(super) fn test_suggestion(path: &str, word: (usize, usize, &str), suggestion: &str) -> Self {
-        Self {
-            path: path.into(),
-            word: Some((word.0, word.1, word.2.into())),
-            suggestions: vec![suggestion.into()].into_boxed_slice(),
-            toggle: None,
-            languages: None,
-            custom_pick: None,
-        }
-    }
-}
+pub(crate) use rune_el::runtime::field_menu::FieldMenu;
 
 /// A pending fallback field menu delivered to `App::on_field_menu`, awaiting
 /// `Tx::resolve_field_menu`.

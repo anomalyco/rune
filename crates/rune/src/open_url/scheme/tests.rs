@@ -147,12 +147,7 @@ fn headless_status_claim_restore_and_not_current_default_guard() {
     let handle = AppHandle { shared: shared.clone() };
     let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (100.0, 100.0), Env::default());
 
-    let other = UrlSchemeHandler {
-        name: Some("Other App".to_owned()),
-        path: Some(PathBuf::from("/Applications/Other.app")),
-        id: Some("com.example.other".to_owned()),
-        is_current_app: false,
-    };
+    let other = UrlSchemeHandler::from_parts(Some("Other App".to_owned()), Some(PathBuf::from("/Applications/Other.app")), Some("com.example.other".to_owned()), false);
     rt.host.set_headless_url_scheme_handler("myapp".to_owned(), Some(other.clone()));
 
     let st = handle.url_scheme_status("MyApp");

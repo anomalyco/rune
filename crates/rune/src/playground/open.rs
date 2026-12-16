@@ -126,30 +126,3 @@ impl LiveCore {
         }
     }
 }
-
-impl Tx {
-    /// Shows [`App::playground`](crate::App::playground) on `story` (its `"Group/Name"` path,
-    /// its name, or its path's [`slug`]), on `variant` (by number from 1, or by name) if given,
-    /// as `--playground NAME --variant V` does. From `App::on_open_url` a link opens straight
-    /// onto the story, at launch too: the hook runs before the first frame, which then shows
-    /// the story with no frame of the app first. A story it doesn't have is logged and opens the
-    /// list instead; an unknown variant is logged and the story opens as it would without one.
-    /// Where the playground doesn't show, nothing happens, as with [`Tx::open_playground`].
-    pub fn open_playground_at(&mut self, story: &str, variant: Option<&str>) {
-        self.cold_mut().playground.push(Request::OpenAt(story.to_owned(), variant.map(str::to_owned)));
-    }
-
-    /// Makes the open story's stage again and runs its `'r'` trigger, as R does. After
-    /// [`Tx::open_playground_at`] in the same handler it applies to the story that opens.
-    /// With the playground closed, nothing happens.
-    pub fn replay_playground(&mut self) {
-        self.cold_mut().playground.push(Request::Replay);
-    }
-
-    /// Runs the open story's trigger on `key`, as its letter or its side-column button does;
-    /// `'r'` is [`Tx::replay_playground`]. A key the story has no trigger on does nothing.
-    pub fn playground_trigger(&mut self, key: char) {
-        let key = key.to_ascii_lowercase();
-        self.cold_mut().playground.push(if key == 'r' { Request::Replay } else { Request::Trigger(key) });
-    }
-}

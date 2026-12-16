@@ -64,37 +64,10 @@ pub struct TreeUpdate {
 }
 
 /// Semantic role of an accessibility node.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum Role {
-    #[default]
-    Unknown, TextRun, Cell, Label, Image, Link, Row, ListItem, ListMarker, TreeItem,
-    ListBoxOption, MenuItem, MenuListOption, Paragraph, GenericContainer, CheckBox, RadioButton,
-    TextInput, Button, DefaultButton, Pane, RowHeader, ColumnHeader, RowGroup, List, Table,
-    Switch, Menu, MultilineTextInput, SearchInput, DateInput, DateTimeInput, WeekInput, MonthInput,
-    TimeInput, EmailInput, NumberInput, PasswordInput, PhoneNumberInput, UrlInput, Alert,
-    AlertDialog, Article, Banner, Blockquote, Canvas, Code, ColorWell, ComboBox, EditableComboBox,
-    Complementary, Comment, ContentInfo, Definition, DescriptionList, Details, Dialog, Document,
-    Feed, Figure, Footer, Form, Grid, GridCell, Group, Header, Heading, ListBox, Log, Main,
-    MenuBar, MenuItemCheckBox, MenuItemRadio, Meter, Navigation, Note, ProgressIndicator,
-    RadioGroup, Region, RootWebArea, ScrollBar, ScrollView, Search, Section, SectionFooter,
-    SectionHeader, Slider, SpinButton, Splitter, Status, SvgRoot, Tab, TabList, TabPanel, Term,
-    Timer, Toolbar, Tooltip, Tree, TreeGrid, Window, Terminal,
-}
+pub use rune_el::a11y::Role;
 
 /// An action that an assistive technology can perform on a node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum Action {
-    Click, Focus, Collapse, Expand, CustomAction, Decrement, Increment, ReplaceSelectedText,
-    ScrollDown, ScrollLeft, ScrollRight, ScrollUp, ScrollIntoView, ScrollToPoint, SetScrollOffset,
-    SetTextSelection, SetValue, ShowContextMenu,
-}
-
-impl Action {
-    #[inline]
-    pub const fn mask(self) -> u32 { 1u32 << (self as u8) }
-}
+pub use rune_el::a11y::Action;
 
 /// Character-index position inside an accessibility text node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -332,7 +305,7 @@ pub(crate) mod audit {
 
 #[allow(dead_code)]
 #[path = "a11y/roles.rs"]
-pub(crate) mod roles;
+pub(crate) use rune_el::a11y::roles;
 
 pub(crate) mod actions {
     use super::semantic::{QueuedActionFence, SemanticActionFence, SemanticActionRejection};

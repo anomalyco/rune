@@ -29,6 +29,7 @@ fn menu_has_items(menu: &PopupMenu) -> bool {
         PopupEntry::Item(_) => true,
         PopupEntry::Separator => false,
         PopupEntry::Submenu { menu, .. } => menu_has_items(menu),
+        _ => false,
     })
 }
 

@@ -152,6 +152,7 @@ pub(crate) static ANDROID_HOUR_CYCLE_TEST_LOCK: std::sync::Mutex<()> = std::sync
 /// assert_eq!(cycle.is_24_hour(), !cycle.is_12_hour());
 /// ```
 pub fn system_hour_cycle() -> HourCycle {
+    crate::ensure_el_hooks();
     current()
 }
 

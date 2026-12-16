@@ -49,7 +49,7 @@ fn paths(items: &[&str]) -> Vec<PathBuf> {
 }
 
 fn sample_pointer(x: f32, y: f32) -> PointerEvent {
-    PointerEvent { x, y, w: 100.0, h: 80.0, window_x: x, window_y: y, ..PointerEvent::default() }
+    { let mut _v = PointerEvent::default(); _v.x = x; _v.y = y; _v.w = 100.0; _v.h = 80.0; _v.window_x = x; _v.window_y = y; _v }
 }
 
 #[test]

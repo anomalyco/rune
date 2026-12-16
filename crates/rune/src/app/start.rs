@@ -321,6 +321,7 @@ fn run_window_factory_args(
     scope: RunScope,
     factory: WindowFactory,
 ) -> Result<Option<&'static HeadlessRun>, StartError> {
+    crate::ensure_el_hooks();
     let (args, extra) = match argv {
         Some(argv) => tooling_hooks::try_parse_from(argv)?,
         None => tooling_hooks::try_parse_process_split()?,

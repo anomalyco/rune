@@ -56,7 +56,7 @@ mod app_events;
 mod backdrop;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) mod chrome;
-mod color_scheme;
+pub(crate) mod color_scheme;
 pub(crate) mod cpu_first;
 #[cfg(all(
     any(debug_assertions, test),

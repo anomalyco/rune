@@ -20,8 +20,7 @@ pub mod motion_gate {
 
 pub(crate) mod rewind {
     /// Uninhabited zero-sized placeholder for `TxCold::rewind` when `devtools` is off.
-    #[derive(Clone, Debug)]
-    pub(crate) struct Rewind(std::convert::Infallible);
+    pub(crate) use rune_el::rewind::Rewind;
 }
 
 #[allow(dead_code)]

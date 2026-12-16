@@ -1731,6 +1731,7 @@ dependencies = [
  "rune-core",
  "rune-dbus",
  "rune-edit",
+ "rune-el",
  "rune-gpu",
  "rune-image",
  "rune-layout",
@@ -1851,6 +1852,27 @@ dependencies = [
  "js-sys",
  "rune-core",
  "rune-text",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "rune-el"
+version = "0.0.1"
+dependencies = [
+ "procwatch",
+ "rune-a11y",
+ "rune-core",
+ "rune-edit",
+ "rune-image",
+ "rune-layout",
+ "rune-motion",
+ "rune-paint",
+ "rune-present",
+ "rune-spell",
+ "rune-text",
+ "rune-transfer",
+ "serde",
  "serde_json",
  "zeroize",
 ]

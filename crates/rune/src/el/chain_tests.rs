@@ -619,7 +619,7 @@ fn chain_scroll_offset_is_public_and_runs_observers_in_order() {
     let Some(obs) = empty_el.handlers.on_scroll_offset.clone() else {
         panic!("missing scroll_offset observer");
     };
-    obs(ScrollPos { offset: [0.0, 12.5], ..ScrollPos::default() });
+    obs({ let mut _v = ScrollPos::default(); _v.offset = [0.0, 12.5]; _v });
     assert_eq!(*solo.borrow(), [12.5]);
 }
 

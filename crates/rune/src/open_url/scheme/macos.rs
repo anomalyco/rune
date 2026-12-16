@@ -92,7 +92,7 @@ mod live {
 
         fn into_status(self) -> UrlSchemeStatus {
             if !self.has_handler {
-                return UrlSchemeStatus { handler: None, can_claim: self.can_claim };
+                return UrlSchemeStatus::from_parts(None, self.can_claim);
             }
             let is_current_app = self.main_is_app_bundle
                 && macos_handler_matches_current(
@@ -101,15 +101,7 @@ mod live {
                     self.main_path.as_deref(),
                     self.main_id.as_deref(),
                 );
-            UrlSchemeStatus {
-                handler: Some(UrlSchemeHandler {
-                    name: self.handler_name,
-                    path: self.handler_path,
-                    id: self.handler_id,
-                    is_current_app,
-                }),
-                can_claim: self.can_claim,
-            }
+            UrlSchemeStatus::from_parts(Some(UrlSchemeHandler::from_parts(self.handler_name, self.handler_path, self.handler_id, is_current_app)), self.can_claim)
         }
     }
 

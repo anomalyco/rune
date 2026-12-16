@@ -46,6 +46,7 @@ fn apply_wire(ti: &ZwpTextInputV3, effect: &Effect) -> bool {
                 crate::ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
                 crate::ImePurpose::Password => (ContentHint::SensitiveData, ContentPurpose::Password),
                 crate::ImePurpose::Terminal => (ContentHint::None, ContentPurpose::Terminal),
+                _ => (ContentHint::None, ContentPurpose::Normal),
             };
             ti.set_content_type(hint, purpose);
         }

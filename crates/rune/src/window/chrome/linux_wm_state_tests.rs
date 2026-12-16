@@ -197,6 +197,7 @@ fn decoded_wayland_transitions_drive_headless_runtime_reactivity() {
             DecorationMode::Unknown => 10.0,
             DecorationMode::Client => 20.0,
             DecorationMode::Server => 30.0,
+            _ => 10.0,
         } + if tiled.is_some_and(|e| e.left) { 5.0 } else { 0.0 }
             + if actions.maximize == Some(false) { 2.0 } else { 0.0 };
         row().size(200.0, 40.0).child(memo("wl-bar", 0, move || {

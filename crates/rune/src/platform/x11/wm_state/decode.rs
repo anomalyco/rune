@@ -214,5 +214,5 @@ pub(crate) fn decode_allowed_actions(
         ),
         None => (None, None, None, None),
     };
-    WindowActions { window_menu, maximize, minimize, fullscreen, close }
+    WindowActions::from_parts(window_menu, maximize, minimize, fullscreen, close)
 }

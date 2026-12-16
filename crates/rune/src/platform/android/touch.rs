@@ -361,6 +361,7 @@ pub(crate) const fn cursor_to_android_pointer_icon(cursor: crate::el::Cursor) ->
         Cursor::Help => POINTER_ICON_HELP,
         Cursor::Progress | Cursor::Wait => POINTER_ICON_WAIT,
         Cursor::Hidden => POINTER_ICON_NULL,
+        _ => POINTER_ICON_ARROW,
     }
 }
 

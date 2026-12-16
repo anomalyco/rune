@@ -5,9 +5,7 @@ use super::*;
 use crate::machine::Effects;
 use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 
-thread_local! {
-    static SCROLL_WATCH_STATE: std::cell::Cell<(bool, bool, f64)> = const { std::cell::Cell::new((false, false, 0.0)) };
-}
+use rune_el::runtime::scroll_watch::SCROLL_WATCH_STATE;
 
 /// Inside an [`El::on_scroll_offset`](crate::El::on_scroll_offset) callback: whether a hand
 /// moved this viewport's scroll offset (`scrolled`: the wheel, keys, a drag, their momentum or
@@ -16,9 +14,7 @@ thread_local! {
 /// commit (`instant`), and the runtime's unscaled clock (`now`, the same clock [`Tx::clock`](crate::Tx::clock)
 /// publishes).
 #[doc(hidden)]
-pub fn scroll_watch_state() -> (bool, bool, f64) {
-    SCROLL_WATCH_STATE.get()
-}
+pub fn scroll_watch_state() -> (bool, bool, f64) { rune_el::runtime::scroll_watch::scroll_watch_state() }
 
 enum PendingTell {
     Observer(
@@ -58,14 +54,7 @@ fn viewport_scroll_pos(
         crate::el::Flow::Ltr => crate::Direction::Ltr,
         crate::el::Flow::Rtl => crate::Direction::Rtl,
     };
-    crate::ScrollPos {
-        offset,
-        max,
-        viewport,
-        drawn,
-        direction,
-        source,
-    }
+    crate::ScrollPos::from_parts(offset, max, viewport, drawn, direction, source)
 }
 
 impl RuntimeCore {

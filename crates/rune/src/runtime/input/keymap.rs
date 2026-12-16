@@ -34,47 +34,7 @@ pub(in crate::runtime) enum KeymapAction {
     Dispatch(String),
 }
 
-/// `CxCore` tracked-read bit: view queried action availability, active key context, or shortcut label.
-pub(in crate::runtime) const KEYMAP_READ_CONTEXT: u8 = 1 << 0;
-/// `CxCore` tracked-read bit: view queried pending multi-keystroke chord sequence.
-pub(in crate::runtime) const KEYMAP_READ_PENDING: u8 = 1 << 1;
-
-/// Shared per-window channel handed to [`cx::CxCore`] so view queries read the latest snapshot
-/// and record tracked invalidation bits without expanding `Measured` across every commit pass.
-#[derive(Default)]
-pub(crate) struct KeymapCxCell {
-    snapshot: RefCell<Option<Rc<KeymapSnapshot>>>,
-    read_mask: Cell<u8>,
-}
-
-impl KeymapCxCell {
-    #[inline]
-    pub(in crate::runtime) fn begin_view(&self, snapshot: Option<Rc<KeymapSnapshot>>) {
-        *self.snapshot.borrow_mut() = snapshot;
-        self.read_mask.set(0);
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn note_read(&self, bits: u8) {
-        self.read_mask.set(self.read_mask.get() | bits);
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn read_mask(&self) -> u8 {
-        self.read_mask.get()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn snapshot(&self) -> Option<Rc<KeymapSnapshot>> {
-        self.snapshot.borrow().clone()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn with_snapshot<R>(&self, f: impl FnOnce(Option<&KeymapSnapshot>) -> R) -> R {
-        let borrow = self.snapshot.borrow();
-        f(borrow.as_deref())
-    }
-}
+pub(crate) use rune_el::runtime::keymap_cell::{KEYMAP_READ_CONTEXT, KEYMAP_READ_PENDING, KeymapCxCell};
 
 /// Per-window keymap runtime state owned inside [`focus_machine::KeyboardState`].
 pub(in crate::runtime) struct KeymapRuntime {

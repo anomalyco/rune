@@ -561,7 +561,7 @@ impl RuntimeCore {
         {
             let i = self.tree.find_path(&path, |_| true);
             let point = i.map_or(
-                PointerEvent { x, y, w: 0.0, h: 0.0, window_x: x, window_y: y, pressing: self.pointer.any_button_down(), telemetry: self.pointer.current_telemetry() },
+                PointerEvent::from_parts(x, y, 0.0, 0.0, x, y, self.pointer.any_button_down(), self.pointer.current_telemetry()),
                 |i| self.pointer_event(i, x, y),
             ).with_touch(from_touch);
             let link = i.and_then(|i| self.secondary_link_kind_at(i, x, y));
