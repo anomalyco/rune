@@ -290,7 +290,7 @@ fn push_bidi_line_runs(
     for (r, vis_left, vis_w, label) in replaced_boxes {
         raw_clusters.push((r, vis_left, vis_w, true, line_rtl, label));
     }
-    raw_clusters.sort_by_key(|(r, _, _, _, _, _)| r.start);
+    rune_core::sort::sort_by_u64_key_stable(raw_clusters, |(r, _, _, _, _, _)| r.start as u64);
 
     if raw_clusters.is_empty() {
         let (mut lengths, mut positions, mut widths) = (Vec::new(), Vec::new(), Vec::new());

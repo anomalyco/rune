@@ -433,7 +433,7 @@ fn sync_sticky_text(
     let mut built = vec![(id, AkNode::new(resolved_role))];
     text::text_nodes(view, i, w, &mut built);
     let mut built_ids: Vec<u64> = built.iter().skip(1).map(|(sid, _)| sid.0).collect();
-    built_ids.sort_unstable();
+    rune_core::sort::sort_u64(&mut built_ids);
 
     let first_kids = built[0].1.children();
     let mut new_kids = Vec::with_capacity(first_kids.len() + elem_kids.len());

@@ -190,7 +190,7 @@ impl Announcement {
             return;
         }
         if unmounted.len() > excess {
-            unmounted.select_nth_unstable_by_key(excess, |&(_, last_seen)| last_seen);
+            rune_core::sort::small_sort_unstable_by(&mut unmounted, |&(_, a), &(_, b)| a < b);
             unmounted.truncate(excess);
         }
         for (id, _) in unmounted {

@@ -423,10 +423,15 @@ impl A11yTree {
             }
 
             // Emit TextRun updates before their parent TextInput with zero heap allocation
-            // (`sort_unstable_by_key`) so macOS EventGenerator records text_changed hints first.
+            // (`small_sort_unstable_by`) so macOS EventGenerator records text_changed hints first.
             let nodes_ref = &*guard.nodes;
-            guard.tx.updated.sort_unstable_by_key(|&(id, _)| {
-                usize::from(nodes_ref.get(&id).is_none_or(|e| e.node.role() != Role::TextRun))
+            let is_text_run = |id: NodeId| {
+                nodes_ref
+                    .get(&id)
+                    .is_some_and(|e| e.node.role() == Role::TextRun)
+            };
+            rune_core::sort::small_sort_unstable_by(&mut guard.tx.updated, |&(a, _), &(b, _)| {
+                is_text_run(a) && !is_text_run(b)
             });
 
             // Disarm rollback while keeping `tx` populated for `TreeView::Delta` callback dispatch.

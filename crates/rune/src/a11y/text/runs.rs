@@ -292,7 +292,7 @@ fn build_visual_line_with(
             max_right = max_right.max(cx);
         }
     }
-    raw_clusters.sort_by_key(|(r, _, _, _)| r.start);
+    rune_core::sort::sort_by_u64_key_stable(raw_clusters, |(r, _, _, _)| r.start as u64);
     let cap = (raw_clusters.len() + 1).min(A11Y_MAX_CHARS);
     let (mut lengths, mut positions, mut widths, mut word_starts) = (
         Vec::with_capacity(cap),
@@ -618,7 +618,7 @@ pub(super) fn build_custom_line_in(
             let ce = finite_or_zero(cl.x.end);
             spans.push((cl.bytes.start, cl.bytes.end, cs.min(ce), cs.max(ce)));
         }
-        spans.sort_unstable_by_key(|&(start, end, _, _)| (start, end));
+        rune_core::sort::small_sort_unstable_by(&mut spans, |a, b| (a.0, a.1) < (b.0, b.1));
         let mut write = 0usize;
         for read in 0..spans.len() {
             let (start, end, lo, hi) = spans[read];

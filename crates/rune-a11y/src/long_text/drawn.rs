@@ -84,7 +84,9 @@ pub fn drawn_state<'a>(node: &NodeRef<'a>, text: Text<'a>) -> DrawnState<'a> {
         let end = text.clamp(b).max(start);
         raw.push(DrawnLine { start, end, node: child });
     }
-    raw.sort_by_key(|d| (d.start, d.end));
+    // Stable two-pass LSD sort keeps exact `(start, end)` tie order without truncating `usize`.
+    rune_core::sort::sort_by_u64_key_stable(&mut raw, |d| d.end as u64);
+    rune_core::sort::sort_by_u64_key_stable(&mut raw, |d| d.start as u64);
     let mut lines: Vec<DrawnLine<'a>> = Vec::new();
     for d in raw {
         if let Some(prev) = lines.last()
