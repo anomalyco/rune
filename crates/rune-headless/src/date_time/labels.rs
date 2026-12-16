@@ -204,10 +204,17 @@ impl DateLabels {
             .weekdays_full(data.weekdays_full)
             .am(data.am)
             .pm(data.pm);
-        if !data.month_title_pattern.is_empty() {
+        if let Some(fmt_title) = data.format_month_title {
+            labels = labels
+                .format_month_title(move |month, _labels| fmt_title(month.year, month.month));
+        } else if !data.month_title_pattern.is_empty() {
             labels = labels.month_title_pattern(data.month_title_pattern);
         }
-        if !data.day_label_pattern.is_empty() {
+        if let Some(fmt_day) = data.format_day_label {
+            labels = labels.format_day_label(move |date, _labels| {
+                fmt_day(date.year(), date.month(), date.day())
+            });
+        } else if !data.day_label_pattern.is_empty() {
             if let Some(fmt_months) = data.months_format {
                 let pattern = data.day_label_pattern;
                 labels = labels.format_day_label(move |date, labels| {

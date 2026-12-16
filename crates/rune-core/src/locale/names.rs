@@ -2,11 +2,21 @@
 //!
 //! Keeps `rune-headless` free of any `rune-i18n` dependency while allowing `rune_i18n::I18n` and
 //! `rune_i18n::LocaleFormats` to supply localized month names, weekday names, AM/PM markers, and
-//! heading/day patterns directly to `DateLabels::from_locale`.
+//! heading/day formatters directly to `DateLabels::from_locale`.
 
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::fmt;
+use std::sync::Arc;
+
+/// Thread-safe formatter producing a localized calendar month heading for `(year, month)`
+/// (`month` in `1..=12`), e.g. `"2026年1月"` or `"April 2026"`.
+pub type LocaleMonthTitleFn = Arc<dyn Fn(i32, u8) -> String + Send + Sync>;
+
+/// Thread-safe formatter producing a localized full accessible day label for `(year, month, day)`,
+/// e.g. `"Wednesday, April 15, 2026"` or `"2026年4月15日水曜日"`.
+pub type LocaleDayLabelFn = Arc<dyn Fn(i32, u8, u8) -> String + Send + Sync>;
 
 /// Display width for localized month and weekday names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -29,7 +39,11 @@ pub enum NameWidth {
 /// and month pickers (e.g. Polish `"styczeń"`, French `"janvier"`). When a locale uses a distinct
 /// inflected (genitive) month form inside full dates (e.g. Polish `"15 kwietnia 2026"`), populate
 /// `months_format` so day labels use the format form while headings keep standalone names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Backends such as browser `Intl.DateTimeFormat` can populate `format_month_title` and
+/// `format_day_label` directly so calendar headings and accessible day labels come verbatim from
+/// the host formatter without string-template substitution.
+#[derive(Clone)]
 pub struct DateLocaleData {
     /// Standalone full month names in January-to-December order (`1..=12`).
     pub months: [Cow<'static, str>; 12],
@@ -46,11 +60,39 @@ pub struct DateLocaleData {
     /// Afternoon/evening period label in 12-hour clocks (e.g. `"PM"`, `"午後"`).
     pub pm: Cow<'static, str>,
     /// Calendar heading template using `{month}`, `{month_short}`, and `{year}`
-    /// (e.g. `"{month} {year}"` or `"{year}年{month}"`).
+    /// (e.g. `"{month} {year}"` or `"{year}年{month}"`), used when `format_month_title` is `None`.
     pub month_title_pattern: Cow<'static, str>,
     /// Full accessible day-cell template using `{weekday}`, `{weekday_short}`, `{month}`,
-    /// `{month_short}`, `{day}`, and `{year}` (e.g. `"{weekday}, {month} {day}, {year}"`).
+    /// `{month_short}`, `{day}`, and `{year}`, used when `format_day_label` is `None`.
     pub day_label_pattern: Cow<'static, str>,
+    /// Optional direct month-heading formatter (takes precedence over `month_title_pattern`).
+    pub format_month_title: Option<LocaleMonthTitleFn>,
+    /// Optional direct accessible day-label formatter (takes precedence over `day_label_pattern`).
+    pub format_day_label: Option<LocaleDayLabelFn>,
+}
+
+impl fmt::Debug for DateLocaleData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DateLocaleData")
+            .field("months", &self.months)
+            .field("months_short", &self.months_short)
+            .field("months_format", &self.months_format)
+            .field("weekdays_short", &self.weekdays_short)
+            .field("weekdays_full", &self.weekdays_full)
+            .field("am", &self.am)
+            .field("pm", &self.pm)
+            .field("month_title_pattern", &self.month_title_pattern)
+            .field("day_label_pattern", &self.day_label_pattern)
+            .field(
+                "format_month_title",
+                &self.format_month_title.as_ref().map(|_| ".."),
+            )
+            .field(
+                "format_day_label",
+                &self.format_day_label.as_ref().map(|_| ".."),
+            )
+            .finish()
+    }
 }
 
 impl Default for DateLocaleData {
@@ -107,6 +149,8 @@ impl Default for DateLocaleData {
             pm: Cow::Borrowed("PM"),
             month_title_pattern: Cow::Borrowed("{month} {year}"),
             day_label_pattern: Cow::Borrowed("{weekday}, {month} {day}, {year}"),
+            format_month_title: None,
+            format_day_label: None,
         }
     }
 }
@@ -114,7 +158,7 @@ impl Default for DateLocaleData {
 /// Source of localized calendar display names and date patterns for UI controls such as
 /// `rune_headless::DateLabels::from_locale`.
 pub trait DateLocaleSource {
-    /// Returns localized month names, weekday names, day periods, and heading/day patterns.
+    /// Returns localized month names, weekday names, day periods, and heading/day formatters.
     fn date_locale_data(&self) -> DateLocaleData;
 }
 

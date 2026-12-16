@@ -320,5 +320,7 @@ pub(super) fn date_locale_data(tag: &str) -> DateLocaleData {
         pm: Cow::Borrowed(names.pm),
         month_title_pattern: Cow::Borrowed(month_title_pattern),
         day_label_pattern: Cow::Borrowed(day_label_pattern),
+        format_month_title: None,
+        format_day_label: None,
     }
 }

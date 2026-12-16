@@ -181,3 +181,28 @@ fn i18n_format_args_is_reactive() {
         "3 pliki"
     );
 }
+
+#[test]
+fn decimal_offset_adjusts_non_integral_value_for_category_and_hash() {
+    let en = LocaleFormats::new("en");
+    let tpl = "{n, plural, offset:1 =0 {none} one {# more} other {# more}}";
+
+    let d25: crate::Decimal = "2.5".parse().expect("parse 2.5");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Decimal(&d25))]), "1.5 more");
+
+    let d250: crate::Decimal = "2.50".parse().expect("parse 2.50");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Decimal(&d250))]), "1.50 more");
+
+    let d05: crate::Decimal = "0.5".parse().expect("parse 0.5");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Decimal(&d05))]), "-0.5 more");
+
+    let d1001_5: crate::Decimal = "1001.5".parse().expect("parse 1001.5");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Decimal(&d1001_5))]), "1,000.5 more");
+
+    // Exact `=0` still matches BEFORE subtracting `offset:1`.
+    let d00: crate::Decimal = "0.0".parse().expect("parse 0.0");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Decimal(&d00))]), "none");
+
+    let de = LocaleFormats::new("de");
+    assert_eq!(de.format_icu(tpl, &[("n", Arg::Decimal(&d25))]), "1,5 more");
+}

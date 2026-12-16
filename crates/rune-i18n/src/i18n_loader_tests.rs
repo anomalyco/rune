@@ -249,3 +249,67 @@ fn locale_loader_fetches_fallback_chain_and_fences_superseded_attempts() {
     assert_eq!(I18N.locale_untracked(), 0);
     let _ = cat1;
 }
+
+#[test]
+fn locale_loader_rejects_wrong_locale_or_incomplete_fallback_chain() {
+    static KEYS: [&str; 2] = ["greeting", "local"];
+    static LOCALES: [LocaleInfo; 4] = [
+        LocaleInfo::new("en", "en", "English", false),
+        LocaleInfo::new("ar", "ar", "العربية", true),
+        LocaleInfo::new("ar_eg", "ar-EG", "العربية (مصر)", true),
+        LocaleInfo::new("fr", "fr", "Français", false),
+    ];
+    static EN_SPANS: [[u8; 8]; 2] = [span(0, 5), span(5, 5)];
+    static MESSAGES: [Messages; 4] = [
+        Messages::new("HelloLocal", EN_SPANS.as_flattened()),
+        Messages::later(),
+        Messages::later(),
+        Messages::later(),
+    ];
+    static CATALOG: Catalog = Catalog::new(&KEYS, &[], &[], &LOCALES, &MESSAGES);
+    static I18N: I18n = I18n::new(&CATALOG);
+
+    let pending: Arc<Mutex<Vec<PendingCall>>> = Arc::new(Mutex::new(Vec::new()));
+    let pending_clone = Arc::clone(&pending);
+    let mut loader = LocaleLoader::new(&I18N).with_fetcher(Arc::new(move |cat, target, reqs, comp| {
+        pending_clone.lock().unwrap().push((cat, target, reqs, comp));
+    }));
+
+    // 1. Custom fetcher resolves with the WRONG locale index (`3` instead of requested `2`).
+    let _ = loader.switch_to(2, 0.0);
+    let (cat, _, _, comp_wrong) = pending.lock().unwrap().remove(0);
+    cat.load_json(3, r#"{"greeting": "Bonjour"}"#).expect("load fr");
+    assert!(comp_wrong.resolve(3));
+    let step_wrong = loader.poll(1.0);
+    assert!(step_wrong.changed);
+    assert!(loader.is_failed());
+    assert_eq!(I18N.locale_untracked(), 0, "wrong resolved locale must not flip I18n");
+    assert_eq!(loader.target(), Some(2), "failed load keeps pending target for retry");
+
+    // 2. Retry loads child `ar-EG` (2) but omits parent `ar` (1), then resolves `2`.
+    let _ = loader.retry(2.0);
+    let (cat2, _, _, comp_partial) = pending.lock().unwrap().remove(0);
+    cat2.load_json(2, r#"{"local": "مصري"}"#).expect("load ar-EG only");
+    assert!(comp_partial.resolve(2));
+    let step_partial = loader.poll(3.0);
+    assert!(step_partial.changed);
+    assert!(loader.is_failed());
+    assert_eq!(
+        I18N.locale_untracked(),
+        0,
+        "missing parent in fallback chain must prevent flipping I18n"
+    );
+
+    // 3. Second retry loads the remaining missing parent `ar` (1) and now succeeds cleanly.
+    let _ = loader.retry(4.0);
+    let (cat3, target3, reqs3, comp_complete) = pending.lock().unwrap().remove(0);
+    assert_eq!(target3, 2);
+    assert_eq!(reqs3.len(), 1);
+    assert_eq!(reqs3[0].locale, 1);
+    cat3.load_json(1, r#"{"greeting": "مرحبا"}"#).expect("load ar");
+    assert!(comp_complete.resolve(2));
+    let step_ok = loader.poll(5.0);
+    assert!(step_ok.changed);
+    assert_eq!(loader.state(), &LazyState::Ready(2));
+    assert_eq!(I18N.locale_untracked(), 2);
+}

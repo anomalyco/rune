@@ -72,6 +72,8 @@ pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
 pub use locale::DateFieldFormat;
 pub use locale::DateLocaleData;
 pub use locale::DateLocaleSource;
+pub use locale::LocaleDayLabelFn;
+pub use locale::LocaleMonthTitleFn;
 pub use locale::DateOrder;
 pub use locale::DateSep;
 pub use locale::DecimalSymbols;

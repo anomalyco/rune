@@ -3,8 +3,8 @@
 //! [`LocaleLoader`] ensures every missing locale in the target's BCP 47 fallback chain is fetched
 //! and validated into the [`Catalog`] before flipping [`I18n::set_locale`], so the UI never
 //! flashes a half-switched language. On browser `wasm32-unknown-unknown`, blobs are fetched via
-//! `globalThis.fetch` and `wasm-bindgen-futures`; native apps and tests can plug in a custom
-//! [`LocaleFetcher`].
+//! `globalThis.fetch` and chained `js_sys::Promise::then2` callbacks (zero extra crates); native
+//! apps and tests can plug in a custom [`LocaleFetcher`].
 
 #![forbid(unsafe_code)]
 
@@ -122,10 +122,10 @@ impl LocaleLoader {
     ///   flips [`I18n::set_locale`] immediately and settles to `Ready(locale)`.
     /// - Otherwise starts a fenced [`Attempt`] fetching every missing locale in the fallback chain
     ///   and leaves the active locale untouched until [`Self::poll`] observes the winning attempt
-    ///   succeed.
+    ///   succeed with every fallback locale loaded.
     pub fn switch_to(&mut self, locale: usize, now: f64) -> LazyStep {
         if locale >= self.i18n.locales().len() {
-            return self.fail_immediately(format!("no locale {locale}"), now);
+            return self.fail_immediately(format!("no locale {locale}"), now, false);
         }
 
         let missing = self.i18n.catalog().missing_chain(locale);
@@ -144,13 +144,35 @@ impl LocaleLoader {
     /// Drains completed off-thread fetches and advances deadline/backoff timers at `now`.
     ///
     /// Flips [`I18n::set_locale`] only when the active, non-superseded attempt transitions to
-    /// `Ready(locale)`, and launches any automatic backoff retry started by [`LazySlot::poll`].
+    /// `Ready(expected)` **and** every locale in `expected`'s BCP 47 fallback chain is now present
+    /// in the catalog. If a custom fetcher resolves the wrong locale or leaves any parent missing,
+    /// the loader settles to `Failed` without switching the active locale.
     pub fn poll(&mut self, now: f64) -> LazyStep {
         let step = self.slot.poll(now);
         if step.changed
-            && let Some(&loaded) = self.slot.value()
+            && let Some(&resolved) = self.slot.value()
         {
-            self.i18n.set_locale(loaded);
+            let Some(expected) = self.pending_target else {
+                return step;
+            };
+            if resolved != expected {
+                return self.fail_immediately(
+                    format!("locale fetcher resolved locale {resolved}, expected {expected}"),
+                    now,
+                    true,
+                );
+            }
+            let still_missing = self.i18n.catalog().missing_chain(expected);
+            if !still_missing.is_empty() {
+                return self.fail_immediately(
+                    format!(
+                        "locale {expected} finished loading with missing fallback locales {still_missing:?}"
+                    ),
+                    now,
+                    true,
+                );
+            }
+            self.i18n.set_locale(expected);
             self.pending_target = None;
             return step;
         }
@@ -211,8 +233,10 @@ impl LocaleLoader {
         start
     }
 
-    fn fail_immediately(&mut self, err: String, now: f64) -> LazyStep {
-        self.pending_target = None;
+    fn fail_immediately(&mut self, err: String, now: f64, keep_target: bool) -> LazyStep {
+        if !keep_target {
+            self.pending_target = None;
+        }
         let had_timer = self.slot.next_wake_at().is_some();
         let start = self.slot.reload(now);
         if let Some(attempt) = start.started_attempt() {
@@ -238,9 +262,7 @@ impl LocaleLoader {
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            wasm_bindgen_futures::spawn_local(fetch_chain_web(
-                catalog, target, requests, completer,
-            ));
+            web_fetch::start_chain(catalog, target, requests, completer);
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
@@ -283,123 +305,247 @@ fn join_url(base: &str, rel: &str) -> String {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-async fn fetch_chain_web(
-    catalog: &'static Catalog,
-    target: usize,
-    requests: Vec<LocaleFetchTarget>,
-    completer: LazyCompleter<usize, String>,
-) {
-    for req in requests {
-        if !completer.is_current() {
-            return;
-        }
-        let text = match fetch_text_web(&req.text_url).await {
-            Ok(text) => text,
-            Err(err) => {
-                completer.reject(err);
-                return;
-            }
-        };
-        if !completer.is_current() {
-            return;
-        }
-        let spans = match fetch_bytes_web(&req.spans_url).await {
-            Ok(spans) => spans,
-            Err(err) => {
-                completer.reject(err);
-                return;
-            }
-        };
-        if !completer.is_current() {
-            return;
-        }
-        if let Err(err) = catalog.load_blob_owned(req.locale, text, spans) {
-            completer.reject(err);
-            return;
-        }
-    }
-    completer.resolve(target);
-}
+mod web_fetch {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-async fn fetch_response_web(url: &str) -> Result<wasm_bindgen::JsValue, String> {
-    use js_sys::{Function, Promise, Reflect};
-    use wasm_bindgen::{JsCast, JsValue};
-    use wasm_bindgen_futures::JsFuture;
-
-    let global = js_sys::global();
-    let fetch_fn = Reflect::get(&global, &JsValue::from_str("fetch"))
-        .ok()
-        .and_then(|v| v.dyn_into::<Function>().ok())
-        .ok_or_else(|| "globalThis.fetch is unavailable".to_owned())?;
-    let promise: Promise = fetch_fn
-        .call1(&global, &JsValue::from_str(url))
-        .map_err(|_| format!("fetch({url}) threw"))?
-        .dyn_into()
-        .map_err(|_| format!("fetch({url}) did not return a Promise"))?;
-    let resp = JsFuture::from(promise)
-        .await
-        .map_err(|_| format!("fetch({url}) failed"))?;
-    let ok = Reflect::get(&resp, &JsValue::from_str("ok"))
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !ok {
-        let status = Reflect::get(&resp, &JsValue::from_str("status"))
-            .ok()
-            .and_then(|v| v.as_f64())
-            .map_or(0u16, |n| n as u16);
-        return Err(format!("fetch({url}) returned HTTP {status}"));
-    }
-    Ok(resp)
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-async fn fetch_text_web(url: &str) -> Result<String, String> {
-    use js_sys::{Function, Promise, Reflect};
-    use wasm_bindgen::{JsCast, JsValue};
-    use wasm_bindgen_futures::JsFuture;
-
-    let resp = fetch_response_web(url).await?;
-    let text_fn: Function = Reflect::get(&resp, &JsValue::from_str("text"))
-        .ok()
-        .and_then(|v| v.dyn_into().ok())
-        .ok_or_else(|| format!("Response.text missing for {url}"))?;
-    let promise: Promise = text_fn
-        .call0(&resp)
-        .map_err(|_| format!("Response.text({url}) threw"))?
-        .dyn_into()
-        .map_err(|_| format!("Response.text({url}) did not return a Promise"))?;
-    let val = JsFuture::from(promise)
-        .await
-        .map_err(|_| format!("Response.text({url}) failed"))?;
-    val.as_string()
-        .ok_or_else(|| format!("Response.text({url}) did not yield a string"))
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-async fn fetch_bytes_web(url: &str) -> Result<Vec<u8>, String> {
     use js_sys::{Function, Promise, Reflect, Uint8Array};
+    use rune_core::lazy::LazyCompleter;
+    use wasm_bindgen::closure::Closure;
     use wasm_bindgen::{JsCast, JsValue};
-    use wasm_bindgen_futures::JsFuture;
 
-    let resp = fetch_response_web(url).await?;
-    let ab_fn: Function = Reflect::get(&resp, &JsValue::from_str("arrayBuffer"))
-        .ok()
-        .and_then(|v| v.dyn_into().ok())
-        .ok_or_else(|| format!("Response.arrayBuffer missing for {url}"))?;
-    let promise: Promise = ab_fn
-        .call0(&resp)
-        .map_err(|_| format!("Response.arrayBuffer({url}) threw"))?
-        .dyn_into()
-        .map_err(|_| format!("Response.arrayBuffer({url}) did not return a Promise"))?;
-    let ab = JsFuture::from(promise)
-        .await
-        .map_err(|_| format!("Response.arrayBuffer({url}) failed"))?;
-    let arr = Uint8Array::new(&ab);
-    let mut out = vec![0u8; arr.length() as usize];
-    arr.copy_to(&mut out);
-    Ok(out)
+    use super::LocaleFetchTarget;
+    use crate::catalog::Catalog;
+
+    type SharedCompleter = Rc<RefCell<Option<LazyCompleter<usize, String>>>>;
+
+    pub(super) fn start_chain(
+        catalog: &'static Catalog,
+        target: usize,
+        requests: Vec<LocaleFetchTarget>,
+        completer: LazyCompleter<usize, String>,
+    ) {
+        let shared = Rc::new(RefCell::new(Some(completer)));
+        fetch_next(catalog, target, VecDeque::from(requests), shared);
+    }
+
+    fn is_current(shared: &SharedCompleter) -> bool {
+        shared.borrow().as_ref().is_some_and(LazyCompleter::is_current)
+    }
+
+    fn reject_shared(shared: &SharedCompleter, err: String) {
+        if let Some(c) = shared.borrow_mut().take() {
+            c.reject(err);
+        }
+    }
+
+    fn fetch_next(
+        catalog: &'static Catalog,
+        target: usize,
+        mut remaining: VecDeque<LocaleFetchTarget>,
+        shared: SharedCompleter,
+    ) {
+        if !is_current(&shared) {
+            return;
+        }
+        let Some(req) = remaining.pop_front() else {
+            if let Some(c) = shared.borrow_mut().take() {
+                c.resolve(target);
+            }
+            return;
+        };
+
+        let shared_for_text = Rc::clone(&shared);
+        fetch_text(req.text_url.clone(), move |text_res| {
+            if !is_current(&shared_for_text) {
+                return;
+            }
+            let text = match text_res {
+                Ok(t) => t,
+                Err(err) => {
+                    reject_shared(&shared_for_text, err);
+                    return;
+                }
+            };
+            let shared_for_spans = Rc::clone(&shared_for_text);
+            fetch_bytes(req.spans_url.clone(), move |spans_res| {
+                if !is_current(&shared_for_spans) {
+                    return;
+                }
+                let spans = match spans_res {
+                    Ok(b) => b,
+                    Err(err) => {
+                        reject_shared(&shared_for_spans, err);
+                        return;
+                    }
+                };
+                if let Err(err) = catalog.load_blob_owned(req.locale, text, spans) {
+                    reject_shared(&shared_for_spans, err);
+                    return;
+                }
+                fetch_next(catalog, target, remaining, shared_for_spans);
+            });
+        });
+    }
+
+    fn fetch_text(url: String, on_done: impl FnOnce(Result<String, String>) + 'static) {
+        let on_done = Rc::new(RefCell::new(Some(on_done)));
+        let promise = match call_global_fetch(&url) {
+            Ok(p) => p,
+            Err(err) => {
+                finish(&on_done, Err(err));
+                return;
+            }
+        };
+        let done_ok = Rc::clone(&on_done);
+        let done_err = Rc::clone(&on_done);
+        let url_ok = url.clone();
+        settle_promise(
+            &promise,
+            move |resp| {
+                let body_p = match check_ok_and_call(&resp, &url_ok, "text") {
+                    Ok(p) => p,
+                    Err(err) => {
+                        finish(&done_ok, Err(err));
+                        return;
+                    }
+                };
+                let done_body_ok = Rc::clone(&done_ok);
+                let done_body_err = Rc::clone(&done_ok);
+                let url_body = url_ok.clone();
+                settle_promise(
+                    &body_p,
+                    move |val| match val.as_string() {
+                        Some(s) => finish(&done_body_ok, Ok(s)),
+                        None => finish(
+                            &done_body_ok,
+                            Err(format!("Response.text({url_body}) did not yield a string")),
+                        ),
+                    },
+                    move |_| finish(&done_body_err, Err(format!("Response.text({url_ok}) failed"))),
+                );
+            },
+            move |_| finish(&done_err, Err(format!("fetch({url}) failed"))),
+        );
+    }
+
+    fn fetch_bytes(url: String, on_done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+        let on_done = Rc::new(RefCell::new(Some(on_done)));
+        let promise = match call_global_fetch(&url) {
+            Ok(p) => p,
+            Err(err) => {
+                finish(&on_done, Err(err));
+                return;
+            }
+        };
+        let done_ok = Rc::clone(&on_done);
+        let done_err = Rc::clone(&on_done);
+        let url_ok = url.clone();
+        settle_promise(
+            &promise,
+            move |resp| {
+                let ab_p = match check_ok_and_call(&resp, &url_ok, "arrayBuffer") {
+                    Ok(p) => p,
+                    Err(err) => {
+                        finish(&done_ok, Err(err));
+                        return;
+                    }
+                };
+                let done_ab_ok = Rc::clone(&done_ok);
+                let done_ab_err = Rc::clone(&done_ok);
+                settle_promise(
+                    &ab_p,
+                    move |ab| {
+                        let arr = Uint8Array::new(&ab);
+                        let mut out = vec![0u8; arr.length() as usize];
+                        arr.copy_to(&mut out);
+                        finish(&done_ab_ok, Ok(out));
+                    },
+                    move |_| {
+                        finish(
+                            &done_ab_err,
+                            Err(format!("Response.arrayBuffer({url_ok}) failed")),
+                        )
+                    },
+                );
+            },
+            move |_| finish(&done_err, Err(format!("fetch({url}) failed"))),
+        );
+    }
+
+    fn finish<T>(slot: &Rc<RefCell<Option<impl FnOnce(T)>>>, value: T) {
+        if let Some(f) = slot.borrow_mut().take() {
+            f(value);
+        }
+    }
+
+    fn call_global_fetch(url: &str) -> Result<Promise, String> {
+        let global = js_sys::global();
+        let fetch_fn = Reflect::get(&global, &JsValue::from_str("fetch"))
+            .ok()
+            .and_then(|v| v.dyn_into::<Function>().ok())
+            .ok_or_else(|| "globalThis.fetch is unavailable".to_owned())?;
+        fetch_fn
+            .call1(&global, &JsValue::from_str(url))
+            .map_err(|_| format!("fetch({url}) threw"))?
+            .dyn_into::<Promise>()
+            .map_err(|_| format!("fetch({url}) did not return a Promise"))
+    }
+
+    fn check_ok_and_call(resp: &JsValue, url: &str, method_name: &str) -> Result<Promise, String> {
+        let ok = Reflect::get(resp, &JsValue::from_str("ok"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !ok {
+            let status = Reflect::get(resp, &JsValue::from_str("status"))
+                .ok()
+                .and_then(|v| v.as_f64())
+                .map_or(0u16, |n| n as u16);
+            return Err(format!("fetch({url}) returned HTTP {status}"));
+        }
+        let method: Function = Reflect::get(resp, &JsValue::from_str(method_name))
+            .ok()
+            .and_then(|v| v.dyn_into().ok())
+            .ok_or_else(|| format!("Response.{method_name} missing for {url}"))?;
+        method
+            .call0(resp)
+            .map_err(|_| format!("Response.{method_name}({url}) threw"))?
+            .dyn_into::<Promise>()
+            .map_err(|_| format!("Response.{method_name}({url}) did not return a Promise"))
+    }
+
+    /// Attaches one-shot resolve/reject callbacks to `promise` without leaking closures:
+    /// whichever handler fires first drops both closures.
+    fn settle_promise(
+        promise: &Promise,
+        on_ok: impl FnOnce(JsValue) + 'static,
+        on_err: impl FnOnce(JsValue) + 'static,
+    ) {
+        type Pair = (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>);
+        let slot: Rc<RefCell<Option<Pair>>> = Rc::new(RefCell::new(None));
+        let slot_ok = Rc::clone(&slot);
+        let mut on_ok = Some(on_ok);
+        let resolve = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            let held = slot_ok.borrow_mut().take();
+            if let Some(f) = on_ok.take() {
+                f(val);
+            }
+            drop(held);
+        });
+        let slot_err = Rc::clone(&slot);
+        let mut on_err = Some(on_err);
+        let reject = Closure::<dyn FnMut(JsValue)>::new(move |err: JsValue| {
+            let held = slot_err.borrow_mut().take();
+            if let Some(f) = on_err.take() {
+                f(err);
+            }
+            drop(held);
+        });
+        drop(promise.then2(&resolve, &reject));
+        *slot.borrow_mut() = Some((resolve, reject));
+    }
 }
 
 #[cfg(test)]

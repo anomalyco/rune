@@ -329,8 +329,8 @@ fn generate_with_pseudo_locales_en_xa_and_ar_xb() {
     )
     .expect("write en.json");
 
-    // Default `PseudoMode::DebugOnly` omits pseudo-locales when `CARGO_CFG_DEBUG_ASSERTIONS` is unset.
-    if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
+    // Default `PseudoMode::DebugOnly` omits pseudo-locales outside debug profiles.
+    if !super::Pseudo::new().is_active() {
         super::generate_with(&src_dir, &out_dir, super::Options::new().with_pseudo(super::Pseudo::new()))
             .expect("debug-only generate");
         let rs = fs::read_to_string(out_dir.join("i18n.rs")).expect("read i18n.rs");
@@ -381,4 +381,14 @@ fn generate_with_pseudo_locales_en_xa_and_ar_xb() {
     );
 
     fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn pseudo_debug_only_profile_gating() {
+    assert!(super::pseudo::is_debug_build(Some("debug"), false));
+    assert!(super::pseudo::is_debug_build(Some("debug"), true));
+    assert!(!super::pseudo::is_debug_build(Some("release"), false));
+    assert!(super::pseudo::is_debug_build(Some("release"), true));
+    assert!(!super::pseudo::is_debug_build(None, false));
+    assert!(super::pseudo::is_debug_build(None, true));
 }

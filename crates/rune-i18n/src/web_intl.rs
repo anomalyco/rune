@@ -187,7 +187,7 @@ pub(super) fn set_bool_opt(options: &Object, key: &str, value: bool) -> Option<(
     .then_some(())
 }
 
-fn set_u8_opt(options: &Object, key: &str, value: u8) -> Option<()> {
+pub(super) fn set_u8_opt(options: &Object, key: &str, value: u8) -> Option<()> {
     Reflect::set(
         options.as_ref(),
         &JsValue::from_str(key),

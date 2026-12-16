@@ -5,19 +5,23 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::Arc;
 
-use js_sys::{Array, Function, Object, Reflect};
+use js_sys::{Array, BigInt, Function, Object, Reflect};
 use rune_core::{DateLocaleData, LocalTime, NameWidth};
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::{
     CachedMethod, SmallCache, construct_intl, extract_method, intl_ctor_for, set_bool_opt,
-    set_str_opt,
+    set_str_opt, set_u8_opt,
 };
 use crate::format::{DateSkeleton, RelativeNumeric, RelativeUnit, TimeZone};
 
 /// Maximum magnitude representable by ECMAScript `Date` (`±8.64e15` ms).
 const MAX_JS_DATE_MS: f64 = 8.64e15;
+
+/// Largest integer exactly representable as an IEEE-754 `f64` (`2^53 - 1`).
+const MAX_SAFE_INT_U64: u64 = 9_007_199_254_740_991;
 
 /// UTC noon timestamps on the 15th of each month of 2026 (`Jan..Dec`).
 const MONTH_PROBE_MS: [f64; 12] = [
@@ -88,6 +92,16 @@ pub(crate) fn format_date_time(
     fallback_iso(epoch_ms, tz, skeleton)
 }
 
+pub(crate) fn format_month_title(tag: &str, year: i32, month: u8) -> String {
+    let ms = civil_noon_utc_ms(year, month, 15);
+    format_date_time(tag, ms, DateSkeleton::YMMMM, TimeZone::Utc)
+}
+
+pub(crate) fn format_day_label(tag: &str, year: i32, month: u8, day: u8) -> String {
+    let ms = civil_noon_utc_ms(year, month, day);
+    format_date_time(tag, ms, DateSkeleton::YMMMMEEEEd, TimeZone::Utc)
+}
+
 pub(crate) fn format_relative(
     tag: &str,
     value: i64,
@@ -104,22 +118,80 @@ pub(crate) fn format_relative(
             created
         }
     };
-    if let Some(fmt) = fmt
-        && let Ok(val) = fmt.method.call2(
+    let abs = value.unsigned_abs();
+    if let Some(fmt) = fmt {
+        if abs > MAX_SAFE_INT_U64 {
+            if let Some(spliced) = format_large_relative(tag, &fmt.instance, value, abs, unit) {
+                return spliced;
+            }
+        } else if let Ok(val) = fmt.method.call2(
             &fmt.instance,
             &JsValue::from_f64(value as f64),
             &JsValue::from_str(unit.intl_name()),
-        )
-        && let Some(out) = val.as_string()
-    {
-        return out;
+        ) && let Some(out) = val.as_string()
+        {
+            return out;
+        }
     }
-    let abs = value.unsigned_abs();
     if value < 0 {
         format!("{abs} {} ago", unit.intl_name())
     } else {
         format!("in {abs} {}", unit.intl_name())
     }
+}
+
+/// Formats magnitudes exceeding IEEE-754 `Number.MAX_SAFE_INTEGER` (`2^53 - 1`, such as
+/// `i64::MIN`) without lossy `f64` rounding by formatting `BigInt::from(abs)` via
+/// `Intl.NumberFormat` and splicing the exact digits into `RelativeTimeFormat::formatToParts`.
+fn format_large_relative(
+    tag: &str,
+    rtf_instance: &JsValue,
+    value: i64,
+    abs: u64,
+    unit: RelativeUnit,
+) -> Option<String> {
+    let exact_num = format_bigint_u64(tag, abs)?;
+    let proxy_mag = (1_000_000 + (abs % 1_000_000)) as f64;
+    let proxy = if value < 0 { -proxy_mag } else { proxy_mag };
+    let ftp: Function = Reflect::get(rtf_instance, &JsValue::from_str("formatToParts"))
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    let parts: Array = ftp
+        .call2(
+            rtf_instance,
+            &JsValue::from_f64(proxy),
+            &JsValue::from_str(unit.intl_name()),
+        )
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    let mut out = String::new();
+    let mut replaced = false;
+    for i in 0..parts.length() {
+        let item = parts.get(i);
+        let Some((kind, val)) = part_pair(&item) else {
+            continue;
+        };
+        if matches!(kind.as_str(), "integer" | "group") {
+            if !replaced {
+                out.push_str(&exact_num);
+                replaced = true;
+            }
+        } else {
+            out.push_str(&val);
+        }
+    }
+    replaced.then_some(out)
+}
+
+fn format_bigint_u64(tag: &str, abs: u64) -> Option<String> {
+    let ctor = intl_ctor_for("NumberFormat", tag)?;
+    let opts = Object::new();
+    set_u8_opt(&opts, "maximumFractionDigits", 0)?;
+    let inst = construct_intl(&ctor, tag, &opts)?;
+    let fmt = extract_method(inst, "format")?;
+    fmt.call(&JsValue::from(BigInt::from(abs)))
 }
 
 pub(crate) fn month_names(tag: &str, width: NameWidth) -> [String; 12] {
@@ -168,22 +240,40 @@ pub(crate) fn date_locale_data(tag: &str) -> DateLocaleData {
     let weekdays_short = weekday_names(tag, NameWidth::Short);
     let weekdays_full = weekday_names(tag, NameWidth::Wide);
     let (am, pm) = day_periods(tag);
-    let month_title_pattern =
-        derive_pattern(tag, DateSkeleton::YMMMM).unwrap_or_else(|| "{month} {year}".to_owned());
-    let day_label_pattern = derive_pattern(tag, DateSkeleton::YMMMMEEEEd)
-        .unwrap_or_else(|| "{weekday}, {month} {day}, {year}".to_owned());
-    let months_format = query_format_months(tag).filter(|fmt| fmt != &months);
+    let tag_title: Box<str> = Box::from(tag);
+    let tag_day: Box<str> = Box::from(tag);
     DateLocaleData {
         months: months.map(Cow::Owned),
         months_short: months_short.map(Cow::Owned),
-        months_format: months_format.map(|arr| arr.map(Cow::Owned)),
+        months_format: None,
         weekdays_short: weekdays_short.map(Cow::Owned),
         weekdays_full: weekdays_full.map(Cow::Owned),
         am: Cow::Owned(am),
         pm: Cow::Owned(pm),
-        month_title_pattern: Cow::Owned(month_title_pattern),
-        day_label_pattern: Cow::Owned(day_label_pattern),
+        month_title_pattern: Cow::Borrowed(""),
+        day_label_pattern: Cow::Borrowed(""),
+        format_month_title: Some(Arc::new(move |year, month| {
+            format_month_title(&tag_title, year, month)
+        })),
+        format_day_label: Some(Arc::new(move |year, month, day| {
+            format_day_label(&tag_day, year, month, day)
+        })),
     }
+}
+
+/// Proleptic Gregorian UTC noon epoch milliseconds for `(year, month, day)`, avoiding JS
+/// `Date.UTC`'s 0..99 -> 1900..1999 year mapping quirk.
+fn civil_noon_utc_ms(year: i32, month: u8, day: u8) -> i64 {
+    let m = i64::from(month.clamp(1, 12));
+    let d = i64::from(day.clamp(1, 31));
+    let y = i64::from(year) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400_000 + 43_200_000
 }
 
 fn get_datetime_method(tag: &str, key: DateTimeKey) -> Option<CachedMethod> {
@@ -326,31 +416,6 @@ fn query_month_names(tag: &str, width: NameWidth) -> Option<[String; 12]> {
     Some(out)
 }
 
-fn query_format_months(tag: &str) -> Option<[String; 12]> {
-    let ctor = intl_ctor_for("DateTimeFormat", tag)?;
-    let opts = Object::new();
-    set_str_opt(&opts, "month", "long")?;
-    set_str_opt(&opts, "day", "numeric")?;
-    set_str_opt(&opts, "timeZone", "UTC")?;
-    let instance = construct_intl(&ctor, tag, &opts)?;
-    let mut out = default_months();
-    for (slot, &ms) in out.iter_mut().zip(&MONTH_PROBE_MS) {
-        let parts = call_format_to_parts(&instance, &JsValue::from_f64(ms))?;
-        let mut found = None;
-        for i in 0..parts.length() {
-            let item = parts.get(i);
-            if let Some((kind, val)) = part_pair(&item)
-                && kind == "month"
-            {
-                found = Some(val);
-                break;
-            }
-        }
-        *slot = found?;
-    }
-    Some(out)
-}
-
 fn query_weekday_names(tag: &str, width: NameWidth) -> Option<[String; 7]> {
     let ctor = intl_ctor_for("DateTimeFormat", tag)?;
     let opts = Object::new();
@@ -385,26 +450,6 @@ fn query_day_periods(tag: &str) -> Option<(String, String)> {
         None
     };
     Some((extract(AM_PROBE_MS)?, extract(PM_PROBE_MS)?))
-}
-
-fn derive_pattern(tag: &str, skeleton: DateSkeleton) -> Option<String> {
-    let ctor = intl_ctor_for("DateTimeFormat", tag)?;
-    let opts = build_skeleton_options(skeleton, true)?;
-    let instance = construct_intl(&ctor, tag, &opts)?;
-    let parts = call_format_to_parts(&instance, &JsValue::from_f64(MONTH_PROBE_MS[3]))?;
-    let mut out = String::new();
-    for i in 0..parts.length() {
-        let item = parts.get(i);
-        let Some((kind, val)) = part_pair(&item) else { continue };
-        match kind.as_str() {
-            "year" => out.push_str("{year}"),
-            "month" => out.push_str("{month}"),
-            "day" => out.push_str("{day}"),
-            "weekday" => out.push_str("{weekday}"),
-            _ => out.push_str(&val),
-        }
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 fn call_format_to_parts(instance: &JsValue, arg: &JsValue) -> Option<Array> {

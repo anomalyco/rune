@@ -11,7 +11,7 @@ mod tag;
 mod week;
 
 pub use date::{DateFieldFormat, DateOrder, DateSep};
-pub use names::{DateLocaleData, DateLocaleSource, NameWidth};
+pub use names::{DateLocaleData, DateLocaleSource, LocaleDayLabelFn, LocaleMonthTitleFn, NameWidth};
 pub use number::DecimalSymbols;
 pub use week::Weekday;
 

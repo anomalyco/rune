@@ -81,9 +81,22 @@ impl Pseudo {
     pub(super) fn is_active(&self) -> bool {
         match self.mode {
             PseudoMode::Always => true,
-            PseudoMode::DebugOnly => std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some(),
+            PseudoMode::DebugOnly => {
+                let profile = std::env::var_os("PROFILE");
+                let debug_assertions = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+                is_debug_build(
+                    profile.as_deref().and_then(std::ffi::OsStr::to_str),
+                    debug_assertions,
+                )
+            }
         }
     }
+}
+
+/// Returns `true` when Cargo is building a debug profile (`PROFILE=debug`) or with debug
+/// assertions enabled (`CARGO_CFG_DEBUG_ASSERTIONS`).
+pub(crate) fn is_debug_build(profile: Option<&str>, debug_assertions: bool) -> bool {
+    profile == Some("debug") || debug_assertions
 }
 
 /// Derives an `en-XA` catalog map from `source`, preserving all `{{name}}` placeholders, ICU

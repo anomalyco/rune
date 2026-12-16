@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use rune::locale::{DateLocaleData, DateLocaleSource};
 
@@ -29,6 +30,8 @@ impl DateLocaleSource for FrenchSource {
             pm: Cow::Borrowed("PM"),
             month_title_pattern: Cow::Borrowed("{month} {year}"),
             day_label_pattern: Cow::Borrowed("{weekday} {day} {month} {year}"),
+            format_month_title: None,
+            format_day_label: None,
         }
     }
 }
@@ -64,6 +67,8 @@ impl DateLocaleSource for PolishSource {
             pm: Cow::Borrowed("PM"),
             month_title_pattern: Cow::Borrowed("{month} {year}"),
             day_label_pattern: Cow::Borrowed("{weekday}, {day} {month} {year}"),
+            format_month_title: None,
+            format_day_label: None,
         }
     }
 }
@@ -103,7 +108,7 @@ fn from_locale_distinguishes_standalone_and_genitive_months_and_supports_dyn_sou
 }
 
 #[test]
-fn from_locale_accepts_date_locale_data_directly_with_japanese_patterns() {
+fn from_locale_uses_direct_formatters_when_supplied() {
     let data = DateLocaleData {
         months: ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"]
             .map(Cow::Borrowed),
@@ -115,12 +120,14 @@ fn from_locale_accepts_date_locale_data_directly_with_japanese_patterns() {
             .map(Cow::Borrowed),
         am: Cow::Borrowed("午前"),
         pm: Cow::Borrowed("午後"),
-        month_title_pattern: Cow::Borrowed("{year}年{month}"),
-        day_label_pattern: Cow::Borrowed("{year}年{month}{day}日 ({weekday})"),
+        month_title_pattern: Cow::Borrowed(""),
+        day_label_pattern: Cow::Borrowed(""),
+        format_month_title: Some(Arc::new(|y, m| format!("{y}年{m}月"))),
+        format_day_label: Some(Arc::new(|y, m, d| format!("{y}年{m}月{d}日"))),
     };
     let ja = DateLabels::from_locale(&data);
     assert_eq!(ja.am_label(), "午前");
     assert_eq!(ja.pm_label(), "午後");
-    assert_eq!(ja.month_title(CalendarMonth::new(2026, 4).unwrap()), "2026年4月");
-    assert_eq!(ja.day_label(DateValue::new(2026, 4, 15).unwrap()), "2026年4月15日 (水曜日)");
+    assert_eq!(ja.month_title(CalendarMonth::new(2026, 1).unwrap()), "2026年1月");
+    assert_eq!(ja.day_label(DateValue::new(2026, 4, 15).unwrap()), "2026年4月15日");
 }
