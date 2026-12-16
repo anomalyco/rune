@@ -54,6 +54,7 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const PE32_MAGIC: u16 = 0x010B;
 const PE32_PLUS_MAGIC: u16 = 0x020B;
 const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
+const IMAGE_SIZEOF_SECTION_HEADER: u64 = 40;
 
 /// Parsed PE32/PE32+ security directory and checksum header locations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,16 +134,26 @@ pub fn parse_pe_layout_reader<R: Read + Seek>(reader: &mut R) -> Result<(PeLayou
     if &pe_coff[0..4] != b"PE\0\0" {
         return Err("missing PE signature".to_owned());
     }
+    let num_sections = u64::from(u16::from_le_bytes([pe_coff[6], pe_coff[7]]));
     let opt_size = u64::from(u16::from_le_bytes([pe_coff[20], pe_coff[21]]));
     if opt_size < 96 {
         return Err(format!("PE optional header too small ({opt_size} bytes)"));
     }
     let opt_start = coff_end;
-    let headers_end = opt_start
+    let opt_end = opt_start
         .checked_add(opt_size)
         .ok_or_else(|| "PE optional header size overflow".to_owned())?;
-    if headers_end > file_len {
+    if opt_end > file_len {
         return Err("PE optional header extends past EOF".to_owned());
+    }
+    let section_table_bytes = num_sections
+        .checked_mul(IMAGE_SIZEOF_SECTION_HEADER)
+        .ok_or_else(|| "PE section table size overflow".to_owned())?;
+    let headers_end = opt_end
+        .checked_add(section_table_bytes)
+        .ok_or_else(|| "PE section table offset overflow".to_owned())?;
+    if headers_end > file_len {
+        return Err("PE section table extends past EOF".to_owned());
     }
     // Cap optional header read at 4 KiB (standard PE32+ is 240 bytes).
     let read_len = usize::try_from(opt_size.min(4096)).unwrap_or(4096);
@@ -672,23 +683,51 @@ pub fn extract_overlay_payload<R: Read + Seek>(
     extract_archive_bytes(&payload, dest_dir)
 }
 
+fn read_bounded_archive_bytes<R: Read>(
+    reader: R,
+    known_len: Option<u64>,
+    max_bytes: u64,
+    archive_path: &Path,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = known_len.filter(|&len| len > max_bytes) {
+        return Err(format!(
+            "archive {} ({len} bytes) exceeds maximum archive size ({max_bytes} bytes)",
+            archive_path.display()
+        ));
+    }
+    let cap = usize::try_from(known_len.unwrap_or(0).min(max_bytes).min(64 * 1024))
+        .unwrap_or(64 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading {}: {e}", archive_path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "archive {} exceeds maximum archive size ({max_bytes} bytes)",
+            archive_path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Extracts a `.zip` (or `.tar.zst` when `feature = "tar-zst"` is enabled) archive file into
 /// `dest_dir`, refusing path traversal, symlinks, and Windows reparse points.
 pub fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let mut file =
         File::open(archive_path).map_err(|e| format!("opening {}: {e}", archive_path.display()))?;
+    let known_len = file
+        .metadata()
+        .ok()
+        .and_then(|m| m.is_file().then_some(m.len()));
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)
-        .map_err(|e| format!("reading archive header {}: {e}", archive_path.display()))?;
-    if magic == ZSTD_MAGIC {
+    if file.read_exact(&mut magic).is_ok() && magic == ZSTD_MAGIC {
         drop(file);
         return extract_tar_zst_file(archive_path, dest_dir);
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("rewinding {}: {e}", archive_path.display()))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("reading {}: {e}", archive_path.display()))?;
+    let bytes = read_bounded_archive_bytes(file, known_len, MAX_ZIP_TOTAL_BYTES, archive_path)?;
     extract_zip_bytes(&bytes, dest_dir)
 }
 
