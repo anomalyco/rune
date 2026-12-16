@@ -435,4 +435,8 @@ fn gradient_transformed_handles_reflections_rotated_ellipses_shears_and_singular
         }
         other => panic!("expected Radial, got {other:?}"),
     }
+    match Gradient::linear_angle(5e-7, stops).transformed([1e6, 0.0, 0.0, 1.0, 0.0, 0.0]).kind() {
+        GradientKind::LinearAngle { angle } => assert!((angle - 0.5_f32.atan()).abs() < 1e-4),
+        other => panic!("expected LinearAngle, got {other:?}"),
+    }
 }

@@ -416,13 +416,17 @@ impl Gradient {
     }
 }
 
-/// Returns `(sin(rad), cos(rad))` in `f64`, snapping `f32` quarter-turn rounding
-/// (such as `PI` and `FRAC_PI_2`) to exact cardinal unit vectors.
+/// Returns `(sin(rad), cos(rad))` in `f64`, snapping exact `f32` quarter-turn
+/// representations (such as `PI` and `FRAC_PI_2`) to exact cardinal unit vectors.
 #[inline]
 fn clean_sin_cos(rad: f32) -> (f64, f64) {
     let r = f64::from(rad);
     let q = (r / core::f64::consts::FRAC_PI_2).round();
-    if q.is_finite() && q.abs() < 1e15 && (r - q * core::f64::consts::FRAC_PI_2).abs() <= 1e-6 {
+    let is_exact_quarter = q.is_finite()
+        && q.abs() < 1e15
+        && (rad == (q * core::f64::consts::FRAC_PI_2) as f32
+            || (q != 0.0 && q.abs() <= 4.0 && rad == (q as f32) * core::f32::consts::FRAC_PI_2));
+    if is_exact_quarter {
         match (q as i64).rem_euclid(4) {
             0 => (0.0, 1.0),
             1 => (1.0, 0.0),
