@@ -81,6 +81,12 @@ impl LongPressState {
         self.active_drag.as_ref().map(|a| a.path.as_str())
     }
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn active_drag_velocity(&self) -> Option<&DragVelocity> {
+        self.active_drag.as_ref().map(|a| a.vel.as_ref())
+    }
+
     #[inline]
     pub(super) fn is_active(&self) -> bool {
         self.mouse_armed.is_some() || self.active_drag.is_some()

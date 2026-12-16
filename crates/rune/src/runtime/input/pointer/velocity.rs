@@ -80,7 +80,22 @@ impl DragVelocity {
         }
         [self.x.release_velocity(now), self.y.release_velocity(now)]
     }
+
+    /// Whether the most recent recorded drag sample falls within `idle_window` seconds of
+    /// `runtime_now` on the runtime clock.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn active_within(&self, runtime_now: f64, idle_window: f64) -> bool {
+        runtime_now.is_finite()
+            && self.sync.1.is_finite()
+            && runtime_now + idle_window >= self.sync.1
+            && runtime_now < self.sync.1 + idle_window
+    }
 }
+
+/// Stationary duration (seconds) before a held pointer drag stops keeping display pacing active.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+pub(crate) const ACTIVE_DRAG_GESTURE_IDLE: f64 = 0.2;
 
 impl RuntimeCore {
     /// Starts a 2D drag velocity tracker on the active input clock (touch event timestamp when
@@ -114,6 +129,33 @@ impl RuntimeCore {
         }
         let now = self.input_clock();
         if now.is_finite() { now } else { 0.0 }
+    }
+
+    /// Whether a held pointer drag (`on_drag`, `on_long_press_drag`, or `on_edge_drag`) recorded
+    /// movement within [`ACTIVE_DRAG_GESTURE_IDLE`] on the runtime clock.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn pointer_drag_gesture_active(&self) -> bool {
+        let vel = self
+            .pointer
+            .press_held()
+            .filter(|h| {
+                h.drag_handler.is_some()
+                    && !self.edit.selectable.phase.dragging()
+                    && !self.edit.input_click.captured()
+            })
+            .map(|h| &h.vel)
+            .or_else(|| self.pointer.long_press.active_drag_velocity())
+            .or_else(|| self.pointer.touch.active_edge.as_ref().map(|e| e.vel.as_ref()));
+        let Some(vel) = vel else { return false; };
+        vel.active_within(self.now_clock(), ACTIVE_DRAG_GESTURE_IDLE)
+    }
+
+    /// Whether a phased trackpad scroll/momentum gesture or an active pointer drag is in flight.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn input_gesture_active(&self) -> bool {
+        self.wheel_gesture_active() || self.pointer_drag_gesture_active()
     }
 }
 

@@ -471,3 +471,89 @@ fn drag_velocity_matches_ols_ring_parity_micro_jitter_and_large_epoch() {
     assert!(up.1[0] > 950.0, "1 px release jitter wiped mouse Drag::velocity(): {:?}", up.1);
     assert_eq!(up.1[1], 0.0);
 }
+
+#[test]
+fn pointer_drag_gesture_active_tracks_down_move_stationary_expiry_resume_up_and_cancel() {
+    use super::ACTIVE_DRAG_GESTURE_IDLE;
+
+    let dv = DragVelocity::new(10.0, 1.0, false);
+    assert!(dv.active_within(1.0, ACTIVE_DRAG_GESTURE_IDLE));
+    assert!(dv.active_within(1.19, ACTIVE_DRAG_GESTURE_IDLE));
+    assert!(dv.active_within(0.81, ACTIVE_DRAG_GESTURE_IDLE));
+    assert!(!dv.active_within(1.25, ACTIVE_DRAG_GESTURE_IDLE));
+    assert!(!dv.active_within(0.75, ACTIVE_DRAG_GESTURE_IDLE));
+    assert!(!dv.active_within(f64::NAN, ACTIVE_DRAG_GESTURE_IDLE));
+    assert!(!dv.active_within(f64::INFINITY, ACTIVE_DRAG_GESTURE_IDLE));
+    assert!(!dv.active_within(1.0, 0.0));
+
+    let mut plain = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| el().key("btn").size(200.0, 200.0).on_press(|_: &mut ()| {}),
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    plain.frame(0.0);
+    plain.pointer_down(50.0, 50.0);
+    plain.frame(0.016);
+    assert!(!plain.core().pointer_drag_gesture_active());
+    assert!(!plain.core().input_gesture_active());
+
+    let mut rt = Runtime::new(Log::default(), drag_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().pointer_drag_gesture_active());
+    assert!(!rt.core().input_gesture_active());
+
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.0);
+    assert!(rt.core().pointer_drag_gesture_active());
+    assert!(rt.core().input_gesture_active());
+
+    rt.frame(0.016);
+    rt.pointer_move(52.0, 44.0);
+    rt.frame(0.0);
+    assert!(rt.core().pointer_drag_gesture_active());
+
+    // Stationary pause (including identical-position moves) stays active below 200 ms.
+    for _ in 0..5 {
+        rt.frame(0.016);
+        rt.pointer_move(52.0, 44.0);
+    }
+    assert!(rt.core().pointer_drag_gesture_active());
+
+    // Holding stationary past ACTIVE_DRAG_GESTURE_IDLE (14 * 16 ms = 224 ms) expires activity.
+    for _ in 0..9 {
+        rt.frame(0.016);
+        rt.pointer_move(52.0, 44.0);
+    }
+    assert!(!rt.core().pointer_drag_gesture_active());
+    assert!(!rt.core().input_gesture_active());
+
+    // Resuming actual movement activates it again.
+    rt.frame(0.016);
+    rt.pointer_move(64.0, 48.0);
+    rt.frame(0.0);
+    assert!(rt.core().pointer_drag_gesture_active());
+
+    // Pointer release clears activity immediately.
+    rt.pointer_up(64.0, 48.0);
+    rt.frame(0.0);
+    assert!(!rt.core().pointer_drag_gesture_active());
+    assert!(!rt.core().input_gesture_active());
+
+    // Escape and cancel_pointer both clear activity.
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.016);
+    rt.pointer_move(56.0, 40.0);
+    assert!(rt.core().pointer_drag_gesture_active());
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(!rt.core().pointer_drag_gesture_active());
+
+    rt.pointer_down(40.0, 40.0);
+    rt.frame(0.016);
+    rt.pointer_move(56.0, 40.0);
+    assert!(rt.core().pointer_drag_gesture_active());
+    rt.cancel_pointer();
+    rt.frame(0.0);
+    assert!(!rt.core().pointer_drag_gesture_active());
+}

@@ -235,3 +235,48 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
     assert_eq!(motion_policy.settle_frame(active2, false), Some(2));
     assert_eq!(motion_policy, DrawableCountPolicy::Three);
 }
+
+#[test]
+fn active_on_drag_promotes_drawables_immediately_on_first_frame_and_plain_press_does_not() {
+    use crate::el::{Drag, el};
+    use crate::{Cx, Env, Runtime};
+
+    let mut plain = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| el().key("btn").size(200.0, 200.0).on_press(|_: &mut ()| {}),
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    plain.frame(0.0);
+    plain.pointer_down(50.0, 50.0);
+    plain.frame(1.0 / 60.0);
+    assert!(!plain.core().input_gesture_active());
+    let mut plain_policy = DrawableCountPolicy::Two;
+    let plain_scroll = scroll_promotes_drawables(plain.core(), plain.core().input_gesture_active());
+    assert!(!plain_scroll);
+    assert_eq!(plain_policy.settle_frame(false, plain_scroll), None);
+    assert_eq!(plain_policy, DrawableCountPolicy::Two);
+
+    let mut drag = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            el().key("pad").size(200.0, 200.0).on_drag(|_: &mut (), _: &mut Drag, _| {})
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    drag.frame(0.0);
+    drag.pointer_down(50.0, 50.0);
+    drag.frame(1.0 / 60.0);
+    assert!(drag.core().input_gesture_active());
+    let mut drag_policy = DrawableCountPolicy::Two;
+    let drag_scroll = scroll_promotes_drawables(drag.core(), drag.core().input_gesture_active());
+    assert!(drag_scroll);
+    assert_eq!(drag_policy.settle_frame(false, drag_scroll), Some(2));
+    assert_eq!(drag_policy, DrawableCountPolicy::Three);
+
+    drag.pointer_up(50.0, 50.0);
+    drag.frame(0.0);
+    assert!(!drag.core().input_gesture_active());
+    assert!(!scroll_promotes_drawables(drag.core(), drag.core().input_gesture_active()));
+}

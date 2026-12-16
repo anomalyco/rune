@@ -431,13 +431,10 @@ impl WindowFrame<'_> {
             rest::note_active_frame_at(now);
             let _ = rest::step_with_delay(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() }, self.host.rest_after);
         }
-        #[cfg(target_os = "macos")]
-        let gesture_active = self.host.app.rt().wheel_gesture_active();
-        #[cfg(not(target_os = "macos"))]
-        let gesture_active = false;
+        let gesture_active = self.gesture_keeps_pacing_active(submitted);
         #[cfg(target_os = "macos")]
         {
-            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), gesture_active);
+            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active());
             let ext = window_moving || surfaces_advanced
                 || (info.animating && !info.runtime_animating) || self.host.app.compositor_animating();
             let active = frame_promotes_drawables(self.host.app.rt(), self.host.idle, trace_frames, ext, next_tick);
@@ -500,8 +497,8 @@ impl WindowFrame<'_> {
     }
 }
 
-/// True when phased trackpad gestures, smooth mouse-wheel/momentum coasting, or direct unphased
-/// mouse-wheel scrolling is active so `DrawableCountPolicy` promotes immediately to 3 drawables.
+/// True when an active input gesture (trackpad scroll or pointer drag), scroll coasting, or
+/// unphased wheel scrolling should promote `DrawableCountPolicy` immediately to 3 drawables.
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 #[inline]
 pub(super) fn scroll_promotes_drawables(rt: &RuntimeCore, gesture_active: bool) -> bool {
