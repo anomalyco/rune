@@ -601,7 +601,6 @@ impl TextSystem {
         let prev_shape = self.shape_index.get(&key).copied();
         let layout = self.layout_rich(text, &[], style, scale, None);
         if !cached {
-            layout.cache_shape_key.set(0);
             self.layouts.remove(&key);
             match prev_shape {
                 Some(prev) if self.layouts.contains_key(&prev) => {
@@ -610,6 +609,13 @@ impl TextSystem {
                 _ => {
                     self.shape_index.remove(&key);
                 }
+            }
+        }
+        if layout.cache_shape_key.get() != 0 {
+            if Rc::strong_count(&layout) == 1 {
+                layout.cache_shape_key.set(0);
+            } else {
+                return Rc::new(BrokenParagraph::clone(&layout));
             }
         }
         layout

@@ -6,7 +6,8 @@ use std::time::Duration;
 use super::super::*;
 use super::cache::RowSpan;
 use super::{
-    MANDATORY_OVERSCAN_VIEWPORTS, OVERSCAN_VIEWPORTS, RELEASE_VIEWPORTS, subtree_end,
+    EagerCullViewport, MANDATORY_OVERSCAN_VIEWPORTS, OVERSCAN_VIEWPORTS, RELEASE_VIEWPORTS,
+    subtree_end,
 };
 use crate::el::{Flow, Pin};
 
@@ -50,6 +51,17 @@ fn has_unpinned_outside(
         }
     }
     false
+}
+
+#[inline]
+fn record_revealed_row(entry: &mut EagerCullViewport, ord: usize) {
+    let ord_u32 = ord as u32;
+    let in_band = ord_u32 >= entry.active_start && ord_u32 < entry.active_end;
+    if !in_band && !entry.is_pinned(ord_u32) {
+        if let Err(pos) = entry.revealed_rows.binary_search(&ord_u32) {
+            entry.revealed_rows.insert(pos, ord_u32);
+        }
+    }
 }
 
 fn collect_list_rows(nodes: &[Node], present_len: usize, list_idx: usize) -> (usize, Vec<RowSpan>) {
@@ -290,7 +302,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn ensure_row_materialized(&mut self, row_start: usize, row_end: usize) -> bool {
+    pub(super) fn ensure_row_materialized(&mut self, row_start: usize, row_end: usize) -> bool {
         if self.tree.nodes[(row_start + 1)..row_end]
             .iter()
             .any(Node::deferred_offscreen)
@@ -312,12 +324,15 @@ impl RuntimeCore {
         for n in &self.tree.nodes[row_start..row_end] {
             self.commit.layout.clear_slot_cache(n.taffy);
         }
+        let text_epoch = self.text.text_epoch();
         let mut released = false;
         for n in &mut self.tree.nodes[(row_start + 1)..row_end] {
             n.set_deferred_offscreen(true);
             if n.text_layout().is_some() {
+                let fresh_epoch = n.text_epoch() == text_epoch;
                 if let Some(laid) = n.take_text_layout()
                     && park
+                    && fresh_epoch
                 {
                     self.text.park_culled_layout(laid);
                 }
@@ -341,11 +356,11 @@ impl RuntimeCore {
             return;
         }
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        let entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
+        let mut entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
         let mut any_materialized = false;
         let epoch_before = self.text.text_epoch();
 
-        for entry in &entries {
+        for entry in &mut entries {
             if !entry.has_deferred {
                 continue;
             }
@@ -359,7 +374,7 @@ impl RuntimeCore {
             };
             if entry.has_fresh_rows(&self.tree.nodes, present_len, list_idx) {
                 let rows = Rc::clone(&entry.cache.rows);
-                for r in rows.iter() {
+                for (ord, r) in rows.iter().enumerate() {
                     let (cur, row_end) = (r.start as usize, r.end as usize);
                     if self.tree.nodes[(cur + 1)..row_end]
                         .iter()
@@ -374,12 +389,14 @@ impl RuntimeCore {
                         )
                     {
                         self.materialize_row_in_place(cur, row_end);
+                        record_revealed_row(entry, ord);
                         any_materialized = true;
                     }
                 }
             } else {
                 let list_end = subtree_end(&self.tree.nodes[..present_len], list_idx);
                 let mut cur = list_idx + 1;
+                let mut ord = 0usize;
                 while cur < list_end && self.tree.nodes[cur].parent() == Some(list_idx) {
                     let row_end = subtree_end(&self.tree.nodes[..present_len], cur);
                     if self.tree.nodes[(cur + 1)..row_end]
@@ -395,9 +412,11 @@ impl RuntimeCore {
                         )
                     {
                         self.materialize_row_in_place(cur, row_end);
+                        record_revealed_row(entry, ord);
                         any_materialized = true;
                     }
                     cur = row_end;
+                    ord += 1;
                 }
             }
         }
@@ -461,6 +480,7 @@ impl RuntimeCore {
                 .get(&entry.vp_id)
                 .filter(|&&i| i < present_len)
             else {
+                entry.overscan_incomplete = false;
                 continue;
             };
             let Some(&list_idx) = self
@@ -469,10 +489,12 @@ impl RuntimeCore {
                 .get(&entry.list_id)
                 .filter(|&&i| i < present_len)
             else {
+                entry.overscan_incomplete = false;
                 continue;
             };
             let cur_vp_h = self.tree.nodes[vp_idx].local.h;
             if !cur_vp_h.is_finite() || cur_vp_h <= 0.0 {
+                entry.overscan_incomplete = false;
                 continue;
             }
             let cur_scroll_y = self
@@ -627,6 +649,30 @@ impl RuntimeCore {
                 (mat_y0_target, mat_y1_target)
             };
 
+            if !entry.revealed_rows.is_empty() {
+                let mut revealed = std::mem::take(&mut entry.revealed_rows);
+                let pinned = &entry.pinned_children;
+                let park_revealed = can_park_epoch && self.text.text_epoch() == epoch_before;
+                revealed.retain(|&ord_u32| {
+                    let k = ord_u32 as usize;
+                    if k >= row_count
+                        || ord_u32 == 0
+                        || pinned.binary_search(&ord_u32).is_ok()
+                        || (k >= band_start && k < band_end)
+                    {
+                        return false;
+                    }
+                    if k >= ret_start && k < ret_end {
+                        return true;
+                    }
+                    let r = rows[k];
+                    any_released |=
+                        self.release_row_in_place(r.start as usize, r.end as usize, park_revealed);
+                    false
+                });
+                entry.revealed_rows = revealed;
+            }
+
             entry.viewport_h = cur_vp_h;
             entry.scroll_y = cur_scroll_y;
             entry.mat_y0 = new_y0;
@@ -635,6 +681,8 @@ impl RuntimeCore {
             entry.active_end = band_end as u32;
             entry.has_deferred =
                 has_unpinned_outside(row_count, band_start, band_end, &entry.pinned_children);
+            entry.overscan_incomplete =
+                entry.has_deferred && (band_start > mat_start || band_end < mat_end);
         }
 
         self.commit.eager_scroll_cull.viewports = entries;

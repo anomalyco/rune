@@ -159,11 +159,32 @@ fn secret_live_superseded_and_lru_cap_enforced() {
     assert!(!ts.layouts.culled_shapes_allocated());
     assert_eq!(ts.layouts.recycled_count(), 0);
 
-    // 3. `layout_live` clears `cache_shape_key` before removing uncached entries.
+    // 3. `layout_live` stays unstamped on misses, warm unconstrained hits, and single-line
+    //    cross-width hits without clearing the shared cached paragraph's `cache_shape_key`.
     let live = ts.layout_live("12:34:56.789", style, 1.0);
     assert_eq!(live.cache_shape_key.get(), 0);
     ts.park_culled_layout(TextLayout::Single(live));
     assert!(!ts.layouts.culled_shapes_allocated());
+
+    let cached_unconstrained = ts.layout_rich("shared live label", &[], style, 1.0, None);
+    let cached_sk = cached_unconstrained.cache_shape_key.get();
+    assert_ne!(cached_sk, 0);
+    let live_warm = ts.layout_live("shared live label", style, 1.0);
+    assert_eq!(live_warm.cache_shape_key.get(), 0);
+    assert_eq!(cached_unconstrained.cache_shape_key.get(), cached_sk);
+    ts.park_culled_layout(TextLayout::Single(live_warm));
+    assert!(!ts.layouts.culled_shapes_allocated());
+    drop(cached_unconstrained);
+
+    let cached_wide = ts.layout_rich("shared wide label", &[], style, 1.0, Some(320.0));
+    let wide_sk = cached_wide.cache_shape_key.get();
+    assert_ne!(wide_sk, 0);
+    let live_cross = ts.layout_live("shared wide label", style, 1.0);
+    assert_eq!(live_cross.cache_shape_key.get(), 0);
+    assert_eq!(cached_wide.cache_shape_key.get(), wide_sk);
+    ts.park_culled_layout(TextLayout::Single(live_cross));
+    assert!(!ts.layouts.culled_shapes_allocated());
+    drop(cached_wide);
 
     // 4. `layout_grid_spec` entries stay unstamped and never enter CulledShapeCache.
     let grid = ts.layout_grid_spec(

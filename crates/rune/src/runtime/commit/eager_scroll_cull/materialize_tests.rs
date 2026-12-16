@@ -236,7 +236,8 @@ fn progressive_outward_budget_keeps_contiguous_band_and_zero_blank_visible_rows(
     );
     assert!(a_start >= mat1.0 && a_end <= mat1.1);
     assert!(has_deferred);
-    assert!(!needs_more, "0.30 vp mandatory band must satisfy 0.25 vp trigger margin");
+    assert!(needs_more, "unfinished overscan must keep needs_materialize true while stationary");
+    assert!(culled.core().commit.eager_scroll_cull.viewports()[0].overscan_incomplete);
     assert_eq!(mat_y0.to_bits(), ((a_start as f32) * ROW_H).to_bits());
     assert_eq!(mat_y1.to_bits(), ((a_end as f32) * ROW_H).to_bits());
 
@@ -255,13 +256,41 @@ fn progressive_outward_budget_keeps_contiguous_band_and_zero_blank_visible_rows(
         }
     }
 
+    // Successive budgeted calls at the same stationary offset converge to full `mat1`.
+    let mut prev_len = a_end - a_start;
+    for _ in 0..16 {
+        if !culled.core().commit.eager_scroll_cull.viewports()[0].overscan_incomplete {
+            break;
+        }
+        assert!(
+            culled
+                .core_mut()
+                .materialize_eager_scroll_culls_within(unlimited, 4)
+        );
+        let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+        let cur_len = (e.active_end - e.active_start) as usize;
+        assert!(cur_len > prev_len && cur_len <= prev_len + 4);
+        prev_len = cur_len;
+    }
+    {
+        let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+        assert!(!e.overscan_incomplete);
+        assert!(!e.needs_materialize(jump1, vp_h));
+        assert_eq!((e.active_start as usize, e.active_end as usize), mat1);
+    }
+
     // Jump to row 200 (y = 6800) with 0 extra overscan rows: only mandatory band materializes,
-    // all visible rows (200..210) stay live, and `needs_materialize` stays false at rest.
+    // all visible rows (200..210) stay live, and `frame()` wakes until full `mat2` converges.
     let jump2 = 6_800.0_f32;
     let mand2 = expected_band(
         count,
         (jump2 - vp_h * MANDATORY_OVERSCAN_VIEWPORTS).max(0.0),
         (jump2 + vp_h + vp_h * MANDATORY_OVERSCAN_VIEWPORTS).max(0.0),
+    );
+    let mat2 = expected_band(
+        count,
+        (jump2 - vp_h * OVERSCAN_VIEWPORTS).max(0.0),
+        (jump2 + vp_h + vp_h * OVERSCAN_VIEWPORTS).max(0.0),
     );
     culled
         .core_mut()
@@ -275,9 +304,12 @@ fn progressive_outward_budget_keeps_contiguous_band_and_zero_blank_visible_rows(
             .core_mut()
             .materialize_eager_scroll_culls_within(unlimited, 0)
     );
-    let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
-    assert_eq!((e.active_start as usize, e.active_end as usize), mand2);
-    assert!(!e.needs_materialize(jump2, vp_h));
+    {
+        let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+        assert_eq!((e.active_start as usize, e.active_end as usize), mand2);
+        assert!(e.overscan_incomplete);
+        assert!(e.needs_materialize(jump2, vp_h));
+    }
     for k in 200..210 {
         let title = node_by_key(&culled, &format!("title-{k}"));
         assert!(
@@ -285,4 +317,190 @@ fn progressive_outward_budget_keeps_contiguous_band_and_zero_blank_visible_rows(
             "visible row {k} must never be blank even with 0 extra overscan budget",
         );
     }
+    for _ in 0..32 {
+        let animating = culled.frame(DT);
+        if culled.core().commit.eager_scroll_cull.has_incomplete_overscan() {
+            assert!(animating, "frame() must keep waking while overscan is incomplete");
+        } else {
+            break;
+        }
+    }
+    let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+    assert!(!e.overscan_incomplete);
+    assert!(!e.needs_materialize(jump2, vp_h));
+    assert_eq!((e.active_start as usize, e.active_end as usize), mat2);
+}
+#[test]
+fn superseded_reveal_releases_previously_revealed_offscreen_row_on_jump() {
+    let count = 400usize;
+    let vp_h = 340.0_f32;
+    let (mut culled, _reference) = paired_runtimes(make_list_state(count), (960.0, vp_h));
+    let vp_id = viewport_id(&culled);
+    let unlimited = Duration::from_secs(60);
+
+    assert!(
+        node_by_key(&culled, "title-300").deferred_offscreen()
+            && node_by_key(&culled, "title-300").text_layout().is_none()
+    );
+
+    // Reveal row 300 while scrolled at row 0: must materialize row 300 without bridging
+    // `active_start..active_end` across the deferred gap.
+    culled
+        .core_mut()
+        .materialize_deferred_for_reveal(None, "row-300", None);
+    assert!(
+        !node_by_key(&culled, "title-300").deferred_offscreen()
+            && node_by_key(&culled, "title-300").text_layout().is_some()
+    );
+    {
+        let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+        assert!(
+            e.active_end < 100,
+            "reveal must not expand contiguous active_end across gap, got {}",
+            e.active_end,
+        );
+        assert_eq!(e.revealed_rows, vec![300]);
+    }
+
+    // Redirect scroll to row 100 (row 300 is far past 2.5 vp): row 300 must be released with
+    // zero stranded materialized rows outside the active band (excluding pinned row 0).
+    culled
+        .core_mut()
+        .scroll
+        .scrolls
+        .entry(vp_id)
+        .or_default()
+        .offset = f64::from(100.0 * ROW_H);
+    assert!(
+        culled
+            .core_mut()
+            .materialize_eager_scroll_culls_within(unlimited, usize::MAX)
+    );
+    let (a_start, a_end) = {
+        let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+        assert!(
+            e.revealed_rows.is_empty(),
+            "revealed_rows must drain once superseded row 300 is released, got {:?}",
+            e.revealed_rows,
+        );
+        (e.active_start as usize, e.active_end as usize)
+    };
+    for k in 0..count {
+        let title = node_by_key(&culled, &format!("title-{k}"));
+        if k == 0 || (k >= a_start && k < a_end) {
+            assert!(!title.deferred_offscreen() && title.text_layout().is_some());
+        } else {
+            assert!(
+                title.deferred_offscreen() && title.text_layout().is_none(),
+                "unpinned row {k} must not be stranded materialized outside [{a_start}, {a_end})",
+            );
+        }
+    }
+}
+
+#[test]
+fn stale_epoch_node_layout_is_not_parked_on_commit_deferral() {
+    let (mut culled, _reference) = paired_runtimes(make_list_state(200), (960.0, 340.0));
+    let (r10_start, r10_end, epoch0, orig_sans, orig_mono) = {
+        let core = culled.core();
+        let s = core
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("row-10"))
+            .unwrap();
+        let e = super::subtree_end(&core.tree.nodes, s);
+        let (sans, mono) = core.text.families();
+        (s, e, core.text.text_epoch(), sans.to_owned(), mono.to_owned())
+    };
+    assert_eq!(node_by_key(&culled, "title-10").text_epoch(), epoch0);
+    assert!(node_by_key(&culled, "title-10").text_layout().is_some());
+
+    // Advance the font epoch and drop shaped caches while row 10 still holds its old layout.
+    let next_sans = if orig_sans == "monospace" {
+        "sans-serif"
+    } else {
+        "monospace"
+    };
+    assert!(culled.core_mut().text.set_families(next_sans, &orig_mono));
+    let epoch1 = culled.core().text.text_epoch();
+    assert_ne!(epoch1, epoch0);
+
+    {
+        let core = culled.core_mut();
+        super::defer_offscreen_row(
+            &mut core.commit.layout,
+            &mut core.tree.nodes,
+            &mut core.text,
+            r10_start,
+            r10_end,
+        );
+    }
+    let title10 = node_by_key(&culled, "title-10");
+    assert!(title10.deferred_offscreen() && title10.text_layout().is_none());
+
+    // Re-materializing row 10 must freshly shape both `title-10` and `meta-10` rather than
+    // reusing the stale-epoch layout from `CulledShapeCache`.
+    #[cfg(feature = "text-full")]
+    let shaped_before = culled.core().text.shaped;
+    assert!(culled.core_mut().ensure_row_materialized(r10_start, r10_end));
+    #[cfg(feature = "text-full")]
+    assert!(
+        culled.core().text.shaped >= shaped_before + 2,
+        "stale-epoch row 10 must reshape cleanly (before={shaped_before}, after={})",
+        culled.core().text.shaped,
+    );
+    assert_eq!(node_by_key(&culled, "title-10").text_epoch(), epoch1);
+
+    // Restore original font families so shared thread-local state stays clean.
+    culled.core_mut().text.set_families(&orig_sans, &orig_mono);
+}
+
+#[test]
+fn idle_rest_excludes_pinned_row_zero_and_clears_revealed_rows() {
+    let count = 1_000usize;
+    let vp_h = 340.0_f32;
+    let (mut culled, _reference) = paired_runtimes(make_list_state(count), (960.0, vp_h));
+
+    // Jump deep into the list (row 900) and finish painting so `paint.seen()` reflects row 900.
+    let target_y = 900.0 * ROW_H;
+    culled.update_if(|_, tx| {
+        tx.scroll_to_y("vp", target_y);
+        false
+    });
+    for _ in 0..32 {
+        culled.frame(DT);
+        if !culled.core().commit.eager_scroll_cull.has_incomplete_overscan() {
+            break;
+        }
+    }
+
+    // Reveal a far-offscreen row (row 500) prior to entering idle rest.
+    culled
+        .core_mut()
+        .materialize_deferred_for_reveal(None, "row-500", None);
+    assert!(node_by_key(&culled, "title-500").text_layout().is_some());
+    assert_eq!(
+        culled.core().commit.eager_scroll_cull.viewports()[0].revealed_rows,
+        vec![500],
+    );
+
+    culled.rest();
+    assert!(
+        node_by_key(&culled, "title-500").deferred_offscreen()
+            && node_by_key(&culled, "title-500").text_layout().is_none(),
+        "idle rest must defer revealed offscreen row 500",
+    );
+    assert!(
+        node_by_key(&culled, "title-0").text_layout().is_some(),
+        "pinned row 0 must remain materialized at idle rest",
+    );
+    let e = &culled.core().commit.eager_scroll_cull.viewports()[0];
+    assert!(e.revealed_rows.is_empty());
+    assert!(!e.overscan_incomplete);
+    assert!(
+        e.active_start >= 850 && e.active_start <= 910,
+        "idle rest must exclude offscreen pinned row 0 from active_start (got {})",
+        e.active_start,
+    );
 }

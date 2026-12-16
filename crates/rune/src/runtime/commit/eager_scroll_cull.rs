@@ -57,7 +57,9 @@ pub(in crate::runtime) struct EagerCullViewport {
     pub(in crate::runtime) active_end: u32,
     pub(in crate::runtime) pinned_bottom: bool,
     pub(in crate::runtime) has_deferred: bool,
+    pub(in crate::runtime) overscan_incomplete: bool,
     pub(in crate::runtime) pinned_children: Vec<u32>,
+    pub(in crate::runtime) revealed_rows: Vec<u32>,
     cache: CachedRows,
 }
 
@@ -148,6 +150,9 @@ impl EagerCullViewport {
         {
             return false;
         }
+        if self.overscan_incomplete {
+            return true;
+        }
         let trigger = cur_vp_h * TRIGGER_MARGIN_VIEWPORTS;
         let vis_y0 = (cur_scroll_y - self.list_top).max(0.0);
         let vis_y1 = (cur_scroll_y + cur_vp_h - self.list_top).min(self.content_h);
@@ -210,10 +215,16 @@ impl EagerScrollCullState {
                 .viewports
                 .iter()
                 .map(|v| {
-                    v.pinned_children.capacity() * std::mem::size_of::<u32>()
+                    (v.pinned_children.capacity() + v.revealed_rows.capacity())
+                        * std::mem::size_of::<u32>()
                         + v.cache.estimated_bytes()
                 })
                 .sum::<usize>()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_incomplete_overscan(&self) -> bool {
+        self.viewports.iter().any(|v| v.has_deferred && v.overscan_incomplete)
     }
 
     /// Whether `vp_id` has deferred offscreen rows that would be uncovered at `scroll_y`.
@@ -272,6 +283,44 @@ struct PlannedList {
     rows: Rc<[RowSpan]>,
     static_pinned: Rc<[u32]>,
     pinned_children: Vec<u32>,
+}
+
+impl PlannedList {
+    #[allow(clippy::too_many_arguments)]
+    fn to_viewport(
+        &self,
+        nodes_len: usize,
+        vp_id: NodeId,
+        list_id: NodeId,
+        list_top: f32,
+        viewport_h: f32,
+        content_h: f32,
+        scroll_y: f32,
+        mat_y0: f32,
+        mat_y1: f32,
+        active_start: u32,
+        active_end: u32,
+    ) -> EagerCullViewport {
+        EagerCullViewport {
+            vp_id, list_id, list_top, viewport_h, content_h, scroll_y, mat_y0, mat_y1,
+            active_start, active_end,
+            pinned_bottom: self.pinned_bottom,
+            has_deferred: true,
+            overscan_incomplete: false,
+            pinned_children: self.pinned_children.clone(),
+            revealed_rows: Vec::new(),
+            cache: CachedRows {
+                nodes_len,
+                vp_idx: self.vp_idx, list_idx: self.list_idx, list_end: self.list_end,
+                list_parent: self.list_parent, list_align: self.list_align,
+                web_focus: self.web_focus, has_external_targets: self.has_external_targets,
+                has_nested_virtual: self.has_nested_virtual, indices_fresh: true,
+                row_ids_hash: self.row_ids_hash,
+                rows: Rc::clone(&self.rows),
+                static_pinned: Rc::clone(&self.static_pinned),
+            },
+        }
+    }
 }
 
 /// Pre-solve culling plan prepared from `nodes` and installed onto `taffy`.
@@ -579,10 +628,14 @@ fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], text: &mut 
     for n in &nodes[start..end] {
         taffy.clear_slot_cache(n.taffy);
     }
+    let text_epoch = text.text_epoch();
     for n in &mut nodes[(start + 1)..end] {
         n.set_deferred_offscreen(true);
         if n.text_layout().is_some() {
-            if let Some(laid) = n.take_text_layout() {
+            let fresh_epoch = n.text_epoch() == text_epoch;
+            if let Some(laid) = n.take_text_layout()
+                && fresh_epoch
+            {
                 text.park_culled_layout(laid);
             }
             n.set_elided(None);
@@ -651,36 +704,10 @@ pub(super) fn mark_deferred_rows(
                     defer_offscreen_row(taffy, nodes, text, start, end);
                 }
             }
-            out.push(EagerCullViewport {
-                vp_id,
-                list_id,
-                list_top: res.list_top,
-                viewport_h: res.viewport_h,
-                content_h: res.content_h,
-                scroll_y: res.scroll_y,
-                mat_y0: res.mat_y0,
-                mat_y1: res.mat_y1,
-                active_start: res.active_start,
-                active_end: res.active_end,
-                pinned_bottom: pl.pinned_bottom,
-                has_deferred: true,
-                pinned_children: pl.pinned_children.clone(),
-                cache: CachedRows {
-                    nodes_len: nodes.len(),
-                    vp_idx: pl.vp_idx,
-                    list_idx: pl.list_idx,
-                    list_end: pl.list_end,
-                    list_parent: pl.list_parent,
-                    list_align: pl.list_align,
-                    web_focus: pl.web_focus,
-                    has_external_targets: pl.has_external_targets,
-                    has_nested_virtual: pl.has_nested_virtual,
-                    indices_fresh: true,
-                    row_ids_hash: pl.row_ids_hash,
-                    rows: Rc::clone(&pl.rows),
-                    static_pinned: Rc::clone(&pl.static_pinned),
-                },
-            });
+            out.push(pl.to_viewport(
+                nodes.len(), vp_id, list_id, res.list_top, res.viewport_h, res.content_h,
+                res.scroll_y, res.mat_y0, res.mat_y1, res.active_start, res.active_end,
+            ));
             continue;
         }
 
@@ -762,36 +789,10 @@ pub(super) fn mark_deferred_rows(
             }
         }
         if any_deferred {
-            out.push(EagerCullViewport {
-                vp_id,
-                list_id,
-                list_top,
-                viewport_h: vp_h,
-                content_h,
-                scroll_y: eff_scroll_y,
-                mat_y0,
-                mat_y1,
-                active_start,
-                active_end,
-                pinned_bottom: pl.pinned_bottom,
-                has_deferred: true,
-                pinned_children: pl.pinned_children.clone(),
-                cache: CachedRows {
-                    nodes_len: nodes.len(),
-                    vp_idx: pl.vp_idx,
-                    list_idx: pl.list_idx,
-                    list_end: pl.list_end,
-                    list_parent: pl.list_parent,
-                    list_align: pl.list_align,
-                    web_focus: pl.web_focus,
-                    has_external_targets: pl.has_external_targets,
-                    has_nested_virtual: pl.has_nested_virtual,
-                    indices_fresh: true,
-                    row_ids_hash: pl.row_ids_hash,
-                    rows: Rc::clone(&pl.rows),
-                    static_pinned: Rc::clone(&pl.static_pinned),
-                },
-            });
+            out.push(pl.to_viewport(
+                nodes.len(), vp_id, list_id, list_top, vp_h, content_h,
+                eff_scroll_y, mat_y0, mat_y1, active_start, active_end,
+            ));
         }
     }
 
