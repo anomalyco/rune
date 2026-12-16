@@ -1,0 +1,12 @@
+[package]
+name = "rune-http"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-external-dependency, pure-Rust blocking HTTP/1.1 client with pluggable TLS, CONNECT proxy tunneling, and strict RFC 9112 parsing."
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true
