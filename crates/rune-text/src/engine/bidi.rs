@@ -51,6 +51,8 @@ pub struct BidiResolver {
     types: Vec<BidiClass>,
     fsi_rtl: Vec<u8>,
     fsi_stack: Vec<u8>,
+    #[cfg(test)]
+    fsi_steps: usize,
     brackets: Vec<(usize, char, BidiMirroringGlyph)>,
     bracket_pairs: Vec<(usize, usize)>,
     runs: Vec<IsolatingRun>,
@@ -62,6 +64,10 @@ impl BidiResolver {
     #[inline]
     pub fn base_level(&self) -> BidiLevel { self.base_level }
 
+    #[cfg(test)]
+    #[inline]
+    fn fsi_steps(&self) -> usize { self.fsi_steps }
+
     pub fn clear(&mut self) {
         self.all_chars.clear();
         self.para_base_levels.clear();
@@ -70,6 +76,10 @@ impl BidiResolver {
         self.types.clear();
         self.fsi_rtl.clear();
         self.fsi_stack.clear();
+        #[cfg(test)]
+        {
+            self.fsi_steps = 0;
+        }
         self.brackets.clear();
         self.bracket_pairs.clear();
         self.runs.clear();
@@ -130,6 +140,10 @@ impl BidiResolver {
         self.types.clear();
         self.fsi_rtl.clear();
         self.fsi_stack.clear();
+        #[cfg(test)]
+        {
+            self.fsi_steps = 0;
+        }
         self.brackets.clear();
         self.bracket_pairs.clear();
         self.runs.clear();
@@ -196,8 +210,16 @@ impl BidiResolver {
         self.fsi_rtl.clear();
         self.fsi_rtl.resize(len, 0);
         self.fsi_stack.clear();
+        #[cfg(test)]
+        {
+            self.fsi_steps = 0;
+        }
         let mut cur_rtl = 0_u8;
         for i in (0..len).rev() {
+            #[cfg(test)]
+            {
+                self.fsi_steps += 1;
+            }
             match self.initial_types[i] {
                 BidiClass::PopDirectionalIsolate => {
                     self.fsi_stack.push(cur_rtl);

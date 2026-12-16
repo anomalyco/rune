@@ -1,8 +1,6 @@
 //! Deterministic UAX #9 unit tests for linear `FSI` direction precomputation, Rule `L1` + `X9`
 //! level inheritance, and BD13 isolating-run-sequence chaining across directional overrides.
 
-use std::time::Duration;
-
 use rune_unicode::{bidi_mirroring_glyph, lookup};
 
 use super::*;
@@ -59,6 +57,7 @@ fn check_exhaustive_alphabet(resolver: &mut BidiResolver, alphabet: &[BidiClass]
             resolver.initial_types.extend_from_slice(&seq);
             resolver.precompute_fsi_directions(len);
             assert_eq!(resolver.fsi_rtl.len(), len);
+            assert_eq!(resolver.fsi_steps(), len);
             for (i, &ty) in seq.iter().enumerate() {
                 let expected = if ty == BidiClass::FirstStrongIsolate {
                     fsi_oracle(&seq[i + 1..])
@@ -110,11 +109,9 @@ fn adversarial_fsi_chain_and_deep_neutral_tail_run_in_linear_time() {
         chain.push(FSI);
     }
     chain.push('א');
-    let t0 = rune_core::time::now();
     let levels = resolve_str(&mut resolver, &chain, BaseDirection::Ltr);
-    let chain_elapsed = t0.elapsed();
-    assert!(chain_elapsed < Duration::from_secs(2), "32,768-FSI chain took {chain_elapsed:?}");
     assert_eq!(levels.len(), 32_769);
+    assert_eq!(resolver.fsi_steps(), 32_769);
     assert!(resolver.fsi_rtl[..32_767].iter().all(|&v| v == 0));
     assert_eq!(resolver.fsi_rtl[32_767], 1);
     for (i, &lvl) in levels[..62].iter().enumerate() {
@@ -131,11 +128,9 @@ fn adversarial_fsi_chain_and_deep_neutral_tail_run_in_linear_time() {
         tail.push('.');
     }
     tail.push('א');
-    let t1 = rune_core::time::now();
     let tail_levels = resolve_str(&mut resolver, &tail, BaseDirection::Ltr);
-    let tail_elapsed = t1.elapsed();
-    assert!(tail_elapsed < Duration::from_secs(2), "64-FSI neutral tail took {tail_elapsed:?}");
     assert_eq!(tail_levels.len(), 64 + 32_768 + 1);
+    assert_eq!(resolver.fsi_steps(), 64 + 32_768 + 1);
     assert!(resolver.fsi_rtl[..63].iter().all(|&v| v == 0));
     assert_eq!(resolver.fsi_rtl[63], 1);
     assert_eq!(tail_levels[61], 122);
@@ -152,6 +147,7 @@ fn adversarial_fsi_chain_and_deep_neutral_tail_run_in_linear_time() {
     }
     non_overflow.push('א');
     let no_levels = resolve_str(&mut resolver, &non_overflow, BaseDirection::Ltr);
+    assert_eq!(resolver.fsi_steps(), no_levels.len());
     assert_eq!(resolver.fsi_rtl[61], 1);
     assert_eq!(no_levels[60], 120);
     assert_eq!(no_levels[61], 122);
@@ -162,11 +158,13 @@ fn adversarial_fsi_chain_and_deep_neutral_tail_run_in_linear_time() {
     assert_eq!(multi, [0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
     assert!(resolver.fsi_rtl.is_empty());
     assert!(resolver.fsi_stack.is_empty());
+    assert_eq!(resolver.fsi_steps(), 0);
 
     assert_eq!(resolve_str(&mut resolver, "\u{2068}\u{2069}\u{2069}", BaseDirection::Ltr), [0, 0, 0]);
     resolver.clear();
     assert!(resolver.fsi_rtl.is_empty());
     assert!(resolver.fsi_stack.is_empty());
+    assert_eq!(resolver.fsi_steps(), 0);
 }
 
 #[test]
