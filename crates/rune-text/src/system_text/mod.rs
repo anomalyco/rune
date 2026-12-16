@@ -9,6 +9,16 @@
 //! - Apple (macOS / iOS): CoreText (`CTFont`, `CFAttributedString`, `CTLine`, `CTTypesetter`,
 //!   `CTRun`) and 8-bit grayscale CoreGraphics (`CGBitmapContextCreate`).
 //! - Unix (Linux / BSD): runtime `dlopen` of `libfontconfig.so.1` and `libfreetype.so.6`.
+//!
+//! # Platform shaping scope
+//!
+//! Windows (DirectWrite) and Apple (CoreText) delegate shaping, bidi reordering, and fallback
+//! font resolution to the OS text engine. The Unix backend is intentionally scoped to
+//! **single-font, left-to-right (LTR), simple-script** glyph lookup (`FT_Get_Char_Index`) plus
+//! pairwise kerning (`FT_Get_Kerning`) and whitespace/character wrapping; complex scripts,
+//! OpenType contextual shaping (GSUB/GPOS), bidi reordering, and multi-font fallback require the
+//! default-on `text-full` feature (missing glyphs on Unix map to `.notdef` glyph `0` of the
+//! single resolved Fontconfig face).
 
 use std::marker::PhantomData;
 
@@ -113,6 +123,10 @@ pub struct GlyphPlacement {
     pub y: f32,
     /// Horizontal advance in device pixels.
     pub advance: f32,
+    /// Effective font em size in device pixels chosen by the backend for this glyph's run.
+    /// May differ from the requested `SystemFontStyle::size_px` when DirectWrite or CoreText
+    /// scales a fallback font.
+    pub em_size: f32,
     /// Start UTF-8 byte offset of this glyph's source cluster in the input string.
     pub cluster: u32,
 }
@@ -151,6 +165,10 @@ pub struct GlyphMask {
 }
 
 /// Single-threaded OS-native text shaping and alpha-mask rasterization engine.
+///
+/// On Unix, this engine covers single-font LTR simple-script glyph lookup and pairwise kerning
+/// only (for minimal binaries). Use the default-on `text-full` feature when you need complex
+/// scripts, contextual shaping, bidi reordering, multi-font fallback, or Windfoil outlines.
 pub struct SystemTextEngine {
     inner: Backend,
     _not_send_sync: PhantomData<*mut ()>,
@@ -221,6 +239,10 @@ impl SystemTextEngine {
 
     /// Rasterizes `glyph_id` from `font_id` at `size_px` into an `R8Unorm` [`GlyphMask`].
     ///
+    /// Pass either [`GlyphPlacement::em_size`] or the layout's requested `size_px`; on Windows
+    /// DirectWrite, passing the layout's requested `size_px` preserves any fallback-scaled
+    /// `fontEmSize` recorded for `font_id`.
+    ///
     /// Returns `Some(GlyphMask::default())` for valid empty/whitespace glyphs, and `None` when
     /// `font_id` is unknown, `size_px` is invalid, the glyph exceeds [`MAX_GLYPH_SIDE`], or the
     /// platform rasterizer returns an error.
@@ -244,14 +266,17 @@ impl SystemTextEngine {
         }
     }
 
-    /// Convenience wrapper around [`Self::rasterize_alpha_mask`] for a [`GlyphPlacement`].
+    /// Convenience wrapper around [`Self::rasterize_alpha_mask`] for a [`GlyphPlacement`],
+    /// preferring `glyph.em_size` when finite and positive so fallback-scaled runs rasterize at
+    /// their exact shaped size.
     #[inline]
     pub fn rasterize_placement(
         &mut self,
         glyph: &GlyphPlacement,
         size_px: f32,
     ) -> Option<GlyphMask> {
-        self.rasterize_alpha_mask(glyph.font_id, glyph.glyph_id, size_px)
+        let em = if is_valid_size(glyph.em_size) { glyph.em_size } else { size_px };
+        self.rasterize_alpha_mask(glyph.font_id, glyph.glyph_id, em)
     }
 
     /// Releases cached platform font faces, text formats, and scratch buffers.
@@ -295,4 +320,34 @@ pub(crate) fn utf16_to_utf8_offsets(text: &str) -> Vec<u32> {
     }
     map.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
     map
+}
+
+/// Returns a safe positive UTF-16 code-unit step starting at `start` inside `utf16` that honors
+/// `suggested` when positive, advances by at least one complete Unicode scalar value when
+/// `suggested <= 0`, and never splits a UTF-16 surrogate pair (`0xD800..=0xDBFF` followed by
+/// `0xDC00..=0xDFFF`). Returns `0` only when `start >= utf16.len()`.
+#[cfg(any(target_vendor = "apple", test))]
+pub(crate) fn utf16_safe_step(utf16: &[u16], start: usize, suggested: isize) -> usize {
+    let Some(avail) = utf16.len().checked_sub(start).filter(|&n| n > 0) else {
+        return 0;
+    };
+    let mut step = if suggested <= 0 {
+        if (0xD800..=0xDBFF).contains(&utf16[start])
+            && avail > 1
+            && (0xDC00..=0xDFFF).contains(&utf16[start + 1])
+        {
+            2
+        } else {
+            1
+        }
+    } else {
+        (suggested as usize).min(avail)
+    };
+    if step < avail
+        && (0xD800..=0xDBFF).contains(&utf16[start + step - 1])
+        && (0xDC00..=0xDFFF).contains(&utf16[start + step])
+    {
+        step += 1;
+    }
+    step
 }

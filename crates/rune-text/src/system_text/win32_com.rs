@@ -21,7 +21,7 @@ use rune_core::com::{
 };
 use windows_sys::core::{BOOL, PCWSTR};
 
-use super::{GlyphPlacement, MAX_CACHED_FACES, ShapedLine};
+use super::{GlyphPlacement, MAX_CACHED_FACES, ShapedLine, is_valid_size};
 use crate::dwrite_com::{
     DWRITE_FONT_STYLE, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
     DWRITE_TEXT_ANTIALIAS_MODE, DWRITE_TEXTURE_TYPE, IDWriteFontFace,
@@ -206,21 +206,43 @@ pub(super) fn read_text_metrics(layout: &ComPtr<IDWriteTextLayout>) -> Option<DW
     hr.is_ok().then_some(metrics)
 }
 
+#[derive(Clone)]
+pub(super) struct CachedFace {
+    pub(super) face: ComPtr<IDWriteFontFace>,
+    requested_size_bits: u32,
+    em_size: f32,
+}
+
+impl CachedFace {
+    #[inline]
+    pub(super) fn effective_em_size(&self, requested: f32) -> f32 {
+        if requested.to_bits() == self.requested_size_bits { self.em_size } else { requested }
+    }
+}
+
 pub(super) struct CollectState<'a> {
-    pub(super) faces: &'a mut Vec<ComPtr<IDWriteFontFace>>,
+    pub(super) faces: &'a mut Vec<CachedFace>,
     pub(super) lines: &'a mut [ShapedLine],
     pub(super) line_starts: &'a [u32],
     pub(super) utf16_to_utf8: &'a [u32],
+    pub(super) requested_size: f32,
     pub(super) cluster_scratch: Vec<u32>,
 }
 
 impl CollectState<'_> {
-    fn intern_face(&mut self, raw_face: *mut c_void) -> Option<u32> {
+    fn intern_face(&mut self, raw_face: *mut c_void, raw_em_size: f32) -> Option<(u32, f32)> {
         if raw_face.is_null() {
             return None;
         }
-        if let Some(pos) = self.faces.iter().position(|f| f.as_raw() == raw_face) {
-            return u32::try_from(pos).ok();
+        let em_size = if is_valid_size(raw_em_size) { raw_em_size } else { self.requested_size };
+        let req_bits = self.requested_size.to_bits();
+        let em_bits = em_size.to_bits();
+        if let Some(pos) = self.faces.iter().position(|f| {
+            f.face.as_raw() == raw_face
+                && f.requested_size_bits == req_bits
+                && f.em_size.to_bits() == em_bits
+        }) {
+            return Some((u32::try_from(pos).ok()?, em_size));
         }
         if self.faces.len() >= MAX_CACHED_FACES {
             return None;
@@ -229,8 +251,8 @@ impl CollectState<'_> {
         // `DrawGlyphRun`; `from_raw_add_ref` takes an owned reference.
         let owned = unsafe { ComPtr::<IDWriteFontFace>::from_raw_add_ref(raw_face) }?;
         let id = u32::try_from(self.faces.len()).ok()?;
-        self.faces.push(owned);
-        Some(id)
+        self.faces.push(CachedFace { face: owned, requested_size_bits: req_bits, em_size });
+        Some((id, em_size))
     }
 
     fn target_line(&mut self, text_pos: Option<u32>, baseline_y: f32) -> Option<&mut ShapedLine> {
@@ -375,7 +397,7 @@ impl RendererCom {
             if count == 0 || run.glyphIndices.is_null() {
                 return Ok(());
             }
-            let Some(font_id) = state.intern_face(run.fontFace) else {
+            let Some((font_id, em_size)) = state.intern_face(run.fontFace, run.fontEmSize) else {
                 return Err(HResult::E_FAIL);
             };
             // SAFETY: DirectWrite guarantees `glyphIndices` has `count` elements.
@@ -450,6 +472,7 @@ impl RendererCom {
                     x,
                     y: baseline_origin_y - off.ascenderOffset,
                     advance: adv.max(0.0),
+                    em_size,
                     cluster,
                 });
             }

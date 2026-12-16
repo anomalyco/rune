@@ -15,13 +15,13 @@ use rune_core::com::ComPtr;
 use windows_sys::Win32::Foundation::RECT;
 
 use super::win32_com::{
-    CollectState, DWRITE_FONT_STYLE_ITALIC, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    CachedFace, CollectState, DWRITE_FONT_STYLE_ITALIC, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     DWRITE_TEXTURE_ALIASED_1x1, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
     IDWriteTextFormat, IDWriteTextLayout, IDWriteTextRenderer, RendererCom, read_line_metrics,
     read_text_metrics,
 };
 use super::{
-    GlyphMask, MAX_GLYPH_SIDE, ShapedLine, SystemFontFamily, SystemFontStyle,
+    GlyphMask, MAX_GLYPH_SIDE, ShapedLine, SystemFontFamily, SystemFontStyle, is_valid_size,
     utf16_to_utf8_offsets,
 };
 use crate::dwrite_com::{
@@ -29,7 +29,7 @@ use crate::dwrite_com::{
     DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_MATRIX,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
     DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, DWRITE_TEXTURE_CLEARTYPE_3x1, IDWriteFactory2,
-    IDWriteFontFace, IDWriteGlyphRunAnalysis, create_factory, to_wide,
+    IDWriteGlyphRunAnalysis, create_factory, to_wide,
 };
 
 const MAX_LAYOUT_EXTENT: f32 = 1.0e7;
@@ -49,7 +49,7 @@ pub(super) struct Win32Engine {
     factory: ComPtr<IDWriteFactory2>,
     renderer: ComPtr<IDWriteTextRenderer>,
     formats: Vec<(FormatKey, ComPtr<IDWriteTextFormat>)>,
-    faces: Vec<ComPtr<IDWriteFontFace>>,
+    faces: Vec<CachedFace>,
     utf16_scratch: Vec<u16>,
     alpha_scratch: Vec<u8>,
 }
@@ -135,6 +135,7 @@ impl Win32Engine {
             lines: &mut lines,
             line_starts: &line_starts,
             utf16_to_utf8: &utf16_to_utf8,
+            requested_size: style.size_px,
             cluster_scratch: Vec::new(),
         };
         // SAFETY: `Draw` invokes `RendererCom` callbacks synchronously before returning;
@@ -174,12 +175,16 @@ impl Win32Engine {
         glyph_id: u16,
         size_px: f32,
     ) -> Option<GlyphMask> {
-        let face = self.faces.get(font_id as usize)?.clone();
+        let cached = self.faces.get(font_id as usize)?.clone();
+        let effective_em = cached.effective_em_size(size_px);
+        if !is_valid_size(effective_em) {
+            return None;
+        }
         let advance = 0.0f32;
         let offset = DWRITE_GLYPH_OFFSET::default();
         let run = DWRITE_GLYPH_RUN {
-            fontFace: face.as_raw(),
-            fontEmSize: size_px,
+            fontFace: cached.face.as_raw(),
+            fontEmSize: effective_em,
             glyphCount: 1,
             glyphIndices: &glyph_id,
             glyphAdvances: &advance,

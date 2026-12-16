@@ -32,7 +32,9 @@ text-full = [
 ]
 # Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`):
 # DirectWrite (`dwrite.dll` via `rune_core::com`) on Windows, CoreText + CoreGraphics on Apple,
-# and runtime `dlopen` Fontconfig + FreeType on Unix. Intended for minimal builds using
+# and runtime `dlopen` Fontconfig + FreeType on Unix (single-font LTR simple-script lookup +
+# kerning; complex shaping, bidi, and multi-font fallback require `text-full`). Intended for
+# minimal builds using
 # `--no-default-features --features text-system` with zero `harfrust`/`skrifa`/`read-fonts`/
 # `font-types`/`bytemuck_derive`/`syn` dependencies.
 text-system = [
@@ -53,17 +55,17 @@ web-browser = ["text-full", "rune-image/web-browser", "dep:js-sys", "dep:wasm-bi
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
 # `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
 # with `default-features = false`.
-embedded-fonts = ["embedded-sans", "embedded-mono"]
+embedded-fonts = ["text-full", "embedded-sans", "embedded-mono"]
 # Bundle Inter (Regular, Medium, SemiBold). On native and WASI targets, Inter faces are pre-packed
 # as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
 # first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
 # demand.
-embedded-sans = []
+embedded-sans = ["text-full"]
 # Alias for `embedded-sans`.
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
-embedded-mono = []
+embedded-mono = ["text-full"]
 # Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
 # (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
 # OS system ICU delegation (`icu.dll` on Windows, `libicucore.A.dylib` on Apple, `libicu.so` on

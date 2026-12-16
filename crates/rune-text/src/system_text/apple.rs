@@ -20,7 +20,7 @@ use objc2_core_text::{
 
 use super::{
     GlyphMask, GlyphPlacement, MAX_CACHED_FACES, MAX_GLYPH_SIDE, ShapedLine, SystemFontFamily,
-    SystemFontStyle, utf16_to_utf8_offsets,
+    SystemFontStyle, is_valid_size, utf16_safe_step, utf16_to_utf8_offsets,
 };
 
 const GLYPH_MARGIN: f64 = 1.0;
@@ -95,17 +95,30 @@ impl AppleEngine {
 
         let mut ct_lines: Vec<(CFRetained<CTLine>, usize)> = Vec::new();
         if let Some(mw) = max_width {
+            let utf16: Vec<u16> = text.encode_utf16().collect();
             // SAFETY: `attr_str` is a live `CFAttributedString`.
             let typesetter = unsafe { CTTypesetter::with_attributed_string(&attr_str) };
             let mut start: CFIndex = 0;
             while start < utf16_len_cf {
                 // SAFETY: `typesetter` is live and `start` is within `0..utf16_len_cf`.
                 let count = unsafe { typesetter.suggest_line_break(start, f64::from(mw)) };
-                let step = count.max(1).min(utf16_len_cf - start);
+                let step = utf16_safe_step(&utf16, start as usize, count as isize) as CFIndex;
+                if step == 0 {
+                    break;
+                }
                 // SAFETY: `CFRange { location: start, length: step }` stays within `attr_str`.
                 let line = unsafe { typesetter.line(CFRange::new(start, step)) };
                 ct_lines.push((line, start as usize));
                 start += step;
+            }
+            if text.ends_with('\n') {
+                let empty_cf = CFString::from_str("");
+                // SAFETY: `empty_cf` and `attrs` are live CoreFoundation objects.
+                let empty_attr = unsafe {
+                    CFAttributedString::new(None, Some(&empty_cf), Some(attrs.as_opaque()))
+                }?;
+                // SAFETY: `empty_attr` is a live `CFAttributedString`.
+                ct_lines.push((unsafe { CTLine::with_attributed_string(&empty_attr) }, utf16_len));
             }
         } else if !text.contains('\n') {
             // SAFETY: `attr_str` is a live `CFAttributedString`.
@@ -154,6 +167,9 @@ impl AppleEngine {
                 let range = CFRange::new(0, count_cf);
 
                 let run_font = run_font_or_default(&run, &base_font);
+                // SAFETY: `run_font` is a live `CTFont`.
+                let raw_em = unsafe { run_font.size() } as f32;
+                let run_em_size = if is_valid_size(raw_em) { raw_em } else { style.size_px };
                 let run_font_id = self.intern_font(run_font)?;
 
                 self.glyph_scratch.resize(count, 0);
@@ -185,6 +201,7 @@ impl AppleEngine {
                         x: self.pos_scratch[k].x as f32,
                         y: baseline_y - self.pos_scratch[k].y as f32,
                         advance: (self.adv_scratch[k].width as f32).max(0.0),
+                        em_size: run_em_size,
                         cluster,
                     });
                 }

@@ -1,8 +1,17 @@
 //! Unix (Linux / BSD) backend for [`crate::system_text::SystemTextEngine`].
 //!
-//! Resolves system font files through runtime-loaded `libfontconfig.so.1` and shapes/rasterizes
-//! glyphs into `R8Unorm` masks through runtime-loaded `libfreetype.so.6` with strict bitmap
-//! bounds checks and process-lifetime `OnceLock` library handles.
+//! Resolves system font files through runtime-loaded `libfontconfig.so.1` and rasterizes glyphs
+//! into `R8Unorm` masks through runtime-loaded `libfreetype.so.6` with strict bitmap bounds
+//! checks and process-lifetime `OnceLock` library handles.
+//!
+//! # Scope contract
+//!
+//! This opt-in lean backend performs **single-font, left-to-right (LTR), simple-script** glyph
+//! lookup (`FT_Get_Char_Index`) plus pairwise kerning (`FT_Get_Kerning`) and simple
+//! whitespace/character wrapping. It intentionally does not perform complex-script shaping,
+//! OpenType contextual substitution/positioning, Unicode bidirectional reordering, or
+//! multi-font fallback (missing codepoints map to glyph `0` of the resolved Fontconfig face).
+//! Applications that need those features must enable the default-on `text-full` feature.
 
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -39,7 +48,7 @@ struct MatchKey {
 
 pub(super) struct LinuxEngine {
     ft: &'static FtLib,
-    fc: Option<&'static FcLib>,
+    fc: &'static FcLib,
     ft_library: *mut c_void,
     fc_config: *mut c_void,
     faces: Vec<CachedFace>,
@@ -54,12 +63,10 @@ impl Drop for LinuxEngine {
             unsafe { (self.ft.done_freetype)(self.ft_library) };
             self.ft_library = ptr::null_mut();
         }
-        if let Some(fc) = self.fc {
-            if !self.fc_config.is_null() {
-                // SAFETY: `self.fc_config` was returned by `FcInitLoadConfigAndFonts`.
-                unsafe { (fc.config_destroy)(self.fc_config) };
-                self.fc_config = ptr::null_mut();
-            }
+        if !self.fc_config.is_null() {
+            // SAFETY: `self.fc_config` was returned by `FcInitLoadConfigAndFonts`.
+            unsafe { (self.fc.config_destroy)(self.fc_config) };
+            self.fc_config = ptr::null_mut();
         }
     }
 }
@@ -67,17 +74,25 @@ impl Drop for LinuxEngine {
 impl LinuxEngine {
     pub(super) fn new() -> Option<Self> {
         let ft = ft_lib()?;
+        let fc = fc_lib()?;
+        // SAFETY: `FcInitLoadConfigAndFonts` takes no arguments and returns an owned config.
+        let fc_config = unsafe { (fc.init_load_config_and_fonts)() };
+        if fc_config.is_null() {
+            return None;
+        }
         let mut ft_library = ptr::null_mut();
         // SAFETY: `ft_library` is a valid out pointer for `FT_Init_FreeType`.
         if unsafe { (ft.init_freetype)(&mut ft_library) } != 0 || ft_library.is_null() {
+            // SAFETY: `fc_config` is non-null and owned by this function.
+            unsafe { (fc.config_destroy)(fc_config) };
             return None;
         }
-        let fc = fc_lib();
-        let fc_config = fc.map_or(ptr::null_mut(), |lib| {
-            // SAFETY: `FcInitLoadConfigAndFonts` takes no arguments and returns an owned config.
-            unsafe { (lib.init_load_config_and_fonts)() }
-        });
-        Some(Self { ft, fc, ft_library, fc_config, faces: Vec::new(), matches: Vec::new() })
+        let mut engine =
+            Self { ft, fc, ft_library, fc_config, faces: Vec::new(), matches: Vec::new() };
+        // Fail fast if Fontconfig cannot resolve even the default `sans-serif` font (and prime
+        // the match cache when it can); `Drop` releases `ft_library` and `fc_config` on `None`.
+        engine.resolve_path(SystemFontStyle::default())?;
+        Some(engine)
     }
 
     pub(super) fn shape_lines(
@@ -175,7 +190,15 @@ impl LinuxEngine {
 
                 pen_x += kern;
                 let cluster = u32::try_from(base_byte.saturating_add(rel_byte)).unwrap_or(u32::MAX);
-                cur_glyphs.push(GlyphPlacement { font_id, glyph_id, x: pen_x, y: baseline_y, advance, cluster });
+                cur_glyphs.push(GlyphPlacement {
+                    font_id,
+                    glyph_id,
+                    x: pen_x,
+                    y: baseline_y,
+                    advance,
+                    em_size: style.size_px,
+                    cluster,
+                });
                 pen_x += advance;
                 prev_gid = gid;
                 if is_ws {
@@ -307,7 +330,7 @@ impl LinuxEngine {
     }
 
     fn query_fontconfig(&self, family: &str, weight: u16, italic: bool) -> Option<(CString, c_long)> {
-        let fc = self.fc?;
+        let fc = self.fc;
         if self.fc_config.is_null() {
             return None;
         }
