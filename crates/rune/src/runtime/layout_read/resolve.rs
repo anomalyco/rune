@@ -548,6 +548,9 @@ impl LayoutSeen {
                 .saturating_mul(std::mem::size_of::<LayoutRead>()),
             |acc, r| acc.saturating_add(r.key.capacity()),
         );
+        let field_sel = self.rects.field_selection.as_ref().map_or(0, |(_, sb)| {
+            sb.len().saturating_mul(std::mem::size_of::<[f32; 4]>())
+        });
         let field_sel_cache = self
             .field_selection_cache
             .borrow()
@@ -575,6 +578,7 @@ impl LayoutSeen {
             .saturating_add(rect_ret)
             .saturating_add(placement_ret)
             .saturating_add(reads)
+            .saturating_add(field_sel)
             .saturating_add(field_sel_cache)
     }
 
