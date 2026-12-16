@@ -32,10 +32,12 @@ pub(super) fn prerender_one(
 ) -> Option<Turned> {
     let turn = l.turn?;
     let t = turn.target;
-    if t[2] <= t[0] || t[3] <= t[1] {
+    let w = u32::try_from(t[2].checked_sub(t[0])?).ok()?;
+    let h = u32::try_from(t[3].checked_sub(t[1])?).ok()?;
+    if w == 0 || h == 0 {
         return None;
     }
-    let (w, h) = ((t[2] - t[0]) as u32, (t[3] - t[1]) as u32);
+    let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let d = [-t[0] as f32, -t[1] as f32];
     let moved: Vec<Instance> = scene.instances[l.begin as usize + 1..l.end as usize]
         .iter()
@@ -44,7 +46,7 @@ pub(super) fn prerender_one(
     let layer_origin = [scene.origin[0] + t[0] as f32, scene.origin[1] + t[1] as f32];
     let part = scene.part_at(&moved, (w, h), l.begin + 1, layer_origin);
     let part_bins = Bins::of(&part);
-    let mut px = vec![0u8; w as usize * h as usize * 4];
+    let mut px = vec![0u8; bytes];
     let all: Vec<u32> = (0..part_bins.tile_count() as u32).collect();
     let ctx = RunScratch {
         cached: None,
@@ -68,9 +70,14 @@ pub(super) fn prerender(
     effect_scratch: &mut CpuEffectScratch,
 ) -> Vec<Option<Turned>> {
     let mut out: Vec<Option<Turned>> = Vec::new();
+    // `bins.layers` is sorted by strictly ascending `begin` with properly nested scopes, so
+    // tracking the furthest `end` of prior turned or CPU-effect `Show::Render` layers is O(1).
+    let mut max_isolated_end = 0u32;
     for (p, &l) in bins.layers.iter().enumerate() {
-        if l.turn.is_none() || l.cpu_effect || l.show != Show::Render { continue; }
-        if bins.layers.iter().any(|o| (o.turn.is_some() || o.cpu_effect) && o.show == Show::Render && o.begin < l.begin && l.end < o.end) { continue; }
+        if l.show != Show::Render || (l.turn.is_none() && !l.cpu_effect) { continue; }
+        if l.end < max_isolated_end { continue; }
+        max_isolated_end = l.end;
+        if l.turn.is_none() || l.cpu_effect { continue; }
         let b = bins.bounds[l.end as usize];
         let shown = tiles.iter().any(|&t| {
             let (tx, ty) = (t % bins.cols, t / bins.cols);
@@ -100,10 +107,14 @@ impl Painter<'_, '_> {
         let l = self.bins.layers[plan];
         let Some(turn) = l.turn else { return };
         let begin = &self.scene.instances[l.begin as usize];
+        let opacity = if begin.fill[3].is_nan() { 0.0 } else { begin.fill[3].clamp(0.0, 1.0) };
+        let mode = l.blend_mode;
+        let skip_zero = mode.preserves_transparent_source();
+        if opacity <= 0.0 && skip_zero { return; }
+        let (Some(w), Some(h)) = (t.target[2].checked_sub(t.target[0]), t.target[3].checked_sub(t.target[1])) else { return };
+        if w <= 0 || h <= 0 { return; }
         let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
-        let opacity = begin.fill[3];
         let ([c, s], pivot) = (turn.cs, turn.pivot);
-        let (w, h) = (t.target[2] - t.target[0], t.target[3] - t.target[1]);
         let texel = |x: i32, y: i32| -> [f32; 4] {
             if x < 0 || y < 0 || x >= w || y >= h { return [0.0; 4]; }
             let at = (y as usize * w as usize + x as usize) * 4;
@@ -116,12 +127,15 @@ impl Painter<'_, '_> {
                 let p = [x as f32 + 0.5, y as f32 + 0.5];
                 let q = [p[0] - pivot[0], p[1] - pivot[1]];
                 let local = [pivot[0] + c * q[0] + s * q[1] - t.target[0] as f32 - 0.5, pivot[1] + c * q[1] - s * q[0] - t.target[1] as f32 - 0.5];
-                let base = [local[0].floor(), local[1].floor()];
-                let f = [local[0] - base[0], local[1] - base[1]];
-                let (bx, by) = (base[0] as i32, base[1] as i32);
-                let color = mix(mix(texel(bx, by), texel(bx + 1, by), f[0]), mix(texel(bx, by + 1), texel(bx + 1, by + 1), f[0]), f[1]);
-                let mode = l.blend_mode;
-                let skip_zero = mode.preserves_transparent_source();
+                let color = if local[0].is_finite() && local[1].is_finite() {
+                    let base = [local[0].floor(), local[1].floor()];
+                    let f = [local[0] - base[0], local[1] - base[1]];
+                    let (bx, by) = (base[0] as i32, base[1] as i32);
+                    let (bx1, by1) = (bx.saturating_add(1), by.saturating_add(1));
+                    mix(mix(texel(bx, by), texel(bx1, by), f[0]), mix(texel(bx, by1), texel(bx1, by1), f[0]), f[1])
+                } else {
+                    [0.0; 4]
+                };
                 if skip_zero && color == [0.0; 4] { continue; }
                 let a = opacity * clip.alpha(p) * hole_alpha(p, l.hole);
                 let out = color.map(|v| v * a);
