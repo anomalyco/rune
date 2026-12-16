@@ -459,3 +459,31 @@ fn legible_preserves_oklab_hue_when_lifting_saturated_colours_near_white() {
         assert!(drift_deg < 0.1, "hue drifted by {drift_deg:.3} deg");
     }
 }
+
+#[test]
+fn legible_on_all_is_idempotent_on_unachievable_multi_surface_floors() {
+    let surface_sets = [
+        [hex("#1e1e1e").unwrap(), hex("#f0f0f0").unwrap(), hex("#f0f0f0").unwrap()],
+        [hex("#1e1e1e").unwrap(), hex("#767676").unwrap(), hex("#f0f0f0").unwrap()],
+        [hex("#1e1e1e").unwrap(), hex("#f0f0f0").unwrap(), Color::WHITE.alpha(0.12)],
+    ];
+    let seeds = [
+        Color::WHITE,
+        Color::BLACK,
+        hex("#e5e5ea").unwrap(),
+        hex("#1d3a8a").unwrap(),
+        hex("#e53935").unwrap(),
+        hex("#8fb3ff").unwrap().alpha(0.7),
+        rune::oklch(0.822, 0.1, 255.0),
+        Color { r: 0.18917692, g: 0.19101174, b: 0.19480135, a: 1.0 },
+    ];
+    for surfaces in &surface_sets {
+        for fg in seeds {
+            for floor in [4.5, 7.0, 12.0] {
+                let once = legible_on_all(fg, surfaces, floor);
+                let twice = legible_on_all(once, surfaces, floor);
+                assert_eq!(twice, once, "fg={fg:?} floor={floor} was not a fixed point");
+            }
+        }
+    }
+}

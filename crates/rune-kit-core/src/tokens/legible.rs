@@ -114,30 +114,49 @@ pub fn legible_on_all(fg: Color, fills: &[Color], min: f32) -> Color {
     } else {
         (goal, false)
     };
-    let y = clamped_luminance(start);
     let open = windows_sorted(&lum, reach);
+    if !tight {
+        return step_once(start, &open, &resolved, false);
+    }
+    let mut cur = start;
+    let mut cur_contrast = min_contrast_opaque(cur, &resolved);
+    // Refine until `cur` enters `open` or stops gaining `f32` contrast so an unachievable floor
+    // lands on an exact fixed point on the first call (bounded by finite `f32` contrast values).
+    while !open.iter().any(|&(lo, hi)| (lo..=hi).contains(&clamped_luminance(cur))) {
+        let next = step_once(cur, &open, &resolved, true);
+        if next == cur {
+            break;
+        }
+        let next_contrast = min_contrast_opaque(next, &resolved);
+        if next_contrast > cur_contrast {
+            cur = next;
+            cur_contrast = next_contrast;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn step_once(cur: Color, open: &[(f64, f64)], resolved: &[Color], tight: bool) -> Color {
+    let y = clamped_luminance(cur);
     if open.iter().any(|&(lo, hi)| (lo..=hi).contains(&y)) {
-        return start;
+        return cur;
     }
     let darker = open.iter().map(|w| w.1).filter(|&hi| hi < y).reduce(f64::max);
     let lighter = open.iter().map(|w| w.0).filter(|&lo| lo > y).reduce(f64::min);
-    let darker = darker.map(|hi| toward(start, Color::BLACK, &resolved, tight, |c| clamped_luminance(c) <= hi));
-    let lighter = lighter.map(|lo| toward(start, Color::WHITE, &resolved, tight, |c| clamped_luminance(c) >= lo));
-    let best = match (darker, lighter) {
+    let darker = darker.map(|hi| toward(cur, Color::BLACK, resolved, tight, |c| clamped_luminance(c) <= hi));
+    let lighter = lighter.map(|lo| toward(cur, Color::WHITE, resolved, tight, |c| clamped_luminance(c) >= lo));
+    match (darker, lighter) {
         (Some(d), Some(l)) => {
-            if distance(start, d) <= distance(start, l) {
+            if distance(cur, d) <= distance(cur, l) {
                 d
             } else {
                 l
             }
         }
         (Some(c), None) | (None, Some(c)) => c,
-        (None, None) => start,
-    };
-    if tight && min_contrast_opaque(start, &resolved) >= min_contrast_opaque(best, &resolved) {
-        start
-    } else {
-        best
+        (None, None) => cur,
     }
 }
 

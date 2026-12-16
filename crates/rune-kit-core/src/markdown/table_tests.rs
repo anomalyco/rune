@@ -121,8 +121,9 @@ fn column_rules_place_height_width_invariance_and_rtl() {
             let rule = find_by_suffix(&rt_rtl, &format!("/{row}/c{j}/rule"));
             let cell_right = cell.rect[0] + cell.rect[2];
             let rule_right = rule.rect[0] + rule.rect[2];
+            // Position and width quantize independently on the 1/64 pt grid (up to 2 quanta at 1x).
             assert!(
-                (rule_right - cell_right).abs() < 0.01,
+                (rule_right - cell_right).abs() <= 1.0 / 32.0,
                 "RTL rule sits at cell right edge ({row}/c{j}): rule={:?} cell={:?}",
                 rule.rect,
                 cell.rect
