@@ -393,3 +393,373 @@ fn flex_auto_margins_wrap_reverse_column_reverse_and_rtl() {
     approx(st4.box_layout(a).x, 145.0);
     approx(st4.box_layout(a).y, 3.0);
 }
+
+#[test]
+fn auto_cross_nowrap_and_wrap_do_not_stretch_child_to_ancestor_available_space() {
+    // Auto-height Row (`NoWrap` and `Wrap`) must not pre-fill `known_dimensions.height` from
+    // ancestor `available_space.height` during `Horizontal` probes.
+    for wrap in [FlexWrap::NoWrap, FlexWrap::Wrap] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let cm = st.begin_children();
+        let (child, _) =
+            st.sync_node(2, 1, LayoutStyle::rune_base(FlexDirection::Row), Some(1), false, cm, false);
+        let rm = st.begin_children();
+        st.push_child(child);
+        let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+        rs.set_width(length(800.0));
+        rs.set_flex_wrap(wrap);
+        let (root, _) = st.sync_node(1, 0, rs, None, false, rm, false);
+        st.finish_flatten();
+
+        let mut horiz_probes = 0usize;
+        st.compute_layout(
+            root,
+            Size::new(AvailableSpace::Definite(800.0), AvailableSpace::Definite(600.0)),
+            |inp, ctx, s| {
+                if ctx == Some(1)
+                    && inp.run_mode == RunMode::ComputeSize
+                    && inp.axis == RequestedAxis::Horizontal
+                {
+                    assert_eq!(
+                        inp.known_dimensions.height, None,
+                        "auto-cross {wrap:?} must not pre-fill known height",
+                    );
+                    horiz_probes += 1;
+                }
+                compute_leaf_layout(inp, s, |_, _| Size::new(120.0, 20.0))
+            },
+        );
+        assert!(horiz_probes >= 1);
+        approx(st.box_layout(child).w, 120.0);
+        approx(st.box_layout(child).h, 20.0);
+        approx(st.box_layout(root).h, 20.0);
+    }
+
+    // Multi-line `Wrap` with a definite cross height also keeps `known_dimensions.height` unset
+    // on the `Horizontal` basis probe, and `MaxContent` auto-width exercises container-main sizing.
+    for (wrap, root_w, root_h, avail_w) in [
+        (FlexWrap::Wrap, length(800.0), length(600.0), AvailableSpace::Definite(800.0)),
+        (FlexWrap::NoWrap, auto(), auto(), AvailableSpace::MaxContent),
+    ] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let cm = st.begin_children();
+        let (child, _) =
+            st.sync_node(2, 1, LayoutStyle::rune_base(FlexDirection::Row), Some(1), false, cm, false);
+        let rm = st.begin_children();
+        st.push_child(child);
+        let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+        rs.set_width(root_w);
+        rs.set_height(root_h);
+        rs.set_flex_wrap(wrap);
+        let (root, _) = st.sync_node(1, 0, rs, None, false, rm, false);
+        st.finish_flatten();
+
+        let mut horiz_probes = 0usize;
+        st.compute_layout(root, Size::new(avail_w, AvailableSpace::Definite(600.0)), |inp, ctx, s| {
+            if ctx == Some(1)
+                && inp.run_mode == RunMode::ComputeSize
+                && inp.axis == RequestedAxis::Horizontal
+            {
+                assert_eq!(inp.known_dimensions.height, None);
+                horiz_probes += 1;
+            }
+            compute_leaf_layout(inp, s, |_, _| Size::new(120.0, 20.0))
+        });
+        assert!(horiz_probes >= 1);
+    }
+
+    // Auto-height `Row` inside a viewport `Column` under vertical resize `600 -> 620` triggers 0
+    // re-measures on children's `Horizontal` probes.
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let lm = st.begin_children();
+    let (leaf, _) =
+        st.sync_node(3, 2, LayoutStyle::rune_base(FlexDirection::Row), Some(1), false, lm, false);
+    let rm = st.begin_children();
+    st.push_child(leaf);
+    let mut row_s = LayoutStyle::rune_base(FlexDirection::Row);
+    row_s.set_width(length(800.0));
+    let (row, _) = st.sync_node(2, 1, row_s, None, false, rm, false);
+    let cm = st.begin_children();
+    st.push_child(row);
+    let mut col_s = LayoutStyle::rune_base(FlexDirection::Column);
+    col_s.set_width(length(800.0));
+    col_s.set_height(percent(1.0));
+    let (root, _) = st.sync_node(1, 0, col_s, None, false, cm, false);
+    st.finish_flatten();
+
+    let mut horiz_probes = 0usize;
+    let run = |st: &mut LayoutStore, h: f32, count: &mut usize| {
+        st.compute_layout(
+            root,
+            Size::new(AvailableSpace::Definite(800.0), AvailableSpace::Definite(h)),
+            |inp, ctx, s| {
+                if ctx == Some(2)
+                    && inp.run_mode == RunMode::ComputeSize
+                    && inp.axis == RequestedAxis::Horizontal
+                {
+                    assert_ne!(inp.known_dimensions.height, Some(h));
+                    *count += 1;
+                }
+                compute_leaf_layout(inp, s, |_, _| Size::new(120.0, 20.0))
+            },
+        );
+    };
+    run(&mut st, 600.0, &mut horiz_probes);
+    assert!(horiz_probes >= 1);
+    horiz_probes = 0;
+    run(&mut st, 620.0, &mut horiz_probes);
+    assert_eq!(horiz_probes, 0, "vertical resize 600 -> 620 must not re-measure Horizontal probes");
+    approx(st.box_layout(row).h, 20.0);
+    approx(st.box_layout(leaf).h, 20.0);
+}
+
+#[test]
+fn fast_col_auto_width_ignores_percent_min_max_and_matches_compute_size() {
+    let build = |force_fallback: bool| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mk = |mut s: LayoutStyle| {
+            if force_fallback {
+                s.set_order(1);
+            }
+            s
+        };
+        let m = st.begin_children();
+        let (a, _) = st.sync_node(2, 1, mk(fixed_style(200.0, 20.0)), None, false, m, false);
+        let m = st.begin_children();
+        let mut bs = fixed_style(50.0, 20.0);
+        bs.set_min_width(percent(1.5));
+        let (b, _) = st.sync_node(3, 2, mk(bs), None, false, m, false);
+        let m = st.begin_children();
+        let mut cs = fixed_style(80.0, 20.0);
+        cs.set_max_width(percent(0.1));
+        let (c, _) = st.sync_node(4, 3, mk(cs), None, false, m, false);
+        let m = st.begin_children();
+        let mut ds = LayoutStyle::rune_base(FlexDirection::Row);
+        ds.set_height(length(2.0));
+        ds.set_min_width(percent(2.0));
+        let (d, _) = st.sync_node(5, 4, mk(ds), None, false, m, false);
+        let rm = st.begin_children();
+        for id in [a, b, c, d] {
+            st.push_child(id);
+        }
+        let (col, _) =
+            st.sync_node(1, 0, LayoutStyle::rune_base(FlexDirection::Column), None, false, rm, false);
+        st.finish_flatten();
+        (st, col, [a, b, c, d])
+    };
+
+    let (mut fast, f_col, f_kids) = build(false);
+    let (mut slow, s_col, s_kids) = build(true);
+    fast.compute_layout(f_col, Size::MAX_CONTENT, def_leaf);
+    slow.compute_layout(s_col, Size::MAX_CONTENT, def_leaf);
+
+    assert_eq!(fast.box_layout(f_kids[0]).w.to_bits(), 200.0f32.to_bits());
+    assert_eq!(fast.box_layout(f_kids[1]).w.to_bits(), 50.0f32.to_bits());
+    assert_eq!(fast.box_layout(f_kids[2]).w.to_bits(), 80.0f32.to_bits());
+    assert_eq!(fast.box_layout(f_kids[3]).w.to_bits(), 200.0f32.to_bits());
+    assert_eq!(fast.box_layout(f_col).w.to_bits(), 200.0f32.to_bits());
+    assert!(fast.box_layout(f_col).bit_eq(&slow.box_layout(s_col)));
+    for (fk, sk) in f_kids.into_iter().zip(s_kids) {
+        assert!(fast.box_layout(fk).bit_eq(&slow.box_layout(sk)));
+    }
+    assert_eq!(fast.content_size(f_col), slow.content_size(s_col));
+    assert_eq!(fast.first_baseline(f_col).map(f32::to_bits), slow.first_baseline(s_col).map(f32::to_bits));
+
+    // Confirm `ComputeSize` probed by a shrink-wrapping parent matches `200.0`.
+    let mut wrap_st = LayoutStore::new();
+    wrap_st.begin_commit();
+    let m = wrap_st.begin_children();
+    let (a, _) = wrap_st.sync_node(3, 2, fixed_style(200.0, 20.0), None, false, m, false);
+    let m = wrap_st.begin_children();
+    let mut bs = fixed_style(50.0, 20.0);
+    bs.set_min_width(percent(1.5));
+    let (b, _) = wrap_st.sync_node(4, 3, bs, None, false, m, false);
+    let cm = wrap_st.begin_children();
+    wrap_st.push_child(a);
+    wrap_st.push_child(b);
+    let (col, _) =
+        wrap_st.sync_node(2, 1, LayoutStyle::rune_base(FlexDirection::Column), None, false, cm, false);
+    let rm = wrap_st.begin_children();
+    wrap_st.push_child(col);
+    let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+    rs.set_align_items(AlignItems::FLEX_START);
+    let (root, _) = wrap_st.sync_node(1, 0, rs, None, false, rm, false);
+    wrap_st.finish_flatten();
+    wrap_st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+    assert_eq!(wrap_st.box_layout(col).w.to_bits(), 200.0f32.to_bits());
+    assert_eq!(wrap_st.box_layout(root).w.to_bits(), 200.0f32.to_bits());
+}
+
+#[test]
+fn fast_row_and_col_handle_stretched_bordered_hidden_scrollbar_and_non_leaf_children() {
+    let build = |dir: FlexDirection, auto_cross: bool, force_fallback: bool| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let is_row = dir == FlexDirection::Row;
+        let mk = |mut s: LayoutStyle| {
+            if force_fallback {
+                s.set_order(1);
+            }
+            s
+        };
+
+        // dom_k = 0: leading Display::None container with a nested grandchild.
+        let hgm = st.begin_children();
+        let (hidden_gc, _) = st.sync_node(21, 21, fixed_style(50.0, 50.0), None, false, hgm, false);
+        let hm = st.begin_children();
+        st.push_child(hidden_gc);
+        let mut hs = fixed_style(999.0, 999.0);
+        hs.set_margin_x(99.0);
+        hs.set_hidden(true);
+        let (hidden, _) = st.sync_node(2, 2, hs, None, false, hm, false);
+
+        // dom_k = 1 (active_k = 0): unmeasured empty stretched divider.
+        let dm = st.begin_children();
+        let mut ds = LayoutStyle::rune_base(FlexDirection::Row);
+        ds.set_padding_all(1.0);
+        if is_row {
+            ds.set_width(length(2.0));
+            ds.set_margin_y(4.0);
+        } else {
+            ds.set_height(length(2.0));
+            ds.set_margin_x(4.0);
+        }
+        let (divider, _) = st.sync_node(3, 3, mk(ds), None, false, dm, false);
+
+        // dom_k = 2 (active_k = 1): 1px-bordered, margined, fixed-size static non-leaf container
+        // holding a measured leaf plus static- and edge-anchored `Position::Absolute` grandchildren.
+        let ilm = st.begin_children();
+        let (inner_leaf, _) =
+            st.sync_node(10, 10, fixed_style(20.0, 10.0), Some(10), false, ilm, false);
+        let asm = st.begin_children();
+        let mut abs_static_s = fixed_style(12.0, 8.0);
+        abs_static_s.set_position_absolute();
+        let (abs_static, _) = st.sync_node(11, 11, abs_static_s, None, false, asm, false);
+        let aam = st.begin_children();
+        let mut abs_anch_s = fixed_style(10.0, 10.0);
+        abs_anch_s.set_absolute_inset(Rect {
+            left: auto(),
+            right: length(5.0),
+            top: auto(),
+            bottom: length(7.0),
+        });
+        let (abs_anch, _) = st.sync_node(12, 12, abs_anch_s, None, false, aam, false);
+        let bm = st.begin_children();
+        for id in [inner_leaf, abs_static, abs_anch] {
+            st.push_child(id);
+        }
+        let mut bs = fixed_style(80.0, 40.0);
+        bs.set_position(Position::Static);
+        bs.set_border([1.0, 1.0, 1.0, 1.0]);
+        bs.set_padding_all(4.0);
+        bs.set_margin(Rect { left: length(3.0), right: length(5.0), top: length(2.0), bottom: length(6.0) });
+        bs.set_flex_basis(length(if is_row { 80.0 } else { 40.0 }));
+        let (box_child, _) = st.sync_node(4, 4, mk(bs), None, false, bm, false);
+
+        // dom_k = 3 (active_k = 2): scrollable leaf with `safe baseline` alignment.
+        let blm = st.begin_children();
+        let mut bls = fixed_style(60.0, 30.0);
+        bls.set_align_self(Some(AlignSelf::safe(AlignItemsKeyword::Baseline)));
+        bls.set_overflow(Overflow::Visible, Overflow::Scroll);
+        bls.set_scrollbar_width(12.0);
+        let (base_leaf, _) = st.sync_node(5, 5, mk(bls), Some(5), false, blm, false);
+
+        let rm = st.begin_children();
+        for id in [hidden, divider, box_child, base_leaf] {
+            st.push_child(id);
+        }
+        let mut rs = LayoutStyle::rune_base(dir);
+        rs.set_padding_all(6.0);
+        rs.set_border([2.0, 2.0, 2.0, 2.0]);
+        rs.set_gap(8.0, 10.0);
+        rs.set_overflow(Overflow::Scroll, Overflow::Scroll);
+        rs.set_scrollbar_width(12.0);
+        rs.set_justify_content(JustifyContent::SPACE_BETWEEN);
+        match (is_row, auto_cross) {
+            (true, false) => rs.set_size(Size::new(length(320.0), length(120.0))),
+            (true, true) => rs.set_width(length(320.0)),
+            (false, false) => rs.set_size(Size::new(length(200.0), length(240.0))),
+            (false, true) => rs.set_height(length(240.0)),
+        }
+        let (root, _) = st.sync_node(1, 0, rs, None, false, rm, false);
+        st.finish_flatten();
+        (st, root, [root, hidden, hidden_gc, divider, box_child, inner_leaf, abs_static, abs_anch, base_leaf])
+    };
+
+    for dir in [FlexDirection::Row, FlexDirection::Column] {
+        for auto_cross in [false, true] {
+            let (mut fast, f_root, f_ids) = build(dir, auto_cross, false);
+            let (mut slow, s_root, s_ids) = build(dir, auto_cross, true);
+            let run = |st: &mut LayoutStore, root: SlotId, inner_calls: &mut usize| {
+                st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+                    if ctx == Some(10) {
+                        *inner_calls += 1;
+                    }
+                    let mut out = compute_leaf_layout(inp, s, |_, _| Size::ZERO);
+                    if ctx == Some(5) {
+                        out.baselines.first = Some(17.0);
+                    }
+                    out
+                });
+            };
+            let mut fast_inner = 0usize;
+            let mut slow_inner = 0usize;
+            run(&mut fast, f_root, &mut fast_inner);
+            run(&mut slow, s_root, &mut slow_inner);
+            assert!(fast_inner >= 1);
+            assert!(fast.box_layout(f_ids[1]).bit_eq(&BoxLayout::ZERO));
+            assert!(fast.box_layout(f_ids[2]).bit_eq(&BoxLayout::ZERO));
+            assert!(!fast.has_cached_layout(f_ids[2]));
+            for (fid, sid) in f_ids.into_iter().zip(s_ids) {
+                assert!(fast.box_layout(fid).bit_eq(&slow.box_layout(sid)), "{dir:?} auto_cross={auto_cross}");
+            }
+            assert_eq!(fast.content_size(f_root).width.to_bits(), slow.content_size(s_root).width.to_bits());
+            assert_eq!(fast.content_size(f_root).height.to_bits(), slow.content_size(s_root).height.to_bits());
+            assert_eq!(fast.first_baseline(f_root).map(f32::to_bits), slow.first_baseline(s_root).map(f32::to_bits));
+            if dir == FlexDirection::Row {
+                assert_eq!(fast.first_baseline(f_root).unwrap().to_bits(), 25.0f32.to_bits());
+            } else {
+                assert_eq!(fast.first_baseline(f_root).unwrap().to_bits(), 10.0f32.to_bits());
+            }
+
+            // Warm-cache re-layout after clearing only `root`: child container hits `CompactCache`.
+            fast_inner = 0;
+            fast.clear_slot_cache(f_root);
+            run(&mut fast, f_root, &mut fast_inner);
+            assert_eq!(fast_inner, 0, "warm child container must hit CompactCache");
+            assert_eq!(fast.last_computed_nodes(), 1);
+            for (fid, sid) in f_ids.into_iter().zip(s_ids) {
+                assert!(fast.box_layout(fid).bit_eq(&slow.box_layout(sid)));
+            }
+        }
+    }
+
+    // Two `safe baseline` siblings must bail out of `fast_row` and align baselines identically.
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m = st.begin_children();
+    let mut s0 = fixed_style(40.0, 30.0);
+    s0.set_align_self(Some(AlignSelf::safe(AlignItemsKeyword::Baseline)));
+    let (a, _) = st.sync_node(2, 1, s0, Some(1), false, m, false);
+    let m = st.begin_children();
+    let mut s1 = fixed_style(40.0, 20.0);
+    s1.set_align_self(Some(AlignSelf::safe(AlignItemsKeyword::Baseline)));
+    let (b, _) = st.sync_node(3, 2, s1, Some(2), false, m, false);
+    let rm = st.begin_children();
+    st.push_child(a);
+    st.push_child(b);
+    let (root, _) = st.sync_node(1, 0, LayoutStyle::rune_base(FlexDirection::Row), None, false, rm, false);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+        let mut out = compute_leaf_layout(inp, s, |_, _| Size::ZERO);
+        out.baselines.first = match ctx { Some(1) => Some(24.0), Some(2) => Some(10.0), _ => None };
+        out
+    });
+    assert_eq!(st.box_layout(a).y.to_bits(), 0.0f32.to_bits());
+    assert_eq!(st.box_layout(b).y.to_bits(), 14.0f32.to_bits());
+    assert_eq!(st.first_baseline(root).unwrap().to_bits(), 24.0f32.to_bits());
+}

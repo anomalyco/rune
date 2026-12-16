@@ -1,38 +1,73 @@
-//! Single-pass unwrapping vertical leaf-column fast path (with `whole_rows` rounding).
+//! Resumable zero-scratch unwrapping vertical flex-column fast path (with `whole_rows` rounding).
 
-use crate::geom::{AvailableSpace, Line, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
+use crate::geom::{Line, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
 use crate::scratch::{
     apply_alignment_fallback, compute_alignment_offset, compute_scrollable_overflow_contribution,
     resolve_self_alignment_safety, sum_axis_gaps,
 };
-use crate::solver::LayoutSolver;
-use crate::solver::aspect::{ContainerCtx, round_dim, round_lpa};
+use crate::solver::aspect::ContainerCtx;
+use crate::solver::root::clear_hidden_subtree;
+use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
 use crate::types::{
-    AlignContentKeyword, AlignItemsKeyword, Baselines, BoxSizing, Contain, Direction, Display,
-    FlexWrap, Layout, LayoutInput, LayoutOutput, OofPositioningArea, RequestedAxis, RunMode,
-    SizingMode,
+    AlignContentKeyword, AlignItems, AlignItemsKeyword, BoxGenerationMode, BoxSizing, Direction,
+    FlexWrap, JustifyContent, Layout, LayoutInput, LayoutOutput, OofCandidates, Overflow,
+    RequestedAxis, RunMode, SizingMode,
 };
 
+use super::fast_row::{finish_fast_output, resolve_fast_child};
 use super::resolve_normal_alignment;
 
-/// Attempts a zero-scratch, single-pass layout for a simple `Column` + `NoWrap` container whose
-/// children are all fixed-length (or stretched cross-width), non-growing, non-shrinking, inline leaves.
-pub(super) fn try_compute_fast_col(
+#[derive(Debug, Clone)]
+pub(super) struct FastColResumeState {
+    child_start: u32,
+    count: u32,
+    dom_cursor: u32,
+    active_cursor: u32,
+    active_count: u32,
+    waiting: bool,
+    whole_rows: bool,
+    is_scroll: bool,
+    outer_w: f32,
+    outer_h: f32,
+    eff_inner_w: f32,
+    eff_inner_h: f32,
+    inner_w: Option<f32>,
+    main_pct: Option<f32>,
+    free_main: f32,
+    gap: f32,
+    cursor_y: f32,
+    inset: Rect<f32>,
+    border: Rect<f32>,
+    scrollbar_gutter: Point<f32>,
+    align_items: AlignItems,
+    jmode: AlignContentKeyword,
+    overflow_rect: Rect<f32>,
+    first_baseline: Option<f32>,
+    oof_candidates: OofCandidates,
+}
+
+/// Attempts a zero-scratch, resumable layout for a `Column` + `NoWrap` container whose visible
+/// children are all fixed-length (or eligible stretched cross-width), non-growing, non-shrinking,
+/// and non-OOF, yielding onto `work_stack` only when an uncached non-leaf child runs.
+pub(super) fn try_enter_fast_col(
     solver: &mut LayoutSolver<'_, '_>,
     node: SlotId,
     inputs: LayoutInput,
     _ctx: ContainerCtx,
     whole_rows: bool,
-) -> Option<LayoutOutput> {
+) -> Option<(Option<FastColResumeState>, StepOutcome)> {
     let idx = node.0 as usize;
     let st = &solver.store.styles[idx];
     if st.flex_wrap() != FlexWrap::NoWrap
         || st.direction() != Direction::Ltr
         || st.box_sizing() != BoxSizing::BorderBox
         || st.aspect_ratio().is_some()
-        || st.scrollbar_width() != 0.0
     {
+        return None;
+    }
+    let sw = st.scrollbar_width();
+    if !sw.is_finite() {
         return None;
     }
     let m = solver.store.meta[idx];
@@ -43,156 +78,234 @@ pub(super) fn try_compute_fast_col(
     }
     let pad = st.padding().resolve_or_zero(inputs.parent_size.width);
     let border = st.border().resolve_or_zero(inputs.parent_size.width);
-    let inset = pad + border;
+    let pb_sum = (pad + border).sum_axes();
+    let ov = st.overflow();
+    let scrollbar_gutter = ov.transpose().map(|o| if o == Overflow::Scroll { sw } else { 0.0 });
+    let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
+    let inset = Rect {
+        left: pad.left + border.left,
+        right: pad.right + border.right + scrollbar_gutter.x,
+        top: pad.top + border.top,
+        bottom: pad.bottom + border.bottom + scrollbar_gutter.y,
+    };
     let inset_sum = inset.sum_axes();
     let known = inputs.known_dimensions;
+    if known.width.is_some_and(|w| w < inset_sum.width)
+        || known.height.is_some_and(|h| h < inset_sum.height)
+    {
+        return None;
+    }
     let inner_w = known.width.map(|w| (w - inset_sum.width).max(0.0));
     let inner_h = known.height.map(|h| (h - inset_sum.height).max(0.0));
+    let main_pct = inner_h.filter(|_| inputs.known_dimensions_are_definite.height);
     if st.gap().height.into_raw().is_percent() && inner_h.is_none() {
         return None;
     }
     let gap = st.gap().height.resolve_or_zero(inner_h);
     let align_items = resolve_normal_alignment(st.align_items());
     let justify = match st.justify_content().keyword() {
-        AlignContentKeyword::Normal => crate::types::JustifyContent::FLEX_START,
+        AlignContentKeyword::Normal => JustifyContent::FLEX_START,
         _ => st.justify_content(),
     };
     let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
     let max_sz = st.max_size().maybe_resolve(inputs.parent_size);
-    let ov = st.overflow();
-    let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
 
-    let mut total_h = sum_axis_gaps(gap, count);
+    let mut total_h = 0.0f32;
     let mut max_w = inner_w.unwrap_or(0.0);
+    let mut active_count = 0usize;
     for k in 0..count {
         let cs_idx = solver.store.curr_children[c_start + k] as usize;
         let cs = &solver.store.styles[cs_idx];
-        if cs.display() == Display::None
-            || cs.position().is_out_of_flow()
-            || cs.box_sizing() != BoxSizing::BorderBox
-            || cs.aspect_ratio().is_some()
-            || cs.order() != 0
-            || cs.flex_grow() != 0.0
-            || cs.flex_shrink() != 0.0
-            || !cs.flex_basis().is_auto()
-            || !cs.is_inline_only()
-        {
-            return None;
+        if cs.box_generation_mode() == BoxGenerationMode::None {
+            continue;
         }
-        if inputs.run_mode == RunMode::PerformLayout && solver.store.meta[cs_idx].child_len() != 0 {
-            return None;
-        }
-        let sz = cs.size();
-        let h_dim = if whole_rows { round_dim(sz.height) } else { sz.height };
-        let h: f32 = h_dim.maybe_resolve(inner_h.filter(|_| inputs.known_dimensions_are_definite.height))?;
-        let aself = resolve_normal_alignment(cs.align_self().unwrap_or(align_items))
-            .resolve_self_relative(Direction::Ltr, Direction::Ltr, true);
-        let w = match sz.width.maybe_resolve(inner_w) {
-            Some(w) => w,
-            None if sz.width.is_auto() && aself.keyword == AlignItemsKeyword::Stretch => inner_w?,
-            None => return None,
-        };
-        let cpad = cs.padding().resolve_or_zero(inner_w);
-        let cpb = cpad.sum_axes();
-        let cmin_h = if whole_rows { round_lpa(cs.min_size().height) } else { cs.min_size().height };
-        let cmax_h = if whole_rows { round_lpa(cs.max_size().height) } else { cs.max_size().height };
-        let cw = w.maybe_clamp(cs.min_size().width.maybe_resolve(inner_w), cs.max_size().width.maybe_resolve(inner_w)).max(cpb.width);
-        let ch = h.maybe_clamp(cmin_h.maybe_resolve(inner_h), cmax_h.maybe_resolve(inner_h)).max(cpb.height);
-        total_h += ch;
+        let fc = resolve_fast_child(
+            cs,
+            solver.store.meta[cs_idx],
+            inner_w,
+            main_pct,
+            inner_w,
+            inner_w,
+            align_items,
+            true,
+            whole_rows,
+        )?;
+        total_h += fc.main + fc.margin.vertical_axis_sum();
         if inner_w.is_none() {
-            max_w = max_w.max(cw);
+            max_w = max_w.max(fc.cross + fc.margin.horizontal_axis_sum());
         }
+        active_count += 1;
     }
+    total_h += sum_axis_gaps(gap, active_count);
 
-    let outer_w = known.width.unwrap_or(max_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(inset_sum.width);
-    let outer_h = known.height.unwrap_or(total_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(inset_sum.height);
+    let outer_w = known
+        .width
+        .unwrap_or(max_w + inset_sum.width)
+        .maybe_clamp(min_sz.width, max_sz.width)
+        .max(pb_sum.width);
+    let outer_h = match known.height {
+        Some(h) => h,
+        None => {
+            (total_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(pb_sum.height)
+        }
+    };
+    if outer_w < inset_sum.width {
+        return None;
+    }
     if inputs.run_mode == RunMode::ComputeSize {
-        return Some(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }));
+        return Some((
+            None,
+            StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h })),
+        ));
     }
 
     let eff_inner_w = (outer_w - inset_sum.width).max(0.0);
     let eff_inner_h = (outer_h - inset_sum.height).max(0.0);
     let free_main = eff_inner_h - total_h;
-    let jmode = apply_alignment_fallback(free_main, count, justify);
-    let mut y = inset.top;
-    let mut overflow_rect = Rect::ZERO;
-    let mut first_baseline = None;
+    let mut state = FastColResumeState {
+        child_start: m.child_start,
+        count: count as u32,
+        dom_cursor: 0,
+        active_cursor: 0,
+        active_count: active_count as u32,
+        waiting: false,
+        whole_rows,
+        is_scroll,
+        outer_w,
+        outer_h,
+        eff_inner_w,
+        eff_inner_h,
+        inner_w,
+        main_pct,
+        free_main,
+        gap,
+        cursor_y: inset.top,
+        inset,
+        border,
+        scrollbar_gutter,
+        align_items,
+        jmode: apply_alignment_fallback(free_main, active_count, justify),
+        overflow_rect: Rect::ZERO,
+        first_baseline: None,
+        oof_candidates: OofCandidates::NONE,
+    };
+    match step_fast_col(solver, &mut state, None) {
+        done @ StepOutcome::Done(_) => Some((None, done)),
+        push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+    }
+}
 
-    for k in 0..count {
-        let child = SlotId(solver.store.curr_children[c_start + k]);
+pub(super) fn step_fast_col(
+    solver: &mut LayoutSolver<'_, '_>,
+    s: &mut FastColResumeState,
+    mut child_out: Option<LayoutOutput>,
+) -> StepOutcome {
+    let active_total = s.active_count as usize;
+    while s.dom_cursor < s.count {
+        let dom_k = s.dom_cursor;
+        let child = SlotId(solver.store.curr_children[(s.child_start + dom_k) as usize]);
         let cs_idx = child.0 as usize;
-        let (cw, ch, cpad, aself, cov) = {
-            let cs = &solver.store.styles[cs_idx];
-            let sz = cs.size();
-            let h_dim = if whole_rows { round_dim(sz.height) } else { sz.height };
-            let cpad = cs.padding().resolve_or_zero(inner_w);
-            let cpb = cpad.sum_axes();
-            let cmin_h = if whole_rows { round_lpa(cs.min_size().height) } else { cs.min_size().height };
-            let cmax_h = if whole_rows { round_lpa(cs.max_size().height) } else { cs.max_size().height };
-            let w = sz.width.maybe_resolve(Some(eff_inner_w)).unwrap_or(eff_inner_w)
-                .maybe_clamp(cs.min_size().width.maybe_resolve(Some(eff_inner_w)), cs.max_size().width.maybe_resolve(Some(eff_inner_w)))
-                .max(cpb.width);
-            let h = h_dim.maybe_resolve(inner_h).unwrap_or(0.0)
-                .maybe_clamp(cmin_h.maybe_resolve(inner_h), cmax_h.maybe_resolve(inner_h))
-                .max(cpb.height);
-            (w, h, cpad, resolve_normal_alignment(cs.align_self().unwrap_or(align_items)).resolve_self_relative(Direction::Ltr, Direction::Ltr, true), cs.overflow())
-        };
-        let off_m = compute_alignment_offset(free_main, count, gap, jmode, false, k == 0);
-        let free_c = eff_inner_w - cw;
-        let off_c = match resolve_self_alignment_safety(aself, free_c < 0.0) {
+        if solver.store.styles[cs_idx].box_generation_mode() == BoxGenerationMode::None {
+            solver.store.set_box_layout(cs_idx, &Layout::with_order(dom_k));
+            clear_hidden_subtree(solver.store, child);
+            s.dom_cursor += 1;
+            continue;
+        }
+        let fc = resolve_fast_child(
+            &solver.store.styles[cs_idx],
+            solver.store.meta[cs_idx],
+            s.inner_w,
+            s.main_pct,
+            s.inner_w,
+            Some(s.eff_inner_w),
+            s.align_items,
+            true,
+            s.whole_rows,
+        )
+        .expect("validated fast col child");
+        let active_k = s.active_cursor;
+        let off_m =
+            compute_alignment_offset(s.free_main, active_total, s.gap, s.jmode, false, active_k == 0);
+        let free_c = s.eff_inner_w - (fc.cross + fc.margin.horizontal_axis_sum());
+        let off_c = match resolve_self_alignment_safety(fc.aself, free_c < 0.0) {
             AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
             AlignItemsKeyword::Center => free_c * 0.5,
             _ => 0.0,
         };
-        let cx = inset.left + off_c;
-        let cy = y + off_m;
-        let inp = LayoutInput {
-            run_mode: RunMode::PerformLayout,
-            sizing_mode: SizingMode::ContentSize,
-            axis: RequestedAxis::Both,
-            known_dimensions: Size { width: Some(cw), height: Some(ch) },
-            known_dimensions_are_definite: Size { width: true, height: true },
-            parent_size: Size { width: Some(eff_inner_w), height: Some(eff_inner_h) },
-            available_space: Size { width: AvailableSpace::Definite(outer_w), height: AvailableSpace::Definite(outer_h) },
-            vertical_margins_are_collapsible: Line::FALSE,
+        let cx = s.inset.left + off_c + fc.margin.left;
+        let cy = s.cursor_y + off_m + fc.margin.top;
+        let mut lo = if s.waiting {
+            s.waiting = false;
+            child_out.take().expect("fast col child output")
+        } else {
+            let inp = LayoutInput {
+                run_mode: RunMode::PerformLayout,
+                sizing_mode: SizingMode::ContentSize,
+                axis: RequestedAxis::Both,
+                known_dimensions: Size { width: Some(fc.cross), height: Some(fc.main) },
+                known_dimensions_are_definite: Size { width: true, height: true },
+                parent_size: Size { width: s.inner_w, height: Some(s.eff_inner_h) },
+                available_space: (Size { width: s.outer_w, height: s.outer_h } - fc.margin.sum_axes())
+                    .map(|v| v.max(0.0).into()),
+                vertical_margins_are_collapsible: Line::FALSE,
+            };
+            if let Some(out) = solver.try_eval_immediate(child, inp, s.whole_rows) {
+                out
+            } else {
+                s.waiting = true;
+                return StepOutcome::PushChild {
+                    slot: child,
+                    input: inp,
+                    round_for_parent: s.whole_rows,
+                };
+            }
         };
-        let lo = solver.try_eval_immediate(child, inp, whole_rows).unwrap_or_else(|| LayoutOutput::from_outer_size(Size { width: cw, height: ch }));
-        let final_h = lo.size.height;
-        if k == 0 {
-            first_baseline = Some(cy + lo.baselines.first.unwrap_or(final_h));
+        let size = lo.size;
+        if active_k == 0 {
+            s.first_baseline = Some(cy + lo.baselines.first.unwrap_or(size.height));
         }
         solver.store.set_box_layout(
             cs_idx,
             &Layout {
-                order: k as u32,
+                order: dom_k,
                 location: Point { x: cx, y: cy },
-                size: Size { width: cw, height: final_h },
+                size,
                 scrollable_overflow_rect: lo.scrollable_overflow_rect,
-                scrollbar_size: Size::ZERO,
-                border: Rect::ZERO,
-                padding: cpad,
-                margin: Rect::ZERO,
+                scrollbar_size: Size {
+                    width: if fc.overflow.y == Overflow::Scroll { fc.scrollbar_width } else { 0.0 },
+                    height: if fc.overflow.x == Overflow::Scroll { fc.scrollbar_width } else { 0.0 },
+                },
+                border: fc.border,
+                padding: fc.padding,
+                margin: fc.margin,
             },
         );
-        overflow_rect = overflow_rect.union(compute_scrollable_overflow_contribution(
-            Point { x: cx - border.left, y: cy - border.top },
-            Size { width: cw, height: final_h },
+        let mut cands = lo.oof_candidates.take();
+        if !cands.is_empty() {
+            cands.translate(Point { x: cx, y: cy });
+            s.oof_candidates.append(&mut cands);
+        }
+        s.overflow_rect = s.overflow_rect.union(compute_scrollable_overflow_contribution(
+            Point { x: cx - s.border.left, y: cy - s.border.top },
+            size,
             lo.scrollable_overflow_rect,
-            cov,
-            Contain::NONE,
-            is_scroll,
+            fc.overflow,
+            fc.contain,
+            s.is_scroll,
         ));
-        y = cy + final_h;
+        s.cursor_y += off_m + fc.margin.vertical_axis_sum() + size.height;
+        s.dom_cursor += 1;
+        s.active_cursor += 1;
     }
-    if is_scroll {
-        overflow_rect.right += pad.right;
-        overflow_rect.bottom += pad.bottom;
-    }
-    let size = Size { width: outer_w, height: outer_h };
-    let mut out = LayoutOutput::from_sizes_and_baselines(size, overflow_rect, Baselines::from_first(first_baseline));
-    out.oof_positioning_area = Some(OofPositioningArea {
-        size: size - border.sum_axes(),
-        offset: Point { x: border.left, y: border.top },
-    });
-    Some(out)
+    finish_fast_output(
+        s.outer_w,
+        s.outer_h,
+        s.is_scroll,
+        s.inset,
+        s.border,
+        s.scrollbar_gutter,
+        s.overflow_rect,
+        s.first_baseline,
+        core::mem::take(&mut s.oof_candidates),
+    )
 }

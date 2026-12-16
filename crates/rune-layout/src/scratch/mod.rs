@@ -11,7 +11,7 @@ use crate::geom::{AbstractAxis, Line, Point, Rect, Size};
 use crate::length::{CompactLength, Dimension, GridPlacement, LengthPercentage, LengthPercentageAuto};
 use crate::solver::SolveFrame;
 use crate::types::{
-    AlignSelf, BoxSizing, Contain, FlexDirection, NodeId, OofCandidate, OofCandidates, Overflow, Position,
+    AlignItemsKeyword, AlignSelf, BoxSizing, Contain, FlexDirection, NodeId, OofCandidate, OofCandidates, Overflow, Position,
 };
 
 /// Callback receiving total retained heap bytes across a [`crate::LayoutStore`]'s scratch arenas.
@@ -71,7 +71,7 @@ impl FlexItem {
 
     #[inline(always)]
     pub(crate) fn participates_in_baseline_alignment(&self, dir: FlexDirection) -> bool {
-        self.align_self == AlignSelf::BASELINE
+        self.align_self.keyword == AlignItemsKeyword::Baseline
             && !self.margin_is_auto.cross_start(dir)
             && !self.margin_is_auto.cross_end(dir)
     }
