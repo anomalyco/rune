@@ -125,3 +125,64 @@ fn can_place_in_default_block_rejects_oversized_zero_and_4mib_msaa_alignment() {
     assert!(!can_place_in_default_block(256 * 1024, msaa_align));
     assert!(!can_place_in_default_block(PLACED_MAX_RESOURCE_SIZE, msaa_align));
 }
+
+#[test]
+fn view_transition_and_srv_planes_respect_aspect_and_bounds() {
+    use super::clear::{srv_plane_slice, view_transition_planes};
+    use crate::types::{TextureAspect as Ta, TextureFormat as Tf};
+
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let cs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let srv = cs | ps;
+    let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST;
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let dr = D3D12_RESOURCE_STATE_DEPTH_READ;
+    let check = |tf, vf, aspect, def, cnt, st, expected: &[u32]| {
+        let (planes, len) = view_transition_planes(tf, vf, aspect, def, cnt, st);
+        assert_eq!(&planes[..len], expected, "tf={tf:?} vf={vf:?} aspect={aspect:?} st={st:?}");
+    };
+
+    for fmt in [Tf::Depth24PlusStencil8, Tf::Depth32FloatStencil8] {
+        assert_eq!(srv_plane_slice(fmt, fmt, Ta::StencilOnly, 0, 2), 1);
+        assert_eq!(srv_plane_slice(fmt, Tf::Stencil8, Ta::All, 0, 2), 1);
+        assert_eq!(srv_plane_slice(fmt, fmt, Ta::DepthOnly, 0, 2), 0);
+        assert_eq!(srv_plane_slice(fmt, fmt, Ta::All, 0, 2), 0);
+
+        for st in [srv, ps, cs, copy_src, copy_dst, dw, dr, dr | ps] {
+            check(fmt, fmt, Ta::StencilOnly, 0, 2, st, &[1]);
+            check(fmt, fmt, Ta::DepthOnly, 0, 2, st, &[0]);
+        }
+        for st in [srv, ps, cs] {
+            check(fmt, fmt, Ta::All, 0, 2, st, &[0]);
+            check(fmt, Tf::Stencil8, Ta::All, 0, 2, st, &[1]);
+        }
+        for st in [dw, dr, dr | ps, copy_src, copy_dst, common] {
+            check(fmt, fmt, Ta::All, 0, 2, st, &[0, 1]);
+        }
+    }
+
+    assert_eq!(srv_plane_slice(Tf::Stencil8, Tf::Stencil8, Ta::All, 0, 2), 1);
+    check(Tf::Stencil8, Tf::Stencil8, Ta::All, 0, 2, srv, &[1]);
+    check(Tf::Stencil8, Tf::Stencil8, Ta::StencilOnly, 0, 2, srv, &[1]);
+    check(Tf::Stencil8, Tf::Stencil8, Ta::All, 0, 2, dw, &[0, 1]);
+
+    // Single-plane textures must never index plane 1 even for StencilOnly/Plane1 aspects.
+    for fmt in [Tf::Depth16Unorm, Tf::Depth24Plus, Tf::Depth32Float, Tf::Rgba8Unorm] {
+        for aspect in [Ta::All, Ta::DepthOnly, Ta::StencilOnly, Ta::Plane0, Ta::Plane1] {
+            assert_eq!(srv_plane_slice(fmt, fmt, aspect, 0, 1), 0);
+            check(fmt, fmt, aspect, 0, 1, srv, &[0]);
+            check(fmt, fmt, aspect, 0, 1, dw, &[0]);
+        }
+    }
+
+    // Multi-plane color textures preserve default_plane and in-bounds plane aspects.
+    for fmt in [Tf::NV12, Tf::P010] {
+        check(fmt, fmt, Ta::All, 0, 2, srv, &[0]);
+        check(fmt, fmt, Ta::All, 1, 2, srv, &[1]);
+        check(fmt, fmt, Ta::Plane0, 1, 2, srv, &[0]);
+        check(fmt, fmt, Ta::Plane1, 0, 2, srv, &[1]);
+        check(fmt, fmt, Ta::Plane2, 0, 2, srv, &[0]);
+    }
+}

@@ -12,7 +12,7 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
-use crate::dx12::command::{build_dsv_desc, build_rtv_desc, d3d12_plane_count, lazy_init_plane_count};
+use crate::dx12::command::{build_dsv_desc, build_rtv_desc, d3d12_plane_count, lazy_init_plane_count, srv_plane_slice};
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
 use crate::dx12::readback::{ActiveMapLeases, BufferMapState};
 use crate::dx12::sync::Dx12SyncState;
@@ -565,6 +565,7 @@ impl Dx12Texture {
 
         let srv = if self.usage.contains(types::TextureUsages::TEXTURE_BINDING) {
             let h = self.heaps.cbv_cpu.alloc(&self.device)?;
+            let srv_plane = srv_plane_slice(self.format, format, desc.aspect, self.plane_slice, self.plane_count());
             let mut srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: map_texture_format_srv(format, desc.aspect),
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -587,7 +588,7 @@ impl Dx12Texture {
                     srv_desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
                         MostDetailedMip: base_mip,
                         MipLevels: mip_count,
-                        PlaneSlice: desc.aspect.to_plane().unwrap_or(self.plane_slice),
+                        PlaneSlice: srv_plane,
                         ResourceMinLODClamp: 0.0,
                     };
                 }
@@ -598,7 +599,7 @@ impl Dx12Texture {
                         MipLevels: mip_count,
                         FirstArraySlice: base_layer,
                         ArraySize: layer_count,
-                        PlaneSlice: desc.aspect.to_plane().unwrap_or(self.plane_slice),
+                        PlaneSlice: srv_plane,
                         ResourceMinLODClamp: 0.0,
                     };
                 }
@@ -661,6 +662,7 @@ impl Dx12Texture {
             mip_count,
             base_layer,
             layer_count,
+            aspect: desc.aspect,
             inner: Arc::new(Dx12TextureViewInner { rtv, dsv, srv, uav, heaps: Arc::clone(&self.heaps) }),
         })
     }
@@ -701,6 +703,7 @@ impl Dx12Texture {
             mip_count: 1,
             base_layer: layer,
             layer_count: 1,
+            aspect: types::TextureAspect::All,
             inner: Arc::new(Dx12TextureViewInner { rtv, dsv, srv: None, uav: None, heaps: Arc::clone(&self.heaps) }),
         }))
     }
@@ -736,6 +739,7 @@ pub struct Dx12TextureView {
     pub mip_count: u32,
     pub base_layer: u32,
     pub layer_count: u32,
+    pub aspect: types::TextureAspect,
     inner: Arc<Dx12TextureViewInner>,
 }
 

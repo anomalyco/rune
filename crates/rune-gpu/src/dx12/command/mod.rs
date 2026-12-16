@@ -16,7 +16,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use clear::{build_dsv_desc, build_rtv_desc, d3d12_plane_count};
+pub(crate) use clear::{build_dsv_desc, build_rtv_desc, d3d12_plane_count, srv_plane_slice};
 pub(crate) use init::{
     LazyInitShadow, RecordedLazyInit, build_lazy_init_preamble,
     ensure_subresource_initialized_direct, lazy_init_plane_count,
@@ -301,27 +301,22 @@ impl Dx12CommandEncoder {
         }
     }
 
-    /// Records transitions for a texture view's `(mip, layer)` subresource range (both depth and
-    /// stencil planes when transitioning a 2-plane depth-stencil texture to `DEPTH_WRITE`/`READ`).
+    /// Records transitions for a texture view's `(mip, layer)` subresource range across the D3D12
+    /// plane(s) selected by its aspect and target state.
     pub fn queue_texture_view(
         &mut self,
         view: &Dx12TextureView,
         target: D3D12_RESOURCE_STATES,
     ) {
         let tex = &view.texture;
-        let all_ds_planes = tex.plane_count() > 1
-            && (tex.format.has_depth_aspect() || tex.format.has_stencil_aspect())
-            && (target.contains(D3D12_RESOURCE_STATE_DEPTH_WRITE)
-                || target.contains(D3D12_RESOURCE_STATE_DEPTH_READ));
+        let (planes, len) = clear::view_transition_planes(
+            tex.format, view.format, view.aspect, tex.plane_slice, tex.plane_count(), target,
+        );
         let mips = clear::view_mip_range(view);
         for layer in clear::view_layer_range(view) {
             for mip in mips.clone() {
-                if all_ds_planes {
-                    for plane in 0..tex.plane_count() {
-                        self.queue_texture_subresource(tex, tex.calc_subresource_plane(mip, layer, plane), target);
-                    }
-                } else {
-                    self.queue_texture_subresource(tex, tex.calc_subresource(mip, layer), target);
+                for &plane in &planes[..len] {
+                    self.queue_texture_subresource(tex, tex.calc_subresource_plane(mip, layer, plane), target);
                 }
             }
         }

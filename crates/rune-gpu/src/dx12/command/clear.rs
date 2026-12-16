@@ -21,6 +21,57 @@ pub(crate) const fn d3d12_plane_count(format: types::TextureFormat) -> u32 {
     }
 }
 
+/// D3D12 `PlaneSlice` for an SRV of `view_format` and `aspect` on a texture with `tex_format`,
+/// `default_plane`, and `plane_count`, falling back to `default_plane` when out of range.
+#[inline]
+pub(crate) fn srv_plane_slice(
+    tex_format: types::TextureFormat,
+    view_format: types::TextureFormat,
+    aspect: types::TextureAspect,
+    default_plane: u32,
+    plane_count: u32,
+) -> u32 {
+    let plane = match aspect {
+        types::TextureAspect::StencilOnly if tex_format.has_stencil_aspect() => 1,
+        types::TextureAspect::DepthOnly if tex_format.has_depth_aspect() => 0,
+        _ if view_format == types::TextureFormat::Stencil8 && tex_format.has_stencil_aspect() => 1,
+        _ => aspect.to_plane().unwrap_or(default_plane),
+    };
+    if plane < plane_count { plane } else { default_plane }
+}
+
+/// Distinct D3D12 plane indices targeted when transitioning a `Dx12TextureView` to `target`.
+///
+/// On multi-plane depth-stencil textures (`plane_count > 1`), pure shader-resource transitions
+/// select the exact single plane matching the view's SRV (`srv_plane_slice`), `StencilOnly`
+/// selects plane `1`, `DepthOnly` selects plane `0`, and `All` selects both planes `[0, 1]`.
+/// Single-plane textures (`plane_count == 1`) stay on `default_plane`.
+#[inline]
+pub(super) fn view_transition_planes(
+    tex_format: types::TextureFormat,
+    view_format: types::TextureFormat,
+    aspect: types::TextureAspect,
+    default_plane: u32,
+    plane_count: u32,
+    target: D3D12_RESOURCE_STATES,
+) -> ([u32; 2], usize) {
+    let clamp = |a: types::TextureAspect| a.to_plane().filter(|&p| p < plane_count).unwrap_or(default_plane);
+    if (tex_format.has_depth_aspect() || tex_format.has_stencil_aspect()) && plane_count > 1 {
+        let srv_mask = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0;
+        if target.0 != 0 && (target.0 & !srv_mask) == 0 {
+            return ([srv_plane_slice(tex_format, view_format, aspect, default_plane, plane_count), 0], 1);
+        }
+        return match aspect {
+            types::TextureAspect::StencilOnly => ([1, 0], 1),
+            types::TextureAspect::DepthOnly => ([0, 0], 1),
+            types::TextureAspect::All => ([0, 1], 2),
+            other => ([clamp(other), 0], 1),
+        };
+    }
+    ([clamp(aspect), 0], 1)
+}
+
 /// Distinct D3D12 plane indices (`0` = depth, `1` = stencil on 2-plane formats) targeted by `flags`.
 #[inline]
 pub(super) const fn dsv_clear_planes(

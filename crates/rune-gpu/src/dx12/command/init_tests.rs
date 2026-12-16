@@ -11,7 +11,8 @@ use crate::dx12::{
 use crate::lazy_init::SubresourceRange;
 use crate::win_com::d3d12::{
     D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
 };
 use crate::types::{
     BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, DeviceDescriptor, Extent3d,
@@ -882,6 +883,33 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
     assert_eq!(ds.committed_subresource_state(0), D3D12_RESOURCE_STATE_COMMON);
     assert_eq!(s8.committed_subresource_state(0), D3D12_RESOURCE_STATE_DEPTH_WRITE);
     assert_eq!(s8.committed_subresource_state(1), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    let (dw, srv) = (D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    let ds_s = mk_tex(8, 8, 2, 2, 1, Tf::Depth24PlusStencil8, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
+    let (ds_d, ds_p) = (ds_s.calc_subresource_plane(1, 1, 0), ds_s.calc_subresource_plane(1, 1, 1));
+    let mk_v = |t: &Dx12Texture, aspect, m, l| t.create_view(&TextureViewDescriptor {
+        aspect, base_mip_level: m, mip_level_count: Some(1), base_array_layer: l, array_layer_count: Some(1), ..Default::default()
+    }).expect("view");
+    let (all_v, st_v, dp_v) = (mk_v(&ds_s, TextureAspect::All, 1, 1), mk_v(&ds_s, TextureAspect::StencilOnly, 1, 1), mk_v(&ds_s, TextureAspect::DepthOnly, 1, 1));
+    assert_eq!((st_v.aspect, dp_v.aspect), (TextureAspect::StencilOnly, TextureAspect::DepthOnly));
+    let mut e = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    e.queue_texture_view(&all_v, dw);
+    e.queue_texture_view(&st_v, srv);
+    assert_eq!(e.pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_p, dw, srv)]);
+    queue.submit([e.finish().expect("finish")]).expect("submit");
+    assert_eq!((ds_s.committed_subresource_state(ds_d), ds_s.committed_subresource_state(ds_p)), (dw, srv));
+    let mut e = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    e.queue_texture_view(&all_v, dw);
+    e.queue_texture_view(&dp_v, srv);
+    assert_eq!(e.pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_d, dw, srv)]);
+    queue.submit([e.finish().expect("finish")]).expect("submit");
+    assert_eq!((ds_s.committed_subresource_state(ds_d), ds_s.committed_subresource_state(ds_p)), (srv, dw));
+    let s8_s = mk_tex(8, 8, 1, 1, 1, Tf::Stencil8, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
+    let s8_sv = mk_v(&s8_s, TextureAspect::All, 0, 0);
+    let mut e = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    e.queue_texture_view(&s8_sv, dw);
+    e.queue_texture_view(&s8_sv, srv);
+    queue.submit([e.finish().expect("finish")]).expect("submit");
+    assert_eq!((s8_s.committed_subresource_state(0), s8_s.committed_subresource_state(1)), (dw, srv));
 
     // 2. Failed begin_render_pass never marks earlier unexecuted attachments initialized.
     const W: u32 = 256;
