@@ -9,8 +9,12 @@ use std::fmt::Write as _;
 
 use super::ast::*;
 use super::check::{Type, ValidatedModule};
+mod bindings;
 mod helpers;
 mod matrix;
+#[cfg(test)]
+mod binding_tests;
+use bindings::{Reachability, collect_reachability};
 use helpers::*;
 use matrix::*;
 use super::{WgslError, WgslStage};
@@ -59,6 +63,7 @@ pub fn emit_hlsl(module: &ValidatedModule, opts: &HlslOptions) -> Result<HlslOut
 pub(super) struct HlslWriter<'a> {
     pub(super) module: &'a ValidatedModule,
     opts: &'a HlslOptions,
+    reachable: Reachability,
     pub(super) out: String,
     pub(super) struct_names: HashSet<String>,
     pub(super) io_struct_kinds: HashMap<String, IoKind>,
@@ -105,19 +110,21 @@ impl<'a> HlslWriter<'a> {
                 io_struct_kinds.insert(sn.clone(), kind);
             }
         }
+        let reachable = collect_reachability(module, opts.entry_point.as_deref());
         let mut buffer_structs = HashSet::new();
         let mut raw_storage = HashMap::new();
         for g in module.globals() {
             if matches!(g.space, AddressSpace::Uniform | AddressSpace::Immediate) {
                 collect_hlsl_buffer_structs(&g.ty, module, &mut buffer_structs);
             }
-            if g.space == AddressSpace::Storage {
+            if g.space == AddressSpace::Storage && reachable.includes_global(&g.name) {
                 raw_storage.insert(g.name.clone(), g.ty.clone());
             }
         }
         Self {
             module,
             opts,
+            reachable,
             out: String::with_capacity(4096),
             struct_names,
             io_struct_kinds,
@@ -202,7 +209,7 @@ impl<'a> HlslWriter<'a> {
 
         // Functions (helpers then entry points)
         for f in &self.module.ast.functions {
-            if entry_stage(&f.attrs).is_none() {
+            if entry_stage(&f.attrs).is_none() && self.reachable.includes_fn(&f.name) {
                 self.write_function(f, None);
             }
         }
@@ -215,136 +222,6 @@ impl<'a> HlslWriter<'a> {
             }
         }
         Ok(())
-    }
-
-    fn write_globals(&mut self) {
-        let mut cbv = (0u32, 0u32);
-        let mut srv = (0u32, 0u32);
-        let mut uav = (0u32, 0u32);
-        let mut smp_reg = 0u32;
-
-        let has_imm = self
-            .module
-            .globals()
-            .iter()
-            .any(|g| g.space == AddressSpace::Immediate);
-        if has_imm {
-            let (sp, reg) = self.opts.immediates_register.unwrap_or(cbv);
-            for g in self.module.globals() {
-                if g.space == AddressSpace::Immediate {
-                    emit_cbuffer_global(&mut self.out, "_Imm", &g.name, &g.ty, reg, sp);
-                }
-            }
-            cbv.0 += 1;
-            cbv.1 += 1;
-        }
-
-        let use_heap = !self.opts.sampler_index_buffers.is_empty();
-        if use_heap {
-            self.out.push_str("SamplerState _SamplerHeap[2048] : register(s0, space0);\n");
-            for (&group, &(sp, reg)) in &self.opts.sampler_index_buffers {
-                writeln!(
-                    self.out,
-                    "StructuredBuffer<uint> _SamplerIdx_{group} : register(t{reg}, space{sp});"
-                )
-                .ok();
-            }
-        }
-
-        let mut per_group_sampler: HashMap<u32, u32> = HashMap::new();
-        for g in self.module.globals() {
-            if g.space == AddressSpace::Immediate {
-                continue;
-            }
-            if g.space == AddressSpace::Private {
-                let ty = hlsl_type_from_resolved(&g.ty);
-                writeln!(self.out, "static {ty} {};", g.name).ok();
-                continue;
-            }
-            if g.space == AddressSpace::Workgroup {
-                let ty = hlsl_type_from_resolved(&g.ty);
-                writeln!(self.out, "groupshared {ty} {};", g.name).ok();
-                continue;
-            }
-            let key = (g.group.unwrap_or(0), g.binding.unwrap_or(0));
-            let explicit = self.opts.resource_map.get(&key).copied();
-            match &g.ty {
-                Type::Sampler | Type::SamplerComparison => {
-                    if use_heap {
-                        let idx = per_group_sampler.entry(key.0).or_insert(0);
-                        writeln!(self.out, "#define {} _SamplerHeap[_SamplerIdx_{}[{}]]", g.name, key.0, *idx).ok();
-                        *idx += 1;
-                    } else {
-                        let (sp, reg) = explicit.unwrap_or((key.0, smp_reg));
-                        smp_reg += 1;
-                        let st = if g.ty == Type::SamplerComparison {
-                            "SamplerComparisonState"
-                        } else {
-                            "SamplerState"
-                        };
-                        writeln!(self.out, "{st} {} : register(s{reg}, space{sp});", g.name).ok();
-                    }
-                }
-                Type::Texture2d(s) => {
-                    let (sp, reg) = explicit.unwrap_or_else(|| { let c = srv; srv.1 += 1; c });
-                    writeln!(
-                        self.out,
-                        "Texture2D<{}4> {} : register(t{reg}, space{sp});",
-                        hlsl_scalar(*s),
-                        g.name
-                    )
-                    .ok();
-                }
-                Type::Texture3d(s) => {
-                    let (sp, reg) = explicit.unwrap_or_else(|| { let c = srv; srv.1 += 1; c });
-                    writeln!(
-                        self.out,
-                        "Texture3D<{}4> {} : register(t{reg}, space{sp});",
-                        hlsl_scalar(*s),
-                        g.name
-                    )
-                    .ok();
-                }
-                Type::TextureStorage2d { .. } => {
-                    let (sp, reg) = explicit.unwrap_or_else(|| { let c = uav; uav.1 += 1; c });
-                    writeln!(
-                        self.out,
-                        "RWTexture2D<float4> {} : register(u{reg}, space{sp});",
-                        g.name
-                    )
-                    .ok();
-                }
-                _ if g.space == AddressSpace::Uniform => {
-                    let (sp, reg) = explicit.unwrap_or_else(|| { let c = cbv; cbv.1 += 1; c });
-                    emit_cbuffer_global(&mut self.out, "_U", &g.name, &g.ty, reg, sp);
-                }
-                _ if g.space == AddressSpace::Storage => {
-                    // Matches DX12 raw buffer views (`D3D12_BUFFER_{SRV,UAV}_FLAG_RAW`).
-                    // Unannotated `var<storage>` defaults to read-only in WGSL.
-                    if g.access != Some(AccessMode::ReadWrite) {
-                        let (sp, reg) = explicit.unwrap_or_else(|| { let c = srv; srv.1 += 1; c });
-                        writeln!(
-                            self.out,
-                            "ByteAddressBuffer {} : register(t{reg}, space{sp});",
-                            hlsl_ident(&g.name)
-                        )
-                        .ok();
-                    } else {
-                        let (sp, reg) = explicit.unwrap_or_else(|| { let c = uav; uav.1 += 1; c });
-                        writeln!(
-                            self.out,
-                            "RWByteAddressBuffer {} : register(u{reg}, space{sp});",
-                            hlsl_ident(&g.name)
-                        )
-                        .ok();
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !self.module.globals().is_empty() {
-            self.out.push('\n');
-        }
     }
 
     fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) {

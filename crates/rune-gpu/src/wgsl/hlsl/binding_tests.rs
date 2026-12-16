@@ -1,0 +1,445 @@
+//! Regression tests for HLSL entry-point reachability pruning, sampler-heap ordinal preservation,
+//! and collision-free fallback register allocation (`#8197`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+
+use super::emit_hlsl;
+use crate::wgsl::ast::{Expr, Stmt};
+use crate::wgsl::tests::verify_hlsl_with_fxc;
+use crate::wgsl::{HlslOptions, Span, WgslStage, compile_to_hlsl, parse_and_validate};
+
+fn assert_no_duplicate_registers(hlsl: &str) {
+    let mut seen: HashSet<(char, u32, u32)> = HashSet::new();
+    let has_heap = hlsl.contains("_SamplerHeap[2048] : register(s0, space0);");
+    for line in hlsl.lines() {
+        let mut rest = line;
+        while let Some(idx) = rest.find("register(") {
+            rest = &rest[idx + "register(".len()..];
+            let Some(end) = rest.find(')') else { break };
+            let spec = &rest[..end];
+            rest = &rest[end + 1..];
+            let Some((reg_part, space_part)) = spec.split_once(',') else { continue };
+            let reg_part = reg_part.trim();
+            let space_part = space_part.trim().strip_prefix("space").unwrap_or("");
+            let mut chars = reg_part.chars();
+            let Some(kind) = chars.next() else { continue };
+            let Ok(reg) = chars.as_str().parse::<u32>() else { continue };
+            let Ok(space) = space_part.parse::<u32>() else { continue };
+            assert!(
+                seen.insert((kind, reg, space)),
+                "duplicate HLSL register({reg_part}, space{space}) in:\n{hlsl}"
+            );
+            if has_heap && kind == 's' && space == 0 && !line.contains("_SamplerHeap[2048]") {
+                assert!(
+                    reg >= 4096,
+                    "non-heap sampler register(s{reg}, space0) overlaps _SamplerHeap in:\n{hlsl}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_8197_multi_entry_prunes_unused_global_and_helper() {
+    let src = r#"
+@group(0) @binding(0) var tex_a: texture_2d<f32>;
+@group(1) @binding(0) var tex_b: texture_2d<f32>;
+
+fn sample_paged(coord: vec2<i32>) -> vec4<f32> {
+    return textureLoad(tex_b, coord, 0);
+}
+
+@fragment
+fn fs_direct(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(tex_a, vec2<i32>(pos.xy), 0);
+}
+
+@fragment
+fn fs_paged(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(pos.xy);
+    return textureLoad(tex_a, coord, 0) * sample_paged(coord);
+}
+"#;
+    let mut direct_opts =
+        HlslOptions { entry_point: Some("fs_direct".to_owned()), ..Default::default() };
+    direct_opts.resource_map.insert((0, 0), (0, 0));
+    let direct = compile_to_hlsl(src, &direct_opts).expect("compile fs_direct");
+    assert_eq!(direct.entry_points, vec![("fs_direct".to_owned(), WgslStage::Fragment, "ps_5_1")]);
+    assert!(
+        direct.source.contains("Texture2D<float4> tex_a : register(t0, space0);"),
+        "HLSL:\n{}",
+        direct.source
+    );
+    assert!(!direct.source.contains("tex_b"), "HLSL:\n{}", direct.source);
+    assert!(!direct.source.contains("sample_paged"), "HLSL:\n{}", direct.source);
+    assert!(!direct.source.contains("fs_paged"), "HLSL:\n{}", direct.source);
+    assert_no_duplicate_registers(&direct.source);
+    verify_hlsl_with_fxc("issue_8197_fs_direct", &direct.source, &direct.entry_points);
+
+    // Compiling fs_paged with the same group-0-only map keeps sample_paged and allocates tex_b
+    // past the already-claimed t0 slot.
+    let mut paged_opts =
+        HlslOptions { entry_point: Some("fs_paged".to_owned()), ..Default::default() };
+    paged_opts.resource_map.insert((0, 0), (0, 0));
+    let paged = compile_to_hlsl(src, &paged_opts).expect("compile fs_paged");
+    assert!(
+        paged.source.contains("Texture2D<float4> tex_a : register(t0, space0);"),
+        "HLSL:\n{}",
+        paged.source
+    );
+    assert!(
+        paged.source.contains("Texture2D<float4> tex_b : register(t1, space0);"),
+        "HLSL:\n{}",
+        paged.source
+    );
+    assert!(paged.source.contains("sample_paged"), "HLSL:\n{}", paged.source);
+    assert_no_duplicate_registers(&paged.source);
+    verify_hlsl_with_fxc("issue_8197_fs_paged", &paged.source, &paged.entry_points);
+}
+
+#[test]
+fn partial_resource_map_avoids_collisions_across_all_register_classes() {
+    let src = r#"
+struct BoxVec { v: vec4<f32> }
+
+@group(0) @binding(0) var<uniform> u_mapped: BoxVec;
+@group(0) @binding(1) var tex_mapped: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> ro_mapped: array<f32>;
+@group(0) @binding(3) var s_heap: sampler;
+@group(0) @binding(4) var<storage, read_write> rw_mapped: array<f32>;
+
+@group(1) @binding(0) var<uniform> u_unmapped: BoxVec;
+@group(1) @binding(1) var tex_unmapped: texture_2d<f32>;
+@group(1) @binding(2) var<storage, read> ro_unmapped: array<f32>;
+@group(1) @binding(3) var<storage, read_write> rw_unmapped: array<f32>;
+@group(1) @binding(4) var img_unmapped: texture_storage_2d<rgba8unorm, write>;
+@group(1) @binding(5) var s_unmapped: sampler;
+
+@compute @workgroup_size(1)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let uv = vec2<f32>(0.5, 0.5);
+    let a = textureSampleLevel(tex_mapped, s_heap, uv, 0.0);
+    let b = textureSampleLevel(tex_unmapped, s_unmapped, uv, 0.0);
+    let s = ro_mapped[0u] + ro_unmapped[0u];
+    let c = a + b + u_mapped.v + u_unmapped.v + vec4<f32>(s, s, s, s);
+    rw_mapped[0u] = c.x;
+    rw_unmapped[0u] = c.y;
+    textureStore(img_unmapped, vec2<i32>(id.xy), c);
+}
+"#;
+    let mut opts = HlslOptions::default();
+    opts.resource_map.insert((0, 0), (0, 0));
+    opts.resource_map.insert((0, 1), (0, 0));
+    opts.resource_map.insert((0, 2), (0, 2));
+    opts.resource_map.insert((0, 4), (0, 0));
+    opts.sampler_index_buffers.insert(0, (0, 1));
+
+    let hlsl = compile_to_hlsl(src, &opts).expect("compile partial resource_map");
+    for expected in [
+        "cbuffer _U_u_mapped : register(b0, space0)",
+        "cbuffer _U_u_unmapped : register(b1, space0)",
+        "StructuredBuffer<uint> _SamplerIdx_0 : register(t1, space0);",
+        "Texture2D<float4> tex_mapped : register(t0, space0);",
+        "ByteAddressBuffer ro_mapped : register(t2, space0);",
+        "Texture2D<float4> tex_unmapped : register(t3, space0);",
+        "ByteAddressBuffer ro_unmapped : register(t4, space0);",
+        "RWByteAddressBuffer rw_mapped : register(u0, space0);",
+        "RWByteAddressBuffer rw_unmapped : register(u1, space0);",
+        "RWTexture2D<float4> img_unmapped : register(u2, space0);",
+        "#define s_heap _SamplerHeap[_SamplerIdx_0[0]]",
+        "SamplerState s_unmapped : register(s0, space1);",
+    ] {
+        assert!(hlsl.source.contains(expected), "missing `{expected}` in:\n{}", hlsl.source);
+    }
+    assert!(!hlsl.source.contains("_SamplerIdx_1"), "HLSL:\n{}", hlsl.source);
+    assert_no_duplicate_registers(&hlsl.source);
+    verify_hlsl_with_fxc("partial_resource_map_all_classes", &hlsl.source, &hlsl.entry_points);
+}
+
+#[test]
+fn sampler_ordinal_preserved_and_space0_fallback_skips_heap() {
+    let ordinal_src = r#"
+@group(0) @binding(0) var s0: sampler;
+@group(0) @binding(1) var s1: sampler;
+@group(0) @binding(2) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_other() -> @location(0) vec4<f32> {
+    return textureSample(tex, s0, vec2<f32>(0.5, 0.5));
+}
+
+@fragment
+fn fs_keep() -> @location(0) vec4<f32> {
+    return textureSample(tex, s1, vec2<f32>(0.5, 0.5));
+}
+"#;
+    let mut ord_opts =
+        HlslOptions { entry_point: Some("fs_keep".to_owned()), ..Default::default() };
+    ord_opts.resource_map.insert((0, 2), (0, 0));
+    ord_opts.sampler_index_buffers.insert(0, (0, 1));
+    let ord = compile_to_hlsl(ordinal_src, &ord_opts).expect("compile fs_keep");
+    assert!(!ord.source.contains("#define s0"), "HLSL:\n{}", ord.source);
+    assert!(
+        ord.source.contains("#define s1 _SamplerHeap[_SamplerIdx_0[1]]"),
+        "HLSL:\n{}",
+        ord.source
+    );
+    assert_no_duplicate_registers(&ord.source);
+    verify_hlsl_with_fxc("sampler_ordinal_preserved", &ord.source, &ord.entry_points);
+
+    let heap_skip_src = r#"
+@group(0) @binding(0) var s_direct: sampler;
+@group(1) @binding(0) var s_heap: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(0.5, 0.5);
+    return textureSample(tex, s_direct, uv) + textureSample(tex, s_heap, uv);
+}
+"#;
+    let mut skip_opts =
+        HlslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    skip_opts.resource_map.insert((0, 1), (0, 0));
+    skip_opts.sampler_index_buffers.insert(1, (0, 1));
+    let skip = compile_to_hlsl(heap_skip_src, &skip_opts).expect("compile space0 sampler skip");
+    assert!(
+        skip.source.contains("SamplerState s_direct : register(s4096, space0);"),
+        "HLSL:\n{}",
+        skip.source
+    );
+    assert!(!skip.source.contains("_SamplerIdx_0"), "HLSL:\n{}", skip.source);
+    assert!(
+        skip.source.contains("#define s_heap _SamplerHeap[_SamplerIdx_1[0]]"),
+        "HLSL:\n{}",
+        skip.source
+    );
+    assert_no_duplicate_registers(&skip.source);
+    verify_hlsl_with_fxc("space0_sampler_skips_heap", &skip.source, &skip.entry_points);
+
+    let cmp_src = r#"
+@group(0) @binding(0) var s_cmp: sampler_comparison;
+@group(1) @binding(0) var s_heap: sampler;
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }
+"#;
+    let mut cmp_opts = HlslOptions::default();
+    cmp_opts.sampler_index_buffers.insert(1, (0, 1));
+    cmp_opts.resource_map.insert((9, 9), (0, 4096));
+    let cmp = compile_to_hlsl(cmp_src, &cmp_opts).expect("compile comparison sampler fallback");
+    assert!(
+        cmp.source.contains("SamplerComparisonState s_cmp : register(s4097, space0);"),
+        "HLSL:\n{}",
+        cmp.source
+    );
+    assert!(!cmp.source.contains("_SamplerIdx_0"), "HLSL:\n{}", cmp.source);
+    assert_no_duplicate_registers(&cmp.source);
+}
+
+#[test]
+fn shadowed_locals_do_not_pull_in_unrelated_globals() {
+    let src = r#"
+struct BoxVec { v: vec4<f32> }
+
+@group(0) @binding(0) var<uniform> g_used: BoxVec;
+@group(1) @binding(0) var<uniform> g_param: BoxVec;
+@group(1) @binding(1) var<uniform> g_let: BoxVec;
+@group(1) @binding(2) var<uniform> g_for: BoxVec;
+@group(1) @binding(3) var<uniform> g_block: BoxVec;
+
+fn use_param(g_param: vec4<f32>) -> vec4<f32> {
+    return g_param;
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let g_let = use_param(g_used.v);
+    var acc = 0.0;
+    for (var g_for = 0u; g_for < 2u; g_for++) {
+        acc += f32(g_for);
+    }
+    {
+        let g_block = 2.0;
+        acc += g_block;
+    }
+    return g_let + vec4<f32>(acc, 0.0, 0.0, 0.0);
+}
+"#;
+    let opts = HlslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    let hlsl = compile_to_hlsl(src, &opts).expect("compile shadowed locals");
+    assert!(hlsl.source.contains("cbuffer _U_g_used"), "HLSL:\n{}", hlsl.source);
+    for omitted in ["cbuffer _U_g_param", "cbuffer _U_g_let", "cbuffer _U_g_for", "cbuffer _U_g_block"]
+    {
+        assert!(!hlsl.source.contains(omitted), "unexpected `{omitted}` in:\n{}", hlsl.source);
+    }
+    verify_hlsl_with_fxc("shadowed_locals", &hlsl.source, &hlsl.entry_points);
+
+    // Initializer runs before inserting the new local, and inner block shadows pop on exit.
+    let init_src = r#"
+struct BoxVec { v: vec4<f32> }
+@group(0) @binding(0) var<uniform> g_init: BoxVec;
+@group(0) @binding(1) var<uniform> g_after: BoxVec;
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let g_init = g_init.v;
+    {
+        let g_after = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        _ = g_after;
+    }
+    return g_init + g_after.v;
+}
+"#;
+    let init_hlsl = compile_to_hlsl(init_src, &opts).expect("compile shadow init/exit");
+    assert!(init_hlsl.source.contains("cbuffer _U_g_init"), "HLSL:\n{}", init_hlsl.source);
+    assert!(init_hlsl.source.contains("cbuffer _U_g_after"), "HLSL:\n{}", init_hlsl.source);
+}
+
+#[test]
+fn immediates_and_unmatched_resource_map_reserve_registers() {
+    let imm_src = r#"
+struct BoxVec { v: vec4<f32> }
+var<immediate> imm: BoxVec;
+@group(0) @binding(0) var<uniform> u0: BoxVec;
+@group(1) @binding(0) var<uniform> u_extra: BoxVec;
+
+@fragment
+fn fs_imm() -> @location(0) vec4<f32> {
+    return imm.v + u0.v + u_extra.v;
+}
+
+@fragment
+fn fs_no_imm() -> @location(0) vec4<f32> {
+    return u0.v;
+}
+"#;
+    let mut with_imm =
+        HlslOptions { entry_point: Some("fs_imm".to_owned()), ..Default::default() };
+    with_imm.resource_map.insert((0, 0), (1, 1));
+    let out_imm = compile_to_hlsl(imm_src, &with_imm).expect("compile fs_imm");
+    assert!(out_imm.source.contains("cbuffer _Imm_imm : register(b0, space0)"));
+    assert!(out_imm.source.contains("cbuffer _U_u0 : register(b1, space1)"));
+    assert!(out_imm.source.contains("cbuffer _U_u_extra : register(b2, space1)"));
+    assert_no_duplicate_registers(&out_imm.source);
+    verify_hlsl_with_fxc("immediates_advance_cbv", &out_imm.source, &out_imm.entry_points);
+
+    let without_imm = HlslOptions {
+        entry_point: Some("fs_no_imm".to_owned()),
+        immediates_register: Some((0, 0)),
+        ..Default::default()
+    };
+    let out_no_imm = compile_to_hlsl(imm_src, &without_imm).expect("compile fs_no_imm");
+    assert!(!out_no_imm.source.contains("_Imm_imm"), "HLSL:\n{}", out_no_imm.source);
+    assert!(
+        out_no_imm.source.contains("cbuffer _U_u0 : register(b1, space0)"),
+        "HLSL:\n{}",
+        out_no_imm.source
+    );
+    verify_hlsl_with_fxc("immediates_pruned_still_reserves", &out_no_imm.source, &out_no_imm.entry_points);
+
+    let unmatched_src = r#"
+struct BoxVec { v: vec4<f32> }
+@group(0) @binding(0) var<uniform> u0: BoxVec;
+@group(0) @binding(1) var t0: texture_2d<f32>;
+@group(0) @binding(2) var s0: sampler;
+@group(0) @binding(3) var<storage, read_write> rw0: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let c = textureSampleLevel(t0, s0, vec2<f32>(0.5, 0.5), 0.0) + u0.v;
+    rw0[0u] = c.x;
+}
+"#;
+    let mut unmatched_opts = HlslOptions::default();
+    unmatched_opts.resource_map.insert((7, 7), (0, 0));
+    let unmatched = compile_to_hlsl(unmatched_src, &unmatched_opts).expect("compile unmatched");
+    for expected in [
+        "cbuffer _U_u0 : register(b1, space0)",
+        "Texture2D<float4> t0 : register(t1, space0);",
+        "SamplerState s0 : register(s1, space0);",
+        "RWByteAddressBuffer rw0 : register(u1, space0);",
+    ] {
+        assert!(unmatched.source.contains(expected), "missing `{expected}` in:\n{}", unmatched.source);
+    }
+    assert_no_duplicate_registers(&unmatched.source);
+    verify_hlsl_with_fxc("unmatched_resource_map", &unmatched.source, &unmatched.entry_points);
+}
+
+#[test]
+fn unknown_entry_cyclic_ast_and_mat_cx2_preservation() {
+    let src = r#"
+@group(0) @binding(0) var tex_used: texture_2d<f32>;
+@group(1) @binding(0) var tex_dead: texture_2d<f32>;
+fn cycle_a() -> vec4<f32> { return textureLoad(tex_used, vec2<i32>(0, 0), 0); }
+fn cycle_b() -> vec4<f32> { return cycle_a(); }
+fn dead_fn() -> vec4<f32> { return textureLoad(tex_dead, vec2<i32>(0, 0), 0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return cycle_b(); }
+"#;
+    for missing in ["does_not_exist", "cycle_a"] {
+        let opts = HlslOptions { entry_point: Some(missing.to_owned()), ..Default::default() };
+        let out = compile_to_hlsl(src, &opts).expect("unknown entry point should not panic");
+        assert!(out.entry_points.is_empty());
+        assert!(!out.source.contains("tex_used"));
+        assert!(!out.source.contains("cycle_a"));
+        assert!(!out.source.contains("fs_main"));
+    }
+
+    let mut module = parse_and_validate(src).expect("validate cycle fixture");
+    if let Some(decl) = module.ast.functions.iter_mut().find(|f| f.name == "cycle_a") {
+        decl.body.insert(
+            0,
+            Stmt::PhonyAssign {
+                rhs: Expr::Call {
+                    callee: "cycle_b".to_owned(),
+                    template_args: Vec::new(),
+                    args: Vec::new(),
+                },
+                span: Span::default(),
+            },
+        );
+    }
+    let mut cyc_opts =
+        HlslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    cyc_opts.resource_map.insert((0, 0), (0, 0));
+    let cyc = emit_hlsl(&module, &cyc_opts).expect("emit cyclic AST");
+    assert!(cyc.source.contains("Texture2D<float4> tex_used : register(t0, space0);"));
+    assert!(!cyc.source.contains("tex_dead"));
+    assert!(!cyc.source.contains("dead_fn"));
+
+    let mat_src = r#"
+@group(0) @binding(0) var<uniform> u_mapped: vec4<f32>;
+@group(1) @binding(0) var<uniform> u_mat: mat3x2<f32>;
+@group(1) @binding(1) var<storage, read_write> dead_mats: mat4x4<f32>;
+var<private> dead_priv: f32;
+
+@fragment
+fn fs_mat() -> @location(0) vec4<f32> {
+    let p = u_mat * vec3<f32>(1.0, 2.0, 3.0);
+    return vec4<f32>(p, u_mapped.x, 1.0);
+}
+
+@compute @workgroup_size(1)
+fn cs_dead() {
+    dead_priv = 1.0;
+    dead_mats[0u] = vec4<f32>(dead_priv, 0.0, 0.0, 0.0);
+}
+"#;
+    let mut mat_opts =
+        HlslOptions { entry_point: Some("fs_mat".to_owned()), ..Default::default() };
+    mat_opts.resource_map.insert((0, 0), (0, 0));
+    let mat = compile_to_hlsl(mat_src, &mat_opts).expect("compile mat3x2 uniform");
+    assert!(mat.source.contains("cbuffer _U_u_mapped : register(b0, space0)"));
+    assert!(
+        mat.source.contains(
+            "cbuffer _U_u_mat : register(b1, space0) { float2 _rune_g_u_mat_col0; float2 _rune_g_u_mat_col1; float2 _rune_g_u_mat_col2; };"
+        ),
+        "HLSL:\n{}",
+        mat.source
+    );
+    assert!(!mat.source.contains("dead_mats"), "HLSL:\n{}", mat.source);
+    assert!(!mat.source.contains("dead_priv"), "HLSL:\n{}", mat.source);
+    assert!(!mat.source.contains("_rune_store_mat4x4"), "HLSL:\n{}", mat.source);
+    assert_no_duplicate_registers(&mat.source);
+    verify_hlsl_with_fxc("mat_cx2_and_pruned_storage", &mat.source, &mat.entry_points);
+}
