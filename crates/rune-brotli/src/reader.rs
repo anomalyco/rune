@@ -9,6 +9,8 @@ use crate::error::{BrotliError, DEFAULT_MAX_COMPRESSED_BYTES, DEFAULT_MAX_OUTPUT
 
 const DEFAULT_CHUNK_SIZE: usize = 4_096;
 const MAX_STACK_CHUNK_SIZE: usize = 8_192;
+const OVERREAD_ERROR_MSG: &str = "underlying reader returned more bytes than requested";
+const FAILED_IO_ERROR_MSG: &str = "Brotli input reader failed with invalid data";
 
 #[derive(Debug)]
 enum State {
@@ -16,6 +18,7 @@ enum State {
     ReadingOutput { out: Vec<u8>, pos: usize },
     Done,
     Failed(BrotliError),
+    FailedIo(io::ErrorKind),
 }
 
 enum ReadOutcome {
@@ -40,8 +43,10 @@ enum ReadOutcome {
 /// # Error and allocation handling
 ///
 /// - [`io::ErrorKind::Interrupted`] is retried automatically.
-/// - Other reader errors (such as [`io::ErrorKind::WouldBlock`]) are returned immediately while
-///   preserving all buffered compressed bytes so the caller can retry [`Read::read`].
+/// - Transient reader errors (such as [`io::ErrorKind::WouldBlock`]) are returned immediately
+///   while preserving all buffered compressed bytes so the caller can retry [`Read::read`].
+///   Non-transient [`io::ErrorKind::InvalidData`] errors (including an underlying reader reporting
+///   more bytes than the requested buffer length) enter a terminal failed state.
 /// - Compressed buffer capacity is reserved with `Vec::try_reserve_exact` **before** calling
 ///   [`Read::read`]; if reservation, either size limit, or decoding fails, the adapter enters a
 ///   terminal failed state so subsequent calls keep returning that error without silently skipping
@@ -139,11 +144,17 @@ fn read_all_bounded<R: Read>(
         buffer_size.min(tmp.len())
     };
     loop {
-        let remaining = max_compressed_bytes - compressed.len();
+        let remaining = max_compressed_bytes.saturating_sub(compressed.len());
         if remaining == 0 {
             let mut probe = [0u8; 1];
             match reader.read(&mut probe) {
                 Ok(0) => return ReadOutcome::Eof,
+                Ok(n) if n > probe.len() => {
+                    return ReadOutcome::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        OVERREAD_ERROR_MSG,
+                    ));
+                }
                 Ok(_) => {
                     return ReadOutcome::Failed(BrotliError::InputLimitExceeded {
                         limit: max_compressed_bytes,
@@ -164,6 +175,12 @@ fn read_all_bounded<R: Read>(
         }
         match reader.read(&mut tmp[..want]) {
             Ok(0) => return ReadOutcome::Eof,
+            Ok(n) if n > want => {
+                return ReadOutcome::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    OVERREAD_ERROR_MSG,
+                ));
+            }
             Ok(n) => compressed.extend_from_slice(&tmp[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return ReadOutcome::Io(e),
@@ -190,7 +207,12 @@ impl<R: Read> Read for Decompressor<R> {
                             self.state = State::Failed(err);
                             return Err(err.into());
                         }
-                        ReadOutcome::Io(err) => return Err(err),
+                        ReadOutcome::Io(err) => {
+                            if err.kind() == io::ErrorKind::InvalidData {
+                                self.state = State::FailedIo(err.kind());
+                            }
+                            return Err(err);
+                        }
                     }
                     let State::ReadingInput { compressed } =
                         mem::replace(&mut self.state, State::Done)
@@ -221,6 +243,7 @@ impl<R: Read> Read for Decompressor<R> {
                 }
                 State::Done => return Ok(0),
                 State::Failed(err) => return Err((*err).into()),
+                State::FailedIo(kind) => return Err(io::Error::new(*kind, FAILED_IO_ERROR_MSG)),
             }
         }
     }

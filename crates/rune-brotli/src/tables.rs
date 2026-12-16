@@ -9,7 +9,6 @@ pub(crate) const MAX_ALLOWED_DISTANCE: u64 = 0x7FFF_FFFC;
 pub(crate) const NUM_BLOCK_LENGTH_CODES: usize = 26;
 pub(crate) const NUM_LITERAL_CODES: usize = 256;
 pub(crate) const NUM_INSERT_AND_COPY_CODES: usize = 704;
-pub(crate) const MAX_META_BLOCK_LEN: u32 = 1 << 24;
 
 /// Initial distance ring buffer `[16, 15, 11, 4]` where `4` is the most recent distance
 /// (RFC 7932 section 4).

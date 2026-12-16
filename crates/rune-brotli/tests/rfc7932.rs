@@ -410,3 +410,81 @@ fn decompressor_handles_interrupted_would_block_and_input_limits() {
     let mut endless = rune_brotli::Decompressor::with_limit(io::repeat(0), 4_096, 1_024);
     assert_eq!(endless.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
+
+#[test]
+fn rejects_trailing_bytes_while_decompress_into_reports_prefix_len() {
+    for (stream, expected) in [
+        (b"\x06".as_slice(), b"".as_slice()),
+        (HELLO_WORLD, b"Hello, world!".as_slice()),
+        (METADATA_THEN_EMPTY, b"".as_slice()),
+    ] {
+        for suffix in [b"\x00".as_slice(), b"\xDE\xAD".as_slice()] {
+            let mut input = Vec::with_capacity(stream.len() + suffix.len());
+            input.extend_from_slice(stream);
+            input.extend_from_slice(suffix);
+            assert_eq!(decompress(&input), Err(BrotliError::InvalidPadding));
+            assert_eq!(decompress_limit(&input, 64), Err(BrotliError::InvalidPadding));
+            let mut out = b"pre:".to_vec();
+            assert_eq!(decompress_into(&input, &mut out, 64), Ok(stream.len()));
+            let mut want = b"pre:".to_vec();
+            want.extend_from_slice(expected);
+            assert_eq!(out, want);
+        }
+    }
+}
+
+#[test]
+fn zero_length_static_dict_transform_advances_without_block_count_underflow() {
+    // WBITS = 16, ISLAST = 1, MLEN = 1, NBLTYPES{L,I,D} = 1 (all single-block streams),
+    // NPOSTFIX = 0, NDIRECT = 0, 1-symbol literal tree [b'Z'], 2-symbol command tree [130, 138]
+    // (130: insert 0 / copy 4 with explicit distance; 138: insert 1 / copy 4), 1-symbol distance
+    // tree [42] (14 extra bits, offset 32_764). Two zero-length static-dictionary commands
+    // (cmd 130, extra 2_052 -> dist 34_817 -> word_id 34_816 = (34 << 10) | 0, Appendix B
+    // transform 34 = OmitFirst4 on 4-byte word "time") followed by cmd 138 emitting b'Z'.
+    const ZERO_LEN_DICT_SINGLE_BLOCK: &[u8] = &[
+        0x02, 0x00, 0x00, 0x00, 0x84, 0x56, 0x09, 0xa2, 0x48, 0xa8, 0x08, 0x10, 0x04, 0x48,
+    ];
+    assert_eq!(parse_first_nbltypes_l(ZERO_LEN_DICT_SINGLE_BLOCK), 1);
+    assert_eq!(decompress(ZERO_LEN_DICT_SINGLE_BLOCK).unwrap(), b"Z");
+    let mut out = Vec::new();
+    assert_eq!(
+        decompress_into(ZERO_LEN_DICT_SINGLE_BLOCK, &mut out, 8),
+        Ok(ZERO_LEN_DICT_SINGLE_BLOCK.len())
+    );
+    assert_eq!(out, b"Z");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn decompressor_rejects_trailing_bytes_and_overreporting_reader() {
+    use std::io::{self, Read};
+
+    let mut trailing = HELLO_WORLD.to_vec();
+    trailing.push(0x00);
+    let mut dec = rune_brotli::Decompressor::new(trailing.as_slice(), 4);
+    let mut out = [0u8; 32];
+    assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+    struct OverreportingReader {
+        report: usize,
+        calls: usize,
+    }
+
+    impl Read for OverreportingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            Ok(self.report)
+        }
+    }
+
+    for (buf_size, max_compressed, report) in [(4, 16, 5), (8, 4, 100_000), (4, 0, 2)] {
+        let reader = OverreportingReader { report, calls: 0 };
+        let mut dec = rune_brotli::Decompressor::with_limits(reader, buf_size, 64, max_compressed);
+        assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(dec.get_ref().calls, 1);
+        // InvalidData over-read errors latch without re-invoking the inner reader.
+        assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(dec.get_ref().calls, 1);
+    }
+}
