@@ -148,7 +148,8 @@ impl Renderer {
             }
         }
 
-        let mut next_retry: Vec<usize> = Vec::new();
+        let mut next_retry = std::mem::take(&mut self.uploads.block_images.retry_pages);
+        next_retry.clear();
         let mut shelf_budget = rune_image::pixels::SHELF_UPLOAD_BUDGET_BYTES;
         let mut shelf_deferred_any = false;
         let mut deferred_budgeted = false;
@@ -451,7 +452,11 @@ impl Renderer {
         self.trim_compact_glyph_cpu_shadow(Some(rune_core::time::now()));
         let used_bytes = u64::from(self.count).saturating_mul(std::mem::size_of::<Instance>() as u64);
         let shrunk = self.shrink_instance_buffer_if_oversized(used_bytes);
-        if self.images.is_empty() && self.uploads.block_images.page_rings.is_empty() {
+        if self.images.is_empty()
+            && self.uploads.block_images.page_rings.is_empty()
+            && self.uploads.block_images.textures.is_empty()
+            && self.uploads.block_images.standalone_textures.is_empty()
+        {
             #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
             if shrunk { self.report_pools(); }
             #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
@@ -528,6 +533,15 @@ impl Renderer {
                 }
             }
         }
+        let block_before = self.uploads.block_images.textures.len();
+        self.uploads.block_images.textures.retain(|_, e| e.ref_count > 0);
+        let standalone_before = self.uploads.block_images.standalone_textures.len();
+        self.uploads.block_images.standalone_textures.retain(|_, e| e.ref_count > 0);
+        if self.uploads.block_images.textures.len() != block_before
+            || self.uploads.block_images.standalone_textures.len() != standalone_before
+        {
+            dropped = true;
+        }
         if changed {
             self.uploads.block_images.needs_full_sync = true;
             self.layers.prune_stale_image_bindings();
@@ -537,7 +551,7 @@ impl Renderer {
             }
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
-        if changed || shrunk {
+        if changed || dropped || shrunk {
             self.report_pools();
         }
         #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
