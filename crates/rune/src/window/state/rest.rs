@@ -30,8 +30,7 @@ use std::time::Duration;
 use crate::machine::Effects;
 use crate::time::Instant;
 
-/// How long a window or overlay draws nothing before it gives back what its screen doesn't use.
-pub(crate) const REST_AFTER: Duration = Duration::from_secs(2);
+pub(crate) use rune_core::runtime_pods::rest::REST_AFTER;
 /// The same while the system says memory is low.
 pub(crate) const PRESSED_AFTER: Duration = Duration::from_secs(1);
 /// How long continuous drawing may keep pushing [`REST_AFTER`] out before issuing one periodic

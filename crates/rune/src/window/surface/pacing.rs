@@ -362,8 +362,7 @@ pub(crate) const OCCLUDED_MAX: Duration = Duration::from_secs(2);
 /// An unpaced surface's retry after a drawable timeout: about one frame.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const TIMEOUT_RETRY: Duration = Duration::from_millis(16);
-/// Motion's frame interval when no display link paces a surface.
-pub(crate) const TIMER_FRAME: Duration = Duration::from_micros(16_667);
+pub(crate) use rune_core::runtime_pods::pacing::TIMER_FRAME;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Missed {
