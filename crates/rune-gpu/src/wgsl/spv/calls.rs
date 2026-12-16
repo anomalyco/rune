@@ -46,6 +46,16 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     ) -> Result<Val, WgslError> {
         // Struct constructor
         if let Some(sl) = self.b.module.struct_layout(callee).cloned() {
+            if args.is_empty() {
+                return self.zero_value(&Type::Struct(callee.to_owned()));
+            }
+            if args.len() != sl.fields.len() {
+                return Err(WgslError::msg(format!(
+                    "SPIR-V: struct '{callee}' expects {} fields, got {}",
+                    sl.fields.len(),
+                    args.len()
+                )));
+            }
             let mut vals = Vec::with_capacity(args.len());
             for (a, fl) in args.iter().zip(&sl.fields) {
                 let v = self.emit_expr(a, Some(&fl.ty))?;
@@ -59,19 +69,26 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return Ok(Val { id, ty: Type::Struct(callee.to_owned()) });
         }
 
-        // Scalar casts: f32(x), u32(x), i32(x)
-        if matches!(callee, "f32" | "u32" | "i32") && args.len() == 1 {
+        // Scalar constructors & casts: f32/f16/u32/i32/bool (0-arg zero or 1-arg cast)
+        if matches!(callee, "f32" | "f16" | "u32" | "i32" | "bool") && args.len() <= 1 {
             let target = match callee {
-                "f32" => Type::Scalar(Scalar::F32),
+                "f32" | "f16" => Type::Scalar(Scalar::F32),
                 "u32" => Type::Scalar(Scalar::U32),
-                _ => Type::Scalar(Scalar::I32),
+                "i32" => Type::Scalar(Scalar::I32),
+                _ => Type::Scalar(Scalar::Bool),
             };
+            if args.is_empty() {
+                return self.zero_value(&target);
+            }
             let v = self.emit_expr(&args[0], Some(&target))?;
             return self.convert_value(v, &target);
         }
 
         // Vector constructors: vec2/vec3/vec4 / vec2f / vec2u / vec2i ...
         if let Some((n, scalar_opt)) = parse_vec_ctor(callee, template_args, self.b.module) {
+            if args.is_empty() {
+                return self.zero_value(&Type::Vec(n, scalar_opt.unwrap_or(Scalar::F32)));
+            }
             let mut evals = Vec::with_capacity(args.len());
             let hint = scalar_opt.map(Type::Scalar);
             for a in args {
@@ -120,12 +137,33 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return Ok(mat_val);
         }
 
-        // Fixed array constructor: array(a, b, c) / array<T, N>(...)
+        // Fixed array constructor: array(a, b, c) / array<T, N>(...) / array<T, N>()
         if callee == "array" {
             let elem_hint = match template_args.first() {
                 Some(TemplateArg::Type(t)) => Some(resolve_ast_type(self.b.module, t)?),
                 _ => None,
             };
+            let tpl_len = matrix::resolve_array_len(self.b.module, template_args.get(1))?;
+            if args.is_empty() {
+                let (Some(elem_ty), Some(n)) = (elem_hint, tpl_len) else {
+                    return Err(WgslError::msg(
+                        "SPIR-V: zero-value array constructor requires element type and length",
+                    ));
+                };
+                return self.zero_value(&Type::Array { elem: Box::new(elem_ty), len: Some(n), stride: 0 });
+            }
+            if let Some(n) = tpl_len && args.len() != n as usize {
+                return Err(WgslError::msg(format!(
+                    "SPIR-V: array constructor expects {n} elements, got {}",
+                    args.len()
+                )));
+            }
+            if args.len() > layout::MAX_COMPOSITE_CONSTITUENTS as usize {
+                return Err(WgslError::msg(format!(
+                    "SPIR-V: array constructor with {} elements exceeds OpCompositeConstruct limit",
+                    args.len()
+                )));
+            }
             let mut elems = Vec::with_capacity(args.len());
             for a in args {
                 elems.push(self.emit_expr(a, elem_hint.as_ref())?);
@@ -483,14 +521,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if &v.ty == target {
             return Ok(v);
         }
-        let from_s = scalar_of(&v.ty);
-        let to_s = scalar_of(target);
+        let from_s = match scalar_of(&v.ty) { Scalar::F16 => Scalar::F32, s => s };
+        let to_s = match scalar_of(target) { Scalar::F16 => Scalar::F32, s => s };
         let op = match (from_s, to_s) {
+            (Scalar::Bool, Scalar::F32 | Scalar::U32 | Scalar::I32)
+            | (Scalar::F32 | Scalar::U32 | Scalar::I32, Scalar::Bool) => {
+                return self.convert_bool_value(v, target, from_s, to_s);
+            }
             (Scalar::F32, Scalar::U32) => OP_CONVERT_F_TO_U,
             (Scalar::F32, Scalar::I32) => OP_CONVERT_F_TO_S,
             (Scalar::U32, Scalar::F32) => OP_CONVERT_U_TO_F,
             (Scalar::I32, Scalar::F32) => OP_CONVERT_S_TO_F,
             (Scalar::I32, Scalar::U32) | (Scalar::U32, Scalar::I32) => OP_BITCAST,
+            _ if matches!((&v.ty, target), (Type::Scalar(Scalar::F16), Type::Scalar(Scalar::F32))) => {
+                return Ok(Val { id: v.id, ty: Type::Scalar(Scalar::F32) });
+            }
             _ => return Ok(v),
         };
         let tid = self.b.intern_type(self.b.spv_type_for(target, false)?)?;
@@ -501,18 +546,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     pub(super) fn zero_value(&mut self, ty: &Type) -> Result<Val, WgslError> {
         match ty {
-            Type::Scalar(Scalar::F32) => Ok(Val { id: self.b.intern_const_f32(0.0)?, ty: ty.clone() }),
+            Type::Scalar(Scalar::F32 | Scalar::F16) => {
+                Ok(Val { id: self.b.intern_const_f32(0.0)?, ty: Type::Scalar(Scalar::F32) })
+            }
             Type::Scalar(Scalar::U32) => Ok(Val { id: self.b.intern_const_u32(0)?, ty: ty.clone() }),
             Type::Scalar(Scalar::I32) => Ok(Val { id: self.b.intern_const_i32(0)?, ty: ty.clone() }),
             Type::Scalar(Scalar::Bool) => Ok(Val { id: self.b.intern_const_bool(false)?, ty: ty.clone() }),
             Type::Vec(n, s) => {
-                let z = self.zero_value(&Type::Scalar(*s))?;
-                let tid = self.b.intern_type(SpvType::Vec(*n, *s))?;
+                let s = if *s == Scalar::F16 { Scalar::F32 } else { *s };
+                let z = self.zero_value(&Type::Scalar(s))?;
+                let tid = self.b.intern_type(SpvType::Vec(*n, s))?;
                 let id = self.b.alloc_id();
                 let mut w = vec![tid, id];
                 for _ in 0..*n { w.push(z.id); }
                 push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
-                Ok(Val { id, ty: ty.clone() })
+                Ok(Val { id, ty: Type::Vec(*n, s) })
             }
             Type::Mat(c, r, _) => {
                 let col = self.zero_value(&Type::Vec(*r, Scalar::F32))?;
@@ -523,6 +571,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
                 Ok(Val { id, ty: Type::Mat(*c, *r, Scalar::F32) })
             }
+            Type::Struct(_) | Type::Array { len: Some(_), .. } => self.zero_composite_null(ty),
             _ => Err(WgslError::msg(format!("SPIR-V: cannot zero-init {ty:?}"))),
         }
     }
@@ -544,6 +593,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return self.load_split_uniform_mat(ptr_id, 0, c);
         }
         let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
+        if is_block && let Type::Array { elem, len, .. } = ty {
+            let n = len.ok_or_else(|| {
+                WgslError::msg("SPIR-V: cannot load runtime-sized array by value")
+            })?;
+            return self.load_block_array(ptr_id, elem, n, sc);
+        }
         if is_block && let Type::Struct(sn) = ty {
             let sl = self.b.module.struct_layout_for(sn, sc == SC_UNIFORM).cloned()
                 .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
@@ -640,8 +695,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     pub(super) fn emit_lvalue(&mut self, expr: &Expr) -> Result<(u32, Type), WgslError> {
         match expr {
             Expr::Ident(name) => {
-                if let Some(LocalSlot::Var { ptr_id, ty }) = self.locals.get(name) {
-                    return Ok((*ptr_id, ty.clone()));
+                if let Some(slot) = self.locals.get(name) {
+                    return match slot {
+                        LocalSlot::Var { ptr_id, ty } => Ok((*ptr_id, ty.clone())),
+                        _ => Err(WgslError::msg(format!("SPIR-V: cannot assign to '{name}'"))),
+                    };
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
                     if g.wrapped_block {
@@ -710,41 +768,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     pub(super) fn lvalue_storage_class(&self, expr: &Expr) -> u32 {
         match expr {
-            Expr::Ident(n) => self.b.globals.get(n).map_or(SC_FUNCTION, |g| g.storage_class),
+            Expr::Ident(n) => match self.locals.get(n) {
+                Some(LocalSlot::HandlePtr { .. }) => SC_UNIFORM_CONSTANT,
+                Some(_) => SC_FUNCTION,
+                None => self.b.globals.get(n).map_or(SC_FUNCTION, |g| g.storage_class),
+            },
             Expr::Member { base, .. } | Expr::Index { base, .. } => self.lvalue_storage_class(base),
             _ => SC_FUNCTION,
         }
-    }
-
-
-    /// Converts a SPIR-V struct value between `Plain` (`to_block = false`) and `NestedBlock`
-    /// (`to_block = true`) decorations using SPIR-V 1.3 `OpCompositeExtract` + `OpCompositeConstruct`.
-    pub(super) fn convert_struct_layout(
-        &mut self,
-        src_id: u32,
-        ty: &Type,
-        to_block: bool,
-    ) -> Result<u32, WgslError> {
-        let Type::Struct(sn) = ty else { return Ok(src_id) };
-        let sl = self
-            .b
-            .module
-            .struct_layout(sn)
-            .cloned()
-            .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
-        let mut fields = Vec::with_capacity(sl.fields.len());
-        for (i, fl) in sl.fields.iter().enumerate() {
-            let src_f_spv = self.b.intern_type(self.b.spv_type_for(&fl.ty, !to_block)?)?;
-            let ext = self.b.alloc_id();
-            push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[src_f_spv, ext, src_id, i as u32]);
-            let converted = self.convert_struct_layout(ext, &fl.ty, to_block)?;
-            fields.push(converted);
-        }
-        let dst_spv = self.b.intern_type(self.b.spv_type_for(ty, to_block)?)?;
-        let out = self.b.alloc_id();
-        let mut words = vec![dst_spv, out];
-        words.extend(fields);
-        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &words);
-        Ok(out)
     }
 }
