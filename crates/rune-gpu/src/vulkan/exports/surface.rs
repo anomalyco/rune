@@ -369,6 +369,9 @@ impl Drop for SurfaceTexture {
 /// `VkSwapchainKHR` and `VkSurfaceKHR` are synchronously destroyed in `Drop` (P0-1).
 pub struct Surface<'window> {
     pub(crate) inner: Arc<SurfaceInner>,
+    /// Serializes `configure` and `unconfigure` strictly outside `inner.raw` and
+    /// `VulkanSurface::config_lock`; never acquired by `get_current_texture`, `present`, or `presents_rects`.
+    config_lock: Mutex<()>,
     _target: Option<SurfaceTarget<'window>>,
 }
 
@@ -417,6 +420,7 @@ impl<'window> Surface<'window> {
                 live_frame: Mutex::new(None),
                 bound_device: Mutex::new(None),
             }),
+            config_lock: Mutex::new(()),
             _target: target,
         }
     }
@@ -465,10 +469,11 @@ impl<'window> Surface<'window> {
         if device.0.shared.error_hub.is_destroyed_or_lost() {
             return;
         }
+        let cfg_guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.invalidate_live_frame();
-        // Lock order: `live_frame` -> `inner.raw` -> `bound_device`. Mark `configuring` under
-        // `inner.raw` so `get_current_texture` cannot observe a newly created swapchain before
-        // `bound_device` and `swapchain_gen` are committed atomically (guard clears on Err/panic).
+        // Lock order: `config_lock` -> `live_frame` -> `inner.raw` -> `bound_device` (and
+        // `VulkanSurface::config_lock` outside `inner.raw`). `ConfigureGuard` clears `configuring`
+        // on `Err`/panic so `get_current_texture` never observes an uncommitted swapchain.
         let (surf, mut guard) = {
             let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
             let Some(surf) = slot.surface.clone() else {
@@ -488,20 +493,29 @@ impl<'window> Surface<'window> {
             }
             Err(err) => {
                 drop(guard);
+                drop(cfg_guard);
                 resources::report_vk_error(&device.0.shared.error_hub, &err);
             }
         }
     }
 
     pub fn unconfigure(&self) {
+        let _cfg = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.invalidate_live_frame();
-        if let Some(s) = self.inner.clone_raw() {
+        let (surf, mut guard) = {
+            let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+            slot.configuring += 1;
+            (slot.surface.clone(), ConfigureGuard { raw: &self.inner.raw, active: true })
+        };
+        if let Some(s) = surf {
             s.unconfigure();
         }
-        let _slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner());
         let mut bound = self.inner.bound_device.lock().unwrap_or_else(|e| e.into_inner());
         *bound = None;
         self.inner.swapchain_gen.fetch_add(1, Ordering::AcqRel);
+        slot.configuring = slot.configuring.saturating_sub(1);
+        guard.active = false;
     }
 
     #[must_use]
