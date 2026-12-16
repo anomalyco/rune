@@ -9,12 +9,12 @@ use std::fmt;
 use rune_base64::STANDARD;
 use rune_sha::Sha256;
 use serde::Serialize;
-use zeroize::Zeroizing;
 
 use crate::model::{Checksum, PatchFormat, UpdateError, encode_hex};
 use crate::trust::{
     PatchSigningMeta, TargetSigningMeta, public_key_from_secret, sign_patch, sign_target,
 };
+use crate::zeroize::Zeroizing;
 
 /// Ed25519 signing/verifying keypair for signing release manifests.
 ///

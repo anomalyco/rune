@@ -469,7 +469,7 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 #[cfg(feature = "ed25519-sign")]
 fn scalar_mul_add_mod_l(r: &[u8; 32], k: &[u8; 32], a: &[u8; 32]) -> [u8; 32] {
-    use zeroize::Zeroizing;
+    use crate::zeroize::Zeroizing;
 
     let r_limbs = Zeroizing::new(bytes_to_u64x4(r));
     let k_limbs = bytes_to_u64x4(k);
@@ -529,7 +529,7 @@ pub(crate) fn verify_strict(public_key: &[u8; 32], message: &[u8], signature: &[
 /// Derives the 32-byte Ed25519 public verifying key from a 32-byte RFC 8032 secret seed.
 #[cfg(feature = "ed25519-sign")]
 pub(crate) fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
-    use zeroize::Zeroizing;
+    use crate::zeroize::Zeroizing;
 
     let h = Zeroizing::new(Sha512::digest(secret_key));
     let mut a = Zeroizing::new([0u8; 32]);
@@ -543,7 +543,7 @@ pub(crate) fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
 /// Produces a deterministic 64-byte RFC 8032 Ed25519 signature over `message`.
 #[cfg(feature = "ed25519-sign")]
 pub(crate) fn sign_message(secret_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
-    use zeroize::Zeroizing;
+    use crate::zeroize::Zeroizing;
 
     let h = Zeroizing::new(Sha512::digest(secret_key));
     let mut a = Zeroizing::new([0u8; 32]);
