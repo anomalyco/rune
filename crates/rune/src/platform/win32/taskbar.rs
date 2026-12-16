@@ -16,12 +16,15 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use rune_core::com::{ComPtr, co_create};
 use rune_core::fx::FxHashMap;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
-use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TBPFLAG, TaskbarList};
-use windows::Win32::UI::WindowsAndMessaging::HICON;
-use windows::core::PCWSTR;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use windows_sys::Win32::UI::Shell::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TBPFLAG};
+use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+
+use super::win_com::ComGuard;
+use super::win_com::shell::{CLSID_TASKBAR_LIST, ITaskbarList3};
 
 use crate::taskbar::windows::{OverlayBadgeKind, overlay_payload, rasterize_badge_bgra};
 use winit::platform::windows::WindowExtWindows;
@@ -36,7 +39,7 @@ struct OwnedIcon(isize);
 
 impl OwnedIcon {
     fn hicon(&self) -> HICON {
-        HICON(self.0 as *mut _)
+        self.0 as HICON
     }
 }
 
@@ -47,9 +50,7 @@ impl Drop for OwnedIcon {
             // exclusively by this wrapper; `ITaskbarList3::SetOverlayIcon` copies the icon data
             // synchronously, so destroying the handle once here on eviction or drop is safe.
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(
-                    self.0 as windows_sys::Win32::UI::WindowsAndMessaging::HICON,
-                );
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(self.0 as HICON);
             }
         }
     }
@@ -69,7 +70,7 @@ impl IconCache {
         }
         // An icon GDI couldn't make shows no badge, and is tried again the next time it's asked for.
         let Some(icon) = draw_badge(kind, size) else {
-            return HICON::default();
+            return std::ptr::null_mut();
         };
         if self.icons.len() >= MAX_CACHED_ICONS {
             self.icons.clear();
@@ -139,8 +140,8 @@ fn send(job: Job) {
 }
 
 fn run(from: Receiver<Job>) {
-    // SAFETY: this thread's own single-threaded apartment, for the shell's object.
-    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() { return; }
+    // Declare apartment guard first so `list` drops before `CoUninitialize`.
+    let Ok(_com) = ComGuard::enter_sta() else { return };
     let started = crate::time::now();
     let Some(list) = list() else { return };
     eprintln!("rune: taskbar: the shell's object in {} µs off the UI thread", started.elapsed().as_micros());
@@ -167,7 +168,7 @@ fn run(from: Receiver<Job>) {
             }
         }
         for job in batch.drain(..) {
-            apply(&list, &mut icons, HWND(job.hwnd as *mut _), &job.before, &job.state);
+            apply(&list, &mut icons, job.hwnd as HWND, &job.before, &job.state);
         }
     }
 }
@@ -207,18 +208,18 @@ fn accepts_notifications() -> bool {
     unsafe { SHQueryUserNotificationState(&mut state) >= 0 && state == QUNS_ACCEPTS_NOTIFICATIONS }
 }
 
-fn list() -> Option<ITaskbarList3> {
+fn list() -> Option<ComPtr<ITaskbarList3>> {
     // SAFETY: the shell's taskbar object in this thread's apartment, initialised before use as
     // its contract asks.
     unsafe {
-        let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
-        list.HrInit().ok()?;
+        let list: ComPtr<ITaskbarList3> = co_create(&CLSID_TASKBAR_LIST, CLSCTX_INPROC_SERVER).ok()?;
+        (list.vtbl().base.base.HrInit)(list.as_raw()).ok().ok()?;
         Some(list)
     }
 }
 
 fn apply(
-    list: &ITaskbarList3,
+    list: &ComPtr<ITaskbarList3>,
     icons: &mut IconCache,
     hwnd: HWND,
     before: &Taskbar,
@@ -234,17 +235,19 @@ fn apply(
                 TaskbarProgress::Error => TBPF_ERROR,
             };
             // A paused or failed bar shows its value: full.
-            if matches!(state.progress, TaskbarProgress::Paused | TaskbarProgress::Error) { list.SetProgressValue(hwnd, 1, 1).ok(); }
-            list.SetProgressState(hwnd, flag).ok();
+            if matches!(state.progress, TaskbarProgress::Paused | TaskbarProgress::Error) {
+                let _ = (list.vtbl().SetProgressValue)(list.as_raw(), hwnd, 1, 1);
+            }
+            let _ = (list.vtbl().SetProgressState)(list.as_raw(), hwnd, flag);
         }
         if before.badge != state.badge {
             let (kind, description) = overlay_payload(state);
-            let icon = kind.map_or_else(HICON::default, |kind| badge_icon(icons, hwnd, kind));
+            let icon = kind.map_or_else(std::ptr::null_mut, |kind| badge_icon(icons, hwnd, kind));
             const EMPTY_WIDE: &[u16] = &[0];
             let wide_buf = (!description.is_empty())
                 .then(|| description.encode_utf16().chain([0]).collect::<Vec<u16>>());
-            let desc_ptr = PCWSTR(wide_buf.as_deref().map_or(EMPTY_WIDE.as_ptr(), <[u16]>::as_ptr));
-            list.SetOverlayIcon(hwnd, icon, desc_ptr).ok();
+            let desc_ptr = wide_buf.as_deref().map_or(EMPTY_WIDE.as_ptr(), <[u16]>::as_ptr);
+            let _ = (list.vtbl().SetOverlayIcon)(list.as_raw(), hwnd, icon, desc_ptr);
         }
     }
 }
@@ -254,7 +257,7 @@ fn badge_icon(icons: &mut IconCache, hwnd: HWND, kind: OverlayBadgeKind) -> HICO
     use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
     // SAFETY: reads the window's scale and a system metric.
-    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd.0).max(96)) }.max(16);
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd).max(96)) }.max(16);
     icons.get_or_draw(kind, size)
 }
 
@@ -333,29 +336,29 @@ mod tests {
         assert!(draw_badge(OverlayBadgeKind::Count(1), -1).is_none());
 
         let dot = draw_badge(OverlayBadgeKind::Dot, 16).expect("dot HICON");
-        assert!(!dot.hicon().0.is_null());
+        assert!(!dot.hicon().is_null());
         let count = draw_badge(OverlayBadgeKind::Count(3), 16).expect("count HICON");
-        assert!(!count.hicon().0.is_null());
+        assert!(!count.hicon().is_null());
         let overflow = draw_badge(OverlayBadgeKind::Count(10), 24).expect("9+ HICON");
-        assert!(!overflow.hicon().0.is_null());
+        assert!(!overflow.hicon().is_null());
         drop(dot);
         drop(count);
         drop(overflow);
 
         let mut cache = IconCache::default();
         let h_dot = cache.get_or_draw(OverlayBadgeKind::Dot, 16);
-        assert!(!h_dot.0.is_null());
-        assert_eq!(cache.get_or_draw(OverlayBadgeKind::Dot, 16).0, h_dot.0);
+        assert!(!h_dot.is_null());
+        assert_eq!(cache.get_or_draw(OverlayBadgeKind::Dot, 16), h_dot);
 
         let h_count = cache.get_or_draw(OverlayBadgeKind::Count(1), 16);
-        assert!(!h_count.0.is_null());
-        assert_ne!(h_count.0, h_dot.0);
+        assert!(!h_count.is_null());
+        assert_ne!(h_count, h_dot);
         assert_eq!(cache.icons.len(), 2);
 
         // Filling past MAX_CACHED_ICONS evicts and drops prior OwnedIcon handles cleanly.
         for size in 17..(17 + MAX_CACHED_ICONS as i32) {
             let h = cache.get_or_draw(OverlayBadgeKind::Dot, size);
-            assert!(!h.0.is_null());
+            assert!(!h.is_null());
         }
         assert!(cache.icons.len() <= MAX_CACHED_ICONS);
         assert_eq!(cache.icons.len(), 2);

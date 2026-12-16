@@ -2,17 +2,14 @@
 
 use std::sync::Mutex;
 
-use windows::Data::Xml::Dom::XmlDocument;
-use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
-use windows::UI::Notifications::{
-    ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
-};
-use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-use windows::core::{HSTRING, IInspectable, Interface, Ref};
+use rune_core::com::{ComPtr, ComResult, HResult, IInspectable};
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
+use super::vtbl::{IToastNotification, IToastNotifier};
 use super::{
     CallbackGuard, SCHEME, app_id, decode, notifier_permission, run_in_winrt_mta,
-    try_run_in_winrt_mta_async, try_run_in_winrt_mta_sync, xml_with_images,
+    try_run_in_winrt_mta_async, try_run_in_winrt_mta_sync, winrt, xml_with_images,
 };
 use crate::windows_format::{
     self, ActivationGate, EventToken, HISTORY_OPEN_MAX_RETRIES, PostedTracker,
@@ -22,7 +19,7 @@ use crate::{Click, DeliveredNotification, Notification};
 
 struct ToastHandle {
     /// Held so its `Activated` handler stays wired until detached.
-    toast: ToastNotification,
+    toast: ComPtr<IToastNotification>,
     /// Event registration token returned by `ToastNotification::Activated`.
     activated: EventToken,
     /// Shared liveness flag checked by the `Activated` closure to drop late clicks after removal.
@@ -30,7 +27,7 @@ struct ToastHandle {
 }
 
 impl ToastHandle {
-    fn new(toast: ToastNotification, token: i64, gate: ActivationGate) -> Self {
+    fn new(toast: ComPtr<IToastNotification>, token: i64, gate: ActivationGate) -> Self {
         Self {
             toast,
             activated: EventToken::new(token),
@@ -46,7 +43,7 @@ impl ToastHandle {
         self.gate.cancel();
         let toast = &self.toast;
         self.activated.detach_with(|token| {
-            toast.RemoveActivated(token).ok();
+            winrt::remove_toast_activated(toast, token).ok();
         });
     }
 }
@@ -180,7 +177,7 @@ fn drain_removal_batch() {
 
     let mut retry_batch = false;
     crate::caught("a toast removal", (), || {
-        let Ok(history) = ToastNotificationManager::History() else {
+        let Ok(history) = winrt::toast_history() else {
             history_failures = history_failures.saturating_add(1);
             if history_failures >= HISTORY_OPEN_MAX_RETRIES {
                 batch.clear();
@@ -228,13 +225,7 @@ fn drain_removal_batch() {
                         detach_all(stale);
                     }
                     if !superseded {
-                        history
-                            .RemoveGroupedTagWithId(
-                                &HSTRING::from(&tag),
-                                &HSTRING::from(&group),
-                                &HSTRING::from(&app),
-                            )
-                            .ok();
+                        winrt::history_remove_grouped_tag_with_id(&history, &tag, &group, &app).ok();
                     }
                 }
                 RemovalEffect::RemoveGroup {
@@ -258,10 +249,8 @@ fn drain_removal_batch() {
                     if !stale.is_empty() {
                         detach_all(stale);
                     }
-                    let app_h = HSTRING::from(&app);
-                    let group_h = HSTRING::from(&group);
                     if !superseded {
-                        history.RemoveGroupWithId(&group_h, &app_h).ok();
+                        winrt::history_remove_group_with_id(&history, &group, &app).ok();
                     } else {
                         for tag in &detached_tags {
                             let (tag_superseded, stale_tag) = {
@@ -281,12 +270,7 @@ fn drain_removal_batch() {
                                 detach_all(stale_tag);
                             }
                             if !tag_superseded {
-                                history
-                                    .RemoveGroupedTagWithId(
-                                        &HSTRING::from(tag),
-                                        &group_h,
-                                        &app_h,
-                                    )
+                                winrt::history_remove_grouped_tag_with_id(&history, tag, &group, &app)
                                     .ok();
                             }
                         }
@@ -302,13 +286,13 @@ fn drain_removal_batch() {
                 }
                 RemovalEffect::QueryHistory { app } => {
                     let read_complete = || -> Option<Vec<(String, String)>> {
-                        let list = history.GetHistoryWithId(&HSTRING::from(&app)).ok()?;
-                        let count = list.Size().ok()?;
+                        let list = winrt::history_get_with_id(&history, &app).ok()?;
+                        let count = winrt::vector_view_len(&list).ok()?;
                         let mut entries = Vec::with_capacity(count as usize);
                         for i in 0..count {
-                            let toast = list.GetAt(i).ok()?;
-                            let tag = toast.Tag().ok()?.to_string_lossy();
-                            let group = toast.Group().ok()?.to_string_lossy();
+                            let toast = winrt::vector_view_get(&list, i).ok()?;
+                            let tag = winrt::toast_tag(&toast).ok()?;
+                            let group = winrt::toast_group(&toast).ok()?;
                             entries.push((tag, group));
                         }
                         Some(entries)
@@ -385,7 +369,7 @@ fn post_on_mta(app: &str, n: &Notification) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reserve_post_seq(&tag, &group);
-    let (shown, displaced) = if notifier.Show(&handle.toast).is_ok() {
+    let (shown, displaced) = if winrt::notifier_show(&notifier, &handle.toast).is_ok() {
         let displaced = {
             let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
             let displaced = posted.commit_post(post_seq, n.id.clone(), tag, group, handle);
@@ -413,32 +397,24 @@ fn prepare_toast(
     n: &Notification,
     tag: &str,
     group: &str,
-) -> windows::core::Result<Option<(windows::UI::Notifications::ToastNotifier, ToastHandle)>> {
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app))?;
+) -> ComResult<Option<(ComPtr<IToastNotifier>, ToastHandle)>> {
+    let notifier = winrt::create_toast_notifier_with_id(app)?;
     if !windows_format::should_post_for_permission(notifier_permission(&notifier)) {
         return Ok(None);
     }
     let scheme = SCHEME.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let avatar_uri = resolve_toast_image_uri(n.avatar.as_ref());
     let image_uri = resolve_toast_image_uri(n.image.as_ref());
-    let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(xml_with_images(
-        n,
-        scheme.as_deref(),
-        avatar_uri.as_deref(),
-        image_uri.as_deref(),
-    )))?;
-    let toast = ToastNotification::CreateToastNotification(&doc)?;
-    toast.SetTag(&HSTRING::from(tag))?;
-    toast.SetGroup(&HSTRING::from(group))?;
+    let doc = winrt::new_xml_document()?;
+    let xml = xml_with_images(n, scheme.as_deref(), avatar_uri.as_deref(), image_uri.as_deref());
+    winrt::load_xml(&doc, &xml)?;
+    let toast = winrt::create_toast_notification(&doc)?;
+    winrt::set_toast_tag(&toast, tag)?;
+    winrt::set_toast_group(&toast, group)?;
     if let Some(universal_time) =
         windows_format::expiration_universal_time(now_filetime_100ns(), n.expires_after)
-        && let Ok(boxed) = PropertyValue::CreateDateTime(DateTime {
-            UniversalTime: universal_time,
-        })
-        && let Ok(iref) = boxed.cast::<IReference<DateTime>>()
     {
-        toast.SetExpirationTime(&iref).ok();
+        winrt::set_expiration_time(&toast, universal_time).ok();
     }
     // With a scheme the body's click comes back as a link; a button's still comes here, unless
     // the install's activator takes it (`serve`).
@@ -446,62 +422,32 @@ fn prepare_toast(
     let gate = ActivationGate::new();
     let click_gate = gate.clone();
     let click_id = n.id.clone();
-    let token = toast.Activated(&TypedEventHandler::new(
-        move |_sender: Ref<ToastNotification>, args: Ref<IInspectable>| {
-            // A WinRT event runs on COM's thread: a panic must not unwind through it, so it is
-            // logged and this one click is dropped.
-            crate::caught("a toast click", Ok(()), || -> windows::core::Result<()> {
-                if !click_gate.is_live() {
-                    return Ok(());
-                }
-                let args = args.ok()?.cast::<ToastActivatedEventArgs>()?;
-                let mut info = decode(&args.Arguments()?.to_string_lossy());
-                if links && !info.iter().any(|(k, _)| k == crate::ACTION) {
-                    return Ok(());
-                }
-                info.extend(typed(&args));
-                if !click_gate.is_live() {
-                    return Ok(());
-                }
-                // Dispatch with zero toast locks held so reentrant `post()`/`remove()` calls from
-                // the user's `on_click` handler cannot deadlock.
-                crate::deliver(Click {
-                    id: click_id.clone(),
-                    info,
-                });
-                Ok(())
-            })
-        },
-    ))?;
+    let token = winrt::on_toast_activated(&toast, move |args: Option<&ComPtr<IInspectable>>| {
+        // A WinRT event runs on COM's thread: a panic must not unwind through it, so it is
+        // logged and this one click is dropped.
+        crate::caught("a toast click", Ok(()), || -> ComResult<()> {
+            if !click_gate.is_live() {
+                return Ok(());
+            }
+            let args = args.ok_or(HResult::E_POINTER)?;
+            let mut info = decode(&winrt::activated_arguments(args)?);
+            if links && !info.iter().any(|(k, _)| k == crate::ACTION) {
+                return Ok(());
+            }
+            info.extend(winrt::activated_user_inputs(args, crate::INPUT));
+            if !click_gate.is_live() {
+                return Ok(());
+            }
+            // Dispatch with zero toast locks held so reentrant `post()`/`remove()` calls from
+            // the user's `on_click` handler cannot deadlock.
+            crate::deliver(Click {
+                id: click_id.clone(),
+                info,
+            });
+            Ok(())
+        })
+    })?;
     Ok(Some((notifier, ToastHandle::new(toast, token, gate))))
-}
-
-/// What the toast's text boxes held, under `rune.input.<id>`.
-fn typed(args: &ToastActivatedEventArgs) -> Vec<(String, String)> {
-    let Ok(set) = args.UserInput() else {
-        return Vec::new();
-    };
-    let Ok(all) = set.First() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    while all.HasCurrent().unwrap_or(false) {
-        if let Ok(pair) = all.Current()
-            && let (Ok(key), Ok(value)) = (pair.Key(), pair.Value())
-            && let Ok(text) = value
-                .cast::<windows::Foundation::IPropertyValue>()
-                .and_then(|v| v.GetString())
-        {
-            out.push((
-                [crate::INPUT, key.to_string_lossy().as_str()].concat(),
-                text.to_string_lossy(),
-            ));
-        }
-        if !all.MoveNext().unwrap_or(false) {
-            break;
-        }
-    }
-    out
 }
 
 pub(crate) fn remove(ids: &[&str]) {
@@ -535,8 +481,9 @@ fn resolve_toast_image_uri(img: Option<&crate::NotificationImage>) -> Option<Str
 }
 
 fn now_filetime_100ns() -> i64 {
+    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     // SAFETY: `GetSystemTimeAsFileTime` reads the OS UTC wall clock into a `FILETIME` value.
-    let ft = unsafe { GetSystemTimeAsFileTime() };
+    unsafe { GetSystemTimeAsFileTime(&mut ft) };
     (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
 }
 
@@ -576,43 +523,32 @@ pub(crate) fn delivered_for_app(
     cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static,
 ) {
     let guard = CallbackGuard::new(cb, Vec::new());
-    let _ = try_run_in_winrt_mta_async(Box::new(move || {
+    drop(try_run_in_winrt_mta_async(Box::new(move || {
         let list = delivered_on_mta(&app);
         guard.deliver(list);
-    }));
+    })));
 }
 
 fn delivered_on_mta(app: &str) -> Vec<DeliveredNotification> {
-    let Ok(history) = ToastNotificationManager::History() else {
+    let Ok(history) = winrt::toast_history() else {
         return Vec::new();
     };
-    let Ok(list) = history.GetHistoryWithId(&HSTRING::from(app)) else {
+    let Ok(list) = winrt::history_get_with_id(&history, app) else {
         return Vec::new();
     };
-    let count = list.Size().unwrap_or(0);
+    let count = winrt::vector_view_len(&list).unwrap_or(0);
     let mut out = Vec::with_capacity(count as usize);
-    let text_tag = HSTRING::from("text");
     for i in 0..count {
-        let Ok(toast) = list.GetAt(i) else { continue };
-        let tag = toast.Tag().map(|h| h.to_string_lossy()).unwrap_or_default();
+        let Ok(toast) = winrt::vector_view_get(&list, i) else { continue };
+        let tag = winrt::toast_tag(&toast).unwrap_or_default();
         let id = POSTED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .id_for_tag(&tag)
             .map_or(tag, str::to_owned);
-        let raw_group = toast
-            .Group()
-            .map(|h| h.to_string_lossy())
-            .unwrap_or_default();
+        let raw_group = winrt::toast_group(&toast).unwrap_or_default();
         let group = windows_format::group_from_toast(&raw_group);
-        let title = toast
-            .Content()
-            .ok()
-            .and_then(|doc| doc.GetElementsByTagName(&text_tag).ok())
-            .and_then(|nodes| nodes.Item(0).ok())
-            .and_then(|node| node.InnerText().ok())
-            .map(|h| h.to_string_lossy())
-            .unwrap_or_default();
+        let title = winrt::toast_first_text(&toast).unwrap_or_default();
         out.push(DeliveredNotification { id, group, title });
     }
     out

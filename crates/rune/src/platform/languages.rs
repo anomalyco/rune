@@ -93,7 +93,7 @@ pub(crate) use rune_core::languages::posix_languages;
 /// when queried during app startup), matching `text_scale.rs`'s registry-first pattern.
 #[cfg(target_os = "windows")]
 fn windows_profile_languages() -> Option<Vec<String>> {
-    let key = windows_registry::CURRENT_USER
+    let key = rune_core::win_reg::CURRENT_USER
         .open(r"Control Panel\International\User Profile")
         .ok()?;
     let langs = normalize(key.get_multi_string("Languages").ok()?);

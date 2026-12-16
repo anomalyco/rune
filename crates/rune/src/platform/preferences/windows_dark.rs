@@ -74,10 +74,10 @@ static THEME_WINDOWS: Mutex<Vec<Weak<winit::window::Window>>> = Mutex::new(Vec::
 
 #[cfg(target_os = "windows")]
 fn read_registry() -> Option<bool> {
-    let val = windows_registry::CURRENT_USER
+    let val = rune_core::win_reg::CURRENT_USER
         .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        .and_then(|key| key.get_u32("AppsUseLightTheme"))
-        .ok();
+        .ok()
+        .and_then(|key| crate::platform::win32::win_com::read_u32_lossless(&key, "AppsUseLightTheme"));
     apps_use_light_theme_is_dark(val)
 }
 

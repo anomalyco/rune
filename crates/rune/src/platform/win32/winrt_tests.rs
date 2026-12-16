@@ -189,7 +189,8 @@ fn anchor_slot_initializes_once_across_concurrent_threads() {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod windows_live {
-    use windows::Win32::System::Com::{
+    use rune_core::com::HResult;
+    use windows_sys::Win32::System::Com::{
         APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, APTTYPEQUALIFIER_IMPLICIT_MTA,
         COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoFreeUnusedLibrariesEx,
         CoGetApartmentType, CoInitializeEx, CoUninitialize,
@@ -227,13 +228,13 @@ mod windows_live {
         std::thread::spawn(|| {
             // SAFETY: fresh thread with balanced `CoUninitialize` when `CoInitializeEx` succeeds.
             unsafe {
-                let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let hr = HResult(CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32));
                 let settings = new_ui_settings().ok();
                 drop(settings);
                 if hr.is_ok() {
                     CoUninitialize();
                 }
-                CoFreeUnusedLibrariesEx(0, None);
+                CoFreeUnusedLibrariesEx(0, 0);
             }
         })
         .join()
@@ -253,7 +254,8 @@ mod windows_live {
             let mut apt = APTTYPE::default();
             let mut qual = APTTYPEQUALIFIER::default();
             // SAFETY: valid aligned out-pointers on a fresh thread.
-            unsafe { CoGetApartmentType(&raw mut apt, &raw mut qual) }
+            HResult(unsafe { CoGetApartmentType(&raw mut apt, &raw mut qual) })
+                .ok()
                 .expect("implicit process MTA must remain active after CoUninitialize");
             (apt, qual)
         })
@@ -271,7 +273,7 @@ mod windows_live {
             // SAFETY: fresh worker thread; `ensure_anchored` must not initialize this thread's own
             // apartment, so STA `CoInitializeEx` must succeed and be balanced by `CoUninitialize`.
             unsafe {
-                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let hr = HResult(CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32));
                 let ok = hr.is_ok();
                 let settings = new_ui_settings().ok();
                 drop(settings);
@@ -291,7 +293,8 @@ mod windows_live {
             let mut apt = APTTYPE::default();
             let mut qual = APTTYPEQUALIFIER::default();
             // SAFETY: valid aligned out-pointers on a fresh thread.
-            unsafe { CoGetApartmentType(&raw mut apt, &raw mut qual) }
+            HResult(unsafe { CoGetApartmentType(&raw mut apt, &raw mut qual) })
+                .ok()
                 .expect("implicit process MTA must survive STA CoUninitialize");
             apt
         })

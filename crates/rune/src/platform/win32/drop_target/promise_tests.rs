@@ -4,20 +4,26 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use windows::Win32::Foundation::{HGLOBAL, HWND, POINTL};
-use windows::Win32::System::Com::{
-    DVASPECT_CONTENT, FORMATETC, IBindCtx, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+use std::ptr;
+
+use rune_core::com::ole::IDataObject;
+use rune_core::com::{ComInterface, ComPtr, Guid};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINTL, WPARAM};
+use windows_sys::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget, OleInitialize,
+use windows_sys::Win32::System::Ole::{
+    CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, OleInitialize,
 };
-use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::{
-    BHID_DataObject, FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW, IShellItem, SHCreateDataObject,
-    SHCreateItemFromParsingName,
+use windows_sys::Win32::UI::Shell::{
+    BHID_DataObject, FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW,
 };
-use windows::core::{Interface, PCWSTR};
-use windows_sys::Win32::Foundation::{GlobalFree, HWND as SysHwnd, LPARAM, LRESULT, WPARAM};
+
+use crate::platform::win32::win_com::shell::{
+    DropTargetTestExt, IDropTarget, create_empty_data_object, create_shell_item_from_path,
+    data_set_data,
+};
+use crate::platform::win32::win_com::take_out_ptr;
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -33,23 +39,12 @@ use super::super::imp::{
 use super::*;
 use crate::drag_out::{DragItem, DragOperation, PromisedFile};
 
-/// Bridges `rune_transfer`'s `rune_core::com::ComPtr<IDataObject>` to `windows`'s `IDataObject`
-/// until `drop_target` migrates off the `windows` crate.
-///
-/// # Safety
-/// The caller must have initialized COM/OLE on the current thread.
-unsafe fn populate_data_object(item: &DragItem) -> Option<IDataObject> {
-    // SAFETY: Caller guarantees COM/OLE is initialized on the current thread.
-    let raw = unsafe { crate::drag_out::populate_data_object(item) }?;
-    // SAFETY: `raw.into_raw()` transfers one owned `IDataObject` COM reference matching
-    // `windows::Win32::System::Com::IDataObject`'s ABI.
-    Some(unsafe { <IDataObject as Interface>::from_raw(raw.into_raw()) })
-}
+use crate::drag_out::populate_data_object;
 use crate::el::DropFeedback;
 use crate::window::FileStep;
 
 unsafe extern "system" fn test_wndproc(
-    hwnd: SysHwnd,
+    hwnd: HWND,
     msg: u32,
     w: WPARAM,
     l: LPARAM,
@@ -58,7 +53,7 @@ unsafe extern "system" fn test_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
-struct MessageWindow(SysHwnd);
+struct MessageWindow(HWND);
 
 impl MessageWindow {
     fn new() -> Self {
@@ -93,7 +88,7 @@ impl MessageWindow {
     }
 
     fn hwnd(&self) -> HWND {
-        HWND(self.0.cast())
+        self.0
     }
 
     fn key(&self) -> isize {
@@ -145,10 +140,10 @@ fn push_descriptor(
     size_hint: Option<u64>,
 ) {
     let mut fd = FILEDESCRIPTORW::default();
-    let mut flags = FD_ATTRIBUTES.0 as u32;
+    let mut flags = FD_ATTRIBUTES as u32;
     fd.dwFileAttributes = attrs;
     if let Some(size) = size_hint {
-        flags |= FD_FILESIZE.0 as u32;
+        flags |= FD_FILESIZE as u32;
         fd.nFileSizeHigh = (size >> 32) as u32;
         fd.nFileSizeLow = size as u32;
     }
@@ -165,7 +160,7 @@ fn push_descriptor(
     out.extend_from_slice(raw);
 }
 
-fn attach_hglobal(data: &IDataObject, cf: u16, lindex: i32, bytes: &[u8]) {
+fn attach_hglobal(data: &ComPtr<IDataObject>, cf: u16, lindex: i32, bytes: &[u8]) {
     // SAFETY: allocates a movable HGLOBAL and transfers ownership to `data.SetData` on success.
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1));
@@ -179,16 +174,16 @@ fn attach_hglobal(data: &IDataObject, cf: u16, lindex: i32, bytes: &[u8]) {
         let format = FORMATETC {
             cfFormat: cf,
             ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
+            dwAspect: DVASPECT_CONTENT,
             lindex,
-            tymed: TYMED_HGLOBAL.0 as u32,
+            tymed: TYMED_HGLOBAL as u32,
         };
         let stg = STGMEDIUM {
-            tymed: TYMED_HGLOBAL.0 as u32,
-            u: STGMEDIUM_0 { hGlobal: HGLOBAL(h) },
-            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            tymed: TYMED_HGLOBAL as u32,
+            u: STGMEDIUM_0 { hGlobal: h },
+            pUnkForRelease: ptr::null_mut(),
         };
-        if data.SetData(&format, &stg, true).is_err() {
+        if data_set_data(data, &format, &stg, true).is_err() {
             GlobalFree(h);
             panic!("SetData failed for format {cf}");
         }
@@ -262,18 +257,18 @@ fn promise_only_within_app_drag_stays_lazy_on_hover_and_drops_into_second_window
     let win_dst = MessageWindow::new();
     let guard_src = install_hwnd(win_src.hwnd()).expect("install src");
     let guard_dst = install_hwnd(win_dst.hwnd()).expect("install dst");
-    let target_src: IDropTarget = Target { hwnd: win_src.key(), token: guard_src.token }.into();
-    let target_dst: IDropTarget = Target { hwnd: win_dst.key(), token: guard_dst.token }.into();
+    let target_src: ComPtr<IDropTarget> = Target { hwnd: win_src.key(), token: guard_src.token }.into_com();
+    let target_dst: ComPtr<IDropTarget> = Target { hwnd: win_dst.key(), token: guard_dst.token }.into_com();
 
     // SAFETY: in-process COM calls on live `IDataObject` and `IDropTarget` instances.
     let dropped_paths = unsafe {
-        OleInitialize(None).ok();
+        let _ = OleInitialize(ptr::null());
         let data = populate_data_object(&item).expect("populate_data_object");
 
         // Hover source window, move, and leave (cancelled on source): must stay lazy.
         let mut eff = DROPEFFECT_COPY;
         target_src
-            .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 10, y: 12 }, &mut eff)
+            .DragEnter(&data, 0, POINTL { x: 10, y: 12 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         assert!(matches!(
@@ -283,7 +278,7 @@ fn promise_only_within_app_drag_stays_lazy_on_hover_and_drops_into_second_window
 
         let mut eff = DROPEFFECT_COPY;
         target_src
-            .DragOver(MODIFIERKEYS_FLAGS(0), POINTL { x: 14, y: 18 }, &mut eff)
+            .DragOver(0, POINTL { x: 14, y: 18 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         target_src.DragLeave().unwrap();
@@ -293,7 +288,7 @@ fn promise_only_within_app_drag_stays_lazy_on_hover_and_drops_into_second_window
         // Hover second window: still lazy.
         let mut eff = DROPEFFECT_COPY;
         target_dst
-            .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 20, y: 24 }, &mut eff)
+            .DragEnter(&data, 0, POINTL { x: 20, y: 24 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         assert!(matches!(
@@ -305,7 +300,7 @@ fn promise_only_within_app_drag_stays_lazy_on_hover_and_drops_into_second_window
         // Drop onto second window.
         let mut eff = DROPEFFECT_COPY;
         target_dst
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 20, y: 24 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 20, y: 24 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
 
@@ -343,23 +338,23 @@ fn same_window_self_drop_handles_empty_and_duplicate_names_and_respects_mute() {
 
     let win = MessageWindow::new();
     let guard = install_hwnd(win.hwnd()).expect("install");
-    let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
+    let target: ComPtr<IDropTarget> = Target { hwnd: win.key(), token: guard.token }.into_com();
 
     // Muted drag (non-within_app) must be rejected without touching the writer.
     {
         let _muted = MuteGuard::on();
         // SAFETY: in-process COM calls on live `IDataObject` and `IDropTarget`.
         unsafe {
-            OleInitialize(None).ok();
+            let _ = OleInitialize(ptr::null());
             let data = populate_data_object(&muted_item).expect("data");
             let mut eff = DROPEFFECT_COPY;
             target
-                .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 4, y: 4 }, &mut eff)
+                .DragEnter(&data, 0, POINTL { x: 4, y: 4 }, &mut eff)
                 .unwrap();
             assert_eq!(eff, DROPEFFECT_NONE);
             let mut eff = DROPEFFECT_COPY;
             target
-                .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 4, y: 4 }, &mut eff)
+                .Drop(&data, 0, POINTL { x: 4, y: 4 }, &mut eff)
                 .unwrap();
             assert_eq!(eff, DROPEFFECT_NONE);
         }
@@ -377,7 +372,7 @@ fn same_window_self_drop_handles_empty_and_duplicate_names_and_respects_mute() {
         let data = populate_data_object(&item).expect("data");
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 8, y: 8 }, &mut eff)
+            .DragEnter(&data, 0, POINTL { x: 8, y: 8 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         assert!(matches!(
@@ -387,7 +382,7 @@ fn same_window_self_drop_handles_empty_and_duplicate_names_and_respects_mute() {
         ));
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 8, y: 8 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 8, y: 8 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         drop(data);
@@ -420,23 +415,23 @@ fn rejected_feedback_and_disallowed_operation_never_invoke_promise_writer() {
 
     let win = MessageWindow::new();
     let guard = install_hwnd(win.hwnd()).expect("install");
-    let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
+    let target: ComPtr<IDropTarget> = Target { hwnd: win.key(), token: guard.token }.into_com();
 
     // SAFETY: in-process COM calls on live `IDataObject` and `IDropTarget`.
     unsafe {
-        OleInitialize(None).ok();
+        let _ = OleInitialize(ptr::null());
         let data = populate_data_object(&item).expect("data");
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 5, y: 5 }, &mut eff)
+            .DragEnter(&data, 0, POINTL { x: 5, y: 5 }, &mut eff)
             .unwrap();
         assert!(!take_hwnd(win.key()).is_empty());
 
         set_feedback_hwnd(win.key(), Some(&DropFeedback::none()));
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 5, y: 5 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 5, y: 5 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_NONE);
         assert!(matches!(take_hwnd(win.key()).as_slice(), [FileStep::Leave]));
@@ -444,7 +439,7 @@ fn rejected_feedback_and_disallowed_operation_never_invoke_promise_writer() {
         // Move-only allowed mask with default (copy-only) feedback also declines without writing.
         let mut eff = DROPEFFECT_MOVE;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 5, y: 5 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 5, y: 5 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_NONE);
     }
@@ -470,20 +465,20 @@ fn failing_promise_returns_none_and_partial_failure_keeps_only_succeeded_files()
 
     let win = MessageWindow::new();
     let guard = install_hwnd(win.hwnd()).expect("install");
-    let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
+    let target: ComPtr<IDropTarget> = Target { hwnd: win.key(), token: guard.token }.into_com();
 
     // SAFETY: in-process COM calls on live `IDataObject` and `IDropTarget`.
     unsafe {
-        OleInitialize(None).ok();
+        let _ = OleInitialize(ptr::null());
         let data = populate_data_object(&fail_only).expect("data");
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 1, y: 1 }, &mut eff)
+            .DragEnter(&data, 0, POINTL { x: 1, y: 1 }, &mut eff)
             .unwrap();
         assert!(!take_hwnd(win.key()).is_empty());
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 1, y: 1 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 1, y: 1 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_NONE);
         assert!(matches!(take_hwnd(win.key()).as_slice(), [FileStep::Leave]));
@@ -502,7 +497,7 @@ fn failing_promise_returns_none_and_partial_failure_keeps_only_succeeded_files()
         let data = populate_data_object(&partial).expect("data");
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 2, y: 2 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 2, y: 2 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         drop(data);
@@ -525,7 +520,7 @@ fn failing_promise_returns_none_and_partial_failure_keeps_only_succeeded_files()
 fn dual_promise_and_text_and_fallback_when_promise_fails() {
     let win = MessageWindow::new();
     let guard = install_hwnd(win.hwnd()).expect("install");
-    let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
+    let target: ComPtr<IDropTarget> = Target { hwnd: win.key(), token: guard.token }.into_com();
 
     let dual = DragItem::new()
         .promise_bytes("note.md", || Ok(b"# title".to_vec()))
@@ -533,11 +528,11 @@ fn dual_promise_and_text_and_fallback_when_promise_fails() {
         .within_app();
     // SAFETY: in-process COM calls on live `IDataObject` and `IDropTarget`.
     let dropped = unsafe {
-        OleInitialize(None).ok();
+        let _ = OleInitialize(ptr::null());
         let data = populate_data_object(&dual).expect("data");
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 6, y: 6 }, &mut eff)
+            .DragEnter(&data, 0, POINTL { x: 6, y: 6 }, &mut eff)
             .unwrap();
         assert!(matches!(
             take_hwnd(win.key()).as_slice(),
@@ -545,7 +540,7 @@ fn dual_promise_and_text_and_fallback_when_promise_fails() {
         ));
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 6, y: 6 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 6, y: 6 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         drop(data);
@@ -570,7 +565,7 @@ fn dual_promise_and_text_and_fallback_when_promise_fails() {
         let data = populate_data_object(&fallback).expect("data");
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 7, y: 7 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 7, y: 7 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         assert!(matches!(
@@ -587,20 +582,20 @@ fn hglobal_single_item_lindex_minus_one_trims_size_hint_and_descriptor_without_c
 {
     let win = MessageWindow::new();
     let guard = install_hwnd(win.hwnd()).expect("install");
-    let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
+    let target: ComPtr<IDropTarget> = Target { hwnd: win.key(), token: guard.token }.into_com();
 
     let mut desc = 1u32.to_le_bytes().to_vec();
     push_descriptor(&mut desc, "clip.txt", FILE_ATTRIBUTE_NORMAL, Some(5));
 
     // SAFETY: in-process COM calls on shell `IDataObject` and live `IDropTarget`.
     let dropped = unsafe {
-        OleInitialize(None).ok();
+        let _ = OleInitialize(ptr::null());
         // Descriptor without FileContents must be refused.
-        let desc_only: IDataObject = SHCreateDataObject(None, None, None).expect("data object");
+        let desc_only = create_empty_data_object().expect("data object");
         attach_hglobal(&desc_only, file_descriptor_format(), -1, &desc);
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&desc_only, MODIFIERKEYS_FLAGS(0), POINTL { x: 3, y: 3 }, &mut eff)
+            .DragEnter(&desc_only, 0, POINTL { x: 3, y: 3 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_NONE);
         assert!(take_hwnd(win.key()).is_empty());
@@ -609,14 +604,14 @@ fn hglobal_single_item_lindex_minus_one_trims_size_hint_and_descriptor_without_c
         attach_hglobal(&desc_only, file_contents_format(), -1, b"helloPADDING");
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&desc_only, MODIFIERKEYS_FLAGS(0), POINTL { x: 3, y: 3 }, &mut eff)
+            .DragEnter(&desc_only, 0, POINTL { x: 3, y: 3 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         assert!(!take_hwnd(win.key()).is_empty());
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&desc_only, MODIFIERKEYS_FLAGS(0), POINTL { x: 3, y: 3 }, &mut eff)
+            .Drop(&desc_only, 0, POINTL { x: 3, y: 3 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         match take_hwnd(win.key()).as_slice() {
@@ -636,7 +631,7 @@ fn reentrant_uninstall_during_promise_materialization_does_not_panic_or_enqueue(
     let guard = install_hwnd(win.hwnd()).expect("install");
     let key = win.key();
     let token = guard.token;
-    let target: IDropTarget = Target { hwnd: key, token }.into();
+    let target: ComPtr<IDropTarget> = Target { hwnd: key, token }.into_com();
 
     let item = DragItem::new()
         .promise_bytes("reenter.txt", move || {
@@ -647,11 +642,11 @@ fn reentrant_uninstall_during_promise_materialization_does_not_panic_or_enqueue(
 
     // SAFETY: in-process COM calls on live `IDataObject` and `IDropTarget`.
     unsafe {
-        OleInitialize(None).ok();
+        let _ = OleInitialize(ptr::null());
         let data = populate_data_object(&item).expect("data");
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 9, y: 9 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 9, y: 9 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_NONE, "uninstalled window must report DROPEFFECT_NONE");
     }
@@ -718,7 +713,7 @@ fn build_hdrop_bytes(path: &std::path::Path) -> Vec<u8> {
 fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
     let win = MessageWindow::new();
     let guard = install_hwnd(win.hwnd()).expect("install");
-    let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
+    let target: ComPtr<IDropTarget> = Target { hwnd: win.key(), token: guard.token }.into_com();
 
     let tmp = TempTestDir::new("shell-nodup");
     let file_name = format!("explorer-real-{}.txt", std::process::id());
@@ -727,20 +722,29 @@ fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
 
     // SAFETY: in-process COM calls on live Shell `IDataObject`s and `IDropTarget`.
     unsafe {
-        OleInitialize(None).ok();
+        let _ = OleInitialize(ptr::null());
 
         // 1. Real Explorer shell data object (`SHCreateItemFromParsingName` -> `BHID_DataObject`).
-        let shell_item: IShellItem =
-            SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None::<&IBindCtx>)
-                .expect("SHCreateItemFromParsingName");
-        let shell_data: IDataObject = shell_item
-            .BindToHandler(None::<&IBindCtx>, &BHID_DataObject)
-            .expect("BindToHandler(BHID_DataObject)");
+        let shell_item = create_shell_item_from_path(&wide_path)
+            .expect("SHCreateItemFromParsingName");
+        let bhid = Guid::from_sys(BHID_DataObject);
+        let mut sd_raw = ptr::null_mut();
+        let shell_data: ComPtr<IDataObject> = take_out_ptr(
+            (shell_item.vtbl().BindToHandler)(
+                shell_item.as_raw(),
+                ptr::null_mut(),
+                &bhid,
+                &IDataObject::IID,
+                &mut sd_raw,
+            ),
+            sd_raw,
+        )
+        .expect("BindToHandler(BHID_DataObject)");
         assert!(!is_rune_promise_object(&shell_data));
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&shell_data, MODIFIERKEYS_FLAGS(0), POINTL { x: 10, y: 10 }, &mut eff)
+            .DragEnter(&shell_data, 0, POINTL { x: 10, y: 10 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         match take_hwnd(win.key()).as_slice() {
@@ -753,7 +757,7 @@ fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&shell_data, MODIFIERKEYS_FLAGS(0), POINTL { x: 10, y: 10 }, &mut eff)
+            .Drop(&shell_data, 0, POINTL { x: 10, y: 10 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         match take_hwnd(win.key()).as_slice() {
@@ -776,7 +780,7 @@ fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&file_only_data, MODIFIERKEYS_FLAGS(0), POINTL { x: 12, y: 12 }, &mut eff)
+            .DragEnter(&file_only_data, 0, POINTL { x: 12, y: 12 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         match take_hwnd(win.key()).as_slice() {
@@ -789,7 +793,7 @@ fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&file_only_data, MODIFIERKEYS_FLAGS(0), POINTL { x: 12, y: 12 }, &mut eff)
+            .Drop(&file_only_data, 0, POINTL { x: 12, y: 12 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         match take_hwnd(win.key()).as_slice() {
@@ -807,8 +811,8 @@ fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
         let dup_name = format!("shell-dup-{}.txt", std::process::id());
         let mut desc = 1u32.to_le_bytes().to_vec();
         push_descriptor(&mut desc, &dup_name, FILE_ATTRIBUTE_NORMAL, Some(19));
-        let dual_external: IDataObject = SHCreateDataObject(None, None, None).expect("dual data");
-        attach_hglobal(&dual_external, CF_HDROP.0, -1, &build_hdrop_bytes(&real_file));
+        let dual_external = create_empty_data_object().expect("dual data");
+        attach_hglobal(&dual_external, CF_HDROP, -1, &build_hdrop_bytes(&real_file));
         attach_hglobal(&dual_external, file_descriptor_format(), -1, &desc);
         attach_hglobal(&dual_external, file_contents_format(), -1, b"real explorer bytes");
         assert!(!is_rune_promise_object(&dual_external));
@@ -816,7 +820,7 @@ fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&dual_external, MODIFIERKEYS_FLAGS(0), POINTL { x: 14, y: 14 }, &mut eff)
+            .DragEnter(&dual_external, 0, POINTL { x: 14, y: 14 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         match take_hwnd(win.key()).as_slice() {
@@ -829,7 +833,7 @@ fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&dual_external, MODIFIERKEYS_FLAGS(0), POINTL { x: 14, y: 14 }, &mut eff)
+            .Drop(&dual_external, 0, POINTL { x: 14, y: 14 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         match take_hwnd(win.key()).as_slice() {
@@ -853,7 +857,7 @@ fn shell_file_data_object_does_not_duplicate_hdrop_from_file_contents() {
 fn mixed_hdrop_and_promise_drag_preserves_existing_path_and_materializes_promise() {
     let win = MessageWindow::new();
     let guard = install_hwnd(win.hwnd()).expect("install");
-    let target: IDropTarget = Target { hwnd: win.key(), token: guard.token }.into();
+    let target: ComPtr<IDropTarget> = Target { hwnd: win.key(), token: guard.token }.into_com();
 
     let tmp = TempTestDir::new("mixed-real");
     let existing_name = format!("existing-real-{}.txt", std::process::id());
@@ -865,12 +869,12 @@ fn mixed_hdrop_and_promise_drag_preserves_existing_path_and_materializes_promise
 
     // SAFETY: in-process COM calls on live `IDataObject` and `IDropTarget`.
     let dropped = unsafe {
-        OleInitialize(None).ok();
+        let _ = OleInitialize(ptr::null());
         let data = populate_data_object(&item).expect("data");
         assert!(is_rune_promise_object(&data));
         let mut eff = DROPEFFECT_COPY;
         target
-            .DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 11, y: 13 }, &mut eff)
+            .DragEnter(&data, 0, POINTL { x: 11, y: 13 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         match take_hwnd(win.key()).as_slice() {
@@ -884,7 +888,7 @@ fn mixed_hdrop_and_promise_drag_preserves_existing_path_and_materializes_promise
 
         let mut eff = DROPEFFECT_COPY;
         target
-            .Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 11, y: 13 }, &mut eff)
+            .Drop(&data, 0, POINTL { x: 11, y: 13 }, &mut eff)
             .unwrap();
         assert_eq!(eff, DROPEFFECT_COPY);
         drop(data);

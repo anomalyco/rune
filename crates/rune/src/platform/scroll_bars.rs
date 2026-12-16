@@ -383,7 +383,7 @@ pub(crate) fn notify_wm_setting_change() {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn attach_windows_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
+pub(crate) fn attach_windows_ui_settings(settings: &crate::platform::win32::win_com::ui_settings::UISettings) {
     win::attach_ui_settings(settings);
 }
 

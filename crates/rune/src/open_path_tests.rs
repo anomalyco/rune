@@ -274,19 +274,19 @@ fn windows_open_verb_is_explicit_open() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_shell_execute_info_uses_explicit_open_and_no_ui() {
-    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let wide: Vec<u16> = "C:\\docs\\report.pdf".encode_utf16().chain([0]).collect();
     let info = build_shell_execute_info(&wide);
     let (cb_size, f_mask, lp_verb, lp_file, n_show) =
-        (info.cbSize, info.fMask, info.lpVerb.0, info.lpFile.0, info.nShow);
+        (info.cbSize, info.fMask, info.lpVerb, info.lpFile, info.nShow);
     assert_eq!(cb_size, std::mem::size_of::<SHELLEXECUTEINFOW>() as u32);
     assert_eq!(f_mask, SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC);
     assert!(!lp_verb.is_null(), "must pass explicit \"open\" verb, never NULL");
     assert_eq!(lp_verb, WINDOWS_OPEN_VERB.as_ptr());
     assert_eq!(lp_file, wide.as_ptr());
-    assert_eq!(n_show, SW_SHOWNORMAL.0);
+    assert_eq!(n_show, SW_SHOWNORMAL);
 }
 
 #[cfg(target_os = "macos")]

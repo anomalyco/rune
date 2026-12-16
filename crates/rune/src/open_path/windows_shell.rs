@@ -19,10 +19,7 @@ fn worker() -> Result<&'static mpsc::Sender<WindowsJob>, OpenPathError> {
             std::thread::Builder::new()
                 .name("rune-open-path".into())
                 .spawn(move || {
-                    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-                    // SAFETY: STA COM initialization for this dedicated worker thread; Shell APIs
-                    // (`SHOpenFolderAndSelectItems`, `ShellExecuteExW`) expect an STA apartment.
-                    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().ok();
+                    let _com = crate::platform::win32::win_com::ComGuard::enter_sta().ok();
                     while let Ok(job) = rx.recv() {
                         match job {
                             WindowsJob::Path(req) => {
@@ -60,10 +57,9 @@ pub(super) fn dispatch_open_with_native(request: OpenWithRequest) -> Result<(), 
         .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 
-pub(super) fn build_shell_execute_info(wide_target: &[u16]) -> windows::Win32::UI::Shell::SHELLEXECUTEINFOW {
-    use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows::core::PCWSTR;
+pub(super) fn build_shell_execute_info(wide_target: &[u16]) -> windows_sys::Win32::UI::Shell::SHELLEXECUTEINFOW {
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     debug_assert_eq!(wide_target.last(), Some(&0));
     // `SEE_MASK_NOASYNC` is required on the STA worker because it blocks on `rx.recv()` without
@@ -71,9 +67,9 @@ pub(super) fn build_shell_execute_info(wide_target: &[u16]) -> windows::Win32::U
     SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
-        lpVerb: PCWSTR(WINDOWS_OPEN_VERB.as_ptr()),
-        lpFile: PCWSTR(wide_target.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
+        lpVerb: WINDOWS_OPEN_VERB.as_ptr(),
+        lpFile: wide_target.as_ptr(),
+        nShow: SW_SHOWNORMAL,
         ..Default::default()
     }
 }
@@ -81,10 +77,10 @@ pub(super) fn build_shell_execute_info(wide_target: &[u16]) -> windows::Win32::U
 #[allow(unsafe_code)]
 fn run_windows(request: &PathRequest) -> Result<(), OpenPathError> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{
+    use rune_core::com::HResult;
+    use windows_sys::Win32::UI::Shell::{
         ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteExW,
     };
-    use windows::core::PCWSTR;
 
     let resolved = resolve_path(&request.path);
     let units: Vec<u16> = resolved.as_os_str().encode_wide().collect();
@@ -95,22 +91,25 @@ fn run_windows(request: &PathRequest) -> Result<(), OpenPathError> {
             // SAFETY: `info` has exact `cbSize`, valid NUL-terminated UTF-16 `lpVerb` (static
             // `"open"`) and `lpFile` (`wide`, alive across this synchronous call), and
             // `SEE_MASK_FLAG_NO_UI` suppresses modal shell error dialogs on failure.
-            unsafe { ShellExecuteExW(&raw mut info) }
-                .map_err(|e| OpenPathError::Failed(format!("ShellExecuteExW failed: {e}")))
+            if unsafe { ShellExecuteExW(&raw mut info) } != 0 {
+                Ok(())
+            } else {
+                Err(OpenPathError::Failed(format!("ShellExecuteExW failed: {}", std::io::Error::last_os_error())))
+            }
         }
         PathAction::Reveal => {
             // SAFETY: `wide` is NUL-terminated and outlives `ILCreateFromPathW`; non-null PIDL is
-            // freed with `ILFree` right after `SHOpenFolderAndSelectItems`. Passing `None` with a
+            // freed with `ILFree` right after `SHOpenFolderAndSelectItems`. Passing null/0 with a
             // full item PIDL opens its parent folder and selects the item.
-            let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
+            let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
             if pidl.is_null() {
                 return Err(OpenPathError::Failed("path could not be resolved by the shell".into()));
             }
             // SAFETY: `pidl` is non-null from `ILCreateFromPathW` and remains valid until `ILFree` below.
-            let hr = unsafe { SHOpenFolderAndSelectItems(pidl, None, 0) };
+            let hr = HResult(unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) });
             // SAFETY: `pidl` was allocated by `ILCreateFromPathW` above and is freed once here.
-            unsafe { ILFree(Some(pidl)) };
-            hr.map_err(|e| OpenPathError::Failed(format!("SHOpenFolderAndSelectItems failed: {e}")))
+            unsafe { ILFree(pidl) };
+            hr.ok().map_err(|e| OpenPathError::Failed(format!("SHOpenFolderAndSelectItems failed: {e}")))
         }
     }
 }

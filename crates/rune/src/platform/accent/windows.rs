@@ -158,13 +158,13 @@ mod live {
         unsafe { GetSysColor(13) }
     }
 
-    fn read_from(settings: &windows::UI::ViewManagement::UISettings) -> Option<SystemAccent> {
-        use windows::UI::ViewManagement::UIColorType;
-        let light = settings.GetColorValue(UIColorType::AccentDark1).ok()?;
-        let dark = settings.GetColorValue(UIColorType::AccentLight2).ok()?;
+    fn read_from(settings: &crate::platform::win32::win_com::ui_settings::UISettings) -> Option<SystemAccent> {
+        use crate::platform::win32::win_com::ui_settings::{UI_COLOR_TYPE_ACCENT_DARK1, UI_COLOR_TYPE_ACCENT_LIGHT2};
+        let light = settings.get_color_value(UI_COLOR_TYPE_ACCENT_DARK1).ok()?;
+        let dark = settings.get_color_value(UI_COLOR_TYPE_ACCENT_LIGHT2).ok()?;
         try_windows_accent_from_rgba8_with_selection(
-            Some([light.R, light.G, light.B, light.A]),
-            Some([dark.R, dark.G, dark.B, dark.A]),
+            Some([light.r, light.g, light.b, light.a]),
+            Some([dark.r, dark.g, dark.b, dark.a]),
             Some(read_highlight_colorref()),
         )
     }
@@ -210,25 +210,21 @@ mod live {
         crate::platform::win32::winrt::ensure_ui_settings_watch();
     }
 
-    pub(crate) fn attach_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
-        use windows::Foundation::TypedEventHandler;
-        use windows::UI::ViewManagement::UISettings;
-        use windows::core::IInspectable;
-
+    pub(crate) fn attach_ui_settings(settings: &crate::platform::win32::win_com::ui_settings::UISettings) {
         if let Some(accent) = read_from(settings)
             && CACHE.store(accent)
         {
             redraw_windows();
         }
-        let handler = TypedEventHandler::<UISettings, IInspectable>::new(|sender, _| {
-            if let Some(s) = sender.as_ref()
-                && let Some(accent) = read_from(s)
-                && CACHE.store(accent)
-            {
-                redraw_windows();
-            }
-            Ok(())
-        });
-        settings.ColorValuesChanged(&handler).ok();
+        settings
+            .color_values_changed(|sender| {
+                if let Some(s) = sender
+                    && let Some(accent) = read_from(s)
+                    && CACHE.store(accent)
+                {
+                    redraw_windows();
+                }
+            })
+            .ok();
     }
 }
