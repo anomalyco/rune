@@ -18,7 +18,7 @@ use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{FontStyle, FontWeight, Language};
 use crate::layout::shape_styles::{ShapeScratch, resolve_variations};
 use crate::layout::span::LIGATURES_OFF;
-use crate::{HIDDEN_SIZE, INLINE_BOX, LineHeightMode, PILL_BARE, PILL_BOX, SPAN_BOX, Span, SpanStyle};
+use crate::{HIDDEN_SIZE, LineHeightMode, PILL_BARE, PILL_BOX, SPAN_BOX, Span, SpanStyle};
 
 
 /// Resolves a CSS family list into a stack-inline [`FamilyStack`] (`[FamilyId; 8]`).
@@ -246,6 +246,9 @@ pub(super) fn push_inline_boxes(
                 height,
                 baseline,
                 vertical_align: VerticalAlign::BASELINE,
+                keep_with_prev: false,
+                keep_with_next: false,
+                transparent_break: false,
             });
         }
     }
@@ -262,20 +265,13 @@ pub(super) fn push_inline_boxes(
                 height: 0.0,
                 baseline: None,
                 vertical_align: VerticalAlign::BASELINE,
+                keep_with_prev: false,
+                keep_with_next: false,
+                transparent_break: false,
             });
         }
     }
-    for &(i, index, width, height, vertical_align, baseline) in &scratch.placed_boxes {
-        out.push(EngineInlineBox {
-            id: INLINE_BOX | (i as u64),
-            kind: InlineBoxKind::InFlow,
-            index,
-            width,
-            height,
-            baseline,
-            vertical_align,
-        });
-    }
+    out.extend_from_slice(&scratch.placed_boxes);
     out.sort_by_key(|b| b.index);
 }
 

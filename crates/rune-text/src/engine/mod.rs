@@ -335,7 +335,13 @@ pub struct InlineBox {
     pub baseline: Option<f32>,
     pub kind: InlineBoxKind,
     pub vertical_align: VerticalAlign,
+    pub keep_with_prev: bool,
+    pub keep_with_next: bool,
+    pub transparent_break: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<InlineBox>() == 48);
 
 impl InlineBox {
     #[inline]
@@ -351,6 +357,9 @@ impl InlineBox {
                 alignment: AlignmentBaseline::Baseline,
                 shift: BaselineShift::Zero,
             },
+            keep_with_prev: false,
+            keep_with_next: false,
+            transparent_break: false,
         }
     }
 }
