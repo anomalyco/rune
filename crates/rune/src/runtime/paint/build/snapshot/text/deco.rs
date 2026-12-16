@@ -579,7 +579,9 @@ impl RuntimeCore {
         let mut order: Vec<usize> = (0..self.paint.deco_scratch.len()).collect();
         if Self::deco_needs_sort(spec) {
             let decos = &self.paint.deco_scratch;
-            order.sort_by_key(|&idx| Self::deco_sort_key(&decos[idx]));
+            rune_core::sort::sort_by_u64_key_stable(&mut order, |&idx| {
+                u64::from(Self::deco_sort_key(&decos[idx]))
+            });
         }
         let pill_fg_default = spec.cold.pill_colors.and_then(|(_, fg)| fg).unwrap_or(color);
         let unelided_display = n.elided.is_none().then(|| spec.display_str(n.input.as_deref()));

@@ -154,7 +154,7 @@ impl TextQuads {
             .filter(|&(&slot, e)| eligible(slot, e))
             .map(|(&slot, e)| (e.stamp, slot))
             .collect();
-        order.sort_unstable_by_key(|&(stamp, _)| stamp);
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
         for (stamp, slot) in order {
             if self.entries.len() <= max_entries && self.bytes <= max_bytes {
                 break;

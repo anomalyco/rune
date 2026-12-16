@@ -398,7 +398,9 @@ impl RuntimeCore {
             return;
         }
         if k.stepped_virtual_origins.len() > 1 {
-            k.stepped_virtual_origins.sort_unstable_by_key(|&(s, _, _)| s);
+            rune_core::sort::small_sort_unstable_by(&mut k.stepped_virtual_origins, |a, b| {
+                a.0 < b.0
+            });
         }
         let store = self.scene.store();
         let stepped_count = k.stepped_virtual_origins.len();

@@ -344,10 +344,10 @@ impl RuntimeCore {
             };
             self.record_loop_rewind(&empty_opacity);
         }
-        patched.sort_unstable();
+        rune_core::sort::sort_u32(&mut patched);
         patched.dedup();
         if self.paint.keep.moved.len() > 1 {
-            self.paint.keep.moved.sort_unstable_by_key(|id| id.0);
+            rune_core::sort::small_sort_unstable_by(&mut self.paint.keep.moved, |a, b| a.0 < b.0);
             self.paint.keep.moved.dedup();
         }
         if !patched.is_empty() {
