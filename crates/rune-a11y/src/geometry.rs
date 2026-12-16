@@ -73,10 +73,17 @@ impl Affine {
 
     #[inline]
     pub fn transform_rect_bbox(self, rect: Rect) -> Rect {
+        const NAN_RECT: Rect = Rect::new(f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        if self.is_nan() || rect.is_nan() {
+            return NAN_RECT;
+        }
         let p00 = self * Point::new(rect.x0, rect.y0);
         let p01 = self * Point::new(rect.x0, rect.y1);
         let p10 = self * Point::new(rect.x1, rect.y0);
         let p11 = self * Point::new(rect.x1, rect.y1);
+        if [p00, p01, p10, p11].iter().any(|p| p.x.is_nan() || p.y.is_nan()) {
+            return NAN_RECT;
+        }
         Rect::from_points(p00, p01).union(Rect::from_points(p10, p11))
     }
 
@@ -169,6 +176,11 @@ impl Point {
     #[inline]
     pub const fn to_vec2(self) -> Vec2 {
         Vec2::new(self.x, self.y)
+    }
+
+    #[inline]
+    pub fn is_finite(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
     }
 }
 
@@ -357,8 +369,25 @@ impl Rect {
     }
 
     #[inline]
+    pub fn is_nan(&self) -> bool {
+        self.x0.is_nan() || self.y0.is_nan() || self.x1.is_nan() || self.y1.is_nan()
+    }
+
+    #[inline]
+    pub fn is_finite(&self) -> bool {
+        self.x0.is_finite()
+            && self.y0.is_finite()
+            && self.x1.is_finite()
+            && self.y1.is_finite()
+            && self.width().is_finite()
+            && self.height().is_finite()
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.area() == 0.0
+        !(self.x1 > self.x0 && self.y1 > self.y0)
+            || !self.width().is_finite()
+            || !self.height().is_finite()
     }
 
     #[inline]
@@ -388,6 +417,9 @@ impl Rect {
 
     #[inline]
     pub fn intersect(&self, other: Self) -> Self {
+        if self.is_nan() || other.is_nan() {
+            return Self::ZERO;
+        }
         let x0 = self.x0.max(other.x0);
         let y0 = self.y0.max(other.y0);
         let x1 = self.x1.min(other.x1);

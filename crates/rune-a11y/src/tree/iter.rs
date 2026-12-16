@@ -10,11 +10,11 @@ use super::TreeView;
 pub(super) struct FilteredChildren<'a, F> {
     tree: TreeView<'a>,
     filter: F,
-    front_stack: Vec<(&'a [NodeId], usize)>,
-    back_stack: Vec<(&'a [NodeId], usize)>,
+    front_stack: Vec<(NodeId, &'a [NodeId], usize)>,
+    back_stack: Vec<(NodeId, &'a [NodeId], usize)>,
     done: bool,
-    front_anchor: Option<NodeId>,
-    back_anchor: Option<NodeId>,
+    front_anchor: Option<(NodeId, usize)>,
+    back_anchor: Option<(NodeId, usize)>,
 }
 
 impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredChildren<'a, F> {
@@ -23,8 +23,8 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredChildren<'a, F> {
         Self {
             tree: parent.tree,
             filter,
-            front_stack: vec![(kids, 0)],
-            back_stack: vec![(kids, kids.len())],
+            front_stack: vec![(parent.id, kids, 0)],
+            back_stack: vec![(parent.id, kids, kids.len())],
             done: kids.is_empty(),
             front_anchor: None,
             back_anchor: None,
@@ -39,28 +39,35 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> Iterator for FilteredChildren<'a, 
         if self.done {
             return None;
         }
-        while let Some((slice, idx)) = self.front_stack.last_mut() {
+        while let Some((frame_parent_id, slice, idx)) = self.front_stack.last_mut() {
             if *idx >= slice.len() {
                 self.front_stack.pop();
                 continue;
             }
-            let id = slice[*idx];
+            let frame_parent_id = *frame_parent_id;
+            let slot_idx = *idx;
+            let id = slice[slot_idx];
             *idx += 1;
-            if self.back_anchor == Some(id) {
+            let edge = Some((frame_parent_id, slot_idx));
+            if self.back_anchor == edge {
                 self.done = true;
                 return None;
             }
             let Some(node) = self.tree.node_by_id(id) else {
                 continue;
             };
+            if node.parent != edge {
+                continue;
+            }
             match (self.filter)(&node) {
                 FilterResult::Include => {
-                    self.front_anchor = Some(id);
+                    self.front_anchor = edge;
                     return Some(node);
                 }
                 FilterResult::ExcludeNode => {
-                    if !node.node.children().is_empty() {
-                        self.front_stack.push((node.node.children(), 0));
+                    let kids = node.node.children();
+                    if !kids.is_empty() {
+                        self.front_stack.push((node.id, kids, 0));
                     }
                 }
                 FilterResult::ExcludeSubtree => {}
@@ -76,29 +83,35 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredCh
         if self.done {
             return None;
         }
-        while let Some((slice, idx)) = self.back_stack.last_mut() {
+        while let Some((frame_parent_id, slice, idx)) = self.back_stack.last_mut() {
             if *idx == 0 {
                 self.back_stack.pop();
                 continue;
             }
             *idx -= 1;
-            let id = slice[*idx];
-            if self.front_anchor == Some(id) {
+            let frame_parent_id = *frame_parent_id;
+            let slot_idx = *idx;
+            let id = slice[slot_idx];
+            let edge = Some((frame_parent_id, slot_idx));
+            if self.front_anchor == edge {
                 self.done = true;
                 return None;
             }
             let Some(node) = self.tree.node_by_id(id) else {
                 continue;
             };
+            if node.parent != edge {
+                continue;
+            }
             match (self.filter)(&node) {
                 FilterResult::Include => {
-                    self.back_anchor = Some(id);
+                    self.back_anchor = edge;
                     return Some(node);
                 }
                 FilterResult::ExcludeNode => {
                     let kids = node.node.children();
                     if !kids.is_empty() {
-                        self.back_stack.push((kids, kids.len()));
+                        self.back_stack.push((node.id, kids, kids.len()));
                     }
                 }
                 FilterResult::ExcludeSubtree => {}
@@ -113,7 +126,7 @@ pub(super) struct FilteredSiblings<'a, F> {
     tree: TreeView<'a>,
     filter: F,
     forward: bool,
-    stack: Vec<(&'a [NodeId], usize)>,
+    stack: Vec<(NodeId, &'a [NodeId], usize, usize)>,
     ancestors: Vec<NodeRef<'a>>,
     collected_back: Option<Vec<NodeRef<'a>>>,
 }
@@ -149,17 +162,20 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
         let mut cur = start;
         while let Some((parent, idx)) = cur.parent_and_index() {
             let kids = parent.node.children();
+            if kids.get(idx) != Some(&cur.id) {
+                break;
+            }
             if self.forward {
                 let tail = &kids[idx + 1..];
                 if !tail.is_empty() {
                     self.ancestors.push(parent);
-                    self.stack.push((tail, 0));
+                    self.stack.push((parent.id, tail, idx + 1, 0));
                 }
             } else {
                 let head = &kids[..idx];
                 if !head.is_empty() {
                     self.ancestors.push(parent);
-                    self.stack.push((head, head.len()));
+                    self.stack.push((parent.id, head, 0, head.len()));
                 }
             }
             if (self.filter)(&parent) == FilterResult::Include {
@@ -171,33 +187,39 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> FilteredSiblings<'a, F> {
     }
 
     fn step(&mut self) -> Option<NodeRef<'a>> {
-        while let Some((slice, idx)) = self.stack.last_mut() {
-            let id = if self.forward {
+        while let Some((frame_parent_id, slice, base_idx, idx)) = self.stack.last_mut() {
+            let local_idx = if self.forward {
                 if *idx >= slice.len() {
                     self.stack.pop();
                     continue;
                 }
-                let id = slice[*idx];
+                let local = *idx;
                 *idx += 1;
-                id
+                local
             } else {
                 if *idx == 0 {
                     self.stack.pop();
                     continue;
                 }
                 *idx -= 1;
-                slice[*idx]
+                *idx
             };
+            let frame_parent_id = *frame_parent_id;
+            let slot_idx = *base_idx + local_idx;
+            let id = slice[local_idx];
             let Some(node) = self.tree.node_by_id(id) else {
                 continue;
             };
+            if node.parent != Some((frame_parent_id, slot_idx)) {
+                continue;
+            }
             match (self.filter)(&node) {
                 FilterResult::Include => return Some(node),
                 FilterResult::ExcludeNode => {
                     let kids = node.node.children();
                     if !kids.is_empty() {
                         let start = if self.forward { 0 } else { kids.len() };
-                        self.stack.push((kids, start));
+                        self.stack.push((node.id, kids, 0, start));
                     }
                 }
                 FilterResult::ExcludeSubtree => {}
