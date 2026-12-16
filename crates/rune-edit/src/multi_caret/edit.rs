@@ -238,7 +238,7 @@ fn push_active_marks(active: [Option<usize>; 8], marks: &[MarkRange], pos: usize
 }
 
 fn rebase_concealed(concealed: &mut Vec<Range<usize>>, ops: &[AppliedOp<'_>]) {
-    let (mut next, mut oi) = (Vec::with_capacity(concealed.len()), 0usize);
+    let (mut next, mut oi) = (Vec::<Range<usize>>::with_capacity(concealed.len()), 0usize);
     for r in concealed.drain(..) {
         advance_ops(ops, &mut oi, r.start);
         emit_uncovered_slices(r.start, r.end, oi, ops, |ns, ne| {
