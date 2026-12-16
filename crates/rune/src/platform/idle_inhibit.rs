@@ -12,6 +12,8 @@
 //!      on the shared process-wide worker thread
 //!    - **Linux Wayland:** `zwp_idle_inhibit_manager_v1.create_inhibitor(wl_surface)` via `SharedGlobals`
 //!    - **Linux X11:** D-Bus `org.freedesktop.ScreenSaver.Inhibit` / `UnInhibit` (when `dbus` is enabled)
+//!    - **iOS:** `UIApplication.sharedApplication.idleTimerDisabled` (`ios::IosIdleInhibit`),
+//!      refcounted across `RuneView` instances on the main thread with host baseline restore
 //!    - **Web (`wasm32`):** handled in `platform::web` via the Screen Wake Lock API
 //! 2. **Standalone process-wide RAII leases** ([`KeepAwakeGuard`] + [`KeepAwakeScope`]):
 //!    acquirable from any thread with or without a running [`App`](crate::App), surviving hidden,
@@ -23,6 +25,8 @@
 //!      [`KeepAwakeError::Unsupported`].
 
 mod guard;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod ios;
 #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
 pub(crate) mod linux;
 pub(crate) mod machine;

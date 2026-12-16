@@ -36,8 +36,8 @@ impl<S: 'static> App<S> {
         /// macOS uses `IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep)`,
         /// Windows uses refcounted `SetThreadExecutionState`, Linux Wayland binds
         /// `zwp_idle_inhibit_manager_v1` on the window's `wl_surface`, Linux X11 uses D-Bus
-        /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, and web uses the Screen Wake Lock
-        /// API (`navigator.wakeLock`). Fails soft if the platform manager is unavailable.
+        /// `org.freedesktop.ScreenSaver` when `dbus` is enabled, iOS toggles refcounted
+        /// `UIApplication.idleTimerDisabled` (restoring baseline), and web uses Wake Lock. Fails soft.
         ///
         /// To inhibit **system** sleep without keeping the display lit—or while windows are hidden,
         /// minimized, or closed—use [`KeepAwakeGuard::system`](crate::KeepAwakeGuard::system).

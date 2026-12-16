@@ -419,6 +419,11 @@ unsafe fn run_event(
             inner.native_views.detach_all();
         }
         let is_wake = matches!(ev, Event::Wake);
+        let active_change = match ev {
+            Event::ResignActive if !inner.state.destroyed => Some(false),
+            Event::BecomeActive if !inner.state.destroyed => Some(true),
+            _ => None,
+        };
         if is_wake && !inner.state.destroyed {
             inspect::pump(inner, slot, &mut queue, false);
         }
@@ -764,6 +769,9 @@ unsafe fn run_event(
                     inner.app.shutdown();
                 }
             }
+        }
+        if let Some(active) = active_change && !inner.state.destroyed {
+            inner.app.set_keep_awake_active(active);
         }
         if is_wake && !inner.state.can_draw() && !inner.state.destroyed {
             inner.app.drain_background_remote_notifications();

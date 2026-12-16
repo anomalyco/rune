@@ -70,6 +70,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
+    fn set_keep_awake_active(&mut self, active: bool);
     /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
     /// true). Returns `true` when the runtime is stale and should redraw once visible.
     fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool;
