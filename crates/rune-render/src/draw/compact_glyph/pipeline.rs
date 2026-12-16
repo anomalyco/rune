@@ -42,6 +42,9 @@ const _: () = {
 /// (2 bind groups, 3 uniform buffers in vertex stage, and a 4 KiB uniform binding size).
 #[inline]
 pub fn supports_compact_glyphs(device: &rune_gpu::Device) -> bool {
+    if rune_gpu::present_policy::dx12_disables_compact_glyphs(&device.adapter_info()) {
+        return false;
+    }
     let limits = device.limits();
     limits.max_bind_groups >= 2
         && limits.max_uniform_buffers_per_shader_stage >= MIN_UNIFORM_BUFFERS_PER_STAGE

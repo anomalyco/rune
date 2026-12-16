@@ -71,11 +71,11 @@ pub(crate) const fn is_software_device_type(device_type: rune_gpu::DeviceType) -
 }
 
 /// Flushes queued Windfoil masks that must be rasterized on CPU before `sync_glyph_atlas_pages`:
-/// all pending fills on software adapters (`is_software_adapter == true`), or CPU-only BGR fills
-/// on hardware GPUs.
+/// all pending fills when `cpu_atlas_fills` is `true` (software adapters or legacy Intel DX12),
+/// or CPU-only BGR fills on hardware GPUs.
 #[inline]
-pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, is_software_adapter: bool) -> bool {
-    if is_software_adapter {
+pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, cpu_atlas_fills: bool) -> bool {
+    if cpu_atlas_fills {
         let flushed = atlas.flush_all_fills_on_cpu();
         atlas.ensure_cpu_outlines();
         flushed
@@ -533,11 +533,10 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
-        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`), or all queued Windfoil masks when
-        // running on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP), into their atlas
-        // pages strictly before glyph atlas page uploads so touched pages reach the GPU without
-        // invoking GPU `FillPass`.
-        flush_pre_upload_fills(atlas, self.is_software_adapter);
+        // Flush CPU-only masks (`COVERAGE_LCD_BGR`), or all Windfoil masks when `cpu_atlas_fills`
+        // is `true`, before page uploads; retain CPU outlines whenever T2T growth copy is off.
+        flush_pre_upload_fills(atlas, self.cpu_atlas_fills);
+        if !self.allow_atlas_t2t_copy { atlas.ensure_cpu_outlines(); }
         let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
         let pages::GlyphPageSync {
@@ -566,7 +565,7 @@ impl Renderer {
             self.layers.prune_stale_glyph_bindings();
         }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated = !self.is_software_adapter
+        let fills_mutated = !self.cpu_atlas_fills
             && atlas.has_pending_fills()
             && crate::outlines::fill_atlas_hooked(self, device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
@@ -588,7 +587,7 @@ impl Renderer {
         } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
-        Self::release_cpu_outlines(atlas, retain_cpu || self.is_software_adapter);
+        Self::release_cpu_outlines(atlas, retain_cpu || self.retains_cpu_outlines());
         glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {

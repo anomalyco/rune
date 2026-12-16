@@ -202,10 +202,12 @@ fn handover_compositor_draw_ui_retains_cpu_outlines_and_releases_after_commit() 
     renderer.submit(&gpu.queue, encoder);
     assert_eq!(rt.core().text.atlas.outlines.support(), Support::Drawn);
     assert_eq!(rt.core().text.atlas.backing(), AtlasBacking::Gpu);
-    if !cfg!(target_vendor = "apple") && !renderer.core.is_software_adapter() {
+    let retains_cpu_outlines =
+        renderer.core.uses_cpu_atlas_fills() || !renderer.core.allows_atlas_t2t_copy();
+    if !cfg!(target_vendor = "apple") && !retains_cpu_outlines {
         assert_eq!(rt.core().text.atlas.outlines.backing(), OutlineBacking::Gpu);
         assert_eq!(rt.core().text.atlas.outlines.cpu_texel_bytes(), 0);
-    } else if renderer.core.is_software_adapter() {
+    } else if retains_cpu_outlines {
         assert_eq!(rt.core().text.atlas.outlines.backing(), OutlineBacking::Cpu);
     }
 }

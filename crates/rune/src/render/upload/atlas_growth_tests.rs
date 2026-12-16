@@ -142,7 +142,9 @@ fn sparse_atlas_page_zero_growth_copies_gpu_rows_without_resending_prior_masks()
     let direct = now.direct > before.direct;
     let new_only = staged_rect_bytes(u64::from(grow_icon) + 4, u64::from(grow_icon) + 4, direct);
     let full_resend = full_resend_bordered_bytes(&[96, 84, grow_icon], direct);
-    if renderer.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC) {
+    if renderer.core.allows_atlas_t2t_copy()
+        && renderer.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+    {
         assert_eq!(
             now.bytes - before.bytes,
             new_only,
@@ -242,7 +244,9 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
         renderer_b.prepare(device, queue, &mut text.atlas, &[], SIZE);
         let after_b2 = renderer_b.uploads.stats();
         assert_eq!(renderer_b.atlas_pages[0].0.height(), ATLAS_START_ROWS * 2);
-        if renderer_b.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC) {
+        if renderer_b.core.allows_atlas_t2t_copy()
+            && renderer_b.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+        {
             let direct2 = after_b2.direct > before_b2.direct;
             assert_eq!(
                 after_b2.bytes - before_b2.bytes,
@@ -258,7 +262,9 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
         renderer_b.prepare(device, queue, &mut text.atlas, &[], SIZE);
         let after_b2 = renderer_b.uploads.stats();
         assert_eq!(renderer_b.atlas.height(), ATLAS_START_ROWS * 4);
-        if renderer_b.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC) {
+        if renderer_b.core.allows_atlas_t2t_copy()
+            && renderer_b.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+        {
             let direct2 = after_b2.direct > before_b2.direct;
             assert_eq!(
                 after_b2.bytes - before_b2.bytes,
@@ -281,8 +287,8 @@ fn second_renderer_does_not_copy_blank_rows_for_first_renderers_promoted_gpu_mas
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer_a = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");
     renderer_a.attach_gpu(&gpu);
-    if renderer_a.core.is_software_adapter() {
-        // Software adapters fill Windfoil masks on CPU and never create GPU-only GpuMasks.
+    if renderer_a.core.uses_cpu_atlas_fills() || !renderer_a.core.allows_atlas_t2t_copy() {
+        // CPU-filled and non-T2T-copy adapters retain CPU outlines and never create GPU-only GpuMasks.
         return;
     }
     let mut renderer_b = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");

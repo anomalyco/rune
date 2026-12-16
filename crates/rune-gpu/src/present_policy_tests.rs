@@ -1,6 +1,8 @@
 use super::{
-    ARM_VENDOR_ID, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID, MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR,
-    OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID, dx12_handover_swapchain_kind, forces_whole_frames,
+    ARM_VENDOR_ID, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
+    MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
+    dx12_disables_compact_glyphs, dx12_disables_sub4byte_t2t_copy, dx12_driver_version,
+    dx12_handover_swapchain_kind, dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames,
     is_dx12_warp, is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
     is_low_fill_rate_intel_igpu, is_mobile_gpu, outline_gliding_for_adapter_with,
     parse_dx12_driver_version, parse_outline_glide_override, warp_handover_prefers_hwnd,
@@ -49,8 +51,8 @@ fn parse_dx12_driver_version_accepts_four_part_versions_and_rejects_malformed() 
 }
 
 #[test]
-fn legacy_intel_driver_classifier_targets_pre_wddm_2_1_only() {
-    assert_eq!(MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, 21);
+fn legacy_intel_driver_classifier_targets_pre_dch_only() {
+    assert_eq!(MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, 26);
 
     for legacy in [
         "1.0.0.0",
@@ -58,7 +60,10 @@ fn legacy_intel_driver_classifier_targets_pre_wddm_2_1_only() {
         "20.19.15.4531",
         "20.19.15.5126",
         "20.19.15.5171",
-        "20.99.99.9999",
+        "21.0.0.0",
+        "21.20.16.4550",
+        "25.20.100.6519",
+        "25.99.99.9999",
     ] {
         assert!(is_legacy_intel_dx12_driver(legacy), "expected legacy for {legacy:?}");
     }
@@ -67,8 +72,7 @@ fn legacy_intel_driver_classifier_targets_pre_wddm_2_1_only() {
         "",
         "0.0.0.0",
         "Mesa 20.3.4",
-        "21.0.0.0",
-        "21.20.16.4550",
+        "26.0.0.0",
         "26.20.100.8141",
         "27.20.100.9664",
         "30.0.101.1660",
@@ -175,9 +179,20 @@ fn whole_frames_policy_catches_haswell_and_warp_while_leaving_modern_hardware_un
     );
     assert_eq!(whole_frames_reason(&warp_headless), Some("dx12 warp"));
 
+    // Skylake on pre-DCH WDDM 2.1 driver 21.20.16.4550 is guarded by the DCH major-26 baseline.
+    let skylake_pre_dch = adapter(
+        Backend::Dx12,
+        DeviceType::IntegratedGpu,
+        INTEL_VENDOR_ID,
+        0x1916,
+        "Intel(R) HD Graphics 520",
+        "21.20.16.4550",
+    );
+    assert_eq!(whole_frames_reason(&skylake_pre_dch), Some("legacy intel dx12"));
+
     // Modern Intel, NVIDIA, AMD on DX12 and all non-DX12 adapters stay on partial frames.
     let untouched = [
-        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "21.20.16.4550"),
+        adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1912, "Intel(R) HD Graphics 530", "26.20.100.8141"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "31.0.101.5590"),
         adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x9A49, "Intel(R) Iris(R) Xe Graphics", "0.0.0.0"),
         adapter(Backend::Dx12, DeviceType::DiscreteGpu, INTEL_VENDOR_ID, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078"),
@@ -385,4 +400,110 @@ fn outline_gliding_disables_mobile_gpus_by_default_and_honors_override() {
     ] {
         assert!(!is_mobile_gpu(&desktop), "desktop GPU {} must not classify as mobile", desktop.name);
     }
+}
+
+#[test]
+fn legacy_intel_dx12_glyph_atlas_and_compact_policies_match_driver_and_device_matrix() {
+    use crate::{Backend, DeviceType};
+
+    assert_eq!(DX12_CPU_GLYPH_FILL_ENV, "RUNE_DX12_CPU_GLYPH_FILL");
+
+    let flags = |info: &crate::AdapterInfo| {
+        (
+            forces_whole_frames(info),
+            dx12_disables_sub4byte_t2t_copy(info),
+            dx12_uses_cpu_glyph_atlas_fills_with(info, None),
+            dx12_disables_compact_glyphs(info),
+        )
+    };
+
+    // Intel HD 520 on pre-DCH 21.20.16.4550 triggers all four legacy predicates.
+    let hd520_old = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550");
+    assert_eq!(flags(&hd520_old), (true, true, true, true));
+    assert!(!dx12_uses_cpu_glyph_atlas_fills_with(&hd520_old, Some(false)));
+    assert!(dx12_uses_cpu_glyph_atlas_fills_with(&hd520_old, Some(true)));
+
+    // Haswell with unknown "0.0.0.0" driver still triggers all four via PCI device ID.
+    let haswell_unknown = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x0412, "Intel(R) HD Graphics 4600", "0.0.0.0");
+    assert_eq!(flags(&haswell_unknown), (true, true, true, true));
+
+    // Skylake on 26.20.100.x DCH allows partial present while keeping CPU fills and disabling T2T copy and compact glyphs.
+    let hd520_dch26 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "26.20.100.8141");
+    assert_eq!(flags(&hd520_dch26), (false, true, true, true));
+
+    // Skylake on modern 31.0.101.2125 triggers ONLY sub-4-byte T2T copy disablement.
+    let hd520_31 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "31.0.101.2125");
+    assert_eq!(flags(&hd520_31), (false, true, false, false));
+
+    // Modern Intel Arc, Lunar Lake Xe2 (including "0.0.0.0" unknown driver), and AMD Radeon 780M stay off all four.
+    let arc = adapter(Backend::Dx12, DeviceType::DiscreteGpu, INTEL_VENDOR_ID, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "32.0.101.6078");
+    let xe2 = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "32.0.101.6078");
+    let xe2_unknown = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "0.0.0.0");
+    let radeon_780m = adapter(Backend::Dx12, DeviceType::IntegratedGpu, 0x1002, 0x15BF, "AMD Radeon(TM) 780M Graphics", "21.20.16.4550");
+    for info in [&arc, &xe2, &xe2_unknown, &radeon_780m] {
+        assert_eq!(flags(info), (false, false, false, false), "unexpected legacy flag on {} ({})", info.name, info.driver);
+    }
+    assert!(dx12_uses_cpu_glyph_atlas_fills_with(&arc, Some(true)));
+
+    // Non-DX12 backends ignore DX12 predicates and RUNE_DX12_CPU_GLYPH_FILL overrides.
+    let hd520_vk = adapter(Backend::Vulkan, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550");
+    assert_eq!(flags(&hd520_vk), (false, false, false, false));
+    assert!(!dx12_uses_cpu_glyph_atlas_fills_with(&hd520_vk, Some(true)));
+}
+
+#[test]
+fn direct_dx12_driver_info_adapter_shape_matches_wgpu_driver_shape() {
+    use crate::{Backend, DeviceType};
+
+    let direct = |device_type: DeviceType, device: u32, name: &str, driver: &str, driver_info: &str| {
+        crate::AdapterInfo {
+            name: name.into(),
+            vendor: INTEL_VENDOR_ID,
+            device,
+            driver: driver.into(),
+            driver_info: driver_info.into(),
+            ..crate::AdapterInfo::new(device_type, Backend::Dx12)
+        }
+    };
+    let flags = |info: &crate::AdapterInfo| {
+        (
+            forces_whole_frames(info),
+            dx12_disables_sub4byte_t2t_copy(info),
+            dx12_uses_cpu_glyph_atlas_fills_with(info, None),
+            dx12_disables_compact_glyphs(info),
+        )
+    };
+
+    // Real direct_dx12 shape: driver == "", driver_info == "21.20.16.4550" on HD 520.
+    let hd520_direct = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "", "21.20.16.4550");
+    let hd520_wgpu = adapter(Backend::Dx12, DeviceType::IntegratedGpu, INTEL_VENDOR_ID, 0x1916, "Intel(R) HD Graphics 520", "21.20.16.4550");
+    assert_eq!(dx12_driver_version(&hd520_direct), Some([21, 20, 16, 4550]));
+    assert_eq!(flags(&hd520_direct), (true, true, true, true));
+    assert_eq!(flags(&hd520_direct), flags(&hd520_wgpu));
+    assert_eq!(whole_frames_reason(&hd520_direct), Some("legacy intel dx12"));
+
+    // Unknown "0.0.0.0" in driver_info on modern Xe2 must never false-positive.
+    let xe2_zero = direct(DeviceType::IntegratedGpu, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "", "0.0.0.0");
+    assert_eq!(dx12_driver_version(&xe2_zero), Some([0, 0, 0, 0]));
+    assert_eq!(flags(&xe2_zero), (false, false, false, false));
+
+    // Skylake on direct_dx12 driver_info "31.0.101.2125" disables only sub-4-byte T2T copy.
+    let hd520_31 = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "", "31.0.101.2125");
+    assert_eq!(dx12_driver_version(&hd520_31), Some([31, 0, 101, 2125]));
+    assert_eq!(flags(&hd520_31), (false, true, false, false));
+
+    // Skylake on direct_dx12 driver_info "26.20.100.8141" allows partial present, keeps CPU fills/no T2T/no compact.
+    let hd520_26 = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "", "26.20.100.8141");
+    assert_eq!(flags(&hd520_26), (false, true, true, true));
+
+    // Non-zero driver_info wins over a placeholder "0.0.0.0" driver string.
+    let zero_driver_real_info = direct(DeviceType::IntegratedGpu, 0x1916, "Intel(R) HD Graphics 520", "0.0.0.0", "21.20.16.4550");
+    assert_eq!(dx12_driver_version(&zero_driver_real_info), Some([21, 20, 16, 4550]));
+    assert_eq!(flags(&zero_driver_real_info), (true, true, true, true));
+
+    // Modern Arc / Xe2 on direct_dx12 driver_info "32.0.101.6078" stay off all four.
+    let arc_direct = direct(DeviceType::DiscreteGpu, 0x56A0, "Intel(R) Arc(TM) A770 Graphics", "", "32.0.101.6078");
+    let xe2_direct = direct(DeviceType::IntegratedGpu, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "", "32.0.101.6078");
+    assert_eq!(flags(&arc_direct), (false, false, false, false));
+    assert_eq!(flags(&xe2_direct), (false, false, false, false));
 }

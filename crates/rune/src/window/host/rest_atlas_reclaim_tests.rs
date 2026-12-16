@@ -166,7 +166,10 @@ fn mid_prepare_gpu_mask_eviction_invalidates_keep_cycles_and_recovers_next_frame
     renderer.submit(&gpu.queue, encoder);
     assert!(!rt.core().needs_commit());
 
-    if cfg!(target_vendor = "apple") || renderer.core.is_software_adapter() {
+    if cfg!(target_vendor = "apple")
+        || renderer.core.uses_cpu_atlas_fills()
+        || !renderer.core.allows_atlas_t2t_copy()
+    {
         // Apple Silicon keeps CPU outline backing and software adapters fill Windfoil masks on CPU
         // instead of promoting `GpuMask`; still verify
         // `invalidate_rendered_text` advances `paint_count` and recovers on the next frame.

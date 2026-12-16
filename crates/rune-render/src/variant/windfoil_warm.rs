@@ -64,16 +64,18 @@ pub(crate) fn adopt_windfoil_preserving_atlas(
             cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
         }
     };
+    let need_rt = !renderer.cpu_atlas_fills;
+    let allow_t2t = renderer.allow_atlas_t2t_copy;
     let mut replaced_any = false;
-    if atlas_needs_replacement(renderer.atlas.usage()) {
+    if need_rt && atlas_needs_replacement(renderer.atlas.usage()) {
         let h0 = page_height(0, renderer.atlas.height(), renderer.uploads.external_atlas_rows(0));
-        renderer.atlas = Renderer::atlas_texture(device, true, h0).into();
+        renderer.atlas = Renderer::atlas_texture_for(device, true, allow_t2t, h0).into();
         replaced_any = true;
     }
     for (i, page) in renderer.atlas_pages.iter_mut().enumerate() {
-        if atlas_needs_replacement(page.0.usage()) {
+        if need_rt && atlas_needs_replacement(page.0.usage()) {
             let hi = page_height(i + 1, page.0.height(), renderer.uploads.external_atlas_rows(i + 1));
-            page.0 = Renderer::atlas_texture(device, true, hi).into();
+            page.0 = Renderer::atlas_texture_for(device, true, allow_t2t, hi).into();
             replaced_any = true;
             glyph_dropped_or_replaced = true;
         }

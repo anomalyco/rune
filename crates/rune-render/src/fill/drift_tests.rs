@@ -109,6 +109,11 @@ fn fill_drift_after_outline_release_reports_unavailable_regenerates_clean_and_ca
     // Force hardware GPU FillPass path even on software CI adapters (WARP / lavapipe) while
     // skipping only `wgpu::Backend::Noop` above.
     renderer.set_software_adapter_for_test(false);
+    if !renderer.atlas.usage().contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT) {
+        renderer.atlas =
+            crate::Renderer::atlas_texture(&device, true, crate::ATLAS_PAGE0_START_ROWS).into();
+        renderer.rebind_all(&device);
+    }
 
     let mut text = rune_text::TextSystem::default();
     let _ = text.set_respect_user_font_smoothing(false);

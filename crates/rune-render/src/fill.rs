@@ -435,12 +435,39 @@ fn atlas_copy_src() -> bool {
 }
 
 impl Renderer {
-    /// A glyph atlas page; a Windfoil renderer also draws into its pages (`FillPass`).
+    /// Whether glyph atlas pages on this renderer include `RENDER_ATTACHMENT` for GPU `FillPass`.
+    #[inline]
+    pub(crate) fn atlas_needs_render_attachment(&self) -> bool {
+        !self.cpu_atlas_fills
+            && variant::windfoil_warm::atlas_needs_render_attachment(self.uber.outlines().is_some())
+    }
+
+    /// Allocates a glyph atlas page honoring this renderer's CPU-fill and T2T-copy policies.
+    #[inline]
+    pub(crate) fn new_atlas_texture(&self, device: &rune_gpu::Device, rows: u32) -> rune_gpu::Texture {
+        Self::atlas_texture_for(device, self.atlas_needs_render_attachment(), self.allow_atlas_t2t_copy, rows)
+    }
+
     /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): each starts at
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
     pub fn atlas_texture(device: &rune_gpu::Device, filled: bool, rows: u32) -> rune_gpu::Texture {
+        let allow_t2t_copy =
+            !rune_gpu::present_policy::dx12_disables_sub4byte_t2t_copy(&device.adapter_info());
+        Self::atlas_texture_for(device, filled, allow_t2t_copy, rows)
+    }
+
+    /// Like [`Self::atlas_texture`], using an explicit `allow_t2t_copy` gate so legacy Intel DX12
+    /// adapters (and policy tests) omit `COPY_SRC` when sub-4-byte T2T copies are disabled.
+    pub(crate) fn atlas_texture_for(
+        device: &rune_gpu::Device,
+        filled: bool,
+        allow_t2t_copy: bool,
+        rows: u32,
+    ) -> rune_gpu::Texture {
         let mut extra = if filled { rune_gpu::TextureUsages::RENDER_ATTACHMENT } else { rune_gpu::TextureUsages::empty() };
-        if backend_atlas_copy_src(device.adapter_info().backend) || (filled && atlas_copy_src()) {
+        if (allow_t2t_copy && backend_atlas_copy_src(device.adapter_info().backend))
+            || (filled && atlas_copy_src())
+        {
             extra |= rune_gpu::TextureUsages::COPY_SRC;
         }
         device.create_texture(&rune_gpu::TextureDescriptor {
@@ -485,7 +512,8 @@ impl Renderer {
     ) -> bool {
         let epoch = atlas.page_epoch(page);
         let drained = atlas.page_drained_rev(page);
-        !staging_lost
+        self.allow_atlas_t2t_copy
+            && !staging_lost
             && old.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
             && self.uploads.external_atlas_rows(page) == 0
             && atlas.page_data(page).is_none_or(<[u8]>::is_empty)
@@ -614,7 +642,7 @@ impl Renderer {
     /// be recorded into the frame's encoder after those uploads (`encode_fills`). Returns `true`
     /// when any fill pass was staged.
     pub fn fill_atlas(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, staging: &rune_staging::Staging, atlas: &mut Atlas) -> bool {
-        if !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
+        if self.cpu_atlas_fills || !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
         let mut fills = atlas.take_fills();
         if cfg!(debug_assertions) && drift::fill_stats_enabled() && fills.iter().any(|(_, f)| !f.is_empty()) {
             let masks: usize = fills.iter().map(|(_, f)| f.len()).sum();

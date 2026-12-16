@@ -287,7 +287,8 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
         crate::text::AtlasBacking::Gpu
     );
     if !cfg!(target_vendor = "apple")
-        && !renderer.core.is_software_adapter()
+        && !renderer.core.uses_cpu_atlas_fills()
+        && renderer.core.allows_atlas_t2t_copy()
         && rt.core().text.atlas.outlines.has_records()
     {
         assert_eq!(

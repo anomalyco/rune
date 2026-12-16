@@ -380,6 +380,8 @@ macro_rules! def_renderer {
             $vis fills: std::sync::Mutex<Option<fill::PendingFills>>,
             $vis device_key: DeviceKey,
             $vis is_software_adapter: bool,
+            $vis cpu_atlas_fills: bool,
+            $vis allow_atlas_t2t_copy: bool,
             $vis prefer_backdrop_blit: bool,
             $vis supports_first_instance: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
@@ -430,11 +432,35 @@ impl Renderer {
         self.is_software_adapter
     }
 
+    /// Whether this renderer rasterizes Windfoil glyph atlas masks on CPU instead of GPU `FillPass`
+    /// (software adapters and legacy pre-27/Haswell Intel DX12 drivers).
+    #[doc(hidden)]
+    #[inline]
+    pub fn uses_cpu_atlas_fills(&self) -> bool {
+        self.cpu_atlas_fills
+    }
+
+    /// Whether this renderer allows `R8Unorm` texture-to-texture copies when growing or shrinking
+    /// glyph atlas pages (disabled on legacy Gen7–Gen11 Intel iGPUs and Intel DX12 drivers `< 31.*`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn allows_atlas_t2t_copy(&self) -> bool {
+        self.allow_atlas_t2t_copy
+    }
+
+    /// Whether this renderer keeps `OutlineStore` on `OutlineBacking::Cpu` so CPU fills and
+    /// non-T2T-copy page-growth resends never lose settled Windfoil glyphs after `rest()`.
+    #[inline]
+    pub(crate) fn retains_cpu_outlines(&self) -> bool {
+        self.cpu_atlas_fills || !self.allow_atlas_t2t_copy
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     #[inline]
     pub fn set_software_adapter_for_test(&mut self, software: bool) {
         self.is_software_adapter = software;
+        self.cpu_atlas_fills = software;
     }
 
     #[doc(hidden)]

@@ -479,9 +479,10 @@ fn adopt_windfoil_preserves_render_attachment_atlas_without_invalidation() {
     );
     assert!(atlas.dirty.is_none(), "atlas.invalidate() must not run when no page was replaced");
 
-    // Case 2: Classic renderer whose Frame-1 atlas LACKS `RENDER_ATTACHMENT` (macOS).
+    // Case 2: Hardware Classic renderer whose Frame-1 atlas LACKS `RENDER_ATTACHMENT` (macOS).
     let mut macos_like =
         Renderer::try_create(&device, OFFSCREEN_FORMAT, true).expect("create Classic renderer");
+    macos_like.set_software_adapter_for_test(false);
     macos_like.atlas =
         Renderer::atlas_texture(&device, false, ATLAS_PAGE0_START_ROWS).into();
     let old_tex = (*macos_like.atlas).clone();
@@ -502,4 +503,23 @@ fn adopt_windfoil_preserves_render_attachment_atlas_without_invalidation() {
         (0, 0),
         "recreated atlas must clear prior page epochs",
     );
+
+    // Case 3: CPU-filled atlas renderer preserves a RENDER_ATTACHMENT-free atlas without invalidation.
+    let mut cpu_fill =
+        Renderer::try_create(&device, OFFSCREEN_FORMAT, true).expect("create Classic renderer");
+    cpu_fill.is_software_adapter = false;
+    cpu_fill.cpu_atlas_fills = true;
+    cpu_fill.allow_atlas_t2t_copy = false;
+    cpu_fill.atlas = cpu_fill.new_atlas_texture(&device, ATLAS_PAGE0_START_ROWS).into();
+    let cpu_tex = (*cpu_fill.atlas).clone();
+    let mut cpu_atlas = rune_text::Atlas::new();
+    cpu_atlas.dirty = None;
+    let (adopted, dropped, _) =
+        adopt_windfoil_preserving_atlas(&mut cpu_fill, &device, &mut cpu_atlas);
+    assert!(adopted);
+    assert!(!dropped);
+    assert_eq!(*cpu_fill.atlas, cpu_tex);
+    assert!(!cpu_fill.atlas.usage().contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT));
+    assert!(!cpu_fill.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC));
+    assert!(cpu_atlas.dirty.is_none());
 }

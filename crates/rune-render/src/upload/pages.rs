@@ -129,11 +129,10 @@ impl Renderer {
         let mut pre_pages = Self::snapshot_atlas_page_states(atlas);
         let mut existing_atlas_changed = atlas_changed;
         let rows = atlas.page_rows(0);
-        let filled = crate::variant::windfoil_warm::atlas_needs_render_attachment(self.uber.outlines().is_some());
         if rows > self.atlas.height() {
             self.submit_fills();
             let height = rows.next_power_of_two().clamp(ATLAS_PAGE0_START_ROWS, ATLAS_SIZE);
-            let grown = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, height));
+            let grown = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, height));
             let old = std::mem::replace(&mut self.atlas, grown);
             if self.can_copy_grown_atlas_page(atlas, 0, &old, staging_lost) {
                 staging.copy_texture_rows(&old, &self.atlas, old.height());
@@ -149,7 +148,7 @@ impl Renderer {
         {
             // Emptied shelf-managed page 0: shrink straight back to `ATLAS_PAGE0_START_ROWS` on all backends (zero `COPY_SRC`).
             self.submit_fills();
-            self.atlas = Self::atlas_texture(device, filled, ATLAS_PAGE0_START_ROWS).into();
+            self.atlas = self.new_atlas_texture(device, ATLAS_PAGE0_START_ROWS).into();
             self.uploads.set_atlas_page_state(0, (0, 0));
             self.rebind_all(device);
             atlas_mutated = true;
@@ -191,7 +190,7 @@ impl Renderer {
                 .clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             let mut created = false;
             if index >= self.atlas_pages.len() {
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, needed));
+                let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, needed));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,
@@ -212,7 +211,7 @@ impl Renderer {
                 created = true;
             } else if needed > self.atlas_pages[index].0.height() {
                 self.submit_fills();
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, needed));
+                let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, needed));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,
@@ -241,7 +240,7 @@ impl Renderer {
                 && self.atlas_pages[index].0.height() > ATLAS_START_ROWS
             {
                 self.submit_fills();
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, ATLAS_START_ROWS));
+                let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, ATLAS_START_ROWS));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,
