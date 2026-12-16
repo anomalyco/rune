@@ -557,11 +557,28 @@ impl<'a> LineSink<'a> {
                 }
                 let at = sb.inline_box.index;
                 let line_items = &self.items[vis_start as usize..text_items_end];
-                let same_byte_box_on_line = line_items.iter().any(|&it| {
-                    it.is_inline_box()
-                        && self.shaped.inline_boxes[it.index as usize].inline_box.index == at
-                });
-                if !is_last_commit && !same_byte_box_on_line && (!has_text || at >= hi_byte as usize) {
+                let prev_same_byte_box = (0..bi)
+                    .rev()
+                    .take_while(|&j| self.shaped.inline_boxes[j].inline_box.index == at)
+                    .find(|&j| {
+                        let oib = self.shaped.inline_boxes[j].inline_box;
+                        oib.kind != InlineBoxKind::OutOfFlow && !oib.is_transparent_overlay()
+                    });
+                let next_same_byte_box = ((bi + 1)..self.shaped.inline_boxes.len())
+                    .take_while(|&j| self.shaped.inline_boxes[j].inline_box.index == at)
+                    .find(|&j| {
+                        let oib = self.shaped.inline_boxes[j].inline_box;
+                        oib.kind != InlineBoxKind::OutOfFlow && !oib.is_transparent_overlay()
+                    });
+                let due = if let Some(target_box) = prev_same_byte_box.or(next_same_byte_box) {
+                    is_last_commit
+                        || line_items
+                            .iter()
+                            .any(|&it| it.is_inline_box() && it.index as usize == target_box)
+                } else {
+                    is_last_commit || (has_text && at < hi_byte as usize)
+                };
+                if !due {
                     break;
                 }
                 let (box_x, box_lvl) = resolve_overlay_x(

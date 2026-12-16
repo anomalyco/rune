@@ -867,6 +867,41 @@ fn zero_width_caret_adjacent_to_positive_width_box_and_keep_with_shaping() {
     assert_eq!(crlf_keep.len(), 2, "zero-width keep_with_next between \\r and \\n must produce 1 explicit break, not 2");
     assert_eq!(positioned_boxes(&crlf_keep)[0].0, 0);
 
+    // Two 28 px badges + zero-width caret at the exact same byte in a 30 px line:
+    // badge 1 sits on line 0, badge 2 wraps to line 1, and the caret follows badge 2 onto line 1
+    // at badge 2's trailing edge (never attaching to badge 1 on line 0).
+    let two_badges = lay_spec(
+        &mut ts,
+        "a",
+        &[
+            InlineBoxRun { at: 0, slot: badge, child: 0 },
+            InlineBoxRun { at: 0, slot: badge, child: 1 },
+            InlineBoxRun { at: 0, slot: caret, child: 2 },
+        ],
+        style,
+        Some(30.0),
+        Alignment::Start,
+        false,
+        false,
+        false,
+        crate::TextDir::Auto,
+    );
+    let placed_two = positioned_boxes(&two_badges);
+    let (l_b0, _) = placed_two.iter().copied().find(|(_, b)| b.id == (INLINE_BOX | 0)).expect("badge 0");
+    let (l_b1, b1) = placed_two.iter().copied().find(|(_, b)| b.id == (INLINE_BOX | 1)).expect("badge 1");
+    let (l_c, c) = placed_two.iter().copied().find(|(_, b)| b.id == (INLINE_BOX | 2)).expect("caret");
+    assert_eq!(l_b0, 0, "badge 0 stays on line 0");
+    assert_eq!(l_b1, 1, "badge 1 wraps onto line 1");
+    assert_eq!(l_c, l_b1, "caret after badge 1 must follow badge 1 onto line 1");
+    assert!(
+        (c.x - (b1.x + b1.width)).abs() < 0.01,
+        "caret must sit at badge 1 trailing edge ({} + {} = {}), got {}",
+        b1.x,
+        b1.width,
+        b1.x + b1.width,
+        c.x,
+    );
+
     // Zero-width keep_with_next(true) still glues across space ("prev | In ...").
     let glue_body = "prev  In the beginning";
     let glue_run = [InlineBoxRun { at: 5, slot: zero_keep_next, child: 0 }];
