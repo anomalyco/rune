@@ -182,7 +182,6 @@ impl FromStr for Language {
             } else if last_sep > 0 {
                 bytes[last_sep..len].fill(0);
                 len = last_sep;
-                last_sep = 0;
                 break;
             } else {
                 break;
