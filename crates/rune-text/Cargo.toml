@@ -8,28 +8,64 @@ license = "MIT AND BSD-3-Clause AND OFL-1.1"
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 
 [features]
-default = ["embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
+default = ["text-full", "embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
+# Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
+# GPU outlines, rich spans, SVG icons, and system-font discovery). Enabled by default so Rune
+# and downstream apps preserve existing rendering behaviour unchanged.
+text-full = [
+    "dep:bytemuck",
+    "dep:harfrust",
+    "dep:libc",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:objc2-core-text",
+    "dep:procwatch",
+    "dep:rune-core",
+    "dep:rune-image",
+    "dep:rune-justify",
+    "dep:rune-motion",
+    "dep:rune-svg",
+    "dep:rune-unicode",
+    "dep:skrifa",
+    "dep:windows-sys",
+    "dep:zeroize",
+]
+# Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`):
+# DirectWrite (`dwrite.dll` via `rune_core::com`) on Windows, CoreText + CoreGraphics on Apple,
+# and runtime `dlopen` Fontconfig + FreeType on Unix (single-font LTR simple-script lookup +
+# kerning; complex shaping, bidi, and multi-font fallback require `text-full`). Intended for
+# minimal builds using
+# `--no-default-features --features text-system` with zero `harfrust`/`skrifa`/`read-fonts`/
+# `font-types`/`bytemuck_derive`/`syn` dependencies.
+text-system = [
+    "dep:libc",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:objc2-core-text",
+    "dep:rune-core",
+    "dep:windows-sys",
+]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
 # `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
 # SVG icons via `web-sys`). Off (for example with `default-features = false`), `rune-text` emits
 # no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`, using the built-in Latin collator,
 # rule-based `rune-unicode` word segmentation, and app/embedded fonts. No effect on native or WASI targets.
-web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]
+web-browser = ["text-full", "rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
 # `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
 # with `default-features = false`.
-embedded-fonts = ["embedded-sans", "embedded-mono"]
+embedded-fonts = ["text-full", "embedded-sans", "embedded-mono"]
 # Bundle Inter (Regular, Medium, SemiBold). On native and WASI targets, Inter faces are pre-packed
 # as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
 # first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
 # demand.
-embedded-sans = []
+embedded-sans = ["text-full"]
 # Alias for `embedded-sans`.
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
-embedded-mono = []
+embedded-mono = ["text-full"]
 # Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
 # (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
 # OS system ICU delegation (`icu.dll` on Windows, `libicucore.A.dylib` on Apple, `libicu.so` on
@@ -37,35 +73,35 @@ embedded-mono = []
 segmenter-dictionaries = []
 # Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
-png = ["rune-image/png"]
+png = ["text-full", "rune-image/png"]
 # Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Off, native targets draw
 # every icon monochrome, while browser `wasm32` rasterizes restricted colour SVG icons
 # synchronously via native Canvas 2D (`Path2D` + 2D context) driven by `rune-svg`.
-svg = ["rune-image/svg", "rune-svg/svg"]
+svg = ["text-full", "rune-image/svg", "rune-svg/svg"]
 # Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor`.
 # Off by default on native targets so minimal windows omit `brotli-decompressor` (and its
 # 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
 # enables WOFF2 decoding for fetched web fonts.
-woff2 = ["dep:brotli-decompressor"]
+woff2 = ["text-full", "dep:brotli-decompressor"]
 # Opt-in `skrifa` OpenType GSUB autohint shaping (`ShaperMode::BestEffort`) for FreeType-style
 # light autohinting. Off by default across all targets (`ShaperMode::Nominal`) so binaries omit
 # `skrifa`'s autohint GSUB shaping tables while preserving TrueType hinting (`Engine::Interpreter`),
 # DirectWrite/CoreText smoothing, and nominal light autohinting.
-autohint-shaping = ["skrifa/autohint_shaping"]
+autohint-shaping = ["text-full", "skrifa/autohint_shaping"]
 
 [dependencies]
-bytemuck = { workspace = true }
-harfrust = { workspace = true }
-procwatch = { workspace = true }
-rune-core = { workspace = true }
-rune-image = { workspace = true }
-rune-justify = { workspace = true }
-rune-motion = { workspace = true }
-rune-svg = { workspace = true }
+bytemuck = { workspace = true, optional = true }
+harfrust = { workspace = true, optional = true }
+procwatch = { workspace = true, optional = true }
+rune-core = { workspace = true, optional = true }
+rune-image = { workspace = true, optional = true }
+rune-justify = { workspace = true, optional = true }
+rune-motion = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
-rune-unicode = { workspace = true }
-skrifa = { workspace = true }
-zeroize = { workspace = true }
+rune-unicode = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
@@ -93,25 +129,49 @@ web-sys = { workspace = true, optional = true, features = [
 ] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFLocale", "CFNumber", "CFPreferences", "CFString", "CFURL"] }
-# CoreText's font fallback and family lookups (`fonts/system_fonts/core_text.rs`) and iOS colour
-# emoji rasterization (`raster/color_glyph/core_text.rs`).
-objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "objc2-core-graphics"] }
-
-[target.'cfg(target_os = "ios")'.dependencies]
-objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-core-foundation = { workspace = true, optional = true, features = ["std", "CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFLocale", "CFNumber", "CFPreferences", "CFString", "CFURL"] }
+# CoreGraphics bitmap context rasterization (iOS colour emoji under `text-full`, and grayscale
+# glyph masks across Apple platforms under `text-system`).
+objc2-core-graphics = { workspace = true, optional = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+# CoreText font fallback/family lookups (`text-full`), iOS colour emoji rasterization, and
+# `CTLine`/`CTRun`/`CTTypesetter` shaping (`text-system`).
+objc2-core-text = { version = "0.3.2", default-features = false, optional = true, features = ["std", "CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "CTLine", "CTRun", "CTStringAttributes", "CTTypesetter", "objc2-core-graphics"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2 = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[[test]]
+name = "add_font"
+required-features = ["text-full"]
+
+[[test]]
+name = "measure_worker"
+required-features = ["text-full"]
+
+[[test]]
+name = "no_system_fonts"
+required-features = ["text-full"]
+
+[[test]]
+name = "no_user_font_smoothing_probe"
+required-features = ["text-full"]
+
+[[test]]
+name = "on_demand_fonts"
+required-features = ["text-full"]
+
+[[test]]
+name = "shaper_hit_alloc"
+required-features = ["text-full"]
 
 [lints]
 workspace = true

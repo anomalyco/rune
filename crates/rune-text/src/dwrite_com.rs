@@ -124,7 +124,10 @@ pub(crate) struct IDWriteFactoryVtbl {
     pub _create_custom_rendering_params: usize,
     pub RegisterFontFileLoader: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
     pub UnregisterFontFileLoader: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
-    pub _slots_15_23: [usize; 9],
+    pub CreateTextFormat: unsafe extern "system" fn(*mut c_void, PCWSTR, *mut c_void, DWRITE_FONT_WEIGHT, DWRITE_FONT_STYLE, DWRITE_FONT_STRETCH, f32, PCWSTR, *mut *mut c_void) -> HResult,
+    pub _slots_16_17: [usize; 2],
+    pub CreateTextLayout: unsafe extern "system" fn(*mut c_void, PCWSTR, u32, *mut c_void, f32, f32, *mut *mut c_void) -> HResult,
+    pub _slots_19_23: [usize; 5],
 }
 com_iface!(IDWriteFactory, IDWriteFactoryVtbl, 0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48);
 
