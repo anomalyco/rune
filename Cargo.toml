@@ -248,7 +248,6 @@ rune-theme-opencode = { path = "themes/opencode" }
 block2 = "0.6"
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 harfrust = { version = "0.12", default-features = false, features = ["std"] }
-icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 js-sys = "0.3"
 libc = "0.2.191"
 objc2 = "0.6"
@@ -263,7 +262,6 @@ raw-window-handle = "0.6"
 serde = "1"
 serde_json = "1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
-unicode-segmentation = "1.13"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 wasmi = { version = "1.1", default-features = false }
