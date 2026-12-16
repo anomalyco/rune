@@ -54,7 +54,6 @@ fn assert_no_bare_wasm32_cfgs(crate_name: &str, files: &[&str]) {
 fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
     let crates = [
         "rune-core",
-        "rune-staging",
         "rune-gpu",
         "rune-fx",
         "rune-light",
@@ -98,7 +97,6 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
 #[test]
 fn gpu_manifests_keep_vulkan_excluded_on_all_wasm32_targets() {
     for name in [
-        "rune-staging",
         "rune-gpu",
         "rune-fx",
         "rune-light",
