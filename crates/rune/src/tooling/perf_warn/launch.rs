@@ -36,6 +36,7 @@ pub(crate) fn run_starts() {
 }
 
 /// Runs the app's `init`.
+#[cfg(debug_assertions)]
 #[inline(always)]
 pub(crate) fn init<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]

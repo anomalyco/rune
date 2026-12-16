@@ -803,7 +803,7 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
 fn set_extra_args_populates_slot_and_first_call_wins() {
     use std::sync::OnceLock;
 
-    use super::app_args::{extra_args_in, set_extra_args_in};
+    use crate::app::{extra_args_in, set_extra_args_in};
 
     let slot = OnceLock::new();
     assert!(extra_args_in(&slot).is_empty());
@@ -823,7 +823,7 @@ fn set_extra_args_populates_slot_and_first_call_wins() {
 
 #[test]
 fn set_extra_args_public_signature_and_scoped_guard() {
-    use super::app_args::ExtraArgsGuard;
+    use crate::app::ExtraArgsGuard;
 
     // Compile-time checks against the public API without mutating process-wide EXTRA.
     let _: fn(Vec<String>) = crate::tooling::set_extra_args;
@@ -894,10 +894,18 @@ fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
 
     let tooling_src = include_str!("../tooling.rs").replace("\r\n", "\n");
     for gated in [
-        "pub use app_args::{extra_args, set_extra_args};",
-        "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", *args::HELP),",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", *args::HELP);",
+        "extra_args,",
+        "set_extra_args,",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n        help_text: || args::HELP.as_str(),",
     ] {
         assert!(tooling_src.contains(gated), "missing wasm32 CLI gate in tooling.rs: {gated}");
+    }
+
+    let start_src = include_str!("../app/start.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", tooling_hooks::help_text()),",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", tooling_hooks::help_text());",
+    ] {
+        assert!(start_src.contains(gated), "missing wasm32 CLI gate in app/start.rs: {gated}");
     }
 }

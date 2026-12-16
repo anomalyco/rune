@@ -3,6 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::tooling::Args;
+
 use super::*;
 
 /// Explicit lifecycle state machine for an [`App::init_send`] background prewarm task.
@@ -289,7 +291,7 @@ impl<S: 'static> App<S> {
     /// receive the error instead of exiting. See `keep_running`.
     pub fn run(self) {
         #[cfg(target_arch = "wasm32")]
-        crate::tooling::started(self.try_run());
+        started(self.try_run());
         #[cfg(target_os = "android")]
         if let Err(err) = self.try_run() {
             eprintln!("rune: android host failed to start: {err}");
@@ -299,7 +301,7 @@ impl<S: 'static> App<S> {
             eprintln!("rune: iOS host failed to start: {err}");
         }
         #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
-        crate::tooling::finish_start(self.run_start(crate::tooling::RunScope::Process).map(|_| ()));
+        finish_start(self.run_start(RunScope::Process).map(|_| ()));
     }
 
     /// `run`, returning an error instead of exiting when CLI argument, scene, or headless tooling
@@ -310,7 +312,7 @@ impl<S: 'static> App<S> {
     #[cfg(target_arch = "wasm32")]
     pub fn try_run(mut self) -> Result<(), String> {
         if let Some(argv) = self.argv.take() {
-            crate::tooling::set_extra_args(argv);
+            set_extra_args(argv);
         }
         crate::platform::web::run(self)
     }
@@ -347,19 +349,19 @@ impl<S: 'static> App<S> {
     /// return or unwind.
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
     pub fn try_run_report(self) -> Result<Option<&'static crate::tooling::HeadlessRun>, String> {
-        crate::tooling::finish_try_start_report(self.run_start(crate::tooling::RunScope::Scoped))
+        finish_try_start_report(self.run_start(RunScope::Scoped))
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
-    fn run_start(mut self, scope: crate::tooling::RunScope) -> Result<Option<&'static crate::tooling::HeadlessRun>, crate::tooling::StartError> {
+    fn run_start(mut self, scope: RunScope) -> Result<Option<&'static crate::tooling::HeadlessRun>, StartError> {
         let (args, extra) = match self.argv.take() {
-            Some(argv) => Args::try_parse_from(argv)?,
-            None => Args::try_parse_process_split()?,
+            Some(argv) => tooling_hooks::try_parse_from(argv)?,
+            None => tooling_hooks::try_parse_process_split()?,
         };
         let _extra = match scope {
-            crate::tooling::RunScope::Scoped => Some(crate::tooling::ExtraArgsGuard::push(extra)),
-            crate::tooling::RunScope::Process => {
-                crate::tooling::set_process_extra_args(extra);
+            RunScope::Scoped => Some(ExtraArgsGuard::push(extra)),
+            RunScope::Process => {
+                set_process_extra_args(extra);
                 None
             }
         };
@@ -367,23 +369,29 @@ impl<S: 'static> App<S> {
         #[cfg(target_os = "windows")]
         rune_text::segmenter::install();
         if args.headless() {
-            #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+            #[cfg(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))]
             {
-                let headless = crate::tooling::enter_headless_scope(scope);
-                if !args.first_pixels {
-                    crate::render::discard_prewarm();
-                }
-                crate::tooling::try_headless(self, args)?;
-                crate::tooling::signal_process_headless_ready();
-                Ok(headless.as_ref().and_then(crate::tooling::HeadlessScopeGuard::report))
+                let primary_key = self.primary_window_key().to_owned();
+                let multi = !self.windows.is_empty()
+                    || self.has_pending_headless_overlays()
+                    || args.desktop.is_some();
+                let windows = std::mem::take(&mut self.windows);
+                let accessory = self.accessory;
+                let main: crate::AnyWindowSpec = if multi {
+                    crate::WindowSpec::from_app(primary_key, self).into()
+                } else {
+                    let options = self.window_options.clone();
+                    crate::WindowSpec { key: primary_key, app: self, options, on_created: None }.into()
+                };
+                tooling_hooks::run_headless_app(main, windows, accessory, multi, args, scope)
             }
-            #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test)))]
-            Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
+            #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)))]
+            Err(StartError::Window(WITHOUT_TOOLING.into()))
         } else {
             if self.open && let Some(name) = args.scene.as_deref() {
-                crate::tooling::resolve_scene(&self.spec, name).map_err(crate::tooling::StartError::Headless)?;
+                resolve_scene(&self.spec, name).map_err(StartError::Headless)?;
             }
-            crate::window::run(self, args).map_err(crate::tooling::StartError::Window)?;
+            crate::window::run(self, args).map_err(StartError::Window)?;
             Ok(None)
         }
     }
@@ -392,12 +400,12 @@ impl<S: 'static> App<S> {
 impl<S: 'static> App<S> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn resolve_args(&mut self, inherited: Args) -> Args {
-        self.argv.take().map_or(inherited, Args::parse_from)
+        self.argv.take().map_or(inherited, tooling_hooks::parse_from)
     }
 
-    pub(crate) fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, crate::tooling::StartError> {
+    pub(crate) fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, StartError> {
         match self.argv.take() {
-            Some(argv) => Args::try_parse_from(argv).map(|(args, _)| args),
+            Some(argv) => tooling_hooks::try_parse_from(argv).map(|(args, _)| args),
             None => Ok(inherited),
         }
     }
@@ -410,10 +418,10 @@ impl<S: 'static> App<S> {
     }
 
     /// The state is boxed as soon as `init` returns it, and passed on as a pointer
-    /// (`tooling::runtime_for_configured`): an unoptimised build gives each by-value move its own
+    /// (`app::runtime_for_configured`): an unoptimised build gives each by-value move its own
     /// stack slot, so a large state's launch frames otherwise grew with its size.
     pub(crate) fn into_parts(self, scene: Option<&str>) -> (AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>) {
-        self.try_into_parts(scene).unwrap_or_else(|e| crate::tooling::die(&e))
+        self.try_into_parts(scene).unwrap_or_else(|e| die(&e))
     }
 
     /// Fallible counterpart of [`Self::into_parts`]; validates `scene` before running `init`.
@@ -421,9 +429,9 @@ impl<S: 'static> App<S> {
         mut self,
         scene: Option<&str>,
     ) -> Result<(AppSpec<S>, Box<S>, Arc<Shared<S>>, RuntimeConfig<S>), String> {
-        let scene_fn = scene.map(|name| crate::tooling::resolve_scene(&self.spec, name)).transpose()?;
+        let scene_fn = scene.map(|name| resolve_scene(&self.spec, name)).transpose()?;
         let (state, scene_setup, scene_windows) = crate::with_scene_setup_windows(|| {
-            crate::tooling::perf_warn::launch::init(|| {
+            tooling_hooks::time_init(|| {
                 let mut state = Box::new(match self.init {
                     AppInit::Spec => (self.spec.init)(),
                     AppInit::Sync(init) => init(),
