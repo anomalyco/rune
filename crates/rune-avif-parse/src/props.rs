@@ -247,6 +247,9 @@ pub(crate) enum Property<'a> {
     Pasp(PixelAspectRatio),
     /// Recognized property FourCC (`colr`/`auxC`) whose content is ignored per spec.
     Ignored,
+    /// Oversized `rICC`/`prof` ICC profile skipped when `ParseLimits::ignore_oversized_icc` is set;
+    /// still rejected when marked `essential` on a selected item.
+    OversizedIcc,
     /// Unrecognized property FourCC; rejected when marked `essential` on a selected item.
     Unknown,
 }
@@ -385,6 +388,9 @@ fn parse_colr<'a>(payload: &'a [u8], limits: &ParseLimits) -> Result<Property<'a
                 return Ok(Property::Ignored);
             }
             if d.len() > limits.max_metadata_bytes {
+                if limits.ignore_oversized_icc {
+                    return Ok(Property::OversizedIcc);
+                }
                 return Err(AvifError::LimitExceeded("ICC profile exceeds metadata limit"));
             }
             if color_type == FourCc::RICC {

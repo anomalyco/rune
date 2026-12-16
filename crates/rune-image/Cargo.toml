@@ -76,13 +76,14 @@ svg-text = ["svg", "rune-svg/text"]
 # Backwards-compatible aliases (default `svg` / `svg-text` already run on `rune-svg`).
 native-svg = ["svg"]
 native-svg-text = ["svg-text"]
-# AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively by rav1d (a pure-Rust port of
-# dav1d) with per-load pixel budgets enforced in rav1d (`frame_size_limit`), in preflight, and
-# before RGBA conversion; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to
-# `Image::error`. On 32-bit `arm` targets (such as `armv7-linux-androideabi`), `rav1d` is omitted
-# and AVIF decodes resolve gracefully to `Image::error` while container probing stays active. No
-# effect on web, where the browser decodes AVIF stills and the first frame of AVIF sequences.
-avif = ["dep:avif-parse", "dep:libc", "dep:rav1d", "dep:yuv"]
+# AVIF stills (`ImageCache::load` on AVIF bytes), parsed by first-party `rune-avif-parse` and
+# decoded natively by rav1d (a pure-Rust port of dav1d) with per-load pixel budgets enforced in
+# rav1d (`frame_size_limit`), in preflight, and before RGBA conversion; animated AVIF (`avis`) is
+# rejected natively. Off, AVIF bytes resolve to `Image::error`. On 32-bit `arm` targets (such as
+# `armv7-linux-androideabi`), `rav1d` is omitted and AVIF decodes resolve gracefully to
+# `Image::error` while container probing stays active. No effect on web, where the browser decodes
+# AVIF stills and the first frame of AVIF sequences.
+avif = ["dep:libc", "dep:rav1d", "dep:rune-avif-parse", "dep:yuv"]
 # JPEG XL images (`ImageCache::load` on bare codestream or ISO-BMFF container JXL bytes), decoded
 # natively by `jxl-oxide` (pure Rust) with orientation, ICC/colour-space conversion to sRGB, and
 # per-load pixel budgets handled inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL
@@ -119,8 +120,8 @@ jxl-oxide = { version = "0.12", default-features = false, optional = true }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies]
-avif-parse = { version = "2.1", optional = true }
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
+rune-avif-parse = { workspace = true, optional = true }
 yuv = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

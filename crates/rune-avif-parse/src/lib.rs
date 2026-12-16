@@ -96,6 +96,8 @@ pub struct GridImage {
 pub struct AvifData {
     /// File type (`ftyp`) major brand, minor version, and compatible brands.
     pub file_type: FileType,
+    /// Primary item type declared in `iinf`/`infe` (such as `av01` or `grid`), if present.
+    pub primary_item_type: Option<FourCc>,
     /// Primary coded AV1 item payload (`av01`). Empty when [`Self::grid`] is `Some`.
     pub primary_item: Vec<u8>,
     /// Associated coded AV1 alpha plane (`auxl` + alpha `auxC`), if present.
@@ -156,6 +158,7 @@ pub fn read_avif(bytes: &[u8]) -> Result<AvifData> {
 pub fn read_avif_with_limits(bytes: &[u8], limits: ParseLimits) -> Result<AvifData> {
     let parsed = parse_file(bytes, &limits)?;
     let primary_id = parsed.meta.primary_item_id;
+    let primary_item_type = parsed.meta.item_info(primary_id).map(|info| info.item_type);
     let alpha_id = parsed.meta.find_alpha_item(primary_id);
     let premultiplied_alpha =
         alpha_id.is_some_and(|aid| parsed.meta.has_prem_ref(primary_id, aid));
@@ -185,6 +188,7 @@ pub fn read_avif_with_limits(bytes: &[u8], limits: ParseLimits) -> Result<AvifDa
 
     Ok(AvifData {
         file_type: parsed.file_type,
+        primary_item_type,
         primary_item,
         alpha_item,
         premultiplied_alpha,
@@ -298,6 +302,13 @@ fn collect_properties(
                     }
                 }
                 Property::AuxAlpha | Property::Ignored => {}
+                Property::OversizedIcc => {
+                    if assoc.essential {
+                        return Err(AvifError::LimitExceeded(
+                            "essential ICC profile exceeds metadata limit",
+                        ));
+                    }
+                }
                 Property::Unknown => {
                     if assoc.essential {
                         return Err(AvifError::Unsupported("unsupported essential item property"));
@@ -310,6 +321,11 @@ fn collect_properties(
                     if out.alpha_ispe.is_none() {
                         out.alpha_ispe = Some(v);
                     }
+                }
+                Property::OversizedIcc if assoc.essential => {
+                    return Err(AvifError::LimitExceeded(
+                        "essential ICC profile exceeds metadata limit",
+                    ));
                 }
                 Property::Unknown if assoc.essential => {
                     return Err(AvifError::Unsupported("unsupported essential item property"));
@@ -324,11 +340,18 @@ fn collect_properties(
 
 fn check_essential_properties(meta: &Meta<'_>, item_id: u32) -> Result<()> {
     for assoc in meta.associations() {
-        if assoc.item_id == item_id
-            && assoc.essential
-            && matches!(meta.property(assoc.property_index), Some(Property::Unknown))
-        {
-            return Err(AvifError::Unsupported("unsupported essential item property"));
+        if assoc.item_id == item_id && assoc.essential {
+            match meta.property(assoc.property_index) {
+                Some(Property::Unknown) => {
+                    return Err(AvifError::Unsupported("unsupported essential item property"));
+                }
+                Some(Property::OversizedIcc) => {
+                    return Err(AvifError::LimitExceeded(
+                        "essential ICC profile exceeds metadata limit",
+                    ));
+                }
+                _ => {}
+            }
         }
     }
     Ok(())

@@ -1,4 +1,4 @@
-//! Direct native AVIF decoder built on `avif-parse`, `rav1d`, and `yuv`.
+//! Direct native AVIF decoder built on `rune-avif-parse`, `rav1d`, and `yuv`.
 //!
 //! Enforces the caller's [`ImageLimits`] in three layers:
 //! 1. Before opening `rav1d`: rejects zero-pixel budgets (since `0` disables `frame_size_limit`).
@@ -43,8 +43,20 @@ fn avif_err(e: &dyn std::fmt::Display) -> ImageError { ImageError(format!("AVIF:
 /// Decodes an AVIF still to straight-alpha RGBA8 under `limits`.
 pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
     let frame_size_limit = limits.rav1d_frame_size_limit().ok_or_else(too_large)?;
-    let mut reader = bytes;
-    let mut avif = avif_parse::read_avif(&mut reader).map_err(|e| avif_err(&e))?;
+    let parse_limits = rune_avif_parse::ParseLimits::new().with_ignore_oversized_icc(true);
+    let mut avif = rune_avif_parse::read_avif_with_limits(bytes, parse_limits).map_err(|e| avif_err(&e))?;
+    if avif.file_type.major_brand == rune_avif_parse::FourCc::AVIS {
+        return Err(invalid("animated AVIF is not supported"));
+    }
+    if avif.file_type.major_brand != rune_avif_parse::FourCc::AVIF {
+        return Err(invalid("ftyp major brand must be avif"));
+    }
+    if avif.grid.is_some() || avif.alpha_grid.is_some() {
+        return Err(invalid("grid-based AVIF collage is not supported"));
+    }
+    if avif.primary_item_type != Some(rune_avif_parse::FourCc::AV01) {
+        return Err(invalid("primary_item_id missing or type is not av01 in iinf box"));
+    }
 
     let mut decoder = Rav1dDecoder::open(frame_size_limit)?;
     let primary_av1 = std::mem::take(&mut avif.primary_item);

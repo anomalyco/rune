@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 45-crate publish closure (core + public companion crates) in topological publish order:
+# 46-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-motion|rune-motion|rune-ui-motion|rune_ui_motion|MIT"
@@ -168,6 +168,7 @@ CRATES=(
   "crates/rune-layout|rune-layout|rune-ui-layout|rune_ui_layout|MIT"
   "crates/rune-deflate|rune-deflate|rune-ui-deflate|rune_ui_deflate|MIT"
   "crates/rune-codecs|rune-codecs|rune-ui-codecs|rune_ui_codecs|MIT"
+  "crates/rune-avif-parse|rune-avif-parse|rune-ui-avif-parse|rune_ui_avif_parse|MIT"
   "crates/rune-exr|rune-exr|rune-ui-exr|rune_ui_exr|MIT"
   "crates/rune-jpeg|rune-jpeg|rune-ui-jpeg|rune_ui_jpeg|MIT"
   "crates/rune-webp|rune-webp|rune-ui-webp|rune_ui_webp|MIT"
