@@ -1,6 +1,6 @@
 //! Line splitting, column-aware tab cursor, and CommonMark block-start matchers.
 
-use alloc::vec::Vec;
+use core::iter::FusedIterator;
 
 use crate::event::HeadingLevel;
 use crate::util::{MAX_LABEL_CHARS, is_blank_slice, is_space_or_tab, tab_stop, trim_span};
@@ -16,19 +16,30 @@ pub(crate) struct RawLine {
     pub(crate) end: usize,
 }
 
-/// Splits `src` into CommonMark §2.1 lines terminated by `\n`, `\r\n`, or `\r`.
-pub(crate) fn split_lines(src: &str) -> Vec<RawLine> {
-    let bytes = src.as_bytes();
-    let mut lines = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let mut j = i;
-        while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+/// Zero-allocation iterator splitting a source slice into CommonMark §2.1 [`RawLine`]s
+/// terminated by `\n`, `\r\n`, or `\r`.
+#[derive(Clone, Debug)]
+pub(crate) struct SplitLines<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl Iterator for SplitLines<'_> {
+    type Item = RawLine;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let len = self.bytes.len();
+        if self.pos >= len {
+            return None;
+        }
+        let start = self.pos;
+        let mut j = start;
+        while j < len && self.bytes[j] != b'\n' && self.bytes[j] != b'\r' {
             j += 1;
         }
         let content_end = j;
-        let end = if j < bytes.len() {
-            if bytes[j] == b'\r' && bytes.get(j + 1) == Some(&b'\n') {
+        let end = if j < len {
+            if self.bytes[j] == b'\r' && self.bytes.get(j + 1) == Some(&b'\n') {
                 j + 2
             } else {
                 j + 1
@@ -36,14 +47,24 @@ pub(crate) fn split_lines(src: &str) -> Vec<RawLine> {
         } else {
             j
         };
-        lines.push(RawLine {
-            start: i,
+        self.pos = end;
+        Some(RawLine {
+            start,
             content_end,
             end,
-        });
-        i = end;
+        })
     }
-    lines
+}
+
+impl FusedIterator for SplitLines<'_> {}
+
+/// Splits `src` into CommonMark §2.1 lines terminated by `\n`, `\r\n`, or `\r`.
+#[inline]
+pub(crate) const fn split_lines(src: &str) -> SplitLines<'_> {
+    SplitLines {
+        bytes: src.as_bytes(),
+        pos: 0,
+    }
 }
 
 /// Column-aware position within a single [`RawLine`], tracking partial consumption of a
@@ -455,7 +476,9 @@ pub(crate) fn match_footnote_def(src: &str, cursor: Cursor) -> Option<(&str, usi
     }
     let label = &src[label_start..i];
     let after_colon = i + 2;
-    c.col += after_colon - c.pos;
+    // Advance by Unicode scalar count (`[`, `^`, label, `]`, `:`) rather than UTF-8 byte
+    // length so a following tab snaps to the right 4-column stop (CommonMark §2.2).
+    c.col += chars + 4;
     c.pos = after_colon;
     c.skip_spaces_up_to(bytes, 1);
     Some((label, def_start, c))
