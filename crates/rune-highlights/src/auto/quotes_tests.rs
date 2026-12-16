@@ -303,7 +303,7 @@ fn lifetimes_do_not_pair_with_comment_or_double_quoted_apostrophes() {
                 line,
                 max_step_ops: MAX_LONG_SPAN_STEP_OPS,
                 max_passes: 2,
-                expect_probe_yield: true,
+                expect_probe_yield: false,
                 expected_kind: Some("label"),
             },
         )
