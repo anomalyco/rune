@@ -537,6 +537,7 @@ impl HeadlessLoop<'_> {
                     crate::frame::host_step::draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
                 }
             }
+            let mut overlay_drawn = false;
             if let Some((ov, ui)) = g.overlay.as_mut() {
                 let _mask = crate::frame::stage::mask_outer_scope();
                 let rt = win.app.rt();
@@ -551,12 +552,16 @@ impl HeadlessLoop<'_> {
                     ui.set_effect_backdrops(ort.effect_backdrops());
                     ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                     ui.draw_over(&mut encoder, view);
+                    overlay_drawn = true;
                 }
             }
             if let Some(alpha) = &g.alpha {
                 alpha.draw(&mut encoder, out_view);
             }
             g.target.copy(&mut encoder);
+            if overlay_drawn && let Some((_, ui)) = g.overlay.as_ref() {
+                ui.before_submit(&mut encoder);
+            }
             let submission = g.renderer.submit(&g.gpu.queue, encoder);
             g.in_flight.push(submission);
             #[cfg(test)]

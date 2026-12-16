@@ -411,6 +411,7 @@ impl WebWindows {
         });
         self.manager.sync_window_gpu_adapter_info(Some(&adapter_info), |idx| self.has_live_renderer(idx));
     }
+    pub(super) fn before_submit(&self, enc: &mut rune_gpu::CommandEncoder) { for s in self.gpu.iter().flatten() { s.renderer.before_submit(enc); } }
 
     /// Paints every visible in-canvas window and overlay onto `dst` (premultiplied BGRA8) in
     /// bottom-to-top z-order and returns the dirty pixel rects that were modified.

@@ -181,11 +181,11 @@ impl Gfx {
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, &base, self.size);
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, &bv, [clear.r, clear.g, clear.b, 1.0]);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, &text, self.size);
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, &tv, [0.0; 4]);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
         let mut enc = self.device.create_command_encoder(&Default::default());
         let scene = Scene { prims: &prims, lights: &lights, settings: s, emission: None };
         self.light.render(&self.device, &self.queue, &mut enc, &scene, &bv, &tv, target);

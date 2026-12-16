@@ -386,7 +386,7 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
     }
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
-    queue.submit([enc.finish()]);
+    renderer.submit(queue, enc);
     rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     let active_snap =
@@ -438,7 +438,7 @@ fn renderer_evictable_bytes_drop_to_zero_after_trim_unused_and_rest_release() {
     }
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
-    queue.submit([enc.finish()]);
+    renderer.submit(queue, enc);
     rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     let before_reclaim =
@@ -616,7 +616,7 @@ fn gpu_backed_atlas_and_outline_shadows_drop_cleanly_without_losing_gpu_usage() 
     }
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, rt.clear_color());
-    queue.submit([enc.finish()]);
+    renderer.submit(queue, enc);
     rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
 
     let snap = renderer.residency_snapshot(7, Some(&rt.core().text.atlas), Some(&rt.core().images));

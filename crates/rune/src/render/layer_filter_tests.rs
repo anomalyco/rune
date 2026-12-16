@@ -317,7 +317,7 @@ fn pill_blur_gpu_cost() {
         all[0].fill[3] = 0.5; // already-isolated crossfade, measure incremental filter cost
         all[1].radii = [height * 0.5; 4];
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &all, (1024, 512));
-        let (median, p95) = gpu_time(&gpu, |enc, writes| renderer.draw_timed(enc, &target.view, [0.0; 4], Some(writes)));
+        let (median, p95) = gpu_time(&gpu, |enc, writes| { renderer.draw_timed(enc, &target.view, [0.0; 4], Some(writes)); renderer.before_submit(enc); });
         if sigma == 0.0 { baseline = median; }
         eprintln!("pill height={height}px sigma={sigma}px: median={median:.6}ms p95={p95:.6}ms added={:.6}ms {:?}", median - baseline, renderer.layer_stats());
       }
@@ -435,7 +435,7 @@ fn interleaved_gpu_times(gpu: &Gpu, renderers: &[Renderer], target: &Offscreen) 
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderers[mode].draw_timed(&mut enc, &target.view, [0.0; 4], Some(rune_gpu::RenderPassTimestampWrites {
                 query_set: &queries, beginning_of_pass_write_index: Some(index * 2), end_of_pass_write_index: Some(index * 2 + 1) }));
-            gpu.queue.submit([enc.finish()]);
+            renderers[mode].submit(&gpu.queue, enc);
             gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         }
     }

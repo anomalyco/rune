@@ -486,7 +486,7 @@ fn gpu_truncate_fade_and_live_text_match_unclipped_reference_vertically() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);
         target.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.submit(&gpu.queue, encoder);
         (px_w, px_h, target.read(&gpu.device))
     }
 

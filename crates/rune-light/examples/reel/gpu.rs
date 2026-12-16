@@ -494,7 +494,7 @@ impl Ctx {
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, insts, (W, H));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, target, clear);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
     }
 
     pub(super) fn pass<'a>(enc: &'a mut rune_gpu::CommandEncoder, view: &'a rune_gpu::TextureView, load: Option<[f32; 4]>) -> rune_gpu::RenderPass<'a> {

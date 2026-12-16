@@ -8,7 +8,7 @@ fn pixels<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
     target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
+    renderer.submit(&gpu.queue, encoder);
     target.read(&gpu.device)
 }
 
@@ -185,7 +185,7 @@ fn nested_row_text_keeps_full_alpha_in_the_middle_of_a_faded_list() {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &target.view, [0.0; 4]);
             target.copy(&mut encoder);
-            gpu.queue.submit([encoder.finish()]);
+            renderer.submit(&gpu.queue, encoder);
             target.read(&gpu.device)
         };
         let plain = render(false, false);
