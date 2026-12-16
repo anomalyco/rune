@@ -307,7 +307,7 @@ pub(super) fn header_row(
     custom_header: &mut dyn FnMut(&str) -> Option<El>,
 ) -> El {
     let (columns, sizes) = (&layout.columns, &layout.sizes);
-    let (dragged, held) = (state.dragged_column(), state.holding_column());
+    let (dragged, held) = (state.dragged_column_in(columns), state.holding_column());
     let sort_tokens = HeaderSortTokens::from_kit(k);
     let mut rule = el().key("rule").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(1.0).fill(style.rule).a11y_hidden();
     if plan.frozen_active {
@@ -377,7 +377,7 @@ pub(super) fn header_row(
             );
         }
         cell = bind.bind_header_secondary_press(cell, Rc::clone(columns), j);
-        cell = bind.bind_header_reorder(cell, j, Rc::clone(&layout.declared), held);
+        cell = bind.bind_header_reorder(cell, c.id.clone(), Rc::clone(&layout.declared), layout.declared_id, held);
         if let Some((_, dx)) = dragged.filter(|&(from, _)| from == j) {
             // The dragged header follows the pointer over its neighbours.
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);

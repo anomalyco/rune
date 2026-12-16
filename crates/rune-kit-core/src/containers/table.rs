@@ -156,15 +156,40 @@ impl TableColumn {
     /// so assistive technology reads a descriptive name. Blank strings clear the override and
     /// fall back to [`Self::title`].
     pub fn label(mut self, label: impl Into<String>) -> Self { self.label = crate::nonblank(label); self }
-    /// A fixed width in points.
-    pub fn width(mut self, w: f32) -> Self { self.width = Width::Fixed(w.max(0.0)); self.layout_flex = None; self }
-    /// A share of the width the fixed columns leave, by weight (1 by default).
-    pub fn flex(mut self, weight: f32) -> Self { self.width = Width::Flex(weight.max(0.0)); self.layout_flex = None; self }
+    /// A fixed width in points. Non-finite values are ignored; negative values clamp to `0.0`.
+    pub fn width(mut self, w: f32) -> Self {
+        if w.is_finite() {
+            self.width = Width::Fixed(w.max(0.0));
+            self.layout_flex = None;
+        }
+        self
+    }
+    /// A share of the width the fixed columns leave, by weight (1 by default). Non-finite values
+    /// are ignored; negative values clamp to `0.0`.
+    pub fn flex(mut self, weight: f32) -> Self {
+        if weight.is_finite() {
+            self.width = Width::Flex(weight.max(0.0));
+            self.layout_flex = None;
+        }
+        self
+    }
+    /// The narrowest the column gets, by layout or by dragging. Non-finite values are ignored;
+    /// negative values clamp to `0.0`.
+    pub fn min(mut self, w: f32) -> Self {
+        if w.is_finite() {
+            self.min = w.max(0.0);
+        }
+        self
+    }
+    /// The widest the column gets. Accepts finite values or `f32::INFINITY` (clamping negative
+    /// values to `0.0`); `NaN` and `f32::NEG_INFINITY` are ignored.
+    pub fn max(mut self, w: f32) -> Self {
+        if w.is_finite() || w == f32::INFINITY {
+            self.max = w.max(0.0);
+        }
+        self
+    }
     builder_setters! {
-        /// The narrowest the column gets, by layout or by dragging.
-        [max0] min(w: f32) => min;
-        /// The widest the column gets.
-        [max0] max(w: f32) => max;
         /// Where cells and the title sit: numbers read best at the end.
         [set] align(a: Align) => align;
         /// A header click sorts by this column.
