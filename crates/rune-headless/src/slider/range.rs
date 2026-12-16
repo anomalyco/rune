@@ -177,7 +177,7 @@ impl RangeSliderSpec {
         let (min, max) = self.ordered_bounds();
         let (min64, max64) = (f64::from(min), f64::from(max));
         if max64 - min64 <= 0.0 || !self.kbd_step.is_finite() || self.kbd_step <= 0.0 {
-            return if current.is_finite() { current } else { min };
+            return if current.is_finite() { current.clamp(min, max) } else { min };
         }
         let base = if current.is_nan() {
             match handle {

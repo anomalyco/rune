@@ -386,6 +386,7 @@ fn slider_and_range_sanitize_non_finite_bounds_and_drag_inputs() {
     rs.max = 10.0;
     assert_eq!(rs.bounds(RangeHandle::Low, 20.0, 80.0), (90.0, 90.0));
     assert_eq!(rs.snap_in(50.0, 10.0, 90.0), 90.0);
+    assert_eq!(rs.step_by(RangeHandle::Low, 20.0, 80.0, 1), 90.0);
     assert_eq!(rs.limit_for(RangeHandle::Low, 20.0, 80.0, false), 90.0);
     rs.min = f32::NAN;
     rs.max = f32::INFINITY;

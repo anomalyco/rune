@@ -32,7 +32,7 @@ pub const DRAG_THRESHOLD: f32 = 3.0;
 /// Zoom factor for one wheel event of `delta_y` (browser sign: positive scrolls down), clamped
 /// so a coarse mouse-wheel notch acts as a controlled step rather than a jump.
 pub fn wheel_zoom_factor(delta_y: f32) -> f32 {
-    if delta_y.is_nan() {
+    if !delta_y.is_finite() {
         return 1.0;
     }
     (-delta_y.clamp(-30.0, 30.0) / 100.0).exp()

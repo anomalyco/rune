@@ -519,7 +519,8 @@ fn zoom_pan_sanitizes_non_finite_bounds_scales_and_gestures() {
     );
 
     assert_eq!(wheel_zoom_factor(f32::NAN), 1.0);
-    assert!(wheel_zoom_factor(f32::INFINITY).is_finite());
+    assert_eq!(wheel_zoom_factor(f32::INFINITY), 1.0);
+    assert_eq!(wheel_zoom_factor(f32::NEG_INFINITY), 1.0);
     assert_eq!(magnify_zoom_factor(f32::NAN), 1.0);
     assert_eq!(magnify_zoom_factor(f32::INFINITY), 1.0);
     assert_eq!(magnify_zoom_factor(f32::NEG_INFINITY), 1.0);
