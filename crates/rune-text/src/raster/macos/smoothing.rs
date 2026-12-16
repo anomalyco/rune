@@ -5,7 +5,7 @@
 //! Every line and every x/y-monotonic cubic piece is translated by the signs of its direction:
 //! sides move ±d, tops +2d, bottoms stay, with straight bevel connectors between pieces
 //! ([`dilate`]). Integer sizes 7–18 then go through CoreGraphics' metric y autohinter
-//! ([`hint`]), and curves are flattened with its tolerances ([`flatten`]) before zeno computes
+//! ([`hint`]), and curves are flattened with its tolerances ([`flatten`]) before `rune_svg::aaa` computes
 //! coverage. Masks land within 3/255 of CoreGraphics; the rest is its fixed-point scan
 //! conversion. Coordinates are device pixels, y up. The mixed f32/f64 arithmetic is
 //! CoreGraphics' own and changes branch decisions, so keep it as written.
@@ -16,7 +16,8 @@ use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use zeno::{Command, Format, Mask, Origin, Placement};
+use rune_svg::aaa::{Mask, Scratch as MaskScratch};
+use rune_svg::{Command, Format, Origin, Placement};
 
 use crate::{Atlas, ColorSpan, Rasterized, Span};
 use rune_core::color::Color;
@@ -39,7 +40,7 @@ pub(crate) static SMOOTHING_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("ru
 pub struct ApplePipeline {
     /// The colour-keyed outline dilation: CoreText's font smoothing.
     pub dilate: bool,
-    /// CoreGraphics' curve flattening; off, zeno flattens.
+    /// CoreGraphics' curve flattening; off, the analytic rasterizer flattens.
     pub flatten: bool,
     /// The y autohinter at integer ppem 7–18 with zero vertical phase.
     pub hint: bool,
@@ -109,6 +110,8 @@ struct SmoothingScratch {
     path_b: Path,
     segs: Vec<(Point, Cmd)>,
     cmds: Vec<Command>,
+    raster: MaskScratch,
+    mask_buf: Vec<u8>,
 }
 
 impl SmoothingScratch {
@@ -120,6 +123,8 @@ impl SmoothingScratch {
             .saturating_add(self.path_b.capacity().saturating_mul(std::mem::size_of::<Cmd>()))
             .saturating_add(self.segs.capacity().saturating_mul(std::mem::size_of::<(Point, Cmd)>()))
             .saturating_add(self.cmds.capacity().saturating_mul(std::mem::size_of::<Command>()))
+            .saturating_add(self.raster.heap_bytes())
+            .saturating_add(self.mask_buf.capacity())
     }
 
     fn release(&mut self) {
@@ -127,6 +132,8 @@ impl SmoothingScratch {
         self.path_b = Vec::new();
         self.segs = Vec::new();
         self.cmds = Vec::new();
+        self.raster.reset();
+        self.mask_buf = Vec::new();
     }
 
     fn finish_call(&mut self) {
@@ -134,6 +141,8 @@ impl SmoothingScratch {
         self.path_b.clear();
         self.segs.clear();
         self.cmds.clear();
+        self.raster.clear();
+        self.mask_buf.clear();
         if self.heap_bytes() > MAX_SCRATCH_BYTES {
             self.release();
         }
@@ -350,25 +359,30 @@ impl Smoothing {
     }
 
     pub(crate) fn rasterize(&mut self, atlas: &mut Atlas, job: Job<'_>) -> Rasterized {
-        let Some((data, at)) = self.mask(&job) else { return Rasterized::Empty };
-        if at.width == 0 || at.height == 0 || !data.iter().any(|&c| c != 0) {
-            return Rasterized::Empty;
-        }
-        match atlas.put(at.width, at.height, &data, at.left, at.top) {
-            Some(g) => Rasterized::Placed(g),
-            None => Rasterized::Unplaced,
-        }
+        let placed = match self.rasterize_into_scratch(&job) {
+            Some(at) if at.width > 0 && at.height > 0 && self.scratch.mask_buf.iter().any(|&c| c != 0) => {
+                match atlas.put(at.width, at.height, &self.scratch.mask_buf, at.left, at.top) {
+                    Some(g) => Rasterized::Placed(g),
+                    None => Rasterized::Unplaced,
+                }
+            }
+            _ => Rasterized::Empty,
+        };
+        self.scratch.finish_call();
+        self.sync_gauge();
+        placed
     }
 
     /// The glyph's coverage and placement (`top` is rows above the baseline).
+    #[cfg(test)]
     pub(crate) fn mask(&mut self, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
-        let out = self.mask_inner(job);
+        let out = self.rasterize_into_scratch(job).map(|at| (self.scratch.mask_buf.clone(), at));
         self.scratch.finish_call();
         self.sync_gauge();
         out
     }
 
-    fn mask_inner(&mut self, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
+    fn rasterize_into_scratch(&mut self, job: &Job<'_>) -> Option<Placement> {
         let pipeline = self.resolve();
         if !design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, &mut self.scratch.path_a) {
             return None;
@@ -395,7 +409,14 @@ impl Smoothing {
             let dy = -job.shift_y as f64;
             map_path_in_place(&mut self.scratch.path_a, |v| [v[0], v[1] + dy]);
         }
-        (!self.scratch.path_a.is_empty()).then(|| mask_with_cmds(&self.scratch.path_a, &mut self.scratch.cmds))
+        (!self.scratch.path_a.is_empty()).then(|| {
+            mask_with_cmds_into(
+                &self.scratch.path_a,
+                &mut self.scratch.cmds,
+                &mut self.scratch.raster,
+                &mut self.scratch.mask_buf,
+            )
+        })
     }
 }
 
@@ -492,8 +513,8 @@ pub(crate) fn prepare_outline(path: &[Cmd], pipeline: ApplePipeline, ppem: f64, 
     scratch.path_a
 }
 
-fn mask_with_cmds(path: &[Cmd], cmds: &mut Vec<Command>) -> (Vec<u8>, Placement) {
-    let p = |v: Point| zeno::Point::new(v[0] as f32, v[1] as f32);
+fn mask_with_cmds_into(path: &[Cmd], cmds: &mut Vec<Command>, raster: &mut MaskScratch, out: &mut Vec<u8>) -> Placement {
+    let p = |v: Point| rune_svg::Point::new(v[0] as f32, v[1] as f32);
     cmds.clear();
     cmds.reserve(path.len());
     cmds.extend(path.iter().map(|c| match *c {
@@ -503,16 +524,21 @@ fn mask_with_cmds(path: &[Cmd], cmds: &mut Vec<Command>) -> (Vec<u8>, Placement)
         Cmd::Cubic(a, b, c) => Command::CurveTo(p(a), p(b), p(c)),
         Cmd::Close => Command::Close,
     }));
-    // `inspect` sizes the mask first: zeno's `render` alone places a y-up mask's top at its
-    // lowest point.
-    Mask::new(&cmds[..]).format(Format::Alpha).origin(Origin::BottomLeft).inspect(|_, _, _| {}).render()
+    // CoreGraphics accumulates signed edge coverage per pixel (like FreeType ftgrays), so
+    // dilated concave bevel self-overlaps add ~3/255 at inner corners.
+    Mask::with_scratch(&cmds[..], raster)
+        .format(Format::Alpha)
+        .origin(Origin::BottomLeft)
+        .cell_accumulation(true)
+        .render_into_vec(out)
 }
 
-/// Zeno coverage of a prepared (y-up) outline, flattened by zeno if it still has curves.
+/// Analytic area coverage of a prepared (y-up) outline, flattened if it still has curves.
 #[cfg(test)]
 pub(crate) fn mask(path: &[Cmd]) -> (Vec<u8>, Placement) {
     let mut scratch = SmoothingScratch::default();
-    mask_with_cmds(path, &mut scratch.cmds)
+    let at = mask_with_cmds_into(path, &mut scratch.cmds, &mut scratch.raster, &mut scratch.mask_buf);
+    (scratch.mask_buf, at)
 }
 
 /// Encoded sRGB to linear; Rune's colours are already linear, so only the captures need it.

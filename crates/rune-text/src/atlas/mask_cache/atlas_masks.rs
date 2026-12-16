@@ -58,7 +58,7 @@ impl TextSystem {
 
     /// The colour glyph an earlier launch saved for `key` (its `color_key`), as a fresh paint
     /// gives it: the image and its placement. None when there's no cache or it lacks the glyph.
-    pub(crate) fn cached_color(&mut self, key: &GlyphKey, face: &Face) -> Option<(rune_image::pixels::Pixels, zeno::Placement)> {
+    pub(crate) fn cached_color(&mut self, key: &GlyphKey, face: &Face) -> Option<(rune_image::pixels::Pixels, rune_svg::Placement)> {
         let cache = self.masks.offered.clone()?;
         if !cache.color { return None; }
         let font = self.font_hash(face);
@@ -69,7 +69,7 @@ impl TextSystem {
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         let pixels = rune_image::pixels::Pixels::new();
         pixels.set(w, h, bytes.to_vec());
-        Some((pixels, zeno::Placement { left: i32::from(entry.left), top: i32::from(entry.top), width: w, height: h }))
+        Some((pixels, rune_svg::Placement { left: i32::from(entry.left), top: i32::from(entry.top), width: w, height: h }))
     }
 
     /// Notes the font identity hash of a Windfoil mask or colour glyph without retaining a duplicate `FontBlob`.

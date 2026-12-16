@@ -1,6 +1,6 @@
 //! Text shaping, layout, font discovery, glyph rasterization, outline filling and icon rendering
 //! for Rune: first-party two-stage shaping & line-breaking layout (wrapping, rich spans, registered families) over embedded and system
-//! fonts, with skrifa, zeno and platform pipelines rasterising glyphs and SVG icons into one greyscale
+//! fonts, with skrifa, rune-svg and platform pipelines rasterising glyphs and SVG icons into one greyscale
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
 //! Invariants: layouts are in device pixels; every layout is cached by a 64-bit hash of

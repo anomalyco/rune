@@ -16,7 +16,8 @@ pub(crate) mod pattern;
 
 #[cfg(feature = "svg")]
 pub(super) mod exec {
-    use zeno::{Scratch, Transform};
+    use crate::aaa::Scratch;
+use crate::geom::Transform;
 
     use crate::blit::layer::{apply_rect_clip, compute_layer_rect, draw_image};
     use crate::blit::mask::{apply_clip_plan, apply_rendered_mask};

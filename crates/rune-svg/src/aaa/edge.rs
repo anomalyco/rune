@@ -1,7 +1,7 @@
 //! Skia's analytic edges (`SkAnalyticEdge.cpp`, `SkAnalyticEdge.h`) and its edge builder for an
 //! unclipped path (`SkEdgeBuilder.cpp`), with the 16.16 fixed point they step in.
 
-use zeno::Point;
+use crate::geom::Point;
 
 use crate::path_stroke::geom::{AutoConicToQuads, NormalizedF32Exclusive, chop_cubic_at2, chop_quad_at, find_unit_quad_roots, new_t_values, valid_unit_divide};
 use crate::path_stroke::{PathBuf as Path, Verb};

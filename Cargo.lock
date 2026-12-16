@@ -3178,6 +3178,7 @@ dependencies = [
  "rune-spell",
  "rune-split-macro",
  "rune-staging",
+ "rune-svg",
  "rune-taffy",
  "rune-text",
  "rune-transfer",
@@ -3204,7 +3205,6 @@ dependencies = [
  "x11rb",
  "xkbcommon-dl",
  "zbus",
- "zeno",
  "zeroize",
 ]
 
@@ -3700,7 +3700,6 @@ dependencies = [
  "harfrust",
  "rune-core",
  "skrifa",
- "zeno",
 ]
 
 [[package]]
@@ -3743,7 +3742,6 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
- "zeno",
  "zeroize",
 ]
 
@@ -5523,12 +5521,6 @@ checksum = "d1afec51604565183aeb5c54c20aeab286120d4e4460f7f76e3e8bb8c0d99473"
 dependencies = [
  "serde",
 ]
-
-[[package]]
-name = "zeno"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
 
 [[package]]
 name = "zerocopy"

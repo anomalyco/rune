@@ -7,7 +7,7 @@ use std::cell::{RefCell, RefMut};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use zeno::{Cap, Join, Transform};
+use rune_svg::{Cap, Join, Transform};
 
 use super::synthetic_bold;
 use crate::atlas::fill::Residency;

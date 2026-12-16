@@ -1,6 +1,6 @@
 //! COLR v0 and v1 colour glyphs (flat layers, gradients, transforms, compositing): Windows'
 //! Segoe UI Emoji and Noto Color Emoji. Walks skrifa's paint graph into premultiplied RGBA at
-//! the glyph's pixel size, as Skia does for Chromium: each clip a coverage mask from zeno, each
+//! the glyph's pixel size, as Skia does for Chromium: each clip a coverage mask from `rune-svg`, each
 //! fill a solid colour or gradient evaluated per pixel, layers composited on pop. A glyph is
 //! drawn once per size; the image atlas keeps it.
 
@@ -10,7 +10,8 @@ use skrifa::metrics::BoundingBox;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::{GlyphId, MetadataProvider};
-use zeno::{Command, Mask, Placement, Scratch, Vector};
+use rune_svg::aaa::{Mask, Scratch};
+use rune_svg::{Command, Placement, Vector};
 
 /// Glyph `glyph` of `font` as a COLR v1 or v0 image at `size` px, wrapped in `Pixels` with
 /// its placement (left, top above the baseline, width, height): None when the font has no COLR
@@ -238,7 +239,7 @@ struct Painter<'a> {
     clips: Vec<Clip>,
     /// Premultiplied RGBA layers, each with the mode it merges down with.
     layers: Vec<(Vec<[f32; 4]>, CompositeMode)>,
-    /// zeno's buffers, kept across a glyph's masks.
+    /// Analytic mask rasterizer scratch buffers, kept across a glyph's masks.
     scratch: Scratch,
 }
 

@@ -215,7 +215,6 @@ web-sys = "0.3"
 windows = "0.62"
 windows-core = "0.62"
 windows-sys = "0.61"
-zeno = "0.3.3"
 zeroize = "1.8"
 
 # Full debug info for the workspace crates made a single `rune` test build use 18-23 GB of RAM;
@@ -353,8 +352,6 @@ opt-level = 3
 [profile.release.package.rune-taffy]
 opt-level = 3
 [profile.release.package.rune-svg]
-opt-level = 3
-[profile.release.package.zeno]
 opt-level = 3
 
 # Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and

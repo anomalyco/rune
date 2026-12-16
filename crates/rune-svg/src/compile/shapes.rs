@@ -1,7 +1,7 @@
 //! SVG path `d` parser (all 20 commands + W3C elliptical arc-to-cubic), basic shapes
 //! (`rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`), and SVG `transform` parser.
 
-use zeno::{Point, Transform};
+use crate::geom::{Point, Transform};
 
 use crate::path_stroke::{PathBuf, PathBuilder, Rect};
 use crate::xml::{Length, NodeId, XmlDoc};
@@ -19,13 +19,13 @@ pub(crate) fn concat_tf(parent: Transform, child: Transform) -> Transform {
     )
 }
 
-/// Applies `t` to a point `(x, y)` matching `zeno::Transform` layout (`x' = x*xx + y*yx + t.x`).
+/// Applies `t` to a point `(x, y)` matching `Transform` layout (`x' = x*xx + y*yx + t.x`).
 #[inline]
 pub(crate) fn map_pt(t: Transform, x: f32, y: f32) -> (f32, f32) {
     (x * t.xx + y * t.yx + t.x, x * t.xy + y * t.yy + t.y)
 }
 
-/// Inverts an affine `zeno::Transform`, returning `None` if singular or non-finite.
+/// Inverts an affine `Transform`, returning `None` if singular or non-finite.
 pub(crate) fn invert_tf(t: Transform) -> Option<Transform> {
     let det = f64::from(t.xx) * f64::from(t.yy) - f64::from(t.xy) * f64::from(t.yx);
     if !det.is_finite() || det.abs() < 1e-12 {

@@ -2,7 +2,7 @@
 
 use rune_svg::aaa::Rule;
 use rune_svg::{CanvasIconPlan, CanvasPaint, compile_icon_plan};
-use zeno::{Cap, Join};
+use rune_svg::{Cap, Join};
 
 use crate::Icon;
 use crate::icon::dynamic::IconData;

@@ -31,7 +31,7 @@ pub use rune_image::{
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use zeno::{Cap, Fill, Join, Point, Transform};
+use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 use super::{Atlas, Rasterized};
 
@@ -617,8 +617,7 @@ fn transform(list: &str) -> Transform {
     m
 }
 
-/// `a`, then `b`. zeno's `Transform::then` mixes up its off-diagonal terms (a skew under a
-/// translate moves the wrong way), so compose here as `Transform::transform_point` reads them.
+/// Composes `a`, then `b` (`p -> b(a(p))`), matching `Transform::transform_point`.
 pub(super) fn then(a: Transform, b: Transform) -> Transform {
     Transform::new(
         a.xx * b.xx + a.xy * b.yx,

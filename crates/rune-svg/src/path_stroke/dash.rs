@@ -7,7 +7,7 @@
 //! Fused single-pass bounded contour measurement and path dashing writing directly into a
 //! caller-supplied [`PathBuf`] scratch buffer.
 
-use zeno::Point;
+use crate::geom::Point;
 
 use super::geom::{
     NormalizedF32, NormalizedF32Exclusive, chop_cubic_at2, chop_quad_at, eval_cubic_pos_at,
@@ -77,6 +77,16 @@ impl DashScratch {
         self.points.clear();
         self.contours.clear();
         self.builder.clear();
+    }
+
+    /// Total heap bytes currently retained by this dash scratch buffer.
+    pub fn heap_bytes(&self) -> usize {
+        self.segments
+            .capacity()
+            .saturating_mul(std::mem::size_of::<MeasuredSeg>())
+            .saturating_add(self.points.capacity().saturating_mul(std::mem::size_of::<Point>()))
+            .saturating_add(self.contours.capacity().saturating_mul(std::mem::size_of::<ContourSpan>()))
+            .saturating_add(self.builder.heap_bytes())
     }
 
     pub fn shrink_scratch(&mut self, max_cap: usize) {

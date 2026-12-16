@@ -8,7 +8,7 @@
 //! `SkPathStroker` (weighted conics, degenerate-line fallback at `RECURSIVE_LIMITS`, and
 //! vector-form `pt_to_tangent_line`).
 
-use zeno::{Join, Point};
+use crate::geom::{Join, Point};
 
 use super::reduce::{
     IntersectRayType, QuadConstruct, ReductionType, ResultType, check_conic_linear,

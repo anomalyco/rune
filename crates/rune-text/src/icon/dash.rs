@@ -6,7 +6,7 @@
 //! least common multiple (within `MAX_DASH_ARRAY`), falling back to a discrete midpoint step when
 //! one keyframe is `none` or the LCM exceeds the cap.
 
-use zeno::Cap;
+use rune_svg::Cap;
 
 use crate::path_stroke::PathBuf;
 use crate::path_stroke::dash::{self as path_dash, DashScratch, EmitDashResult};

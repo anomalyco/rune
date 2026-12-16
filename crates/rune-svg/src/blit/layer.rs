@@ -1,6 +1,7 @@
 //! Layer bounds computation, rectangular viewport clipping, and bilinear image compositing.
 
-use zeno::{Scratch, Transform};
+use crate::aaa::Scratch;
+use crate::geom::Transform;
 
 use crate::blit::mask::rasterize_path_mask;
 use crate::blit::pixmap::{Pixmap, scale_premul};

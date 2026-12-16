@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 
-use zeno::{Cap, Join, Transform};
+use crate::geom::{Cap, Join, Transform};
 
 use crate::aaa::Rule;
 use crate::blit::pixmap::BlendMode;
