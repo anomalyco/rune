@@ -11,7 +11,6 @@ mod outline;
 mod slack_text;
 #[cfg(test)]
 mod sticky_tests;
-#[cfg(debug_assertions)]
 mod verify;
 #[cfg(test)]
 mod xy_tests;
@@ -20,6 +19,7 @@ use super::*;
 use offscreen::{offscreen_node_rect_px, offscreen_still_hidden_xy};
 #[cfg(debug_assertions)]
 pub(super) use verify::check_layout_shifted;
+use verify::shift_group_rect;
 pub(super) use outline::rebase_outline_glyph_x;
 use outline::validate_outline_text_x;
 use slack_text::{SlackTextPatch, check_slack_text_leaf};
@@ -95,10 +95,6 @@ pub(super) struct LayoutShiftPlan {
 #[inline(always)]
 pub(super) fn expected_drawn_coord(old: f32, delta: f32, s: f32, pow2: bool) -> f32 {
     if delta == 0.0 { old } else if pow2 { old + delta } else { (grid(old + delta, s) * s) / s }
-}
-#[inline(always)]
-pub(super) fn shift_pt_coord(old: f32, delta: f32, s: f32, pow2: bool) -> f32 {
-    if delta == 0.0 { old } else if pow2 { old + delta } else { grid(old + delta, s) }
 }
 #[inline(always)]
 fn drawn_to_rx(d: [f32; 4], s: f32) -> [f32; 2] { [grid(d[0], s) * s, grid(d[0] + d[2], s) * s] }
@@ -717,10 +713,10 @@ impl RuntimeCore {
             if has_hover || shift_node_round || sp.group_rect_moved || sp.fade_origin_changed || sp_changed {
                 let (mut cold, n) = (old_c, &self.tree.nodes[idx]);
                 if has_hover || sp.group_rect_moved {
+                    let ent_gr = if d == 0 { sp.outer_group_rect } else { let pc = self.paint.inh_scratch[n.parent().unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { self.paint.inh_cold[pc as usize - 1].group_rect } };
                     cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                        [shift_pt_coord(cold.group_rect[0], sp.ddx, s, pow2), shift_pt_coord(cold.group_rect[1], sp.ddy, s, pow2), shift_pt_coord(cold.group_rect[2], sp.ddx, s, pow2), shift_pt_coord(cold.group_rect[3], sp.ddy, s, pow2)]
-                    } else if d == 0 { sp.outer_group_rect }
-                    else { let pc = self.paint.inh_scratch[n.parent().unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { self.paint.inh_cold[pc as usize - 1].group_rect } };
+                        shift_group_rect(self.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], [n.local.w, n.local.h], self.paint.row_h_at(idx), s, cold.group_hidden.then_some(ent_gr))
+                    } else { ent_gr };
                 }
                 if sp.fade_origin_changed { (cold.fade_origin, cold.paint_fade_origin) = (sp.outer_fade_origin, sp.outer_paint_fade_origin); }
                 if shift_node_round { shift::layers::shift_rounded_mask(&mut cold.rounded, sp.shift_x, sp.shift_y); }
