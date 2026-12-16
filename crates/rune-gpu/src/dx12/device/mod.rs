@@ -71,7 +71,9 @@ impl Dx12Instance {
         waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
     ) -> Result<Self, Dx12Error> {
         let lib = D3d12Lib::load()?;
-        let validation = flags.contains(types::InstanceFlags::VALIDATION);
+        let validation = flags.intersects(
+            types::InstanceFlags::VALIDATION | types::InstanceFlags::GPU_BASED_VALIDATION,
+        );
         if validation {
             lib.enable_debug_layer();
         }
@@ -733,3 +735,6 @@ impl Dx12Device {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
