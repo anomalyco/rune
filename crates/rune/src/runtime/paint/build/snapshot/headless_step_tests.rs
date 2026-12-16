@@ -68,7 +68,8 @@ fn zero_atlas_rasterization_and_geometry_hit_clip_rounded_parity() {
                 text_input(&s.edit, TextStyle::new(14.0, 400.0))
                     .key("editor")
                     .size(200.0, 32.0)
-                    .fill(Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 }),
+                    .fill(Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 })
+                    .on_edit(|st: &mut State| &mut st.edit),
             )
             .child(
                 col()
@@ -329,7 +330,10 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     assert_eq!(instance_bytes(&rt.core().instances), gpu_bytes0);
 
     // Mutating step_headless runs geometry-only build(), invalidating PaintKeep for GPU recovery.
-    rt.update(|s, _| s.count = 42);
+    rt.update(|s, tx| {
+        s.count = 42;
+        tx.instant();
+    });
     fresh.update(|s, _| s.count = 42);
     assert!(rt.step_headless(DT));
     assert!(rt.core().instances.is_empty());
