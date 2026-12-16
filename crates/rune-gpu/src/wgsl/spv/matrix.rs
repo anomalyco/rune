@@ -4,7 +4,7 @@
 
 use super::fn_emit::FnCtx;
 use super::*;
-use crate::wgsl::check::{parse_mat_alias, parse_mat_dims};
+use crate::wgsl::check::{StructLayout, parse_mat_alias, parse_mat_dims};
 
 pub(crate) const OP_TRANSPOSE: u16 = 84;
 pub(crate) const OP_MATRIX_TIMES_SCALAR: u16 = 143;
@@ -29,6 +29,122 @@ pub(super) fn emit_matrix_member_decorations(
         let stride = if *r == 2 { 8u32 } else { 16u32 };
         push_inst(decorations, OP_MEMBER_DECORATE, &[struct_id, member, DEC_COL_MAJOR]);
         push_inst(decorations, OP_MEMBER_DECORATE, &[struct_id, member, DEC_MATRIX_STRIDE, stride]);
+    }
+}
+
+pub(super) fn spv_struct_member_index(sl: &StructLayout, field_idx: usize, is_uniform: bool) -> u32 {
+    if !is_uniform {
+        return field_idx as u32;
+    }
+    sl.fields[..field_idx]
+        .iter()
+        .map(|f| if let Type::Mat(c, 2, _) = f.ty { u32::from(c) } else { 1 })
+        .sum()
+}
+
+pub(super) fn assign_op_to_bin(op: AssignOp) -> BinOp {
+    match op {
+        AssignOp::Add => BinOp::Add,
+        AssignOp::Sub => BinOp::Sub,
+        AssignOp::Mul => BinOp::Mul,
+        AssignOp::Div => BinOp::Div,
+        AssignOp::Mod => BinOp::Mod,
+        AssignOp::BitAnd => BinOp::BitAnd,
+        AssignOp::BitOr => BinOp::BitOr,
+        AssignOp::BitXor => BinOp::BitXor,
+        AssignOp::Shl => BinOp::Shl,
+        AssignOp::Shr => BinOp::Shr,
+        AssignOp::Assign => unreachable!(),
+    }
+}
+
+impl<'a> SpvBuilder<'a> {
+    pub(super) fn intern_uniform_mat_cols(&mut self, c: u8) -> Result<u32, WgslError> {
+        let vec2_id = self.intern_type(SpvType::Vec(2, Scalar::F32))?;
+        let id = self.alloc_id();
+        let mut words = Vec::with_capacity(1 + usize::from(c));
+        words.push(id);
+        for _ in 0..c {
+            words.push(vec2_id);
+        }
+        push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &words);
+        for i in 0..u32::from(c) {
+            push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, i, DEC_OFFSET, i * 8]);
+        }
+        Ok(id)
+    }
+
+    pub(super) fn intern_struct_type(
+        &mut self,
+        name: &str,
+        mode: StructLayoutMode,
+    ) -> Result<u32, WgslError> {
+        let sl = self
+            .module
+            .struct_layout(name)
+            .ok_or_else(|| WgslError::msg(format!("unknown struct '{name}'")))?
+            .clone();
+        let child_mode = mode.child();
+        let is_uniform = mode.is_uniform();
+        let mut member_ids = Vec::with_capacity(sl.fields.len());
+        let mut member_meta: Vec<(u32, Option<SpvType>)> = Vec::with_capacity(sl.fields.len());
+        for f in &sl.fields {
+            if is_uniform && let Type::Mat(c, 2, _) = f.ty {
+                let vec2_id = self.intern_type(SpvType::Vec(2, Scalar::F32))?;
+                for i in 0..u32::from(c) {
+                    member_ids.push(vec2_id);
+                    member_meta.push((f.offset + i * 8, None));
+                }
+            } else {
+                let mt = self.spv_type_with_mode(&f.ty, child_mode)?;
+                member_ids.push(self.intern_type(mt.clone())?);
+                member_meta.push((f.offset, Some(mt)));
+            }
+        }
+        let id = self.alloc_id();
+        let mut words = Vec::with_capacity(1 + member_ids.len());
+        words.push(id);
+        words.extend_from_slice(&member_ids);
+        push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &words);
+        if mode.is_top() {
+            push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
+        }
+        if mode.is_block() {
+            for (idx, (offset, mt)) in member_meta.iter().enumerate() {
+                push_inst(
+                    &mut self.decorations,
+                    OP_MEMBER_DECORATE,
+                    &[id, idx as u32, DEC_OFFSET, *offset],
+                );
+                if let Some(spv_mt) = mt {
+                    emit_matrix_member_decorations(&mut self.decorations, id, idx as u32, spv_mt);
+                }
+            }
+        }
+        Ok(id)
+    }
+
+    pub(super) fn intern_wrap_block(
+        &mut self,
+        elem: &SpvType,
+        non_writable: bool,
+        uniform: bool,
+    ) -> Result<u32, WgslError> {
+        if uniform && let SpvType::Mat(c, 2, _) = *elem {
+            let id = self.intern_uniform_mat_cols(c)?;
+            push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
+            return Ok(id);
+        }
+        let elem_id = self.intern_type(elem.clone())?;
+        let id = self.alloc_id();
+        push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &[id, elem_id]);
+        push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
+        push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, 0, DEC_OFFSET, 0]);
+        emit_matrix_member_decorations(&mut self.decorations, id, 0, elem);
+        if non_writable {
+            push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, 0, DEC_NON_WRITABLE]);
+        }
+        Ok(id)
     }
 }
 
@@ -223,5 +339,74 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let id = self.b.alloc_id();
         push_inst(&mut self.body, OP_EXT_INST, &[f32_ty, id, self.b.glsl_ext_id, GLSL_DETERMINANT, v.id]);
         Ok(Val { id, ty: Type::Scalar(Scalar::F32) })
+    }
+
+    pub(super) fn load_split_uniform_mat(
+        &mut self,
+        ptr_id: u32,
+        first_member: u32,
+        c: u8,
+    ) -> Result<Val, WgslError> {
+        let vec2_id = self.b.intern_type(SpvType::Vec(2, Scalar::F32))?;
+        let ptr_vec2_id =
+            self.b.intern_type(SpvType::Ptr(SC_UNIFORM, Box::new(SpvType::Vec(2, Scalar::F32))))?;
+        let mat_ty_id = self.b.intern_type(SpvType::Mat(c, 2, Scalar::F32))?;
+        let out_id = self.b.alloc_id();
+        let mut w = Vec::with_capacity(2 + usize::from(c));
+        w.push(mat_ty_id);
+        w.push(out_id);
+        for i in 0..u32::from(c) {
+            let idx_id = self.b.intern_const_i32((first_member + i) as i32)?;
+            let ac = self.b.alloc_id();
+            let col = self.b.alloc_id();
+            push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_vec2_id, ac, ptr_id, idx_id]);
+            push_inst(&mut self.body, OP_LOAD, &[vec2_id, col, ac]);
+            w.push(col);
+        }
+        push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
+        Ok(Val { id: out_id, ty: Type::Mat(c, 2, Scalar::F32) })
+    }
+
+    pub(super) fn try_load_uniform_member(
+        &mut self,
+        base: &Expr,
+        field: &str,
+    ) -> Result<Option<Val>, WgslError> {
+        let Ok((base_ptr, Type::Struct(sn))) = self.emit_lvalue(base) else {
+            return Ok(None);
+        };
+        let Some(sl) = self.b.module.struct_layout(&sn).cloned() else {
+            return Ok(None);
+        };
+        let Some((idx, fl)) = sl.fields.iter().enumerate().find(|(_, f)| f.name == field) else {
+            return Ok(None);
+        };
+        let spv_idx = spv_struct_member_index(&sl, idx, true);
+        if let Type::Mat(c, 2, _) = fl.ty {
+            return Ok(Some(self.load_split_uniform_mat(base_ptr, spv_idx, c)?));
+        }
+        let idx_id = self.b.intern_const_i32(spv_idx as i32)?;
+        let fspv = self.b.spv_type_for_sc(&fl.ty, SC_UNIFORM)?;
+        let ptr_ty = self.b.intern_type(SpvType::Ptr(SC_UNIFORM, Box::new(fspv)))?;
+        let ac = self.b.alloc_id();
+        push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx_id]);
+        Ok(Some(self.load_from_ptr(ac, &fl.ty, SC_UNIFORM)?))
+    }
+
+    pub(super) fn try_emit_const_ident(&mut self, name: &str) -> Result<Option<Val>, WgslError> {
+        let Some(c) = self.b.module.ast.consts.iter().find(|c| c.name == name).cloned() else {
+            return Ok(None);
+        };
+        if !self.const_visiting.insert(name.to_owned()) {
+            return Err(WgslError::msg(format!("SPIR-V: cyclic constant '{name}'")));
+        }
+        let res = c
+            .ty
+            .as_ref()
+            .map(|t| resolve_ast_type(self.b.module, t))
+            .transpose()
+            .and_then(|h| self.emit_expr(&c.init, h.as_ref()));
+        self.const_visiting.remove(name);
+        res.map(Some)
     }
 }

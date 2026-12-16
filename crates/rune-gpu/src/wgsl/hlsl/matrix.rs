@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::HlslWriter;
@@ -11,7 +11,7 @@ use super::helpers::{
     assign_bin_op_str, assign_op_str, bin_op_str, hlsl_emitted_type_size, hlsl_field_semantic,
     hlsl_ident, hlsl_scalar, hlsl_type_from_resolved,
 };
-use crate::wgsl::ast::{AssignOp, BinOp, Expr, StructDecl};
+use crate::wgsl::ast::{AssignOp, BinOp, ConstDecl, Expr, StructDecl};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +135,97 @@ fn collect_raw_storage_mats(ty: &Type, module: &ValidatedModule, out: &mut BTree
     }
 }
 
+fn mat_elem_struct_name(c: u8, s: Scalar) -> String {
+    if s == Scalar::F16 {
+        format!("_rune_mat_elem_h{c}x2")
+    } else {
+        format!("_rune_mat_elem_{c}x2")
+    }
+}
+
+fn collect_const_refs<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match expr {
+        Expr::Ident(n) => out.push(n.as_str()),
+        Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => collect_const_refs(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_const_refs(left, out);
+            collect_const_refs(right, out);
+        }
+        Expr::Index { base, index } => {
+            collect_const_refs(base, out);
+            collect_const_refs(index, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_const_refs(a, out);
+            }
+        }
+        Expr::Lit(_) => {}
+    }
+}
+
+pub(super) fn topo_sorted_consts(consts: &[ConstDecl]) -> Vec<&ConstDecl> {
+    let by_name: HashMap<&str, &ConstDecl> = consts.iter().map(|c| (c.name.as_str(), c)).collect();
+    let mut visited: HashSet<&str> = HashSet::with_capacity(consts.len());
+    let mut order: Vec<&ConstDecl> = Vec::with_capacity(consts.len());
+    fn visit<'a>(
+        c: &'a ConstDecl,
+        by_name: &HashMap<&'a str, &'a ConstDecl>,
+        visited: &mut HashSet<&'a str>,
+        order: &mut Vec<&'a ConstDecl>,
+    ) {
+        if !visited.insert(c.name.as_str()) {
+            return;
+        }
+        let mut refs = Vec::new();
+        collect_const_refs(&c.init, &mut refs);
+        for name in refs {
+            if let Some(&dep) = by_name.get(name) {
+                visit(dep, by_name, visited, order);
+            }
+        }
+        order.push(c);
+    }
+    for c in consts {
+        visit(c, &by_name, &mut visited, &mut order);
+    }
+    order
+}
+
 impl<'a> HlslWriter<'a> {
+    pub(super) fn write_cbuffer_mat_elem_helpers(&mut self) {
+        let mut needed: BTreeSet<(u8, bool)> = BTreeSet::new();
+        for sn in &self.buffer_structs {
+            if let Some(sl) = self.module.struct_layout(sn) {
+                for fl in &sl.fields {
+                    let mut cur = &fl.ty;
+                    let mut in_array = false;
+                    while let Type::Array { elem, .. } = cur {
+                        in_array = true;
+                        cur = elem;
+                    }
+                    if in_array && let Type::Mat(c, 2, sc) = *cur {
+                        needed.insert((c, sc == Scalar::F16));
+                    }
+                }
+            }
+        }
+        for (c, is_f16) in needed {
+            let sc = if is_f16 { Scalar::F16 } else { Scalar::F32 };
+            let sty = hlsl_scalar(sc);
+            let sname = mat_elem_struct_name(c, sc);
+            let fields: Vec<String> = (0..c).map(|i| format!("{sty}2 col{i};")).collect();
+            let cols: Vec<String> = (0..c).map(|i| format!("_e.col{i}")).collect();
+            writeln!(self.out, "struct {sname} {{ {} }};", fields.join(" ")).ok();
+            writeln!(
+                self.out,
+                "{sty}{c}x2 {sname}_load({sname} _e) {{ return {sty}{c}x2({}); }}\n",
+                cols.join(", ")
+            )
+            .ok();
+        }
+    }
+
     pub(super) fn write_raw_storage_mat_helpers(&mut self) {
         let mut mats = BTreeSet::new();
         for ty in self.raw_storage.values() {
@@ -188,7 +278,11 @@ impl<'a> HlslWriter<'a> {
                 split_mats.push((fid, c, sc));
             } else if let Some(fl) = fl && let Type::Array { elem, len: Some(n), .. } = &fl.ty {
                 has_array_field = true;
-                let ety = hlsl_type_from_resolved(elem);
+                let ety = if is_buf && let Type::Mat(c, 2, sc) = **elem {
+                    mat_elem_struct_name(c, sc)
+                } else {
+                    hlsl_type_from_resolved(elem)
+                };
                 writeln!(self.out, "    {ety} {}[{n}];", hlsl_ident(&f.name)).ok();
             } else {
                 let ty = self.hlsl_type_expr(&f.ty);
@@ -310,5 +404,110 @@ impl<'a> HlslWriter<'a> {
         }
         out.push('}');
         Some(out)
+    }
+
+    pub(super) fn try_emit_split_mat_array_read(&self, base: &Expr, index: &Expr) -> Option<String> {
+        let Expr::Member { base: owner, field } = base else { return None };
+        let owner_ty = self.infer_hlsl_expr_type(owner);
+        if !self.buffer_structs.contains(&owner_ty) {
+            return None;
+        }
+        let sl = self.module.struct_layout(&owner_ty)?;
+        let fl = sl.fields.iter().find(|f| f.name == *field)?;
+        let Type::Array { elem, .. } = &fl.ty else { return None };
+        let Type::Mat(c, 2, sc) = **elem else { return None };
+        let sname = mat_elem_struct_name(c, sc);
+        Some(format!("{sname}_load({}[{}])", self.emit_expr(base), self.emit_expr(index)))
+    }
+
+    pub(super) fn infer_hlsl_builtin_type(&self, callee: &str, args: &[Expr]) -> Option<String> {
+        let first = || {
+            args.first().map(|e| self.infer_hlsl_expr_type(e)).unwrap_or_else(|| "float".to_owned())
+        };
+        let first_vec_or_first = || {
+            args.iter()
+                .map(|e| self.infer_hlsl_expr_type(e))
+                .find(|t| matches!(parse_hlsl_shape(t), HlslShape::Vec(..)))
+                .unwrap_or_else(first)
+        };
+        match callee {
+            "textureSample"
+            | "textureSampleBias"
+            | "textureSampleGrad"
+            | "textureSampleLevel"
+            | "textureSampleBaseClampToEdge"
+            | "textureLoad"
+            | "textureGather"
+            | "textureGatherCompare"
+            | "unpack4x8snorm"
+            | "unpack4x8unorm" => Some("float4".to_owned()),
+            "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" => Some("float2".to_owned()),
+            "textureDimensions" => Some("uint2".to_owned()),
+            "length"
+            | "dot"
+            | "distance"
+            | "textureSampleCompare"
+            | "textureSampleCompareLevel" => Some("float".to_owned()),
+            "determinant" => Some(
+                args.first()
+                    .and_then(|e| match parse_hlsl_shape(&self.infer_hlsl_expr_type(e)) {
+                        HlslShape::Mat(s, ..) => Some(s.to_owned()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "float".to_owned()),
+            ),
+            "transpose" => Some(
+                args.first()
+                    .and_then(|e| match parse_hlsl_shape(&self.infer_hlsl_expr_type(e)) {
+                        HlslShape::Mat(s, c, r) => Some(format!("{s}{r}x{c}")),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "float".to_owned()),
+            ),
+            "any" | "all" => Some("bool".to_owned()),
+            "cross" => {
+                let is_half = args
+                    .first()
+                    .is_some_and(|e| self.infer_hlsl_expr_type(e).starts_with("half"));
+                Some(if is_half { "half3" } else { "float3" }.to_owned())
+            }
+            "select" => {
+                let a = args.first().map(|e| self.infer_hlsl_expr_type(e));
+                let b = args.get(1).map(|e| self.infer_hlsl_expr_type(e));
+                Some(match (a, b) {
+                    (Some(at), _) if matches!(parse_hlsl_shape(&at), HlslShape::Vec(..)) => at,
+                    (_, Some(bt)) if matches!(parse_hlsl_shape(&bt), HlslShape::Vec(..)) => bt,
+                    (Some(at), _) => at,
+                    _ => "float".to_owned(),
+                })
+            }
+            "min" | "max" | "clamp" => Some(first_vec_or_first()),
+            "abs" | "sign" | "floor" | "ceil" | "round" | "trunc" | "fract" | "sqrt"
+            | "inverseSqrt" | "exp" | "exp2" | "log" | "log2" | "sin" | "cos" | "tan" | "asin"
+            | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh"
+            | "saturate" | "radians" | "degrees" | "dpdx" | "dpdxCoarse" | "dpdxFine" | "dpdy"
+            | "dpdyCoarse" | "dpdyFine" | "fwidth" | "fwidthCoarse" | "fwidthFine"
+            | "quantizeToF16" | "normalize" | "ldexp" | "countLeadingZeros" | "countOneBits"
+            | "countTrailingZeros" | "firstLeadingBit" | "firstTrailingBit" | "reverseBits"
+            | "extractBits" | "insertBits" => Some(first()),
+            "atan2" | "pow" | "fma" | "mix" | "smoothstep" | "step" | "reflect" | "refract"
+            | "faceForward" => {
+                let mut vec_hit = None;
+                let mut has_half = false;
+                for arg in args {
+                    let t = self.infer_hlsl_expr_type(arg);
+                    match parse_hlsl_shape(&t) {
+                        HlslShape::Vec(s, n) if vec_hit.is_none() => {
+                            let fs = if s == "half" { "half" } else { "float" };
+                            vec_hit = Some(format!("{fs}{n}"));
+                        }
+                        HlslShape::Scalar("half") => has_half = true,
+                        _ => {}
+                    }
+                }
+                Some(vec_hit.unwrap_or_else(|| if has_half { "half" } else { "float" }.to_owned()))
+            }
+            _ => None,
+        }
     }
 }

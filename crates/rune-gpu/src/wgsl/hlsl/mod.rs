@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -66,6 +67,7 @@ pub(super) struct HlslWriter<'a> {
     pub(super) raw_storage: HashMap<String, Type>,
     pub(super) locals: HashMap<String, String>,
     pub(super) local_array_elems: HashMap<String, String>,
+    pub(super) const_visiting: RefCell<HashSet<String>>,
     continuing_stack: Vec<HlslLoopFrame>,
 }
 
@@ -123,6 +125,7 @@ impl<'a> HlslWriter<'a> {
             raw_storage,
             locals: HashMap::new(),
             local_array_elems: HashMap::new(),
+            const_visiting: RefCell::new(HashSet::new()),
             continuing_stack: Vec::new(),
         }
     }
@@ -146,8 +149,8 @@ impl<'a> HlslWriter<'a> {
             self.out.push_str(HLSL_SIGN_HELPERS);
         }
 
-        // Top-level constants
-        for c in &self.module.ast.consts {
+        // Top-level constants (topological order so chained consts compile in FXC)
+        for c in topo_sorted_consts(&self.module.ast.consts) {
             let ty_str = c
                 .ty
                 .as_ref()
@@ -180,6 +183,9 @@ impl<'a> HlslWriter<'a> {
         if !self.module.ast.consts.is_empty() || !self.module.ast.overrides.is_empty() {
             self.out.push('\n');
         }
+
+        // Wrapper element structs for `array<matCx2<T>, N>` in uniform/immediate cbuffers
+        self.write_cbuffer_mat_elem_helpers();
 
         // Structs + constructor helpers (`_ctor_Name(...)`) with exact WGSL cbuffer padding
         for s in &self.module.ast.structs {
@@ -671,7 +677,9 @@ impl<'a> HlslWriter<'a> {
             Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, _)) => format_hlsl_f32(*v),
-            Expr::Ident(name) => hlsl_ident(name),
+            Expr::Ident(name) => {
+                self.try_emit_raw_storage_ident_load(name).unwrap_or_else(|| hlsl_ident(name))
+            }
             Expr::Unary { op, expr } => {
                 let op_s = match op {
                     UnOp::Neg => "-",
@@ -683,7 +691,7 @@ impl<'a> HlslWriter<'a> {
             }
             Expr::Binary { op, left, right } => self.emit_binary(*op, left, right),
             Expr::Member { base, field } => {
-                if let Some(load) = self.try_emit_raw_storage_member_load(base, field) {
+                if let Some(load) = self.try_emit_raw_storage_place_load(expr) {
                     return load;
                 }
                 if let Some(mat_read) = self.try_emit_split_mat_member_read(base, field) {
@@ -692,8 +700,11 @@ impl<'a> HlslWriter<'a> {
                 format!("{}.{}", self.emit_expr(base), hlsl_ident(field))
             }
             Expr::Index { base, index } => {
-                if let Some(load) = self.try_emit_raw_storage_load(base, index) {
+                if let Some(load) = self.try_emit_raw_storage_place_load(expr) {
                     return load;
+                }
+                if let Some(mat_elem) = self.try_emit_split_mat_array_read(base, index) {
+                    return mat_elem;
                 }
                 format!("{}[{}]", self.emit_expr(base), self.emit_expr(index))
             }

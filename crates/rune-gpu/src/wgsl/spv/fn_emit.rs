@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 use super::calls::{is_float, is_handle_type};
@@ -30,6 +30,7 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) vars: Vec<u32>,
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
+    pub(super) const_visiting: HashSet<String>,
     ret_ty: Type,
     output_sink: OutputSink,
     terminated: bool,
@@ -81,6 +82,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         vars: Vec::new(),
         body: Vec::new(),
         locals,
+        const_visiting: HashSet::new(),
         ret_ty,
         output_sink: OutputSink::None,
         terminated: false,
@@ -215,6 +217,7 @@ pub(crate) fn emit_entry_point(
         vars: Vec::new(),
         body: preload,
         locals,
+        const_visiting: HashSet::new(),
         ret_ty,
         output_sink,
         terminated: false,
@@ -294,19 +297,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let dst_spv = self.b.intern_type(self.b.spv_type_for(&dst_ty, false)?)?;
                     let cur_id = self.b.alloc_id();
                     push_inst(&mut self.body, OP_LOAD, &[dst_spv, cur_id, ptr_id]);
-                    let bin_op = match op {
-                        AssignOp::Add => BinOp::Add,
-                        AssignOp::Sub => BinOp::Sub,
-                        AssignOp::Mul => BinOp::Mul,
-                        AssignOp::Div => BinOp::Div,
-                        AssignOp::Mod => BinOp::Mod,
-                        AssignOp::BitAnd => BinOp::BitAnd,
-                        AssignOp::BitOr => BinOp::BitOr,
-                        AssignOp::BitXor => BinOp::BitXor,
-                        AssignOp::Shl => BinOp::Shl,
-                        AssignOp::Shr => BinOp::Shr,
-                        AssignOp::Assign => unreachable!(),
-                    };
+                    let bin_op = matrix::assign_op_to_bin(*op);
                     val = self.emit_binary_vals(bin_op, Val { id: cur_id, ty: dst_ty.clone() }, val)?;
                 }
                 val = self.coerce(val, &dst_ty)?;
@@ -631,9 +622,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
+                    if g.storage_class == SC_UNIFORM && g.wrapped_block && let Type::Mat(c, 2, _) = g.ty {
+                        return self.load_split_uniform_mat(g.var_id, 0, c);
+                    }
                     let (ptr_id, ty) = if g.wrapped_block {
                         let zero = self.b.intern_const_u32(0)?;
-                        let inner = self.b.spv_type_for(&g.ty, true)?;
+                        let inner = self.b.spv_type_for_sc(&g.ty, g.storage_class)?;
                         let pty = self.b.intern_type(SpvType::Ptr(g.storage_class, Box::new(inner)))?;
                         let ac = self.b.alloc_id();
                         push_inst(&mut self.body, OP_ACCESS_CHAIN, &[pty, ac, g.var_id, zero]);
@@ -641,10 +635,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     } else {
                         (g.var_id, g.ty)
                     };
-                    let spv_ty = self.b.intern_type(self.b.spv_type_for(&ty, false)?)?;
-                    let id = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, ptr_id]);
-                    return Ok(Val { id, ty });
+                    return self.load_from_ptr(ptr_id, &ty, g.storage_class);
                 }
                 if let Some(&v) = self.b.opts.overrides.get(name) {
                     if let Some((ty, _)) = self.b.module.overrides.get(name) {
@@ -666,9 +657,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         crate::wgsl::check::ConstValue::AbstractFloat(v) => Ok(Val { id: self.b.intern_const_f32(v as f32)?, ty: Type::Scalar(Scalar::F32) }),
                     };
                 }
-                if let Some(c) = self.b.module.ast.consts.iter().find(|c| c.name == *name).cloned() {
-                    let c_hint = c.ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
-                    return self.emit_expr(&c.init, c_hint.as_ref());
+                if let Some(cv) = self.try_emit_const_ident(name)? {
+                    return Ok(cv);
                 }
                 Err(WgslError::msg(format!("SPIR-V: unknown identifier '{name}'")))
             }
@@ -699,6 +689,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 self.emit_binary_vals(*op, l, r)
             }
             Expr::Member { base, field } => {
+                if self.lvalue_storage_class(base) == SC_UNIFORM
+                    && let Some(val) = self.try_load_uniform_member(base, field)?
+                {
+                    return Ok(val);
+                }
                 // Fast-path: load directly from global/local pointer when indexing a struct member.
                 // For nested structs in a Block storage class, copy fields into a Plain struct value
                 // so the loaded SSA value has the same Plain SPIR-V type as function parameters/locals.

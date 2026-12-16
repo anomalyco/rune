@@ -8,6 +8,7 @@ use super::ast::*;
 use super::lexer::Span;
 mod body;
 mod eval;
+mod matrix;
 use super::{WgslCapabilities, WgslError, WgslStage};
 
 /// Scalar element type.
@@ -622,6 +623,12 @@ impl CheckCtx {
                 _ if parse_mat_dims(name).is_some() => {
                     let (c, r) = parse_mat_dims(name).unwrap();
                     let s = self.resolve_scalar_arg(args.first(), span)?;
+                    if !matches!(s, Scalar::F32 | Scalar::F16) {
+                        return Err(WgslError::at(
+                            span,
+                            format!("matrix element type must be floating-point, got {s:?}"),
+                        ));
+                    }
                     Ok(Type::Mat(c, r, s))
                 }
                 "atomic" => Ok(Type::Atomic(self.resolve_scalar_arg(args.first(), span)?)),

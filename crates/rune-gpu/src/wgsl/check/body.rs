@@ -5,19 +5,20 @@
 
 use std::collections::HashMap;
 
-use super::{CheckCtx, ConstValue, Scalar, Type, parse_mat_alias, parse_mat_dims};
+use super::matrix::{assign_to_bin, check_binary_type, resolve_const_types};
+use super::{CheckCtx, Scalar, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
 use crate::wgsl::{WgslError, WgslStage};
 
 #[derive(Clone, Debug)]
-struct Binding {
+pub(super) struct Binding {
     ty: Type,
     mutable: bool,
 }
 
 #[derive(Clone)]
-struct FnSig {
+pub(super) struct FnSig {
     param_tys: Vec<Type>,
     ret_ty: Type,
 }
@@ -46,55 +47,7 @@ pub(super) fn validate_all_bodies(
             || (g.space == AddressSpace::Storage && g.access == Some(AccessMode::ReadWrite));
         global_bindings.insert(&g.name, Binding { ty: g.ty.clone(), mutable });
     }
-    let mut const_types: HashMap<&str, Type> = HashMap::new();
-    for o in &ast.overrides {
-        let ty = if o.ty.is_some() {
-            ctx.overrides.get(&o.name).map(|(t, _)| t.clone())
-        } else {
-            ctx.consts
-                .get(&o.name)
-                .map(const_val_type)
-                .or_else(|| ctx.overrides.get(&o.name).map(|(t, _)| t.clone()))
-        };
-        const_types.insert(&o.name, ty.unwrap_or(Type::Scalar(Scalar::F32)));
-    }
-    for c in &ast.consts {
-        if let Some(t) = &c.ty {
-            const_types.insert(&c.name, ctx.resolve_type(t, c.span)?);
-        } else if let Some(cv) = ctx.consts.get(&c.name) {
-            const_types.insert(&c.name, const_val_type(cv));
-        }
-    }
-    for _ in 0..2 {
-        let mut resolved = Vec::new();
-        let probe = BodyChecker {
-            ctx,
-            fn_sigs: &fn_sigs,
-            globals: &global_bindings,
-            const_types: &const_types,
-            scopes: Vec::new(),
-            ret_ty: Type::Void,
-            stage: None,
-            loop_depth: 0,
-            switch_depth: 0,
-        };
-        for c in &ast.consts {
-            if !const_types.contains_key(c.name.as_str())
-                && let Ok(ty) = probe.check_expr(&c.init, c.span)
-            {
-                resolved.push((c.name.as_str(), ty));
-            }
-        }
-        if resolved.is_empty() {
-            break;
-        }
-        for (k, v) in resolved {
-            const_types.insert(k, v);
-        }
-    }
-    for c in &ast.consts {
-        const_types.entry(c.name.as_str()).or_insert_with(|| ctx.infer_const_type(&c.init));
-    }
+    let const_types = resolve_const_types(ast, ctx, &fn_sigs, &global_bindings)?;
 
     for f in &ast.functions {
         let stage = f.attrs.iter().find_map(|a| match a.name.as_str() {
@@ -125,7 +78,7 @@ pub(super) fn validate_all_bodies(
     Ok(())
 }
 
-struct BodyChecker<'a> {
+pub(super) struct BodyChecker<'a> {
     ctx: &'a CheckCtx,
     fn_sigs: &'a HashMap<&'a str, FnSig>,
     globals: &'a HashMap<&'a str, Binding>,
@@ -138,6 +91,24 @@ struct BodyChecker<'a> {
 }
 
 impl<'a> BodyChecker<'a> {
+    pub(super) fn new_probe(
+        ctx: &'a CheckCtx,
+        fn_sigs: &'a HashMap<&'a str, FnSig>,
+        globals: &'a HashMap<&'a str, Binding>,
+        const_types: &'a HashMap<&'a str, Type>,
+    ) -> Self {
+        Self {
+            ctx,
+            fn_sigs,
+            globals,
+            const_types,
+            scopes: Vec::new(),
+            ret_ty: Type::Void,
+            stage: None,
+            loop_depth: 0,
+            switch_depth: 0,
+        }
+    }
     fn lookup(&self, name: &str) -> Option<Binding> {
         for s in self.scopes.iter().rev() {
             if let Some(b) = s.get(name) {
@@ -229,7 +200,7 @@ impl<'a> BodyChecker<'a> {
                         ));
                     }
                 } else {
-                    let res_ty = check_binary_type(assign_to_bin(*op), &lhs_ty, &rhs_ty, *span)?;
+                    let res_ty = check_binary_type(assign_to_bin(*op), &lhs_ty, &rhs_ty, lhs, rhs, *span)?;
                     if !types_compatible_with_expr(&lhs_ty, &res_ty, rhs) {
                         return Err(WgslError::at(
                             *span,
@@ -392,7 +363,7 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    fn check_expr(&self, expr: &Expr, span: Span) -> Result<Type, WgslError> {
+    pub(super) fn check_expr(&self, expr: &Expr, span: Span) -> Result<Type, WgslError> {
         match expr {
             Expr::Lit(Literal::Bool(_)) => Ok(Type::Scalar(Scalar::Bool)),
             Expr::Lit(Literal::Int(_, Some('u'))) => Ok(Type::Scalar(Scalar::U32)),
@@ -418,7 +389,7 @@ impl<'a> BodyChecker<'a> {
             Expr::Binary { op, left, right } => {
                 let lt = self.check_expr(left, span)?;
                 let rt = self.check_expr(right, span)?;
-                check_binary_type(*op, &lt, &rt, span)
+                check_binary_type(*op, &lt, &rt, left, right, span)
             }
             Expr::Member { base, field } => {
                 let bt = self.check_expr(base, span)?;
@@ -501,7 +472,7 @@ impl<'a> BodyChecker<'a> {
                     }
                     return Ok(Type::Struct(callee.clone()));
                 }
-                if let Some(ty) = self.resolve_builtin_or_ctor(callee, template_args, &arg_tys, span)? {
+                if let Some(ty) = self.resolve_builtin_or_ctor(callee, template_args, args, &arg_tys, span)? {
                     return Ok(ty);
                 }
                 Err(WgslError::at(span, format!("unknown function or type '{callee}'")))
@@ -513,6 +484,7 @@ impl<'a> BodyChecker<'a> {
         &self,
         callee: &str,
         template_args: &[TemplateArg],
+        args: &[Expr],
         arg_tys: &[Type],
         span: Span,
     ) -> Result<Option<Type>, WgslError> {
@@ -559,10 +531,31 @@ impl<'a> BodyChecker<'a> {
             let s = match template_args.first() {
                 Some(TemplateArg::Type(t)) => match self.ctx.resolve_type(t, span)? {
                     Type::Scalar(s) => s,
-                    _ => Scalar::F32,
+                    other => {
+                        return Err(WgslError::at(
+                            span,
+                            format!("matrix element type must be floating-point, got {other:?}"),
+                        ));
+                    }
                 },
-                _ => arg_tys.first().map_or(Scalar::F32, scalar_of_ty),
+                _ => match arg_tys.first().map(scalar_of_ty) {
+                    Some(Scalar::F16) => Scalar::F16,
+                    Some(Scalar::F32) | None => Scalar::F32,
+                    Some(_) if args.first().is_some_and(is_abstract_int_expr) => Scalar::F32,
+                    Some(other) => {
+                        return Err(WgslError::at(
+                            span,
+                            format!("matrix element type must be floating-point, got {other:?}"),
+                        ));
+                    }
+                },
             };
+            if !matches!(s, Scalar::F32 | Scalar::F16) {
+                return Err(WgslError::at(
+                    span,
+                    format!("matrix element type must be floating-point, got {s:?}"),
+                ));
+            }
             return Ok(Some(Type::Mat(c, r, s)));
         }
         if let Some(ty) = self.ctx.aliases.get(callee) {
@@ -591,12 +584,22 @@ impl<'a> BodyChecker<'a> {
             "dot" | "distance" if arg_tys.len() == 2 => Type::Scalar(Scalar::F32),
             "length" if arg_tys.len() == 1 => Type::Scalar(Scalar::F32),
             "determinant" if arg_tys.len() == 1 => match first_ty() {
-                Type::Mat(_, _, s) => Type::Scalar(s),
-                _ => Type::Scalar(Scalar::F32),
+                Type::Mat(c, r, s) if c == r => Type::Scalar(s),
+                other => {
+                    return Err(WgslError::at(
+                        span,
+                        format!("determinant() requires a square matrix, got {other:?}"),
+                    ));
+                }
             },
             "transpose" if arg_tys.len() == 1 => match first_ty() {
                 Type::Mat(c, r, s) => Type::Mat(r, c, s),
-                other => other,
+                other => {
+                    return Err(WgslError::at(
+                        span,
+                        format!("transpose() requires a matrix, got {other:?}"),
+                    ));
+                }
             },
             "sign" if arg_tys.len() == 1 => match first_ty() {
                 ty @ (Type::Scalar(Scalar::F32 | Scalar::F16 | Scalar::I32)
@@ -614,7 +617,7 @@ impl<'a> BodyChecker<'a> {
             | "sqrt" | "tan" | "tanh" | "trunc" | "dpdx" | "dpdxCoarse" | "dpdxFine" | "dpdy"
             | "dpdyCoarse" | "dpdyFine" | "fwidth" | "fwidthCoarse" | "fwidthFine"
             | "countLeadingZeros" | "countOneBits" | "countTrailingZeros" | "firstLeadingBit"
-            | "firstTrailingBit" | "reverseBits"
+            | "firstTrailingBit" | "reverseBits" | "quantizeToF16"
                 if arg_tys.len() == 1 =>
             {
                 first_ty()
@@ -681,84 +684,11 @@ fn types_return_compatible(expected: &Type, got: &Type) -> bool {
         (Type::Scalar(Scalar::F32 | Scalar::F16), Type::Scalar(Scalar::F32 | Scalar::F16 | Scalar::I32)) => true,
         (Type::Scalar(Scalar::U32), Type::Scalar(Scalar::I32)) => true,
         (Type::Vec(n, Scalar::F32 | Scalar::F16), Type::Vec(m, Scalar::F32 | Scalar::F16)) if n == m => true,
-        (Type::Mat(c1, r1, Scalar::F32 | Scalar::F16), Type::Mat(c2, r2, Scalar::F32 | Scalar::F16))
-            if c1 == c2 && r1 == r2 => true,
         _ => false,
     }
 }
 
-fn const_val_type(cv: &ConstValue) -> Type {
-    match cv {
-        ConstValue::Bool(_) => Type::Scalar(Scalar::Bool),
-        ConstValue::U32(_) => Type::Scalar(Scalar::U32),
-        ConstValue::I32(_) | ConstValue::AbstractInt(_) => Type::Scalar(Scalar::I32),
-        ConstValue::F32(_) | ConstValue::AbstractFloat(_) => Type::Scalar(Scalar::F32),
-    }
-}
-
-fn assign_to_bin(op: AssignOp) -> BinOp {
-    match op {
-        AssignOp::Add => BinOp::Add,
-        AssignOp::Sub => BinOp::Sub,
-        AssignOp::Mul => BinOp::Mul,
-        AssignOp::Div => BinOp::Div,
-        AssignOp::Mod => BinOp::Mod,
-        AssignOp::BitAnd => BinOp::BitAnd,
-        AssignOp::BitOr => BinOp::BitOr,
-        AssignOp::BitXor => BinOp::BitXor,
-        AssignOp::Shl => BinOp::Shl,
-        AssignOp::Shr => BinOp::Shr,
-        AssignOp::Assign => unreachable!(),
-    }
-}
-
-fn check_binary_type(op: BinOp, lt: &Type, rt: &Type, span: Span) -> Result<Type, WgslError> {
-    if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
-        return Ok(match (lt, rt) {
-            (Type::Vec(n, _), _) | (_, Type::Vec(n, _)) => Type::Vec(*n, Scalar::Bool),
-            _ => Type::Scalar(Scalar::Bool),
-        });
-    }
-    if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
-        return Ok(Type::Scalar(Scalar::Bool));
-    }
-    match (lt, rt) {
-        (Type::Mat(k1, r, s), Type::Mat(c, k2, _)) => match op {
-            BinOp::Mul if k1 == k2 => Ok(Type::Mat(*c, *r, *s)),
-            BinOp::Add | BinOp::Sub if k1 == c && r == k2 => Ok(Type::Mat(*c, *r, *s)),
-            _ => Err(WgslError::at(
-                span,
-                format!("matrix {op:?} dimension mismatch: mat{k1}x{r} and mat{c}x{k2}"),
-            )),
-        },
-        (Type::Mat(c, r, s), Type::Vec(n, _)) => match op {
-            BinOp::Mul if c == n => Ok(Type::Vec(*r, *s)),
-            _ => Err(WgslError::at(
-                span,
-                format!("matrix-vector {op:?} mismatch: mat{c}x{r} and vec{n}"),
-            )),
-        },
-        (Type::Vec(n, _), Type::Mat(c, r, s)) => match op {
-            BinOp::Mul if n == r => Ok(Type::Vec(*c, *s)),
-            _ => Err(WgslError::at(
-                span,
-                format!("vector-matrix {op:?} mismatch: vec{n} and mat{c}x{r}"),
-            )),
-        },
-        (Type::Mat(c, r, s), Type::Scalar(_)) | (Type::Scalar(_), Type::Mat(c, r, s)) => {
-            if op == BinOp::Mul {
-                Ok(Type::Mat(*c, *r, *s))
-            } else {
-                Err(WgslError::at(span, format!("unsupported matrix-scalar operator {op:?}")))
-            }
-        }
-        (Type::Vec(..), _) => Ok(lt.clone()),
-        (_, Type::Vec(..)) => Ok(rt.clone()),
-        _ => Ok(lt.clone()),
-    }
-}
-
-fn is_abstract_int_expr(expr: &Expr) -> bool {
+pub(super) fn is_abstract_int_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Lit(Literal::Int(_, None)) => true,
         Expr::Unary { expr, .. } => is_abstract_int_expr(expr),
@@ -779,8 +709,6 @@ fn types_compatible_with_expr(expected: &Type, got: &Type, expr: &Expr) -> bool 
     match (expected, got) {
         (Type::Scalar(Scalar::F32 | Scalar::F16), Type::Scalar(Scalar::F32 | Scalar::F16)) => true,
         (Type::Vec(n, Scalar::F32 | Scalar::F16), Type::Vec(m, Scalar::F32 | Scalar::F16)) if n == m => true,
-        (Type::Mat(c1, r1, Scalar::F32 | Scalar::F16), Type::Mat(c2, r2, Scalar::F32 | Scalar::F16))
-            if c1 == c2 && r1 == r2 => true,
         // `vec2(0)` with abstract int elements can widen to vec2<f32>/vec2<u32>/vec2<i32>
         (Type::Vec(n, Scalar::U32 | Scalar::F32 | Scalar::F16), Type::Vec(m, Scalar::I32))
             if n == m && matches!(expr, Expr::Call { callee, template_args, .. } if callee.starts_with("vec") && template_args.is_empty()) =>

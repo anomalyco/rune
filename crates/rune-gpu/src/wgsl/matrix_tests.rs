@@ -271,6 +271,13 @@ fn cs_main() {
     let msl = compile_to_msl(src, &MslOptions::default()).expect("compile uniform pad MSL");
     verify_msl_with_xcrun("matrix_uniform_pad", &msl.source);
 
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("compile uniform pad SPIR-V");
+    let sum = summarize_spv(&spv);
+    assert!(sum.opcodes.contains(&OP_TYPE_MATRIX));
+    assert!(sum.matrix_strides.contains(&16), "expected MatrixStride 16 for uniform mat4x3");
+    assert!(!sum.matrix_strides.contains(&8), "uniform mat3x2 must be split for std140 validity");
+    verify_spirv_with_spirv_val("matrix_uniform_pad", &spv);
+
     let f16_src = r#"
 enable f16;
 @compute @workgroup_size(1)
@@ -306,10 +313,161 @@ fn validator_rejects_mismatched_matrix_dimensions() {
         ("mat3x4 * mat4x2", "let a = mat3x4f(); let b = mat4x2f(); let c = a * b;"),
         ("vec4 *= mat3x4", "var v = vec4f(1.0); v *= mat3x4f();"),
         ("mat2x3 + mat3x2", "let a = mat2x3f(); let b = mat3x2f(); let c = a + b;"),
+        ("determinant(mat2x3)", "let d = determinant(mat2x3f());"),
+        ("determinant(mat4x3)", "let d = determinant(mat4x3f());"),
+        ("determinant(vec4)", "let d = determinant(vec4f(1.0));"),
+        ("determinant(f32)", "let d = determinant(1.0);"),
+        ("transpose(vec3)", "let t = transpose(vec3f(1.0));"),
+        ("transpose(f32)", "let t = transpose(1.0);"),
+        ("mat4x4<i32>", "let m: mat4x4<i32> = mat4x4<i32>();"),
+        ("mat2x2<u32>", "let m: mat2x2<u32> = mat2x2<u32>();"),
+        ("mat3x3<bool>", "let m: mat3x3<bool> = mat3x3<bool>();"),
+        ("mat2x2(1i,...)", "let m = mat2x2(1i, 0i, 0i, 1i);"),
+        ("mat4x4 * i32 var", "let k: i32 = 2; let b = mat4x4f() * k;"),
+        ("mat4x4 * 2i", "let b = mat4x4f() * 2i;"),
+        ("mat4x4 * 2u", "let b = mat4x4f() * 2u;"),
+        ("mat4x4 * vec4<i32>", "let b = mat4x4f() * vec4i(1);"),
+        ("vec4<i32> * mat4x4", "let b = vec4i(1) * mat4x4f();"),
+        ("mat4x4f + mat4x4h", "let b = mat4x4f() + mat4x4h();"),
+        ("mat4x4f * mat4x4h", "let b = mat4x4f() * mat4x4h();"),
+        ("mat4x4f * 2.0h", "let b = mat4x4f() * 2.0h;"),
+        ("mat4x4f * vec4h", "let b = mat4x4f() * vec4h(1.0h);"),
     ];
     for (label, body) in bad_cases {
-        let src = format!("@compute @workgroup_size(1) fn f() {{ {body} }}");
+        let src = format!("enable f16; @compute @workgroup_size(1) fn f() {{ {body} }}");
         assert!(parse_and_validate(&src).is_err(), "expected validation error for `{label}`");
+    }
+}
+
+#[test]
+fn hlsl_vector_returning_builtins_lower_matrix_mul() {
+    let fxc_src = r#"
+struct U { m33: mat3x3<f32>, a: vec3<f32>, _p0: f32, b: vec3<f32>, flag: u32 }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read_write> results: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let c = u.m33 * cross(u.a, u.b);
+    let r = u.m33 * reflect(u.a, u.b);
+    let rf = u.m33 * refract(u.a, u.b, 0.5);
+    let sm = u.m33 * smoothstep(0.0, 1.0, u.a);
+    let st = u.m33 * step(0.5, u.a);
+    let mx = u.m33 * mix(u.a, u.b, 0.5);
+    let nr = u.m33 * normalize(u.a);
+    let sl = u.m33 * select(u.a, u.b, u.flag > 0u);
+    results[0u] = c.x + r.y + rf.z + sm.x + st.y + mx.z + nr.x + sl.y;
+}
+"#;
+    let hlsl = compile_to_hlsl(fxc_src, &HlslOptions::default()).expect("compile builtin mul HLSL");
+    assert!(hlsl.source.contains("const float3 c = mul(cross(u.a, u.b), u.m33);"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("const float3 r = mul(reflect(u.a, u.b), u.m33);"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("const float3 rf = mul(refract(u.a, u.b, 0.5), u.m33);"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("const float3 sm = mul(smoothstep(0.0, 1.0, u.a), u.m33);"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("const float3 st = mul(step(0.5, u.a), u.m33);"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("const float3 sl = mul("), "HLSL:\n{}", hlsl.source);
+    verify_hlsl_with_fxc("matrix_vector_builtins", &hlsl.source, &hlsl.entry_points);
+
+    let extra_src = r#"
+struct U { m22: mat2x2f, m44: mat4x4f, bits: u32 }
+@group(0) @binding(0) var<uniform> u: U;
+@compute @workgroup_size(1)
+fn cs_main() {
+    let p2 = u.m22 * unpack2x16float(u.bits);
+    let p4 = u.m44 * unpack4x8unorm(u.bits);
+    let _x = p2.x + p4.y;
+}
+"#;
+    let extra = compile_to_hlsl(extra_src, &HlslOptions::default()).expect("compile unpack mul HLSL");
+    assert!(extra.source.contains("const float2 p2 = mul(unpack2x16float(u.bits),"), "HLSL:\n{}", extra.source);
+    assert!(extra.source.contains("const float4 p4 = mul(unpack4x8unorm(u.bits), u.m44);"), "HLSL:\n{}", extra.source);
+}
+
+#[test]
+fn hlsl_uniform_mat_cx2_arrays_and_raw_storage_matrices() {
+    let src = r#"
+struct UArr22 { a22: array<mat2x2<f32>, 2>, canary: vec4<f32> }
+struct UArr32 { a32: array<mat3x2<f32>, 2> }
+struct StoreStruct { pad: vec4<f32>, m43: mat4x3<f32>, m32: mat3x2<f32> }
+
+@group(0) @binding(0) var<uniform> u22: UArr22;
+@group(0) @binding(1) var<uniform> u32a: UArr32;
+@group(0) @binding(2) var<storage, read_write> m_buf: mat4x4<f32>;
+@group(0) @binding(3) var<storage, read_write> s_buf: StoreStruct;
+@group(0) @binding(4) var<storage, read_write> results: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let p2 = u22.a22[1u] * vec2f(1.0, 2.0);
+    let p3 = u32a.a32[1u] * vec3f(1.0, 2.0, 3.0);
+    let c3 = u32a.a32[0u][2u];
+
+    let cur = m_buf;
+    m_buf = mat4x4f();
+    m_buf *= cur;
+    m_buf[1u] = vec4f(1.0, 2.0, 3.0, 4.0);
+    let mc = m_buf[1u];
+
+    let sm = s_buf.m43;
+    s_buf.m43 = sm;
+    s_buf.m43[2u] = vec3f(5.0, 6.0, 7.0);
+    s_buf.m32[1u] = vec2f(8.0, 9.0);
+    let sc = s_buf.m32[1u];
+
+    results[0u] = p2.x + p3.y + c3.x + u22.canary.w + mc.w + sc.y;
+}
+"#;
+    let hlsl = compile_to_hlsl(src, &HlslOptions::default()).expect("compile arrays/storage HLSL");
+    assert!(hlsl.source.contains("struct _rune_mat_elem_2x2 { float2 col0; float2 col1; };"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("struct _rune_mat_elem_3x2 { float2 col0; float2 col1; float2 col2; };"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("_rune_mat_elem_2x2_load(u22.a22[1u])"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("_rune_mat_elem_3x2_load(u32a.a32[1u])"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("_rune_store_mat4x4(m_buf, 0u,"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("m_buf.Store4(((uint)(1u) * 16u),"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("s_buf.Store3((16u + ((uint)(2u) * 16u)),"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("s_buf.Store2((80u + ((uint)(1u) * 8u)),"), "HLSL:\n{}", hlsl.source);
+    verify_hlsl_with_fxc("matrix_arrays_and_raw_storage", &hlsl.source, &hlsl.entry_points);
+
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("compile arrays/storage SPIR-V");
+    verify_spirv_with_spirv_val("matrix_arrays_and_raw_storage", &spv);
+}
+
+#[test]
+fn const_fixed_point_chain_and_cycle_rejection() {
+    let rev_chain = r#"
+const D = C * 0.5;
+const C = B + A;
+const B = A * 2.0;
+const A = mat2x2f(0.0, 1.0, -1.0, 0.0);
+
+@group(0) @binding(0) var<storage, read_write> results: array<f32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    let v = D * vec2f(3.0, 5.0);
+    results[0u] = v.x + v.y;
+}
+"#;
+    let hlsl = compile_to_hlsl(rev_chain, &HlslOptions::default()).expect("4-deep const chain HLSL");
+    let pos_a = hlsl.source.find("static const float2x2 A =").expect("const A");
+    let pos_b = hlsl.source.find("static const float2x2 B =").expect("const B");
+    let pos_c = hlsl.source.find("static const float2x2 C =").expect("const C");
+    let pos_d = hlsl.source.find("static const float2x2 D =").expect("const D");
+    assert!(pos_a < pos_b && pos_b < pos_c && pos_c < pos_d, "consts must emit in topo order:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("const float2 v = mul(float2(3.0, 5.0), D);"), "HLSL:\n{}", hlsl.source);
+    verify_hlsl_with_fxc("matrix_const_chain", &hlsl.source, &hlsl.entry_points);
+
+    let spv = compile_to_spv(rev_chain, &SpvOptions::default()).expect("4-deep const chain SPIR-V");
+    verify_spirv_with_spirv_val("matrix_const_chain", &spv);
+
+    for (label, decls) in [
+        ("2-cycle", "const X = Y; const Y = X;"),
+        ("annotated 2-cycle", "const X: f32 = Y; const Y: f32 = X;"),
+        ("self-cycle", "const X = X;"),
+        ("3-cycle", "const A = B; const B = C; const C = A;"),
+        ("unresolved", "const BAD = UNKNOWN_CONST;"),
+    ] {
+        let src = format!("{decls} @compute @workgroup_size(1) fn f() {{}}");
+        assert!(parse_and_validate(&src).is_err(), "expected error for const `{label}`");
     }
 }
 
@@ -585,5 +743,98 @@ fn cs_main() {
 
     for (idx, (&g, &e)) in got.iter().zip(&expected).enumerate() {
         assert!((g - e).abs() < 1e-5, "slot {idx}: got {g}, expected {e}");
+    }
+
+    const ARR_WGSL: &str = r#"
+struct UArr22 { a22: array<mat2x2<f32>, 2>, canary: vec4<f32> }
+struct UArr32 { a32: array<mat3x2<f32>, 2> }
+@group(0) @binding(0) var<uniform> u22: UArr22;
+@group(0) @binding(1) var<uniform> u32a: UArr32;
+@group(0) @binding(2) var<storage, read_write> results: array<f32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    let p0 = u22.a22[0u] * vec2f(1.0, 2.0);
+    let p1 = u22.a22[1u] * vec2f(1.0, 2.0);
+    let q0 = u32a.a32[0u] * vec3f(2.0, -1.0, 3.0);
+    let q1 = u32a.a32[1u] * vec3f(2.0, -1.0, 3.0);
+    results[0u] = p0.x; results[1u] = p0.y;
+    results[2u] = p1.x; results[3u] = p1.y;
+    results[4u] = q0.x; results[5u] = q0.y;
+    results[6u] = q1.x; results[7u] = q1.y;
+    results[8u] = u22.canary.x; results[9u] = u22.canary.y;
+}
+"#;
+    let a22_0 = [1.0f32, 2.0, 3.0, 4.0];
+    let a22_1 = [-2.0f32, 0.5, 1.5, 3.0];
+    let a32_0 = [1.0f32, -1.0, 2.0, 3.0, -0.5, 4.0];
+    let a32_1 = [0.5f32, 2.5, -1.0, 1.0, 3.0, -2.0];
+    let b_u22 = mk_buf(&device, "u22", BufferUsages::UNIFORM | BufferUsages::COPY_DST, |d| {
+        write_f32s(d, 0, &a22_0);
+        write_f32s(d, 16, &a22_1);
+        write_f32s(d, 32, &[11.25, -22.5, 0.0, 0.0]);
+    });
+    let b_u32 = mk_buf(&device, "u32a", BufferUsages::UNIFORM | BufferUsages::COPY_DST, |d| {
+        write_f32s(d, 0, &a32_0);
+        write_f32s(d, 32, &a32_1);
+    });
+    let bgl2 = device.create_bind_group_layout(
+        Some("arr_bgl"),
+        &[
+            bgl_entry(0, BufferBindingType::Uniform),
+            bgl_entry(1, BufferBindingType::Uniform),
+            bgl_entry(2, BufferBindingType::Storage { read_only: false }),
+        ],
+    );
+    let bg2 = device
+        .create_bind_group(&Dx12BindGroupDescriptor {
+            label: Some("arr_bg"),
+            layout: &bgl2,
+            entries: &[bg_buf(0, &b_u22), bg_buf(1, &b_u32), bg_buf(2, &s_results)],
+        })
+        .expect("create arr bg");
+    let pl2 = device
+        .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
+            label: Some("arr_pl"),
+            bind_group_layouts: &[Some(&bgl2)],
+            immediate_size: 0,
+        })
+        .expect("create arr pl");
+    let sh2 = device.create_shader_wgsl(Some("arr_cs"), ARR_WGSL);
+    let cp2 = device
+        .create_compute_pipeline(&Dx12ComputePipelineDescriptor {
+            label: Some("arr_cp"),
+            layout: &pl2,
+            module: &sh2,
+            entry_point: "cs_main",
+            constants: &[],
+        })
+        .expect("create arr cp");
+    let mut enc2 = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: Some("arr_enc") })
+        .expect("create arr enc");
+    {
+        let mut pass = enc2
+            .begin_compute_pass(&Dx12ComputePassDescriptor { label: Some("arr_pass") })
+            .expect("begin arr pass");
+        pass.set_pipeline(&cp2);
+        pass.set_bind_group(0, &bg2, &[]).expect("set arr bg");
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc2.copy_buffer_to_buffer(&s_results, 0, &readback, 0, 256).expect("copy arr rb");
+    queue.submit([enc2.finish().expect("finish arr enc")]).expect("submit arr");
+    device.poll(PollType::wait_indefinitely()).expect("wait arr GPU");
+    readback.map_async(MapMode::Read, 0..256, |r| assert!(r.is_ok()));
+    device.poll(PollType::Poll).expect("poll arr map");
+    let raw2 = readback.get_mapped_range(0..256).expect("map arr").to_vec();
+    readback.unmap().expect("unmap arr");
+    let got2: Vec<f32> = raw2.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut exp2 = Vec::new();
+    exp2.extend(mat_vec(&a22_0, 2, 2, &[1.0, 2.0]));
+    exp2.extend(mat_vec(&a22_1, 2, 2, &[1.0, 2.0]));
+    exp2.extend(mat_vec(&a32_0, 3, 2, &[2.0, -1.0, 3.0]));
+    exp2.extend(mat_vec(&a32_1, 3, 2, &[2.0, -1.0, 3.0]));
+    exp2.extend([11.25, -22.5]);
+    for (idx, (&g, &e)) in got2.iter().zip(&exp2).enumerate() {
+        assert!((g - e).abs() < 1e-5, "arr slot {idx}: got {g}, expected {e}");
     }
 }

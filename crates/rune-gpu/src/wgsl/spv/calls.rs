@@ -540,18 +540,28 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 
     pub(super) fn load_from_ptr(&mut self, ptr_id: u32, ty: &Type, sc: u32) -> Result<Val, WgslError> {
+        if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = *ty {
+            return self.load_split_uniform_mat(ptr_id, 0, c);
+        }
         let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
         if is_block && let Type::Struct(sn) = ty {
             let sl = self.b.module.struct_layout(sn).cloned()
                 .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
             let mut field_vals = Vec::with_capacity(sl.fields.len());
-            for (idx, fl) in sl.fields.iter().enumerate() {
-                let idx_id = self.b.intern_const_i32(idx as i32)?;
-                let fspv = self.b.spv_type_for(&fl.ty, true)?;
-                let fptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(fspv)))?;
-                let ac = self.b.alloc_id();
-                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[fptr_ty, ac, ptr_id, idx_id]);
-                field_vals.push(self.load_from_ptr(ac, &fl.ty, sc)?.id);
+            let mut spv_idx = 0u32;
+            for fl in &sl.fields {
+                if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = fl.ty {
+                    field_vals.push(self.load_split_uniform_mat(ptr_id, spv_idx, c)?.id);
+                    spv_idx += u32::from(c);
+                } else {
+                    let idx_id = self.b.intern_const_i32(spv_idx as i32)?;
+                    let fspv = self.b.spv_type_for_sc(&fl.ty, sc)?;
+                    let fptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(fspv)))?;
+                    let ac = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_ACCESS_CHAIN, &[fptr_ty, ac, ptr_id, idx_id]);
+                    field_vals.push(self.load_from_ptr(ac, &fl.ty, sc)?.id);
+                    spv_idx += 1;
+                }
             }
             let plain_st = self.b.intern_type(SpvType::Struct {
                 name: sn.clone(),
@@ -635,8 +645,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
                     if g.wrapped_block {
+                        if g.storage_class == SC_UNIFORM && matches!(g.ty, Type::Mat(_, 2, _)) {
+                            return Err(WgslError::msg("SPIR-V: split uniform matCx2 is not addressable"));
+                        }
                         let zero = self.b.intern_const_u32(0)?;
-                        let inner_spv = self.b.spv_type_for(&g.ty, true)?;
+                        let inner_spv = self.b.spv_type_for_sc(&g.ty, g.storage_class)?;
                         let ptr_ty = self.b.intern_type(SpvType::Ptr(g.storage_class, Box::new(inner_spv)))?;
                         let ac = self.b.alloc_id();
                         push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, g.var_id, zero]);
@@ -655,9 +668,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let (idx, fl) = sl.fields.iter().enumerate()
                         .find(|(_, f)| f.name == *field)
                         .ok_or_else(|| WgslError::msg(format!("unknown field '{sn}.{field}'")))?;
-                    let idx_id = self.b.intern_const_i32(idx as i32)?;
-                    let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
-                    let fspv = self.b.spv_type_for(&fl.ty, is_block)?;
+                    if sc == SC_UNIFORM && matches!(fl.ty, Type::Mat(_, 2, _)) {
+                        return Err(WgslError::msg("SPIR-V: split uniform matCx2 is not addressable"));
+                    }
+                    let spv_idx = matrix::spv_struct_member_index(&sl, idx, sc == SC_UNIFORM);
+                    let idx_id = self.b.intern_const_i32(spv_idx as i32)?;
+                    let fspv = self.b.spv_type_for_sc(&fl.ty, sc)?;
                     let ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(fspv)))?;
                     let ac = self.b.alloc_id();
                     push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx_id]);
@@ -668,6 +684,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             Expr::Index { base, index } => {
                 let (base_ptr, base_ty) = self.emit_lvalue(base)?;
                 let sc = self.lvalue_storage_class(base);
+                if sc == SC_UNIFORM && matches!(base_ty, Type::Mat(_, 2, _)) {
+                    return Err(WgslError::msg("SPIR-V: split uniform matCx2 column uses value indexing"));
+                }
                 let idx = self.emit_expr(index, Some(&Type::Scalar(Scalar::U32)))?;
                 let elem_ty = match &base_ty {
                     Type::Array { elem, .. } => (**elem).clone(),
@@ -675,8 +694,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     Type::Mat(_, r, s) => Type::Vec(*r, *s),
                     other => return Err(WgslError::msg(format!("SPIR-V: cannot index {other:?}"))),
                 };
-                let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);
-                let espv = self.b.spv_type_for(&elem_ty, is_block)?;
+                let espv = if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = elem_ty {
+                    SpvType::UniformMatCols(c)
+                } else {
+                    self.b.spv_type_for_sc(&elem_ty, sc)?
+                };
                 let ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(espv)))?;
                 let ac = self.b.alloc_id();
                 push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx.id]);

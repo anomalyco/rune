@@ -58,7 +58,15 @@ pub(super) fn hlsl_emitted_type_size(ty: &Type, module: &ValidatedModule) -> u32
                 u32::from(*c) * u32::from(*r) * s.size()
             }
         }
-        Type::Array { len: Some(n), stride, .. } => stride.saturating_mul(*n),
+        Type::Array { elem, len: Some(n), stride } => {
+            if let Type::Mat(c, 2, s) = **elem && *n > 0 {
+                let elem_size = u32::from(*c) * 2 * s.size();
+                let elem_stride = (elem_size + 15) & !15;
+                (*n - 1).saturating_mul(elem_stride).saturating_add(elem_size)
+            } else {
+                stride.saturating_mul(*n)
+            }
+        }
         Type::Struct(name) => module.struct_layout(name).map_or(0, |s| s.size),
         _ => 0,
     }
@@ -452,58 +460,69 @@ impl<'a> HlslWriter<'a> {
             .is_some_and(|g| g.access == Some(AccessMode::ReadWrite))
     }
 
-    pub(super) fn try_emit_raw_storage_member_load(&self, base: &Expr, field: &str) -> Option<String> {
-        let Expr::Index { base: arr_base, index } = base else { return None };
-        let Expr::Ident(name) = arr_base.as_ref() else { return None };
-        let ty = self.raw_storage.get(name)?;
-        let Type::Array { elem, stride, .. } = ty else { return None };
-        let Type::Struct(sn) = elem.as_ref() else { return None };
-        let sl = self.module.struct_layout(sn)?;
-        let fl = sl.fields.iter().find(|f| f.name == field)?;
-        let byte_stride = (*stride).max(4);
-        let idx = self.emit_expr(index);
-        let off = format!("((uint)({idx}) * {byte_stride}u + {}u)", fl.offset);
-        Some(raw_load_expr(&hlsl_ident(name), &off, &fl.ty, self.is_rw_storage(name)))
+    fn resolve_raw_storage_place(&self, expr: &Expr) -> Option<(String, bool, String, Type)> {
+        match expr {
+            Expr::Ident(name)
+                if !self.locals.contains_key(name) && !self.local_array_elems.contains_key(name) =>
+            {
+                let ty = self.raw_storage.get(name)?;
+                Some((hlsl_ident(name), self.is_rw_storage(name), "0u".to_owned(), ty.clone()))
+            }
+            Expr::Member { base, field } => {
+                let (buf, is_rw, base_off, base_ty) = self.resolve_raw_storage_place(base)?;
+                let Type::Struct(sn) = base_ty else { return None };
+                let sl = self.module.struct_layout(&sn)?;
+                let fl = sl.fields.iter().find(|f| f.name == *field)?;
+                let off = if base_off == "0u" {
+                    format!("{}u", fl.offset)
+                } else {
+                    format!("({base_off} + {}u)", fl.offset)
+                };
+                Some((buf, is_rw, off, fl.ty.clone()))
+            }
+            Expr::Index { base, index } => {
+                let (buf, is_rw, base_off, base_ty) = self.resolve_raw_storage_place(base)?;
+                let (step_stride, elem_ty) = match base_ty {
+                    Type::Array { elem, stride, .. } => (stride.max(4), *elem),
+                    Type::Mat(_, r, Scalar::F32) => {
+                        (if r == 2 { 8 } else { 16 }, Type::Vec(r, Scalar::F32))
+                    }
+                    _ => return None,
+                };
+                let idx = self.emit_expr(index);
+                let step = format!("((uint)({idx}) * {step_stride}u)");
+                let off = if base_off == "0u" { step } else { format!("({base_off} + {step})") };
+                Some((buf, is_rw, off, elem_ty))
+            }
+            _ => None,
+        }
     }
 
-    pub(super) fn try_emit_raw_storage_load(&self, base: &Expr, index: &Expr) -> Option<String> {
-        let Expr::Ident(name) = base else { return None };
+    pub(super) fn try_emit_raw_storage_ident_load(&self, name: &str) -> Option<String> {
+        if self.locals.contains_key(name) || self.local_array_elems.contains_key(name) {
+            return None;
+        }
         let ty = self.raw_storage.get(name)?;
-        let Type::Array { elem, stride, .. } = ty else { return None };
-        let byte_stride = (*stride).max(4);
-        let idx = self.emit_expr(index);
-        let off = format!("((uint)({idx}) * {byte_stride}u)");
-        Some(raw_load_expr(&hlsl_ident(name), &off, elem, self.is_rw_storage(name)))
+        if !matches!(ty, Type::Mat(_, _, Scalar::F32)) {
+            return None;
+        }
+        Some(raw_load_expr(&hlsl_ident(name), "0u", ty, self.is_rw_storage(name)))
+    }
+
+    pub(super) fn try_emit_raw_storage_place_load(&self, expr: &Expr) -> Option<String> {
+        let (buf, is_rw, off, ty) = self.resolve_raw_storage_place(expr)?;
+        if matches!(ty, Type::Array { .. }) {
+            return None;
+        }
+        Some(raw_load_expr(&buf, &off, &ty, is_rw))
     }
 
     pub(super) fn try_emit_raw_storage_store(&self, lhs: &Expr, op: AssignOp, rhs: &Expr) -> Option<String> {
-        let (name, off, elem_ty, cur_load) = match lhs {
-            Expr::Index { base, index } => {
-                let Expr::Ident(name) = base.as_ref() else { return None };
-                let ty = self.raw_storage.get(name)?;
-                let Type::Array { elem, stride, .. } = ty else { return None };
-                let byte_stride = (*stride).max(4);
-                let idx = self.emit_expr(index);
-                let off = format!("((uint)({idx}) * {byte_stride}u)");
-                let cur = raw_load_expr(&hlsl_ident(name), &off, elem, true);
-                (name.as_str(), off, (**elem).clone(), cur)
-            }
-            Expr::Member { base, field } => {
-                let Expr::Index { base: arr_base, index } = base.as_ref() else { return None };
-                let Expr::Ident(name) = arr_base.as_ref() else { return None };
-                let ty = self.raw_storage.get(name)?;
-                let Type::Array { elem, stride, .. } = ty else { return None };
-                let Type::Struct(sn) = elem.as_ref() else { return None };
-                let sl = self.module.struct_layout(sn)?;
-                let fl = sl.fields.iter().find(|f| f.name == *field)?;
-                let byte_stride = (*stride).max(4);
-                let idx = self.emit_expr(index);
-                let off = format!("((uint)({idx}) * {byte_stride}u + {}u)", fl.offset);
-                let cur = raw_load_expr(&hlsl_ident(name), &off, &fl.ty, true);
-                (name.as_str(), off, fl.ty.clone(), cur)
-            }
-            _ => return None,
-        };
+        let (buf, _, off, elem_ty) = self.resolve_raw_storage_place(lhs)?;
+        if matches!(elem_ty, Type::Array { .. }) {
+            return None;
+        }
+        let cur_load = raw_load_expr(&buf, &off, &elem_ty, true);
         let rhs_s = self.emit_expr(rhs);
         let val = if op == AssignOp::Assign {
             rhs_s
@@ -512,7 +531,7 @@ impl<'a> HlslWriter<'a> {
         } else {
             format!("({cur_load} {} {rhs_s})", assign_bin_op_str(op))
         };
-        Some(raw_store_stmt(&hlsl_ident(name), &off, &elem_ty, &val))
+        Some(raw_store_stmt(&buf, &off, &elem_ty, &val))
     }
 
     pub(super) fn infer_hlsl_expr_type(&self, expr: &Expr) -> String {
@@ -529,11 +548,15 @@ impl<'a> HlslWriter<'a> {
                     return hlsl_type_from_resolved(&g.ty);
                 }
                 if let Some(c) = self.module.ast.consts.iter().find(|c| c.name == *n) {
-                    return c
-                        .ty
-                        .as_ref()
-                        .map(|t| self.hlsl_type_expr(t))
-                        .unwrap_or_else(|| self.infer_hlsl_expr_type(&c.init));
+                    if let Some(t) = &c.ty {
+                        return self.hlsl_type_expr(t);
+                    }
+                    if !self.const_visiting.borrow_mut().insert(n.clone()) {
+                        return "float".to_owned();
+                    }
+                    let ty = self.infer_hlsl_expr_type(&c.init);
+                    self.const_visiting.borrow_mut().remove(n);
+                    return ty;
                 }
                 if let Some((ty, _)) = self.module.overrides.get(n) {
                     return hlsl_type_from_resolved(ty);
@@ -570,58 +593,23 @@ impl<'a> HlslWriter<'a> {
                 if let Some(ty) = self.hlsl_ctor_name(callee, template_args) {
                     return ty;
                 }
-                match callee.as_str() {
-                    "textureSample" | "textureSampleLevel" | "textureLoad" => "float4".to_owned(),
-                    "textureDimensions" => "uint2".to_owned(),
-                    "length" | "dot" | "distance" => "float".to_owned(),
-                    "determinant" => args
-                        .first()
-                        .and_then(|e| match parse_hlsl_shape(&self.infer_hlsl_expr_type(e)) {
-                            HlslShape::Mat(s, ..) => Some(s.to_owned()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "float".to_owned()),
-                    "transpose" => args
-                        .first()
-                        .and_then(|e| match parse_hlsl_shape(&self.infer_hlsl_expr_type(e)) {
-                            HlslShape::Mat(s, c, r) => Some(format!("{s}{r}x{c}")),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| "float".to_owned()),
-                    "any" | "all" => "bool".to_owned(),
-                    "bitcast" => match template_args.first() {
+                if callee == "bitcast" {
+                    return match template_args.first() {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
                         _ => "float".to_owned(),
-                    },
-                    "atan2" => {
-                        let width = args.iter().find_map(|arg| {
-                            match parse_hlsl_shape(&self.infer_hlsl_expr_type(arg)) {
-                                HlslShape::Vec(_, n) => Some(n),
-                                _ => None,
-                            }
-                        });
-                        match width {
-                            Some(n) => format!("float{n}"),
-                            None => "float".to_owned(),
-                        }
-                    }
-                    "select" | "mix" | "clamp" | "min" | "max" | "abs" | "sign" | "sin" | "cos"
-                    | "pow" | "floor" | "ceil" | "fract" | "sqrt" | "inverseSqrt"
-                    | "exp" | "log" | "normalize" => {
-                        args.first()
-                            .map(|e| self.infer_hlsl_expr_type(e))
-                            .unwrap_or_else(|| "float".to_owned())
-                    }
-                    _ => self
-                        .module
-                        .ast
-                        .functions
-                        .iter()
-                        .find(|f| f.name == *callee)
-                        .and_then(|f| f.return_ty.as_ref())
-                        .map(|t| self.hlsl_type_expr(t))
-                        .unwrap_or_else(|| "float".to_owned()),
+                    };
                 }
+                if let Some(ty) = self.infer_hlsl_builtin_type(callee, args) {
+                    return ty;
+                }
+                self.module
+                    .ast
+                    .functions
+                    .iter()
+                    .find(|f| f.name == *callee)
+                    .and_then(|f| f.return_ty.as_ref())
+                    .map(|t| self.hlsl_type_expr(t))
+                    .unwrap_or_else(|| "float".to_owned())
             }
             Expr::Index { base, .. } => {
                 if let Expr::Ident(name) = base.as_ref() {
