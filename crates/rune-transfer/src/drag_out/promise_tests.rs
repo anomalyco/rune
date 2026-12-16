@@ -382,4 +382,128 @@ fn stage_promises_removes_partial_directory_from_failed_folder_writer() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
-
+
+#[test]
+fn folder_promise_rejects_nested_self_copy_without_creating_dest() {
+    let dir = temp_test_dir("folder-nested");
+    let src = dir.join("photos");
+    let promise = PromisedFile::new("photos", |dest| {
+        std::fs::create_dir(dest)?;
+        std::fs::write(dest.join("a.txt"), b"ok")
+    })
+    .mime(PromisedFile::FOLDER_MIME);
+    promise.fulfill_to(&src).expect("initial folder fulfill");
+
+    let nested = src.join("sub");
+    assert_eq!(promise.fulfill_to(&nested).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(&nested).is_err());
+
+    let deep = src.join("missing").join("leaf");
+    assert_eq!(promise.fulfill_to(&deep).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(src.join("missing")).is_err());
+
+    let alias = src.join("..").join("photos");
+    assert_eq!(promise.fulfill_to(&alias).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    let sibling = dir.join("photos-copy");
+    promise.fulfill_to(&sibling).expect("sibling prefix allowed");
+    assert_eq!(std::fs::read(sibling.join("a.txt")).unwrap(), b"ok");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stage_promises_preserves_preexisting_directory_and_file_on_failure() {
+    let dir = temp_test_dir("folder-preserve");
+    let existing_dir = dir.join("keep");
+    std::fs::create_dir(&existing_dir).unwrap();
+    std::fs::write(existing_dir.join("note.txt"), b"keep-me").unwrap();
+    let existing_file = dir.join("keep.txt");
+    std::fs::write(&existing_file, b"stay").unwrap();
+
+    let promises = vec![
+        PromisedFile::new("keep", |dest| std::fs::create_dir(dest))
+            .mime(PromisedFile::FOLDER_MIME),
+        PromisedFile::new("keep.txt", |_| Err(io::Error::other("boom"))),
+    ];
+    let staged = super::promise::stage_promises_in(&dir, &promises);
+    assert!(staged.is_empty());
+    assert_eq!(std::fs::read(existing_dir.join("note.txt")).unwrap(), b"keep-me");
+    assert_eq!(std::fs::read(&existing_file).unwrap(), b"stay");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn promise_copy_rejects_source_root_and_destination_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_test_dir("symlink-reject");
+    let outside_file = dir.join("outside.txt");
+    let outside_dir = dir.join("outside-dir");
+    let outside_sub = dir.join("outside-sub");
+    std::fs::write(&outside_file, b"secret").unwrap();
+    std::fs::create_dir(&outside_dir).unwrap();
+    std::fs::create_dir(&outside_sub).unwrap();
+
+    let target_file = outside_file.clone();
+    let src_file_link = PromisedFile::new("f.txt", move |dest| symlink(&target_file, dest));
+    src_file_link.fulfill_to(&dir.join("src-f-link")).unwrap();
+    let copied_file = dir.join("copied-file.txt");
+    assert_eq!(src_file_link.fulfill_to(&copied_file).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(&copied_file).is_err());
+
+    let target_dir = outside_dir.clone();
+    let src_dir_link = PromisedFile::new("d", move |dest| symlink(&target_dir, dest))
+        .mime(PromisedFile::FOLDER_MIME);
+    src_dir_link.fulfill_to(&dir.join("src-d-link")).unwrap();
+    let copied_dir = dir.join("copied-dir");
+    assert_eq!(src_dir_link.fulfill_to(&copied_dir).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(&copied_dir).is_err());
+
+    let real_file = PromisedFile::bytes("real.txt", || Ok(b"new".to_vec()));
+    real_file.fulfill_to(&dir.join("real.txt")).unwrap();
+    let dst_file_link = dir.join("dst-file-link");
+    symlink(&outside_file, &dst_file_link).unwrap();
+    assert_eq!(real_file.fulfill_to(&dst_file_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(std::fs::read(&outside_file).unwrap(), b"secret");
+
+    let real_dir_path = dir.join("real-dir");
+    let real_dir = PromisedFile::new("real-dir", |dest| {
+        std::fs::create_dir_all(dest.join("nested"))?;
+        std::fs::write(dest.join("top.txt"), b"top")?;
+        std::fs::write(dest.join("nested").join("leaf.txt"), b"leaf")
+    })
+    .mime(PromisedFile::FOLDER_MIME);
+    real_dir.fulfill_to(&real_dir_path).unwrap();
+
+    let dst_dir_link = dir.join("dst-dir-link");
+    symlink(&outside_dir, &dst_dir_link).unwrap();
+    assert_eq!(real_dir.fulfill_to(&dst_dir_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(!outside_dir.join("top.txt").exists());
+
+    let dangling = dir.join("dangling");
+    symlink(dir.join("nowhere"), &dangling).unwrap();
+    assert_eq!(real_dir.fulfill_to(&dangling).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    let dst_sub_link = dir.join("dst-sub-link");
+    std::fs::create_dir(&dst_sub_link).unwrap();
+    symlink(&outside_sub, dst_sub_link.join("nested")).unwrap();
+    assert_eq!(real_dir.fulfill_to(&dst_sub_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(!outside_sub.join("leaf.txt").exists());
+
+    let dst_leaf_link = dir.join("dst-leaf-link");
+    std::fs::create_dir(&dst_leaf_link).unwrap();
+    symlink(&outside_file, dst_leaf_link.join("top.txt")).unwrap();
+    assert_eq!(real_dir.fulfill_to(&dst_leaf_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(std::fs::read(&outside_file).unwrap(), b"secret");
+
+    let link_to_src = dir.join("link-to-src");
+    symlink(&real_dir_path, &link_to_src).unwrap();
+    let via_link = link_to_src.join("inside");
+    assert_eq!(real_dir.fulfill_to(&via_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(real_dir_path.join("inside")).is_err());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
