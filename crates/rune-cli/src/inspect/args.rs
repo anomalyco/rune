@@ -37,6 +37,17 @@ pub struct InspectTreeDiffArgs {
     pub compact: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectA11yAuditArgs {
+    pub socket: PathBuf,
+    pub window: Option<String>,
+    pub contrast: bool,
+    pub min_target_size: Option<f32>,
+    pub disable: Vec<String>,
+    pub allow_keys: Vec<String>,
+    pub compact: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InspectActionTarget {
     NodeId(u32),
@@ -131,6 +142,7 @@ pub enum InspectCommand {
     Windows(InspectWindowsArgs),
     Tree(InspectTreeArgs),
     TreeDiff(InspectTreeDiffArgs),
+    A11yAudit(InspectA11yAuditArgs),
     Action(InspectActionArgs),
     Input(InspectInputArgs),
     Snap(InspectSnapArgs),
@@ -151,6 +163,7 @@ Subcommands:
   windows       List open windows with frame counts, revisions, and clock mode
   tree          Dump a window's element tree and record its semantic revision
   tree-diff     Return an incremental privacy-safe semantic tree delta
+  a11y-audit    Audit a window's accessibility tree for WCAG 2.2 AA issues
   action        Dispatch a revision-fenced semantic accessibility action
   input         Inject synthetic pointer, wheel, keyboard, text, IME, or file events
   snap          Capture a window PNG screenshot off the UI thread
@@ -167,6 +180,8 @@ Common options:
 Subcommand options:
   tree:          [--window <key>]
   tree-diff:     [--window <key>] [--since-revision <n>] [--allow-key <k>...]
+  a11y-audit:    [--window <key>] [--contrast] [--min-target <pt>] [--disable <rule>...]
+                 [--allow-key <k>...]
   action:        --revision <n> (--node-id <id> | --key <key>) <action>
                  [--custom-id <id>] [--window <key>] [--no-await-frame] [--timeout <s>]
   input:         (<events-json> | --file <path> | --stdin) [--window <key>]

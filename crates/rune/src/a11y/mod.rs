@@ -25,6 +25,8 @@ pub(crate) mod android;
 mod announce_tests;
 #[cfg(test)]
 mod aria_tests;
+pub(crate) mod audit;
+pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
 #[cfg(test)]
 mod auto_complete_tests;
 #[cfg(test)]
@@ -41,7 +43,6 @@ mod covered_tests;
 mod current_tests;
 #[cfg(test)]
 mod custom_actions_tests;
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) mod dump;
 #[cfg(test)]
 mod dump_tests;

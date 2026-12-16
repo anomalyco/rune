@@ -143,6 +143,35 @@ impl RuntimeCore {
         crate::a11y::tree::accessibility_json(self.semantic_view())
     }
 
+    /// Runs the default accessibility audit over the current frame.
+    #[inline]
+    pub fn a11y_audit(&self) -> Vec<crate::a11y::A11yIssue> {
+        crate::a11y::audit::audit(self.semantic_view(), &crate::a11y::A11yAuditOptions::new())
+    }
+
+    /// Runs the accessibility audit over the current frame with explicit options.
+    #[inline]
+    pub fn a11y_audit_with(&self, options: &crate::a11y::A11yAuditOptions) -> Vec<crate::a11y::A11yIssue> {
+        crate::a11y::audit::audit(self.semantic_view(), options)
+    }
+
+    /// Runs the accessibility audit for `--inspect-socket`, optionally redacting secure details.
+    #[cfg_attr(
+        any(
+            target_arch = "wasm32",
+            not(any(feature = "devtools", all(debug_assertions, feature = "json"), test))
+        ),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn a11y_audit_redacted(
+        &self,
+        options: &crate::a11y::A11yAuditOptions,
+        redact_secure: bool,
+    ) -> Vec<crate::a11y::A11yIssue> {
+        crate::a11y::audit::audit_redacted(self.semantic_view(), options, redact_secure)
+    }
+
     /// Queues what `request` asks for its frame (unfenced).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]

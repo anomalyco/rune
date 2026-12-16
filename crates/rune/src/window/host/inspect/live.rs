@@ -9,13 +9,16 @@ use std::time::Duration;
 use serde_json::json;
 use winit::event_loop::ActiveEventLoop;
 
+use crate::rewind::capture::PrivacyPolicy;
 use crate::time::Instant;
 use crate::tooling::inspect_socket::MAX_PACED_BATCHES;
 use crate::tooling::inspect_socket::protocol::{
-    ERR_GUARD_REQUIRED, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_TIMEOUT,
-    ERR_WINDOW, WaitCondition,
+    A11yAuditMethod, ERR_GUARD_REQUIRED, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN,
+    ERR_TIMEOUT, ERR_WINDOW, TreeDiffMethod, WaitCondition,
 };
-use crate::tooling::inspect_socket::query::{AppearancePatch, FindQuery, eval_find};
+use crate::tooling::inspect_socket::query::{
+    AppearancePatch, FindQuery, eval_a11y_audit, eval_find,
+};
 use crate::tooling::inspect_socket::recording::{LiveRecorder, RecordConfig};
 use crate::tooling::inspect_socket::transport::ReplyHandle;
 use crate::tooling::{
@@ -108,6 +111,51 @@ impl PacedBatch {
 impl InspectBridge {
     pub(super) fn is_recording_window(&self, key: &str) -> bool {
         self.recordings.iter().any(|r| r.recorder.window == key && !r.recorder.is_stopped())
+    }
+
+    pub(super) fn dispatch_tree_diff(
+        &mut self,
+        hosts: &mut [Option<Box<dyn AnyHost>>],
+        m: TreeDiffMethod,
+        reply: ReplyHandle,
+    ) {
+        let TreeDiffMethod { window, since_revision, allow_keys } = m;
+        let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+            send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+            return;
+        };
+        let frame = host.presented_frame();
+        let idle = host.is_inspect_idle();
+        let policy = if allow_keys.is_empty() {
+            PrivacyPolicy::Strict
+        } else {
+            PrivacyPolicy::Allowlist { keys: allow_keys }
+        };
+        let payload = host.inspect.semantic.diff_json(
+            host.app.rt(),
+            &key,
+            frame,
+            idle,
+            since_revision,
+            &policy,
+        );
+        reply.send_ok(payload);
+    }
+
+    pub(super) fn dispatch_a11y_audit(
+        &mut self,
+        hosts: &mut [Option<Box<dyn AnyHost>>],
+        m: A11yAuditMethod,
+        reply: ReplyHandle,
+    ) {
+        let A11yAuditMethod { window, options } = m;
+        let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
+            send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
+            return;
+        };
+        let frame = host.presented_frame();
+        let idle = host.is_inspect_idle();
+        reply.send_ok(eval_a11y_audit(host.app.rt(), &options, &key, frame, idle));
     }
 
     pub(super) fn dispatch_find(

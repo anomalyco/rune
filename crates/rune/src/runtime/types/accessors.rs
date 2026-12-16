@@ -26,6 +26,12 @@ impl Node {
         self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.portal.as_deref()).is_some_and(|p| p.owns_portal)
     }
 
+    /// Whether a platform behind-window system material (`El::system_material`) is set.
+    #[inline]
+    pub(crate) fn has_material(&self) -> bool {
+        self.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.material.is_some())
+    }
+
     /// Whether this node participates in portal ownership, target hosting, or relocated root state.
     #[inline]
     pub(crate) fn has_portal_state(&self) -> bool {

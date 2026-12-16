@@ -449,5 +449,95 @@ fn mcp_catalog_advertises_rune_input_and_dispatches_single_and_paced_events() {
     assert_eq!(err_resp["error"]["code"], -32002);
 }
 
+#[test]
+fn cli_a11y_audit_parses_builds_rpc_and_exposes_mcp_tool() {
+    assert!(help_text(Some("inspect")).contains("a11y-audit"));
+
+    let cmd = parse_inspect_cmd(&[
+        "rune",
+        "inspect",
+        "a11y-audit",
+        "--socket",
+        "/tmp/a.sock",
+        "--window",
+        "main",
+        "--contrast",
+        "--min-target",
+        "20",
+        "--disable",
+        "small-target,unnamed-image",
+        "--allow-key",
+        "legacy-icon",
+    ]);
+    match &cmd {
+        InspectCommand::A11yAudit(a) => {
+            assert_eq!(a.window.as_deref(), Some("main"));
+            assert!(a.contrast);
+            assert_eq!(a.min_target_size, Some(20.0));
+            assert_eq!(a.disable, svec(&["small-target", "unnamed-image"]));
+            assert_eq!(a.allow_keys, svec(&["legacy-icon"]));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let (method, params, compact) =
+        build_rpc_call_with_reader(&cmd, Cursor::new(Vec::<u8>::new())).unwrap();
+    assert_eq!(method, "a11y.audit");
+    assert!(!compact);
+    assert_eq!(params["window"], "main");
+    assert_eq!(params["contrast"], true);
+    assert_eq!(params["minTargetSize"], json!(20.0));
+    assert_eq!(params["disable"], json!(["small-target", "unnamed-image"]));
+    assert_eq!(params["allowKeys"], json!(["legacy-icon"]));
+
+    // Invalid rule slug fails CLI parsing cleanly.
+    assert!(
+        parse(&svec(&[
+            "rune",
+            "inspect",
+            "a11y-audit",
+            "--socket",
+            "/tmp/a.sock",
+            "--disable",
+            "bogus-rule",
+        ]))
+        .is_err()
+    );
+
+    // MCP catalog and method routing expose rune_a11y_audit -> a11y.audit.
+    assert_eq!(map_mcp_tool_to_method("rune_a11y_audit"), Some("a11y.audit"));
+    let catalog = mcp_tool_catalog();
+    assert!(
+        catalog["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "rune_a11y_audit"),
+        "rune_a11y_audit must be advertised in mcp_tool_catalog"
+    );
+
+    let mcp_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "rune_a11y_audit",
+                "arguments": { "window": "main", "contrast": true }
+            }
+        }),
+        |rpc| {
+            assert_eq!(rpc["method"], "a11y.audit");
+            assert_eq!(rpc["params"]["contrast"], true);
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "frame": 1, "revision": 1, "window": "main", "idle": true, "count": 0, "issues": [] }
+            }))
+        },
+    )
+    .unwrap();
+    assert_eq!(mcp_resp["result"]["isError"], false);
+}
 #[path = "rpc_tests.rs"]
 mod rpc;
