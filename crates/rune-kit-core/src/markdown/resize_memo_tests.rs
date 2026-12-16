@@ -456,13 +456,13 @@ fn streaming_open_diff_fence_builds_only_changed_tail_lines() {
     assert!(rt.duplicate_keys().is_empty());
     let streamed_open = snapshot(&rt);
     assert_eq!(
-        streamed_open.iter().find(|e| e.path == "#0/md/b0").map(|e| e.role),
+        streamed_open.iter().find(|e| e.0 == "#0/md/b0").map(|e| e.2),
         Some("code"),
     );
     for n in 0..lines.len() {
         let want = format!("#0/md/b0/l{n}");
         assert!(
-            streamed_open.iter().any(|e| e.path == want),
+            streamed_open.iter().any(|e| e.0 == want),
             "missing flat diff row {want}",
         );
     }
