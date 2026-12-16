@@ -207,32 +207,105 @@ pub(crate) fn wheel_delta(window: &Window, event: &WheelEvent) -> Option<MouseSc
     }
 }
 
-fn modifiers_from_flags(
+struct ModifierAtoms {
+    caps_lock: JsValue,
+    num_lock: JsValue,
+    scroll_lock: JsValue,
+    alt_graph: JsValue,
+    hyper: JsValue,
+    touch: JsValue,
+    mouse: JsValue,
+}
+
+impl ModifierAtoms {
+    fn init() -> Self {
+        Self {
+            caps_lock: JsValue::from_str("CapsLock"),
+            num_lock: JsValue::from_str("NumLock"),
+            scroll_lock: JsValue::from_str("ScrollLock"),
+            alt_graph: JsValue::from_str("AltGraph"),
+            hyper: JsValue::from_str("Hyper"),
+            touch: JsValue::from_str("touch"),
+            mouse: JsValue::from_str("mouse"),
+        }
+    }
+}
+
+fn with_modifier_atoms<R>(f: impl FnOnce(&ModifierAtoms) -> R) -> R {
+    thread_local! {
+        static ATOMS: OnceCell<ModifierAtoms> = const { OnceCell::new() };
+    }
+    ATOMS.with(|cell| f(cell.get_or_init(ModifierAtoms::init)))
+}
+
+#[wasm_bindgen]
+extern "C" {
+    type ModifierStateExt;
+    #[wasm_bindgen(method, js_name = getModifierState)]
+    fn get_modifier_state_js(this: &ModifierStateExt, key: &JsValue) -> bool;
+
+    type PointerTypeExt;
+    #[wasm_bindgen(method, getter, js_name = pointerType)]
+    fn pointer_type_raw(this: &PointerTypeExt) -> JsValue;
+}
+
+#[inline]
+fn pointer_type_js(e: &PointerEvent) -> JsValue {
+    e.unchecked_ref::<PointerTypeExt>().pointer_type_raw()
+}
+
+#[inline]
+fn is_touch_pointer(e: &PointerEvent) -> bool {
+    let ptype = pointer_type_js(e);
+    with_modifier_atoms(|a| ptype == a.touch)
+}
+
+const LOCK_MODIFIERS: ModifiersState = ModifiersState::CAPS_LOCK
+    .union(ModifiersState::NUM_LOCK)
+    .union(ModifiersState::SCROLL_LOCK)
+    .union(ModifiersState::ALT_GRAPH)
+    .union(ModifiersState::HYPER);
+
+fn modifiers_from_ext(
     shift: bool,
     ctrl: bool,
     alt: bool,
     meta: bool,
-    get_state: impl Fn(&str) -> bool,
+    ext: &ModifierStateExt,
 ) -> ModifiersState {
-    let mut state = ModifiersState::empty();
-    if shift { state |= ModifiersState::SHIFT; }
-    if ctrl { state |= ModifiersState::CONTROL; }
-    if alt { state |= ModifiersState::ALT; }
-    if meta { state |= ModifiersState::SUPER; }
-    if get_state("CapsLock") { state |= ModifiersState::CAPS_LOCK; }
-    if get_state("NumLock") { state |= ModifiersState::NUM_LOCK; }
-    if get_state("ScrollLock") { state |= ModifiersState::SCROLL_LOCK; }
-    if get_state("AltGraph") { state |= ModifiersState::ALT_GRAPH; }
-    if get_state("Hyper") { state |= ModifiersState::HYPER; }
-    state
+    with_modifier_atoms(|a| {
+        let mut state = ModifiersState::empty();
+        if shift { state |= ModifiersState::SHIFT; }
+        if ctrl { state |= ModifiersState::CONTROL; }
+        if alt { state |= ModifiersState::ALT; }
+        if meta { state |= ModifiersState::SUPER; }
+        if ext.get_modifier_state_js(&a.caps_lock) { state |= ModifiersState::CAPS_LOCK; }
+        if ext.get_modifier_state_js(&a.num_lock) { state |= ModifiersState::NUM_LOCK; }
+        if ext.get_modifier_state_js(&a.scroll_lock) { state |= ModifiersState::SCROLL_LOCK; }
+        if ext.get_modifier_state_js(&a.alt_graph) { state |= ModifiersState::ALT_GRAPH; }
+        if ext.get_modifier_state_js(&a.hyper) { state |= ModifiersState::HYPER; }
+        state
+    })
+}
+
+fn pointer_modifiers(e: &PointerEvent, is_touch: bool, prev: ModifiersState) -> ModifiersState {
+    if is_touch {
+        let mut state = prev & LOCK_MODIFIERS;
+        if e.shift_key() { state |= ModifiersState::SHIFT; }
+        if e.ctrl_key() { state |= ModifiersState::CONTROL; }
+        if e.alt_key() { state |= ModifiersState::ALT; }
+        if e.meta_key() { state |= ModifiersState::SUPER; }
+        return state;
+    }
+    mouse_modifiers(e)
 }
 
 pub(crate) fn keyboard_modifiers(e: &KeyboardEvent) -> ModifiersState {
-    modifiers_from_flags(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), |k| e.get_modifier_state(k))
+    modifiers_from_ext(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), e.unchecked_ref())
 }
 
 pub(crate) fn mouse_modifiers(e: &MouseEvent) -> ModifiersState {
-    modifiers_from_flags(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), |k| e.get_modifier_state(k))
+    modifiers_from_ext(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), e.unchecked_ref())
 }
 
 fn sync_mods(next: ModifiersState, mods: &Cell<ModifiersState>, emit: &dyn Fn(WindowEvent)) {
@@ -290,8 +363,9 @@ impl CanvasInputListeners {
             push_ptr(&mut self.handles, name, Closure::new({
                 let (mods, emit) = (Rc::clone(&mods), Rc::clone(&emit));
                 move |e: PointerEvent| {
-                    sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
-                    if e.pointer_type() != "touch" {
+                    let is_touch = is_touch_pointer(&e);
+                    sync_mods(pointer_modifiers(&e, is_touch, mods.get()), &mods, emit.as_ref());
+                    if !is_touch {
                         let device_id = DeviceId(e.pointer_id() as u64);
                         emit(if enter { WindowEvent::CursorEntered { device_id } } else { WindowEvent::CursorLeft { device_id } });
                     }
@@ -310,12 +384,13 @@ impl CanvasInputListeners {
                         e.prevent_default();
                         canvas.focus().ok();
                     }
-                    sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                    let ptype = pointer_type_js(&e);
+                    let (is_touch, is_mouse) = with_modifier_atoms(|a| (ptype == a.touch, ptype == a.mouse));
+                    sync_mods(pointer_modifiers(&e, is_touch, mods.get()), &mods, emit.as_ref());
                     active_buttons.set(mouse_buttons(&e));
                     let pos = mouse_offset_position(&e).to_physical(scale_factor(&window));
                     let device_id = DeviceId(e.pointer_id() as u64);
-                    let ptype = e.pointer_type();
-                    if ptype == "touch" {
+                    if is_touch {
                         emit(WindowEvent::Touch(Touch {
                             device_id,
                             phase: if pressed { TouchPhase::Started } else { TouchPhase::Ended },
@@ -330,7 +405,7 @@ impl CanvasInputListeners {
                             state: if pressed { ElementState::Pressed } else { ElementState::Released },
                             button,
                         });
-                        if pressed && ptype == "mouse" {
+                        if pressed && is_mouse {
                             canvas.set_pointer_capture(e.pointer_id()).ok();
                         }
                     }
@@ -344,7 +419,8 @@ impl CanvasInputListeners {
                 Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
             );
             move |e: PointerEvent| {
-                sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                let is_touch = is_touch_pointer(&e);
+                sync_mods(pointer_modifiers(&e, is_touch, mods.get()), &mods, emit.as_ref());
                 let scale = scale_factor(&window);
                 let device_id = DeviceId(e.pointer_id() as u64);
                 let next_buttons = mouse_buttons(&e);
@@ -361,7 +437,6 @@ impl CanvasInputListeners {
                     emit_chorded_button_diff(prev_buttons, next_buttons, Some(button), device_id, emit.as_ref());
                     return;
                 }
-                let is_touch = e.pointer_type() == "touch";
                 if !is_touch {
                     emit_chorded_button_diff(prev_buttons, next_buttons, None, device_id, emit.as_ref());
                 }
@@ -384,7 +459,7 @@ impl CanvasInputListeners {
         push_ptr(&mut self.handles, "pointercancel", Closure::new({
             let (window, emit) = (window.clone(), Rc::clone(&emit));
             move |e: PointerEvent| {
-                if e.pointer_type() == "touch" {
+                if is_touch_pointer(&e) {
                     let id = e.pointer_id() as u64;
                     emit(WindowEvent::Touch(Touch {
                         device_id: DeviceId(id), phase: TouchPhase::Cancelled,

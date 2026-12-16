@@ -9,7 +9,6 @@ use core::marker::PhantomData;
 
 use js_sys::Array;
 use wasm_bindgen::JsCast;
-use wasm_bindgen::prelude::*;
 
 use crate::types::{
     CompositeAlphaMode, CreateSurfaceError, DisplayHdrInfo, Features, PresentMode,
@@ -18,8 +17,10 @@ use crate::types::{
 };
 
 use super::bindings::{
-    Gpu, GpuCanvasContext, get_string, js_error_message, js_obj, set_prop, set_str, set_u32,
+    Gpu, GpuCanvasContext, get_string, js_error_message, js_obj, set_atom, set_cached_str,
+    set_prop, set_u32,
 };
+use super::cache::{Atom, with_cached_str};
 use super::device::{WebGpuAdapter, WebGpuDevice};
 use super::resources::WebGpuTexture;
 use super::{
@@ -226,28 +227,28 @@ impl<'window> WebGpuSurface<'window> {
         self.canvas.set_size(config.width, config.height);
 
         let js_cfg = js_obj();
-        set_prop(&js_cfg, "device", device.as_js_value());
+        set_prop(&js_cfg, Atom::Device, device.as_js_value());
         if let Some(fmt) = texture_format_to_webgpu(config.format) {
-            set_str(&js_cfg, "format", fmt);
+            set_cached_str(&js_cfg, Atom::Format, fmt);
         }
-        set_u32(&js_cfg, "usage", config.usage.bits());
-        set_str(&js_cfg, "alphaMode", webgpu_alpha_mode(config.alpha_mode));
-        set_str(&js_cfg, "colorSpace", webgpu_color_space(config.color_space));
+        set_u32(&js_cfg, Atom::Usage, config.usage.bits());
+        set_cached_str(&js_cfg, Atom::AlphaMode, webgpu_alpha_mode(config.alpha_mode));
+        set_cached_str(&js_cfg, Atom::ColorSpace, webgpu_color_space(config.color_space));
 
         if webgpu_tone_mapping_mode(config.format, config.color_space) == "extended" {
             let tm = js_obj();
-            set_str(&tm, "mode", "extended");
-            set_prop(&js_cfg, "toneMapping", tm.as_ref());
+            set_atom(&tm, Atom::Mode, Atom::Extended);
+            set_prop(&js_cfg, Atom::ToneMapping, tm.as_ref());
         }
 
         if !config.view_formats.is_empty() {
             let views = Array::new();
             for &vf in &config.view_formats {
                 if let Some(name) = texture_format_to_webgpu(vf) {
-                    views.push(&JsValue::from_str(name));
+                    with_cached_str(name, |v| { views.push(v); });
                 }
             }
-            set_prop(&js_cfg, "viewFormats", views.as_ref());
+            set_prop(&js_cfg, Atom::ViewFormats, views.as_ref());
         }
 
         match self.context.configure(&js_cfg) {
@@ -286,8 +287,8 @@ impl<'window> WebGpuSurface<'window> {
                 })
             }
             Err(err) => {
-                let name = get_string(&err, "name");
-                let msg = get_string(&err, "message").unwrap_or_else(|| js_error_message(&err));
+                let name = get_string(&err, Atom::Name);
+                let msg = get_string(&err, Atom::Message).unwrap_or_else(|| js_error_message(&err));
                 match classify_acquire_exception(name.as_deref(), Some(msg.as_str())) {
                     AcquireExceptionStatus::Outdated => CurrentSurfaceTexture::Outdated,
                     AcquireExceptionStatus::Lost => CurrentSurfaceTexture::Lost,
