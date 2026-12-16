@@ -10,7 +10,7 @@ mod caps;
 mod counters;
 mod descriptors;
 mod features;
-mod flags;
+pub(crate) mod flags;
 mod format;
 mod limits;
 pub(crate) mod macros;

@@ -508,3 +508,68 @@ fn dx12_exports_instance_with_advanced_debugging_opens_warp_device() {
         rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
             .expect("open DX12 device with advanced_debugging()");
 }
+
+#[test]
+fn dx12_unfinished_encoder_drop_and_concurrent_queue_idle_wait() {
+    use super::super::command::{Dx12ComputePassDescriptor, ListState};
+    use super::super::device::Dx12Instance;
+    use crate::types::InstanceFlags;
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance.request_warp_adapter().expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_unfinished_encoder_idle_test"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+
+    // Abandon an encoder whose underlying command list is already open.
+    {
+        let mut enc = device
+            .create_command_encoder(&CommandEncoderDescriptor { label: Some("abandoned_open") })
+            .expect("create command encoder");
+        {
+            let _pass = enc
+                .begin_compute_pass(&Dx12ComputePassDescriptor::default())
+                .expect("open command list via compute pass");
+        }
+        assert_eq!(enc.list_state(), ListState::Open);
+    }
+
+    // Exercise concurrent queue-idle waits sharing `Dx12Fence` alongside a concurrent submit.
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let dev = device.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..4 {
+                dev.wait_for_queue_idle().expect("concurrent wait_for_queue_idle");
+            }
+        }));
+    }
+    for _ in 0..4 {
+        let enc = device
+            .create_command_encoder(&CommandEncoderDescriptor::default())
+            .expect("submit encoder");
+        queue.submit([enc.finish().expect("finish encoder")]).expect("submit empty encoder");
+    }
+    for handle in handles {
+        handle.join().expect("waiter thread panicked");
+    }
+    assert!(!device.is_lost(), "device must remain live after abandoned encoder and idle waits");
+}
+
+#[test]
+fn instance_flags_with_env_parses_falsy_and_truthy_wgpu_validation() {
+    use crate::types::flags::parse_env_bool;
+
+    for empty in ["", " ", "\t\n"] {
+        assert_eq!(parse_env_bool(empty), None, "expected None for {empty:?}");
+    }
+    for falsy in ["0", " 0 ", "false", "FALSE", "False", " false\t", "off", "OFF", "no", "NO"] {
+        assert_eq!(parse_env_bool(falsy), Some(false), "expected Some(false) for {falsy:?}");
+    }
+    for truthy in ["1", " 1 ", "true", "TRUE", "on", "yes", "2", "enabled"] {
+        assert_eq!(parse_env_bool(truthy), Some(true), "expected Some(true) for {truthy:?}");
+    }
+}

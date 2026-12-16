@@ -154,6 +154,12 @@ pub struct Surface<'window> {
     _target: Option<SurfaceTarget<'window>>,
 }
 
+impl Drop for Surface<'_> {
+    fn drop(&mut self) {
+        self.raw.unconfigure();
+    }
+}
+
 impl fmt::Debug for Surface<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Dx12ExportSurface")
@@ -229,6 +235,12 @@ impl<'window> Surface<'window> {
             }
             Err(err) => device.0.error_hub.report_validation(format!("In Surface::configure: {err}")),
         }
+    }
+
+    pub fn unconfigure(&self) {
+        self.raw.unconfigure();
+        let bound = self.bound.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(bound);
     }
 
     #[must_use]

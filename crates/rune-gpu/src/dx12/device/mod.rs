@@ -56,12 +56,13 @@ impl Dx12Instance {
         Self::new_inner(flags, types::Dx12UseFrameLatencyWaitableObject::Wait)
     }
 
-    /// Creates a DX12 instance honoring `options` (applying environment overrides to the
-    /// frame-latency waitable-object policy).
+    /// Creates a DX12 instance honoring `options` (applying environment overrides to instance
+    /// flags and the frame-latency waitable-object policy).
     pub fn new_with_options(
         flags: types::InstanceFlags,
         options: &types::Dx12BackendOptions,
     ) -> Result<Self, Dx12Error> {
+        let flags = flags.with_env();
         let waitable_mode = options.latency_waitable_object.clone().with_env();
         Self::new_inner(flags, waitable_mode)
     }
@@ -733,6 +734,21 @@ impl Dx12Device {
         } else {
             Ok(types::PollStatus::Poll)
         }
+    }
+
+    /// Fences the direct queue until all prior GPU work (including `Present1`) finishes, then
+    /// polls to reap completed submissions and invoke ready callbacks strictly outside locks.
+    pub(crate) fn wait_for_queue_idle(&self) -> Result<(), Dx12Error> {
+        if let Err(err) = self.sync.wait_for_queue_idle() {
+            if err.is_device_lost() {
+                for cb in self.sync.fail_pending_maps_on_loss() {
+                    cb(Err(types::BufferAsyncError));
+                }
+            }
+            return Err(err);
+        }
+        self.poll(types::PollType::Poll).ok();
+        Ok(())
     }
 }
 

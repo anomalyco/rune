@@ -242,6 +242,33 @@ impl Dx12SyncState {
         cbs.drain(..).map(|p| p.callback).collect()
     }
 
+    /// Signals a fresh monotonic fence value on `self.queue` and blocks until the GPU reaches it,
+    /// fencing queue-ordered operations outside `Dx12Queue::submit` (such as `Present1`).
+    pub(crate) fn wait_for_queue_idle(&self) -> Result<u64, Dx12Error> {
+        let submit_guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.removal_fence.is_removed(&self.device) {
+            return Err(Dx12Error::DeviceLost("wait_for_queue_idle on removed device".into()));
+        }
+        let serial = self.fence.next_serial();
+        // SAFETY: `self.queue` and `self.fence.raw` are live COM objects; `submit_lock` preserves
+        // strict monotonic fence signaling order with `Dx12Queue::submit`.
+        if let Err(err) = unsafe { self.queue.Signal(&self.fence.raw, serial) } {
+            let e = Dx12Error::from_win("ID3D12CommandQueue::Signal(idle)", &err);
+            let lost = e.is_device_lost();
+            if lost {
+                self.removed.store(true, Ordering::Release);
+            }
+            drop(submit_guard);
+            if lost {
+                self.drain.drain_on_removed();
+            }
+            return Err(e);
+        }
+        drop(submit_guard);
+        let _ = self.fence.wait(&self.device, serial, None)?;
+        Ok(serial)
+    }
+
     /// Reconciles a command buffer's recorded local subresource states against committed shared
     /// resource states, producing an optional preamble transition command buffer and advancing
     /// shared resource states to the command buffer's final states.
@@ -347,14 +374,12 @@ impl Drop for Dx12SyncState {
         if self.removed.load(Ordering::Acquire) {
             self.drain.drain_on_removed();
         } else {
-            let last = self.fence.last_submitted();
-            if last > 0 {
-                // Wait in 100 ms slices until the GPU actually reaches `last` OR `GetDeviceRemovedReason`
-                // confirms device removal — never dropping live GPU allocators after a short timeout!
-                if self.fence.wait(&self.device, last, None).is_err() {
-                    self.drain.drain_on_removed();
-                }
+            // Fence the full queue (including `Present1`) and reap completed submissions so all
+            // command lists drop before allocators and retained resources on teardown.
+            if self.wait_for_queue_idle().is_err() {
+                self.drain.drain_on_removed();
             }
+            drop(self.reap_completed(self.fence.last_submitted()));
         }
     }
 }

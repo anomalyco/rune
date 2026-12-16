@@ -100,16 +100,16 @@ struct PendingBarrier {
 
 /// Concrete finished DX12 command buffer ready for `Dx12Queue::submit`.
 pub struct Dx12CommandBuffer {
-    pub(crate) allocator: Option<SendCom<ID3D12CommandAllocator>>,
-    pub(crate) trim_state: Option<AllocatorTrimState>,
-    pub(crate) stats: SubmissionStats,
     pub(crate) list: Option<SendCom<ID3D12GraphicsCommandList>>,
-    pub(crate) drain_marker: Option<(u32, u32)>,
+    pub(crate) retained: RetainedResources,
     pub(crate) initial_tex_states: Vec<RecordedTextureStates>,
     pub(crate) initial_buf_states: Vec<RecordedBufferState>,
-    pub(crate) retained: RetainedResources,
     pub(crate) pending_maps: Vec<EncoderPendingMap>,
     pub(crate) pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
+    pub(crate) drain_marker: Option<(u32, u32)>,
+    pub(crate) trim_state: Option<AllocatorTrimState>,
+    pub(crate) stats: SubmissionStats,
+    pub(crate) allocator: Option<SendCom<ID3D12CommandAllocator>>,
 }
 
 /// Concrete DX12 query heap (`Timestamp` or `Occlusion`).
@@ -172,21 +172,21 @@ pub struct Dx12ComputePassDescriptor<'a> {
 /// Tracks resource transitions locally per subresource without mutating shared resource state
 /// until `Dx12Queue::submit()` so abandoned encoders never corrupt shared GPU state.
 pub struct Dx12CommandEncoder {
-    pub(super) device: Dx12Device,
-    allocator: SendCom<ID3D12CommandAllocator>,
     pub(super) list: Option<SendCom<ID3D12GraphicsCommandList>>,
-    encoding: EncodingState,
-    list_state: ListState,
-    trim_state: AllocatorTrimState,
-    pub(super) stats: SubmissionStats,
+    pub(super) retained: RetainedResources,
     pending_barriers: Vec<PendingBarrier>,
     local_tex_states: HashMap<usize, RecordedTextureStates>,
     local_buf_states: HashMap<usize, RecordedBufferState>,
-    pub(super) retained: RetainedResources,
     pub(crate) graphics_state: pass_state::Dx12GraphicsPassState,
     pub(crate) compute_state: pass_state::Dx12ComputePassState,
     pending_maps: Vec<EncoderPendingMap>,
     pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
+    encoding: EncodingState,
+    list_state: ListState,
+    trim_state: AllocatorTrimState,
+    pub(super) stats: SubmissionStats,
+    allocator: Option<SendCom<ID3D12CommandAllocator>>,
+    pub(super) device: Dx12Device,
 }
 
 impl Dx12CommandEncoder {
@@ -197,7 +197,7 @@ impl Dx12CommandEncoder {
         let _ = encoding.step(EncodingEvent::Begin);
         Ok(Self {
             device: device.clone(),
-            allocator,
+            allocator: Some(allocator),
             list: None,
             encoding,
             list_state: ListState::Closed,
@@ -373,14 +373,10 @@ impl Dx12CommandEncoder {
         let eff = self.encoding.step(EncodingEvent::RecordCommand);
         if eff == EncodingEffect::OpenListAndFlushBarriers || self.list_state == ListState::Closed {
             if self.list.is_none() {
+                let alloc = self.allocator.as_deref().expect("allocator live before finish");
                 // SAFETY: create an open direct command list using `self.allocator`.
                 let list: ID3D12GraphicsCommandList = unsafe {
-                    self.device.raw.CreateCommandList(
-                        0,
-                        D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        &self.allocator,
-                        None,
-                    )
+                    self.device.raw.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, None)
                 }
                 .map_err(|e| {
                     let _ = self.encoding.step(EncodingEvent::Fail);
@@ -746,17 +742,15 @@ impl Dx12CommandEncoder {
         }
 
         let initial_tex_states: Vec<RecordedTextureStates> =
-            self.local_tex_states.into_values().collect();
+            core::mem::take(&mut self.local_tex_states).into_values().collect();
         let initial_buf_states: Vec<RecordedBufferState> =
-            self.local_buf_states.into_values().collect();
+            core::mem::take(&mut self.local_buf_states).into_values().collect();
 
         if self.list.is_none() {
             // Return unused allocator to the pool immediately!
-            self.device.sync.release_allocator(
-                self.allocator,
-                self.trim_state,
-                SubmissionStats::default(),
-            );
+            if let Some(allocator) = self.allocator.take() {
+                self.device.sync.release_allocator(allocator, self.trim_state, SubmissionStats::default());
+            }
             return Ok(Dx12CommandBuffer {
                 allocator: None,
                 trim_state: None,
@@ -765,7 +759,7 @@ impl Dx12CommandEncoder {
                 drain_marker: None,
                 initial_tex_states,
                 initial_buf_states,
-                retained: self.retained,
+                retained: core::mem::take(&mut self.retained),
                 pending_maps: core::mem::take(&mut self.pending_maps),
                 pending_work_done: core::mem::take(&mut self.pending_work_done),
             });
@@ -777,16 +771,27 @@ impl Dx12CommandEncoder {
             .map_err(|e| Dx12Error::from_win("ID3D12GraphicsCommandList::Close", &e))?;
         self.list_state = ListState::Closed;
         Ok(Dx12CommandBuffer {
-            allocator: Some(self.allocator),
+            allocator: self.allocator.take(),
             trim_state: Some(self.trim_state),
             stats: self.stats,
             list: Some(list),
             drain_marker,
             initial_tex_states,
             initial_buf_states,
-            retained: self.retained,
+            retained: core::mem::take(&mut self.retained),
             pending_maps: core::mem::take(&mut self.pending_maps),
             pending_work_done: core::mem::take(&mut self.pending_work_done),
         })
+    }
+}
+
+impl Drop for Dx12CommandEncoder {
+    fn drop(&mut self) {
+        if self.list_state == ListState::Open {
+            if let Some(list) = self.list.as_ref() {
+                // SAFETY: close an abandoned open command list before field drop releases list then allocator.
+                unsafe { list.Close() }.ok();
+            }
+        }
     }
 }

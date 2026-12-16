@@ -82,7 +82,6 @@ impl RemovalFence {
 /// Primary queue completion fence with removed-device `u64::MAX` protection and 100 ms sliced waits.
 pub struct Dx12Fence {
     pub raw: ID3D12Fence,
-    event: WinEvent,
     last_submitted: AtomicU64,
     last_completed: AtomicU64,
     removed: Arc<AtomicBool>,
@@ -93,10 +92,8 @@ impl Dx12Fence {
         // SAFETY: creating a plain queue completion fence initialized to `0`.
         let raw: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|e| Dx12Error::from_win("CreateFence(Dx12Fence)", &e))?;
-        let event = WinEvent::new()?;
         Ok(Self {
             raw,
-            event,
             last_submitted: AtomicU64::new(0),
             last_completed: AtomicU64::new(0),
             removed,
@@ -134,8 +131,10 @@ impl Dx12Fence {
             return Ok(true);
         }
         let deadline = timeout.map(|d| rune_core::time::now() + d);
-        // SAFETY: associates `self.event` with fence reaching `target`.
-        if let Err(err) = unsafe { self.raw.SetEventOnCompletion(target, self.event.0) } {
+        let event = WinEvent::new()?;
+        // SAFETY: associates a call-local `event` with fence reaching `target` so concurrent
+        // waiters never race on a shared auto-reset handle.
+        if let Err(err) = unsafe { self.raw.SetEventOnCompletion(target, event.0) } {
             let e = Dx12Error::from_win("ID3D12Fence::SetEventOnCompletion", &err);
             if e.is_device_lost() {
                 self.removed.store(true, Ordering::Release);
@@ -153,8 +152,8 @@ impl Dx12Fence {
                 }
                 None => FENCE_WAIT_SLICE_MS,
             };
-            // SAFETY: `self.event.0` is a live kernel event handle.
-            let wait_res = unsafe { WaitForSingleObject(self.event.0, slice_ms) };
+            // SAFETY: `event.0` is a live kernel event handle owned for this wait.
+            let wait_res = unsafe { WaitForSingleObject(event.0, slice_ms) };
             let Some(cur) = self.reached(device) else {
                 return Err(Dx12Error::DeviceLost("device removed while waiting on fence".into()));
             };
