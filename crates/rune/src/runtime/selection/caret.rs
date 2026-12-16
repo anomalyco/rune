@@ -135,14 +135,14 @@ pub(crate) struct TextInputState {
     /// The plain text and pill ranges of this runtime's last copy that held pills, for web
     /// clipboard pastes where the OS worker does not own the pasteboard.
     #[allow(clippy::type_complexity)]
-    pub(in crate::runtime) pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
+    pub(in crate::runtime) pill_copy: Option<(rune_core::zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
     pub(in crate::runtime) next_clipboard_read: u64,
     pub(crate) clear_secret_request: bool,
     /// Per-runtime kill buffer populated by platform line/word kill commands (`Ctrl+K`, `Ctrl+W`,
     /// `Option+D`, `deleteToEndOfLine:`, etc.) and inserted by `yank:` (`Ctrl+Y`). Yanking into a
     /// secure field inserts the buffer (matching paste), while deletions in a secure field never
     /// record into it; zeroized on drop.
-    pub(in crate::runtime) kill_buffer: zeroize::Zeroizing<String>,
+    pub(in crate::runtime) kill_buffer: rune_core::zeroize::Zeroizing<String>,
     /// Temporary `InputCause` override for secure-field IME commits routed as `Key::Text`.
     pub(in crate::runtime) key_cause_override: Option<crate::InputCause>,
     /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
@@ -215,7 +215,7 @@ impl TextInputState {
             pill_copy: None,
             next_clipboard_read: 0,
             clear_secret_request: false,
-            kill_buffer: zeroize::Zeroizing::new(String::new()),
+            kill_buffer: rune_core::zeroize::Zeroizing::new(String::new()),
             key_cause_override: None,
             clipboard: None,
             preserve_shared_input_pool: false,

@@ -210,7 +210,7 @@ impl Bridge {
         let callback = Closure::new(move |event: String| {
             if super::panic_hook::is_panicked() { return; }
             let Some(running) = running.upgrade() else { return };
-            let event = zeroize::Zeroizing::new(event);
+            let event = rune_core::zeroize::Zeroizing::new(event);
             if let Some(vp) = dom::parse_fast_viewport(&event) {
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
                 let Ok(mut running) = running.try_borrow_mut() else { return };

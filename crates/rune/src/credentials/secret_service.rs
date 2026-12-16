@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use super::{Credential, CredentialError};
 

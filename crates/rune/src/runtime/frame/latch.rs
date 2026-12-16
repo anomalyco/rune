@@ -336,7 +336,7 @@ impl RuntimeCore {
                 .map(|h| {
                     let frag = crate::TextEdit::from_html(h);
                     (
-                        zeroize::Zeroizing::new(copy.content().text().to_owned()),
+                        rune_core::zeroize::Zeroizing::new(copy.content().text().to_owned()),
                         frag.pills().map(|(r, id)| (r, id.to_owned())).collect::<Vec<_>>(),
                     )
                 })

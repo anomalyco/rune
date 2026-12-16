@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Barrier, Mutex};
 
-use zeroize::Zeroizing;
+use rune_core::zeroize::Zeroizing;
 
 use super::android::blob::{
     BLOB_VERSION, GCM_IV_LEN, GCM_TAG_LEN, MAX_BLOB_LEN, MAX_ENCODED_BLOB_CHARS, MIN_BLOB_LEN,
