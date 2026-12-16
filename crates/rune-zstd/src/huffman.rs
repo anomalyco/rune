@@ -63,6 +63,11 @@ impl HuffTable {
         for &w in &all_weights[..count] {
             rank_count[usize::from(w)] += 1;
         }
+        // RFC 8878 section 4.2.1.3: a valid tree of depth `max_bits >= 1` must have a non-zero,
+        // even number (`>= 2`) of weight-1 (`max_bits`-length) symbols (rejects e.g. `[2]`).
+        if rank_count[1] < 2 || (rank_count[1] & 1) != 0 {
+            return Err(ZstdError::InvalidHuffmanTable);
+        }
         let mut rank_idx = [0usize; 12];
         let mut idx = 0usize;
         for w in 1..=usize::from(max_bits) {

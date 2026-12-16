@@ -242,16 +242,16 @@ fn decode_literals(
     let lit_type = h0 & 3;
     let size_fmt = (h0 >> 2) & 3;
     if lit_type <= 1 {
-        let (regen, hdr_len) = match size_fmt {
-            0 | 2 => (usize::from(h0 >> 3), 1),
+        let (regen, hdr_len): (usize, usize) = match size_fmt {
+            0 | 2 => (usize::from(h0 >> 3), 1usize),
             1 => {
                 let b = block.get(..2).ok_or(ZstdError::UnexpectedEof)?;
-                (usize::from((u16::from_le_bytes([b[0], b[1]]) >> 4) & 0x0FFF), 2)
+                (usize::from((u16::from_le_bytes([b[0], b[1]]) >> 4) & 0x0FFF), 2usize)
             }
             _ => {
                 let b = block.get(..3).ok_or(ZstdError::UnexpectedEof)?;
                 let v = u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16);
-                (((v >> 4) & 0x0F_FFFF) as usize, 3)
+                (((v >> 4) & 0x0F_FFFF) as usize, 3usize)
             }
         };
         if regen > max_block_size {
@@ -273,16 +273,16 @@ fn decode_literals(
         return Ok(hdr_len + 1);
     }
 
-    let (single_stream, regen, comp, hdr_len) = match size_fmt {
+    let (single_stream, regen, comp, hdr_len): (bool, usize, usize, usize) = match size_fmt {
         0 | 1 => {
             let b = block.get(..3).ok_or(ZstdError::UnexpectedEof)?;
             let v = (u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16)) >> 4;
-            (size_fmt == 0, (v & 0x3FF) as usize, ((v >> 10) & 0x3FF) as usize, 3)
+            (size_fmt == 0, (v & 0x3FF) as usize, ((v >> 10) & 0x3FF) as usize, 3usize)
         }
         2 => {
             let b = block.get(..4).ok_or(ZstdError::UnexpectedEof)?;
             let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> 4;
-            (false, (v & 0x3FFF) as usize, ((v >> 14) & 0x3FFF) as usize, 4)
+            (false, (v & 0x3FFF) as usize, ((v >> 14) & 0x3FFF) as usize, 4usize)
         }
         _ => {
             let b = block.get(..5).ok_or(ZstdError::UnexpectedEof)?;
@@ -292,7 +292,7 @@ fn decode_literals(
                 | (u64::from(b[3]) << 24)
                 | (u64::from(b[4]) << 32))
                 >> 4;
-            (false, (v & 0x03_FFFF) as usize, ((v >> 18) & 0x03_FFFF) as usize, 5)
+            (false, (v & 0x03_FFFF) as usize, ((v >> 18) & 0x03_FFFF) as usize, 5usize)
         }
     };
     if regen > max_block_size {

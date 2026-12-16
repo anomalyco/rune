@@ -245,6 +245,18 @@ fn huffman_one_stream_four_stream_fse_weights_and_treeless() {
     let treeless_first = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x2D, 0x00, 0x00, 0x43, 0x40, 0x00, 0x01, 0x00];
     assert_eq!(decompress(&treeless_first), Err(ZstdError::MissingHuffmanTable));
 
+    // RFC 8878 section 4.2.1.3: tables with zero weight-1 symbols (e.g. [2], [2, 2, 2]) are invalid.
+    let huff_w2 = [
+        0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x3D, 0x00, 0x00, 0x02, 0xC0, 0x00, 0x80, 0x20, 0x01,
+        0x00,
+    ];
+    assert_eq!(decompress(&huff_w2), Err(ZstdError::InvalidHuffmanTable));
+    let huff_w222 = [
+        0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x45, 0x00, 0x00, 0x02, 0x00, 0x01, 0x82, 0x22, 0x20,
+        0x01, 0x00,
+    ];
+    assert_eq!(decompress(&huff_w222), Err(ZstdError::InvalidHuffmanTable));
+
     // Repeat sequence table without a preceding sequence table.
     let repeat_first = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x25, 0x00, 0x00, 0x00, 0x01, 0xFC, 0x01];
     assert_eq!(decompress(&repeat_first), Err(ZstdError::MissingSequenceTable));
@@ -363,9 +375,9 @@ fn truncation_bad_checksum_and_bomb_rejection() {
     let bad_bt = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x07, 0x00, 0x00];
     assert_eq!(decompress(&bad_bt), Err(ZstdError::InvalidBlockType));
 
-    // Trailing byte after num_seq = 0.
+    // Trailing byte after num_seq = 0 (window_size = 1024 so block size 4 passes header check).
     let bad_ns0 = [
-        0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x01, 0x25, 0x00, 0x00, 0x08, b'A', 0x00, 0x00,
+        0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x25, 0x00, 0x00, 0x08, b'A', 0x00, 0x00,
     ];
     assert_eq!(decompress(&bad_ns0), Err(ZstdError::InvalidSequences));
 
@@ -432,19 +444,30 @@ fn truncation_bad_checksum_and_bomb_rejection() {
     }
     assert_eq!(decompress(&empties), Err(ZstdError::TooManyFrames));
 
-    // Frame_Content_Size mismatch (too short and too long).
-    let mut short_fcs = compress(b"hello", 0);
-    short_fcs[5] = 4;
-    assert!(matches!(
+    // Frame_Content_Size mismatch (non-single-segment window_size = 1024 so 5-byte raw block
+    // passes BlockSizeTooLarge and reaches ContentSizeMismatch for both too-short and too-long).
+    let short_fcs = [
+        0x28, 0xB5, 0x2F, 0xFD, 0x80, 0x00, 4, 0, 0, 0, 0x29, 0x00, 0x00, b'h', b'e', b'l', b'l',
+        b'o',
+    ];
+    assert_eq!(
         decompress(&short_fcs),
-        Err(ZstdError::ContentSizeMismatch { .. })
-    ));
-    let mut long_fcs = compress(b"hello", 0);
-    long_fcs[5] = 6;
-    assert!(matches!(
+        Err(ZstdError::ContentSizeMismatch {
+            expected: 4,
+            actual: 5,
+        })
+    );
+    let long_fcs = [
+        0x28, 0xB5, 0x2F, 0xFD, 0x80, 0x00, 6, 0, 0, 0, 0x29, 0x00, 0x00, b'h', b'e', b'l', b'l',
+        b'o',
+    ];
+    assert_eq!(
         decompress(&long_fcs),
-        Err(ZstdError::ContentSizeMismatch { .. })
-    ));
+        Err(ZstdError::ContentSizeMismatch {
+            expected: 6,
+            actual: 5,
+        })
+    );
 }
 
 #[cfg(feature = "std")]
@@ -503,12 +526,15 @@ fn streaming_encoder_and_decoder() {
     sf.finish().read_to_end(&mut rest).unwrap();
     assert_eq!(rest, b"TRAILER");
 
-    // Window compaction with small window_log = 10 over > 20 KiB.
-    let small_payload: Vec<u8> = b"compact-window-test-"
-        .iter()
-        .copied()
-        .cycle()
-        .take(25_000)
+    // Window compaction with window_log = 10 (1 KiB window, 256 KiB slack -> threshold 263,168).
+    let small_payload: Vec<u8> = (0..300_000usize)
+        .map(|i| {
+            if i % 64 < 32 {
+                b"compact-window-test-0123456789AB"[i % 32]
+            } else {
+                ((i * 17 + (i / 1024) * 31) & 0xFF) as u8
+            }
+        })
         .collect();
     let small_comp = compress_with_options(
         &small_payload,
@@ -533,4 +559,124 @@ fn streaming_encoder_and_decoder() {
         wdec.read_to_end(&mut sink).unwrap_err().kind(),
         ErrorKind::InvalidData
     );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn streaming_wouldblock_and_try_finish_retry() {
+    use rune_zstd::{Decoder, Encoder};
+    use std::io::{self, ErrorKind, Read, Write};
+
+    struct FlakyWriter {
+        out: Vec<u8>,
+        step: usize,
+        flushes: usize,
+    }
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.step += 1;
+            if self.step % 3 == 1 {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "wait"));
+            }
+            if self.step % 5 == 0 {
+                return Err(io::Error::new(ErrorKind::Interrupted, "intr"));
+            }
+            let take = buf.len().min(3);
+            self.out.extend_from_slice(&buf[..take]);
+            Ok(take)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.flushes % 2 == 1 {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "flush wait"));
+            }
+            Ok(())
+        }
+    }
+
+    struct FlakyReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+    impl Read for FlakyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.step += 1;
+            if self.step % 3 == 1 {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "read wait"));
+            }
+            if self.step % 4 == 0 {
+                return Err(io::Error::new(ErrorKind::Interrupted, "read intr"));
+            }
+            let take = buf.len().min(self.data.len() - self.pos).min(2);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    let payload: Vec<u8> = b"retryable-streaming-zstd-frame-payload-"
+        .iter()
+        .copied()
+        .cycle()
+        .take(5_000)
+        .collect();
+    let mut enc = Encoder::new(
+        FlakyWriter {
+            out: Vec::new(),
+            step: 0,
+            flushes: 0,
+        },
+        3,
+    );
+    enc.window_log(10).unwrap();
+    enc.include_checksum(true).unwrap();
+    let mut written = 0usize;
+    while written < payload.len() {
+        match enc.write(&payload[written..]) {
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => panic!("unexpected write error: {e}"),
+        }
+    }
+    let mut finish_retries = 0usize;
+    while let Err(e) = enc.try_finish() {
+        assert_eq!(e.kind(), ErrorKind::WouldBlock);
+        finish_retries += 1;
+        assert!(finish_retries < 10_000);
+    }
+    assert!(finish_retries > 0);
+    // Idempotent once closed; finish() returns inner writer without duplicating bytes.
+    enc.try_finish().unwrap();
+    let frame = enc.finish().unwrap().out;
+    assert_eq!(decompress(&frame).unwrap(), payload);
+
+    // Multi-frame + skippable + checksum + trailing bytes with WouldBlock at every 1-2 bytes.
+    let mut wire = make_skippable(0x184D_2A52, b"skip-me");
+    wire.extend_from_slice(&frame);
+    wire.extend_from_slice(b"TAIL!");
+    let mut dec = Decoder::new(FlakyReader {
+        data: &wire,
+        pos: 0,
+        step: 0,
+    })
+    .single_frame();
+    let mut got = Vec::new();
+    let mut tmp = [0u8; 7];
+    let mut read_retries = 0usize;
+    loop {
+        match dec.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                read_retries += 1;
+                assert!(read_retries < 50_000);
+            }
+            Err(e) => panic!("unexpected read error: {e}"),
+        }
+    }
+    assert!(read_retries > 0);
+    assert_eq!(got, payload);
+    let inner = dec.finish();
+    assert_eq!(&inner.data[inner.pos..], b"TAIL!");
 }
