@@ -3,7 +3,9 @@ use crate::present::{
 };
 use crate::runtime::input::touch_machine::TOUCH_MIN_FLING_VEL;
 use crate::runtime::scroll::snap::{fling_distance, fling_distance_to};
-use crate::runtime::scroll::touch::{DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL, TouchScroll};
+use crate::runtime::scroll::touch::{
+    DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL, TOUCH_REBOUND_OMEGA, TouchScroll, rebound,
+};
 use crate::runtime::{SCROLL_DECAY, TouchPhase};
 use crate::{
     Color, Cx, Direction, El, Env, GesturePhase, Runtime, ScrollSnapAlign, ScrollSnapType,
@@ -578,4 +580,163 @@ fn phased_trackpad_coasting_between_40_and_250_pt_per_sec_stays_intact() {
         (coasted - expected).abs() < 0.5,
         "trackpad coast distance {coasted:.2} should preserve full 1.0 pt/s coast ({expected:.2} pt, ~59.4 pt)"
     );
+}
+
+fn rebound_apex(offset: f64, vel: f32, max: f64) -> Option<f64> {
+    let edge = offset.clamp(0.0, max);
+    if offset == edge {
+        return None;
+    }
+    let disp = offset - edge;
+    let v = f64::from(vel);
+    let b = v + TOUCH_REBOUND_OMEGA * disp;
+    if b == 0.0 {
+        return None;
+    }
+    Some(rebound(offset, vel, edge, (v / (TOUCH_REBOUND_OMEGA * b)) as f32).0)
+}
+
+fn launch_touch_coast<S: 'static>(rt: &mut Runtime<S>, id: rune_motion::NodeId, start: f64, vel: f32) {
+    rt.scroll.scrolls.get_mut(&id).unwrap().offset = start;
+    let vertical = rt.touch_scroll_start(150.0, 150.0);
+    assert_eq!(vertical, Some(id), "expected touch_scroll_start to capture target viewport");
+    rt.touch_scroll_pan(150.0, 150.0, false, vertical);
+    rt.touch_scroll_end(Some(id), -vel);
+}
+
+#[test]
+fn touch_coast_overscroll_is_invariant_across_refresh_rates_and_jitter() {
+    let hz120 = [1.0 / 120.0; 12];
+    let hz60 = [1.0 / 60.0; 6];
+    let hz30 = [1.0 / 30.0; 3];
+    let jitter = [0.007, 0.019, 0.011, 0.029, 0.008, 0.016, 0.010];
+    let schedules: &[(&str, &[f64])] = &[
+        ("120Hz", &hz120),
+        ("60Hz", &hz60),
+        ("30Hz", &hz30),
+        ("jitter", &jitter),
+    ];
+
+    let mut probe = Runtime::new((), vertical_list_view, (300.0, 300.0), Env::new(true, 1.0));
+    probe.frame(0.0);
+    let max = probe.scroll.scrolls[&node_id(&probe, "list")].max;
+
+    for (start, vel, edge) in [
+        (0.0, -3000.0_f32, 0.0),
+        (5.0, -3000.0_f32, 0.0),
+        (60.0, -3000.0_f32, 0.0),
+        (max, 3000.0_f32, max),
+        (max - 5.0, 3000.0_f32, max),
+        (max - 60.0, 3000.0_f32, max),
+    ] {
+        let mut at_tenth = Vec::with_capacity(schedules.len());
+        let mut peaks = Vec::with_capacity(schedules.len());
+        for &(name, dts) in schedules {
+            let mut rt = Runtime::new((), vertical_list_view, (300.0, 300.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let list = node_id(&rt, "list");
+            launch_touch_coast(&mut rt, list, start, vel);
+            let mut peak = start;
+            for &dt in dts {
+                let _ = rt.frame(dt);
+                let st = &rt.scroll.scrolls[&list];
+                if let Some(apex) = rebound_apex(st.offset, st.coast(), st.max) {
+                    peak = if vel < 0.0 { peak.min(apex) } else { peak.max(apex) };
+                }
+            }
+            at_tenth.push(rt.scroll.scrolls[&list].offset);
+            peaks.push(peak);
+            let _ = settle_frames(&mut rt, 300);
+            assert_eq!(rt.scroll.scrolls[&list].offset, edge, "{name} start={start} must settle at {edge}");
+            assert!(rt.pointer.touch_scroll().is_none(), "{name} start={start} must clear touch scroll");
+        }
+        let off_spread = at_tenth.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - at_tenth.iter().copied().fold(f64::INFINITY, f64::min);
+        let peak_spread = peaks.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - peaks.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(off_spread < 0.25, "start={start} vel={vel}: t=0.1s spread {off_spread:.4} pt ({at_tenth:?})");
+        assert!(peak_spread < 0.25, "start={start} vel={vel}: peak spread {peak_spread:.4} pt ({peaks:?})");
+        assert!((peaks[0] - edge).abs() > 50.0, "start={start} vel={vel}: expected real overscroll ({peaks:?})");
+    }
+}
+
+#[test]
+fn touch_coast_inward_flick_tiny_max_and_always_bounce_boundary_splits() {
+    fn tiny_list_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("tiny")
+            .size(300.0, 300.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().w_full().h(305.0))
+    }
+    fn fit_bounce_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("fit")
+            .size(300.0, 300.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .always_bounce_y(true)
+            .child(el().w_full().h(180.0))
+    }
+
+    // 1. Inward flick from -50.0 with +2000 pt/s stays within < 0.5 pt across 30/60/120 Hz.
+    let mut settled = Vec::new();
+    for hz in [120usize, 60, 30] {
+        let dt = 1.0 / hz as f64;
+        let mut rt = Runtime::new((), vertical_list_view, (300.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let list = node_id(&rt, "list");
+        launch_touch_coast(&mut rt, list, -50.0, 2000.0);
+        let mut frames = 0usize;
+        while rt.frame(dt) {
+            frames += 1;
+            assert!(frames < 1000, "{hz}Hz inward flick did not settle");
+        }
+        settled.push(rt.scroll.scrolls[&list].offset);
+        assert_eq!(rt.scroll.scrolls[&list].coast(), 0.0);
+        assert!(rt.pointer.touch_scroll().is_none());
+    }
+    let spread = settled.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - settled.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(spread < 0.5, "inward flick settled spread {spread:.4} pt ({settled:?})");
+    assert!(settled[0] > 350.0, "inward flick must coast into viewport, got {settled:?}");
+
+    // 2. Tiny max (5.0): crosses 0.0 and bounces off 5.0 in one coarse 0.1 s step, then settles at 5.0.
+    let mut tiny_at_tenth = Vec::new();
+    for (steps, dt) in [(1usize, 0.1_f64), (3, 1.0 / 30.0), (6, 1.0 / 60.0), (12, 1.0 / 120.0)] {
+        let mut rt = Runtime::new((), tiny_list_view, (300.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let tiny = node_id(&rt, "tiny");
+        assert_eq!(rt.scroll.scrolls[&tiny].max, 5.0);
+        launch_touch_coast(&mut rt, tiny, -50.0, 2000.0);
+        for _ in 0..steps {
+            let _ = rt.frame(dt);
+        }
+        let off = rt.scroll.scrolls[&tiny].offset;
+        assert!(off.is_finite() && off > 5.0, "steps={steps} expected bounce past max=5.0, got {off}");
+        tiny_at_tenth.push(off);
+        let _ = settle_frames(&mut rt, 300);
+        assert_eq!(rt.scroll.scrolls[&tiny].offset, 5.0);
+        assert!(rt.pointer.touch_scroll().is_none());
+    }
+    let tiny_spread = tiny_at_tenth.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - tiny_at_tenth.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(tiny_spread < 0.25, "tiny-max bounce spread {tiny_spread:.4} pt ({tiny_at_tenth:?})");
+
+    // 3. max == 0.0 (always_bounce_y): stays on continuous rebound and settles flush at 0.0.
+    let expected = rebound(-50.0, 2000.0, 0.0, 0.1).0;
+    for (steps, dt) in [(3usize, 1.0 / 30.0), (6, 1.0 / 60.0), (12, 1.0 / 120.0)] {
+        let mut rt = Runtime::new((), fit_bounce_view, (300.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let fit = node_id(&rt, "fit");
+        assert_eq!(rt.scroll.scrolls[&fit].max, 0.0);
+        launch_touch_coast(&mut rt, fit, -50.0, 2000.0);
+        for _ in 0..steps {
+            let _ = rt.frame(dt);
+        }
+        let off = rt.scroll.scrolls[&fit].offset;
+        assert!((off - expected).abs() < 0.25, "always_bounce_y must follow rebound ({off} vs {expected})");
+        let _ = settle_frames(&mut rt, 300);
+        assert_eq!(rt.scroll.scrolls[&fit].offset, 0.0);
+        assert!(rt.pointer.touch_scroll().is_none());
+    }
 }

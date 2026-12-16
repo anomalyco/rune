@@ -482,7 +482,7 @@ impl RuntimeCore {
     /// coast's math lives here, and a coast reports whether its viewport is still moving.
     fn apply_touch(&mut self, effects: Effects<TouchEffect>) -> Option<bool> {
         let mut active = None;
-        for effect in effects {
+        'effects: for effect in effects {
             match effect {
                 TouchEffect::Halt(id) => {
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
@@ -597,14 +597,30 @@ impl RuntimeCore {
                     let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
-                    let (moving, hand_stepped) = {
-                        let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
+                    let (moving, hand_stepped) = 'coast: {
+                        let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue 'effects };
                         if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
                         let mut v = if horizontal { st.x.coast() } else { st.coast() };
                         let v0 = v;
                         let (offset, max) = st.axis(horizontal);
                         let before = *offset;
                         let edge = offset.clamp(0.0, max);
+                        if curve != StretchCurve::HostTrackpad {
+                            let (v, moving, source, moved) = scroll_fling::step_elastic_coast_with_stop(
+                                offset,
+                                v0,
+                                max,
+                                dt,
+                                allow_rubber,
+                                self.reduced_motion || self.settled,
+                                scroll_fling::CoastBrake::Touch,
+                                coast_stop_vel(touch_origin),
+                            );
+                            let was_moving = v0.abs() > 1.0 || before != edge || moving;
+                            let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: was_moving, source });
+                            if horizontal { st.x.set_coast(v); } else if v != 0.0 { st.mode = st.mode.to_momentum(v); } else { st.halt(); }
+                            break 'coast (moving, moved && track_hand && dt > 0.0);
+                        }
                         let host_impact = curve == StretchCurve::HostTrackpad
                             && ((*offset == 0.0 && v < 0.0) || (*offset == max && v > 0.0));
                         let source = if self.reduced_motion || self.settled {
@@ -635,23 +651,9 @@ impl RuntimeCore {
                             } else {
                                 crate::ScrollSource::None
                             }
-                        } else if curve == StretchCurve::HostTrackpad {
+                        } else {
                             v = 0.0;
                             crate::ScrollSource::None
-                        } else {
-                            let decay = (-SCROLL_DECAY * dt).exp();
-                            let next = *offset + f64::from(v * (1.0 - decay) / SCROLL_DECAY);
-                            if !allow_rubber && (next < 0.0 || next > max) {
-                                *offset = next.clamp(0.0, max);
-                                v = 0.0;
-                            } else {
-                                *offset = next;
-                                v *= decay;
-                                if *offset >= 0.0 && *offset <= max && coast_vel_stopped(v, touch_origin) {
-                                    v = 0.0;
-                                }
-                            }
-                            if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };
                         let moved = (*offset - before).abs() > 1e-6;
                         let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max || (host_impact && v != 0.0);
