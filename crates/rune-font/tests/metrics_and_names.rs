@@ -6,11 +6,13 @@ use rune_font::{
     name_id, normalize_coords, tags,
 };
 
-fn eq_f32(actual: f32, expected: f32) {
-    assert!(
-        (actual - expected).abs() <= 1e-4,
-        "want {expected}, got {actual}"
-    );
+fn eq_all(pairs: &[(f32, f32)]) {
+    for &(actual, expected) in pairs {
+        assert!(
+            (actual - expected).abs() <= 1e-4,
+            "want {expected}, got {actual}"
+        );
+    }
 }
 
 fn eq_bits(actual: Option<f32>, expected: f32) {
@@ -258,7 +260,8 @@ fn name_v0_v1_localized_strings_and_precedence() {
     let mac_en: &[u8] = b"caf\x8E";
     let fam = name_id::FAMILY;
     let pick = |recs: &[(u16, u16, u16, u16, &[u8])]| {
-        let n = Name::parse(&build_name(0, recs, &[])).unwrap();
+        let buf = build_name(0, recs, &[]);
+        let n = Name::parse(&buf).unwrap();
         let s = n.localized_strings(fam).english_or_first().unwrap();
         (s.language().map(str::to_owned), s.to_string())
     };
@@ -273,10 +276,13 @@ fn name_v0_v1_localized_strings_and_precedence() {
         pick(&[r_fr, r_uni, r_mac, r_gb, r_us]),
         (Some("en-US".into()), "Color😀".into())
     );
+    // Matches skrifa: exact "en-GB" is not promoted above bare Unicode or an earlier record.
+    assert_eq!(pick(&[r_fr, r_uni, r_gb]), (None, "Unicode".into()));
     assert_eq!(
-        pick(&[r_fr, r_uni, r_gb]),
-        (Some("en-GB".into()), "Colour".into())
+        pick(&[r_fr, r_gb]),
+        (Some("fr-FR".into()), "Famille".into())
     );
+    assert_eq!(pick(&[r_gb, r_fr]), (Some("en-GB".into()), "Colour".into()));
     assert_eq!(
         pick(&[r_fr, r_uni, r_mac]),
         (Some("en".into()), "café".into())
@@ -349,7 +355,8 @@ fn name_v0_v1_localized_strings_and_precedence() {
         (3, 1, 0x8001, fam, en_v.as_slice()),
         (0, 3, 0x8002, fam, us_v.as_slice()),
     ];
-    let v1_en = Name::parse(&build_name(1, &v1_en_recs, &lt)).unwrap();
+    let v1_en_bytes = build_name(1, &v1_en_recs, &lt);
+    let v1_en = Name::parse(&v1_en_bytes).unwrap();
     assert_eq!(
         v1_en
             .localized_strings(fam)
@@ -440,44 +447,22 @@ fn scaled_metrics_precedence_and_mvar() {
         FontRef::from_data(&sfnt).unwrap().scaled_metrics(None, &[])
     };
 
-    let m = line(
-        &hhea_nz,
-        Some(build_os2(4, 0, [800, -200, 40], [900, 300], [0; 4], None)),
-    );
-    for (a, b) in [(m.ascent, 820.0), (m.descent, -220.0), (m.leading, 20.0)] {
-        eq_f32(a, b);
-    }
-    let m = line(
-        &hhea_z,
-        Some(build_os2(4, 0, [750, -180, 10], [900, 300], [0; 4], None)),
-    );
-    for (a, b) in [(m.ascent, 750.0), (m.descent, -180.0), (m.leading, 10.0)] {
-        eq_f32(a, b);
-    }
-    let m = line(
-        &hhea_z,
-        Some(build_os2(4, 0, [0; 3], [910, 290], [0; 4], None)),
-    );
-    eq_f32(m.ascent, 910.0);
-    eq_f32(m.descent, -290.0);
+    let os2_v4 = |fs, typo, win| build_os2(4, fs, typo, win, [0; 4], None);
+    let m = line(&hhea_nz, Some(os2_v4(0, [800, -200, 40], [900, 300])));
+    eq_all(&[(m.ascent, 820.0), (m.descent, -220.0), (m.leading, 20.0)]);
+    let m = line(&hhea_z, Some(os2_v4(0, [750, -180, 10], [900, 300])));
+    eq_all(&[(m.ascent, 750.0), (m.descent, -180.0), (m.leading, 10.0)]);
+    let m = line(&hhea_z, Some(os2_v4(0, [0; 3], [910, 290])));
+    eq_all(&[(m.ascent, 910.0), (m.descent, -290.0)]);
     let m = line(&hhea_nz, None);
-    eq_f32(m.ascent, 820.0);
+    eq_all(&[(m.ascent, 820.0)]);
     assert!(m.cap_height.is_none() && m.strikeout.is_none());
 
     // All 9 sorted MVAR tags with scale 0.5 (ppem=500, upem=1000).
     let ivs = build_ivs(&[20, 100, -40, 10, 30, 12, -16, 8, 24], &[]);
-    let mvar_recs = [
-        tags::CPHT,
-        tags::HASC,
-        tags::HDSC,
-        tags::HLGP,
-        tags::STRO,
-        tags::STRS,
-        tags::UNDO,
-        tags::UNDS,
-        tags::XHGT,
-    ];
-    let recs: Vec<_> = mvar_recs
+    #[rustfmt::skip]
+    let mvar_tags = [tags::CPHT, tags::HASC, tags::HDSC, tags::HLGP, tags::STRO, tags::STRS, tags::UNDO, tags::UNDS, tags::XHGT];
+    let recs: Vec<_> = mvar_tags
         .iter()
         .enumerate()
         .map(|(i, &t)| (t, 0, i as u16))
@@ -504,36 +489,31 @@ fn scaled_metrics_precedence_and_mvar() {
     );
     let font = FontRef::from_data(&sfnt).unwrap();
     let base = font.scaled_metrics(None, &[]);
-    assert_eq!(
-        (base.units_per_em, base.glyph_count, base.is_monospace),
-        (1000, 12, true)
-    );
+    assert_eq!((base.units_per_em, base.glyph_count), (1000, 12));
+    assert!(base.is_monospace);
     let bb = base.bounds.unwrap();
-    for (a, b) in [
-        (base.italic_angle, -12.0),
-        (base.ascent, 800.0),
-        (base.average_width.unwrap(), 520.0),
-        (base.max_width.unwrap(), 600.0),
-        (bb.x_min, -50.0),
-        (bb.y_max, 900.0),
-    ] {
-        eq_f32(a, b);
-    }
+    #[rustfmt::skip]
+    eq_all(&[(base.italic_angle, -12.0), (base.ascent, 800.0), (base.average_width.unwrap(), 520.0), (base.max_width.unwrap(), 600.0), (bb.x_min, -50.0), (bb.y_max, 900.0)]);
     let full = font.scaled_metrics(Some(500.0), &[F2Dot14::ONE]);
     let (u, s) = (full.underline.unwrap(), full.strikeout.unwrap());
-    for (a, b) in [
-        (full.ascent, 450.0),
-        (full.descent, -120.0),
-        (full.leading, 25.0),
-        (full.cap_height.unwrap(), 360.0),
-        (full.x_height.unwrap(), 262.0),
-        (u.offset, -68.0),
-        (u.thickness, 34.0),
-        (s.offset, 165.0),
-        (s.thickness, 31.0),
-    ] {
-        eq_f32(a, b);
-    }
+    #[rustfmt::skip]
+    eq_all(&[(full.ascent, 450.0), (full.descent, -120.0), (full.leading, 25.0), (full.cap_height.unwrap(), 360.0), (full.x_height.unwrap(), 262.0), (u.offset, -68.0), (u.thickness, 34.0), (s.offset, 165.0), (s.thickness, 31.0)]);
+
+    // MVAR rounds accumulated deltas with ties toward +inf: +7*0.5 -> +4, -7*0.5 -> -3.
+    let r_ivs = build_ivs(&[7, -7], &[]);
+    let r_mvar = build_mvar(&[(tags::HASC, 0, 0), (tags::HDSC, 0, 1)], &r_ivs);
+    let r_sfnt = build_sfnt(
+        SFNT_TRUETYPE,
+        vec![
+            (tags::HEAD, build_head(1000, [0; 4], true)),
+            (tags::HHEA, build_hhea(800, -200, 0, 600, 1)),
+            (tags::MVAR, r_mvar),
+        ],
+    );
+    let rm = FontRef::from_data(&r_sfnt)
+        .unwrap()
+        .scaled_metrics(None, &[F2Dot14::from_raw(8192)]);
+    eq_all(&[(rm.ascent, 804.0), (rm.descent, -203.0)]);
 }
 
 #[test]
@@ -565,13 +545,15 @@ fn advance_width_and_lsb_fixed_scale_hvar_and_gvar() {
         Fixed(524_289).to_f32(),
     );
     eq_bits(font.lsb(g0, Some(16.0), &[]), Fixed(-52_429).to_f32());
+    // HVAR half-up rounding (ties toward +inf): +3.5 -> +4, -3.5 -> -3, +2.5 -> +3, -2.5 -> -2.
     let half = [F2Dot14::from_raw(8192)];
+    eq_bits(font.advance_width(g0, None, &half), 504.0);
     eq_bits(
         font.advance_width(g0, Some(16.0), &half),
-        Fixed(527_435).to_f32(),
+        Fixed(528_483).to_f32(),
     );
     eq_bits(font.advance_width(g1, None, &half), 497.0);
-    eq_bits(font.lsb(g0, None, &half), -48.0);
+    eq_bits(font.lsb(g0, None, &half), -47.0);
     eq_bits(font.lsb(g1, None, &half), 13.0);
 
     // gvar phantom-point fallback: empty, simple (3 pts), composite (USE_MY_METRICS), composite.
@@ -593,7 +575,7 @@ fn advance_width_and_lsb_fixed_scale_hvar_and_gvar() {
         build_gvar_phantom(0, 10, 40),
         build_gvar_phantom(3, -5, 25),
         Vec::new(),
-        build_gvar_phantom(1, 2, 12),
+        build_gvar_phantom(1, 2, 9),
     ]);
     let base_t = vec![
         (tags::HEAD, build_head(2048, [0; 4], true)),
@@ -611,13 +593,16 @@ fn advance_width_and_lsb_fixed_scale_hvar_and_gvar() {
         (g0, 30.0, 430.0),
         (g1, 15.0, 430.0),
         (g2, 15.0, 430.0),
-        (g3, 22.0, 410.0),
+        (g3, 22.0, 407.0),
     ] {
         eq_bits(fg.lsb(gid, None, &one), want_lsb);
         eq_bits(fg.advance_width(gid, None, &one), want_adv);
     }
     eq_bits(fg.advance_width(g0, None, &[F2Dot14::ZERO]), 400.0);
     eq_bits(fg.advance_width(g0, Some(16.0), &[]), 3.125);
+    // gvar half-up rounding: g1 pp0=-5*0.5=-2.5 -> -2; g3 (pp1-pp0)=7*0.5=3.5 -> +4.
+    eq_bits(fg.lsb(g1, None, &half), 18.0);
+    eq_bits(fg.advance_width(g3, None, &half), 404.0);
 
     // HVAR without lsbMap does not fall back to gvar for LSB.
     let mut both_t = base_t;
@@ -646,7 +631,8 @@ fn fvar_is_hidden_and_normalize_coords_into_slice() {
     let map0: &[(i16, i16)] = &[(-16384, -16384), (0, 0), (8192, 4096), (16384, 16384)];
     let avar_bytes = build_avar(&[map0, &[], &[], &[]]);
     let avar = Avar::parse(&avar_bytes).unwrap();
-    let bad_avar = Avar::parse(&build_avar(&[&[(0, 0)]])).unwrap();
+    let bad_avar_bytes = build_avar(&[&[(0, 0)]]);
+    let bad_avar = Avar::parse(&bad_avar_bytes).unwrap();
     let settings = [
         (tags::WGHT, 900.0),
         (tags::WGHT, 650.0),
@@ -707,16 +693,12 @@ fn fvar_is_hidden_and_normalize_coords_into_slice() {
 
 #[test]
 fn cmap_primary_subtable_index() {
-    let (f0, f4, f6) = (
-        sub_stub(0, 262, false),
-        sub_stub(4, 16, false),
-        sub_stub(6, 10, false),
-    );
-    let (f10, f12, f13) = (
-        sub_stub(10, 20, true),
-        sub_stub(12, 16, true),
-        sub_stub(13, 16, true),
-    );
+    let f0 = sub_stub(0, 262, false);
+    let f4 = sub_stub(4, 16, false);
+    let f6 = sub_stub(6, 10, false);
+    let f10 = sub_stub(10, 20, true);
+    let f12 = sub_stub(12, 16, true);
+    let f13 = sub_stub(13, 16, true);
     let cases = [
         (1, 0, &f0),
         (3, 1, &f4),
@@ -725,44 +707,57 @@ fn cmap_primary_subtable_index() {
         (0, 4, &f12),
         (0, 6, &f13),
     ];
+    let chk = |entries: &[(u16, u16, &[u8])], base: u32, want: Option<(u32, u8)>| {
+        let buf = build_cmap(entries);
+        let cmap = Cmap::parse(&buf).unwrap();
+        let got = cmap.primary_subtable_index(base).map(|(off, enc)| {
+            let k = match (enc.is_unicode(), enc.is_symbol(), enc.is_mac_roman()) {
+                (true, false, false) => 0,
+                (false, true, false) => 1,
+                (false, false, true) => 2,
+                _ => panic!("mutually exclusive encoding"),
+            };
+            (off, k)
+        });
+        assert_eq!(got, want);
+    };
     for (plat, eid, sub) in cases {
-        let cmap = Cmap::parse(&build_cmap(&[(plat, eid, sub.as_slice())])).unwrap();
-        let (off, enc) = cmap.primary_subtable_index(200).unwrap();
-        assert_eq!(off, 212);
-        assert_eq!(enc.is_mac_roman(), plat == 1 && eid == 0);
-        assert!(!enc.is_symbol());
+        let k = if plat == 1 { 2 } else { 0 };
+        chk(&[(plat, eid, sub.as_slice())], 200, Some((212, k)));
     }
-    let sym = Cmap::parse(&build_cmap(&[(3, 10, &f12), (1, 0, &f0), (3, 0, &f4)])).unwrap();
-    let (off, enc) = sym.primary_subtable_index(100).unwrap();
-    assert_eq!(off, 100 + 28 + f12.len() as u32 + f0.len() as u32);
-    assert!(enc.is_symbol() && !enc.is_unicode());
-
-    let u_full = Cmap::parse(&build_cmap(&[(0, 4, &f12), (0, 6, &f13)])).unwrap();
-    let (off, enc) = u_full.primary_subtable_index(10).unwrap();
-    assert!(off == 30 + f12.len() as u32 && enc.is_unicode());
-
-    let bmp = Cmap::parse(&build_cmap(&[(0, 3, &f4), (3, 1, &f4)])).unwrap();
-    let (off, enc) = bmp.primary_subtable_index(0).unwrap();
-    assert!(off == 20 + f4.len() as u32 && enc.is_unicode());
-
+    let sym = 100 + 28 + f12.len() as u32 + f0.len() as u32;
     let trunc = [0u8, 12, 0, 0, 0, 0];
-    let fb = Cmap::parse(&build_cmap(&[(3, 10, &trunc), (1, 0, &f0)])).unwrap();
-    let (off, enc) = fb.primary_subtable_index(50).unwrap();
-    assert!(off == 70 + trunc.len() as u32 && enc.is_mac_roman());
-
+    let mut over = sub_stub(12, 16, true);
+    over[4..8].copy_from_slice(&1024u32.to_be_bytes());
     let f14 = sub_stub(14, 10, false);
-    assert!(
-        Cmap::parse(&build_cmap(&[(0, 5, &f14)]))
-            .unwrap()
-            .primary_subtable_index(0)
-            .is_none()
+    chk(
+        &[(3, 10, &f12), (1, 0, &f0), (3, 0, &f4)],
+        100,
+        Some((sym, 1)),
     );
-    assert!(
-        Cmap::parse(&build_cmap(&[]))
-            .unwrap()
-            .primary_subtable_index(0)
-            .is_none()
+    chk(
+        &[(0, 4, &f12), (0, 6, &f13)],
+        10,
+        Some((30 + f12.len() as u32, 0)),
     );
-    let single = Cmap::parse(&build_cmap(&[(3, 1, &f4)])).unwrap();
-    assert!(single.primary_subtable_index(u32::MAX - 4).is_none());
+    chk(
+        &[(0, 3, &f4), (3, 1, &f4)],
+        0,
+        Some((20 + f4.len() as u32, 0)),
+    );
+    // Truncated (declared_len < min_len) and overlong (offset + declared_len > len) are skipped.
+    chk(
+        &[(3, 10, &trunc), (1, 0, &f0)],
+        50,
+        Some((70 + trunc.len() as u32, 2)),
+    );
+    chk(
+        &[(3, 10, &over), (1, 0, &f0)],
+        0,
+        Some((20 + over.len() as u32, 2)),
+    );
+    chk(&[(3, 10, &over)], 0, None);
+    chk(&[(0, 5, &f14)], 0, None);
+    chk(&[], 0, None);
+    chk(&[(3, 1, &f4)], u32::MAX - 4, None);
 }

@@ -129,14 +129,22 @@ impl<'a> Cmap<'a> {
                 uvs_offset = Some(offset);
                 continue;
             }
-            let min_len = match format {
-                0 => 262,
-                4 | 12 | 13 => 16,
-                6 => 10,
-                10 => 20,
+            let (declared_len, min_len) = match format {
+                0 => (u16_at(sub, 2).map(usize::from), 262usize),
+                4 => (u16_at(sub, 2).map(usize::from), 16),
+                6 => (u16_at(sub, 2).map(usize::from), 10),
+                10 => (u32_at(sub, 4).map(|n| n as usize), 20),
+                12 | 13 => (u32_at(sub, 4).map(|n| n as usize), 16),
                 _ => continue,
             };
-            if sub.len() < min_len {
+            let Some(declared_len) = declared_len else {
+                continue;
+            };
+            if declared_len < min_len
+                || offset
+                    .checked_add(declared_len)
+                    .is_none_or(|end| end > data.len())
+            {
                 continue;
             }
             let Some(rank) = subtable_rank(platform, encoding) else {

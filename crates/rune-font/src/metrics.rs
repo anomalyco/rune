@@ -3,7 +3,7 @@ use crate::be::{
 };
 use crate::error::FontError;
 use crate::outline::Rect;
-use crate::sfnt::FontRef;
+use crate::sfnt::{FontRef, round_half_up_i32};
 use crate::var::has_non_zero_coords;
 
 const POST_V1: u32 = 0x0001_0000;
@@ -657,7 +657,7 @@ pub(crate) fn scaled_metrics(
     if has_non_zero_coords(coords)
         && let Ok(Some(mvar)) = font.mvar()
     {
-        let delta = |tag| mvar.delta(tag, coords).unwrap_or(0.0) * scale;
+        let delta = |tag| round_half_up_i32(mvar.delta(tag, coords).unwrap_or(0.0)) as f32 * scale;
         metrics.ascent += delta(tags::HASC);
         metrics.descent += delta(tags::HDSC);
         metrics.leading += delta(tags::HLGP);

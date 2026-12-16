@@ -1,9 +1,7 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::be::{
-    F2Dot14, Fixed, GlyphId, Tag, i16_at, round_f32_to_i32, slice_at, tags, u16_at, u32_at,
-};
+use crate::be::{F2Dot14, Fixed, GlyphId, Tag, i16_at, slice_at, tags, u16_at, u32_at};
 use crate::bitmap::{EmbeddedBitmaps, Sbix, Svg};
 use crate::cff::{Cff, Cff2};
 use crate::cmap::Cmap;
@@ -286,8 +284,8 @@ impl<'a> FontRef<'a> {
         scaled_metrics(self, ppem, coords)
     }
 
-    /// Returns the advance width of `gid` using FreeType 16.16 scaling and truncated `HVAR`
-    /// deltas (or `gvar` phantom-point deltas when `HVAR` is absent).
+    /// Returns the advance width of `gid` using FreeType 16.16 scaling and `HVAR` deltas rounded
+    /// with ties toward `+inf` (or `gvar` phantom-point deltas when `HVAR` is absent).
     #[inline]
     pub fn advance_width(
         &self,
@@ -298,8 +296,8 @@ impl<'a> FontRef<'a> {
         scaled_h_metric(self, gid, ppem, coords, true)
     }
 
-    /// Returns the left side bearing of `gid` using FreeType 16.16 scaling and truncated `HVAR`
-    /// deltas (or `gvar` phantom-point deltas when `HVAR` is absent).
+    /// Returns the left side bearing of `gid` using FreeType 16.16 scaling and `HVAR` deltas
+    /// rounded with ties toward `+inf` (or `gvar` phantom-point deltas when `HVAR` is absent).
     #[inline]
     pub fn lsb(&self, gid: GlyphId, ppem: Option<f32>, coords: &[F2Dot14]) -> Option<f32> {
         scaled_h_metric(self, gid, ppem, coords, false)
@@ -613,6 +611,23 @@ impl<'a> FontRef<'a> {
     }
 }
 
+/// Rounds to the nearest `i32` with ties toward `+inf`, matching `read-fonts` `(accum + 0x8000) >> 16`.
+#[inline]
+pub(crate) fn round_half_up_i32(x: f32) -> i32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let y = f64::from(x) + 0.5;
+    if y >= f64::from(i32::MAX) {
+        return i32::MAX;
+    }
+    if y <= f64::from(i32::MIN) {
+        return i32::MIN;
+    }
+    let t = y as i32;
+    if y < f64::from(t) { t - 1 } else { t }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FixedScaleFactor(i32);
 
@@ -649,9 +664,9 @@ fn scaled_h_metric(
     if has_non_zero_coords(coords) {
         let delta = if let Ok(Some(hvar)) = font.hvar() {
             if is_advance {
-                hvar.advance_delta(gid, coords) as i32
+                round_half_up_i32(hvar.advance_delta(gid, coords))
             } else {
-                hvar.lsb_delta(gid, coords).map_or(0, |d| d as i32)
+                hvar.lsb_delta(gid, coords).map_or(0, round_half_up_i32)
             }
         } else {
             gvar_phantom_h_deltas(font, gid, coords).map_or(0, |d| d[usize::from(is_advance)])
@@ -682,7 +697,7 @@ fn gvar_phantom_h_deltas(font: &FontRef<'_>, gid: GlyphId, coords: &[F2Dot14]) -
     }
     let pp0 = *scratch.total_dx.get(point_count)?;
     let pp1 = *scratch.total_dx.get(point_count + 1)?;
-    Some([round_f32_to_i32(pp0), round_f32_to_i32(pp1 - pp0)])
+    Some([round_half_up_i32(pp0), round_half_up_i32(pp1 - pp0)])
 }
 
 fn find_phantom_glyph_and_points(

@@ -509,40 +509,19 @@ impl<'a> LocalizedStrings<'a> {
         self.id
     }
 
-    /// Returns the preferred English string or the first matching record:
-    /// `"en-US"` / Windows `0x0409` > `"en"` / Windows `& 0x03FF == 0x0009` / Mac `0` >
-    /// bare Unicode > record `0`.
+    /// Returns the preferred English string or the first matching record, matching `skrifa`:
+    /// exact `"en-US"` > exact `"en"` > unspecified language (`None`, e.g. bare Unicode) > first
+    /// matching record.
     pub fn english_or_first(self) -> Option<LocalizedString<'a>> {
-        let is_v1 = self.name.version == 1;
         let mut best_rank: i8 = -1;
         let mut best: Option<LocalizedString<'a>> = None;
         for (i, string) in self.enumerate() {
-            let rec = string.record;
-            let is_lang_tag = is_v1 && rec.language_id >= BASE_LANG_TAG_ID;
-            let lang = string.language();
-            let rank = if lang == Some("en-US")
-                || (!is_lang_tag
-                    && rec.platform_id == PLATFORM_WINDOWS
-                    && rec.language_id == WIN_EN_US)
-            {
-                return Some(string);
-            } else if lang == Some("en")
-                || (!is_lang_tag
-                    && rec.platform_id == PLATFORM_WINDOWS
-                    && (rec.language_id & WIN_PRIMARY_LANG_MASK) == WIN_PRIMARY_EN)
-                || (!is_lang_tag && rec.platform_id == PLATFORM_MACINTOSH && rec.language_id == 0)
-            {
-                2
-            } else if lang.is_none()
-                && (rec.platform_id == PLATFORM_UNICODE
-                    || (!is_lang_tag
-                        && !matches!(rec.platform_id, PLATFORM_WINDOWS | PLATFORM_MACINTOSH)))
-            {
-                1
-            } else if i == 0 {
-                0
-            } else {
-                continue;
+            let rank = match (i, string.language()) {
+                (_, Some("en-US")) => return Some(string),
+                (_, Some("en")) => 2,
+                (_, None) => 1,
+                (0, _) => 0,
+                _ => continue,
             };
             if rank > best_rank {
                 best_rank = rank;
