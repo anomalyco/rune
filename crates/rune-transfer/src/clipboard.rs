@@ -100,6 +100,9 @@ pub use native::{
     clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
     clipboard_read_primary_format, clipboard_write_formats, keep_alive, set_keep_alive,
 };
+#[cfg(target_os = "ios")]
+#[doc(hidden)]
+pub use native::{IosSyncPaste, try_read_ios_paste_sync};
 pub use secret::{SecretCopy, SecretState};
 pub use watch::{ClipboardSubscription, on_changed};
 pub use web_file::{MAX_WEB_FILES, WebFile};
@@ -174,8 +177,14 @@ struct Core {
     own_pills: Option<OwnPills>,
     last_own_revision: Option<u64>,
     active_lost: Option<(Option<u64>, LostNotice)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    mutation_gen: u64,
 }
 impl Core {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_mutation_gen(mutation_gen: u64) -> Self {
+        Self { mutation_gen, ..Self::default() }
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn is_idle(&self) -> bool { self.hold.is_free() && self.active_lost.is_none() }
 
@@ -196,9 +205,16 @@ impl Core {
 
     fn handle<B: Backend>(&mut self, cb: &mut B, request: Request) {
         match request {
-            Request::Write(copy, notify) => self.write(cb, copy, notify, &RealTime),
+            Request::Write(copy, notify) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                }
+                self.write(cb, copy, notify, &RealTime);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Request::WriteDirect { mut offer, reply } => {
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 match cb.write_offer(&offer, false) {
                     Ok(()) => {
                         let notice = (!cb.handles_own_lost_notice()).then(|| offer.take_lost_notice()).flatten();
@@ -216,10 +232,24 @@ impl Core {
                     }
                 }
             }
-            Request::Clear(which) => self.clear(cb, which.as_ref()),
+            Request::Clear(which) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                }
+                self.clear(cb, which.as_ref());
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Read { purpose, reply, wake } => {
                 if let Some(answer) = self.answer(cb, purpose) && reply.send(answer).is_ok() { wake(); }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::ReadPrefetched { purpose, content, revision, write_gen, reply, wake } => {
+                if let Some(answer) = self.answer_prefetched(cb, purpose, content, revision, write_gen)
+                    && reply.send(answer).is_ok()
+                {
+                    wake();
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Formats { id, reply, wake } => {
@@ -251,6 +281,7 @@ impl Core {
             Request::Wake => {},
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
             Request::SupersedeWrite => {
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 self.fire_active_lost();
                 self.apply(cb, HoldEvent::Lost);
                 self.own_pills = None;
@@ -258,10 +289,9 @@ impl Core {
         }
     }
 
-    fn answer<B: Backend>(&mut self, cb: &mut B, purpose: Purpose) -> Option<Reply> {
-        let mut reply = purpose.answer(cb)?;
-        if let Reply::Content { content, .. } = &mut reply && let Some(own) = &mut self.own_pills {
-            let rev_ok = match (own.revision, cb.revision()) {
+    fn mark_own_pills_if_matching(&mut self, reply: &mut Reply, revision: Option<u64>) {
+        if let Reply::Content { content, .. } = reply && let Some(own) = &mut self.own_pills {
+            let rev_ok = match (own.revision, revision) {
                 (Some(a), Some(b)) => a == b,
                 (None, None) => true,
                 _ => false,
@@ -283,6 +313,29 @@ impl Core {
                 content.mark_own_pills();
             }
         }
+    }
+
+    fn answer<B: Backend>(&mut self, cb: &mut B, purpose: Purpose) -> Option<Reply> {
+        let mut reply = purpose.answer(cb)?;
+        let rev = cb.revision();
+        self.mark_own_pills_if_matching(&mut reply, rev);
+        Some(reply)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn answer_prefetched<B: Backend>(
+        &mut self,
+        cb: &mut B,
+        purpose: Purpose,
+        content: Option<ClipboardContent>,
+        revision: Option<u64>,
+        write_gen: u64,
+    ) -> Option<Reply> {
+        if self.mutation_gen != write_gen {
+            return self.answer(cb, purpose);
+        }
+        let mut reply = purpose.reply(content)?;
+        self.mark_own_pills_if_matching(&mut reply, revision);
         Some(reply)
     }
 

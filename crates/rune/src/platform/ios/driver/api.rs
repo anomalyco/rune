@@ -129,6 +129,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn keys_lost(&mut self);
     fn can_perform_edit_action(&mut self, action: EditAction) -> bool;
     fn perform_edit_action(&mut self, action: EditAction) -> bool;
+    fn perform_responder_paste(&mut self, from_open_popup: bool) -> bool;
+    fn wants_system_paste_shortcut(&mut self) -> bool;
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot>;
     fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool;
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;

@@ -591,6 +591,74 @@ impl<S: 'static> LayerHost<S> {
             )
         }
     }
+
+    /// Flushes clipboard work while reading interactive pastes synchronously on the UIKit main
+    /// thread so iOS 16+ honors active user-initiated paste authorization (`paste:` / Cmd+V) and
+    /// suppresses the system "Allow Paste" alert. Routes through normal `flush_clipboard` when a
+    /// `MemoryClipboard` is installed so headless tests never touch `UIPasteboard`.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn flush_clipboard_with_sync_paste(
+        &mut self,
+        reply_sender: &std::sync::mpsc::Sender<crate::clipboard::Reply>,
+    ) {
+        if self.rt.core().has_memory_clipboard() {
+            self.flush_clipboard();
+            return;
+        }
+        if self.clipboard.is_none() {
+            return;
+        }
+        let pastes = self.rt.core_mut().take_paste_requests();
+        // Flush any copy/clear/read work first so same-turn writes bump `in_flight_writes` and
+        // preserve strict FIFO `Write -> Read` ordering.
+        self.flush_clipboard();
+        if pastes.is_empty() {
+            return;
+        }
+        let mut delivered_immediate = false;
+        for paste in pastes {
+            let forms = self.rt.core().paste_forms(paste.target.as_deref());
+            let purpose = crate::clipboard::Purpose::PasteQueued { id: paste.id, forms };
+            match rune_transfer::clipboard::try_read_ios_paste_sync(
+                purpose,
+                reply_sender.clone(),
+                self.wake.clone(),
+            ) {
+                rune_transfer::clipboard::IosSyncPaste::Immediate(content) => {
+                    delivered_immediate |= self.rt.core_mut().complete_paste(paste.id, content);
+                }
+                rune_transfer::clipboard::IosSyncPaste::Queued => {}
+            }
+        }
+        if delivered_immediate {
+            (self.wake)();
+        }
+    }
+
+    /// Drains asynchronous replies queued by [`Self::flush_clipboard_with_sync_paste`] when the
+    /// clipboard worker was running (for `own_pills` reconciliation or FIFO `Write -> Read`).
+    #[cfg(target_os = "ios")]
+    pub(crate) fn receive_ios_sync_paste(
+        &mut self,
+        replies: &std::sync::mpsc::Receiver<crate::clipboard::Reply>,
+    ) -> bool {
+        let mut received = false;
+        for reply in replies.try_iter() {
+            match reply {
+                crate::clipboard::Reply::Content {
+                    purpose: crate::clipboard::Purpose::PasteQueued { id, .. },
+                    content,
+                } => {
+                    received |= self.rt.core_mut().paste_result_queued(id, Some(content));
+                }
+                crate::clipboard::Reply::PasteEmpty { id } => {
+                    received |= self.rt.core_mut().paste_result_queued(id, None);
+                }
+                _ => {}
+            }
+        }
+        received
+    }
 }
 
 pub(super) fn sync_embed_copy_src(

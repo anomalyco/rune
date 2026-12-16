@@ -58,9 +58,9 @@ pub(super) use bridge::active_first_responder_text_input;
 pub(super) use bridge::{
     deliver_ios_drop, dispatch_drop_enter, dispatch_drop_leave, dispatch_drop_move,
     dispatch_edit_action, dispatch_finish_drag_out, dispatch_large_content_activate,
-    dispatch_system_context_menu_action, query_begin_drag_out, query_can_perform,
-    query_has_drop_targets, query_large_content_item, query_pointer_target,
-    query_system_context_menu,
+    dispatch_responder_paste, dispatch_system_context_menu_action, query_begin_drag_out,
+    query_can_perform, query_has_drop_targets, query_large_content_item, query_pointer_target,
+    query_system_context_menu, query_wants_system_paste_shortcut,
 };
 pub(super) use selection::{
     handle_edit_menu_dismissed, handle_edit_menu_pick, handle_edit_menu_popup_pick,

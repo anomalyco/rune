@@ -126,6 +126,9 @@ impl<R: Send + 'static> RetireContext<R> {
     }
 }
 
+type WorkerFn<R> = Box<dyn FnOnce(mpsc::Receiver<R>, RetireContext<R>) + Send>;
+type SpawnFactory<R> = Arc<dyn Fn() -> WorkerFn<R> + Send + Sync>;
+
 /// Lazy, restartable single-worker slot that spawns a named thread on first request, retires it
 /// cleanly after idle keep-alive, and joins with a 250 ms shutdown bound.
 pub struct RetireSlot<R: Send + 'static> {
@@ -135,7 +138,7 @@ pub struct RetireSlot<R: Send + 'static> {
     /// `cfg!(test)` evaluated in their own crate so downstream test isolation holds even when
     /// `rune-transfer` itself is compiled without `cfg(test)`).
     forbid_spawn: Option<&'static str>,
-    run: Arc<dyn Fn(mpsc::Receiver<R>, RetireContext<R>) + Send + Sync>,
+    make_run: SpawnFactory<R>,
 }
 
 impl<R: Send + 'static> RetireSlot<R> {
@@ -145,6 +148,25 @@ impl<R: Send + 'static> RetireSlot<R> {
         forbid_spawn: Option<&'static str>,
         run: impl Fn(mpsc::Receiver<R>, RetireContext<R>) + Send + Sync + 'static,
     ) -> Self {
+        let run = Arc::new(run);
+        Self::with_factory(thread_name, forbid_spawn, move || {
+            let run = Arc::clone(&run);
+            move |recv, ctx| run(recv, ctx)
+        })
+    }
+
+    /// Creates a slot whose `make_run` factory executes synchronously under the slot lock right
+    /// before each worker thread spawns, letting callers snapshot per-spawn state before the
+    /// triggering request is enqueued.
+    pub(crate) fn with_factory<F, W>(
+        thread_name: &'static str,
+        forbid_spawn: Option<&'static str>,
+        make_run: F,
+    ) -> Self
+    where
+        F: Fn() -> W + Send + Sync + 'static,
+        W: FnOnce(mpsc::Receiver<R>, RetireContext<R>) + Send + 'static,
+    {
         Self {
             inner: Arc::new(SlotInner {
                 state: Mutex::new(SlotState {
@@ -159,7 +181,10 @@ impl<R: Send + 'static> RetireSlot<R> {
             }),
             thread_name,
             forbid_spawn,
-            run: Arc::new(run),
+            make_run: Arc::new(move || {
+                let run_once: WorkerFn<R> = Box::new(make_run());
+                run_once
+            }),
         }
     }
 
@@ -175,13 +200,13 @@ impl<R: Send + 'static> RetireSlot<R> {
         let (sender, recv) = mpsc::channel();
         let (done, completed) = mpsc::channel();
         let inner = Arc::clone(&self.inner);
-        let run = Arc::clone(&self.run);
+        let run_once = (self.make_run)();
         let wake_sender = sender.clone();
         let handle = std::thread::Builder::new()
             .name(self.thread_name.into())
             .spawn(move || {
                 let _exit = ExitGuard(Arc::clone(&inner));
-                run(recv, RetireContext { id, inner: Arc::clone(&inner), wake_sender });
+                run_once(recv, RetireContext { id, inner: Arc::clone(&inner), wake_sender });
                 done.send(()).ok();
             })
             .ok()?;

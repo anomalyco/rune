@@ -27,6 +27,61 @@ pub(crate) fn from_selector_name(name: &str) -> Option<EditAction> {
     }
 }
 
+/// USB HID Keyboard/Keypad usage code for `V` (`0x19`).
+#[cfg(any(target_os = "ios", test))]
+const HID_KEYBOARD_V: isize = 0x19;
+
+/// Whether `raw` is a pure `⌘V` hardware-keyboard chord (`UIKeyModifierCommand` without
+/// Control, Option/Alt, or Shift, matching `'v'`/`'V'` or USB HID `0x19` on non-ASCII layouts)
+/// that should pass through `[super pressesBegan:withEvent:]` so UIKit authenticates `paste:`
+/// without showing the iOS 16+ "Allow Paste" alert.
+#[cfg(any(target_os = "ios", test))]
+#[inline]
+pub(crate) fn is_pure_cmd_v(raw: &super::keys::RawUiKey) -> bool {
+    use super::keys::{
+        UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND, UI_KEY_MODIFIER_CONTROL,
+        UI_KEY_MODIFIER_SHIFT,
+    };
+    let has_cmd = (raw.modifier_flags & UI_KEY_MODIFIER_COMMAND) != 0;
+    let has_other = (raw.modifier_flags
+        & (UI_KEY_MODIFIER_CONTROL | UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_SHIFT))
+        != 0;
+    if !has_cmd || has_other {
+        return false;
+    }
+    if !raw.characters_ignoring_modifiers.is_empty() {
+        if raw.characters_ignoring_modifiers.eq_ignore_ascii_case("v") {
+            return true;
+        }
+        if raw.characters_ignoring_modifiers.is_ascii() {
+            return false;
+        }
+    }
+    if raw.characters.eq_ignore_ascii_case("v") {
+        return true;
+    }
+    raw.hid_usage == HID_KEYBOARD_V
+}
+
+/// Routes a UIKit responder `paste:` action into `rt`, resolving an open text `PopupMenu`
+/// cleanly when `from_open_popup` is true so no stale popup lingers, or dismissing any stale text
+/// popup and running `EditAction::Paste`.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn perform_responder_paste_on<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    from_open_popup: bool,
+) -> bool {
+    if from_open_popup && rt.core().front_is_text_menu() {
+        if rt.resolve_popup(Some("paste")).is_ok() {
+            return true;
+        }
+        rt.resolve_popup(None).ok();
+    } else if rt.core().front_is_text_menu() {
+        rt.resolve_popup(None).ok();
+    }
+    rt.perform_edit_action(EditAction::Paste)
+}
+
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit {
