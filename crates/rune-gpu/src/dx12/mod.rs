@@ -80,7 +80,8 @@ use crate::win_com::dxgi::*;
 pub enum Dx12Error {
     /// Required Windows system DLL or export could not be loaded from System32.
     MissingLibrary(&'static str),
-    /// The GPU device was lost or removed (`DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET`).
+    /// The GPU device was lost or removed (`DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_HUNG` /
+    /// `DEVICE_RESET` / `DRIVER_INTERNAL_ERROR`).
     DeviceLost(String),
     /// GPU or host memory allocation failed (`E_OUTOFMEMORY`).
     OutOfMemory(String),
@@ -90,13 +91,21 @@ pub enum Dx12Error {
     HResult { context: &'static str, message: String },
 }
 
+/// Returns whether `code` is a DXGI device-loss HRESULT (`DXGI_ERROR_DEVICE_REMOVED`,
+/// `DXGI_ERROR_DEVICE_HUNG`, `DXGI_ERROR_DEVICE_RESET`, or `DXGI_ERROR_DRIVER_INTERNAL_ERROR`).
+#[inline]
+#[must_use]
+pub const fn is_dxgi_device_lost_hresult(code: u32) -> bool {
+    matches!(code, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
+}
+
 impl Dx12Error {
     #[cold]
     #[inline(never)]
     pub fn from_win(context: &'static str, err: &HResult) -> Self {
         let code = err.0 as u32;
         let msg = hr_message(*err);
-        if code == 0x887A_0005 || code == 0x887A_0007 {
+        if is_dxgi_device_lost_hresult(code) {
             Self::DeviceLost(format!("{context}: {msg}"))
         } else if code == 0x8007_000E {
             Self::OutOfMemory(format!("{context}: {msg}"))
