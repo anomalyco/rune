@@ -19,7 +19,7 @@ use crate::window::{
     WindowAttributes, WindowButtons, WindowId, WindowLevel,
 };
 
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 use super::wayland::{
     WaylandOwnedDisplay, WaylandWindow,
     event_loop::{WaylandActiveLoop, WaylandEventLoop, WaylandProxy},
@@ -33,7 +33,7 @@ use super::x11::{
 macro_rules! match_unix {
     ($self:expr, $inner:ident => $body:expr) => {
         match $self {
-            #[cfg(feature = "wayland")]
+            #[cfg(any(feature = "wayland", feature = "wayland-core"))]
             Self::Wayland($inner) => $body,
             #[cfg(feature = "x11")]
             Self::X11($inner) => $body,
@@ -44,7 +44,7 @@ macro_rules! match_unix {
 /// Concrete Unix display handle (Wayland and/or X11).
 #[derive(Clone)]
 pub(crate) enum UnixDisplayHandle {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     Wayland(WaylandOwnedDisplay),
     #[cfg(feature = "x11")]
     X11(X11OwnedDisplay),
@@ -58,7 +58,7 @@ impl DisplayBackend for UnixDisplayHandle {
 
 /// Concrete Unix event-loop wake proxy (Wayland and/or X11).
 pub(crate) enum UnixProxy<T: Send + 'static> {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     Wayland(WaylandProxy<T>),
     #[cfg(feature = "x11")]
     X11(X11Proxy<T>),
@@ -67,7 +67,7 @@ pub(crate) enum UnixProxy<T: Send + 'static> {
 impl<T: Send + 'static> Clone for UnixProxy<T> {
     fn clone(&self) -> Self {
         match self {
-            #[cfg(feature = "wayland")]
+            #[cfg(any(feature = "wayland", feature = "wayland-core"))]
             Self::Wayland(p) => Self::Wayland(p.clone()),
             #[cfg(feature = "x11")]
             Self::X11(p) => Self::X11(p.clone()),
@@ -83,14 +83,14 @@ impl<T: Send + 'static> ProxyBackend<T> for UnixProxy<T> {
 
 /// Concrete Unix top-level event loop (Wayland and/or X11).
 pub(crate) enum UnixEventLoop<T: Send + 'static> {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     Wayland(WaylandEventLoop<T>),
     #[cfg(feature = "x11")]
     X11(X11EventLoop<T>),
 }
 
 impl<T: Send + 'static> UnixEventLoop<T> {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     #[inline]
     pub(crate) fn is_wayland(&self) -> bool {
         matches!(self, Self::Wayland(_))
@@ -126,14 +126,14 @@ impl<T: Send + 'static> EventLoopBackend<T> for UnixEventLoop<T> {
 
 /// Concrete Unix active event-loop handle (Wayland and/or X11).
 pub(crate) enum UnixActiveLoop {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     Wayland(WaylandActiveLoop),
     #[cfg(feature = "x11")]
     X11(X11ActiveLoop),
 }
 
 impl UnixActiveLoop {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     #[inline]
     pub(crate) fn as_wayland(&self) -> Option<&WaylandActiveLoop> {
         match self {
@@ -157,7 +157,7 @@ impl UnixActiveLoop {
 impl ActiveLoopBackend for UnixActiveLoop {
     fn create_window(&self, attrs: WindowAttributes) -> Result<UnixWindow, OsError> {
         match self {
-            #[cfg(feature = "wayland")]
+            #[cfg(any(feature = "wayland", feature = "wayland-core"))]
             Self::Wayland(inner) => inner.create_window(attrs),
             #[cfg(feature = "x11")]
             Self::X11(inner) => inner.create_window(attrs),
@@ -197,14 +197,14 @@ impl ActiveLoopBackend for UnixActiveLoop {
 
 /// Concrete Unix live window handle (Wayland and/or X11).
 pub(crate) enum UnixWindow {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     Wayland(WaylandWindow),
     #[cfg(feature = "x11")]
     X11(X11Window),
 }
 
 impl UnixWindow {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     #[inline]
     pub(crate) fn as_wayland(&self) -> Option<&WaylandWindow> {
         match self {
@@ -219,7 +219,7 @@ impl UnixWindow {
     pub(crate) fn as_x11(&self) -> Option<&X11Window> {
         match self {
             Self::X11(w) => Some(w),
-            #[cfg(feature = "wayland")]
+            #[cfg(any(feature = "wayland", feature = "wayland-core"))]
             Self::Wayland(_) => None,
         }
     }

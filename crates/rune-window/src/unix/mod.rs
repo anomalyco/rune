@@ -6,7 +6,7 @@
 
 pub(crate) mod backend;
 pub(crate) mod poll_loop;
-#[cfg(feature = "wayland")]
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
 pub mod wayland;
 #[cfg(feature = "x11")]
 pub mod x11;
@@ -24,10 +24,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::dpi::PhysicalSize;
-use crate::event::{DeviceEvent, DeviceId, WindowEvent};
-#[cfg(not(all(feature = "wayland", feature = "x11")))]
+#[cfg(any(feature = "wayland-full", feature = "x11"))]
+use crate::event::{DeviceEvent, DeviceId};
+use crate::event::WindowEvent;
+#[cfg(not(all(any(feature = "wayland", feature = "wayland-core"), feature = "x11")))]
 use crate::event_loop::NotSupportedError;
-#[cfg(all(feature = "wayland", feature = "x11"))]
+#[cfg(all(any(feature = "wayland", feature = "wayland-core"), feature = "x11"))]
 use crate::event_loop::OsError;
 use crate::event_loop::{EventLoop, EventLoopError};
 use crate::platform::{UnixBackendPreference, UnixEventLoopConfig};
@@ -37,6 +39,7 @@ use crate::window::WindowId;
 #[derive(Debug)]
 pub(crate) enum QueuedEvent {
     Window { window_id: WindowId, event: WindowEvent },
+    #[cfg(any(feature = "wayland-full", feature = "x11"))]
     Device { device_id: DeviceId, event: DeviceEvent },
     /// Keeps `InnerSizeWriter`'s shared cell alive across `ScaleFactorChanged` delivery so the
     /// event loop can apply any synchronous override before emitting `Resized`.
@@ -64,7 +67,7 @@ impl EventSink {
 
     /// Enqueues [`WindowEvent::Resized`] while dropping any earlier superseded queued resize for
     /// `window_id` after the most recent scale-factor or close/destroy barrier for that window.
-    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "wayland", feature = "wayland-core")), allow(dead_code))]
     pub(crate) fn push_resized_coalesced(
         &mut self,
         size: PhysicalSize<u32>,
@@ -95,6 +98,7 @@ impl EventSink {
         self.events.push_back(QueuedEvent::Window { window_id, event: WindowEvent::Resized(size) });
     }
 
+    #[cfg(any(feature = "wayland-full", feature = "x11"))]
     pub(crate) fn push_device_event(&mut self, event: DeviceEvent, device_id: DeviceId) {
         self.events.push_back(QueuedEvent::Device { device_id, event });
     }
@@ -145,7 +149,7 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
         UnixBackendPreference::Wayland => build_wayland::<T>(),
         UnixBackendPreference::X11 => build_x11::<T>(),
         UnixBackendPreference::Auto => {
-            #[cfg(all(feature = "wayland", feature = "x11"))]
+            #[cfg(all(any(feature = "wayland", feature = "wayland-core"), feature = "x11"))]
             {
                 match wayland::WaylandEventLoop::<T>::new() {
                     Ok(el) => Ok(EventLoop::from_inner(UnixEventLoop::Wayland(el))),
@@ -161,11 +165,11 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
                     }
                 }
             }
-            #[cfg(all(feature = "wayland", not(feature = "x11")))]
+            #[cfg(all(any(feature = "wayland", feature = "wayland-core"), not(feature = "x11")))]
             {
                 build_wayland::<T>()
             }
-            #[cfg(all(not(feature = "wayland"), feature = "x11"))]
+            #[cfg(all(not(any(feature = "wayland", feature = "wayland-core")), feature = "x11"))]
             {
                 build_x11::<T>()
             }
@@ -174,15 +178,15 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
 }
 
 fn build_wayland<T: Send + 'static>() -> Result<EventLoop<T>, EventLoopError> {
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     {
         wayland::WaylandEventLoop::<T>::new()
             .map(|el| EventLoop::from_inner(UnixEventLoop::Wayland(el)))
     }
-    #[cfg(not(feature = "wayland"))]
+    #[cfg(not(any(feature = "wayland", feature = "wayland-core")))]
     {
         Err(EventLoopError::NotSupported(NotSupportedError::with_reason(
-            "rune-window was compiled without the `wayland` feature",
+            "rune-window was compiled without the `wayland` or `wayland-core` feature",
         )))
     }
 }

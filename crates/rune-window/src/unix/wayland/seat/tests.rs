@@ -10,8 +10,11 @@ use crate::event::{MouseScrollDelta, TouchPhase};
 use crate::window::WindowId;
 
 use super::super::shm::checked_shm_layout;
-use super::super::state::{max_entered_output_scale, reset_pinch_for_window};
+use super::super::state::max_entered_output_scale;
+#[cfg(feature = "wayland-full")]
+use super::super::state::reset_pinch_for_window;
 use super::axis::{AxisFrame, PendingAxisFrame, translate_axis_frame};
+#[cfg(feature = "wayland-full")]
 use super::gestures::{PinchGestureData, PinchState};
 use super::keyboard::{evdev_to_xkb_keycode, should_clear_keyboard_focus};
 use super::pointer::should_clear_pointer_surface;
@@ -139,19 +142,22 @@ fn max_entered_output_scale_and_pinch_reset_for_closed_window() {
     assert_eq!(max_entered_output_scale([2]), Some(2.0));
     assert_eq!(max_entered_output_scale([1, 3, 2]), Some(3.0));
 
-    let pdata = PinchGestureData::default();
-    let w1 = WindowId(10);
-    let w2 = WindowId(20);
-    let active = PinchState::Active { window_id: w1, prev_scale: 1.5, rotated: true };
-    *pdata.state.lock().unwrap() = active;
+    #[cfg(feature = "wayland-full")]
+    {
+        let pdata = PinchGestureData::default();
+        let w1 = WindowId(10);
+        let w2 = WindowId(20);
+        let active = PinchState::Active { window_id: w1, prev_scale: 1.5, rotated: true };
+        *pdata.state.lock().unwrap() = active;
 
-    reset_pinch_for_window(&pdata, w2);
-    assert_eq!(*pdata.state.lock().unwrap(), active);
+        reset_pinch_for_window(&pdata, w2);
+        assert_eq!(*pdata.state.lock().unwrap(), active);
 
-    reset_pinch_for_window(&pdata, w1);
-    assert_eq!(*pdata.state.lock().unwrap(), PinchState::Idle);
-    assert_eq!(pdata.take_active(), None);
+        reset_pinch_for_window(&pdata, w1);
+        assert_eq!(*pdata.state.lock().unwrap(), PinchState::Idle);
+        assert_eq!(pdata.take_active(), None);
 
-    reset_pinch_for_window(&pdata, w1);
-    assert_eq!(*pdata.state.lock().unwrap(), PinchState::Idle);
+        reset_pinch_for_window(&pdata, w1);
+        assert_eq!(*pdata.state.lock().unwrap(), PinchState::Idle);
+    }
 }

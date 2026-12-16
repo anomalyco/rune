@@ -19,7 +19,7 @@
                 target_os = "android",
                 target_os = "redox",
             )),
-            any(feature = "wayland", feature = "x11"),
+            any(feature = "wayland", feature = "wayland-core", feature = "x11"),
         ),
     )),
     forbid(unsafe_code)
@@ -45,7 +45,7 @@ pub mod platform;
         target_os = "android",
         target_os = "redox",
     )),
-    any(feature = "wayland", feature = "x11"),
+    any(feature = "wayland", feature = "wayland-core", feature = "x11"),
 ))]
 pub mod unix;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]

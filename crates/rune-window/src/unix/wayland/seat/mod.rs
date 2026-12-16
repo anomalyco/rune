@@ -2,10 +2,12 @@
 //! persistent `zwp_text_input_v3`.
 
 pub(crate) mod axis;
+#[cfg(feature = "wayland-full")]
 pub(crate) mod gestures;
 pub(crate) mod keyboard;
 pub(crate) mod pointer;
 pub(crate) mod serial;
+#[cfg(feature = "wayland-full")]
 pub(crate) mod text_input;
 pub(crate) mod touch;
 
@@ -15,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use rune_core::linux_wayland::backend::ObjectId;
 use rune_core::linux_wayland::protocol::wl_seat::{self, Capability, WlSeat};
 use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
 
 use crate::event::{Modifiers, Touch, TouchPhase, WindowEvent};
@@ -26,9 +29,11 @@ use crate::window::WindowId;
 use super::WAYLAND_DEVICE_ID;
 use super::state::WaylandState;
 use super::window::WaylandWindowState;
+#[cfg(feature = "wayland-full")]
 use self::gestures::{PinchGestureData, cancel_pinch_gesture};
 use self::keyboard::{KeyboardData, KeyboardState};
 use self::pointer::{PointerData, PointerState};
+#[cfg(feature = "wayland-full")]
 use self::text_input::{TextInputData, TextInputState};
 use self::touch::{TouchData, TouchPoint};
 
@@ -42,9 +47,11 @@ pub(crate) struct SeatState {
     pub(crate) seat: WlSeat,
     pub(crate) keyboard: Option<KeyboardState>,
     pub(crate) pointer: Option<PointerState>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) pinch_gesture: Option<ZwpPointerGesturePinchV1>,
     pub(crate) touch: Option<rune_core::linux_wayland::protocol::wl_touch::WlTouch>,
     pub(crate) touch_points: HashMap<i32, TouchPoint>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) text_input: Option<TextInputState>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) modifiers_pending: bool,
@@ -57,9 +64,11 @@ impl SeatState {
             seat,
             keyboard: None,
             pointer: None,
+            #[cfg(feature = "wayland-full")]
             pinch_gesture: None,
             touch: None,
             touch_points: HashMap::new(),
+            #[cfg(feature = "wayland-full")]
             text_input: None,
             modifiers: ModifiersState::empty(),
             modifiers_pending: false,
@@ -67,6 +76,7 @@ impl SeatState {
     }
 
     /// Ensures `zwp_text_input_v3` is bound for this seat when the manager is present.
+    #[cfg(feature = "wayland-full")]
     pub(crate) fn ensure_text_input(
         &mut self,
         manager: Option<
@@ -118,6 +128,7 @@ pub(crate) fn teardown_seat_pointer(
     windows: &HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
     events_sink: &mut EventSink,
 ) {
+    #[cfg(feature = "wayland-full")]
     if let Some(pinch) = seat.pinch_gesture.take() {
         if let Some(pdata) = pinch.data::<PinchGestureData>() {
             cancel_pinch_gesture(events_sink, windows, pdata);
@@ -189,11 +200,14 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
         let has_ptr = caps.contains(Capability::Pointer);
         let has_touch = caps.contains(Capability::Touch);
 
+        #[cfg(feature = "wayland-full")]
         let ti_mgr = state.text_input_manager.clone();
         let cursor_shape_mgr = state.cursor_shape_manager.clone();
         let compositor = state.compositor.clone();
         let viewporter = state.viewporter.clone();
+        #[cfg(feature = "wayland-full")]
         let rel_ptr_mgr = state.relative_pointer_manager.clone();
+        #[cfg(feature = "wayland-full")]
         let gestures_mgr = state.pointer_gestures.clone();
 
         let Some(seat_global_name) = state.seats.get(&seat_id).map(|s| s.global_name) else {
@@ -204,6 +218,7 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
         };
         // `zwp_text_input_v3` belongs to the `wl_seat`, not to any individual capability: bind it
         // once and keep it alive across capability changes (destroy only on seat removal).
+        #[cfg(feature = "wayland-full")]
         seat.ensure_text_input(ti_mgr.as_ref(), qh);
 
         // Keyboard capability
@@ -231,15 +246,20 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
                 .as_ref()
                 .zip(viewporter.as_ref())
                 .map(|(surf, vp)| vp.get_viewport(surf, qh, ()));
+            #[cfg(feature = "wayland-full")]
             let rel_ptr = rel_ptr_mgr.as_ref().map(|m| m.get_relative_pointer(&ptr_proxy, qh, ()));
-            seat.pinch_gesture = gestures_mgr
-                .as_ref()
-                .map(|m| m.get_pinch_gesture(&ptr_proxy, qh, PinchGestureData::default()));
+            #[cfg(feature = "wayland-full")]
+            {
+                seat.pinch_gesture = gestures_mgr
+                    .as_ref()
+                    .map(|m| m.get_pinch_gesture(&ptr_proxy, qh, PinchGestureData::default()));
+            }
             seat.pointer = Some(PointerState::new(
                 ptr_proxy,
                 shape_dev,
                 cursor_surf,
                 cursor_viewport,
+                #[cfg(feature = "wayland-full")]
                 rel_ptr,
             ));
         } else if !has_ptr {

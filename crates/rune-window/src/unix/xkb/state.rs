@@ -128,7 +128,7 @@ impl XkbState {
         Some(Self::new_inner(state, keymap))
     }
 
-    #[cfg(feature = "wayland")]
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub(crate) fn new_wayland(keymap: &XkbKeymap) -> Option<Self> {
         Self::new(keymap)
     }

@@ -6,26 +6,38 @@ use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
 use rune_core::linux_wayland::protocol::wl_output::WlOutput;
 use rune_core::linux_wayland::protocol::wl_pointer::WlPointer;
 use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::protocol::wl_shm::WlShm;
 use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
 use rune_core::linux_wayland::{Connection, Proxy, QueueHandle};
 use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
 use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
 use rune_core::linux_wayland::xdg::shell::client::xdg_surface::XdgSurface;
 use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel;
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 
 use crate::cursor::Cursor;
-use crate::dpi::{LogicalPosition, LogicalSize};
+#[cfg(feature = "wayland-full")]
+use crate::dpi::LogicalPosition;
+use crate::dpi::LogicalSize;
+#[cfg(feature = "wayland-full")]
 use crate::icon::Icon;
-use crate::window::{CursorGrabMode, ImePurpose, Theme, WindowButtons};
+#[cfg(feature = "wayland-full")]
+use crate::window::{CursorGrabMode, ImePurpose};
+use crate::window::{Theme, WindowButtons};
 
+#[cfg(feature = "wayland-full")]
 use super::super::icon::ToplevelIcon;
 use super::super::state::WaylandState;
 
@@ -41,6 +53,7 @@ use super::configure::{
 pub(crate) struct WindowPointerRef {
     pub(crate) pointer: WlPointer,
     pub(crate) seat: WlSeat,
+    #[cfg(feature = "wayland-full")]
     pub(crate) latest_enter_serial: Option<u32>,
     pub(crate) latest_button_serial: u32,
 }
@@ -50,6 +63,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) conn: Connection,
     pub(crate) qh: QueueHandle<WaylandState>,
     pub(crate) compositor: WlCompositor,
+    #[cfg(feature = "wayland-full")]
     pub(crate) shm: Option<WlShm>,
     pub(crate) wl_surface: WlSurface,
     pub(crate) xdg_surface: XdgSurface,
@@ -57,10 +71,14 @@ pub(crate) struct WaylandWindowState {
     pub(crate) decoration: Option<ZxdgToplevelDecorationV1>,
     pub(crate) fractional_scale: Option<WpFractionalScaleV1>,
     pub(crate) viewport: Option<WpViewport>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) pointer_constraints: Option<ZwpPointerConstraintsV1>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) pointer_warp: Option<WpPointerWarpV1>,
     pub(crate) xdg_activation: Option<XdgActivationV1>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) icon_manager: Option<XdgToplevelIconManagerV1>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
 
     pub(crate) size: LogicalSize<u32>,
@@ -94,15 +112,24 @@ pub(crate) struct WaylandWindowState {
     pub(crate) cursor: Cursor,
     pub(crate) cursor_visible: bool,
     pub(crate) cursor_dirty: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) cursor_grab_mode: CursorGrabMode,
+    #[cfg(feature = "wayland-full")]
     pub(crate) locked_pointer: Option<ZwpLockedPointerV1>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) confined_pointer: Option<ZwpConfinedPointerV1>,
 
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_allowed: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_purpose: ImePurpose,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_config_dirty: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_reset_pending: bool,
+    #[cfg(feature = "wayland-full")]
     pub(crate) ime_cursor_dirty: bool,
 }
 
@@ -280,6 +307,7 @@ impl WaylandWindowState {
         outcome
     }
 
+    #[cfg(feature = "wayland-full")]
     pub(crate) fn set_window_icon(&mut self, icon: Option<Icon>) {
         let (Some(manager), Some(shm)) = (self.icon_manager.as_ref(), self.shm.as_ref()) else {
             return;
@@ -306,9 +334,11 @@ impl WaylandWindowState {
     }
 
     pub(crate) fn destroy_wayland_objects(&mut self) {
+        #[cfg(feature = "wayland-full")]
         if let Some(locked) = self.locked_pointer.take() {
             locked.destroy();
         }
+        #[cfg(feature = "wayland-full")]
         if let Some(confined) = self.confined_pointer.take() {
             confined.destroy();
         }
@@ -321,7 +351,10 @@ impl WaylandWindowState {
         if let Some(vp) = self.viewport.take() {
             vp.destroy();
         }
-        self.toplevel_icon = None;
+        #[cfg(feature = "wayland-full")]
+        {
+            self.toplevel_icon = None;
+        }
         self.xdg_toplevel.destroy();
         self.xdg_surface.destroy();
         self.wl_surface.destroy();

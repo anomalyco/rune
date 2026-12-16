@@ -15,6 +15,7 @@ use raw_window_handle::{
     WaylandWindowHandle, WindowHandle,
 };
 use rune_core::linux_wayland::{Connection, Proxy};
+#[cfg(feature = "wayland-full")]
 use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
 use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
 use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
@@ -23,7 +24,9 @@ use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{ResizeEdge, Xdg
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
-use crate::event_loop::{ExternalError, NotSupportedError, OsError};
+#[cfg(feature = "wayland-full")]
+use crate::event_loop::OsError;
+use crate::event_loop::{ExternalError, NotSupportedError};
 use crate::icon::Icon;
 use crate::monitor::{MonitorHandle, MonitorNativeId};
 use crate::unix::poll_loop::WakePipe;
@@ -35,7 +38,9 @@ use crate::window::{
 use super::output::OutputInfo;
 use super::state::ActivationTokenData;
 use super::{logical_to_physical_rounded, make_window_id};
-use self::configure::{XdgWindowStates, accept_requested_inner_size, position_within_surface};
+#[cfg(feature = "wayland-full")]
+use self::configure::position_within_surface;
+use self::configure::{XdgWindowStates, accept_requested_inner_size};
 
 static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -370,39 +375,59 @@ impl WindowBackend for WaylandWindow {
     fn set_window_level(&self, _level: WindowLevel) {}
 
     fn set_window_icon(&self, window_icon: Option<Icon>) {
-        let mut st = self.state.lock().unwrap();
-        st.set_window_icon(window_icon);
-        st.conn.flush().ok();
+        #[cfg(feature = "wayland-full")]
+        {
+            let mut st = self.state.lock().unwrap();
+            st.set_window_icon(window_icon);
+            st.conn.flush().ok();
+        }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = window_icon;
     }
 
     fn set_ime_cursor_area(&self, position: Position, size: Size) {
-        let mut st = self.state.lock().unwrap();
-        let pos = position.to_logical::<i32>(st.scale_factor);
-        let sz = size.to_logical::<i32>(st.scale_factor);
-        st.ime_cursor_area = Some((pos, sz));
-        st.ime_cursor_dirty = true;
-        self.wake_pipe.wake();
+        #[cfg(feature = "wayland-full")]
+        {
+            let mut st = self.state.lock().unwrap();
+            let pos = position.to_logical::<i32>(st.scale_factor);
+            let sz = size.to_logical::<i32>(st.scale_factor);
+            st.ime_cursor_area = Some((pos, sz));
+            st.ime_cursor_dirty = true;
+            self.wake_pipe.wake();
+        }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = (position, size);
     }
 
     fn set_ime_allowed(&self, allowed: bool) {
-        let mut st = self.state.lock().unwrap();
-        if !allowed {
-            st.ime_reset_pending = true;
+        #[cfg(feature = "wayland-full")]
+        {
+            let mut st = self.state.lock().unwrap();
+            if !allowed {
+                st.ime_reset_pending = true;
+            }
+            if st.ime_allowed != allowed {
+                st.ime_allowed = allowed;
+                st.ime_config_dirty = true;
+                self.wake_pipe.wake();
+            }
         }
-        if st.ime_allowed != allowed {
-            st.ime_allowed = allowed;
-            st.ime_config_dirty = true;
-            self.wake_pipe.wake();
-        }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = allowed;
     }
 
     fn set_ime_purpose(&self, purpose: ImePurpose) {
-        let mut st = self.state.lock().unwrap();
-        if st.ime_purpose != purpose {
-            st.ime_purpose = purpose;
-            st.ime_config_dirty = true;
-            self.wake_pipe.wake();
+        #[cfg(feature = "wayland-full")]
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.ime_purpose != purpose {
+                st.ime_purpose = purpose;
+                st.ime_config_dirty = true;
+                self.wake_pipe.wake();
+            }
         }
+        #[cfg(not(feature = "wayland-full"))]
+        let _ = purpose;
     }
 
     fn focus_window(&self) {}
@@ -440,108 +465,128 @@ impl WindowBackend for WaylandWindow {
     }
 
     fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
-        let mut needs_redraw = false;
+        #[cfg(not(feature = "wayland-full"))]
         {
-            let st = self.state.lock().unwrap();
-            let pos = position.to_logical::<f64>(st.scale_factor);
-            if !pos.x.is_finite() || !pos.y.is_finite() {
-                return Err(ExternalError::Os(OsError::new("cursor position must be finite.")));
-            }
-            if st.cursor_grab_mode == CursorGrabMode::Locked {
-                let Some(locked) = st.locked_pointer.as_ref() else {
-                    return Err(ExternalError::NotSupported(NotSupportedError::new()));
-                };
-                locked.set_cursor_position_hint(pos.x, pos.y);
-                st.conn.flush().ok();
-                needs_redraw = true;
-            } else if let Some(warp) = st.pointer_warp.as_ref() {
-                if !position_within_surface(pos, st.size) {
-                    return Err(ExternalError::Os(OsError::new(
-                        "cursor position is outside the window.",
-                    )));
+            let _ = position;
+            Err(ExternalError::NotSupported(NotSupportedError::new()))
+        }
+        #[cfg(feature = "wayland-full")]
+        {
+            let mut needs_redraw = false;
+            {
+                let st = self.state.lock().unwrap();
+                let pos = position.to_logical::<f64>(st.scale_factor);
+                if !pos.x.is_finite() || !pos.y.is_finite() {
+                    return Err(ExternalError::Os(OsError::new("cursor position must be finite.")));
                 }
-                let mut warped = false;
-                for p in &st.entered_pointers {
-                    if let Some(serial) = p.latest_enter_serial {
-                        warp.warp_pointer(&st.wl_surface, &p.pointer, pos.x, pos.y, serial);
-                        warped = true;
+                if st.cursor_grab_mode == CursorGrabMode::Locked {
+                    let Some(locked) = st.locked_pointer.as_ref() else {
+                        return Err(ExternalError::NotSupported(NotSupportedError::new()));
+                    };
+                    locked.set_cursor_position_hint(pos.x, pos.y);
+                    st.conn.flush().ok();
+                    needs_redraw = true;
+                } else if let Some(warp) = st.pointer_warp.as_ref() {
+                    if !position_within_surface(pos, st.size) {
+                        return Err(ExternalError::Os(OsError::new(
+                            "cursor position is outside the window.",
+                        )));
                     }
-                }
-                if !warped {
+                    let mut warped = false;
+                    for p in &st.entered_pointers {
+                        if let Some(serial) = p.latest_enter_serial {
+                            warp.warp_pointer(&st.wl_surface, &p.pointer, pos.x, pos.y, serial);
+                            warped = true;
+                        }
+                    }
+                    if !warped {
+                        return Err(ExternalError::Os(OsError::new(
+                            "pointer is not over this window.",
+                        )));
+                    }
+                    st.conn.flush().ok();
+                } else if st.pointer_constraints.is_none() {
+                    return Err(ExternalError::NotSupported(NotSupportedError::new()));
+                } else {
                     return Err(ExternalError::Os(OsError::new(
-                        "pointer is not over this window.",
+                        "cursor position can be set only for locked cursor.",
                     )));
                 }
-                st.conn.flush().ok();
-            } else if st.pointer_constraints.is_none() {
-                return Err(ExternalError::NotSupported(NotSupportedError::new()));
-            } else {
-                return Err(ExternalError::Os(OsError::new(
-                    "cursor position can be set only for locked cursor.",
-                )));
             }
+            if needs_redraw {
+                self.request_redraw();
+            }
+            Ok(())
         }
-        if needs_redraw {
-            self.request_redraw();
-        }
-        Ok(())
     }
 
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
-        let mut st = self.state.lock().unwrap();
-        if st.cursor_grab_mode == mode {
-            return Ok(());
-        }
-        if let Some(locked) = st.locked_pointer.take() {
-            locked.destroy();
-        }
-        if let Some(confined) = st.confined_pointer.take() {
-            confined.destroy();
-        }
-        match mode {
-            CursorGrabMode::None => {}
-            CursorGrabMode::Locked => {
-                let constraints = st
-                    .pointer_constraints
-                    .as_ref()
-                    .ok_or_else(|| ExternalError::NotSupported(NotSupportedError::new()))?;
-                let pointer = st
-                    .entered_pointers
-                    .last()
-                    .map(|p| p.pointer.clone())
-                    .ok_or(ExternalError::Ignored)?;
-                st.locked_pointer = Some(constraints.lock_pointer(
-                    &st.wl_surface,
-                    &pointer,
-                    None,
-                    Lifetime::Persistent,
-                    &st.qh,
-                    (),
-                ));
-            }
-            CursorGrabMode::Confined => {
-                let constraints = st
-                    .pointer_constraints
-                    .as_ref()
-                    .ok_or_else(|| ExternalError::NotSupported(NotSupportedError::new()))?;
-                let pointer = st
-                    .entered_pointers
-                    .last()
-                    .map(|p| p.pointer.clone())
-                    .ok_or(ExternalError::Ignored)?;
-                st.confined_pointer = Some(constraints.confine_pointer(
-                    &st.wl_surface,
-                    &pointer,
-                    None,
-                    Lifetime::Persistent,
-                    &st.qh,
-                    (),
-                ));
+        #[cfg(not(feature = "wayland-full"))]
+        {
+            match mode {
+                CursorGrabMode::None => Ok(()),
+                CursorGrabMode::Locked | CursorGrabMode::Confined => {
+                    Err(ExternalError::NotSupported(NotSupportedError::new()))
+                }
             }
         }
-        st.cursor_grab_mode = mode;
-        st.conn.flush().ok();
-        Ok(())
+        #[cfg(feature = "wayland-full")]
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.cursor_grab_mode == mode {
+                return Ok(());
+            }
+            if let Some(locked) = st.locked_pointer.take() {
+                locked.destroy();
+            }
+            if let Some(confined) = st.confined_pointer.take() {
+                confined.destroy();
+            }
+            match mode {
+                CursorGrabMode::None => {}
+                CursorGrabMode::Locked => {
+                    let constraints = st
+                        .pointer_constraints
+                        .as_ref()
+                        .ok_or_else(|| ExternalError::NotSupported(NotSupportedError::new()))?;
+                    let pointer = st
+                        .entered_pointers
+                        .last()
+                        .map(|p| p.pointer.clone())
+                        .ok_or(ExternalError::Ignored)?;
+                    st.locked_pointer = Some(constraints.lock_pointer(
+                        &st.wl_surface,
+                        &pointer,
+                        None,
+                        Lifetime::Persistent,
+                        &st.qh,
+                        (),
+                    ));
+                }
+                CursorGrabMode::Confined => {
+                    let constraints = st
+                        .pointer_constraints
+                        .as_ref()
+                        .ok_or_else(|| ExternalError::NotSupported(NotSupportedError::new()))?;
+                    let pointer = st
+                        .entered_pointers
+                        .last()
+                        .map(|p| p.pointer.clone())
+                        .ok_or(ExternalError::Ignored)?;
+                    st.confined_pointer = Some(constraints.confine_pointer(
+                        &st.wl_surface,
+                        &pointer,
+                        None,
+                        Lifetime::Persistent,
+                        &st.qh,
+                        (),
+                    ));
+                }
+            }
+            st.cursor_grab_mode = mode;
+            st.conn.flush().ok();
+            Ok(())
+        }
     }
 
     fn set_cursor_visible(&self, visible: bool) {
