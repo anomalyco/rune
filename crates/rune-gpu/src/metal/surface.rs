@@ -565,11 +565,11 @@ impl MetalSurface {
 /// Fast-path update of `max_in_flight` and `CAMetalLayer.maximumDrawableCount` for a
 /// configured Rune native Metal surface without running a full `Surface::configure`.
 pub fn set_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flight: u32) -> bool {
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         surface.raw.set_frame_latency(max_in_flight)
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     {
         let _ = (surface, max_in_flight);
         false
@@ -578,12 +578,12 @@ pub fn set_surface_frame_latency(surface: &crate::Surface<'_>, max_in_flight: u3
 
 /// Updates the main-thread-maintained atomic occlusion flag on a native Metal surface.
 pub fn set_surface_host_occluded(surface: &crate::Surface<'_>, occluded: bool) -> bool {
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         surface.raw.set_host_occluded(occluded);
         true
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     {
         let _ = (surface, occluded);
         false
@@ -592,12 +592,12 @@ pub fn set_surface_host_occluded(surface: &crate::Surface<'_>, occluded: bool) -
 
 /// Marks whether an exclusive off-main-thread `MetalSurfaceLease` currently owns `surface`.
 pub fn set_surface_off_main_lease(surface: &crate::Surface<'_>, active: bool) -> bool {
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         surface.raw.set_off_main_lease(active);
         true
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     {
         let _ = (surface, active);
         false

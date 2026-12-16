@@ -4,7 +4,7 @@
 //! `wgpu` / `wgpu-types` completely while `api_parity_tests` verifies bit-for-bit parity
 //! against `wgpu` 30.0.1 on every platform.
 
-#![cfg_attr(any(direct_dx12, direct_vulkan), allow(dead_code, unused_imports))]
+#![cfg_attr(all(not(feature = "test-gpu-noop"), any(target_os = "windows", target_os = "linux", target_os = "android")), allow(dead_code, unused_imports))]
 
 mod caps;
 mod counters;

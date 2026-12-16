@@ -113,7 +113,7 @@ impl DataControlBoard {
     /// Whether this board routes through a window's `wl_data_device` rather than a Wayland
     /// data-control connection (compositors without `ext_data_control_v1` / `zwlr_data_control_v1`,
     /// such as GNOME).
-    #[cfg(any(x11, test))]
+    #[cfg(any(feature = "x11", test))]
     pub(super) fn is_window_device(&self) -> bool {
         self.worker.is_none()
     }

@@ -43,7 +43,7 @@ pub struct PrimaryBoard {
 #[cfg(target_os = "linux")]
 enum PrimaryBoardInner {
     Wayland(super::wayland::Clipboard),
-    #[cfg(x11)]
+    #[cfg(feature = "x11")]
     X11(super::x11::wire::X11Board),
 }
 
@@ -53,7 +53,7 @@ impl PrimaryBoard {
         if let Some(wl) = super::wayland::Clipboard::open() {
             return Some(Self { inner: PrimaryBoardInner::Wayland(wl) });
         }
-        #[cfg(x11)]
+        #[cfg(feature = "x11")]
         if let Some(x11) = super::x11::wire::X11Board::open_primary() {
             return Some(Self { inner: PrimaryBoardInner::X11(x11) });
         }
@@ -63,7 +63,7 @@ impl PrimaryBoard {
     pub fn write(&mut self, text: String) {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.write_primary(text),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => {
                 x11.write_primary_text(text).ok();
             }
@@ -73,7 +73,7 @@ impl PrimaryBoard {
     pub fn read(&mut self) -> Option<String> {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.read_primary(),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => x11.primary_text(),
         }
     }
@@ -81,7 +81,7 @@ impl PrimaryBoard {
     pub fn holds_selection(&self) -> bool {
         match &self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.holds_primary(),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => x11.holds_selection(),
         }
     }
@@ -89,7 +89,7 @@ impl PrimaryBoard {
     pub fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         match &mut self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.set_ownership_wake(wake),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => x11.set_ownership_wake(wake),
         }
     }
@@ -97,7 +97,7 @@ impl PrimaryBoard {
     pub fn is_alive(&self) -> bool {
         match &self.inner {
             PrimaryBoardInner::Wayland(wl) => wl.is_alive(),
-            #[cfg(x11)]
+            #[cfg(feature = "x11")]
             PrimaryBoardInner::X11(x11) => x11.is_alive(),
         }
     }

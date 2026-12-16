@@ -480,7 +480,7 @@ fn metal_adapter_infos_matches_enumerate_adapters_and_device_adapter_info() {
     let enumerated: Vec<crate::types::AdapterInfo> = adapters.iter().map(exports::Adapter::get_info).collect();
 
     assert_eq!(super::super::adapter_infos(), enumerated);
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         let top = crate::Instance::new(InstanceDescriptor::new_without_display_handle());
         assert_eq!(crate::pick::enumerate_adapter_infos(&top), enumerated);

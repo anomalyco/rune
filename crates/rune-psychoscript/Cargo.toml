@@ -40,9 +40,6 @@ rune-core = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
-[build-dependencies]
-psychoscript = { workspace = true, features = ["compiler"] }
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 notify = { version = "8.2", optional = true }
 

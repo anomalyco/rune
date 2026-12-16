@@ -129,11 +129,11 @@ pub fn builtin_misses() -> usize {
 /// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
 /// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
 pub fn drop_builtin_shader_library(device: &crate::Device) -> bool {
-    #[cfg(direct_metal)]
+    #[cfg(not(feature = "test-gpu-noop"))]
     {
         device.0.drop_builtin_shader_library()
     }
-    #[cfg(not(direct_metal))]
+    #[cfg(feature = "test-gpu-noop")]
     {
         let _ = device;
         false

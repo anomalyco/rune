@@ -58,7 +58,7 @@ mod write;
 pub(crate) mod windows;
 #[cfg(test)]
 mod windows_tests;
-#[cfg(any(x11, test))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test))]
 mod x11;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;

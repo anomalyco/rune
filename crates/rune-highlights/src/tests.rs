@@ -649,3 +649,137 @@ fn standalone_highlight_session_tracks_heap_gauge_and_ungauged_skips_it() {
     assert!(ungauged.memory_bytes() > 0);
     assert_eq!(ungauged.leased_bytes(), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn generated_highlights_matches_vendored_wasm_and_translator() {
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+
+    const EXPECTED_GENERATED_INC_SHA256: &str = "34e44d80647ec92f19addee22b529c52b8b1598441a254fafd68d2b302ef7f02";
+    const EXPECTED_CODEGEN_TREE_SHA256: &str = "58a645485963d2f0e0602c56f35418df777a31b48969cd67fc5407becab34a70";
+
+    fn sha256_hex(data: &[u8]) -> String {
+        #[rustfmt::skip]
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+        msg.extend_from_slice(data);
+        msg.push(0x80);
+        msg.resize((msg.len() + 8).next_multiple_of(64) - 8, 0);
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                (hh, g, f, e, d, c, b, a) =
+                    (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        let mut out = String::with_capacity(64);
+        for b in h.iter().flat_map(|word| word.to_be_bytes()) {
+            write!(out, "{b:02x}").ok();
+        }
+        out
+    }
+
+    fn read_lf(path: &Path) -> Vec<u8> {
+        let mut bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        bytes.retain(|&b| b != b'\r');
+        bytes
+    }
+
+    fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+        for entry in entries {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let ft = entry.file_type().expect("file_type");
+            if ft.is_dir() {
+                collect_files(base, &path, out);
+            } else if ft.is_file() {
+                let rel = path.strip_prefix(base).expect("strip prefix").to_string_lossy().replace('\\', "/");
+                out.push(rel);
+            }
+        }
+    }
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wasm = std::fs::read(root.join("vendor/highlights.wasm")).expect("read highlights.wasm");
+    assert_eq!(
+        wasm.len(),
+        GENERATED_WASM_LEN,
+        "vendor/highlights.wasm length changed; regenerate src/generated_highlights.rs.inc (see header comment)"
+    );
+    assert_eq!(
+        sha256_hex(&wasm),
+        GENERATED_WASM_SHA256,
+        "vendor/highlights.wasm digest changed; regenerate src/generated_highlights.rs.inc (see header comment)"
+    );
+
+    let codegen_dir = root.join("codegen");
+    let translator = read_lf(&codegen_dir.join("translate.rs"));
+    assert_eq!(
+        sha256_hex(&translator),
+        GENERATED_TRANSLATE_SHA256,
+        "codegen/translate.rs digest changed; regenerate src/generated_highlights.rs.inc (see header comment)"
+    );
+
+    let mut codegen_files = Vec::new();
+    collect_files(&codegen_dir, &codegen_dir, &mut codegen_files);
+    codegen_files.sort_unstable();
+    let mut tree_buf = Vec::new();
+    for rel in &codegen_files {
+        tree_buf.extend_from_slice(rel.as_bytes());
+        tree_buf.push(0);
+        tree_buf.extend_from_slice(&read_lf(&codegen_dir.join(rel)));
+        tree_buf.push(0);
+    }
+    assert_eq!(
+        sha256_hex(&tree_buf),
+        EXPECTED_CODEGEN_TREE_SHA256,
+        "codegen/ tree changed ({codegen_files:?}); regenerate src/generated_highlights.rs.inc and update EXPECTED_CODEGEN_TREE_SHA256"
+    );
+
+    let generated_inc = read_lf(&root.join("src/generated_highlights.rs.inc"));
+    assert_eq!(
+        sha256_hex(&generated_inc),
+        EXPECTED_GENERATED_INC_SHA256,
+        "src/generated_highlights.rs.inc digest changed; regenerate from vendor/highlights.wasm (see header comment) and update EXPECTED_GENERATED_INC_SHA256"
+    );
+}

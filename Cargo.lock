@@ -2714,7 +2714,6 @@ dependencies = [
  "rune-unicode",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasmparser",
  "web-sys",
 ]
 
