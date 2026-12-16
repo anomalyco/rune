@@ -55,12 +55,33 @@ impl Iterator for CmapRecordIter<'_> {
 
 impl ExactSizeIterator for CmapRecordIter<'_> {}
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PrimaryEncoding {
+/// Encoding class of the selected primary `cmap` subtable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrimaryEncoding {
     #[default]
     Unicode,
     WindowsSymbol,
     MacRoman,
+}
+
+impl PrimaryEncoding {
+    /// Returns `true` for standard Unicode `cmap` subtables.
+    #[inline]
+    pub const fn is_unicode(self) -> bool {
+        matches!(self, Self::Unicode)
+    }
+
+    /// Returns `true` for Windows symbol `(3, 0)` `cmap` subtables.
+    #[inline]
+    pub const fn is_symbol(self) -> bool {
+        matches!(self, Self::WindowsSymbol)
+    }
+
+    /// Returns `true` for Macintosh Roman `(1, 0)` `cmap` subtables.
+    #[inline]
+    pub const fn is_mac_roman(self) -> bool {
+        matches!(self, Self::MacRoman)
+    }
 }
 
 /// Zero-copy `cmap` (character-to-glyph mapping) table reader supporting formats 0, 4, 6, 10, 12,
@@ -108,10 +129,17 @@ impl<'a> Cmap<'a> {
                 uvs_offset = Some(offset);
                 continue;
             }
-            if !matches!(format, 0 | 4 | 6 | 10 | 12 | 13) {
+            let min_len = match format {
+                0 => 262,
+                4 | 12 | 13 => 16,
+                6 => 10,
+                10 => 20,
+                _ => continue,
+            };
+            if sub.len() < min_len {
                 continue;
             }
-            let Some(rank) = subtable_rank(platform, encoding, format) else {
+            let Some(rank) = subtable_rank(platform, encoding) else {
                 continue;
             };
             let enc = match (platform, encoding) {
@@ -155,6 +183,15 @@ impl<'a> Cmap<'a> {
     #[inline]
     pub fn subtable_data(&self, record: &CmapRecord) -> Option<&'a [u8]> {
         tail_at(self.data, record.offset as usize)
+    }
+
+    /// Returns `(subtable_file_offset, encoding)` for the selected primary subtable
+    /// (formats 0, 4, 6, 10, 12, or 13), adding `cmap_table_offset` with overflow checking.
+    #[inline]
+    pub fn primary_subtable_index(&self, cmap_table_offset: u32) -> Option<(u32, PrimaryEncoding)> {
+        let rel = u32::try_from(self.primary_offset?).ok()?;
+        let abs = cmap_table_offset.checked_add(rel)?;
+        Some((abs, self.primary_encoding))
     }
 
     /// Maps a Unicode scalar value using the highest-priority Unicode subtable.
@@ -218,26 +255,21 @@ fn unicode_to_mac_roman(codepoint: u32) -> Option<u8> {
         .map(|idx| (idx + 0x80) as u8)
 }
 
-fn subtable_rank(platform: u16, encoding: u16, format: u16) -> Option<u8> {
-    let base = match (platform, encoding) {
-        (3, 10) => 100,
-        (0, 4) => 95,
-        (0, 3) => 85,
-        (3, 1) => 80,
-        (0, 0..=2) => 70,
-        (1, 0) => 40,
-        (3, 0) => 20,
-        _ => return None,
-    };
-    let fmt_bonus = match format {
-        12 => 5,
-        13 => 4,
-        10 | 4 => 3,
-        6 => 2,
-        0 => 1,
-        _ => return None,
-    };
-    Some(base + fmt_bonus)
+// Matches HarfBuzz / read-fonts `Cmap::best_subtable` precedence.
+fn subtable_rank(platform: u16, encoding: u16) -> Option<u8> {
+    match (platform, encoding) {
+        (3, 0) => Some(10),
+        (3, 10) => Some(9),
+        (0, 6) => Some(8),
+        (0, 4) => Some(7),
+        (3, 1) => Some(6),
+        (0, 3) => Some(5),
+        (0, 2) => Some(4),
+        (0, 1) => Some(3),
+        (0, 0) => Some(2),
+        (1, 0) => Some(1),
+        _ => None,
+    }
 }
 
 fn map_format_0(sub: &[u8], codepoint: u32) -> Option<GlyphId> {

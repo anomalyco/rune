@@ -1,23 +1,27 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::be::{F2Dot14, GlyphId, Tag, slice_at, tags, u16_at, u32_at};
+use crate::be::{
+    F2Dot14, Fixed, GlyphId, Tag, i16_at, round_f32_to_i32, slice_at, tags, u16_at, u32_at,
+};
 use crate::bitmap::{EmbeddedBitmaps, Sbix, Svg};
 use crate::cff::{Cff, Cff2};
 use crate::cmap::Cmap;
 use crate::color::{Colr, Cpal};
 use crate::error::FontError;
-use crate::glyf::GlyphScratch;
-use crate::gvar::Gvar;
-use crate::hint::{Gasp, has_hinting};
+use crate::glyf::{GlyphScratch, MAX_COMPOSITE_DEPTH};
+use crate::gvar::{Gvar, GvarInput, GvarScratch};
+use crate::hint::{Gasp, div_16dot16, has_hinting, mul_div};
 use crate::hvar::Hvar;
 use crate::kern::{GposKern, Kern};
 use crate::latin::{AsciiCache, LatinKern};
-use crate::metrics::{Head, Hhea, Hmtx, Maxp, Os2, Post, Vhea, Vmtx};
+use crate::metrics::{
+    Head, Hhea, Hmtx, Maxp, Os2, Post, ScaledMetrics, Vhea, Vmtx, scaled_metrics,
+};
 use crate::name::Name;
 use crate::ot::{Gdef, Gpos, Gsub, ShapeBuffer, ShapePlan};
 use crate::outline::{GlyphMetrics, OutlineSink, outline_glyph, outline_glyph_scaled};
-use crate::var::{Avar, Fvar, normalize_coords};
+use crate::var::{Avar, Fvar, has_non_zero_coords, normalize_coords, normalize_coords_into_slice};
 use crate::var_meta::{Mvar, Stat, Vvar};
 
 /// TrueType 1.0 SFNT signature (`0x00010000`).
@@ -272,8 +276,33 @@ impl<'a> FontRef<'a> {
     }
 
     /// Parses the `post` table.
-    pub fn post(&self) -> Result<Post, FontError> {
+    pub fn post(&self) -> Result<Post<'a>, FontError> {
         Post::parse(self.expect_table(tags::POST)?)
+    }
+
+    /// Computes global font metrics scaled for optional `ppem` and normalized variation `coords`.
+    #[inline]
+    pub fn scaled_metrics(&self, ppem: Option<f32>, coords: &[F2Dot14]) -> ScaledMetrics {
+        scaled_metrics(self, ppem, coords)
+    }
+
+    /// Returns the advance width of `gid` using FreeType 16.16 scaling and truncated `HVAR`
+    /// deltas (or `gvar` phantom-point deltas when `HVAR` is absent).
+    #[inline]
+    pub fn advance_width(
+        &self,
+        gid: GlyphId,
+        ppem: Option<f32>,
+        coords: &[F2Dot14],
+    ) -> Option<f32> {
+        scaled_h_metric(self, gid, ppem, coords, true)
+    }
+
+    /// Returns the left side bearing of `gid` using FreeType 16.16 scaling and truncated `HVAR`
+    /// deltas (or `gvar` phantom-point deltas when `HVAR` is absent).
+    #[inline]
+    pub fn lsb(&self, gid: GlyphId, ppem: Option<f32>, coords: &[F2Dot14]) -> Option<f32> {
+        scaled_h_metric(self, gid, ppem, coords, false)
     }
 
     /// Parses the `hmtx` horizontal metrics table using counts from `hhea` and `maxp`.
@@ -509,6 +538,26 @@ impl<'a> FontRef<'a> {
         normalize_coords(&fvar, avar.as_ref(), settings, out)
     }
 
+    /// Converts user-space axis settings into caller-supplied `out` without allocating (applying
+    /// `avar`), zero-filling trailing slots and returning the count written.
+    pub fn normalize_coords_into_slice(
+        &self,
+        settings: &[(Tag, f32)],
+        out: &mut [F2Dot14],
+    ) -> Result<usize, FontError> {
+        out.fill(F2Dot14::ZERO);
+        let Some(fvar) = self.fvar()? else {
+            return Ok(0);
+        };
+        let avar = self.avar()?;
+        Ok(normalize_coords_into_slice(
+            &fvar,
+            avar.as_ref(),
+            settings,
+            out,
+        ))
+    }
+
     /// Emits a glyph outline in font units (y-up) at the given normalized variation coordinates.
     pub fn outline_glyph<S: OutlineSink + ?Sized>(
         &self,
@@ -561,5 +610,150 @@ impl<'a> FontRef<'a> {
     /// Builds a sparse kerning lookup table covering Latin-1 (`0x00..=0xFF`) byte pairs.
     pub fn build_latin_kern(&self) -> Result<LatinKern, FontError> {
         LatinKern::from_font(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FixedScaleFactor(i32);
+
+impl FixedScaleFactor {
+    #[inline]
+    fn new(ppem: Option<f32>, units_per_em: u16) -> Self {
+        match ppem {
+            Some(p) if units_per_em > 0 => {
+                Self(div_16dot16((p * 64.0) as i32, i32::from(units_per_em)))
+            }
+            _ => Self(0x0001_0000 * 64),
+        }
+    }
+
+    #[inline]
+    fn apply(self, value: i32) -> f32 {
+        Fixed(mul_div(self.0, value, 64)).to_f32()
+    }
+}
+
+fn scaled_h_metric(
+    font: &FontRef<'_>,
+    gid: GlyphId,
+    ppem: Option<f32>,
+    coords: &[F2Dot14],
+    is_advance: bool,
+) -> Option<f32> {
+    let hmtx = font.hmtx().ok()?;
+    let mut value = if is_advance {
+        i32::from(hmtx.advance(gid)?)
+    } else {
+        i32::from(hmtx.lsb(gid)?)
+    };
+    if has_non_zero_coords(coords) {
+        let delta = if let Ok(Some(hvar)) = font.hvar() {
+            if is_advance {
+                hvar.advance_delta(gid, coords) as i32
+            } else {
+                hvar.lsb_delta(gid, coords).map_or(0, |d| d as i32)
+            }
+        } else {
+            gvar_phantom_h_deltas(font, gid, coords).map_or(0, |d| d[usize::from(is_advance)])
+        };
+        value = value.wrapping_add(delta);
+    }
+    let upem = font.head().map_or(0, |h| h.units_per_em);
+    Some(FixedScaleFactor::new(ppem, upem).apply(value))
+}
+
+fn gvar_phantom_h_deltas(font: &FontRef<'_>, gid: GlyphId, coords: &[F2Dot14]) -> Option<[i32; 2]> {
+    let gvar = font.gvar().ok()??;
+    let head = font.head().ok()?;
+    let loca = font.table_data(tags::LOCA)?;
+    let glyf = font.table_data(tags::GLYF)?;
+    let (target_gid, point_count) =
+        find_phantom_glyph_and_points(glyf, loca, head.is_long_loca(), gid, 0)?;
+    let input = GvarInput {
+        gid: target_gid,
+        coords,
+        point_count,
+        orig_points: &[],
+        contour_ends: &[],
+    };
+    let mut scratch = GvarScratch::new();
+    if !gvar.compute_deltas(&input, &mut scratch).ok()? {
+        return None;
+    }
+    let pp0 = *scratch.total_dx.get(point_count)?;
+    let pp1 = *scratch.total_dx.get(point_count + 1)?;
+    Some([round_f32_to_i32(pp0), round_f32_to_i32(pp1 - pp0)])
+}
+
+fn find_phantom_glyph_and_points(
+    glyf: &[u8],
+    loca: &[u8],
+    long_loca: bool,
+    gid: GlyphId,
+    depth: usize,
+) -> Option<(GlyphId, usize)> {
+    if depth > MAX_COMPOSITE_DEPTH {
+        return None;
+    }
+    let idx = gid.0 as usize;
+    let next = idx.checked_add(1)?;
+    let (start, end) = if long_loca {
+        (
+            u32_at(loca, idx.checked_mul(4)?)? as usize,
+            u32_at(loca, next.checked_mul(4)?)? as usize,
+        )
+    } else {
+        (
+            u16_at(loca, idx.checked_mul(2)?)? as usize * 2,
+            u16_at(loca, next.checked_mul(2)?)? as usize * 2,
+        )
+    };
+    if end < start || end > glyf.len() {
+        return None;
+    }
+    if start == end {
+        return Some((gid, 0));
+    }
+    let slice = glyf.get(start..end)?;
+    let num_contours = i16_at(slice, 0)?;
+    if num_contours == 0 {
+        return Some((gid, 0));
+    }
+    if num_contours > 0 {
+        let last_off = 10usize.checked_add((num_contours as usize - 1).checked_mul(2)?)?;
+        return Some((gid, u16_at(slice, last_off)? as usize + 1));
+    }
+    let (mut off, mut count, mut inherit) = (10usize, 0usize, None);
+    loop {
+        let flags = u16_at(slice, off)?;
+        let comp_gid = GlyphId(u16_at(slice, off.checked_add(2)?)?);
+        let arg_bytes = if (flags & 0x0001) != 0 { 4 } else { 2 };
+        let xform_bytes = if (flags & 0x0008) != 0 {
+            2
+        } else if (flags & 0x0040) != 0 {
+            4
+        } else if (flags & 0x0080) != 0 {
+            8
+        } else {
+            0
+        };
+        off = off
+            .checked_add(4)?
+            .checked_add(arg_bytes)?
+            .checked_add(xform_bytes)?;
+        if off > slice.len() {
+            return None;
+        }
+        count += 1;
+        if (flags & 0x0200) != 0 {
+            inherit = Some(comp_gid);
+        }
+        if (flags & 0x0020) == 0 {
+            break;
+        }
+    }
+    match inherit {
+        Some(comp) => find_phantom_glyph_and_points(glyf, loca, long_loca, comp, depth + 1),
+        None => Some((gid, count)),
     }
 }
