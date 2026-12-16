@@ -142,9 +142,6 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
         .label(spec.pad_label.clone())
         .preserve_focus_on_press(spec.focus_routed)
         .child(main_grid);
-    if spec.focus_routed {
-        root = root.on_background_press(TxHandler::any(|tx| tx.live_only()));
-    }
 
     if !rows.extra_row.is_empty() {
         let tracks = vec![GridTrack::new(0.0, 1.0); rows.extra_row.len()];
@@ -174,6 +171,9 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
 
     if spec.pad_state == State::Disabled {
         return root.disabled(true);
+    }
+    if spec.focus_routed {
+        root = root.on_background_press(TxHandler::any(|tx| tx.live_only()));
     }
 
     let enabled_keys = collect_enabled_keys(&enabled_grid);

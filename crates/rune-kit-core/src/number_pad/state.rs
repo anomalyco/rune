@@ -68,7 +68,8 @@ pub enum NumberPadPhase {
     Idle,
     /// Waiting until `due` to emit [`PadKey::Clear`].
     HoldingClear { attempt: Attempt, due: f64 },
-    /// [`PadKey::Clear`] already fired during this press; waiting for pointer release.
+    /// [`PadKey::Clear`] already fired (or repeat exhausted the finite clock range) during this
+    /// press; waiting for pointer release.
     Cleared,
     /// Waiting until `due` to emit the first repeated [`PadKey::Backspace`].
     HoldingRepeat { attempt: Attempt, due: f64 },
@@ -178,6 +179,10 @@ impl NumberPadState {
                         Effects::one(NumberPadEffect::WakeAt { attempt, due })
                     }
                     BackspaceHold::Repeat => {
+                        if !config.repeat_interval.is_finite() || config.repeat_interval <= 0.0 {
+                            self.phase = NumberPadPhase::Idle;
+                            return Effects::none();
+                        }
                         let Some(due) = valid_due(now, config.repeat_delay) else {
                             self.phase = NumberPadPhase::Idle;
                             return Effects::none();
@@ -230,10 +235,7 @@ impl NumberPadState {
                     fx.push(NumberPadEffect::Emit(PadKey::Backspace));
                     count += 1;
                     let Some(stepped) = valid_due(next_due, interval) else {
-                        self.phase = NumberPadPhase::Repeating {
-                            attempt: self.seq.next(),
-                            due: f64::INFINITY,
-                        };
+                        self.phase = NumberPadPhase::Cleared;
                         return fx;
                     };
                     next_due = stepped;
@@ -242,7 +244,7 @@ impl NumberPadState {
                     if let Some(resynced) = valid_due(now, interval) {
                         next_due = resynced;
                     } else {
-                        self.phase = NumberPadPhase::Idle;
+                        self.phase = NumberPadPhase::Cleared;
                         return fx;
                     }
                 }
