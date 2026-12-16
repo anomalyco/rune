@@ -3,6 +3,10 @@
 //! [`super::CompactGlyphGpu`].
 
 use super::{CompactGlyphGpu, CompactLcdPipeline};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::draw::compact_glyph::build::{
+    CompactGlyphBuildOutput, take_pipeline_for, take_unfaded_pipeline_for,
+};
 use crate::draw::compact_glyph::pipeline::{
     get_or_build_base, get_or_build_lcd_gray_pipeline, get_or_build_lcd_pipeline,
     get_or_build_lcd_unfaded_pipeline, get_or_build_pipeline, get_or_build_unfaded_pipeline,
@@ -224,6 +228,103 @@ impl CompactGlyphGpu {
         true
     }
 
+    /// Collects the primary and distinct secondary compact gray pipelines (plus optional unfaded
+    /// variants) from a completed background build or `DevicePipelineCache`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
+    pub(in crate::draw::compact_glyph) fn collect_built_pipelines(
+        device: &rune_gpu::Device,
+        uber_key: UberKey,
+        primary: rune_gpu::TextureFormat,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
+        built: &CompactGlyphBuildOutput,
+    ) -> Option<(
+        rune_gpu::RenderPipeline,
+        Option<rune_gpu::RenderPipeline>,
+        Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+        Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+    )> {
+        let primary_pipe = take_pipeline_for(device, uber_key, primary, built)?;
+        let primary_unfaded = take_unfaded_pipeline_for(device, uber_key, primary, built);
+        let mut extra_pipes = Vec::with_capacity(extra.len());
+        let mut extra_unfaded = Vec::with_capacity(extra.len());
+        for &(fmt, _) in extra {
+            if fmt == primary || extra_pipes.iter().any(|(f, _)| *f == fmt) {
+                continue;
+            }
+            let p = take_pipeline_for(device, uber_key, fmt, built)?;
+            extra_pipes.push((fmt, p));
+            if let Some(u) = take_unfaded_pipeline_for(device, uber_key, fmt, built) {
+                extra_unfaded.push((fmt, u));
+            }
+        }
+        Some((primary_pipe, primary_unfaded, extra_pipes, extra_unfaded))
+    }
+
+    /// Whether `primary` and every format in `extra` already have a compact gray pipeline.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(in crate::draw::compact_glyph) fn has_all_gray_formats(
+        &self,
+        primary: rune_gpu::TextureFormat,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
+    ) -> bool {
+        self.pipeline_for(primary).is_some()
+            && extra.iter().all(|&(fmt, _)| self.pipeline_for(fmt).is_some())
+    }
+
+    /// Ensures grayscale LCD fallback pipelines (`fs_glyph_compact_lcd_gray`) exist for `primary`
+    /// (when dual-source LCD cannot draw `primary`) and every secondary format in `extra` while
+    /// `wide_skipped` holds active packed LCD runs.
+    pub(in crate::draw::compact_glyph) fn ensure_lcd_gray_for_active_skipped(
+        &mut self,
+        device: &rune_gpu::Device,
+        uber_key: UberKey,
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        primary: rune_gpu::TextureFormat,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
+    ) -> bool {
+        if self.wide_skipped.is_empty() || !self.plan.has_lcd_runs() {
+            return true;
+        }
+        if !self.can_draw_lcd(primary)
+            && !self.ensure_lcd_gray_fallback(device, uber_key, uber_bgl, primary)
+        {
+            return false;
+        }
+        for &(fmt, _) in extra {
+            if fmt != primary
+                && !self.ensure_lcd_gray_fallback(device, uber_key, uber_bgl, fmt)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Looks up cached grayscale LCD fallback pipelines for `primary` (when `include_primary`) and
+    /// every distinct secondary format in `extra`, returning `None` on any cache miss without
+    /// compiling pipelines or mutating existing state.
+    pub(in crate::draw::compact_glyph) fn try_collect_cached_lcd_gray(
+        device: &rune_gpu::Device,
+        uber_key: UberKey,
+        primary: rune_gpu::TextureFormat,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
+        include_primary: bool,
+    ) -> Option<Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>> {
+        let mut out = Vec::with_capacity(usize::from(include_primary) + extra.len());
+        if include_primary {
+            out.push((primary, try_get_cached_lcd_gray_pipeline(device, uber_key, primary)?));
+        }
+        for &(fmt, _) in extra {
+            if fmt == primary || out.iter().any(|(f, _)| *f == fmt) {
+                continue;
+            }
+            out.push((fmt, try_get_cached_lcd_gray_pipeline(device, uber_key, fmt)?));
+        }
+        Some(out)
+    }
+
     /// Ensures a cached compact pipeline exists for `format`.
     pub fn ensure_extra_format(
         &mut self,
@@ -379,6 +480,6 @@ impl CompactGlyphGpu {
         self.lcd_pipeline = lcd_pipeline;
         self.lcd_unfaded_pipeline = lcd_unfaded;
         self.lcd_gray_pipelines.clear();
-        true
+        self.ensure_lcd_gray_for_active_skipped(device, uber_key, uber_bgl, primary, extra)
     }
 }
