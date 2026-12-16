@@ -236,10 +236,15 @@ impl RuntimeCore {
         let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
         let n = &self.tree.nodes[i];
         if let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) {
-            let k = self.edit.link_focus()?;
-            let link = spec.cold.links.get(k)?;
-            return (!self.link_boxes_for(i, k, self.drawn_box(i)).is_empty())
-                .then_some(link.id.as_str());
+            if let Some(k) = self.edit.link_focus()
+                && let Some(link) = spec.cold.links.get(k)
+                && !self.link_boxes_for(i, k, self.drawn_box(i)).is_empty()
+            {
+                return Some(link.id.as_str());
+            }
+            if n.input.is_none() {
+                return None;
+            }
         }
         n.key.as_deref()
     }
