@@ -1,6 +1,8 @@
 //! Host responder editing actions (`copy:`, `cut:`, `paste:`, `selectAll:`, `undo:`, `redo:`)
 //! run against the focused field or selection.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 
 /// Standard host responder editing action (for example UIKit `copy:`, `cut:`, `paste:`,

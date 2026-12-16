@@ -12,6 +12,7 @@
 //! in a cell, taken in order before the preedit it belongs to.
 
 #![allow(unsafe_code)]
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;

@@ -1,6 +1,8 @@
 //! One element as an AccessKit node: its role, name, value, states, actions and bounds, and
 //! the fingerprint of everything those read, which tells an update whether to build it again.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 

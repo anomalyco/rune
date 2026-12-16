@@ -1,4 +1,7 @@
 //! Keyboard, IME, focused-field editing and clipboard paste routing.
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 mod focused;
 mod scroll;

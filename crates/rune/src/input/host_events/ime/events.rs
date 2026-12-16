@@ -1,5 +1,7 @@
 //! Host-neutral and winit `Ime` event translation into `RuntimeCore`.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use std::ops::Range;
 
 use winit::event::Ime as WIme;

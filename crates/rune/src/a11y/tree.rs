@@ -9,6 +9,8 @@
 //! pixels. A scroll viewport carries its offset as its own transform, so scrolling changes one
 //! node, not every row under it.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
+
 use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use rune_motion::NodeId;
 

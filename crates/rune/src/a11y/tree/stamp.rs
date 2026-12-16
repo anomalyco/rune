@@ -1,6 +1,8 @@
 //! Cheap `O(1)` / watched-node stamp hashing used by `tree::update_core` and `tree::urgent` to
 //! short-circuit unchanged accessibility turns with zero heap allocations.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use std::ops::Range;
 
 use super::super::text;

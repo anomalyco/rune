@@ -27,6 +27,7 @@ pub mod growth;
 pub mod handoff;
 pub mod headless;
 pub mod hour_cycle;
+pub mod keys;
 #[doc(hidden)]
 pub mod languages;
 pub mod latest;
@@ -77,6 +78,8 @@ pub mod vector;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod win_reg;
+#[doc(hidden)]
+pub mod wipe;
 
 pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
@@ -99,6 +102,9 @@ pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
 pub use hour_cycle::HourCycle;
+pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
+#[doc(hidden)]
+pub use keys::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};
 pub use latest::Latest;
 pub use lazy::{LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
@@ -144,6 +150,8 @@ pub use tracked::tracked_reads;
 pub use tracked::shrink_tracked_slab;
 pub use tracked::tracked_slab_bytes;
 pub use vector::{Affine2, DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MorphPath, ResolvedPaint, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, is_dotlottie_bytes};
+#[doc(hidden)]
+pub use wipe::{Wiped, wipe};
 
 /// Wakes the shell from another thread (new data arrived); a no-op headless.
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;

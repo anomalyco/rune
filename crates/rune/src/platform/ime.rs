@@ -5,6 +5,8 @@
 //! And what winit's input method handling leaves out: clauses and reconversion (`windows`,
 //! `macos`).
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]

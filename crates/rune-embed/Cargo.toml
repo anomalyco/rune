@@ -14,7 +14,7 @@ json = ["dep:rune-json"]
 wasm = ["json", "dep:js-sys", "dep:wasm-bindgen"]
 
 [dependencies]
-rune = { workspace = true }
+rune = { workspace = true, features = ["text-edit"] }
 rune-core = { workspace = true }
 rune-json = { workspace = true, optional = true }
 

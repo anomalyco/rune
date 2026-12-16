@@ -1,6 +1,8 @@
 //! Heap accounting (`A11Y_GAUGE`), `Vec` hysteresis helpers, inherited walk
 //! context hashing, and per-node focus/geometry fingerprint helpers for [`super`].
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use std::hash::{Hash, Hasher};
 
 use rune_a11y::Role;

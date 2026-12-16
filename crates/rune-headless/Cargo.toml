@@ -12,7 +12,7 @@ node-graph = []
 serde = ["dep:serde"]
 
 [dependencies]
-rune = { workspace = true }
+rune = { workspace = true, features = ["text-edit"] }
 serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]

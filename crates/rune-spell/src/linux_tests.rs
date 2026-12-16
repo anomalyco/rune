@@ -346,12 +346,16 @@ fn manifest_gates_spellbook_behind_hunspell_feature() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     assert!(
-        rune_manifest.contains("hunspell = [\"rune-spell/hunspell\"]"),
-        "rune must forward hunspell feature to rune-spell/hunspell"
+        rune_manifest.contains("spellcheck = [\"dep:rune-spell\"]"),
+        "rune must define spellcheck feature enabling dep:rune-spell"
     );
     assert!(
-        rune_manifest.contains("rune-spell = { workspace = true, default-features = false }"),
-        "rune must disable rune-spell default features so --no-default-features omits spellbook on Linux and wasm32"
+        rune_manifest.contains("hunspell = [\"spellcheck\", \"rune-spell?/hunspell\"]"),
+        "rune must forward hunspell feature to spellcheck and weak rune-spell?/hunspell"
+    );
+    assert!(
+        rune_manifest.contains("rune-spell = { workspace = true, default-features = false, optional = true }"),
+        "rune must keep rune-spell optional with default-features = false so --no-default-features omits rune-spell and spellbook"
     );
     assert!(
         !rune_manifest.contains("rune-spell = { workspace = true, features = [\"hunspell\"] }"),

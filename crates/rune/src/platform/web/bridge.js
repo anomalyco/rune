@@ -17,7 +17,7 @@ const GESTURE_PHASE_ENDED = 2;
 const GESTURE_INACTIVITY_MS = 1500;
 // Zero-extends signed 32-bit DOM PointerEvent.pointerId (matching Rust `raw as u32 as u64`).
 const normalizePointerId = (rawId) => (typeof rawId === 'number' && Number.isFinite(rawId) ? (rawId >>> 0) : Number.NaN);
-// Matches `KeyPlatform::from_browser_platform` (`crates/rune-edit/src/keys.rs`): prefers
+// Matches `KeyPlatform::from_browser_platform` (`crates/rune-core/src/keys.rs`): prefers
 // `navigator.userAgentData.platform` (skipping empty or case-insensitive "unknown"), falling back
 // to `navigator.platform`.
 export function isMac(nav = globalThis.navigator) {

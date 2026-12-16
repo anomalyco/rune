@@ -1,6 +1,9 @@
 //! Input method events for an editor the app draws itself (`App::on_ime` while an
 //! `El::ime_cursor` caret has the input method and no text field has focus), and
 //! per-target soft-keyboard session routing (`KeyboardTarget`, `KeyboardEdit`).
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 
 /// One logical soft-keyboard editing target for one uninterrupted input session.

@@ -8,7 +8,7 @@ license.workspace = true
 procwatch = { workspace = true }
 # Lean desktop feature set: native Metal on macOS (without wgpu/naga/media/codecs),
 # DX12 on Windows, and Vulkan + Wayland/X11 on Linux.
-rune = { workspace = true, default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+rune = { workspace = true, default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "text-edit", "wayland-csd-frame", "wayland-csd-title", "x11"] }
 
 [lints]
 workspace = true

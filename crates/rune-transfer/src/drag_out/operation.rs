@@ -28,7 +28,7 @@ impl DragOperation {
 /// Set of [`DragOperation`]s a drag source allows (or a drop target accepts).
 ///
 /// ```
-/// # use rune_edit::Mods;
+/// # use rune_core::Mods;
 /// # use rune_transfer::{DragOperation, DragOperations};
 /// let allowed = DragOperations::COPY | DragOperations::MOVE;
 /// assert!(allowed.contains(DragOperation::Move));
@@ -62,7 +62,7 @@ impl DragOperations {
     /// `Ctrl+Shift` or `Alt` prefers [`DragOperation::Link`], `Shift` prefers
     /// [`DragOperation::Move`], `Ctrl` prefers [`DragOperation::Copy`], and no modifier falls
     /// back to `Copy`, then `Move`, then `Link`. Returns `None` when `self` is empty.
-    pub fn resolve(self, mods: rune_edit::Mods) -> Option<DragOperation> {
+    pub fn resolve(self, mods: rune_core::Mods) -> Option<DragOperation> {
         if self.is_empty() { return None; }
         if (mods.alt || (mods.ctrl && mods.shift)) && self.contains(DragOperation::Link) {
             return Some(DragOperation::Link);

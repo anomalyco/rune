@@ -1,6 +1,8 @@
 //! Text field placeholder, selection, caret placement, IME composition, spellcheck and
 //! read-only selectable text marks/selection.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 
 impl RuntimeCore {

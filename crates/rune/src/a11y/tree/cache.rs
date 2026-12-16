@@ -3,6 +3,8 @@
 //! announcements while reusing scratch `Vec` buffers and maintaining bit-exact parity with a fresh
 //! full-tree [`super::walk::walk`].
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
+
 use rune_a11y::NodeId as AkId;
 use rune_motion::NodeId;
 
