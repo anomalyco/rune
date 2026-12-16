@@ -391,7 +391,7 @@ impl PlatformNode {
     }
 
     fn is_root(&self, tree: &A11yTree) -> bool {
-        self.node_id.is_some_and(|id| id == tree.root_id())
+        self.node_id.is_none_or(|id| id == tree.root_id())
     }
 }
 

@@ -763,3 +763,227 @@ fn uia_culture_returns_empty_on_explicit_reset_under_ancestor() {
         assert_eq!(attr_v.vt(), VT_EMPTY);
     }
 }
+
+fn full_tree(root: NodeId, focus: NodeId, nodes: Vec<(NodeId, Node)>) -> A11yTree {
+    A11yTree::new(
+        TreeUpdate { nodes, tree: Some(TreeInfo::new(root)), tree_id: TreeId::ROOT, focus, kind: UpdateKind::Full },
+        false,
+    )
+}
+
+#[test]
+fn placeholder_root_preserves_fragment_root_identity_and_never_leaks_placeholder_node_id() {
+    use core::sync::atomic::Ordering;
+    use super::com::{IRawElementProviderFragment, IRawElementProviderFragmentRoot};
+
+    let tree = full_tree(NodeId(0), NodeId(0), vec![(NodeId(0), Node::new(Role::Window))]);
+    let ctx = Context::new(WindowHandle(ptr::null_mut()), tree, Arc::new(DummyActionHandler), true);
+    let simple = ctx.get_or_create_placeholder_root().unwrap().to_simple();
+    let frag: ComPtr<IRawElementProviderFragment> = simple.cast().unwrap();
+    let expected: ComPtr<IRawElementProviderFragmentRoot> = simple.cast().unwrap();
+    assert_eq!(ctx.platform_node_count(), 0);
+    // SAFETY: in-process COM provider calls and `UiaHostProviderFromHwnd` probe in unit test.
+    unsafe {
+        let mut raw = ptr::null_mut();
+        assert_eq!((frag.vtbl().FragmentRoot)(frag.as_raw(), &mut raw), HResult::S_OK);
+        assert_eq!(ComPtr::<IRawElementProviderFragmentRoot>::from_raw(raw).unwrap().as_raw(), expected.as_raw());
+        assert_eq!(ctx.platform_node_count(), 0);
+        let (mut host, mut direct) = (ptr::null_mut(), ptr::null_mut());
+        let host_hr = (simple.vtbl().HostRawElementProvider)(simple.as_raw(), &mut host);
+        let direct_hr = HResult(UiaHostProviderFromHwnd(ptr::null_mut(), &mut direct));
+        drop((ComPtr::<IUnknown>::from_raw(host), ComPtr::<IUnknown>::from_raw(direct)));
+        assert_eq!(host_hr, direct_hr);
+        assert!(host_hr.is_err());
+
+        let mut active_root = Node::new(Role::Window);
+        active_root.set_children(vec![NodeId(7)]);
+        *ctx.write_tree() = full_tree(NodeId(42), NodeId(42), vec![(NodeId(42), active_root), (NodeId(7), Node::new(Role::Label))]);
+        ctx.is_placeholder.store(false, Ordering::SeqCst);
+        raw = ptr::null_mut();
+        assert_eq!((frag.vtbl().FragmentRoot)(frag.as_raw(), &mut raw), HResult::S_OK);
+        assert_eq!(ComPtr::<IRawElementProviderFragmentRoot>::from_raw(raw).unwrap().as_raw(), expected.as_raw());
+        assert_eq!(ctx.platform_node_count(), 0);
+        let child = ctx.get_or_create_platform_node(NodeId(7)).unwrap().into_simple();
+        let mut child_host = ptr::dangling_mut::<u8>().cast::<c_void>();
+        assert_eq!((child.vtbl().HostRawElementProvider)(child.as_raw(), &mut child_host), HResult::S_OK);
+        assert!(child_host.is_null());
+    }
+}
+
+#[test]
+fn queued_events_raise_survives_error_hresults_and_flushes_remaining_batch() {
+    use core::sync::atomic::Ordering;
+    use super::{adapter::QueuedEvents, util::QueuedEvent};
+
+    const RPC_E_DISCONNECTED: HResult = HResult(0x8001_0108_u32 as i32);
+    static FAIL_CALLS: AtomicU32 = AtomicU32::new(0);
+    static UNIMPL_CALLS: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "system" fn mock_fail(_: *mut c_void, _: NotificationKind, _: NotificationProcessing, _: *mut c_void, _: *mut c_void) -> HResult {
+        FAIL_CALLS.fetch_add(1, Ordering::SeqCst); HResult::E_FAIL
+    }
+    unsafe extern "system" fn mock_unimpl(_: *mut c_void, _: NotificationKind, _: NotificationProcessing, _: *mut c_void, _: *mut c_void) -> HResult {
+        UNIMPL_CALLS.fetch_add(1, Ordering::SeqCst); HResult::E_NOTIMPL
+    }
+    let ctx = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
+    let el = ctx.get_or_create_platform_node(NodeId(0)).unwrap().into_simple();
+    FAIL_CALLS.store(0, Ordering::SeqCst);
+    UNIMPL_CALLS.store(0, Ordering::SeqCst);
+    let simple = |event_id| QueuedEvent::Simple { element: el.clone(), event_id };
+    let notif = |msg| QueuedEvent::Notification {
+        element: el.clone(), kind: NotificationKind_Other, processing: NotificationProcessing_All,
+        display_string: BStr::new(msg).unwrap(), activity_id: BStr::new("act").unwrap(),
+    };
+    let prop = |property_id| QueuedEvent::PropertyChanged {
+        element: el.clone(), property_id, old_value: ComVariant::from_i32(0), new_value: ComVariant::from_i32(1),
+    };
+    let (mut events, mut props, mut fb) = (Vec::new(), Vec::new(), Vec::new());
+    QueuedEvents::from_events(vec![
+        simple(UIA_AutomationFocusChangedEventId), prop(UIA_NamePropertyId), notif("hi"),
+        simple(UIA_LiveRegionChangedEventId), prop(UIA_IsEnabledPropertyId),
+    ]).raise_with(
+        |_, id| { events.push(id); if events.len() == 1 { RPC_E_DISCONNECTED } else { HResult::S_OK } },
+        |_, id, _, _| { props.push(id); if props.len() == 1 { HResult::E_FAIL } else { HResult::S_OK } },
+        Some(mock_fail),
+    );
+    assert_eq!(events, vec![UIA_AutomationFocusChangedEventId, UIA_LiveRegionChangedEventId]);
+    assert_eq!(props, vec![UIA_NamePropertyId, UIA_IsEnabledPropertyId]);
+    assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 1);
+
+    QueuedEvents::from_events(vec![notif("fb"), simple(UIA_AutomationFocusChangedEventId)])
+        .raise_with(|_, id| { fb.push(id); HResult::E_FAIL }, |_, _, _, _| HResult::S_OK, Some(mock_unimpl));
+    assert_eq!(UNIMPL_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(fb, vec![UIA_LiveRegionChangedEventId, UIA_AutomationFocusChangedEventId]);
+}
+
+#[test]
+fn range_get_text_validates_max_length_and_preserves_surrogate_pairs_on_runs_and_long() {
+    use super::util::truncate_wide_no_split_surrogate;
+
+    let sample = "a\u{1F600}b"; // UTF-16: ['a', 0xD83D, 0xDE00, 'b']
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2)]);
+    let mut long_f = Node::new(Role::MultilineTextInput);
+    long_f.set_value(sample);
+    let z = WeakPosition { node: NodeId(1), character_index: 0 };
+    long_f.set_text_selection(TextSelection { anchor: z, focus: z });
+    let mut runs_f = Node::new(Role::TextInput);
+    runs_f.set_children(vec![NodeId(10)]);
+    let mut run = Node::new(Role::TextRun);
+    run.set_value(sample);
+    run.set_character_lengths(vec![1, 4, 1]);
+    let ctx = make_context(vec![(NodeId(0), root), (NodeId(1), long_f), (NodeId(2), runs_f), (NodeId(10), run)]);
+    let long_r = PlatformRange::new_long(&Arc::downgrade(&ctx), NodeId(1), 0, sample.len()).into_com();
+    let tp: ComPtr<ITextProvider> = ctx.get_or_create_platform_node(NodeId(2)).unwrap().into_simple().cast().unwrap();
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        let runs_r = test_client::document_range(&tp).unwrap();
+        for r in [&long_r, &runs_r] {
+            for bad in [-2, i32::MIN] { assert_eq!(test_client::range_get_text(r, bad).err(), Some(HResult::E_INVALIDARG)); }
+            assert_eq!(test_client::range_get_text(r, -1).unwrap().to_string_lossy(), sample);
+            assert!(test_client::range_get_text(r, 0).unwrap().is_empty());
+            for (n, want) in [(1, "a"), (2, "a"), (3, "a\u{1F600}"), (4, sample), (99, sample)] {
+                assert_eq!(test_client::range_get_text(r, n).unwrap().to_string_lossy(), want);
+            }
+        }
+    }
+    assert!(truncate_wide_no_split_surrogate(&[0xD83D, 0xDE00], 1).is_empty());
+    assert_eq!(truncate_wide_no_split_surrogate(&[0xD83D], 1), &[0xD83D]);
+}
+
+#[test]
+fn long_range_select_clamps_stale_utf8_offsets_and_caret_window_out_ptrs_zero_on_error() {
+    use core::sync::atomic::Ordering;
+    use std::sync::Mutex;
+    use super::com::{ITextProvider2, IWindowProvider};
+    use super::util::{element_not_available, element_not_enabled, not_supported};
+    use crate::{Action, ActionData};
+
+    struct Record(Arc<Mutex<Vec<ActionRequest>>>);
+    impl ActionHandlerNoMut for Record { fn do_action(&self, r: ActionRequest) { self.0.lock().unwrap().push(r); } }
+    let mk_long = |id: NodeId, val: &str, dis: bool| {
+        let mut f = Node::new(Role::MultilineTextInput);
+        if dis { f.set_disabled(); }
+        f.set_value(val);
+        let z = WeakPosition { node: id, character_index: 0 };
+        f.set_text_selection(TextSelection { anchor: z, focus: z });
+        f
+    };
+    let mk_run = |child: NodeId, dis: bool| {
+        let mut f = Node::new(Role::TextInput);
+        if dis { f.set_disabled(); }
+        f.set_children(vec![child]);
+        let mut r = Node::new(Role::TextRun);
+        r.set_value("hi"); r.set_character_lengths(vec![1, 1]);
+        (f, r)
+    };
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+    let ((runs_dis, r_dis), (runs_ok, r_ok)) = (mk_run(NodeId(30), true), mk_run(NodeId(50), false));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let tree = full_tree(NodeId(0), NodeId(1), vec![
+        (NodeId(0), root), (NodeId(1), mk_long(NodeId(1), "a\u{00E9}", false)),
+        (NodeId(2), mk_long(NodeId(2), "hi", true)), (NodeId(3), runs_dis), (NodeId(30), r_dis),
+        (NodeId(4), Node::new(Role::Label)), (NodeId(5), runs_ok), (NodeId(50), r_ok),
+    ]);
+    let ctx = Context::new(WindowHandle(ptr::null_mut()), tree, Arc::new(Record(Arc::clone(&log))), false);
+    let weak = Arc::downgrade(&ctx);
+    let doc_of = |id| -> ComPtr<ITextRangeProvider> {
+        let tp: ComPtr<ITextProvider> = ctx.get_or_create_platform_node(id).unwrap().into_simple().cast().unwrap();
+        // SAFETY: `tp` is a live in-process `ITextProvider` backed by `ctx`.
+        unsafe { test_client::document_range(&tp).unwrap() }
+    };
+    let (stale, inv) = (PlatformRange::new_long(&weak, NodeId(1), 2, 99).into_com(), PlatformRange::new_long(&weak, NodeId(1), 99, 2).into_com());
+    let (non_long, dis_long) = (PlatformRange::new_long(&weak, NodeId(4), 0, 1).into_com(), PlatformRange::new_long(&weak, NodeId(2), 0, 1).into_com());
+    let (dis_runs, ok_runs) = (doc_of(NodeId(3)), doc_of(NodeId(5)));
+    let lbl = ctx.get_or_create_platform_node(NodeId(4)).unwrap().into_simple();
+    let (tp2, win): (ComPtr<ITextProvider2>, ComPtr<IWindowProvider>) = (lbl.cast().unwrap(), lbl.cast().unwrap());
+    let sel = |a, b| Some(ActionData::SetTextSelection(TextSelection {
+        anchor: WeakPosition { node: NodeId(1), character_index: a },
+        focus: WeakPosition { node: NodeId(1), character_index: b },
+    }));
+    // SAFETY: in-process COM provider calls exercising selection guards and `[out]` pointer zeroing.
+    unsafe {
+        assert_eq!((stale.vtbl().Select)(stale.as_raw()), HResult::S_OK);
+        let req = log.lock().unwrap().pop().unwrap();
+        assert_eq!((req.action, req.data), (Action::SetTextSelection, sel(1, 3)));
+        assert_eq!((inv.vtbl().Select)(inv.as_raw()), HResult::S_OK);
+        assert_eq!(log.lock().unwrap().pop().unwrap().data, sel(3, 3));
+        assert_eq!((non_long.vtbl().Select)(non_long.as_raw()), element_not_available());
+        assert_eq!((dis_long.vtbl().Select)(dis_long.as_raw()), element_not_enabled());
+        assert_eq!((dis_runs.vtbl().Select)(dis_runs.as_raw()), element_not_enabled());
+        ctx.is_placeholder.store(true, Ordering::SeqCst);
+        assert_eq!((stale.vtbl().Select)(stale.as_raw()), element_not_enabled());
+        assert_eq!((ok_runs.vtbl().Select)(ok_runs.as_raw()), element_not_enabled());
+        assert!(log.lock().unwrap().is_empty());
+        ctx.is_placeholder.store(false, Ordering::SeqCst);
+
+        let sentinel = ptr::dangling_mut::<u8>().cast::<c_void>();
+        let (mut active, mut out): (BOOL, *mut c_void) = (7, sentinel);
+        assert!((tp2.vtbl().GetCaretRange)(tp2.as_raw(), &mut active, &mut out).is_err());
+        assert_eq!((active, out.is_null()), (0, true));
+        out = sentinel;
+        let hr = (tp2.vtbl().GetCaretRange)(tp2.as_raw(), ptr::null_mut(), &mut out);
+        assert_eq!((hr, out.is_null()), (HResult::E_POINTER, true));
+        active = 7;
+        let hr = (tp2.vtbl().GetCaretRange)(tp2.as_raw(), &mut active, ptr::null_mut());
+        assert_eq!((hr, active), (HResult::E_POINTER, 0));
+        (active, out) = (7, sentinel);
+        let hr = (tp2.vtbl().GetCaretRange)(ptr::null_mut(), &mut active, &mut out);
+        assert_eq!((hr, active, out.is_null()), (HResult::E_POINTER, 0, true));
+
+        let fns: [unsafe extern "system" fn(*mut c_void, *mut i32) -> HResult; 4] =
+            [win.vtbl().CanMaximize, win.vtbl().CanMinimize, win.vtbl().WindowVisualState, win.vtbl().IsTopmost];
+        for f in fns {
+            let mut v = 77i32;
+            let hr = f(win.as_raw(), &mut v); assert_eq!((hr, v), (not_supported(), 0));
+            v = 77;
+            let hr = f(ptr::null_mut(), &mut v); assert_eq!((hr, v), (HResult::E_POINTER, 0));
+            assert_eq!(f(win.as_raw(), ptr::null_mut()), HResult::E_POINTER);
+        }
+        let mut idle: BOOL = 77;
+        let hr = (win.vtbl().WaitForInputIdle)(win.as_raw(), 10, &mut idle); assert_eq!((hr, idle), (not_supported(), 0));
+        idle = 77;
+        let hr = (win.vtbl().WaitForInputIdle)(ptr::null_mut(), 10, &mut idle); assert_eq!((hr, idle), (HResult::E_POINTER, 0));
+        assert_eq!((win.vtbl().WaitForInputIdle)(win.as_raw(), 10, ptr::null_mut()), HResult::E_POINTER);
+    }
+}

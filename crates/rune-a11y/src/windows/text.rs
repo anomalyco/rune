@@ -6,7 +6,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 use rune_core::com::{
@@ -37,9 +37,10 @@ use super::text_move::{
     upgrade_range, upgrade_range_node, weak_comparable_position_from_endpoint,
 };
 use super::util::{
-    AnnotationTypes, StringBuffer, Variant, WideString, element_not_available, invalid_arg, locale_lcid_variant, range_culture_variant,
-    invalid_operation, reserved_not_supported_value, safe_array_from_com_slice,
-    safe_array_from_f64_slice,
+    AnnotationTypes, StringBuffer, Variant, WideString, bstr_from_str_max_utf16,
+    element_not_available, element_not_enabled, invalid_arg, invalid_operation,
+    locale_lcid_variant, range_culture_variant, reserved_not_supported_value,
+    safe_array_from_com_slice, safe_array_from_f64_slice,
 };
 
 pub(crate) struct PlatformRange {
@@ -217,9 +218,14 @@ impl PlatformRange {
     ) -> ComResult<()> {
         uia_catch(|| {
             let context = self.upgrade_context()?;
+            if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
             let (id, start, end) = self.long_endpoints().ok_or_else(invalid_arg)?;
             let node = tree.node_by_id(id).ok_or_else(element_not_available)?;
+            if node.is_disabled() { return Err(element_not_enabled()); }
+            let (text, _) = long_text(&node).ok_or_else(element_not_available)?;
+            let start = text.clamp(start);
+            let end = text.clamp(end).max(start);
             let (target_node, target_tree) = node.locate();
             let data = data(node, start, end);
             drop(tree);
@@ -293,8 +299,10 @@ impl PlatformRange {
     {
         uia_catch(|| {
             let context = self.upgrade_context()?;
+            if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
             let range = self.upgrade_for_read(&tree)?;
+            if range.node().is_disabled() { return Err(element_not_enabled()); }
             let request = f(range, &tree);
             drop(tree);
             context.do_action(request);
@@ -479,21 +487,17 @@ impl PlatformRange {
     }
 
     fn get_text(&self, max_length: i32) -> ComResult<BStr> {
+        if max_length < -1 { return Err(invalid_arg()); }
         if self.is_long() {
             return self.long_read(|text, _, _, start, end| {
-                let s = text.slice(start, end);
-                let s = match usize::try_from(max_length) {
-                    Ok(n) => s.char_indices().nth(n).map_or(s, |(k, _)| &s[..k]),
-                    Err(_) => s,
-                };
-                BStr::new(s)
+                bstr_from_str_max_utf16(text.slice(start, end), max_length)
             });
         }
         self.read(|range| {
             let mut buffer = StringBuffer::acquire();
             let mut result = WideString::new(&mut buffer);
             range.write_text(&mut result).unwrap();
-            result.to_bstr()
+            result.to_bstr_max(max_length)
         })
     }
 
