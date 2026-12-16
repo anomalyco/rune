@@ -31,6 +31,7 @@ use super::{WgslError, WgslStage};
 #[derive(Clone, Debug, Default)]
 pub struct HlslOptions {
     /// Explicit `(group, binding) -> (space, register)` overrides matching `RootSignatureBindings`.
+    /// For sampler groups in `sampler_index_buffers`, `register` is the `_SamplerIdx_<group>` ordinal.
     pub resource_map: BTreeMap<(u32, u32), (u32, u32)>,
     /// Optional `group -> (space, register)` for DX12 dynamic sampler index SRVs.
     pub sampler_index_buffers: BTreeMap<u32, (u32, u32)>,

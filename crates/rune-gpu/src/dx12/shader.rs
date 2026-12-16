@@ -63,7 +63,8 @@ impl std::error::Error for ShaderError {}
 /// runtime WGSL->HLSL->DXBC compiler hooks.
 #[derive(Clone, Debug, Default)]
 pub struct RootSignatureBindings {
-    /// `(group, binding) -> (register_space, base_register)` for static views and buffers.
+    /// `(group, binding) -> (register_space, base_register)` for static views and buffers, plus
+    /// `(0, ordinal)` for samplers in caller-declared `Dx12BindGroupLayout` order.
     pub resource_map: Vec<((u32, u32), (u32, u32))>,
     /// `group -> (register_space, base_register)` for per-group sampler index SRVs.
     pub sampler_index_buffers: Vec<(u32, (u32, u32))>,
