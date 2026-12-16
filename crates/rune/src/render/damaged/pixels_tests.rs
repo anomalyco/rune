@@ -36,6 +36,7 @@ fn pixel_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 #[test]
 fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let size = (96u32, 64u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
@@ -100,6 +101,7 @@ fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
 #[test]
 fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_disjoint() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let size = (240u32, 120u32);
     let clear = [0.05, 0.05, 0.05, 1.0];
     let near_px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));

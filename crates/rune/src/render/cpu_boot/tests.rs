@@ -68,6 +68,7 @@ fn many_backdrop_blurs_match_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let bins = Bins::of(&scene);
     assert_eq!(bins.blurs.len(), count, "CPU boot must blur every backdrop blur record");
@@ -107,6 +108,7 @@ fn translucent_backdrop_blur_matches_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints translucent backdrop blur");
@@ -185,6 +187,7 @@ fn scissor_clipped_layer_flattens_and_matches_gpu() {
         Instance::end_layer(),
     ];
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints flat scissor layers");
@@ -252,6 +255,7 @@ fn plus_lighter_overlapping_opaque_rects_match_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints PlusLighter layers");

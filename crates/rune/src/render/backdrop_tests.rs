@@ -778,6 +778,7 @@ fn visible_idle_give_back_releases_backdrop_and_pyramid_textures_and_tracks_6mip
 #[test]
 fn fully_occluded_root_backdrop_blur_skips_allocation_and_recreates_when_uncovered() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
