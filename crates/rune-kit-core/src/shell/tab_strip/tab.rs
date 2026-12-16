@@ -64,6 +64,9 @@ pub(super) struct Place {
     /// Whether something stands before it and after it in the list, a tab or a break: a
     /// vertical row reaches half the gap toward each.
     pub reach: [bool; 2],
+    /// Built inside a scroll-virtualized band (`count > BAND_PAST`): mounts its subtree whole
+    /// and retires immediately without a presence transition so scrolling avoids offscreen layers.
+    pub virtual_band: bool,
 }
 
 /// The hover group a tab shares with the separator after it (`Place::separator` of the next).
@@ -231,8 +234,12 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // Tabs step aside for a drag on the reorder spring; everything else (a drop, a tab opening,
         // closing or moving because another view reordered them) reflows.
         .motion(if reordering { st.spring } else { rune_motion::motion::REFLOW })
-        .offset(shift[0], shift[1])
-        .transition(Transition::scale(0.95).springs(SpringPair::new(rune_motion::motion::SNAP, rune_motion::motion::SNAP_EXIT)).hold_layout());
+        .offset(shift[0], shift[1]);
+    slot = if at.virtual_band {
+        slot.mount_whole().transition(Transition::none())
+    } else {
+        slot.transition(Transition::scale(0.95).springs(SpringPair::new(rune_motion::motion::SNAP, rune_motion::motion::SNAP_EXIT)).hold_layout())
+    };
     slot = match at.width {
         Some(w) if washes => slot.w(w).h(h).radius(st.tab_radius).hover(c.hover),
         Some(w) => slot.w(w).h(h),

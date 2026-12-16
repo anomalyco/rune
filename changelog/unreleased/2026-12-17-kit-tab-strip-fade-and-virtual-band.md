@@ -1,0 +1,1 @@
+- `TabStrip`: band-virtualized tabs (`count > BAND_PAST`) now mount their subtrees whole (`El::mount_whole`) and retire with `Transition::none()` (alongside `Transition::none()` on unbuilt band spacers), avoiding offscreen `Kind::Layer` entrance/exit passes while scrolling large strips; non-virtualized strips keep their existing scale transition.
