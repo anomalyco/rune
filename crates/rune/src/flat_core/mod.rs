@@ -181,6 +181,7 @@ mod native {
     enum Effect {
         CreateWindow(&'static str, (f32, f32), Option<(f32, f32)>),
         InitGpu(Arc<Window>, u32, u32),
+        HandleWindowEvent(WindowEvent, Option<[u32; 2]>),
         ResizeGpu(u32, u32),
         Redraw,
         RequestRedraw,
@@ -236,12 +237,11 @@ mod native {
                     Effects::none()
                 }
             },
-            State::Ready(mut app) => match event {
+            State::Ready(app) => match event {
                 Event::Window(WindowEvent::CloseRequested, _) => Effects::one(Effect::Exit),
                 Event::Window(ev, scale_inner_size) => {
-                    let effects = app.handle_event(ev, scale_inner_size);
                     *state = State::Ready(app);
-                    effects
+                    Effects::one(Effect::HandleWindowEvent(ev, scale_inner_size))
                 }
                 _ => {
                     *state = State::Ready(app);
@@ -258,43 +258,62 @@ mod native {
 
     impl FlatApp {
         fn dispatch(&mut self, event_loop: &ActiveEventLoop, initial: Event) {
-            let mut queue = Effects::one(initial);
-            while !queue.is_empty() {
-                let batch = mem::take(&mut queue);
-                for ev in batch {
-                    for eff in step(&mut self.state, ev) {
-                        match eff {
-                            Effect::CreateWindow(title, size, min_size) => {
-                                queue.push(create_window(event_loop, title, size, min_size));
-                            }
-                            Effect::InitGpu(window, w, h) => {
-                                let next = match FlatGpu::new(window, w, h, ATLAS_INIT_ROWS) {
-                                    Ok(gpu) => Event::GpuReady(Box::new(gpu)),
-                                    Err(_) => Event::InitFailed,
-                                };
-                                queue.push(next);
-                            }
-                            Effect::ResizeGpu(w, h) => {
-                                if let State::Ready(app) = &mut self.state {
-                                    app.gpu.resize(w, h);
-                                }
-                            }
-                            Effect::Redraw => {
-                                if let State::Ready(app) = &mut self.state
-                                    && app.redraw()
-                                {
-                                    app.window.request_redraw();
-                                }
-                            }
-                            Effect::RequestRedraw => {
-                                if let State::Ready(app) = &mut self.state {
-                                    app.window.request_redraw();
-                                }
-                            }
-                            Effect::Exit => event_loop.exit(),
+            let mut events = Effects::one(initial);
+            while !events.is_empty() {
+                for ev in mem::take(&mut events) {
+                    let mut effects = step(&mut self.state, ev);
+                    while !effects.is_empty() {
+                        let mut next_effects = Effects::none();
+                        for eff in mem::take(&mut effects) {
+                            self.exec_effect(event_loop, eff, &mut events, &mut next_effects);
                         }
+                        effects = next_effects;
                     }
                 }
+            }
+        }
+
+        fn exec_effect(
+            &mut self,
+            event_loop: &ActiveEventLoop,
+            eff: Effect,
+            events: &mut Effects<Event>,
+            next_effects: &mut Effects<Effect>,
+        ) {
+            match eff {
+                Effect::CreateWindow(title, size, min_size) => {
+                    events.push(create_window(event_loop, title, size, min_size));
+                }
+                Effect::InitGpu(window, w, h) => {
+                    let next = match FlatGpu::new(window, w, h, ATLAS_INIT_ROWS) {
+                        Ok(gpu) => Event::GpuReady(Box::new(gpu)),
+                        Err(_) => Event::InitFailed,
+                    };
+                    events.push(next);
+                }
+                Effect::HandleWindowEvent(ev, scale_inner_size) => {
+                    if let State::Ready(app) = &mut self.state {
+                        next_effects.extend(app.handle_event(ev, scale_inner_size));
+                    }
+                }
+                Effect::ResizeGpu(w, h) => {
+                    if let State::Ready(app) = &mut self.state {
+                        app.gpu.resize(w, h);
+                    }
+                }
+                Effect::Redraw => {
+                    if let State::Ready(app) = &mut self.state
+                        && app.redraw()
+                    {
+                        app.window.request_redraw();
+                    }
+                }
+                Effect::RequestRedraw => {
+                    if let State::Ready(app) = &mut self.state {
+                        app.window.request_redraw();
+                    }
+                }
+                Effect::Exit => event_loop.exit(),
             }
         }
     }
@@ -631,11 +650,13 @@ mod native {
                 &self.draw.styles,
                 &self.draw.cmds,
             );
-            if outcome.presented() {
-                self.sync = FrameSync::Clean;
-            } else if did_rebuild {
-                self.sync = FrameSync::Rebuild;
-            }
+            self.sync = if outcome.presented() {
+                FrameSync::Clean
+            } else if did_rebuild || self.sync == FrameSync::Rebuild {
+                FrameSync::Rebuild
+            } else {
+                FrameSync::PaintOnly
+            };
             still_moving || outcome.should_retry()
         }
     }

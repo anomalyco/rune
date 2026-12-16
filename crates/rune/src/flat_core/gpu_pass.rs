@@ -657,7 +657,7 @@ mod imp {
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) use imp::{FlatGpu, RenderOutcome};
+pub(crate) use imp::FlatGpu;
 
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[allow(dead_code)]
