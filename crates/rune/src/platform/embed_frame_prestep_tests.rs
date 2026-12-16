@@ -840,10 +840,10 @@ fn android_frame_is_unchanged_rejects_animating_repaints_async_shaders_and_captu
     let mut presented = None;
     Presented::record_surface(&mut presented, rt.core(), &cfg, ps, false);
 
-    // Baseline resting identical frame skips cleanly.
+    // Baseline resting identical frame (including idle compositor with compositor_active == false) skips cleanly.
     assert!(android_frame_is_unchanged(true, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
 
-    // Must never skip when surface is unpresented, has compositor, GPU is lost, animating, or async shaders pending/settled.
+    // Must never skip when surface is unpresented, compositor is active, GPU is lost, animating, or async shaders pending/settled.
     assert!(!android_frame_is_unchanged(false, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
     assert!(!android_frame_is_unchanged(true, true, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
     assert!(!android_frame_is_unchanged(true, false, true, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));

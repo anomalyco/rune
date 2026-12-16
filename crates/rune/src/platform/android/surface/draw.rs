@@ -22,7 +22,10 @@ use crate::runtime::{Runtime, RuntimeCore};
 use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
-use super::telemetry::{AndroidGpuTelemetry, compute_report_started};
+use super::telemetry::{
+    AndroidGpuTelemetry, can_record_android_presented, can_time_android_gpu,
+    compositor_blocks_unchanged_skip, compute_report_started, use_encoder_gpu_timer,
+};
 use super::{
     AcquireOutcome, AndroidSurface, acquire_guarded, android_frame_is_unchanged,
     can_offload_surface_present, can_skip_unchanged_before_acquire,
@@ -35,6 +38,8 @@ struct PreparedPageFrame {
     size: (u32, u32),
     format: rune_gpu::TextureFormat,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
+    armed_timer_seq: Option<u64>,
+    obs_seq: Option<u64>,
     #[cfg(feature = "media")]
     pre_surface_revs: Vec<u64>,
 }
@@ -237,12 +242,16 @@ impl AndroidSurface {
         if obs_seq.is_some() {
             renderer.reset_frame_draw_stats();
         }
-        let can_time_gpu = self.wants_gpu_timing
-            && !has_compositor
-            && self.alpha.is_none()
-            && !self.gpu.is_lost()
-            && self.gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY);
-        if can_time_gpu {
+        #[cfg(feature = "media")]
+        let mut pre_surface_revs = Vec::new();
+        #[cfg(feature = "media")]
+        Presented::capture_surface_revisions(rt, &mut pre_surface_revs);
+        self.apply_prewarm_shaders(renderer, rt, None);
+        damage.prepare(renderer, &self.gpu, rt, dmg_target);
+        let mut encoder = renderer.core.track_command_encoder(host_step::create_frame_encoder(&self.gpu));
+        let features = self.gpu.device.features();
+        let mut armed_timer_seq = None;
+        if can_time_android_gpu(self.wants_gpu_timing, self.gpu.is_lost(), features) {
             // Complete any deferred offloaded GPU timestamp slot now that `wait_present()` ran
             // before `acquire()`, harvest ready durations non-blockingly, and arm this frame.
             renderer.finish_gpu_timer_submit(&self.gpu.queue);
@@ -254,33 +263,18 @@ impl AndroidSurface {
             self.harvest_completed_gpu_times(renderer, gpu_telemetry, mode);
             let timer_seq = self.gpu_timer_seq;
             self.gpu_timer_seq = timer_seq.wrapping_add(1);
-            if renderer.begin_gpu_timer(&self.gpu.device, &self.gpu.queue, timer_seq, false) {
-                self.last_armed_gpu_seq = Some(timer_seq);
-                if let Some(frame_seq) = obs_seq {
-                    let telemetry =
-                        gpu_telemetry.get_or_insert_with(|| Box::new(AndroidGpuTelemetry::new()));
-                    telemetry.record_armed(timer_seq, frame_seq);
-                }
-            }
+            let armed = if use_encoder_gpu_timer(has_compositor, features) {
+                renderer.begin_gpu_timer_encoder(&self.gpu.device, &self.gpu.queue, timer_seq, &mut encoder)
+            } else {
+                renderer.begin_gpu_timer(&self.gpu.device, &self.gpu.queue, timer_seq, self.alpha.is_some())
+            };
+            if armed { armed_timer_seq = Some(timer_seq); }
         } else if !self.wants_gpu_timing && renderer.has_gpu_timer() {
             renderer.release_gpu_timer();
         }
-        #[cfg(feature = "media")]
-        let mut pre_surface_revs = Vec::new();
-        #[cfg(feature = "media")]
-        Presented::capture_surface_revisions(rt, &mut pre_surface_revs);
-        self.apply_prewarm_shaders(renderer, rt, None);
-        damage.prepare(renderer, &self.gpu, rt, dmg_target);
-        let encoder = renderer.core.track_command_encoder(host_step::create_frame_encoder(&self.gpu));
         PreparedPageFrame {
-            frame,
-            target,
-            encoder,
-            size,
-            format: target_format,
-            capture: None,
-            #[cfg(feature = "media")]
-            pre_surface_revs,
+            frame, target, encoder, size, format: target_format, capture: None, armed_timer_seq, obs_seq,
+            #[cfg(feature = "media")] pre_surface_revs,
         }
     }
 
@@ -415,17 +409,10 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
         }
         let _ = self.rt.core_mut().follow_font_families();
         if self.surface.surface_health != EmbedSurfaceHealth::GaveUp {
-            let can_skip = can_skip_unchanged_before_acquire(
-                self.surface.surface_presented,
-                self.compositor.is_some(),
-                self.surface.gpu.is_lost(),
-            );
-            if can_skip && !self.needs_reblend() {
-                return Gate::QuietTimer;
-            }
-            if self.surface.surface_presented {
-                return Gate::PreStepped(self.step_runtime());
-            }
+            let compositor_active = compositor_blocks_unchanged_skip(self.compositor.as_deref(), self.rt.core());
+            let can_skip = can_skip_unchanged_before_acquire(self.surface.surface_presented, compositor_active, self.surface.gpu.is_lost());
+            if can_skip && !self.needs_reblend() { return Gate::QuietTimer; }
+            if self.surface.surface_presented { return Gate::PreStepped(self.step_runtime()); }
         }
         Gate::Draw
     }
@@ -446,28 +433,15 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
             self.rt.core_mut(),
         );
         let async_pipelines_pending = self.renderer.async_pipelines_pending();
-        let unchanged = match &self.surface.surface {
-            Some(attached) => {
-                let ps = PresentedSurface {
-                    swap: crate::window::surface_generation(&attached.surface),
-                    has_alpha: self.surface.alpha.is_some(),
-                    corners: 0.0,
-                };
-                android_frame_is_unchanged(
-                    self.surface.surface_presented,
-                    self.compositor.is_some(),
-                    self.surface.gpu.is_lost(),
-                    info.animating,
-                    async_pipelines_pending,
-                    shader_statuses_changed,
-                    self.surface.presented.as_ref(),
-                    self.rt.core(),
-                    &attached.config,
-                    ps,
-                )
-            }
-            None => false,
-        };
+        let compositor_active = compositor_blocks_unchanged_skip(self.compositor.as_deref(), self.rt.core());
+        let unchanged = self.surface.surface.as_ref().is_some_and(|attached| {
+            let ps = PresentedSurface { swap: crate::window::surface_generation(&attached.surface), has_alpha: self.surface.alpha.is_some(), corners: 0.0 };
+            android_frame_is_unchanged(
+                self.surface.surface_presented, compositor_active, self.surface.gpu.is_lost(),
+                info.animating, async_pipelines_pending, shader_statuses_changed,
+                self.surface.presented.as_ref(), self.rt.core(), &attached.config, ps,
+            )
+        });
         if unchanged {
             self.surface.last_frame_skipped_unchanged = true;
         }
@@ -593,13 +567,7 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         let obs_seq = self.frame_reports.obs_fast_path_target().map(|(_, seq)| seq);
         RenderPrep::Ready(self.surface.prepare_draw(
-            self.renderer,
-            self.damage,
-            self.rt.core_mut(),
-            drawable,
-            self.compositor.is_some(),
-            obs_seq,
-            self.gpu_telemetry,
+            self.renderer, self.damage, self.rt.core_mut(), drawable, self.compositor.is_some(), obs_seq, self.gpu_telemetry,
         ))
     }
 
@@ -662,15 +630,19 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
                 &mut |id, res| self.capture_sink.send(id, res),
             );
         }
-        if self.compositor.is_none() && self.surface.alpha.is_none() {
-            self.renderer.resolve_gpu_timer(&mut prepared.encoder);
-        }
         self.damage.finish(self.renderer);
         if let Some(alpha) = &self.surface.alpha {
-            if self.frame_reports.obs_fast_path_target().is_some() {
-                self.renderer.note_extra_draw_pass(1, 1);
+            if prepared.obs_seq.is_some() { self.renderer.note_extra_draw_pass(1, 1); }
+            let alpha_ts = self.renderer.active_gpu_post_pass_end_writes();
+            alpha.draw_timed(&mut prepared.encoder, &prepared.target, alpha_ts);
+        }
+        if let Some(timer_seq) = prepared.armed_timer_seq.take()
+            && self.renderer.resolve_gpu_timer(&mut prepared.encoder)
+        {
+            self.surface.last_armed_gpu_seq = Some(timer_seq);
+            if let Some(frame_seq) = prepared.obs_seq {
+                self.gpu_telemetry.get_or_insert_with(|| Box::new(AndroidGpuTelemetry::new())).record_armed(timer_seq, frame_seq);
             }
-            alpha.draw(&mut prepared.encoder, &prepared.target);
         }
         comp_animating
     }
@@ -695,24 +667,11 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
         let revs_advanced = Presented::surface_revisions_advanced(self.rt.core(), &pre_surface_revs);
         #[cfg(not(feature = "media"))]
         let revs_advanced = false;
-        if self.surface.surface_presented
-            && !self.surface.gpu.is_lost()
-            && self.compositor.is_none()
-            && !revs_advanced
-        {
+        let compositor_active = compositor_blocks_unchanged_skip(self.compositor.as_deref(), self.rt.core());
+        if can_record_android_presented(self.surface.surface_presented, self.surface.gpu.is_lost(), compositor_active, revs_advanced) {
             if let Some(attached) = &self.surface.surface {
-                let ps = PresentedSurface {
-                    swap: crate::window::surface_generation(&attached.surface),
-                    has_alpha: self.surface.alpha.is_some(),
-                    corners: 0.0,
-                };
-                Presented::record_surface(
-                    &mut self.surface.presented,
-                    self.rt.core(),
-                    &attached.config,
-                    ps,
-                    false,
-                );
+                let ps = PresentedSurface { swap: crate::window::surface_generation(&attached.surface), has_alpha: self.surface.alpha.is_some(), corners: 0.0 };
+                Presented::record_surface(&mut self.surface.presented, self.rt.core(), &attached.config, ps, false);
             }
         } else {
             self.surface.invalidate_presented();

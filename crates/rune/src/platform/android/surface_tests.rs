@@ -848,8 +848,8 @@ fn can_skip_unchanged_before_acquire_requires_presented_non_compositor_healthy_s
     use super::can_skip_unchanged_before_acquire;
 
     assert!(!can_skip_unchanged_before_acquire(false, false, false), "first frame before presented must draw");
-    assert!(can_skip_unchanged_before_acquire(true, false, false), "steady-state UI surface may skip unchanged frames");
-    assert!(!can_skip_unchanged_before_acquire(true, true, false), "custom compositor always draws");
+    assert!(can_skip_unchanged_before_acquire(true, false, false), "steady-state UI surface or idle compositor may skip unchanged frames");
+    assert!(!can_skip_unchanged_before_acquire(true, true, false), "active compositor must not skip");
     assert!(!can_skip_unchanged_before_acquire(true, false, true), "lost GPU must not skip");
 }
 

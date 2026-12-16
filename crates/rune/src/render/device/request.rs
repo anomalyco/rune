@@ -396,6 +396,7 @@ impl Gpu {
     fn default_optional_features(wanted: rune_gpu::Features) -> rune_gpu::Features {
         // Dual-source blending is for subpixel text (`FontSmoothing::WindfoilRgb`, `ClearType`).
         let features = rune_gpu::Features::TIMESTAMP_QUERY
+            | rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | rune_gpu::Features::DUAL_SOURCE_BLENDING
             | rune_gpu::Features::TEXTURE_COMPRESSION_BC
             | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC

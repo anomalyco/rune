@@ -256,19 +256,15 @@ pub(super) fn can_offload_surface_present(
 /// Whether an Android page frame should step `Runtime` before calling `get_current_texture()`
 /// and skip swapchain acquisition + presentation when the stepped frame produced zero visual
 /// change. Enabled once the attached `ANativeWindow` has presented at least one frame and no
-/// custom compositor draws outside the UI instance stream.
+/// custom compositor is actively drawing outside the UI instance stream.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-pub(super) const fn can_skip_unchanged_before_acquire(
-    surface_presented: bool,
-    has_compositor: bool,
-    gpu_lost: bool,
-) -> bool {
-    surface_presented && !has_compositor && !gpu_lost
+pub(super) const fn can_skip_unchanged_before_acquire(surface_presented: bool, compositor_active: bool, gpu_lost: bool) -> bool {
+    surface_presented && !compositor_active && !gpu_lost
 }
 
 /// Hardened post-step unchanged-frame predicate for Android's pre-acquire path.
 ///
-/// Requires a presented, healthy, non-compositor surface, zero active animation
+/// Requires a presented, healthy surface with no active compositor, zero active animation
 /// (`!step_animating`), zero pending/just-completed async element shaders, zero stale runtime /
 /// pull-video / uncomposited-retained / busy-retained / dirty-shape / compositor-marker state,
 /// and a full `Presented::unchanged_surface` match (128-bit packed instance digest plus atlas,
@@ -283,18 +279,12 @@ pub(super) const fn can_skip_unchanged_before_acquire(
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn android_frame_is_unchanged(
-    surface_presented: bool,
-    has_compositor: bool,
-    gpu_lost: bool,
-    step_animating: bool,
-    async_pipelines_pending: bool,
-    shader_statuses_changed: bool,
-    presented: Option<&crate::window::Presented>,
-    rt: &crate::runtime::RuntimeCore,
-    config: &rune_gpu::SurfaceConfiguration,
-    surface: crate::window::PresentedSurface,
+    surface_presented: bool, compositor_active: bool, gpu_lost: bool, step_animating: bool,
+    async_pipelines_pending: bool, shader_statuses_changed: bool,
+    presented: Option<&crate::window::Presented>, rt: &crate::runtime::RuntimeCore,
+    config: &rune_gpu::SurfaceConfiguration, surface: crate::window::PresentedSurface,
 ) -> bool {
-    can_skip_unchanged_before_acquire(surface_presented, has_compositor, gpu_lost)
+    can_skip_unchanged_before_acquire(surface_presented, compositor_active, gpu_lost)
         && !step_animating
         && !async_pipelines_pending
         && !shader_statuses_changed
@@ -457,13 +447,7 @@ impl AndroidSurface {
         if transparent && !effective_transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
             eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
-                None,
-                msg,
-            );
+            rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
         let is_vulkan = acquired.gpu.adapter.get_info().backend == rune_gpu::Backend::Vulkan;
         let surface = Self {
@@ -617,13 +601,7 @@ impl AndroidSurface {
         if transparent && !effective_transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
             eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
-                None,
-                msg,
-            );
+            rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
         if acquired.replaced_gpu {
             self.present = None;
@@ -677,26 +655,12 @@ impl AndroidSurface {
         if want_transparent && !alpha.transparent {
             let msg = "android surface transparency is unavailable on this GPU adapter; using an opaque surface";
             eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
-                None,
-                msg,
-            );
+            rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
         }
-        if let Err(error) = apply_alpha_config(&mut attached.config, alpha, |candidate| {
-            crate::window::configure(&attached.surface, &self.gpu, candidate)
-        }) {
+        if let Err(error) = apply_alpha_config(&mut attached.config, alpha, |c| crate::window::configure(&attached.surface, &self.gpu, c)) {
             let msg = format!("android surface refused alpha-mode reconfiguration: {error}");
             eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Error,
-                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
-                None,
-                &msg,
-            );
+            rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Error, rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed, None, &msg);
             return self.effective_transparent;
         }
         self.requested_transparent = want_transparent;
