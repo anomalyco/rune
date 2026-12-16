@@ -1,0 +1,1 @@
+- Cache constant WebGPU IDL string keys, enum values, and short descriptor strings in the direct WebGPU backend, route hot render-pass, texture-view, texture-copy, and bind-group descriptors through stateless ES module helpers (`hot.js`), avoid per-frame swapchain `GPUTexture` string getters, and cache DOM modifier/pointer-type atoms in web pointer input.

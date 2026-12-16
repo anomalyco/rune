@@ -16,25 +16,25 @@ use wasm_bindgen::prelude::*;
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferTransition, Color, CommandEncoderDescriptor,
     DynamicOffset, Extent3d, IndexFormat, Label, LoadOp, MapMode, Operations,
-    RenderBundleDepthStencil, RenderBundleDescriptor, TexelCopyBufferInfo, TexelCopyTextureInfo,
-    TextureFormat, TextureTransition,
+    RenderBundleDepthStencil, RenderBundleDescriptor, StoreOp, TexelCopyBufferInfo,
+    TexelCopyTextureInfo, TextureFormat, TextureTransition,
 };
 
 use super::bindings::{
     GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder, GpuRenderBundle,
-    GpuRenderBundleEncoder, GpuRenderPassEncoder, build_extent_3d, build_texel_copy_layout,
-    js_obj, set_bool, set_f64, set_label, set_prop,
-    set_str, set_u32,
+    GpuRenderBundleEncoder, GpuRenderPassEncoder, hot, js_obj, set_atom, set_bool, set_cached_str,
+    set_f64, set_label, set_prop, set_u32,
+};
+use super::cache::{
+    Atom, index_format_atom, store_op_atom, texture_aspect_atom, with_atom, with_cached_str,
 };
 use super::device::WebGpuDevice;
 use super::pipeline::{WebGpuBindGroup, WebGpuComputePipeline, WebGpuRenderPipeline};
 use super::resources::{
     WebGpuBuffer, WebGpuBufferSlice, WebGpuQuerySet, WebGpuTexture, WebGpuTextureView,
-    build_texel_copy_texture, clamp_buffer_range,
+    clamp_buffer_range,
 };
-use super::{
-    index_format_to_webgpu, next_encoder_identity, store_op_to_webgpu, texture_format_to_webgpu,
-};
+use super::{next_encoder_identity, texture_format_to_webgpu};
 
 pub(crate) struct PendingBufferMap {
     pub(crate) buffer: WebGpuBuffer,
@@ -210,31 +210,61 @@ impl WebGpuCommandEncoder {
     }
 
     #[must_use] pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> WebGpuRenderPass<'a> {
-        let obj = js_obj();
-        set_label(&obj, desc.label);
-        let colors = Array::new_with_length(desc.color_attachments.len() as u32);
-        for (i, att) in desc.color_attachments.iter().enumerate() {
-            match att {
-                Some(a) => colors.set(i as u32, build_color_attachment(a).into()),
-                None => colors.set(i as u32, JsValue::NULL),
+        let raw = if let [Some(att)] = desc.color_attachments
+            && desc.depth_stencil_attachment.is_none()
+            && desc.occlusion_query_set.is_none()
+            && desc.timestamp_writes.is_none()
+        {
+            let (load_clear, r, g, b, a) = match att.ops.load {
+                LoadOp::Clear(c) => (true, c.r, c.g, c.b, c.a),
+                LoadOp::Load | LoadOp::DontCare(_) => (false, 0.0, 0.0, 0.0, 0.0),
+            };
+            let store_discard = matches!(att.ops.store, StoreOp::Discard);
+            let resolve = att.resolve_target.map(WebGpuTextureView::raw);
+            let (has_slice, slice) = match att.depth_slice {
+                Some(s) => (true, s),
+                None => (false, 0),
+            };
+            match desc.label {
+                Some(label) => with_cached_str(label, |l| {
+                    hot::begin_render_pass_1(
+                        &self.raw, l, att.view.raw(), has_slice, slice, resolve,
+                        load_clear, r, g, b, a, store_discard,
+                    )
+                }),
+                None => hot::begin_render_pass_1(
+                    &self.raw, &JsValue::UNDEFINED, att.view.raw(), has_slice, slice, resolve,
+                    load_clear, r, g, b, a, store_discard,
+                ),
             }
-        }
-        set_prop(&obj, "colorAttachments", colors.as_ref());
-        if let Some(ds) = &desc.depth_stencil_attachment {
-            set_prop(&obj, "depthStencilAttachment", build_depth_attachment(ds).as_ref());
-        }
-        if let Some(qs) = desc.occlusion_query_set {
-            set_prop(&obj, "occlusionQuerySet", qs.raw().as_ref());
-        }
-        if let Some(ts) = &desc.timestamp_writes {
-            set_prop(
-                &obj,
-                "timestampWrites",
-                build_timestamp_writes(ts.query_set, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index).as_ref(),
-            );
-        }
+        } else {
+            let obj = js_obj();
+            set_label(&obj, desc.label);
+            let colors = Array::new_with_length(desc.color_attachments.len() as u32);
+            for (i, att) in desc.color_attachments.iter().enumerate() {
+                match att {
+                    Some(a) => colors.set(i as u32, build_color_attachment(a).into()),
+                    None => colors.set(i as u32, JsValue::NULL),
+                }
+            }
+            set_prop(&obj, Atom::ColorAttachments, colors.as_ref());
+            if let Some(ds) = &desc.depth_stencil_attachment {
+                set_prop(&obj, Atom::DepthStencilAttachment, build_depth_attachment(ds).as_ref());
+            }
+            if let Some(qs) = desc.occlusion_query_set {
+                set_prop(&obj, Atom::OcclusionQuerySet, qs.raw().as_ref());
+            }
+            if let Some(ts) = &desc.timestamp_writes {
+                set_prop(
+                    &obj,
+                    Atom::TimestampWrites,
+                    build_timestamp_writes(ts.query_set, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index).as_ref(),
+                );
+            }
+            self.raw.begin_render_pass(&obj)
+        };
         WebGpuRenderPass {
-            raw: Some(self.raw.begin_render_pass(&obj)),
+            raw: Some(raw),
             retained: Some(Rc::clone(&self.retained_buffers)),
             _marker: PhantomData,
         }
@@ -246,7 +276,7 @@ impl WebGpuCommandEncoder {
         if let Some(ts) = &desc.timestamp_writes {
             set_prop(
                 &obj,
-                "timestampWrites",
+                Atom::TimestampWrites,
                 build_timestamp_writes(ts.query_set, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index).as_ref(),
             );
         }
@@ -277,28 +307,46 @@ impl WebGpuCommandEncoder {
 
     pub fn copy_buffer_to_texture(&mut self, source: TexelCopyBufferInfo<&WebGpuBuffer>, destination: TexelCopyTextureInfo<&WebGpuTexture>, copy_size: Extent3d) {
         retain_into(&self.retained_buffers, source.buffer);
-        self.raw.copy_buffer_to_texture(
-            &build_texel_copy_buffer(&source),
-            &build_texel_copy_texture(&destination),
-            &build_extent_3d(copy_size),
-        );
+        let l = &source.layout;
+        with_atom(texture_aspect_atom(destination.aspect), |aspect| {
+            hot::copy_buffer_to_texture(
+                &self.raw, source.buffer.raw(), l.offset as f64,
+                l.bytes_per_row.is_some(), l.bytes_per_row.unwrap_or(0),
+                l.rows_per_image.is_some(), l.rows_per_image.unwrap_or(0),
+                destination.texture.raw(), destination.mip_level,
+                destination.origin.x, destination.origin.y, destination.origin.z, aspect,
+                copy_size.width, copy_size.height, copy_size.depth_or_array_layers,
+            );
+        });
     }
 
     pub fn copy_texture_to_buffer(&mut self, source: TexelCopyTextureInfo<&WebGpuTexture>, destination: TexelCopyBufferInfo<&WebGpuBuffer>, copy_size: Extent3d) {
         retain_into(&self.retained_buffers, destination.buffer);
-        self.raw.copy_texture_to_buffer(
-            &build_texel_copy_texture(&source),
-            &build_texel_copy_buffer(&destination),
-            &build_extent_3d(copy_size),
-        );
+        let l = &destination.layout;
+        with_atom(texture_aspect_atom(source.aspect), |aspect| {
+            hot::copy_texture_to_buffer(
+                &self.raw, source.texture.raw(), source.mip_level,
+                source.origin.x, source.origin.y, source.origin.z, aspect,
+                destination.buffer.raw(), l.offset as f64,
+                l.bytes_per_row.is_some(), l.bytes_per_row.unwrap_or(0),
+                l.rows_per_image.is_some(), l.rows_per_image.unwrap_or(0),
+                copy_size.width, copy_size.height, copy_size.depth_or_array_layers,
+            );
+        });
     }
 
     pub fn copy_texture_to_texture(&mut self, source: TexelCopyTextureInfo<&WebGpuTexture>, destination: TexelCopyTextureInfo<&WebGpuTexture>, copy_size: Extent3d) {
-        self.raw.copy_texture_to_texture(
-            &build_texel_copy_texture(&source),
-            &build_texel_copy_texture(&destination),
-            &build_extent_3d(copy_size),
-        );
+        with_atom(texture_aspect_atom(source.aspect), |src_aspect| {
+            with_atom(texture_aspect_atom(destination.aspect), |dst_aspect| {
+                hot::copy_texture_to_texture(
+                    &self.raw, source.texture.raw(), source.mip_level,
+                    source.origin.x, source.origin.y, source.origin.z, src_aspect,
+                    destination.texture.raw(), destination.mip_level,
+                    destination.origin.x, destination.origin.y, destination.origin.z, dst_aspect,
+                    copy_size.width, copy_size.height, copy_size.depth_or_array_layers,
+                );
+            });
+        });
     }
 
     pub fn clear_buffer(&mut self, buffer: &WebGpuBuffer, offset: BufferAddress, size: Option<BufferAddress>) {
@@ -418,12 +466,14 @@ impl WebGpuRenderPass<'_> {
 
     pub fn set_index_buffer(&mut self, buffer_slice: WebGpuBufferSlice<'_>, index_format: IndexFormat) {
         if let Some(retained) = self.retained.as_ref() { retain_into(retained, buffer_slice.buffer()); }
-        self.raw().set_index_buffer(
-            buffer_slice.buffer().raw(),
-            index_format_to_webgpu(index_format),
-            buffer_slice.offset() as f64,
-            buffer_slice.byte_len() as f64,
-        );
+        with_atom(index_format_atom(index_format), |fmt| {
+            self.raw().set_index_buffer(
+                buffer_slice.buffer().raw(),
+                fmt,
+                buffer_slice.offset() as f64,
+                buffer_slice.byte_len() as f64,
+            );
+        });
     }
 
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) { self.raw().draw(vertices.end.saturating_sub(vertices.start), instances.end.saturating_sub(instances.start), vertices.start, instances.start); }
@@ -570,12 +620,14 @@ impl WebGpuRenderBundleEncoder<'_> {
 
     pub fn set_index_buffer(&mut self, buffer_slice: WebGpuBufferSlice<'_>, index_format: IndexFormat) {
         push_unique_buffer(&mut self.buffers, buffer_slice.buffer());
-        self.raw.set_index_buffer(
-            buffer_slice.buffer().raw(),
-            index_format_to_webgpu(index_format),
-            buffer_slice.offset() as f64,
-            buffer_slice.byte_len() as f64,
-        );
+        with_atom(index_format_atom(index_format), |fmt| {
+            self.raw.set_index_buffer(
+                buffer_slice.buffer().raw(),
+                fmt,
+                buffer_slice.offset() as f64,
+                buffer_slice.byte_len() as f64,
+            );
+        });
     }
 
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) { self.raw.draw(vertices.end.saturating_sub(vertices.start), instances.end.saturating_sub(instances.start), vertices.start, instances.start); }
@@ -608,11 +660,13 @@ impl WebGpuRenderBundleEncoder<'_> {
 
 impl WebGpuDevice {
     #[must_use] pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<Label<'_>>) -> WebGpuCommandEncoder {
-        let obj = js_obj();
-        set_label(&obj, desc.label);
+        let raw = match desc.label {
+            Some(label) => with_cached_str(label, |l| hot::create_command_encoder_labeled(self.raw(), l)),
+            None => self.raw().create_command_encoder_empty(),
+        };
         WebGpuCommandEncoder {
             id: next_encoder_identity(),
-            raw: self.raw().create_command_encoder(&obj),
+            raw,
             pending_maps: RefCell::new(Vec::new()),
             work_done: RefCell::new(Vec::new()),
             retained_buffers: Rc::new(RefCell::new(Vec::new())),
@@ -625,22 +679,22 @@ impl WebGpuDevice {
     ) -> WebGpuRenderBundleEncoder<'a> {
         let obj = js_obj();
         set_label(&obj, desc.label);
-        let formats = Array::new_with_length(desc.color_formats.len() as u32);
-        for (i, fmt) in desc.color_formats.iter().enumerate() {
+        let formats = Array::new();
+        for fmt in desc.color_formats {
             match fmt.and_then(texture_format_to_webgpu) {
-                Some(name) => formats.set(i as u32, JsValue::from_str(name)),
-                None => formats.set(i as u32, JsValue::NULL),
+                Some(name) => with_cached_str(name, |v| { formats.push(v); }),
+                None => { formats.push(&JsValue::NULL); }
             }
         }
-        set_prop(&obj, "colorFormats", formats.as_ref());
+        set_prop(&obj, Atom::ColorFormats, formats.as_ref());
         if let Some(ds) = &desc.depth_stencil {
             if let Some(name) = texture_format_to_webgpu(ds.format) {
-                set_str(&obj, "depthStencilFormat", name);
+                set_cached_str(&obj, Atom::DepthStencilFormat, name);
             }
-            set_bool(&obj, "depthReadOnly", ds.depth_read_only);
-            set_bool(&obj, "stencilReadOnly", ds.stencil_read_only);
+            set_bool(&obj, Atom::DepthReadOnly, ds.depth_read_only);
+            set_bool(&obj, Atom::StencilReadOnly, ds.stencil_read_only);
         }
-        set_u32(&obj, "sampleCount", desc.sample_count.max(1));
+        set_u32(&obj, Atom::SampleCount, desc.sample_count.max(1));
         WebGpuRenderBundleEncoder {
             raw: self.raw().create_render_bundle_encoder(&obj),
             buffers: Vec::new(),
@@ -651,69 +705,63 @@ impl WebGpuDevice {
 
 fn build_timestamp_writes(query_set: &WebGpuQuerySet, begin: Option<u32>, end: Option<u32>) -> Object {
     let t = js_obj();
-    set_prop(&t, "querySet", query_set.raw().as_ref());
-    if let Some(idx) = begin { set_u32(&t, "beginningOfPassWriteIndex", idx); }
-    if let Some(idx) = end { set_u32(&t, "endOfPassWriteIndex", idx); }
+    set_prop(&t, Atom::QuerySet, query_set.raw().as_ref());
+    if let Some(idx) = begin { set_u32(&t, Atom::BeginningOfPassWriteIndex, idx); }
+    if let Some(idx) = end { set_u32(&t, Atom::EndOfPassWriteIndex, idx); }
     t
 }
 
-fn build_color(c: Color) -> Object {
-    let obj = js_obj();
-    set_f64(&obj, "r", c.r);
-    set_f64(&obj, "g", c.g);
-    set_f64(&obj, "b", c.b);
-    set_f64(&obj, "a", c.a);
-    obj
+fn build_color(c: Color) -> Array {
+    Array::of4(
+        &JsValue::from_f64(c.r),
+        &JsValue::from_f64(c.g),
+        &JsValue::from_f64(c.b),
+        &JsValue::from_f64(c.a),
+    )
 }
 
 fn build_color_attachment(att: &RenderPassColorAttachment<'_>) -> Object {
     let obj = js_obj();
-    set_prop(&obj, "view", att.view.raw().as_ref());
-    if let Some(slice) = att.depth_slice { set_u32(&obj, "depthSlice", slice); }
-    if let Some(res) = att.resolve_target { set_prop(&obj, "resolveTarget", res.raw().as_ref()); }
+    set_prop(&obj, Atom::View, att.view.raw().as_ref());
+    if let Some(slice) = att.depth_slice { set_u32(&obj, Atom::DepthSlice, slice); }
+    if let Some(res) = att.resolve_target { set_prop(&obj, Atom::ResolveTarget, res.raw().as_ref()); }
     match att.ops.load {
         LoadOp::Clear(c) => {
-            set_str(&obj, "loadOp", "clear");
-            set_prop(&obj, "clearValue", build_color(c).as_ref());
+            set_atom(&obj, Atom::LoadOp, Atom::Clear);
+            set_prop(&obj, Atom::ClearValue, build_color(c).as_ref());
         }
-        LoadOp::Load | LoadOp::DontCare(_) => set_str(&obj, "loadOp", "load"),
+        LoadOp::Load | LoadOp::DontCare(_) => set_atom(&obj, Atom::LoadOp, Atom::Load),
     }
-    set_str(&obj, "storeOp", store_op_to_webgpu(att.ops.store));
+    set_atom(&obj, Atom::StoreOp, store_op_atom(att.ops.store));
     obj
 }
 
 fn build_depth_attachment(ds: &RenderPassDepthStencilAttachment<'_>) -> Object {
     let obj = js_obj();
-    set_prop(&obj, "view", ds.view.raw().as_ref());
+    set_prop(&obj, Atom::View, ds.view.raw().as_ref());
     if let Some(d) = ds.depth_ops {
         match d.load {
             LoadOp::Clear(v) => {
-                set_str(&obj, "depthLoadOp", "clear");
-                set_f64(&obj, "depthClearValue", f64::from(v));
+                set_atom(&obj, Atom::DepthLoadOp, Atom::Clear);
+                set_f64(&obj, Atom::DepthClearValue, f64::from(v));
             }
-            LoadOp::Load | LoadOp::DontCare(_) => set_str(&obj, "depthLoadOp", "load"),
+            LoadOp::Load | LoadOp::DontCare(_) => set_atom(&obj, Atom::DepthLoadOp, Atom::Load),
         }
-        set_str(&obj, "depthStoreOp", store_op_to_webgpu(d.store));
+        set_atom(&obj, Atom::DepthStoreOp, store_op_atom(d.store));
     } else {
-        set_bool(&obj, "depthReadOnly", true);
+        set_bool(&obj, Atom::DepthReadOnly, true);
     }
     if let Some(s) = ds.stencil_ops {
         match s.load {
             LoadOp::Clear(v) => {
-                set_str(&obj, "stencilLoadOp", "clear");
-                set_u32(&obj, "stencilClearValue", v);
+                set_atom(&obj, Atom::StencilLoadOp, Atom::Clear);
+                set_u32(&obj, Atom::StencilClearValue, v);
             }
-            LoadOp::Load | LoadOp::DontCare(_) => set_str(&obj, "stencilLoadOp", "load"),
+            LoadOp::Load | LoadOp::DontCare(_) => set_atom(&obj, Atom::StencilLoadOp, Atom::Load),
         }
-        set_str(&obj, "stencilStoreOp", store_op_to_webgpu(s.store));
+        set_atom(&obj, Atom::StencilStoreOp, store_op_atom(s.store));
     } else {
-        set_bool(&obj, "stencilReadOnly", true);
+        set_bool(&obj, Atom::StencilReadOnly, true);
     }
-    obj
-}
-
-fn build_texel_copy_buffer(info: &TexelCopyBufferInfo<&WebGpuBuffer>) -> Object {
-    let obj = build_texel_copy_layout(&info.layout);
-    set_prop(&obj, "buffer", info.buffer.raw().as_ref());
     obj
 }

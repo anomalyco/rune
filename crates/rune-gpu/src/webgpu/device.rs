@@ -25,15 +25,16 @@ use crate::types::{
 
 use super::bindings::{
     Gpu, GpuAdapter, GpuAdapterInfo, GpuDevice, GpuDeviceLostInfo, GpuUncapturedErrorEvent,
-    get_prop, get_string, get_u32, get_u64, js_error_message, js_obj, set_bool, set_f64,
-    set_label, set_prop, set_str, set_u32,
+    get_prop, get_string, get_u32, get_u64, js_error_message, js_obj, set_bool, set_cached_str,
+    set_f64, set_label, set_prop, set_u32,
 };
+use super::cache::{Atom, error_filter_atom, with_atom, with_cached_str};
 use super::resources::{QueueInner, WebGpuQueue};
 use super::surface::WebGpuSurface;
 use super::{
-    classify_adapter_device_type, error_filter_to_webgpu, features_from_webgpu_names,
-    features_to_webgpu_names, is_device_lost_scope_rejection, next_device_identity,
-    power_preference_to_webgpu, validate_webgpu_device_request,
+    classify_adapter_device_type, features_from_webgpu_names, features_to_webgpu_names,
+    is_device_lost_scope_rejection, next_device_identity, power_preference_to_webgpu,
+    validate_webgpu_device_request,
 };
 
 /// Callback trait matching `wgpu::UncapturedErrorHandler` for browser `uncapturederror` events.
@@ -52,12 +53,12 @@ impl core::error::Error for JsErrorMessage {}
 
 /// Classifies a browser `GPUError`, `GPUPipelineError`, or JS rejection into a typed [`Error`].
 pub(crate) fn classify_gpu_error(err: &JsValue) -> Error {
-    let name = get_string(err, "name")
-        .or_else(|| get_prop(err, "constructor").and_then(|ctor| get_string(&ctor, "name")))
+    let name = get_string(err, Atom::Name)
+        .or_else(|| get_prop(err, Atom::Constructor).and_then(|ctor| get_string(&ctor, Atom::Name)))
         .unwrap_or_default();
-    let description = get_string(err, "message").unwrap_or_else(|| js_error_message(err));
+    let description = get_string(err, Atom::Message).unwrap_or_else(|| js_error_message(err));
     let source = Box::new(JsErrorMessage(description.clone()));
-    if name == "GPUPipelineError" && get_string(err, "reason").as_deref() == Some("internal") {
+    if name == "GPUPipelineError" && get_string(err, Atom::Reason).as_deref() == Some("internal") {
         return Error::Internal { source, description };
     }
     match name.as_str() {
@@ -70,13 +71,14 @@ pub(crate) fn classify_gpu_error(err: &JsValue) -> Error {
 /// Discovers `navigator.gpu` in either a browser `Window` or a `WorkerGlobalScope`.
 fn discover_navigator_gpu() -> Option<Gpu> {
     if let Some(window) = web_sys::window() {
-        if let Some(gpu) = get_prop(window.as_ref(), "navigator").and_then(|n| get_prop(&n, "gpu"))
+        if let Some(gpu) =
+            get_prop(window.as_ref(), Atom::Navigator).and_then(|n| get_prop(&n, Atom::Gpu))
         {
             return Some(gpu.unchecked_into());
         }
     }
     let global = js_sys::global();
-    let gpu = get_prop(global.as_ref(), "navigator").and_then(|n| get_prop(&n, "gpu"))?;
+    let gpu = get_prop(global.as_ref(), Atom::Navigator).and_then(|n| get_prop(&n, Atom::Gpu))?;
     Some(gpu.unchecked_into())
 }
 
@@ -131,10 +133,10 @@ impl WebGpuInstance {
             };
             let js_opts = js_obj();
             if let Some(pref) = power_preference_to_webgpu(power_preference) {
-                set_str(&js_opts, "powerPreference", pref);
+                set_cached_str(&js_opts, Atom::PowerPreference, pref);
             }
             if force_fallback {
-                set_bool(&js_opts, "forceFallbackAdapter", true);
+                set_bool(&js_opts, Atom::ForceFallbackAdapter, true);
             }
             let value = JsFuture::from(gpu.request_adapter_with_options(&js_opts))
                 .await
@@ -265,15 +267,15 @@ impl WebGpuAdapter {
             set_label(&js_desc, label.as_deref());
             let feature_names = features_to_webgpu_names(requested_features);
             if !feature_names.is_empty() {
-                let arr = Array::new_with_length(feature_names.len() as u32);
-                for (i, name) in feature_names.iter().enumerate() {
-                    arr.set(i as u32, JsValue::from_str(name));
+                let arr = Array::new();
+                for name in feature_names {
+                    with_cached_str(name, |v| { arr.push(v); });
                 }
-                set_prop(&js_desc, "requiredFeatures", arr.as_ref());
+                set_prop(&js_desc, Atom::RequiredFeatures, arr.as_ref());
             }
             let limits_obj = build_required_limits(&requested_limits);
             if Object::keys(&limits_obj).length() > 0 {
-                set_prop(&js_desc, "requiredLimits", limits_obj.as_ref());
+                set_prop(&js_desc, Atom::RequiredLimits, limits_obj.as_ref());
             }
 
             let dev_val = JsFuture::from(raw_adapter.request_device_with_descriptor(&js_desc))
@@ -458,7 +460,7 @@ impl WebGpuDevice {
     }
 
     pub fn push_error_scope(&self, filter: ErrorFilter) -> ErrorScopeGuard {
-        self.inner.raw.push_error_scope(error_filter_to_webgpu(filter));
+        with_atom(error_filter_atom(filter), |f| self.inner.raw.push_error_scope(f));
         ErrorScopeGuard { device: self.inner.raw.clone(), popped: false }
     }
 
@@ -502,7 +504,7 @@ impl ErrorScopeGuard {
                 Ok(val) if val.is_null() || val.is_undefined() => None,
                 Ok(val) => Some(classify_gpu_error(&val)),
                 Err(err) => {
-                    let name = get_string(&err, "name");
+                    let name = get_string(&err, Atom::Name);
                     if is_device_lost_scope_rejection(name.as_deref()) {
                         None
                     } else {
@@ -558,13 +560,13 @@ fn read_adapter_info(adapter: &GpuAdapter) -> AdapterInfo {
         info.driver = vendor;
         info.driver_info = arch;
         info.subgroup_min_size =
-            get_u32(gpu_info.as_ref(), "subgroupMinSize").unwrap_or(MINIMUM_SUBGROUP_MIN_SIZE);
+            get_u32(gpu_info.as_ref(), Atom::SubgroupMinSize).unwrap_or(MINIMUM_SUBGROUP_MIN_SIZE);
         info.subgroup_max_size =
-            get_u32(gpu_info.as_ref(), "subgroupMaxSize").unwrap_or(MAXIMUM_SUBGROUP_MAX_SIZE);
+            get_u32(gpu_info.as_ref(), Atom::SubgroupMaxSize).unwrap_or(MAXIMUM_SUBGROUP_MAX_SIZE);
     }
     // Fall back to legacy `GPUAdapter.isFallbackAdapter` only if `GPUAdapterInfo` omitted it.
     let is_fallback = fallback_flag
-        .or_else(|| get_prop(adapter.as_ref(), "isFallbackAdapter").and_then(|v| v.as_bool()))
+        .or_else(|| get_prop(adapter.as_ref(), Atom::IsFallbackAdapter).and_then(|v| v.as_bool()))
         .unwrap_or(false);
     info.device_type = classify_adapter_device_type(is_fallback);
     info
@@ -572,37 +574,37 @@ fn read_adapter_info(adapter: &GpuAdapter) -> AdapterInfo {
 
 macro_rules! for_each_webgpu_limit {
     ($m:ident) => {
-        $m!(max_u32, max_texture_dimension_1d, "maxTextureDimension1D");
-        $m!(max_u32, max_texture_dimension_2d, "maxTextureDimension2D");
-        $m!(max_u32, max_texture_dimension_3d, "maxTextureDimension3D");
-        $m!(max_u32, max_texture_array_layers, "maxTextureArrayLayers");
-        $m!(max_u32, max_bind_groups, "maxBindGroups");
-        $m!(max_u32, max_bind_groups_plus_vertex_buffers, "maxBindGroupsPlusVertexBuffers");
-        $m!(max_u32, max_bindings_per_bind_group, "maxBindingsPerBindGroup");
-        $m!(max_u32, max_dynamic_uniform_buffers_per_pipeline_layout, "maxDynamicUniformBuffersPerPipelineLayout");
-        $m!(max_u32, max_dynamic_storage_buffers_per_pipeline_layout, "maxDynamicStorageBuffersPerPipelineLayout");
-        $m!(max_u32, max_sampled_textures_per_shader_stage, "maxSampledTexturesPerShaderStage");
-        $m!(max_u32, max_samplers_per_shader_stage, "maxSamplersPerShaderStage");
-        $m!(max_u32, max_storage_buffers_per_shader_stage, "maxStorageBuffersPerShaderStage");
-        $m!(max_u32, max_storage_textures_per_shader_stage, "maxStorageTexturesPerShaderStage");
-        $m!(max_u32, max_uniform_buffers_per_shader_stage, "maxUniformBuffersPerShaderStage");
-        $m!(max_u64, max_uniform_buffer_binding_size, "maxUniformBufferBindingSize");
-        $m!(max_u64, max_storage_buffer_binding_size, "maxStorageBufferBindingSize");
-        $m!(min_u32, min_uniform_buffer_offset_alignment, "minUniformBufferOffsetAlignment");
-        $m!(min_u32, min_storage_buffer_offset_alignment, "minStorageBufferOffsetAlignment");
-        $m!(max_u32, max_vertex_buffers, "maxVertexBuffers");
-        $m!(max_u64, max_buffer_size, "maxBufferSize");
-        $m!(max_u32, max_vertex_attributes, "maxVertexAttributes");
-        $m!(max_u32, max_vertex_buffer_array_stride, "maxVertexBufferArrayStride");
-        $m!(max_u32, max_inter_stage_shader_variables, "maxInterStageShaderVariables");
-        $m!(max_u32, max_color_attachments, "maxColorAttachments");
-        $m!(max_u32, max_color_attachment_bytes_per_sample, "maxColorAttachmentBytesPerSample");
-        $m!(max_u32, max_compute_workgroup_storage_size, "maxComputeWorkgroupStorageSize");
-        $m!(max_u32, max_compute_invocations_per_workgroup, "maxComputeInvocationsPerWorkgroup");
-        $m!(max_u32, max_compute_workgroup_size_x, "maxComputeWorkgroupSizeX");
-        $m!(max_u32, max_compute_workgroup_size_y, "maxComputeWorkgroupSizeY");
-        $m!(max_u32, max_compute_workgroup_size_z, "maxComputeWorkgroupSizeZ");
-        $m!(max_u32, max_compute_workgroups_per_dimension, "maxComputeWorkgroupsPerDimension");
+        $m!(max_u32, max_texture_dimension_1d, MaxTextureDimension1D);
+        $m!(max_u32, max_texture_dimension_2d, MaxTextureDimension2D);
+        $m!(max_u32, max_texture_dimension_3d, MaxTextureDimension3D);
+        $m!(max_u32, max_texture_array_layers, MaxTextureArrayLayers);
+        $m!(max_u32, max_bind_groups, MaxBindGroups);
+        $m!(max_u32, max_bind_groups_plus_vertex_buffers, MaxBindGroupsPlusVertexBuffers);
+        $m!(max_u32, max_bindings_per_bind_group, MaxBindingsPerBindGroup);
+        $m!(max_u32, max_dynamic_uniform_buffers_per_pipeline_layout, MaxDynamicUniformBuffersPerPipelineLayout);
+        $m!(max_u32, max_dynamic_storage_buffers_per_pipeline_layout, MaxDynamicStorageBuffersPerPipelineLayout);
+        $m!(max_u32, max_sampled_textures_per_shader_stage, MaxSampledTexturesPerShaderStage);
+        $m!(max_u32, max_samplers_per_shader_stage, MaxSamplersPerShaderStage);
+        $m!(max_u32, max_storage_buffers_per_shader_stage, MaxStorageBuffersPerShaderStage);
+        $m!(max_u32, max_storage_textures_per_shader_stage, MaxStorageTexturesPerShaderStage);
+        $m!(max_u32, max_uniform_buffers_per_shader_stage, MaxUniformBuffersPerShaderStage);
+        $m!(max_u64, max_uniform_buffer_binding_size, MaxUniformBufferBindingSize);
+        $m!(max_u64, max_storage_buffer_binding_size, MaxStorageBufferBindingSize);
+        $m!(min_u32, min_uniform_buffer_offset_alignment, MinUniformBufferOffsetAlignment);
+        $m!(min_u32, min_storage_buffer_offset_alignment, MinStorageBufferOffsetAlignment);
+        $m!(max_u32, max_vertex_buffers, MaxVertexBuffers);
+        $m!(max_u64, max_buffer_size, MaxBufferSize);
+        $m!(max_u32, max_vertex_attributes, MaxVertexAttributes);
+        $m!(max_u32, max_vertex_buffer_array_stride, MaxVertexBufferArrayStride);
+        $m!(max_u32, max_inter_stage_shader_variables, MaxInterStageShaderVariables);
+        $m!(max_u32, max_color_attachments, MaxColorAttachments);
+        $m!(max_u32, max_color_attachment_bytes_per_sample, MaxColorAttachmentBytesPerSample);
+        $m!(max_u32, max_compute_workgroup_storage_size, MaxComputeWorkgroupStorageSize);
+        $m!(max_u32, max_compute_invocations_per_workgroup, MaxComputeInvocationsPerWorkgroup);
+        $m!(max_u32, max_compute_workgroup_size_x, MaxComputeWorkgroupSizeX);
+        $m!(max_u32, max_compute_workgroup_size_y, MaxComputeWorkgroupSizeY);
+        $m!(max_u32, max_compute_workgroup_size_z, MaxComputeWorkgroupSizeZ);
+        $m!(max_u32, max_compute_workgroups_per_dimension, MaxComputeWorkgroupsPerDimension);
     };
 }
 
@@ -610,8 +612,8 @@ fn read_supported_limits(raw: &Object) -> Limits {
     let v: &JsValue = raw.as_ref();
     let mut l = Limits::downlevel_webgl2_defaults();
     macro_rules! read_one {
-        (max_u64, $field:ident, $js:literal) => { if let Some(x) = get_u64(v, $js) { l.$field = x; } };
-        ($kind:ident, $field:ident, $js:literal) => { if let Some(x) = get_u32(v, $js) { l.$field = x; } };
+        (max_u64, $field:ident, $atom:ident) => { if let Some(x) = get_u64(v, Atom::$atom) { l.$field = x; } };
+        ($kind:ident, $field:ident, $atom:ident) => { if let Some(x) = get_u32(v, Atom::$atom) { l.$field = x; } };
     }
     for_each_webgpu_limit!(read_one);
     l
@@ -621,9 +623,9 @@ fn build_required_limits(req: &Limits) -> Object {
     let base = Limits::default();
     let obj = js_obj();
     macro_rules! write_one {
-        (max_u32, $field:ident, $js:literal) => { if req.$field > base.$field { set_u32(&obj, $js, req.$field); } };
-        (max_u64, $field:ident, $js:literal) => { if req.$field > base.$field { set_f64(&obj, $js, req.$field as f64); } };
-        (min_u32, $field:ident, $js:literal) => { if req.$field < base.$field && req.$field > 0 { set_u32(&obj, $js, req.$field); } };
+        (max_u32, $field:ident, $atom:ident) => { if req.$field > base.$field { set_u32(&obj, Atom::$atom, req.$field); } };
+        (max_u64, $field:ident, $atom:ident) => { if req.$field > base.$field { set_f64(&obj, Atom::$atom, req.$field as f64); } };
+        (min_u32, $field:ident, $atom:ident) => { if req.$field < base.$field && req.$field > 0 { set_u32(&obj, Atom::$atom, req.$field); } };
     }
     for_each_webgpu_limit!(write_one);
     obj

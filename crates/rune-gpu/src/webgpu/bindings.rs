@@ -1,12 +1,14 @@
 //! Compact, stable `#[wasm_bindgen]` WebGPU IDL bindings for the exact browser subset Rune uses.
 //!
 //! Requires zero `--cfg=web_sys_unstable_apis` `RUSTFLAGS` and replaces 125 generated
-//! `webgpu_sys/gen_Gpu*.rs` files with direct typed extern interfaces and `js_sys::Reflect`
-//! dictionary builders.
+//! `webgpu_sys/gen_Gpu*.rs` files with direct typed extern interfaces, cached `Atom` dictionary
+//! builders, and stateless hot-path ES module helpers (`hot.js`).
 
 use js_sys::{Array, ArrayBuffer, Object, Promise, Reflect, Set, Uint32Array};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
+
+use super::cache::{Atom, with_atom, with_cached_str, with_fresh_str};
 
 #[wasm_bindgen]
 extern "C" {
@@ -71,8 +73,6 @@ extern "C" {
     pub fn create_bind_group_layout(this: &GpuDevice, descriptor: &Object) -> GpuBindGroupLayout;
     #[wasm_bindgen(method, js_name = createPipelineLayout)]
     pub fn create_pipeline_layout(this: &GpuDevice, descriptor: &Object) -> GpuPipelineLayout;
-    #[wasm_bindgen(method, js_name = createBindGroup)]
-    pub fn create_bind_group(this: &GpuDevice, descriptor: &Object) -> GpuBindGroup;
     #[wasm_bindgen(method, js_name = createShaderModule)]
     pub fn create_shader_module(this: &GpuDevice, descriptor: &Object) -> GpuShaderModule;
     #[wasm_bindgen(method, js_name = createComputePipeline)]
@@ -84,13 +84,13 @@ extern "C" {
     #[wasm_bindgen(method, js_name = createRenderPipelineAsync)]
     pub fn create_render_pipeline_async(this: &GpuDevice, descriptor: &Object) -> Promise;
     #[wasm_bindgen(method, js_name = createCommandEncoder)]
-    pub fn create_command_encoder(this: &GpuDevice, descriptor: &Object) -> GpuCommandEncoder;
+    pub fn create_command_encoder_empty(this: &GpuDevice) -> GpuCommandEncoder;
     #[wasm_bindgen(method, js_name = createRenderBundleEncoder)]
     pub fn create_render_bundle_encoder(this: &GpuDevice, descriptor: &Object) -> GpuRenderBundleEncoder;
     #[wasm_bindgen(method, js_name = createQuerySet)]
     pub fn create_query_set(this: &GpuDevice, descriptor: &Object) -> GpuQuerySet;
     #[wasm_bindgen(method, js_name = pushErrorScope)]
-    pub fn push_error_scope(this: &GpuDevice, filter: &str);
+    pub fn push_error_scope(this: &GpuDevice, filter: &JsValue);
     #[wasm_bindgen(method, js_name = popErrorScope)]
     pub fn pop_error_scope(this: &GpuDevice) -> Promise;
 
@@ -105,8 +105,6 @@ extern "C" {
     pub fn write_buffer_with_byte_offset_and_byte_length(
         this: &GpuQueue, buffer: &GpuBuffer, buffer_offset: f64, data: &JsValue, data_offset: f64, size: f64,
     );
-    #[wasm_bindgen(method, js_name = writeTexture)]
-    pub fn write_texture(this: &GpuQueue, destination: &Object, data: &JsValue, data_layout: &Object, size: &Object);
     #[wasm_bindgen(method, js_name = copyExternalImageToTexture)]
     pub fn copy_external_image_to_texture(this: &GpuQueue, source: &Object, destination: &Object, copy_size: &Object);
 
@@ -141,18 +139,8 @@ extern "C" {
     pub fn width(this: &GpuTexture) -> u32;
     #[wasm_bindgen(method, getter)]
     pub fn height(this: &GpuTexture) -> u32;
-    #[wasm_bindgen(method, getter, js_name = depthOrArrayLayers)]
-    pub fn depth_or_array_layers(this: &GpuTexture) -> u32;
-    #[wasm_bindgen(method, getter, js_name = mipLevelCount)]
-    pub fn mip_level_count(this: &GpuTexture) -> u32;
-    #[wasm_bindgen(method, getter, js_name = sampleCount)]
-    pub fn sample_count(this: &GpuTexture) -> u32;
-    #[wasm_bindgen(method, getter)]
-    pub fn dimension(this: &GpuTexture) -> String;
-    #[wasm_bindgen(method, getter)]
-    pub fn format(this: &GpuTexture) -> String;
-    #[wasm_bindgen(method, getter)]
-    pub fn usage(this: &GpuTexture) -> u32;
+    #[wasm_bindgen(method, js_name = createView)]
+    pub fn create_view_empty(this: &GpuTexture) -> GpuTextureView;
     #[wasm_bindgen(method, js_name = createView)]
     pub fn create_view_with_descriptor(this: &GpuTexture, descriptor: &Object) -> GpuTextureView;
     #[wasm_bindgen(method)]
@@ -225,12 +213,6 @@ extern "C" {
     pub fn copy_buffer_to_buffer(
         this: &GpuCommandEncoder, src: &GpuBuffer, src_off: f64, dst: &GpuBuffer, dst_off: f64, size: f64,
     );
-    #[wasm_bindgen(method, js_name = copyBufferToTexture)]
-    pub fn copy_buffer_to_texture(this: &GpuCommandEncoder, src: &Object, dst: &Object, size: &Object);
-    #[wasm_bindgen(method, js_name = copyTextureToBuffer)]
-    pub fn copy_texture_to_buffer(this: &GpuCommandEncoder, src: &Object, dst: &Object, size: &Object);
-    #[wasm_bindgen(method, js_name = copyTextureToTexture)]
-    pub fn copy_texture_to_texture(this: &GpuCommandEncoder, src: &Object, dst: &Object, size: &Object);
     #[wasm_bindgen(method, js_name = clearBuffer)]
     pub fn clear_buffer_with_offset_and_size(this: &GpuCommandEncoder, buffer: &GpuBuffer, offset: f64, size: f64);
     #[wasm_bindgen(method, js_name = resolveQuerySet)]
@@ -263,7 +245,7 @@ extern "C" {
         offsets: &Uint32Array, start: u32, length: u32,
     );
     #[wasm_bindgen(method, js_name = setIndexBuffer)]
-    pub fn set_index_buffer(this: &GpuRenderPassEncoder, buffer: &GpuBuffer, fmt: &str, offset: f64, size: f64);
+    pub fn set_index_buffer(this: &GpuRenderPassEncoder, buffer: &GpuBuffer, fmt: &JsValue, offset: f64, size: f64);
     #[wasm_bindgen(method, js_name = setVertexBuffer)]
     pub fn set_vertex_buffer(this: &GpuRenderPassEncoder, slot: u32, buffer: Option<&GpuBuffer>, offset: f64, size: f64);
     #[wasm_bindgen(method)]
@@ -281,7 +263,7 @@ extern "C" {
     #[wasm_bindgen(method, js_name = setScissorRect)]
     pub fn set_scissor_rect(this: &GpuRenderPassEncoder, x: u32, y: u32, w: u32, h: u32);
     #[wasm_bindgen(method, js_name = setBlendConstant)]
-    pub fn set_blend_constant(this: &GpuRenderPassEncoder, color: &Object);
+    pub fn set_blend_constant(this: &GpuRenderPassEncoder, color: &Array);
     #[wasm_bindgen(method, js_name = setStencilReference)]
     pub fn set_stencil_reference(this: &GpuRenderPassEncoder, reference: u32);
     #[wasm_bindgen(method, js_name = beginOcclusionQuery)]
@@ -337,7 +319,7 @@ extern "C" {
         offsets: &Uint32Array, start: u32, length: u32,
     );
     #[wasm_bindgen(method, js_name = setIndexBuffer)]
-    pub fn set_index_buffer(this: &GpuRenderBundleEncoder, buffer: &GpuBuffer, fmt: &str, offset: f64, size: f64);
+    pub fn set_index_buffer(this: &GpuRenderBundleEncoder, buffer: &GpuBuffer, fmt: &JsValue, offset: f64, size: f64);
     #[wasm_bindgen(method, js_name = setVertexBuffer)]
     pub fn set_vertex_buffer(this: &GpuRenderBundleEncoder, slot: u32, buffer: Option<&GpuBuffer>, offset: f64, size: f64);
     #[wasm_bindgen(method)]
@@ -388,45 +370,225 @@ extern "C" {
     pub fn error(this: &GpuUncapturedErrorEvent) -> JsValue;
 }
 
+pub(crate) mod hot {
+    use js_sys::Array;
+    use wasm_bindgen::prelude::*;
+
+    use super::{
+        GpuBindGroup, GpuBindGroupLayout, GpuBuffer, GpuCommandEncoder, GpuDevice, GpuQueue,
+        GpuRenderPassEncoder, GpuTexture, GpuTextureView,
+    };
+
+    #[wasm_bindgen(module = "/src/webgpu/hot.js")]
+    extern "C" {
+        #[wasm_bindgen(js_name = beginRenderPass1)]
+        pub fn begin_render_pass_1(
+            encoder: &GpuCommandEncoder,
+            label: &JsValue,
+            view: &GpuTextureView,
+            has_depth_slice: bool,
+            depth_slice: u32,
+            resolve_target: Option<&GpuTextureView>,
+            load_clear: bool,
+            r: f64,
+            g: f64,
+            b: f64,
+            a: f64,
+            store_discard: bool,
+        ) -> GpuRenderPassEncoder;
+
+        #[wasm_bindgen(js_name = createViewFormat)]
+        pub fn create_view_format(texture: &GpuTexture, format: &JsValue) -> GpuTextureView;
+
+        #[wasm_bindgen(js_name = createCommandEncoderLabeled)]
+        pub fn create_command_encoder_labeled(
+            device: &GpuDevice,
+            label: &JsValue,
+        ) -> GpuCommandEncoder;
+
+        #[wasm_bindgen(js_name = queueWriteTexture)]
+        pub fn queue_write_texture(
+            queue: &GpuQueue,
+            texture: &GpuTexture,
+            mip_level: u32,
+            ox: u32,
+            oy: u32,
+            oz: u32,
+            aspect: &JsValue,
+            data: &JsValue,
+            offset: f64,
+            has_bpr: bool,
+            bpr: u32,
+            has_rpi: bool,
+            rpi: u32,
+            width: u32,
+            height: u32,
+            depth: u32,
+        );
+
+        #[wasm_bindgen(js_name = copyBufferToTexture)]
+        pub fn copy_buffer_to_texture(
+            encoder: &GpuCommandEncoder,
+            buffer: &GpuBuffer,
+            offset: f64,
+            has_bpr: bool,
+            bpr: u32,
+            has_rpi: bool,
+            rpi: u32,
+            texture: &GpuTexture,
+            mip_level: u32,
+            ox: u32,
+            oy: u32,
+            oz: u32,
+            aspect: &JsValue,
+            width: u32,
+            height: u32,
+            depth: u32,
+        );
+
+        #[wasm_bindgen(js_name = copyTextureToBuffer)]
+        pub fn copy_texture_to_buffer(
+            encoder: &GpuCommandEncoder,
+            texture: &GpuTexture,
+            mip_level: u32,
+            ox: u32,
+            oy: u32,
+            oz: u32,
+            aspect: &JsValue,
+            buffer: &GpuBuffer,
+            offset: f64,
+            has_bpr: bool,
+            bpr: u32,
+            has_rpi: bool,
+            rpi: u32,
+            width: u32,
+            height: u32,
+            depth: u32,
+        );
+
+        #[wasm_bindgen(js_name = copyTextureToTexture)]
+        pub fn copy_texture_to_texture(
+            encoder: &GpuCommandEncoder,
+            src_tex: &GpuTexture,
+            src_mip: u32,
+            sx: u32,
+            sy: u32,
+            sz: u32,
+            src_aspect: &JsValue,
+            dst_tex: &GpuTexture,
+            dst_mip: u32,
+            dx: u32,
+            dy: u32,
+            dz: u32,
+            dst_aspect: &JsValue,
+            width: u32,
+            height: u32,
+            depth: u32,
+        );
+
+        #[wasm_bindgen(js_name = bindEntryResource)]
+        pub fn bind_entry_resource(binding: u32, resource: &JsValue) -> JsValue;
+
+        #[wasm_bindgen(js_name = bindEntryBuffer)]
+        pub fn bind_entry_buffer(
+            binding: u32,
+            buffer: &GpuBuffer,
+            offset: f64,
+            has_size: bool,
+            size: f64,
+        ) -> JsValue;
+
+        #[wasm_bindgen(js_name = createBindGroup)]
+        pub fn create_bind_group(
+            device: &GpuDevice,
+            label: &JsValue,
+            layout: &GpuBindGroupLayout,
+            entries: &Array,
+        ) -> GpuBindGroup;
+    }
+}
+
 #[inline]
 pub(crate) fn js_obj() -> Object { Object::new() }
 
 #[inline]
-pub(crate) fn set_prop(obj: &Object, key: &str, value: &JsValue) {
-    let ok = Reflect::set(obj, &JsValue::from_str(key), value);
-    debug_assert!(ok.is_ok(), "Reflect::set failed for key {key}");
+pub(crate) fn set_prop(obj: &Object, key: Atom, value: &JsValue) {
+    with_atom(key, |k| {
+        let ok = Reflect::set(obj, k, value);
+        debug_assert!(ok.is_ok(), "Reflect::set failed for key {}", key.as_str());
+    });
 }
 
 #[inline]
-pub(crate) fn set_str(obj: &Object, key: &str, value: &str) { set_prop(obj, key, &JsValue::from_str(value)); }
+pub(crate) fn set_atom(obj: &Object, key: Atom, value: Atom) {
+    with_atom(key, |k| {
+        with_atom(value, |v| {
+            let ok = Reflect::set(obj, k, v);
+            debug_assert!(ok.is_ok(), "Reflect::set failed for key {}", key.as_str());
+        });
+    });
+}
+
 #[inline]
-pub(crate) fn set_u32(obj: &Object, key: &str, value: u32) { set_prop(obj, key, &JsValue::from_f64(f64::from(value))); }
+pub(crate) fn set_cached_str(obj: &Object, key: Atom, value: &str) {
+    with_atom(key, |k| {
+        with_cached_str(value, |v| {
+            let ok = Reflect::set(obj, k, v);
+            debug_assert!(ok.is_ok(), "Reflect::set failed for key {}", key.as_str());
+        });
+    });
+}
+
+/// Decodes a large uncacheable string property directly (used exclusively for `Atom::Code` WGSL).
 #[inline]
-pub(crate) fn set_i32(obj: &Object, key: &str, value: i32) { set_prop(obj, key, &JsValue::from_f64(f64::from(value))); }
+pub(crate) fn set_fresh_str(obj: &Object, key: Atom, value: &str) {
+    with_atom(key, |k| {
+        with_fresh_str(value, |v| {
+            let ok = Reflect::set(obj, k, v);
+            debug_assert!(ok.is_ok(), "Reflect::set failed for key {}", key.as_str());
+        });
+    });
+}
+
+/// Sets a dynamic-key numeric property (used for WGSL pipeline override `constants`).
 #[inline]
-pub(crate) fn set_f64(obj: &Object, key: &str, value: f64) { set_prop(obj, key, &JsValue::from_f64(value)); }
+pub(crate) fn set_dynamic_f64(obj: &Object, key: &str, value: f64) {
+    with_cached_str(key, |k| {
+        let ok = Reflect::set(obj, k, &JsValue::from_f64(value));
+        debug_assert!(ok.is_ok(), "Reflect::set failed for key {key}");
+    });
+}
+
 #[inline]
-pub(crate) fn set_bool(obj: &Object, key: &str, value: bool) { set_prop(obj, key, &JsValue::from_bool(value)); }
+pub(crate) fn set_u32(obj: &Object, key: Atom, value: u32) { set_prop(obj, key, &JsValue::from_f64(f64::from(value))); }
+#[inline]
+pub(crate) fn set_i32(obj: &Object, key: Atom, value: i32) { set_prop(obj, key, &JsValue::from_f64(f64::from(value))); }
+#[inline]
+pub(crate) fn set_f64(obj: &Object, key: Atom, value: f64) { set_prop(obj, key, &JsValue::from_f64(value)); }
+#[inline]
+pub(crate) fn set_bool(obj: &Object, key: Atom, value: bool) { set_prop(obj, key, &JsValue::from_bool(value)); }
 #[inline]
 pub(crate) fn set_label(obj: &Object, label: Option<&str>) {
-    if let Some(label) = label { set_str(obj, "label", label); }
+    if let Some(label) = label { set_cached_str(obj, Atom::Label, label); }
 }
 
 #[inline]
-pub(crate) fn get_prop(obj: &JsValue, key: &str) -> Option<JsValue> {
+pub(crate) fn get_prop(obj: &JsValue, key: Atom) -> Option<JsValue> {
     if obj.is_null() || obj.is_undefined() { return None; }
-    Reflect::get(obj, &JsValue::from_str(key)).ok().filter(|v| !v.is_undefined() && !v.is_null())
+    with_atom(key, |k| Reflect::get(obj, k).ok().filter(|v| !v.is_undefined() && !v.is_null()))
 }
 
 #[inline]
-pub(crate) fn get_u32(obj: &JsValue, key: &str) -> Option<u32> { get_prop(obj, key)?.as_f64().map(|v| v as u32) }
+pub(crate) fn get_u32(obj: &JsValue, key: Atom) -> Option<u32> { get_prop(obj, key)?.as_f64().map(|v| v as u32) }
 #[inline]
-pub(crate) fn get_u64(obj: &JsValue, key: &str) -> Option<u64> { get_prop(obj, key)?.as_f64().map(|v| v as u64) }
+pub(crate) fn get_u64(obj: &JsValue, key: Atom) -> Option<u64> { get_prop(obj, key)?.as_f64().map(|v| v as u64) }
 #[inline]
-pub(crate) fn get_string(obj: &JsValue, key: &str) -> Option<String> { get_prop(obj, key)?.as_string() }
+pub(crate) fn get_string(obj: &JsValue, key: Atom) -> Option<String> { get_prop(obj, key)?.as_string() }
 
 /// Returns the live WebAssembly linear memory `ArrayBuffer` (or `SharedArrayBuffer`) backing Rust
 /// slices for bounded `writeBuffer(buffer, offset, memory, ptr, len)` uploads.
+///
+/// Must NEVER be cached across calls because `memory.grow()` detaches the previous `ArrayBuffer`.
 #[inline]
 pub(crate) fn wasm_memory_buffer() -> JsValue {
     let mem: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
@@ -435,41 +597,34 @@ pub(crate) fn wasm_memory_buffer() -> JsValue {
 
 /// Formats an arbitrary JS exception or error value into a concise diagnostic string.
 pub(crate) fn js_error_message(err: &JsValue) -> String {
-    if let Some(msg) = get_string(err, "message") {
-        if let Some(name) = get_string(err, "name") {
+    if let Some(msg) = get_string(err, Atom::Message) {
+        if let Some(name) = get_string(err, Atom::Name) {
             return format!("{name}: {msg}");
         }
         return msg;
     }
     err.as_string().unwrap_or_else(|| format!("{err:?}"))
 }
+
 pub(crate) fn build_extent_3d(extent: crate::types::Extent3d) -> Object {
     let obj = js_obj();
-    set_u32(&obj, "width", extent.width);
-    set_u32(&obj, "height", extent.height);
-    set_u32(&obj, "depthOrArrayLayers", extent.depth_or_array_layers);
+    set_u32(&obj, Atom::Width, extent.width);
+    set_u32(&obj, Atom::Height, extent.height);
+    set_u32(&obj, Atom::DepthOrArrayLayers, extent.depth_or_array_layers);
     obj
 }
 
 pub(crate) fn build_origin_2d(origin: crate::types::Origin2d) -> Object {
     let obj = js_obj();
-    set_u32(&obj, "x", origin.x);
-    set_u32(&obj, "y", origin.y);
+    set_u32(&obj, Atom::X, origin.x);
+    set_u32(&obj, Atom::Y, origin.y);
     obj
 }
 
 pub(crate) fn build_origin_3d(origin: crate::types::Origin3d) -> Object {
     let obj = js_obj();
-    set_u32(&obj, "x", origin.x);
-    set_u32(&obj, "y", origin.y);
-    set_u32(&obj, "z", origin.z);
-    obj
-}
-
-pub(crate) fn build_texel_copy_layout(layout: &crate::types::TexelCopyBufferLayout) -> Object {
-    let obj = js_obj();
-    set_f64(&obj, "offset", layout.offset as f64);
-    if let Some(bpr) = layout.bytes_per_row { set_u32(&obj, "bytesPerRow", bpr); }
-    if let Some(rpi) = layout.rows_per_image { set_u32(&obj, "rowsPerImage", rpi); }
+    set_u32(&obj, Atom::X, origin.x);
+    set_u32(&obj, Atom::Y, origin.y);
+    set_u32(&obj, Atom::Z, origin.z);
     obj
 }

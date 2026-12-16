@@ -5,6 +5,7 @@
 
 #[cfg(direct_webgpu)]
 pub(crate) mod bindings;
+pub(crate) mod cache;
 #[cfg(direct_webgpu)]
 pub mod command;
 #[cfg(direct_webgpu)]
