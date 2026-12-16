@@ -176,6 +176,24 @@ impl<'a> BlurredRow<'a> {
         })
     }
 
+    #[inline(always)]
+    fn load_quad(&mut self, x0: usize, x1: usize) {
+        if x0 == self.prev_x0 && x1 == self.prev_x1 {
+            return;
+        }
+        if x0 == self.prev_x1 {
+            self.t00 = self.t10;
+            self.t01 = self.t11;
+        } else {
+            self.t00 = f16_bits_to_f32x4(self.row0[x0]);
+            self.t01 = f16_bits_to_f32x4(self.row1[x0]);
+        }
+        self.t10 = if x1 == x0 { self.t00 } else { f16_bits_to_f32x4(self.row0[x1]) };
+        self.t11 = if x1 == x0 { self.t01 } else { f16_bits_to_f32x4(self.row1[x1]) };
+        self.prev_x0 = x0;
+        self.prev_x1 = x1;
+    }
+
     /// Samples the blurred pyramid at pixel-centre x coordinate `px`, matching `Level::sample`
     /// bit-for-bit without transposing the horizontal-then-vertical `mix` order.
     #[inline]
@@ -186,18 +204,68 @@ impl<'a> BlurredRow<'a> {
         let fx = x - fx0;
         let x0 = (fx0 as i32).clamp(0, self.max_x) as usize;
         let x1 = ((fx0 + 1.0) as i32).clamp(0, self.max_x) as usize;
-        if x0 != self.prev_x0 || x1 != self.prev_x1 {
-            self.t00 = f16_bits_to_f32x4(self.row0[x0]);
-            self.t10 = f16_bits_to_f32x4(self.row0[x1]);
-            self.t01 = f16_bits_to_f32x4(self.row1[x0]);
-            self.t11 = f16_bits_to_f32x4(self.row1[x1]);
-            self.prev_x0 = x0;
-            self.prev_x1 = x1;
-        }
+        self.load_quad(x0, x1);
         let mix = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
             std::array::from_fn(|c| a[c] * (1.0 - t) + b[c] * t)
         };
         mix(mix(self.t00, self.t10, fx), mix(self.t01, self.t11, fx), self.fy)
+    }
+
+    /// Samples four consecutive pixel centres (`px0 + 0.0..=3.0`), sharing unpacked `f16` texel
+    /// columns in local registers across the quad and matching four sequential [`Self::sample`]
+    /// calls bit-for-bit.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in super::super) fn sample_quad(&mut self, px0: f32) -> [[f32; 4]; 4] {
+        let (mut p0, mut p1) = (self.prev_x0, self.prev_x1);
+        let (mut t00, mut t10, mut t01, mut t11) = (self.t00, self.t10, self.t01, self.t11);
+        let (row0, row1, fy, place_x, inv_w, w_f32, max_x) =
+            (self.row0, self.row1, self.fy, self.place_x, self.inv_place_w, self.w_f32, self.max_x);
+        let mix = |a: [f32; 4], b: [f32; 4], t: f32| -> [f32; 4] {
+            std::array::from_fn(|c| a[c] * (1.0 - t) + b[c] * t)
+        };
+        let out = [0.0f32, 1.0, 2.0, 3.0].map(|dx| {
+            let u = (f64::from(px0 + dx - place_x) * inv_w) as f32;
+            let x = u * w_f32 - 0.5;
+            let fx0 = x.floor();
+            let fx = x - fx0;
+            let x0 = (fx0 as i32).clamp(0, max_x) as usize;
+            let x1 = ((fx0 + 1.0) as i32).clamp(0, max_x) as usize;
+            if x0 != p0 || x1 != p1 {
+                if x0 == p1 {
+                    t00 = t10;
+                    t01 = t11;
+                } else {
+                    t00 = f16_bits_to_f32x4(row0[x0]);
+                    t01 = f16_bits_to_f32x4(row1[x0]);
+                }
+                t10 = if x1 == x0 { t00 } else { f16_bits_to_f32x4(row0[x1]) };
+                t11 = if x1 == x0 { t01 } else { f16_bits_to_f32x4(row1[x1]) };
+                p0 = x0;
+                p1 = x1;
+            }
+            mix(mix(t00, t10, fx), mix(t01, t11, fx), fy)
+        });
+        (self.prev_x0, self.prev_x1) = (p0, p1);
+        (self.t00, self.t10, self.t01, self.t11) = (t00, t10, t01, t11);
+        out
+    }
+
+    /// Samples four consecutive pixel centres (`px0 + 0.0..=3.0`) and applies the optional
+    /// premultiplied [`ColorMatrix`] filter identically to four [`Self::sample_filtered`] calls.
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in super::super) fn sample_quad_filtered(
+        &mut self,
+        px0: f32,
+        filter: Option<ColorMatrix>,
+        srgb_blend: bool,
+    ) -> [[f32; 4]; 4] {
+        let mut out = self.sample_quad(px0);
+        if let Some(matrix) = filter {
+            matrix.apply_premul_f32(&mut out, srgb_blend);
+        }
+        out
     }
 
     /// Samples at `px` and applies the optional premultiplied [`ColorMatrix`] filter identically

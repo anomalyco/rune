@@ -6,6 +6,7 @@ use std::arch::x86_64::*;
 
 use crate::render::variant::LCD_MEAN_EPSILON;
 
+use super::MAGIC;
 use super::super::raster::LCD_MEAN_ENTRIES;
 use super::lanes::{gather_lcd, gather_mask};
 
@@ -32,6 +33,30 @@ macro_rules! div255_avx2 {
 macro_rules! steps_i32_avx2 {
     ($v:expr, $lo:expr, $hi:expr) => {
         _mm256_cvtps_epi32(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps($v, $hi), $lo), $hi))
+    };
+}
+
+macro_rules! q_magic_sse2 {
+    ($v:expr, $lo:expr, $hi:expr, $magic:expr, $byte:expr) => {
+        _mm_and_si128(_mm_castps_si128(_mm_add_ps(_mm_min_ps(_mm_max_ps($v, $lo), $hi), $magic)), $byte)
+    };
+}
+
+macro_rules! steps_magic_sse2 {
+    ($v:expr, $lo:expr, $hi:expr, $magic:expr) => {
+        _mm_sub_ps(_mm_add_ps(_mm_min_ps(_mm_max_ps(_mm_mul_ps($v, $hi), $lo), $hi), $magic), $magic)
+    };
+}
+
+macro_rules! q_magic_avx2 {
+    ($v:expr, $lo:expr, $hi:expr, $magic:expr, $byte:expr) => {
+        _mm256_and_si256(_mm256_castps_si256(_mm256_add_ps(_mm256_min_ps(_mm256_max_ps($v, $lo), $hi), $magic)), $byte)
+    };
+}
+
+macro_rules! steps_magic_avx2 {
+    ($v:expr, $lo:expr, $hi:expr, $magic:expr) => {
+        _mm256_sub_ps(_mm256_add_ps(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps($v, $hi), $lo), $hi), $magic), $magic)
     };
 }
 
@@ -453,4 +478,107 @@ pub(super) unsafe fn over_lcd_row_avx2(
         }
     }
     drawn
+}
+
+#[inline]
+pub(super) fn write_opaque_row_sse2(dst: &mut [u8], src: &[[f32; 4]]) {
+    // SAFETY: SSE2 is baseline on x86_64; each `p` is 16 bytes and each `s` has four `[f32; 4]` texels.
+    unsafe {
+        let (lo, hi, magic, byte) =
+            (_mm_setzero_ps(), _mm_set1_ps(255.0), _mm_set1_ps(MAGIC), _mm_set1_epi32(0xff));
+        for (p, s) in dst.as_chunks_mut::<16>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            let (c0, c1, c2, c3) = (
+                _mm_loadu_ps(s[0].as_ptr()),
+                _mm_loadu_ps(s[1].as_ptr()),
+                _mm_loadu_ps(s[2].as_ptr()),
+                _mm_loadu_ps(s[3].as_ptr()),
+            );
+            let q0 = q_magic_sse2!(_mm_mul_ps(_mm_shuffle_ps::<0b11_00_01_10>(c0, c0), hi), lo, hi, magic, byte);
+            let q1 = q_magic_sse2!(_mm_mul_ps(_mm_shuffle_ps::<0b11_00_01_10>(c1, c1), hi), lo, hi, magic, byte);
+            let q2 = q_magic_sse2!(_mm_mul_ps(_mm_shuffle_ps::<0b11_00_01_10>(c2, c2), hi), lo, hi, magic, byte);
+            let q3 = q_magic_sse2!(_mm_mul_ps(_mm_shuffle_ps::<0b11_00_01_10>(c3, c3), hi), lo, hi, magic, byte);
+            let packed = _mm_packus_epi16(_mm_packs_epi32(q0, q1), _mm_packs_epi32(q2, q3));
+            _mm_storeu_si128(p.as_mut_ptr().cast::<__m128i>(), packed);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn lerp_row_const_cov_sse2(dst: &mut [u8], src: &[[f32; 4]], cov: f32, keep: f32) {
+    // SAFETY: SSE2 is baseline on x86_64; each `p` is 16 bytes and each `s` has four `[f32; 4]` texels.
+    unsafe {
+        let (lo, hi, magic) = (_mm_setzero_ps(), _mm_set1_ps(255.0), _mm_set1_ps(MAGIC));
+        let (vcov, vkeep) = (_mm_set1_ps(cov), _mm_set1_ps(keep));
+        let (zero, byte) = (_mm_setzero_si128(), _mm_set1_epi32(0xff));
+        for (p, s) in dst.as_chunks_mut::<16>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            let dv = _mm_loadu_si128(p.as_ptr().cast::<__m128i>());
+            let (d01, d23) = (_mm_unpacklo_epi8(dv, zero), _mm_unpackhi_epi8(dv, zero));
+            let d0 = _mm_cvtepi32_ps(_mm_unpacklo_epi16(d01, zero));
+            let d1 = _mm_cvtepi32_ps(_mm_unpackhi_epi16(d01, zero));
+            let d2 = _mm_cvtepi32_ps(_mm_unpacklo_epi16(d23, zero));
+            let d3 = _mm_cvtepi32_ps(_mm_unpackhi_epi16(d23, zero));
+            let (c0, c1, c2, c3) = (
+                _mm_loadu_ps(s[0].as_ptr()),
+                _mm_loadu_ps(s[1].as_ptr()),
+                _mm_loadu_ps(s[2].as_ptr()),
+                _mm_loadu_ps(s[3].as_ptr()),
+            );
+            let s0 = steps_magic_sse2!(_mm_mul_ps(_mm_shuffle_ps::<0b11_00_01_10>(c0, c0), vcov), lo, hi, magic);
+            let s1 = steps_magic_sse2!(_mm_mul_ps(_mm_shuffle_ps::<0b11_00_01_10>(c1, c1), vcov), lo, hi, magic);
+            let s2 = steps_magic_sse2!(_mm_mul_ps(_mm_shuffle_ps::<0b11_00_01_10>(c2, c2), vcov), lo, hi, magic);
+            let s3 = steps_magic_sse2!(_mm_mul_ps(_mm_shuffle_ps::<0b11_00_01_10>(c3, c3), vcov), lo, hi, magic);
+            let r0 = q_magic_sse2!(_mm_add_ps(s0, _mm_mul_ps(d0, vkeep)), lo, hi, magic, byte);
+            let r1 = q_magic_sse2!(_mm_add_ps(s1, _mm_mul_ps(d1, vkeep)), lo, hi, magic, byte);
+            let r2 = q_magic_sse2!(_mm_add_ps(s2, _mm_mul_ps(d2, vkeep)), lo, hi, magic, byte);
+            let r3 = q_magic_sse2!(_mm_add_ps(s3, _mm_mul_ps(d3, vkeep)), lo, hi, magic, byte);
+            let packed = _mm_packus_epi16(_mm_packs_epi32(r0, r1), _mm_packs_epi32(r2, r3));
+            _mm_storeu_si128(p.as_mut_ptr().cast::<__m128i>(), packed);
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn write_opaque_row_avx2(dst: &mut [u8], src: &[[f32; 4]]) {
+    // SAFETY: Caller verified AVX2 support; each `p` is 16 bytes and each `s` holds 16 contiguous `f32` values.
+    unsafe {
+        let (lo, hi, magic, byte) =
+            (_mm256_setzero_ps(), _mm256_set1_ps(255.0), _mm256_set1_ps(MAGIC), _mm256_set1_epi32(0xff));
+        for (p, s) in dst.as_chunks_mut::<16>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            let base = s.as_ptr().cast::<f32>();
+            let (c01, c23) = (_mm256_loadu_ps(base), _mm256_loadu_ps(base.add(8)));
+            let b01 = _mm256_shuffle_ps::<0b11_00_01_10>(c01, c01);
+            let b23 = _mm256_shuffle_ps::<0b11_00_01_10>(c23, c23);
+            let q01 = q_magic_avx2!(_mm256_mul_ps(b01, hi), lo, hi, magic, byte);
+            let q23 = q_magic_avx2!(_mm256_mul_ps(b23, hi), lo, hi, magic, byte);
+            let p01 = _mm_packs_epi32(_mm256_castsi256_si128(q01), _mm256_extracti128_si256::<1>(q01));
+            let p23 = _mm_packs_epi32(_mm256_castsi256_si128(q23), _mm256_extracti128_si256::<1>(q23));
+            _mm_storeu_si128(p.as_mut_ptr().cast::<__m128i>(), _mm_packus_epi16(p01, p23));
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn lerp_row_const_cov_avx2(dst: &mut [u8], src: &[[f32; 4]], cov: f32, keep: f32) {
+    // SAFETY: Caller verified AVX2 support; each `p` is 16 bytes and each `s` holds 16 contiguous `f32` values.
+    unsafe {
+        let (lo, hi, magic) = (_mm256_setzero_ps(), _mm256_set1_ps(255.0), _mm256_set1_ps(MAGIC));
+        let (vcov, vkeep, byte) =
+            (_mm256_set1_ps(cov), _mm256_set1_ps(keep), _mm256_set1_epi32(0xff));
+        for (p, s) in dst.as_chunks_mut::<16>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            let dv = _mm_loadu_si128(p.as_ptr().cast::<__m128i>());
+            let d01 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(dv));
+            let d23 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(dv)));
+            let base = s.as_ptr().cast::<f32>();
+            let (c01, c23) = (_mm256_loadu_ps(base), _mm256_loadu_ps(base.add(8)));
+            let b01 = _mm256_shuffle_ps::<0b11_00_01_10>(c01, c01);
+            let b23 = _mm256_shuffle_ps::<0b11_00_01_10>(c23, c23);
+            let s01 = steps_magic_avx2!(_mm256_mul_ps(b01, vcov), lo, hi, magic);
+            let s23 = steps_magic_avx2!(_mm256_mul_ps(b23, vcov), lo, hi, magic);
+            let r01 = q_magic_avx2!(_mm256_add_ps(s01, _mm256_mul_ps(d01, vkeep)), lo, hi, magic, byte);
+            let r23 = q_magic_avx2!(_mm256_add_ps(s23, _mm256_mul_ps(d23, vkeep)), lo, hi, magic, byte);
+            let p01 = _mm_packs_epi32(_mm256_castsi256_si128(r01), _mm256_extracti128_si256::<1>(r01));
+            let p23 = _mm_packs_epi32(_mm256_castsi256_si128(r23), _mm256_extracti128_si256::<1>(r23));
+            _mm_storeu_si128(p.as_mut_ptr().cast::<__m128i>(), _mm_packus_epi16(p01, p23));
+        }
+    }
 }

@@ -564,3 +564,99 @@ fn lerp_row_const_cov_and_steps_zero_match_lerp_rgba() {
         }
     }
 }
+
+#[test]
+fn write_opaque_and_lerp_row_simd_match_scalar_across_tails_and_edge_alphas() {
+    let sub = f32::from_bits(1);
+    let edge_vals = [
+        -0.25, -sub, -0.0, 0.0, sub, f32::MIN_POSITIVE, 0.5 / 255.0, 1.0 / 255.0,
+        1.5 / 255.0, 127.5 / 255.0, 0.5, 254.0 / 255.0, 254.5 / 255.0, 1.0, 1.25,
+    ];
+    let covs = [0.0, sub, f32::MIN_POSITIVE, 0.5 / 255.0, 1.0 / 255.0, 127.5 / 255.0, 0.5, 254.0 / 255.0, 1.0];
+    let widths: Vec<usize> = (0..=19).chain([32, 35, 64, 67]).collect();
+
+    for &w in &widths {
+        let cols: Vec<[f32; 4]> = (0..w)
+            .map(|i| {
+                [
+                    edge_vals[(i * 3) % edge_vals.len()],
+                    edge_vals[(i * 5 + 1) % edge_vals.len()],
+                    edge_vals[(i * 7 + 2) % edge_vals.len()],
+                    edge_vals[(i * 11 + 3) % edge_vals.len()],
+                ]
+            })
+            .collect();
+        for align in 0..4 {
+            let range = align..align + w * 4;
+            let seed = pattern_bytes(align + w * 4 + 3, 0x51D0 + w as u32 + align as u32);
+            let mut want_op = seed.clone();
+            scalar::write_opaque_row(&mut want_op[range.clone()], |idx| cols[idx]);
+            for (idx, p) in want_op[range.clone()].as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(*p, opaque(cols[idx]));
+            }
+            let mut got_op = seed.clone();
+            let mut seen = Vec::with_capacity(w);
+            write_opaque_row(&mut got_op[range.clone()], |idx| {
+                seen.push(idx);
+                cols[idx]
+            });
+            assert_eq!(seen, (0..w).collect::<Vec<_>>());
+            assert_eq!(got_op, want_op, "write_opaque_row w={w} align={align}");
+
+            #[cfg(target_arch = "x86_64")]
+            if w % 4 == 0 {
+                let mut sse = seed.clone();
+                super::x86::write_opaque_row_sse2(&mut sse[range.clone()], &cols);
+                assert_eq!(sse, want_op, "write_opaque_row_sse2 w={w} align={align}");
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut avx = seed.clone();
+                    // SAFETY: AVX2 is verified above.
+                    #[allow(unsafe_code)]
+                    unsafe { super::x86::write_opaque_row_avx2(&mut avx[range.clone()], &cols); }
+                    assert_eq!(avx, want_op, "write_opaque_row_avx2 w={w} align={align}");
+                }
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            if w % 4 == 0 {
+                let mut neon = seed.clone();
+                super::neon::write_opaque_row_neon(&mut neon[range.clone()], &cols);
+                assert_eq!(neon, want_op, "write_opaque_row_neon w={w} align={align}");
+            }
+
+            for &cov in &covs {
+                let keep = 1.0 - steps(cov) / 255.0;
+                let mut want = seed.clone();
+                scalar::lerp_row_const_cov(&mut want[range.clone()], cov, keep, |idx| cols[idx]);
+                for (idx, p) in want[range.clone()].as_chunks::<4>().0.iter().enumerate() {
+                    let mut px = [0u8; 4];
+                    px.copy_from_slice(&seed[align + idx * 4..align + idx * 4 + 4]);
+                    lerp_rgba(&mut px, cols[idx], cov);
+                    assert_eq!(*p, px);
+                }
+                let mut got = seed.clone();
+                lerp_row_const_cov(&mut got[range.clone()], cov, keep, |idx| cols[idx]);
+                assert_eq!(got, want, "lerp_row_const_cov w={w} align={align} cov={cov:?}");
+
+                #[cfg(target_arch = "x86_64")]
+                if w % 4 == 0 {
+                    let mut sse = seed.clone();
+                    super::x86::lerp_row_const_cov_sse2(&mut sse[range.clone()], &cols, cov, keep);
+                    assert_eq!(sse, want, "lerp_row_const_cov_sse2 w={w} align={align} cov={cov:?}");
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        let mut avx = seed.clone();
+                        // SAFETY: AVX2 is verified above.
+                        #[allow(unsafe_code)]
+                        unsafe { super::x86::lerp_row_const_cov_avx2(&mut avx[range.clone()], &cols, cov, keep); }
+                        assert_eq!(avx, want, "lerp_row_const_cov_avx2 w={w} align={align} cov={cov:?}");
+                    }
+                }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+                if w % 4 == 0 {
+                    let mut neon = seed.clone();
+                    super::neon::lerp_row_const_cov_neon(&mut neon[range.clone()], &cols, cov, keep);
+                    assert_eq!(neon, want, "lerp_row_const_cov_neon w={w} align={align} cov={cov:?}");
+                }
+            }
+        }
+    }
+}
