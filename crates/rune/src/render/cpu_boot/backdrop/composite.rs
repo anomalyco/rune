@@ -2,7 +2,8 @@
 
 use super::Blurred;
 use super::super::bin::{EMPTY, Solid, intersect};
-use super::super::raster::{f16_bits_to_f32x4, safe_solid_radii, ulp_pad};
+use super::super::blend;
+use super::super::raster::{f16_bits_to_f32x4, f16x4, safe_solid_radii, ulp_pad};
 use super::super::shade::{Clip, sd_rounded};
 use crate::color_matrix::ColorMatrix;
 use crate::render::Instance;
@@ -215,7 +216,6 @@ impl<'a> BlurredRow<'a> {
     /// columns in local registers across the quad and matching four sequential [`Self::sample`]
     /// calls bit-for-bit.
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in super::super) fn sample_quad(&mut self, px0: f32) -> [[f32; 4]; 4] {
         let (mut p0, mut p1) = (self.prev_x0, self.prev_x1);
         let (mut t00, mut t10, mut t01, mut t11) = (self.t00, self.t10, self.t01, self.t11);
@@ -254,7 +254,6 @@ impl<'a> BlurredRow<'a> {
     /// Samples four consecutive pixel centres (`px0 + 0.0..=3.0`) and applies the optional
     /// premultiplied [`ColorMatrix`] filter identically to four [`Self::sample_filtered`] calls.
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in super::super) fn sample_quad_filtered(
         &mut self,
         px0: f32,
@@ -266,6 +265,112 @@ impl<'a> BlurredRow<'a> {
             matrix.apply_premul_f32(&mut out, srgb_blend);
         }
         out
+    }
+
+    /// Writes interior backdrop pixels for `x0..x0 + dst.len() / 4` into BGRA8 row `dst`, sampling
+    /// four consecutive pixels at a time via [`Self::sample_quad_filtered`] (sharing unpacked
+    /// `f16` texel columns in local registers) before dispatching 4-pixel SIMD row writes, with an
+    /// exact scalar tail for the trailing `0..4` pixels.
+    #[inline]
+    pub(in super::super) fn composite_bgra_row(
+        &mut self,
+        dst: &mut [u8],
+        x0: u32,
+        cov: f32,
+        steps_cov: f32,
+        keep: f32,
+        filter: Option<ColorMatrix>,
+        srgb_blend: bool,
+    ) {
+        let n = dst.len() / 4;
+        let opaque = steps_cov == 255.0;
+        let mut done = 0usize;
+        if n >= 4 {
+            let mut buf = [[0.0f32; 4]; 32];
+            let scale = opaque && cov != 1.0;
+            while done + 4 <= n {
+                let take = ((n - done) & !3).min(buf.len());
+                let mut off = 0usize;
+                while off < take {
+                    let px0 = (x0 + (done + off) as u32) as f32 + 0.5;
+                    let mut quad = self.sample_quad_filtered(px0, filter, srgb_blend);
+                    if scale {
+                        for c in &mut quad {
+                            *c = c.map(|v| v * cov);
+                        }
+                    }
+                    buf[off..off + 4].copy_from_slice(&quad);
+                    off += 4;
+                }
+                let slice = &mut dst[done * 4..(done + take) * 4];
+                if opaque {
+                    blend::write_opaque_slice(slice, &buf[..take]);
+                } else {
+                    blend::lerp_slice_const_cov(slice, &buf[..take], cov, keep);
+                }
+                done += take;
+            }
+        }
+        if done < n {
+            let tail = &mut dst[done * 4..n * 4];
+            let base_x = x0 + done as u32;
+            let mut sample =
+                |idx: usize| self.sample_filtered((base_x + idx as u32) as f32 + 0.5, filter, srgb_blend);
+            if opaque {
+                if cov == 1.0 {
+                    blend::write_opaque_row(tail, sample);
+                } else {
+                    blend::write_opaque_row(tail, |idx| sample(idx).map(|v| v * cov));
+                }
+            } else {
+                blend::lerp_row_const_cov(tail, cov, keep, sample);
+            }
+        }
+    }
+
+    /// Writes interior backdrop pixels for `x0..x0 + dst.len()` into an `f16`-quantized layer
+    /// scratch row `dst`, sampling four consecutive pixels at a time via
+    /// [`Self::sample_quad_filtered`] with an exact scalar tail for the trailing `0..4` pixels.
+    #[inline]
+    pub(in super::super) fn composite_f16_row(
+        &mut self,
+        dst: &mut [[f32; 4]],
+        x0: u32,
+        cov: f32,
+        keep: f32,
+        filter: Option<ColorMatrix>,
+        srgb_blend: bool,
+    ) {
+        let n = dst.len();
+        let mut done = 0usize;
+        if cov == 1.0 {
+            while done + 4 <= n {
+                let quad = self.sample_quad_filtered((x0 + done as u32) as f32 + 0.5, filter, srgb_blend);
+                for (d, col) in dst[done..done + 4].iter_mut().zip(quad) {
+                    *d = f16x4(col);
+                }
+                done += 4;
+            }
+            for (off, d) in dst[done..].iter_mut().enumerate() {
+                *d = f16x4(self.sample_filtered((x0 + (done + off) as u32) as f32 + 0.5, filter, srgb_blend));
+            }
+        } else {
+            while done + 4 <= n {
+                let quad = self.sample_quad_filtered((x0 + done as u32) as f32 + 0.5, filter, srgb_blend);
+                for (d, col) in dst[done..done + 4].iter_mut().zip(quad) {
+                    let src = f16x4(col.map(|v| v * cov));
+                    *d = f16x4(std::array::from_fn(|ch| src[ch] + d[ch] * keep));
+                }
+                done += 4;
+            }
+            for (off, d) in dst[done..].iter_mut().enumerate() {
+                let src = f16x4(
+                    self.sample_filtered((x0 + (done + off) as u32) as f32 + 0.5, filter, srgb_blend)
+                        .map(|v| v * cov),
+                );
+                *d = f16x4(std::array::from_fn(|ch| src[ch] + d[ch] * keep));
+            }
+        }
     }
 
     /// Samples at `px` and applies the optional premultiplied [`ColorMatrix`] filter identically

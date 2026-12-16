@@ -175,6 +175,13 @@ pub(super) fn write_opaque_row(dst: &mut [u8], sample: impl FnMut(usize) -> [f32
     lanes::write_opaque_row(dst, sample);
 }
 
+/// Writes premultiplied RGBA pixels from `src` directly into B, G, R, A row `dst` via 4-pixel SIMD
+/// batches with exact scalar tails.
+#[inline]
+pub(super) fn write_opaque_slice(dst: &mut [u8], src: &[[f32; 4]]) {
+    lanes::write_opaque_slice(dst, src);
+}
+
 /// Interpolates each B, G, R, A pixel in `dst` toward `sample(idx)` by constant coverage `cov`
 /// (`0.0 < steps(cov) < 255.0`), reusing the row-hoisted `keep = 1.0 - steps(cov) / 255.0`.
 /// Matches [`lerp_rgba`] byte-for-byte.
@@ -186,6 +193,13 @@ pub(super) fn lerp_row_const_cov(
     sample: impl FnMut(usize) -> [f32; 4],
 ) {
     lanes::lerp_row_const_cov(dst, cov, keep, sample);
+}
+
+/// Interpolates each B, G, R, A pixel in `dst` toward `src` by constant coverage `cov` using the
+/// row-hoisted `keep = 1.0 - steps(cov) / 255.0`, via 4-pixel SIMD batches with exact tails.
+#[inline]
+pub(super) fn lerp_slice_const_cov(dst: &mut [u8], src: &[[f32; 4]], cov: f32, keep: f32) {
+    lanes::lerp_slice_const_cov(dst, src, cov, keep);
 }
 
 /// Blends one premultiplied sRGB `Bgra8` pixel `s` over destination `Bgra8` pixel `p`,

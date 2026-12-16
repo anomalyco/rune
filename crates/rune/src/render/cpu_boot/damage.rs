@@ -281,6 +281,26 @@ fn flat(i: &crate::render::Instance) -> Option<Flat> {
     Some(Flat { solid, clip, token, sure })
 }
 
+/// Advances `cur` to the first index in strictly ascending `flats[cur..]` with `entry.0 >= target`,
+/// using exponential (galloping) search (`1, 2, 4, 8, ...`) followed by `partition_point`.
+#[inline]
+fn gallop_flat(flats: &[(u32, Flat)], mut cur: usize, target: u32) -> usize {
+    let len = flats.len();
+    if cur >= len || flats[cur].0 >= target {
+        return cur;
+    }
+    let mut step = 1usize;
+    loop {
+        let next = cur.saturating_add(step);
+        if next >= len || flats[next].0 >= target {
+            let hi = next.min(len);
+            return cur + 1 + flats[cur + 1..hi].partition_point(|f| f.0 < target);
+        }
+        cur = next;
+        step <<= 1;
+    }
+}
+
 /// Tile `t`'s hash: how it starts, then each instance it draws, by its colour where it fills the
 /// tile (`flat_slice`, strictly sorted ascending alongside `bins.tile(t)`), else by its inputs.
 fn tile(
@@ -293,7 +313,10 @@ fn tile(
 ) -> u64 {
     let mut hash = mix(mix(base, u64::from(bins.covered[t])), u64::from(bins.quiet[t]));
     let entries = bins.tile(t);
-    let Some(&(last_flat_idx, _)) = flat_slice.last() else {
+    let Some(&first_n) = entries.first() else {
+        return hash;
+    };
+    let Some(&(last_flat_idx, _)) = flat_slice.last().filter(|f| first_n <= f.0) else {
         for &n in entries {
             hash = mix(hash, each[n as usize]);
         }
@@ -302,7 +325,7 @@ fn tile(
     let (w, h) = scene.size;
     let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
     let r = [(tx * TILE_W) as f32, (ty * TILE_H) as f32, ((tx + 1) * TILE_W).min(w) as f32, ((ty + 1) * TILE_H).min(h) as f32];
-    let mut f_cur = 0usize;
+    let mut f_cur = flat_slice.partition_point(|f| f.0 < first_n);
     for (pos, &n) in entries.iter().enumerate() {
         if n > last_flat_idx {
             for &rem in &entries[pos..] {
@@ -310,14 +333,14 @@ fn tile(
             }
             return hash;
         }
-        while f_cur < flat_slice.len() && flat_slice[f_cur].0 < n {
-            f_cur += 1;
-        }
-        if f_cur == flat_slice.len() {
-            for &rem in &entries[pos..] {
-                hash = mix(hash, each[rem as usize]);
+        if flat_slice[f_cur].0 < n {
+            f_cur = gallop_flat(flat_slice, f_cur, n);
+            if f_cur == flat_slice.len() {
+                for &rem in &entries[pos..] {
+                    hash = mix(hash, each[rem as usize]);
+                }
+                return hash;
             }
-            return hash;
         }
         let idx = n as usize;
         let token = if flat_slice[f_cur].0 == n

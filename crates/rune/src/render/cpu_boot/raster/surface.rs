@@ -60,19 +60,6 @@ impl Surface {
         blend::lerp_rgba(self.row(x, y, 1), col, cov);
     }
 
-    /// Writes pixels `x0..x1` of row `y` directly from `sample(idx)` with zero destination reads.
-    #[inline]
-    pub(super) fn write_opaque_row(&mut self, x0: u32, x1: u32, y: u32, sample: impl FnMut(usize) -> [f32; 4]) {
-        blend::write_opaque_row(self.row(x0, y, x1 - x0), sample);
-    }
-
-    /// Interpolates pixels `x0..x1` of row `y` toward `sample(idx)` by constant coverage `cov`
-    /// using the row-hoisted destination weight `keep = 1.0 - blend::steps(cov) / 255.0`.
-    #[inline]
-    pub(super) fn lerp_row_const_cov(&mut self, x0: u32, x1: u32, y: u32, cov: f32, keep: f32, sample: impl FnMut(usize) -> [f32; 4]) {
-        blend::lerp_row_const_cov(self.row(x0, y, x1 - x0), cov, keep, sample);
-    }
-
     #[inline]
     pub(super) fn blend_lcd(&mut self, x: u32, y: u32, c: [f32; 4], k: [f32; 3]) {
         blend::over_lcd(self.row(x, y, 1), c, k);

@@ -564,51 +564,107 @@ pub(super) fn over_lcd_row(
     drawn
 }
 
+/// Writes premultiplied RGBA pixels from `src` directly into BGRA8 row `dst`, dispatching
+/// 4-pixel SIMD batches with exact scalar tails.
+#[inline]
+pub(super) fn write_opaque_slice(dst: &mut [u8], src: &[[f32; 4]]) {
+    let n = (dst.len() / 4).min(src.len());
+    #[cfg(target_arch = "x86_64")]
+    let done = if n >= 4 {
+        let simd = n & !3;
+        if has_avx2() {
+            // SAFETY: AVX2 is verified by `has_avx2()` and `simd <= n <= dst.len() / 4`.
+            #[allow(unsafe_code)]
+            unsafe {
+                super::x86::write_opaque_row_avx2(&mut dst[..simd * 4], &src[..simd]);
+            }
+        } else {
+            super::x86::write_opaque_row_sse2(&mut dst[..simd * 4], &src[..simd]);
+        }
+        simd
+    } else {
+        0
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    let done = if n >= 4 {
+        let simd = n & !3;
+        super::neon::write_opaque_row_neon(&mut dst[..simd * 4], &src[..simd]);
+        simd
+    } else {
+        0
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    )))]
+    let done = 0usize;
+    if done < n {
+        scalar::write_opaque_row(&mut dst[done * 4..n * 4], |off| src[done + off]);
+    }
+}
+
+/// Interpolates each BGRA8 pixel in `dst` toward `src` by constant coverage `cov` with
+/// precomputed destination weight `keep`, dispatching 4-pixel SIMD batches with exact tails.
+#[inline]
+pub(super) fn lerp_slice_const_cov(dst: &mut [u8], src: &[[f32; 4]], cov: f32, keep: f32) {
+    let n = (dst.len() / 4).min(src.len());
+    #[cfg(target_arch = "x86_64")]
+    let done = if n >= 4 {
+        let simd = n & !3;
+        if has_avx2() {
+            // SAFETY: AVX2 is verified by `has_avx2()` and `simd <= n <= dst.len() / 4`.
+            #[allow(unsafe_code)]
+            unsafe {
+                super::x86::lerp_row_const_cov_avx2(&mut dst[..simd * 4], &src[..simd], cov, keep);
+            }
+        } else {
+            super::x86::lerp_row_const_cov_sse2(&mut dst[..simd * 4], &src[..simd], cov, keep);
+        }
+        simd
+    } else {
+        0
+    };
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    let done = if n >= 4 {
+        let simd = n & !3;
+        super::neon::lerp_row_const_cov_neon(&mut dst[..simd * 4], &src[..simd], cov, keep);
+        simd
+    } else {
+        0
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    )))]
+    let done = 0usize;
+    if done < n {
+        scalar::lerp_row_const_cov(&mut dst[done * 4..n * 4], cov, keep, |off| src[done + off]);
+    }
+}
+
 /// Writes premultiplied RGBA pixels produced by `sample(idx)` directly into BGRA8 row `dst`,
 /// dispatching 4-pixel SIMD batches with exact scalar tails.
 #[inline]
 pub(super) fn write_opaque_row(dst: &mut [u8], mut sample: impl FnMut(usize) -> [f32; 4]) {
     let n = dst.len() / 4;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    ))]
     let done = if n >= 4 {
+        let mut buf = [[0.0f32; 4]; 32];
         let mut done = 0usize;
-        if has_avx2() {
-            let mut buf = [[0.0f32; 4]; 32];
-            while done + 4 <= n {
-                let take = ((n - done) & !3).min(buf.len());
-                for (k, slot) in buf[..take].iter_mut().enumerate() {
-                    *slot = sample(done + k);
-                }
-                // SAFETY: AVX2 is verified by `has_avx2()` and `(done + take) * 4 <= dst.len()`.
-                #[allow(unsafe_code)]
-                unsafe {
-                    super::x86::write_opaque_row_avx2(
-                        &mut dst[done * 4..(done + take) * 4],
-                        &buf[..take],
-                    );
-                }
-                done += take;
+        while done + 4 <= n {
+            let take = ((n - done) & !3).min(buf.len());
+            for (k, slot) in buf[..take].iter_mut().enumerate() {
+                *slot = sample(done + k);
             }
-        } else {
-            while done + 4 <= n {
-                let quad = [sample(done), sample(done + 1), sample(done + 2), sample(done + 3)];
-                super::x86::write_opaque_row_sse2(&mut dst[done * 4..(done + 4) * 4], &quad);
-                done += 4;
-            }
+            write_opaque_slice(&mut dst[done * 4..(done + take) * 4], &buf[..take]);
+            done += take;
         }
         done
     } else {
         0
-    };
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
-    let done = {
-        let mut done = 0usize;
-        while done + 4 <= n {
-            let quad = [sample(done), sample(done + 1), sample(done + 2), sample(done + 3)];
-            super::neon::write_opaque_row_neon(&mut dst[done * 4..(done + 4) * 4], &quad);
-            done += 4;
-        }
-        done
     };
     #[cfg(not(any(
         target_arch = "x86_64",
@@ -630,58 +686,24 @@ pub(super) fn lerp_row_const_cov(
     mut sample: impl FnMut(usize) -> [f32; 4],
 ) {
     let n = dst.len() / 4;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    ))]
     let done = if n >= 4 {
+        let mut buf = [[0.0f32; 4]; 32];
         let mut done = 0usize;
-        if has_avx2() {
-            let mut buf = [[0.0f32; 4]; 32];
-            while done + 4 <= n {
-                let take = ((n - done) & !3).min(buf.len());
-                for (k, slot) in buf[..take].iter_mut().enumerate() {
-                    *slot = sample(done + k);
-                }
-                // SAFETY: AVX2 is verified by `has_avx2()` and `(done + take) * 4 <= dst.len()`.
-                #[allow(unsafe_code)]
-                unsafe {
-                    super::x86::lerp_row_const_cov_avx2(
-                        &mut dst[done * 4..(done + take) * 4],
-                        &buf[..take],
-                        cov,
-                        keep,
-                    );
-                }
-                done += take;
+        while done + 4 <= n {
+            let take = ((n - done) & !3).min(buf.len());
+            for (k, slot) in buf[..take].iter_mut().enumerate() {
+                *slot = sample(done + k);
             }
-        } else {
-            while done + 4 <= n {
-                let quad = [sample(done), sample(done + 1), sample(done + 2), sample(done + 3)];
-                super::x86::lerp_row_const_cov_sse2(
-                    &mut dst[done * 4..(done + 4) * 4],
-                    &quad,
-                    cov,
-                    keep,
-                );
-                done += 4;
-            }
+            lerp_slice_const_cov(&mut dst[done * 4..(done + take) * 4], &buf[..take], cov, keep);
+            done += take;
         }
         done
     } else {
         0
-    };
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
-    let done = {
-        let mut done = 0usize;
-        while done + 4 <= n {
-            let quad = [sample(done), sample(done + 1), sample(done + 2), sample(done + 3)];
-            super::neon::lerp_row_const_cov_neon(
-                &mut dst[done * 4..(done + 4) * 4],
-                &quad,
-                cov,
-                keep,
-            );
-            done += 4;
-        }
-        done
     };
     #[cfg(not(any(
         target_arch = "x86_64",
