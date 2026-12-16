@@ -41,20 +41,18 @@ pub(in crate::runtime) fn cross_fit_bound(a: &Anchor, cross_len: f32, bounds: [f
 
 /// Clamps `style`'s width ceiling to `max_w`, lowering any definite `min_width` above `max_w` so
 /// CSS/Taffy min-over-max precedence does not let a floored surface escape its bounds.
-fn clamp_max_width(style: &mut rune_taffy::CompactStyle, max_w: f32) {
-    use taffy::util::MaybeResolve;
+fn clamp_max_width(style: &mut rune_layout::CompactStyle, max_w: f32) {
     style.set_max_width(length(max_w));
-    if style.min_size().width.maybe_resolve(None, |_, _| 0.0).is_some_and(|min_w| min_w > max_w) {
+    if style.min_size().width.resolve_to_option(None).is_some_and(|min_w| min_w > max_w) {
         style.set_min_width(length(max_w));
     }
 }
 
 /// Clamps `style`'s height ceiling to `max_h`, lowering any definite `min_height` above `max_h` so
 /// CSS/Taffy min-over-max precedence does not let a floored surface escape its bounds.
-fn clamp_max_height(style: &mut rune_taffy::CompactStyle, max_h: f32) {
-    use taffy::util::MaybeResolve;
+fn clamp_max_height(style: &mut rune_layout::CompactStyle, max_h: f32) {
     style.set_max_height(length(max_h));
-    if style.min_size().height.maybe_resolve(None, |_, _| 0.0).is_some_and(|min_h| min_h > max_h) {
+    if style.min_size().height.resolve_to_option(None).is_some_and(|min_h| min_h > max_h) {
         style.set_min_height(length(max_h));
     }
 }

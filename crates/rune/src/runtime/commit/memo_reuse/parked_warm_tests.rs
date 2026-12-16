@@ -190,7 +190,6 @@ fn warm_parked_splice_preserves_node_ids_hits_compact_cache_and_reflows_on_resiz
         tab0_ids,
         "warm parked restore must preserve every NodeId"
     );
-    #[cfg(not(feature = "baseline-taffy"))]
     assert!(
         rt_m.stats.layout_solver_visits < rt_f.stats.layout_solver_visits / 2,
         "warm parked splice must hit CompactCache (memo visits={} vs fresh visits={})",
@@ -924,7 +923,6 @@ fn overflowing_scroll_panel_preserves_cold_final_compact_cache_across_park_and_s
     }
     assert_parity(&rt_m, &rt_f, "cold-final-return");
     assert_eq!(rt_m.commit.memo.parked.splice_count(), 1);
-    #[cfg(not(feature = "baseline-taffy"))]
     assert!(
         rt_m.stats.layout_solver_visits < rt_f.stats.layout_solver_visits / 2,
         "overflowing scroll panel must retain cold_final CompactCache (memo={} vs fresh={})",

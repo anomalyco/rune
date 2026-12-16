@@ -10,28 +10,14 @@ use super::{
 use crate::el::{Flow, Pin};
 use crate::runtime::memo_reuse::ReusedSpan;
 
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline(always)]
 fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool {
     taffy.boxes_clean_since_apply()
 }
 
-#[cfg(feature = "baseline-taffy")]
 #[inline(always)]
-fn boxes_clean_since_apply(_taffy: &LayoutEngine) -> bool {
-    false
-}
-
-#[cfg(not(feature = "baseline-taffy"))]
-#[inline(always)]
-fn is_box_written(taffy: &LayoutEngine, slot: rune_taffy::SlotId) -> bool {
+fn is_box_written(taffy: &LayoutEngine, slot: rune_layout::SlotId) -> bool {
     taffy.is_box_written(slot)
-}
-
-#[cfg(feature = "baseline-taffy")]
-#[inline(always)]
-fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool {
-    true
 }
 
 /// Summary collected during [`Measurement::place_with_reused_for_solve`] so `solve_inner` skips

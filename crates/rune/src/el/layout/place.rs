@@ -40,94 +40,94 @@ macro_rules! taffy_enum {
 taffy_enum! {
     /// Cross-axis line or track packing for wrapped flex containers and CSS Grid containers
     /// ([`El::align_content`], [`El::set_align_content`]; CSS `align-content`).
-    pub enum AlignContent -> taffy::style::AlignContent {
+    pub enum AlignContent -> rune_layout::prelude::AlignContent {
         /// Default packing (`normal`: behaves as `stretch` in flex and grid containers).
         #[default]
-        Normal => taffy::style::AlignContent::NORMAL,
+        Normal => rune_layout::prelude::AlignContent::NORMAL,
         /// Pack lines or tracks toward the logical start of the cross/block axis (`start`).
-        Start => taffy::style::AlignContent::START,
+        Start => rune_layout::prelude::AlignContent::START,
         /// Pack lines or tracks toward the logical end of the cross/block axis (`end`).
-        End => taffy::style::AlignContent::END,
+        End => rune_layout::prelude::AlignContent::END,
         /// Pack lines or tracks toward the flex start of the cross axis (`flex-start`).
-        FlexStart => taffy::style::AlignContent::FLEX_START,
+        FlexStart => rune_layout::prelude::AlignContent::FLEX_START,
         /// Pack lines or tracks toward the flex end of the cross axis (`flex-end`).
-        FlexEnd => taffy::style::AlignContent::FLEX_END,
+        FlexEnd => rune_layout::prelude::AlignContent::FLEX_END,
         /// Center lines or tracks along the cross/block axis (`center`).
-        Center => taffy::style::AlignContent::CENTER,
+        Center => rune_layout::prelude::AlignContent::CENTER,
         /// Stretch auto-sized lines or tracks to fill the container (`stretch`).
-        Stretch => taffy::style::AlignContent::STRETCH,
+        Stretch => rune_layout::prelude::AlignContent::STRETCH,
         /// Place the first and last lines/tracks flush with the edges and distribute space evenly between (`space-between`).
-        SpaceBetween => taffy::style::AlignContent::SPACE_BETWEEN,
+        SpaceBetween => rune_layout::prelude::AlignContent::SPACE_BETWEEN,
         /// Distribute equal space between and around every line/track (`space-evenly`).
-        SpaceEvenly => taffy::style::AlignContent::SPACE_EVENLY,
+        SpaceEvenly => rune_layout::prelude::AlignContent::SPACE_EVENLY,
         /// Distribute space around lines/tracks with half-size outer margins (`space-around`).
-        SpaceAround => taffy::style::AlignContent::SPACE_AROUND,
+        SpaceAround => rune_layout::prelude::AlignContent::SPACE_AROUND,
     }
 
     /// Default inline-axis alignment of children inside their grid cells
     /// ([`El::justify_items`], [`El::set_justify_items`]; CSS `justify-items`).
-    pub enum JustifyItems -> taffy::style::JustifyItems {
+    pub enum JustifyItems -> rune_layout::prelude::JustifyItems {
         /// Default alignment (`normal`: stretches auto-sized grid items to fill their cell).
         #[default]
-        Normal => taffy::style::JustifyItems::NORMAL,
+        Normal => rune_layout::prelude::JustifyItems::NORMAL,
         /// Align items to the logical inline start of their cell (`start`).
-        Start => taffy::style::JustifyItems::START,
+        Start => rune_layout::prelude::JustifyItems::START,
         /// Align items to the logical inline end of their cell (`end`).
-        End => taffy::style::JustifyItems::END,
+        End => rune_layout::prelude::JustifyItems::END,
         /// Align items to the flex start of their cell (`flex-start`).
-        FlexStart => taffy::style::JustifyItems::FLEX_START,
+        FlexStart => rune_layout::prelude::JustifyItems::FLEX_START,
         /// Align items to the flex end of their cell (`flex-end`).
-        FlexEnd => taffy::style::JustifyItems::FLEX_END,
+        FlexEnd => rune_layout::prelude::JustifyItems::FLEX_END,
         /// Align items to their own inline start (`self-start`).
-        SelfStart => taffy::style::JustifyItems::SELF_START,
+        SelfStart => rune_layout::prelude::JustifyItems::SELF_START,
         /// Align items to their own inline end (`self-end`).
-        SelfEnd => taffy::style::JustifyItems::SELF_END,
+        SelfEnd => rune_layout::prelude::JustifyItems::SELF_END,
         /// Center items horizontally within their cell (`center`).
-        Center => taffy::style::JustifyItems::CENTER,
+        Center => rune_layout::prelude::JustifyItems::CENTER,
         /// Align items along their baseline (`baseline`).
-        Baseline => taffy::style::JustifyItems::BASELINE,
+        Baseline => rune_layout::prelude::JustifyItems::BASELINE,
         /// Stretch items to fill their cell's inline size (`stretch`).
-        Stretch => taffy::style::JustifyItems::STRETCH,
+        Stretch => rune_layout::prelude::JustifyItems::STRETCH,
     }
 
     /// Per-item inline-axis alignment inside a grid cell, overriding the container's
     /// [`El::justify_items`] ([`El::justify_self`], [`El::set_justify_self`]; CSS `justify-self`).
-    pub enum JustifySelf -> Option<taffy::style::JustifySelf> {
+    pub enum JustifySelf -> Option<rune_layout::prelude::JustifySelf> {
         /// Defer to the parent container's `justify-items` (`auto`).
         #[default]
         Auto => None,
         /// Align this item to the logical inline start of its cell (`start`).
-        Start => Some(taffy::style::JustifySelf::START),
+        Start => Some(rune_layout::prelude::JustifySelf::START),
         /// Align this item to the logical inline end of its cell (`end`).
-        End => Some(taffy::style::JustifySelf::END),
+        End => Some(rune_layout::prelude::JustifySelf::END),
         /// Align this item to the flex start of its cell (`flex-start`).
-        FlexStart => Some(taffy::style::JustifySelf::FLEX_START),
+        FlexStart => Some(rune_layout::prelude::JustifySelf::FLEX_START),
         /// Align this item to the flex end of its cell (`flex-end`).
-        FlexEnd => Some(taffy::style::JustifySelf::FLEX_END),
+        FlexEnd => Some(rune_layout::prelude::JustifySelf::FLEX_END),
         /// Align this item to its own inline start (`self-start`).
-        SelfStart => Some(taffy::style::JustifySelf::SELF_START),
+        SelfStart => Some(rune_layout::prelude::JustifySelf::SELF_START),
         /// Align this item to its own inline end (`self-end`).
-        SelfEnd => Some(taffy::style::JustifySelf::SELF_END),
+        SelfEnd => Some(rune_layout::prelude::JustifySelf::SELF_END),
         /// Center this item horizontally within its cell (`center`).
-        Center => Some(taffy::style::JustifySelf::CENTER),
+        Center => Some(rune_layout::prelude::JustifySelf::CENTER),
         /// Align this item along its baseline (`baseline`).
-        Baseline => Some(taffy::style::JustifySelf::BASELINE),
+        Baseline => Some(rune_layout::prelude::JustifySelf::BASELINE),
         /// Stretch this item to fill its cell's inline size (`stretch`).
-        Stretch => Some(taffy::style::JustifySelf::STRETCH),
+        Stretch => Some(rune_layout::prelude::JustifySelf::STRETCH),
     }
 
     /// Auto-placement direction and packing density for CSS Grid containers
     /// ([`El::grid_auto_flow`], [`El::set_grid_auto_flow`]; CSS `grid-auto-flow`).
-    pub enum GridAutoFlow -> taffy::style::GridAutoFlow {
+    pub enum GridAutoFlow -> rune_layout::prelude::GridAutoFlow {
         /// Fill each row in turn, adding new rows as needed (`row`).
         #[default]
-        Row => taffy::style::GridAutoFlow::Row,
+        Row => rune_layout::prelude::GridAutoFlow::Row,
         /// Fill each column in turn, adding new columns as needed (`column`).
-        Column => taffy::style::GridAutoFlow::Column,
+        Column => rune_layout::prelude::GridAutoFlow::Column,
         /// Fill each row in turn, backfilling earlier holes when smaller items fit (`row dense`).
-        RowDense => taffy::style::GridAutoFlow::RowDense,
+        RowDense => rune_layout::prelude::GridAutoFlow::RowDense,
         /// Fill each column in turn, backfilling earlier holes when smaller items fit (`column dense`).
-        ColumnDense => taffy::style::GridAutoFlow::ColumnDense,
+        ColumnDense => rune_layout::prelude::GridAutoFlow::ColumnDense,
     }
 }
 

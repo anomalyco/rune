@@ -180,16 +180,16 @@ impl NodeLayoutFlags {
     pub(in crate::runtime) const STACKS_FORWARD_VERTICALLY: u8 = 1 << 1;
 
     #[inline(always)]
-    pub(in crate::runtime) fn from_style(style: &rune_taffy::CompactStyle) -> Self {
+    pub(in crate::runtime) fn from_style(style: &rune_layout::CompactStyle) -> Self {
         let bits = match style.display() {
-            taffy::style::Display::Flex => match style.flex_direction() {
-                taffy::style::FlexDirection::Column => {
+            rune_layout::prelude::Display::Flex => match style.flex_direction() {
+                rune_layout::prelude::FlexDirection::Column => {
                     Self::STACKS_VERTICALLY | Self::STACKS_FORWARD_VERTICALLY
                 }
-                taffy::style::FlexDirection::ColumnReverse => Self::STACKS_VERTICALLY,
+                rune_layout::prelude::FlexDirection::ColumnReverse => Self::STACKS_VERTICALLY,
                 _ => 0,
             },
-            taffy::style::Display::Block => {
+            rune_layout::prelude::Display::Block => {
                 Self::STACKS_VERTICALLY | Self::STACKS_FORWARD_VERTICALLY
             }
             _ => 0,

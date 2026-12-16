@@ -750,7 +750,7 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
 
 #[test]
 fn contained_pin_inside_unclipped_relative_row_admits_bounded_remount_and_escaping_rejects() {
-    use rune_taffy::prelude::{CompactStyle, Position, Style};
+    use rune_layout::prelude::{CompactStyle, Position, Style};
 
     fn pinned_view(_: &(), _: &mut Cx<()>) -> El {
         let list = col()

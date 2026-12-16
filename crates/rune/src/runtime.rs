@@ -21,7 +21,7 @@ use rune_motion::{
     Anim, Corners, LayoutAnim, Mount, NodeId, NodeSpec, Phase as PresencePhase, Prop, PropClass, Rect as MRect, Scene,
     Spring, Transition, prop, snap::grid,
 };
-use rune_taffy::prelude::*;
+use rune_layout::prelude::*;
 
 use crate::color::{Color, over, srgb_encode};
 use crate::edit::{EditOutcome, Ime, KeyEvent};

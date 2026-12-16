@@ -526,39 +526,27 @@ impl GridTrack {
     pub(crate) fn to_taffy(self) -> TrackSizingFunction {
         let non_neg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
         match self.sizing {
-            GridTrackSizing::MinShare => {
-                let min = non_neg(self.min);
-                if self.share.is_finite() && self.share > 0.0 {
-                    minmax(
-                        MinTrackSizingFunction::length(min),
-                        MaxTrackSizingFunction::fr(self.share),
-                    )
-                } else {
-                    TrackSizingFunction::from_length(min)
-                }
-            }
+            GridTrackSizing::MinShare => TrackSizingFunction::from_min_share(self.min, self.share),
             GridTrackSizing::Auto => TrackSizingFunction::AUTO,
             GridTrackSizing::MinContent => TrackSizingFunction::MIN_CONTENT,
             GridTrackSizing::MaxContent => TrackSizingFunction::MAX_CONTENT,
-            GridTrackSizing::FitContent(max) => {
-                TrackSizingFunction::fit_content(LengthPercentage::length(non_neg(max)))
-            }
-            GridTrackSizing::Fr => TrackSizingFunction::from_fr(non_neg(self.share)),
+            GridTrackSizing::FitContent(max) => TrackSizingFunction::fit_content_px(non_neg(max)),
+            GridTrackSizing::Fr => TrackSizingFunction::fr(non_neg(self.share)),
             GridTrackSizing::MinMax(min_b, max_b) => {
                 let min = match min_b {
-                    MinTrackBound::Length(v) => MinTrackSizingFunction::length(non_neg(v)),
-                    MinTrackBound::Auto => MinTrackSizingFunction::auto(),
-                    MinTrackBound::MinContent => MinTrackSizingFunction::min_content(),
-                    MinTrackBound::MaxContent => MinTrackSizingFunction::max_content(),
+                    MinTrackBound::Length(v) => TrackSizingFunction::fixed(non_neg(v)),
+                    MinTrackBound::Auto => TrackSizingFunction::AUTO,
+                    MinTrackBound::MinContent => TrackSizingFunction::MIN_CONTENT,
+                    MinTrackBound::MaxContent => TrackSizingFunction::MAX_CONTENT,
                 };
                 let max = match max_b {
-                    MaxTrackBound::Length(v) => MaxTrackSizingFunction::length(non_neg(v)),
-                    MaxTrackBound::Auto => MaxTrackSizingFunction::auto(),
-                    MaxTrackBound::MinContent => MaxTrackSizingFunction::min_content(),
-                    MaxTrackBound::MaxContent => MaxTrackSizingFunction::max_content(),
-                    MaxTrackBound::Fr(s) => MaxTrackSizingFunction::fr(non_neg(s)),
+                    MaxTrackBound::Length(v) => TrackSizingFunction::fixed(non_neg(v)),
+                    MaxTrackBound::Auto => TrackSizingFunction::AUTO,
+                    MaxTrackBound::MinContent => TrackSizingFunction::MIN_CONTENT,
+                    MaxTrackBound::MaxContent => TrackSizingFunction::MAX_CONTENT,
+                    MaxTrackBound::Fr(s) => TrackSizingFunction::fr(non_neg(s)),
                 };
-                minmax(min, max)
+                TrackSizingFunction::minmax(min, max)
             }
         }
     }

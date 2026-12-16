@@ -13,26 +13,14 @@ mod measure;
 mod spans;
 pub(super) use spans::pixel_aspects_unchanged;
 
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline]
 pub(super) fn reset_taffy_visits(taffy: &mut LayoutEngine) {
     taffy.reset_computed_nodes();
 }
 
-#[cfg(feature = "baseline-taffy")]
-#[inline]
-pub(super) fn reset_taffy_visits(_taffy: &mut LayoutEngine) {}
-
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline]
 pub(super) fn taffy_visits(taffy: &LayoutEngine) -> usize {
     taffy.total_computed_nodes()
-}
-
-#[cfg(feature = "baseline-taffy")]
-#[inline]
-pub(super) fn taffy_visits(taffy: &LayoutEngine) -> usize {
-    taffy.last_computed_nodes()
 }
 
 /// Cached tree-wide layout scan presence bits for consecutive `CommitKind::Relayout` passes,
@@ -123,16 +111,15 @@ pub(in crate::runtime) fn apply_root_sizing(
     sizing: crate::ContentSizing,
     limits: crate::overlay::sizing::SizeLimits,
 ) {
-    use taffy::util::MaybeResolve;
     let fit_dim = |d: Dimension| {
-        if d.is_auto() || d.maybe_resolve(None, |_, _| 0.0).is_none() { auto() } else { d }
+        if d.is_auto() || d.maybe_resolve(None).is_none() { auto() } else { d }
     };
     let width = if sizing.fits_width() { fit_dim(style.size().width) } else { length(viewport.0) };
     let height = if sizing.fits_height() { fit_dim(style.size().height) } else { length(viewport.1) };
     style.set_size(Size { width, height });
     let clamp = |fit: bool, bound: f32, cur: LengthPercentageAuto, is_min: bool| -> Option<LengthPercentageAuto> {
         (fit && bound.is_finite() && bound > 0.0).then(|| {
-            let v = cur.maybe_resolve(None, |_, _| 0.0).map_or(bound, |c| if is_min { c.max(bound) } else { c.min(bound) });
+            let v = cur.maybe_resolve(None).map_or(bound, |c| if is_min { c.max(bound) } else { c.min(bound) });
             LengthPercentageAuto::length(v)
         })
     };

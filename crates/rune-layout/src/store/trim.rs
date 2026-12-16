@@ -456,11 +456,13 @@ impl LayoutStore {
             })
             .sum();
         let ug_payload: usize = self.uniform_grids.values().map(UniformGridCache::heap_bytes).sum();
+        let scratch_bytes = self.scratch.heap_bytes();
         let cold_aux_bytes = key_map_bytes(&self.grid_infos)
             + grid_payload
             + key_map_bytes(&self.uniform_grids)
             + ug_payload
-            + seen_scratch_bytes;
+            + seen_scratch_bytes
+            + scratch_bytes;
         StorageStats {
             live_nodes: self.live_count(),
             slot_capacity,

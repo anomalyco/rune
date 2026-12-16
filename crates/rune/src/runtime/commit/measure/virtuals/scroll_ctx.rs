@@ -173,8 +173,8 @@ impl<'a> AxisScrollCtx<'a> {
         'a: 'b,
     {
         if el.cold.above.is_some()
-            || el.style.display() == taffy::style::Display::None
-            || el.style.position() == taffy::style::Position::Absolute
+            || el.style.display() == Display::None
+            || el.style.position() == Position::Absolute
         {
             return None;
         }
@@ -282,9 +282,9 @@ impl<'a> AxisScrollCtx<'a> {
             && scrolls_y
             && !matches!(
                 el.style.flex_direction(),
-                taffy::style::FlexDirection::ColumnReverse
-                    | taffy::style::FlexDirection::Row
-                    | taffy::style::FlexDirection::RowReverse
+                FlexDirection::ColumnReverse
+                    | FlexDirection::Row
+                    | FlexDirection::RowReverse
             );
         let sole_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(kids)).flatten();
         let next_instant = self.el_instant(el);
@@ -349,7 +349,7 @@ impl<'a> AxisScrollCtx<'a> {
 fn sole_in_flow_child_index(children: &[El]) -> Option<usize> {
     let mut found = None;
     for (i, c) in children.iter().enumerate() {
-        if c.style.display() != taffy::style::Display::None && c.style.position() != taffy::style::Position::Absolute {
+        if c.style.display() != Display::None && c.style.position() != Position::Absolute {
             if found.is_some() { return None; }
             found = Some(i);
         }

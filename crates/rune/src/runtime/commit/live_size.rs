@@ -504,7 +504,7 @@ impl RuntimeCore {
                         let Some(p) = all_nodes[j].parent() else { break };
                         if p < ci { break; }
                         if p != ci || !all_nodes[j].in_flow() { continue; }
-                        let m = taffy::style::CoreStyle::margin(taffy.style(all_nodes[j].taffy));
+                        let m = CoreStyle::margin(taffy.style(all_nodes[j].taffy));
                         let (mt, mt_auto) = apply::resolve_margin_len(m.top.into_raw(), margin_basis);
                         let (mb, mb_auto) = apply::resolve_margin_len(m.bottom.into_raw(), margin_basis);
                         if mt != 0.0 || mb != 0.0 || mt_auto || mb_auto {

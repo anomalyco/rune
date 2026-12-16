@@ -631,10 +631,7 @@ pub(in crate::runtime) fn same_root_el(
     let expanded_virtual_root = expanded && cold.virtual_rows.is_some();
     let same_style = if expanded_virtual_root {
         let bp = style.padding();
-        let pt = |p: taffy::style::LengthPercentage| match p.expand() {
-            taffy::style::ExpandedLengthPercentage::Length(x) => Some(x),
-            _ => None,
-        };
+        let pt = |p: LengthPercentage| p.resolve_to_option(None);
         if cold
             .virtual_grid
             .is_some_and(crate::el::virtual_list::VirtualGridSpec::is_active)

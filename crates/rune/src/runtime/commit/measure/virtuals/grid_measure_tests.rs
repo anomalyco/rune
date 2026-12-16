@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use rune_taffy::CompactStyle;
+use rune_layout::CompactStyle;
 
 use super::{GridMeasureUndo, measure_grid_children};
 use crate::el::virtual_list::{GridFullRow, RowKey, VirtualList};
@@ -469,10 +469,10 @@ fn fixed_uniform_cell_height_accepts_handlers_pixels_and_non_layout_cold_rejects
     assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).mt(4.0)), None);
     assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).mb(4.0)), None);
     let mut auto_margin = col().size(200.0, 248.0);
-    auto_margin.style.modify_cold(|s| s.margin.top = taffy::style::LengthPercentageAuto::auto());
+    auto_margin.style.modify_cold(|s| s.margin.top = rune_layout::prelude::LengthPercentageAuto::auto());
     assert_eq!(fixed_uniform_cell_height(&auto_margin), None);
     let mut pct_margin = col().size(200.0, 248.0);
-    pct_margin.style.modify_cold(|s| s.margin.bottom = taffy::style::LengthPercentageAuto::percent(0.05));
+    pct_margin.style.modify_cold(|s| s.margin.bottom = rune_layout::prelude::LengthPercentageAuto::percent(0.05));
     assert_eq!(fixed_uniform_cell_height(&pct_margin), None);
 
     // End-to-end virtual_grid remount with handler/pixel cards preserves uniform row heights.

@@ -3,17 +3,17 @@
 use super::*;
 
 #[inline]
-pub(in crate::runtime::commit) fn resolve_margin_len(raw: taffy::style::CompactLength, basis: f32) -> (f32, bool) {
+pub(in crate::runtime::commit) fn resolve_margin_len(raw: rune_layout::prelude::CompactLength, basis: f32) -> (f32, bool) {
     match raw.tag() {
-        taffy::style::CompactLength::LENGTH_TAG => {
+        rune_layout::prelude::CompactLength::LENGTH_TAG => {
             let v = raw.value();
             (if v.is_finite() { v } else { 0.0 }, false)
         }
-        taffy::style::CompactLength::PERCENT_TAG => {
+        rune_layout::prelude::CompactLength::PERCENT_TAG => {
             let v = raw.value() * basis;
             (if v.is_finite() { v } else { 0.0 }, false)
         }
-        taffy::style::CompactLength::AUTO_TAG => (0.0, true),
+        rune_layout::prelude::CompactLength::AUTO_TAG => (0.0, true),
         _ => (0.0, false),
     }
 }
@@ -49,7 +49,7 @@ pub(in crate::runtime::commit) fn resolve_stack_margins(
     let mut prev_bottom = 0.0f32;
     let mut prev_target_bottom = 0.0f32;
     for (k, &j) in rows.iter().enumerate() {
-        let m = taffy::style::CoreStyle::margin(taffy.style(nodes[j].taffy));
+        let m = rune_layout::prelude::CoreStyle::margin(taffy.style(nodes[j].taffy));
         let (mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
         let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
         if mt != 0.0 || mb != 0.0 || mt_auto || mb_auto {
@@ -77,7 +77,7 @@ pub(in crate::runtime::commit) fn resolve_stack_margins(
     out.reserve(rows.len());
     let mut prev_mb_auto = false;
     for (k, &j) in rows.iter().enumerate() {
-        let m = taffy::style::CoreStyle::margin(taffy.style(nodes[j].taffy));
+        let m = rune_layout::prelude::CoreStyle::margin(taffy.style(nodes[j].taffy));
         let (mut mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
         let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
         if k > 0 {

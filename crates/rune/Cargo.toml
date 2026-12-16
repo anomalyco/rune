@@ -268,8 +268,6 @@ wgpu-metal-fallback = []
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
 accessibility = ["rune-a11y/macos", "rune-a11y/windows", "rune-a11y/linux", "rune-a11y/android"]
-# Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
-baseline-taffy = ["rune-taffy/baseline-taffy"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
 # Enable from `[dev-dependencies]` only.
 test-support = []
@@ -300,11 +298,10 @@ rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false }
 rune-split-macro = { workspace = true, optional = true }
 rune-staging = { workspace = true }
-rune-taffy = { workspace = true }
+rune-layout = { workspace = true }
 rune-text = { workspace = true }
 rune-transfer = { workspace = true }
 raw-window-handle = { workspace = true }
-taffy = { workspace = true, features = ["std", "flexbox", "grid", "block_layout", "content_size"] }
 bytemuck = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -406,9 +403,6 @@ required-features = ["frame-profile"]
 name = "long_note"
 required-features = ["frame-profile"]
 
-[[example]]
-name = "taffy_adapter_bench"
-required-features = ["frame-profile", "baseline-taffy"]
 
 [[example]]
 name = "scroll_commits"

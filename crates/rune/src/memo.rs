@@ -95,9 +95,7 @@ mod verify;
 #[cfg(test)]
 mod verify_tests;
 
-#[cfg(test)]
-pub(crate) use built::Shared;
-pub(crate) use built::{Built, BuiltRc, RetainedSiblingPlan, el_flatten_reusable, el_has_pixels, has_focused_input};
+pub(crate) use built::{Built, BuiltRc, Shared, el_flatten_reusable, el_has_pixels, has_focused_input};
 pub(crate) use reads::{
     Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
@@ -165,7 +163,7 @@ pub use verify::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CleanScrollport {
     pub(crate) scroll_id: rune_motion::NodeId,
-    pub(crate) scroll_taffy: rune_taffy::prelude::SlotId,
+    pub(crate) scroll_taffy: rune_layout::SlotId,
     pub(crate) commit: u64,
     pub(crate) scroll_idx: usize,
     pub(crate) scroll_end: usize,

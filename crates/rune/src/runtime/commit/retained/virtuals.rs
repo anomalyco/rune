@@ -1,7 +1,6 @@
 //! Interior virtual-list windowing, spine context reconstruction, and atomic rollback for
 //! isolated [`RetainedRegion`](crate::RetainedRegion) splices.
 
-use taffy::style::{Display, FlexDirection, FlexWrap};
 
 use crate::el::ElFlags;
 use crate::el::virtual_list::{VirtualList, VirtualListUndo};

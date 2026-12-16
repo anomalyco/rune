@@ -31,7 +31,7 @@ fn cold_blocks_fixed_height(c: &crate::el::ElCold) -> bool {
 
 #[inline]
 pub(in crate::runtime::commit) fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
-    use taffy::style::{BoxSizing, CompactLength, CoreStyle, Display};
+    use rune_layout::prelude::{BoxSizing, CompactLength, Display};
     let len = |r: CompactLength| (r.tag() == CompactLength::LENGTH_TAG).then(|| r.value()).filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite());
     if row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout) || row.cold.get().is_some_and(cold_blocks_fixed_height) { return None; }
     let s = &row.style;

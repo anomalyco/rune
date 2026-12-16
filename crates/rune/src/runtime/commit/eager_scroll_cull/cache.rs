@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use rune_taffy::MIN_SCROLL_CULL_ROWS;
+use rune_layout::MIN_SCROLL_CULL_ROWS;
 
 use super::super::*;
 use super::eligibility::{

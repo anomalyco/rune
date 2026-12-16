@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use rune_motion::{Anim, Spring, Transition};
-use rune_taffy::prelude::*;
+use rune_layout::prelude::*;
 
 use crate::color::Color;
 use crate::edit::TextEdit;

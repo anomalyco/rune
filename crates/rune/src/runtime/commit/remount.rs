@@ -75,7 +75,7 @@ fn list_children_match_mounted(
             let pinned_top = v.pad_top + (v.item_offset(row_i) - v.layout_origin) as f32;
             if nodes[cur].in_flow()
                 || taffy.style(nodes[cur].taffy).inset().top
-                    != taffy::style::LengthPercentageAuto::length(pinned_top)
+                    != LengthPercentageAuto::length(pinned_top)
             {
                 return false;
             }

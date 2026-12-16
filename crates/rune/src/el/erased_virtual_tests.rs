@@ -363,7 +363,7 @@ fn virtual_cols_erased_normalizes_flex_direction_windows_and_remounts() {
     }
 
     let probe = col().virtual_cols_erased(10, W, |_, i| Cow::Owned(format!("c{i}")), |_, _| el());
-    assert_eq!(probe.style.flex_direction(), taffy::style::FlexDirection::Row);
+    assert_eq!(probe.style.flex_direction(), rune_layout::prelude::FlexDirection::Row);
 
     let mut rt_a = Runtime::new(StripA { count: 300, views: Cell::new(0) }, view_a, (400.0, 100.0), Env::new(true, 1.0));
     settle(&mut rt_a);

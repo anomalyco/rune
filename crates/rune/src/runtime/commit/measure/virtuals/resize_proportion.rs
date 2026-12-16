@@ -449,15 +449,14 @@ impl RuntimeCore {
 /// explicit pixel `min_size` / `max_size`. `None` for `auto` or percentage dimensions.
 #[inline]
 pub(super) fn exact_size(style: &CompactStyle) -> (Option<f32>, Option<f32>) {
-    use taffy::util::MaybeResolve;
-    let resolve = |s: taffy::style::Dimension,
-                   lo: taffy::style::LengthPercentageAuto,
-                   hi: taffy::style::LengthPercentageAuto| {
-        let mut v = s.maybe_resolve(None, |_, _| 0.0).filter(|x| x.is_finite())?;
-        if let Some(m) = hi.maybe_resolve(None, |_, _| 0.0).filter(|x| x.is_finite()) {
+    let resolve = |s: Dimension,
+                   lo: LengthPercentageAuto,
+                   hi: LengthPercentageAuto| {
+        let mut v = s.maybe_resolve(None).filter(|x| x.is_finite())?;
+        if let Some(m) = hi.maybe_resolve(None).filter(|x| x.is_finite()) {
             v = v.min(m);
         }
-        if let Some(m) = lo.maybe_resolve(None, |_, _| 0.0).filter(|x| x.is_finite()) {
+        if let Some(m) = lo.maybe_resolve(None).filter(|x| x.is_finite()) {
             v = v.max(m);
         }
         Some(v.max(0.0))

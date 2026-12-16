@@ -10,7 +10,9 @@ use crate::types::{
 use super::aspect::container_aspect_override;
 
 /// Computes layout for a leaf node, applying CSS Sizing 4 post-clamp `aspect_ratio` transfer
-/// before invoking `measure_function` (only when at least one axis remains unresolved).
+/// before invoking `measure_function` (always under `RunMode::PerformLayout` so callers preserve
+/// measured baselines and text-layout side effects, when margins can collapse through, or when a
+/// requested axis remains unresolved under `RunMode::ComputeSize`).
 #[inline]
 pub fn compute_leaf_layout<M>(
     inputs: LayoutInput,
@@ -105,21 +107,14 @@ fn compute_leaf_layout_inner(
         }
     }
 
-    if let (Some(w), Some(h)) = (known.width, known.height) {
-        if !is_scroll && !style.is_replaced() {
-            let mut out = LayoutOutput::from_sizes_and_baselines(
-                Size { width: w, height: h },
-                Rect { left: 0.0, top: 0.0, right: w, bottom: h },
-                Baselines::NONE,
-            );
-            out.top_margin = top_margin;
-            out.bottom_margin = bottom_margin;
-            out.margins_can_collapse_through = collapse_through && h == 0.0;
-            return out;
-        }
-    }
-
-    let known_inner = known.maybe_sub(inset_sum).maybe_max(Size::ZERO);
+    // Match CSS/Taffy leaf semantics: always invoke `measure` on `PerformLayout` (even when both
+    // dimensions are known) so callers record `first` baselines and retain text-layout side
+    // effects, and on `ComputeSize` when `collapse_through` requires verifying intrinsic height.
+    let known_for_measure = match run_mode {
+        RunMode::ComputeSize => known_dimensions,
+        RunMode::PerformLayout => Size::NONE,
+        RunMode::PerformHiddenLayout => return LayoutOutput::HIDDEN,
+    };
     let avail = Size {
         width: known
             .width
@@ -136,7 +131,7 @@ fn compute_leaf_layout_inner(
             .maybe_sub(inset_sum.height)
             .maybe_max(0.0),
     };
-    let measured = measure(known_inner, avail);
+    let measured = measure(known_for_measure, avail);
     let measured_outer = Size {
         width: known.width.unwrap_or(measured.width + inset_sum.width),
         height: known.height.unwrap_or(measured.height + inset_sum.height),
@@ -178,7 +173,7 @@ fn compute_leaf_layout_inner(
     let mut out = LayoutOutput::from_sizes_and_baselines(resolved, overflow_rect, Baselines::NONE);
     out.top_margin = top_margin;
     out.bottom_margin = bottom_margin;
-    out.margins_can_collapse_through = can_collapse;
+    out.margins_can_collapse_through = can_collapse && measured.height == 0.0;
     out
 }
 

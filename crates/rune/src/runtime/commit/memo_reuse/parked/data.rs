@@ -132,7 +132,7 @@ impl ParkedVirtualMeta {
 /// Holds zero `Rc<BrokenParagraph>` references and zero Taffy overflow slab handles so
 /// `TextSystem::trim_unused` and `LayoutStore::finish_flatten` are never pinned.
 pub(super) struct ParkedLayoutSnap {
-    pub(super) slots: Box<[rune_taffy::ParkedSlotLayout]>,
+    pub(super) slots: Box<[rune_layout::ParkedSlotLayout]>,
     pub(super) locals: Box<[MRect]>,
 }
 
@@ -141,7 +141,7 @@ impl ParkedLayoutSnap {
     pub(super) fn estimated_bytes(&self) -> usize {
         self.slots
             .len()
-            .saturating_mul(size_of::<rune_taffy::ParkedSlotLayout>())
+            .saturating_mul(size_of::<rune_layout::ParkedSlotLayout>())
             .saturating_add(self.locals.len().saturating_mul(size_of::<MRect>()))
     }
 }

@@ -1,7 +1,6 @@
 //! Fail-closed style eligibility & per-row pinning predicates for eager scroll culling.
 
-use taffy::style::{CoreStyle, Direction, ExpandedDimension, FlexboxContainerStyle, Overflow};
-use taffy::util::MaybeMath;
+use rune_layout::prelude::{Direction, ExpandedDimension, Overflow};
 
 use super::super::*;
 use crate::el::{Flow, Pin};
@@ -53,7 +52,7 @@ pub(super) fn inset_all_auto(r: Rect<LengthPercentageAuto>) -> bool {
     r.left.is_auto() && r.right.is_auto() && r.top.is_auto() && r.bottom.is_auto()
 }
 
-/// Fast fail-closed style check matching `rune_taffy::flex::cull::try_compute_culled_column_layout`.
+/// Fast fail-closed style check matching `rune_layout::flex::cull::try_compute_culled_column_layout`.
 #[inline]
 pub(super) fn list_style_eligible(st: &CompactStyle) -> bool {
     st.display() == Display::Flex
@@ -81,7 +80,7 @@ pub(super) fn list_style_eligible(st: &CompactStyle) -> bool {
         && fixed_lp(st.gap().height).is_some_and(|g| g >= 0.0)
 }
 
-/// Mirrors `rune_taffy::flex::cull::derive_nowrap_row_height`: verifies an `Auto`-height `NoWrap`
+/// Mirrors `rune_layout::flex::cull::derive_nowrap_row_height`: verifies an `Auto`-height `NoWrap`
 /// horizontal `FlexDirection::Row` child has `> 0` fixed-height in-flow children and no
 /// unclamped `Overflow::Visible` overflow against `max_size.height`.
 #[inline]

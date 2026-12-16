@@ -9,28 +9,14 @@
 
 use super::*;
 
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline(always)]
 fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool {
     taffy.boxes_clean_since_apply()
 }
 
-#[cfg(feature = "baseline-taffy")]
 #[inline(always)]
-fn boxes_clean_since_apply(_taffy: &LayoutEngine) -> bool {
-    false
-}
-
-#[cfg(not(feature = "baseline-taffy"))]
-#[inline(always)]
-fn is_box_written(taffy: &LayoutEngine, slot: rune_taffy::SlotId) -> bool {
+fn is_box_written(taffy: &LayoutEngine, slot: rune_layout::SlotId) -> bool {
     taffy.is_box_written(slot)
-}
-
-#[cfg(feature = "baseline-taffy")]
-#[inline(always)]
-fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool {
-    true
 }
 
 /// One contiguous, sorted, disjoint span mapping `old_start..old_start + len` (in the previous

@@ -533,7 +533,7 @@ impl VirtualList {
     /// pad_end)` matches so `LayoutStore::sync_node` hits `Rc::ptr_eq` with zero allocation.
     pub(crate) fn apply_grid_style(
         &mut self,
-        style: &mut rune_taffy::CompactStyle,
+        style: &mut rune_layout::CompactStyle,
         cols: usize,
         cell_w: f32,
         pad_start: f32,
@@ -618,12 +618,12 @@ impl VirtualList {
 
 #[derive(Debug)]
 struct GridStyleCache {
-    base: rune_taffy::CompactStyle,
+    base: rune_layout::CompactStyle,
     cols: usize,
     cell_w_bits: u32,
     pad_start_bits: u32,
     pad_end_bits: u32,
-    resolved: rune_taffy::CompactStyle,
+    resolved: rune_layout::CompactStyle,
 }
 
 #[derive(Debug, Default)]

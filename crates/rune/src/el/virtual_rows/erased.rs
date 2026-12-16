@@ -21,9 +21,9 @@ impl El {
     pub(super) fn set_virtual_cols(mut self, source: RowSource, estimated_col_width: f32) -> Self {
         if matches!(
             self.style.flex_direction(),
-            taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
+            rune_layout::prelude::FlexDirection::Column | rune_layout::prelude::FlexDirection::ColumnReverse
         ) {
-            self.style.set_flex_direction(taffy::style::FlexDirection::Row);
+            self.style.set_flex_direction(rune_layout::prelude::FlexDirection::Row);
         }
         let cold = self.cold_mut();
         cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Horizontal);

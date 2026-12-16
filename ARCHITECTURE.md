@@ -11,7 +11,7 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 ### Zero-Rune-dependency base crates
 
 - `crates/rune-motion`: analytic springs, tweens, decay, presence transitions, and `Scene`.
-- `crates/rune-taffy`: compact retained layout store (`CompactStyle`, `LayoutStore`) driving Taffy's Flexbox, Grid, and Block solvers.
+- `crates/rune-layout`: zero-dependency, `#![forbid(unsafe_code)]`, iterative SoA retained layout engine (`LayoutStyle` / `CompactStyle`, `LayoutStore`) implementing Flexbox, CSS Grid, and Block layout.
 - `crates/rune-justify`: total-fit (Knuth–Plass style) paragraph line breaking and word spacing from measured widths.
 - `crates/procwatch`: process footprint, per-thread CPU, counting allocator, byte gauges, and loopback JSON (depends on `libc` only).
 - `crates/rune-highlights`: build-time-translated syntax highlighters (80 languages).
@@ -22,7 +22,7 @@ All workspace members live in the root [`Cargo.toml`](Cargo.toml). Apps depend o
 ### Core stack beneath `rune`
 
 ```text
-rune-motion   rune-justify   rune-taffy   rune-preview   procwatch
+rune-motion   rune-justify   rune-layout  rune-preview   procwatch
     │              │             │             │            │
     ▼              │             │             │            │
 rune-core ─────────┼─────────────┼──► rune-gpu ──► rune-staging
@@ -67,7 +67,7 @@ rune-core ─────────┼─────────────�
 
 ## Single-thread frame model and background work
 
-Unlike the general two-thread target in [`PLAN.md`](PLAN.md) §3, Rune has no general render thread today. Input dispatch, `poll`, view functions, Taffy layout, default animation sampling, and instance painting run synchronously on the caller's thread (the platform UI/main thread in windowed apps, or the calling thread in headless runs and tests). Three narrower paths already run on worker threads: Android Vulkan command-buffer submit and present (`crates/rune/src/platform/android/surface.rs`), plain macOS overlay submit and present on the wgpu path (`crates/rune/src/overlay/frame.rs`), opt-in `El::retained_layer` presentation sampling on a native `ThreadedPresenter` (`crates/rune-present/src/bridge/mod.rs`), and—on macOS with native Metal (`metal-backend`)—an opt-in exclusive revocable single-direct-layer `PoseOnly` presentation lease (`RetainedLayerSpec::with_independent_present`, `crates/rune/src/window/host/present/lease.rs`, `PoseLeaseEncoder` in `crates/rune-render/src/pose/lease.rs`, and `MetalSurfaceLease` in `crates/rune-gpu/src/metal/exports/surface.rs`) that acquires, encodes, and presents new poses on the `ThreadedPresenter` worker while the UI thread is busy, bounded by 16 pending reports and revoked before resize, frame-latency updates, mutating drains, host draws, hide, or close.
+Unlike the general two-thread target in [`PLAN.md`](PLAN.md) §3, Rune has no general render thread today. Input dispatch, `poll`, view functions, `rune-layout` layout, default animation sampling, and instance painting run synchronously on the caller's thread (the platform UI/main thread in windowed apps, or the calling thread in headless runs and tests). Three narrower paths already run on worker threads: Android Vulkan command-buffer submit and present (`crates/rune/src/platform/android/surface.rs`), plain macOS overlay submit and present on the wgpu path (`crates/rune/src/overlay/frame.rs`), opt-in `El::retained_layer` presentation sampling on a native `ThreadedPresenter` (`crates/rune-present/src/bridge/mod.rs`), and—on macOS with native Metal (`metal-backend`)—an opt-in exclusive revocable single-direct-layer `PoseOnly` presentation lease (`RetainedLayerSpec::with_independent_present`, `crates/rune/src/window/host/present/lease.rs`, `PoseLeaseEncoder` in `crates/rune-render/src/pose/lease.rs`, and `MetalSurfaceLease` in `crates/rune-gpu/src/metal/exports/surface.rs`) that acquires, encodes, and presents new poses on the `ThreadedPresenter` worker while the UI thread is busy, bounded by 16 pending reports and revoked before resize, frame-latency updates, mutating drains, host draws, hide, or close.
 
 Views still never run just to animate. A view returns target styles and structure on commits; between commits, retained tracks, scroll physics, growth stacks, live bindings, and reveals advance without calling the view function.
 
@@ -85,7 +85,7 @@ In a native app, `crates/rune/src/window/event_loop.rs` owns the `winit` event l
 
 1. **Clock and catch-up**: `frame_step` updates the logical/wall clock and steps any already-running motion forward by `catch_up` (`catch_up_motion`) so handlers and commits retarget from the pose at the frame's timestamp rather than dumping idle time onto new animations.
 2. **Wakes, timers, `poll`, and queued input**: due wake deadlines, hover delays, press repeat, edge scroll, autoscroll, touch holds, and spellcheck ticks fire; then the app's `poll` callback runs, followed by queued input and pointer/keyboard/IME/drop actions (`run_action`). If a routed key, IME, or file-drop event arrives after state changed, an intermediate commit runs first so focus and hit targets reflect the new tree.
-3. **Commit (`Measurement` boundary into `apply`)**: if app state, layout reads, viewport size, or virtual-list windows changed, `RuntimeCore::measure` (`crates/rune/src/runtime/commit/measure.rs`) constructs a `Measurement` capability struct that runs the view, flattens `El` nodes into the retained node array (`commit/flatten.rs`), shapes and measures text (`commit/text_layout.rs`), runs Taffy layout at the target state, and finishes into a `Measured` value. `RuntimeCore::apply` (`crates/rune/src/runtime/commit/apply.rs`) accepts only `Measured` (never raw `El` trees) and reconciles `rune_motion::Scene`, growth stacks, streaming reveals, scroll viewports, live bindings, and exiting nodes.
+3. **Commit (`Measurement` boundary into `apply`)**: if app state, layout reads, viewport size, or virtual-list windows changed, `RuntimeCore::measure` (`crates/rune/src/runtime/commit/measure.rs`) constructs a `Measurement` capability struct that runs the view, flattens `El` nodes into the retained node array (`commit/flatten.rs`), shapes and measures text (`commit/text_layout.rs`), runs `rune-layout` at the target state, and finishes into a `Measured` value. `RuntimeCore::apply` (`crates/rune/src/runtime/commit/apply.rs`) accepts only `Measured` (never raw `El` trees) and reconciles `rune_motion::Scene`, growth stacks, streaming reveals, scroll viewports, live bindings, and exiting nodes.
 4. **Motion and paint (`step_motion` → `build`)**: `RuntimeCore::step_motion` (`crates/rune/src/runtime/frame/motion.rs`) advances `rune_motion::Scene`, growth stacks (`step_growth`), scroll momentum (`step_scroll`), reveals, and text flights, then runs `self.build()` (`crates/rune/src/runtime/paint/build/`) to emit the flat `Vec<Instance>` stream and hit-test lists. Every `Instance` is a 128-byte `#[repr(C)]` `Pod` record in device pixels (`crates/rune-paint`, re-exported by `crates/rune/src/render/instance.rs`).
 5. **GPU render and present**: `crates/rune/src/render/` uploads dirty glyph-atlas pages, image-atlas regions, and instance/uniform buffers via `rune-staging`, encodes any isolated layers, backdrop blurs, native video surfaces, or custom `Compositor` passes, submits the command buffer, and presents to the swap chain (or reads back pixels in headless mode).
 
@@ -105,7 +105,7 @@ Inside `RuntimeCore`, runtime state lives in capability-owned subsystem structs 
 - `motion` (`MotionState`): growth stacks, streaming word reveals, text flights, animation loops, and rewind capture.
 - `scroll` (`ScrollTables`): scroll viewports, wheel axis locking, scroll requests, and sticky headers.
 - `frame` (`FrameState`): action queue, pending `Tx`, wake deadlines, live-value latch, tracing, and hot-reload state.
-- `commit` (`CommitState`): Taffy layout engine, memo cache, virtual list windows, and layout/visibility callback tracking.
+- `commit` (`CommitState`): `rune-layout` engine, memo cache, virtual list windows, and layout/visibility callback tracking.
 - `pointer` (`PointerState`): pointer position, capture, hover/tooltip delays, touch, autoscroll, and file/OS drags.
 - `kbd` (`KeyboardState`): keyboard focus, modal focus/scope, type-select, held keys, and modifier tracking.
 - `edit` (`TextInputState`): selectable text, links, caret, IME, spellcheck, and clipboard state.

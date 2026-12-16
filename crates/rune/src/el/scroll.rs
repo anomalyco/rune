@@ -10,8 +10,8 @@ impl El {
         &mut self,
         spec: ScrollSpec,
         axes: ScrollAxes,
-        x: taffy::Overflow,
-        y: taffy::Overflow,
+        x: rune_layout::prelude::Overflow,
+        y: rune_layout::prelude::Overflow,
     ) {
         let cold = self.cold_mut();
         cold.scroll = Some(spec);
@@ -36,7 +36,7 @@ impl El {
         /// [`El::scroll`] in place.
         #[cfg_attr(debug_assertions, track_caller)]
         set_scroll(spec: ScrollSpec) => {
-            e.viewport(spec, ScrollAxes::Y, taffy::Overflow::Hidden, taffy::Overflow::Scroll);
+            e.viewport(spec, ScrollAxes::Y, rune_layout::prelude::Overflow::Hidden, rune_layout::prelude::Overflow::Scroll);
         };
         /// A horizontal scroll viewport over its children: a filmstrip, a wide code block or
         /// table, a tab strip that overflows.
@@ -61,7 +61,7 @@ impl El {
         /// [`El::scroll_x`] in place.
         #[cfg_attr(debug_assertions, track_caller)]
         set_scroll_x() => {
-            e.viewport(ScrollSpec::default(), ScrollAxes::X, taffy::Overflow::Scroll, taffy::Overflow::Hidden);
+            e.viewport(ScrollSpec::default(), ScrollAxes::X, rune_layout::prelude::Overflow::Scroll, rune_layout::prelude::Overflow::Hidden);
         };
         /// A viewport that scrolls both ways over its children (a wide timeline, a large
         /// table): [`El::scroll`] and [`El::scroll_x`] together. A trackpad gesture moves it along
@@ -75,7 +75,7 @@ impl El {
         #[cfg_attr(debug_assertions, track_caller)]
         set_scroll_xy() => {
             let spec = e.cold.scroll.unwrap_or_default();
-            e.viewport(spec, ScrollAxes::Both, taffy::Overflow::Scroll, taffy::Overflow::Scroll);
+            e.viewport(spec, ScrollAxes::Both, rune_layout::prelude::Overflow::Scroll, rune_layout::prelude::Overflow::Scroll);
         };
         /// On a scroll viewport ([`El::scroll`], [`El::scroll_x`], or [`El::scroll_xy`]), configures
         /// edge auto-scroll during an active in-app drag (see [`DragAutoScroll`]).

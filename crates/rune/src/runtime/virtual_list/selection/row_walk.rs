@@ -1,7 +1,7 @@
 //! Collects selectable texts and `selection_copy` providers from built virtual rows,
 //! expanding nested `RowSource` lists on demand when walking an unmounted outer row.
 
-use taffy::style::{CompactLength, Display, FlexDirection};
+use rune_layout::prelude::{CompactLength, Display, FlexDirection};
 
 use super::{MAX_VIRTUAL_COPY_ROWS, OffscreenText, Pins};
 use crate::el::{ClipAxes, El, SelectionCopy, TextSpec};

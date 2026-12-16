@@ -21,6 +21,6 @@ rune-present = { path = "../rune-present" }
 rune-render = { path = "../rune-render" }
 rune-spell = { path = "../rune-spell" }
 rune-staging = { path = "../rune-staging" }
-rune-taffy = { path = "../rune-taffy" }
+rune-layout = { path = "../rune-layout" }
 rune-text = { path = "../rune-text" }
 rune-transfer = { path = "../rune-transfer" }
