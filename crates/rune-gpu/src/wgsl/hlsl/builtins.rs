@@ -9,7 +9,7 @@ use super::HlslWriter;
 use super::helpers::{HLSL_SIGN_HELPERS, format_hlsl_f32, hlsl_ident, is_abstract_literal};
 use super::storage::unwrap_addr_of;
 use crate::wgsl::ast::{
-    AssignOp, BinOp, Expr, Literal, Module, Stmt, TemplateArg, UnOp, module_calls_builtin,
+    AssignOp, BinOp, Expr, Literal, Module, Stmt, TemplateArg, TypeExpr, UnOp, module_calls_builtin,
 };
 use crate::wgsl::check::{Scalar, Type};
 
@@ -563,6 +563,58 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
+    fn resolve_array_ctor_dims<'b>(
+        &self,
+        mut template_args: &'b [TemplateArg],
+        mut args: &'b [Expr],
+    ) -> Option<(String, String)> {
+        let mut dims = String::new();
+        loop {
+            let len = self
+                .eval_array_len_arg(template_args.get(1))
+                .or_else(|| (!args.is_empty()).then_some(args.len() as u32))?;
+            write!(dims, "[{len}]").ok();
+            match template_args.first() {
+                Some(TemplateArg::Type(t)) => {
+                    if let Some((b, d, _)) = self.resolve_hlsl_type_array_dims(t) {
+                        dims.push_str(&d);
+                        return Some((b, dims));
+                    }
+                    if self.is_array_decl(Some(t), None) {
+                        return None;
+                    }
+                    return Some((self.hlsl_type_expr(t), dims));
+                }
+                _ => match args.first() {
+                    Some(Expr::Call { callee, template_args: ta, args: ia })
+                        if callee == "array" =>
+                    {
+                        template_args = ta.as_slice();
+                        args = ia.as_slice();
+                    }
+                    Some(Expr::Call { callee, .. })
+                        if matches!(self.module.aliases.get(callee), Some(Type::Array { .. })) =>
+                    {
+                        let (b, d, _) =
+                            self.resolve_hlsl_type_array_dims(&TypeExpr::Named(callee.clone()))?;
+                        dims.push_str(&d);
+                        return Some((b, dims));
+                    }
+                    Some(e) => {
+                        let ty = self.infer_hlsl_expr_type(e);
+                        if let Some((base, rest)) = ty.split_once('[') {
+                            dims.push('[');
+                            dims.push_str(rest);
+                            return Some((base.to_owned(), dims));
+                        }
+                        return Some((ty, dims));
+                    }
+                    None => return Some(("float".to_owned(), dims)),
+                },
+            }
+        }
+    }
+
     fn emit_call(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> String {
         if let Some(early) = self.emit_hlsl_place_builtin_call(callee, args) {
             return early;
@@ -589,6 +641,29 @@ impl<'a> HlslWriter<'a> {
             } else {
                 format!("_ctor_{callee}({})", a.join(", "))
             };
+        }
+        if callee == "array"
+            || matches!(self.module.aliases.get(callee), Some(Type::Array { .. }))
+        {
+            let spec = if callee == "array" {
+                self.resolve_array_ctor_dims(template_args, args)
+            } else {
+                self.resolve_hlsl_type_array_dims(&TypeExpr::Named(callee.to_owned()))
+                    .map(|(b, d, _)| (b, d))
+            };
+            if let Some((base_ty, dims)) = spec {
+                let init = if a.is_empty() {
+                    format!("({base_ty}{dims})0")
+                } else {
+                    format!("{{ {} }}", a.join(", "))
+                };
+                if !self.in_function_body {
+                    return init;
+                }
+                let tmp = self.alloc_temp("_rune_arr");
+                self.hoisted_stmts.borrow_mut().push(format!("{base_ty} {tmp}{dims} = {init};"));
+                return tmp;
+            }
         }
         if let Some(hlsl_ty) = self.hlsl_ctor_name(callee, template_args, args) {
             if a.is_empty() {

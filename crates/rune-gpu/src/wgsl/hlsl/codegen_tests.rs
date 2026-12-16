@@ -724,3 +724,180 @@ fn cs_main(@builtin(local_invocation_index) li: u32) {
     assert_eq!(writer.const_array_spec("cyc0"), None);
     assert!(writer.const_visiting.borrow().is_empty());
 }
+
+#[test]
+fn phony_assign_fixed_array_params_and_inline_array_args_compile_fxc() {
+    let src = r#"
+const PARAM_COUNT: u32 = 4u;
+alias ParamArray = array<vec4<f32>, 4>;
+alias Row2 = array<f32, 2>;
+alias Grid3x2 = array<Row2, 3>;
+
+struct PassUniforms {
+    v0: vec4<f32>,
+    v1: vec4<f32>,
+    v2: vec4<f32>,
+    v3: vec4<f32>,
+}
+
+var<workgroup> wg_counter: atomic<u32>;
+var<private> priv_grid: array<array<f32, 2>, 3> = array<array<f32, 2>, 3>(
+    array<f32, 2>(1.0, 2.0),
+    array<f32, 2>(3.0, 4.0),
+    array<f32, 2>(5.0, 6.0),
+);
+
+@group(0) @binding(0) var<uniform> u: PassUniforms;
+@group(0) @binding(1) var<storage, read_write> out_buf: array<vec4<f32>>;
+
+fn grade_custom(
+    primary: vec4<f32>,
+    _secondary: vec4<f32>,
+    _uv: vec2<f32>,
+    params: array<vec4<f32>, 4>,
+) -> vec4<f32> {
+    return vec4<f32>(primary.rgb * 2.0 + params[0].rgb + params[3].rgb, primary.a);
+}
+
+fn sum_aliased(p: ParamArray) -> vec4<f32> {
+    return p[1u] + p[2u];
+}
+
+fn sum_const_len(p: array<vec4<f32>, PARAM_COUNT>) -> f32 {
+    return p[0u].w;
+}
+
+fn sum_grid(g: array<array<f32, 2>, 3>) -> f32 {
+    return g[0u][1u] + g[2u][0u];
+}
+
+fn sum_grid_alias(g: Grid3x2) -> f32 {
+    return g[1u][0u];
+}
+
+fn sum_nested_alias(g: array<Row2, 3>) -> f32 {
+    return g[2u][1u];
+}
+
+fn sum_u32_div(vals: array<u32, 2>) -> u32 {
+    return vals[0u] / 2u + vals[1u];
+}
+
+fn sum_u32_grid_div(grid: array<array<u32, 2>, 2>) -> u32 {
+    return grid[0u][1u] / 2u + grid[1u][0u];
+}
+
+fn sum_u32_vec_grid_div(grid: array<array<vec2<u32>, 2>, 2>) -> u32 {
+    return grid[0u][1u][0u] / 2u;
+}
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    let scalar_var: f32 = 1.5;
+    atomicStore(&wg_counter, 0u);
+    workgroupBarrier();
+    _ = atomicAdd(&wg_counter, 1u);
+    _ = scalar_var;
+    _ = vec4<f32>(1.0, 2.0, 3.0, 4.0);
+
+    let params = array<vec4<f32>, 4>(u.v0, u.v1, u.v2, u.v3);
+    let a = grade_custom(u.v0, u.v1, vec2<f32>(0.5, 0.5), params);
+    let b = grade_custom(
+        u.v0,
+        u.v1,
+        vec2<f32>(0.25, 0.75),
+        array<vec4<f32>, 4>(u.v0, u.v1, u.v2, u.v3),
+    );
+    let c = sum_aliased(array<vec4<f32>, 4>());
+    let d = sum_aliased(ParamArray(u.v0, u.v1, u.v2, u.v3));
+    let e = sum_const_len(params);
+    let f = sum_grid(priv_grid)
+        + sum_grid(array<array<f32, 2>, 3>(
+            array<f32, 2>(1.0, 2.0),
+            array<f32, 2>(3.0, 4.0),
+            array<f32, 2>(5.0, 6.0),
+        ))
+        + sum_grid(array<array<f32, 2>, 3>())
+        + sum_grid_alias(priv_grid)
+        + sum_nested_alias(priv_grid);
+    let g = sum_u32_div(array<u32, 2>(8u, 3u));
+    let h = sum_u32_div(array(4u, 5u));
+    let k = sum_u32_grid_div(array(array(8u, 4u), array(6u, 2u)));
+    let m = sum_u32_vec_grid_div(array<array<vec2<u32>, 2>, 2>());
+    out_buf[0u] = a + b + c + d + vec4<f32>(e, f, f32(g + h + k + m), 1.0);
+}
+"#;
+    let validated = parse_and_validate(src).expect("validate phony assign and array params");
+    let opts = HlslOptions::default();
+    let writer = HlslWriter::new(&validated, &opts);
+    let f32_ty = || TypeExpr::Named("f32".to_owned());
+    let arr_ty = |elem: TypeExpr, len: Option<i64>| TypeExpr::Template {
+        name: "array".to_owned(),
+        args: match len {
+            Some(n) => {
+                vec![TemplateArg::Type(elem), TemplateArg::Expr(Expr::Lit(Literal::Int(n, None)))]
+            }
+            None => vec![TemplateArg::Type(elem)],
+        },
+    };
+    assert_eq!(writer.resolve_hlsl_type_array_dims(&f32_ty()), None);
+    assert_eq!(writer.resolve_hlsl_type_array_dims(&arr_ty(f32_ty(), None)), None);
+    assert_eq!(writer.resolve_hlsl_type_array_dims(&arr_ty(f32_ty(), Some(0))), None);
+    assert_eq!(
+        writer.resolve_hlsl_type_array_dims(&arr_ty(arr_ty(f32_ty(), Some(2)), Some(3))),
+        Some(("float".to_owned(), "[3][2]".to_owned(), "float[2]".to_owned())),
+    );
+    assert_eq!(
+        writer.resolve_hlsl_type_array_dims(&arr_ty(
+            arr_ty(arr_ty(f32_ty(), Some(2)), Some(3)),
+            Some(4),
+        )),
+        Some(("float".to_owned(), "[4][3][2]".to_owned(), "float[3][2]".to_owned())),
+    );
+    assert_eq!(
+        writer.resolve_hlsl_type_array_dims(&TypeExpr::Named("ParamArray".to_owned())),
+        Some(("float4".to_owned(), "[4]".to_owned(), "float4".to_owned())),
+    );
+    assert_eq!(
+        writer.resolve_hlsl_type_array_dims(&TypeExpr::Named("Grid3x2".to_owned())),
+        Some(("float".to_owned(), "[3][2]".to_owned(), "float[2]".to_owned())),
+    );
+    assert_eq!(
+        writer.resolve_hlsl_type_array_dims(&arr_ty(TypeExpr::Named("Row2".to_owned()), Some(3))),
+        Some(("float".to_owned(), "[3][2]".to_owned(), "float[2]".to_owned())),
+    );
+
+    let hlsl = emit_hlsl(&validated, &opts).expect("emit phony assign and array params HLSL");
+    for snippet in [
+        "float4 grade_custom(float4 primary, float4 _secondary, float2 _uv, float4 params[4])",
+        "float4 sum_aliased(float4 p[4])",
+        "float sum_const_len(float4 p[4])",
+        "float sum_grid(float g[3][2])",
+        "float sum_grid_alias(float g[3][2])",
+        "float sum_nested_alias(float g[3][2])",
+        "uint sum_u32_div(uint vals[2])",
+        "_rune_div_uint(vals[0u], 2u)",
+        "uint sum_u32_grid_div(uint grid[2][2])",
+        "_rune_div_uint(grid[0u][1u], 2u)",
+        "uint sum_u32_vec_grid_div(uint2 grid[2][2])",
+        "_rune_div_uint(grid[0u][1u][0u], 2u)",
+        "    _rune_at_1;\n",
+        "    scalar_var;\n",
+        "    float4(1.0, 2.0, 3.0, 4.0);\n",
+        "    const float4 params[4] = { u.v0, u.v1, u.v2, u.v3 };\n",
+        "    float4 _rune_arr_2[4] = { u.v0, u.v1, u.v2, u.v3 };\n",
+        "    float4 _rune_arr_3[4] = (float4[4])0;\n",
+        "    float4 _rune_arr_4[4] = { u.v0, u.v1, u.v2, u.v3 };\n",
+        "    float _rune_arr_8[3][2] = { _rune_arr_5, _rune_arr_6, _rune_arr_7 };\n",
+        "    float _rune_arr_9[3][2] = (float[3][2])0;\n",
+        "    uint _rune_arr_10[2] = { 8u, 3u };\n",
+        "    uint _rune_arr_11[2] = { 4u, 5u };\n",
+        "    uint _rune_arr_14[2][2] = { _rune_arr_12, _rune_arr_13 };\n",
+        "    uint2 _rune_arr_15[2][2] = (uint2[2][2])0;\n",
+    ] {
+        assert!(hlsl.source.contains(snippet), "missing `{snippet}` in:\n{}", hlsl.source);
+    }
+    assert!(!hlsl.source.contains("(void)"), "unexpected (void) cast in:\n{}", hlsl.source);
+    assert!(!hlsl.source.contains("array "), "unexpected raw array param in:\n{}", hlsl.source);
+    verify_hlsl_with_fxc("phony_assign_and_array_params", &hlsl.source, &hlsl.entry_points);
+}
