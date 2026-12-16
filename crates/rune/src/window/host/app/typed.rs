@@ -270,7 +270,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let mut response = crate::CloseResponse::Close;
         self.rt.update(|s, tx| {
             #[cfg(feature = "hot")]
-            { response = crate::hot::patched_or_original!("on_close_request", f, s, tx); }
+            { response = crate::app::tooling_hooks::patched_or_original!("on_close_request", f, s, tx); }
             #[cfg(not(feature = "hot"))]
             { response = f(s, tx); }
         });
@@ -287,13 +287,13 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.rt.update(|s, tx| match hook {
             crate::app::QuitRequestHook::Simple(f) => {
                 #[cfg(feature = "hot")]
-                { response = crate::hot::patched_or_original!("on_quit_request", f, s, tx); }
+                { response = crate::app::tooling_hooks::patched_or_original!("on_quit_request", f, s, tx); }
                 #[cfg(not(feature = "hot"))]
                 { response = f(s, tx); }
             }
             crate::app::QuitRequestHook::WithReason(f) => {
                 #[cfg(feature = "hot")]
-                { response = crate::hot::patched_or_original!("on_quit_request_with_reason", f, s, reason, tx); }
+                { response = crate::app::tooling_hooks::patched_or_original!("on_quit_request_with_reason", f, s, reason, tx); }
                 #[cfg(not(feature = "hot"))]
                 { response = f(s, reason, tx); }
             }
@@ -304,7 +304,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn run_on_open_failed(&mut self, reason: &str) {
         if let Some(f) = self.on_open_failed {
             #[cfg(feature = "hot")]
-            self.rt.update(|s, tx| crate::hot::patched_or_original!("on_open_failed", f, s, reason, tx));
+            self.rt.update(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_open_failed", f, s, reason, tx));
             #[cfg(not(feature = "hot"))]
             self.rt.update(|s, tx| f(s, reason, tx));
         }
@@ -314,7 +314,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.keep_layout();
         if let Some(f) = self.on_close {
             #[cfg(feature = "hot")]
-            self.rt.update(|s, tx| crate::hot::patched_or_original!("on_close", f, s, tx));
+            self.rt.update(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_close", f, s, tx));
             #[cfg(not(feature = "hot"))]
             self.rt.update(f);
         }
@@ -324,7 +324,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.keep_layout();
         let Some(f) = self.on_quit else { return false };
         #[cfg(feature = "hot")]
-        self.rt.update(|s, tx| crate::hot::patched_or_original!("on_quit", f, s, tx));
+        self.rt.update(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_quit", f, s, tx));
         #[cfg(not(feature = "hot"))]
         self.rt.update(f);
         true
@@ -356,7 +356,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.keep_layout();
         let Some(f) = self.on_rest else { return false };
         #[cfg(feature = "hot")]
-        let stale = self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_rest", f, s, tx));
+        let stale = self.rt.update_if(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_rest", f, s, tx));
         #[cfg(not(feature = "hot"))]
         let stale = self.rt.update_if(f);
         stale
@@ -365,7 +365,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn run_on_memory_warning(&mut self) -> bool {
         let Some(f) = self.on_memory_warning else { return false };
         #[cfg(feature = "hot")]
-        let stale = self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_memory_warning", f, s, tx));
+        let stale = self.rt.update_if(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_memory_warning", f, s, tx));
         #[cfg(not(feature = "hot"))]
         let stale = self.rt.update_if(f);
         stale
@@ -374,7 +374,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn run_on_active_trim(&mut self) -> bool {
         let Some(f) = self.on_active_trim else { return false };
         #[cfg(feature = "hot")]
-        let stale = self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_active_trim", f, s, tx));
+        let stale = self.rt.update_if(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_active_trim", f, s, tx));
         #[cfg(not(feature = "hot"))]
         let stale = self.rt.update_if(f);
         stale
@@ -386,7 +386,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let answer = handled.clone();
         self.shared.queue_update(Box::new(move |s, tx| {
             #[cfg(feature = "hot")]
-            let took = crate::hot::patched_or_original!("on_reopen", f, s, has_visible_windows, tx);
+            let took = crate::app::tooling_hooks::patched_or_original!("on_reopen", f, s, has_visible_windows, tx);
             #[cfg(not(feature = "hot"))]
             let took = f(s, has_visible_windows, tx);
             answer.store(took, Ordering::Relaxed);
@@ -403,7 +403,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let Some(f) = self.on_power else { return false };
         self.shared.queue_update(Box::new(move |s, tx| {
             #[cfg(feature = "hot")]
-            crate::hot::patched_or_original!("on_power", f, s, event, tx);
+            crate::app::tooling_hooks::patched_or_original!("on_power", f, s, event, tx);
             #[cfg(not(feature = "hot"))]
             f(s, event, tx);
             true
@@ -417,7 +417,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let Some(f) = self.on_clipboard_change else { return false };
         self.shared.queue_update(Box::new(move |s, tx| {
             #[cfg(feature = "hot")]
-            crate::hot::patched_or_original!("on_clipboard_change", f, s, tx);
+            crate::app::tooling_hooks::patched_or_original!("on_clipboard_change", f, s, tx);
             #[cfg(not(feature = "hot"))]
             f(s, tx);
             true
@@ -436,7 +436,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let mut sync_host = false;
         let stale = self.rt.update_if(|s, tx| {
             #[cfg(feature = "hot")]
-            let took = crate::hot::patched_or_original!("on_window_event", f, s, event, tx);
+            let took = crate::app::tooling_hooks::patched_or_original!("on_window_event", f, s, event, tx);
             #[cfg(not(feature = "hot"))]
             let took = f(s, event, tx);
             consumed = took;
@@ -456,7 +456,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn run_on_geometry(&mut self, geometry: crate::WindowGeometry) {
         let Some(f) = self.on_geometry else { return };
         #[cfg(feature = "hot")]
-        self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_window_geometry", f, s, geometry, tx));
+        self.rt.update_if(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_window_geometry", f, s, geometry, tx));
         #[cfg(not(feature = "hot"))]
         self.rt.update_if(|s, tx| f(s, geometry, tx));
     }
@@ -465,7 +465,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let Some(f) = self.on_geometry else { return };
         self.shared.queue_update(Box::new(move |s, tx| {
             #[cfg(feature = "hot")]
-            return crate::hot::patched_or_original!("on_window_geometry", f, s, geometry, tx);
+            return crate::app::tooling_hooks::patched_or_original!("on_window_geometry", f, s, geometry, tx);
             #[cfg(not(feature = "hot"))]
             f(s, geometry, tx)
         }));
@@ -477,7 +477,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let Some(f) = self.on_placement else { return };
         self.shared.queue_update(Box::new(move |s, tx| {
             #[cfg(feature = "hot")]
-            return crate::hot::patched_or_original!("on_placement", f, s, placement, tx);
+            return crate::app::tooling_hooks::patched_or_original!("on_placement", f, s, placement, tx);
             #[cfg(not(feature = "hot"))]
             f(s, placement, tx)
         }));
@@ -488,7 +488,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn run_on_edr(&mut self, headroom: crate::EdrHeadroom) {
         let Some(f) = self.on_edr else { return };
         #[cfg(feature = "hot")]
-        self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_edr_headroom", f, s, headroom, tx));
+        self.rt.update_if(|s, tx| crate::app::tooling_hooks::patched_or_original!("on_edr_headroom", f, s, headroom, tx));
         #[cfg(not(feature = "hot"))]
         self.rt.update_if(|s, tx| f(s, headroom, tx));
     }

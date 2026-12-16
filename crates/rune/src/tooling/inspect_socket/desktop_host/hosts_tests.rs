@@ -294,10 +294,11 @@ fn live_inspect_resize_clamps_bounds_handles_lazy_anchor_and_os_rounding() {
 #[test]
 fn live_inspect_async_clipboard_settlement_redraw_touch_and_offscreen_wait() {
     use super::super::PendingKind;
-    use super::super::offscreen::OFFSCREEN_FALLBACK_DELAY;
-    use super::{fallback_instant_for_state, mark_inspect_surface_dirty};
+    use super::fallback_instant_for_state;
     use crate::tooling::inspect_socket::protocol::WaitCondition;
-    use crate::window::surface::{LoopFrame, TimerFrame, TouchKind};
+    use crate::window::tooling_hooks::{
+        OFFSCREEN_FALLBACK_DELAY, test_mark_surface_dirty_clears_quiet_and_touches,
+    };
 
     let mut rt = Runtime::new(
         Option::<Vec<u8>>::None,
@@ -356,13 +357,7 @@ fn live_inspect_async_clipboard_settlement_redraw_touch_and_offscreen_wait() {
     assert!(idle_cond.matches(rt.core(), 2, true));
 
     // Live inspector redraws must clear quiet timer state and mark LoopFrame touched.
-    let mut timer_frame = TimerFrame::default();
-    timer_frame.asked_quiet_app();
-    let mut loop_frame = LoopFrame::default();
-    assert!(loop_frame.is_untouched());
-    mark_inspect_surface_dirty(&mut timer_frame, &mut loop_frame);
-    assert!(!timer_frame.take_quiet(), "inspector redraw must clear quiet timer state");
-    assert_eq!(loop_frame.take_touch(), TouchKind::Other);
+    test_mark_surface_dirty_clears_quiet_and_touches();
 
     // Offscreen Wait fallback arms for non-frame waits (e.g. idle/key/text) whenever offscreen is available.
     let now = crate::time::now();
@@ -377,7 +372,7 @@ fn live_inspect_async_clipboard_settlement_redraw_touch_and_offscreen_wait() {
 
 #[test]
 fn live_inspect_offscreen_fallback_advances_or_disarms_without_busy_loop() {
-    use super::super::offscreen::OFFSCREEN_FALLBACK_DELAY;
+    use crate::window::tooling_hooks::OFFSCREEN_FALLBACK_DELAY;
     use super::{fallback_instant_for_state, next_offscreen_fallback_at};
 
     let t0 = crate::time::now();
@@ -406,8 +401,7 @@ fn live_inspect_offscreen_fallback_advances_or_disarms_without_busy_loop() {
 #[test]
 fn live_inspect_resize_applies_immediate_wayland_surface_and_clamped_viewport() {
     use super::plan_live_inspect_resize;
-    use crate::window::host::stepping::apply_immediate_resize;
-    use crate::window::surface::CPU_MAX_SURFACE_DIM;
+    use crate::window::tooling_hooks::{CPU_MAX_SURFACE_DIM, test_apply_immediate_resize};
 
     // Pure anchor and clamping behavior of `plan_live_inspect_resize`.
     let mut resize_from = None;
@@ -426,11 +420,10 @@ fn live_inspect_resize_applies_immediate_wayland_surface_and_clamped_viewport() 
     // Synchronous Wayland commit (`Some(phys)`) at 1.25x updates drawable and viewport together.
     let mut rt = new_runtime((1000.0, 700.0), 1.25);
     let mut surface = (1250u32, 875u32);
-    let mut frame_move = None;
     let mut anchor = Some((1000.0, 700.0));
     let target = plan_live_inspect_resize(rt.core().window_viewport(), &mut anchor, (-100.0, -99.0), 1.25, CPU_MAX_SURFACE_DIM);
     assert_eq!(target, (900.0, 601.0));
-    let changed = apply_immediate_resize(rt.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+    let changed = test_apply_immediate_resize(rt.core_mut(), (1125, 751), 1.25, |next| {
         let resized = surface != next;
         surface = next;
         (resized, surface)
@@ -443,7 +436,7 @@ fn live_inspect_resize_applies_immediate_wayland_surface_and_clamped_viewport() 
     // both surface and viewport stay at the committed size rather than drifting to `target`.
     let clamped_target = plan_live_inspect_resize(rt.core().window_viewport(), &mut anchor, (-300.0, -200.0), 1.25, CPU_MAX_SURFACE_DIM);
     assert_eq!(clamped_target, (700.0, 500.0));
-    let changed = apply_immediate_resize(rt.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+    let changed = test_apply_immediate_resize(rt.core_mut(), (1125, 751), 1.25, |next| {
         let resized = surface != next;
         surface = next;
         (resized, surface)

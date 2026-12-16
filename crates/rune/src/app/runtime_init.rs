@@ -48,9 +48,8 @@ pub(crate) fn runtime_for_configured<S: 'static>(
     }
     rt.set_live_waker(waker.clone());
     #[cfg(feature = "hot")]
-    if crate::hot::enabled() {
-        rt.frame
-            .set_hot(crate::hot::Session::connect(waker.clone()));
+    if super::tooling_hooks::hot_enabled() {
+        super::tooling_hooks::connect_hot_session(rt.core_mut(), waker.clone());
     }
     // Apply App-level runtime settings (including `emoji_family` and `font_smoothing`) before
     // `setup` runs so measurements in `setup` use the window's configured `TextSystem` and keep
@@ -68,8 +67,8 @@ pub(crate) fn runtime_for_configured<S: 'static>(
             rt.in_turn_scope(|rt| {
                 crate::text::lend(&mut rt.text, || {
                     #[cfg(feature = "hot")]
-                    if crate::hot::enabled() {
-                        crate::hot::patched_or_original!("setup", f, &mut rt.state, waker);
+                    if super::tooling_hooks::hot_enabled() {
+                        super::tooling_hooks::patched_or_original!("setup", f, &mut rt.state, waker);
                         return;
                     }
                     f(&mut rt.state, waker);

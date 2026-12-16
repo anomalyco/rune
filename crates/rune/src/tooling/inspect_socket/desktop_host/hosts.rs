@@ -16,10 +16,10 @@ use crate::tooling::inspect_socket::transport::{
 };
 use crate::tooling::{
     Ev, InspectDismiss, InspectWindowSet, Kind, SyntheticDragOut, dispatch_inspect_one_event,
+    tree_json_core,
 };
 use crate::window::AnyHost;
-use crate::window::host::Host;
-use crate::window::surface::{Win, max_surface_dim};
+use crate::window::tooling_hooks::{InspectHost, OFFSCREEN_FALLBACK_DELAY, OffscreenFallbackCache};
 
 pub(super) fn check_batch_input_denied(
     hosts: &[Option<Box<dyn AnyHost>>],
@@ -38,8 +38,8 @@ pub(super) fn check_batch_input_denied(
             }
             _ => {
                 let h = host_ref_at(hosts, cur_idx);
-                if h.options.is_inspect_input_denied() {
-                    return Some(h.native_handle.key().to_owned());
+                if h.inspect_input_denied() {
+                    return Some(h.inspect_key().to_owned());
                 }
             }
         }
@@ -68,13 +68,13 @@ pub(super) fn summarize_windows(
             }
             continue;
         };
-        if h.life.finished() {
+        if h.inspect_is_finished() {
             continue;
         }
-        let key = h.native_handle.key().to_owned();
-        let frame = h.presented_frame();
-        let idle = h.is_inspect_idle();
-        let shown = h.shown_win().is_some();
+        let key = h.inspect_key().to_owned();
+        let frame = h.inspect_presented_frame();
+        let idle = h.inspect_is_idle();
+        let shown = h.inspect_is_shown();
         if first_key.is_none() {
             first_key = Some((key.clone(), frame));
         }
@@ -84,14 +84,14 @@ pub(super) fn summarize_windows(
         out.push(json!({
             "key": key,
             "frame": frame,
-            "revision": h.app.rt().commit_generation(),
+            "revision": h.inspect_rt().commit_generation(),
             "idle": idle,
             "shown": shown,
-            "occluded": h.is_occluded_for_inspect(),
-            "inputDenied": h.options.is_inspect_input_denied(),
-            "backgroundLocked": h.inspect.background_lock,
+            "occluded": h.inspect_is_occluded(),
+            "inputDenied": h.inspect_input_denied(),
+            "backgroundLocked": h.inspect_state().background_lock,
             "recording": is_recording(&key),
-            "clockMode": h.inspect.virtual_clock.mode_str(),
+            "clockMode": h.inspect_state().virtual_clock.mode_str(),
         }));
     }
     let chosen = matched_default.or(first_key);
@@ -106,7 +106,7 @@ pub(super) fn find_host_index_by_key(hosts: &[Option<Box<dyn AnyHost>>], key: &s
     hosts.iter().position(|slot| {
         slot.as_deref()
             .and_then(|h| h.as_inspect_host_ref())
-            .is_some_and(|h| !h.life.finished() && h.native_handle.key() == key)
+            .is_some_and(|h| !h.inspect_is_finished() && h.inspect_key() == key)
     })
 }
 
@@ -121,18 +121,18 @@ pub(super) fn resolve_host_index(
     hosts.iter().position(|slot| {
         slot.as_deref()
             .and_then(|h| h.as_inspect_host_ref())
-            .is_some_and(|h| !h.life.finished())
+            .is_some_and(|h| !h.inspect_is_finished())
     })
 }
 
-pub(super) fn host_ref_at(hosts: &[Option<Box<dyn AnyHost>>], idx: usize) -> &Host {
+pub(super) fn host_ref_at(hosts: &[Option<Box<dyn AnyHost>>], idx: usize) -> &InspectHost {
     hosts[idx]
         .as_deref()
         .and_then(|h| h.as_inspect_host_ref())
         .expect("resolved inspect host")
 }
 
-pub(super) fn host_mut_at(hosts: &mut [Option<Box<dyn AnyHost>>], idx: usize) -> &mut Host {
+pub(super) fn host_mut_at(hosts: &mut [Option<Box<dyn AnyHost>>], idx: usize) -> &mut InspectHost {
     hosts[idx]
         .as_deref_mut()
         .and_then(|h| h.as_inspect_host())
@@ -142,7 +142,7 @@ pub(super) fn host_mut_at(hosts: &mut [Option<Box<dyn AnyHost>>], idx: usize) ->
 pub(super) fn find_host_by_key_mut<'a>(
     hosts: &'a mut [Option<Box<dyn AnyHost>>],
     key: &str,
-) -> Option<&'a mut Host> {
+) -> Option<&'a mut InspectHost> {
     let idx = find_host_index_by_key(hosts, key)?;
     Some(host_mut_at(hosts, idx))
 }
@@ -151,10 +151,10 @@ pub(super) fn resolve_host_mut<'a>(
     hosts: &'a mut [Option<Box<dyn AnyHost>>],
     requested: Option<&str>,
     cli_default: Option<&str>,
-) -> Option<(String, &'a mut Host)> {
+) -> Option<(String, &'a mut InspectHost)> {
     let idx = resolve_host_index(hosts, requested, cli_default)?;
     let host = host_mut_at(hosts, idx);
-    Some((host.native_handle.key().to_owned(), host))
+    Some((host.inspect_key().to_owned(), host))
 }
 
 pub(super) fn available_host_keys(hosts: &[Option<Box<dyn AnyHost>>]) -> Vec<String> {
@@ -163,7 +163,7 @@ pub(super) fn available_host_keys(hosts: &[Option<Box<dyn AnyHost>>]) -> Vec<Str
         .flatten()
         .filter_map(|h| {
             if let Some(win) = h.as_inspect_host_ref() {
-                (!win.life.finished()).then(|| win.native_handle.key().to_owned())
+                (!win.inspect_is_finished()).then(|| win.inspect_key().to_owned())
             } else if let Some(ov) = h.as_inspect_overlay_ref() {
                 (!ov.finished()).then(|| ov.name().to_owned())
             } else {
@@ -222,20 +222,57 @@ pub(super) fn dispatch_overlay_inspect_batch(
         if matches!(ev.kind, Kind::Mark(_) | Kind::AwaitKey { .. }) {
             continue;
         }
-        ov.inspect_dispatch_event(idx, ev, &mut last_down, &mut drag_target, &mut active_drag_out)?;
+        overlay_inspect_dispatch_event(ov, idx, ev, &mut last_down, &mut drag_target, &mut active_drag_out)?;
         dispatched += 1;
     }
     Ok((ov.name().to_owned(), ov.inspect_presented_frame(), dispatched))
 }
 
-/// Marks a live window surface non-quiet and touched so the next draw cannot be skipped as a
-/// quiet timer no-op or loop-only frame.
-pub(super) fn mark_inspect_surface_dirty(
-    timer_frame: &mut crate::window::surface::TimerFrame,
-    loop_frame: &mut crate::window::surface::LoopFrame,
-) {
-    timer_frame.no_longer_quiet();
-    loop_frame.touched();
+/// Tree response payload exposed to `--inspect-socket` `tree` (including pending `fileDialog`).
+pub(crate) fn overlay_inspect_tree_payload(ov: &crate::overlay::OverlayHost) -> Value {
+    let rt = ov.inspect_rt();
+    let tree = tree_json_core(rt, rt.clock);
+    json!({
+        "frame": ov.inspect_presented_frame(),
+        "revision": rt.commit_generation(),
+        "window": ov.name(),
+        "idle": ov.inspect_is_idle(),
+        "tree": tree,
+    })
+}
+
+/// Dispatches one `--inspect-socket` script event (including `file-dialog` and
+/// `file-dialog-cancel`) onto a live overlay host.
+pub(crate) fn overlay_inspect_dispatch_event(
+    ov: &mut crate::overlay::OverlayHost,
+    idx: usize,
+    ev: &Ev,
+    last_down: &mut (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+    active_drag_out: &mut Option<SyntheticDragOut>,
+) -> Result<(), String> {
+    let mut out = Ok(());
+    ov.inspect_with_dispatch_parts(&mut |rt, driver, key, file_dialog, popup| {
+        out = dispatch_inspect_one_event(
+            rt,
+            driver,
+            idx,
+            ev,
+            key,
+            last_down,
+            drag_target,
+            active_drag_out,
+            |_| Err(crate::MenuError::NotRunning),
+            |dismiss| match dismiss {
+                InspectDismiss::FileDialog => file_dialog.dismiss(),
+                InspectDismiss::PopupMenu => popup.dismiss(),
+            },
+        );
+    });
+    if out.is_ok() {
+        ov.inspect_mark_dirty_after_dispatch();
+    }
+    out
 }
 
 /// Computes the offscreen fallback instant for an inspector wait or frame ack given whether the
@@ -251,7 +288,7 @@ pub(super) fn fallback_instant_for_state(
     if occluded {
         Some(now)
     } else {
-        now.checked_add(super::offscreen::OFFSCREEN_FALLBACK_DELAY)
+        now.checked_add(OFFSCREEN_FALLBACK_DELAY)
     }
 }
 
@@ -264,7 +301,7 @@ pub(super) fn next_offscreen_fallback_at(
     if !can_offscreen {
         return None;
     }
-    now.checked_add(super::offscreen::OFFSCREEN_FALLBACK_DELAY)
+    now.checked_add(OFFSCREEN_FALLBACK_DELAY)
 }
 
 /// Collects unique live window keys touched by an `input` batch, always including `final_idx`.
@@ -276,9 +313,9 @@ pub(super) fn touched_host_keys(
     let mut keys = Vec::with_capacity(touched.len().saturating_add(1));
     for &idx in touched.iter().chain(std::iter::once(&final_idx)) {
         if let Some(h) = hosts.get(idx).and_then(|s| s.as_deref()).and_then(|s| s.as_inspect_host_ref())
-            && !h.life.finished()
+            && !h.inspect_is_finished()
         {
-            let key = h.native_handle.key();
+            let key = h.inspect_key();
             if !keys.iter().any(|existing| existing == key) {
                 keys.push(key.to_owned());
             }
@@ -289,12 +326,8 @@ pub(super) fn touched_host_keys(
 
 /// Wakes a live window host for a synthetic inspector mutation, clearing any frame hold and
 /// marking its surface non-quiet and touched so the next draw cannot be skipped as a quiet no-op.
-pub(super) fn request_inspect_host_redraw(h: &mut Host) {
-    h.reset_frame_hold();
-    if let Some(w) = &mut h.win {
-        mark_inspect_surface_dirty(&mut w.timer_frame, &mut w.loop_frame);
-        w.request_redraw();
-    }
+pub(super) fn request_inspect_host_redraw(h: &mut InspectHost) {
+    h.inspect_request_redraw();
 }
 
 pub(super) fn request_inspect_redraws(
@@ -305,14 +338,14 @@ pub(super) fn request_inspect_redraws(
 ) {
     for (idx, slot) in hosts.iter_mut().enumerate() {
         let Some(h) = slot.as_deref_mut().and_then(|s| s.as_inspect_host()) else { continue };
-        if h.life.finished() {
+        if h.inspect_is_finished() {
             continue;
         }
         let was_touched = touched.contains(&idx) || final_idx == Some(idx);
-        let needs = h.app.rt().drag_ends_pending()
-            || h.app.rt().has_app_drag_pending()
-            || h.app.rt().has_pending_clipboard()
-            || (was_touched && (!only_if_stale || h.app.rt().stale()));
+        let needs = h.inspect_rt().drag_ends_pending()
+            || h.inspect_rt().has_app_drag_pending()
+            || h.inspect_rt().has_pending_clipboard()
+            || (was_touched && (!only_if_stale || h.inspect_rt().stale()));
         if needs {
             request_inspect_host_redraw(h);
         }
@@ -327,10 +360,10 @@ pub(super) fn attach_live_inspect_clipboard(
 ) {
     for slot in hosts.iter_mut().flatten() {
         if let Some(h) = slot.as_inspect_host()
-            && !h.life.finished()
-            && !h.app.rt().has_memory_clipboard()
+            && !h.inspect_is_finished()
+            && !h.inspect_rt().has_memory_clipboard()
         {
-            h.app.rt_mut().use_clipboard(board);
+            h.inspect_rt_mut().use_clipboard(board);
         }
     }
 }
@@ -347,7 +380,7 @@ pub(super) fn seed_live_inspect_clipboard(
     attach_live_inspect_clipboard(hosts, board);
     if let Some(idx) = target_idx {
         crate::tooling::seed_script_clipboard(
-            host_mut_at(hosts, idx).app.rt_mut(),
+            host_mut_at(hosts, idx).inspect_rt_mut(),
             Some(board),
             content,
         );
@@ -383,8 +416,8 @@ pub(super) fn pending_item_settled(
 ) -> bool {
     let mut settled = match find_host_by_key_mut(hosts, target_key) {
         Some(h) => {
-            let ok = kind.is_settled(h.app.rt());
-            if !ok && (h.shown_win().is_some() || h.can_offscreen_render()) {
+            let ok = kind.is_settled(h.inspect_rt());
+            if !ok && (h.inspect_is_shown() || h.inspect_can_offscreen_render()) {
                 request_inspect_host_redraw(h);
             }
             ok
@@ -397,14 +430,14 @@ pub(super) fn pending_item_settled(
                 continue;
             }
             let Some(h) = find_host_by_key_mut(hosts, key) else { continue };
-            if is_runtime_settled(h.app.rt()) {
+            if is_runtime_settled(h.inspect_rt()) {
                 continue;
             }
-            if h.shown_win().is_some() || h.can_offscreen_render() {
+            if h.inspect_is_shown() || h.inspect_can_offscreen_render() {
                 request_inspect_host_redraw(h);
                 settled = false;
             } else {
-                h.app.with_driver(&mut |rt, app| {
+                h.inspect_with_driver(&mut |rt, app| {
                     if rt.has_pending_clipboard() || rt.stale() {
                         rt.hidden_timer_frame(app);
                         let wake_clock = rt.polled_at();
@@ -416,8 +449,8 @@ pub(super) fn pending_item_settled(
                         rt.hidden_timer_frame(app);
                     }
                 });
-                h.clipboard.flush_core(h.app.rt_mut());
-                if !is_runtime_settled(h.app.rt()) {
+                h.inspect_flush_clipboard();
+                if !is_runtime_settled(h.inspect_rt()) {
                     settled = false;
                 }
             }
@@ -434,19 +467,19 @@ pub(super) fn run_inspect_offscreen_fallback(
     target_key: &str,
     cond_matched: bool,
     kind: &super::PendingKind,
-    offscreen: &mut super::offscreen::OffscreenFallbackCache,
+    offscreen: &mut OffscreenFallbackCache,
     now: crate::time::Instant,
 ) -> (bool, bool) {
     let mut rendered_any = false;
     let mut can_offscreen_any = false;
     if let Some(h) = find_host_by_key_mut(hosts, target_key)
-        && (!cond_matched || !kind.is_settled(h.app.rt()))
-        && h.can_offscreen_render()
+        && (!cond_matched || !kind.is_settled(h.inspect_rt()))
+        && h.inspect_can_offscreen_render()
     {
-        if super::offscreen::render_inspect_offscreen_frame(h, offscreen, now) {
+        if h.inspect_render_offscreen(offscreen, now) {
             rendered_any = true;
         }
-        can_offscreen_any = h.can_offscreen_render();
+        can_offscreen_any = h.inspect_can_offscreen_render();
     }
     if let super::PendingKind::InputAck { touched_keys, .. } = kind {
         for key in touched_keys {
@@ -454,14 +487,14 @@ pub(super) fn run_inspect_offscreen_fallback(
                 continue;
             }
             let Some(h) = find_host_by_key_mut(hosts, key) else { continue };
-            if is_runtime_settled(h.app.rt()) {
+            if is_runtime_settled(h.inspect_rt()) {
                 continue;
             }
-            if h.can_offscreen_render() {
-                if super::offscreen::render_inspect_offscreen_frame(h, offscreen, now) {
+            if h.inspect_can_offscreen_render() {
+                if h.inspect_render_offscreen(offscreen, now) {
                     rendered_any = true;
                 }
-                can_offscreen_any |= h.can_offscreen_render();
+                can_offscreen_any |= h.inspect_can_offscreen_render();
             }
         }
     }
@@ -478,7 +511,7 @@ impl InspectWindowSet for HostWindowSet<'_> {
         find_host_index_by_key(self.hosts, key)
     }
     fn window_key(&self, idx: usize) -> &str {
-        host_ref_at(self.hosts, idx).native_handle.key()
+        host_ref_at(self.hosts, idx).inspect_key()
     }
     fn available_keys(&self) -> Vec<String> {
         available_host_keys(self.hosts)
@@ -488,7 +521,7 @@ impl InspectWindowSet for HostWindowSet<'_> {
         idx: usize,
         f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R,
     ) -> R {
-        f(host_mut_at(self.hosts, idx).app.rt_mut())
+        f(host_mut_at(self.hosts, idx).inspect_rt_mut())
     }
     fn dispatch_one(
         &mut self,
@@ -501,7 +534,7 @@ impl InspectWindowSet for HostWindowSet<'_> {
             seed_live_inspect_clipboard(self.hosts, Some(idx), self.inspect_clipboard, content);
             return Ok(());
         }
-        host_mut_at(self.hosts, idx).dispatch_inspect_event(event_idx, ev, active_drag_out)
+        dispatch_host_inspect_event(host_mut_at(self.hosts, idx), event_idx, ev, active_drag_out)
     }
 }
 
@@ -520,189 +553,133 @@ pub(super) fn send_window_not_found(
     reply.send_err(ERR_WINDOW, msg, Some(json!({ "windows": available, "frame": 0 })));
 }
 
-impl Host {
-    /// Total frames presented by this native window host (swapchain + offscreen fallback).
-    pub(in crate::window) fn presented_frame(&self) -> u64 {
-        self.meter
-            .totals()
-            .presents
-            .saturating_add(self.inspect.offscreen_presents())
-    }
-
-    /// Whether this window has presented at least one frame and is currently resting with no
-    /// pending animation, dirty commit, input, readback, or virtual clock step.
-    pub(in crate::window) fn is_inspect_idle(&self) -> bool {
-        let rt = self.app.rt();
-        self.presented_frame() > 0
-            && self.idle
-            && !self.app.compositor_animating()
-            && !rt.animating
-            && !rt.stale()
-            && !rt.has_pending_input()
-            && !rt.has_pending_clipboard()
-            && !rt.has_pending_frame_captures()
-            && !rt.has_pending_after_presented()
-            && !self.inspect.has_pending_virtual_dt()
-            && self.win.as_ref().is_none_or(Win::rests)
-    }
-
-    /// Injects one parsed script event directly into Rune's own input dispatch without requiring
-    /// OS focus, delegating to [`dispatch_inspect_one_event`] and handling live `Kind::Resize`.
-    pub(super) fn dispatch_inspect_event(
-        &mut self,
-        idx: usize,
-        ev: &Ev,
-        active_drag_out: &mut Option<SyntheticDragOut>,
-    ) -> Result<(), String> {
-        if let Kind::Resize(dw, dh) = ev.kind {
-            let (scale, max_physical) = self.live_inspect_resize_limits();
-            let target = plan_live_inspect_resize(
-                self.app.rt().window_viewport(),
-                &mut self.inspect.resize_from,
-                (dw, dh),
-                scale,
-                max_physical,
-            );
-            self.request_live_inspect_resize(target, true);
-            return Ok(());
-        }
-        let key = self.native_handle.key();
-        let (file_dialog, popup, menus) = (&mut self.file_dialog, &mut self.popup, &self.menus);
-        let (last_down, drag_target) = (&mut self.inspect.last_down, &mut self.inspect.drag_target);
-        let mut out = Ok(());
-        self.app.with_driver(&mut |rt, driver| {
-            out = dispatch_inspect_one_event(
-                rt,
-                driver,
-                idx,
-                ev,
-                key,
-                last_down,
-                drag_target,
-                active_drag_out,
-                |selector| menus.fire(selector),
-                |dismiss| match dismiss {
-                    InspectDismiss::FileDialog => file_dialog.dismiss(),
-                    InspectDismiss::PopupMenu => popup.dismiss(),
-                },
-            );
-        });
-        out
-    }
-
-    /// Enqueues a staged sRGB8 frame readback whose PNG encoding and disk write run off the UI
-    /// thread on `writer`. Returns `true` when queued.
-    pub(super) fn enqueue_inspect_snap(
-        &mut self,
-        window: String,
-        path: PathBuf,
-        rect: Option<[f32; 4]>,
-        writer: SnapWriter,
-        pending_snaps: Arc<AtomicUsize>,
-        reply: ReplyHandle,
-    ) -> bool {
-        struct PendingSnapGuard(Arc<AtomicUsize>);
-        impl Drop for PendingSnapGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-
-        let before_frame = self.presented_frame();
-        if self.shown_win().is_none() && !self.can_offscreen_render() {
-            reply.send_err(
-                ERR_WINDOW,
-                format!("window {window:?} is not currently shown"),
-                Some(json!({ "window": window, "frame": before_frame })),
-            );
-            return false;
-        }
-        if !try_increment_bounded(&pending_snaps, MAX_PENDING_SNAPS) {
-            reply.send_err(
-                ERR_OVERLOADED,
-                format!("too many pending snapshot captures (limit {MAX_PENDING_SNAPS})"),
-                Some(json!({ "window": window, "frame": before_frame })),
-            );
-            return false;
-        }
-        let snap_guard = PendingSnapGuard(pending_snaps);
-        let meter_shared = self.meter.shared();
-        let offscreen_counter = self.inspect.offscreen_counter();
-        self.app.rt_mut().host.frame_captures.enqueue_raw(
-            rect,
-            CaptureKind::Srgb8,
-            Box::new(move |_states, result, _tx| {
-                let _snap_guard = snap_guard;
-                let current_presents = crate::sync::lock_unpoisoned(&meter_shared)
-                    .totals
-                    .presents
-                    .saturating_add(offscreen_counter.load(Ordering::Acquire));
-                let frame = current_presents.min(before_frame.saturating_add(1));
-                match result {
-                    Ok(CapturedData::Srgb8(pixels)) => {
-                        writer.submit(SnapWriteJob {
-                            window,
-                            frame,
-                            path,
-                            pixels,
-                            reply,
-                        });
-                    }
-                    Ok(CapturedData::LinearF32(_)) => {
-                        reply.send_err(
-                            ERR_CAPTURE,
-                            "unexpected linear capture format for sRGB snap",
-                            Some(json!({ "frame": frame, "window": window })),
-                        );
-                    }
-                    Err(err) => {
-                        reply.send_err(
-                            ERR_CAPTURE,
-                            err.to_string(),
-                            Some(json!({ "frame": frame, "window": window })),
-                        );
-                    }
-                }
-            }),
+/// Injects one parsed script event directly into Rune's own input dispatch without requiring
+/// OS focus, delegating to [`dispatch_inspect_one_event`] and handling live `Kind::Resize`.
+pub(super) fn dispatch_host_inspect_event(
+    host: &mut InspectHost,
+    idx: usize,
+    ev: &Ev,
+    active_drag_out: &mut Option<SyntheticDragOut>,
+) -> Result<(), String> {
+    if let Kind::Resize(dw, dh) = ev.kind {
+        let (scale, max_physical) = host.inspect_resize_limits();
+        let viewport = host.inspect_rt().window_viewport();
+        let target = plan_live_inspect_resize(
+            viewport,
+            &mut host.inspect_state_mut().resize_from,
+            (dw, dh),
+            scale,
+            max_physical,
         );
-        request_inspect_host_redraw(self);
-        true
+        request_live_inspect_resize(host, target, true);
+        return Ok(());
     }
+    let mut out = Ok(());
+    host.inspect_with_dispatch_parts(&mut |rt, driver, parts| {
+        let (file_dialog, popup, menus) = (&mut *parts.file_dialog, &mut *parts.popup, parts.menus);
+        out = dispatch_inspect_one_event(
+            rt,
+            driver,
+            idx,
+            ev,
+            parts.key,
+            parts.last_down,
+            parts.drag_target,
+            active_drag_out,
+            |selector| menus.fire(selector),
+            |dismiss| match dismiss {
+                InspectDismiss::FileDialog => file_dialog.dismiss(),
+                InspectDismiss::PopupMenu => popup.dismiss(),
+            },
+        );
+    });
+    out
+}
 
-    fn live_inspect_resize_limits(&self) -> (f64, u32) {
-        let scale = self
-            .win
-            .as_ref()
-            .map_or_else(|| f64::from(self.app.rt().window_scale()), |w| w.window.scale_factor());
-        let max_physical = max_surface_dim(self.gpu.as_ref().map(|(gpu, _)| &**gpu));
-        (scale, max_physical)
-    }
-
-    /// Requests a live inspector resize to `target` logical points, clamped so the resulting
-    /// physical extent stays within the active drawable limit before committing a viewport.
-    ///
-    /// When the platform commits the resize synchronously (Wayland, returning `Some(phys)`), routes
-    /// `phys` through `Self::apply_immediate_resize` so the drawable surface and runtime viewport
-    /// stay aligned. Falls back to `rt.set_viewport(target, scale)` only when `request_inner_size`
-    /// returns `None` (async platforms or no live window).
-    pub(super) fn request_live_inspect_resize(&mut self, target: (f32, f32), redraw: bool) {
-        let (window_scale, max_physical) = self.live_inspect_resize_limits();
-        let max_dim = max_live_inspect_logical_dim(max_physical, window_scale);
-        let target = (target.0.clamp(1.0, max_dim), target.1.clamp(1.0, max_dim));
-        let applied = self
-            .win
-            .as_ref()
-            .and_then(|w| crate::window::chrome::request_inner_size(&w.window, target));
-        #[cfg(not(target_os = "macos"))]
-        if let Some(phys) = applied {
-            self.apply_immediate_resize(phys, redraw);
-            return;
+/// Enqueues a staged sRGB8 frame readback whose PNG encoding and disk write run off the UI
+/// thread on `writer`. Returns `true` when queued.
+pub(super) fn enqueue_inspect_snap(
+    host: &mut InspectHost,
+    window: String,
+    path: PathBuf,
+    rect: Option<[f32; 4]>,
+    writer: SnapWriter,
+    pending_snaps: Arc<AtomicUsize>,
+    reply: ReplyHandle,
+) -> bool {
+    struct PendingSnapGuard(Arc<AtomicUsize>);
+    impl Drop for PendingSnapGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
         }
-        #[cfg(target_os = "macos")]
-        let _ = (applied, redraw);
-        let scale = self.app.rt().window_scale();
-        self.app.rt_mut().set_viewport(target, scale);
     }
+
+    let before_frame = host.inspect_presented_frame();
+    if !host.inspect_is_shown() && !host.inspect_can_offscreen_render() {
+        reply.send_err(
+            ERR_WINDOW,
+            format!("window {window:?} is not currently shown"),
+            Some(json!({ "window": window, "frame": before_frame })),
+        );
+        return false;
+    }
+    if !try_increment_bounded(&pending_snaps, MAX_PENDING_SNAPS) {
+        reply.send_err(
+            ERR_OVERLOADED,
+            format!("too many pending snapshot captures (limit {MAX_PENDING_SNAPS})"),
+            Some(json!({ "window": window, "frame": before_frame })),
+        );
+        return false;
+    }
+    let snap_guard = PendingSnapGuard(pending_snaps);
+    let meter_shared = host.inspect_meter_shared();
+    let offscreen_counter = host.inspect_state().offscreen_counter();
+    host.inspect_rt_mut().host.frame_captures.enqueue_raw(
+        rect,
+        CaptureKind::Srgb8,
+        Box::new(move |_states, result, _tx| {
+            let _snap_guard = snap_guard;
+            let current_presents = crate::sync::lock_unpoisoned(&meter_shared)
+                .totals
+                .presents
+                .saturating_add(offscreen_counter.load(Ordering::Acquire));
+            let frame = current_presents.min(before_frame.saturating_add(1));
+            match result {
+                Ok(CapturedData::Srgb8(pixels)) => {
+                    writer.submit(SnapWriteJob { window, frame, path, pixels, reply });
+                }
+                Ok(CapturedData::LinearF32(_)) => {
+                    reply.send_err(
+                        ERR_CAPTURE,
+                        "unexpected linear capture format for sRGB snap",
+                        Some(json!({ "frame": frame, "window": window })),
+                    );
+                }
+                Err(err) => {
+                    reply.send_err(
+                        ERR_CAPTURE,
+                        err.to_string(),
+                        Some(json!({ "frame": frame, "window": window })),
+                    );
+                }
+            }
+        }),
+    );
+    request_inspect_host_redraw(host);
+    true
+}
+
+/// Requests a live inspector resize to `target` logical points, clamped so the resulting
+/// physical extent stays within the active drawable limit before committing a viewport.
+pub(super) fn request_live_inspect_resize(
+    host: &mut InspectHost,
+    target: (f32, f32),
+    redraw: bool,
+) {
+    let (window_scale, max_physical) = host.inspect_resize_limits();
+    let max_dim = max_live_inspect_logical_dim(max_physical, window_scale);
+    let target = (target.0.clamp(1.0, max_dim), target.1.clamp(1.0, max_dim));
+    host.inspect_apply_resize(target, redraw);
 }
 
 /// Returns the largest logical extent that fits within both `MAX_RESIZE_DIMENSION` and
@@ -754,7 +731,7 @@ pub(super) fn apply_live_inspect_resize(
         resize_from,
         delta,
         f64::from(scale),
-        crate::window::surface::CPU_MAX_SURFACE_DIM,
+        crate::window::tooling_hooks::CPU_MAX_SURFACE_DIM,
     );
     request_size(target);
     rt.set_viewport(target, scale);

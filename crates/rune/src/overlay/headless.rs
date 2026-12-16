@@ -1,7 +1,7 @@
 //! Headless hosting state for overlays shared by single-window headless runs and `--desktop`.
 //!
 //! Keeps [`OverlayHandle`](super::OverlayHandle) connected to its [`OverlayHost`], resolves
-//! overlay placement against [`VirtualDesktop`], tracks `show` / `hide` / `fade_in` / `fade_out`
+//! overlay placement against [`HeadlessDesktop`], tracks `show` / `hide` / `fade_in` / `fade_out`
 //! via an explicit virtual-clock state machine, and composites fading overlays through an
 //! isolated `Kind::Layer` group without modifying desktop shader compositing.
 
@@ -10,11 +10,10 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 
-use crate::desktop::displays::VirtualDesktop;
+use crate::app::{Args, Chrome};
 use crate::el::Shell;
 use crate::machine::Effects;
 use crate::runtime::{AppDriver, RuntimeCore, Waker};
-use crate::app::Args;
 use crate::window::DriverBridge;
 use crate::{
     DisplayTarget, OverlayCapabilities, OverlayCreated, OverlayInput,
@@ -36,6 +35,23 @@ pub(crate) use draw::draw_ui_faded;
 
 const FADE_EPS: f64 = 1e-9;
 const ALPHA_EPS: f32 = 1e-4;
+
+/// Geometry of one virtual display exposed to headless overlay placement.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeadlessDisplay {
+    pub(crate) id: u32,
+    pub(crate) frame: [f64; 4],
+    pub(crate) primary: bool,
+}
+
+/// Read-only view of a virtual desktop's displays and pointer, implemented by
+/// `crate::desktop::displays::VirtualDesktop` inside `crate::tooling`.
+pub(crate) trait HeadlessDesktop {
+    fn display_count(&self) -> usize;
+    fn display_at(&self, idx: usize) -> HeadlessDisplay;
+    fn primary_display_id(&self) -> u32;
+    fn pointer(&self) -> Option<(f64, f64)>;
+}
 
 /// Virtual-clock visibility and alpha state of a headless overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -200,7 +216,7 @@ impl HeadlessOverlay {
         {
             let rt = host.app.rt_mut();
             rt.transparent = true;
-            rt.headless_chrome(crate::Chrome { full_size_content: false, traffic_lights: None, drag_regions: false }, None, true);
+            rt.headless_chrome(Chrome { full_size_content: false, traffic_lights: None, drag_regions: false }, None, true);
             rt.set_window_key(Some(name));
             rt.set_system_dark(dark);
             rt.set_respect_user_font_smoothing(false);
@@ -343,12 +359,7 @@ impl HeadlessOverlay {
     #[inline] pub(crate) fn compositor_features(&self) -> rune_gpu::Features { self.host.app.compositor_features() }
     pub(crate) fn render_compositor(&mut self, args: crate::frame::compositor::CompositorArgs<'_>) -> bool { self.host.app.render_compositor(args) }
     pub(crate) fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> { self.host.app.compositor_summary(device) }
-    #[cfg(any(feature = "devtools", test))]
-    pub(crate) fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler { self.host.app.new_gate(hz) }
-    #[cfg(any(feature = "devtools", test))]
-    pub(crate) fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) { self.host.app.gate_before(gate); }
-    #[cfg(any(feature = "devtools", test))]
-    pub(crate) fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) { self.host.app.gate_frame(gate, awake); }
+
 
     fn notify_created_once(&mut self) {
         if self.created_notified { return; }
@@ -361,7 +372,12 @@ impl HeadlessOverlay {
 
     /// Resolves and applies the overlay's global logical frame on `desktop` (or `virtual_area`
     /// when `--size` overrides the virtual display for a single-window overlay run).
-    pub(crate) fn resolve_frame(&mut self, desktop: &VirtualDesktop, scale: f32) {
+    #[inline]
+    pub(crate) fn resolve_frame(&mut self, desktop: &(impl HeadlessDesktop + ?Sized), scale: f32) {
+        self.resolve_frame_dyn(desktop, scale);
+    }
+
+    fn resolve_frame_dyn(&mut self, desktop: &dyn HeadlessDesktop, scale: f32) {
         let pinned = (!self.retarget_display
             && self.placed.is_some()
             && !self.host.core.options.follow_pointer
@@ -515,7 +531,12 @@ impl HeadlessOverlay {
 
     /// Drains all queued updates, visibility/fade transitions, placement/option changes,
     /// injected pointer events, and close requests at virtual time `t`.
-    pub(crate) fn drain(&mut self, desktop: &VirtualDesktop, t: f64) -> HeadlessOverlayChanges {
+    #[inline]
+    pub(crate) fn drain(&mut self, desktop: &(impl HeadlessDesktop + ?Sized), t: f64) -> HeadlessOverlayChanges {
+        self.drain_dyn(desktop, t)
+    }
+
+    fn drain_dyn(&mut self, desktop: &dyn HeadlessDesktop, t: f64) -> HeadlessOverlayChanges {
         self.virtual_t = t;
         let mut changes = HeadlessOverlayChanges::default();
         if self.host.core.closed { return changes; }
@@ -651,7 +672,7 @@ impl HeadlessOverlay {
             || self.host.core.options.placement.is_some_and(OverlayPlacement::is_follow_pointer);
         if self.placement_dirty || (follows && self.presence.drawing()) {
             let scale = self.host.app.rt().window_scale();
-            self.resolve_frame(desktop, scale);
+            self.resolve_frame_dyn(desktop, scale);
         }
         self.host.core.drain_injected_pointers(&mut *self.host.app);
         changes
@@ -680,37 +701,48 @@ fn headless_capabilities(options: &crate::OverlayOptions) -> OverlayCapabilities
 }
 
 fn resolve_display(
-    desktop: &VirtualDesktop,
+    desktop: &dyn HeadlessDesktop,
     target: &DisplayTarget,
     virtual_area: Option<(f32, f32)>,
     pinned: Option<u32>,
     project_outside: bool,
 ) -> (u32, (f32, f32), (f32, f32), Option<(f32, f32)>) {
+    let desktop_pointer = desktop.pointer();
     if let Some((w, h)) = virtual_area {
-        let local_ptr = desktop.pointer.and_then(|(px, py)| {
+        let local_ptr = desktop_pointer.and_then(|(px, py)| {
             let (px, py) = (px as f32, py as f32);
             (project_outside || (px >= 0.0 && py >= 0.0 && px < w && py < h)).then_some((px, py))
         });
-        return (desktop.primary().id, (0.0, 0.0), (w.max(1.0), h.max(1.0)), local_ptr);
+        return (desktop.primary_display_id(), (0.0, 0.0), (w.max(1.0), h.max(1.0)), local_ptr);
     }
     let id = match target {
         DisplayTarget::Id(id) => id.virtual_id(),
         DisplayTarget::Native(id) => Some(id.virtual_id()),
         DisplayTarget::Primary | DisplayTarget::UnderPointer => None,
     };
-    let bounds: Vec<_> = desktop
-        .displays
-        .iter()
-        .map(|d| [d.frame[0], d.frame[1], d.frame[0] + d.frame[2], d.frame[1] + d.frame[3]])
-        .collect();
-    let primary = desktop.displays.iter().position(|d| d.primary);
-    let pinned_idx = pinned.and_then(|pid| desktop.displays.iter().position(|d| d.id == pid));
-    let requested = pinned_idx
-        .or_else(|| id.and_then(|id| desktop.displays.iter().position(|d| i64::from(d.id) == id)));
-    let pointer = desktop.pointer.filter(|_| pinned_idx.is_none() && *target == DisplayTarget::UnderPointer);
+    let count = desktop.display_count();
+    let mut bounds = Vec::with_capacity(count);
+    let mut primary = None;
+    let mut pinned_idx = None;
+    let mut id_idx = None;
+    for i in 0..count {
+        let d = desktop.display_at(i);
+        bounds.push([d.frame[0], d.frame[1], d.frame[0] + d.frame[2], d.frame[1] + d.frame[3]]);
+        if primary.is_none() && d.primary {
+            primary = Some(i);
+        }
+        if pinned_idx.is_none() && pinned == Some(d.id) {
+            pinned_idx = Some(i);
+        }
+        if id_idx.is_none() && id == Some(i64::from(d.id)) {
+            id_idx = Some(i);
+        }
+    }
+    let requested = pinned_idx.or(id_idx);
+    let pointer = desktop_pointer.filter(|_| pinned_idx.is_none() && *target == DisplayTarget::UnderPointer);
     let idx = super::options::choose_display(&bounds, primary, requested, pointer).unwrap_or(0);
-    let d = &desktop.displays[idx];
-    let local_ptr = desktop.pointer.and_then(|(px, py)| {
+    let d = desktop.display_at(idx);
+    let local_ptr = desktop_pointer.and_then(|(px, py)| {
         let inside = px >= d.frame[0]
             && py >= d.frame[1]
             && px < d.frame[0] + d.frame[2]

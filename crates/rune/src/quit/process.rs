@@ -106,7 +106,7 @@ pub(crate) fn end_fast(last: fn()) -> ! {
         hide_own_windows_for_fast_exit,
         || {
             // What the loop's end does for an orderly exit (`event_loop::run_configured`).
-            crate::tooling::interaction::flush();
+            crate::app::tooling_hooks::flush_interaction();
             crate::platform::ready_signal::clear();
             crate::clipboard::shutdown();
             crate::tray::remove_all();

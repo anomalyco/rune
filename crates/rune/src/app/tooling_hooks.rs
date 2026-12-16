@@ -23,6 +23,127 @@ use super::start::StartError;
 ))]
 use super::start::{RunScope, WITHOUT_TOOLING, WindowFactory};
 
+/// Reuses one callback argument across a patched call and its startup fallback if the patched
+/// body panics:
+/// - `&mut T` reborrows for the patched attempt and hands the same mutable reference to the fallback;
+/// - any `T: Clone` (`Copy` values, shared references, or owned `Clone` types such as
+///   [`crate::FieldMenuRequest`]) clones for the patched attempt and moves the original into the
+///   fallback on panic.
+///
+/// Inherent methods on `HotArg<&mut T>` take precedence over [`HotCloneArg`] via method
+/// resolution, without `unsafe` or specialization.
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub(crate) struct HotArg<T>(pub(crate) T);
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+impl<'a, T: ?Sized> HotArg<&'a mut T> {
+    #[inline(always)]
+    pub(crate) fn attempt(&mut self) -> &mut T {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn fallback(self) -> &'a mut T {
+        self.0
+    }
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+pub(crate) trait HotCloneArg {
+    type Output;
+    fn attempt(&mut self) -> Self::Output;
+    fn fallback(self) -> Self::Output;
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+impl<T: Clone> HotCloneArg for HotArg<T> {
+    type Output = T;
+
+    #[inline(always)]
+    fn attempt(&mut self) -> T {
+        self.0.clone()
+    }
+
+    #[inline(always)]
+    fn fallback(self) -> T {
+        self.0
+    }
+}
+
+/// Binds arguments against `f`'s parameter types so `&mut` places (such as `self.state`)
+/// reborrow automatically before wrapping each argument in [`HotArg`].
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+#[inline(always)]
+pub(crate) fn wrap_args_1<A0, R>(_: fn(A0) -> R, a0: A0) -> (HotArg<A0>,) {
+    (HotArg(a0),)
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+#[inline(always)]
+pub(crate) fn wrap_args_2<A0, A1, R>(
+    _: fn(A0, A1) -> R,
+    a0: A0,
+    a1: A1,
+) -> (HotArg<A0>, HotArg<A1>) {
+    (HotArg(a0), HotArg(a1))
+}
+
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+#[inline(always)]
+pub(crate) fn wrap_args_3<A0, A1, A2, R>(
+    _: fn(A0, A1, A2) -> R,
+    a0: A0,
+    a1: A1,
+    a2: A2,
+) -> (HotArg<A0>, HotArg<A1>, HotArg<A2>) {
+    (HotArg(a0), HotArg(a1), HotArg(a2))
+}
+
+/// Calls `f` through the patch table; if the patched code panics, calls the startup `f` once
+/// instead, as a panicking view renders the original. Side effects of the panicked call stay.
+///
+/// Each argument expression is evaluated once into a [`HotArg`] so owned non-`Copy` `Clone`
+/// arguments (such as [`crate::FieldMenuRequest`]) work alongside `&mut T` and `Copy` arguments.
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+macro_rules! patched_or_original {
+    ($what:literal, $f:expr, $a0:expr $(,)?) => {
+        $crate::app::tooling_hooks::patched_or_original!(@invoke $what, $f, wrap_args_1, (a0), ($a0))
+    };
+    ($what:literal, $f:expr, $a0:expr, $a1:expr $(,)?) => {
+        $crate::app::tooling_hooks::patched_or_original!(@invoke $what, $f, wrap_args_2, (a0, a1), ($a0, $a1))
+    };
+    ($what:literal, $f:expr, $a0:expr, $a1:expr, $a2:expr $(,)?) => {
+        $crate::app::tooling_hooks::patched_or_original!(@invoke $what, $f, wrap_args_3, (a0, a1, a2), ($a0, $a1, $a2))
+    };
+    (@invoke $what:literal, $f:expr, $wrap:ident, ($($id:ident),+), ($($arg:expr),+)) => {{
+        use $crate::app::tooling_hooks::HotCloneArg as _;
+        $crate::app::tooling_hooks::HotArg(()).attempt();
+        let f = $f;
+        let ($(mut $id,)+) = $crate::app::tooling_hooks::$wrap(f, $($arg),+);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            subsecond::HotFn::current(f).call(($($id.attempt(),)+))
+        })) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!(concat!("rune-hot: patched ", $what, " panicked; calling the original"));
+                f($($id.fallback()),+)
+            }
+        }
+    }};
+}
+
+/// Direct call when hot-patching is disabled.
+#[cfg(not(all(feature = "hot", not(target_arch = "wasm32"))))]
+#[allow(unused_macros)]
+macro_rules! patched_or_original {
+    ($what:literal, $f:expr, $($arg:expr),+ $(,)?) => {
+        ($f)($($arg),+)
+    };
+}
+
+#[allow(unused_imports)]
+pub(crate) use patched_or_original;
+
 /// Non-generic callbacks supplied by `crate::tooling` (or a future `rune-devtools` crate).
 pub(crate) struct ToolingHooks {
     #[cfg(all(
@@ -84,13 +205,28 @@ pub(crate) struct ToolingHooks {
 
     #[cfg(debug_assertions)]
     pub(crate) time_init: fn(&mut dyn FnMut()),
+
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(feature = "tooling", feature = "devtools", test),
+    ))]
+    pub(crate) flush_interaction: fn(),
+
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    pub(crate) hot_enabled: fn() -> bool,
+
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    pub(crate) connect_hot_session: fn(&mut crate::runtime::RuntimeCore, crate::runtime::Waker),
+
+    #[cfg(any(feature = "devtools", test))]
+    pub(crate) playground_offered_by_env: fn() -> bool,
 }
 
 static HOOKS: OnceLock<ToolingHooks> = OnceLock::new();
 
 /// Registers the tooling callback table. The first registration wins.
 pub(crate) fn register(hooks: ToolingHooks) {
-    HOOKS.set(hooks).ok();
+    HOOKS.get_or_init(|| hooks);
 }
 
 #[inline]
@@ -250,4 +386,43 @@ pub(crate) fn time_init<T>(f: impl FnOnce() -> T) -> T {
     {
         f()
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn flush_interaction() {
+    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    if let Some(hooks) = get() {
+        (hooks.flush_interaction)();
+    }
+}
+
+#[cfg(feature = "hot")]
+#[inline]
+pub(crate) fn hot_enabled() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(hooks) = get() {
+        return (hooks.hot_enabled)();
+    }
+    false
+}
+
+#[cfg(feature = "hot")]
+#[inline]
+pub(crate) fn connect_hot_session(
+    core: &mut crate::runtime::RuntimeCore,
+    wake: crate::runtime::Waker,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(hooks) = get() {
+        (hooks.connect_hot_session)(core, wake);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (core, wake);
+}
+
+#[cfg(any(feature = "devtools", test))]
+#[inline]
+pub(crate) fn playground_offered_by_env() -> bool {
+    get().is_some_and(|hooks| (hooks.playground_offered_by_env)())
 }
