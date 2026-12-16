@@ -718,7 +718,7 @@ impl<T: Send + 'static> Latest<T> {
             let (attempt, old_request) = slot.run();
             drop(slot);
             let (inner, debounce) = (self.inner.clone(), self.debounce);
-            wasm_bindgen_futures::spawn_local(async move {
+            crate::web_promise::spawn_local(async move {
                 if !debounce.is_zero() {
                     sleep(debounce).await;
                 }
@@ -839,7 +839,7 @@ async fn sleep(wait: Duration) {
             resolve.call0(&wasm_bindgen::JsValue::NULL).ok();
         }
     });
-    wasm_bindgen_futures::JsFuture::from(promise).await.ok();
+    crate::web_promise::JsFuture::from(promise).await.ok();
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
