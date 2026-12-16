@@ -424,7 +424,7 @@ impl CpuPainter {
                 return None;
             }
         } else if self.dirty.len() > 1 {
-            self.dirty.sort_unstable();
+            rune_core::sort::sort_u32(&mut self.dirty);
         }
 
         // Yield rigid scroll/slide frames conservatively to the full path so `scroll::plan` +
@@ -467,7 +467,7 @@ impl CpuPainter {
         }
 
         if !self.patch_scratch.edits.is_empty() {
-            self.patch_scratch.edits.sort_unstable();
+            rune_core::sort::sort_u64(&mut self.patch_scratch.edits);
             bins.patch_tiles(&mut self.spare_bins, &self.patch_scratch.edits);
         }
 

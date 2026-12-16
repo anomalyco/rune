@@ -302,7 +302,7 @@ pub(super) fn list_accounts_with<O: AndroidCredOps>(
         }
         entries.push((account, key));
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a.0 < b.0);
     Ok(entries)
 }
 

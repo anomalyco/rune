@@ -469,6 +469,10 @@ pub(super) fn compute_bounds(
     );
 }
 
+fn barrier_at_lt(a: &Barrier, b: &Barrier) -> bool {
+    a.at() < b.at()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_barriers(
     scene: &Scene<'_>,
@@ -522,7 +526,7 @@ fn plan_barriers(
     }
     if !saw_effect_slot {
         if added_effect_layers {
-            barriers.sort_unstable_by_key(Barrier::at);
+            rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
         }
         return;
     }
@@ -577,7 +581,7 @@ fn plan_barriers(
     }
     if candidates.is_empty() {
         if added_effect_layers {
-            barriers.sort_unstable_by_key(Barrier::at);
+            rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
         }
         return;
     }
@@ -638,5 +642,5 @@ fn plan_barriers(
             members: start..effect_members.len(),
         });
     }
-    barriers.sort_unstable_by_key(Barrier::at);
+    rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
 }

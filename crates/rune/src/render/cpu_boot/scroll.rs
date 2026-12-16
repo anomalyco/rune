@@ -383,7 +383,7 @@ fn vote_axis(old: &[Instance], scene: &Scene<'_>, scratch: &mut ScrollScratch, a
     scratch.by_key.clear();
     scratch.by_key.extend(old.iter().enumerate().filter(|(_, i)| voter(i)).map(|(m, i)| (key_for(i, axis), m as u32)));
     scratch.peak_by_key = scratch.peak_by_key.max(scratch.by_key.len());
-    scratch.by_key.sort_unstable();
+    rune_core::sort::sort_u64_u32_pairs(&mut scratch.by_key);
     scratch.votes.clear();
     let (max_dx, max_dy) = ((scene.size.0 as f32).min(i32::MAX as f32), (scene.size.1 as f32).min(i32::MAX as f32));
     for i in scene.instances.iter().filter(|i| voter(i)) {
