@@ -8,9 +8,58 @@
 //! main thread before libtest starts) runs the body and exits with its result. The parent test
 //! passes only when that run succeeds, so a body that panics fails the test.
 
-// TODO(rune-objc): drop `objc2::MainThreadMarker` once all `register_main_thread_tests!` callers
-// outside this module migrate off `objc2`.
-use objc2::MainThreadMarker;
+use std::marker::PhantomData;
+
+/// Zero-sized, `!Send + !Sync` witness proving the current thread is the macOS main thread,
+/// backed by `rune_objc::foundation::NSThread::is_main_thread()`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MainThreadMarker(PhantomData<*mut ()>);
+
+impl MainThreadMarker {
+    /// Returns a marker when called on the macOS main thread, or `None` otherwise.
+    #[inline]
+    pub(crate) fn new() -> Option<Self> {
+        rune_objc::foundation::NSThread::is_main_thread().then_some(Self(PhantomData))
+    }
+
+    /// Returns a marker without re-checking `NSThread::is_main_thread()` in release builds.
+    ///
+    /// # Safety
+    ///
+    /// The caller must currently execute on the macOS main thread.
+    #[inline]
+    #[allow(dead_code, unsafe_code)]
+    pub(crate) unsafe fn new_unchecked() -> Self {
+        debug_assert!(
+            rune_objc::foundation::NSThread::is_main_thread(),
+            "MainThreadMarker::new_unchecked called off the macOS main thread",
+        );
+        Self(PhantomData)
+    }
+}
+
+/// Marker accepted by a [`register_main_thread_tests!`] body.
+// TODO(rune-objc): remove once `platform/macos/drop.rs`'s inline test migrates to
+// `crate::testing::MainThreadMarker`, then cast `$body` directly to
+// `fn($crate::testing::MainThreadMarker)`.
+pub(crate) trait MainThreadArg: Sized {
+    /// Converts a main-thread witness into the test body's expected marker type.
+    fn from_marker(mtm: MainThreadMarker) -> Self;
+}
+
+impl MainThreadArg for MainThreadMarker {
+    #[inline]
+    fn from_marker(mtm: MainThreadMarker) -> Self { mtm }
+}
+
+impl MainThreadArg for ::objc2::MainThreadMarker {
+    #[inline]
+    #[allow(unsafe_code)]
+    fn from_marker(_mtm: MainThreadMarker) -> Self {
+        // SAFETY: `MainThreadMarker` proves we are on the main thread.
+        unsafe { ::objc2::MainThreadMarker::new_unchecked() }
+    }
+}
 
 /// A main-thread test's body, and the name libtest gives the test: its module path without the
 /// crate name (`tray::native::tests::x`).
@@ -87,12 +136,18 @@ pub(crate) fn on_main() {
 
 /// Registers this file's main-thread test bodies at image load, so a child re-run for one of them
 /// can run it on the real main thread before libtest spawns anything. Each entry pairs the
-/// `#[test]` fn calling [`on_main`] with the body it runs (taking an `objc2::MainThreadMarker`).
-// TODO(rune-objc): switch registered test fn signature to `fn()` once all callers migrate off `objc2`.
+/// `#[test]` fn calling [`on_main`] with the body it runs (taking a [`MainThreadMarker`]).
 macro_rules! register_main_thread_tests {
     ($($test:ident => $body:ident),+ $(,)?) => {
-        const MAIN_THREAD_TESTS: &[$crate::testing::MainThreadTest] =
-            &[$((concat!(module_path!(), "::", stringify!($test)), $body as fn(::objc2::MainThreadMarker))),+];
+        const MAIN_THREAD_TESTS: &[$crate::testing::MainThreadTest] = &[$((
+            concat!(module_path!(), "::", stringify!($test)),
+            {
+                fn __rune_main_thread_test_invoke(mtm: $crate::testing::MainThreadMarker) {
+                    $body($crate::testing::MainThreadArg::from_marker(mtm))
+                }
+                __rune_main_thread_test_invoke as fn($crate::testing::MainThreadMarker)
+            },
+        )),+];
 
         #[allow(unsafe_code)]
         extern "C" fn register_main_thread_bodies() {

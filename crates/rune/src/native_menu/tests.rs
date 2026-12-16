@@ -397,11 +397,10 @@ fn unsupported_native_platform_is_a_noop_but_headless_works() {
 #[test]
 fn macos_native_submenus_build_fire_and_clear() { crate::testing::on_main(); }
 
-// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 /// AppKit menus require the main thread; `on_main` runs this body on it.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn macos_native_submenus_build_fire_and_clear_on_main(_mtm: objc2::MainThreadMarker) {
+fn macos_native_submenus_build_fire_and_clear_on_main(_mtm: crate::testing::MainThreadMarker) {
     use std::sync::Mutex;
     use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem};
     use rune_objc::{AnyObject, BOOL, Sel, from_objc_bool, msg_send};
@@ -816,11 +815,10 @@ fn stale_menu_dispatch_does_not_animate_co_drained_background_update() {
 #[test]
 fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() { crate::testing::on_main(); }
 
-// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 fn macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     use crate::jump_list::{JumpItem, JumpList};
     use rune_objc::app_kit::NSMenuItem;
@@ -867,10 +865,9 @@ fn macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main(
 #[test]
 fn macos_app_menu_title_does_not_duplicate_app_menu() { crate::testing::on_main(); }
 
-// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(_mtm: objc2::MainThreadMarker) {
+fn macos_app_menu_title_does_not_duplicate_app_menu_on_main(_mtm: crate::testing::MainThreadMarker) {
     use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
 
     // SAFETY: `on_main` runs this body on the macOS main thread.

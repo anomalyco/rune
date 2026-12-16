@@ -338,9 +338,8 @@ mod macos_live {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
     fn macos_cpu_materials_attach_update_hide_and_handover_to_metal_without_duplicates_body(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let (view, cpu_layer) = make_offwindow_view_and_cpu_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
@@ -481,8 +480,7 @@ mod macos_live {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-    fn macos_cpu_materials_respects_mode_off_body(_mtm: objc2::MainThreadMarker) {
+    fn macos_cpu_materials_respects_mode_off_body(_mtm: crate::testing::MainThreadMarker) {
         let (view, cpu_layer) = make_offwindow_view_and_cpu_layer();
         let mut materials = Materials::new_with_mode(Mode::Off);
         assert!(!materials.update_cpu_for_view(true, true, &view, &cpu_layer));

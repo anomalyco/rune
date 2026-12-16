@@ -210,11 +210,11 @@ fn host_seam_counts_one_zoom_and_one_drag_for_five_queued_double_clicks_then_all
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_nsevent_timestamps_separate_queued_zoom_clicks_from_post_zoom_clicks() {
-    use objc2_foundation::NSProcessInfo;
+    use rune_objc::foundation::NSProcessInfo;
 
     let wall_start = crate::time::now() - Duration::from_secs(10);
     let now = crate::time::now();
-    let uptime = NSProcessInfo::processInfo().systemUptime();
+    let uptime = NSProcessInfo::process_info().system_uptime();
     // Zoom finished at `now` (10.0 s since wall_start).
     let until = now.saturating_duration_since(wall_start).as_secs_f64();
 

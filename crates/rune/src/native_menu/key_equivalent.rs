@@ -47,7 +47,7 @@ impl KeyEquivalent {
 /// Shows `shortcut` beside the item, or nothing.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-pub(crate) fn set_key_equivalent_objc(
+pub(crate) fn set_key_equivalent(
     item: &rune_objc::app_kit::NSMenuItem,
     shortcut: Option<&Shortcut>,
 ) {
@@ -60,16 +60,4 @@ pub(crate) fn set_key_equivalent_objc(
         let (): () = rune_objc::msg_send![item, setKeyEquivalent: ns_key.as_objc_ptr()];
     }
     item.set_key_equivalent_modifier_mask(rune_objc::app_kit::NSEventModifierFlags(mask));
-}
-
-// TODO(rune-objc): remove bridge once tests/macos_harness/menu_key_equivalent_macos.rs migrates
-/// Compatibility bridge for `tests/macos_harness/menu_key_equivalent_macos.rs`, which includes
-/// this file directly via `#[path]`.
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code, dead_code)]
-pub(crate) fn set_key_equivalent(item: &objc2_app_kit::NSMenuItem, shortcut: Option<&Shortcut>) {
-    // SAFETY: `item` is a live `NSMenuItem` borrowed for this call (`+0`);
-    // `rune_objc::app_kit::NSMenuItem` is an align-1 zero-sized opaque wrapper.
-    let item = unsafe { &*std::ptr::from_ref(item).cast::<rune_objc::app_kit::NSMenuItem>() };
-    set_key_equivalent_objc(item, shortcut);
 }

@@ -99,8 +99,7 @@ fn container_creation_clone_sharing_and_child_autosize() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-fn container_creation_clone_sharing_and_child_autosize_on_main(_mtm: objc2::MainThreadMarker) {
+fn container_creation_clone_sharing_and_child_autosize_on_main(_mtm: crate::testing::MainThreadMarker) {
     let slot = NativeView::new();
     let clone = slot.clone();
     assert!(slot.is_backed());
@@ -167,8 +166,7 @@ fn scroll_clip_keeps_full_child_size_and_shifts_inner_origin() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-fn scroll_clip_keeps_full_child_size_and_shifts_inner_origin_on_main(_mtm: objc2::MainThreadMarker) {
+fn scroll_clip_keeps_full_child_size_and_shifts_inner_origin_on_main(_mtm: crate::testing::MainThreadMarker) {
     let slot = NativeView::new();
     let container = ns_view(&slot);
     let child = make_offscreen_nsview(1.0, 1.0);
@@ -215,8 +213,7 @@ fn inert_hit_test_unmount_hide_reparent_and_drop_teardown() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(_mtm: objc2::MainThreadMarker) {
+fn inert_hit_test_unmount_hide_reparent_and_drop_teardown_on_main(_mtm: crate::testing::MainThreadMarker) {
     struct State {
         slot: Option<NativeView>,
         inert: bool,
@@ -332,8 +329,7 @@ fn z_order_reorders_subviews_to_match_paint_order() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-fn z_order_reorders_subviews_to_match_paint_order_on_main(_mtm: objc2::MainThreadMarker) {
+fn z_order_reorders_subviews_to_match_paint_order_on_main(_mtm: crate::testing::MainThreadMarker) {
     let a = NativeView::new();
     let b = NativeView::new();
     let clip_a = a.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip a"));
@@ -483,8 +479,7 @@ fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main(_mtm: objc2::MainThreadMarker) {
+fn keyboard_tab_forward_reverse_internal_and_exit_back_to_rune_on_main(_mtm: crate::testing::MainThreadMarker) {
     use crate::{Key, KeyEvent, Mods};
     use super::focus::{FocusDir, PlatformFocusEvent};
 
@@ -608,8 +603,7 @@ fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main(_mtm: objc2::MainThreadMarker) {
+fn keyboard_reclaim_on_blur_modal_inert_unmount_click_in_and_refusal_on_main(_mtm: crate::testing::MainThreadMarker) {
     use crate::{TextEdit, TextStyle, text_input};
     use super::focus::PlatformFocusEvent;
 
@@ -769,8 +763,7 @@ fn keyboard_nstextfield_field_editor_entry_and_reclaim() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-fn keyboard_nstextfield_field_editor_entry_and_reclaim_on_main(_mtm: objc2::MainThreadMarker) {
+fn keyboard_nstextfield_field_editor_entry_and_reclaim_on_main(_mtm: crate::testing::MainThreadMarker) {
     use super::focus::PlatformFocusEvent;
 
     let tf = make_editable_text_field(160.0, 28.0);
@@ -819,8 +812,7 @@ fn under_host_z_position_subview_order_modal_inert_and_reparent() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(_mtm: objc2::MainThreadMarker) {
+fn under_host_z_position_subview_order_modal_inert_and_reparent_on_main(_mtm: crate::testing::MainThreadMarker) {
     struct State {
         above: NativeView,
         under: NativeView,

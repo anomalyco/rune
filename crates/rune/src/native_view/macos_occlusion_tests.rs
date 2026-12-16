@@ -51,9 +51,8 @@ fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
 fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     struct State {
         slot: NativeView,
@@ -153,9 +152,8 @@ fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
 fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     fn view(slot: &NativeView, _: &mut Cx<NativeView>) -> El {
         el().size(240.0, 180.0)
@@ -213,9 +211,8 @@ fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
 fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     struct State {
         slot: NativeView,

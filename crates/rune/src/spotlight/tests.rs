@@ -682,28 +682,24 @@ fn settled_spotlight_inbox_without_listener_removes_glue_and_returns_false() {
 #[allow(unsafe_code)]
 fn macos_continue_user_activity_type_encoding_and_payload_extraction() {
     use rune_objc::foundation::NSNumber;
-    use rune_objc::{AnyObject, NSString, Retained, autoreleasepool, class, lookup_class, msg_send};
+    use rune_objc::{
+        AnyObject, Class, NSString, Retained, Sel, autoreleasepool, class, lookup_class, msg_send,
+        sel,
+    };
 
-    // TODO(rune-objc): switch to `rune_objc::{Class, Method, Sel}` (and drop the allow) once
-    // `platform/macos/traffic_lights.rs` and `a11y/macos/app.rs` migrate off `objc2`. Matches
-    // their exact `extern` signatures on `dev` to avoid `clashing_extern_declarations`.
     #[link(name = "objc", kind = "dylib")]
     #[allow(clashing_extern_declarations)]
     unsafe extern "C" {
-        fn class_getInstanceMethod(
-            class: *const objc2::runtime::AnyClass,
-            selector: objc2::runtime::Sel,
-        ) -> *const std::ffi::c_void;
+        fn class_getInstanceMethod(class: *const Class, selector: Sel) -> *const std::ffi::c_void;
         fn method_getTypeEncoding(method: *const std::ffi::c_void) -> *const std::ffi::c_char;
     }
 
     if let Some(cls) = lookup_class(c"RuneApplicationDelegate") {
-        // SAFETY: `rune_objc::Class` and `objc2::runtime::AnyClass` are both opaque wrappers over
-        // `objc_class`; `cls` is a loaded class and the selector is registered by `objc2::sel!`.
+        // SAFETY: `cls` is a loaded Objective-C class and the selector is registered by `rune_objc::sel!`.
         let method = unsafe {
             class_getInstanceMethod(
-                std::ptr::from_ref(cls).cast::<objc2::runtime::AnyClass>(),
-                objc2::sel!(application:continueUserActivity:restorationHandler:),
+                std::ptr::from_ref(cls),
+                sel!(application:continueUserActivity:restorationHandler:),
             )
         };
         if !method.is_null() {

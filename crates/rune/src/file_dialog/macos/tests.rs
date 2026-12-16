@@ -405,8 +405,7 @@ mod appkit {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
-    fn ns_open_panel_sets_can_choose_files_and_directories_on_main(_mtm: objc2::MainThreadMarker) {
+    fn ns_open_panel_sets_can_choose_files_and_directories_on_main(_mtm: crate::testing::MainThreadMarker) {
         // SAFETY: `register_main_thread_tests!` invokes this body on the process's real main thread.
         let _app = unsafe { NSApplication::shared_application() };
 
@@ -466,9 +465,8 @@ mod appkit {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
     fn ns_save_panel_configures_format_menu_and_switches_allowed_types_on_main(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         // SAFETY: `register_main_thread_tests!` invokes this body on the process's real main thread.
         let _app = unsafe { NSApplication::shared_application() };
@@ -586,8 +584,7 @@ mod appkit {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
-    fn standalone_panel_future_drop_cancels_registered_panel_on_main(_mtm: objc2::MainThreadMarker) {
+    fn standalone_panel_future_drop_cancels_registered_panel_on_main(_mtm: crate::testing::MainThreadMarker) {
         // SAFETY: `register_main_thread_tests!` invokes this body on the process's real main thread.
         let _app = unsafe { NSApplication::shared_application() };
         let before = active_panel_count_for_test();

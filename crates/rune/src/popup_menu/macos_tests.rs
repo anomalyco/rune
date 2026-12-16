@@ -163,9 +163,8 @@ fn dismissed_anchor_passes_and_disarms_on_outside_other_window_or_newer_click() 
 #[test]
 fn cancelled_session_still_clears_menu_and_submenu_targets() { crate::testing::on_main(); }
 
-// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 /// AppKit menus require the main thread; `on_main` runs this body on it.
-fn cancelled_session_still_clears_menu_and_submenu_targets_on_main(_mtm: objc2::MainThreadMarker) {
+fn cancelled_session_still_clears_menu_and_submenu_targets_on_main(_mtm: crate::testing::MainThreadMarker) {
     let owned = make_owned(&sample_menu());
     let menu_ref = owned.menu.clone();
     assert!(!all_items_cleared(&menu_ref), "built menu items initially point at Target");
@@ -187,7 +186,7 @@ fn cancelled_session_still_clears_menu_and_submenu_targets_on_main(_mtm: objc2::
 #[test]
 fn normal_and_unwinding_sessions_clear_targets_and_resolve_once() { crate::testing::on_main(); }
 
-fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(_mtm: objc2::MainThreadMarker) {
+fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(_mtm: crate::testing::MainThreadMarker) {
     // Normal path: targets stay wired while open runs, then clear before resolve/wake.
     let owned = make_owned(&sample_menu());
     let menu_ref = owned.menu.clone();
@@ -218,7 +217,7 @@ fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(_mtm: ob
 #[test]
 fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked() { crate::testing::on_main(); }
 
-fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main(_mtm: objc2::MainThreadMarker) {
+fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main(_mtm: crate::testing::MainThreadMarker) {
     let expected = DismissedAnchor::new(11, sample_flipped_bounds(), 50.0, None, None);
 
     // Dismissed while active -> returns anchor suppression and wakes once.
@@ -257,7 +256,7 @@ fn run_menu_returns_dismissed_anchor_only_when_resolved_unpicked_on_main(_mtm: o
 #[test]
 fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly() { crate::testing::on_main(); }
 
-fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main(_mtm: objc2::MainThreadMarker) {
+fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main(_mtm: crate::testing::MainThreadMarker) {
     let mk = |ty: NSEventType, x: f64, y: f64, time: f64, win: isize, num: isize| -> Retained<NSEvent> {
         let pressure: f32 = if ty == NSEventType::LeftMouseDown { 1.0 } else { 0.0 };
         // SAFETY: all 9 arguments match `+[NSEvent mouseEventWithType:...]` ABI; returns `+0` or null.
@@ -332,7 +331,7 @@ fn synthetic_nsevent_repost_info_and_local_handler_disarm_cleanly_on_main(_mtm: 
 #[test]
 fn symbol_items_request_visible_image() { crate::testing::on_main(); }
 
-fn symbol_items_request_visible_image_on_main(_mtm: objc2::MainThreadMarker) {
+fn symbol_items_request_visible_image_on_main(_mtm: crate::testing::MainThreadMarker) {
     let spec = PopupMenu::new()
         .item(PopupItem::new("plain", "Plain"))
         .item(PopupItem::new("folder", "Folder").symbol("folder"))

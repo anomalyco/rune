@@ -418,8 +418,7 @@ fn set_layer_srgb_color_uses_typed_cgcolor_encoding() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): Drop `MainThreadMarker` once `register_main_thread_tests!` migrates.
-fn set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main(_mtm: objc2::MainThreadMarker) {
+fn set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main(_mtm: crate::testing::MainThreadMarker) {
     let layer = new_ca_layer();
     let rgba = linear_color_to_srgb(Color { r: 0.2, g: 0.5, b: 0.8, a: 0.9 }, false);
     // SAFETY: `layer` is a live main-thread `CALayer` owned by this test; `backgroundColor`
@@ -440,9 +439,8 @@ fn dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_na
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): Drop `MainThreadMarker` once `register_main_thread_tests!` migrates.
 fn dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_nan_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     let root = new_ca_layer();
     let bounds = CGRect {
