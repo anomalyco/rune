@@ -403,14 +403,24 @@ fn late_status_for_timed_out_position_does_not_authorize_drop() {
     assert!(!rej.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
     assert!(rej.contains(&Effect::Complete { drag_id: 4, outcome: DragOutcome::NotAccepted }));
 
-    // Late reply after timeout without pending motion is consumed without restoring acceptance.
+    // Late reply after timeout without pending motion does not restore acceptance on release.
     drop(step(&mut state, &a, start_event(5)));
     drop(step(&mut state, &a, move_event(10, 10, 40, t1)));
     assert!(step(&mut state, &a, Event::Timeout).is_empty());
     assert!(step(&mut state, &a, status(500, true, XdndAction::Copy)).is_empty());
-    drop(step(&mut state, &a, move_event(20, 20, 41, t1)));
-    drop(step(&mut state, &a, Event::ButtonReleased { timestamp: 42 }));
-    assert!(step(&mut state, &a, status(500, true, XdndAction::Copy))
+    let rel = step(&mut state, &a, Event::ButtonReleased { timestamp: 41 });
+    assert!(!rel.iter().any(|e| matches!(e, Effect::SendDrop { .. })));
+    assert!(rel.contains(&Effect::Complete { drag_id: 5, outcome: DragOutcome::NotAccepted }));
+
+    // A consumed post-timeout reply does not eat the status for a subsequent move.
+    let mut next = State::Idle;
+    drop(step(&mut next, &a, start_event(6)));
+    drop(step(&mut next, &a, move_event(10, 10, 50, t1)));
+    assert!(step(&mut next, &a, Event::Timeout).is_empty());
+    assert!(step(&mut next, &a, status(500, true, XdndAction::Copy)).is_empty());
+    drop(step(&mut next, &a, move_event(20, 20, 51, t1)));
+    drop(step(&mut next, &a, Event::ButtonReleased { timestamp: 52 }));
+    assert!(step(&mut next, &a, status(500, true, XdndAction::Copy))
         .iter()
         .any(|e| matches!(e, Effect::SendDrop { target, .. } if *target == t1)));
 }
