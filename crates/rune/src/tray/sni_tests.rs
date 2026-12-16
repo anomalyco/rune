@@ -1,13 +1,37 @@
 use super::*;
-use zbus::zvariant::Type;
+use rune_dbus::EncodeBody;
 
 fn menu() -> DbusMenu {
-    DbusMenu::new(vec![TrayItem::action("show", "Show"), TrayItem::Separator, TrayItem::action("quit", "Quit").enabled(false)])
+    DbusMenu::new(vec![
+        TrayItem::action("show", "Show"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit").enabled(false),
+    ])
+}
+
+fn decode_layout_value(val: &Value) -> Layout {
+    let [Value::I32(id), props, Value::Array(sig, children)] =
+        val.as_struct().expect("layout struct")
+    else {
+        panic!("unexpected layout value: {val:?}");
+    };
+    assert_eq!(sig.as_str(), "v");
+    let props = VarDict::try_from(props.clone()).expect("layout props vardict");
+    (*id, props, children.to_vec())
+}
+
+fn decode_shortcut_value(val: &Value) -> Vec<Vec<String>> {
+    let (sig, outer) = val.as_array().expect("shortcut array");
+    assert_eq!(sig.as_str(), "as");
+    outer
+        .iter()
+        .map(|entry| Vec::<String>::try_from(entry.clone()).expect("shortcut inner strings"))
+        .collect()
 }
 
 #[test]
 fn the_layout_has_the_dbusmenu_shape() {
-    assert_eq!(<(u32, Layout)>::SIGNATURE.to_string(), "(u(ia{sv}av))");
+    assert_eq!(<(u32, Layout) as EncodeBody>::body_signature().as_str(), "u(ia{sv}av)");
     let (id, props, children) = layout(&menu(), ROOT);
     assert_eq!(id, ROOT);
     assert!(props.contains_key("children-display"));
@@ -19,18 +43,18 @@ fn items_carry_label_type_and_enabled() {
     let menu = menu();
     let ids: Vec<i32> = menu.ids().collect();
     let show = properties(&menu, ids[0]);
-    assert_eq!(<&str>::try_from(show.get("type").unwrap()).ok(), Some("standard"));
-    assert_eq!(<&str>::try_from(show.get("label").unwrap()).ok(), Some("Show"));
-    assert_eq!(bool::try_from(show.get("enabled").unwrap()).ok(), Some(true));
+    assert_eq!(show.get("type").and_then(Value::as_str), Some("standard"));
+    assert_eq!(show.get("label").and_then(Value::as_str), Some("Show"));
+    assert_eq!(show.get("enabled").and_then(Value::as_bool), Some(true));
     let sep = properties(&menu, ids[1]);
-    assert_eq!(<&str>::try_from(sep.get("type").unwrap()).ok(), Some("separator"));
+    assert_eq!(sep.get("type").and_then(Value::as_str), Some("separator"));
     let quit = properties(&menu, ids[2]);
-    assert_eq!(<&str>::try_from(quit.get("type").unwrap()).ok(), Some("standard"));
-    assert_eq!(bool::try_from(quit.get("enabled").unwrap()).ok(), Some(false));
+    assert_eq!(quit.get("type").and_then(Value::as_str), Some("standard"));
+    assert_eq!(quit.get("enabled").and_then(Value::as_bool), Some(false));
     assert!(properties(&menu, 9).is_empty());
     let underscored = DbusMenu::new(vec![TrayItem::action("open", "open_file")]);
     let props = properties(&underscored, underscored.ids().next().unwrap());
-    assert_eq!(<&str>::try_from(props.get("label").unwrap()).ok(), Some("open__file"));
+    assert_eq!(props.get("label").and_then(Value::as_str), Some("open__file"));
 }
 
 #[test]
@@ -159,13 +183,13 @@ fn check_items_emit_toggle_properties_and_dispatch_clicks() {
     assert_eq!(group.len(), 2);
     let (hud_id, hud_props) = &group[0];
     let (locked_id, locked_props) = &group[1];
-    assert_eq!(<&str>::try_from(hud_props.get("toggle-type").unwrap()).ok(), Some("checkmark"));
-    assert_eq!(i32::try_from(hud_props.get("toggle-state").unwrap()).ok(), Some(0));
-    assert_eq!(bool::try_from(hud_props.get("enabled").unwrap()).ok(), Some(true));
-    assert_eq!(<&str>::try_from(hud_props.get("label").unwrap()).ok(), Some("Show__HUD"));
-    assert_eq!(<&str>::try_from(locked_props.get("toggle-type").unwrap()).ok(), Some("checkmark"));
-    assert_eq!(i32::try_from(locked_props.get("toggle-state").unwrap()).ok(), Some(1));
-    assert_eq!(bool::try_from(locked_props.get("enabled").unwrap()).ok(), Some(false));
+    assert_eq!(hud_props.get("toggle-type").and_then(Value::as_str), Some("checkmark"));
+    assert_eq!(hud_props.get("toggle-state").and_then(Value::as_i32), Some(0));
+    assert_eq!(hud_props.get("enabled").and_then(Value::as_bool), Some(true));
+    assert_eq!(hud_props.get("label").and_then(Value::as_str), Some("Show__HUD"));
+    assert_eq!(locked_props.get("toggle-type").and_then(Value::as_str), Some("checkmark"));
+    assert_eq!(locked_props.get("toggle-state").and_then(Value::as_i32), Some(1));
+    assert_eq!(locked_props.get("enabled").and_then(Value::as_bool), Some(false));
 
     dbus_menu.clicked(*hud_id, "clicked");
     dbus_menu.clicked(*locked_id, "clicked");
@@ -176,7 +200,7 @@ fn check_items_emit_toggle_properties_and_dispatch_clicks() {
         TrayItem::check("locked", "Locked", true).enabled(false),
     ]);
     let toggled = dbus_menu.get_property(*hud_id, "toggle-state".into()).unwrap();
-    assert_eq!(i32::try_from(&toggled).ok(), Some(1));
+    assert_eq!(toggled.as_i32(), Some(1));
 }
 
 #[test]
@@ -225,7 +249,7 @@ fn about_to_show_emits_menu_opened_and_reports_synchronous_updates() {
     assert_eq!(rev, 2);
     let props = dbus_menu.get_group_properties(Vec::new(), Vec::new());
     assert_eq!(props.len(), 1);
-    assert_eq!(<&str>::try_from(props[0].1.get("label").unwrap()).ok(), Some("Fresh"));
+    assert_eq!(props[0].1.get("label").and_then(Value::as_str), Some("Fresh"));
 
     // Writing an equal menu inside MenuOpened keeps the revision and returns false.
     assert!(!dbus_menu.about_to_show(ROOT));
@@ -262,13 +286,12 @@ fn about_to_show_catches_panicking_callback() {
 
 #[test]
 fn remove_all_closes_live_channels_immediately() {
-    let (tx, rx) = unbounded::<Command>();
+    let stop = Arc::new(StopSignal::new().unwrap());
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((id, tx.clone()));
-    assert!(!tx.is_closed());
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((id, Arc::clone(&stop)));
+    assert!(!stop.is_stopped());
     remove_all();
-    assert!(tx.is_closed(), "remove_all must close live SNI channels so D-Bus disconnects at once");
-    assert!(rx.is_closed());
+    assert!(stop.is_stopped(), "remove_all must stop live SNI workers so D-Bus disconnects at once");
 }
 
 #[test]
@@ -395,9 +418,9 @@ fn dbusmenu_wire_layout_encodes_nested_submenus_depth_and_aas_shortcuts() {
     // recursion_depth = 1 returns direct children without expanding nested submenus.
     let (_, (_, _, shallow_children)) = dbus_menu.get_layout(ROOT, 1, Vec::new());
     assert_eq!(shallow_children.len(), 4);
-    let recent_shallow = Layout::try_from(shallow_children[0].try_clone().unwrap()).unwrap();
+    let recent_shallow = decode_layout_value(&shallow_children[0]);
     assert_eq!(
-        <&str>::try_from(recent_shallow.1.get("children-display").unwrap()).ok(),
+        recent_shallow.1.get("children-display").and_then(Value::as_str),
         Some("submenu")
     );
     assert!(recent_shallow.2.is_empty());
@@ -407,32 +430,32 @@ fn dbusmenu_wire_layout_encodes_nested_submenus_depth_and_aas_shortcuts() {
     let (_, (fetched_id, _, recent_kids)) = dbus_menu.get_layout(recent_id, 1, Vec::new());
     assert_eq!(fetched_id, recent_id);
     assert_eq!(recent_kids.len(), 2);
-    let doc1_node = Layout::try_from(recent_kids[0].try_clone().unwrap()).unwrap();
-    let pin_node = Layout::try_from(recent_kids[1].try_clone().unwrap()).unwrap();
+    let doc1_node = decode_layout_value(&recent_kids[0]);
+    let pin_node = decode_layout_value(&recent_kids[1]);
     let pin_shortcut = pin_node.1.get("shortcut").expect("pin shortcut property");
-    assert_eq!(pin_shortcut.value_signature().to_string(), "aas");
+    assert_eq!(pin_shortcut.value_signature().unwrap().as_str(), "aas");
     assert_eq!(
-        Vec::<Vec<String>>::try_from(pin_shortcut.try_clone().unwrap()).unwrap(),
+        decode_shortcut_value(pin_shortcut),
         vec![vec!["Control".to_owned(), "Shift".to_owned(), "p".to_owned()]]
     );
 
     // Full recursive layout (-1) expands all levels and encodes Quit's shortcut as aas.
     let (_, (_, _, full_children)) = dbus_menu.get_layout(ROOT, -1, Vec::new());
-    let empty_node = Layout::try_from(full_children[1].try_clone().unwrap()).unwrap();
+    let empty_node = decode_layout_value(&full_children[1]);
     assert_eq!(
-        <&str>::try_from(empty_node.1.get("children-display").unwrap()).ok(),
+        empty_node.1.get("children-display").and_then(Value::as_str),
         Some("submenu")
     );
     assert!(empty_node.2.is_empty());
 
-    let locked_node = Layout::try_from(full_children[2].try_clone().unwrap()).unwrap();
-    let secret_node = Layout::try_from(locked_node.2[0].try_clone().unwrap()).unwrap();
+    let locked_node = decode_layout_value(&full_children[2]);
+    let secret_node = decode_layout_value(&locked_node.2[0]);
 
-    let quit_node = Layout::try_from(full_children[3].try_clone().unwrap()).unwrap();
+    let quit_node = decode_layout_value(&full_children[3]);
     let quit_shortcut = quit_node.1.get("shortcut").expect("quit shortcut property");
-    assert_eq!(quit_shortcut.value_signature().to_string(), "aas");
+    assert_eq!(quit_shortcut.value_signature().unwrap().as_str(), "aas");
     assert_eq!(
-        Vec::<Vec<String>>::try_from(quit_shortcut.try_clone().unwrap()).unwrap(),
+        decode_shortcut_value(quit_shortcut),
         vec![vec!["Control".to_owned(), "q".to_owned()]]
     );
 
@@ -475,8 +498,8 @@ fn native_setters_enqueue_commands_only_on_changes() {
         token: None,
         host: HostState::Unknown,
     }));
-    let (tx, rx) = unbounded();
-    let native = Native { id: 0, model: model.clone(), commands: Some(tx), worker: None };
+    let (tx, rx) = wake_channel().unwrap();
+    let native = Native { id: 0, model: model.clone(), commands: Some(tx), stop: None, done: None, worker: None };
 
     // Initial no-op updates enqueue nothing and leave revision at 1.
     native.set_menu(menu());
@@ -484,35 +507,38 @@ fn native_setters_enqueue_commands_only_on_changes() {
     native.set_title("Churn".into());
     native.set_icon(icon).unwrap();
     native.set_icon_name(String::new());
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), TryRecv::Empty);
     assert_eq!(model.lock().unwrap().menu.revision(), 1);
 
     // Distinct updates enqueue their matching signals once; repeated calls enqueue nothing.
     native.set_tooltip("Idle".into());
-    assert_eq!(rx.try_recv().ok(), Some(Command::NewToolTip));
+    assert_eq!(rx.try_recv(), TryRecv::Item(Command::NewToolTip));
     native.set_tooltip("Idle".into());
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), TryRecv::Empty);
 
     native.set_menu(vec![TrayItem::action("quit", "Quit")]);
-    assert_eq!(rx.try_recv().ok(), Some(Command::LayoutUpdated { item_is_menu_changed: false }));
+    assert_eq!(
+        rx.try_recv(),
+        TryRecv::Item(Command::LayoutUpdated { item_is_menu_changed: false })
+    );
     assert_eq!(model.lock().unwrap().menu.revision(), 2);
     native.set_menu(vec![TrayItem::action("quit", "Quit")]);
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), TryRecv::Empty);
     assert_eq!(model.lock().unwrap().menu.revision(), 2);
 
     native.set_title("Busy".into());
-    assert_eq!(rx.try_recv().ok(), Some(Command::NewTitle));
+    assert_eq!(rx.try_recv(), TryRecv::Item(Command::NewTitle));
     native.set_title("Busy".into());
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), TryRecv::Empty);
 
     let alert = TrayIcon::rgba(1, 1, vec![255, 0, 0, 255]);
     native.set_icon(alert.clone()).unwrap();
-    assert_eq!(rx.try_recv().ok(), Some(Command::NewIcon));
+    assert_eq!(rx.try_recv(), TryRecv::Item(Command::NewIcon));
     native.set_icon(alert).unwrap();
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), TryRecv::Empty);
 
     native.set_icon_name("alert-symbolic".into());
-    assert_eq!(rx.try_recv().ok(), Some(Command::NewIcon));
+    assert_eq!(rx.try_recv(), TryRecv::Item(Command::NewIcon));
     native.set_icon_name("alert-symbolic".into());
-    assert!(rx.try_recv().is_err());
+    assert_eq!(rx.try_recv(), TryRecv::Empty);
 }

@@ -279,13 +279,13 @@ pub(crate) fn desktop_layout_with_generation() -> (ButtonLayout, u64) {
 /// Unwraps a string-array field (`as`) from an XDG `button-placement` D-Bus struct. Rejects
 /// non-string arrays (including empty non-string arrays such as `au`).
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-fn dbus_string_array<'a>(value: &'a zbus::zvariant::Value<'_>) -> Option<Vec<&'a str>> {
-    use zbus::zvariant::{Signature, Value};
-    let Value::Array(arr) = value else { return None };
-    if arr.element_signature() != &Signature::Str {
+fn dbus_string_array(value: &rune_dbus::Value) -> Option<Vec<&str>> {
+    use rune_dbus::Value;
+    let Value::Array(sig, items) = value else { return None };
+    if sig.as_str() != "s" {
         return None;
     }
-    arr.inner()
+    items
         .iter()
         .map(|item| match item {
             Value::Str(s) => Some(s.as_str()),
@@ -297,18 +297,11 @@ fn dbus_string_array<'a>(value: &'a zbus::zvariant::Value<'_>) -> Option<Vec<&'a
 /// Unwraps an XDG `org.freedesktop.appearance` `button-placement` portal value (`(asas)`),
 /// recursively stripping nested `v` variants (`Read` wraps twice, `ReadOne` once).
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-pub(crate) fn parse_portal_button_placement(value: &zbus::zvariant::Value<'_>) -> Option<ButtonLayout> {
-    use zbus::zvariant::Value;
-    match value {
-        Value::Structure(structure) => {
-            let [left, right] = structure.fields() else { return None };
-            let left = dbus_string_array(left)?;
-            let right = dbus_string_array(right)?;
-            Some(ButtonLayout::from_sides(left, right))
-        }
-        Value::Value(inner) => parse_portal_button_placement(inner),
-        _ => None,
-    }
+pub(crate) fn parse_portal_button_placement(value: &rune_dbus::Value) -> Option<ButtonLayout> {
+    let [left, right] = value.as_struct()? else { return None };
+    let left = dbus_string_array(left)?;
+    let right = dbus_string_array(right)?;
+    Some(ButtonLayout::from_sides(left, right))
 }
 
 /// Parses KDE KWin's `kwinrc` (`[org.kde.kdecoration2]` `ButtonsOnLeft` / `ButtonsOnRight`).

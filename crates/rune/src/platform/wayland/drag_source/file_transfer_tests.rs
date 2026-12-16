@@ -370,14 +370,18 @@ fn incomplete_promise_staging_keeps_uri_list_but_refuses_portal_key() {
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 mod dbus_integration {
-    use std::collections::HashMap;
     use std::io::{BufRead, BufReader};
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use zbus::zvariant::{OwnedFd, OwnedValue};
+    use std::os::fd::OwnedFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use rune_dbus::{
+        CallContext, Connection, DbusDecode, Decoder, EncodedBody, Interface, MethodError,
+        PollSource, VarDict, Wakeup, dbus_properties, fdo, poll_until,
+    };
 
     use super::super::file_transfer::{
         Check, DEST, FD_BATCH_LIMIT, PATH, PortalSessionHold, ProbeOutcome, probe_version_at,
@@ -496,44 +500,55 @@ mod dbus_integration {
         log: Arc<Mutex<RecordedCalls>>,
     }
 
-    #[zbus::interface(name = "org.freedesktop.portal.FileTransfer")]
-    impl FakeFileTransfer {
-        #[zbus(property, name = "version")]
-        fn version(&self) -> u32 {
-            self.version
+    impl Interface for FakeFileTransfer {
+        fn name(&self) -> &'static str {
+            "org.freedesktop.portal.FileTransfer"
         }
 
-        fn start_transfer(
-            &self,
-            options: HashMap<String, OwnedValue>,
-            #[zbus(header)] header: zbus::message::Header<'_>,
-        ) -> String {
-            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-            log.start_count += 1;
-            log.last_writeable = options.get("writeable").and_then(|v| bool::try_from(v).ok());
-            log.last_autostop = options.get("autostop").and_then(|v| bool::try_from(v).ok());
-            log.last_sender = header.sender().map(|s| s.to_string());
-            format!("transfer-key-{}", log.start_count)
-        }
-
-        fn add_files(
-            &self,
-            _key: String,
-            fds: Vec<OwnedFd>,
-            _options: HashMap<String, OwnedValue>,
-        ) -> zbus::fdo::Result<()> {
-            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-            let idx = log.batches.len();
-            log.batches.push(fds.len());
-            if log.fail_batch_index == Some(idx) {
-                return Err(zbus::fdo::Error::Failed("injected batch error".to_owned()));
+        dbus_properties!(
+            self,
+            get: {
+                "version": "u" => Ok::<_, MethodError>(self.version),
             }
-            Ok(())
-        }
+        );
 
-        fn stop_transfer(&self, key: String) {
-            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-            log.stopped_keys.push(key);
+        fn call(
+            &self,
+            ctx: &CallContext<'_>,
+            member: &str,
+            args: &mut Decoder<'_>,
+        ) -> Result<EncodedBody, MethodError> {
+            match member {
+                "StartTransfer" => {
+                    let options = VarDict::decode(args)?;
+                    let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+                    log.start_count += 1;
+                    log.last_writeable = options.get("writeable").and_then(|v| v.as_bool());
+                    log.last_autostop = options.get("autostop").and_then(|v| v.as_bool());
+                    log.last_sender = ctx.sender().map(str::to_owned);
+                    let key = format!("transfer-key-{}", log.start_count);
+                    Ok(EncodedBody::encode(&(key,))?)
+                }
+                "AddFiles" => {
+                    let _key = String::decode(args)?;
+                    let fds = Vec::<OwnedFd>::decode(args)?;
+                    let _options = VarDict::decode(args)?;
+                    let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+                    let idx = log.batches.len();
+                    log.batches.push(fds.len());
+                    if log.fail_batch_index == Some(idx) {
+                        return Err(MethodError::failed("injected batch error"));
+                    }
+                    Ok(EncodedBody::empty())
+                }
+                "StopTransfer" => {
+                    let key = String::decode(args)?;
+                    let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+                    log.stopped_keys.push(key);
+                    Ok(EncodedBody::empty())
+                }
+                _ => Err(MethodError::unknown_method(member)),
+            }
         }
     }
 
@@ -559,7 +574,7 @@ mod dbus_integration {
         // 1. Unowned DEST: probe reports Unavailable, and PortalSessionHold refuses cleanly while
         //    transitioning Check from Available -> Unavailable.
         let rpc = Duration::from_secs(2);
-        let probe_unowned = async_io::block_on(probe_version_at(Some(bus.address()), rpc));
+        let probe_unowned = probe_version_at(Some(bus.address()), rpc);
         assert_eq!(probe_unowned, ProbeOutcome::Unavailable);
 
         let unowned_check = Arc::new(Mutex::new(Check::Available));
@@ -587,19 +602,38 @@ mod dbus_integration {
 
         // 2. Stand up the in-process FakeFileTransfer portal on the private bus.
         let log = Arc::new(Mutex::new(RecordedCalls::default()));
-        let server_conn = async_io::block_on(async {
-            zbus::connection::Builder::address(bus.address())
-                .expect("valid bus address")
-                .name(DEST)
-                .expect("valid bus name")
-                .serve_at(PATH, FakeFileTransfer { version: 1, log: Arc::clone(&log) })
-                .expect("valid object path")
-                .build()
-                .await
-                .expect("serve fake FileTransfer portal")
+        let server_conn = Connection::connect_address(bus.address(), rpc)
+            .expect("connect fake FileTransfer portal");
+        server_conn.serve_at(PATH, FakeFileTransfer { version: 1, log: Arc::clone(&log) });
+        let reply = server_conn
+            .request_name(DEST, fdo::REQUEST_NAME_DO_NOT_QUEUE, rpc)
+            .expect("request fake FileTransfer bus name");
+        assert_eq!(reply, fdo::REQUEST_NAME_REPLY_PRIMARY_OWNER);
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_wake = Arc::new(Wakeup::new().expect("server wakeup"));
+        let pump_conn = server_conn.clone();
+        let pump_flag = Arc::clone(&stop_flag);
+        let pump_wake = Arc::clone(&stop_wake);
+        let server_thread = std::thread::spawn(move || {
+            while !pump_flag.load(Ordering::Acquire) {
+                let mut sources = [
+                    PollSource::read(pump_conn.as_fd()),
+                    PollSource::read(pump_wake.as_fd()),
+                ];
+                if poll_until(&mut sources, None).is_err() {
+                    break;
+                }
+                if pump_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if sources[0].is_readable() && pump_conn.pump_incoming().is_err() {
+                    break;
+                }
+            }
         });
 
-        let probe_ok = async_io::block_on(probe_version_at(Some(bus.address()), rpc));
+        let probe_ok = probe_version_at(Some(bus.address()), rpc);
         assert_eq!(probe_ok, ProbeOutcome::Available);
 
         // 3. >16 files batch into [16, 4], writeable == false, autostop == false, raw UTF-8 key
@@ -630,11 +664,9 @@ mod dbus_integration {
 
         // Drop the hold: the D-Bus connection must remain live during hold_after_drop.
         drop(hold);
-        let still_alive = async_io::block_on(async {
-            let dbus = zbus::fdo::DBusProxy::new(&server_conn).await.expect("dbus proxy");
-            let bus_name = zbus::names::BusName::try_from(sender.as_str()).expect("bus name");
-            dbus.name_has_owner(bus_name).await.expect("name_has_owner")
-        });
+        let probe_conn = Connection::connect_address(bus.address(), rpc).expect("probe conn");
+        let still_alive = probe_conn.name_has_owner(&sender, rpc).expect("name_has_owner");
+        probe_conn.close();
         assert!(still_alive, "portal connection must remain live immediately after hold drops");
         assert!(log.lock().unwrap().stopped_keys.is_empty());
 
@@ -676,8 +708,9 @@ mod dbus_integration {
         assert_eq!(log.lock().unwrap().stopped_keys, vec!["transfer-key-2".to_owned()]);
         assert_eq!(*check.lock().unwrap(), Check::Available, "generic Failed error keeps portal available");
 
-        async_io::block_on(async {
-            server_conn.close().await.ok();
-        });
+        stop_flag.store(true, Ordering::Release);
+        stop_wake.wake();
+        server_thread.join().ok();
+        server_conn.close();
     }
 }

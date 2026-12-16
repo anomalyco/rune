@@ -702,13 +702,11 @@ fn dot_badge_emits_zero_count_not_visible_and_preserves_progress() {
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
-fn zbus_update_signal_wire_encoding_and_names() {
-    use std::collections::HashMap;
-    use zbus::names::WellKnownName;
-    use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+fn dbus_update_signal_wire_encoding_and_names() {
+    use rune_dbus::{ObjectPath, Value, VarDict, validate_interface_name};
 
     let bus_name = coordinator_bus_name("com.example.App").expect("bus name");
-    assert!(WellKnownName::try_from(bus_name.as_str()).is_ok());
+    assert!(validate_interface_name(bus_name.as_str()).is_ok());
     let coord_path = coordinator_object_path("com.example.App").expect("coord path");
     assert!(ObjectPath::try_from(coord_path.as_str()).is_ok());
     let launch_path = launcher_object_path("com.example.App").expect("launch path");
@@ -722,42 +720,41 @@ fn zbus_update_signal_wire_encoding_and_names() {
     let msg = crate::taskbar::dbus::build_update_signal("com.example.App", state)
         .expect("valid desktop id")
         .expect("signal message build");
-    let header = msg.header();
-    assert_eq!(header.interface().map(|i| i.as_str()), Some(LAUNCHER_INTERFACE));
-    assert_eq!(header.member().map(|m| m.as_str()), Some(LAUNCHER_SIGNAL));
-    assert_eq!(header.path().map(|p| p.as_str()), Some(launch_path.as_str()));
+    assert_eq!(msg.header.interface.as_deref(), Some(LAUNCHER_INTERFACE));
+    assert_eq!(msg.header.member.as_deref(), Some(LAUNCHER_SIGNAL));
+    assert_eq!(msg.header.path.as_deref(), Some(launch_path.as_str()));
 
-    let (app_uri, props): (String, HashMap<String, OwnedValue>) =
-        msg.body().deserialize().expect("deserialize Update(sa{sv})");
+    let (app_uri, props): (String, VarDict) =
+        msg.decode_body().expect("decode Update(sa{sv})");
     assert_eq!(app_uri, "application://com.example.App.desktop");
 
     let rdns_launch_path = launcher_object_path("ai.opencode.desktop").expect("rdns launch path");
     let rdns_msg = crate::taskbar::dbus::build_update_signal("ai.opencode.desktop", state)
         .expect("valid reverse-DNS .desktop app id")
         .expect("signal message build");
-    assert_eq!(rdns_msg.header().path().map(|p| p.as_str()), Some(rdns_launch_path.as_str()));
-    let (rdns_uri, _): (String, HashMap<String, OwnedValue>) =
-        rdns_msg.body().deserialize().expect("deserialize reverse-DNS Update(sa{sv})");
+    assert_eq!(rdns_msg.header.path.as_deref(), Some(rdns_launch_path.as_str()));
+    let (rdns_uri, _): (String, VarDict) =
+        rdns_msg.decode_body().expect("decode reverse-DNS Update(sa{sv})");
     assert_eq!(rdns_uri, "application://ai.opencode.desktop.desktop");
     assert_eq!(props.len(), 5);
 
     let count = props.get("count").expect("count");
-    assert_eq!(count.value_signature().to_string(), "x");
-    assert!(matches!(&**count, Value::I64(12)));
+    assert_eq!(count.value_signature().unwrap().as_str(), "x");
+    assert!(matches!(count, Value::I64(12)));
 
     let count_visible = props.get("count-visible").expect("count-visible");
-    assert_eq!(count_visible.value_signature().to_string(), "b");
-    assert!(matches!(&**count_visible, Value::Bool(true)));
+    assert_eq!(count_visible.value_signature().unwrap().as_str(), "b");
+    assert!(matches!(count_visible, Value::Bool(true)));
 
     let progress = props.get("progress").expect("progress");
-    assert_eq!(progress.value_signature().to_string(), "d");
-    assert!(matches!(&**progress, Value::F64(p) if (*p - 1.0).abs() < f64::EPSILON));
+    assert_eq!(progress.value_signature().unwrap().as_str(), "d");
+    assert!(matches!(progress, Value::F64(p) if (*p - 1.0).abs() < f64::EPSILON));
 
     let progress_visible = props.get("progress-visible").expect("progress-visible");
-    assert_eq!(progress_visible.value_signature().to_string(), "b");
-    assert!(matches!(&**progress_visible, Value::Bool(true)));
+    assert_eq!(progress_visible.value_signature().unwrap().as_str(), "b");
+    assert!(matches!(progress_visible, Value::Bool(true)));
 
     let urgent = props.get("urgent").expect("urgent");
-    assert_eq!(urgent.value_signature().to_string(), "b");
-    assert!(matches!(&**urgent, Value::Bool(true)));
+    assert_eq!(urgent.value_signature().unwrap().as_str(), "b");
+    assert!(matches!(urgent, Value::Bool(true)));
 }

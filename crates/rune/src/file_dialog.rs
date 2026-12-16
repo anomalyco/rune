@@ -1,6 +1,6 @@
 //! Inject native dialogs in the shell, scripted responses in headless fixtures.
 //! Native futures use AppKit `NSOpenPanel` / `NSSavePanel` on macOS, Win32 `IFileDialog` on Windows,
-//! and the XDG desktop portal's FileChooser over zbus on Linux.
+//! and the XDG desktop portal's FileChooser over `rune-dbus` on Linux.
 //!
 //! A handler can also ask with [`Tx::open_file`], [`Tx::open_files`], [`Tx::save_file`],
 //! [`Tx::open_folder`] or [`Tx::open_folders`]: the window shows the dialog once the handler's frame is done, and the

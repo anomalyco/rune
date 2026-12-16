@@ -1,5 +1,5 @@
 //! Linux native printing via the XDG Desktop Portal (`org.freedesktop.portal.Print`:
-//! `PreparePrint` + `Print` passing a PDF file descriptor over `zbus` when the `dbus`
+//! `PreparePrint` + `Print` passing a PDF file descriptor over `rune-dbus` when the `dbus`
 //! feature is enabled) with clean `lp` / `lpr` CLI fallback.
 //!
 //! Pure display checks, portal settings/page-setup builders, response classifiers, and
@@ -213,15 +213,13 @@ pub(super) mod live {
     mod portal {
         use std::collections::HashMap;
         use std::fs::File;
+        use std::os::fd::AsFd;
         use std::time::Duration;
 
-        use zbus::{
-            Connection, Proxy,
-            zvariant::{Fd, Value},
-        };
+        use rune_dbus::{Connection, Value};
 
         use super::super::{PortalPageSetup, classify_portal_response, portal_print_settings};
-        use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
+        use crate::platform::portal::{self, RequestError, RequestTimeouts};
         use crate::print::{PrintError, PrintOptions, PrintOutcome};
 
         const INTERFACE: &str = "org.freedesktop.portal.Print";
@@ -233,45 +231,20 @@ pub(super) mod live {
         }
 
         pub(super) fn try_portal(file: &File, options: &PrintOptions) -> PortalAttempt {
-            async_io::block_on(run_portal(file, options))
-        }
-
-        async fn run_portal(file: &File, options: &PrintOptions) -> PortalAttempt {
-            let Some(Ok(conn)) = portal::timeout(RPC_TIMEOUT, Connection::session()).await else {
+            let Ok(conn) = Connection::session_timeout(RPC_TIMEOUT) else {
                 return PortalAttempt::Fallback;
             };
-            portal::register_app_id(&conn).await;
-
-            let proxy = match portal::timeout(
-                RPC_TIMEOUT,
-                Proxy::new(&conn, DEST, PATH, INTERFACE),
-            )
-            .await
-            {
-                Some(Ok(proxy)) => proxy,
-                Some(Err(e)) if portal::is_unavailable(&e) => {
-                    conn.close().await.ok();
-                    return PortalAttempt::Fallback;
-                }
-                Some(Err(e)) => {
-                    conn.close().await.ok();
-                    return PortalAttempt::Done(Err(PrintError::Failed(e.to_string())));
-                }
-                None => {
-                    conn.close().await.ok();
-                    return PortalAttempt::Fallback;
-                }
-            };
+            portal::register_app_id(&conn);
 
             let prepare_token = portal::next_token("prepare_print");
             let setting_pairs = portal_print_settings(options);
-            let mut settings: HashMap<&str, Value<'_>> = HashMap::new();
+            let mut settings: HashMap<&str, Value> = HashMap::new();
             for (k, v) in &setting_pairs {
                 settings.insert(*k, Value::from(v.as_str()));
             }
 
             let ps = PortalPageSetup::from_options(options);
-            let page_setup: HashMap<&str, Value<'_>> = HashMap::from([
+            let page_setup: HashMap<&str, Value> = HashMap::from([
                 ("PPDName", Value::from(ps.ppd_name.as_str())),
                 ("Orientation", Value::from(ps.orientation)),
                 ("Width", Value::from(ps.width_mm)),
@@ -282,7 +255,7 @@ pub(super) mod live {
                 ("MarginRight", Value::from(ps.margin_right_mm)),
             ]);
 
-            let prepare_opts: HashMap<&str, Value<'_>> = HashMap::from([
+            let prepare_opts: HashMap<&str, Value> = HashMap::from([
                 ("handle_token", Value::from(prepare_token.as_str())),
                 ("modal", Value::from(true)),
             ]);
@@ -296,42 +269,40 @@ pub(super) mod live {
 
             let (prep_code, prep_results) = match portal::request(
                 &conn,
-                &proxy,
+                INTERFACE,
                 &prepare_token,
                 "PreparePrint",
                 &prepare_body,
                 RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
-                std::future::pending::<()>(),
-            )
-            .await
-            {
+                None,
+            ) {
                 Ok(pair) => pair,
                 Err(RequestError::Unavailable) => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Fallback;
                 }
                 Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Fallback;
                 }
                 Err(RequestError::Dbus(e)) => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Done(Err(PrintError::Failed(e.to_string())));
                 }
                 Err(RequestError::TimedOut) => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Done(Err(PrintError::Failed(
                         "XDG Print portal PreparePrint timed out".into(),
                     )));
                 }
                 Err(RequestError::Disconnected) => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Done(Err(PrintError::Failed(
                         "XDG Print portal disconnected".into(),
                     )));
                 }
                 Err(RequestError::Cancelled) => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Done(Ok(PrintOutcome::Cancelled));
                 }
             };
@@ -339,44 +310,37 @@ pub(super) mod live {
             match classify_portal_response(prep_code) {
                 Ok(PrintOutcome::Submitted) => {}
                 other => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Done(other);
                 }
             }
 
             let print_token = portal::next_token("print");
-            let mut print_opts: HashMap<&str, Value<'_>> = HashMap::from([
+            let mut print_opts: HashMap<&str, Value> = HashMap::from([
                 ("handle_token", Value::from(print_token.as_str())),
                 ("modal", Value::from(true)),
             ]);
-            if let Some(tok) = prep_results
-                .get("token")
-                .and_then(|v| v.try_clone().ok())
-                .and_then(|v| u32::try_from(v).ok())
-            {
+            if let Some(tok) = prep_results.get("token").and_then(Value::as_u32) {
                 print_opts.insert("token", Value::from(tok));
             }
 
-            let fd = Fd::from(file);
-            let print_body = ("", options.job_name_str(), fd, print_opts);
+            let print_body = ("", options.job_name_str(), file.as_fd(), print_opts);
             let outcome = match portal::request(
                 &conn,
-                &proxy,
+                INTERFACE,
                 &print_token,
                 "Print",
                 &print_body,
                 RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
-                std::future::pending::<()>(),
-            )
-            .await
-            {
+                None,
+            ) {
                 Ok((code, _)) => classify_portal_response(code),
                 Err(RequestError::Unavailable) => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Fallback;
                 }
                 Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => {
-                    conn.close().await.ok();
+                    conn.close();
                     return PortalAttempt::Fallback;
                 }
                 Err(RequestError::Dbus(e)) => Err(PrintError::Failed(e.to_string())),
@@ -388,7 +352,7 @@ pub(super) mod live {
                 }
                 Err(RequestError::Cancelled) => Ok(PrintOutcome::Cancelled),
             };
-            conn.close().await.ok();
+            conn.close();
             PortalAttempt::Done(outcome)
         }
     }

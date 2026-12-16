@@ -1,42 +1,107 @@
-//! xdg-desktop-portal FileChooser over zbus. Dialog tasks run on the shared portal worker
-//! (`platform::portal::spawn`), so any executor can poll them, the event loop never blocks,
-//! and no thread is leaked per call. Dropping the future closes the portal request.
-use super::{DialogAnswer, DialogOutcome, FileDialogChoice, FileDialogChoiceResult, FileDialogError, FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult, SaveFileDialogResult, default_checked_ids};
-use super::portal_format::{Filter, accept_label, checked_from_choices, choices, filters, filters_indexed, outcome, outcome_many, outcome_save, parent_window, path_bytes};
-use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
-use futures_lite::FutureExt;
-use std::{collections::HashMap, time::Duration};
-use zbus::{Connection, Proxy, zvariant::{OwnedValue, Value}};
+//! xdg-desktop-portal FileChooser over `rune-dbus`. Each dialog runs on a short-lived dedicated
+//! `"rune-file-dialog"` thread so any executor can poll it, the event loop never blocks, and
+//! `open_path` never queues behind a modal picker. Dropping [`DialogFuture`] fires a `Wakeup` FD
+//! that cancels the in-flight portal `Request` and calls `Request.Close`.
+
+use super::{
+    DialogAnswer, DialogOutcome, FileDialogChoice, FileDialogChoiceResult, FileDialogError,
+    FileDialogFilesResult, FileDialogKind, FileDialogOptions, FileDialogResult,
+    SaveFileDialogResult, default_checked_ids,
+};
+use super::portal_format::{
+    ChoiceOption, Filter, accept_label, checked_from_choices, choices, filters, filters_indexed,
+    outcome, outcome_many, outcome_save, parent_window, path_bytes,
+};
+use crate::platform::portal::{self, CancelToken, RequestError, RequestTimeouts};
+use rune_dbus::{Connection, Error, Signature, Value, VarDict};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 const INTERFACE: &str = "org.freedesktop.portal.FileChooser";
 /// Connecting, D-Bus activation of the portal and the method call. The user's choice itself
 /// has no timeout.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-
+#[cold]
+#[inline(never)]
+fn unavailable() -> FileDialogError {
+    FileDialogError("no XDG desktop portal FileChooser is available".into())
+}
 
 #[cold]
 #[inline(never)]
-fn unavailable() -> FileDialogError { FileDialogError("no XDG desktop portal FileChooser is available".into()) }
-#[cold]
-#[inline(never)]
-fn dbus_error(e: zbus::Error) -> FileDialogError {
+fn dbus_error(e: Error) -> FileDialogError {
     if portal::is_unavailable(&e) {
         return unavailable();
     }
     FileDialogError(e.to_string())
 }
 
-fn request_options<'a>(kind: FileDialogKind, multiple: bool, options: &'a FileDialogOptions, token: &'a str) -> HashMap<&'static str, Value<'a>> {
+fn encode_filter(filter: Filter) -> Value {
+    let (name, patterns) = filter;
+    let encoded_patterns = patterns
+        .into_iter()
+        .map(|(kind, pat)| Value::Struct(vec![Value::U32(kind), Value::Str(pat)]))
+        .collect();
+    Value::Struct(vec![
+        Value::Str(name),
+        Value::Array(Signature::from_static("(us)"), encoded_patterns),
+    ])
+}
+
+fn encode_filters(items: Vec<Filter>) -> Value {
+    Value::Array(
+        Signature::from_static("(sa(us))"),
+        items.into_iter().map(encode_filter).collect(),
+    )
+}
+
+fn encode_choices(items: Vec<ChoiceOption>) -> Value {
+    let encoded = items
+        .into_iter()
+        .map(|(id, label, opts, initial)| {
+            let encoded_opts = opts
+                .into_iter()
+                .map(|(k, v)| Value::Struct(vec![Value::Str(k), Value::Str(v)]))
+                .collect();
+            Value::Struct(vec![
+                Value::Str(id),
+                Value::Str(label),
+                Value::Array(Signature::from_static("(ss)"), encoded_opts),
+                Value::Str(initial),
+            ])
+        })
+        .collect();
+    Value::Array(Signature::from_static("(ssa(ss)s)"), encoded)
+}
+
+fn request_options(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: &FileDialogOptions,
+    token: &str,
+) -> HashMap<&'static str, Value> {
     let mut map = HashMap::from([("handle_token", Value::from(token)), ("modal", Value::from(true))]);
     let filters = filters(options);
-    if !filters.is_empty() && kind != FileDialogKind::Folder { map.insert("filters", Value::from(filters)); }
-    if let Some(bytes) = options.directory.as_deref().and_then(path_bytes) {
-        map.insert("current_folder", Value::from(bytes));
+    if !filters.is_empty() && kind != FileDialogKind::Folder {
+        map.insert("filters", encode_filters(filters));
     }
-    if multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) { map.insert("multiple", Value::from(true)); }
-    if kind == FileDialogKind::Folder { map.insert("directory", Value::from(true)); }
-    if kind == FileDialogKind::Save && let Some(name) = options.file_name.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(bytes) = options.directory.as_deref().and_then(path_bytes) {
+        map.insert("current_folder", Value::Bytes(bytes));
+    }
+    if multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) {
+        map.insert("multiple", Value::from(true));
+    }
+    if kind == FileDialogKind::Folder {
+        map.insert("directory", Value::from(true));
+    }
+    if kind == FileDialogKind::Save
+        && let Some(name) = options.file_name.as_deref().filter(|s| !s.is_empty())
+    {
         map.insert("current_name", Value::from(name));
     }
     if let Some(label) = accept_label(options) {
@@ -44,27 +109,99 @@ fn request_options<'a>(kind: FileDialogKind, multiple: bool, options: &'a FileDi
     }
     let dialog_choices = choices(options);
     if !dialog_choices.is_empty() {
-        map.insert("choices", Value::from(dialog_choices));
+        map.insert("choices", encode_choices(dialog_choices));
     }
     map
 }
+
 /// A reply's `uris`, empty when absent or mistyped.
-fn uris(results: &HashMap<String, OwnedValue>) -> Vec<String> {
-    results.get("uris").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<String>::try_from(v).ok()).unwrap_or_default()
+fn uris(results: &VarDict) -> Vec<String> {
+    results
+        .get("uris")
+        .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// A reply's `current_filter` (`(sa(us))`), `None` when absent or mistyped.
-fn current_filter(results: &HashMap<String, OwnedValue>) -> Option<Filter> {
-    results.get("current_filter").and_then(|v| v.try_clone().ok()).and_then(|v| Filter::try_from(v).ok())
+fn current_filter(results: &VarDict) -> Option<Filter> {
+    let [Value::Str(name), Value::Array(sig, items)] = results.get("current_filter")?.as_struct()?
+    else {
+        return None;
+    };
+    if sig.as_str() != "(us)" {
+        return None;
+    }
+    let mut patterns = Vec::with_capacity(items.len());
+    for item in items {
+        let [Value::U32(kind), Value::Str(pat)] = item.as_struct()? else {
+            return None;
+        };
+        patterns.push((*kind, pat.clone()));
+    }
+    Some((name.clone(), patterns))
 }
 
 /// A reply's `choices` (`a(ss)`), empty when absent or mistyped.
-fn reply_choices(results: &HashMap<String, OwnedValue>) -> Vec<(String, String)> {
-    results
-        .get("choices")
-        .and_then(|v| v.try_clone().ok())
-        .and_then(|v| Vec::<(String, String)>::try_from(v).ok())
-        .unwrap_or_default()
+fn reply_choices(results: &VarDict) -> Vec<(String, String)> {
+    let Some((sig, items)) = results.get("choices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if sig.as_str() != "(ss)" {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some([Value::Str(k), Value::Str(v)]) = item.as_struct() else {
+            return Vec::new();
+        };
+        out.push((k.clone(), v.clone()));
+    }
+    out
+}
+
+struct Slot {
+    outcome: Option<DialogOutcome>,
+    waker: Option<Waker>,
+}
+
+fn complete_slot(slot: &Mutex<Slot>, outcome: DialogOutcome) {
+    let waker = {
+        let mut guard = crate::sync::lock_unpoisoned(slot);
+        guard.outcome = Some(outcome);
+        guard.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+struct DialogFuture {
+    slot: Arc<Mutex<Slot>>,
+    cancel: Arc<CancelToken>,
+    done: bool,
+}
+
+impl Future for DialogFuture {
+    type Output = DialogOutcome;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = crate::sync::lock_unpoisoned(&self.slot);
+        if let Some(outcome) = slot.outcome.take() {
+            drop(slot);
+            self.done = true;
+            return Poll::Ready(outcome);
+        }
+        slot.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for DialogFuture {
+    fn drop(&mut self) {
+        if !self.done {
+            self.cancel.cancel();
+        }
+    }
 }
 
 pub(super) async fn show(kind: FileDialogKind, options: FileDialogOptions) -> FileDialogResult {
@@ -80,13 +217,21 @@ pub(super) async fn show_folders(options: FileDialogOptions) -> FileDialogFilesR
 }
 
 pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResult {
-    show_outcome(FileDialogKind::Save, false, options).await.map(DialogAnswer::into_save_choice)
+    show_outcome(FileDialogKind::Save, false, options)
+        .await
+        .map(DialogAnswer::into_save_choice)
 }
 
-pub(super) async fn show_choice(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> FileDialogChoiceResult {
+pub(super) async fn show_choice(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> FileDialogChoiceResult {
     let defaults = default_checked_ids(&options.checkboxes);
     let multiple = multiple && kind != FileDialogKind::Save;
-    show_outcome(kind, multiple, options).await.map(|ans| ans.into_choice(multiple, &defaults))
+    show_outcome(kind, multiple, options)
+        .await
+        .map(|ans| ans.into_choice(multiple, &defaults))
 }
 
 async fn show_outcome_with_parent(
@@ -95,12 +240,22 @@ async fn show_outcome_with_parent(
     options: FileDialogOptions,
     parent: String,
 ) -> DialogOutcome {
-    let (reply, result) = async_channel::bounded(1);
-    portal::spawn(move || run(kind, multiple, options, parent, reply)).map_err(FileDialogError)?;
-    result.recv().await.unwrap_or_else(|_| Err(FileDialogError("file dialog worker stopped".into())))
+    let cancel = Arc::new(CancelToken::new().map_err(|e| FileDialogError(e.to_string()))?);
+    let slot = Arc::new(Mutex::new(Slot { outcome: None, waker: None }));
+    let worker_slot = Arc::clone(&slot);
+    let worker_cancel = Arc::clone(&cancel);
+    std::thread::Builder::new()
+        .name("rune-file-dialog".into())
+        .spawn(move || run(kind, multiple, options, parent, worker_slot, worker_cancel))
+        .map_err(|e| FileDialogError(e.to_string()))?;
+    DialogFuture { slot, cancel, done: false }.await
 }
 
-pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
+pub(super) async fn show_outcome(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> DialogOutcome {
     let wayland = crate::platform::wayland::foreign::wire::parent();
     let parent = parent_window(super::presenter::focused_x11_parent(), wayland.as_deref());
     show_outcome_with_parent(kind, multiple, options, parent).await
@@ -108,7 +263,11 @@ pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: 
 
 /// Presents a standalone portal FileChooser with an empty `parent_window` (`""`) so a floating
 /// overlay never attaches the dialog to (or raises/unminimizes) a background main window.
-pub(super) async fn show_standalone_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
+pub(super) async fn show_standalone_outcome(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> DialogOutcome {
     show_outcome_with_parent(kind, multiple, options, standalone_parent_window()).await
 }
 
@@ -116,46 +275,52 @@ fn standalone_parent_window() -> String {
     String::new()
 }
 
-async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, parent: String, reply: async_channel::Sender<DialogOutcome>) {
+fn run(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+    parent: String,
+    slot: Arc<Mutex<Slot>>,
+    cancel: Arc<CancelToken>,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let token = portal::next_token("file_dialog");
-    let conn = match portal::timeout(RPC_TIMEOUT, async {
-        reply.closed().await;
-        Ok(None)
-    }.or(async {
-        // No session bus means this desktop cannot supply the portal.
-        Connection::session().await.map(Some).map_err(|_| unavailable())
-    })).await {
-        Some(Ok(Some(conn))) => conn,
-        Some(Ok(None)) => return,
-        Some(Err(e)) => { reply.try_send(Err(e)).ok(); return; }
-        None => { reply.try_send(Err(FileDialogError("file dialog portal timed out".into()))).ok(); return; }
+    let conn = match Connection::session_timeout(RPC_TIMEOUT) {
+        Ok(conn) => conn,
+        Err(Error::TimedOut) => {
+            complete_slot(&slot, Err(FileDialogError("file dialog portal timed out".into())));
+            return;
+        }
+        Err(_) => {
+            complete_slot(&slot, Err(unavailable()));
+            return;
+        }
     };
-    let portal_proxy = match portal::timeout(RPC_TIMEOUT, async {
-        reply.closed().await;
-        Ok(None)
-    }.or(async {
-        portal::register_app_id(&conn).await;
-        Proxy::new(&conn, DEST, PATH, INTERFACE).await.map(Some).map_err(dbus_error)
-    })).await {
-        Some(Ok(Some(proxy))) => proxy,
-        Some(Ok(None)) => { conn.close().await.ok(); return; }
-        Some(Err(e)) => { conn.close().await.ok(); reply.try_send(Err(e)).ok(); return; }
-        None => { conn.close().await.ok(); reply.try_send(Err(FileDialogError("file dialog portal timed out".into()))).ok(); return; }
-    };
+    if cancel.is_cancelled() {
+        conn.close();
+        return;
+    }
+    portal::register_app_id(&conn);
+
     // A folder is OpenFile's `directory` choice (portal version 3).
-    let method = match kind { FileDialogKind::Open | FileDialogKind::Folder => "OpenFile", FileDialogKind::Save => "SaveFile" };
+    let method = match kind {
+        FileDialogKind::Open | FileDialogKind::Folder => "OpenFile",
+        FileDialogKind::Save => "SaveFile",
+    };
     let sent_filters = if kind == FileDialogKind::Save { filters_indexed(&options) } else { Vec::new() };
     let body = (parent.as_str(), options.title.as_str(), request_options(kind, multiple, &options, &token));
     let response = portal::request(
         &conn,
-        &portal_proxy,
+        INTERFACE,
         &token,
         method,
         &body,
         RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
-        reply.closed(),
-    ).await;
-    conn.close().await.ok();
+        Some(&cancel),
+    );
+    conn.close();
     match response {
         Ok((status, results)) => {
             let reply_uris = uris(&results);
@@ -192,13 +357,17 @@ async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, p
                     })
                 })
             };
-            reply.try_send(answer).ok();
+            complete_slot(&slot, answer);
         }
         Err(RequestError::Cancelled) => {}
-        Err(RequestError::Dbus(e)) => { reply.try_send(Err(dbus_error(e))).ok(); }
-        Err(RequestError::Unavailable) => { reply.try_send(Err(unavailable())).ok(); }
-        Err(RequestError::TimedOut) => { reply.try_send(Err(FileDialogError("file dialog portal timed out".into()))).ok(); }
-        Err(RequestError::Disconnected) => { reply.try_send(Err(FileDialogError("file dialog portal disconnected".into()))).ok(); }
+        Err(RequestError::Dbus(e)) => complete_slot(&slot, Err(dbus_error(e))),
+        Err(RequestError::Unavailable) => complete_slot(&slot, Err(unavailable())),
+        Err(RequestError::TimedOut) => {
+            complete_slot(&slot, Err(FileDialogError("file dialog portal timed out".into())));
+        }
+        Err(RequestError::Disconnected) => {
+            complete_slot(&slot, Err(FileDialogError("file dialog portal disconnected".into())));
+        }
     }
 }
 
@@ -206,29 +375,29 @@ async fn run(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, p
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use zbus::fdo;
+
     #[test]
     fn reply_uris_are_read_from_the_results_map() {
         let list = vec!["file:///tmp/a%20b".to_string(), "file:///tmp/c".to_string()];
-        let results = HashMap::from([("uris".to_string(), OwnedValue::try_from(Value::from(list.clone())).unwrap())]);
+        let results = VarDict::from([("uris".to_string(), Value::from(list.clone()))]);
         assert_eq!(uris(&results), list);
         assert_eq!(outcome(0, &uris(&results)).unwrap(), Some(PathBuf::from("/tmp/a b")));
         assert_eq!(
             outcome_many(0, &uris(&results)).unwrap(),
             Some(vec![PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c")])
         );
-        assert!(uris(&HashMap::new()).is_empty());
-        let mistyped = HashMap::from([("uris".to_string(), OwnedValue::try_from(Value::from(7u32)).unwrap())]);
+        assert!(uris(&VarDict::new()).is_empty());
+        let mistyped = VarDict::from([("uris".to_string(), Value::from(7u32))]);
         assert!(uris(&mistyped).is_empty());
 
         let filter: Filter = ("DXF".to_string(), vec![(0u32, "*.[dD][xX][fF]".to_string())]);
-        let with_filter = HashMap::from([
-            ("uris".to_string(), OwnedValue::try_from(Value::from(vec!["file:///tmp/out".to_string()])).unwrap()),
-            ("current_filter".to_string(), OwnedValue::try_from(Value::from(filter.clone())).unwrap()),
+        let with_filter = VarDict::from([
+            ("uris".to_string(), Value::from(vec!["file:///tmp/out".to_string()])),
+            ("current_filter".to_string(), encode_filter(filter.clone())),
         ]);
         assert_eq!(current_filter(&with_filter), Some(filter));
-        assert_eq!(current_filter(&HashMap::new()), None);
-        let bad_filter = HashMap::from([("current_filter".to_string(), OwnedValue::try_from(Value::from("DXF")).unwrap())]);
+        assert_eq!(current_filter(&VarDict::new()), None);
+        let bad_filter = VarDict::from([("current_filter".to_string(), Value::from("DXF"))]);
         assert_eq!(current_filter(&bad_filter), None);
 
         let opts = FileDialogOptions::new().filter("HRT", &["hrt"]).filter("DXF", &["dxf"]);
@@ -239,21 +408,31 @@ mod tests {
             Some(super::super::SaveFileChoice { path: PathBuf::from("/tmp/out"), filter_index: Some(1) })
         );
     }
+
     #[test]
     fn options_carry_token_filters_folder_multiple_and_save_name() {
-        let options = FileDialogOptions { title: "Import".into(), directory: Some("/home/a/Downloads".into()),
-            file_name: Some("export.csv".into()), ..Default::default() }.filter("Exports", &["csv"]);
+        let options = FileDialogOptions {
+            title: "Import".into(),
+            directory: Some("/home/a/Downloads".into()),
+            file_name: Some("export.csv".into()),
+            ..Default::default()
+        }
+        .filter("Exports", &["csv"]);
+        let expected_filters = encode_filters(vec![(
+            "Exports".to_string(),
+            vec![(0u32, "*.[cC][sS][vV]".to_string())],
+        )]);
         let open = request_options(FileDialogKind::Open, false, &options, "t1");
         assert_eq!(open.get("handle_token"), Some(&Value::from("t1")));
-        assert_eq!(open.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.[cC][sS][vV]".to_string())])])));
-        assert_eq!(open.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
+        assert_eq!(open.get("filters"), Some(&expected_filters));
+        assert_eq!(open.get("current_folder"), Some(&Value::Bytes(b"/home/a/Downloads\0".to_vec())));
         assert!(!open.contains_key("current_name"));
         assert!(!open.contains_key("directory"));
         assert!(!open.contains_key("multiple"));
         let open_many = request_options(FileDialogKind::Open, true, &options, "t5");
         assert_eq!(open_many.get("multiple"), Some(&Value::from(true)));
-        assert_eq!(open_many.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.[cC][sS][vV]".to_string())])])));
-        assert_eq!(open_many.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
+        assert_eq!(open_many.get("filters"), Some(&expected_filters));
+        assert_eq!(open_many.get("current_folder"), Some(&Value::Bytes(b"/home/a/Downloads\0".to_vec())));
         assert!(!open_many.contains_key("current_name"));
         assert!(!open_many.contains_key("directory"));
         let allow_dirs = options.clone().allow_directories(true);
@@ -263,18 +442,22 @@ mod tests {
         assert_eq!(folder.get("directory"), Some(&Value::from(true)));
         assert!(!folder.contains_key("filters"));
         assert!(!folder.contains_key("multiple"));
-        assert_eq!(folder.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
+        assert_eq!(folder.get("current_folder"), Some(&Value::Bytes(b"/home/a/Downloads\0".to_vec())));
         let folder_many = request_options(FileDialogKind::Folder, true, &options, "t4m");
         assert_eq!(folder_many.get("directory"), Some(&Value::from(true)));
         assert_eq!(folder_many.get("multiple"), Some(&Value::from(true)));
         assert!(!folder_many.contains_key("filters"));
         assert!(!folder_many.contains_key("current_name"));
-        assert_eq!(folder_many.get("current_folder"), Some(&Value::from(b"/home/a/Downloads\0".to_vec())));
+        assert_eq!(folder_many.get("current_folder"), Some(&Value::Bytes(b"/home/a/Downloads\0".to_vec())));
         let save = request_options(FileDialogKind::Save, true, &options, "t2");
         assert_eq!(save.get("current_name"), Some(&Value::from("export.csv")));
         assert!(!save.contains_key("multiple"));
-        let empty = FileDialogOptions { directory: Some(PathBuf::new()), file_name: Some(String::new()), ..Default::default() }
-            .filter("Empty", &[]);
+        let empty = FileDialogOptions {
+            directory: Some(PathBuf::new()),
+            file_name: Some(String::new()),
+            ..Default::default()
+        }
+        .filter("Empty", &[]);
         let empty_save = request_options(FileDialogKind::Save, false, &empty, "t3");
         assert!(!empty_save.contains_key("filters"));
         assert!(!empty_save.contains_key("current_folder"));
@@ -306,10 +489,10 @@ mod tests {
         let with_checkboxes = FileDialogOptions::new()
             .checkbox("readonly", "Open read-only", false)
             .checkbox("hidden", "Include hidden", true);
-        let expected_choices = vec![
-            ("readonly".to_string(), "Open read-only".to_string(), Vec::<(String, String)>::new(), "false".to_string()),
-            ("hidden".to_string(), "Include hidden".to_string(), Vec::<(String, String)>::new(), "true".to_string()),
-        ];
+        let expected_choices = encode_choices(vec![
+            ("readonly".to_string(), "Open read-only".to_string(), Vec::new(), "false".to_string()),
+            ("hidden".to_string(), "Include hidden".to_string(), Vec::new(), "true".to_string()),
+        ]);
         for (kind, multiple) in [
             (FileDialogKind::Open, false),
             (FileDialogKind::Open, true),
@@ -317,37 +500,44 @@ mod tests {
             (FileDialogKind::Save, false),
         ] {
             let map = request_options(kind, multiple, &with_checkboxes, "t10");
-            assert_eq!(map.get("choices"), Some(&Value::from(expected_choices.clone())));
+            assert_eq!(map.get("choices"), Some(&expected_choices));
         }
         assert!(!request_options(FileDialogKind::Open, false, &FileDialogOptions::default(), "t11").contains_key("choices"));
 
-        let choice_reply = vec![("readonly".to_string(), "true".to_string()), ("hidden".to_string(), "false".to_string())];
-        let results_with_choices = HashMap::from([
-            ("choices".to_string(), OwnedValue::try_from(Value::from(choice_reply.clone())).unwrap()),
-        ]);
+        let choice_reply = vec![
+            ("readonly".to_string(), "true".to_string()),
+            ("hidden".to_string(), "false".to_string()),
+        ];
+        let encoded_reply = Value::Array(
+            Signature::from_static("(ss)"),
+            choice_reply
+                .iter()
+                .map(|(k, v)| Value::Struct(vec![Value::Str(k.clone()), Value::Str(v.clone())]))
+                .collect(),
+        );
+        let results_with_choices = VarDict::from([("choices".to_string(), encoded_reply)]);
         assert_eq!(reply_choices(&results_with_choices), choice_reply);
-        assert_eq!(checked_from_choices(&with_checkboxes, &reply_choices(&results_with_choices)), vec!["readonly".to_string()]);
-        assert!(reply_choices(&HashMap::new()).is_empty());
-        let bad_choices = HashMap::from([("choices".to_string(), OwnedValue::try_from(Value::from(42u32)).unwrap())]);
+        assert_eq!(
+            checked_from_choices(&with_checkboxes, &reply_choices(&results_with_choices)),
+            vec!["readonly".to_string()]
+        );
+        assert!(reply_choices(&VarDict::new()).is_empty());
+        let bad_choices = VarDict::from([("choices".to_string(), Value::from(42u32))]);
         assert!(reply_choices(&bad_choices).is_empty());
     }
+
     #[test]
     fn missing_portal_is_a_clear_error() {
-        let fdo = |e| zbus::Error::FDO(Box::new(e));
-        let method_err = |name: &str| {
-            let call = zbus::Message::method_call("/", "OpenFile").unwrap().build(&()).unwrap();
-            let reply = zbus::Message::error(&call.header(), name).unwrap().build(&"portal").unwrap();
-            zbus::Error::from(reply)
+        let method_err = |name: &str| Error::MethodError {
+            name: name.to_owned(),
+            message: Some("portal".to_owned()),
         };
-        assert_eq!(dbus_error(fdo(fdo::Error::ServiceUnknown("portal".into()))), unavailable());
-        assert_eq!(dbus_error(fdo(fdo::Error::UnknownMethod("OpenFile".into()))), unavailable());
-        assert_eq!(dbus_error(fdo(fdo::Error::SpawnChildExited("portal".into()))), unavailable());
-        assert_ne!(dbus_error(fdo(fdo::Error::Failed("x".into()))), unavailable());
         assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.ServiceUnknown")), unavailable());
         assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.UnknownMethod")), unavailable());
         assert_eq!(dbus_error(method_err("org.freedesktop.DBus.Error.Spawn.ChildExited")), unavailable());
         assert_ne!(dbus_error(method_err("org.freedesktop.DBus.Error.Failed")), unavailable());
     }
+
     #[test]
     fn standalone_parent_window_is_always_empty() {
         assert_eq!(standalone_parent_window(), "");

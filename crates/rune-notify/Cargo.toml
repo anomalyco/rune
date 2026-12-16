@@ -23,13 +23,10 @@ windows-registry = "0.6"
 # `#[windows::core::implement]` (the toast activator) names this crate.
 windows-core = { workspace = true }
 
-# The notification server over D-Bus, on its own async-io thread; the same zbus Rune's `dbus`
-# feature uses, so an app builds one copy.
+# The notification server over D-Bus on its own synchronous worker thread; uses the same
+# first-party `rune-dbus` crate as `rune`'s `dbus` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
-async-channel = "2"
-async-io = "2"
-futures-lite = { version = "2", default-features = false, features = ["std"] }
-zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+rune-dbus = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
