@@ -6,13 +6,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use rune_core::com::ComResult;
 use rune_core::fx::FxHashMap;
-use windows::Win32::Foundation::HWND;
-use windows::core::{ComObject, IUnknownImpl, Result};
+use windows_sys::Win32::Foundation::HWND;
 
 use crate::{A11yTree, ActionHandler, ActionRequest, NodeId, Point, SharedA11yTree, TreeId};
 
-use super::node::PlatformNode;
+use super::node::{PlatformNode, PlatformNodeHandle};
 use super::util::{client_top_left, element_not_available, upgrade};
 
 /// Send + Sync wrapper around a Win32 `HWND` owned by a host window.
@@ -116,8 +116,8 @@ impl ActionBatchHandler {
 }
 
 struct PlatformNodesCache {
-    nodes: FxHashMap<NodeId, ComObject<PlatformNode>>,
-    placeholder_root: Option<ComObject<PlatformNode>>,
+    nodes: FxHashMap<NodeId, PlatformNodeHandle>,
+    placeholder_root: Option<PlatformNodeHandle>,
     disconnected: bool,
 }
 
@@ -217,7 +217,7 @@ impl Context {
         Point::new(entry.0.unwrap_or(snapshot_x), entry.1.unwrap_or(snapshot_y))
     }
 
-    pub(crate) fn upgrade(weak: &Weak<Self>) -> Result<Arc<Self>> {
+    pub(crate) fn upgrade(weak: &Weak<Self>) -> ComResult<Arc<Self>> {
         let strong = upgrade(weak)?;
         if strong.disconnected.load(Ordering::Acquire) {
             return Err(element_not_available());
@@ -277,7 +277,7 @@ impl Context {
     pub(crate) fn get_or_create_platform_node(
         self: &Arc<Self>,
         id: NodeId,
-    ) -> Result<ComObject<PlatformNode>> {
+    ) -> ComResult<PlatformNodeHandle> {
         let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
         if cache.disconnected {
             return Err(element_not_available());
@@ -293,7 +293,7 @@ impl Context {
 
     pub(crate) fn get_or_create_placeholder_root(
         self: &Arc<Self>,
-    ) -> Result<ComObject<PlatformNode>> {
+    ) -> ComResult<PlatformNodeHandle> {
         let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
         if cache.disconnected {
             return Err(element_not_available());
@@ -336,7 +336,7 @@ impl Context {
     /// Atomically marks the provider cache disconnected under its lock and drains the cached
     /// placeholder root and all cached `PlatformNode`s so no concurrent MTA thread can insert a
     /// new provider after teardown begins.
-    pub(crate) fn disconnect_and_take_all_providers(&self) -> Vec<ComObject<PlatformNode>> {
+    pub(crate) fn disconnect_and_take_all_providers(&self) -> Vec<PlatformNodeHandle> {
         self.mark_disconnected();
         let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
         cache.disconnected = true;
@@ -355,9 +355,7 @@ impl Context {
     /// cached `PlatformNode`, and no uncached `PlatformNode` / `PlatformRange` holding a
     /// `Weak<Context>`), marks the context disconnected and drains all cached providers so the
     /// caller can call `UiaDisconnectProvider` outside all locks.
-    pub(crate) fn try_take_if_unreferenced(
-        self: &Arc<Self>,
-    ) -> Option<Vec<ComObject<PlatformNode>>> {
+    pub(crate) fn try_take_if_unreferenced(self: &Arc<Self>) -> Option<Vec<PlatformNodeHandle>> {
         self.try_take_if_unreferenced_when(true)
     }
 
@@ -368,7 +366,7 @@ impl Context {
     pub(crate) fn try_take_if_unreferenced_when(
         self: &Arc<Self>,
         allow_traversed: bool,
-    ) -> Option<Vec<ComObject<PlatformNode>>> {
+    ) -> Option<Vec<PlatformNodeHandle>> {
         let mut cache = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
         if cache.disconnected || Arc::strong_count(self) != 1 {
             return None;

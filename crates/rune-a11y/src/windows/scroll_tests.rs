@@ -1,16 +1,16 @@
 //! Unit tests for UIA `IScrollProvider`, `PartialScrollOffset`, two-axis `ActionBatchHandler`,
 //! finite overflow math, and scroll property-change notifications.
 
+use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use windows::{
-    Win32::{
-        Foundation::HWND,
-        System::Variant::{VARIANT, VT_BOOL, VT_R8},
-        UI::Accessibility::*,
-    },
-    core::{BOOL, Error, Interface},
+use rune_core::com::{ComPtr, Variant as ComVariant};
+use windows_sys::Win32::{
+    System::Variant::{VT_BOOL, VT_R8},
+    UI::Accessibility::*,
 };
+
+use super::com::{IRawElementProviderSimple, IScrollProvider, test_client};
 
 use crate::{
     A11yTree, Action, ActionData, ActionRequest, Node, NodeId, NodeRef, Point, Rect, Role,
@@ -48,7 +48,7 @@ fn make_context(nodes: Vec<(NodeId, Node)>) -> (Arc<Context>, Arc<Mutex<Vec<Acti
         false,
     );
     let ctx = Context::new(
-        WindowHandle(HWND::default()),
+        WindowHandle(ptr::null_mut()),
         tree,
         Arc::new(RecordingActions(Arc::clone(&actions))),
         false,
@@ -77,7 +77,7 @@ fn make_context_with_partial(
         false,
     );
     let ctx = Context::new_with_handlers(
-        WindowHandle(HWND::default()),
+        WindowHandle(ptr::null_mut()),
         tree,
         Arc::new(RecordingActions(Arc::clone(&actions))),
         Some(ScrollOffsetHandler::new(move |offset| {
@@ -110,7 +110,7 @@ fn make_context_with_batch(
         false,
     );
     let ctx = Context::new_with_handlers(
-        WindowHandle(HWND::default()),
+        WindowHandle(ptr::null_mut()),
         tree,
         Arc::new(RecordingActions(Arc::clone(&actions))),
         None,
@@ -133,29 +133,30 @@ fn find_id(context: &Arc<Context>, key: &str) -> NodeId {
     find(tree.root(), key).unwrap_or_else(|| panic!("missing node {key}"))
 }
 
-fn provider_for(context: &Arc<Context>, key: &str) -> IRawElementProviderSimple {
+fn provider_for(context: &Arc<Context>, key: &str) -> ComPtr<IRawElementProviderSimple> {
     let id = find_id(context, key);
-    context.get_or_create_platform_node(id).unwrap().into_interface()
+    context.get_or_create_platform_node(id).unwrap().into_simple()
 }
 
-fn scroll_pattern(context: &Arc<Context>, key: &str) -> IScrollProvider {
+fn scroll_pattern(context: &Arc<Context>, key: &str) -> ComPtr<IScrollProvider> {
     // SAFETY: in-process COM provider call in unit test.
-    unsafe { provider_for(context, key).GetPatternProvider(UIA_ScrollPatternId) }
+    unsafe { test_client::get_pattern_provider(&provider_for(context, key), UIA_ScrollPatternId) }
         .unwrap_or_else(|e| panic!("{key} must expose UIA_ScrollPatternId: {e:?}"))
+        .unwrap_or_else(|| panic!("{key} must return non-null IScrollProvider"))
         .cast()
         .expect("cast to IScrollProvider")
 }
 
-fn variant_f64(val: &VARIANT) -> f64 {
+fn variant_f64(val: &ComVariant) -> f64 {
     assert_eq!(val.vt(), VT_R8);
     // SAFETY: `vt()` was verified to be `VT_R8`.
-    unsafe { val.Anonymous.Anonymous.Anonymous.dblVal }
+    unsafe { val.as_raw().Anonymous.Anonymous.Anonymous.dblVal }
 }
 
-fn variant_bool(val: &VARIANT) -> bool {
+fn variant_bool(val: &ComVariant) -> bool {
     assert_eq!(val.vt(), VT_BOOL);
     // SAFETY: `vt()` was verified to be `VT_BOOL`.
-    unsafe { val.Anonymous.Anonymous.Anonymous.boolVal.0 != 0 }
+    unsafe { val.as_raw().Anonymous.Anonymous.Anonymous.boolVal != 0 }
 }
 
 #[test]
@@ -264,61 +265,62 @@ fn scroll_view_exposes_properties_and_dispatches_scroll_and_set_scroll_percent()
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
         for key in ["btn", "fits", "ro_proxy", "ro_scrollview"] {
-            assert_eq!(
-                provider_for(&context, key).GetPatternProvider(UIA_ScrollPatternId),
-                Err(Error::empty()),
+            assert!(
+                test_client::get_pattern_provider(&provider_for(&context, key), UIA_ScrollPatternId)
+                    .unwrap()
+                    .is_none(),
                 "{key} must not expose UIA_ScrollPatternId"
             );
         }
 
         let pane_pat = scroll_pattern(&context, "pane");
-        assert_eq!(pane_pat.HorizontallyScrollable().unwrap(), BOOL::from(false));
-        assert_eq!(pane_pat.VerticallyScrollable().unwrap(), BOOL::from(true));
-        assert_eq!(pane_pat.HorizontalScrollPercent().unwrap(), UIA_ScrollPatternNoScroll);
-        assert_eq!(pane_pat.VerticalScrollPercent().unwrap(), 25.0);
-        assert_eq!(pane_pat.HorizontalViewSize().unwrap(), 100.0);
-        assert_eq!(pane_pat.VerticalViewSize().unwrap(), 20.0);
+        assert!(!test_client::horizontally_scrollable(&pane_pat).unwrap());
+        assert!(test_client::vertically_scrollable(&pane_pat).unwrap());
+        assert_eq!(test_client::horizontal_scroll_percent(&pane_pat).unwrap(), UIA_ScrollPatternNoScroll);
+        assert_eq!(test_client::vertical_scroll_percent(&pane_pat).unwrap(), 25.0);
+        assert_eq!(test_client::horizontal_view_size(&pane_pat).unwrap(), 100.0);
+        assert_eq!(test_client::vertical_view_size(&pane_pat).unwrap(), 20.0);
 
-        pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement).unwrap();
-        pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallDecrement).unwrap();
-        pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount).unwrap();
-        assert_eq!(pane_pat.Scroll(ScrollAmount_SmallIncrement, ScrollAmount_NoAmount), Err(invalid_operation()));
-        assert_eq!(pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount(99)), Err(invalid_arg()));
-        pane_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 75.0).unwrap();
-        assert_eq!(pane_pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll), Err(invalid_operation()));
-        assert_eq!(pane_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 101.0), Err(invalid_arg()));
-        assert_eq!(pane_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, f64::NAN), Err(invalid_arg()));
+        test_client::scroll(&pane_pat, ScrollAmount_NoAmount, ScrollAmount_LargeIncrement).unwrap();
+        test_client::scroll(&pane_pat, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement).unwrap();
+        test_client::scroll(&pane_pat, ScrollAmount_NoAmount, ScrollAmount_NoAmount).unwrap();
+        assert_eq!(test_client::scroll(&pane_pat, ScrollAmount_SmallIncrement, ScrollAmount_NoAmount), Err(invalid_operation()));
+        assert_eq!(test_client::scroll(&pane_pat, ScrollAmount_NoAmount, 99), Err(invalid_arg()));
+        test_client::set_scroll_percent(&pane_pat, UIA_ScrollPatternNoScroll, 75.0).unwrap();
+        assert_eq!(test_client::set_scroll_percent(&pane_pat, 50.0, UIA_ScrollPatternNoScroll), Err(invalid_operation()));
+        assert_eq!(test_client::set_scroll_percent(&pane_pat, UIA_ScrollPatternNoScroll, 101.0), Err(invalid_arg()));
+        assert_eq!(test_client::set_scroll_percent(&pane_pat, UIA_ScrollPatternNoScroll, f64::NAN), Err(invalid_arg()));
 
         let strip_pat = scroll_pattern(&context, "strip");
-        assert_eq!(strip_pat.HorizontallyScrollable().unwrap(), BOOL::from(true));
-        assert_eq!(strip_pat.VerticallyScrollable().unwrap(), BOOL::from(false));
-        assert_eq!(strip_pat.HorizontalScrollPercent().unwrap(), 50.0);
-        assert_eq!(strip_pat.VerticalScrollPercent().unwrap(), UIA_ScrollPatternNoScroll);
-        assert!((strip_pat.HorizontalViewSize().unwrap() - (300.0 / 900.0 * 100.0)).abs() < 1e-9);
-        assert_eq!(strip_pat.VerticalViewSize().unwrap(), 100.0);
-        strip_pat.Scroll(ScrollAmount_LargeIncrement, ScrollAmount_NoAmount).unwrap();
-        assert_eq!(strip_pat.Scroll(ScrollAmount_SmallIncrement, ScrollAmount_SmallIncrement), Err(invalid_operation()));
-        strip_pat.SetScrollPercent(100.0, UIA_ScrollPatternNoScroll).unwrap();
+        assert!(test_client::horizontally_scrollable(&strip_pat).unwrap());
+        assert!(!test_client::vertically_scrollable(&strip_pat).unwrap());
+        assert_eq!(test_client::horizontal_scroll_percent(&strip_pat).unwrap(), 50.0);
+        assert_eq!(test_client::vertical_scroll_percent(&strip_pat).unwrap(), UIA_ScrollPatternNoScroll);
+        assert!((test_client::horizontal_view_size(&strip_pat).unwrap() - (300.0 / 900.0 * 100.0)).abs() < 1e-9);
+        assert_eq!(test_client::vertical_view_size(&strip_pat).unwrap(), 100.0);
+        test_client::scroll(&strip_pat, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount).unwrap();
+        assert_eq!(test_client::scroll(&strip_pat, ScrollAmount_SmallIncrement, ScrollAmount_SmallIncrement), Err(invalid_operation()));
+        test_client::set_scroll_percent(&strip_pat, 100.0, UIA_ScrollPatternNoScroll).unwrap();
 
         let board_pat = scroll_pattern(&context, "board");
-        assert_eq!(board_pat.HorizontallyScrollable().unwrap(), BOOL::from(true));
-        assert_eq!(board_pat.VerticallyScrollable().unwrap(), BOOL::from(true));
-        assert_eq!(board_pat.HorizontalScrollPercent().unwrap(), 25.0);
-        assert_eq!(board_pat.VerticalScrollPercent().unwrap(), 25.0);
-        assert_eq!(board_pat.HorizontalViewSize().unwrap(), 50.0);
-        assert_eq!(board_pat.VerticalViewSize().unwrap(), 20.0);
-        board_pat.Scroll(ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement).unwrap();
-        board_pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll).unwrap();
-        board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0).unwrap();
-        board_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, UIA_ScrollPatternNoScroll).unwrap();
+        assert!(test_client::horizontally_scrollable(&board_pat).unwrap());
+        assert!(test_client::vertically_scrollable(&board_pat).unwrap());
+        assert_eq!(test_client::horizontal_scroll_percent(&board_pat).unwrap(), 25.0);
+        assert_eq!(test_client::vertical_scroll_percent(&board_pat).unwrap(), 25.0);
+        assert_eq!(test_client::horizontal_view_size(&board_pat).unwrap(), 50.0);
+        assert_eq!(test_client::vertical_view_size(&board_pat).unwrap(), 20.0);
+        test_client::scroll(&board_pat, ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement).unwrap();
+        test_client::set_scroll_percent(&board_pat, 50.0, UIA_ScrollPatternNoScroll).unwrap();
+        test_client::set_scroll_percent(&board_pat, UIA_ScrollPatternNoScroll, 50.0).unwrap();
+        test_client::set_scroll_percent(&board_pat, UIA_ScrollPatternNoScroll, UIA_ScrollPatternNoScroll).unwrap();
 
         let disabled_pat = scroll_pattern(&context, "disabled");
-        assert_eq!(disabled_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement), Err(element_not_enabled()));
-        assert_eq!(disabled_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0), Err(element_not_enabled()));
+        assert_eq!(test_client::scroll(&disabled_pat, ScrollAmount_NoAmount, ScrollAmount_LargeIncrement), Err(element_not_enabled()));
+        assert_eq!(test_client::set_scroll_percent(&disabled_pat, UIA_ScrollPatternNoScroll, 50.0), Err(element_not_enabled()));
 
         let list_pat = scroll_pattern(&context, "list");
-        assert_eq!(list_pat.VerticallyScrollable().unwrap(), BOOL::from(true));
-        assert_eq!(list_pat.VerticalViewSize().unwrap(), 25.0);
+        assert!(test_client::vertically_scrollable(&list_pat).unwrap());
+        assert_eq!(test_client::vertical_view_size(&list_pat).unwrap(), 25.0);
 
         let recorded = actions.lock().unwrap().clone();
         assert_eq!(
@@ -382,9 +384,9 @@ fn scroll_view_exposes_properties_and_dispatches_scroll_and_set_scroll_percent()
         );
 
         context.mark_disconnected();
-        assert_eq!(pane_pat.VerticalScrollPercent(), Err(element_not_available()));
-        assert_eq!(pane_pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_LargeIncrement), Err(element_not_available()));
-        assert_eq!(pane_pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0), Err(element_not_available()));
+        assert_eq!(test_client::vertical_scroll_percent(&pane_pat), Err(element_not_available()));
+        assert_eq!(test_client::scroll(&pane_pat, ScrollAmount_NoAmount, ScrollAmount_LargeIncrement), Err(element_not_available()));
+        assert_eq!(test_client::set_scroll_percent(&pane_pat, UIA_ScrollPatternNoScroll, 50.0), Err(element_not_available()));
     }
 }
 
@@ -414,9 +416,9 @@ fn set_scroll_percent_partial_handler_leaves_noscroll_axis_untouched() {
 
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        pat.SetScrollPercent(50.0, UIA_ScrollPatternNoScroll).unwrap();
-        pat.SetScrollPercent(UIA_ScrollPatternNoScroll, 50.0).unwrap();
-        pat.SetScrollPercent(25.0, 75.0).unwrap();
+        test_client::set_scroll_percent(&pat, 50.0, UIA_ScrollPatternNoScroll).unwrap();
+        test_client::set_scroll_percent(&pat, UIA_ScrollPatternNoScroll, 50.0).unwrap();
+        test_client::set_scroll_percent(&pat, 25.0, 75.0).unwrap();
     }
 
     assert_eq!(
@@ -472,9 +474,9 @@ fn two_axis_scroll_dispatches_single_atomic_batch_via_batch_handler() {
 
     // SAFETY: in-process COM provider calls in unit test.
     unsafe {
-        pat.Scroll(ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement).unwrap();
-        pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallIncrement).unwrap();
-        pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount).unwrap();
+        test_client::scroll(&pat, ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement).unwrap();
+        test_client::scroll(&pat, ScrollAmount_NoAmount, ScrollAmount_SmallIncrement).unwrap();
+        test_client::scroll(&pat, ScrollAmount_NoAmount, ScrollAmount_NoAmount).unwrap();
     }
 
     assert_eq!(
@@ -530,7 +532,7 @@ fn scroll_view_size_avoids_finite_overflow() {
     let (ctx, _) = make_context(vec![(NodeId(0), root), (NodeId(1), huge)]);
     let pat = scroll_pattern(&ctx, "huge");
     // SAFETY: in-process COM provider call in unit test.
-    assert_eq!(unsafe { pat.VerticalViewSize() }.unwrap(), 50.0);
+    assert_eq!(unsafe { test_client::vertical_view_size(&pat) }.unwrap(), 50.0);
 }
 
 #[test]
@@ -568,8 +570,7 @@ fn scroll_offset_and_bounds_updates_enqueue_uia_property_changes() {
 
     fn diff_trees(t0: &A11yTree, t1: &A11yTree) -> Vec<QueuedEvent> {
         let (ctx, _) = make_context(vec![(NodeId(0), Node::new(Role::Window))]);
-        let element: IRawElementProviderSimple = ctx
-            .get_or_create_platform_node(NodeId(1)).unwrap().into_interface();
+        let element = ctx.get_or_create_platform_node(NodeId(1)).unwrap().into_simple();
         let old_node = t0.node_by_id(NodeId(1)).unwrap();
         let new_node = t1.node_by_id(NodeId(1)).unwrap();
         let mut old_buf = Vec::new();
@@ -581,7 +582,7 @@ fn scroll_offset_and_bounds_updates_enqueue_uia_property_changes() {
         queue
     }
 
-    fn prop(queue: &[QueuedEvent], id: UIA_PROPERTY_ID) -> Option<(&VARIANT, &VARIANT)> {
+    fn prop(queue: &[QueuedEvent], id: UIA_PROPERTY_ID) -> Option<(&ComVariant, &ComVariant)> {
         queue.iter().find_map(|ev| match ev {
             QueuedEvent::PropertyChanged { property_id, old_value, new_value, .. }
                 if *property_id == id =>

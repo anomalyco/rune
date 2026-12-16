@@ -3,14 +3,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use rune_core::com::{BStr, ComPtr, ComResult, HResult, Variant as ComVariant};
 use rune_core::fx::{FxHashMap, FxHashSet};
-use windows::{
-    Win32::{
-        Foundation::*,
-        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
-        UI::Accessibility::*,
-    },
-    core::{BSTR, HRESULT, Interface, Result as WinResult, s, w},
+use windows_sys::Win32::{
+    System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+    UI::Accessibility::*,
 };
 
 use crate::long_text::long_text;
@@ -20,6 +17,7 @@ use crate::{
 };
 
 use super::adapter::init_uia;
+use super::com::IRawElementProviderSimple;
 use super::context::Context;
 use super::node::PlatformNode;
 use super::util::{QueuedEvent, StringBuffer, WideString, trim_notification_wide};
@@ -33,7 +31,7 @@ pub(crate) type UiaRaiseNotificationEventFn = unsafe extern "system" fn(
     notification_processing: NotificationProcessing,
     display_string: *mut core::ffi::c_void,
     activity_id: *mut core::ffi::c_void,
-) -> HRESULT;
+) -> HResult;
 
 pub(crate) const LIVE_NOTIFICATION_KIND: NotificationKind = NotificationKind_Other;
 
@@ -45,27 +43,21 @@ pub(crate) fn notification_processing_for_live(live: Live) -> Option<Notificatio
     }
 }
 
-pub(crate) fn notification_display_string(wide: &[u16]) -> Option<BSTR> {
+pub(crate) fn notification_display_string(wide: &[u16]) -> Option<BStr> {
     let trimmed = trim_notification_wide(wide);
     if trimmed.is_empty() {
         return None;
     }
-    Some(BSTR::from_wide(trimmed))
+    BStr::from_wide(trimmed).ok()
 }
 
-pub(crate) fn notification_activity_id(node_id: NodeId) -> BSTR {
-    BSTR::from(format!("rune.a11y.live.{:016x}", node_id.0))
+pub(crate) fn notification_activity_id(node_id: NodeId) -> BStr {
+    BStr::new(&format!("rune.a11y.live.{:016x}", node_id.0)).unwrap_or_default()
 }
 
 #[inline]
-pub(crate) fn bstr_abi(value: &BSTR) -> *mut core::ffi::c_void {
-    const _: () = assert!(
-        core::mem::size_of::<BSTR>() == core::mem::size_of::<*mut core::ffi::c_void>()
-    );
-    // SAFETY: `windows::core::BSTR` is `#[repr(transparent)]` over `*const u16` (either a
-    // `SysAllocStringLen`-allocated BSTR pointer or null when empty). Copying the raw pointer
-    // keeps ownership with `value` so `BSTR::drop` calls `SysFreeString` when it drops.
-    unsafe { core::mem::transmute_copy(value) }
+pub(crate) fn bstr_abi(value: &BStr) -> *mut core::ffi::c_void {
+    value.as_raw().cast::<core::ffi::c_void>().cast_mut()
 }
 
 pub(crate) fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificationEventFn> {
@@ -77,8 +69,11 @@ pub(crate) fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificat
         // for the process lifetime; `GetModuleHandleW` does not increment its refcount.
         // `UiaRaiseNotificationEvent` (Windows 10 1709+) matches `UiaRaiseNotificationEventFn`.
         unsafe {
-            let module = GetModuleHandleW(w!("uiautomationcore.dll")).ok()?;
-            let proc = GetProcAddress(module, s!("UiaRaiseNotificationEvent"))?;
+            let module = GetModuleHandleW(windows_sys::w!("uiautomationcore.dll"));
+            if module.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(module, windows_sys::s!("UiaRaiseNotificationEvent"))?;
             Some(core::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
                 UiaRaiseNotificationEventFn,
@@ -88,18 +83,18 @@ pub(crate) fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificat
 }
 
 pub(crate) fn raise_notification_with(
-    element: &IRawElementProviderSimple,
+    element: &ComPtr<IRawElementProviderSimple>,
     kind: NotificationKind,
     processing: NotificationProcessing,
-    display_string: &BSTR,
-    activity_id: &BSTR,
+    display_string: &BStr,
+    activity_id: &BStr,
     raise_notification: Option<UiaRaiseNotificationEventFn>,
-    raise_fallback: impl FnOnce(&IRawElementProviderSimple, UIA_EVENT_ID) -> WinResult<()>,
-) -> WinResult<()> {
+    raise_fallback: impl FnOnce(&ComPtr<IRawElementProviderSimple>, UIA_EVENT_ID) -> ComResult<()>,
+) -> ComResult<()> {
     if let Some(raise_fn) = raise_notification {
         // SAFETY: `element` is a live COM `IRawElementProviderSimple`; `display_string` and
-        // `activity_id` are owned `BSTR`s kept alive across the synchronous FFI call and freed
-        // by `BSTR::drop` (`SysFreeString`) once dropped by the caller.
+        // `activity_id` are owned `BStr`s kept alive across the synchronous FFI call and freed
+        // by `BStr::drop` (`SysFreeString`) once dropped by the caller.
         let hr = unsafe {
             raise_fn(
                 element.as_raw(),
@@ -112,7 +107,7 @@ pub(crate) fn raise_notification_with(
         if hr.is_ok() {
             return Ok(());
         }
-        if hr != E_NOTIMPL {
+        if hr != HResult::E_NOTIMPL {
             return hr.ok();
         }
     }
@@ -188,7 +183,7 @@ pub(crate) fn is_bounds_or_transform_only(
 
 pub(crate) fn focus_event(context: &Arc<Context>, node_id: NodeId) -> Option<QueuedEvent> {
     let platform_node = context.get_or_create_platform_node(node_id).ok()?;
-    let element: IRawElementProviderSimple = platform_node.into_interface();
+    let element = platform_node.into_simple();
     Some(QueuedEvent::Simple {
         element,
         event_id: UIA_AutomationFocusChangedEventId,
@@ -258,7 +253,7 @@ impl<'a> AdapterChangeHandler<'a> {
         node_id: NodeId,
         live: Live,
         name: &WideString<'_>,
-        element: Option<IRawElementProviderSimple>,
+        element: Option<ComPtr<IRawElementProviderSimple>>,
     ) {
         let Some(processing) = notification_processing_for_live(live) else {
             return;
@@ -272,7 +267,7 @@ impl<'a> AdapterChangeHandler<'a> {
                 let Ok(node) = self.context.get_or_create_platform_node(node_id) else {
                     return;
                 };
-                node.into_interface()
+                node.into_simple()
             }
         };
         self.queue.push(QueuedEvent::Notification {
@@ -300,13 +295,13 @@ impl<'a> AdapterChangeHandler<'a> {
         &self,
         tree: &A11yTree,
         id: NodeId,
-    ) -> IRawElementProviderSimple {
+    ) -> ComPtr<IRawElementProviderSimple> {
         if tree.node_by_id(id).is_some()
             && let Ok(node) = self.context.get_or_create_platform_node(id)
         {
-            return node.into_interface();
+            return node.into_simple();
         }
-        PlatformNode::new(self.context, id).into_interface()
+        PlatformNode::new(self.context, id).into_simple()
     }
 
     /// Evicts removed nodes from `Context::platform_nodes`, prepends deferred
@@ -323,7 +318,7 @@ impl<'a> AdapterChangeHandler<'a> {
             }
             if let Ok(platform_node) = self.context.get_or_create_platform_node(id) {
                 text_events.push(QueuedEvent::Simple {
-                    element: platform_node.into_interface(),
+                    element: platform_node.into_simple(),
                     event_id: UIA_Text_TextChangedEventId,
                 });
             }
@@ -382,7 +377,7 @@ impl<'a> AdapterChangeHandler<'a> {
                     .context
                     .get_or_create_platform_node(only_selected_child.id())
                 {
-                    let element: IRawElementProviderSimple = node.into_interface();
+                    let element = node.into_simple();
                     self.queue.push(QueuedEvent::Simple {
                         element: element.clone(),
                         event_id: UIA_SelectionItem_ElementSelectedEventId,
@@ -390,8 +385,8 @@ impl<'a> AdapterChangeHandler<'a> {
                     self.queue.push(QueuedEvent::PropertyChanged {
                         element,
                         property_id: UIA_SelectionItemIsSelectedPropertyId,
-                        old_value: false.into(),
-                        new_value: true.into(),
+                        old_value: ComVariant::from_bool(false),
+                        new_value: ComVariant::from_bool(true),
                     });
                 }
                 for child_id in &changes.removed_items {
@@ -399,8 +394,8 @@ impl<'a> AdapterChangeHandler<'a> {
                     self.queue.push(QueuedEvent::PropertyChanged {
                         element,
                         property_id: UIA_SelectionItemIsSelectedPropertyId,
-                        old_value: true.into(),
-                        new_value: false.into(),
+                        old_value: ComVariant::from_bool(true),
+                        new_value: ComVariant::from_bool(false),
                     });
                 }
             } else {
@@ -410,7 +405,7 @@ impl<'a> AdapterChangeHandler<'a> {
                 }) {
                     if let Ok(platform_node) = self.context.get_or_create_platform_node(container.id()) {
                         self.queue.push(QueuedEvent::Simple {
-                            element: platform_node.into_interface(),
+                            element: platform_node.into_simple(),
                             event_id: UIA_Selection_InvalidatedEventId,
                         });
                     }
@@ -419,7 +414,7 @@ impl<'a> AdapterChangeHandler<'a> {
                         container.is_some_and(|c| c.is_multiselectable());
                     for added_id in &changes.added_items {
                         if let Ok(node) = self.context.get_or_create_platform_node(*added_id) {
-                            let element: IRawElementProviderSimple = node.into_interface();
+                            let element = node.into_simple();
                             self.queue.push(QueuedEvent::Simple {
                                 element: element.clone(),
                                 event_id: if container_is_multiselectable {
@@ -431,8 +426,8 @@ impl<'a> AdapterChangeHandler<'a> {
                             self.queue.push(QueuedEvent::PropertyChanged {
                                 element,
                                 property_id: UIA_SelectionItemIsSelectedPropertyId,
-                                old_value: false.into(),
-                                new_value: true.into(),
+                                old_value: ComVariant::from_bool(false),
+                                new_value: ComVariant::from_bool(true),
                             });
                         }
                     }
@@ -445,8 +440,8 @@ impl<'a> AdapterChangeHandler<'a> {
                         self.queue.push(QueuedEvent::PropertyChanged {
                             element,
                             property_id: UIA_SelectionItemIsSelectedPropertyId,
-                            old_value: true.into(),
-                            new_value: false.into(),
+                            old_value: ComVariant::from_bool(true),
+                            new_value: ComVariant::from_bool(false),
                         });
                     }
                 }
@@ -470,9 +465,8 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         if node.is_dialog()
             && let Ok(platform_node) = self.context.get_or_create_platform_node(node.id())
         {
-            let element: IRawElementProviderSimple = platform_node.into_interface();
             self.queue.push(QueuedEvent::Simple {
-                element,
+                element: platform_node.into_simple(),
                 event_id: UIA_Window_WindowOpenedEventId,
             });
         }
@@ -499,9 +493,8 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
                 if old_node.is_dialog()
                     && let Ok(platform_node) = self.context.get_or_create_platform_node(old_node.id())
                 {
-                    let element: IRawElementProviderSimple = platform_node.into_interface();
                     self.queue.push(QueuedEvent::Simple {
-                        element,
+                        element: platform_node.into_simple(),
                         event_id: UIA_Window_WindowClosedEventId,
                     });
                 }
@@ -526,7 +519,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         let Ok(platform_node) = self.context.get_or_create_platform_node(new_node.id()) else {
             return;
         };
-        let element: IRawElementProviderSimple = platform_node.into_interface();
+        let element = platform_node.into_simple();
         let mut old_buffer = StringBuffer::acquire();
         let mut old_wrapper = NodeWrapper {
             node: old_node,
@@ -562,9 +555,8 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
             && new_node.is_dialog()
             && let Ok(platform_node) = self.context.get_or_create_platform_node(new_node.id())
         {
-            let element: IRawElementProviderSimple = platform_node.into_interface();
             self.queue.push(QueuedEvent::Simple {
-                element,
+                element: platform_node.into_simple(),
                 event_id: UIA_Window_WindowOpenedEventId,
             });
         }
@@ -593,9 +585,8 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         }
         if node.is_dialog() {
             let platform_node = PlatformNode::new(self.context, node.id());
-            let element: IRawElementProviderSimple = platform_node.into_interface();
             self.queue.push(QueuedEvent::Simple {
-                element,
+                element: platform_node.into_simple(),
                 event_id: UIA_Window_WindowClosedEventId,
             });
         }

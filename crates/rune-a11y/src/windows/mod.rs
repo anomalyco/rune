@@ -8,8 +8,10 @@
 
 mod adapter;
 mod changes;
+mod com;
 mod context;
 mod node;
+mod patterns;
 mod table_scroll;
 mod text;
 mod text_move;
@@ -18,7 +20,7 @@ mod wrapper;
 
 pub use adapter::{Adapter, QueuedEvents};
 pub use context::PartialScrollOffset;
-pub use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+pub use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 #[cfg(test)]
 mod adapter_tests;

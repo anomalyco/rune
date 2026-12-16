@@ -8,7 +8,6 @@ use std::time::Duration;
 use rune_a11y::{
     Affine, Node, NodeId, Rect, Role, TextPosition, TextSelection, TreeId, TreeInfo, TreeUpdate,
 };
-use rune_a11y::windows::{LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, OBJID_CLIENT,
 };
@@ -102,7 +101,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
         s.adapter
-            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+            .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(res.is_some());
     drop(res);
