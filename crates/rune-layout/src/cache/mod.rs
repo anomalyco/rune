@@ -1,5 +1,5 @@
-//! Compact 56-byte inline layout cache with 9-bucket direct-mapped placement (dynamic inline `m0`
-//! plus 8-slot overflow) and parent-size axis masking.
+//! Compact 56-byte inline layout cache with 16-bucket direct-mapped placement (dynamic inline `m0`
+//! plus 15-slot overflow) and parent-size axis masking.
 
 mod key;
 mod pool;
@@ -14,7 +14,7 @@ pub use pool::CacheOverflowPool;
 pub(crate) use pool::ParkedColdFinal;
 use pool::{ColdFinalOutput, CompactMeasureEntry};
 
-const CACHE_SIZE: usize = 9;
+pub(super) const CACHE_SIZE: usize = 16;
 const INLINE_MEASURES: usize = 1;
 const OVERFLOW_MEASURES: usize = CACHE_SIZE - INLINE_MEASURES;
 
@@ -22,14 +22,18 @@ const OVERFLOW_MEASURES: usize = CACHE_SIZE - INLINE_MEASURES;
 pub const NO_OVERFLOW: u32 = u32::MAX;
 
 const MEASURE_MASK_BITS: u32 = (1 << CACHE_SIZE) - 1;
-const FINAL_VALID_BIT: u32 = 1 << 9;
+const FINAL_VALID_BIT: u32 = 1 << CACHE_SIZE;
 const VALID_BITS_MASK: u32 = MEASURE_MASK_BITS | FINAL_VALID_BIT;
-const M0_BUCKET_SHIFT: u32 = 10;
+const M0_BUCKET_SHIFT: u32 = CACHE_SIZE as u32 + 1;
 const M0_BUCKET_MASK: u32 = 0xF << M0_BUCKET_SHIFT;
 const MODE_SHIFT: u32 = 23;
 const M0_DEF_SHIFT: u32 = 26;
 const FINAL_OVERFLOW_BR_EQ_SIZE_BIT: u32 = 1 << 28;
 const FINAL_DEF_SHIFT: u32 = 30;
+
+const _: () = assert!(CACHE_SIZE <= 16);
+const _: () = assert!(M0_BUCKET_SHIFT + 4 <= MODE_SHIFT);
+const _: () = assert!(OVERFLOW_MEASURES * 2 <= u32::BITS as usize);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CompactFinalEntry {
@@ -312,8 +316,8 @@ impl CompactCache {
                     let ov = &mut pool.entries[*overflow as usize];
                     let ov_idx = Self::overflow_index(bucket, self.m0_bucket());
                     let shift = ov_idx * 2;
-                    ov.kd_defs = (ov.kd_defs & !(0b11u16 << shift))
-                        | (((key.kd_def & 0b11) as u16) << shift);
+                    ov.kd_defs = (ov.kd_defs & !(0b11u32 << shift))
+                        | (((key.kd_def & 0b11) as u32) << shift);
                     ov.measures[ov_idx] = new_entry;
                 }
                 self.final_entry.meta |= 1u32 << bucket;
