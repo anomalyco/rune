@@ -379,7 +379,7 @@ rune-dbus = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
-log = "0.4"
+rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
 rune-render = { workspace = true, features = ["test-hooks"] }
 serde_json = { workspace = true }

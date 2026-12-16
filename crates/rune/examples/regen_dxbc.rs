@@ -18,8 +18,8 @@ fn main() {
     // The bytecode in the tree may match nothing now; make the pipeline from WGSL either way.
     // SAFETY: set before any other thread starts.
     unsafe { std::env::set_var("RUNE_DISABLE_DXBC", "1") };
-    log::set_logger(&Capture).expect("the only logger");
-    log::set_max_level(log::LevelFilter::Debug);
+    rune_log::set_logger(&Capture).expect("the only logger");
+    rune_log::set_max_level(rune_log::LevelFilter::Debug);
     let gpu = rune::render::Gpu::headless();
     let mut renderer = rune::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let uber_logged = HLSL.lock().unwrap().len();
@@ -591,9 +591,9 @@ static HLSL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 struct Capture;
 
 #[cfg(target_os = "windows")]
-impl log::Log for Capture {
-    fn enabled(&self, metadata: &log::Metadata) -> bool { metadata.target().starts_with("wgpu_hal") }
-    fn log(&self, record: &log::Record) {
+impl rune_log::Log for Capture {
+    fn enabled(&self, metadata: &rune_log::Metadata<'_>) -> bool { metadata.target().starts_with("wgpu_hal") }
+    fn log(&self, record: &rune_log::Record<'_>) {
         let text = record.args().to_string();
         if text.starts_with("Naga generated shader for") {
             HLSL.lock().unwrap().push(text);
