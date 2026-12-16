@@ -7,7 +7,20 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::names::{ObjectPath, Signature};
+use crate::names::{
+    MAX_DEPTH, MAX_SIGNATURE_LEN, ObjectPath, Signature, is_basic_type,
+    validate_single_complete_type,
+};
+
+pub(crate) fn validate_basic_dict_key(sig: &str) -> Result<()> {
+    let bytes = sig.as_bytes();
+    if bytes.len() != 1 || !is_basic_type(bytes[0]) {
+        return Err(Error::Protocol(format!(
+            "D-Bus dict entry key must be a basic type, got {sig:?}"
+        )));
+    }
+    Ok(())
+}
 
 /// Owned `a{sv}` dictionary of string keys to dynamic [`Value`]s.
 pub type VarDict = HashMap<String, Value>;
@@ -116,11 +129,18 @@ impl Value {
     /// Returns the single-complete-type D-Bus signature of this value's payload.
     pub fn value_signature(&self) -> Result<Signature> {
         let mut out = String::new();
-        self.write_value_signature(&mut out)?;
+        self.write_value_signature_checked(&mut out, 0)?;
         Signature::new_single(out)
     }
 
-    pub(crate) fn write_value_signature(&self, out: &mut String) -> Result<()> {
+    pub(crate) fn write_value_signature_checked(
+        &self,
+        out: &mut String,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Protocol("D-Bus value exceeds maximum nesting depth".into()));
+        }
         match self {
             Self::U8(_) => out.push('y'),
             Self::Bool(_) => out.push('b'),
@@ -135,7 +155,11 @@ impl Value {
             Self::ObjectPath(_) => out.push('o'),
             Self::Signature(_) => out.push('g'),
             Self::Bytes(_) => out.push_str("ay"),
-            Self::Array(elem_sig, _) => {
+            Self::Array(elem_sig, items) => {
+                validate_single_complete_type(elem_sig.as_str())?;
+                for item in items {
+                    item.check_matches_signature(elem_sig.as_str(), depth + 1)?;
+                }
                 out.push('a');
                 out.push_str(elem_sig.as_str());
             }
@@ -145,19 +169,53 @@ impl Value {
                 }
                 out.push('(');
                 for field in fields {
-                    field.write_value_signature(out)?;
+                    field.write_value_signature_checked(out, depth + 1)?;
+                    if out.len() > MAX_SIGNATURE_LEN {
+                        return Err(Error::Protocol(format!(
+                            "D-Bus signature exceeds {MAX_SIGNATURE_LEN} bytes"
+                        )));
+                    }
                 }
                 out.push(')');
             }
-            Self::Dict(k_sig, v_sig, _) => {
+            Self::Dict(k_sig, v_sig, entries) => {
+                validate_basic_dict_key(k_sig.as_str())?;
+                validate_single_complete_type(v_sig.as_str())?;
+                for (k, v) in entries {
+                    k.check_matches_signature(k_sig.as_str(), depth + 1)?;
+                    v.check_matches_signature(v_sig.as_str(), depth + 1)?;
+                }
                 out.push_str("a{");
                 out.push_str(k_sig.as_str());
                 out.push_str(v_sig.as_str());
                 out.push('}');
             }
-            Self::Variant(_) => out.push('v'),
+            Self::Variant(inner) => {
+                let mut inner_sig = String::new();
+                inner.write_value_signature_checked(&mut inner_sig, depth + 1)?;
+                out.push('v');
+            }
             #[cfg(unix)]
             Self::Fd(_) => out.push('h'),
+        }
+        if out.len() > MAX_SIGNATURE_LEN {
+            return Err(Error::Protocol(format!(
+                "D-Bus signature exceeds {MAX_SIGNATURE_LEN} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_matches_signature(&self, expected: &str, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Protocol("D-Bus value exceeds maximum nesting depth".into()));
+        }
+        let mut actual = String::new();
+        self.write_value_signature_checked(&mut actual, depth)?;
+        if expected != "v" && actual != expected {
+            return Err(Error::Protocol(format!(
+                "D-Bus value signature mismatch: expected {expected:?}, got {actual:?}"
+            )));
         }
         Ok(())
     }

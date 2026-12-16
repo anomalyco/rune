@@ -87,7 +87,7 @@ fn sasl_handshake_over_socketpair_does_not_overread_binary_frame() {
         });
 
         let dl = now() + Duration::from_secs(2);
-        let res = auth::authenticate(client_sock.as_fd(), 1000, dl).unwrap();
+        let res = auth::authenticate(client_sock.as_fd(), 1000, Some(dl)).unwrap();
         assert!(res.unix_fd);
         let client = Connection::from_test_stream(client_sock, None, res.unix_fd).unwrap();
         let sub = client
@@ -635,7 +635,7 @@ fn partial_write_timeout_poisons_connection() {
         )
         .unwrap();
         if let Err(Error::TimedOut) =
-            client.send_message_deadline(&msg, now() + Duration::from_millis(5), false)
+            client.send_message_deadline(&msg, now().checked_add(Duration::from_millis(5)), false)
         {
             if client.is_closed() {
                 poisoned = true;
@@ -820,4 +820,117 @@ fn message_type_method_call_ignored_on_noreply() {
     )
     .unwrap();
     assert_eq!(msg.header.msg_type, MessageType::MethodCall);
+}
+
+#[test]
+fn large_declared_frame_caps_initial_allocation_and_streams_body() {
+    let (c, mut s) = UnixStream::pair().unwrap();
+    let client = Connection::from_test_stream(c, None, false).unwrap();
+    let mut prefix = [0u8; 16];
+    prefix[0] = b'l';
+    prefix[1] = MessageType::Signal as u8;
+    prefix[3] = 1;
+    prefix[4..8].copy_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+    prefix[8..12].copy_from_slice(&1u32.to_le_bytes());
+    s.write_all(&prefix).unwrap();
+    client.pump_incoming().unwrap();
+    let cap = client.frame_buffer_capacity().expect("reader should be in FrameBody");
+    assert!(cap <= 64 * 1024, "initial frame capacity {cap} exceeded 64 KiB cap");
+    drop(s);
+    assert!(matches!(client.pump_incoming(), Err(Error::Io(_))));
+    assert!(client.is_closed());
+    assert_eq!(client.frame_buffer_capacity(), None);
+
+    let (c2, s2) = UnixStream::pair().unwrap();
+    let client2 = Connection::from_test_stream(c2, None, false).unwrap();
+    let server2 = Connection::from_test_stream(s2, None, false).unwrap();
+    let _keep_server = server2.clone();
+    let sub = client2
+        .subscribe(MatchRule::signal().interface("dev.rune.Big").member("Blob"), Duration::from_secs(1))
+        .unwrap();
+    let payload = vec![0xABu8; 96 * 1024];
+    let expected = payload.clone();
+    let sender = thread::spawn(move || {
+        server2.emit_signal(None, "/big", "dev.rune.Big", "Blob", &(payload,)).unwrap();
+    });
+    let sig = client2.wait_signal(sub, Some(Duration::from_secs(2)), None).unwrap();
+    let got: Vec<u8> = sig.decode_body().unwrap();
+    assert_eq!(got, expected);
+    sender.join().unwrap();
+}
+
+#[test]
+fn incoming_unexpected_excess_or_mismatched_fds_poison_connection_and_close_fds() {
+    let wire = Message::signal(1, None, "/p", "dev.rune.T", "Sig", &())
+        .unwrap()
+        .to_wire_bytes()
+        .unwrap();
+    for unix_fd in [false, true] {
+        let (c, s) = UnixStream::pair().unwrap();
+        let client = Connection::from_test_stream(c, None, unix_fd).unwrap();
+        let (mut fd_r, fd_w) = UnixStream::pair().unwrap();
+        fd_r.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(crate::sys::send_with_fds(s.as_fd(), &wire, &[fd_w.as_fd()]).unwrap(), wire.len());
+        drop(fd_w);
+        assert!(matches!(client.pump_incoming(), Err(Error::Protocol(_))));
+        assert!(client.is_closed());
+        assert_eq!(client.pending_fd_count(), 0);
+        assert_eq!(fd_r.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    let (c, s) = UnixStream::pair().unwrap();
+    let client = Connection::from_test_stream(c, None, true).unwrap();
+    let (mut fd_r, fd_w) = UnixStream::pair().unwrap();
+    fd_r.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut prefix = [0u8; 16];
+    prefix[0] = b'l';
+    prefix[1] = MessageType::Signal as u8;
+    prefix[3] = 1;
+    prefix[4..8].copy_from_slice(&16u32.to_le_bytes());
+    prefix[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let batch = [fd_w.as_fd(); 64];
+    assert_eq!(crate::sys::send_with_fds(s.as_fd(), &prefix, &batch).unwrap(), prefix.len());
+    client.pump_incoming().unwrap();
+    for _ in 0..3 {
+        assert_eq!(crate::sys::send_with_fds(s.as_fd(), &[0u8], &batch).unwrap(), 1);
+        client.pump_incoming().unwrap();
+    }
+    assert_eq!(client.pending_fd_count(), 256);
+    assert_eq!(crate::sys::send_with_fds(s.as_fd(), &[0u8], &[fd_w.as_fd()]).unwrap(), 1);
+    drop(fd_w);
+    assert!(matches!(client.pump_incoming(), Err(Error::Protocol(_))));
+    assert!(client.is_closed());
+    assert_eq!(client.pending_fd_count(), 0);
+    assert_eq!(fd_r.read(&mut [0u8; 1]).unwrap(), 0);
+}
+
+#[test]
+fn sasl_rejects_ancillary_fd_and_connection_guards_duration_max_timeout() {
+    let (client_sock, server_sock) = UnixStream::pair().unwrap();
+    client_sock.set_nonblocking(true).unwrap();
+    let (mut fd_r, fd_w) = UnixStream::pair().unwrap();
+    fd_r.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let reply = b"OK deadbeef\r\n";
+    assert_eq!(crate::sys::send_with_fds(server_sock.as_fd(), reply, &[fd_w.as_fd()]).unwrap(), reply.len());
+    drop(fd_w);
+    let err = auth::authenticate(client_sock.as_fd(), 1000, now().checked_add(Duration::from_secs(1)))
+        .unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "expected Protocol error, got {err:?}");
+    assert_eq!(fd_r.read(&mut [0u8; 1]).unwrap(), 0);
+
+    let (c2, s2) = UnixStream::pair().unwrap();
+    c2.set_nonblocking(true).unwrap();
+    drop(s2);
+    assert!(matches!(auth::authenticate(c2.as_fd(), 1000, None), Err(Error::Io(_))));
+
+    let (c3, _s3) = UnixStream::pair().unwrap();
+    let conn = Connection::from_test_stream(c3, None, false).unwrap();
+    let cancel = Wakeup::new().unwrap();
+    cancel.wake();
+    let sub = conn.subscribe(MatchRule::signal(), Duration::MAX).unwrap();
+    assert!(matches!(conn.wait_signal(sub, Some(Duration::MAX), Some(cancel.as_fd())), Err(Error::Cancelled)));
+    let call_err = conn
+        .call_with_options::<_, ()>(None, "/p", Some("dev.rune.T"), "M", &(), Duration::MAX, Some(cancel.as_fd()), false)
+        .unwrap_err();
+    assert!(matches!(call_err, Error::Cancelled), "expected Cancelled, got {call_err:?}");
 }

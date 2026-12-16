@@ -2,26 +2,27 @@
 //! transfer, and bounded re-entrant [`ObjectServer`] dispatch during [`Connection::call`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rune_core::time::{Instant, now};
+use rune_core::time::now;
 
 use crate::address::Address;
 use crate::auth;
 use crate::decode::DecodeBody;
-use crate::encode::{EncodeBody, EncodedBody, wipe_bytes};
+use crate::encode::{EncodeBody, EncodedBody};
 use crate::error::{Error, MethodError, Result};
 use crate::match_rule::MatchRule;
 use crate::message::{Message, MessageFlags, MessageType};
 use crate::poll::{PollSource, Wakeup, poll_until};
 use crate::server::{Interface, ObjectServer, dispatch_method_call};
-use crate::sys::{self, POLLOUT, PollEntry};
+use crate::sys;
 use crate::value::{Value, VarDict};
+
+mod io;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SUBSCRIPTION_QUEUE: usize = 1024;
@@ -39,7 +40,7 @@ pub struct SubscriptionId(u64);
 /// Explicit incremental frame reader state machine (zero over-read across message boundaries).
 enum FrameReadState {
     HeaderPrefix { buf: [u8; 16], filled: usize },
-    FrameBody { buf: Vec<u8>, filled: usize, total_len: usize },
+    FrameBody { buf: Vec<u8>, total_len: usize },
 }
 
 struct SubscriptionEntry {
@@ -145,11 +146,11 @@ impl Connection {
     }
 
     fn connect_addr(addr: &Address, timeout: Duration) -> Result<Self> {
-        let deadline = now() + timeout;
-        let stream = addr.connect(deadline)?;
+        let deadline = now().checked_add(timeout);
+        let stream = addr.connect_until(deadline)?;
         let auth_res = auth::authenticate(stream.as_fd(), sys::geteuid(), deadline)?;
         let conn = Self::from_parts(stream, None, auth_res.unix_fd)?;
-        let rem = deadline.saturating_duration_since(now());
+        let rem = deadline.map_or(timeout, |dl| dl.saturating_duration_since(now()));
         let unique: String = conn.call(
             Some(DBUS_DEST),
             DBUS_PATH,
@@ -170,6 +171,19 @@ impl Connection {
     ) -> Result<Self> {
         stream.set_nonblocking(true)?;
         Self::from_parts(stream, unique_name, unix_fd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frame_buffer_capacity(&self) -> Option<usize> {
+        match &self.inner.reader.lock().unwrap().frame {
+            FrameReadState::HeaderPrefix { .. } => None,
+            FrameReadState::FrameBody { buf, .. } => Some(buf.capacity()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_fd_count(&self) -> usize {
+        self.inner.reader.lock().unwrap().pending_fds.len()
     }
 
     fn from_parts(stream: UnixStream, unique_name: Option<String>, unix_fd: bool) -> Result<Self> {
@@ -278,7 +292,7 @@ impl Connection {
             reader.in_flight.insert(serial);
             InFlightGuard { conn: self, serial }
         };
-        let deadline = now() + timeout;
+        let deadline = now().checked_add(timeout);
         self.send_message_deadline(&msg, deadline, zeroize_buffers)?;
 
         let mut reply = loop {
@@ -310,8 +324,8 @@ impl Connection {
                 break reply;
             }
             if self.is_closed() {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
                     "D-Bus connection closed",
                 )));
             }
@@ -321,7 +335,7 @@ impl Connection {
                 PollSource::optional_read(cancel_fd),
             ];
             let active = if cancel_fd.is_some() { 3 } else { 2 };
-            let ready = poll_until(&mut sources[..active], Some(deadline))?;
+            let ready = poll_until(&mut sources[..active], deadline)?;
             if !ready {
                 return Err(Error::TimedOut);
             }
@@ -505,7 +519,7 @@ impl Connection {
         timeout: Option<Duration>,
         cancel_fd: Option<BorrowedFd<'_>>,
     ) -> Result<Message> {
-        let deadline = timeout.map(|t| now() + t);
+        let deadline = timeout.and_then(|t| now().checked_add(t));
         loop {
             if let Some(sig) = self.try_next_signal(id) {
                 return Ok(sig);
@@ -575,229 +589,10 @@ impl Connection {
     }
 
     pub(crate) fn send_message(&self, msg: &Message) -> Result<()> {
-        self.send_message_deadline(msg, now() + DEFAULT_TIMEOUT, false)
-    }
-
-    pub(crate) fn send_message_deadline(
-        &self,
-        msg: &Message,
-        deadline: Instant,
-        zeroize: bool,
-    ) -> Result<()> {
-        if self.is_closed() {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "D-Bus connection closed",
-            )));
-        }
-        if !msg.fds().is_empty() && !self.inner.unix_fd {
-            return Err(Error::Protocol("peer did not negotiate Unix FD passing".into()));
-        }
-        let mut wire = msg.to_wire_bytes()?;
-        let borrowed_fds: Vec<BorrowedFd<'_>> = msg.fds().iter().map(AsFd::as_fd).collect();
-        let _write_guard = self.inner.write_lock.lock().unwrap();
-        let mut offset = 0usize;
-        let mut fds_sent = false;
-        let res = loop {
-            if offset >= wire.len() {
-                break Ok(());
-            }
-            let fds_slice: &[BorrowedFd<'_>] = if fds_sent { &[] } else { &borrowed_fds };
-            match sys::send_with_fds(self.as_fd(), &wire[offset..], fds_slice) {
-                Ok(0) => {
-                    break Err(Error::Io(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "D-Bus socket closed on write",
-                    )));
-                }
-                Ok(n) => {
-                    offset += n;
-                    fds_sent = true;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let cur = now();
-                    if cur >= deadline {
-                        break Err(Error::TimedOut);
-                    }
-                    let ms = deadline
-                        .saturating_duration_since(cur)
-                        .as_millis()
-                        .clamp(1, i32::MAX as u128) as i32;
-                    let mut entry = [PollEntry {
-                        fd: self.as_fd().as_raw_fd(),
-                        events: POLLOUT,
-                        revents: 0,
-                    }];
-                    match sys::poll_fds(&mut entry, ms) {
-                        Ok(0) => break Err(Error::TimedOut),
-                        Ok(_) => {}
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                        Err(err) => break Err(Error::Io(err)),
-                    }
-                }
-                Err(e) => break Err(Error::Io(e)),
-            }
-        };
-        if res.is_err() && offset > 0 {
-            // A partial frame was already written to the byte stream; poison the connection so
-            // subsequent messages can never interleave onto a desynchronized stream.
-            self.close();
-        }
-        if zeroize {
-            wipe_bytes(&mut wire);
-        }
-        res
+        self.send_message_deadline(msg, now().checked_add(DEFAULT_TIMEOUT), false)
     }
 
     fn take_reply(&self, serial: u32) -> Option<Message> {
         self.inner.reader.lock().unwrap().pending_replies.remove(&serial)
-    }
-
-    fn read_and_route(&self, wait_serial: Option<u32>) -> Result<(Option<Message>, Vec<Message>)> {
-        if self.is_closed() {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "D-Bus connection closed",
-            )));
-        }
-        let mut reader = self.inner.reader.lock().unwrap();
-        let mut matched_reply = None;
-        let mut method_calls = Vec::new();
-        let mut recv_fds = Vec::new();
-        let mut wake_other_waiters = false;
-
-        loop {
-            if method_calls.len() >= MAX_METHOD_CALL_BATCH {
-                break;
-            }
-            let ReaderState { frame, pending_fds, .. } = &mut *reader;
-            let complete_raw = match frame {
-                FrameReadState::HeaderPrefix { buf, filled } => {
-                    recv_fds.clear();
-                    match sys::recv_with_fds(self.as_fd(), &mut buf[*filled..], &mut recv_fds) {
-                        Ok(0) => {
-                            self.inner.closed.store(true, Ordering::Release);
-                            self.inner.reply_wakeup.wake();
-                            return Err(Error::Io(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "D-Bus peer closed connection",
-                            )));
-                        }
-                        Ok(n) => {
-                            pending_fds.extend(recv_fds.drain(..));
-                            *filled += n;
-                            if *filled < 16 {
-                                continue;
-                            }
-                            let prefix = *buf;
-                            let (_hdr_len, total_len) = Message::parse_frame_lengths(&prefix)?;
-                            if total_len == 16 {
-                                *frame = FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 };
-                                Some(prefix.to_vec())
-                            } else {
-                                let mut full = vec![0u8; total_len];
-                                full[..16].copy_from_slice(&prefix);
-                                *frame = FrameReadState::FrameBody { buf: full, filled: 16, total_len };
-                                None
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(Error::Io(e)),
-                    }
-                }
-                FrameReadState::FrameBody { buf, filled, total_len } => {
-                    recv_fds.clear();
-                    match sys::recv_with_fds(self.as_fd(), &mut buf[*filled..*total_len], &mut recv_fds) {
-                        Ok(0) => {
-                            self.inner.closed.store(true, Ordering::Release);
-                            self.inner.reply_wakeup.wake();
-                            return Err(Error::Io(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "D-Bus peer closed connection mid-frame",
-                            )));
-                        }
-                        Ok(n) => {
-                            pending_fds.extend(recv_fds.drain(..));
-                            *filled += n;
-                            if *filled < *total_len {
-                                continue;
-                            }
-                            let raw = core::mem::take(buf);
-                            *frame = FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 };
-                            Some(raw)
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(Error::Io(e)),
-                    }
-                }
-            };
-
-            if let Some(raw) = complete_raw {
-                let (hdr, _, _) = Message::parse_header(&raw)?;
-                let need_fds = hdr.unix_fds as usize;
-                if reader.pending_fds.len() < need_fds {
-                    return Err(Error::Protocol(format!(
-                        "D-Bus header declared {need_fds} Unix FDs, only {} queued",
-                        reader.pending_fds.len()
-                    )));
-                }
-                let msg_fds: Vec<OwnedFd> = reader.pending_fds.drain(..need_fds).collect();
-                let msg = Message::from_wire(&raw, msg_fds, false)?;
-                match msg.header.msg_type {
-                    MessageType::MethodCall => method_calls.push(msg),
-                    MessageType::MethodReturn | MessageType::Error => {
-                        if let Some(rs) = msg.header.reply_serial {
-                            if wait_serial == Some(rs) && matched_reply.is_none() {
-                                matched_reply = Some(msg);
-                                break;
-                            } else if reader.in_flight.contains(&rs) {
-                                reader.pending_replies.insert(rs, msg);
-                                wake_other_waiters = true;
-                            }
-                        }
-                    }
-                    MessageType::Signal => route_signal(&mut reader.subscriptions, &raw, msg),
-                }
-            }
-        }
-        drop(reader);
-        if wake_other_waiters {
-            self.inner.reply_wakeup.wake();
-        }
-        Ok((matched_reply, method_calls))
-    }
-}
-
-fn route_signal(subs: &mut HashMap<u64, SubscriptionEntry>, raw: &[u8], msg: Message) {
-    let mut matching_ids = Vec::new();
-    for (&id, entry) in subs.iter() {
-        if entry.rule.matches(&msg) {
-            matching_ids.push(id);
-        }
-    }
-    if matching_ids.is_empty() {
-        return;
-    }
-    // Deliver original `msg` to the last subscriber; clone each attached `OwnedFd` via
-    // `try_clone()` (`F_DUPFD_CLOEXEC`) for every additional subscriber so FD-bearing signals
-    // work identically across all matching subscribers.
-    let last = matching_ids.pop().unwrap();
-    for id in matching_ids {
-        let dup_fds: io::Result<Vec<OwnedFd>> = msg.fds().iter().map(OwnedFd::try_clone).collect();
-        if let Ok(fds) = dup_fds
-            && let Ok(cloned) = Message::from_wire(raw, fds, false)
-            && let Some(entry) = subs.get_mut(&id)
-        {
-            if entry.queue.len() >= MAX_SUBSCRIPTION_QUEUE {
-                entry.queue.pop_front();
-            }
-            entry.queue.push_back(cloned);
-        }
-    }
-    if let Some(entry) = subs.get_mut(&last) {
-        if entry.queue.len() >= MAX_SUBSCRIPTION_QUEUE {
-            entry.queue.pop_front();
-        }
-        entry.queue.push_back(msg);
     }
 }

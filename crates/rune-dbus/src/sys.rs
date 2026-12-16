@@ -33,9 +33,26 @@ pub(crate) fn geteuid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Converts an optional monotonic `deadline` into a `poll(2)` timeout in milliseconds
+/// (`-1` when `None`), returning [`Error::TimedOut`] once `deadline` has elapsed.
+pub(crate) fn remaining_poll_ms(deadline: Option<Instant>) -> Result<i32> {
+    let Some(deadline) = deadline else {
+        return Ok(-1);
+    };
+    let cur = now();
+    if cur >= deadline {
+        return Err(Error::TimedOut);
+    }
+    let ms = deadline
+        .saturating_duration_since(cur)
+        .as_millis()
+        .clamp(1, i32::MAX as u128) as i32;
+    Ok(ms)
+}
+
 /// Opens a non-blocking, close-on-exec `AF_UNIX` stream socket connected to filesystem `path`,
-/// waiting up to `deadline` via `poll(POLLOUT)` + `SO_ERROR`.
-pub(crate) fn connect_unix_path(path: &str, deadline: Instant) -> Result<UnixStream> {
+/// waiting up to optional `deadline` via `poll(POLLOUT)` + `SO_ERROR`.
+pub(crate) fn connect_unix_path(path: &str, deadline: Option<Instant>) -> Result<UnixStream> {
     let bytes = path.as_bytes();
     if bytes.is_empty() || bytes.contains(&0) {
         return Err(Error::Protocol(format!("invalid unix socket path: {path:?}")));
@@ -55,9 +72,9 @@ pub(crate) fn connect_unix_path(path: &str, deadline: Instant) -> Result<UnixStr
 }
 
 /// Opens a non-blocking, close-on-exec `AF_UNIX` stream socket connected to Linux abstract `name`,
-/// waiting up to `deadline` via `poll(POLLOUT)` + `SO_ERROR`.
+/// waiting up to optional `deadline` via `poll(POLLOUT)` + `SO_ERROR`.
 #[cfg(target_os = "linux")]
-pub(crate) fn connect_unix_abstract(name: &[u8], deadline: Instant) -> Result<UnixStream> {
+pub(crate) fn connect_unix_abstract(name: &[u8], deadline: Option<Instant>) -> Result<UnixStream> {
     // SAFETY: `sockaddr_un` is a plain C struct; zero-initialization is valid.
     let mut addr: libc::sockaddr_un = unsafe { core::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -76,7 +93,7 @@ pub(crate) fn connect_unix_abstract(name: &[u8], deadline: Instant) -> Result<Un
 fn connect_sockaddr_un(
     addr: &libc::sockaddr_un,
     addr_len: libc::socklen_t,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<UnixStream> {
     // SAFETY: `socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)` allocates a fresh
     // non-blocking close-on-exec socket descriptor.
@@ -121,14 +138,7 @@ fn connect_sockaddr_un(
 
     if in_progress {
         loop {
-            let cur = now();
-            if cur >= deadline {
-                return Err(Error::TimedOut);
-            }
-            let ms = deadline
-                .saturating_duration_since(cur)
-                .as_millis()
-                .clamp(1, i32::MAX as u128) as i32;
+            let ms = remaining_poll_ms(deadline)?;
             let mut entry = [PollEntry { fd: fd.as_raw_fd(), events: POLLOUT, revents: 0 }];
             match poll_fds(&mut entry, ms) {
                 Ok(0) => return Err(Error::TimedOut),
