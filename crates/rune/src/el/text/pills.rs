@@ -165,7 +165,7 @@ impl El {
     /// # ;
     /// ```
     pub fn pill_image(mut self, image: impl Fn(&str) -> Option<crate::Pixels> + 'static) -> Self {
-        rune_render::upload::register_block_image(); if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+        rune_core::render_used::mark_block_image(); if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             inp.pill_image = Some(Rc::new(image));
             self.sync_input_pills();
             self.sync_input_rich();

@@ -113,7 +113,7 @@ pub struct PopupMenu {
 
 impl Default for PopupMenu {
     fn default() -> Self {
-        super::register_popup_menu();
+        crate::el::used::mark_popup_menu();
         Self {
             entries: Vec::new(),
             selected: None,

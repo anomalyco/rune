@@ -220,6 +220,17 @@ impl Drop for DisplayController {
     }
 }
 
+fn register_teardown() {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Presentation,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Presentation,
+        shutdown,
+    );
+}
+
 /// Per-surface Wayland `wp_presentation` handle attached to one live `wl_surface`.
 ///
 /// Must be dropped strictly before the owning `wl_surface` drops (stored in `Win::native`).
@@ -258,7 +269,11 @@ impl SurfacePresentation {
             let mut map = map.borrow_mut();
             let controller = match map.entry(display_ptr) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(DisplayController::new(display.display.as_ptr().cast())?),
+                Entry::Vacant(entry) => {
+                    let controller = DisplayController::new(display.display.as_ptr().cast())?;
+                    register_teardown();
+                    entry.insert(controller)
+                }
             };
             if controller.is_dead() || controller.state.clock_id.is_none() {
                 return None;

@@ -12,12 +12,12 @@ use super::UNMOUNTED;
 pub(crate) struct FxU64(u64);
 
 impl Hasher for FxU64 {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn finish(&self) -> u64 {
         self.0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn write(&mut self, bytes: &[u8]) {
         let mut h = self.0;
         for &b in bytes {
@@ -26,12 +26,12 @@ impl Hasher for FxU64 {
         self.0 = h;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn write_usize(&mut self, i: usize) {
         self.write_u64(i as u64);
     }

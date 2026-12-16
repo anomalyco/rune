@@ -15,7 +15,7 @@ pub enum AbsoluteAxis {
 }
 
 impl AbsoluteAxis {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn other_axis(self) -> Self {
         match self {
             Self::Horizontal => Self::Vertical,
@@ -25,7 +25,7 @@ impl AbsoluteAxis {
 }
 
 impl From<AbsoluteAxis> for RequestedAxis {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(axis: AbsoluteAxis) -> Self {
         match axis {
             AbsoluteAxis::Horizontal => Self::Horizontal,
@@ -42,7 +42,7 @@ pub enum AbstractAxis {
 }
 
 impl AbstractAxis {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn other(self) -> Self {
         match self {
             Self::Inline => Self::Block,
@@ -50,7 +50,7 @@ impl AbstractAxis {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn to_abs(self) -> AbsoluteAxis {
         match self {
             Self::Inline => AbsoluteAxis::Horizontal,
@@ -75,22 +75,22 @@ impl<T> Point<Option<T>> {
 }
 
 impl<T> Point<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new(x: T, y: T) -> Self {
         Self { x, y }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn map<R, F: FnMut(T) -> R>(self, mut f: F) -> Point<R> {
         Point { x: f(self.x), y: f(self.y) }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn transpose(self) -> Point<T> {
         Point { x: self.y, y: self.x }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn get(self, axis: AbstractAxis) -> T {
         match axis {
             AbstractAxis::Inline => self.x,
@@ -98,7 +98,7 @@ impl<T> Point<T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn get_abs(self, axis: AbsoluteAxis) -> T {
         match axis {
             AbsoluteAxis::Horizontal => self.x,
@@ -109,7 +109,7 @@ impl<T> Point<T> {
 
 impl<T: Add<Output = T>> Add for Point<T> {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn add(self, rhs: Self) -> Self {
         Self { x: self.x + rhs.x, y: self.y + rhs.y }
     }
@@ -117,7 +117,7 @@ impl<T: Add<Output = T>> Add for Point<T> {
 
 impl<T: Sub<Output = T>> Sub for Point<T> {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn sub(self, rhs: Self) -> Self {
         Self { x: self.x - rhs.x, y: self.y - rhs.y }
     }
@@ -150,24 +150,24 @@ impl Size<AvailableSpace> {
 }
 
 impl<T> From<Point<T>> for Size<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(p: Point<T>) -> Self {
         Self { width: p.x, height: p.y }
     }
 }
 
 impl<T> Size<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new(width: T, height: T) -> Self {
         Self { width, height }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn map<R, F: FnMut(T) -> R>(self, mut f: F) -> Size<R> {
         Size { width: f(self.width), height: f(self.height) }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn zip_map<B, R, F: FnMut(T, B) -> R>(self, other: Size<B>, mut f: F) -> Size<R> {
         Size {
             width: f(self.width, other.width),
@@ -175,7 +175,7 @@ impl<T> Size<T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn get(self, axis: AbstractAxis) -> T {
         match axis {
             AbstractAxis::Inline => self.width,
@@ -183,7 +183,7 @@ impl<T> Size<T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn get_abs(self, axis: AbsoluteAxis) -> T {
         match axis {
             AbsoluteAxis::Horizontal => self.width,
@@ -191,7 +191,7 @@ impl<T> Size<T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set(&mut self, axis: AbstractAxis, value: T) {
         match axis {
             AbstractAxis::Inline => self.width = value,
@@ -199,7 +199,7 @@ impl<T> Size<T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn set_abs(&mut self, axis: AbsoluteAxis, value: T) {
         match axis {
             AbsoluteAxis::Horizontal => self.width = value,
@@ -207,7 +207,7 @@ impl<T> Size<T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn from_cross(dir: FlexDirection, value: T) -> Self
     where
         T: Default,
@@ -219,7 +219,7 @@ impl<T> Size<T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn from_axes(axis: AbstractAxis, primary: T, other: T) -> Self {
         match axis {
             AbstractAxis::Inline => Self { width: primary, height: other },
@@ -229,7 +229,7 @@ impl<T> Size<T> {
 }
 
 impl<T> Size<Option<T>> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn or(self, other: Self) -> Self {
         Self {
             width: self.width.or(other.width),
@@ -237,7 +237,7 @@ impl<T> Size<Option<T>> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn unwrap_or(self, other: Size<T>) -> Size<T> {
         Size {
             width: self.width.unwrap_or(other.width),
@@ -247,7 +247,7 @@ impl<T> Size<Option<T>> {
 }
 
 impl Size<Option<f32>> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn maybe_apply_aspect_ratio(self, aspect_ratio: Option<f32>) -> Self {
         let Some(ratio) = aspect_ratio else { return self };
         match (self.width, self.height) {
@@ -260,7 +260,7 @@ impl Size<Option<f32>> {
 
 impl<T: Add<Output = T>> Add for Size<T> {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn add(self, rhs: Self) -> Self {
         Self { width: self.width + rhs.width, height: self.height + rhs.height }
     }
@@ -268,7 +268,7 @@ impl<T: Add<Output = T>> Add for Size<T> {
 
 impl<T: Sub<Output = T>> Sub for Size<T> {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn sub(self, rhs: Self) -> Self {
         Self { width: self.width - rhs.width, height: self.height - rhs.height }
     }
@@ -276,7 +276,7 @@ impl<T: Sub<Output = T>> Sub for Size<T> {
 
 impl<T: Copy + Mul<Output = T>> Mul<T> for Size<T> {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn mul(self, rhs: T) -> Self {
         Self { width: self.width * rhs, height: self.height * rhs }
     }
@@ -284,7 +284,7 @@ impl<T: Copy + Mul<Output = T>> Mul<T> for Size<T> {
 
 impl<T: Copy + Div<Output = T>> Div<T> for Size<T> {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn div(self, rhs: T) -> Self {
         Self { width: self.width / rhs, height: self.height / rhs }
     }
@@ -307,19 +307,19 @@ impl Line<f32> {
 }
 
 impl<T> Line<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new(start: T, end: T) -> Self {
         Self { start, end }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn map<R, F: FnMut(T) -> R>(self, mut f: F) -> Line<R> {
         Line { start: f(self.start), end: f(self.end) }
     }
 }
 
 impl<T: Add<Output = T>> Line<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn sum(self) -> T {
         self.start + self.end
     }
@@ -337,7 +337,7 @@ pub struct Rect<T> {
 impl Rect<f32> {
     pub const ZERO: Self = Self { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 };
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
@@ -353,7 +353,7 @@ impl<T> Rect<Option<T>> {
 }
 
 impl<T> Rect<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn map<R, F: FnMut(T) -> R>(self, mut f: F) -> Rect<R> {
         Rect {
             left: f(self.left),
@@ -363,17 +363,17 @@ impl<T> Rect<T> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn horizontal_components(self) -> Line<T> {
         Line { start: self.left, end: self.right }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn vertical_components(self) -> Line<T> {
         Line { start: self.top, end: self.bottom }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn grid_axis_sum(self, axis: AbstractAxis) -> T
     where
         T: Add<Output = T>,
@@ -386,17 +386,17 @@ impl<T> Rect<T> {
 }
 
 impl<T: Copy + Add<Output = T>> Rect<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn horizontal_axis_sum(&self) -> T {
         self.left + self.right
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn vertical_axis_sum(&self) -> T {
         self.top + self.bottom
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn sum_axes(&self) -> Size<T> {
         Size {
             width: self.left + self.right,
@@ -407,7 +407,7 @@ impl<T: Copy + Add<Output = T>> Rect<T> {
 
 impl<T: Add<Output = T>> Add for Rect<T> {
     type Output = Self;
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn add(self, rhs: Self) -> Self {
         Self {
             left: self.left + rhs.left,
@@ -427,17 +427,17 @@ pub enum AvailableSpace {
 }
 
 impl AvailableSpace {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_definite(self) -> bool {
         matches!(self, Self::Definite(_))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_rough(self) -> bool {
         !self.is_definite()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn into_option(self) -> Option<f32> {
         match self {
             Self::Definite(v) => Some(v),
@@ -445,7 +445,7 @@ impl AvailableSpace {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn unwrap_or(self, default: f32) -> f32 {
         match self {
             Self::Definite(v) => v,
@@ -453,7 +453,7 @@ impl AvailableSpace {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn map_definite_value(self, f: impl FnOnce(f32) -> f32) -> Self {
         match self {
             Self::Definite(v) => Self::Definite(f(v)),
@@ -461,7 +461,7 @@ impl AvailableSpace {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn maybe_set(self, value: Option<f32>) -> Self {
         match value {
             Some(v) => Self::Definite(v),
@@ -469,7 +469,7 @@ impl AvailableSpace {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn compute_free_space(self, used: f32) -> f32 {
         match self {
             Self::MaxContent => f32::INFINITY,
@@ -480,14 +480,14 @@ impl AvailableSpace {
 }
 
 impl From<f32> for AvailableSpace {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(v: f32) -> Self {
         Self::Definite(v)
     }
 }
 
 impl From<Option<f32>> for AvailableSpace {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(v: Option<f32>) -> Self {
         match v {
             Some(v) => Self::Definite(v),

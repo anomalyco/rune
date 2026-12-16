@@ -6,12 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod shared;
 pub(crate) use shared::Shared;
 
-/// Compare a Tx call on the UI thread with a handle request published under the queue lock.
-/// The counter carries no request data; only its modification order is shared.
-pub(crate) fn window_request_order() -> NonZeroU64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed)).expect("window request order exhausted")
-}
+pub(crate) use rune_core::rest_hooks::window_request_order;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WindowRequest {

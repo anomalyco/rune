@@ -14,7 +14,7 @@ use crate::text::{IconSource, Link, Span};
 use crate::tok::TextStyle;
 
 mod a11y;
-mod anchor;
+pub(crate) mod anchor;
 mod backdrop;
 pub use backdrop::BackdropBlur;
 mod child_exit;
@@ -126,6 +126,8 @@ pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
+#[doc(hidden)]
+pub use rare::{AsHostedNativeView, HostedNativeView};
 pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, RowBottom, VirtualFlat};
 pub use rune_motion::Cycle;
 pub use scroll::{DragAutoScroll, KeyboardDismissMode, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec, VisibleRows};
@@ -138,7 +140,9 @@ pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, 
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
-pub(crate) use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
+#[doc(hidden)]
+pub use tx::{SharedWindowOpen, SharedWindowRequest};
+pub(crate) use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
 pub use tx::{InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
@@ -558,9 +562,9 @@ pub fn canvas_vector_fit(scene: std::sync::Arc<crate::VectorScene>, time_secs: f
 }
 
 macro_rules! live_binding_setters {
-    (@reg) => {};
-    (@reg layer) => { rune_render::layers::register_layer_effects(); };
-    (@reg layer_warm) => { rune_render::layers::register_layer_effects(); rune_render::effect_warm::register_effect_warm(); };
+    (@reg) => {}; (@reg layer) => { rune_core::render_used::mark_layer_effects(); };
+    (@reg layer_warm) => { rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); };
+    (@reg layer_warm_vector) => { rune_core::render_used::mark_layer_effects(); rune_core::render_used::mark_effect_warm(); crate::el::used::mark_vector(); };
     ($($(#[$meta:meta])* $name:ident ($ty:ty => $prop:ident $(, $hook:ident)?);)*) => {$(
         $(#[$meta])*
         pub fn $name(mut self, value: impl Into<crate::live::Binding<$ty>>) -> Self {
@@ -630,7 +634,7 @@ impl El {
         /// let needle = el().size(4.0, 48.0).fill(Color::WHITE).origin(0.5, 1.0).live_rotation(&angle);
         /// angle.set(std::f32::consts::FRAC_PI_4);
         /// ```
-        live_rotation(f32 => Rotation, layer_warm);
+        live_rotation(f32 => Rotation, layer_warm_vector);
         /// Bind perspective rotation about the vertical axis (`rotateY`) in radians about the
         /// element's [`origin`](Self::origin) (default centre `(0.5, 0.5)`), without rebuilding or
         /// laying out the view.

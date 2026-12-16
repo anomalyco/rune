@@ -506,34 +506,33 @@ impl<S: 'static> SharedWindowSpec<S> {
 
 type SharedWindowPayload = (Box<dyn std::any::Any>, WindowHandle);
 
-impl crate::el::SharedWindowRequest {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new<S: 'static>(spec: SharedWindowSpec<S>, handle: WindowHandle) -> Self {
-        let payload: SharedWindowPayload = (Box::new(spec), handle);
-        Self::from_any(Box::new(payload))
-    }
-
-    pub(crate) fn take(&self) -> Option<(Box<dyn std::any::Any>, WindowHandle)> {
-        self.take_any()?.downcast::<SharedWindowPayload>().ok().map(|payload| *payload)
-    }
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_shared_window_request<S: 'static>(
+    spec: SharedWindowSpec<S>,
+    handle: WindowHandle,
+) -> crate::el::SharedWindowRequest {
+    let payload: SharedWindowPayload = (Box::new(spec), handle);
+    crate::el::SharedWindowRequest::from_any(Box::new(payload))
 }
 
-impl Tx {
-    /// Opens a secondary native window sharing this window's app state `S`, with its own
-    /// view function, retained tree, focus, clocks, and accessibility tree.
-    ///
-    /// The window starts at the end of the turn. Mutating `S` in either window automatically
-    /// marks the other dirty and wakes it for the next frame. Closing the secondary window drops
-    /// only that window without dropping `S` or closing the primary window, so the same key can
-    /// be opened again later. Its key must differ from every currently open window's key.
-    ///
-    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
-    pub fn open_shared_window<S: 'static>(&mut self, spec: SharedWindowSpec<S>) -> WindowHandle {
-        let handle = WindowHandle::new(&spec.key);
+pub(crate) fn take_shared_window_request(
+    req: &crate::el::SharedWindowRequest,
+) -> Option<(Box<dyn std::any::Any>, WindowHandle)> {
+    req.take_any()?.downcast::<SharedWindowPayload>().ok().map(|payload| *payload)
+}
+
+impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
+    type Handle = WindowHandle;
+
+    fn into_shared_window_open(self) -> (WindowHandle, Option<crate::el::SharedWindowRequest>) {
+        let handle = WindowHandle::new(&self.key);
         #[cfg(not(target_arch = "wasm32"))]
-        self.cold_mut().shared_windows.push(crate::el::SharedWindowRequest::new(spec, handle.clone()));
+        let request = Some(new_shared_window_request(self, handle.clone()));
         #[cfg(target_arch = "wasm32")]
-        let _ = spec;
-        handle
+        let request = {
+            let _ = self;
+            None
+        };
+        (handle, request)
     }
 }

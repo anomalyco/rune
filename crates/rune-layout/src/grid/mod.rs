@@ -365,7 +365,7 @@ pub(crate) fn step_grid(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn resolve_outer_axis(
     known: Option<f32>,
     track_sum: f32,

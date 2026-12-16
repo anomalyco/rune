@@ -279,7 +279,7 @@ impl NativeView {
     }
 
     #[inline]
-    fn with_placement(&self, placement: NativeViewPlacement) -> Self {
+    pub(crate) fn with_placement(&self, placement: NativeViewPlacement) -> Self {
         Self {
             inner: Rc::clone(&self.inner),
             placement,
@@ -518,85 +518,20 @@ impl HasDisplayHandle for NativeView {
     }
 }
 
-impl crate::El {
-    /// Hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS, `HWND` on Windows,
-    /// X11/Wayland child on Linux, DOM `<div>` on web) at this element's laid-out box using a
-    /// cloneable [`NativeView`] slot.
-    ///
-    /// The slot's container is positioned, clipped to enclosing rectangular clips and the window,
-    /// rounded to this element's corner radius, faded to its effective opacity, stacked above
-    /// Rune's GPU content in paint order, hidden while unmounted or behind an active
-    /// [`El::modal`](Self::modal), and made non-hit-testable inside [`El::inert`](Self::inert).
-    ///
-    /// On Windows, direct child `HWND`s auto-resize to fill the container: same-process children
-    /// resize synchronously, while cross-process `SetParent` children pass `SWP_ASYNCWINDOWPOS` so
-    /// resizes post asynchronously when the foreign thread runs on an unattached input queue
-    /// (Win32 input-queue attachment—explicit `AttachThreadInput` or implicit cross-process
-    /// parent/child input attachment—can still synchronize the two threads).
-    ///
-    /// Occupied hosts participate in Rune's Tab order: entering via `Tab`, `Shift+Tab`, or
-    /// programmatic focus hands platform first responder to the hosted subview tree after the
-    /// frame (first key view forward, last key view backward on macOS; `becomeFirstResponder`
-    /// on iOS), leaving restores first responder to Rune's view, and tabbing past the hosted
-    /// view's first/last key view advances back into Rune's Tab order.
-    ///
-    /// On unsupported targets (such as Android) and in headless runs, the element lays out
-    /// normally, draws its own fill and border, and reports its placement through
-    /// [`Runtime::native_views`](crate::Runtime::native_views).
-    ///
-    /// ```
-    /// use rune::{NativeView, el};
-    ///
-    /// let slot = NativeView::new();
-    /// let _host = el().size(320.0, 200.0).radius(8.0).native_view(&slot);
-    /// ```
-    pub fn native_view(mut self, view: &NativeView) -> Self {
+impl crate::el::AsHostedNativeView for NativeView {
+    #[inline]
+    fn to_hosted_native_view(&self, under: bool) -> crate::el::HostedNativeView {
         register_native_view();
-        rune_render::layers::register_layer_effects();
-        self.cold_mut().native_view = Some(view.with_placement(NativeViewPlacement::Above));
-        self
-    }
-
-    /// Hosts an app-owned platform view beneath Rune's canvas so Rune's UI, borders, overlays,
-    /// and glass draw over it on targets where [`NativeView::under_supported`] is `true` (macOS
-    /// and Windows).
-    ///
-    /// Punches a transparent hole through Rune's canvas at this element's paint position (after
-    /// ancestor backgrounds and outer shadows, before borders, outlines, and children). While
-    /// inside an isolated layer (rotated, cached, or group-isolated), the under-host hides rather
-    /// than flipping above. Behind an active [`El::modal`](Self::modal), the under-host stays
-    /// visible with hit-testing and assistive focus disabled so the modal renders over it.
-    ///
-    /// On Windows, Rune hosts a DirectComposition visual beneath its swap chain and exposes its
-    /// container via `NativeView::dcomp_visual`, `NativeView::dcomp_device`, and
-    /// `NativeView::dcomp_generation` (suitable for WebView2 visual hosting and custom DXGI
-    /// visuals). If a classic Win32 child `HWND` is attached via `HasWindowHandle`, Rune
-    /// automatically degrades to [`NativeViewPlacement::Above`] so child `HWND`s never show a
-    /// punched black hole.
-    ///
-    /// On targets where [`NativeView::under_supported`] is `false`, records
-    /// [`NativeViewPlacement::Above`] gracefully.
-    pub fn native_view_under(mut self, view: &NativeView) -> Self {
-        register_native_view();
-        rune_render::layers::register_layer_effects();
-        let placement = if NativeView::under_supported() {
+        let placement = if under && NativeView::under_supported() {
             NativeViewPlacement::Under
         } else {
             NativeViewPlacement::Above
         };
-        self.cold_mut().native_view = Some(view.with_placement(placement));
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_view_with_placement(
-        mut self,
-        view: &NativeView,
-        placement: NativeViewPlacement,
-    ) -> Self {
-        register_native_view();
-        self.cold_mut().native_view = Some(view.with_placement(placement));
-        self
+        crate::el::HostedNativeView::new(
+            self.with_placement(placement),
+            self.inner.id.get(),
+            matches!(placement, NativeViewPlacement::Under),
+        )
     }
 }
 

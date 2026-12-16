@@ -1,0 +1,1 @@
+- Linearize `Analyzer::apply_no_wrap_ranges` and reuse `dict_scratch`/`no_wrap_scratch` buffers, project global `no_wrap_ranges` by `win_byte_range.start` in `Analyzer::analyze_window`, and merge Southeast Asian dictionary line breaks via a monotonic two-pointer scan (`rune-text`).

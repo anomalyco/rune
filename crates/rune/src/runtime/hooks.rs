@@ -101,7 +101,7 @@ pub(crate) use shell::{
 };
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use shell::user_presence_registered;
-pub(crate) use shell::{register_share, register_user_presence, share_registered};
+pub(crate) use shell::share_registered;
 #[cfg(test)]
 pub(in crate::runtime) use virtuals::virtuals;
 pub(in crate::runtime) use virtuals::virtual_frame_begins;
@@ -150,6 +150,18 @@ pub(in crate::runtime) struct VectorHooks {
         [f32; 4],
         Option<&mut crate::text::outline::OutlineStore>,
     ) -> paint::shape::ShapeEmitFlags,
+    pub(in crate::runtime) push_rotated_box: fn(
+        &mut Vec<Instance>,
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        f32,
+        f32,
+        (f32, [f32; 2]),
+        [f32; 4],
+        [f32; 4],
+    ),
     pub(in crate::runtime) emit_shape_instances: fn(
         &mut Vec<Instance>,
         &crate::Shape,
@@ -182,6 +194,7 @@ static VECTOR_HOOK: HookSlot<VectorHooks> = HookSlot::new();
 fn register_vector_cold() {
     VECTOR_HOOK.register(VectorHooks {
         push_shape: paint::shape::push_shape,
+        push_rotated_box: paint::shape::push_rotated_box,
         emit_shape_instances: paint::content::shape_patch::emit_shape_instances,
         begin_stroke_frame: paint::shape::begin_stroke_frame,
         end_stroke_frame: paint::shape::end_stroke_frame,
@@ -247,6 +260,29 @@ pub(in crate::runtime) fn push_shape(
         fade,
         outlines,
     )
+}
+
+/// Emits directly rotated plain-box geometry through [`VectorHooks`] once the vector subsystem is
+/// active.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn push_rotated_box(
+    out: &mut Vec<Instance>,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    fill: [f32; 4],
+    border: [f32; 4],
+    bw: f32,
+    opacity: f32,
+    direct_turn: (f32, [f32; 2]),
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
+    let Some(h) = vector() else {
+        debug_assert!(false, "push_rotated_box dispatched without vector hook registered");
+        return;
+    };
+    (h.push_rotated_box)(out, rect, radii, fill, border, bw, opacity, direct_turn, clip, fade);
 }
 
 #[inline]
@@ -399,7 +435,7 @@ impl RuntimeCore {
 pub(crate) struct VideoHooks {
     pub(in crate::runtime) paint_surface: fn(
         paint::content::video::SurfacePaintCtx<'_>,
-        &crate::NativeSurface,
+        &rune_core::hosted_surface::HostedSurface,
         paint::content::video::SurfaceLeafArgs,
         crate::video::Clock,
         &mut u64,
@@ -412,7 +448,7 @@ pub(crate) struct VideoHooks {
         crate::video::Clock,
         &mut u64,
     ),
-    pub(in crate::runtime) fold_unpulled: fn(u64, &crate::NativeSurface) -> u64,
+    pub(in crate::runtime) fold_unpulled: fn(u64, &rune_core::hosted_surface::HostedSurface) -> u64,
     pub(in crate::runtime) has_pull_video: fn(&[crate::native_surface::SurfaceDraw]) -> bool,
     pub(in crate::runtime) inspect_videos:
         fn(&[types::Node]) -> HashMap<String, crate::video::Snapshot>,
@@ -517,7 +553,7 @@ pub(crate) fn enable_video_playback() {
 #[inline]
 pub(in crate::runtime) fn paint_surface_leaf(
     ctx: paint::content::video::SurfacePaintCtx<'_>,
-    surface: &crate::NativeSurface,
+    surface: &rune_core::hosted_surface::HostedSurface,
     args: paint::content::video::SurfaceLeafArgs,
     video_clock: crate::video::Clock,
     video_signature: &mut u64,
@@ -556,7 +592,7 @@ pub(in crate::runtime) fn snapshot_surface_leaf(
 #[inline]
 pub(in crate::runtime) fn fold_unpulled_video(
     signature: u64,
-    surface: &crate::NativeSurface,
+    surface: &rune_core::hosted_surface::HostedSurface,
 ) -> u64 {
     let Some(h) = video() else {
         debug_assert!(

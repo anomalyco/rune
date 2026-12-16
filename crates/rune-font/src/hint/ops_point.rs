@@ -394,6 +394,7 @@ impl Vm<'_> {
         let disp = self.point_displacement(op)?;
         let count = self.graphics.loop_counter;
         self.graphics.loop_counter = 1;
+        self.charge_items(count as usize)?;
         for _ in 0..count {
             let p = self.pop_usize()?;
             self.move_zp2_point(p, disp.dx, disp.dy, true)?;
@@ -418,6 +419,7 @@ impl Vm<'_> {
         } else {
             self.zone(zp2).contour(contour_ix)? as usize + 1
         };
+        self.charge_items(end.saturating_sub(start))?;
         for i in start..end {
             if disp.zone != zp2 || disp.point_ix != i {
                 self.move_zp2_point(i, disp.dx, disp.dy, true)?;
@@ -437,6 +439,7 @@ impl Vm<'_> {
         } else {
             0
         };
+        self.charge_items(end)?;
         for i in 0..end {
             if disp.zone != zp2 || disp.point_ix != i {
                 self.move_zp2_point(i, disp.dx, disp.dy, false)?;
@@ -454,6 +457,7 @@ impl Vm<'_> {
         let dy = F26Dot6(mul14(amount, self.graphics.freedom_vector.y));
         let count = self.graphics.loop_counter;
         self.graphics.loop_counter = 1;
+        self.charge_items(count as usize)?;
         let back_compat = self.graphics.backward_compatibility;
         let did_iup = self.graphics.did_iup_x && self.graphics.did_iup_y;
         let is_comp_y = self.graphics.is_composite && self.graphics.freedom_vector.y != 0;
@@ -503,6 +507,7 @@ impl Vm<'_> {
     pub(crate) fn op_alignrp(&mut self) -> Result<(), HintError> {
         let count = self.graphics.loop_counter;
         self.graphics.loop_counter = 1;
+        self.charge_items(count as usize)?;
         let zp0 = self.graphics.zp0;
         let zp1 = self.graphics.zp1;
         let rp0 = self.graphics.rp0;

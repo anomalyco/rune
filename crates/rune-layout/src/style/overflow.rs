@@ -40,12 +40,12 @@ pub(super) struct ColdOverflowSizes {
 }
 
 impl ColdOverflowSizes {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn is_empty(&self) -> bool {
         self.present == 0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn padding(&self) -> Rect<LengthPercentage> {
         Rect {
             left: unpack_lp(self.pad[0], (self.pad_pct & 1) != 0),
@@ -55,7 +55,7 @@ impl ColdOverflowSizes {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn gap(&self) -> Size<LengthPercentage> {
         Size {
             width: unpack_lp(self.gap[0], (self.gap_pct & 1) != 0),
@@ -65,7 +65,7 @@ impl ColdOverflowSizes {
 
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn pack_rect_lpa(r: &Rect<LengthPercentageAuto>) -> Option<([u32; 4], u8)> {
     let sides = [r.left.into_raw(), r.right.into_raw(), r.top.into_raw(), r.bottom.into_raw()];
     let mut vals = [0u32; 4];
@@ -83,7 +83,7 @@ pub(super) fn pack_rect_lpa(r: &Rect<LengthPercentageAuto>) -> Option<([u32; 4],
     Some((vals, tags))
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn pack_rect_lp(r: &Rect<LengthPercentage>) -> ([u32; 4], u8) {
     let sides = [r.left.into_raw(), r.right.into_raw(), r.top.into_raw(), r.bottom.into_raw()];
     let mut vals = [0u32; 4];
@@ -97,7 +97,7 @@ pub(super) fn pack_rect_lp(r: &Rect<LengthPercentage>) -> ([u32; 4], u8) {
     (vals, tags)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn encode_pos_3bit(p: Position) -> u32 {
     match p {
         Position::Static => 0,
@@ -108,7 +108,7 @@ pub(super) const fn encode_pos_3bit(p: Position) -> u32 {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn decode_pos_3bit(bits: u32) -> Position {
     match bits & 0b111 {
         0 => Position::Static,
@@ -119,12 +119,12 @@ pub(super) const fn decode_pos_3bit(bits: u32) -> Position {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn encode_flow(f: GridAutoFlow) -> u32 {
     f as u32
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn decode_flow(bits: u32) -> GridAutoFlow {
     match bits & 0b11 {
         0 => GridAutoFlow::Row,

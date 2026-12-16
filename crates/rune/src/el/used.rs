@@ -21,7 +21,7 @@ pub(crate) static USED_ICON: AtomicBool = AtomicBool::new(false);
 pub(crate) static USED_SELECTION: AtomicBool = AtomicBool::new(false);
 /// Set by `ElementShader::new`, `El::shader`, and `Tx::prewarm_shader*`.
 pub(crate) static USED_SHADER: AtomicBool = AtomicBool::new(false);
-/// Set by `ShapeBuilder`, `El::shape`, and `GridRow::shape`.
+/// Set by `ShapeBuilder`, `El::shape`, `GridRow::shape`, and rotation/sequence `El` builders.
 pub(crate) static USED_VECTOR: AtomicBool = AtomicBool::new(false);
 /// Set by `El::native_surface` (and `El::video`).
 #[cfg(feature = "media")]
@@ -38,6 +38,21 @@ pub(crate) static USED_TIFF_TO_PNG: AtomicBool = AtomicBool::new(false);
 /// Set by `Tx::snapshot_static_html` and `Tx::snapshot_static_html_erased`.
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 pub(crate) static USED_STATIC_HTML_SNAPSHOT: AtomicBool = AtomicBool::new(false);
+/// Set by file-dialog, photo-picker, and `FileDialogs` builders.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) static USED_FILE_DIALOG: AtomicBool = AtomicBool::new(false);
+/// Set by `PopupMenu` and `Tx::popup_menu*` / `Tx::resolve_popup_menu` builders.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) static USED_POPUP_MENU: AtomicBool = AtomicBool::new(false);
+/// Set by `Share` and `Tx::share` builders.
+pub(crate) static USED_SHARE: AtomicBool = AtomicBool::new(false);
+/// Set by `UserPresenceOptions` and `Tx::request_user_presence` builders.
+pub(crate) static USED_USER_PRESENCE: AtomicBool = AtomicBool::new(false);
+/// Set by `El::native_view`, `El::native_view_under`, and `NativeView` hosting builders.
+pub(crate) static USED_NATIVE_VIEW: AtomicBool = AtomicBool::new(false);
+/// Set by `DragPayload::new` (and `DragPayload::tagged`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) static USED_APP_DRAG: AtomicBool = AtomicBool::new(false);
 
 /// Marks the text-editing subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
 /// registration (matching `register_edit_cold`).
@@ -46,7 +61,7 @@ pub(crate) fn mark_edit() {
     #[cfg(feature = "text-edit")]
     {
         USED_EDIT.store(true, Ordering::Relaxed);
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
     }
 }
 
@@ -67,16 +82,15 @@ pub(crate) fn mark_icon() {
 #[inline(always)]
 pub(crate) fn mark_selection() {
     USED_SELECTION.store(true, Ordering::Relaxed);
-    rune_render::layers::register_layer_effects();
+    rune_core::render_used::mark_layer_effects();
 }
 
-/// Marks the custom element-shader subsystem used and preserves eager WGSL compiler registration
+/// Marks the custom element-shader subsystem and the lazy runtime WGSL compiler latch used
 /// (matching `register_shader_cold` and `rune_gpu::register_metal_wgsl_compiler`'s contract).
-/// `W0-6c PR 2` moves the eager compiler call behind a `rune-core` hook when splitting `rune-el`.
 #[inline(always)]
 pub(crate) fn mark_shader() {
     USED_SHADER.store(true, Ordering::Relaxed);
-    crate::gpu::register_wgsl_compiler();
+    rune_core::render_used::mark_wgsl_compiler();
 }
 
 /// Marks the vector/shape/Lottie subsystem used.
@@ -97,7 +111,7 @@ pub(crate) fn mark_video() {
 #[inline(always)]
 pub(crate) fn mark_virtual() {
     USED_VIRTUAL.store(true, Ordering::Relaxed);
-    rune_render::layers::register_layer_effects();
+    rune_core::render_used::mark_layer_effects();
 }
 
 /// Marks the clipboard subsystem used.
@@ -126,6 +140,49 @@ pub(crate) fn mark_static_html_snapshot() {
     USED_STATIC_HTML_SNAPSHOT.store(true, Ordering::Relaxed);
 }
 
+/// Marks the file-dialog subsystem used.
+#[inline(always)]
+pub(crate) fn mark_file_dialog() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    USED_FILE_DIALOG.store(true, Ordering::Relaxed);
+}
+
+/// Marks the popup-menu subsystem used and preserves immediate `LAYER_EFFECTS_HOOK`
+/// registration (matching `register_popup_menu_cold`).
+#[inline(always)]
+pub(crate) fn mark_popup_menu() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        USED_POPUP_MENU.store(true, Ordering::Relaxed);
+        rune_core::render_used::mark_layer_effects();
+    }
+}
+
+/// Marks the share-sheet subsystem used.
+#[inline(always)]
+pub(crate) fn mark_share() {
+    USED_SHARE.store(true, Ordering::Relaxed);
+}
+
+/// Marks the user-presence subsystem used.
+#[inline(always)]
+pub(crate) fn mark_user_presence() {
+    USED_USER_PRESENCE.store(true, Ordering::Relaxed);
+}
+
+/// Marks the native-view hosting subsystem used.
+#[inline(always)]
+pub(crate) fn mark_native_view() {
+    USED_NATIVE_VIEW.store(true, Ordering::Relaxed);
+}
+
+/// Marks the in-app drag subsystem used.
+#[inline(always)]
+pub(crate) fn mark_app_drag() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    USED_APP_DRAG.store(true, Ordering::Relaxed);
+}
+
 /// Whether selection hooks are needed (directly or transitively through `text-edit`).
 #[inline(always)]
 pub(crate) fn selection_used() -> bool {
@@ -151,4 +208,38 @@ pub(crate) fn drag_out_used() -> bool {
         return true;
     }
     USED_DRAG_OUT.load(Ordering::Relaxed)
+}
+
+/// Whether file-dialog presenter hooks are needed.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+pub(crate) fn file_dialog_used() -> bool {
+    USED_FILE_DIALOG.load(Ordering::Relaxed)
+}
+
+/// Whether popup-menu hooks are needed (directly or transitively through selection / `text-edit`).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+pub(crate) fn popup_menu_used() -> bool {
+    USED_POPUP_MENU.load(Ordering::Relaxed) || selection_used()
+}
+
+/// Whether share-sheet hooks are needed.
+#[inline(always)]
+pub(crate) fn share_used() -> bool {
+    USED_SHARE.load(Ordering::Relaxed)
+}
+
+/// Whether user-presence verification has been used.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline(always)]
+pub(crate) fn user_presence_used() -> bool {
+    USED_USER_PRESENCE.load(Ordering::Relaxed)
+}
+
+/// Whether cross-window in-app drag host hooks are needed.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+pub(crate) fn app_drag_used() -> bool {
+    USED_APP_DRAG.load(Ordering::Relaxed)
 }

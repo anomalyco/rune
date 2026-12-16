@@ -64,12 +64,12 @@ pub(crate) struct FlexItem {
 }
 
 impl FlexItem {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn is_scroll_container(&self) -> bool {
         self.overflow.x.is_scroll_container() | self.overflow.y.is_scroll_container()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn participates_in_baseline_alignment(&self, dir: FlexDirection) -> bool {
         self.align_self.keyword == AlignItemsKeyword::Baseline
             && !self.margin_is_auto.cross_start(dir)
@@ -102,7 +102,7 @@ pub(crate) struct GridTrackState {
 }
 
 impl GridTrackState {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn gutter(size: LengthPercentage) -> Self {
         let raw = size.into_raw();
         Self {
@@ -119,7 +119,7 @@ impl GridTrackState {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn track(min: CompactLength, max: CompactLength) -> Self {
         Self {
             min,
@@ -135,32 +135,32 @@ impl GridTrackState {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn is_flexible(&self) -> bool {
         self.max.is_fr()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn flex_factor(&self) -> f32 {
         if self.max.is_fr() { self.max.value().max(0.0) } else { 0.0 }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn has_intrinsic_min(&self) -> bool {
         !self.is_gutter && self.min.is_intrinsic()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn has_intrinsic_max(&self) -> bool {
         !self.is_gutter && self.max.is_intrinsic()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn has_intrinsic(&self) -> bool {
         self.has_intrinsic_min() || self.has_intrinsic_max()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn fit_content_limit(&self, axis_inner: Option<f32>) -> Option<f32> {
         match self.max.tag() {
             CompactLength::FIT_CONTENT_PX_TAG => Some(self.max.value().max(0.0)),
@@ -210,17 +210,17 @@ pub(crate) struct GridItemState {
 }
 
 impl GridItemState {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn col_span(&self) -> u16 {
         self.col_end.saturating_sub(self.col_start).max(1)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn row_span(&self) -> u16 {
         self.row_end.saturating_sub(self.row_start).max(1)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn span_on(&self, axis: AbstractAxis) -> u16 {
         match axis {
             AbstractAxis::Inline => self.col_span(),
@@ -228,7 +228,7 @@ impl GridItemState {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn cell_range(&self, axis: AbstractAxis) -> (usize, usize) {
         match axis {
             AbstractAxis::Inline => (self.col_start as usize, self.col_end as usize),
@@ -236,7 +236,7 @@ impl GridItemState {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn invalidate_axis_cache(&mut self, axis: AbstractAxis, other_size: Option<f32>) {
         if self.cache_other_size.get(axis).map(f32::to_bits) != other_size.map(f32::to_bits) {
             self.cache_other_size.set(axis, other_size);
@@ -362,19 +362,19 @@ impl SolverScratch {
         self.uniform_contribs.clear();
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn note_work_peak(&mut self) {
         self.peak_work = self.peak_work.max(self.work_stack.len());
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn note_flex_peaks(&mut self) {
         self.peak_flex_items = self.peak_flex_items.max(self.flex_items.len());
         self.peak_flex_lines = self.peak_flex_lines.max(self.flex_lines.len());
         self.peak_flex_unfrozen = self.peak_flex_unfrozen.max(self.flex_unfrozen.len());
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn note_grid_peaks(&mut self) {
         self.peak_grid_cols = self.peak_grid_cols.max(self.grid_cols.len());
         self.peak_grid_rows = self.peak_grid_rows.max(self.grid_rows.len());
@@ -382,7 +382,7 @@ impl SolverScratch {
         self.peak_grid_occ = self.peak_grid_occ.max(self.grid_occ.len());
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn note_oof_peak(&mut self) {
         self.peak_oof = self.peak_oof.max(self.oof_list.len());
     }

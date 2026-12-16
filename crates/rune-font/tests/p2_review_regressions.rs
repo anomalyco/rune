@@ -1,13 +1,14 @@
 mod common;
 
 use common::{
-    Cmd, Sink, anchor1, approx, base_tables, build_ivs, build_layout, build_lookup, build_sfnt,
-    cff_index, classdef1, cov1, cs_int, emit_dict_i32, gsub_multiple, gsub_single2, pi16, pu16,
-    pu32,
+    Cmd, Sink, anchor1, approx, base_tables, build_ext, build_ivs, build_layout, build_lookup,
+    build_sfnt, cff_index, classdef1, cov1, cs_int, emit_dict_i32, gsub_multiple, gsub_single2,
+    pi16, pu16, pu32,
 };
 use rune_font::{
-    Cff, Cff2, Colr, Direction, F2Dot14, FeatureSetting, FontError, FontRef, GlyphId, Paint,
-    SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, lookup_flag, tags,
+    AsciiCache, Cff, Cff2, Colr, Direction, F2Dot14, FeatureSetting, FontError, FontRef, GlyphId,
+    GposKern, Kern, LatinKern, Paint, SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Tag, lookup_flag,
+    tags,
 };
 
 #[test]
@@ -533,4 +534,178 @@ fn p2_8_to_9_colr_edge_cases() {
     assert!(approx(alpha, 0.5), "NO_VARIATION_INDEX must not clamp to map: {alpha}");
     assert!(colr.v1_layer(0).is_some());
     assert!(colr.v1_layer(u32::MAX).is_none());
+}
+
+#[test]
+fn p2_10_aliased_gpos_and_legacy_kern_bombs_finish_instantly_with_exact_values() {
+    fn pair_pos1(first: u16, second: u16, x_adv: i16) -> Vec<u8> {
+        let cov = cov1(&[first]);
+        let mut s = Vec::new();
+        for v in [1u16, 12, 0x0004, 0, 1, (12 + cov.len()) as u16] {
+            pu16(&mut s, v);
+        }
+        s.extend_from_slice(&cov);
+        pu16(&mut s, 1);
+        pu16(&mut s, second);
+        pi16(&mut s, x_adv);
+        s
+    }
+
+    // Aliased GPOS bomb: 512 lookup indices sharing offset 1026, whose single PairPos lookup
+    // repeats `miss` 4,096 times before `hit` (-45) and a shadowed `hit2` (-99).
+    let alias_lookups = 512u16;
+    let alias_misses = 4096usize;
+    let miss = pair_pos1(99, 99, -10);
+    let hit = pair_pos1(1, 1, -45);
+    let hit2 = pair_pos1(1, 1, -99);
+    let sub_count = alias_misses + 2;
+    let miss_rel = (6 + sub_count * 2) as u16;
+    let hit_rel = miss_rel + miss.len() as u16;
+    let hit2_rel = hit_rel + hit.len() as u16;
+
+    let mut script_list = Vec::new();
+    pu16(&mut script_list, 1);
+    script_list.extend_from_slice(b"DFLT");
+    for v in [8u16, 4, 0, 0, 0xFFFF, 1, 0] {
+        pu16(&mut script_list, v);
+    }
+
+    let mut feature_list = Vec::new();
+    pu16(&mut feature_list, 1);
+    feature_list.extend_from_slice(b"kern");
+    for v in [8u16, 0, alias_lookups] {
+        pu16(&mut feature_list, v);
+    }
+    for i in 0..alias_lookups {
+        pu16(&mut feature_list, i);
+    }
+
+    let mut lookup_list = Vec::new();
+    let shared_lookup_off = 2 + alias_lookups * 2;
+    pu16(&mut lookup_list, alias_lookups);
+    for _ in 0..alias_lookups {
+        pu16(&mut lookup_list, shared_lookup_off);
+    }
+    for v in [2u16, 0, sub_count as u16] {
+        pu16(&mut lookup_list, v);
+    }
+    for _ in 0..alias_misses {
+        pu16(&mut lookup_list, miss_rel);
+    }
+    pu16(&mut lookup_list, hit_rel);
+    pu16(&mut lookup_list, hit2_rel);
+    lookup_list.extend_from_slice(&miss);
+    lookup_list.extend_from_slice(&hit);
+    lookup_list.extend_from_slice(&hit2);
+
+    let sl_off = 10u16;
+    let fl_off = sl_off + script_list.len() as u16;
+    let ll_off = fl_off + feature_list.len() as u16;
+    let mut gpos = Vec::new();
+    for v in [1u16, 0, sl_off, fl_off, ll_off] {
+        pu16(&mut gpos, v);
+    }
+    gpos.extend_from_slice(&script_list);
+    gpos.extend_from_slice(&feature_list);
+    gpos.extend_from_slice(&lookup_list);
+
+    let gk = GposKern::parse(&gpos).unwrap();
+    assert!(gk.has_lookups());
+    assert_eq!(gk.pair_value(GlyphId(1), GlyphId(1)), -45);
+    assert_eq!(gk.pair_value(GlyphId(99), GlyphId(99)), -10);
+    assert_eq!(gk.pair_value(GlyphId(2), GlyphId(2)), 0);
+
+    // Aliased codepoints exercise row/column reuse and left-coverage skipping in both caches.
+    let mut cmap_entries = Vec::new();
+    for b in b'A'..=b'Z' {
+        cmap_entries.push((b as char, 1u16));
+    }
+    for b in b'a'..=b'z' {
+        cmap_entries.push((b as char, 2u16));
+    }
+    for cp in 0xC0u8..=0xFF {
+        cmap_entries.push((cp as char, 1u16));
+    }
+    let mut tables = base_tables(3, &cmap_entries, &[0, 500, 400]);
+    tables.push((tags::GPOS, gpos));
+    let sfnt = build_sfnt(SFNT_TRUETYPE, tables);
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let ascii = AsciiCache::from_font(&font).unwrap();
+    assert!(ascii.has_kerning());
+    assert_eq!(ascii.kern(b'A', b'A'), -45);
+    assert_eq!(ascii.kern(b'A', b'Z'), -45);
+    assert_eq!(ascii.kern(b'Z', b'A'), -45);
+    assert_eq!(ascii.kern(b'a', b'A'), 0);
+    assert_eq!(ascii.kern(b'A', b'a'), 0);
+    let mut shaped = Vec::new();
+    assert!(ascii.shape_ascii_fast(b"AZa", 1.0, &mut shaped));
+    assert_eq!(shaped.len(), 3);
+    assert!(approx(shaped[0].x_advance, 455.0));
+    assert!(approx(shaped[1].x_advance, 500.0));
+    assert!(approx(shaped[2].x_advance, 400.0));
+
+    let latin = LatinKern::from_font(&font).unwrap();
+    assert_eq!(latin.pair_count(), (26 + 64) * (26 + 64));
+    assert_eq!(latin.kern(b'A', 0xC0), -45);
+    assert_eq!(latin.kern(0xFF, b'Z'), -45);
+    assert_eq!(latin.kern(b'a', 0xFF), 0);
+
+    // Distinct `kern` lookups at distinct offsets still sum additively via `saturating_add`.
+    let l0 = build_lookup(2, 0, None, &[&pair_pos1(1, 2, -45), &pair_pos1(3, 4, -20_000)]);
+    let l1_ext = build_ext(2, &pair_pos1(1, 2, -15));
+    let l1 = build_lookup(9, 0, None, &[&l1_ext]);
+    let l2 = build_lookup(2, 0, None, &[&pair_pos1(3, 4, -20_000)]);
+    let gpos_add = build_layout(&[(tags::KERN, &[0, 1, 2])], &[l0, l1, l2], None);
+    let gk_add = GposKern::parse(&gpos_add).unwrap();
+    assert_eq!(gk_add.pair_value(GlyphId(1), GlyphId(2)), -60);
+    assert_eq!(gk_add.pair_value(GlyphId(3), GlyphId(4)), i16::MIN);
+
+    // Non-PairPos `kern` lookup resolves empty so callers skip or fall back cleanly.
+    let gpos_empty =
+        build_layout(&[(tags::KERN, &[0])], &[build_lookup(1, 0, None, &[&[0; 8]])], None);
+    assert!(!GposKern::parse(&gpos_empty).unwrap().has_lookups());
+
+    // Legacy `kern` v0 bomb: subtable 0 matches (-30), subtables 1..64 are empty format-0, and
+    // subtable 64 (-99) sits past the 64-subtable scan cap.
+    let mut kern_v0 = Vec::new();
+    pu16(&mut kern_v0, 0);
+    pu16(&mut kern_v0, 65);
+    for v in [0u16, 20, 0x0001, 1, 6, 0, 0, 1, 2] {
+        pu16(&mut kern_v0, v);
+    }
+    pi16(&mut kern_v0, -30);
+    for _ in 1..64 {
+        for v in [0u16, 14, 0x0001, 0, 0, 0, 0] {
+            pu16(&mut kern_v0, v);
+        }
+    }
+    for v in [0u16, 20, 0x0001, 1, 6, 0, 0, 1, 2] {
+        pu16(&mut kern_v0, v);
+    }
+    pi16(&mut kern_v0, -99);
+    let kv0 = Kern::parse(&kern_v0).unwrap();
+    assert_eq!(kv0.pair_value(GlyphId(1), GlyphId(2)), -30);
+
+    // Apple AAT `kern` v1 bomb with `n_tables = u32::MAX` terminates within the 64-subtable cap.
+    let mut kern_aat = Vec::new();
+    pu32(&mut kern_aat, 0x0001_0000);
+    pu32(&mut kern_aat, u32::MAX);
+    pu32(&mut kern_aat, 22);
+    for v in [0u16, 0, 1, 6, 0, 0, 1, 2] {
+        pu16(&mut kern_aat, v);
+    }
+    pi16(&mut kern_aat, -25);
+    for _ in 1..64 {
+        pu32(&mut kern_aat, 16);
+        for _ in 0..6 {
+            pu16(&mut kern_aat, 0);
+        }
+    }
+    pu32(&mut kern_aat, 22);
+    for v in [0u16, 0, 1, 6, 0, 0, 1, 2] {
+        pu16(&mut kern_aat, v);
+    }
+    pi16(&mut kern_aat, -99);
+    let kaat = Kern::parse(&kern_aat).unwrap();
+    assert_eq!(kaat.pair_value(GlyphId(1), GlyphId(2)), -25);
 }

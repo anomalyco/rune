@@ -471,7 +471,7 @@ impl SharedSpans {
 
     /// Retained heap bytes deduplicating shared `Rc` allocations through `seen`.
     #[inline]
-    pub(crate) fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
+    pub(crate) fn retained_bytes(&self, seen: &mut rune_core::HashSet<usize>) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         match self {
             Self::Empty => 0,

@@ -128,10 +128,10 @@ fn rune_a11y_macos_exposes_ax_aria_current() {
 #[test]
 fn rune_a11y_macos_exposes_native_child_views() {
     for snippet in [
-        "#[unsafe(method(isAccessibilityElement))]",
-        "#[unsafe(method(accessibilityChildren))]",
-        "#[unsafe(method(accessibilityFocusedUIElement))]",
-        "#[unsafe(method(accessibilityHitTest:))]",
+        "sel!(isAccessibilityElement)",
+        "sel!(accessibilityChildren)",
+        "sel!(accessibilityFocusedUIElement)",
+        "sel!(accessibilityHitTest:)",
     ] {
         assert!(
             RUNE_WINDOW_MACOS_VIEW_RS.contains(snippet),
@@ -140,19 +140,23 @@ fn rune_a11y_macos_exposes_native_child_views() {
     }
     assert!(
         RUNE_WINDOW_MACOS_A11Y_RS.contains("arrayByAddingObjectsFromArray: native_children")
-            && RUNE_WINDOW_MACOS_A11Y_RS.contains("msg_send![super(self), accessibilityChildren]"),
+            && RUNE_WINDOW_MACOS_A11Y_RS
+                .contains("msg_send_super![self, class!(NSView), accessibilityChildren]"),
         "crates/rune-window/src/macos/a11y.rs must append native subview accessibilityChildren"
     );
     assert!(
         RUNE_WINDOW_MACOS_A11Y_RS.contains("fn is_self_or_ancestor(")
-            && RUNE_WINDOW_MACOS_A11Y_RS.contains("msg_send![super(self), accessibilityHitTest: point]")
-            && RUNE_WINDOW_MACOS_A11Y_RS.contains("is_self_or_ancestor(self, native_hit.cast::<AnyObject>())"),
+            && RUNE_WINDOW_MACOS_A11Y_RS
+                .contains("msg_send_super![self, class!(NSView), accessibilityHitTest: point]")
+            && RUNE_WINDOW_MACOS_A11Y_RS
+                .contains("is_self_or_ancestor(self, native_hit.cast::<AnyObject>())"),
         "crates/rune-window/src/macos/a11y.rs must delegate accessibilityHitTest: to native subviews while filtering self/ancestors"
     );
     assert!(
         RUNE_WINDOW_MACOS_A11Y_RS.contains("fn focused_native_subview(")
-            && RUNE_WINDOW_MACOS_A11Y_RS.contains("window.firstResponder()")
-            && RUNE_WINDOW_MACOS_A11Y_RS.contains("responder_view.isDescendantOf(view)")
+            && RUNE_WINDOW_MACOS_A11Y_RS.contains("window.first_responder()")
+            && RUNE_WINDOW_MACOS_A11Y_RS
+                .contains("msg_send![responder_view, isDescendantOf: view.as_ptr()]")
             && RUNE_WINDOW_MACOS_A11Y_RS.contains("IN_NATIVE_FOCUS"),
         "crates/rune-window/src/macos/a11y.rs must forward accessibilityFocusedUIElement to focused descendant NSViews"
     );

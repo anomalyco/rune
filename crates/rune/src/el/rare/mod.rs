@@ -10,7 +10,10 @@ use crate::cold::{Cold, Empty};
 use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, ImePurpose, InputSpec, OptionAsAlt, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
 mod flags;
+mod native_view;
 pub(crate) use flags::{ElFlags, RoleTag, VirtualFlat};
+#[doc(hidden)]
+pub use native_view::{AsHostedNativeView, HostedNativeView};
 
 /// Common element cold fields kept inline (`<= 160 B` on 64-bit, matching `NodeCold`) so elements
 /// that only set `label`, `help`, `a11y`, `focus`, `input`, `scroll`, `trace_name`,
@@ -195,7 +198,7 @@ pub(crate) struct ElRare {
     /// `El::large_content`: iOS Large Content Viewer title and optional icon.
     pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
-    pub(crate) native_view: Option<crate::NativeView>,
+    pub(crate) native_view: Option<HostedNativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
     pub(crate) aspect_fit: f32,
     /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.

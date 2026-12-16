@@ -296,13 +296,20 @@ impl Host {
         }
     }
 
-    /// Wayland: lazily binds `zwp_primary_selection_device_manager_v1` on winit's `wl_display`
-    /// once after frame 1 (zero work before frame 1).
+    /// Wayland: marks the window's `wl_display` ready on the UI thread after frame 1 (zero work
+    /// before frame 1) and binds `zwp_primary_selection_device_manager_v1` / the shared focused
+    /// clipboard `wl_data_device` when selection or clipboard hooks are already registered.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn wayland_primary_selection_ready(&mut self) {
         if !self.wayland { return; }
-        if let Some(w) = &self.win {
+        let Some(w) = &self.win else { return };
+        if let Some(ptr) = winit::platform::wayland::WindowExtWayland::wayland_display_ptr(w.window.as_ref()) {
+            crate::platform::wayland::teardown::mark_display_ready(ptr.as_ptr().addr());
+        }
+        if crate::runtime::hooks::selection_registered() {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
+        }
+        if crate::clipboard::clipboard_hook_registered() {
             crate::platform::wayland::drop::ensure_clipboard_for_window(&w.window);
         }
     }

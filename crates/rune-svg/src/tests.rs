@@ -751,3 +751,245 @@ fn compiled_svg_render_enforces_tighter_caller_budget_and_estimates_heap() {
         "render_compiled_svg_cover_pixmap must enforce tighter caller compile-time max_nodes",
     );
 }
+
+#[test]
+fn same_pattern_on_fill_and_stroke_and_sibling_pattern_cycle_guard() {
+    use crate::compile::{DrawCmd, Paint, compile_svg};
+
+    let svg_same = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse">
+                <rect width="4" height="4" fill="#ff0000"/>
+            </pattern>
+        </defs>
+        <rect x="2" y="2" width="12" height="12" fill="url(#p)" stroke="url(#p)" stroke-width="2"/>
+    </svg>"##;
+    let mut opts = SvgOptions::default();
+    opts.budget.max_resource_depth = 1;
+    let compiled = compile_svg(svg_same, &opts).expect("same pattern on fill and stroke compiles");
+    let [DrawCmd::DrawPath { fill: Some(fill), stroke: Some(stroke), .. }] = compiled.cmds.as_slice() else {
+        panic!("expected single DrawPath with fill and stroke");
+    };
+    let (Paint::Pattern(fill_pat), Paint::Pattern(stroke_pat)) = (&fill.paint, &stroke.paint) else {
+        panic!("expected pattern paints for both fill and stroke");
+    };
+    assert_eq!(fill_pat.cmds.len(), 1);
+    assert_eq!(stroke_pat.cmds.len(), 1);
+
+    let svg_sibling = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <pattern id="a" width="4" height="4" patternUnits="userSpaceOnUse">
+                <rect width="4" height="4" fill="url(#b)"/>
+            </pattern>
+            <pattern id="b" width="4" height="4" patternUnits="userSpaceOnUse">
+                <rect width="4" height="4" fill="url(#b)"/>
+                <rect width="4" height="4" fill="#00ff00"/>
+            </pattern>
+        </defs>
+        <rect x="2" y="2" width="12" height="12" fill="url(#a)" stroke="url(#b)" stroke-width="2"/>
+    </svg>"##;
+    opts.budget.max_resource_depth = 2;
+    let compiled = compile_svg(svg_sibling, &opts).expect("sibling pattern guards stay strictly LIFO");
+    let [DrawCmd::DrawPath { fill: Some(fill), stroke: Some(stroke), .. }] = compiled.cmds.as_slice() else {
+        panic!("expected single DrawPath with sibling patterns");
+    };
+    let (Paint::Pattern(pat_a), Paint::Pattern(pat_b)) = (&fill.paint, &stroke.paint) else {
+        panic!("expected pattern paints for #a and #b");
+    };
+    let [DrawCmd::DrawPath { fill: Some(inner_fill), .. }] = pat_a.cmds.as_slice() else {
+        panic!("expected #a to resolve sibling #b instead of treating it as a cycle");
+    };
+    let Paint::Pattern(inner_b) = &inner_fill.paint else {
+        panic!("expected #a's inner paint to be #b");
+    };
+    assert_eq!(inner_b.cmds.len(), 1, "nested #b must still block its own self-cycle");
+    assert_eq!(pat_b.cmds.len(), 1, "stroke #b must still block its own self-cycle");
+}
+
+#[test]
+fn duplicate_feimage_targets_and_filter_plus_mask_preserve_lifo_guards() {
+    use crate::compile::{DrawCmd, FilterPrimKind, compile_svg};
+
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <rect id="tile" width="8" height="8" fill="#112233"/>
+            <filter id="f">
+                <feImage href="#tile" result="first"/>
+                <feImage href="#tile" result="second"/>
+            </filter>
+            <mask id="m">
+                <rect width="16" height="16" fill="#ffffff" filter="url(#f)"/>
+            </mask>
+        </defs>
+        <g filter="url(#f)" mask="url(#m)">
+            <rect width="16" height="16" fill="#ff0000"/>
+        </g>
+    </svg>"##;
+    let mut opts = SvgOptions::default();
+    opts.budget.max_resource_depth = 3;
+    let compiled = compile_svg(svg, &opts).expect("duplicate feImage targets and filter+mask compile");
+    let assert_two_fe_images = |flt: &crate::compile::FilterPlan| {
+        assert_eq!(flt.prims.len(), 2);
+        for prim in &flt.prims {
+            let FilterPrimKind::Image { cmds, .. } = &prim.kind else {
+                panic!("expected feImage primitive");
+            };
+            assert_eq!(cmds.len(), 1, "each sibling feImage must compile #tile");
+        }
+    };
+    let Some(DrawCmd::PushLayer { filter: Some(outer_flt), mask: Some(outer_mask), .. }) = compiled.cmds.first() else {
+        panic!("expected outer layer with filter and mask");
+    };
+    assert_two_fe_images(outer_flt);
+    let inner_flt = outer_mask.cmds.iter().find_map(|cmd| match cmd {
+        DrawCmd::PushLayer { filter: Some(f), .. } => Some(f.as_ref()),
+        _ => None,
+    }).expect("mask child must still compile filter #f");
+    assert_two_fe_images(inner_flt);
+
+    let cyclic = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <g id="loop_g" mask="url(#cm)"><rect width="8" height="8" fill="#00ff00"/></g>
+            <filter id="cf"><feImage href="#loop_g"/></filter>
+            <mask id="cm"><rect width="16" height="16" fill="#ffffff" filter="url(#cf)"/></mask>
+        </defs>
+        <g filter="url(#cf)" mask="url(#cm)"><rect width="16" height="16" fill="#ff0000"/></g>
+    </svg>"##;
+    assert!(compile_svg(cyclic, &SvgOptions::default()).is_ok(), "filter<->mask cycle must break cleanly");
+}
+
+#[test]
+fn clip_path_breaks_use_cycles_and_charges_expanded_node_budget() {
+    use crate::compile::{DrawCmd, compile_svg};
+
+    let cyclic_clip = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <rect id="unit" width="4" height="4"/>
+            <use id="self_u" href="#self_u"/>
+            <use id="u1" href="#u2"/>
+            <use id="u2" href="#u1"/>
+            <rect id="hidden_unit" width="4" height="4" display="none"/>
+            <clipPath id="cp">
+                <use href="#self_u"/>
+                <use href="#u1"/>
+                <rect width="4" height="4" display="none"/>
+                <use href="#hidden_unit"/>
+                <use href="#unit"/>
+                <use href="#unit" x="4"/>
+            </clipPath>
+        </defs>
+        <g clip-path="url(#cp)"><rect width="16" height="16" fill="#ff0000"/></g>
+    </svg>"##;
+    let mut opts = SvgOptions::default();
+    opts.budget.max_xml_depth = 8;
+    let compiled = compile_svg(cyclic_clip, &opts).expect("cyclic <use> in <clipPath> must break without depth error");
+    let Some(DrawCmd::PushLayer { clip: Some(clip), .. }) = compiled.cmds.first() else {
+        panic!("expected clipped outer layer");
+    };
+    assert_eq!(clip.shapes.len(), 2, "cycles and display=none must be skipped while sibling <use> stays active");
+
+    let mut defs = String::from(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><defs><rect id="r" width="2" height="2"/><clipPath id="c">"##,
+    );
+    for _ in 0..40 {
+        defs.push_str(r##"<use href="#r"/>"##);
+    }
+    let unref_svg = format!(r##"{defs}</clipPath></defs><g><rect width="16" height="16" fill="#000"/></g></svg>"##);
+    let ref_svg = format!(r##"{defs}</clipPath></defs><g clip-path="url(#c)"><rect width="16" height="16" fill="#000"/></g></svg>"##);
+    let unref = compile_svg(unref_svg.as_bytes(), &SvgOptions::default()).expect("unreferenced clipPath compiles");
+    let referenced = compile_svg(ref_svg.as_bytes(), &SvgOptions::default()).expect("referenced clipPath compiles");
+    assert!(
+        referenced.budget_snapshot.nodes_used >= unref.budget_snapshot.nodes_used + 80,
+        "expected >= 80 expanded clip nodes charged (unref={}, ref={})",
+        unref.budget_snapshot.nodes_used,
+        referenced.budget_snapshot.nodes_used,
+    );
+    let mut tight = SvgOptions::default();
+    tight.budget.max_nodes = referenced.budget_snapshot.nodes_used - 1;
+    assert!(compile_svg(ref_svg.as_bytes(), &tight).is_err(), "tight max_nodes must reject expanded clipPath");
+}
+
+#[test]
+fn gradient_stops_share_arc_across_shapes_and_deduplicate_estimated_bytes() {
+    use std::sync::Arc;
+    use crate::compile::defs::{GradientDef, GradientStop};
+    use crate::compile::{DrawCmd, Paint, compile_svg};
+
+    const STOP_COUNT: usize = 512;
+    let mut header = String::from(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><linearGradient id="g0">"##,
+    );
+    for i in 0..STOP_COUNT {
+        let pct = (i * 100) / STOP_COUNT;
+        header.push_str(&format!(r##"<stop offset="{pct}%" stop-color="#112233"/>"##));
+    }
+    header.push_str(
+        r##"</linearGradient><linearGradient id="g1" href="#g0"/><radialGradient id="g2" href="#g0"/><linearGradient id="gc"><stop offset="0%" stop-color="currentColor"/></linearGradient></defs>"##,
+    );
+    let unref_svg = format!("{header}</svg>");
+    let one_svg = format!(r##"{header}<rect width="4" height="4" fill="url(#g0)"/></svg>"##);
+    let mut many_svg = header;
+    for i in 0..16 {
+        let id = match i % 3 {
+            0 => "g0",
+            1 => "g1",
+            _ => "g2",
+        };
+        many_svg.push_str(&format!(r##"<rect x="{i}" width="4" height="4" fill="url(#{id})"/>"##));
+    }
+    many_svg.push_str(
+        r##"<rect color="#ff0000" width="4" height="4" fill="url(#gc)"/><rect color="#0000ff" width="4" height="4" fill="url(#gc)"/></svg>"##,
+    );
+
+    let unref = compile_svg(unref_svg.as_bytes(), &SvgOptions::default()).expect("unref gradient compiles");
+    let one = compile_svg(one_svg.as_bytes(), &SvgOptions::default()).expect("single gradient rect compiles");
+    let many = compile_svg(many_svg.as_bytes(), &SvgOptions::default()).expect("shared gradient rects compile");
+
+    fn stops_of(cmd: &DrawCmd) -> &Arc<[GradientStop]> {
+        let DrawCmd::DrawPath { fill: Some(f), .. } = cmd else { panic!("expected filled DrawPath") };
+        match &f.paint {
+            Paint::Gradient(GradientDef::Linear(g)) => &g.stops,
+            Paint::Gradient(GradientDef::Radial(g)) => &g.stops,
+            _ => panic!("expected gradient paint"),
+        }
+    }
+    let first_stops = stops_of(&many.cmds[0]);
+    assert_eq!(first_stops.len(), STOP_COUNT);
+    for cmd in &many.cmds[1..16] {
+        assert!(Arc::ptr_eq(first_stops, stops_of(cmd)), "template chain gradients must share Arc<[GradientStop]>");
+    }
+    let red_stops = stops_of(&many.cmds[16]);
+    let blue_stops = stops_of(&many.cmds[17]);
+    assert!(!Arc::ptr_eq(red_stops, blue_stops), "distinct currentColor keys must not share stop slices");
+    assert_eq!(red_stops[0].color, [255, 0, 0, 255]);
+    assert_eq!(blue_stops[0].color, [0, 0, 255, 255]);
+
+    assert!(one.budget_snapshot.nodes_used >= unref.budget_snapshot.nodes_used + STOP_COUNT);
+    assert!(many.budget_snapshot.nodes_used < one.budget_snapshot.nodes_used + STOP_COUNT);
+
+    let stops_bytes = STOP_COUNT * std::mem::size_of::<GradientStop>();
+    let extra_bytes = many.estimated_bytes().saturating_sub(one.estimated_bytes());
+    assert!(
+        extra_bytes < stops_bytes * 4,
+        "shared stops must be deduplicated in estimated_bytes (extra={extra_bytes}, stops_bytes={stops_bytes})",
+    );
+}
+
+#[test]
+fn to_canvas_ops_caps_cumulative_expanded_gradient_stops() {
+    fn plan(body: &str) -> crate::IconPlan {
+        compile_icon_plan(body, [0.0, 0.0, 16.0, 16.0], 16, [0, 0, 0, 255], 1.0).expect("compile icon")
+    }
+    const STOPS: usize = 256;
+    const PAIRS: usize = crate::compile::canvas::MAX_EXPORT_GRADIENT_STOPS / (STOPS * 2);
+    assert_eq!(PAIRS * STOPS * 2, crate::compile::canvas::MAX_EXPORT_GRADIENT_STOPS);
+    let stops = r##"<stop offset="0" stop-color="#112233"/>"##.repeat(STOPS);
+    let header = format!(r##"<defs><linearGradient id="l">{stops}</linearGradient><radialGradient id="r" href="#l"/></defs>"##);
+    let pair = r##"<rect width="4" height="4" fill="url(#l)" stroke="url(#r)" stroke-width="1"/>"##;
+    let at_cap = format!("{header}{}", pair.repeat(PAIRS));
+    assert_eq!(plan(&at_cap).to_canvas_ops().expect("exact cap exports").ops.len(), PAIRS);
+    let over_fill = format!(r##"{at_cap}<rect width="4" height="4" fill="url(#l)"/>"##);
+    let over_stroke = format!(r##"{at_cap}<rect width="4" height="4" fill="none" stroke="url(#r)" stroke-width="1"/>"##);
+    assert!(plan(&over_fill).to_canvas_ops().is_none(), "fill overflow must return None");
+    assert!(plan(&over_stroke).to_canvas_ops().is_none(), "stroke overflow must return None");
+}

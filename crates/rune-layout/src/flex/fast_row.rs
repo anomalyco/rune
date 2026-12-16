@@ -33,13 +33,13 @@ pub(super) struct FastChild {
     pub(super) scrollbar_width: f32,
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn resolve_lp(lp: LengthPercentage, basis: Option<f32>) -> Option<f32> {
     let v = lp.maybe_resolve(basis)?;
     v.is_finite().then_some(v)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn resolve_lp_rect(r: Rect<LengthPercentage>, basis: Option<f32>) -> Option<Rect<f32>> {
     Some(Rect {
         left: resolve_lp(r.left, basis)?,
@@ -49,7 +49,7 @@ fn resolve_lp_rect(r: Rect<LengthPercentage>, basis: Option<f32>) -> Option<Rect
     })
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn resolve_lpa_no_auto(lpa: LengthPercentageAuto, basis: Option<f32>) -> Option<f32> {
     if lpa.is_auto() {
         return None;
@@ -58,7 +58,7 @@ fn resolve_lpa_no_auto(lpa: LengthPercentageAuto, basis: Option<f32>) -> Option<
     v.is_finite().then_some(v)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn resolve_lpa_rect_no_auto(r: Rect<LengthPercentageAuto>, basis: Option<f32>) -> Option<Rect<f32>> {
     Some(Rect {
         left: resolve_lpa_no_auto(r.left, basis)?,
@@ -71,7 +71,7 @@ fn resolve_lpa_rect_no_auto(r: Rect<LengthPercentageAuto>, basis: Option<f32>) -
 /// Validates and resolves one visible child for `fast_row` (`is_col == false`) or `fast_col`
 /// (`is_col == true`), keeping `inner_cross` separate from `stretch_target` so auto-cross
 /// percentage bounds never resolve against sibling-derived cross extent.
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn resolve_fast_child(
     cs: &LayoutStyle,
     meta: SlotMeta,
@@ -221,7 +221,7 @@ pub(super) fn resolve_fast_child(
     })
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn finish_fast_output(
     outer_w: f32,
     outer_h: f32,

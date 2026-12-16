@@ -9,32 +9,32 @@ use crate::types::{
     FlexDirection, FlexWrap, Overflow,
 };
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn dir_main_axis(dir: FlexDirection) -> AbsoluteAxis {
     if dir.is_row() { AbsoluteAxis::Horizontal } else { AbsoluteAxis::Vertical }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn dir_cross_axis(dir: FlexDirection) -> AbsoluteAxis {
     if dir.is_row() { AbsoluteAxis::Vertical } else { AbsoluteAxis::Horizontal }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn wrap_is_multi_line(wrap: FlexWrap) -> bool {
     !matches!(wrap, FlexWrap::NoWrap)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn wrap_is_reverse(wrap: FlexWrap) -> bool {
     matches!(wrap, FlexWrap::WrapReverse)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) const fn overflow_auto_min(overflow: Overflow) -> Option<f32> {
     if overflow.is_scroll_container() { Some(0.0) } else { None }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) fn sum_axis_gaps(gap: f32, num_items: usize) -> f32 {
     if num_items <= 1 { 0.0 } else { gap * (num_items - 1) as f32 }
 }
@@ -50,33 +50,33 @@ pub(crate) trait SizeAxisExt<T> {
 }
 
 impl<T> SizeAxisExt<T> for Size<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn main_axis(self, dir: FlexDirection) -> T {
         if dir.is_row() { self.width } else { self.height }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn cross_axis(self, dir: FlexDirection) -> T {
         if dir.is_row() { self.height } else { self.width }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn set_main_axis(&mut self, dir: FlexDirection, value: T) {
         if dir.is_row() { self.width = value; } else { self.height = value; }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn set_cross_axis(&mut self, dir: FlexDirection, value: T) {
         if dir.is_row() { self.height = value; } else { self.width = value; }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn with_main_axis(mut self, dir: FlexDirection, value: T) -> Self {
         self.set_main_axis(dir, value);
         self
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn with_cross_axis(mut self, dir: FlexDirection, value: T) -> Self {
         self.set_cross_axis(dir, value);
         self
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn with_abstract(mut self, axis: AbstractAxis, value: T) -> Self {
         self.set(axis, value);
         self
@@ -92,15 +92,15 @@ pub(crate) trait RectAxisExt<T> {
 }
 
 impl<T: Copy> RectAxisExt<T> for Rect<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn main_start(&self, dir: FlexDirection) -> T { if dir.is_row() { self.left } else { self.top } }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn main_end(&self, dir: FlexDirection) -> T { if dir.is_row() { self.right } else { self.bottom } }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn cross_start(&self, dir: FlexDirection) -> T { if dir.is_row() { self.top } else { self.left } }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn cross_end(&self, dir: FlexDirection) -> T { if dir.is_row() { self.bottom } else { self.right } }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn zip_with_size<R, U: Copy>(self, size: Size<U>, f: impl Fn(T, U) -> R) -> Rect<R> {
         Rect {
             left: f(self.left, size.width),
@@ -117,11 +117,11 @@ pub(crate) trait RectAxisSumExt<U> {
 }
 
 impl<T: Copy + Add<Output = U>, U> RectAxisSumExt<U> for Rect<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn main_axis_sum(&self, dir: FlexDirection) -> U {
         if dir.is_row() { self.left + self.right } else { self.top + self.bottom }
     }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn cross_axis_sum(&self, dir: FlexDirection) -> U {
         if dir.is_row() { self.top + self.bottom } else { self.left + self.right }
     }
@@ -133,9 +133,9 @@ pub(crate) trait PointAxisExt<T> {
 }
 
 impl<T> PointAxisExt<T> for Point<T> {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn main_axis(self, dir: FlexDirection) -> T { if dir.is_row() { self.x } else { self.y } }
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn cross_axis(self, dir: FlexDirection) -> T { if dir.is_row() { self.y } else { self.x } }
 }
 
@@ -262,7 +262,7 @@ pub(crate) fn compute_alignment_offset(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) fn compute_scrollable_overflow_contribution(
     location: Point<f32>,
     size: Size<f32>,

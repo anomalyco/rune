@@ -61,13 +61,38 @@ use app_drag::AppDragWire;
 pub(crate) use app_drag::{begin_app_drag, sync_app_drag, take_app_drag};
 use clipboard::{ClipboardWorker, OwnedClipboard};
 pub(crate) use clipboard::{
-    ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_event_loop,
+    ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_display_ptr, ensure_clipboard_for_event_loop,
     ensure_clipboard_for_window, has_clipboard, has_pending_wayland_events, hold_clipboard,
     mark_display_dead, needs_wayland_wake, owns_clipboard, pump_clipboard, send_clipboard,
     try_write_focused,
 };
 #[cfg(test)]
 pub(crate) use clipboard::{ensure_clipboard_for_display, has_controller};
+
+/// Set once any controller enters `CONTROLLERS` so read-only poll/drain calls skip TLS init when
+/// unused and LTO can dead-strip the controller when no drop target or clipboard holder is reached.
+static HAS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub(super) fn has_any_controller() -> bool {
+    HAS_CONTROLLER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(super) fn register_shutdown() {
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Drop,
+        shutdown,
+    );
+}
+
+pub(super) fn register_teardown() {
+    HAS_CONTROLLER.store(true, std::sync::atomic::Ordering::Release);
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Drop,
+        mark_display_dead,
+    );
+    register_shutdown();
+}
 
 thread_local! {
     /// One shared Wayland data-device controller per `wl_display` pointer, always touched on the UI thread.
@@ -145,6 +170,7 @@ pub(crate) fn begin_drag(
 
 /// Whether `window`'s display controller currently has an outgoing Wayland drag in flight.
 pub(crate) fn has_active_drag(window: &winit::window::Window) -> bool {
+    if !has_any_controller() { return false; }
     let Some((display_ptr, _)) = wayland_ids(window) else { return false };
     CONTROLLERS.try_with(|map| {
         map.borrow().get(&display_ptr).is_some_and(|c| c.state.drag_source.is_active() || c.state.app_drag.is_active())
@@ -153,6 +179,7 @@ pub(crate) fn has_active_drag(window: &winit::window::Window) -> bool {
 
 /// Whether `window`'s live display controller currently advertises `wp_viewporter`.
 pub(crate) fn has_viewporter(window: &winit::window::Window) -> bool {
+    if !has_any_controller() { return false; }
     let Some((display_ptr, _)) = wayland_ids(window) else { return false };
     CONTROLLERS.try_with(|map| {
         map.borrow()
@@ -208,10 +235,12 @@ pub(crate) fn take(window: &winit::window::Window) -> (Vec<FileStep>, bool) {
 
 /// Tears down any remaining Wayland data-device controllers and serial listeners before exit.
 pub(crate) fn shutdown() {
-    let drained = CONTROLLERS
-        .try_with(|map| map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
-        .unwrap_or_default();
-    drop(drained);
+    if has_any_controller() {
+        let drained = CONTROLLERS
+            .try_with(|map| map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
+            .unwrap_or_default();
+        drop(drained);
+    }
     clipboard::clear_probe_caches();
     serial::wire::shutdown();
 }
@@ -574,6 +603,7 @@ impl Controller {
         }
         state.needs_flush = false;
         queue.flush().ok();
+        register_teardown();
         Some(Self {
             display_ptr: display_ptr as usize, liveness, conn, globals: Some(globals), queue, state,
             reply_rx, clipboard_holds: Vec::new(), clipboard_token: 1 << 63,

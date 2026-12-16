@@ -308,7 +308,7 @@ impl Windows {
         if self.display_error.is_none()
             && let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
         {
-            self.display_error = crate::platform::layer_shell::display_error(display.as_raw());
+            self.display_error = crate::platform::wayland::teardown::display_error(display.as_raw());
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let has_display_error = self.display_error.is_some();

@@ -12,8 +12,9 @@ use super::{FocusAsk, FullScreenRequest, GpuResourcesRead, KeyedWake, KeyedWakeO
 ///
 /// Encodes `(Box<dyn Any>, WindowHandle)` in `window::spec::shared` so `el` does not reference
 /// `WindowHandle` or `SharedWindowSpec`.
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
+pub struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
 
 impl SharedWindowRequest {
     #[cfg(not(target_arch = "wasm32"))]

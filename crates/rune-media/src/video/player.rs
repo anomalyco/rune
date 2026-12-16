@@ -409,6 +409,16 @@ impl Player {
     pub fn surface(&self) -> &NativeSurface {
         &self.surface
     }
+}
+
+impl rune_core::hosted_surface::AsHostedVideo for Player {
+    #[inline]
+    fn to_hosted_video_surface(&self) -> rune_core::hosted_surface::HostedSurface {
+        rune_core::hosted_surface::AsHostedSurface::to_hosted_surface(self.surface())
+    }
+}
+
+impl Player {
 
     /// On web (`wasm32`, with the `web-video` feature), returns the detached browser
     /// `HTMLVideoElement` (or `HTMLAudioElement` for [`Player::audio`]) backing this clip,

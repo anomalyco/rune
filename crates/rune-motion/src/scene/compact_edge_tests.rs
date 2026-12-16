@@ -750,3 +750,142 @@ fn sparse_reveal_anchor_and_ride_vertical_remap_across_shrink_to_live() {
     assert!(compacted.anchors.is_empty() && compacted.anchors.capacity() == 0);
     assert!(compacted.ride_verticals.is_empty() && compacted.ride_verticals.capacity() == 0);
 }
+
+#[test]
+fn idle_compaction_prunes_stale_cold_and_presence_opacity_handles_after_slot_reuse() {
+    let mut scene = Scene::new();
+    let box_rect = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let base_radius = Corners::all(2.0);
+    let node_a = NodeId(1);
+    let node_b_radius = NodeId(2);
+    let node_b_presence = NodeId(3);
+    let survivor = NodeId(4);
+
+    // Dead leading tracks so `compact_with_remap` triggers full idle compaction and relocation.
+    for i in 0..200u64 {
+        let id = NodeId(9000 + i);
+        scene.insert(id, NodeSpec::new(box_rect), Mount::Initial);
+        scene.set(id, prop::OPACITY, 0.5);
+    }
+
+    scene.insert(
+        node_a,
+        NodeSpec::new(box_rect).radius(base_radius).transition(Transition::opacity()),
+        Mount::Initial,
+    );
+    scene.insert(node_b_radius, NodeSpec::new(box_rect), Mount::Initial);
+    scene.insert(node_b_presence, NodeSpec::new(box_rect), Mount::Initial);
+    scene.insert(survivor, NodeSpec::new(box_rect), Mount::Initial);
+
+    scene.set(node_a, prop::RADIUS, Corners::all(12.0));
+    scene.set(node_a, prop::PRESENCE_OPACITY, 0.4);
+    scene.set(survivor, prop::OPACITY, 0.8);
+    scene.frame_at(0.0);
+
+    let old_radius = scene.store().track_id(node_a, prop::RADIUS).expect("node_a radius track");
+    let old_presence_opacity =
+        scene.store().track_id(node_a, prop::PRESENCE_OPACITY).expect("node_a presence opacity track");
+    let survivor_old = scene.store().track_id(survivor, prop::OPACITY).expect("survivor opacity track");
+    let a_slot_before = scene.slot(node_a).expect("node_a active");
+    assert_eq!(scene.node_track(a_slot_before, prop::RADIUS.id), Some(old_radius));
+    assert_eq!(scene.presence_opacity_tracks.get(&node_a.0).copied(), Some(old_presence_opacity));
+
+    // Drop fillers first so removing `node_a`'s two tracks leaves their slots on top of `track_free`.
+    for i in 0..200u64 {
+        scene.unmount(NodeId(9000 + i));
+    }
+    scene.store_mut().remove(node_a, prop::RADIUS);
+    scene.store_mut().remove(node_a, prop::PRESENCE_OPACITY);
+
+    // Reuse both freed slots with scene-owned 1-lane `OPACITY` tracks (LIFO order).
+    scene.set(node_b_presence, prop::OPACITY, 0.25);
+    scene.set(node_b_radius, prop::OPACITY, 0.35);
+    let b_presence_id = scene.store().track_id(node_b_presence, prop::OPACITY).expect("b_presence track");
+    let b_radius_id = scene.store().track_id(node_b_radius, prop::OPACITY).expect("b_radius track");
+    assert_eq!(b_presence_id.index_usize(), old_presence_opacity.index_usize());
+    assert_eq!(b_radius_id.index_usize(), old_radius.index_usize());
+    assert_ne!(b_presence_id, old_presence_opacity);
+    assert_ne!(b_radius_id, old_radius);
+    assert_eq!(scene.store().active_len(), 0);
+
+    // Idle compaction compacts `AnimationStore` and must prune `node_a`'s stale handles instead of
+    // re-stamping them onto the new 1-lane occupants of those indices, without bumping
+    // `mutation_gen()`.
+    let gen_before = scene.mutation_gen();
+    scene.shrink_to_live();
+    assert_eq!(scene.mutation_gen(), gen_before, "pruning stale handles must not bump mutation_gen");
+
+    let survivor_new = scene.store().track_id(survivor, prop::OPACITY).expect("remapped survivor");
+    assert!(survivor_new.index_usize() < survivor_old.index_usize(), "full idle compaction ran");
+    let a_slot = scene.slot(node_a).expect("node_a still active");
+    assert_eq!(scene.node_track(a_slot, prop::RADIUS.id), None, "stale cold RADIUS handle pruned");
+    assert_eq!(
+        scene.nodes[a_slot].track_mask & (1u16 << prop::RADIUS.id.0),
+        0,
+        "stale cold RADIUS track_mask bit cleared"
+    );
+    assert!(scene.cold_tracks.is_empty(), "cold_tracks drained of stale entry");
+    assert!(
+        !scene.presence_opacity_tracks.contains_key(&node_a.0),
+        "stale presence_opacity_tracks handle pruned"
+    );
+    assert!(scene.presence_opacity_tracks.is_empty());
+
+    // Pruning marks `node_a` dirty, so the next normal frame automatically re-presents its base
+    // radius (`2.0`, not stale `12.0`) and opacity and emits `node_a` in `changed()` and
+    // `paint_changed()` without panicking in `Corners::read_lanes` or aliasing either 1-lane track.
+    scene.frame_at(0.1);
+    let emitted_a =
+        scene.changed().iter().find(|p| p.node == node_a).expect("pruned node_a emitted in changed()");
+    assert_eq!(emitted_a.radius, base_radius);
+    assert!(scene.paint_changed().contains(&node_a), "pruned node_a emitted in paint_changed()");
+    let presented_a = scene.presented(node_a).expect("node_a presented");
+    assert_eq!(presented_a.radius, base_radius);
+    assert!((presented_a.opacity - 1.0).abs() < 1e-6);
+    assert!((scene.presence_opacity_value(a_slot, 0.75) - 0.75).abs() < 1e-6);
+    assert!((scene.presented(node_b_presence).expect("b_presence").opacity - 0.25).abs() < 1e-6);
+    assert!((scene.presented(node_b_radius).expect("b_radius").opacity - 0.35).abs() < 1e-6);
+
+    // Whole-store replacement recreating exact `(index, generation)` pairs for a different
+    // `(node, prop)` owner is also pruned before retirement and remap, re-dirtying a clean node.
+    let mut replaced = Scene::new();
+    replaced.insert(node_a, NodeSpec::new(box_rect).radius(base_radius), Mount::Initial);
+    replaced.insert(node_b_radius, NodeSpec::new(box_rect), Mount::Initial);
+    replaced.set(node_a, prop::RADIUS, Corners::all(16.0));
+    replaced.set(node_a, prop::OPACITY, 0.6);
+    replaced.set(node_a, prop::PRESENCE_OPACITY, 0.5);
+    replaced.frame_at(0.0);
+    let prev_r = replaced.store().track_id(node_a, prop::RADIUS).unwrap();
+    let prev_o = replaced.store().track_id(node_a, prop::OPACITY).unwrap();
+    let prev_p = replaced.store().track_id(node_a, prop::PRESENCE_OPACITY).unwrap();
+
+    *replaced.store_mut() = crate::store::AnimationStore::new();
+    assert_eq!(replaced.store_mut().set(node_b_radius, prop::OPACITY, 1.0), prev_r);
+    assert_eq!(replaced.store_mut().set(node_b_radius, prop::SCALE, 1.0), prev_o);
+    assert_eq!(replaced.store_mut().set(node_b_radius, prop::BLUR, 1.0), prev_p);
+    replaced.store_mut().set_scene_owned(prev_r, true);
+    replaced.store_mut().set_scene_owned(prev_o, true);
+    replaced.store_mut().set_scene_owned(prev_p, true);
+    replaced.store_mut().tick();
+    replaced.shrink_to_live();
+
+    let ra_slot = replaced.slot(node_a).expect("node_a active after store replace");
+    assert_eq!(replaced.nodes[ra_slot].hot_slot, NONE, "replaced-store hot handle pruned");
+    assert_eq!(replaced.nodes[ra_slot].track_mask, 0, "replaced-store track_mask cleared");
+    assert!(replaced.cold_tracks.is_empty());
+    assert!(replaced.presence_opacity_tracks.is_empty());
+    assert_eq!(replaced.store().get(node_b_radius, prop::OPACITY), Some(1.0));
+    assert_eq!(replaced.store().get(node_b_radius, prop::SCALE), Some(1.0));
+    assert_eq!(replaced.store().get(node_b_radius, prop::BLUR), Some(1.0));
+    replaced.frame_at(0.1);
+    let emitted_ra = replaced
+        .changed()
+        .iter()
+        .find(|p| p.node == node_a)
+        .expect("replaced-store pruned node_a emitted in changed()");
+    assert_eq!(emitted_ra.radius, base_radius);
+    assert!(replaced.paint_changed().contains(&node_a), "replaced-store pruned node_a in paint_changed()");
+    let presented_ra = replaced.presented(node_a).expect("node_a presented after replace");
+    assert_eq!(presented_ra.radius, base_radius);
+    assert!((presented_ra.opacity - 1.0).abs() < 1e-6);
+}

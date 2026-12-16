@@ -31,24 +31,7 @@ pub(crate) mod win32;
 #[cfg(x11)]
 mod x11;
 
-/// Live platform status of per-window system shortcut inhibition, read via
-/// [`Cx::shortcuts_inhibit_status`](crate::Cx::shortcuts_inhibit_status).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ShortcutsInhibitStatus {
-    /// System shortcut inhibition is not currently active (not requested, window unfocused,
-    /// hidden, minimized, closed, compositor inactive, or web outside fullscreen).
-    #[default]
-    Inactive,
-    /// System shortcut inhibition is active for this focused window.
-    Active,
-    /// System shortcut inhibition requires an OS permission that is not currently granted (for
-    /// example macOS Accessibility trust). Rune checks trust without prompting.
-    PermissionRequired,
-    /// The current platform, display server, or browser does not support inhibiting system
-    /// shortcuts.
-    Unsupported,
-}
+pub use rune_core::system_prefs::ShortcutsInhibitStatus;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]

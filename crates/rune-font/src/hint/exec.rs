@@ -398,13 +398,14 @@ impl Vm<'_> {
         key: i32,
         programs: &[&[u8]; 3],
     ) -> Result<(), HintError> {
-        let def = if is_idef {
-            self.idefs
-                .get(key)
-                .map_err(|_| HintError::UnhandledOpcode(key as u8))?
+        let (def, steps) = if is_idef {
+            let (res, steps) = self.idefs.get_counted(key);
+            (res.map_err(|_| HintError::UnhandledOpcode(key as u8)), steps)
         } else {
-            self.fdefs.get(key)?
+            self.fdefs.get_counted(key)
         };
+        self.charge_items(steps)?;
+        let def = def?;
         let target_code = programs[def.program as usize];
         if (def.start as usize) > target_code.len() {
             return Err(HintError::UnexpectedEof);

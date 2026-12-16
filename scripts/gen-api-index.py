@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate and verify docs/api-index.md from crates/rune/src without cargo.
+"""Generate and verify docs/api-index.md from crates/rune/src (and crates/rune-el/src when present) without cargo.
 
 Parses explicit `pub fn` items and declarative builder/setter/handler/forwarder
 macros on `El`, `Cx`, `Tx`, `App`, and `AppSpec` (plus `pub` fields on `AppSpec`),
@@ -515,14 +515,18 @@ def parse_file(path: Path, rel: str, warnings: list[str], file_cfgs: tuple[str, 
 
 
 def generate_index(repo_root: Path) -> tuple[str, list[str]]:
-    src_root = repo_root / "crates" / "rune" / "src"
-    mod_cfgs = collect_mod_cfgs(src_root, repo_root)
+    src_roots = [repo_root / "crates" / "rune" / "src"]
+    rune_el_src = repo_root / "crates" / "rune-el" / "src"
+    if rune_el_src.is_dir():
+        src_roots.append(rune_el_src)
     entries, warnings = [], []
-    for path in sorted(src_root.rglob("*.rs")):
-        rel = path.relative_to(repo_root).as_posix()
-        if not TEST_FILE_RE.search(rel):
-            f_cfgs = combine_cfgs(*(c for k, c in mod_cfgs.items() if rel == k or (k.endswith("/") and rel.startswith(k))))
-            entries.extend(parse_file(path, rel, warnings, f_cfgs))
+    for src_root in src_roots:
+        mod_cfgs = collect_mod_cfgs(src_root, repo_root)
+        for path in sorted(src_root.rglob("*.rs")):
+            rel = path.relative_to(repo_root).as_posix()
+            if not TEST_FILE_RE.search(rel):
+                f_cfgs = combine_cfgs(*(c for k, c in mod_cfgs.items() if rel == k or (k.endswith("/") and rel.startswith(k))))
+                entries.extend(parse_file(path, rel, warnings, f_cfgs))
     buckets: dict[tuple[str, str, str, str], list[Entry]] = {}
     for e in sorted(entries, key=lambda x: (x.owner, x.kind, x.name, x.rel_path, x.line)):
         buckets.setdefault((e.owner, e.kind, e.name, e.signature), []).append(e)

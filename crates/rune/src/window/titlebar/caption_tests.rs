@@ -1,0 +1,181 @@
+use super::*;
+use crate::{Cx, Env, Runtime};
+
+#[test]
+fn no_transition_sets_transition_none() {
+    let mut framed = no_transition(el().key(FRAME_KEY));
+    assert_eq!(framed.cold_mut().transition.as_deref(), Some(&crate::Transition::none()));
+}
+
+#[test]
+fn flat_caption_symbols_match_vector_bounds_and_preserve_ink() {
+    #[derive(Clone, Copy)]
+    struct Case {
+        button: CaptionButton,
+        maximized: bool,
+        ink: Color,
+        size: (f32, f32),
+        scales: (f32, f32),
+    }
+
+    let cases = [
+        (CaptionButton::Minimize, false, 1usize),
+        (CaptionButton::Maximize, false, 1usize),
+        (CaptionButton::Maximize, true, 3usize),
+        (CaptionButton::Close, false, 1usize),
+    ];
+    let scales = [(1.0f32, 1.0f32), (1.5, 1.5), (2.0, 2.0), (1.5, 1.0)];
+    let inks = [Color::WHITE, Color::BLACK, Color { r: 0.25, g: 0.55, b: 0.85, a: 0.9 }];
+
+    for &(button, maximized, expected_leaves) in &cases {
+        for &(scale, window) in &scales {
+            let zoom = scale / window;
+            let (w, h) = (ROUND_CIRCLE / zoom, ROUND_CIRCLE / zoom);
+            for &ink in &inks {
+                let mut rt = Runtime::new(
+                    Case { button, maximized, ink, size: (w, h), scales: (scale, window) },
+                    |c: &Case, _: &mut Cx<Case>| {
+                        el().size(c.size.0, c.size.1)
+                            .child(symbol_el_flat(c.button, c.maximized, c.ink, c.size, c.scales).key("flat"))
+                            .child(symbol_el(c.button, c.maximized, c.ink, c.size, c.scales).key("vec"))
+                    },
+                    (w, h),
+                    Env::new(true, scale),
+                );
+                rt.frame(0.0);
+
+                let flat_idx = rt
+                    .tree
+                    .nodes
+                    .iter()
+                    .position(|n| n.key.as_deref() == Some("flat"))
+                    .expect("missing flat symbol node");
+                let vec_idx = rt
+                    .tree
+                    .nodes
+                    .iter()
+                    .position(|n| n.key.as_deref() == Some("vec"))
+                    .expect("missing vector symbol node");
+                assert!(rt.tree.nodes[flat_idx].a11y.hidden, "{button:?} max={maximized}: must be a11y_hidden");
+
+                let flat_box = rt.core().drawn_box(flat_idx);
+                let vec_box = rt.core().drawn_box(vec_idx);
+                for axis in 0..4 {
+                    assert!(
+                        (flat_box[axis] - vec_box[axis]).abs() < 1e-3,
+                        "{button:?} max={maximized} scale={scale} window={window}: axis {axis} flat={flat_box:?} vec={vec_box:?}",
+                    );
+                }
+
+                let mut painted_leaves = 0usize;
+                for (i, n) in rt.tree.nodes.iter().enumerate() {
+                    let mut cur = i;
+                    let mut in_flat = cur == flat_idx;
+                    while !in_flat {
+                        let Some(parent) = rt.tree.nodes[cur].parent() else { break };
+                        cur = parent;
+                        if cur == flat_idx {
+                            in_flat = true;
+                        }
+                    }
+                    if !in_flat {
+                        continue;
+                    }
+                    assert!(
+                        n.vis.cold.get().and_then(|c| c.shape.as_ref()).is_none(),
+                        "{button:?} max={maximized}: flat symbol node {i} must not carry a Shape",
+                    );
+                    assert_eq!(n.vis.rotate, 0.0, "{button:?} max={maximized}: flat symbol must not rotate");
+                    assert!(
+                        (n.vis.opacity - 1.0).abs() < 1e-6,
+                        "{button:?} max={maximized}: flat symbol must stay at opacity 1.0",
+                    );
+                    if n.vis.fill.a > 0.0 {
+                        assert_eq!(n.vis.fill, ink, "{button:?} max={maximized}: fill ink mismatch");
+                        painted_leaves += 1;
+                    }
+                    if n.vis.border_width() > 0.0 {
+                        assert_eq!(n.vis.border(), ink, "{button:?} max={maximized}: border ink mismatch");
+                        painted_leaves += 1;
+                    }
+                    if let Some(ts) = n.text_spec() {
+                        assert_eq!(ts.content.as_str(), "\u{00D7}");
+                        assert_eq!(ts.color, ink, "{button:?} max={maximized}: text ink mismatch");
+                        painted_leaves += 1;
+                    }
+                }
+                assert_eq!(
+                    painted_leaves, expected_leaves,
+                    "{button:?} max={maximized} scale={scale} window={window}: unexpected painted leaf count",
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const HOOK_PROBE_SENTINEL: &str = "rune-caption-hook-probe-ok";
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "invoked in a fresh child process by flat_caption_symbols_leave_vector_and_layer_hooks_unregistered"]
+fn flat_caption_symbols_leave_vector_and_layer_hooks_unregistered_child() {
+    use std::sync::atomic::Ordering;
+
+    let ink = Color::WHITE;
+    let floating = linux::WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: linux::Sides::NONE,
+    };
+    let cap = Caption::system_headerbar(linux::ButtonLayout::default(), floating);
+    let _built = [
+        symbol_el_flat(CaptionButton::Minimize, false, ink, (24.0, 24.0), (1.0, 1.0)),
+        symbol_el_flat(CaptionButton::Maximize, false, ink, (24.0, 24.0), (1.0, 1.0)),
+        symbol_el_flat(CaptionButton::Maximize, true, ink, (24.0, 24.0), (1.0, 1.0)),
+        symbol_el_flat(CaptionButton::Close, false, ink, (24.0, 24.0), (1.0, 1.0)),
+        no_transition(el().key(FRAME_KEY)),
+        csd_border(10.0, ink, 1.0),
+        edges(EDGES_KEY, 1.0, linux::Sides::ALL),
+        system_headerbar(&cap, Some("Title"), true, ink, 36.0, (1.0, 1.0)),
+        resize_edges_frame(el(), linux::Sides::ALL, 1.0, false),
+        acting(button_el(&cap, CaptionButton::Close), CaptionButton::Close),
+    ];
+    assert!(
+        !crate::el::used::USED_VECTOR.load(Ordering::Relaxed),
+        "flat caption symbols and chrome must keep USED_VECTOR unlatched",
+    );
+    assert!(
+        !rune_render::layers::layer_effects_registered(),
+        "flat caption symbols and no_transition chrome must keep LAYER_EFFECTS_HOOK unregistered",
+    );
+    println!("{HOOK_PROBE_SENTINEL}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn flat_caption_symbols_leave_vector_and_layer_hooks_unregistered() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "window::titlebar::caption::tests::flat_caption_symbols_leave_vector_and_layer_hooks_unregistered_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated caption hook probe");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "isolated caption hook non-registration check failed:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+    assert!(
+        stdout.contains("running 1 test") && stdout.contains(HOOK_PROBE_SENTINEL),
+        "isolated caption hook probe did not execute exactly 1 child test:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+}

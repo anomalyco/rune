@@ -10,6 +10,8 @@ pub(crate) mod shapes;
 pub(crate) mod style;
 pub(crate) mod walk;
 
+use rune_core::HashSet as FxHashSet;
+
 use crate::geom::{Cap, Join, Transform};
 
 use crate::aaa::Rule;
@@ -395,14 +397,23 @@ impl CompiledSvg {
                 FilterInput::SourceGraphic | FilterInput::SourceAlpha | FilterInput::Previous => 0,
             }
         }
-        fn paint_bytes<'a>(paint: &'a Paint, cmd_stack: &mut Vec<&'a [DrawCmd]>) -> usize {
+        fn paint_bytes<'a>(
+            paint: &'a Paint,
+            cmd_stack: &mut Vec<&'a [DrawCmd]>,
+            seen_stops: &mut FxHashSet<usize>,
+        ) -> usize {
             match paint {
                 Paint::CurrentColor | Paint::Solid(_) => 0,
-                Paint::Gradient(defs::GradientDef::Linear(g)) => {
-                    g.stops.capacity().saturating_mul(std::mem::size_of::<defs::GradientStop>())
-                }
-                Paint::Gradient(defs::GradientDef::Radial(g)) => {
-                    g.stops.capacity().saturating_mul(std::mem::size_of::<defs::GradientStop>())
+                Paint::Gradient(grad) => {
+                    let stops: &[defs::GradientStop] = match grad {
+                        defs::GradientDef::Linear(g) => &g.stops,
+                        defs::GradientDef::Radial(g) => &g.stops,
+                    };
+                    if seen_stops.insert(stops.as_ptr().addr()) {
+                        stops.len().saturating_mul(std::mem::size_of::<defs::GradientStop>())
+                    } else {
+                        0
+                    }
                 }
                 Paint::Pattern(pat) => {
                     cmd_stack.push(&pat.cmds);
@@ -490,18 +501,19 @@ impl CompiledSvg {
         let mut total = std::mem::size_of::<Self>()
             .saturating_add(self.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()));
         let mut cmd_stack: Vec<&[DrawCmd]> = vec![&self.cmds];
+        let mut seen_stops: FxHashSet<usize> = FxHashSet::default();
         while let Some(slice) = cmd_stack.pop() {
             for cmd in slice {
                 match cmd {
                     DrawCmd::DrawPath { path, fill, stroke, .. } => {
                         total = total.saturating_add(path_bytes(path));
                         if let Some(f) = fill {
-                            total = total.saturating_add(paint_bytes(&f.paint, &mut cmd_stack));
+                            total = total.saturating_add(paint_bytes(&f.paint, &mut cmd_stack, &mut seen_stops));
                         }
                         if let Some(s) = stroke {
                             total = total
                                 .saturating_add(s.dasharray.capacity().saturating_mul(std::mem::size_of::<f32>()))
-                                .saturating_add(paint_bytes(&s.paint, &mut cmd_stack));
+                                .saturating_add(paint_bytes(&s.paint, &mut cmd_stack, &mut seen_stops));
                         }
                     }
                     DrawCmd::DrawImage { pixmap, .. } => {
@@ -657,6 +669,9 @@ impl IconPlan {
     }
 
     /// Exports this icon plan as flat Canvas 2D draw operations for browser `Path2D` rendering.
+    ///
+    /// Returns `None` when the icon produces no visible draw ops, uses an unsupported feature, or
+    /// exceeds the cumulative expanded gradient-stop export cap.
     pub fn to_canvas_ops(&self) -> Option<canvas::CanvasIconPlan> {
         canvas::build_canvas_icon_plan(self)
     }

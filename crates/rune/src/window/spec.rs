@@ -16,6 +16,9 @@ pub use resize_edges::ResizeEdges;
 pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use shared::new_shared_window_request;
+pub(crate) use shared::take_shared_window_request;
 pub(crate) use transient::TransientSpec;
 #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 pub(crate) use transient::is_valid_wayland_handle;

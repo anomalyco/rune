@@ -200,6 +200,7 @@ impl Vm<'_> {
                 self.graphics.did_iup_y = true;
             }
         }
+        self.charge_items(self.glyph.len())?;
         self.glyph.iup(axis)
     }
 
@@ -217,6 +218,7 @@ impl Vm<'_> {
         } else {
             (raw_n.max(0) as usize).min(self.sp / 2)
         };
+        self.charge_items(n)?;
         let ppem = self.graphics.retained.ppem as u32;
         let bias = base_offset.wrapping_add(self.graphics.retained.delta_base as u32);
         let shift = 6i32.saturating_sub(self.graphics.retained.delta_shift as i32) as u32;
@@ -268,6 +270,7 @@ impl Vm<'_> {
         } else {
             (raw_n.max(0) as usize).min(self.sp / 2)
         };
+        self.charge_items(n)?;
         let ppem = self.graphics.retained.ppem as u32;
         let bias = base_offset.wrapping_add(self.graphics.retained.delta_base as u32);
         let shift = 6i32.saturating_sub(self.graphics.retained.delta_shift as i32) as u32;
@@ -348,6 +351,7 @@ impl Vm<'_> {
     pub(crate) fn op_ip(&mut self) -> Result<(), HintError> {
         let count = self.graphics.loop_counter;
         self.graphics.loop_counter = 1;
+        self.charge_items(count as usize)?;
         let zp0 = self.graphics.zp0;
         let zp1 = self.graphics.zp1;
         let zp2 = self.graphics.zp2;

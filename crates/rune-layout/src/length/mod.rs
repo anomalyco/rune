@@ -34,72 +34,72 @@ impl CompactLength {
     pub const STRETCH: Self = Self { value: 0.0, tag: Self::STRETCH_TAG };
     pub const CONTENT: Self = Self { value: 0.0, tag: Self::CONTENT_TAG };
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn length(value: f32) -> Self {
         Self { value, tag: Self::LENGTH_TAG }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn percent(value: f32) -> Self {
         Self { value, tag: Self::PERCENT_TAG }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fr(value: f32) -> Self {
         Self { value, tag: Self::FR_TAG }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fit_content_px(value: f32) -> Self {
         Self { value, tag: Self::FIT_CONTENT_PX_TAG }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fit_content_percent(value: f32) -> Self {
         Self { value, tag: Self::FIT_CONTENT_PERCENT_TAG }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_raw(value: f32, tag: u8) -> Self {
         Self { value, tag }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn tag(self) -> u8 {
         self.tag
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn value(self) -> f32 {
         self.value
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_length(self) -> bool {
         self.tag == Self::LENGTH_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_percent(self) -> bool {
         self.tag == Self::PERCENT_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn uses_percentage(self) -> bool {
         self.tag == Self::PERCENT_TAG || self.tag == Self::FIT_CONTENT_PERCENT_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_auto(self) -> bool {
         self.tag == Self::AUTO_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_fr(self) -> bool {
         self.tag == Self::FR_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_fit_content(self) -> bool {
         matches!(
             self.tag,
@@ -107,27 +107,27 @@ impl CompactLength {
         )
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_min_content(self) -> bool {
         self.tag == Self::MIN_CONTENT_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_max_content(self) -> bool {
         self.tag == Self::MAX_CONTENT_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_stretch(self) -> bool {
         self.tag == Self::STRETCH_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_content(self) -> bool {
         self.tag == Self::CONTENT_TAG
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_intrinsic(self) -> bool {
         matches!(
             self.tag,
@@ -140,7 +140,7 @@ impl CompactLength {
         )
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_sizing_keyword(self) -> bool {
         matches!(
             self.tag,
@@ -153,7 +153,7 @@ impl CompactLength {
         )
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn resolve_to_option(self, context: Option<f32>) -> Option<f32> {
         match self.tag {
             Self::LENGTH_TAG => Some(self.value),
@@ -162,7 +162,7 @@ impl CompactLength {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn resolve_or_zero(self, context: Option<f32>) -> f32 {
         self.resolve_to_option(context).unwrap_or(0.0)
     }
@@ -177,7 +177,7 @@ pub struct LengthPercentage(CompactLength);
 pub type Lp = LengthPercentage;
 
 impl Default for LengthPercentage {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn default() -> Self {
         Self::ZERO
     }
@@ -186,37 +186,37 @@ impl Default for LengthPercentage {
 impl LengthPercentage {
     pub const ZERO: Self = Self(CompactLength::ZERO);
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn length(v: f32) -> Self {
         Self(CompactLength::length(v))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn percent(v: f32) -> Self {
         Self(CompactLength::percent(v))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_raw(raw: CompactLength) -> Self {
         Self(raw)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn into_raw(self) -> CompactLength {
         self.0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn tag(self) -> u8 {
         self.0.tag
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn value(self) -> f32 {
         self.0.value
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn resolve_to_option(self, context: Option<f32>) -> Option<f32> {
         self.0.resolve_to_option(context)
     }
@@ -245,14 +245,14 @@ pub enum ExpandedLengthPercentageAuto {
 }
 
 impl Default for LengthPercentageAuto {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn default() -> Self {
         Self::AUTO
     }
 }
 
 impl From<LengthPercentage> for LengthPercentageAuto {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(v: LengthPercentage) -> Self {
         Self(v.0)
     }
@@ -262,47 +262,47 @@ impl LengthPercentageAuto {
     pub const ZERO: Self = Self(CompactLength::ZERO);
     pub const AUTO: Self = Self(CompactLength::AUTO);
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn length(v: f32) -> Self {
         Self(CompactLength::length(v))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn percent(v: f32) -> Self {
         Self(CompactLength::percent(v))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn auto() -> Self {
         Self::AUTO
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_raw(raw: CompactLength) -> Self {
         Self(raw)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn into_raw(self) -> CompactLength {
         self.0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn tag(self) -> u8 {
         self.0.tag
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn value(self) -> f32 {
         self.0.value
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_auto(self) -> bool {
         self.0.is_auto()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn expand(self) -> ExpandedLengthPercentageAuto {
         match self.0.tag {
             CompactLength::LENGTH_TAG => ExpandedLengthPercentageAuto::Length(self.0.value),
@@ -321,7 +321,7 @@ impl LengthPercentageAuto {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn resolve_to_option(self, context: Option<f32>) -> Option<f32> {
         self.0.resolve_to_option(context)
     }
@@ -351,21 +351,21 @@ pub enum ExpandedDimension {
 }
 
 impl Default for Dimension {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn default() -> Self {
         Self::AUTO
     }
 }
 
 impl From<LengthPercentage> for Dimension {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(v: LengthPercentage) -> Self {
         Self(v.0)
     }
 }
 
 impl From<LengthPercentageAuto> for Dimension {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(v: LengthPercentageAuto) -> Self {
         Self(v.0)
     }
@@ -380,97 +380,97 @@ impl Dimension {
     pub const STRETCH: Self = Self(CompactLength::STRETCH);
     pub const CONTENT: Self = Self(CompactLength::CONTENT);
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn length(v: f32) -> Self {
         Self(CompactLength::length(v))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn percent(v: f32) -> Self {
         Self(CompactLength::percent(v))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn auto() -> Self {
         Self::AUTO
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn min_content() -> Self {
         Self::MIN_CONTENT
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn max_content() -> Self {
         Self::MAX_CONTENT
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fit_content() -> Self {
         Self::FIT_CONTENT
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fit_content_px(v: f32) -> Self {
         Self(CompactLength::fit_content_px(v))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fit_content_percent(v: f32) -> Self {
         Self(CompactLength::fit_content_percent(v))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn stretch() -> Self {
         Self::STRETCH
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn content() -> Self {
         Self::CONTENT
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_raw(raw: CompactLength) -> Self {
         Self(raw)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn into_raw(self) -> CompactLength {
         self.0
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn tag(self) -> u8 {
         self.0.tag
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn value(self) -> f32 {
         self.0.value
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_auto(self) -> bool {
         self.0.is_auto()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_stretch(self) -> bool {
         self.0.is_stretch()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_content(self) -> bool {
         self.0.is_content()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn is_sizing_keyword(self) -> bool {
         self.0.is_sizing_keyword()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn expand(self) -> ExpandedDimension {
         match self.0.tag {
             CompactLength::LENGTH_TAG => ExpandedDimension::Length(self.0.value),

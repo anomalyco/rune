@@ -96,7 +96,7 @@ impl PasteHandler {
     /// Creates a `PasteHandler` that downcasts the active state to `&mut S`.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects(); Self(Rc::new(move |s, content, tx| {
+        rune_core::render_used::mark_layer_effects(); Self(Rc::new(move |s, content, tx| {
             content.has_plain() && {
                 f(downcast::<S>(s), content.text(), tx);
                 true
@@ -107,7 +107,7 @@ impl PasteHandler {
     /// Creates a state-independent `PasteHandler` that works in any app.
     #[inline]
     pub fn any(f: impl Fn(&str, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects(); Self(Rc::new(move |_, content, tx| {
+        rune_core::render_used::mark_layer_effects(); Self(Rc::new(move |_, content, tx| {
             content.has_plain() && {
                 f(content.text(), tx);
                 true
@@ -118,7 +118,7 @@ impl PasteHandler {
     /// Creates a `PasteHandler` operating directly on [`StateAccess`].
     #[inline]
     pub fn from_erased(f: impl Fn(StateAccess<'_>, &str, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects(); Self(Rc::new(move |s, content, tx| {
+        rune_core::render_used::mark_layer_effects(); Self(Rc::new(move |s, content, tx| {
             content.has_plain() && {
                 f(StateAccess::new(s), content.text(), tx);
                 true
@@ -154,7 +154,7 @@ impl PasteContentHandler {
     /// Creates a `PasteContentHandler` that downcasts the active state to `&mut S`.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &ClipboardContent, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects(); Self(Rc::new(move |s, content, tx| {
+        rune_core::render_used::mark_layer_effects(); Self(Rc::new(move |s, content, tx| {
             f(downcast::<S>(s), content, tx);
             true
         }))
@@ -163,7 +163,7 @@ impl PasteContentHandler {
     /// Creates a state-independent `PasteContentHandler` that works in any app.
     #[inline]
     pub fn any(f: impl Fn(&ClipboardContent, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects(); Self(Rc::new(move |_, content, tx| {
+        rune_core::render_used::mark_layer_effects(); Self(Rc::new(move |_, content, tx| {
             f(content, tx);
             true
         }))
@@ -172,7 +172,7 @@ impl PasteContentHandler {
     /// Creates a `PasteContentHandler` operating directly on [`StateAccess`].
     #[inline]
     pub fn from_erased(f: impl Fn(StateAccess<'_>, &ClipboardContent, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects(); Self(Rc::new(move |s, content, tx| {
+        rune_core::render_used::mark_layer_effects(); Self(Rc::new(move |s, content, tx| {
             f(StateAccess::new(s), content, tx);
             true
         }))
@@ -261,7 +261,7 @@ impl El {
     /// It hears the plain text; [`El::on_paste_content`] hears every form.
     #[inline]
     pub fn on_paste<S: 'static>(self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        rune_render::layers::register_layer_effects(); self.on_paste_handler(PasteHandler::new(f))
+        rune_core::render_used::mark_layer_effects(); self.on_paste_handler(PasteHandler::new(f))
     }
 
     /// [`El::on_paste`] with everything the clipboard held: plain text and, when the source
@@ -271,13 +271,13 @@ impl El {
         self,
         f: impl Fn(&mut S, &crate::ClipboardContent, &mut Tx) + 'static,
     ) -> Self {
-        rune_render::layers::register_layer_effects(); self.on_paste_content_handler(PasteContentHandler::new(f))
+        rune_core::render_used::mark_layer_effects(); self.on_paste_content_handler(PasteContentHandler::new(f))
     }
 
     /// [`El::on_paste`] accepting a pre-erased [`PasteHandler`] without an extra `Rc` allocation.
     #[inline]
     pub fn on_paste_handler(mut self, handler: PasteHandler) -> Self {
-        rune_render::layers::register_layer_effects(); crate::el::used::mark_clipboard();
+        rune_core::render_used::mark_layer_effects(); crate::el::used::mark_clipboard();
         self.handlers.on_paste = Some(PasteFn {
             rich: false,
             call: handler.0,
@@ -289,7 +289,7 @@ impl El {
     /// `Rc` allocation. Replaces any prior `on_paste` / `on_paste_handler` on the same element.
     #[inline]
     pub fn on_paste_content_handler(mut self, handler: PasteContentHandler) -> Self {
-        rune_render::layers::register_layer_effects(); crate::el::used::mark_clipboard();
+        rune_core::render_used::mark_layer_effects(); crate::el::used::mark_clipboard();
         self.handlers.on_paste = Some(PasteFn {
             rich: true,
             call: handler.0,

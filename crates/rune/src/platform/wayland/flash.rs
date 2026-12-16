@@ -434,7 +434,7 @@ pub(crate) use ui_thread::queue_deferred_quit;
 pub(crate) fn has_display_error(event_loop: &winit::event_loop::ActiveEventLoop) -> bool {
     winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
         .ok()
-        .and_then(|display| crate::platform::layer_shell::display_error(display.as_raw()))
+        .and_then(|display| crate::platform::wayland::teardown::display_error(display.as_raw()))
         .is_some()
 }
 

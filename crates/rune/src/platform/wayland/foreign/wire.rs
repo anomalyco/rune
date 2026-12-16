@@ -236,6 +236,17 @@ impl Drop for Export {
     }
 }
 
+fn register_teardown() {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Foreign,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Foreign,
+        shutdown,
+    );
+}
+
 pub(in crate::platform::wayland) fn window_focus_raw(
     display: RawDisplayHandle,
     window: RawWindowHandle,
@@ -247,6 +258,7 @@ pub(in crate::platform::wayland) fn window_focus_raw(
         FOCUSED.with(|f| if f.get() == Some(key) { f.set(None) });
         return;
     }
+    register_teardown();
     FOCUSED.with(|f| f.set(Some(key)));
     EXPORTS.with(|exports| {
         let mut exports = exports.borrow_mut();

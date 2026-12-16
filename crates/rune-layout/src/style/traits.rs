@@ -84,74 +84,74 @@ pub trait OofItemStyle: CoreStyle {
 }
 
 impl CoreStyle for LayoutStyle {
-    #[inline(always)] fn box_generation_mode(&self) -> BoxGenerationMode { self.box_generation_mode() }
-    #[inline(always)] fn is_block(&self) -> bool { self.display() == Display::Block }
-    #[inline(always)] fn is_replaced(&self) -> bool { self.is_replaced() }
-    #[inline(always)] fn is_compressible_replaced(&self) -> bool { self.is_compressible_replaced() }
-    #[inline(always)] fn box_sizing(&self) -> BoxSizing { self.box_sizing() }
-    #[inline(always)] fn direction(&self) -> Direction { self.direction() }
-    #[inline(always)] fn overflow(&self) -> Point<Overflow> { self.overflow() }
-    #[inline(always)] fn scrollbar_width(&self) -> f32 { self.scrollbar_width() }
-    #[inline(always)] fn position(&self) -> Position { self.position() }
-    #[inline(always)] fn inset(&self) -> Rect<LengthPercentageAuto> { self.inset() }
-    #[inline(always)] fn aspect_ratio(&self) -> Option<f32> { self.aspect_ratio() }
-    #[inline(always)] fn margin(&self) -> Rect<LengthPercentageAuto> { self.margin() }
-    #[inline(always)] fn padding(&self) -> Rect<LengthPercentage> { self.padding() }
-    #[inline(always)] fn border(&self) -> Rect<LengthPercentage> { self.border() }
-    #[inline(always)] fn contain(&self) -> Contain { self.contain() }
-    #[inline(always)] fn size(&self) -> Size<Dimension> { self.size() }
-    #[inline(always)] fn min_size(&self) -> Size<LengthPercentageAuto> { self.min_size() }
-    #[inline(always)] fn max_size(&self) -> Size<LengthPercentageAuto> { self.max_size() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn box_generation_mode(&self) -> BoxGenerationMode { self.box_generation_mode() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn is_block(&self) -> bool { self.display() == Display::Block }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn is_replaced(&self) -> bool { self.is_replaced() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn is_compressible_replaced(&self) -> bool { self.is_compressible_replaced() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn box_sizing(&self) -> BoxSizing { self.box_sizing() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn direction(&self) -> Direction { self.direction() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn overflow(&self) -> Point<Overflow> { self.overflow() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn scrollbar_width(&self) -> f32 { self.scrollbar_width() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn position(&self) -> Position { self.position() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn inset(&self) -> Rect<LengthPercentageAuto> { self.inset() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn aspect_ratio(&self) -> Option<f32> { self.aspect_ratio() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn margin(&self) -> Rect<LengthPercentageAuto> { self.margin() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn padding(&self) -> Rect<LengthPercentage> { self.padding() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn border(&self) -> Rect<LengthPercentage> { self.border() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn contain(&self) -> Contain { self.contain() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn size(&self) -> Size<Dimension> { self.size() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn min_size(&self) -> Size<LengthPercentageAuto> { self.min_size() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn max_size(&self) -> Size<LengthPercentageAuto> { self.max_size() }
 }
 
 impl FlexboxContainerStyle for LayoutStyle {
-    #[inline(always)] fn flex_direction(&self) -> FlexDirection { self.flex_direction() }
-    #[inline(always)] fn flex_wrap(&self) -> FlexWrap { self.flex_wrap() }
-    #[inline(always)] fn gap(&self) -> Size<LengthPercentage> { self.gap() }
-    #[inline(always)] fn align_content(&self) -> AlignContent { self.align_content() }
-    #[inline(always)] fn align_items(&self) -> AlignItems { self.align_items() }
-    #[inline(always)] fn justify_content(&self) -> JustifyContent { self.justify_content() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn flex_direction(&self) -> FlexDirection { self.flex_direction() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn flex_wrap(&self) -> FlexWrap { self.flex_wrap() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn gap(&self) -> Size<LengthPercentage> { self.gap() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_content(&self) -> AlignContent { self.align_content() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_items(&self) -> AlignItems { self.align_items() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn justify_content(&self) -> JustifyContent { self.justify_content() }
 }
 
 impl FlexboxItemStyle for LayoutStyle {
-    #[inline(always)] fn flex_basis(&self) -> Dimension { self.flex_basis() }
-    #[inline(always)] fn flex_grow(&self) -> f32 { self.flex_grow() }
-    #[inline(always)] fn flex_shrink(&self) -> f32 { self.flex_shrink() }
-    #[inline(always)] fn align_self(&self) -> Option<AlignSelf> { self.align_self() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn flex_basis(&self) -> Dimension { self.flex_basis() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn flex_grow(&self) -> f32 { self.flex_grow() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn flex_shrink(&self) -> f32 { self.flex_shrink() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_self(&self) -> Option<AlignSelf> { self.align_self() }
 }
 
 impl GridContainerStyle for LayoutStyle {
-    #[inline(always)] fn grid_style(&self) -> Option<&GridStyle> { self.grid_style() }
-    #[inline(always)] fn grid_auto_flow(&self) -> GridAutoFlow { self.grid_auto_flow() }
-    #[inline(always)] fn gap(&self) -> Size<LengthPercentage> { self.gap() }
-    #[inline(always)] fn align_content(&self) -> AlignContent { self.align_content() }
-    #[inline(always)] fn justify_content(&self) -> JustifyContent { self.justify_content() }
-    #[inline(always)] fn align_items(&self) -> AlignItems { self.align_items() }
-    #[inline(always)] fn justify_items(&self) -> JustifyItems { self.justify_items() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn grid_style(&self) -> Option<&GridStyle> { self.grid_style() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn grid_auto_flow(&self) -> GridAutoFlow { self.grid_auto_flow() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn gap(&self) -> Size<LengthPercentage> { self.gap() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_content(&self) -> AlignContent { self.align_content() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn justify_content(&self) -> JustifyContent { self.justify_content() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_items(&self) -> AlignItems { self.align_items() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn justify_items(&self) -> JustifyItems { self.justify_items() }
 }
 
 impl GridItemStyle for LayoutStyle {
-    #[inline(always)] fn grid_row(&self) -> Line<GridPlacement> { self.grid_row() }
-    #[inline(always)] fn grid_column(&self) -> Line<GridPlacement> { self.grid_column() }
-    #[inline(always)] fn align_self(&self) -> Option<AlignSelf> { self.align_self() }
-    #[inline(always)] fn justify_self(&self) -> Option<JustifySelf> { self.justify_self() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn grid_row(&self) -> Line<GridPlacement> { self.grid_row() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn grid_column(&self) -> Line<GridPlacement> { self.grid_column() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_self(&self) -> Option<AlignSelf> { self.align_self() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn justify_self(&self) -> Option<JustifySelf> { self.justify_self() }
 }
 
 impl BlockContainerStyle for LayoutStyle {
-    #[inline(always)] fn text_align(&self) -> TextAlign { self.text_align() }
-    #[inline(always)] fn align_content(&self) -> AlignContent { self.align_content() }
-    #[inline(always)] fn justify_items(&self) -> JustifyItems { self.justify_items() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn text_align(&self) -> TextAlign { self.text_align() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_content(&self) -> AlignContent { self.align_content() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn justify_items(&self) -> JustifyItems { self.justify_items() }
 }
 
 impl BlockItemStyle for LayoutStyle {
-    #[inline(always)] fn is_table(&self) -> bool { self.is_table() }
-    #[inline(always)] fn align_self(&self) -> Option<AlignSelf> { self.align_self() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn is_table(&self) -> bool { self.is_table() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_self(&self) -> Option<AlignSelf> { self.align_self() }
 }
 
 impl OofItemStyle for LayoutStyle {
-    #[inline(always)] fn align_self(&self) -> Option<AlignSelf> { self.align_self() }
-    #[inline(always)] fn justify_self(&self) -> Option<JustifySelf> { self.justify_self() }
-    #[inline(always)] fn is_table(&self) -> bool { self.is_table() }
-    #[inline(always)] fn grid_row(&self) -> Line<GridPlacement> { self.grid_row() }
-    #[inline(always)] fn grid_column(&self) -> Line<GridPlacement> { self.grid_column() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn align_self(&self) -> Option<AlignSelf> { self.align_self() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn justify_self(&self) -> Option<JustifySelf> { self.justify_self() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn is_table(&self) -> bool { self.is_table() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn grid_row(&self) -> Line<GridPlacement> { self.grid_row() }
+    #[cfg_attr(not(feature = "size-lean"), inline(always))] fn grid_column(&self) -> Line<GridPlacement> { self.grid_column() }
 }

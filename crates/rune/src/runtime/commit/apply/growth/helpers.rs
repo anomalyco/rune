@@ -107,6 +107,14 @@ pub(in crate::runtime::commit) fn resolve_stack_margins(
 const ORDER_SET_THRESHOLD: usize = 8;
 
 #[inline]
+fn order_contains(order: &[NodeId], seen: &Option<&mut HashSet<NodeId>>, id: NodeId) -> bool {
+    match seen {
+        Some(set) => set.contains(&id),
+        None => order.contains(&id),
+    }
+}
+
+#[inline]
 fn push_unique_order(order: &mut Vec<NodeId>, seen: &mut Option<&mut HashSet<NodeId>>, id: NodeId) {
     let novel = match seen {
         Some(set) => set.insert(id),
@@ -140,12 +148,14 @@ pub(super) fn merge_growth_order(
     let mut ni = 0;
     for &old in old_order {
         if new_set.contains(&old) {
-            while ni < new_ids.len() && new_ids[ni] != old {
-                push_unique_order(order, &mut seen, new_ids[ni]);
+            if !order_contains(order, &seen, old) {
+                while ni < new_ids.len() && new_ids[ni] != old {
+                    push_unique_order(order, &mut seen, new_ids[ni]);
+                    ni += 1;
+                }
+                push_unique_order(order, &mut seen, old);
                 ni += 1;
             }
-            push_unique_order(order, &mut seen, old);
-            ni += 1;
         } else if on_removed(old, order.last().copied()) {
             if let Some(set) = seen.as_deref_mut() {
                 set.insert(old);

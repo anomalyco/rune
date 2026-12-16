@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::super::RowKey;
 use super::{OptExtent, ScrollAnchor, VirtualList};
-use crate::runtime::HashSet;
+use rune_core::HashSet;
 
 /// Releases excessive spare capacity after large deletions with 4×/2× hysteresis.
 #[inline]

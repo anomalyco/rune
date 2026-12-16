@@ -14,7 +14,7 @@ pub(crate) mod region;
 pub(crate) mod wire;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use wire::{SurfaceBlur, shutdown};
+pub(crate) use wire::SurfaceBlur;
 
 #[cfg(test)]
 #[path = "backdrop/tests.rs"]

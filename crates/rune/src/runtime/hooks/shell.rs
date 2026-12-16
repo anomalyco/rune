@@ -6,6 +6,7 @@
 //! Thin LTO folds its `OnceLock::get()` slot to `None` and dead-strips the platform transport,
 //! worker, and OS dialog/menu/shortcut bindings automatically with zero feature-flag friction.
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::HookSlot;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::runtime::Waker;
@@ -23,35 +24,38 @@ struct ShareHooks {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOOK: HookSlot<ShareHooks> = HookSlot::new();
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-static SHARE_HOOK: HookSlot<()> = HookSlot::new();
-
-/// Registers the share-sheet host hooks on first `Share` or `Tx::share` use.
-#[inline]
-pub(crate) fn register_share() {
-    if SHARE_HOOK.get().is_some() {
-        return;
-    }
-    register_share_cold();
-}
-
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cold]
 #[inline(never)]
 fn register_share_cold() {
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     SHARE_HOOK.register(ShareHooks {
         show_in_window: crate::share::show_in_window_impl,
         #[cfg(target_os = "macos")]
         forget_native: crate::share::macos::forget,
     });
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    SHARE_HOOK.register(());
 }
 
-/// Returns whether any `Share` or `Tx::share` entrypoint has registered the share-sheet hook.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+fn share_hooks() -> Option<&'static ShareHooks> {
+    if let Some(h) = SHARE_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::share_used() {
+        register_share_cold();
+        return SHARE_HOOK.get();
+    }
+    None
+}
+
+/// Returns whether any `Share` or `Tx::share` entrypoint has latched the share-sheet hook.
 #[inline(always)]
 pub(crate) fn share_registered() -> bool {
-    SHARE_HOOK.get().is_some()
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    if SHARE_HOOK.get().is_some() {
+        return true;
+    }
+    crate::el::used::share_used()
 }
 
 /// Dispatches native share-sheet presentation through `SHARE_HOOK`; no-op when unregistered.
@@ -62,7 +66,7 @@ pub(crate) fn share_show_in_window(
     window: Option<&winit::window::Window>,
     wake: impl FnOnce() -> Waker,
 ) -> bool {
-    let Some(h) = SHARE_HOOK.get() else {
+    let Some(h) = share_hooks() else {
         debug_assert!(
             !rt.share_requested(),
             "Tx::share requested without SHARE_HOOK registered"
@@ -79,36 +83,16 @@ pub(crate) fn share_show_in_window(
 #[cfg(target_os = "macos")]
 #[inline]
 pub(crate) fn share_forget_native(sharing: &crate::share::Sharing) {
-    if let Some(h) = SHARE_HOOK.get() {
+    if let Some(h) = share_hooks() {
         (h.forget_native)(sharing);
     }
 }
 
-/// Latch marking that `Tx::request_user_presence` or `UserPresenceOptions` was used in this
-/// process so desktop host refuse/cancel paths fold to no-ops when unused.
-static USER_PRESENCE_HOOK: HookSlot<()> = HookSlot::new();
-
-/// Registers the user-presence verification hook on first `UserPresenceOptions` or
-/// `Tx::request_user_presence` use.
-#[inline]
-pub(crate) fn register_user_presence() {
-    if USER_PRESENCE_HOOK.get().is_some() {
-        return;
-    }
-    register_user_presence_cold();
-}
-
-#[cold]
-#[inline(never)]
-fn register_user_presence_cold() {
-    USER_PRESENCE_HOOK.register(());
-}
-
-/// Returns whether any user-presence API has registered `USER_PRESENCE_HOOK`.
+/// Returns whether any user-presence API has latched `USED_USER_PRESENCE`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline(always)]
 pub(crate) fn user_presence_registered() -> bool {
-    USER_PRESENCE_HOOK.get().is_some()
+    crate::el::used::user_presence_used()
 }
 
 /// Returns whether `CLIPBOARD_HOOK` has been registered in this process.

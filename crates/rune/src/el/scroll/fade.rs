@@ -175,8 +175,8 @@ impl ScrollFade {
     /// Sticky elements stay exempt and paint sharp above the strip.
     pub fn blur(mut self, sigma: f32) -> Self {
         if sigma.is_finite() && sigma > 0.0 {
-            rune_render::layers::register_layer_effects();
-            rune_render::effect_warm::register_effect_warm();
+            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_effect_warm();
         }
         self.style.blur = if sigma.is_finite() {
             sigma.clamp(0.0, crate::render::layer_blur::MAX_SIGMA)

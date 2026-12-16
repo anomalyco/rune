@@ -34,7 +34,9 @@ mod window;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use appearance::PreparedRequest;
 pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
-pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
+#[doc(hidden)]
+pub use cold::SharedWindowRequest;
+pub(crate) use cold::{TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use elements::GpuResourcesRead;
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
@@ -53,6 +55,8 @@ pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
+#[doc(hidden)]
+pub use window::SharedWindowOpen;
 pub use window::Shell;
 
 #[cfg(test)]
@@ -642,7 +646,7 @@ impl Tx {
     /// requests a commit after `live_only()`. `motion()` still chooses the layout spring. The
     /// last call to `instant()` or `animated()` in this handler wins.
     pub fn animated(&mut self) {
-        rune_render::layers::register_layer_effects();
+        rune_core::render_used::mark_layer_effects();
         self.commit = self.commit.animated();
         self.asked_motion = true;
     }
