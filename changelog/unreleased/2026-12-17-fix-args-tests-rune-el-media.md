@@ -1,0 +1,1 @@
+- Fixed `crates/rune/src/tooling/args_tests.rs` and `crates/rune/tests/integration/media_feature.rs` to expect `"rune-el/media"` in `crates/rune/Cargo.toml`'s `media` feature list (added by the `rune-el` extraction in #8617).
