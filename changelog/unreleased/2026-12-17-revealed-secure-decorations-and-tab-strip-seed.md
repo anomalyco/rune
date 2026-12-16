@@ -1,0 +1,1 @@
+- Preserve mapped `text_decorations` alongside `span_styles` in `scrub_redacted_text_cold` (`rune`) for unmasked/revealed secure text inputs while still scrubbing them when masked, and store non-finite test rects out of band in `tab_strip::auto_scroll::seed_for_test` (`rune-kit-core`) so `Live::set` neither retains stale finite rects on `NaN` nor clamps `±inf` to `±f32::MAX`.
