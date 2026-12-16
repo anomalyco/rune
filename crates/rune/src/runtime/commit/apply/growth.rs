@@ -275,7 +275,7 @@ impl RuntimeCore {
                 }
                 true
             } else {
-                if self.motion.grows.remove(&old).is_some_and(|g| g.h <= 0.01)
+                if self.motion.grows.remove(&old).is_some_and(|g| f64::from(g.h) - prev_d <= 0.01)
                     && !stack.shut_exits.contains(&old)
                 {
                     stack.shut_exits.push(old);
@@ -371,7 +371,6 @@ impl RuntimeCore {
             }
             let duration = tx.motion.map_or(0.0, |m| m.spring().duration * 1.15);
             let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, j, h));
-            let glide = nodes[j].glide.map(|s| (s, self.fold_limit_for(nodes, c, j, h, hidden.is_some(), &mut scratch.old_finder)));
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
@@ -381,6 +380,10 @@ impl RuntimeCore {
             } else {
                 stack.nested_deficits.get(&id).copied().unwrap_or(0.0)
             };
+            let glide = nodes[j].glide.map(|s| {
+                let held_deficit = hidden.as_ref().map(|_| prev_d);
+                (s, self.fold_limit_for(nodes, c, j, h, held_deficit, &mut scratch.old_finder))
+            });
             let (cur_d, nested_moving, nested_growing) = if !self.motion.stacks.is_empty() {
                 nested::compute_nested_growth_deficit(
                     nodes,
@@ -439,8 +442,7 @@ impl RuntimeCore {
                 // siblings below an inner fold.
                 let delta_d = cur_d - prev_d;
                 if !is_new && delta_d.abs() > 1e-6 {
-                    g.set_exact_h((g.exact_h() + delta_d).max(0.0));
-                    g.target = (f64::from(g.target) + delta_d).max(0.0) as f32;
+                    g.shift_nested_height(delta_d);
                 }
                 // Only a width/scale rewrap may shrink an active streaming row, including
                 // when fresh text arrives in the same frame as the resize.

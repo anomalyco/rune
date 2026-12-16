@@ -87,10 +87,17 @@ impl RuntimeCore {
             let (in_runs, run_grown) =
                 MotionState::step_growth_runs(&mut stack, &mut self.motion.grows, steps, spec);
             stack.grown += run_grown;
+            // A signed spring coordinate can belong to an already visible
+            // fold when a nested child is shrinking.
+            let at_zero = |id: &NodeId, h: f32| {
+                if stack.nested_deficits.is_empty() { return h <= 1e-4; }
+                let nested = stack.nested_deficits.get(id).copied().unwrap_or_default();
+                f64::from(h) - nested <= 1e-4
+            };
             let last_waiting_zero = stack.order.iter().rposition(|rid| {
                 !stack.closing.contains_key(rid)
                     && self.motion.grows.get(rid).is_some_and(|g| {
-                        g.h <= 1e-4
+                        at_zero(rid, g.h)
                             && (g.target > 0.0
                                 || stack.pending_heights.get(rid).is_some_and(|&h| h > 0.0))
                     })
@@ -107,7 +114,7 @@ impl RuntimeCore {
                 let (mt0, mb0) = stack.row_margin(id, h0);
                 let run_row = in_runs.iter().find(|r| r.id == *id).copied();
                 let in_run = run_row.is_some();
-                let started_zero = run_row.map_or(h0 <= 1e-4, |r| r.started_zero);
+                let started_zero = run_row.map_or(at_zero(id, h0), |r| r.started_zero);
                 let run_held = run_row.is_some_and(|r| r.held);
                 if let Some(&at) = stack.closing.get(id)
                     && now >= at
@@ -130,7 +137,7 @@ impl RuntimeCore {
                     && (run_held
                         || (!in_run
                             && paced_unrevealed_above
-                            && h0 <= 1e-4
+                            && at_zero(id, h0)
                             && (g.target > 0.0 || pending_target.is_some_and(|h| h > 0.0))));
                 let mut hold_behind_paced = !is_closing
                     && (run_held
@@ -168,7 +175,7 @@ impl RuntimeCore {
                         }
                         let step_held_zero = !is_closing
                             && paced_unrevealed_above
-                            && g.h <= 1e-4
+                            && at_zero(id, g.h)
                             && g.target > 0.0;
                         let step_hold = !is_closing
                             && (step_held_zero || (held_row_above && g.target < g.h - 1e-4));
