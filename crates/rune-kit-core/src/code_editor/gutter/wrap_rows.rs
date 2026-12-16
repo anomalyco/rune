@@ -12,12 +12,15 @@
 mod compact;
 mod measure;
 mod scan;
+mod width_reuse;
 #[cfg(test)]
 #[path = "wrap_rows_large_tests.rs"]
 mod large_tests;
 #[cfg(test)]
 #[path = "gutter_perf_tests.rs"]
 mod perf_tests;
+#[cfg(test)]
+mod width_drag_tests;
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -38,12 +41,16 @@ use self::scan::{
     SuperblockCandidate, hash_line_span_direct, match_grouped_shifted_suffix, scan_grouped_with_superblocks,
     scan_per_line_into,
 };
+pub(super) use self::width_reuse::WrapRowsBucket;
+use self::width_reuse::{
+    WrapRowsConfig, WrapRowsDoc, WrapRowsSlot, insert_slot_into_bucket, is_monotone_width, reuse_width_or_remeasure,
+};
 use super::gutter_caches_slot;
 use crate::syntax::hash_of;
 
 /// Byte budget for cached soft-wrap visual row counts per runtime.
 pub(super) const WRAP_ROWS_BUDGET: usize = 512 * 1024;
-/// Maximum distinct documents retained per `(style, width_bits, wrap_anywhere, font_epoch)` bucket.
+/// Maximum distinct documents retained per `(style, wrap_anywhere, font_epoch)` bucket.
 const MAX_DOCS_PER_CONFIG: usize = 8;
 const MAX_SCRATCH_CAP: usize = 4096;
 const MAX_FP_SCRATCH_CAP: usize = MAX_BLOCKS_BEFORE_DOUBLE + 1;
@@ -186,45 +193,16 @@ impl CachedLineMetrics {
             .estimated_bytes()
             .saturating_add(self.height_overrides.len().saturating_mul(size_of::<(u32, f32, f32)>()))
     }
-}
 
-#[derive(Clone)]
-struct WrapRowsDoc {
-    doc_hash: u64,
-    edges: [u64; 2],
-    byte_len: usize,
-    line_count: usize,
-    line_starts_hash: u64,
-    fingerprints: DocFingerprints,
-    cached: CachedLineMetrics,
-}
-
-impl WrapRowsDoc {
-    #[inline]
-    fn identity(&self) -> (u64, [u64; 2], usize, usize, u64) {
-        (self.doc_hash, self.edges, self.byte_len, self.line_count, self.line_starts_hash)
+    fn extra_bytes_over(&self, base: &Self) -> usize {
+        let rows = if self.rows.shares_storage(&base.rows) { 0 } else { self.rows.estimated_bytes() };
+        let ov = if Rc::ptr_eq(&self.height_overrides, &base.height_overrides) {
+            0
+        } else {
+            self.height_overrides.len().saturating_mul(size_of::<(u32, f32, f32)>())
+        };
+        rows.saturating_add(ov)
     }
-
-    fn estimated_bytes(&self) -> usize {
-        self.cached
-            .estimated_bytes()
-            .saturating_add(self.fingerprints.estimated_bytes())
-            .saturating_add(96)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct WrapRowsConfig {
-    style: TextStyle,
-    width_bits: Option<u32>,
-    wrap_anywhere: bool,
-    font_epoch: u64,
-}
-
-pub(super) struct WrapRowsBucket {
-    config: WrapRowsConfig,
-    /// Most-recently-used document at the back (`entries.last()`).
-    entries: Vec<WrapRowsDoc>,
 }
 
 enum DiffPlan {
@@ -326,11 +304,12 @@ fn cached_entry_has_superblocks(style: TextStyle, wrap_width: Option<f32>, wrap_
     let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
     let font_epoch = rune::text::font_epoch();
-    let config_key = hash_of((style, width_bits, wrap_anywhere, font_epoch));
+    let config_key = hash_of((style, wrap_anywhere, font_epoch));
     let caches = gutter_caches_slot();
     let mut guard = caches.borrow_mut();
     let bucket = guard.wrap_rows.get(&config_key)?;
-    match &bucket.entries.last()?.fingerprints {
+    let doc = bucket.slots.iter().rev().find_map(|s| s.exact_width(width_bits))?;
+    match &doc.fingerprints {
         DocFingerprints::Grouped { superblocks, .. } => Some(superblocks.is_some()),
         DocFingerprints::PerLine { .. } => None,
     }
@@ -370,26 +349,52 @@ fn line_metrics_per_logical_line_in_budget(
     let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
     let font_epoch = rune::text::font_epoch();
     let line_starts_hash = hash_line_starts(line_starts);
-    let config = WrapRowsConfig { style, width_bits, wrap_anywhere, font_epoch };
-    let config_key = hash_of((style, width_bits, wrap_anywhere, font_epoch));
+    let config = WrapRowsConfig { style, wrap_anywhere, font_epoch };
+    let config_key = hash_of((style, wrap_anywhere, font_epoch));
     let doc_hash = doc_identity_hash(display_text, line_count, line_starts_hash);
     let edges = text_edges(display_text.as_bytes());
     let target_id = (doc_hash, edges, display_text.len(), line_count, line_starts_hash);
 
     let caches = gutter_caches_slot();
-    let candidates: Vec<WrapRowsDoc> = {
+    let (same_doc_slot, candidates): (Option<WrapRowsSlot>, Vec<WrapRowsDoc>) = {
         let mut guard = caches.borrow_mut();
         if let Some(bucket) = guard.wrap_rows.get(&config_key).filter(|b| b.config == config) {
-            if let Some(hit) = bucket.entries.iter().find(|e| e.identity() == target_id) {
+            let matched = bucket.slots.iter().find(|s| s.identity() == target_id);
+            if let Some(hit) = matched.and_then(|s| s.exact_width(width_bits)) {
                 return hit.cached.clone();
             }
-            bucket.entries.clone()
+            if let Some(slot) = matched
+                && is_monotone_width(wrap_width)
+                && rune::text::active_measurer().is_none()
+            {
+                (Some(slot.clone()), Vec::new())
+            } else {
+                let mut cands = Vec::new();
+                for s in &bucket.slots {
+                    s.push_same_width(width_bits, &mut cands);
+                }
+                (None, cands)
+            }
         } else {
-            Vec::new()
+            (None, Vec::new())
         }
     };
 
     let options = layout_options(wrap_width, wrap_anywhere);
+    if let Some(slot) = same_doc_slot {
+        return reuse_width_or_remeasure(
+            &caches,
+            &slot,
+            display_text,
+            line_count,
+            line_starts,
+            config,
+            wrap_width,
+            width_bits,
+            options,
+            budget,
+        );
+    }
     let scratch_slot = wrap_rows_scratch_slot();
     let mut scratch = take_scratch(&scratch_slot);
     let new_block_lines = choose_block_lines(line_count);
@@ -500,6 +505,7 @@ fn line_metrics_per_logical_line_in_budget(
     return_scratch(&scratch_slot, scratch);
 
     let doc = WrapRowsDoc {
+        width_bits,
         doc_hash,
         edges,
         byte_len: display_text.len(),
@@ -508,39 +514,15 @@ fn line_metrics_per_logical_line_in_budget(
         fingerprints,
         cached: cached.clone(),
     };
-    if doc.estimated_bytes() <= budget {
-        let (config, config_key) = if post_epoch == font_epoch {
-            (config, config_key)
-        } else {
-            (WrapRowsConfig { font_epoch: post_epoch, ..config }, hash_of((style, width_bits, wrap_anywhere, post_epoch)))
-        };
-        let mut guard = caches.borrow_mut();
-        let mut entries = guard
-            .wrap_rows
-            .get(&config_key)
-            .filter(|b| b.config == config)
-            .map(|b| b.entries.clone())
-            .unwrap_or_default();
-        if post_epoch == font_epoch
-            && let Some(old_id) = replace_id
-            && let Some(pos) = entries.iter().position(|e| e.identity() == old_id)
-        {
-            entries.remove(pos);
-        }
-        if let Some(pos) = entries.iter().position(|e| e.identity() == target_id) {
-            entries.remove(pos);
-        }
-        entries.push(doc);
-        while entries.len() > MAX_DOCS_PER_CONFIG {
-            entries.remove(0);
-        }
-        let mut total_bytes: usize = entries.iter().map(WrapRowsDoc::estimated_bytes).sum();
-        while total_bytes > budget && entries.len() > 1 {
-            total_bytes = total_bytes.saturating_sub(entries.remove(0).estimated_bytes());
-        }
-        guard.wrap_rows.insert(config_key, WrapRowsBucket { config, entries }, total_bytes);
-        guard.wrap_rows.evict_lru_to(budget, &config_key);
-    }
+    insert_slot_into_bucket(
+        &caches,
+        style,
+        wrap_anywhere,
+        post_epoch,
+        WrapRowsSlot::single(doc),
+        if post_epoch == font_epoch { replace_id } else { None },
+        budget,
+    );
     cached
 }
 
