@@ -8,36 +8,7 @@
 
 use super::*;
 
-/// A column of the open playground, as the keyboard sees it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Region {
-    #[default]
-    List,
-    Stage,
-    Side,
-}
-
-/// What gives a column the keyboard.
-pub(crate) enum Moved {
-    /// A press, or a key that asks for a column: `region` takes the keyboard, and `seen` is the
-    /// focus it was made with (`None` when nothing is focused), so the column holds until focus
-    /// moves again.
-    Give { region: Region, seen: Option<String> },
-    /// A key the stage's steps pressed holds `region` for its route. Focus was set aside for
-    /// it, so the focus it last saw stays as it was.
-    Hold(Region),
-    /// The route is over: `region` takes the keyboard again, and `back` is the focus it puts
-    /// back. `None` when the key left focus where its handler chose: the next look at focus
-    /// gives the keyboard to the column it landed in.
-    Resume { region: Region, back: Option<String> },
-    /// Focus moved to `focus`, into `region`: none when it left every column or only a hover
-    /// moved it, which takes no keys.
-    Focus { focus: Option<String>, region: Option<Region> },
-    /// Focus moved onto the open story's slot (`true`) or off it.
-    Slot(bool),
-    /// The playground closed: the list has the keyboard.
-    Closed,
-}
+pub(crate) use crate::runtime::driver::{Moved, Region};
 
 /// Which column has the keyboard, whether focus is on the open story's slot, and the focus it
 /// last took as a move: one that only a hover moved (a row under the pointer) is passed over

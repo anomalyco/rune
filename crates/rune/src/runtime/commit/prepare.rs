@@ -25,7 +25,7 @@ impl<S: 'static> ViewDriver for PrepareView<'_, S> {
 
     fn view(&self, cx: cx::CxCore, _viewport: (f32, f32)) -> (El, cx::CxCore) {
         let mut cx = Cx { core: cx, _s: PhantomData };
-        let root = crate::playground::call(self.view, self.state, &mut cx);
+        let root = crate::runtime::playground::call(self.view, self.state, &mut cx);
         (root, cx.core)
     }
 

@@ -7,11 +7,15 @@
 
 use std::marker::PhantomData;
 
+use rune_el::playground::Request;
+
 use super::{Cx, El, Ime, KeyEvent, Tx, cx, handler_state, handler_state_ref};
-use crate::playground::{Moved, Nav, Region, Request};
+#[cfg(any(feature = "devtools", test))]
+pub(crate) use super::playground::{FILTER, call, stage_element};
+pub(crate) use super::playground::{Moved, Nav, Region};
 use crate::states::{States, StatesRef};
 
-/// Non-generic control surface of an attached [`crate::playground::Live<S>`].
+/// Non-generic control surface of an attached [`PlaygroundLive<S>`].
 ///
 /// The trait-object casts onto this trait live behind function pointers initialized only inside
 /// `Live::new`, so an app that never enables a playground never instantiates the `Live<S>`
@@ -45,6 +49,33 @@ pub(crate) trait PlaygroundDriver {
     fn first_shown(&self) -> Option<usize>;
     fn first_match(&self) -> Option<usize>;
     fn take_scene_setup(&mut self) -> Option<crate::SceneSetup>;
+}
+
+/// Typed per-app-state control surface of an attached live playground, decoupling
+/// `RuntimeHooks<S>` and `Runtime<S>` from the concrete playground module.
+pub(crate) trait PlaygroundLive<S: 'static> {
+    fn states_ref<'a>(&'a self, app: &'a S) -> StatesRef<'a>;
+    fn view(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, viewport: (f32, f32)) -> El;
+    fn states<'a>(&'a mut self, app: &'a mut S) -> States<'a>;
+    fn key_state<'a>(&'a mut self, app: &'a mut S) -> Option<&'a mut S>;
+    fn stage_hears(&self, app: &S) -> bool;
+    fn driver(&self) -> &dyn PlaygroundDriver;
+    fn driver_mut(&mut self) -> &mut dyn PlaygroundDriver;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    fn apply(&mut self, clock: f64, real: &mut S) -> bool;
+    fn typing(&self, app: &S) -> bool;
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    fn played(&self) -> u64;
+    #[cfg(any(feature = "devtools", test))]
+    fn open_at(&mut self, name: Option<&str>, variant: Option<&str>) -> Result<(), String>;
+    #[cfg(any(feature = "devtools", test))]
+    fn require_trigger(&self, key: char) -> Request;
+    #[cfg(any(feature = "devtools", test))]
+    fn stage_state(&self) -> Option<&dyn std::any::Any>;
+    #[cfg(any(feature = "devtools", test))]
+    fn stage_env(&self, app: &S, env: super::Env) -> Option<super::Env>;
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 /// Read-only access to the app's state and view function, sufficient for `Measurement`,
@@ -163,7 +194,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &super::PanicReport, &mut Cx<S>) -> El>>,
     #[allow(clippy::type_complexity)]
     pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &super::PanicReport, &mut Tx)>>,
-    pub(crate) playground: Option<Box<crate::playground::Live<S>>>,
+    pub(crate) playground: Option<Box<dyn PlaygroundLive<S>>>,
     pub(crate) shared_windows: Option<Box<crate::app::shared_runtime::HeadlessSharedState<S>>>,
     pub(crate) headless_lifecycle: Option<Box<crate::app::shared_runtime::HeadlessLifecycle<S>>>,
 }
@@ -252,7 +283,7 @@ impl<'a, S: 'static> AppRef<'a, S> {
         }
         let root = match self.hooks.playground.as_deref() {
             Some(playground) => playground.view(self.state, self.hooks.view, &mut cx, viewport),
-            None => crate::playground::call(self.hooks.view, self.state, &mut cx),
+            None => super::playground::call(self.hooks.view, self.state, &mut cx),
         };
         (root, cx.core)
     }
@@ -656,11 +687,11 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     }
 
     fn playground(&self) -> Option<&dyn PlaygroundDriver> {
-        self.hooks.playground.as_deref().map(crate::playground::Live::driver)
+        self.hooks.playground.as_deref().map(|p| p.driver())
     }
 
     fn playground_mut(&mut self) -> Option<&mut dyn PlaygroundDriver> {
-        self.hooks.playground.as_deref_mut().map(crate::playground::Live::driver_mut)
+        self.hooks.playground.as_deref_mut().map(|p| p.driver_mut())
     }
 
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
@@ -675,7 +706,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_played(&self) -> u64 {
         match self.hooks.playground.as_deref() {
-            Some(p) => p.played,
+            Some(p) => p.played(),
             None => 0,
         }
     }

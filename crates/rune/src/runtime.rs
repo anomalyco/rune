@@ -624,13 +624,6 @@ impl<S: 'static> Runtime<S> {
             (core, AppRefMut { state, poll, on_key, hooks, state_mutated: None })
         }
     }
-
-    /// Attaches a live playground to this runtime and keeps `has_playground` in sync.
-    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
-    pub(crate) fn attach_playground(&mut self, live: crate::playground::Live<S>) {
-        self.hooks.playground = Some(Box::new(live));
-        self.tree.attach_playground();
-    }
 }
 
 #[cfg(test)]

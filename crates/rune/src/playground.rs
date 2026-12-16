@@ -24,8 +24,7 @@ const HEADER: f32 = 38.0;
 const BAND: f32 = 28.0;
 const ROW: f32 = 28.0;
 const CONTROL: f32 = 24.0;
-/// The story list's filter field.
-pub(crate) const FILTER: &str = "playground-filter";
+pub(crate) use crate::runtime::driver::FILTER;
 /// How far each level of the story list indents.
 const INDENT: f32 = 12.0;
 
@@ -55,7 +54,7 @@ pub use stage::{Play, Stage, Step};
 use stage::{SCROLL_MARGIN, Staged, Trigger, View, trigger, trigger_tx};
 pub use story::Story;
 use story::OwnStory;
-pub(crate) use testing::stage_element;
+pub(crate) use crate::runtime::driver::stage_element;
 use time::StageTime;
 use tree::Row;
 
@@ -350,23 +349,7 @@ fn split(path: &'static str, default: &'static str) -> (&'static str, &'static s
 pub(crate) use rune_el::playground::Request;
 
 
-/// What a key does in the open playground, for the runtime to carry out.
-pub(crate) enum Nav {
-    Pass,
-    /// The playground's key, which does nothing here.
-    Stay,
-    Request(Request),
-    /// Focus the side column's first control.
-    IntoSide,
-    /// The stage takes the keyboard.
-    IntoStage,
-    /// Focus the story list's filter field.
-    Filter,
-    /// Focus leaves the side column.
-    OutOfSide,
-    /// Focus moves this many controls along the side column.
-    SideStep(isize),
-}
+pub(crate) use crate::runtime::driver::Nav;
 
 /// The playground's own controls' state: the story list's filter field and column widths. Its
 /// other controls change the playground through requests.
@@ -403,7 +386,7 @@ pub(crate) fn attach<S: 'static>(rt: &mut crate::Runtime<S>, playground: Option<
 /// playground's loaded column widths (`None` when no enabled playground is attached).
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
 pub(crate) fn window_size_for_stage<S: 'static>(rt: &crate::Runtime<S>, stage: (f32, f32)) -> Option<(f32, f32)> {
-    rt.hooks.playground.as_deref().map(|live| live.window_size_for_stage(stage))
+    rt.hooks.playground.as_deref().map(|live| live.driver().window_size_for_stage(stage))
 }
 
 /// `--playground [NAME]`'s optional story name, taking it when the next argument isn't a flag.

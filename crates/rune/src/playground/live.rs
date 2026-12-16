@@ -705,3 +705,26 @@ impl<S: 'static> crate::runtime::driver::PlaygroundDriver for Live<S> {
     fn first_match(&self) -> Option<usize> { self.core.first_match() }
     fn take_scene_setup(&mut self) -> Option<crate::SceneSetup> { self.core.pending_scene_setup.take() }
 }
+
+impl<S: 'static> crate::runtime::driver::PlaygroundLive<S> for Live<S> {
+    fn states_ref<'a>(&'a self, app: &'a S) -> StatesRef<'a> { Live::states_ref(self, app) }
+    fn view(&self, app: &S, view: fn(&S, &mut Cx<S>) -> El, cx: &mut Cx<S>, viewport: (f32, f32)) -> El {
+        Live::view(self, app, view, cx, viewport)
+    }
+    fn states<'a>(&'a mut self, app: &'a mut S) -> States<'a> { Live::states(self, app) }
+    fn key_state<'a>(&'a mut self, app: &'a mut S) -> Option<&'a mut S> { Live::key_state(self, app) }
+    fn stage_hears(&self, app: &S) -> bool { Live::stage_hears(self, app) }
+    fn driver(&self) -> &dyn crate::runtime::driver::PlaygroundDriver { Live::driver(self) }
+    fn driver_mut(&mut self) -> &mut dyn crate::runtime::driver::PlaygroundDriver { Live::driver_mut(self) }
+    fn apply(&mut self, clock: f64, real: &mut S) -> bool { Live::apply(self, clock, real) }
+    fn typing(&self, app: &S) -> bool { Live::typing(self, app) }
+    fn played(&self) -> u64 { self.core.played }
+    fn open_at(&mut self, name: Option<&str>, variant: Option<&str>) -> Result<(), String> {
+        self.core.open_at(name, variant)
+    }
+    fn require_trigger(&self, key: char) -> Request { self.core.require_trigger(key) }
+    fn stage_state(&self) -> Option<&dyn Any> { Live::stage_state(self) }
+    fn stage_env(&self, app: &S, env: crate::Env) -> Option<crate::Env> { Live::stage_env(self, app, env) }
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn Any { self }
+}
