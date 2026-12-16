@@ -308,6 +308,63 @@ fn sbix_strike_selection_and_outer_bearings() {
 }
 
 #[test]
+fn sbix_skips_malformed_ihdr_and_zero_dim_png_strikes() {
+    let ok = fake_png(16, 16);
+    let mut bad_len = fake_png(48, 48);
+    bad_len[8..12].copy_from_slice(&12u32.to_be_bytes());
+    let mut bad_tag = fake_png(48, 48);
+    bad_tag[12..16].copy_from_slice(b"IDAT");
+    let zero_w = fake_png(0, 48);
+    let zero_h = fake_png(48, 0);
+    let short = &ok[..23];
+    let mut bad_sig = fake_png(48, 48);
+    bad_sig[0] = 0;
+    let sbix = build_sbix(
+        8,
+        &[
+            (
+                48,
+                &[
+                    None,
+                    Some((0, 0, sbix_type::PNG, &bad_len)),
+                    Some((0, 0, sbix_type::PNG, &bad_tag)),
+                    Some((0, 0, sbix_type::PNG, &zero_w)),
+                    Some((0, 0, sbix_type::PNG, &zero_h)),
+                    Some((0, 0, sbix_type::PNG, short)),
+                    Some((0, 0, sbix_type::PNG, &bad_sig)),
+                    Some((0, 0, sbix_type::PNG, &zero_w)),
+                ],
+            ),
+            (
+                16,
+                &[
+                    None,
+                    Some((0, 0, sbix_type::PNG, &ok)),
+                    Some((0, 0, sbix_type::PNG, &ok)),
+                    Some((0, 0, sbix_type::PNG, &ok)),
+                    Some((0, 0, sbix_type::PNG, &ok)),
+                    Some((0, 0, sbix_type::PNG, &ok)),
+                    Some((0, 0, sbix_type::PNG, &ok)),
+                    None,
+                ],
+            ),
+        ],
+    );
+    let mut tables = core_tables(8, &[], false, None);
+    tables.push((tags::SBIX, sbix));
+    let bytes = build_sfnt(tables);
+    let font = FontRef::from_data(&bytes).unwrap();
+    for gid in 1..=6 {
+        let g = select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(48.0), GlyphId(gid)).unwrap();
+        assert_eq!((g.ppem_y, g.width, g.height), (16.0, 16, 16));
+    }
+    assert_eq!(
+        select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(48.0), GlyphId(7)),
+        None
+    );
+}
+
+#[test]
 fn sbix_has_non_png_glyph_follows_single_dupe_hop() {
     let emjc = Tag::new(*b"emjc");
     let to_2 = 2u16.to_be_bytes();

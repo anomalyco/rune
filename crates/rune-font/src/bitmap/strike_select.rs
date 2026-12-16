@@ -150,11 +150,18 @@ fn decode_sbix_glyph<'a>(
         return None;
     }
     let png = glyph.data;
-    if png.len() < 24 || png.get(..8) != Some(PNG_SIGNATURE.as_slice()) {
+    if png.len() < 24
+        || png.get(..8) != Some(PNG_SIGNATURE.as_slice())
+        || u32_at(png, 8) != Some(13)
+        || png.get(12..16) != Some(b"IHDR".as_slice())
+    {
         return None;
     }
     let width = u32_at(png, 16)?;
     let height = u32_at(png, 20)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
     let (bearing_x, bearing_y) = *outer_cache.get_or_insert_with(|| sbix_outer_bearings(font, gid));
     let ppem = strike.ppem() as f32;
     Some(SelectedBitmap {

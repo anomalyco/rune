@@ -243,8 +243,9 @@ fn collect_sorted_stops(
 fn prepare_stops(stops: &mut Vec<ColorStop>, extend: Extend) -> Option<(f32, f32, f32)> {
     let first = *stops.first()?;
     let last = *stops.last()?;
-    let mut range = last.stop_offset - first.stop_offset;
-    if !first.stop_offset.is_finite() || !last.stop_offset.is_finite() || !range.is_finite() {
+    let mut last_offset = last.stop_offset;
+    let mut range = last_offset - first.stop_offset;
+    if !first.stop_offset.is_finite() || !last_offset.is_finite() || !range.is_finite() {
         return None;
     }
     if range == 0.0 {
@@ -253,10 +254,14 @@ fn prepare_stops(stops: &mut Vec<ColorStop>, extend: Extend) -> Option<(f32, f32
         }
         let mut extra = last;
         extra.stop_offset += 1.0;
+        last_offset = extra.stop_offset;
+        range = last_offset - first.stop_offset;
+        if !last_offset.is_finite() || !range.is_finite() || range == 0.0 {
+            return None;
+        }
         stops.push(extra);
-        range = 1.0;
     }
-    Some((first.stop_offset, last.stop_offset, range))
+    Some((first.stop_offset, last_offset, range))
 }
 
 fn rescale_stops(stops: &mut [ColorStop], start_offset: f32, range: f32) {
@@ -304,5 +309,9 @@ pub(super) fn sin_cos_pi(half_turns: f32) -> (f32, f32) {
 #[inline]
 pub(super) fn tan_pi(half_turns: f32) -> f32 {
     let (s, c) = sin_cos_pi(half_turns);
-    if c.abs() < 1e-7 { 0.0 } else { s / c }
+    if c == 0.0 {
+        return 0.0;
+    }
+    let t = s / c;
+    if t.is_finite() { t } else { 0.0 }
 }

@@ -512,7 +512,8 @@ fn colr_v1_transforms_rotate_skew_scale_and_folding() {
         pu32(&mut p, v);
     }
 
-    let c = Colr::parse(&colr1(&[(1, 0), (2, root2)], &[], &p)).unwrap();
+    let buf = colr1(&[(1, 0), (2, root2)], &[], &p);
+    let c = Colr::parse(&buf).unwrap();
     let mut rec = Recorder::default();
     assert_eq!(c.paint(GlyphId(1), &[], &mut rec), Ok(true));
     let Event::FillGlyph(GlyphId(1), Some(t), OwnedBrush::Solid(0, alpha)) = &rec.events[0] else {
@@ -535,6 +536,10 @@ fn colr_v1_transforms_rotate_skew_scale_and_folding() {
         panic!("expected scale");
     };
     assert!(approx(scale.xx, 0.5) && approx(scale.dx, 2.0) && approx(scale.dy, 4.0));
+    assert_eq!(super::brush::tan_pi(0.5), 0.0);
+    assert_eq!(super::brush::tan_pi(-0.5), 0.0);
+    let near_pole = f32::from_bits(0.5_f32.to_bits() - 1);
+    assert!((super::brush::tan_pi(near_pole) - 10_680_707.0).abs() < 16.0);
 }
 
 #[test]
@@ -591,14 +596,15 @@ fn colr_v1_gradients_var_color_line_and_sweep_angles() {
     push_stop(&mut p, 0, 0, 16_384, None);
     push_stop(&mut p, 16_384, 1, 16_384, None);
 
-    // 6. Zero-range Pad LinearGradient -> normalized [0.0, 1.0]
+    // 6. Zero-range Pad LinearGradient (two distinct stops at 0.5) -> non-coincident hard transition
     let pad_zr = p.len();
     p.push(4);
     pu24(&mut p, 16);
     pi16s(&mut p, &[0, 0, 100, 0, 0, 100]);
     p.push(0);
-    pu16(&mut p, 1);
+    pu16(&mut p, 2);
     push_stop(&mut p, 8_192, 3, 16_384, None);
+    push_stop(&mut p, 8_192, 4, 16_384, None);
 
     let bases = [
         (1, lin),
@@ -608,7 +614,8 @@ fn colr_v1_gradients_var_color_line_and_sweep_angles() {
         (5, sweep_nr),
         (6, pad_zr),
     ];
-    let c = Colr::parse(&build_colr(1, &[], &[], &bases, &[], &[], Some(&ivs), &p)).unwrap();
+    let buf = build_colr(1, &[], &[], &bases, &[], &[], Some(&ivs), &p);
+    let c = Colr::parse(&buf).unwrap();
 
     let mut r = Recorder::default();
     c.paint(GlyphId(1), &[F2Dot14::ONE], &mut r).unwrap();
@@ -648,27 +655,29 @@ fn colr_v1_gradients_var_color_line_and_sweep_angles() {
 
     let mut r = Recorder::default();
     c.paint(GlyphId(6), &[], &mut r).unwrap();
-    let Event::Fill(OwnedBrush::Linear(_, _, stops, Extend::Pad)) = &r.events[0] else {
+    let Event::Fill(OwnedBrush::Linear(p0, p1, stops, Extend::Pad)) = &r.events[0] else {
         panic!("expected pad linear");
     };
+    assert!(approx(p0.x, 50.0) && approx(p0.y, 0.0) && approx(p1.x, 150.0) && approx(p1.y, 0.0));
+    assert_eq!(
+        stops.iter().map(|s| s.palette_index).collect::<Vec<_>>(),
+        vec![3, 4, 4]
+    );
     assert!(
-        stops.len() == 2 && approx(stops[0].stop_offset, 0.0) && approx(stops[1].stop_offset, 1.0)
+        approx(stops[0].stop_offset, 0.0)
+            && approx(stops[1].stop_offset, 0.0)
+            && approx(stops[2].stop_offset, 1.0)
     );
 }
 
 #[test]
 fn colr_v1_composite_all_28_modes() {
     for mode_u8 in 0u8..=27 {
-        let mut p = Vec::new();
-        p.push(32);
-        pu24(&mut p, 8);
-        p.push(mode_u8);
-        pu24(&mut p, 13);
-        push_solid(&mut p, 1, 16_384);
-        push_solid(&mut p, 2, 16_384);
-        let c = Colr::parse(&colr1(&[(1, 0)], &[], &p)).unwrap();
-        let mut rec = Recorder::default();
-        assert_eq!(c.paint(GlyphId(1), &[], &mut rec), Ok(true));
+        let p = [
+            32, 0, 0, 8, mode_u8, 0, 0, 13, 2, 0, 1, 64, 0, 2, 0, 2, 64, 0,
+        ];
+        let (res, rec) = run_c1(&[], &p);
+        assert_eq!(res, Ok(true));
         rec.assert_balanced();
         assert_eq!(rec.events[0], Event::PushLayer(CompositeMode::SrcOver));
         assert_eq!(rec.events[1], Event::Fill(OwnedBrush::Solid(2, 1.0)));
