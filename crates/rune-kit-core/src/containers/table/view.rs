@@ -3,6 +3,7 @@ mod builder;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
 
@@ -49,7 +50,14 @@ pub(super) trait TableBind {
     fn bind_header_layout(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize, live_only: bool) -> El;
     fn bind_header_sort(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El;
     fn bind_header_secondary_press(&self, cell: El, columns: Rc<[TableColumn]>, idx: usize) -> El;
-    fn bind_header_reorder(&self, cell: El, col_id: String, columns: Rc<[TableColumn]>, held: bool) -> El;
+    fn bind_header_reorder(
+        &self,
+        cell: El,
+        col_id: String,
+        columns: Rc<[TableColumn]>,
+        declared_id: u64,
+        held: bool,
+    ) -> El;
     fn needs_fit_measure(&self) -> bool;
     fn bind_resize(
         &self,
@@ -145,7 +153,14 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         })
     }
 
-    fn bind_header_reorder(&self, mut cell: El, col_id: String, columns: Rc<[TableColumn]>, held: bool) -> El {
+    fn bind_header_reorder(
+        &self,
+        mut cell: El,
+        col_id: String,
+        columns: Rc<[TableColumn]>,
+        declared_id: u64,
+        held: bool,
+    ) -> El {
         let (Some(f), Some(get_mut)) = (self.on_reorder.clone(), self.get_mut.clone()) else {
             return cell;
         };
@@ -166,7 +181,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
             let Some(st) = get_mut(s) else {
                 return;
             };
-            let (moved, visual_changed) = st.reorder_drag(&columns, &col_id, d);
+            let (moved, visual_changed) = st.reorder_drag(&columns, declared_id, &col_id, d);
             if let Some((from, to)) = moved {
                 f(s, from, to, tx);
             } else if !visual_changed {
@@ -468,10 +483,21 @@ pub(super) struct TableCore {
     pub(super) fallback_state: TableState,
 }
 
+fn next_declared_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 /// The columns a table shows, in order, with their widths, and every declared column (which a
 /// header drag needs to work out the new order).
 pub(super) struct Layout {
     pub(super) declared: Rc<[TableColumn]>,
+    pub(super) declared_id: u64,
     pub(super) columns: Rc<[TableColumn]>,
     pub(super) sizes: Rc<[Width]>,
 }
@@ -480,7 +506,12 @@ impl Layout {
     fn new(declared: Vec<TableColumn>, state: &TableState) -> Layout {
         let columns = state.visible_columns(&declared);
         let sizes: Vec<Width> = columns.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect();
-        Layout { declared: Rc::from(declared), columns: Rc::from(columns), sizes: Rc::from(sizes) }
+        Layout {
+            declared: Rc::from(declared),
+            declared_id: next_declared_id(),
+            columns: Rc::from(columns),
+            sizes: Rc::from(sizes),
+        }
     }
 }
 

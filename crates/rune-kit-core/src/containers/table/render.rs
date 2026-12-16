@@ -377,7 +377,7 @@ pub(super) fn header_row(
             );
         }
         cell = bind.bind_header_secondary_press(cell, Rc::clone(columns), j);
-        cell = bind.bind_header_reorder(cell, c.id.clone(), Rc::clone(&layout.declared), held);
+        cell = bind.bind_header_reorder(cell, c.id.clone(), Rc::clone(&layout.declared), layout.declared_id, held);
         if let Some((_, dx)) = dragged.filter(|&(from, _)| from == j) {
             // The dragged header follows the pointer over its neighbours.
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);

@@ -1,8 +1,11 @@
 //! Column order in [`TableState`], and dragging a header to move its column.
 
+use std::collections::{HashMap, HashSet};
+
 use rune::{Drag, Phase};
 
 use super::{TableColumn, TableState};
+use crate::grip::Grip;
 
 /// Points the pointer travels before a press on a header becomes a column drag.
 const SLOP: f32 = rune_headless::table::COLUMN_DRAG_SLOP;
@@ -40,10 +43,14 @@ impl TableState {
         T: Into<String>,
     {
         self.order = order.into_iter().map(Into::into).collect();
+        self.sync_drag_column();
     }
     /// Puts the columns back in their declared order.
     pub fn reset_column_order(&mut self) {
-        self.order.clear();
+        if !self.order.is_empty() {
+            self.order.clear();
+            self.sync_drag_column();
+        }
     }
     /// The columns the table shows, in the order it shows them: `columns` (as declared) in
     /// [`Self::column_order`], without the hidden ones. Rows an app draws itself under
@@ -97,6 +104,12 @@ impl TableState {
         }
         if let Some(next) = rune_headless::table::reorder_visible_columns(&all, &visible, from, to) {
             self.order = next;
+            if self.reorder.is_held() {
+                if !self.declared_matches(columns) {
+                    self.capture_drag_declared(columns, 0);
+                }
+                self.sync_drag_column();
+            }
         }
     }
     /// The width `column`'s header was last laid out at, in points: what a flex column
@@ -152,16 +165,69 @@ impl TableState {
 
     /// Current index of `id` among the visible columns in `declared`, or `None` if hidden or absent.
     pub(super) fn live_visible_index(&self, declared: &[TableColumn], id: &str) -> Option<usize> {
-        self.ordered_indices(declared)
-            .into_iter()
-            .filter(|&i| !self.is_column_hidden(&declared[i].id))
-            .position(|i| declared[i].id == id)
+        visible_index_in(declared, TableColumn::id, &self.order, &self.hidden, id)
+    }
+
+    /// Releases the active header reorder grip and drops its declared-column snapshot.
+    pub(super) fn release_reorder(&mut self) -> Option<ColumnLift> {
+        let lift = self.reorder.release();
+        if lift.is_some() {
+            self.drag_declared = Vec::new();
+            self.drag_declared_id = 0;
+        }
+        lift
+    }
+
+    /// Recomputes the held column's cached visible index after a column visibility or order change,
+    /// releasing the reorder grip if the held column is no longer visible.
+    pub(super) fn sync_drag_column(&mut self) {
+        let Some(id) = self.held_column_id() else {
+            return;
+        };
+        if self.is_column_hidden(id) {
+            self.release_reorder();
+            return;
+        }
+        if self.drag_declared.is_empty() {
+            return;
+        }
+        match visible_index_in(&self.drag_declared, String::as_str, &self.order, &self.hidden, id) {
+            Some(live_idx) => self.set_held_index(live_idx),
+            None => {
+                self.release_reorder();
+            }
+        }
+    }
+
+    fn set_held_index(&mut self, live_idx: usize) {
+        if let Grip::Held { data, .. } = &mut self.reorder {
+            match data {
+                ColumnLift::Pressed { index, .. } => *index = live_idx,
+                ColumnLift::Dragging { from, .. } => *from = live_idx,
+            }
+        }
+    }
+
+    fn capture_drag_declared(&mut self, columns: &[TableColumn], declared_id: u64) {
+        self.drag_declared.clear();
+        self.drag_declared.extend(columns.iter().map(|c| c.id.clone()));
+        self.drag_declared_id = declared_id;
+    }
+
+    fn declared_matches(&self, columns: &[TableColumn]) -> bool {
+        self.drag_declared.len() == columns.len()
+            && self.drag_declared.iter().zip(columns).all(|(id, c)| *id == c.id)
     }
 
     /// The pointer moved to `at` while a header is held: true when this shows the drag's release
     /// was lost (its header unmounted), and the column drag ended.
     pub(super) fn column_pointer(&mut self, at: [f32; 2]) -> bool {
-        self.reorder.pointer(at).is_some()
+        let released = self.reorder.pointer(at).is_some();
+        if released {
+            self.drag_declared = Vec::new();
+            self.drag_declared_id = 0;
+        }
+        released
     }
 
     /// A drag on the header of `col_id`. Returns `(moved, visual_changed)`: `moved` is
@@ -170,37 +236,70 @@ impl TableState {
     pub(super) fn reorder_drag(
         &mut self,
         columns: &[TableColumn],
+        declared_id: u64,
         col_id: &str,
         d: &Drag,
     ) -> (Option<(usize, usize)>, bool) {
-        self.reorder_step(
+        self.step_reorder(
             columns,
+            declared_id,
             col_id,
             ColumnDragEvent { phase: d.phase, at: d.window_point(), dx: d.dx, cancelled: d.cancelled() },
         )
     }
 
+    #[cfg(test)]
     fn reorder_step(
         &mut self,
         columns: &[TableColumn],
         col_id: &str,
         d: ColumnDragEvent,
     ) -> (Option<(usize, usize)>, bool) {
+        self.step_reorder(columns, 0, col_id, d)
+    }
+
+    fn step_reorder(
+        &mut self,
+        columns: &[TableColumn],
+        declared_id: u64,
+        col_id: &str,
+        d: ColumnDragEvent,
+    ) -> (Option<(usize, usize)>, bool) {
         match d.phase {
             Phase::Down => {
                 let Some(index) = self.live_visible_index(columns, col_id) else {
-                    return (None, self.reorder.release().is_some());
+                    return (None, self.release_reorder().is_some());
                 };
+                self.capture_drag_declared(columns, declared_id);
                 self.reorder.press(ColumnLift::Pressed { id: col_id.to_owned(), index }, Some(d.at));
                 (None, true)
             }
             Phase::Move => {
-                let Some(id) = self.held_column_id() else {
-                    return (None, false);
+                let held_idx = match self.reorder.get() {
+                    Some(ColumnLift::Pressed { index, .. }) => *index,
+                    Some(ColumnLift::Dragging { from, .. }) => *from,
+                    None => return (None, false),
                 };
-                let Some(live_idx) = self.live_visible_index(columns, id) else {
-                    self.reorder.release();
-                    return (None, true);
+                // Reuse the cached index kept current by visibility/order mutators when the layout
+                // snapshot is identical (O(1)) or the declared id list is unchanged (O(C), zero
+                // allocations), avoiding full column-order resolution on steady-state moves.
+                let live_idx = if self.drag_declared_id != 0 && self.drag_declared_id == declared_id {
+                    held_idx
+                } else if self.declared_matches(columns) && !self.drag_declared.is_empty() {
+                    if declared_id != 0 {
+                        self.drag_declared_id = declared_id;
+                    }
+                    held_idx
+                } else {
+                    let Some(id) = self.held_column_id() else {
+                        return (None, false);
+                    };
+                    let Some(idx) = self.live_visible_index(columns, id) else {
+                        self.release_reorder();
+                        return (None, true);
+                    };
+                    self.capture_drag_declared(columns, declared_id);
+                    idx
                 };
                 match self.reorder.moved(d.at) {
                     Some(ColumnLift::Pressed { id, .. }) if d.dx.is_finite() && d.dx.abs() > SLOP => {
@@ -209,9 +308,7 @@ impl TableState {
                         (None, true)
                     }
                     Some(ColumnLift::Pressed { index, .. }) => {
-                        if *index != live_idx {
-                            *index = live_idx;
-                        }
+                        *index = live_idx;
                         (None, false)
                     }
                     Some(ColumnLift::Dragging { from, dx, .. }) => {
@@ -225,7 +322,7 @@ impl TableState {
                 }
             }
             Phase::Up => {
-                let Some(lift) = self.reorder.release() else {
+                let Some(lift) = self.release_reorder() else {
                     return (None, false);
                 };
                 let ColumnLift::Dragging { id, dx: last_dx, .. } = lift else {
@@ -269,7 +366,7 @@ impl TableState {
     }
 }
 
-/// What a header's drag reports to [`TableState::reorder_step`].
+/// What a header's drag reports to [`TableState::step_reorder`].
 #[derive(Clone, Copy, Debug)]
 struct ColumnDragEvent {
     phase: Phase,
@@ -278,6 +375,68 @@ struct ColumnDragEvent {
     /// Sideways from the press.
     dx: f32,
     cancelled: bool,
+}
+
+/// Returns the index of `target_id` among the visible entries of `declared` in `order` (matching
+/// `rune_headless::table::ordered_column_indices`), in O(C) with no allocations when `order` is
+/// empty and O(C + order.len()) otherwise.
+fn visible_index_in<T>(
+    declared: &[T],
+    id_of: impl Fn(&T) -> &str,
+    order: &[String],
+    hidden: &HashSet<String>,
+    target_id: &str,
+) -> Option<usize> {
+    if hidden.contains(target_id) {
+        return None;
+    }
+    if order.is_empty() {
+        let mut visible = 0;
+        for col in declared {
+            let id = id_of(col);
+            if id == target_id {
+                return Some(visible);
+            }
+            if !hidden.contains(id) {
+                visible += 1;
+            }
+        }
+        return None;
+    }
+    let target_pos = declared.iter().position(|col| id_of(col) == target_id)?;
+    let mut first_pos: HashMap<&str, usize> = HashMap::with_capacity(declared.len());
+    for (idx, col) in declared.iter().enumerate() {
+        first_pos.entry(id_of(col)).or_insert(idx);
+    }
+    let mut used = vec![false; declared.len()];
+    let mut visible = 0;
+    for id in order {
+        let Some(&idx) = first_pos.get(id.as_str()) else {
+            continue;
+        };
+        if used[idx] {
+            continue;
+        }
+        used[idx] = true;
+        if idx == target_pos {
+            return Some(visible);
+        }
+        if !hidden.contains(id.as_str()) {
+            visible += 1;
+        }
+    }
+    for (idx, col) in declared.iter().enumerate() {
+        if used[idx] {
+            continue;
+        }
+        if idx == target_pos {
+            return Some(visible);
+        }
+        if !hidden.contains(id_of(col)) {
+            visible += 1;
+        }
+    }
+    None
 }
 
 /// Where the column at `from` lands when its header is dropped `dx` points from where it was
@@ -373,7 +532,9 @@ mod tests {
         assert_eq!(st.dragged_column(), Some((2, 40.0)));
 
         st.hide_column("a");
+        assert_eq!(st.dragged_column(), Some((1, 40.0)));
         st.set_column_hidden("b", true);
+        assert_eq!(st.dragged_column(), Some((0, 40.0)));
         let vis = st.visible_columns(&c);
         assert_eq!(ids(&vis), ["c", "d"]);
         assert_eq!(st.held_column_id(), Some("c"));
@@ -437,5 +598,97 @@ mod tests {
         assert_eq!(st.reorder_step(&c, "d", drag(Phase::Move, [360.0, 10.0], 10.0)), (None, true));
         assert_eq!(st.reorder_step(&c, "d", drag(Phase::Up, [360.0, 10.0], f32::NAN)), (None, true));
         assert_eq!(ids(&st.visible_columns(&c)), ["a", "c", "b", "d"]);
+    }
+
+    #[test]
+    fn dragged_column_stays_in_sync_across_mutations_and_clears_snapshot() {
+        let c = cols(&["a", "b", "c", "d"]);
+        let mut st = TableState::new();
+        st.hide_column("a");
+
+        // Start dragging "c" (visible index 1 while "a" is hidden).
+        assert_eq!(st.step_reorder(&c, 7, "c", drag(Phase::Down, [150.0, 10.0], 0.0)), (None, true));
+        assert_eq!(st.drag_declared_id, 7);
+        assert_eq!(st.drag_declared, ["a", "b", "c", "d"]);
+
+        // Sub-slop moves under the same snapshot stay on the cached index without lifting.
+        assert_eq!(st.step_reorder(&c, 7, "c", drag(Phase::Move, [152.0, 10.0], 2.0)), (None, false));
+        assert_eq!(st.dragged_column(), None);
+
+        // Hiding while still pressed updates the cached index before crossing slop.
+        st.hide_column("b");
+        assert_eq!(st.step_reorder(&c, 7, "c", drag(Phase::Move, [180.0, 10.0], 30.0)), (None, true));
+        assert_eq!(st.dragged_column(), Some((0, 30.0)));
+
+        // Showing previously hidden columns (including one hidden before Down) updates immediately.
+        st.show_column("a");
+        assert_eq!(st.dragged_column(), Some((1, 30.0)));
+        st.set_column_hidden("b", false);
+        assert_eq!(st.dragged_column(), Some((2, 30.0)));
+
+        // Reordering via set_column_order, reset_column_order, and move_column updates immediately.
+        st.set_column_order(["d", "zzz", "d", "c"]);
+        assert_eq!(st.dragged_column(), Some((1, 30.0)));
+        st.reset_column_order();
+        assert_eq!(st.dragged_column(), Some((2, 30.0)));
+        st.move_column(&c, 3, 0);
+        assert_eq!(st.dragged_column(), Some((3, 30.0)));
+        st.move_column(&c, 3, 1);
+        assert_eq!(st.dragged_column(), Some((1, 30.0)));
+        st.reset_column_order();
+        assert_eq!(st.dragged_column(), Some((2, 30.0)));
+
+        // New layout stamp with identical declared columns refreshes drag_declared_id.
+        assert_eq!(st.step_reorder(&c, 9, "c", drag(Phase::Move, [180.0, 10.0], 30.0)), (None, false));
+        assert_eq!(st.drag_declared_id, 9);
+        assert_eq!(st.dragged_column(), Some((2, 30.0)));
+
+        // Same-length declared reordering and replacement are detected on Move.
+        let reordered = cols(&["c", "a", "b", "d"]);
+        assert_eq!(st.step_reorder(&reordered, 10, "c", drag(Phase::Move, [180.0, 10.0], 30.0)), (None, true));
+        assert_eq!(st.dragged_column(), Some((0, 30.0)));
+        let replaced = cols(&["x", "a", "b", "d"]);
+        assert_eq!(st.step_reorder(&replaced, 11, "c", drag(Phase::Move, [181.0, 10.0], 31.0)), (None, true));
+        assert!(!st.holding_column() && st.dragged_column().is_none());
+        assert!(st.drag_declared.is_empty() && st.drag_declared.capacity() == 0 && st.drag_declared_id == 0);
+
+        // Lost release via column_pointer also drops the snapshot.
+        assert_eq!(st.step_reorder(&c, 12, "b", drag(Phase::Down, [100.0, 10.0], 0.0)), (None, true));
+        assert!(!st.column_pointer([110.0, 10.0]));
+        assert!(st.column_pointer([120.0, 10.0]));
+        assert!(st.drag_declared.is_empty() && st.drag_declared.capacity() == 0 && st.drag_declared_id == 0);
+
+        // Hiding the held column drops the snapshot.
+        assert_eq!(st.step_reorder(&c, 13, "b", drag(Phase::Down, [100.0, 10.0], 0.0)), (None, true));
+        st.hide_column("b");
+        assert!(st.drag_declared.is_empty() && st.drag_declared.capacity() == 0 && st.drag_declared_id == 0);
+
+        // Normal release via Phase::Up drops the snapshot.
+        assert_eq!(st.step_reorder(&c, 14, "a", drag(Phase::Down, [50.0, 10.0], 0.0)), (None, true));
+        assert_eq!(st.step_reorder(&c, 14, "a", drag(Phase::Up, [50.0, 10.0], 0.0)), (None, true));
+        assert!(st.drag_declared.is_empty() && st.drag_declared.capacity() == 0 && st.drag_declared_id == 0);
+    }
+
+    #[test]
+    fn visible_index_matches_ordered_indices_with_duplicates_and_hidden() {
+        let c = cols(&["a", "b", "a", "c"]);
+        let mut st = TableState::new();
+        for order in [&[][..], &["b"][..], &["a", "zzz", "b", "a"][..], &["c", "a"][..]] {
+            st.set_column_order(order.iter().copied());
+            for hide in [None, Some("a"), Some("b"), Some("c")] {
+                st.hidden.clear();
+                if let Some(h) = hide {
+                    st.hidden.insert(h.to_owned());
+                }
+                for target in ["a", "b", "c", "missing"] {
+                    let expected = st
+                        .ordered_indices(&c)
+                        .into_iter()
+                        .filter(|&i| !st.is_column_hidden(&c[i].id))
+                        .position(|i| c[i].id == target);
+                    assert_eq!(st.live_visible_index(&c, target), expected, "order={order:?} hide={hide:?} target={target}");
+                }
+            }
+        }
     }
 }

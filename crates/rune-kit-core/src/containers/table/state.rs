@@ -289,6 +289,10 @@ pub struct TableState {
     pub(super) order: Vec<String>,
     /// A header pressed or dragged sideways to move its column.
     pub(super) reorder: Grip<order::ColumnLift>,
+    /// Declared column ids (in declared order) captured while `reorder` is held; empty when idle.
+    pub(super) drag_declared: Vec<String>,
+    /// Non-zero identity of the `Layout::declared` snapshot matching `drag_declared`, or `0`.
+    pub(super) drag_declared_id: u64,
     /// Each column's laid-out width, for starting a drag.
     pub(super) laid_out: HashMap<String, f32>,
     /// The header row's last laid-out width, used to preserve fractional-flex free-space ratios
@@ -330,6 +334,8 @@ impl TableState {
             hidden: HashSet::new(),
             order: Vec::new(),
             reorder: Grip::Idle,
+            drag_declared: Vec::new(),
+            drag_declared_id: 0,
             laid_out: HashMap::new(),
             header_width: 0.0,
             resize: Grip::Idle,
@@ -396,9 +402,11 @@ impl TableState {
     pub fn hide_column(&mut self, column: impl Into<String>) {
         let col_id = column.into();
         if self.held_column_id() == Some(col_id.as_str()) {
-            self.reorder.release();
+            self.release_reorder();
         }
-        self.hidden.insert(col_id);
+        if self.hidden.insert(col_id) {
+            self.sync_drag_column();
+        }
     }
     /// Shows a previously hidden `column`, restoring any resized width it had before hiding.
     ///
@@ -410,7 +418,11 @@ impl TableState {
     /// state.show_column("size");
     /// assert!(!state.is_column_hidden("size"));
     /// ```
-    pub fn show_column(&mut self, column: &str) { self.hidden.remove(column); }
+    pub fn show_column(&mut self, column: &str) {
+        if self.hidden.remove(column) {
+            self.sync_drag_column();
+        }
+    }
     /// Sets whether `column` is hidden (`true`) or visible (`false`), preserving any resized
     /// width in [`Self::column_width`].
     ///
@@ -427,7 +439,8 @@ impl TableState {
         if hidden {
             self.hide_column(column);
         } else {
-            self.hidden.remove(&column.into());
+            let col_id = column.into();
+            self.show_column(&col_id);
         }
     }
     /// Whether `column` is currently hidden.
