@@ -294,17 +294,21 @@ impl Dictionary {
     }
 
     fn check_bare_stem(&self, word: &str, opts: CheckOpts) -> CheckHit {
-        let mut hit = CheckHit::Miss;
-        self.words.for_each_flags(word, |flags| {
+        let eval = |flags: &[Flag], hit: &mut CheckHit| {
             if self.aff.is_forbidden(flags) {
-                hit = CheckHit::Forbidden;
+                *hit = CheckHit::Forbidden;
                 return true;
             }
             if !self.aff.is_needaffix(flags) && self.stem_flags_allowed(flags, &[], &[], opts) {
-                hit = CheckHit::Valid;
+                *hit = CheckHit::Valid;
             }
             false
-        });
+        };
+        let mut hit = CheckHit::Miss;
+        self.words.for_each_added_flags(word, |f| eval(f, &mut hit));
+        if hit == CheckHit::Miss {
+            self.words.for_each_flags(word, |f| eval(f, &mut hit));
+        }
         hit
     }
 
@@ -506,8 +510,7 @@ impl Dictionary {
         opts: CheckOpts,
         linked: impl Fn(&[Flag]) -> bool,
     ) -> CheckHit {
-        let mut hit = CheckHit::Miss;
-        self.words.for_each_flags(stem, |sflags| {
+        let eval = |sflags: &[Flag], hit: &mut CheckHit| {
             if !linked(sflags) {
                 return false;
             }
@@ -515,14 +518,19 @@ impl Dictionary {
                 || self.aff.is_forbidden(cont_a)
                 || self.aff.is_forbidden(cont_b)
             {
-                hit = CheckHit::Forbidden;
+                *hit = CheckHit::Forbidden;
                 return true;
             }
             if self.stem_flags_allowed(sflags, cont_a, cont_b, opts) {
-                hit = CheckHit::Valid;
+                *hit = CheckHit::Valid;
             }
             false
-        });
+        };
+        let mut hit = CheckHit::Miss;
+        self.words.for_each_added_flags(stem, |f| eval(f, &mut hit));
+        if hit == CheckHit::Miss {
+            self.words.for_each_flags(stem, |f| eval(f, &mut hit));
+        }
         hit
     }
 
@@ -537,7 +545,11 @@ impl Dictionary {
         if opts.for_suggest && self.aff.is_nosuggest(sflags) {
             return false;
         }
-        if opts.reject_keepcase && self.aff.is_keepcase(sflags) {
+        if opts.reject_keepcase
+            && (self.aff.is_keepcase(sflags)
+                || self.aff.is_keepcase(cont_a)
+                || self.aff.is_keepcase(cont_b))
+        {
             return false;
         }
         self.aff.compound_ok_multi(sflags, cont_a, cont_b, opts.compound)

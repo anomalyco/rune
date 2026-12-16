@@ -654,3 +654,284 @@ SFX S 0 s .
     assert!(dict.check("bi\u{00AD}rd"));
     assert_eq!(dict.add("\u{00AD}\u{00AD}").unwrap_err(), HunspellError::EmptyWord);
 }
+
+#[test]
+fn latin1_and_latin9_eight_bit_flags_in_short_and_long_modes() {
+    let short_aff = "\
+SET ISO8859-15
+SFX \u{00E9} Y 1
+SFX \u{00E9} 0 s .
+SFX \u{00FF} Y 1
+SFX \u{00FF} 0 ed .
+PFX \u{20AC} Y 1
+PFX \u{20AC} 0 re .
+SFX \u{0160} Y 1
+SFX \u{0160} 0 a .
+SFX \u{0161} Y 1
+SFX \u{0161} 0 b .
+SFX \u{017D} Y 1
+SFX \u{017D} 0 c .
+SFX \u{017E} Y 1
+SFX \u{017E} 0 d .
+SFX \u{0152} Y 1
+SFX \u{0152} 0 e .
+SFX \u{0153} Y 1
+SFX \u{0153} 0 f .
+SFX \u{0178} Y 1
+SFX \u{0178} 0 g .
+";
+    let short_dic =
+        "2\nplay/\u{00E9}\u{00FF}\u{20AC}\nx/\u{0160}\u{0161}\u{017D}\u{017E}\u{0152}\u{0153}\u{0178}\n";
+    let short = Dictionary::new(short_aff, short_dic).expect("parse 8-bit short dict");
+    assert_eq!(short.flag_mode(), FlagMode::Short);
+    assert!(short.check("plays"));
+    assert!(short.check("played"));
+    assert!(short.check("replay"));
+    assert!(short.check("replays"));
+    for suffix in ["a", "b", "c", "d", "e", "f", "g"] {
+        assert!(short.check(&format!("x{suffix}")), "missing x{suffix}");
+    }
+
+    let long_aff = "\
+SET ISO8859-15
+FLAG long
+PFX A\u{00E9} Y 1
+PFX A\u{00E9} 0 un .
+SFX \u{20AC}\u{0153} Y 1
+SFX \u{20AC}\u{0153} 0 s .
+";
+    let long = Dictionary::new(long_aff, "1\nkind/A\u{00E9}\u{20AC}\u{0153}\n")
+        .expect("parse 8-bit long dict");
+    assert_eq!(long.flag_mode(), FlagMode::Long);
+    assert!(long.check("unkind"));
+    assert!(long.check("kinds"));
+    assert!(long.check("unkinds"));
+
+    // Bounds count decoded flags rather than UTF-8 bytes.
+    let short_cap = "\u{00E9}".repeat(2_048);
+    assert!(
+        Dictionary::new("SFX \u{00E9} Y 1\nSFX \u{00E9} 0 s .\n", &format!("1\na/{short_cap}\n"))
+            .is_ok()
+    );
+    let short_over = "\u{00E9}".repeat(2_049);
+    assert!(matches!(
+        Dictionary::new("", &format!("1\na/{short_over}\n")),
+        Err(HunspellError::LimitExceeded)
+    ));
+    let long_cap = "A\u{00E9}".repeat(2_048);
+    assert!(
+        Dictionary::new(
+            "FLAG long\nSFX A\u{00E9} Y 1\nSFX A\u{00E9} 0 s .\n",
+            &format!("1\na/{long_cap}\n"),
+        )
+        .is_ok()
+    );
+    let long_over = "A\u{00E9}".repeat(2_049);
+    assert!(matches!(
+        Dictionary::new("FLAG long\n", &format!("1\na/{long_over}\n")),
+        Err(HunspellError::LimitExceeded)
+    ));
+
+    // Odd scalar counts in Long mode and scalars outside Latin-1/9 are rejected.
+    assert!(matches!(
+        Dictionary::new("FLAG long\n", "1\nkind/\u{00E9}\n"),
+        Err(HunspellError::InvalidFlag { line: 2 })
+    ));
+    assert!(matches!(
+        Dictionary::new("FLAG long\n", "1\nkind/A\u{00E9}B\n"),
+        Err(HunspellError::InvalidFlag { line: 2 })
+    ));
+    assert!(matches!(
+        Dictionary::new("SFX \u{03BB} Y 1\nSFX \u{03BB} 0 s .\n", "0\n"),
+        Err(HunspellError::InvalidFlag { line: 1 })
+    ));
+    assert!(matches!(
+        Dictionary::new("FLAG long\n", "1\nkind/A\u{03BB}\n"),
+        Err(HunspellError::InvalidFlag { line: 2 })
+    ));
+}
+
+#[test]
+fn dic_comments_and_early_terminated_aff_blocks_parse_cleanly() {
+    let aff = "\
+PFX P Y 5
+PFX P 0 un .
+PFX P N 1 # reopen P with cross-product disabled
+PFX P 0 re .
+SFX S Y 1
+SFX S 0 s .
+SFX R Y 1
+SFX R Y 1 .
+ICONV 5
+ICONV ~ '
+ICONV 2
+ICONV 0 #
+ICONV ^ a
+OCONV 5
+OCONV ' ~
+OCONV 1
+OCONV z Z
+REP 5
+REP ph f
+REP 2
+REP ck k
+REP 1 2
+";
+    let dic = "\
+10
+# leading comment
+  \t# indented comment
+/ leading slash comment
+do/PS
+No/P
+plaY/R
+don't
+cat
+fiz
+fish
+oak
+2b
+a#b
+";
+    let dict = Dictionary::new(aff, dic).expect("parse early-ended aff blocks");
+    assert_eq!(dict.len(), 10);
+    assert!(dict.check("undo"));
+    assert!(dict.check("undos"));
+    assert!(dict.check("redo"));
+    assert!(!dict.check("redos"));
+    assert!(!dict.check("1o"));
+    assert!(dict.check("pla1"));
+    assert!(dict.check("don~t"));
+    assert!(dict.check("c^t"));
+    assert!(dict.check("a#b"));
+    assert!(dict.check("a0b"));
+    assert!(!dict.check("a1b"));
+
+    let mut out = Vec::new();
+    dict.suggest("don''t", &mut out);
+    assert!(out.iter().any(|s| s == "don~t"), "got {out:?}");
+    dict.suggest("fizz", &mut out);
+    assert!(out.iter().any(|s| s == "fiZ"), "got {out:?}");
+    dict.suggest("phish", &mut out);
+    assert!(out.iter().any(|s| s == "fish"), "got {out:?}");
+    dict.suggest("oack", &mut out);
+    assert!(out.iter().any(|s| s == "oak"), "got {out:?}");
+    dict.suggest("1b", &mut out);
+    assert!(out.iter().any(|s| s == "2b"), "got {out:?}");
+
+    // Under `FLAG num`, `#` and `/comment` lines are skipped without decoding flags, while
+    // escaped `\/` and `\#` remain real stems.
+    let num_aff = "FLAG num\nSFX 1 Y 1\nSFX 1 0 s .\n";
+    let num_dic = "\
+2
+# not-a-word/bogus
+\t # also ignored
+/not-a-flag comment
+  /indented slash comment
+\\/path/1
+\\#tag/1
+";
+    let mut num = Dictionary::new(num_aff, num_dic).expect("parse FLAG num with comments");
+    assert_eq!(num.len(), 2);
+    assert!(num.check("/path"));
+    assert!(num.check("/paths"));
+    assert!(num.check(r"\#tag"));
+    assert!(num.check(r"\#tags"));
+    assert!(!num.check("#"));
+    assert_eq!(num.add("/not-a-flag").unwrap_err(), HunspellError::EmptyWord);
+}
+
+#[test]
+fn ignore_chars_work_in_suggest_and_affix_strip_rules() {
+    let aff = "\
+SET UTF-8
+IGNORE \u{00AD}
+TRY abcdefghijklmnopqrstuvwxyz
+ICONV 1
+ICONV ~ \u{00AD}
+SFX S Y 1
+SFX S e\u{00AD} \u{00AD}ies .
+SFX T Y 1
+SFX T \u{00AD} ed .
+PFX P Y 1
+PFX P \u{00AD}a un\u{00AD} .
+";
+    let dic = "4\ncat\ncafe\u{00AD}/S\nwalk\u{00AD}/T\n\u{00AD}able/P\n";
+    let dict = Dictionary::new(aff, dic).expect("parse ignore suggest/strip dict");
+
+    assert!(dict.check("cafe"));
+    assert!(dict.check("cafies"));
+    assert!(dict.check("c\u{00AD}af\u{00AD}ies"));
+    assert!(dict.check("walk"));
+    assert!(dict.check("walked"));
+    assert!(dict.check("able"));
+    assert!(dict.check("unble"));
+
+    let mut out = Vec::new();
+    dict.suggest("c\u{00AD}x\u{00AD}t", &mut out);
+    assert!(out.iter().any(|s| s == "cat"), "got {out:?}");
+    dict.suggest("c~x~t", &mut out);
+    assert!(out.iter().any(|s| s == "cat"), "got {out:?}");
+    dict.suggest("\u{00AD}\u{00AD}", &mut out);
+    assert!(out.is_empty(), "got {out:?}");
+}
+
+#[test]
+fn runtime_add_overrides_base_forbiddenword_and_continuation_keepcase_holds() {
+    let aff = "\
+FORBIDDENWORD !
+KEEPCASE K
+TRY abcdefghijklmnopqrstuvwxyz
+PFX U Y 1
+PFX U 0 un .
+PFX V Y 1
+PFX V 0 re/K .
+SFX S Y 1
+SFX S 0 s .
+SFX Q Y 1
+SFX Q 0 s/K .
+SFX A Y 1
+SFX A 0 er/Q .
+";
+    let dic = "6\nbanned/!\nroot/!S\nallowed\nfoo/UQ\nbar/VS\nwork/A\n";
+    let mut dict = Dictionary::new(aff, dic).expect("parse override/keepcase dict");
+
+    assert!(!dict.check("banned"));
+    assert!(!dict.check("Banned"));
+    assert!(!dict.check("root"));
+    assert!(!dict.check("roots"));
+
+    dict.add("banned").expect("override bare forbidden");
+    assert!(dict.check("banned"));
+    assert!(dict.check("Banned"));
+    let mut out = Vec::new();
+    dict.suggest("banne", &mut out);
+    assert!(out.iter().any(|s| s == "banned"), "got {out:?}");
+
+    dict.add("root/S").expect("override affixed forbidden");
+    assert!(dict.check("root"));
+    assert!(dict.check("roots"));
+
+    assert!(dict.check("allowed"));
+    dict.add("allowed/!").expect("add forbidden");
+    assert!(!dict.check("allowed"));
+    assert!(!dict.check("Allowed"));
+    dict.add("fresh/!").expect("add fresh forbidden");
+    assert!(!dict.check("fresh"));
+
+    assert!(dict.check("foo"));
+    assert!(dict.check("Foo"));
+    assert!(dict.check("foos"));
+    assert!(!dict.check("Foos"));
+    assert!(!dict.check("FOOS"));
+    assert!(dict.check("unfoos"));
+    assert!(!dict.check("Unfoos"));
+    assert!(!dict.check("UNFOOS"));
+    assert!(dict.check("rebars"));
+    assert!(!dict.check("Rebars"));
+    assert!(!dict.check("REBARS"));
+    assert!(dict.check("Worker"));
+    assert!(dict.check("workers"));
+    assert!(!dict.check("Workers"));
+    assert!(!dict.check("WORKERS"));
+}

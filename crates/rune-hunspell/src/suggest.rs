@@ -54,6 +54,7 @@ impl Dictionary {
         let Some(conv) = self.aff.iconv.apply(word) else {
             return;
         };
+        let conv = crate::aff::strip_ignored(&conv, &self.aff.ignore_chars);
         if conv.is_empty() || conv.len() > MAX_WORD_BYTES {
             return;
         }

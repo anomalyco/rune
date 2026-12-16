@@ -52,6 +52,23 @@ impl FlagMode {
     }
 }
 
+/// Maps a Unicode scalar decoded from ASCII, ISO-8859-1, or ISO-8859-15 back to its single byte.
+#[inline]
+const fn single_byte_flag(ch: char) -> Option<u8> {
+    match ch {
+        '\u{0000}'..='\u{00FF}' => Some(ch as u8),
+        '\u{20AC}' => Some(0xA4),
+        '\u{0160}' => Some(0xA6),
+        '\u{0161}' => Some(0xA8),
+        '\u{017D}' => Some(0xB4),
+        '\u{017E}' => Some(0xB8),
+        '\u{0152}' => Some(0xBC),
+        '\u{0153}' => Some(0xBD),
+        '\u{0178}' => Some(0xBE),
+        _ => None,
+    }
+}
+
 /// Decodes a flag string into `out` (clearing it first), without sorting or deduplicating.
 pub(crate) fn decode_flags(
     mode: FlagMode,
@@ -65,25 +82,25 @@ pub(crate) fn decode_flags(
     }
     match mode {
         FlagMode::Short => {
-            if raw.len() > MAX_FLAGS_PER_SET * 2 {
-                // Still allow harmless duplicates before dedup up to a generous cap.
-                return Err(HunspellError::LimitExceeded);
-            }
-            for &b in raw.as_bytes() {
-                out.push(Flag::from(b));
+            for ch in raw.chars() {
+                if out.len() >= MAX_FLAGS_PER_SET * 2 {
+                    // Still allow harmless duplicates before dedup up to a generous cap.
+                    return Err(HunspellError::LimitExceeded);
+                }
+                let byte = single_byte_flag(ch).ok_or(HunspellError::InvalidFlag { line })?;
+                out.push(Flag::from(byte));
             }
         }
         FlagMode::Long => {
-            let bytes = raw.as_bytes();
-            if bytes.len() % 2 != 0 {
-                return Err(HunspellError::InvalidFlag { line });
-            }
-            if bytes.len() / 2 > MAX_FLAGS_PER_SET * 2 {
-                return Err(HunspellError::LimitExceeded);
-            }
-            for pair in bytes.chunks_exact(2) {
-                let flag = (Flag::from(pair[0]) << 8) | Flag::from(pair[1]);
-                out.push(flag);
+            let mut chars = raw.chars();
+            while let Some(hi_ch) = chars.next() {
+                let hi = single_byte_flag(hi_ch).ok_or(HunspellError::InvalidFlag { line })?;
+                let lo_ch = chars.next().ok_or(HunspellError::InvalidFlag { line })?;
+                let lo = single_byte_flag(lo_ch).ok_or(HunspellError::InvalidFlag { line })?;
+                if out.len() >= MAX_FLAGS_PER_SET * 2 {
+                    return Err(HunspellError::LimitExceeded);
+                }
+                out.push((Flag::from(hi) << 8) | Flag::from(lo));
             }
         }
         FlagMode::Num => {

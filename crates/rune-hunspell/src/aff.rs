@@ -277,38 +277,49 @@ pub(super) fn parse_ignore_chars(raw: &str) -> Box<[char]> {
     out.into_boxed_slice()
 }
 
-/// Strips `ignore` characters from every affix rule's `add` string before bucketing, re-appending
-/// only modified strings into `strings`.
-pub(super) fn strip_affix_adds(
+fn clean_span(
+    off: &mut u32,
+    len: &mut u16,
+    strings: &mut String,
+    ignore: &[char],
+) -> Result<(), HunspellError> {
+    let start = *off as usize;
+    let end = start + usize::from(*len);
+    let raw = &strings[start..end];
+    if !raw.chars().any(|ch| ignore.contains(&ch)) {
+        return Ok(());
+    }
+    let cleaned: String = raw.chars().filter(|ch| !ignore.contains(ch)).collect();
+    if cleaned.is_empty() {
+        *off = 0;
+        *len = 0;
+        return Ok(());
+    }
+    let next_len = strings
+        .len()
+        .checked_add(cleaned.len())
+        .ok_or(HunspellError::LimitExceeded)?;
+    if next_len > MAX_ARENA_BYTES {
+        return Err(HunspellError::LimitExceeded);
+    }
+    let new_off = u32::try_from(strings.len()).map_err(|_| HunspellError::LimitExceeded)?;
+    let new_len = u16::try_from(cleaned.len()).map_err(|_| HunspellError::WordTooLong)?;
+    strings.push_str(&cleaned);
+    *off = new_off;
+    *len = new_len;
+    Ok(())
+}
+
+/// Strips `ignore` characters from every affix rule's `add` and `strip` strings before bucketing,
+/// re-appending only modified strings into `strings`.
+pub(super) fn strip_affix_ignores(
     rules: &mut [AffixRule],
     strings: &mut String,
     ignore: &[char],
 ) -> Result<(), HunspellError> {
     for rule in rules.iter_mut() {
-        let start = rule.add_off as usize;
-        let end = start + usize::from(rule.add_len);
-        let add = &strings[start..end];
-        if !add.chars().any(|ch| ignore.contains(&ch)) {
-            continue;
-        }
-        let cleaned: String = add.chars().filter(|ch| !ignore.contains(ch)).collect();
-        if cleaned.is_empty() {
-            rule.add_off = 0;
-            rule.add_len = 0;
-            continue;
-        }
-        let next_len = strings
-            .len()
-            .checked_add(cleaned.len())
-            .ok_or(HunspellError::LimitExceeded)?;
-        if next_len > MAX_ARENA_BYTES {
-            return Err(HunspellError::LimitExceeded);
-        }
-        let off = u32::try_from(strings.len()).map_err(|_| HunspellError::LimitExceeded)?;
-        let len = u16::try_from(cleaned.len()).map_err(|_| HunspellError::WordTooLong)?;
-        strings.push_str(&cleaned);
-        rule.add_off = off;
-        rule.add_len = len;
+        clean_span(&mut rule.add_off, &mut rule.add_len, strings, ignore)?;
+        clean_span(&mut rule.strip_off, &mut rule.strip_len, strings, ignore)?;
     }
     Ok(())
 }
