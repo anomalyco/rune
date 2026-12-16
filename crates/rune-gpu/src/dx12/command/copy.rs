@@ -4,15 +4,17 @@
 
 #![allow(unsafe_code)]
 
+use std::ops::Range;
 use std::ptr;
 
-use crate::win_com::DXGI_FORMAT;
 use crate::win_com::d3d12::*;
+use crate::win_com::{DXGI_FORMAT, DxWrapper};
 
 use super::Dx12CommandEncoder;
 use crate::dx12::upload::{
-    Dx12Buffer, Dx12Texture, ResolvedTextureCopyPlane, is_full_subresource_slice,
-    resolve_dx12_texture_copy,
+    BufferTextureCopyPlan, Dx12Buffer, Dx12Texture, ResolvedTextureCopyPlane, VolumeCopyPlan,
+    is_full_subresource_slice, plan_buffer_texture_copy, resolve_dx12_texture_copy,
+    subsampled_mip_extent,
 };
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
@@ -53,6 +55,35 @@ fn footprint_copy_location(
                 },
             },
         },
+    }
+}
+
+/// Returns `true` when two copies on the same underlying D3D12 resource touch at least one common
+/// `(mip, layer, plane)` subresource.
+#[inline]
+fn subresource_sets_overlap(
+    src_mip: u32,
+    src_layers: &Range<u32>,
+    src_planes: &[u32],
+    dst_mip: u32,
+    dst_layers: &Range<u32>,
+    dst_planes: &[u32],
+) -> bool {
+    src_mip == dst_mip
+        && src_layers.start < dst_layers.end
+        && dst_layers.start < src_layers.end
+        && src_planes.iter().any(|p| dst_planes.contains(p))
+}
+
+#[inline]
+fn box_from_origin_size(origin: types::Origin3d, size: types::Extent3d) -> D3D12_BOX {
+    D3D12_BOX {
+        left: origin.x,
+        top: origin.y,
+        front: origin.z,
+        right: origin.x + size.width,
+        bottom: origin.y + size.height,
+        back: origin.z + size.depth_or_array_layers,
     }
 }
 
@@ -185,13 +216,13 @@ impl Dx12CommandEncoder {
         layout: types::TexelCopyBufferLayout,
         size: types::Extent3d,
         label: &str,
-    ) -> Result<(ResolvedTextureCopyPlane, types::Extent3d, u32, u64), Dx12Error> {
+    ) -> Result<(ResolvedTextureCopyPlane, types::Extent3d, BufferTextureCopyPlan), Dx12Error> {
         if mip_level >= tex.mip_level_count {
             return Err(Dx12Error::InvalidArgument("texture copy mip_level out of range".into()));
         }
         let plane = resolve_dx12_texture_copy(tex, aspect)?;
-        let ((bw, bh), bpb) = (plane.block_dim, plane.bytes_per_block);
-        let mip_ext = plane.mip_extent(tex, mip_level);
+        let (bw, bh) = plane.block_dim;
+        let mip_ext = plane.mip_extent(tex, mip_level)?;
         let end_x = origin.x.checked_add(size.width)
             .ok_or_else(|| Dx12Error::InvalidArgument("texture copy x + width overflow".into()))?;
         let end_y = origin.y.checked_add(size.height)
@@ -214,56 +245,16 @@ impl Dx12CommandEncoder {
                 "texture copy origin/size must align to format block dimensions".into(),
             ));
         }
-        let width_blocks = size.width / bw;
-        let height_blocks = size.height / bh;
-        let dense_row = width_blocks
-            .checked_mul(bpb)
-            .ok_or_else(|| Dx12Error::InvalidArgument("texture copy row size overflow".into()))?;
-        let row_pitch = layout.bytes_per_row.unwrap_or(dense_row);
-        if row_pitch < dense_row {
-            return Err(Dx12Error::InvalidArgument("bytes_per_row smaller than dense row".into()));
-        }
-        if row_pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0 {
-            return Err(Dx12Error::InvalidArgument(
-                "D3D12 texture copy bytes_per_row must be a multiple of 256".into(),
-            ));
-        }
-        if layout.offset % u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0 {
-            return Err(Dx12Error::InvalidArgument(
-                "D3D12 texture copy buffer offset must be a multiple of 512".into(),
-            ));
-        }
-        let rows_per_image = layout.rows_per_image.unwrap_or(height_blocks);
-        if rows_per_image < height_blocks {
-            return Err(Dx12Error::InvalidArgument("rows_per_image smaller than height blocks".into()));
-        }
-        let slice_bytes = u64::from(row_pitch)
-            .checked_mul(u64::from(rows_per_image))
-            .ok_or_else(|| Dx12Error::InvalidArgument("texture copy slice stride overflow".into()))?;
-        let last_slice_bytes = if height_blocks == 0 {
-            0
-        } else {
-            u64::from(row_pitch)
-                .checked_mul(u64::from(height_blocks - 1))
-                .and_then(|v| v.checked_add(u64::from(dense_row)))
-                .ok_or_else(|| Dx12Error::InvalidArgument("texture copy tail bytes overflow".into()))?
-        };
-        let total = if size.depth_or_array_layers == 0 {
-            0
-        } else {
-            slice_bytes
-                .checked_mul(u64::from(size.depth_or_array_layers - 1))
-                .and_then(|v| v.checked_add(last_slice_bytes))
-                .ok_or_else(|| Dx12Error::InvalidArgument("texture copy total bytes overflow".into()))?
-        };
-        let buf_end = layout
-            .offset
-            .checked_add(total)
-            .ok_or_else(|| Dx12Error::InvalidArgument("texture copy buffer end overflow".into()))?;
-        if buf_end > buf.size() {
-            return Err(Dx12Error::InvalidArgument("texture copy exceeds buffer size".into()));
-        }
-        Ok((plane, mip_ext, row_pitch, slice_bytes))
+        let plan = plan_buffer_texture_copy(
+            tex.dimension,
+            size,
+            plane.block_dim,
+            plane.bytes_per_block,
+            plane.requires_full_subresource,
+            buf.size(),
+            layout,
+        )?;
+        Ok((plane, mip_ext, plan))
     }
 
     pub fn copy_texture_to_buffer(
@@ -296,7 +287,7 @@ impl Dx12CommandEncoder {
         layout: types::TexelCopyBufferLayout,
         size: types::Extent3d,
     ) -> Result<(), Dx12Error> {
-        let (plane, mip_ext, row_pitch, slice_bytes) = Self::validate_texture_buffer_copy(
+        let (plane, mip_ext, plan) = Self::validate_texture_buffer_copy(
             src, mip_level, origin, aspect, dst, layout, size, "copy_texture_to_buffer",
         )?;
         let src_box = resolve_copy_src_box(
@@ -305,7 +296,6 @@ impl Dx12CommandEncoder {
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
             return Ok(());
         }
-        let src_box_ptr = src_box.as_ref().map(ptr::from_ref);
         self.queue_buffer_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
         self.retained.textures.push(src.clone());
         self.retained.buffers.push(dst.clone());
@@ -316,14 +306,39 @@ impl Dx12CommandEncoder {
             self.queue_texture_subresource(src, sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
             let list = self.ensure_list()?;
             let src_loc = subresource_copy_location(src, sub);
-            let dst_loc = footprint_copy_location(
-                dst, layout.offset, plane.footprint_format,
-                size.width, size.height, size.depth_or_array_layers, row_pitch,
-            );
-            // SAFETY: validated 3D texture-to-buffer copy on open command list; `src_box` outlives call.
-            unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, src_box_ptr) };
-            self.stats.commands += 1;
+            match plan.volume {
+                VolumeCopyPlan::Single { footprint_height, padded } => {
+                    let padded_box = padded.then(|| box_from_origin_size(origin, size));
+                    let active_box = padded_box.as_ref().or(src_box.as_ref()).map(ptr::from_ref);
+                    let dst_loc = footprint_copy_location(
+                        dst, layout.offset, plane.footprint_format,
+                        size.width, footprint_height, size.depth_or_array_layers, plan.row_pitch,
+                    );
+                    // SAFETY: validated 3D texture-to-buffer copy on open command list; `padded_box`/`src_box` outlive call.
+                    unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, active_box) };
+                    self.stats.commands += 1;
+                }
+                VolumeCopyPlan::PerSlice => {
+                    let slice_size = types::Extent3d { depth_or_array_layers: 1, ..size };
+                    for z in 0..size.depth_or_array_layers {
+                        let slice_box = box_from_origin_size(
+                            types::Origin3d { z: origin.z + z, ..origin },
+                            slice_size,
+                        );
+                        let dst_loc = footprint_copy_location(
+                            dst, layout.offset + u64::from(z) * plan.slice_bytes, plane.footprint_format,
+                            size.width, size.height, 1, plan.row_pitch,
+                        );
+                        // SAFETY: validated per-slice 3D texture-to-buffer copy on open command list; `slice_box` outlives call.
+                        unsafe {
+                            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(ptr::from_ref(&slice_box)));
+                        }
+                    }
+                    self.stats.commands += size.depth_or_array_layers;
+                }
+            }
         } else {
+            let src_box_ptr = src_box.as_ref().map(ptr::from_ref);
             let end_layer = (origin.z + size.depth_or_array_layers).min(src.array_layer_count);
             for layer in origin.z..end_layer {
                 self.record_subresource_use(src, mip_level, layer)?;
@@ -337,8 +352,8 @@ impl Dx12CommandEncoder {
                 let sub = src.calc_subresource_plane(mip_level, origin.z + layer_idx, plane.plane);
                 let src_loc = subresource_copy_location(src, sub);
                 let dst_loc = footprint_copy_location(
-                    dst, layout.offset + u64::from(layer_idx) * slice_bytes, plane.footprint_format,
-                    size.width, size.height, 1, row_pitch,
+                    dst, layout.offset + u64::from(layer_idx) * plan.slice_bytes, plane.footprint_format,
+                    size.width, size.height, 1, plan.row_pitch,
                 );
                 // SAFETY: validated per-layer texture-to-buffer copy on open command list; `src_box` outlives call.
                 unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, src_box_ptr) };
@@ -378,7 +393,7 @@ impl Dx12CommandEncoder {
         aspect: types::TextureAspect,
         size: types::Extent3d,
     ) -> Result<(), Dx12Error> {
-        let (plane, _mip_ext, row_pitch, slice_bytes) = Self::validate_texture_buffer_copy(
+        let (plane, _mip_ext, plan) = Self::validate_texture_buffer_copy(
             dst, mip_level, origin, aspect, src, layout, size, "copy_buffer_to_texture",
         )?;
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
@@ -393,14 +408,36 @@ impl Dx12CommandEncoder {
             let sub = dst.calc_subresource_plane(mip_level, 0, plane.plane);
             self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
             let list = self.ensure_list()?;
-            let src_loc = footprint_copy_location(
-                src, layout.offset, plane.footprint_format,
-                size.width, size.height, size.depth_or_array_layers, row_pitch,
-            );
             let dst_loc = subresource_copy_location(dst, sub);
-            // SAFETY: validated 3D buffer-to-texture copy on open command list.
-            unsafe { list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z, &src_loc, None) };
-            self.stats.commands += 1;
+            match plan.volume {
+                VolumeCopyPlan::Single { footprint_height, padded } => {
+                    let src_box = padded.then(|| box_from_origin_size(types::Origin3d::ZERO, size));
+                    let src_loc = footprint_copy_location(
+                        src, layout.offset, plane.footprint_format,
+                        size.width, footprint_height, size.depth_or_array_layers, plan.row_pitch,
+                    );
+                    // SAFETY: validated 3D buffer-to-texture copy on open command list; `src_box` outlives call.
+                    unsafe {
+                        list.CopyTextureRegion(
+                            &dst_loc, origin.x, origin.y, origin.z, &src_loc, src_box.as_ref().map(ptr::from_ref),
+                        );
+                    }
+                    self.stats.commands += 1;
+                }
+                VolumeCopyPlan::PerSlice => {
+                    for z in 0..size.depth_or_array_layers {
+                        let src_loc = footprint_copy_location(
+                            src, layout.offset + u64::from(z) * plan.slice_bytes, plane.footprint_format,
+                            size.width, size.height, 1, plan.row_pitch,
+                        );
+                        // SAFETY: validated per-slice 3D buffer-to-texture copy on open command list.
+                        unsafe {
+                            list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z + z, &src_loc, None);
+                        }
+                    }
+                    self.stats.commands += size.depth_or_array_layers;
+                }
+            }
         } else {
             let end_layer = (origin.z + size.depth_or_array_layers).min(dst.array_layer_count);
             for layer in origin.z..end_layer {
@@ -414,8 +451,8 @@ impl Dx12CommandEncoder {
             for layer_idx in 0..size.depth_or_array_layers {
                 let sub = dst.calc_subresource_plane(mip_level, origin.z + layer_idx, plane.plane);
                 let src_loc = footprint_copy_location(
-                    src, layout.offset + u64::from(layer_idx) * slice_bytes, plane.footprint_format,
-                    size.width, size.height, 1, row_pitch,
+                    src, layout.offset + u64::from(layer_idx) * plan.slice_bytes, plane.footprint_format,
+                    size.width, size.height, 1, plan.row_pitch,
                 );
                 let dst_loc = subresource_copy_location(dst, sub);
                 // SAFETY: validated per-layer buffer-to-texture copy on open command list.
@@ -437,9 +474,11 @@ impl Dx12CommandEncoder {
         if mip >= tex.mip_level_count {
             return Err(Dx12Error::InvalidArgument(format!("{label} mip_level out of range")));
         }
-        let mut ext = tex.size.mip_level_size(mip, tex.dimension);
-        ext.width = (ext.width / subsampling.0).max(1);
-        ext.height = (ext.height / subsampling.1).max(1);
+        let ext = subsampled_mip_extent(
+            tex.size.mip_level_size(mip, tex.dimension),
+            subsampling,
+            label,
+        )?;
         let end_x = origin
             .x
             .checked_add(size.width)
@@ -527,10 +566,21 @@ impl Dx12CommandEncoder {
         let full_multi_planar =
             src.format.is_multi_planar_format() && src_aspect == types::TextureAspect::All;
         if full_multi_planar
-            && ((src_origin.x | src_origin.y | dst_origin.x | dst_origin.y | size.width | size.height) & 1) != 0
+            && ((src_ext.width
+                | src_ext.height
+                | dst_ext.width
+                | dst_ext.height
+                | src_origin.x
+                | src_origin.y
+                | dst_origin.x
+                | dst_origin.y
+                | size.width
+                | size.height)
+                & 1)
+                != 0
         {
             return Err(Dx12Error::InvalidArgument(
-                "copy_texture_to_texture multi-planar origin and size must align to 2x2".into(),
+                "copy_texture_to_texture multi-planar mip extent, origin, and size must align to 2x2".into(),
             ));
         }
         let requires_full = src_full || dst_full;
@@ -545,7 +595,6 @@ impl Dx12CommandEncoder {
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
             return Ok(());
         }
-        let subrects = dst.take_copy_subrects();
         let src_is_3d = src.dimension == types::TextureDimension::D3;
         let dst_is_3d = dst.dimension == types::TextureDimension::D3;
         let src_layers = if src_is_3d {
@@ -558,6 +607,23 @@ impl Dx12CommandEncoder {
         } else {
             dst_origin.z..(dst_origin.z + size.depth_or_array_layers).min(dst.array_layer_count)
         };
+        let same_resource =
+            src.identity() == dst.identity() || ptr::eq(src.resource.as_raw(), dst.resource.as_raw());
+        if same_resource
+            && subresource_sets_overlap(
+                src_mip,
+                &src_layers,
+                &src_planes[..plane_len],
+                dst_mip,
+                &dst_layers,
+                &dst_planes[..plane_len],
+            )
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "copy_texture_to_texture cannot copy between overlapping subresources of the same resource".into(),
+            ));
+        }
+        let subrects = dst.take_copy_subrects();
         for layer in src_layers.clone() {
             self.record_subresource_use(src, src_mip, layer)?;
         }
@@ -668,8 +734,13 @@ impl Dx12CommandEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dx12::upload::{is_typeless_dxgi_format, resolve_texture_copy_plane};
-    use crate::types::{Extent3d, Origin3d, TextureAspect as Ta, TextureDimension as Td, TextureFormat as Tf};
+    use crate::dx12::upload::{
+        is_typeless_dxgi_format, resolve_texture_copy_plane, staged_texture_upload_layout,
+    };
+    use crate::types::{
+        Extent3d, Origin3d, TexelCopyBufferLayout, TextureAspect as Ta, TextureDimension as Td,
+        TextureFormat as Tf,
+    };
     use crate::win_com::dxgi::*;
 
     #[test]
@@ -814,5 +885,163 @@ mod tests {
         let slice3d = Extent3d { width: 8, height: 8, depth_or_array_layers: 2 };
         let b3 = resolve_copy_src_box(Td::D3, ext3d, sub3d, slice3d, false, "t").unwrap().expect("3d box");
         assert_eq!((b3.left, b3.top, b3.front, b3.right, b3.bottom, b3.back), (0, 0, 1, 8, 8, 3));
+    }
+
+    #[test]
+    fn self_copy_overlap_rejects_shared_subresources_and_allows_disjoint() {
+        assert!(subresource_sets_overlap(0, &(0..2), &[0], 0, &(1..3), &[0]));
+        assert!(subresource_sets_overlap(0, &(0..1), &[0, 1], 0, &(0..1), &[1]));
+        assert!(subresource_sets_overlap(1, &(0..1), &[0], 1, &(0..1), &[0]));
+
+        assert!(!subresource_sets_overlap(0, &(0..2), &[0], 1, &(0..2), &[0]));
+        assert!(!subresource_sets_overlap(0, &(0..2), &[0], 0, &(2..4), &[0]));
+        assert!(!subresource_sets_overlap(0, &(0..1), &[0], 0, &(0..1), &[1]));
+        assert!(!subresource_sets_overlap(0, &(0..0), &[0], 0, &(0..0), &[0]));
+    }
+
+    #[test]
+    fn placement_alignment_validates_multi_layer_stride_and_pads_staged_uploads() {
+        let one_row_2d = Extent3d { width: 4, height: 1, depth_or_array_layers: 2 };
+        let layout = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) };
+        assert!(matches!(
+            plan_buffer_texture_copy(Td::D2, one_row_2d, (1, 1), 4, false, 4096, layout),
+            Err(Dx12Error::InvalidArgument(_))
+        ));
+
+        let single_layer = Extent3d { depth_or_array_layers: 1, ..one_row_2d };
+        assert!(plan_buffer_texture_copy(Td::D2, single_layer, (1, 1), 4, false, 256, layout).is_ok());
+
+        let bad_off = TexelCopyBufferLayout { offset: 256, ..layout };
+        assert!(matches!(
+            plan_buffer_texture_copy(Td::D2, single_layer, (1, 1), 4, false, 4096, bad_off),
+            Err(Dx12Error::InvalidArgument(_))
+        ));
+
+        let aligned_layout = TexelCopyBufferLayout { offset: 512, bytes_per_row: Some(256), rows_per_image: Some(2) };
+        let ok = plan_buffer_texture_copy(Td::D2, one_row_2d, (1, 1), 4, false, 2048, aligned_layout).unwrap();
+        assert_eq!((ok.row_pitch, ok.slice_bytes), (256, 512));
+
+        assert_eq!(staged_texture_upload_layout(Td::D2, 256, 1, 2).unwrap(), (512, 768));
+        assert_eq!(staged_texture_upload_layout(Td::D2, 256, 1, 1).unwrap(), (256, 256));
+        assert_eq!(staged_texture_upload_layout(Td::D2, 256, 3, 2).unwrap(), (1024, 1792));
+        assert_eq!(staged_texture_upload_layout(Td::D3, 256, 1, 3).unwrap(), (256, 768));
+    }
+
+    #[test]
+    fn volume_copy_plan_handles_padded_rows_per_image() {
+        let vol = Extent3d { width: 4, height: 2, depth_or_array_layers: 2 };
+        let tight = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(2) };
+        assert_eq!(
+            plan_buffer_texture_copy(Td::D3, vol, (1, 1), 4, false, 2048, tight).unwrap().volume,
+            VolumeCopyPlan::Single { footprint_height: 2, padded: false }
+        );
+
+        let one_z = Extent3d { depth_or_array_layers: 1, ..vol };
+        let padded_one = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) };
+        assert_eq!(
+            plan_buffer_texture_copy(Td::D3, one_z, (1, 1), 4, false, 272, padded_one).unwrap().volume,
+            VolumeCopyPlan::Single { footprint_height: 2, padded: false }
+        );
+
+        let odd_stride = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(3) };
+        assert_eq!(
+            plan_buffer_texture_copy(Td::D3, vol, (1, 1), 4, false, 1536, odd_stride).unwrap().volume,
+            VolumeCopyPlan::Single { footprint_height: 3, padded: true }
+        );
+        assert!(matches!(
+            plan_buffer_texture_copy(Td::D3, vol, (1, 1), 4, false, 1040, odd_stride),
+            Err(Dx12Error::InvalidArgument(_))
+        ));
+
+        let bc_vol = Extent3d { width: 8, height: 4, depth_or_array_layers: 2 };
+        assert_eq!(
+            plan_buffer_texture_copy(Td::D3, bc_vol, (4, 4), 8, false, 2048, odd_stride).unwrap().volume,
+            VolumeCopyPlan::Single { footprint_height: 12, padded: true }
+        );
+
+        assert_eq!(
+            plan_buffer_texture_copy(Td::D3, vol, (1, 1), 4, false, 1296, padded_one).unwrap().volume,
+            VolumeCopyPlan::PerSlice
+        );
+
+        let tall = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(2050) };
+        assert_eq!(
+            plan_buffer_texture_copy(Td::D3, vol, (1, 1), 4, false, 2_000_000, tall).unwrap().volume,
+            VolumeCopyPlan::PerSlice
+        );
+
+        let b = box_from_origin_size(Origin3d::ZERO, vol);
+        assert_eq!((b.left, b.top, b.front, b.right, b.bottom, b.back), (0, 0, 0, 4, 2, 2));
+    }
+
+    #[test]
+    fn typeless_dxgi_format_covers_all_standard_typeless_formats() {
+        let typeless = [
+            DXGI_FORMAT_R32G32B32A32_TYPELESS,
+            DXGI_FORMAT_R32G32B32_TYPELESS,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS,
+            DXGI_FORMAT_R32G32_TYPELESS,
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R16G16_TYPELESS,
+            DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_R24G8_TYPELESS,
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+            DXGI_FORMAT_R8G8_TYPELESS,
+            DXGI_FORMAT_R16_TYPELESS,
+            DXGI_FORMAT_R8_TYPELESS,
+            DXGI_FORMAT_BC1_TYPELESS,
+            DXGI_FORMAT_BC2_TYPELESS,
+            DXGI_FORMAT_BC3_TYPELESS,
+            DXGI_FORMAT_BC4_TYPELESS,
+            DXGI_FORMAT_BC5_TYPELESS,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            DXGI_FORMAT_B8G8R8X8_TYPELESS,
+            DXGI_FORMAT_BC6H_TYPELESS,
+            DXGI_FORMAT_BC7_TYPELESS,
+        ];
+        for fmt in typeless {
+            assert!(is_typeless_dxgi_format(fmt), "expected typeless for {fmt:?}");
+        }
+        for fmt in [
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R16G16_UNORM,
+            DXGI_FORMAT_R8G8_UNORM,
+            DXGI_FORMAT_BC4_UNORM,
+            DXGI_FORMAT_BC5_UNORM,
+            DXGI_FORMAT_BC6H_UF16,
+            DXGI_FORMAT_NV12,
+            DXGI_FORMAT_P010,
+            DXGI_FORMAT_UNKNOWN,
+        ] {
+            assert!(!is_typeless_dxgi_format(fmt), "expected concrete for {fmt:?}");
+        }
+    }
+
+    #[test]
+    fn subsampled_mip_extent_rejects_odd_nv12_p010_plane1_dimensions() {
+        for (w, h) in [(3, 4), (4, 3), (1, 1), (5, 7)] {
+            let ext = Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+            assert!(matches!(
+                subsampled_mip_extent(ext, (2, 2), "t"),
+                Err(Dx12Error::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(
+            subsampled_mip_extent(Extent3d { width: 2, height: 2, depth_or_array_layers: 1 }, (2, 2), "t").unwrap(),
+            Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
+        );
+        assert_eq!(
+            subsampled_mip_extent(Extent3d { width: 6, height: 4, depth_or_array_layers: 2 }, (2, 2), "t").unwrap(),
+            Extent3d { width: 3, height: 2, depth_or_array_layers: 2 }
+        );
+        assert_eq!(
+            subsampled_mip_extent(Extent3d { width: 3, height: 5, depth_or_array_layers: 1 }, (1, 1), "t").unwrap(),
+            Extent3d { width: 3, height: 5, depth_or_array_layers: 1 }
+        );
     }
 }
