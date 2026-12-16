@@ -596,66 +596,62 @@ impl RuntimeCore {
                     if self.is_touch_viewport_hidden(id) { continue; }
                     let curve = self.pointer.touch_scroll().map_or(StretchCurve::Touch, TouchScroll::curve);
                     let allow_rubber = self.allows_rubber_band(id, horizontal);
+                    let instant = self.reduced_motion || self.settled;
                     let (track_hand, now) = (self.tracks_hand_scroll_hover(), self.clock);
                     let (moving, hand_stepped) = {
                         let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                         if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
-                        let mut v = if horizontal { st.x.coast() } else { st.coast() };
-                        let v0 = v;
+                        let v0 = if horizontal { st.x.coast() } else { st.coast() };
                         let (offset, max) = st.axis(horizontal);
                         let before = *offset;
                         let edge = offset.clamp(0.0, max);
-                        let host_impact = curve == StretchCurve::HostTrackpad
-                            && ((*offset == 0.0 && v < 0.0) || (*offset == max && v > 0.0));
-                        let source = if self.reduced_motion || self.settled {
-                            *offset = edge;
-                            v = 0.0;
-                            if (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
-                        } else if *offset != edge || host_impact {
-                            if allow_rubber {
-                                let prev_disp = *offset - edge;
-                                (*offset, v) = rebound_with(*offset, v, edge, dt, curve.rebound_omega());
-                                let disp = *offset - edge;
-                                let settled = match curve {
-                                    StretchCurve::Touch => disp.abs() < 0.1 && v.abs() < 1.0,
-                                    StretchCurve::HostTrackpad => {
-                                        (prev_disp != 0.0 && prev_disp * disp <= 0.0)
-                                            || (disp.abs() < 0.1
-                                                && disp * f64::from(v) <= 0.0
-                                                && !(host_impact && dt == 0.0))
-                                    }
-                                };
-                                if settled { *offset = edge; v = 0.0; }
-                            } else {
+                        let (v, moving, source, moved, was_moving) = if curve == StretchCurve::HostTrackpad {
+                            let mut v = v0;
+                            let host_impact = (*offset == 0.0 && v < 0.0) || (*offset == max && v > 0.0);
+                            let source = if instant {
                                 *offset = edge;
                                 v = 0.0;
-                            }
-                            if dt > 0.0 || (*offset - before).abs() > 1e-6 || host_impact {
-                                crate::ScrollSource::EdgeReturn
-                            } else {
-                                crate::ScrollSource::None
-                            }
-                        } else if curve == StretchCurve::HostTrackpad {
-                            v = 0.0;
-                            crate::ScrollSource::None
-                        } else {
-                            let decay = (-SCROLL_DECAY * dt).exp();
-                            let next = *offset + f64::from(v * (1.0 - decay) / SCROLL_DECAY);
-                            if !allow_rubber && (next < 0.0 || next > max) {
-                                *offset = next.clamp(0.0, max);
-                                v = 0.0;
-                            } else {
-                                *offset = next;
-                                v *= decay;
-                                if *offset >= 0.0 && *offset <= max && coast_vel_stopped(v, touch_origin) {
+                                if (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
+                            } else if *offset != edge || host_impact {
+                                if allow_rubber {
+                                    let prev_disp = *offset - edge;
+                                    (*offset, v) = rebound_with(*offset, v, edge, dt, curve.rebound_omega());
+                                    let disp = *offset - edge;
+                                    let settled = (prev_disp != 0.0 && prev_disp * disp <= 0.0)
+                                        || (disp.abs() < 0.1
+                                            && disp * f64::from(v) <= 0.0
+                                            && !(host_impact && dt == 0.0));
+                                    if settled { *offset = edge; v = 0.0; }
+                                } else {
+                                    *offset = edge;
                                     v = 0.0;
                                 }
-                            }
-                            if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
+                                if dt > 0.0 || (*offset - before).abs() > 1e-6 || host_impact {
+                                    crate::ScrollSource::EdgeReturn
+                                } else {
+                                    crate::ScrollSource::None
+                                }
+                            } else {
+                                v = 0.0;
+                                crate::ScrollSource::None
+                            };
+                            let moved = (*offset - before).abs() > 1e-6;
+                            let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max || (host_impact && v != 0.0);
+                            (v, moving, source, moved, v0.abs() > 1.0 || before != edge || (host_impact && v0 != 0.0))
+                        } else {
+                            let (v, moving, source, moved) = scroll_fling::step_elastic_coast_with_stop(
+                                offset,
+                                v0,
+                                max,
+                                dt,
+                                allow_rubber,
+                                instant,
+                                scroll_fling::CoastBrake::Touch,
+                                coast_stop_vel(touch_origin),
+                            );
+                            (v, moving, source, moved, v0.abs() > 1.0 || before != edge || moving)
                         };
-                        let moved = (*offset - before).abs() > 1e-6;
-                        let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max || (host_impact && v != 0.0);
-                        let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0 || before != edge || (host_impact && v0 != 0.0), source });
+                        let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: was_moving, source });
                         if horizontal { st.x.set_coast(v); } else if v != 0.0 { st.mode = st.mode.to_momentum(v); } else { st.halt(); }
                         (moving, moved && track_hand && dt > 0.0)
                     };

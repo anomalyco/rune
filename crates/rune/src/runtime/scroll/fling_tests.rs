@@ -2,8 +2,8 @@ use super::*;
 use crate::el::{Drag, El, Phase, col, el, row};
 use crate::runtime::scroll::touch::TOUCH_END_COAST_VEL;
 use crate::{
-    Cx, Direction, Env, OverscrollBehavior, Runtime, ScrollPos, ScrollSnapAlign, ScrollSnapType,
-    ScrollSource, ScrollSpec,
+    Cx, Direction, Env, OverscrollBehavior, Runtime, ScrollFling, ScrollPos, ScrollSnapAlign,
+    ScrollSnapType, ScrollSource, ScrollSpec,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -753,4 +753,113 @@ fn mouse_press_interrupts_tx_fling_css_scroll_snap_glide() {
     assert_eq!(scroll_state(&rt_x, "snap_x").fling_snap, [false, false]);
     assert!(!rt_x.frame(DT), "halted horizontal Tx::fling snap glide must stay idle");
     assert_eq!(scroll_state(&rt_x, "snap_x").x.offset, mid_x);
+}
+
+#[test]
+fn tx_fling_subframe_boundary_split_invariance_and_overscroll_none() {
+    let hz120 = [1.0 / 120.0; 12];
+    let hz60 = [1.0 / 60.0; 6];
+    let hz30 = [1.0 / 30.0; 3];
+    let jitter = [0.007, 0.019, 0.011, 0.029, 0.008, 0.016, 0.010];
+    let schedules: &[&[f64]] = &[&hz120, &hz60, &hz30, &jitter];
+    let omega = scroll_touch::TOUCH_REBOUND_OMEGA;
+
+    // 1. Exponential Tx::fling and linear ScrollFling::deceleration(1500.0) share invariant overscroll.
+    for decel in [None, Some(1500.0_f32)] {
+        for start in [0.0_f64, 5.0, 20.0, 60.0] {
+            let mut at_tenth = Vec::with_capacity(schedules.len());
+            let mut peaks = Vec::with_capacity(schedules.len());
+            for &dts in schedules {
+                let mut rt = Runtime::new(
+                    ListState { rows: 100, ..Default::default() },
+                    vertical_view,
+                    (200.0, 200.0),
+                    Env::new(true, 1.0),
+                );
+                rt.frame(0.0);
+                rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, start as f32));
+                rt.frame(0.0);
+                rt.update(|_, tx| match decel {
+                    None => tx.fling("list", [0.0, 3000.0]),
+                    Some(a) => tx.fling_with("list", [0.0, 3000.0], ScrollFling::deceleration(a)),
+                });
+                let mut peak = start;
+                for &dt in dts {
+                    let _ = rt.frame(dt);
+                    let st = scroll_state(&rt, "list");
+                    if st.offset < 0.0 {
+                        let v = f64::from(st.coast());
+                        let b = v + omega * st.offset;
+                        if b != 0.0 {
+                            let apex = scroll_touch::rebound(st.offset, st.coast(), 0.0, (v / (omega * b)) as f32).0;
+                            peak = peak.min(apex);
+                        }
+                    }
+                }
+                at_tenth.push(scroll_state(&rt, "list").offset);
+                peaks.push(peak);
+                settle(&mut rt, 300);
+                assert_eq!(scroll_state(&rt, "list").offset, 0.0);
+            }
+            let off_spread = at_tenth.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - at_tenth.iter().copied().fold(f64::INFINITY, f64::min);
+            let peak_spread = peaks.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                - peaks.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(off_spread < 0.25, "decel={decel:?} start={start}: off spread {off_spread:.4} ({at_tenth:?})");
+            assert!(peak_spread < 0.25, "decel={decel:?} start={start}: peak spread {peak_spread:.4} ({peaks:?})");
+            assert!(peaks[0] < -50.0, "decel={decel:?} start={start}: expected overscroll ({peaks:?})");
+        }
+    }
+
+    // 2. OverscrollBehavior::None clamps flush with zero overshoot across frame rates.
+    for decel in [None, Some(1500.0_f32)] {
+        for dt in [1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0] {
+            let mut rt = Runtime::new(
+                ListState { rows: 100, overscroll: OverscrollBehavior::None, ..Default::default() },
+                vertical_view,
+                (200.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 20.0));
+            rt.frame(0.0);
+            rt.update(|_, tx| match decel {
+                None => tx.fling("list", [0.0, 3000.0]),
+                Some(a) => tx.fling_with("list", [0.0, 3000.0], ScrollFling::deceleration(a)),
+            });
+            for _ in 0..200 {
+                let active = rt.frame(dt);
+                assert!(scroll_state(&rt, "list").offset >= 0.0, "decel={decel:?} dt={dt} must never overshoot");
+                if !active {
+                    break;
+                }
+            }
+            let st = scroll_state(&rt, "list");
+            assert_eq!(st.offset, 0.0);
+            assert_eq!(st.coast_elastic, [false, false]);
+        }
+    }
+
+    // 3. ScrollSource priority and exact wall hit (rem_dt == 0.0) without premature settle.
+    let mut off = 5.0;
+    let (v1, moving1, src1, _) = step_elastic_coast(&mut off, -3000.0, 1000.0, 1.0 / 60.0, true, false, CoastBrake::Touch);
+    assert!(moving1 && off < 0.0 && src1 == ScrollSource::Momentum, "t_hit > 0 must report Momentum: {src1:?}");
+    let (_, moving2, src2, _) = step_elastic_coast(&mut off, v1, 1000.0, 1.0 / 60.0, true, false, CoastBrake::Touch);
+    assert!(moving2 && src2 == ScrollSource::EdgeReturn, "overscrolled frame must report EdgeReturn: {src2:?}");
+
+    let mut at_edge = 0.0;
+    let (_, edge_moving, edge_src, _) = step_elastic_coast(&mut at_edge, -3000.0, 1000.0, 1.0 / 60.0, true, false, CoastBrake::Touch);
+    assert!(edge_moving && at_edge < 0.0 && edge_src == ScrollSource::EdgeReturn);
+
+    let mut exact = 18.75;
+    let (ev, emoving, _, _) = step_elastic_coast(&mut exact, -200.0, 1000.0, 0.125, true, false, CoastBrake::Linear { decel: 800.0, shared_t_stop: None });
+    assert_eq!(exact, 0.0);
+    assert!(emoving && ev == -100.0, "exact wall hit must keep moving at v_hit=-100 (got {ev})");
+    let _ = step_elastic_coast(&mut exact, ev, 1000.0, 1.0 / 60.0, true, false, CoastBrake::Linear { decel: 800.0, shared_t_stop: None });
+    assert!(exact < -1.0, "next frame after exact wall hit must rebound into overscroll, got {exact}");
+
+    let mut unit = 0.1875;
+    let (uv, umoving, _, _) = step_elastic_coast(&mut unit, -2.0, 1000.0, 0.125, true, false, CoastBrake::Linear { decel: 8.0, shared_t_stop: None });
+    assert_eq!(unit, 0.0);
+    assert!(umoving && uv == -1.0, "exact wall hit at |v_hit| == 1.0 must stay active (got {uv})");
 }
