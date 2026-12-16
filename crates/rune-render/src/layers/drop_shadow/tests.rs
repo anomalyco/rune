@@ -702,8 +702,10 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     renderer.set_layer_drop_shadows(&[sample_draw(&[8.0])]);
     renderer.max_texture_dim = orig_dim;
 
-    // Idle reclaim triggers via `Renderer::prepare` even when an unchanged non-shadow layer plan
-    // bypasses `prepare_drop_shadows` and leaves `layers.frame_stamp` frozen.
+    // Idle reclaim triggers via `Renderer::prepare_ui` even when an unchanged non-shadow layer
+    // plan bypasses `prepare_drop_shadows` and leaves `layers.frame_stamp` frozen. Non-UI
+    // `Renderer::prepare` (without `next_instances`) diffs against `Baseline::Hashes`, whose
+    // conservative `DiffOutcome::full` always sets `layers_touched = true` and re-plans.
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
     assert!(renderer.layers.drop_shadow.work_r8.is_some());
     renderer.set_layer_drop_shadows(&[]);
@@ -712,17 +714,17 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
         rect_inst([4.0, 4.0, 32.0, 32.0]),
         Instance::end_layer(),
     ];
-    renderer.prepare(&device, &queue, &mut atlas, &plain_instances, vp);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &plain_instances, vp);
     assert!(!renderer.layers.plan.is_empty());
     assert!(renderer.layers.drop_shadow.work_r8.is_some());
     renderer.layers.spare.clear();
     let prepares_after_b = renderer.layers.prepares;
     let stamp_after_b = renderer.layers.frame_stamp;
     for _ in 0..(WORK_R8_IDLE_FRAMES - 2) {
-        renderer.prepare(&device, &queue, &mut atlas, &plain_instances, vp);
+        renderer.prepare_ui(&device, &queue, &mut atlas, &plain_instances, vp);
     }
     assert!(renderer.layers.drop_shadow.work_r8.is_some());
-    renderer.prepare(&device, &queue, &mut atlas, &plain_instances, vp);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &plain_instances, vp);
     assert!(renderer.layers.drop_shadow.work_r8.is_none());
     assert!(!renderer.layers.drop_shadow.has_targets());
     assert_eq!(renderer.layers.drop_shadow.scratch.heap_bytes(), 0);
