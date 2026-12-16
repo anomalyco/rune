@@ -53,6 +53,7 @@ members = [
     "crates/rune-taffy",
     "crates/rune-win32",
     "crates/rune-window",
+    "crates/rune-xkb",
     "themes/opencode",
     "examples/android-gallery",
     "examples/android-hello",
@@ -200,6 +201,7 @@ rune-unicode = { path = "crates/rune-unicode" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
+rune-xkb = { path = "crates/rune-xkb" }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
