@@ -408,20 +408,91 @@ impl Device {
 
     #[must_use]
     pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
-        Buffer::new(
-            MetalBuffer::new(
-                &self.0.shared,
-                desc.size,
-                desc.usage,
-                desc.label,
-            ),
-            desc.mapped_at_creation,
-        )
+        let name = desc.label.unwrap_or("buffer");
+        let max = self.0.limits.max_buffer_size;
+        if desc.size > max {
+            self.0.shared.report(
+                ErrorFilter::Validation,
+                format!("{name}: buffer size {} exceeds max_buffer_size ({max})", desc.size),
+            );
+            return Buffer::new(MetalBuffer::invalid(&self.0.shared, desc.size, desc.usage), false);
+        }
+        if desc.mapped_at_creation && !desc.size.is_multiple_of(crate::types::COPY_BUFFER_ALIGNMENT) {
+            self.0.shared.report(
+                ErrorFilter::Validation,
+                format!(
+                    "{name}: mapped_at_creation buffer size {} must be a multiple of {}",
+                    desc.size,
+                    crate::types::COPY_BUFFER_ALIGNMENT,
+                ),
+            );
+            return Buffer::new(MetalBuffer::invalid(&self.0.shared, desc.size, desc.usage), false);
+        }
+        let raw = MetalBuffer::new(&self.0.shared, desc.size, desc.usage, desc.label);
+        let mapped = desc.mapped_at_creation && raw.store.is_valid();
+        Buffer::new(raw, mapped)
     }
 
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
-        Texture::new(MetalTexture::new(&self.0.shared, self.0.features, desc))
+        use crate::types::{TextureDimension, TextureUsages};
+        if desc.sample_count > 1
+            && !desc.format.is_depth_stencil_format()
+            && !desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+        {
+            let name = desc.label.unwrap_or("texture");
+            self.0.shared.report(
+                ErrorFilter::Validation,
+                format!("{name}: multisampled {:?} texture requires RENDER_ATTACHMENT usage", desc.format),
+            );
+            return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
+        }
+        let texture = MetalTexture::new(&self.0.shared, self.0.features, desc);
+        let raw = texture.raw.clone();
+        if !raw.is_valid() || raw.is_shared() || raw.is_lazy() {
+            return Texture::new(texture);
+        }
+        if raw.format.is_depth_stencil_format() && raw.dimension == TextureDimension::D2 {
+            let subs = (0..raw.layers).flat_map(|layer| {
+                (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
+            });
+            self.0.shared.clear_subresources(&raw, subs);
+        } else if raw.sample_count > 1 {
+            let can_render_clear = raw.dimension == TextureDimension::D2
+                && raw.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+                && !raw.format.is_compressed()
+                && !raw.format.is_multi_planar_format()
+                && raw.format != TextureFormat::Rgb9e5Ufloat;
+            if can_render_clear {
+                let subs = (0..raw.layers).flat_map(|layer| {
+                    (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
+                });
+                self.0.shared.clear_subresources(&raw, subs);
+            } else {
+                let name = desc.label.unwrap_or("texture");
+                self.0.shared.report(
+                    ErrorFilter::Validation,
+                    format!(
+                        "{name}: multisampled {:?} texture (sample_count={}) cannot be zero-initialized",
+                        raw.format, raw.sample_count,
+                    ),
+                );
+                drop(raw);
+                return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
+            }
+        } else {
+            let Some(zeros) = self.0.shared.zeros() else {
+                drop(raw);
+                return Texture::new(MetalTexture::invalid(&self.0.shared, desc));
+            };
+            self.0.shared.upload(
+                "zero_texture",
+                |blit| super::encode::zero_texture(blit, zeros, &raw),
+                [raw.clone() as _],
+                None,
+            );
+        }
+        Texture::new(texture)
     }
 
     #[must_use]

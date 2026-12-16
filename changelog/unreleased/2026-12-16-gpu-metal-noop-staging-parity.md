@@ -1,0 +1,1 @@
+- Restore `direct_metal` dev-dependency testing for `rune-staging` on Apple targets, enforce `create_buffer` validation and `Private` texture zero-initialization in `direct_metal`, and add lazy texture storage, `create_buffer` validation, `on_submitted_work_done` delivery, and submission-indexed `poll` gating to `direct_noop` (#6275, #8098).

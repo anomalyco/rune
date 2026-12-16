@@ -159,10 +159,39 @@ pub(crate) enum RecordedOp {
         dst_offset: u64,
         size: u64,
     },
+    CopyBufferToTexture {
+        src: NoopBuffer,
+        layout: crate::types::TexelCopyBufferLayout,
+        dst: NoopTexture,
+        mip_level: u32,
+        origin: crate::types::Origin3d,
+        size: Extent3d,
+    },
+    CopyTextureToBuffer {
+        src: NoopTexture,
+        mip_level: u32,
+        origin: crate::types::Origin3d,
+        dst: NoopBuffer,
+        layout: crate::types::TexelCopyBufferLayout,
+        size: Extent3d,
+    },
+    CopyTextureToTexture {
+        src: NoopTexture,
+        src_mip: u32,
+        src_origin: crate::types::Origin3d,
+        dst: NoopTexture,
+        dst_mip: u32,
+        dst_origin: crate::types::Origin3d,
+        size: Extent3d,
+    },
     ClearBuffer {
         buffer: NoopBuffer,
         offset: u64,
         size: u64,
+    },
+    ClearTexture {
+        texture: NoopTexture,
+        range: ImageSubresourceRange,
     },
     MapOnSubmit {
         buffer: NoopBuffer,
@@ -170,12 +199,12 @@ pub(crate) enum RecordedOp {
         range: Range<u64>,
         callback: super::NoopMapCb,
     },
-    WorkDone(super::NoopThunk),
 }
 
 /// Recorded headless command buffer executed in submission order by [`super::NoopQueue::submit`].
 pub struct NoopCommandBuffer {
     pub(crate) ops: Vec<RecordedOp>,
+    pub(crate) work_done: Vec<super::NoopThunk>,
 }
 
 impl fmt::Debug for NoopCommandBuffer {
@@ -192,7 +221,7 @@ pub struct NoopCommandEncoder {
     device: Arc<NoopDeviceInner>,
     active_pass: Arc<AtomicBool>,
     ops: Vec<RecordedOp>,
-    work_done: std::sync::Mutex<Vec<RecordedOp>>,
+    work_done: std::sync::Mutex<Vec<super::NoopThunk>>,
 }
 
 impl fmt::Debug for NoopCommandEncoder {
@@ -261,26 +290,54 @@ impl NoopCommandEncoder {
 
     pub fn copy_buffer_to_texture(
         &mut self,
-        _source: TexelCopyBufferInfo<&NoopBuffer>,
-        _destination: TexelCopyTextureInfo<&NoopTexture>,
-        _copy_size: Extent3d,
+        source: TexelCopyBufferInfo<&NoopBuffer>,
+        destination: TexelCopyTextureInfo<&NoopTexture>,
+        copy_size: Extent3d,
     ) {
+        if !self.ensure_unlocked("copy_buffer_to_texture") { return; }
+        self.ops.push(RecordedOp::CopyBufferToTexture {
+            src: source.buffer.clone(),
+            layout: source.layout,
+            dst: destination.texture.clone(),
+            mip_level: destination.mip_level,
+            origin: destination.origin,
+            size: copy_size,
+        });
     }
 
     pub fn copy_texture_to_buffer(
         &mut self,
-        _source: TexelCopyTextureInfo<&NoopTexture>,
-        _destination: TexelCopyBufferInfo<&NoopBuffer>,
-        _copy_size: Extent3d,
+        source: TexelCopyTextureInfo<&NoopTexture>,
+        destination: TexelCopyBufferInfo<&NoopBuffer>,
+        copy_size: Extent3d,
     ) {
+        if !self.ensure_unlocked("copy_texture_to_buffer") { return; }
+        self.ops.push(RecordedOp::CopyTextureToBuffer {
+            src: source.texture.clone(),
+            mip_level: source.mip_level,
+            origin: source.origin,
+            dst: destination.buffer.clone(),
+            layout: destination.layout,
+            size: copy_size,
+        });
     }
 
     pub fn copy_texture_to_texture(
         &mut self,
-        _source: TexelCopyTextureInfo<&NoopTexture>,
-        _destination: TexelCopyTextureInfo<&NoopTexture>,
-        _copy_size: Extent3d,
+        source: TexelCopyTextureInfo<&NoopTexture>,
+        destination: TexelCopyTextureInfo<&NoopTexture>,
+        copy_size: Extent3d,
     ) {
+        if !self.ensure_unlocked("copy_texture_to_texture") { return; }
+        self.ops.push(RecordedOp::CopyTextureToTexture {
+            src: source.texture.clone(),
+            src_mip: source.mip_level,
+            src_origin: source.origin,
+            dst: destination.texture.clone(),
+            dst_mip: destination.mip_level,
+            dst_origin: destination.origin,
+            size: copy_size,
+        });
     }
 
     pub fn clear_buffer(
@@ -300,9 +357,14 @@ impl NoopCommandEncoder {
 
     pub fn clear_texture(
         &mut self,
-        _texture: &NoopTexture,
-        _subresource_range: &ImageSubresourceRange,
+        texture: &NoopTexture,
+        subresource_range: &ImageSubresourceRange,
     ) {
+        if !self.ensure_unlocked("clear_texture") { return; }
+        self.ops.push(RecordedOp::ClearTexture {
+            texture: texture.clone(),
+            range: *subresource_range,
+        });
     }
 
     pub fn write_timestamp(&mut self, _query_set: &NoopQuerySet, _query_index: u32) {}
@@ -336,7 +398,7 @@ impl NoopCommandEncoder {
         self.work_done
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(RecordedOp::WorkDone(Box::new(callback)));
+            .push(Box::new(callback));
     }
 
     pub fn transition_resources<'a>(
@@ -386,9 +448,10 @@ impl NoopCommandEncoder {
     #[must_use]
     pub fn finish(self) -> NoopCommandBuffer {
         if !self.ensure_unlocked("finish") {
-            return NoopCommandBuffer { ops: Vec::new() };
+            return NoopCommandBuffer { ops: Vec::new(), work_done: Vec::new() };
         }
-        NoopCommandBuffer { ops: self.ops }
+        let work_done = self.work_done.into_inner().unwrap_or_else(|e| e.into_inner());
+        NoopCommandBuffer { ops: self.ops, work_done }
     }
 }
 

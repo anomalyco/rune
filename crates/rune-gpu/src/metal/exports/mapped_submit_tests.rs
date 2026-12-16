@@ -5,9 +5,10 @@ use crate::metal::exports::{self, util::DeviceExt as _};
 use crate::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
     CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter, Extent3d, IndexFormat,
-    InstanceDescriptor, LoadOp, MapMode, Operations, PipelineCompilationOptions, PollType,
-    RequestAdapterOptions, ShaderStages, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
-    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    InstanceDescriptor, LoadOp, MapMode, Operations, Origin3d, PipelineCompilationOptions,
+    PollType, RequestAdapterOptions, ShaderStages, StoreOp, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDimension, TextureFormat,
+    TextureUsages, TextureViewDescriptor,
 };
 
 fn open_metal() -> Option<(exports::Device, exports::Queue)> {
@@ -556,4 +557,134 @@ fn deferred_maps_precede_work_done_and_run_before_uncaptured_reject_panic() {
     assert!(b2_err.load(Ordering::SeqCst));
     assert!(!b_done.load(Ordering::SeqCst));
     mapped.unmap();
+}
+
+#[test]
+fn create_buffer_validation_rejects_oversize_conflicting_usage_and_unaligned_mapped() {
+    let Some((device, _queue)) = open_metal() else { return };
+    let max = device.limits().max_buffer_size;
+    let mut cases = vec![
+        ("u64_max", u64::MAX, BufferUsages::COPY_DST, false),
+        ("rw_map", 16, BufferUsages::MAP_READ | BufferUsages::MAP_WRITE, false),
+        ("unknown_bits", 16, BufferUsages::from_bits_retain(1 << 31), false),
+        ("unaligned_mapped", 6, BufferUsages::COPY_DST, true),
+    ];
+    if let Some(over) = max.checked_add(4) {
+        cases.push(("over_max", over, BufferUsages::COPY_DST, false));
+    }
+    for (label, size, usage, mapped_at_creation) in cases {
+        let scope = device.push_error_scope(ErrorFilter::Validation);
+        let buf = device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation,
+        });
+        assert!(rune_core::task::block_on(scope.pop()).is_some(), "{label}: expected Validation error");
+        assert!(!buf.is_mapped_or_pending(), "{label}: invalid buffer must stay unmapped");
+    }
+}
+
+#[test]
+fn private_texture_zero_init_and_subrect_b2t_t2t_t2b_roundtrip() {
+    let Some((device, queue)) = open_metal() else { return };
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let desc = exports::TextureDescriptor {
+        label: Some("priv_src"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    };
+    let src = device.create_texture(&desc);
+    let dst = device.create_texture(&exports::TextureDescriptor { label: Some("priv_dst"), ..desc });
+    assert!(!src.raw.raw.is_shared() && !src.raw.raw.is_lazy());
+    let up = mapped_buf(&device, "priv_up", 512, BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC);
+    {
+        let mut v = up.slice(..).get_mapped_range_mut().unwrap();
+        v[0..8].copy_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
+        v[256..264].copy_from_slice(&[70, 80, 90, 255, 100, 110, 120, 255]);
+    }
+    up.unmap();
+    let rb = device.create_buffer(&BufferDescriptor {
+        label: Some("priv_rb"),
+        size: 256 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let sub = Extent3d { width: 2, height: 2, depth_or_array_layers: 1 };
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_texture(
+        TexelCopyBufferInfo {
+            buffer: &up,
+            layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(2) },
+        },
+        TexelCopyTextureInfo { texture: &src, mip_level: 0, origin: Origin3d { x: 1, y: 1, z: 0 }, aspect: TextureAspect::All },
+        sub,
+    );
+    enc.copy_texture_to_texture(
+        TexelCopyTextureInfo { texture: &src, mip_level: 0, origin: Origin3d { x: 1, y: 1, z: 0 }, aspect: TextureAspect::All },
+        TexelCopyTextureInfo { texture: &dst, mip_level: 0, origin: Origin3d { x: 2, y: 2, z: 0 }, aspect: TextureAspect::All },
+        sub,
+    );
+    enc.copy_texture_to_buffer(
+        dst.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) },
+        },
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+    );
+    enc.map_buffer_on_submit(&rb, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll private texture roundtrip");
+    let view = rb.slice(..).get_mapped_range().unwrap();
+    let px = |x: usize, y: usize| &view[y * 256 + x * 4..y * 256 + x * 4 + 4];
+    assert_eq!(px(0, 0), &[0, 0, 0, 0]);
+    assert_eq!(px(1, 2), &[0, 0, 0, 0]);
+    assert_eq!(px(2, 2), &[10, 20, 30, 255]);
+    assert_eq!(px(3, 2), &[40, 50, 60, 255]);
+    assert_eq!(px(2, 3), &[70, 80, 90, 255]);
+    assert_eq!(px(3, 3), &[100, 110, 120, 255]);
+    drop(view);
+    rb.unmap();
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
+}
+
+#[test]
+fn multisampled_color_texture_init_and_missing_render_attachment_validation() {
+    let Some((device, _queue)) = open_metal() else { return };
+    if !device.0.shared.sample_counts.x4 {
+        return;
+    }
+    let ok_scope = device.push_error_scope(ErrorFilter::Validation);
+    let msaa = device.create_texture(&exports::TextureDescriptor {
+        label: Some("msaa_ok"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    assert!(msaa.raw.raw.is_valid());
+    assert!(rune_core::task::block_on(ok_scope.pop()).is_none());
+
+    let bad_scope = device.push_error_scope(ErrorFilter::Validation);
+    let bad = device.create_texture(&exports::TextureDescriptor {
+        label: Some("msaa_no_rt"),
+        size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    assert!(!bad.raw.raw.is_valid());
+    assert!(rune_core::task::block_on(bad_scope.pop()).is_some());
 }

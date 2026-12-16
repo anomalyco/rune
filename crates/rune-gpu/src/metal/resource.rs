@@ -238,11 +238,24 @@ impl BufferRaw {
 }
 
 impl MetalBuffer {
+    pub(crate) fn invalid(shared: &Arc<Shared>, size: u64, usage: crate::types::BufferUsages) -> Self {
+        Self { store: Arc::new(Store::invalid(size)), shared: shared.clone(), usage }
+    }
+
     pub(crate) fn new(shared: &Arc<Shared>, size: u64, usage: crate::types::BufferUsages, label: Option<&str>) -> Self {
-        if usage.is_empty() {
-            let name = label.unwrap_or("buffer");
-            shared.report(crate::types::ErrorFilter::Validation, format!("{name}: buffer usage must not be empty"));
-            return MetalBuffer { store: Arc::new(Store::invalid(size)), shared: shared.clone(), usage };
+        use crate::types::{BufferUsages, ErrorFilter};
+        let reason = if usage.is_empty() {
+            Some("buffer usage must not be empty")
+        } else if !BufferUsages::all().contains(usage) {
+            Some("buffer usage contains unknown flags")
+        } else if usage.contains(BufferUsages::MAP_READ | BufferUsages::MAP_WRITE) {
+            Some("buffer usage must not combine MAP_READ and MAP_WRITE")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            shared.report(ErrorFilter::Validation, format!("{}: {reason}", label.unwrap_or("buffer")));
+            return Self::invalid(shared, size, usage);
         }
         let store = match BufferRaw::new(shared, size, label) {
             Some(raw) => Store::new(raw),

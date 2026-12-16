@@ -9,6 +9,8 @@ description = "Per-frame GPU uploads through reused staging memory, shared by Ru
 [dependencies]
 rune-gpu = { workspace = true }
 
+[target.'cfg(target_vendor = "apple")'.dev-dependencies]
+rune-gpu = { workspace = true, features = ["metal-backend"] }
 
 [lints]
 workspace = true

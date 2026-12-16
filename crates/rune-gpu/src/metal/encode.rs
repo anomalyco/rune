@@ -21,7 +21,7 @@ use objc2::runtime::ProtocolObject;
 use rune_core::sync::Mutex;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};
-pub(super) use shared::{copy_range, is_full_mip, replace_texture, replace_texture_rect, zero_shared_subresource};
+pub(super) use shared::{copy_range, is_full_mip, replace_texture, replace_texture_rect, zero_shared_subresource, zero_texture};
 use super::resource::{MetalBuffer, TextureRaw};
 use super::submit::Keep;
 use super::write_check::{BufferSide, Span, WriteError};
