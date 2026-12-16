@@ -125,6 +125,12 @@ pub(crate) const PACKED_NATIVE_INTER: [&[u8]; 3] = [
     include_bytes!("../../assets/Inter-SemiBold.ttf.deflate"),
 ];
 
+/// Exact uncompressed byte lengths of [`PACKED_NATIVE_INTER`] (Regular, Medium, SemiBold), kept in
+/// sync with `assets/Inter-*.ttf` by
+/// `packed_native_inter_inflates_byte_for_byte_and_shrinks_binary_payload`.
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "embedded-sans"))]
+pub(crate) const UNPACKED_NATIVE_INTER_LENS: [usize; 3] = [411_640, 417_300, 419_744];
+
 /// Raw uncompressed native Inter bytes for unit tests that pass `&'static [u8]` font slices
 /// directly (`measure/tests.rs`, `layout/shaper_tests.rs`, `default_fonts_tests.rs`). Never
 /// compiled into non-test binaries.
@@ -170,10 +176,12 @@ static NATIVE_INTER_BYTES: [OnceLock<Arc<[u8]>>; 3] =
 pub(crate) fn native_inter_bytes(index: usize) -> &'static Arc<[u8]> {
     NATIVE_INTER_BYTES[index].get_or_init(|| {
         let packed = PACKED_NATIVE_INTER[index];
-        let mut raw = Vec::with_capacity(packed.len().saturating_mul(2));
+        let expected_len = UNPACKED_NATIVE_INTER_LENS[index];
+        let mut raw = Vec::with_capacity(expected_len);
         let consumed = rune_deflate::inflate_raw_stream(packed, 0, &mut raw, 1_048_576)
             .expect("bundled Inter font deflate payload must be valid");
         debug_assert_eq!(consumed, packed.len());
+        debug_assert_eq!(raw.len(), expected_len);
         Arc::from(raw)
     })
 }
