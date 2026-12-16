@@ -67,11 +67,8 @@ impl WindowFrame<'_> {
             if let Some(l) = self.host.win.as_mut()
                 && (found || l.native.materials.native())
             {
-                let mut effects =
-                    crate::window::shell_hooks::system_material_windows_current_policy();
-                effects.high_contrast |= high_contrast;
                 let hwnd = crate::platform::win32::hwnd(&l.window).map(|h| h as isize);
-                let inputs = crate::system_material::windows::MaterialInputs {
+                let frame = crate::window::shell_hooks::WindowsMaterialFrame {
                     transparent,
                     build: crate::platform::win32::dark_mode::windows_build(),
                     swapchain: crate::render::Gpu::dx12_swapchain_kind(),
@@ -80,17 +77,19 @@ impl WindowFrame<'_> {
                     renderer_kind: self.host.app.rt().renderer_kind(),
                     device_type,
                     window_backdrop,
-                    mode: l.native.materials.mode(),
                     has_handover: l.native.mode.handover().is_some(),
                     composition_topmost: self.host.windows_window.composition_topmost,
                     has_native_views,
-                    effects,
+                    high_contrast,
                 };
                 let native = &mut l.native;
-                if native
-                    .materials
-                    .update(hwnd, inputs, found, native.mode.handover_mut())
-                {
+                if crate::window::shell_hooks::system_material_windows_update(
+                    &mut native.materials,
+                    hwnd,
+                    frame,
+                    found,
+                    native.mode.handover_mut(),
+                ) {
                     return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
                 }
             }

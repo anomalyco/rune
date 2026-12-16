@@ -573,6 +573,34 @@ mod linux {
 #[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "dbus"))]
 mod dbus;
 
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+fn update_windows_materials(
+    materials: &mut crate::system_material::windows::Materials,
+    hwnd: Option<isize>,
+    frame: crate::window::shell_hooks::WindowsMaterialFrame,
+    found: bool,
+    handover: Option<&mut crate::platform::win32::dcomp_handover::Handover>,
+) -> bool {
+    let mut effects = crate::system_material::windows::current_policy();
+    effects.high_contrast |= frame.high_contrast;
+    let inputs = crate::system_material::windows::MaterialInputs {
+        transparent: frame.transparent,
+        build: frame.build,
+        swapchain: frame.swapchain,
+        alpha_mode: frame.alpha_mode,
+        cpu_painter: frame.cpu_painter,
+        renderer_kind: frame.renderer_kind,
+        device_type: frame.device_type,
+        window_backdrop: frame.window_backdrop,
+        mode: materials.mode(),
+        has_handover: frame.has_handover,
+        composition_topmost: frame.composition_topmost,
+        has_native_views: frame.has_native_views,
+        effects,
+    };
+    materials.update(hwnd, inputs, found, handover)
+}
+
 /// Lazily populates [`crate::window::shell_hooks`] on first use by desktop `crate::window`.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn ensure_window_shell_hooks() {
@@ -629,6 +657,8 @@ pub(crate) fn ensure_window_shell_hooks() {
         system_material_set_policy_waker: crate::system_material::windows::set_policy_waker,
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         system_material_windows_current_policy: crate::system_material::windows::current_policy,
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        system_material_windows_update: update_windows_materials,
         #[cfg(target_os = "macos")]
         system_material_present_draws: crate::system_material::present_draws,
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
