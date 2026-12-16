@@ -389,6 +389,8 @@ impl Renderer {
                     ],
                 };
                 queue.write_buffer(&blit_globals, 0, bytemuck::bytes_of(&globals));
+                let fallback_offset = crate::upload::globals_fallback_offset(blit_globals.size());
+                queue.write_buffer(&blit_globals, fallback_offset, &crate::upload::ZERO_PROJECTION);
                 let quad_buf = device.create_buffer(&rune_gpu::BufferDescriptor {
                     label: Some("scaled backdrop blit quad"),
                     size: std::mem::size_of::<Instance>() as u64,

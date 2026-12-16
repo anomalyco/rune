@@ -52,15 +52,12 @@ pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
 pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
+pub(crate) use write::{ZERO_PROJECTION, globals_fallback_offset};
 
 #[cfg(test)]
 mod prefix_tests;
 #[cfg(test)]
 mod streaming_tests;
-
-fn pack((w, h): (u32, u32)) -> u64 {
-    u64::from(w) << 32 | u64::from(h)
-}
 
 /// Whether `device_type` is a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. Windows WARP
 /// or Mesa `llvmpipe`/`lavapipe`) whose Windfoil atlas masks must fill on CPU instead of GPU
@@ -81,34 +78,6 @@ pub(crate) fn flush_pre_upload_fills(atlas: &mut dyn GlyphAtlas, cpu_atlas_fills
         flushed
     } else {
         atlas.flush_cpu_only_fills()
-    }
-}
-
-/// How dirty `Globals` fields are uploaded to the GPU uniform buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GlobalsWritePlan {
-    None,
-    ViewportOnly,
-    ModeOnly,
-    /// Single 32-byte write (`viewport` + `pad` + `flags`) cutting one JS/WebIDL
-    /// `GPUQueue.writeBuffer` crossing on `wasm32` when both halves change together.
-    Combined,
-    /// Separate `viewport` (`8 B`) and `pad`/`flags` (`24 B`) writes into a mapped native chunk.
-    Separate,
-}
-
-#[inline]
-pub(crate) const fn plan_globals_write(
-    viewport_changed: bool,
-    mode_changed: bool,
-    coalesce_combined: bool,
-) -> GlobalsWritePlan {
-    match (viewport_changed, mode_changed) {
-        (false, false) => GlobalsWritePlan::None,
-        (true, false) => GlobalsWritePlan::ViewportOnly,
-        (false, true) => GlobalsWritePlan::ModeOnly,
-        (true, true) if coalesce_combined => GlobalsWritePlan::Combined,
-        (true, true) => GlobalsWritePlan::Separate,
     }
 }
 
@@ -180,8 +149,18 @@ impl Renderer {
         self.uploads
             .unsubmitted_flush
             .store(true, Ordering::Release);
+        let mut flushed_fallback = false;
         if let Some(s) = &self.uploads.staging {
+            flushed_fallback = self.uploads.take_staged_globals_fallback();
             s.flush(encoder);
+        }
+        if flushed_fallback {
+            let seq = self.layers.encode_tracker.alloc_seq();
+            self.uploads.globals_fallback_sync.on_record(seq);
+            self.layers.encode_tracker.record_encoder(
+                encoder,
+                vec![(std::sync::Arc::clone(&self.uploads.globals_fallback_sync), seq)],
+            );
         }
         self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
@@ -205,7 +184,11 @@ impl Renderer {
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
         {
+            let had_staged_fallback = self.uploads.has_staged_globals_fallback();
             self.submit_fills();
+            if had_staged_fallback {
+                self.uploads.confirm_flushed_fills_globals_fallback();
+            }
             self.uploads
                 .unsubmitted_flush
                 .store(false, Ordering::Release);
@@ -213,6 +196,7 @@ impl Renderer {
         }
         if let Some(s) = &self.uploads.staging {
             s.submit();
+            self.uploads.confirm_staged_globals_fallback();
         }
         self.uploads
             .unsubmitted_flush
@@ -637,92 +621,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
-        let viewport_changed = self
-            .uploads
-            .viewport
-            .swap(pack(viewport), Ordering::Relaxed)
-            != pack(viewport);
-        let mode_changed = self.uploads.srgb.replace(mode) != Some(mode);
-        let globals_plan =
-            plan_globals_write(viewport_changed, mode_changed, cfg!(target_arch = "wasm32"));
-        if globals_plan != GlobalsWritePlan::None {
-            const _: () = {
-                assert!(std::mem::size_of::<Globals>() == 32);
-                assert!(std::mem::offset_of!(Globals, viewport) == 0);
-                assert!(std::mem::offset_of!(Globals, pad) == 8);
-                assert!(std::mem::offset_of!(Globals, flags) == 16);
-            };
-            let vp = [viewport.0 as f32, viewport.1 as f32];
-            let build_tail = || -> [f32; 6] {
-                #[cfg(any(test, feature = "test-hooks"))]
-                let plain_enabled = !self.uploads.disable_plain_image_view
-                    && crate::pipelines::descriptors::supports_plain_image_view(device);
-                #[cfg(not(any(test, feature = "test-hooks")))]
-                let plain_enabled =
-                    crate::pipelines::descriptors::supports_plain_image_view(device);
-                [
-                    plain_enabled as u8 as f32,
-                    0.0,
-                    self.srgb_blend as u8 as f32,
-                    byte_source as u8 as f32,
-                    self.fade_stops[0],
-                    self.fade_stops[1],
-                ]
-            };
-            match globals_plan {
-                GlobalsWritePlan::None => {}
-                GlobalsWritePlan::ViewportOnly => {
-                    staging.write_buffer(
-                        &self.globals,
-                        std::mem::offset_of!(Globals, viewport) as u64,
-                        bytemuck::cast_slice(&vp),
-                    );
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.uploads.globals_writes += 1;
-                    }
-                }
-                GlobalsWritePlan::ModeOnly => {
-                    let tail = build_tail();
-                    staging.write_buffer(
-                        &self.globals,
-                        std::mem::offset_of!(Globals, pad) as u64,
-                        bytemuck::cast_slice(&tail),
-                    );
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.uploads.globals_writes += 1;
-                    }
-                }
-                GlobalsWritePlan::Combined => {
-                    let tail = build_tail();
-                    let all: [f32; 8] =
-                        [vp[0], vp[1], tail[0], tail[1], tail[2], tail[3], tail[4], tail[5]];
-                    staging.write_buffer(&self.globals, 0, bytemuck::cast_slice(&all));
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.uploads.globals_writes += 1;
-                    }
-                }
-                GlobalsWritePlan::Separate => {
-                    let tail = build_tail();
-                    staging.write_buffer(
-                        &self.globals,
-                        std::mem::offset_of!(Globals, viewport) as u64,
-                        bytemuck::cast_slice(&vp),
-                    );
-                    staging.write_buffer(
-                        &self.globals,
-                        std::mem::offset_of!(Globals, pad) as u64,
-                        bytemuck::cast_slice(&tail),
-                    );
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.uploads.globals_writes += 2;
-                    }
-                }
-            }
-        }
+        self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
         self.count = instances.len() as u32;
         self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
         {
