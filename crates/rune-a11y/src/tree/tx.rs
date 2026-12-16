@@ -408,6 +408,7 @@ impl A11yTree {
             // and ancestor cycles before mutating live parent pointers.
             let relink_count = guard.tx.relink_parents.len();
             let added_count = guard.tx.added.len();
+            unlink_stale_children(guard.nodes, guard.tx, relink_count);
             for i in 0..relink_count {
                 let parent_id = guard.tx.relink_parents[i];
                 relink_parent(guard.nodes, old_root, guard.tx, parent_id);
@@ -418,7 +419,7 @@ impl A11yTree {
             }
 
             if detach_mode == DetachMode::Auto && !guard.tx.old_children_to_prune.is_empty() {
-                prune_detached(guard.nodes, guard.node_heap_bytes, guard.tx);
+                prune_detached(guard.nodes, old_root, guard.node_heap_bytes, guard.tx);
             }
 
             // Emit TextRun updates before their parent TextInput with zero heap allocation
@@ -512,6 +513,32 @@ fn would_create_parent_cycle(
     false
 }
 
+fn orig_parent_id(
+    old: &FxHashMap<NodeId, Option<NodeEntry>>,
+    old_p: &FxHashMap<NodeId, Option<(NodeId, usize)>>,
+    id: NodeId,
+    cur: Option<(NodeId, usize)>,
+) -> Option<NodeId> {
+    old.get(&id)
+        .map_or_else(|| old_p.get(&id).copied().unwrap_or(cur), |e| e.as_ref().and_then(NodeEntry::parent))
+        .map(|(p, _)| p)
+}
+
+fn unlink_stale_children(nodes: &mut FxHashMap<NodeId, NodeEntry>, tx: &mut TxScratch, count: usize) {
+    for &parent_id in &tx.relink_parents[..count] {
+        let Some(Some(prev)) = tx.old_overrides.get(&parent_id) else { continue };
+        for &child_id in prev.node.children() {
+            let Some(entry) = nodes.get_mut(&child_id) else { continue };
+            if let Some(old_parent) = entry.parent().filter(|&(p, _)| p == parent_id) {
+                if !tx.old_overrides.contains_key(&child_id) {
+                    tx.old_parent_overrides.entry(child_id).or_insert(Some(old_parent));
+                }
+                entry.set_parent(None);
+            }
+        }
+    }
+}
+
 fn relink_parent(
     nodes: &mut FxHashMap<NodeId, NodeEntry>,
     root_id: NodeId,
@@ -519,70 +546,58 @@ fn relink_parent(
     parent_id: NodeId,
 ) {
     let start = tx.child_ids.len();
-    if let Some(e) = nodes.get(&parent_id) {
-        let kids = e.node.children();
-        if kids.is_empty() {
-            return;
-        }
-        tx.child_ids.extend_from_slice(kids);
-    } else {
-        return;
-    }
+    let Some(e) = nodes.get(&parent_id) else { return };
+    if e.node.children().is_empty() { return }
+    tx.child_ids.extend_from_slice(e.node.children());
     let end = tx.child_ids.len();
     for (idx, pos) in (start..end).enumerate() {
         let child_id = tx.child_ids[pos];
-        if would_create_parent_cycle(nodes, root_id, parent_id, child_id) {
+        let Some(old_parent) = nodes.get(&child_id).map(NodeEntry::parent) else { continue };
+        if let Some((cur_p, cur_idx)) = old_parent
+            && (cur_p == parent_id
+                || nodes.get(&cur_p).and_then(|e| e.node.children().get(cur_idx)) == Some(&child_id))
+        {
             continue;
         }
+        if would_create_parent_cycle(nodes, root_id, parent_id, child_id) { continue }
         if let Some(child_entry) = nodes.get_mut(&child_id) {
-            let new_parent = Some((parent_id, idx));
-            let old_parent = child_entry.parent();
-            if old_parent != new_parent {
-                let old_parent_id = old_parent.map(|(p, _)| p);
-                if !tx.old_overrides.contains_key(&child_id) {
-                    tx.old_parent_overrides.entry(child_id).or_insert(old_parent);
-                }
-                child_entry.set_parent(new_parent);
-                if old_parent_id != Some(parent_id)
-                    && !matches!(tx.old_overrides.get(&child_id), Some(None))
-                {
-                    if let Some(&u_idx) = tx.updated_idx.get(&child_id) {
-                        tx.updated[u_idx].1 = tx.updated[u_idx].1.union(ChangeFlags::RELATIONS_OR_META);
-                    } else {
-                        tx.updated_idx.insert(child_id, tx.updated.len());
-                        tx.updated.push((child_id, ChangeFlags::RELATIONS_OR_META));
-                    }
+            let orig_id = orig_parent_id(&tx.old_overrides, &tx.old_parent_overrides, child_id, old_parent);
+            if !tx.old_overrides.contains_key(&child_id) {
+                tx.old_parent_overrides.entry(child_id).or_insert(old_parent);
+            }
+            child_entry.set_parent(Some((parent_id, idx)));
+            if orig_id != Some(parent_id) && !matches!(tx.old_overrides.get(&child_id), Some(None)) {
+                if let Some(&u_idx) = tx.updated_idx.get(&child_id) {
+                    tx.updated[u_idx].1 = tx.updated[u_idx].1.union(ChangeFlags::RELATIONS_OR_META);
+                } else {
+                    tx.updated_idx.insert(child_id, tx.updated.len());
+                    tx.updated.push((child_id, ChangeFlags::RELATIONS_OR_META));
                 }
             }
         }
     }
     tx.child_ids.truncate(start);
 }
+
 fn prune_detached(
     nodes: &mut FxHashMap<NodeId, NodeEntry>,
+    root_id: NodeId,
     node_heap_bytes: &mut usize,
     tx: &mut TxScratch,
 ) {
     for &(parent_id, start, len) in &tx.old_children_to_prune {
-        let cur_children = nodes
-            .get(&parent_id)
-            .map(|e| e.node.children())
-            .unwrap_or(&[]);
+        let cur_children = nodes.get(&parent_id).map_or(&[][..], |e| e.node.children());
         let use_set = cur_children.len() > 8;
         if use_set {
             tx.cur_children_set.clear();
             tx.cur_children_set.extend(cur_children.iter().copied());
         }
         for &old_child in &tx.child_ids[start..start + len] {
-            let still_present = if use_set {
-                tx.cur_children_set.contains(&old_child)
-            } else {
-                cur_children.contains(&old_child)
-            };
+            let still_present = if use_set { tx.cur_children_set.contains(&old_child) } else { cur_children.contains(&old_child) };
             if !still_present
-                && nodes
-                    .get(&old_child)
-                    .is_some_and(|e| e.parent().map(|(p, _)| p) == Some(parent_id))
+                && old_child != root_id
+                && orig_parent_id(&tx.old_overrides, &tx.old_parent_overrides, old_child, None) == Some(parent_id)
+                && nodes.get(&old_child).is_some_and(|e| e.parent().is_none())
             {
                 tx.detach_queue.push_back(old_child);
             }

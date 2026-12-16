@@ -170,11 +170,13 @@ impl<'a> NodeRef<'a> {
     pub fn bounding_box(&self) -> Option<Rect> {
         self.raw_bounds()
             .map(|rect| self.transform().transform_rect_bbox(rect))
+            .filter(Rect::is_finite)
     }
 
     pub fn bounding_box_in_coordinate_space(&self, other: &NodeRef<'_>) -> Option<Rect> {
         self.raw_bounds()
             .map(|rect| self.relative_transform(other).transform_rect_bbox(rect))
+            .filter(Rect::is_finite)
     }
 
     pub(crate) fn hit_test(
@@ -182,6 +184,9 @@ impl<'a> NodeRef<'a> {
         point: Point,
         filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
     ) -> Option<(NodeRef<'a>, Point)> {
+        if !point.is_finite() {
+            return None;
+        }
         enum Frame<'n> {
             Visit(NodeRef<'n>, Point),
             Test(NodeRef<'n>, Point),
@@ -203,9 +208,17 @@ impl<'a> NodeRef<'a> {
                     if res == FilterResult::Include {
                         stack.push(Frame::Test(node, pt));
                     }
-                    for child in node.children() {
+                    for (idx, &child_id) in node.node.children().iter().enumerate() {
+                        let Some(child) = node.tree.node_by_id(child_id) else {
+                            continue;
+                        };
+                        if child.parent != Some((node.id, idx)) {
+                            continue;
+                        }
                         let child_pt = child.direct_transform().inverse() * pt;
-                        stack.push(Frame::Visit(child, child_pt));
+                        if child_pt.is_finite() {
+                            stack.push(Frame::Visit(child, child_pt));
+                        }
                     }
                 }
             }
@@ -464,9 +477,7 @@ impl<'a> NodeRef<'a> {
 
     #[inline]
     pub fn live(&self) -> Live {
-        self.node
-            .live()
-            .unwrap_or_else(|| self.parent().map_or(Live::Off, |p| p.live()))
+        self.fetch_inherited_property(Node::live).unwrap_or(Live::Off)
     }
 
     #[inline]

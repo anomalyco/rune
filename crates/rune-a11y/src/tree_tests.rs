@@ -659,3 +659,309 @@ fn language_empty_tag_stops_inheritance_and_marks_relations_or_meta() {
     assert_eq!(tree.node_by_id(NodeId(1)).unwrap().language(), None);
     assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
 }
+
+#[test]
+fn bottom_up_parent_child_swap_preserves_reparented_ancestor() {
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut parent = Node::new(Role::Group);
+    parent.set_label("WasParent");
+    parent.set_children([NodeId(2)]);
+    let mut child = Node::new(Role::Group);
+    child.set_label("WasChild");
+
+    let mut tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(0),
+            vec![(NodeId(0), root), (NodeId(1), parent), (NodeId(2), child)],
+        ),
+        true,
+    );
+
+    // Swap parent (1) and child (2) in bottom-up order within one incremental update.
+    let mut new_child = Node::new(Role::Group);
+    new_child.set_label("WasChild");
+    new_child.set_children([NodeId(1)]);
+    let mut new_parent = Node::new(Role::Group);
+    new_parent.set_label("WasParent");
+    let mut new_root = Node::new(Role::Window);
+    new_root.set_children([NodeId(2)]);
+
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(2), new_child), (NodeId(1), new_parent), (NodeId(0), new_root)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert!(log.removed.is_empty(), "swapped ancestor must not be pruned");
+    let n1 = tree.node_by_id(NodeId(1)).expect("former parent survives");
+    let n2 = tree.node_by_id(NodeId(2)).expect("former child survives");
+    assert_eq!(n1.label().as_deref(), Some("WasParent"));
+    assert_eq!(n1.parent_and_index().map(|(p, i)| (p.id(), i)), Some((NodeId(2), 0)));
+    assert_eq!(n2.parent_and_index().map(|(p, i)| (p.id(), i)), Some((NodeId(0), 0)));
+    assert!(log.updated.iter().any(|&(id, f)| id == NodeId(1) && f.contains(ChangeFlags::RELATIONS_OR_META)));
+    assert!(log.updated.iter().any(|&(id, f)| id == NodeId(2) && f.contains(ChangeFlags::RELATIONS_OR_META)));
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+
+    // Duplicate child entries keep the first slot.
+    let mut dup_parent = Node::new(Role::Group);
+    dup_parent.set_label("WasParent");
+    dup_parent.set_children([NodeId(3), NodeId(3)]);
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), dup_parent), (NodeId(3), Node::new(Role::Button))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert_eq!(
+        tree.node_by_id(NodeId(3)).unwrap().parent_and_index().map(|(p, i)| (p.id(), i)),
+        Some((NodeId(1), 0))
+    );
+
+    // Shifting a child within the same parent does not emit RELATIONS_OR_META.
+    let mut reordered = Node::new(Role::Group);
+    reordered.set_label("WasParent");
+    reordered.set_children([NodeId(4), NodeId(3)]);
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), reordered), (NodeId(4), Node::new(Role::Button))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert_eq!(
+        tree.node_by_id(NodeId(3)).unwrap().parent_and_index().map(|(p, i)| (p.id(), i)),
+        Some((NodeId(1), 1))
+    );
+    assert!(!log.updated.iter().any(|&(id, f)| id == NodeId(3) && f.contains(ChangeFlags::RELATIONS_OR_META)));
+
+    // Another parent cannot steal a child still referenced by its canonical parent or claim root.
+    let mut steal = Node::new(Role::Group);
+    steal.set_label("WasChild");
+    steal.set_children([NodeId(1), NodeId(3), NodeId(0)]);
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(2), steal)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert_eq!(
+        tree.node_by_id(NodeId(3)).unwrap().parent_and_index().map(|(p, i)| (p.id(), i)),
+        Some((NodeId(1), 1))
+    );
+    assert_eq!(tree.node_by_id(NodeId(0)).unwrap().parent_id(), None);
+
+    // Dropping node 4 prunes only node 4; dropping the non-canonical root/child refs keeps both.
+    let mut clean1 = Node::new(Role::Group);
+    clean1.set_label("WasParent");
+    clean1.set_children([NodeId(3)]);
+    let mut clean2 = Node::new(Role::Group);
+    clean2.set_label("WasChild");
+    clean2.set_children([NodeId(1)]);
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), clean1), (NodeId(2), clean2)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+    assert_eq!(log.removed, vec![NodeId(4)]);
+    assert!(tree.contains_node(NodeId(0)));
+    assert!(tree.contains_node(NodeId(3)));
+    assert!(!tree.contains_node(NodeId(4)));
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+}
+
+#[test]
+fn cyclic_duplicate_and_dangling_children_terminate_in_iterators_and_hit_test() {
+    use crate::Live;
+
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+    root.set_live(Live::Polite);
+    root.set_children([NodeId(1), NodeId(2), NodeId(1), NodeId(99)]);
+
+    let mut group = Node::new(Role::GenericContainer);
+    group.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    group.set_children([NodeId(3), NodeId(0), NodeId(1), NodeId(98)]);
+
+    let mut b2 = Node::new(Role::Button);
+    b2.set_bounds(Rect::new(100.0, 0.0, 180.0, 80.0));
+
+    let mut b3 = Node::new(Role::Button);
+    b3.set_bounds(Rect::new(10.0, 10.0, 60.0, 60.0));
+    b3.set_children([NodeId(1), NodeId(3)]);
+
+    let mut singular = Node::new(Role::Button);
+    singular.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+    singular.set_transform(Affine::scale(0.0));
+
+    let mut tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(0),
+            vec![
+                (NodeId(0), root),
+                (NodeId(1), group),
+                (NodeId(2), b2),
+                (NodeId(3), b3),
+                (NodeId(4), singular),
+            ],
+        ),
+        true,
+    );
+
+    // Add a non-canonical cross-edge from b2 to b3/group and attach the singular-transform child.
+    let mut b2_cross = Node::new(Role::Button);
+    b2_cross.set_bounds(Rect::new(100.0, 0.0, 180.0, 80.0));
+    b2_cross.set_children([NodeId(3), NodeId(1)]);
+    let mut root_with_singular = Node::new(Role::Window);
+    root_with_singular.set_bounds(Rect::new(0.0, 0.0, 200.0, 200.0));
+    root_with_singular.set_live(Live::Polite);
+    root_with_singular.set_children([NodeId(1), NodeId(2), NodeId(4), NodeId(1), NodeId(99)]);
+    let mut log = Log::default();
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), root_with_singular), (NodeId(2), b2_cross)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut log,
+    );
+
+    let root_ref = tree.root();
+    let fwd: Vec<NodeId> = root_ref.filtered_children(common_filter).map(|n| n.id()).collect();
+    let rev: Vec<NodeId> = root_ref.filtered_children(common_filter).rev().map(|n| n.id()).collect();
+    assert_eq!(fwd, vec![NodeId(3), NodeId(2), NodeId(4)]);
+    assert_eq!(rev, vec![NodeId(4), NodeId(2), NodeId(3)]);
+
+    // Double-ended iteration matches slot anchors rather than stopping on duplicate child IDs.
+    let mut both = root_ref.filtered_children(common_filter);
+    assert_eq!(both.next().map(|n| n.id()), Some(NodeId(3)));
+    assert_eq!(both.next_back().map(|n| n.id()), Some(NodeId(4)));
+    assert_eq!(both.next().map(|n| n.id()), Some(NodeId(2)));
+    assert_eq!(both.next_back().map(|n| n.id()), None);
+    assert_eq!(both.next().map(|n| n.id()), None);
+
+    let n3 = tree.node_by_id(NodeId(3)).unwrap();
+    let n2 = tree.node_by_id(NodeId(2)).unwrap();
+    let following: Vec<NodeId> = n3.following_filtered_siblings(common_filter).map(|n| n.id()).collect();
+    let preceding: Vec<NodeId> = n2.preceding_filtered_siblings(common_filter).map(|n| n.id()).collect();
+    assert_eq!(following, vec![NodeId(2), NodeId(4)]);
+    assert_eq!(preceding, vec![NodeId(3)]);
+
+    // Out-of-bounds or mismatched parent slot indices stop instead of slicing out of bounds.
+    let stale_oob = NodeRef::new(super::TreeView::Live(&tree), NodeId(3), n3.data(), Some((NodeId(1), 99)));
+    assert!(stale_oob.following_filtered_siblings(common_filter).next().is_none());
+    assert!(stale_oob.preceding_filtered_siblings(common_filter).next().is_none());
+    let stale_slot = NodeRef::new(super::TreeView::Live(&tree), NodeId(3), n3.data(), Some((NodeId(1), 1)));
+    assert!(stale_slot.following_filtered_siblings(common_filter).next().is_none());
+
+    // Hit testing ignores non-finite input points, singular transforms, cycles, and dangling IDs.
+    assert_eq!(root_ref.node_at_point(Point::new(20.0, 20.0), &common_filter).map(|n| n.id()), Some(NodeId(3)));
+    assert_eq!(root_ref.node_at_point(Point::new(120.0, 20.0), &common_filter).map(|n| n.id()), Some(NodeId(2)));
+    assert_eq!(root_ref.node_at_point(Point::new(190.0, 190.0), &common_filter).map(|n| n.id()), Some(NodeId(0)));
+    assert!(root_ref.node_at_point(Point::new(f64::NAN, 10.0), &common_filter).is_none());
+    assert!(root_ref.node_at_point(Point::new(10.0, f64::INFINITY), &common_filter).is_none());
+
+    // Iterative live-region inheritance resolves ancestor state without recursion.
+    assert_eq!(n3.live(), Live::Polite);
+    let plain = A11yTree::new(full_update(NodeId(0), NodeId(0), vec![(NodeId(0), Node::new(Role::Window))]), true);
+    assert_eq!(plain.root().live(), Live::Off);
+}
+
+#[test]
+fn rect_and_bounding_box_guard_inverted_nan_and_overflowing_extents() {
+    assert!(Point::new(1.0, -2.0).is_finite());
+    assert!(!Point::new(f64::NAN, 0.0).is_finite());
+    assert!(!Point::new(0.0, f64::INFINITY).is_finite());
+    assert!(!Point::new(f64::NEG_INFINITY, 0.0).is_finite());
+
+    let valid = Rect::new(0.0, 0.0, 10.0, 20.0);
+    let nan = Rect::new(f64::NAN, 0.0, 10.0, 20.0);
+    let inf = Rect::new(0.0, 0.0, f64::INFINITY, 20.0);
+    let wide = Rect::new(-f64::MAX, 0.0, f64::MAX, 20.0);
+    let tall = Rect::new(0.0, -f64::MAX, 10.0, f64::MAX);
+    let inverted = Rect::new(10.0, 10.0, 5.0, 5.0);
+
+    assert!(!valid.is_nan() && valid.is_finite() && !valid.is_empty());
+    assert!(nan.is_nan() && !nan.is_finite() && nan.is_empty());
+    assert!(!inf.is_nan() && !inf.is_finite() && inf.is_empty());
+    assert!(!wide.is_nan() && !wide.is_finite() && wide.is_empty());
+    assert!(!tall.is_nan() && !tall.is_finite() && tall.is_empty());
+    assert!(!inverted.is_nan() && inverted.is_finite() && inverted.is_empty());
+    assert!(Rect::new(10.0, 0.0, 5.0, 10.0).is_empty());
+    assert!(Rect::new(0.0, 0.0, 0.0, 10.0).is_empty());
+
+    assert_eq!(nan.intersect(valid), Rect::ZERO);
+    assert_eq!(valid.intersect(nan), Rect::ZERO);
+    assert_eq!(valid.intersect(Rect::new(5.0, 5.0, 20.0, 25.0)), Rect::new(5.0, 5.0, 10.0, 20.0));
+
+    assert!(Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]).transform_rect_bbox(valid).is_nan());
+    assert!(Affine::IDENTITY.transform_rect_bbox(nan).is_nan());
+    assert!(Affine::scale(0.0).transform_rect_bbox(inf).is_nan());
+
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    root.set_children([NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+    let mut n_wide = Node::new(Role::Button);
+    n_wide.set_bounds(wide);
+    let mut n_nan = Node::new(Role::Button);
+    n_nan.set_bounds(nan);
+    let mut n_scaled = Node::new(Role::Button);
+    n_scaled.set_bounds(Rect::new(0.0, 0.0, f64::MAX, 10.0));
+    n_scaled.set_transform(Affine::scale(2.0));
+    let mut n_ok = Node::new(Role::Button);
+    n_ok.set_bounds(Rect::new(1.0, 2.0, 11.0, 22.0));
+    n_ok.set_transform(Affine::translate((5.0, 10.0)));
+
+    let tree = A11yTree::new(
+        full_update(
+            NodeId(0),
+            NodeId(0),
+            vec![
+                (NodeId(0), root),
+                (NodeId(1), n_wide),
+                (NodeId(2), n_nan),
+                (NodeId(3), n_scaled),
+                (NodeId(4), n_ok),
+            ],
+        ),
+        true,
+    );
+    let root_ref = tree.root();
+    for id in [NodeId(1), NodeId(2), NodeId(3)] {
+        let node = tree.node_by_id(id).unwrap();
+        assert!(node.bounding_box().is_none(), "expected None bbox for {id:?}");
+        assert!(node.bounding_box_in_coordinate_space(&root_ref).is_none(), "expected None relative bbox for {id:?}");
+    }
+    let ok = tree.node_by_id(NodeId(4)).unwrap();
+    assert_eq!(ok.bounding_box(), Some(Rect::new(6.0, 12.0, 16.0, 32.0)));
+    assert_eq!(ok.bounding_box_in_coordinate_space(&root_ref), Some(Rect::new(6.0, 12.0, 16.0, 32.0)));
+}
