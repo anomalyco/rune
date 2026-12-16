@@ -93,6 +93,12 @@ pub struct LayoutStore {
     pub(super) dense_live: usize,
     pub(super) sparse_by_key: KeyMap<u32>,
     pub(super) free: Vec<u32>,
+    /// Prefix of `free` already empty at the last `drain_mutated_slots`; entries at or past this
+    /// index were freed in the current uncommitted cycle (e.g. an aborted multi-pass retry).
+    pub(super) committed_free_len: usize,
+    /// Lowest slot index freed since the last `drain_mutated_slots` and subsequently dropped from
+    /// `free` by truncation or compaction before draining, so re-pushing it stays flagged mutated.
+    pub(super) reclaim_floor: Option<u32>,
     pub(super) prev_children: Vec<u32>,
     pub(crate) curr_children: Vec<u32>,
     pub(super) child_scratch: Vec<u32>,
@@ -145,6 +151,8 @@ impl LayoutStore {
             dense_live: 0,
             sparse_by_key: KeyMap::default(),
             free: Vec::new(),
+            committed_free_len: 0,
+            reclaim_floor: None,
             prev_children: Vec::with_capacity(capacity),
             curr_children: Vec::with_capacity(capacity),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),

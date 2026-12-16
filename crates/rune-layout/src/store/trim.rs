@@ -36,6 +36,8 @@ impl LayoutStore {
                 m.len_and_flags &= !MUTATED_BIT;
             }
         }
+        self.committed_free_len = self.free.len();
+        self.reclaim_floor = None;
     }
 
     #[inline]
@@ -63,6 +65,8 @@ impl LayoutStore {
         root: Option<&mut SlotId>,
         mut remap: impl FnMut(u32, SlotId),
     ) {
+        let had_uncommitted_free =
+            self.free.len() > self.committed_free_len || self.reclaim_floor.is_some();
         let old_len = self.meta.len();
         let mut remap_table = vec![UNMOUNTED; old_len];
         let mut new_meta = Vec::with_capacity(cap);
@@ -92,7 +96,12 @@ impl LayoutStore {
             }
             let me = store.node_idx[oi];
             remap(me, SlotId(new_s));
-            new_meta.push(store.meta[oi]);
+            let mut meta = store.meta[oi];
+            if had_uncommitted_free && !meta.has_mutated() {
+                meta.len_and_flags |= MUTATED_BIT;
+                store.mutated_slots.push(old_s);
+            }
+            new_meta.push(meta);
             new_styles.push(core::mem::take(&mut store.styles[oi]));
             new_caches.push(cache);
             new_boxes.push(store.boxes[oi]);
@@ -173,6 +182,10 @@ impl LayoutStore {
             self.boxes_clean_since_apply = false;
         }
         self.box_written_slots.clear();
+        if had_uncommitted_free {
+            self.reclaim_floor = Some(0);
+        }
+        self.committed_free_len = 0;
         self.free = Vec::new();
     }
 
@@ -294,6 +307,10 @@ impl LayoutStore {
         }
         let live = self.live_count();
         if live == 0 {
+            if self.free.len() > self.committed_free_len {
+                self.reclaim_floor = Some(0);
+            }
+            self.committed_free_len = 0;
             self.meta.clear();
             self.styles.clear();
             self.caches.clear();
@@ -347,7 +364,27 @@ impl LayoutStore {
             self.born_commit.truncate(n);
             self.node_idx.truncate(n);
             self.slot_keys.truncate(n);
-            self.free.retain(|&s| (s as usize) < n);
+            let committed_len = self.committed_free_len.min(self.free.len());
+            let mut kept_committed = 0usize;
+            let mut idx = 0usize;
+            let mut dropped_floor = self.reclaim_floor;
+            self.free.retain(|&s| {
+                let is_committed = idx < committed_len;
+                idx += 1;
+                if (s as usize) < n {
+                    if is_committed {
+                        kept_committed += 1;
+                    }
+                    true
+                } else {
+                    if !is_committed {
+                        dropped_floor = Some(dropped_floor.map_or(s, |f| f.min(s)));
+                    }
+                    false
+                }
+            });
+            self.committed_free_len = kept_committed;
+            self.reclaim_floor = dropped_floor;
             self.mutated_slots.retain(|&s| (s as usize) < n);
         }
         let cap = self.meta.len().saturating_mul(2).max(64);
