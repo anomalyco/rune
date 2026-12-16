@@ -373,7 +373,7 @@ impl ChunkCache {
             self.order.shrink_to_fit();
         } else {
             let map_cap = self.map.len().saturating_mul(2).max(8);
-            if self.map.capacity() > map_cap {
+            if self.map.capacity() > crate::budget::hash_usable_cap(map_cap) {
                 self.map.shrink_to(map_cap);
             }
             let order_cap = self.order.len().saturating_mul(2).max(8);

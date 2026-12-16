@@ -10,6 +10,7 @@ use rune::{
     edit_access_opt, text_input,
 };
 
+use super::marks::clamp_char_range;
 use super::rows::{MAX_SHAPED_LINE_BYTES, truncate_shaped_line};
 use super::spans::{LineSurface, layer, raw_byte_from_tabbed, tabbed};
 use super::{CODE_PAD, Cell, DiffHandlers, DiffView, View};
@@ -103,8 +104,11 @@ impl View {
         let l = &self.look;
         let Some(edit) = st.edit_field_ref() else { return col() };
         let n = c.new.unwrap_or(0);
-        let syntax: Vec<(Range<usize>, Color)> =
-            st.highlights_for(f, Side::New, n, &edit.text).into_iter().map(|(r, p)| (r, l.syntax.paint(p))).collect();
+        let syntax: Vec<(Range<usize>, Color)> = st
+            .highlights_for(f, Side::New, n, &edit.text)
+            .into_iter()
+            .filter_map(|(r, p)| clamp_char_range(&edit.text, r).map(|r| (r, l.syntax.paint(p))))
+            .collect();
         let word = l.tints(c.kind).map(|t| t.word);
         // Word changes and paint highlights are byte ranges of the text the diff was built from.
         let same_text = c.text == edit.text;
@@ -129,7 +133,13 @@ impl View {
             .caret(line_ink, l.selection)
             .spans(spans);
         if same_text && !highlights.is_empty() {
-            field = field.text_highlights(highlights);
+            let highlights: Vec<TextHighlight> = highlights
+                .into_iter()
+                .filter_map(|h| clamp_char_range(&edit.text, h.range()).map(|r| h.with_range(r)))
+                .collect();
+            if !highlights.is_empty() {
+                field = field.text_highlights(highlights);
+            }
         }
         if split_unwrapped {
             field = field.live_offset(st.split_scroll_x());

@@ -135,3 +135,89 @@ fn set_visible_rows_empty_range_does_not_report_speculative_scroll_target() {
     assert_eq!(s.set_visible_rows(0..0), (None, false));
     assert_eq!(s.set_visible_rows(5..10), (Some(1), true));
 }
+
+#[test]
+fn row_from_handles_non_finite_offsets_and_zero_height_headers_without_runaway() {
+    // Empty diff always returns None, including for infinite offsets.
+    let empty = DiffState::new(Vec::new());
+    for y in [0.0, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+        assert_eq!(empty.row_from(0, y), None);
+    }
+
+    let mut s = make_diff(&[2, 2]);
+    // Rows: 0=df0, 1=f0.n1, 2=f0.n2, 3=df1, 4=f1.n1, 5=f1.n2
+    let last = (s.rows.len() - 1) as u32;
+    assert_eq!(last, 5);
+
+    // Viewport width, line height, and text scale sanitize non-finite and non-positive values.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -12.0] {
+        s.set_viewport([0.0, 0.0, bad, 100.0]);
+        assert_eq!(s.view_width(), 0.0);
+        assert!(!s.view_width().is_sign_negative());
+        s.set_line_height(bad);
+        assert_eq!(s.line_h.get(), LINE_H);
+        s.set_text_scale(bad);
+        assert_eq!(s.text_scale.get(), 1.0);
+    }
+    s.set_viewport([0.0, 0.0, 320.0, 100.0]);
+    assert_eq!(s.view_width(), 320.0);
+    s.set_line_height(24.0);
+    assert_eq!(s.line_h.get(), 24.0);
+    s.set_text_scale(1.5);
+    assert_eq!(s.text_scale.get(), 1.5);
+
+    // Non-finite offsets return None / 0 / last without scanning.
+    assert_eq!(s.row_from(2, f32::NAN), None);
+    assert_eq!(s.row_from(2, f32::NEG_INFINITY), Some(0));
+    assert_eq!(s.row_from(2, f32::INFINITY), Some(last));
+    assert_eq!(s.row_from(u32::MAX, 0.0), Some(last));
+
+    // Zero-height file headers consume zero vertical distance and cross cleanly in both directions.
+    s.set_line_height(LINE_H);
+    s.set_text_scale(1.0);
+    s.set_header_height(Some(0.0));
+    assert_eq!(s.row_from(0, 0.0), Some(1));
+    assert_eq!(s.row_from(2, LINE_H), Some(4));
+    assert_eq!(s.row_from(4, -LINE_H), Some(2));
+    assert_eq!(s.row_from(0, f32::NAN), None);
+    assert_eq!(s.row_from(0, f32::INFINITY), Some(last));
+
+    // Overflowing header estimate (HEADER_H * 1e38 -> inf) and non-positive line height stop cleanly.
+    s.set_header_height(None);
+    s.set_text_scale(1e38);
+    assert_eq!(s.row_from(0, 10.0), Some(0));
+    assert_eq!(s.row_from(1, -10.0), Some(1));
+    s.set_text_scale(1.0);
+    s.line_h.set(0.0);
+    assert_eq!(s.row_from(1, 0.0), Some(1));
+    assert_eq!(s.row_from(1, 100.0), Some(1));
+    assert_eq!(s.row_from(2, -100.0), Some(2));
+
+    // Out-of-bounds row_selected returns false without panicking even with an active selection.
+    s.set_selection(Some(LineRange::line(0, LineRef::new(Side::New, 1))));
+    assert!(s.row_selected(1, Some(Side::New)));
+    assert!(!s.row_selected(s.rows.len(), None));
+    assert!(!s.row_selected(usize::MAX, Some(Side::New)));
+
+    // `ChunkCache::retain` shrinks a sparse table once and stays stable across repeated calls on 3 entries.
+    let hl = Highlighter::new(|_, _| Vec::new());
+    let mut cache = ChunkCache::default();
+    for i in 0..32u32 {
+        cache.insert((0, Side::New, i), Rc::new(chunks::Chunk::build(Box::from([0u32, 0]), None, "", &hl)));
+    }
+    let (map_cap_before, _) = cache.capacities();
+    assert!(map_cap_before >= 32);
+    cache.retain(|k| k.2 < 3);
+    assert_eq!(cache.len(), 3);
+    let (map_cap_after, order_cap_after) = cache.capacities();
+    assert!(map_cap_after < map_cap_before, "expected map capacity to shrink: {map_cap_after} < {map_cap_before}");
+    assert!(map_cap_after <= crate::budget::hash_usable_cap(8));
+    for _ in 0..3 {
+        cache.retain(|k| k.2 < 3);
+        assert_eq!(cache.capacities(), (map_cap_after, order_cap_after));
+        assert_eq!(cache.len(), 3);
+    }
+    assert!(cache.contains(&(0, Side::New, 0)));
+    assert!(cache.contains(&(0, Side::New, 2)));
+    assert!(!cache.contains(&(0, Side::New, 3)));
+}

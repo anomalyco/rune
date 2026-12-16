@@ -47,7 +47,8 @@ impl DiffState {
     pub(crate) fn row_selected(&self, r: usize, side: Option<Side>) -> bool {
         let Some(sel) = self.selection() else { return false };
         let Some((a, b)) = self.selected_rows(&sel) else { return false };
-        if self.rows[r].file() != sel.file || !(a as usize..=b as usize).contains(&r) {
+        let Some(&row) = self.rows.get(r) else { return false };
+        if !(a as usize..=b as usize).contains(&r) || row.file() != sel.file {
             return false;
         }
         side.is_none_or(|s| s == sel.start.side || s == sel.end.side)

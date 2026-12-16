@@ -333,3 +333,117 @@ fn raw_byte_from_tabbed_inverts_tabs_utf8_and_wrap_breaks() {
     assert_eq!(raw_byte_from_tabbed(raw, 11, true), 5);
     assert_eq!(raw_byte_from_tabbed(raw, shown_wrap.len(), true), raw.len());
 }
+
+#[test]
+#[allow(clippy::reversed_empty_ranges)]
+fn layer_clamps_overlong_and_overlapping_runs_and_edit_code_snaps_utf8_marks() {
+    use std::rc::Rc;
+
+    use rune::{Cx, El, Env, Runtime, col};
+
+    use crate::diff::{
+        DiffHighlightProvider, DiffOptions, DiffState, DiffView, FileDiff, LineRef, ProvidedHighlights, Side,
+    };
+    use crate::syntax::Paint;
+
+    let red = hex("#f87171").unwrap();
+    let blue = hex("#60a5fa").unwrap();
+    let word_bg = hex("#1f2937").unwrap();
+    let surface = LineSurface {
+        line_fill: Color::BLACK,
+        base_ink: Color::WHITE,
+        word_fill: Some(word_bg),
+        contrast_floor: 4.5,
+    };
+    let red_out = legible(red, Color::BLACK, 4.5);
+    let blue_out = legible(blue, Color::BLACK, 4.5);
+    let unpack = |spans: Vec<Span>| -> Vec<(u32, u32, Option<Color>, Option<Color>)> {
+        spans.into_iter().map(|s| (s.start, s.end, s.color, s.bg)).collect()
+    };
+
+    // Overlong syntax and word runs clamp to `len`; empty, inverted, and OOB ranges drop cleanly.
+    let (_, spans) = layer(5, &[(2..100, red)], &[], surface);
+    assert_eq!(unpack(spans), vec![(2, 5, Some(red_out), None)]);
+    let (_, spans) = layer(5, &[(1..1, red), (4..1, blue), (5..9, red)], &[2..2, 4..2, 9..12], surface);
+    assert!(spans.is_empty());
+    let (_, spans) = layer(5, &[], &[3..99], surface);
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start, spans[0].end, spans[0].bg), (3, 5, Some(word_bg)));
+    let (_, spans) = layer(0, &[(0..4, red)], &[0..4], surface);
+    assert!(spans.is_empty());
+
+    // Overlapping syntax runs use last-writer-wins; unsorted syntax and overlapping words resolve cleanly.
+    let (_, spans) = layer(6, &[(0..6, red), (2..4, blue)], &[], surface);
+    assert_eq!(unpack(spans), vec![(0, 2, Some(red_out), None), (2, 4, Some(blue_out), None), (4, 6, Some(red_out), None)]);
+    let (_, spans) = layer(6, &[(4..6, blue), (0..3, red)], &[], surface);
+    assert_eq!(unpack(spans), vec![(0, 3, Some(red_out), None), (4, 6, Some(blue_out), None)]);
+    let (_, spans) = layer(6, &[], &[3..6, 0..4, 10..20], surface);
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start, spans[0].end, spans[0].bg), (0, 6, Some(word_bg)));
+
+    // Multi-byte UTF-8 range snapping check for 2-byte and 4-byte characters.
+    assert_eq!(clamp_char_range("aé🚀z", 2..5), Some(1..7));
+
+    // Inline `edit_code` and read-only `code` clamp/snap unsorted mid-UTF-8 provider runs and highlights.
+    struct RawProvider {
+        runs: Vec<(Range<usize>, Paint)>,
+    }
+    impl DiffHighlightProvider for RawProvider {
+        fn line_version(&self, _file: usize, _at: LineRef) -> u64 {
+            1
+        }
+        fn line_highlights(&self, _file: usize, _at: LineRef, _text: &str) -> ProvidedHighlights {
+            ProvidedHighlights { runs: self.runs.clone(), pending: false }
+        }
+    }
+    struct App {
+        diff: DiffState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mark_bg = Color { r: 0.9, g: 0.8, b: 0.2, a: 0.5 };
+        let exact_bg = Color { r: 0.2, g: 0.8, b: 0.9, a: 0.5 };
+        col().w_full().h_full().child(
+            DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+                .text_highlights(move |_, _, at| {
+                    if at == LineRef::new(Side::New, 1) {
+                        vec![
+                            TextHighlight::new(2..4, mark_bg).key("edit-utf8-hit"),
+                            TextHighlight::new(1..4, exact_bg).key("edit-exact-hit"),
+                            TextHighlight::new(99..120, mark_bg).key("edit-oob-hit"),
+                            TextHighlight::new(4..1, mark_bg).key("edit-inv-hit"),
+                            TextHighlight::new(2..2, mark_bg).key("edit-empty-hit"),
+                        ]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .build(s, &k),
+        )
+    }
+
+    // "aé_z": 'a' (0..1), 'é' (1..3), '_' (3..4), 'z' (4..5).
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "aé_x\n", "aé_z\n")]);
+    diff.set_highlight_provider(Rc::new(RawProvider {
+        runs: vec![
+            (2..4, Paint::Color(red)),
+            (1..3, Paint::Color(blue)),
+            (4..1, Paint::Color(red)),
+            (3..99, Paint::Color(blue)),
+        ],
+    }));
+    assert!(diff.start_edit(0, 1, DiffOptions::new()));
+
+    let mut rt = Runtime::new(App { diff }, view, (600.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.elements().iter().any(|e| e.path.ends_with("/df0.edit/code/field") && !e.exiting));
+    let snapped = rt.find("edit-utf8-hit").expect("snapped edit highlight");
+    let exact = rt.find("edit-exact-hit").expect("exact edit highlight");
+    assert!((snapped.0 - exact.0).abs() < 1e-3 && (snapped.1 - exact.1).abs() < 1e-3);
+    assert!(rt.find("edit-oob-hit").is_none());
+    assert!(rt.find("edit-inv-hit").is_none());
+    assert!(rt.find("edit-empty-hit").is_none());
+}

@@ -2,7 +2,7 @@
 
 use rune::{Color, Cursor, TextHighlight, icon, rich, text};
 
-use super::marks::RowHighlights;
+use super::marks::{RowHighlights, clamp_char_range};
 use super::spans::{LineSurface, layer, tabbed};
 use super::*;
 use crate::tokens::legible::opaque_over;
@@ -251,13 +251,7 @@ impl View {
         let syntax: Vec<(Range<usize>, Color)> = st
             .highlights_for(f, src, n, c.text)
             .into_iter()
-            .filter_map(|(r, p)| {
-                if r.start >= display_raw.len() {
-                    return None;
-                }
-                let end = r.end.min(display_raw.len());
-                (r.start < end).then(|| (r.start..end, l.syntax.paint(p)))
-            })
+            .filter_map(|(r, p)| clamp_char_range(display_raw, r).map(|r| (r, l.syntax.paint(p))))
             .collect();
         let word = l.tints(c.kind).map(|t| t.word);
         let surface = LineSurface {
