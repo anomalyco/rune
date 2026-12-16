@@ -21,6 +21,7 @@ members = [
     "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-transfer",
+    "crates/rune-unicode",
     "crates/rune-update",
     "crates/rune-ref",
     "crates/rune-justify",
@@ -180,6 +181,7 @@ rune-svg = { path = "crates/rune-svg", default-features = false }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false }
 rune-transfer = { path = "crates/rune-transfer", default-features = false }
+rune-unicode = { path = "crates/rune-unicode" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-window = { path = "crates/rune-window", default-features = false }
 rune-theme-opencode = { path = "themes/opencode" }
