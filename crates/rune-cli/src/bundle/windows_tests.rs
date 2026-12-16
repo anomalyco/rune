@@ -145,9 +145,20 @@ fn write_mock_signer(dir: &Path, log_path: &Path) -> String {
         "set \"LOG=%~1\"\r\n",
         "set \"TARGET=%~2\"\r\n",
         ">>\"%LOG%\" echo %TARGET%^|%RUNE_SIGN_TARGET%\r\n",
-        "if /I not \"%TARGET:~-10%\"==\"-setup.exe\" (\r\n",
-        "  <nul set /p \"=SIGNED-INNER-STAGE1\">>\"%TARGET%\"\r\n",
-        ")\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "if /I \"%TARGET:~-10%\"==\"-setup.exe\" exit /b 0\r\n",
+        "set \"BEFORE=\"\r\n",
+        "for %%I in (\"%TARGET%\") do set \"BEFORE=%%~zI\"\r\n",
+        "if not defined BEFORE exit /b 1\r\n",
+        "<nul set /p \"=SIGNED-INNER-STAGE1\">>\"%TARGET%\"\r\n",
+        "set \"AFTER=\"\r\n",
+        "for %%I in (\"%TARGET%\") do set \"AFTER=%%~zI\"\r\n",
+        "if not defined AFTER exit /b 1\r\n",
+        "set /a \"DELTA=AFTER-BEFORE\"\r\n",
+        // `set /p` reading from `nul` leaves `ERRORLEVEL=1` at EOF even after writing its prompt,
+        // so verify the exact 19-byte append instead of masking write failures unconditionally.
+        "if not \"%DELTA%\"==\"19\" exit /b 1\r\n",
+        "exit /b 0\r\n",
     );
     fs::write(&script, body).expect("write windows mock signer");
     format!("\"{}\" \"{}\" {{file}}", script.display(), log_path.display())
