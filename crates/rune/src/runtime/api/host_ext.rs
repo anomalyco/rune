@@ -164,6 +164,18 @@ impl RuntimeCore {
             }
         }
     }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn window_pixels_for_test(&self) -> Option<(i32, i32)> {
+        self.host.window_pixels
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn wake_deadlines_for_test(&self) -> &[f64] {
+        self.frame.wake_deadlines()
+    }
 }
 
 impl<S: 'static> Runtime<S> {
