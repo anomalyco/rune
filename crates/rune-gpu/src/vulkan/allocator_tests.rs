@@ -86,9 +86,9 @@ fn tlsf_allocate_and_align_up_reject_overflowing_alignments() {
 #[test]
 fn tlsf_free_ignores_oob_and_duplicate_handles_without_cycle_or_empty_underflow() {
     let mut pool = TlsfPool::new(4096);
-    pool.free(TlsfAlloc { block_index: 99, offset: 0, size: 256 });
-    pool.free(TlsfAlloc { block_index: u32::MAX, offset: 0, size: 256 });
-    pool.free(TlsfAlloc { block_index: 0, offset: 0, size: 4096 });
+    pool.free(TlsfAlloc { block_index: 99, generation: 1, offset: 0, size: 256 });
+    pool.free(TlsfAlloc { block_index: u32::MAX, generation: 1, offset: 0, size: 256 });
+    pool.free(TlsfAlloc { block_index: 0, generation: 0, offset: 0, size: 4096 });
     assert!(pool.is_empty());
     assert_eq!(pool.used_bytes(), 0);
 
@@ -98,8 +98,8 @@ fn tlsf_free_ignores_oob_and_duplicate_handles_without_cycle_or_empty_underflow(
     assert_eq!(pool.used_bytes(), 768);
     assert!(!pool.is_empty());
 
-    pool.free(TlsfAlloc { block_index: 99, offset: 0, size: 256 });
-    pool.free(TlsfAlloc { block_index: u32::MAX, offset: 0, size: 256 });
+    pool.free(TlsfAlloc { block_index: 99, generation: 1, offset: 0, size: 256 });
+    pool.free(TlsfAlloc { block_index: u32::MAX, generation: 1, offset: 0, size: 256 });
     assert_eq!(pool.used_bytes(), 768);
 
     pool.free(a);
@@ -126,6 +126,64 @@ fn tlsf_free_ignores_oob_and_duplicate_handles_without_cycle_or_empty_underflow(
 
     let full = pool.allocate(4096, 256).expect("full pool reclaimed");
     assert_eq!((full.offset, full.size), (0, 4096));
+}
+
+#[test]
+fn tlsf_free_ignores_stale_reused_slot_and_mismatched_handles() {
+    let mut pool = TlsfPool::new(4096);
+    let a = pool.allocate(256, 256).expect("alloc a");
+    assert_eq!((a.block_index, a.offset, a.size), (0, 0, 256));
+    assert_ne!(a.generation, 0);
+    pool.free(a);
+
+    let b = pool.allocate(256, 256).expect("alloc b reusing a's slot");
+    assert_eq!((b.block_index, b.offset, b.size), (a.block_index, a.offset, a.size));
+    assert_ne!(b.generation, a.generation);
+
+    // Freeing stale handle `a` must leave the reused slot's live allocation `b` intact.
+    pool.free(a);
+    assert!(!pool.is_empty());
+    assert_eq!(pool.used_bytes(), b.size);
+
+    // Mismatched generation, offset, or size on a live slot are also ignored.
+    pool.free(TlsfAlloc { generation: 0, ..b });
+    pool.free(TlsfAlloc { offset: b.offset + 256, ..b });
+    pool.free(TlsfAlloc { size: b.size + 256, ..b });
+    assert!(!pool.is_empty());
+    assert_eq!(pool.used_bytes(), b.size);
+
+    let next = pool.allocate(256, 256).expect("alloc next does not overlap b");
+    assert!(next.offset >= b.offset + b.size);
+    assert_eq!(pool.used_bytes(), b.size + next.size);
+
+    // Freeing `next` then `b` coalesces `next` into `b` and retires `next.block_index` for reuse.
+    let guard = pool.allocate(256, 256).expect("alloc guard");
+    pool.free(next);
+    pool.free(b);
+    let d = pool.allocate(256, 256).expect("alloc d");
+    let e = pool.allocate(256, 256).expect("alloc e reusing retired slot");
+    assert_eq!(e.block_index, next.block_index);
+    assert_ne!(e.generation, next.generation);
+    pool.free(next);
+    assert_eq!(pool.used_bytes(), guard.size + d.size + e.size);
+
+    pool.free(d);
+    pool.free(e);
+    pool.free(guard);
+    assert!(pool.is_empty());
+    assert_eq!(pool.used_bytes(), 0);
+
+    // Generation wraparound skips 0 so live allocations never match zero-generation handles.
+    pool.next_generation = u64::MAX;
+    let max_gen = pool.allocate(256, 256).expect("alloc at u64::MAX generation");
+    let wrapped = pool.allocate(256, 256).expect("alloc after wrap skips zero");
+    assert_eq!(max_gen.generation, u64::MAX);
+    assert_eq!(wrapped.generation, 1);
+    pool.free(TlsfAlloc { generation: 0, ..wrapped });
+    assert_eq!(pool.used_bytes(), max_gen.size + wrapped.size);
+    pool.free(max_gen);
+    pool.free(wrapped);
+    assert!(pool.is_empty());
 }
 
 #[test]

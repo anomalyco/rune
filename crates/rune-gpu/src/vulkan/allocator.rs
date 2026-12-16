@@ -99,6 +99,7 @@ pub struct TlsfPool {
     capacity: u64,
     used_bytes: u64,
     live_count: u32,
+    next_generation: u64,
     fl_bitmap: u32,
     sl_bitmaps: [u16; TLSF_FL_COUNT],
     heads: [[Option<u32>; TLSF_SL_COUNT]; TLSF_FL_COUNT],
@@ -110,6 +111,7 @@ pub struct TlsfPool {
 struct TlsfBlock {
     offset: u64,
     size: u64,
+    generation: u64,
     free: bool,
     prev_phys: Option<u32>,
     next_phys: Option<u32>,
@@ -120,6 +122,7 @@ struct TlsfBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TlsfAlloc {
     pub block_index: u32,
+    pub(crate) generation: u64,
     pub offset: u64,
     pub size: u64,
 }
@@ -131,6 +134,7 @@ impl TlsfPool {
             capacity,
             used_bytes: 0,
             live_count: 0,
+            next_generation: 1,
             fl_bitmap: 0,
             sl_bitmaps: [0; TLSF_FL_COUNT],
             heads: [[None; TLSF_SL_COUNT]; TLSF_FL_COUNT],
@@ -141,6 +145,7 @@ impl TlsfPool {
             let idx = pool.alloc_slot(TlsfBlock {
                 offset: 0,
                 size: capacity,
+                generation: 0,
                 free: true,
                 prev_phys: None,
                 next_phys: None,
@@ -178,6 +183,7 @@ impl TlsfPool {
             let body_idx = self.alloc_slot(TlsfBlock {
                 offset: aligned_offset,
                 size: orig_size - prefix,
+                generation: 0,
                 free: false,
                 prev_phys: Some(block_idx),
                 next_phys,
@@ -205,6 +211,7 @@ impl TlsfPool {
             let rem_idx = self.alloc_slot(TlsfBlock {
                 offset: body_offset + req_size,
                 size: remainder,
+                generation: 0,
                 free: true,
                 prev_phys: Some(target_idx),
                 next_phys,
@@ -220,18 +227,24 @@ impl TlsfPool {
         }
 
         let final_size = self.blocks[target_idx as usize].size;
+        let generation = self.next_generation;
+        self.next_generation = generation.wrapping_add(1).max(1);
+        self.blocks[target_idx as usize].generation = generation;
         self.used_bytes += final_size;
         self.live_count += 1;
-        Some(TlsfAlloc { block_index: target_idx, offset: body_offset, size: final_size })
+        Some(TlsfAlloc { block_index: target_idx, generation, offset: body_offset, size: final_size })
     }
 
-    /// Frees a previously allocated block, ignoring out-of-bounds or already-free handles.
+    /// Frees a previously allocated block, ignoring out-of-bounds, stale, or mismatched handles.
     pub fn free(&mut self, alloc: TlsfAlloc) {
         let mut idx = alloc.block_index;
-        let Some(size) = self.blocks.get(idx as usize).and_then(|b| (!b.free).then_some(b.size)) else {
+        let Some(b) = self.blocks.get_mut(idx as usize) else { return; };
+        if b.free || b.generation != alloc.generation || b.offset != alloc.offset || b.size != alloc.size {
             return;
-        };
-        self.blocks[idx as usize].free = true;
+        }
+        let size = b.size;
+        b.free = true;
+        b.generation = 0;
         self.used_bytes = self.used_bytes.saturating_sub(size);
         self.live_count = self.live_count.saturating_sub(1);
 
