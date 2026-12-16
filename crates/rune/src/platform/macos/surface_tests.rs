@@ -366,7 +366,20 @@ fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables
 
     let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = rune_gpu::Backends::METAL;
-    check_instance(rune_gpu::Instance::new(desc), false, "wgpu-metal");
+    let wgpu_instance = rune_gpu::Instance::new(desc);
+    let is_native = {
+        #[cfg(feature = "metal-backend")]
+        {
+            crate::gpu::metal::owns_instance(&wgpu_instance)
+        }
+        #[cfg(not(feature = "metal-backend"))]
+        {
+            false
+        }
+    };
+    if !is_native {
+        check_instance(wgpu_instance, false, "wgpu-metal");
+    }
 }
 /// Driving a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or `NSView`)
 /// and `Renderer` through 24 live-resize (`presentsWithTransaction`) size changes followed by

@@ -124,7 +124,7 @@ fn unregistered_hook_reports_errors_without_panicking() {
 
     const CUSTOM_WGSL: &str = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }";
 
-    let instance = super::instance();
+    let instance = super::custom_test::instance();
     let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         return;
     };
@@ -206,7 +206,7 @@ fn builtin_shader_resolves_from_metallib_with_no_wgsl_compiler_hook() {
         return;
     }
 
-    let instance = super::instance();
+    let instance = super::custom_test::instance();
     let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
         return;
     };

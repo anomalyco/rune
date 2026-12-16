@@ -1,7 +1,6 @@
 use objc2_metal::{MTLCounterSamplingPoint, MTLCounterSet, MTLDevice};
 
-use super::bench::{clear, gpu};
-use super::instance;
+use super::custom_test::{clear, gpu, instance};
 
 #[cfg(feature = "wgpu-metal-fallback")]
 fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
