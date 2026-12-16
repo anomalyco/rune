@@ -10,14 +10,7 @@ use crate::json::{
 };
 use crate::types::{NodeId, PatchError};
 
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
-struct JsMountOptions {
-    width: Option<f32>,
-    height: Option<f32>,
-    transparent: bool,
-    fit_content_height: bool,
-}
+use crate::json::parse_mount_options;
 
 /// JavaScript-facing handle for one embedded Rune `<canvas>` island.
 #[wasm_bindgen]
@@ -42,7 +35,7 @@ impl JsEmbedHost {
         if let Some(raw) = options_json
             && !raw.trim().is_empty()
         {
-            let parsed: JsMountOptions = serde_json::from_str(&raw)
+            let parsed = parse_mount_options(&raw)
                 .map_err(|e| js_err(format_args!("invalid mount options JSON: {e}")))?;
             if let (Some(w), Some(h)) = (parsed.width, parsed.height) {
                 opts = opts.size(w, h);

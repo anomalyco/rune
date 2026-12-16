@@ -8,10 +8,5 @@ description = "Opt-in #[rune::split] proc-macro for lazy WebAssembly code-splitt
 [lib]
 proc-macro = true
 
-[dependencies]
-proc-macro2 = "1"
-quote = "1"
-syn = { version = "2", features = ["full"] }
-
 [lints]
 workspace = true

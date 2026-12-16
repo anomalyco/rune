@@ -13,14 +13,14 @@ gpu = ["dep:rune", "dep:rune-fx", "dep:rune-gpu"]
 libm = { version = "=0.2.16", default-features = false, features = ["force-soft-floats"] }
 rune-core = { workspace = true }
 rune-paint = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 rune = { workspace = true, default-features = true, optional = true }
 rune-fx = { workspace = true, optional = true }
 rune-gpu = { workspace = true, optional = true }
 
 [dev-dependencies]
-proptest = "1"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gungraun = "=0.20.0"
