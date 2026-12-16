@@ -365,3 +365,19 @@ pub(crate) fn kill_sigterm(pid: libc::pid_t) {
     // SAFETY: `pid > 0` targets a single process ID (never `0` or a negative process group).
     let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
 }
+
+/// Attempts a non-blocking `flock(fd, op | LOCK_NB)` (`LOCK_EX` when `exclusive`, else `LOCK_SH`),
+/// retrying on `EINTR`. Returns `true` when the lock is acquired.
+#[cfg(feature = "in-app")]
+pub(crate) fn try_flock(fd: BorrowedFd<'_>, exclusive: bool) -> bool {
+    let op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    retry_eintr(|| {
+        // SAFETY: `fd` is a live borrowed descriptor and `op | LOCK_NB` is a valid `flock(2)` op.
+        check_int(unsafe { libc::flock(fd.as_raw_fd(), op | libc::LOCK_NB) })
+    })
+    .is_ok()
+}

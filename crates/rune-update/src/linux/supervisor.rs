@@ -252,6 +252,7 @@ pub fn run_with_argv(
     if a.unpacked && a.bin_name.is_empty() {
         a.bin_name = cfg.package_name.clone();
     }
+    let _helper_cleanup = super::env::claim_staged_helper_cleanup(&a, &cfg);
 
     // Ignore SIGPIPE so closed control/wait pipes return EPIPE cleanly instead of terminating.
     // SAFETY: setting `SIGPIPE` disposition to `SIG_IGN` is POSIX-defined and async-signal-safe.
