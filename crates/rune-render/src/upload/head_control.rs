@@ -31,7 +31,11 @@ impl PinnedBudgetAtlases {
         }
     }
 
+    #[inline]
     pub(crate) fn unpin_all(&self) {
+        if !rune_core::render_used::image_used() {
+            return;
+        }
         drain_pending_head_drops();
         let ids = {
             let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -60,7 +64,11 @@ pub struct PlainSubmitPinGuard(Vec<u64>);
 
 #[cfg(any(target_os = "macos", target_os = "android"))]
 impl Drop for PlainSubmitPinGuard {
+    #[inline]
     fn drop(&mut self) {
+        if !rune_core::render_used::image_used() {
+            return;
+        }
         for id in self.0.drain(..) {
             rune_image::unpin_atlas_after_submit(id);
         }
@@ -106,7 +114,9 @@ mod wasm_store {
 #[inline]
 pub fn drain_pending_head_drops() {
     #[cfg(target_arch = "wasm32")]
-    wasm_store::drain_current_thread();
+    if rune_core::render_used::image_used() {
+        wasm_store::drain_current_thread();
+    }
 }
 
 /// Explicitly closes and reclaims the current thread's `wasm32` [`ManagedHeadTexture`] owner
@@ -115,13 +125,18 @@ pub fn drain_pending_head_drops() {
 #[inline]
 pub fn clear_current_thread_head_textures() {
     #[cfg(target_arch = "wasm32")]
-    wasm_store::clear_current_thread();
+    if rune_core::render_used::image_used() {
+        wasm_store::clear_current_thread();
+    }
 }
 
 /// Handles `wasm32` device teardown: drains pending off-thread disposals while another live device
 /// remains on this thread, or explicitly clears the thread's owner table once the last device drops.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn on_wasm_device_teardown(has_other_live_device: bool) {
+    if !rune_core::render_used::image_used() {
+        return;
+    }
     if has_other_live_device {
         wasm_store::drain_current_thread();
     } else {

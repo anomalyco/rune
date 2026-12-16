@@ -259,8 +259,8 @@ pub use from_url::font_file;
 #[doc(hidden)]
 pub use gpu_upload::{
     BlockUploadInfo, GpuImageHandle, GpuImageUploader, GpuResidentSlot, GpuUploadPayload,
-    PublishedTail, STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, register_gpu_uploader,
-    unregister_gpu_uploader,
+    PublishedTail, STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, flush_pending_pre_device_tails,
+    register_gpu_uploader, register_gpu_uploader_no_flush, unregister_gpu_uploader,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]

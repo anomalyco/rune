@@ -33,7 +33,17 @@ impl ImageAtlas {
 
     /// Drains the page indices changed since the last GPU upload into `out` in O(dirty) time.
     #[doc(hidden)]
+    #[inline]
     pub fn take_dirty_pages(&mut self, out: &mut Vec<usize>) {
+        if !rune_core::render_used::image_used() {
+            out.clear();
+            return;
+        }
+        self.take_dirty_pages_impl(out);
+    }
+
+    #[inline(never)]
+    fn take_dirty_pages_impl(&mut self, out: &mut Vec<usize>) {
         out.clear();
         self.dirty_whole = false;
         for index in self.dirty_pages.drain(..) {

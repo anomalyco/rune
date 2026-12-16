@@ -44,7 +44,11 @@ impl Default for ImageAtlas {
             head_slots_by_source: HashMap::new(),
             tail_slots_by_source: HashMap::new(),
             shared_tail_pages: HashMap::new(),
-            residency_event_cursor: crate::residency::current_event_seq(),
+            residency_event_cursor: if rune_core::render_used::image_used() {
+                crate::residency::current_event_seq()
+            } else {
+                0
+            },
             unmanaged_slots: HashSet::new(),
             unmanaged_pages: HashSet::new(),
             budget_pages_dirty: false,

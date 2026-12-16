@@ -193,6 +193,7 @@ fn compiled_svg_cached(
         return Ok(hit);
     }
     let compiled = Arc::new(rune_svg::compile_svg(bytes, opts).map_err(map_err)?);
+    rune_core::render_used::mark_image();
     if let Ok(mut cache) = COMPILED_SVG_CACHE.lock() {
         cache.insert(key, Arc::clone(&compiled));
     }

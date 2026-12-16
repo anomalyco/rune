@@ -281,6 +281,7 @@ pub struct ImageCache {
 }
 impl ImageCache {
     pub fn new(waker: rune_core::Waker) -> Self {
+        rune_core::render_used::mark_image_upload();
         crate::decode::register_decode_hooks();
         Self {
             entries: Arc::new(Mutex::new(CacheEntries::new())),

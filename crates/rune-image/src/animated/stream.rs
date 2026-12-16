@@ -719,6 +719,8 @@ impl StreamMotion {
 
 impl Drop for StreamMotion {
     fn drop(&mut self) {
-        worker::release_if_running(self.id, u64::MAX);
+        if rune_core::render_used::image_used() {
+            worker::release_if_running(self.id, u64::MAX);
+        }
     }
 }

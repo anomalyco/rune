@@ -230,6 +230,7 @@ pub(crate) struct GpuOnlyImage {
 
 impl GpuOnlyImage {
     pub(crate) fn new(decoded: Arc<Decoded>, reload: ReloadSpec, state: Weak<State>) -> Arc<Self> {
+        rune_core::render_used::mark_image();
         crate::decode::register_decode_hooks();
         let meta = GpuOnlyMeta::from_decoded(&decoded);
         Arc::new(Self {

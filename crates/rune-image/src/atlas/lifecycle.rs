@@ -11,11 +11,8 @@ use crate::pixels::{FrameData, Pixels};
 use crate::slots::SlotExposure;
 
 impl ImageAtlas {
-    /// Forgets dropped images everywhere, unshown live slots within grace (standalone pages and
-    /// non-standalone pages before the `IMAGE_ATLAS_MAX_PAGES`-th active non-standalone page,
-    /// exempting live reloadable GPU-only shelf slots), untouched overflow pages, and oldest
-    /// unshown slots past slot, byte, non-standalone page, or standalone page bounds.
-    pub fn end_frame(&mut self) {
+    #[inline(never)]
+    pub(super) fn end_frame_impl(&mut self) {
         if self.gpu_budget_active() {
             self.ensure_budget_indices();
             self.end_frame_budgeted();
@@ -97,11 +94,8 @@ impl ImageAtlas {
         Self::notify_gpu_only_reloads(reloads);
     }
 
-    /// Returns the pointer addresses of every [`crate::GpuResidentSlot`] currently bound to an
-    /// active standalone or block page in this atlas, so `ImageUploadWorker` can retain shown
-    /// textures while evicting unshown off-thread textures at rest.
-    #[doc(hidden)]
-    pub fn active_gpu_slot_ptrs(&self) -> HashSet<usize> {
+    #[inline(never)]
+    pub(super) fn active_gpu_slot_ptrs_impl(&self) -> HashSet<usize> {
         let mut live = HashSet::new();
         for page in &self.pages {
             if !page.is_active() {
@@ -116,11 +110,8 @@ impl ImageAtlas {
         live
     }
 
-    /// Places `pixels` for off-screen overscan (`SlotExposure::OffscreenTouched` unless already
-    /// drawn on-screen in this frame), staying warm across active frames while allowing idle rest
-    /// to evict reloadable `RgbaGpuOnly` off-screen slots.
-    #[doc(hidden)]
-    pub fn place_offscreen(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<super::Placed> {
+    #[inline(never)]
+    pub(super) fn place_offscreen_impl(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<super::Placed> {
         let key_guess = (pixels.id, 0);
         let was_visible = self
             .slots
@@ -141,10 +132,8 @@ impl ImageAtlas {
         Some(placed)
     }
 
-    /// Returns `true` if `(page, [u0, v0, uw, vh])` overlaps a dirty, resized, pending-adopt, or
-    /// full-upload region on `page`, failing closed when `page` is missing or `uv` is non-finite.
-    #[doc(hidden)]
-    pub fn rect_is_dirty(&self, page: usize, [u0, v0, uw, vh]: [f32; 4]) -> bool {
+    #[inline(never)]
+    pub(super) fn rect_is_dirty_impl(&self, page: usize, [u0, v0, uw, vh]: [f32; 4]) -> bool {
         let Some(p) = self.pages.get(page) else { return true };
         if p.full_upload || p.resized || p.dirty_overflow || p.pending_adopt { return true; }
         let Some((dy0, dy1)) = p.dirty else { return false };
@@ -159,10 +148,12 @@ impl ImageAtlas {
         }
     }
 
-    /// Refines `Settled { on_screen }` on every settled slot using `on_screen(page, rect)` before
-    /// idle rest eviction runs, so clipped off-screen overscan slots become `Settled { on_screen: false }`.
-    #[doc(hidden)]
-    pub fn mark_settled_visibility(&mut self, mut on_screen: impl FnMut(usize, [u32; 4]) -> bool) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mark_settled_visibility_impl(
+        &mut self,
+        on_screen: &mut dyn FnMut(usize, [u32; 4]) -> bool,
+    ) {
         for slot in self.slots.values_mut() {
             if slot.exposure.is_shown() {
                 let visible = on_screen(slot.page, [slot.x, slot.y, slot.w, slot.h]);
@@ -171,36 +162,15 @@ impl ImageAtlas {
         }
     }
 
-    /// A window at rest (`window::rest`): forgets the images no element showed in the last
-    /// frame (or whose handles were dropped), evicts off-screen overscan reloadable `RgbaGpuOnly`
-    /// slots, compacts sparse shelf pages within and across pages, shrinks shelf pages to their
-    /// remaining rows, and frees the CPU copy of every page left empty.
-    pub fn rest(&mut self) {
-        self.rest_with_moves();
-    }
-
-    /// Like [`Self::rest`], also returning every live slot relocated by at-rest shelf compaction so
-    /// callers can remap already-built image instances in place before the next `build()`.
-    #[doc(hidden)]
-    pub fn rest_with_moves(&mut self) -> Vec<RelocatedSlot> {
-        self.rest_with_moves_pinned(|_, _| false)
-    }
-
-    /// Like [`Self::rest_with_moves_pinned`], suppressing synchronous `gpu_only` reload wake
-    /// notifications on the current thread so idle-rest shelf compaction prepares pixel bytes for
-    /// the next real frame without waking the resting window (or disturbing concurrent live wakes).
-    #[doc(hidden)]
-    pub fn rest_with_moves_pinned_quiet(&mut self, pinned: impl Fn(usize, [u32; 4]) -> bool) -> Vec<RelocatedSlot> {
-        crate::pixels::with_suppressed_gpu_only_notify(|| self.rest_with_moves_pinned(pinned))
-    }
-
-    /// Like [`Self::rest_with_moves`], keeping any slot where `pinned(page, rect)` returns `true`
-    /// (such as slots bound to active element shaders) untouched in place.
-    #[doc(hidden)]
-    pub fn rest_with_moves_pinned(&mut self, pinned: impl Fn(usize, [u32; 4]) -> bool) -> Vec<RelocatedSlot> {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rest_with_moves_pinned_impl(
+        &mut self,
+        pinned: &dyn Fn(usize, [u32; 4]) -> bool,
+    ) -> Vec<RelocatedSlot> {
         crate::svg::clear_compiled_svg_cache();
         if self.gpu_budget_active() {
-            return self.rest_budgeted_pinned(&pinned);
+            return self.rest_budgeted_pinned(pinned);
         }
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
             if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
@@ -230,7 +200,7 @@ impl ImageAtlas {
             keep
         });
         self.retain_starts();
-        let moved = self.compact_shelf_pages_at_rest(&mut reloads, &pinned);
+        let moved = self.compact_shelf_pages_at_rest(&mut reloads, pinned);
         if !moved.is_empty() {
             self.layout_gen = self.layout_gen.wrapping_add(1);
             for m in &moved {
@@ -241,7 +211,7 @@ impl ImageAtlas {
         for i in 0..self.pages.len() {
             if self.pages[i].is_active() && self.pages[i].live_slots == 0 { self.empty_page_at(i); }
             else if self.pages[i].is_active()
-                && (!self.pages[i].data().is_empty() || self.page_allows_gpu_relocation(i, &pinned))
+                && (!self.pages[i].data().is_empty() || self.page_allows_gpu_relocation(i, pinned))
             {
                 let prev_h = self.pages[i].height;
                 self.pages[i].shrink_to_tight_rows();
@@ -591,7 +561,9 @@ impl ImageAtlas {
     /// Unlike [`Self::rest`], keeps currently `shown` slots intact (even if a transient `Pixels`
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
     /// `deferred_this_frame` rects, and applies hysteresis before shrinking live shelf pages.
-    pub fn trim_unused(&mut self) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn trim_unused_impl(&mut self) {
         crate::svg::clear_compiled_svg_cache();
         if self.gpu_budget_active() {
             self.trim_unused_budgeted();
