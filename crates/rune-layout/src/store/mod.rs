@@ -86,6 +86,7 @@ pub struct LayoutStore {
     pub(crate) born_commit: Vec<u32>,
     pub(crate) node_idx: Vec<u32>,
     pub(crate) slot_keys: Vec<u64>,
+    pub(super) parents: Vec<u32>,
 
     // --- Key indexing & double-buffered flat child arenas ---
     pub(crate) zero_key_slot: Option<u32>,
@@ -146,6 +147,7 @@ impl LayoutStore {
             born_commit: Vec::with_capacity(capacity),
             node_idx: Vec::with_capacity(capacity),
             slot_keys: Vec::with_capacity(capacity),
+            parents: Vec::with_capacity(capacity),
             zero_key_slot: None,
             dense_by_key: Vec::new(),
             dense_live: 0,
@@ -190,6 +192,7 @@ impl LayoutStore {
         debug_assert_eq!(self.born_commit.len(), n);
         debug_assert_eq!(self.node_idx.len(), n);
         debug_assert_eq!(self.slot_keys.len(), n);
+        debug_assert_eq!(self.parents.len(), n);
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -267,12 +270,26 @@ impl LayoutStore {
         if !self.uniform_grids.is_empty() {
             self.uniform_grids.remove(&(slot_id as u64));
         }
+        let m = self.meta[idx];
+        let arena = if self.node_idx[idx] == UNMOUNTED {
+            self.prev_children.as_slice()
+        } else {
+            self.curr_children.as_slice()
+        };
+        detach_children(
+            &mut self.parents,
+            arena,
+            slot_id,
+            m.child_start as usize,
+            m.child_len() as usize,
+        );
         self.meta[idx] = SlotMeta::EMPTY;
         self.styles[idx] = LayoutStyle::default();
         self.caches[idx] = CompactCache::new();
         self.boxes[idx] = BoxLayout::ZERO;
         self.leaf_hashes[idx] = 0;
         self.born_commit[idx] = 0;
+        self.parents[idx] = UNMOUNTED;
     }
 
     #[inline]
@@ -290,27 +307,60 @@ impl LayoutStore {
     /// Marks `Overflow` only on cached uniform grids intersecting `subroot`'s subtree (proper
     /// descendants and strict ancestors), keeping `subroot` itself and unrelated sibling grids
     /// on their incremental fast paths.
+    ///
+    /// Runs in `O(|subtree| + depth)` without inspecting unrelated sibling grids, and uses
+    /// bounds-checked child and parent lookups so partial flattening (where `curr_children` has
+    /// been cleared and unvisited slots retain stale offsets) cannot panic out of bounds.
     fn overflow_uniform_grids_for_subtree(&mut self, subroot: SlotId) {
         if self.uniform_grids.is_empty() {
             return;
         }
         let sub = subroot.0;
-        let sub_key = sub as u64;
-        let Self { meta, curr_children, uniform_grids, scratch, .. } = self;
+        let Self {
+            meta,
+            node_idx,
+            parents,
+            prev_children,
+            curr_children,
+            uniform_grids,
+            scratch,
+            phase,
+            ..
+        } = self;
+        let is_flattening = *phase == CommitPhase::Flattening;
         let stack = &mut scratch.hidden_stack;
-        if meta[sub as usize].child_len() != 0 {
-            stack.clear();
+        stack.clear();
+        if meta.get(sub as usize).is_some_and(|m| m.child_len() != 0) {
             let mut cur = sub;
-            loop {
-                let m = meta[cur as usize];
+            let mut remaining = meta.len();
+            while remaining > 0 {
+                remaining -= 1;
+                let Some(m) = meta.get(cur as usize).copied() else {
+                    break;
+                };
                 let start = m.child_start as usize;
-                let end = start + m.child_len() as usize;
-                for &child in &curr_children[start..end] {
-                    if let Some(ug) = uniform_grids.get_mut(&(child as u64)) {
-                        ug.dirty.step(UniformDirtyEvent::Overflow);
-                    }
-                    if meta[child as usize].child_len() != 0 {
-                        stack.push(child);
+                let len = m.child_len() as usize;
+                let arena = if is_flattening
+                    && node_idx.get(cur as usize).copied() == Some(UNMOUNTED)
+                {
+                    prev_children.as_slice()
+                } else {
+                    curr_children.as_slice()
+                };
+                if let Some(end) = start.checked_add(len)
+                    && let Some(kids) = arena.get(start..end)
+                {
+                    for &child in kids {
+                        if child != sub
+                            && let Some(ug) = uniform_grids.get_mut(&(child as u64))
+                        {
+                            ug.dirty.step(UniformDirtyEvent::Overflow);
+                        }
+                        if child != sub
+                            && meta.get(child as usize).is_some_and(|cm| cm.child_len() != 0)
+                        {
+                            stack.push(child);
+                        }
                     }
                 }
                 let Some(next) = stack.pop() else {
@@ -318,14 +368,20 @@ impl LayoutStore {
                 };
                 cur = next;
             }
+            stack.clear();
         }
-        for (&k, ug) in uniform_grids.iter_mut() {
-            if k == sub_key || ug.dirty.dirty_slice().is_none() {
-                continue;
+        let mut cur = sub;
+        for _ in 0..parents.len() {
+            let Some(&parent) = parents.get(cur as usize) else {
+                break;
+            };
+            if parent == UNMOUNTED || parent == sub {
+                break;
             }
-            if subtree_contains(meta, curr_children, stack, k as u32, sub) {
+            if let Some(ug) = uniform_grids.get_mut(&(parent as u64)) {
                 ug.dirty.step(UniformDirtyEvent::Overflow);
             }
+            cur = parent;
         }
     }
 
@@ -450,34 +506,37 @@ impl LayoutStore {
     }
 }
 
-fn subtree_contains(
-    meta: &[SlotMeta],
-    curr_children: &[u32],
-    stack: &mut Vec<u32>,
-    root: u32,
-    target: u32,
-) -> bool {
-    if meta[root as usize].child_len() == 0 {
-        return false;
+#[inline]
+pub(super) fn detach_children(
+    parents: &mut [u32],
+    arena: &[u32],
+    parent: u32,
+    start: usize,
+    len: usize,
+) {
+    if len == 0 {
+        return;
     }
-    stack.clear();
-    let mut cur = root;
-    loop {
-        let m = meta[cur as usize];
-        let start = m.child_start as usize;
-        let end = start + m.child_len() as usize;
-        for &child in &curr_children[start..end] {
-            if child == target {
-                stack.clear();
-                return true;
-            }
-            if meta[child as usize].child_len() != 0 {
-                stack.push(child);
+    if let Some(end) = start.checked_add(len)
+        && let Some(kids) = arena.get(start..end)
+    {
+        for &c in kids {
+            if let Some(p) = parents.get_mut(c as usize)
+                && *p == parent
+            {
+                *p = UNMOUNTED;
             }
         }
-        let Some(next) = stack.pop() else {
-            return false;
-        };
-        cur = next;
+    }
+}
+
+#[inline]
+pub(super) fn attach_children(parents: &mut [u32], parent: u32, kids: &[u32]) {
+    for &c in kids {
+        if let Some(p) = parents.get_mut(c as usize)
+            && *p != parent
+        {
+            *p = parent;
+        }
     }
 }

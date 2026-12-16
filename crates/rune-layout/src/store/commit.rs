@@ -9,7 +9,10 @@ use super::slot::{
     ANCESTORS_STALE_BIT, BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT, MUTATED_BIT,
     SlotId, SlotMeta, reserve_quarter_octave,
 };
-use super::{CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent};
+use super::{
+    CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent, attach_children,
+    detach_children,
+};
 
 pub(super) enum ReconcileMode<'a> {
     Live { force_measure_dirty: bool },
@@ -264,6 +267,19 @@ impl LayoutStore {
                 &self.curr_children[old_start..old_start + old_len as usize] != new_kids
             }
         };
+        if kids_changed {
+            let old_arena = if first_visit {
+                self.prev_children.as_slice()
+            } else {
+                self.curr_children.as_slice()
+            };
+            detach_children(&mut self.parents, old_arena, s, old_start, old_len as usize);
+        }
+        if child_len > 0
+            && let Some(new_kids) = self.child_scratch.get(child_mark..)
+        {
+            attach_children(&mut self.parents, s, new_kids);
+        }
         let child_start = if child_len == 0 {
             self.curr_children.len() as u32
         } else if !first_visit && !kids_changed {
@@ -489,6 +505,7 @@ impl LayoutStore {
             self.born_commit[idx] = self.commit_gen;
             self.node_idx[idx] = node_idx;
             self.slot_keys[idx] = key;
+            self.parents[idx] = UNMOUNTED;
         } else {
             reserve_quarter_octave(&mut self.meta, 1);
             reserve_quarter_octave(&mut self.styles, 1);
@@ -499,6 +516,7 @@ impl LayoutStore {
             reserve_quarter_octave(&mut self.born_commit, 1);
             reserve_quarter_octave(&mut self.node_idx, 1);
             reserve_quarter_octave(&mut self.slot_keys, 1);
+            reserve_quarter_octave(&mut self.parents, 1);
             self.meta.push(meta);
             self.styles.push(style);
             self.caches.push(cache);
@@ -508,6 +526,13 @@ impl LayoutStore {
             self.born_commit.push(self.commit_gen);
             self.node_idx.push(node_idx);
             self.slot_keys.push(key);
+            self.parents.push(UNMOUNTED);
+        }
+        if child_len > 0
+            && let Some(end) = (child_start as usize).checked_add(child_len as usize)
+            && let Some(kids) = self.curr_children.get(child_start as usize..end)
+        {
+            attach_children(&mut self.parents, s, kids);
         }
         reserve_quarter_octave(&mut self.curr_live_slots, 1);
         self.curr_live_slots.push(s);

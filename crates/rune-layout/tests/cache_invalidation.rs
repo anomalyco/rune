@@ -758,3 +758,196 @@ fn unrelated_hidden_subtree_and_subtree_layout_preserve_sibling_uniform_grid_inc
     });
     assert_eq!(anc_measured, vec![1, 2], "ancestor uniform grid must overflow after inner subtree solve");
 }
+
+#[test]
+fn subtree_layout_partial_flatten_avoids_sibling_grid_and_invalidates_ancestor_and_nested() {
+    let mut st = LayoutStore::new();
+    let gs_sib = uniform_grid_256_style();
+    let gs_inner = uniform_grid_style();
+    let mut gs_anc = LayoutStyle::rune_base(FlexDirection::Row);
+    gs_anc.set_size(Size::new(length(400.0), length(200.0)));
+    gs_anc.set_grid_columns(&[(200.0, 0.0), (200.0, 0.0)]);
+    gs_anc.set_grid_rows(&[(100.0, 0.0), (100.0, 0.0)]);
+    let cell_s = grid_cell_style();
+    let mut pane_s = LayoutStyle::rune_base(FlexDirection::Row);
+    pane_s.set_size(Size::new(length(200.0), length(100.0)));
+    let mut wrap_s = grid_cell_style();
+    wrap_s.set_size(Size::new(length(200.0), length(100.0)));
+    wrap_s.set_align_items(AlignItems::FLEX_START);
+    let mut root_s = LayoutStyle::rune_base(FlexDirection::Row);
+    root_s.set_size(Size::new(length(800.0), length(400.0)));
+    root_s.set_align_items(AlignItems::FLEX_START);
+
+    let sync_grid = |store: &mut LayoutStore,
+                     base: u64,
+                     grid_key: u64,
+                     count: usize,
+                     gs: &LayoutStyle,
+                     dirty_idx: usize,
+                     dirty_hash: u64| {
+        let mut kids = Vec::with_capacity(count);
+        let mut any_dirty = false;
+        for i in 0..count {
+            let m = store.begin_children();
+            let h = if i == dirty_idx { dirty_hash } else { 1 };
+            let k = base + i as u64;
+            let (id, d) = store.sync_node(k, k as u32, cell_s.clone(), Some(h), false, m, false);
+            any_dirty |= d;
+            kids.push(id);
+        }
+        let gm = store.begin_children();
+        for &c in &kids {
+            store.push_child(c);
+        }
+        let (grid, gd) =
+            store.sync_node(grid_key, grid_key as u32, gs.clone(), None, false, gm, any_dirty);
+        (grid, kids, gd)
+    };
+
+    let sync_sub_pane = |store: &mut LayoutStore, i0_hash: u64| {
+        let (inner_grid, i_kids, id) = sync_grid(store, 400, 410, 4, &gs_inner, 0, i0_hash);
+        let pm = store.begin_children();
+        store.push_child(inner_grid);
+        let (sub_pane, pd) = store.sync_node(411, 411, pane_s.clone(), None, false, pm, id);
+        (sub_pane, i_kids, pd)
+    };
+
+    let finish_scene = |store: &mut LayoutStore,
+                        mut sub_pane: SlotId,
+                        sub_dirty: bool,
+                        solo: SlotId,
+                        solo_dirty: bool,
+                        sib_hash: Option<u64>,
+                        a2_hash: u64| {
+        let wm = store.begin_children();
+        store.push_child(sub_pane);
+        let (mid_wrap, wd) =
+            store.sync_node(412, 412, wrap_s.clone(), None, false, wm, sub_dirty);
+        let m1 = store.begin_children();
+        let (mut a1, d1) = store.sync_node(421, 421, cell_s.clone(), Some(1), false, m1, false);
+        let m2 = store.begin_children();
+        let (a2, d2) = store.sync_node(422, 422, cell_s.clone(), Some(a2_hash), false, m2, false);
+        let m3 = store.begin_children();
+        let (a3, d3) = store.sync_node(423, 423, cell_s.clone(), Some(1), false, m3, false);
+        let am = store.begin_children();
+        for c in [mid_wrap, a1, a2, a3] {
+            store.push_child(c);
+        }
+        let (anc_grid, ad) =
+            store.sync_node(430, 430, gs_anc.clone(), None, false, am, wd || d1 || d2 || d3);
+        let sib = sib_hash.map(|h| sync_grid(store, 10, 300, 256, &gs_sib, 2, h));
+        let rm = store.begin_children();
+        let mut root_dirty = ad || solo_dirty;
+        let mut sib_kids = Vec::new();
+        if let Some((sg, sk, sd)) = sib {
+            store.push_child(sg);
+            root_dirty |= sd;
+            sib_kids = sk;
+        }
+        store.push_child(anc_grid);
+        store.push_child(solo);
+        let (mut root, _) = store.sync_node(1, 0, root_s.clone(), None, false, rm, root_dirty);
+        store.end_commit(&mut root, |ni, slot| {
+            if ni == 411 {
+                sub_pane = slot;
+            } else if ni == 421 {
+                a1 = slot;
+            }
+        });
+        (root, sub_pane, sib_kids, a1)
+    };
+
+    let run = |store: &mut LayoutStore, root: SlotId| {
+        let (mut sib, mut anc, mut inner) = (Vec::new(), Vec::new(), Vec::new());
+        store.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+            if let Some(c) = ctx {
+                if (10..266).contains(&c) {
+                    sib.push(c - 10);
+                } else if (421..=423).contains(&c) {
+                    anc.push(c - 420);
+                } else if (400..404).contains(&c) {
+                    inner.push(c - 400);
+                }
+            }
+            let intrinsic = if ctx.is_some_and(|c| (10..266).contains(&c)) {
+                Size::new(4.0, 4.0)
+            } else {
+                Size::new(10.0, 10.0)
+            };
+            compute_leaf_layout(inp, s, |_, _| intrinsic)
+        });
+        (sib, anc, inner)
+    };
+
+    // Commit 1: warm the 256-cell sibling grid, ancestor grid, and nested inner grid.
+    st.begin_commit();
+    let sm = st.begin_children();
+    let (solo, solo_d) = st.sync_node(500, 500, cell_s.clone(), Some(1), false, sm, false);
+    let (sub_pane, i_kids, sub_d) = sync_sub_pane(&mut st, 1);
+    let (root, _, sib_kids, a1) = finish_scene(&mut st, sub_pane, sub_d, solo, solo_d, Some(1), 1);
+    let (ms, ma, mi) = run(&mut st, root);
+    assert_eq!(ms.len(), 256);
+    assert_eq!(ma, vec![1, 2, 3]);
+    assert_eq!(mi, vec![0, 1, 2, 3]);
+
+    for (i, &cell) in sib_kids.iter().enumerate() {
+        if i != 2 {
+            st.mark_dirty_and_ancestors(cell, []);
+        }
+    }
+    st.mark_dirty_and_ancestors(a1, []);
+    st.mark_dirty_and_ancestors(i_kids[1], []);
+
+    // Commit 2: partial flattening with `curr_children` cleared while the unvisited 256-cell
+    // sibling grid and ancestor grid retain stale child offsets from commit 1.
+    st.begin_commit();
+    let sm = st.begin_children();
+    let (solo, solo_d) = st.sync_node(500, 500, cell_s.clone(), Some(1), false, sm, false);
+    st.compute_subtree_layout(solo, Size::MAX_CONTENT, def_leaf);
+
+    let (sub_pane, _, sub_d) = sync_sub_pane(&mut st, 1);
+    st.compute_subtree_layout(sub_pane, Size::MAX_CONTENT, def_leaf);
+
+    let (root, _, _, _) = finish_scene(&mut st, sub_pane, sub_d, solo, solo_d, Some(2), 2);
+    let (ms, ma, mi) = run(&mut st, root);
+    assert_eq!(ms, vec![2], "sibling 256-cell grid must stay incremental");
+    assert!(
+        st.last_computed_nodes() <= 16,
+        "expected <= 16 computed nodes, got {}",
+        st.last_computed_nodes(),
+    );
+    assert_eq!(ma, vec![1, 2], "ancestor uniform grid must overflow across unvisited parent links");
+    assert!(mi.is_empty());
+
+    // Commit 3: dirtying one cell inside `inner_grid` confirms the nested grid also overflowed.
+    st.begin_commit();
+    let sm = st.begin_children();
+    let (solo, solo_d) = st.sync_node(500, 500, cell_s.clone(), Some(1), false, sm, false);
+    let (sub_pane, _, sub_d) = sync_sub_pane(&mut st, 2);
+    let (root, _, _, _) = finish_scene(&mut st, sub_pane, sub_d, solo, solo_d, Some(2), 2);
+    let (ms, ma, mi) = run(&mut st, root);
+    assert!(ms.is_empty());
+    assert!(ma.is_empty());
+    assert_eq!(mi, vec![0, 1], "nested uniform grid inside subroot must overflow to full scan");
+
+    // Commit 4: drop the 256-cell sibling grid to trigger slot compaction and verify remapped
+    // parent links still invalidate the ancestor uniform grid.
+    st.begin_commit();
+    let sm = st.begin_children();
+    let (solo, solo_d) = st.sync_node(500, 500, cell_s.clone(), Some(1), false, sm, false);
+    let (sub_pane, _, sub_d) = sync_sub_pane(&mut st, 2);
+    let (root, sub_pane, _, a1) = finish_scene(&mut st, sub_pane, sub_d, solo, solo_d, None, 3);
+    assert_eq!(st.live_count(), 13);
+    assert!(st.storage_stats().slot_capacity <= 64);
+    let _ = run(&mut st, root);
+    st.mark_dirty_and_ancestors(a1, []);
+    st.compute_subtree_layout(sub_pane, Size::MAX_CONTENT, def_leaf);
+
+    st.begin_commit();
+    let sm = st.begin_children();
+    let (solo, solo_d) = st.sync_node(500, 500, cell_s.clone(), Some(1), false, sm, false);
+    let (sub_pane, _, sub_d) = sync_sub_pane(&mut st, 2);
+    let (root, _, _, _) = finish_scene(&mut st, sub_pane, sub_d, solo, solo_d, None, 4);
+    let (_, ma, _) = run(&mut st, root);
+    assert_eq!(ma, vec![1, 2], "remapped parent link must still overflow ancestor uniform grid");
+}
