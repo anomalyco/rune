@@ -407,7 +407,7 @@ fn cross_mirror_focus_move_mid_flight_drops_originating_mirrors_paste() {
             .build(&mut layer);
         let b = DateField::new(&s.date)
             .key("b")
-            .max(DateValue::new(2026, 3, 5).unwrap())
+            .max(DateValue::new(2026, 10, 15).unwrap())
             .render_segment(seg_box)
             .on_edit(|s: &mut App| &mut s.date)
             .on_paste_rejected(|s: &mut App, raw, _| s.rejected.push(format!("b:{raw}")))
