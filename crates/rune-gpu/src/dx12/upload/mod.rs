@@ -18,9 +18,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::types;
 use crate::win_com::d3d12::*;
+use crate::win_com::dxgi::*;
 
-use super::Dx12Error;
+use super::{Dx12Error, map_texture_format};
 
 /// 4 MiB block size for placed `DEFAULT` VRAM heaps and persistently mapped upload slabs.
 pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
@@ -317,4 +319,153 @@ impl Dx12MemoryAllocator {
             committed_allocations: self.committed_count.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Resolved D3D12 subresource plane and placed-footprint geometry for a texture copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedTextureCopyPlane {
+    pub plane: u32,
+    pub footprint_format: DXGI_FORMAT,
+    pub bytes_per_block: u32,
+    pub block_dim: (u32, u32),
+    pub subsampling: (u32, u32),
+    pub requires_full_subresource: bool,
+}
+
+impl ResolvedTextureCopyPlane {
+    /// Returns the mip-level extent of `tex` scaled by this plane's subsampling factors.
+    #[inline]
+    pub(crate) fn mip_extent(self, tex: &Dx12Texture, mip_level: u32) -> types::Extent3d {
+        let mut ext = tex.size.mip_level_size(mip_level, tex.dimension);
+        ext.width = (ext.width / self.subsampling.0).max(1);
+        ext.height = (ext.height / self.subsampling.1).max(1);
+        ext
+    }
+}
+
+/// Returns `true` when `(origin, size)` covers the full subresource extent (`mip_ext`) for each
+/// `CopyTextureRegion` slice (entire 3D volume for `D3`, full `(width, height)` for `D1`/`D2`).
+#[inline]
+pub(crate) fn is_full_subresource_slice(
+    dim: types::TextureDimension,
+    mip_ext: types::Extent3d,
+    origin: types::Origin3d,
+    size: types::Extent3d,
+) -> bool {
+    if dim == types::TextureDimension::D3 {
+        origin == types::Origin3d::ZERO && size == mip_ext
+    } else {
+        origin.x == 0 && origin.y == 0 && size.width == mip_ext.width && size.height == mip_ext.height
+    }
+}
+
+/// Returns `true` when `format` is a typeless (or partially typeless) `DXGI_FORMAT` that cannot be
+/// passed directly as a `D3D12_SUBRESOURCE_FOOTPRINT::Format`.
+#[inline]
+pub(crate) const fn is_typeless_dxgi_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R32G8X24_TYPELESS
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_R24G8_TYPELESS
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_BC1_TYPELESS
+            | DXGI_FORMAT_BC2_TYPELESS
+            | DXGI_FORMAT_BC3_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | DXGI_FORMAT_BC7_TYPELESS
+    )
+}
+
+/// Resolves the D3D12 plane slice, footprint `DXGI_FORMAT`, block layout, and full-subresource
+/// constraint for a buffer/texture copy of `tex_format` and `aspect`.
+pub(crate) fn resolve_texture_copy_plane(
+    tex_format: types::TextureFormat,
+    raw_res_format: DXGI_FORMAT,
+    default_plane: u32,
+    aspect: types::TextureAspect,
+) -> Result<ResolvedTextureCopyPlane, Dx12Error> {
+    use types::{TextureAspect as Ta, TextureFormat as Tf};
+    let planar = |plane, footprint_format, bytes_per_block, subsampling, requires_full_subresource| {
+        Ok(ResolvedTextureCopyPlane {
+            plane,
+            footprint_format,
+            bytes_per_block,
+            block_dim: (1, 1),
+            subsampling,
+            requires_full_subresource,
+        })
+    };
+    match (tex_format, aspect) {
+        (Tf::Stencil8, Ta::All | Ta::StencilOnly)
+        | (Tf::Depth24PlusStencil8 | Tf::Depth32FloatStencil8, Ta::StencilOnly) => {
+            planar(1, DXGI_FORMAT_R8_UINT, 1, (1, 1), true)
+        }
+        (Tf::Depth16Unorm, Ta::All | Ta::DepthOnly) => {
+            planar(0, DXGI_FORMAT_R16_UNORM, 2, (1, 1), true)
+        }
+        (Tf::Depth32Float, Ta::All | Ta::DepthOnly)
+        | (Tf::Depth32FloatStencil8, Ta::DepthOnly) => {
+            planar(0, DXGI_FORMAT_R32_FLOAT, 4, (1, 1), true)
+        }
+        (Tf::NV12, Ta::Plane0) => planar(0, DXGI_FORMAT_R8_UNORM, 1, (1, 1), false),
+        (Tf::NV12, Ta::Plane1) => planar(1, DXGI_FORMAT_R8G8_UNORM, 2, (2, 2), false),
+        (Tf::P010, Ta::Plane0) => planar(0, DXGI_FORMAT_R16_UNORM, 2, (1, 1), false),
+        (Tf::P010, Ta::Plane1) => planar(1, DXGI_FORMAT_R16G16_UNORM, 4, (2, 2), false),
+        (
+            Tf::Stencil8
+            | Tf::Depth16Unorm
+            | Tf::Depth24Plus
+            | Tf::Depth24PlusStencil8
+            | Tf::Depth32Float
+            | Tf::Depth32FloatStencil8
+            | Tf::NV12
+            | Tf::P010,
+            _,
+        ) => Err(Dx12Error::InvalidArgument(format!(
+            "unsupported texture copy format/aspect ({tex_format:?}, {aspect:?})"
+        ))),
+        (_, Ta::All) => {
+            let bytes_per_block = tex_format.block_copy_size(None).ok_or_else(|| {
+                Dx12Error::InvalidArgument("unsupported texture copy format".into())
+            })?;
+            let footprint_format = if raw_res_format.0 != 0
+                && !is_typeless_dxgi_format(raw_res_format)
+                && !matches!(raw_res_format, DXGI_FORMAT_NV12 | DXGI_FORMAT_P010)
+            {
+                raw_res_format
+            } else {
+                map_texture_format(tex_format)
+            };
+            if footprint_format == DXGI_FORMAT_UNKNOWN {
+                return Err(Dx12Error::InvalidArgument("unsupported texture copy format".into()));
+            }
+            Ok(ResolvedTextureCopyPlane {
+                plane: default_plane,
+                footprint_format,
+                bytes_per_block,
+                block_dim: tex_format.block_dimensions(),
+                subsampling: (1, 1),
+                requires_full_subresource: false,
+            })
+        }
+        _ => Err(Dx12Error::InvalidArgument(format!(
+            "invalid aspect {aspect:?} for single-plane texture format {tex_format:?}"
+        ))),
+    }
+}
+
+/// Resolves the D3D12 copy plane and footprint format from `tex`'s live `ID3D12Resource` desc.
+pub(crate) fn resolve_dx12_texture_copy(
+    tex: &Dx12Texture,
+    aspect: types::TextureAspect,
+) -> Result<ResolvedTextureCopyPlane, Dx12Error> {
+    // SAFETY: `tex.resource` is a live `ID3D12Resource` whose descriptor is immutable.
+    let raw_res_format = unsafe { tex.resource.GetDesc() }.Format;
+    resolve_texture_copy_plane(tex.format, raw_res_format, tex.plane_slice, aspect)
 }

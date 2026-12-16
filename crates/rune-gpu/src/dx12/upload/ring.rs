@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
 
-use super::resource::{Dx12Buffer, Dx12Texture};
+use super::{Dx12Buffer, Dx12Texture, is_full_subresource_slice, resolve_dx12_texture_copy};
 use crate::dx12::command::{LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct};
 use crate::dx12::readback::BufferMapState;
 use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
-use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily, map_texture_format};
+use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
 const UPLOAD_SLAB_SIZE: u64 = 4 * 1024 * 1024;
@@ -211,6 +211,7 @@ enum StagedCopy {
         slice: UploadSlice,
         dst: Dx12Texture,
         mip_level: u32,
+        plane: u32,
         origin: types::Origin3d,
         size: types::Extent3d,
         row_pitch: u32,
@@ -447,12 +448,16 @@ impl UploadRing {
         if mip_level >= dst.mip_level_count {
             return Err(Dx12Error::InvalidArgument("write_texture mip_level out of range".into()));
         }
-        let (bw, bh) = dst.format.block_dimensions();
-        let bpb = dst
-            .format
-            .block_copy_size(None)
-            .ok_or_else(|| Dx12Error::InvalidArgument("unsupported texture format for copy".into()))?;
-        let mip_ext = dst.size.mip_level_size(mip_level, dst.dimension);
+        let resolved = resolve_dx12_texture_copy(dst, types::TextureAspect::All)?;
+        let ((bw, bh), bpb) = (resolved.block_dim, resolved.bytes_per_block);
+        let mip_ext = resolved.mip_extent(dst, mip_level);
+        if resolved.requires_full_subresource
+            && !is_full_subresource_slice(dst.dimension, mip_ext, origin, size)
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "write_texture depth-stencil copy must cover the full subresource".into(),
+            ));
+        }
         let end_x = origin.x.checked_add(size.width).ok_or_else(|| {
             Dx12Error::InvalidArgument("write_texture x + width overflow".into())
         })?;
@@ -528,11 +533,12 @@ impl UploadRing {
             slice,
             dst: dst.clone(),
             mip_level,
+            plane: resolved.plane,
             origin,
             size,
             row_pitch: dst_row_pitch,
             rows_per_slice: height_blocks,
-            format: map_texture_format(dst.format),
+            format: resolved.footprint_format,
         });
         Ok(())
     }
@@ -583,14 +589,14 @@ impl UploadRing {
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
                     retained.buffers.push(dst.clone());
                 }
-                StagedCopy::Texture { slice, dst, mip_level, origin, size, row_pitch, rows_per_slice, format } => {
-                    let (mip_level, origin, size, row_pitch, rows_per_slice, format) =
-                        (*mip_level, *origin, *size, *row_pitch, *rows_per_slice, *format);
+                StagedCopy::Texture { slice, dst, mip_level, plane, origin, size, row_pitch, rows_per_slice, format } => {
+                    let (mip_level, plane, origin, size, row_pitch, rows_per_slice, format) =
+                        (*mip_level, *plane, *origin, *size, *row_pitch, *rows_per_slice, *format);
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
                     if dst.dimension == types::TextureDimension::D3 {
                         ensure_subresource_initialized_direct(&list, dst, mip_level, 0, lazy_shadow, &mut retained)?;
                         lazy_shadow.save_tex_state(dst);
-                        let sub = dst.calc_subresource(mip_level, 0);
+                        let sub = dst.calc_subresource_plane(mip_level, 0, plane);
                         dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                         let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                             // SAFETY: `src` is pinned by `slice` in `staged_guard` until commit.
@@ -629,7 +635,7 @@ impl UploadRing {
                             let layer_idx = layer - origin.z;
                             ensure_subresource_initialized_direct(&list, dst, mip_level, layer, lazy_shadow, &mut retained)?;
                             lazy_shadow.save_tex_state(dst);
-                            let sub = dst.calc_subresource(mip_level, layer);
+                            let sub = dst.calc_subresource_plane(mip_level, layer, plane);
                             dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
                             let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                                 // SAFETY: `src` is pinned by `slice` in `staged_guard` until commit.
