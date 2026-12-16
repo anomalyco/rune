@@ -463,12 +463,14 @@ impl RuntimeCore {
     /// because any scroll viewport is actively moving or held by a touch scroll.
     ///
     /// Covers active touch pan/hold, wheel ease, momentum coast, glide/jump, and the final
-    /// coast-landing snap tick while returning `false` on resting `ScrollMode::Pinned` viewports.
+    /// coast-landing snap tick while returning `false` on resting `ScrollMode::Pinned` viewports
+    /// and expiring automatically on the next settled outer frame.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn web_scroll_damage_active(&self) -> bool {
+        let frame_id = self.frame.last_outer_frame_id();
         self.scrolling()
             || self.pointer.touch_scroll().is_some()
-            || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion)
+            || (frame_id != 0 && self.scroll.scroll_motion_frame == frame_id)
     }
 
     /// Whether any scroll viewport has ongoing scroll motion right now (active touch scroll,

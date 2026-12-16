@@ -222,8 +222,11 @@ fn web_scroll_damage_active_lifecycle_and_note_whole_partial_recovery() {
             break;
         }
     }
-    assert!(coast_frames > 0, "touch release fling must coast for at least one active frame");
-    assert!(!rt.core().web_scroll_damage_active(), "scroll must settle cleanly");
+    assert!(
+        coast_frames > 0 && coast_frames < 480,
+        "touch release fling must coast and settle cleanly (got {coast_frames} active frames)",
+    );
+    assert!(!rt.core().web_scroll_damage_active(), "scroll must settle cleanly without motion-gate reset");
 
     // First post-settle frame recovers directly into `Plan::Part` from `note_whole`'s baseline.
     simulate_gpu_upload(rt.core_mut());
