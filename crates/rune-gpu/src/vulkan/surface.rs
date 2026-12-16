@@ -73,11 +73,43 @@ impl Drop for VulkanSurfaceHandle {
     }
 }
 
-/// Direct Vulkan window surface (`VkSurfaceKHR`) with an optional active `VulkanSwapchain`.
+enum SurfaceState {
+    Unconfigured,
+    Occluded {
+        device: Arc<VulkanDeviceShared>,
+        config: SurfaceConfiguration,
+    },
+    Active(VulkanSwapchain),
+}
+
+impl SurfaceState {
+    fn into_active(self) -> Option<VulkanSwapchain> {
+        match self {
+            Self::Active(sc) => Some(sc),
+            Self::Unconfigured | Self::Occluded { .. } => None,
+        }
+    }
+
+    fn as_active(&self) -> Option<&VulkanSwapchain> {
+        match self {
+            Self::Active(sc) => Some(sc),
+            Self::Unconfigured | Self::Occluded { .. } => None,
+        }
+    }
+
+    fn as_active_mut(&mut self) -> Option<&mut VulkanSwapchain> {
+        match self {
+            Self::Active(sc) => Some(sc),
+            Self::Unconfigured | Self::Occluded { .. } => None,
+        }
+    }
+}
+
+/// Direct Vulkan window surface (`VkSurfaceKHR`) with its current lifecycle state.
 pub struct VulkanSurface {
     instance: Arc<VulkanInstanceShared>,
     surface_handle: Arc<VulkanSurfaceHandle>,
-    swapchain: Mutex<Option<VulkanSwapchain>>,
+    state: Mutex<SurfaceState>,
     configured_devices: Mutex<Vec<Weak<VulkanDeviceShared>>>,
 }
 
@@ -198,7 +230,7 @@ impl VulkanInstance {
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
             surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw)),
-            swapchain: Mutex::new(None),
+            state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
         })
     }
@@ -220,7 +252,7 @@ impl VulkanInstance {
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
             surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw)),
-            swapchain: Mutex::new(None),
+            state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
         })
     }
@@ -369,6 +401,10 @@ impl VulkanSurface {
     }
 
     /// Configures or reconfigures the active `VkSwapchainKHR` on `device`.
+    ///
+    /// When the surface currently reports a zero extent (minimized or occluded), stores the
+    /// requested configuration in `Occluded` state so [`Self::acquire_next_texture`] returns
+    /// [`SurfaceStatus::Occluded`] and lazily promotes back to active once non-zero.
     pub fn configure(
         &self,
         device: &VulkanDevice,
@@ -377,38 +413,97 @@ impl VulkanSurface {
         if !Arc::ptr_eq(&self.instance, &device.shared.instance) {
             return Err(VulkanError::InvalidArgument("surface and device belong to different Vulkan instances"));
         }
+        if config.width == 0 || config.height == 0 {
+            return Err(VulkanError::InvalidArgument("swapchain extent must be non-zero"));
+        }
         self.record_configured_device(&device.shared);
-        let mut slot = lock_unpoison(&self.swapchain);
-        let old = slot.take();
-        drop(slot);
+        let old = {
+            let mut state = lock_unpoison(&self.state);
+            core::mem::replace(&mut *state, SurfaceState::Unconfigured)
+        }
+        .into_active();
 
-        let created = VulkanSwapchain::create(&device.shared, &self.surface_handle, config, old)?;
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        let displaced = slot.replace(created);
-        drop(slot);
-        drop(displaced);
-        Ok(())
+        match VulkanSwapchain::create(&device.shared, &self.surface_handle, config, old.as_ref()) {
+            Ok(maybe_sc) => {
+                let next = match maybe_sc {
+                    Some(sc) => SurfaceState::Active(sc),
+                    None => SurfaceState::Occluded {
+                        device: Arc::clone(&device.shared),
+                        config: config.clone(),
+                    },
+                };
+                let displaced = {
+                    let mut state = lock_unpoison(&self.state);
+                    core::mem::replace(&mut *state, next)
+                }
+                .into_active();
+                retire_displaced_swapchain(old);
+                retire_displaced_swapchain(displaced);
+                Ok(())
+            }
+            Err(err) => {
+                retire_displaced_swapchain(old);
+                Err(err)
+            }
+        }
     }
 
-    /// Unconfigures and destroys the active swapchain outside the surface lock.
+    /// Unconfigures and safely retires any active swapchain outside the surface lock.
     pub fn unconfigure(&self) {
         let old = {
-            let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-            slot.take()
-        };
-        drop(old);
+            let mut state = lock_unpoison(&self.state);
+            core::mem::replace(&mut *state, SurfaceState::Unconfigured)
+        }
+        .into_active();
+        retire_displaced_swapchain(old);
     }
 
-    /// Acquires the next swapchain image, honoring any one-shot timeout cap.
+    /// Acquires the next swapchain image, honoring any one-shot timeout cap and lazily promoting an
+    /// occluded surface back to active once it reports a non-zero extent.
     pub fn acquire_next_texture(
         &self,
         timeout: Option<Duration>,
     ) -> Result<AcquireOutcome, VulkanError> {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sc) = slot.as_mut() else {
-            return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+        let (device, config) = {
+            let mut state = lock_unpoison(&self.state);
+            match &mut *state {
+                SurfaceState::Active(sc) => return sc.acquire(timeout),
+                SurfaceState::Unconfigured => {
+                    return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+                }
+                SurfaceState::Occluded { device, config } => {
+                    if device.is_lost() {
+                        return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+                    }
+                    (Arc::clone(device), config.clone())
+                }
+            }
         };
-        sc.acquire(timeout)
+
+        let Some(mut created) = VulkanSwapchain::create(&device, &self.surface_handle, &config, None)? else {
+            return Ok(AcquireOutcome::Status(SurfaceStatus::Occluded));
+        };
+        let (outcome, displaced) = {
+            let mut state = lock_unpoison(&self.state);
+            match &mut *state {
+                SurfaceState::Occluded { device: cur_dev, config: cur_cfg }
+                    if Arc::ptr_eq(cur_dev, &device) && *cur_cfg == config =>
+                {
+                    let res = created.acquire(timeout);
+                    *state = SurfaceState::Active(created);
+                    (res, None)
+                }
+                SurfaceState::Active(sc) => (sc.acquire(timeout), Some(created)),
+                SurfaceState::Occluded { .. } => {
+                    (Ok(AcquireOutcome::Status(SurfaceStatus::Occluded)), Some(created))
+                }
+                SurfaceState::Unconfigured => {
+                    (Ok(AcquireOutcome::Status(SurfaceStatus::Lost)), Some(created))
+                }
+            }
+        };
+        retire_displaced_swapchain(displaced);
+        outcome
     }
 
     /// Presents `texture` on `queue`, forwarding clamped `VK_KHR_incremental_present` rectangles
@@ -418,8 +513,10 @@ impl VulkanSurface {
         queue: &VulkanQueue,
         texture: VulkanSurfaceTexture,
     ) -> Result<SurfaceStatus, VulkanError> {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sc) = slot.as_mut() else {
+        let mut state = lock_unpoison(&self.state);
+        let Some(sc) = state.as_active_mut() else {
+            drop(state);
+            drop(texture);
             return Ok(SurfaceStatus::Lost);
         };
         sc.present(queue, texture)
@@ -427,36 +524,51 @@ impl VulkanSurface {
 
     /// Discards an acquired surface texture without presenting and clears staged present rects.
     pub fn discard(&self, texture: VulkanSurfaceTexture) {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sc) = slot.as_mut() {
+        let mut state = lock_unpoison(&self.state);
+        if let Some(sc) = state.as_active_mut() {
             sc.discard(texture);
+        } else {
+            drop(state);
+            drop(texture);
         }
     }
 
     /// Stages partial present damage rectangles (`[left, top, right, bottom]` px) for the next
     /// present via `VK_KHR_incremental_present`.
     pub fn set_present_rects(&self, rects: &[[i32; 4]]) {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sc) = slot.as_mut() {
+        if let Some(sc) = lock_unpoison(&self.state).as_active_mut() {
             sc.set_present_rects(rects);
         }
     }
 
     #[must_use]
     pub fn presents_rects(&self) -> bool {
-        let slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().is_some_and(VulkanSwapchain::presents_rects)
+        lock_unpoison(&self.state).as_active().is_some_and(VulkanSwapchain::presents_rects)
     }
 
     /// Sets a one-shot timeout cap on the next `acquire_next_texture` call.
     pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) -> bool {
-        let mut slot = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sc) = slot.as_mut() {
+        if let Some(sc) = lock_unpoison(&self.state).as_active_mut() {
             sc.set_next_acquire_timeout(timeout);
             true
         } else {
             false
         }
+    }
+}
+
+/// Safely retires a displaced swapchain strictly outside `VulkanSurface::state`.
+///
+/// When `sc` has ever run `vkQueuePresentKHR`, waits for `graphics_queue` idle before dropping so
+/// `SwapchainGeneration::drop` cannot destroy the swapchain or its present semaphores while a
+/// queued present is still reading them; if waiting fails without device loss, marks the
+/// generation for deferred retirement.
+fn retire_displaced_swapchain(old: Option<VulkanSwapchain>) {
+    if let Some(sc) = old {
+        if sc.has_presented() && !wait_graphics_queue_idle(sc.device()) {
+            sc.defer_retirement();
+        }
+        drop(sc);
     }
 }
 
@@ -500,9 +612,10 @@ pub(crate) fn wait_graphics_queue_idle(shared: &VulkanDeviceShared) -> bool {
 impl Drop for VulkanSurface {
     fn drop(&mut self) {
         let old = {
-            let mut slot = lock_unpoison(&self.swapchain);
-            slot.take()
-        };
+            let mut state = lock_unpoison(&self.state);
+            core::mem::replace(&mut *state, SurfaceState::Unconfigured)
+        }
+        .into_active();
         let mut live_devices: Vec<Arc<VulkanDeviceShared>> = {
             let mut devs = lock_unpoison(&self.configured_devices);
             core::mem::take(&mut *devs)

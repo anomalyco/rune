@@ -86,11 +86,14 @@ impl Queue {
     }
 
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        let mut cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
-        // P0-2: ONLY attach swapchain acquire/present sync when the submitted command buffers
-        // actually touch that exact swapchain `VkImage` — intervening uploads or other windows'
-        // submits never steal or prematurely signal an acquired swapchain frame.
-        let matched_slots = take_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs);
+        let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
+        // P0-2: ONLY attach swapchain acquire sync when the submitted command buffers actually
+        // touch that exact swapchain `VkImage` — intervening uploads or other windows' submits
+        // never steal an acquired frame. Peek without removing so failed submits (such as mapped
+        // buffers) can retry and multi-submit frames share the slot until `present`, `Drop`, or
+        // `invalidate_live_frame`; defer `PRESENT_SRC_KHR` and present-semaphore signaling to
+        // `SurfaceTexture::present`.
+        let matched_slots = peek_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs);
         if !matched_slots.is_empty() {
             let mut guards: Vec<_> = matched_slots
                 .iter()
@@ -101,26 +104,7 @@ impl Queue {
                 .filter_map(|g| g.as_mut())
                 .collect();
             if !targets.is_empty() {
-                for st in targets.iter_mut() {
-                    let raw_img = st.raw_image();
-                    let rendered_layout = cbs
-                        .iter()
-                        .rev()
-                        .flat_map(|cb| cb.uses.image_transitions.iter().rev())
-                        .find(|tr| tr.texture.raw() == raw_img)
-                        .map(|tr| tr.final_state.layout);
-                    if let Some(layout) = rendered_layout {
-                        st.generation.set_image_layout(st.index, layout);
-                    }
-                    if let Ok(mut present_enc) = super::super::command::VulkanCommandEncoder::new(&self.0.shared) {
-                        if present_enc.transition_surface_for_present(st).is_ok() {
-                            if let Ok(present_cb) = present_enc.finish() {
-                                cbs.push(present_cb);
-                            }
-                        }
-                    }
-                }
-                let (res, callbacks) = self.0.submit_for_surfaces_deferred(cbs, &mut targets);
+                let (res, callbacks) = self.0.submit_for_surfaces_with_mode(cbs, &mut targets, false);
                 drop(targets);
                 drop(guards);
                 for callback in callbacks {
@@ -228,6 +212,37 @@ impl fmt::Debug for SurfaceTexture {
     }
 }
 
+pub(crate) fn peek_matching_active_surfaces(
+    active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
+    cbs: &[super::super::command::VulkanCommandBuffer],
+) -> Vec<SharedFrameSlot> {
+    let map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let mut matched: Vec<SharedFrameSlot> = Vec::new();
+    let mut push_unique = |slot: &SharedFrameSlot| {
+        if !matched.iter().any(|existing| Arc::ptr_eq(existing, slot)) {
+            matched.push(Arc::clone(slot));
+        }
+    };
+    for cb in cbs {
+        for &img in &cb.uses.touched_images {
+            if let Some(slot) = map.get(&img) {
+                push_unique(slot);
+            }
+        }
+        for tr in &cb.uses.image_transitions {
+            if let Some(slot) = map.get(&tr.texture.raw()) {
+                push_unique(slot);
+            }
+        }
+    }
+    matched.sort_unstable_by_key(|slot| Arc::as_ptr(slot).addr());
+    matched
+}
+
+#[cfg(test)]
 pub(crate) fn take_matching_active_surfaces(
     active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
@@ -274,15 +289,25 @@ impl SurfaceTexture {
         let Some(mut st) = taken else { return };
         let queue = VulkanQueue::new(Arc::clone(&self.device.shared));
         if !st.present_signaled {
-            let mut cbs = Vec::new();
-            if let Ok(mut enc) = super::super::command::VulkanCommandEncoder::new(&self.device.shared) {
-                if enc.transition_surface_for_present(&st).is_ok() {
-                    if let Ok(cb) = enc.finish() {
-                        cbs.push(cb);
-                    }
-                }
+            if let Some(raw_tex) = &self.texture.raw {
+                st.generation.set_image_layout(st.index, raw_tex.committed_layout(0, 0));
             }
-            if let Err(err) = queue.submit_for_surface(cbs, &mut st) {
+            let transition_cb = super::super::command::VulkanCommandEncoder::new(&self.device.shared)
+                .and_then(|mut enc| {
+                    enc.transition_surface_for_present(&st)?;
+                    enc.finish()
+                });
+            let cb = match transition_cb {
+                Ok(cb) => cb,
+                Err(err) => {
+                    resources::report_vk_error(&self.hub, &err);
+                    if let Some(surf) = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        surf.discard(st);
+                    }
+                    return;
+                }
+            };
+            if let Err(err) = queue.submit_for_surface(vec![cb], &mut st) {
                 resources::report_vk_error(&self.hub, &err);
                 if let Some(surf) = self.inner.raw.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     surf.discard(st);

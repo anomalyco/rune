@@ -97,7 +97,7 @@ impl VulkanQueue {
     /// Atomically submits `command_buffers` with cross-device validation (P0-5), mapped-buffer
     /// rejection (P0-2), submission-ordered layout fixups (P1-1), and cycle-free retirement (P1-4).
     pub fn submit(&self, cbs: Vec<VulkanCommandBuffer>) -> Result<u64, VulkanError> {
-        let (res, callbacks) = self.submit_inner(cbs, &mut []);
+        let (res, callbacks) = self.submit_inner(cbs, &mut [], false);
         run_callbacks(callbacks);
         res
     }
@@ -120,16 +120,31 @@ impl VulkanQueue {
     pub(crate) fn submit_for_surfaces_deferred(
         &self, cbs: Vec<VulkanCommandBuffer>, targets: &mut [&mut VulkanSurfaceTexture],
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
+        self.submit_for_surfaces_with_mode(cbs, targets, true)
+    }
+
+    /// Like [`Self::submit_for_surfaces_deferred`], letting intermediate multi-submit batches
+    /// (`signal_present = false`) consume each target's acquire semaphore without signaling its
+    /// present semaphore until the frame is actually presented.
+    pub(crate) fn submit_for_surfaces_with_mode(
+        &self,
+        cbs: Vec<VulkanCommandBuffer>,
+        targets: &mut [&mut VulkanSurfaceTexture],
+        signal_present: bool,
+    ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         for t in targets.iter() {
             if let Err(err) = check_same_device(&self.shared, &t.generation.device) {
                 return (Err(err), fail_and_drop_cbs(cbs));
             }
         }
-        self.submit_inner(cbs, targets)
+        self.submit_inner(cbs, targets, signal_present)
     }
 
     fn submit_inner(
-        &self, mut command_buffers: Vec<VulkanCommandBuffer>, surface_targets: &mut [&mut VulkanSurfaceTexture],
+        &self,
+        mut command_buffers: Vec<VulkanCommandBuffer>,
+        surface_targets: &mut [&mut VulkanSurfaceTexture],
+        signal_present: bool,
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         if self.shared.is_lost() || self.shared.error_hub.is_destroyed_or_lost() {
             return (Err(VulkanError::DeviceLost), fail_and_drop_cbs(command_buffers));
@@ -232,9 +247,10 @@ impl VulkanQueue {
         }
 
         let staged_waits = core::mem::take(&mut *lock_unpoison(&self.pending_waits));
-        let mut wait_sems = Vec::with_capacity(staged_waits.len() + surface_targets.len());
-        let mut wait_stages = Vec::with_capacity(staged_waits.len() + surface_targets.len());
-        let mut wait_vals = Vec::with_capacity(staged_waits.len() + surface_targets.len());
+        let wait_cap = staged_waits.len() + surface_targets.len().saturating_mul(2);
+        let mut wait_sems = Vec::with_capacity(wait_cap);
+        let mut wait_stages = Vec::with_capacity(wait_cap);
+        let mut wait_vals = Vec::with_capacity(wait_cap);
         let mut has_timeline_wait = false;
         for w in &staged_waits {
             wait_sems.push(w.semaphore);
@@ -242,16 +258,25 @@ impl VulkanQueue {
             wait_vals.push(w.value.unwrap_or(0));
             has_timeline_wait |= w.value.is_some();
         }
-        let mut sig_sems = Vec::with_capacity(surface_targets.len() + 1);
-        let mut sig_vals = Vec::with_capacity(surface_targets.len() + 1);
+        let sig_cap = if signal_present { surface_targets.len() } else { 0 } + 1;
+        let mut sig_sems = Vec::with_capacity(sig_cap);
+        let mut sig_vals = Vec::with_capacity(sig_cap);
         for target in surface_targets.iter() {
             if !target.acquire_consumed {
                 wait_sems.push(target.acquire_semaphore());
-                wait_stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+                wait_stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
                 wait_vals.push(0);
             }
-            sig_sems.push(target.present_semaphore());
-            sig_vals.push(0);
+            if signal_present {
+                let present_sem = target.present_semaphore();
+                if target.present_signaled && !target.presented {
+                    wait_sems.push(present_sem);
+                    wait_stages.push(vk::PipelineStageFlags::TOP_OF_PIPE);
+                    wait_vals.push(0);
+                }
+                sig_sems.push(present_sem);
+                sig_vals.push(0);
+            }
         }
 
         let fence = match &signal {
@@ -320,7 +345,7 @@ impl VulkanQueue {
                     retained.push(RetainedObject::Callback(done));
                 }
                 for target in surface_targets.iter_mut() {
-                    target.record_submit_consumption(serial);
+                    target.record_submit_consumption(serial, signal_present);
                 }
                 self.shared.sync.commit_submit(signal, retained);
                 drop(submit_guard);
