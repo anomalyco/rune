@@ -6,18 +6,32 @@ license.workspace = true
 description = "Content-addressed image decoding, linear-light mip generation, shelf pixel atlas, SVG/AVIF/JXL/EXR/HEIF codecs, and OS app icon rasterization for Rune."
 
 [features]
-default = ["bmp", "gif", "icc", "ico", "jpeg", "json", "pdf-preview", "png", "runtime", "svg", "svg-raster", "web-browser", "webp"]
+default = ["animated", "bmp", "gif", "icc", "ico", "jpeg", "json", "lottie", "pdf-preview", "png", "runtime", "svg", "svg-raster", "web-browser", "webp"]
 # Full image runtime: async decode queue, cache, shelf pixel atlas, linear-light mip generation
 # (including sRGB LUTs), GPU residency budgeting, pixel readback, KTX2, Lottie cache, and OS icon
-# rasterization. On by default and implied by every codec feature, `json`, and `test-hooks`;
-# disable with `default-features = false` (and no codec/`json` features) so image-free builds
-# compile down to lean API-identical stubs (retaining in-memory `Pixels`, URL/`srcset` metadata,
-# and local `font_file` reads).
+# rasterization. On by default and implied by every codec feature, `animated`, `json`, `lottie`,
+# and `test-hooks`; disable with `default-features = false` (and no codec/`json` features) so
+# image-free builds compile down to lean API-identical stubs (retaining in-memory `Pixels`,
+# URL/`srcset` metadata, and local `font_file` reads).
 runtime = []
-# Bodymovin / dotLottie JSON parsing via `rune-core/json`. On by default so `LottieCache`
-# decodes Lottie animations out of the box; disable with `default-features = false` to omit
-# `serde` and `serde_json` completely.
+# Multi-frame animated image decoding, frame timing, background streaming (`rune-anim`), WebCodecs
+# browser animation helpers, and attached `AnimationControl` playback for GIF, WebP, and APNG. On
+# by default (and in `rune-image`'s own unit-test builds); disable with `default-features = false`
+# (and without `animated`) so still-image builds (even with `png`, `gif`, `webp`, or `web-browser`
+# enabled) skip the animated playback stack and decode frame 0 through the still paths while
+# keeping `AnimationControl` as a lightweight stateful handle stub.
+animated = ["runtime"]
+# Bodymovin / dotLottie JSON parsing via `rune-core/json`. On by default and implied by `lottie`
+# so `LottieCache` decodes Lottie animations out of the box; disable both with
+# `default-features = false` to omit `serde` and `serde_json` completely. Enabling `json` alone
+# leaves `LottieCache` and `Lottie` as API-identical stubs unless `lottie` is also enabled.
 json = ["runtime", "rune-core/json"]
+# Cached, off-UI-thread Lottie (`.json`) and dotLottie (`.lottie`) loading (`LottieCache` and
+# `Lottie`), including bounded LRU caching, embedded/external raster image preflight, and SSRF URL
+# policy checks. On by default; disable with `default-features = false` (and without `lottie`) so
+# Lottie-free builds skip the loader modules and compile `LottieCache` and `Lottie` down to
+# API-identical stubs returning an error naming `lottie` (or `runtime` when `runtime` is also off).
+lottie = ["runtime", "json"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`from_url.js`, `fetch`,
 # `createImageBitmap`, WebCodecs `ImageDecoder`, and Canvas 2D SVG rasterization) and async
 # `wasm_bindgen_futures::spawn_local` scheduling. Off (for example with `default-features = false`),

@@ -1,23 +1,34 @@
-//! Lightweight uninhabited/stateful stubs compiled when every animated image codec feature is
-//! disabled (`gif`, `webp`, and `png` on native; `png` and `web-browser` on
-//! `wasm32-unknown-unknown`).
+//! Lightweight uninhabited/stateful stubs compiled when the default-on `animated` feature is
+//! disabled (in non-test builds) or every animated image codec feature is disabled (`gif`,
+//! `webp`, and `png` on native; `png` and `web-browser` on `wasm32-unknown-unknown`).
 
 use std::sync::Arc;
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    not(any(feature = "gif", feature = "webp", feature = "png", test))
+    not(any(
+        test,
+        all(
+            feature = "animated",
+            any(feature = "gif", feature = "webp", feature = "png")
+        )
+    ))
 ))]
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[cfg(not(any(
-    feature = "png",
+    test,
     all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "gif", feature = "webp")
-    ),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
+        feature = "animated",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "gif", feature = "webp")
+            ),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+        )
+    )
 )))]
 use crate::{Mip, MipChain};
 
@@ -30,7 +41,7 @@ struct StubControlState {
     rate_bits: AtomicU32,
 }
 
-/// Lightweight stateful transport handle compiled when all animated image codecs are disabled.
+/// Lightweight stateful transport handle compiled when `animated` or all animated codecs are off.
 ///
 /// Preserves the public `AnimationControl` contract: defaults to playing at `1.0×` speed,
 /// looping, at time `0.0` (frame `0`), with shared handle state across clones.
@@ -135,13 +146,18 @@ impl AnimationControl {
 }
 
 #[cfg(not(any(
-    feature = "png",
+    test,
     all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "gif", feature = "webp")
-    ),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
+        feature = "animated",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "gif", feature = "webp")
+            ),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+        )
+    )
 )))]
 impl AnimationControl {
     #[inline]
@@ -167,13 +183,18 @@ impl AnimationControl {
 }
 
 #[cfg(not(any(
-    feature = "png",
+    test,
     all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "gif", feature = "webp")
-    ),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
+        feature = "animated",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "gif", feature = "webp")
+            ),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+        )
+    )
 )))]
 pub(crate) mod clock {
     #[derive(Clone, Copy)]
@@ -231,17 +252,23 @@ pub(crate) mod clock {
 }
 
 #[cfg(not(any(
-    feature = "png",
+    test,
     all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "gif", feature = "webp")
-    ),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
+        feature = "animated",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "gif", feature = "webp")
+            ),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+        )
+    )
 )))]
 pub(crate) mod control {
     use std::sync::Arc;
 
+    #[cfg(feature = "animated")]
     pub use super::AnimationControl;
     use super::Motion;
 
@@ -265,13 +292,18 @@ pub(crate) mod control {
 }
 
 #[cfg(not(any(
-    feature = "png",
+    test,
     all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "gif", feature = "webp")
-    ),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
+        feature = "animated",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "gif", feature = "webp")
+            ),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+        )
+    )
 )))]
 pub(crate) mod web {
     #[allow(dead_code)]
@@ -282,17 +314,103 @@ pub(crate) mod web {
     ) -> bool {
         false
     }
+
+    #[cfg(all(
+        not(any(feature = "animated", test)),
+        target_arch = "wasm32",
+        target_os = "unknown",
+        feature = "web-browser"
+    ))]
+    #[inline]
+    pub(crate) fn animated_mime(_bytes: &[u8]) -> Option<&'static str> {
+        None
+    }
+
+    #[cfg(all(
+        not(any(feature = "animated", test)),
+        target_arch = "wasm32",
+        target_os = "unknown",
+        feature = "web-browser"
+    ))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub(crate) enum BrowserFrameStep {
+        Continue,
+        Stop,
+        FallBackToStill,
+    }
+
+    #[cfg(all(
+        not(any(feature = "animated", test)),
+        target_arch = "wasm32",
+        target_os = "unknown",
+        feature = "web-browser"
+    ))]
+    pub(crate) struct BrowserAnimationBuilder;
+
+    #[cfg(all(
+        not(any(feature = "animated", test)),
+        target_arch = "wasm32",
+        target_os = "unknown",
+        feature = "web-browser"
+    ))]
+    impl BrowserAnimationBuilder {
+        #[inline]
+        pub(crate) fn new(
+            _frame_count: usize,
+            _repetition_count: f64,
+            _limits: crate::ImageLimits,
+            _max_raster_px: Option<u32>,
+        ) -> Self {
+            Self
+        }
+
+        #[inline]
+        pub(crate) fn check_frame(
+            &mut self,
+            _src_w: u32,
+            _src_h: u32,
+        ) -> Result<BrowserFrameStep, crate::ImageError> {
+            Ok(BrowserFrameStep::FallBackToStill)
+        }
+
+        #[inline]
+        pub(crate) fn push_frame(
+            &mut self,
+            _duration_us: f64,
+            _mips: crate::MipChain,
+        ) -> BrowserFrameStep {
+            BrowserFrameStep::FallBackToStill
+        }
+
+        #[inline]
+        pub(crate) fn finish(self) -> Option<crate::Decoded> {
+            None
+        }
+    }
 }
 
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    not(any(feature = "gif", feature = "webp", feature = "png", test))
+    not(any(
+        test,
+        all(
+            feature = "animated",
+            any(feature = "gif", feature = "webp", feature = "png")
+        )
+    ))
 ))]
 pub(crate) enum StreamMotion {}
 
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    not(any(feature = "gif", feature = "webp", feature = "png", test))
+    not(any(
+        test,
+        all(
+            feature = "animated",
+            any(feature = "gif", feature = "webp", feature = "png")
+        )
+    ))
 ))]
 impl StreamMotion {
     #[inline]
@@ -301,27 +419,52 @@ impl StreamMotion {
     }
 }
 
-/// Uninhabited stub when every animated codec feature is disabled so LLVM eliminates all
-/// multi-frame playback and reconstruction branches automatically.
+/// Result of reconstructing a slot's pixels in `Backing::Gpu` mode when mounted directly as
+/// `crate::animated` (`animated` disabled in non-test builds).
+#[cfg(not(any(feature = "animated", test)))]
+#[allow(dead_code)]
+pub(crate) enum ReconstructedFrame<'a> {
+    Borrowed(&'a MipChain),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    StreamExact(Arc<[Mip]>),
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    StreamFallback {
+        actual_frame: usize,
+        mips: Option<Arc<[Mip]>>,
+    },
+}
+
+/// Uninhabited stub when `animated` or every animated codec feature is disabled so LLVM
+/// eliminates all multi-frame playback and reconstruction branches automatically.
 #[cfg(not(any(
-    feature = "png",
+    test,
     all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "gif", feature = "webp")
-    ),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
+        feature = "animated",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "gif", feature = "webp")
+            ),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+        )
+    )
 )))]
 pub(crate) enum Motion {}
 
 #[cfg(not(any(
-    feature = "png",
+    test,
     all(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        any(feature = "gif", feature = "webp")
-    ),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
-    test
+        feature = "animated",
+        any(
+            feature = "png",
+            all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(feature = "gif", feature = "webp")
+            ),
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"),
+        )
+    )
 )))]
 impl Motion {
     #[inline]
@@ -363,7 +506,7 @@ impl Motion {
         &'a self,
         _first: &'a MipChain,
         _i: usize,
-    ) -> Option<super::ReconstructedFrame<'a>> {
+    ) -> Option<crate::animated::ReconstructedFrame<'a>> {
         match *self {}
     }
 
@@ -412,6 +555,49 @@ impl Motion {
     #[inline]
     pub(crate) fn stream_weak(&self) -> Option<Weak<StreamMotion>> {
         match *self {}
+    }
+}
+
+#[cfg(not(any(feature = "animated", test)))]
+#[allow(dead_code)]
+pub(crate) enum AnimatedFirstFrame {
+    NotAnimated,
+    Done(Result<(u32, u32, Vec<u8>, crate::ColorGamut), crate::ImageError>),
+}
+
+#[cfg(not(any(feature = "animated", test)))]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn decode_first_frame_rgba(
+    _bytes: &[u8],
+    _limits: crate::ImageLimits,
+) -> AnimatedFirstFrame {
+    AnimatedFirstFrame::NotAnimated
+}
+
+/// Outcome of attempting an animated decode when `animated` is disabled in non-test builds.
+#[cfg(not(any(feature = "animated", test)))]
+pub(crate) enum AnimatedDecode {
+    NotAnimated,
+    Cancelled,
+    #[allow(dead_code)]
+    Done(Result<crate::Decoded, crate::ImageError>),
+}
+
+/// With `animated` disabled, animated decoding defers to the still-image path (or the browser on
+/// web) so callers receive frame 0 as a still image.
+#[cfg(not(any(feature = "animated", test)))]
+#[inline]
+pub(crate) fn decode_with_limits(
+    _bytes: &Arc<[u8]>,
+    _max_px: Option<u32>,
+    _limits: crate::ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> AnimatedDecode {
+    if !alive() {
+        AnimatedDecode::Cancelled
+    } else {
+        AnimatedDecode::NotAnimated
     }
 }
 

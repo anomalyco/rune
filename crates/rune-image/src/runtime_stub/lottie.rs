@@ -1,4 +1,4 @@
-//! Lightweight `LottieCache` and `Lottie` stubs compiled when `runtime` is off.
+//! Lightweight `LottieCache` and `Lottie` stubs compiled when `runtime` or `lottie` is off.
 
 use std::fmt;
 use std::path::Path;
@@ -8,10 +8,12 @@ use rune_core::{
     DotLottieLimits, LottieAnimation, LottieControl, LottieError, LottieImageAsset, Waker,
 };
 
-use super::RUNTIME_DISABLED_MSG;
-use super::cache::ImageCache;
-use super::cache::image::Image;
-use crate::ImageLimits;
+use crate::{Image, ImageCache, ImageLimits};
+
+#[cfg(not(feature = "runtime"))]
+const LOTTIE_DISABLED_MSG: &str = super::RUNTIME_DISABLED_MSG;
+#[cfg(feature = "runtime")]
+const LOTTIE_DISABLED_MSG: &str = "Lottie loading requires rune-image's `lottie` feature";
 
 const DEFAULT_LOTTIE_CACHE_MAX_ENTRIES: usize = 64;
 const DEFAULT_LOTTIE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -21,7 +23,7 @@ const DEFAULT_MAX_LOTTIE_URL_BYTES: usize = 4 * 1024;
 
 fn lottie_disabled_error_ref() -> &'static LottieError {
     static ERR: OnceLock<LottieError> = OnceLock::new();
-    ERR.get_or_init(|| LottieError::Io(RUNTIME_DISABLED_MSG.into()))
+    ERR.get_or_init(|| LottieError::Io(LOTTIE_DISABLED_MSG.into()))
 }
 
 pub type LottieId = [u8; 32];

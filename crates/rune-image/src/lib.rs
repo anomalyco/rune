@@ -7,7 +7,10 @@
 #[cfg(feature = "runtime")]
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(feature = "animated", test)))]
+pub(crate) mod animated;
+#[cfg(all(feature = "runtime", not(any(feature = "animated", test))))]
+#[path = "animated/stub.rs"]
 pub(crate) mod animated;
 #[cfg(feature = "runtime")]
 mod app_icon;
@@ -82,14 +85,33 @@ mod ico;
 mod codec_feature_tests;
 #[cfg(feature = "runtime")]
 mod image;
+#[cfg(any(feature = "jpeg-encode", all(test, feature = "runtime")))]
 mod jpeg_encode;
+#[cfg(not(any(feature = "jpeg-encode", all(test, feature = "runtime"))))]
+mod jpeg_encode {
+    use crate::ImageError;
+
+    #[cold]
+    #[inline(never)]
+    pub fn encode_jpeg_rgb8(
+        _width: u32,
+        _height: u32,
+        _rgb: &[u8],
+        _quality: u8,
+    ) -> Result<Vec<u8>, ImageError> {
+        Err(ImageError("JPEG encoding needs rune's `jpeg-encode` feature".into()))
+    }
+}
 #[cfg(feature = "runtime")]
 mod jxl;
 #[cfg(feature = "runtime")]
 pub(crate) mod ktx2;
 #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
 mod limits;
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "lottie"))]
+mod lottie;
+#[cfg(all(feature = "runtime", not(feature = "lottie")))]
+#[path = "runtime_stub/lottie.rs"]
 mod lottie;
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif"))]
 mod mip_tests;
@@ -105,7 +127,22 @@ pub mod pixels;
 #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
 #[doc(hidden)]
 pub mod place;
+#[cfg(feature = "png")]
 mod png_encode;
+#[cfg(not(feature = "png"))]
+mod png_encode {
+    use crate::ImageError;
+
+    #[cold]
+    #[inline(never)]
+    pub fn encode_png_rgba8(
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> Result<Vec<u8>, ImageError> {
+        Err(ImageError("PNG encoding needs rune's `png` feature".into()))
+    }
+}
 #[cfg(feature = "runtime")]
 mod probe;
 #[cfg(feature = "runtime")]

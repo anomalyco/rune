@@ -341,6 +341,7 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         "feature `runtime = []` must be declared in crates/rune-image/Cargo.toml"
     );
     for feat in [
+        "animated",
         "avif",
         "bmp",
         "exr",
@@ -350,6 +351,7 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         "jpeg",
         "json",
         "jxl",
+        "lottie",
         "pdf-preview",
         "png",
         "svg",
@@ -366,6 +368,26 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
             "feature `{feat}` must imply `runtime`: {line}"
         );
     }
+    assert!(
+        default_line.contains(r#""animated""#),
+        "feature `animated` must remain enabled in rune-image default: {default_line}"
+    );
+    assert!(
+        manifest
+            .lines()
+            .any(|l| l.trim_start().starts_with(r#"animated = ["runtime"]"#)),
+        "feature `animated = [\"runtime\"]` must be declared in crates/rune-image/Cargo.toml"
+    );
+    assert!(
+        default_line.contains(r#""lottie""#),
+        "feature `lottie` must remain enabled in rune-image default: {default_line}"
+    );
+    assert!(
+        manifest
+            .lines()
+            .any(|l| l.trim_start().starts_with(r#"lottie = ["runtime", "json"]"#)),
+        "feature `lottie = [\"runtime\", \"json\"]` must be declared in crates/rune-image/Cargo.toml"
+    );
 }
 
 #[cfg(feature = "png")]
@@ -597,4 +619,18 @@ fn runtime_disabled_stubs_preserve_pixels_urls_and_font_file() {
     assert!(atlas.all_shown_current());
     assert!(atlas.dirty_images().is_none());
     assert!(!atlas.clear());
+}
+
+#[cfg(all(feature = "runtime", not(feature = "lottie")))]
+#[test]
+fn lottie_disabled_stub_reports_feature_name() {
+    let cache = crate::LottieCache::new(std::sync::Arc::new(|| {}));
+    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.cached_bytes(), 0);
+    let handle = cache.load(b"{}".as_slice());
+    assert!(handle.is_ready());
+    assert!(!handle.is_pending());
+    let err = handle.wait().expect_err("Lottie load must fail when `lottie` is disabled");
+    assert!(err.to_string().contains("`lottie`"), "expected `lottie` in error: {err}");
 }
