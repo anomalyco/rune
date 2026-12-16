@@ -35,6 +35,7 @@ pub(super) struct FinalizeApply {
     pub(super) time_scales: Vec<f32>,
     pub(super) skip_spans: Vec<memo_reuse::CleanApplySpan>,
     pub(super) landed: bool,
+    pub(super) flying_idx: flying::FlyingIndex,
 }
 
 impl RuntimeCore {
@@ -73,6 +74,7 @@ impl RuntimeCore {
             mut time_scales,
             mut skip_spans,
             landed,
+            flying_idx,
         } = fin;
 
         scratch.old_finder.reset();
@@ -208,7 +210,7 @@ impl RuntimeCore {
                 &mut self.scene,
                 &taffy,
                 &self.commit.virtuals,
-                &self.motion.flying,
+                &flying_idx,
                 &mut self.text,
                 self.env.scale,
                 self.reduced_motion,
@@ -277,6 +279,7 @@ impl RuntimeCore {
             self.scene.store().is_animating(*id, prop::FRAME)
                 && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i]))
         });
+        self.scroll.sticky_nodes.update(self.tree.nodes_gen(), &self.tree.nodes, &next_summary.sticky, present_len);
         next_summary.mark_valid(
             self.tree.nodes_gen(),
             present_len,

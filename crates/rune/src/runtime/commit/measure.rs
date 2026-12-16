@@ -714,7 +714,18 @@ impl Measurement<'_> {
             // Rows of a list kept with its memo came from the last commit's nodes: mark which mount
             // quietly, as `populate_virtual_children` marks a list's rows.
             for (path, quiet) in self.kept_lists.drain(..) {
-                let Some(list) = nodes.iter().position(|n| n.path == path) else { continue };
+                let old_idx = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)).copied();
+                let list = old_idx
+                    .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path))
+                    .or_else(|| {
+                        let oi = old_idx?;
+                        reused.iter().find_map(|s| {
+                            (oi >= s.old_start && oi < s.old_start + s.len)
+                                .then(|| s.new_start + (oi - s.old_start))
+                        }).filter(|&i| nodes.get(i).is_some_and(|n| n.path == path))
+                    })
+                    .or_else(|| nodes.iter().position(|n| n.path == path));
+                let Some(list) = list else { continue };
                 for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent() >= Some(list)).filter(|n| n.parent() == Some(list)).zip(quiet) {
                     n.set_virtual_mount(quiet);
                 }

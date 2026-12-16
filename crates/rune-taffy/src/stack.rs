@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// Sized with ~3× headroom above the largest measured leaf call chain under
 /// `LayoutStoreView::compute_child_layout_inner` on x86_64 (~5.3 KiB Taffy container frame +
-/// ~9 KiB Parley shaping/line-breaking + 16 KiB `skrifa` outline scratch + OS/unwind slack ≈
+/// ~9 KiB `rune-text` shaping/line-breaking + 16 KiB `skrifa` outline scratch + OS/unwind slack ≈
 /// 44 KiB; `8 KiB` of the margin also absorbs the `16 KiB` fiber stack guarantee on Windows),
 /// while leaving ~720 KiB on a 1 MiB thread stack so ordinary trees up to ~50 nested list levels
 /// (~150 flex nodes) allocate zero segments.

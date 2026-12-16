@@ -328,6 +328,9 @@ impl RuntimeCore {
             }
         }
         self.scroll.stuck[i] = stuck_xy;
+        if stuck_xy[1] > 0.0 {
+            self.scroll.sticky_nodes.record_painted(i);
+        }
         kids_fade
     }
 }

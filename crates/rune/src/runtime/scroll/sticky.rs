@@ -14,8 +14,10 @@ pub(in crate::runtime) const UNBOUNDED: [f32; 8] = [f32::NEG_INFINITY, f32::INFI
 /// Points of shift over which `El::stuck_shadow` fades in.
 pub(in crate::runtime) const SHADOW_RAMP: f32 = 8.0;
 
+mod index;
 mod keeps;
 mod virtual_stack;
+pub(in crate::runtime) use index::StickyIndex;
 pub(in crate::runtime) use keeps::{Hold, Keep, Reveal, keep_y};
 use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 
@@ -505,10 +507,21 @@ impl RuntimeCore {
             let d = self.paint.drawn[r];
             if d[1] >= view[1] - 0.5 && d[1] + d[3] <= view[1] + view[3] + 0.5 { return None; }
         }
-        let cover = (0..self.tree.nodes.len())
-            .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
-            .map(|j| self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1])
-            .fold(0.0f32, f32::max);
+        let mut cover = 0.0f32;
+        self.for_each_painted_stuck_y(|j| {
+            if self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s) {
+                cover = cover.max(self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1]);
+            }
+        });
+        #[cfg(test)]
+        debug_assert_eq!(
+            cover,
+            (0..self.tree.nodes.len())
+                .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
+                .map(|j| self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1])
+                .fold(0.0f32, f32::max),
+            "stuck_cover_for sticky_nodes index diverged from full-tree scan"
+        );
         Some(f64::from(cover))
     }
 
@@ -535,20 +548,20 @@ impl RuntimeCore {
         let (list_cross_lo, list_cross_hi) = if horizontal { (list_t[1], list_t[3]) } else { (list_t[0], list_t[2]) };
         let check_cross = list_cross_hi > list_cross_lo;
         let (mut leading, mut trailing) = (0.0_f64, 0.0_f64);
-        for a in (s + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(s)) {
+        self.for_each_sticky_candidate(Some(s), |a| {
             if horizontal {
-                let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, a) else { continue };
-                if nodes[a].hidden() || self.subtree_exiting(a) { continue; }
-                let Some(p) = nodes[a].parent() else { continue };
+                let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, a) else { return };
+                if nodes[a].hidden() || self.subtree_exiting(a) { return; }
+                let Some(p) = nodes[a].parent() else { return };
                 let Some(vp) = std::iter::successors(Some(p), |&u| nodes[u].parent())
                     .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x())
-                else { continue };
-                if vp != s { continue; }
+                else { return };
+                if vp != s { return; }
                 if check_cross
                     && nodes[a].target[3] > nodes[a].target[1]
                     && (nodes[a].target[3] <= list_cross_lo || nodes[a].target[1] >= list_cross_hi)
                 {
-                    continue;
+                    return;
                 }
                 let (left, right, band_w, dx) = sticky_horizontal_axis(nodes, tables, scrolls, (a, p, s), (edge, inset));
                 if edge == StickyEdge::Left && dx > 0.0 {
@@ -557,15 +570,15 @@ impl RuntimeCore {
                     trailing = trailing.max(f64::from((band_w - (left + dx)).max(0.0)));
                 }
             } else {
-                let Some((edge, inset, tail)) = self.scroll.sticky_y_of(nodes, a) else { continue };
-                if nodes[a].hidden() || self.subtree_exiting(a) { continue; }
-                let Some(p) = nodes[a].parent() else { continue };
-                if vertical_viewport(nodes, a) != Some(s) { continue; }
+                let Some((edge, inset, tail)) = self.scroll.sticky_y_of(nodes, a) else { return };
+                if nodes[a].hidden() || self.subtree_exiting(a) { return; }
+                let Some(p) = nodes[a].parent() else { return };
+                if vertical_viewport(nodes, a) != Some(s) { return; }
                 if check_cross
                     && nodes[a].target[2] > nodes[a].target[0]
                     && (nodes[a].target[2] <= list_cross_lo || nodes[a].target[0] >= list_cross_hi)
                 {
-                    continue;
+                    return;
                 }
                 let (top, bottom, band_h, dy) = sticky_vertical_axis(nodes, tables, scrolls, virtuals, (a, p, s), (edge, inset, tail), true);
                 if edge == StickyEdge::Top && dy > 0.0 {
@@ -574,7 +587,7 @@ impl RuntimeCore {
                     trailing = trailing.max(f64::from((band_h - (top + dy)).max(0.0)));
                 }
             }
-        }
+        });
         (leading, trailing)
     }
 

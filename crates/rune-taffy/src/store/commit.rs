@@ -10,6 +10,11 @@ use super::tables::{apply_parked_inset, clear_slot_resources};
 use super::*;
 use crate::cache::CompactCache;
 
+enum ReconcileMode<'a> {
+    Live { force_measure_dirty: bool },
+    Parked(Option<&'a ParkedSlotLayout>),
+}
+
 impl LayoutStore {
     #[inline]
     fn clear_commit_dirty_slots(&mut self) {
@@ -262,201 +267,16 @@ impl LayoutStore {
         child_mark: usize,
         children_dirty: bool,
     ) -> (SlotId, bool) {
-        let dirty_start = self.dirty_child_positions_start(child_mark as u32);
-        let child_len = (self.child_scratch.len() - child_mark) as u32;
-        debug_assert!(child_len <= CHILD_LEN_MASK);
-
-        let existing = match hint {
-            Some(h) if self.slot_owns_key(key, h) => {
-                debug_assert_eq!(self.key_get(key), Some(h.0));
-                Some(h.0)
-            }
-            _ => self.key_get(key),
-        };
-        if let Some(s) = existing {
-            debug_assert!(self.slot_owns_key(key, SlotId(s)));
-            let idx = s as usize;
-            let prev_idx = &mut self.node_idx[idx];
-            let first_visit = *prev_idx == UNMOUNTED;
-            if first_visit {
-                self.visited_existing += 1;
-                reserve_quarter_octave(&mut self.curr_live_slots, 1);
-                self.curr_live_slots.push(s);
-            }
-            *prev_idx = node_idx;
-
-            let old_start = self.slots[idx].child_start as usize;
-            let old_len = self.slots[idx].child_len();
-            let kids_changed = if old_len != child_len {
-                true
-            } else if child_len == 0 {
-                false
-            } else {
-                let new_kids = &self.child_scratch[child_mark..];
-                if first_visit {
-                    &self.prev_children[old_start..old_start + old_len as usize] != new_kids
-                } else {
-                    &self.curr_children[old_start..old_start + old_len as usize] != new_kids
-                }
-            };
-            let child_start = if child_len == 0 {
-                self.curr_children.len() as u32
-            } else if !first_visit && !kids_changed {
-                old_start as u32
-            } else {
-                let start = self.curr_children.len() as u32;
-                let new_kids = &self.child_scratch[child_mark..];
-                reserve_quarter_octave(&mut self.curr_children, new_kids.len());
-                self.curr_children.extend_from_slice(new_kids);
-                start
-            };
-
-            let slot = &mut self.slots[idx];
-            let style_changed = slot.style != style;
-            if style_changed {
-                preserve_inline_inset(slot, s, &style, &mut self.resolved_insets);
-                slot.style = style;
-            }
-            let slot_display = slot.style.display();
-            if !self.grid_infos.is_empty() && (slot_display != Display::Grid || child_len == 0) {
-                self.grid_infos.remove(&(s as u64));
-            }
-            slot.child_start = child_start;
-
-            let had_measure = slot.has_context();
-            let has_measure = measure.is_some();
-            let measure_changed = match (had_measure, measure) {
-                (false, None) => false,
-                (false, Some(new_m)) => {
-                    slot.measure_hash = new_m;
-                    true
-                }
-                (true, None) => {
-                    slot.measure_hash = 0;
-                    true
-                }
-                (true, Some(new_m)) => {
-                    let changed = force_measure_dirty || slot.measure_hash != new_m;
-                    slot.measure_hash = new_m;
-                    changed
-                }
-            };
-            let was_mutated = slot.has_mutated();
-            let was_commit_dirty = slot.is_commit_dirty();
-            let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
-            let dirty = style_changed || kids_changed || measure_changed || children_dirty;
-            let track_grids = !self.uniform_grids.is_empty();
-            let now_commit_dirty = was_commit_dirty || (dirty && track_grids);
-            let inset_bits = slot.child_len_and_flags & INSET_MODE_MASK;
-            slot.child_len_and_flags = child_len
-                | inset_bits
-                | if has_measure { HAS_CTX_BIT } else { 0 }
-                | if now_mutated { MUTATED_BIT } else { 0 }
-                | if now_commit_dirty {
-                    COMMIT_DIRTY_BIT
-                } else {
-                    0
-                };
-
-            if dirty {
-                slot.cache
-                    .clear(&mut slot.cache_overflow, &mut self.cache_overflows);
-            }
-            if now_mutated && !was_mutated {
-                self.mutated_slots.push(s);
-            }
-            if now_commit_dirty && !was_commit_dirty {
-                self.commit_dirty_slots.push(s);
-            }
-            if track_grids && self.uniform_grids.contains_key(&(s as u64)) {
-                if !first_visit
-                    || style_changed
-                    || kids_changed
-                    || measure_changed
-                    || slot_display != Display::Grid
-                    || child_len == 0
-                {
-                    self.uniform_grids.remove(&(s as u64));
-                } else {
-                    let dirty_slice = &self.dirty_child_positions[dirty_start..];
-                    if !dirty_slice.is_empty() {
-                        let any_oof = dirty_slice.iter().any(|&pos| {
-                            let child_slot = self.child_scratch[pos as usize];
-                            self.slots[child_slot as usize]
-                                .style
-                                .position()
-                                .is_out_of_flow()
-                        });
-                        if any_oof {
-                            self.uniform_grids.remove(&(s as u64));
-                        } else if let Some(ug) = self.uniform_grids.get_mut(&(s as u64)) {
-                            let base = child_mark as u32;
-                            for &pos in dirty_slice {
-                                ug.dirty.step(UniformDirtyEvent::MarkChild(pos - base));
-                            }
-                        }
-                    } else if children_dirty
-                        && let Some(ug) = self.uniform_grids.get_mut(&(s as u64))
-                    {
-                        ug.dirty.step(UniformDirtyEvent::Overflow);
-                    }
-                }
-            }
-            self.dirty_child_positions.truncate(dirty_start);
-            self.child_scratch.truncate(child_mark);
-            (SlotId(s), dirty)
-        } else {
-            let child_start = self.curr_children.len() as u32;
-            if child_len > 0 {
-                let new_kids = &self.child_scratch[child_mark..];
-                reserve_quarter_octave(&mut self.curr_children, new_kids.len());
-                self.curr_children.extend_from_slice(new_kids);
-            }
-            self.dirty_child_positions.truncate(dirty_start);
-            self.child_scratch.truncate(child_mark);
-            let track_grids = !self.uniform_grids.is_empty();
-            let new_slot = RetainedSlot {
-                style,
-                cache: CompactCache::new(),
-                box_rect: [0.0; 4],
-                measure_hash: measure.unwrap_or(0),
-                child_start,
-                child_len_and_flags: child_len
-                    | if measure.is_some() { HAS_CTX_BIT } else { 0 }
-                    | MUTATED_BIT
-                    | if track_grids { COMMIT_DIRTY_BIT } else { 0 },
-                cache_overflow: NO_OVERFLOW,
-                born_commit: self.commit_gen,
-            };
-            let s = if let Some(free_s) = self.free.pop() {
-                let idx = free_s as usize;
-                self.slots[idx] = new_slot;
-                self.node_idx[idx] = node_idx;
-                self.slot_keys[idx] = key;
-                free_s
-            } else {
-                let s = self.slots.len() as u32;
-                reserve_quarter_octave(&mut self.slots, 1);
-                reserve_quarter_octave(&mut self.node_idx, 1);
-                reserve_quarter_octave(&mut self.slot_keys, 1);
-                self.slots.push(new_slot);
-                self.node_idx.push(node_idx);
-                self.slot_keys.push(key);
-                s
-            };
-            reserve_quarter_octave(&mut self.curr_live_slots, 1);
-            self.curr_live_slots.push(s);
-            self.mutated_slots.push(s);
-            if track_grids {
-                self.commit_dirty_slots.push(s);
-            }
-            self.key_insert(key, s);
-            if key == 0 {
-                self.zero_key_slot = Some(s);
-            }
-            self.mark_box_written(s as usize);
-            (SlotId(s), true)
-        }
+        self.reconcile_node(
+            key,
+            hint,
+            node_idx,
+            style,
+            measure,
+            child_mark,
+            children_dirty,
+            ReconcileMode::Live { force_measure_dirty },
+        )
     }
 
     /// Reconciles one node of a parked subtree in post-order after its children have pushed onto
@@ -473,186 +293,336 @@ impl LayoutStore {
         child_mark: usize,
         children_dirty: bool,
     ) -> (SlotId, bool) {
+        self.reconcile_node(
+            key,
+            None,
+            node_idx,
+            style,
+            measure,
+            child_mark,
+            children_dirty,
+            ReconcileMode::Parked(warm),
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_node(
+        &mut self,
+        key: u64,
+        hint: Option<SlotId>,
+        node_idx: u32,
+        style: CompactStyle,
+        measure: Option<u64>,
+        child_mark: usize,
+        children_dirty: bool,
+        mode: ReconcileMode<'_>,
+    ) -> (SlotId, bool) {
         let dirty_start = self.dirty_child_positions_start(child_mark as u32);
-        let new_kids = &self.child_scratch[child_mark..];
+        debug_assert!((self.child_scratch.len() - child_mark) as u32 <= CHILD_LEN_MASK);
+
+        let existing = match hint {
+            Some(h) if self.slot_owns_key(key, h) => {
+                debug_assert_eq!(self.key_get(key), Some(h.0));
+                Some(h.0)
+            }
+            _ => self.key_get(key),
+        };
+        match existing {
+            Some(s) => self.reconcile_existing_slot(
+                s, key, node_idx, style, measure, child_mark, children_dirty, dirty_start, mode,
+            ),
+            None => {
+                let warm = match mode {
+                    ReconcileMode::Live { .. } => None,
+                    ReconcileMode::Parked(warm) => warm,
+                };
+                self.insert_new_slot(
+                    key, node_idx, style, measure, child_mark, children_dirty, dirty_start, warm,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_existing_slot(
+        &mut self,
+        s: u32,
+        key: u64,
+        node_idx: u32,
+        style: CompactStyle,
+        measure: Option<u64>,
+        child_mark: usize,
+        children_dirty: bool,
+        dirty_start: usize,
+        mode: ReconcileMode<'_>,
+    ) -> (SlotId, bool) {
+        debug_assert!(self.slot_owns_key(key, SlotId(s)));
+        let child_len = (self.child_scratch.len() - child_mark) as u32;
+        let idx = s as usize;
+        let prev_idx = &mut self.node_idx[idx];
+        let first_visit = *prev_idx == UNMOUNTED;
+        if first_visit {
+            self.visited_existing += 1;
+            reserve_quarter_octave(&mut self.curr_live_slots, 1);
+            self.curr_live_slots.push(s);
+        }
+        *prev_idx = node_idx;
+
+        let old_start = self.slots[idx].child_start as usize;
+        let old_len = self.slots[idx].child_len();
+        let kids_changed = if old_len != child_len {
+            true
+        } else if child_len == 0 {
+            false
+        } else {
+            let new_kids = &self.child_scratch[child_mark..];
+            if first_visit {
+                &self.prev_children[old_start..old_start + old_len as usize] != new_kids
+            } else {
+                &self.curr_children[old_start..old_start + old_len as usize] != new_kids
+            }
+        };
+        let child_start = if child_len == 0 {
+            self.curr_children.len() as u32
+        } else if !first_visit && !kids_changed {
+            old_start as u32
+        } else {
+            let start = self.curr_children.len() as u32;
+            let new_kids = &self.child_scratch[child_mark..];
+            reserve_quarter_octave(&mut self.curr_children, new_kids.len());
+            self.curr_children.extend_from_slice(new_kids);
+            start
+        };
+
+        let slot = &mut self.slots[idx];
+        let style_changed = slot.style != style;
+        if style_changed {
+            preserve_inline_inset(slot, s, &style, &mut self.resolved_insets);
+            slot.style = style;
+        }
+        let slot_display = slot.style.display();
+        if !self.grid_infos.is_empty() && (slot_display != Display::Grid || child_len == 0) {
+            self.grid_infos.remove(&(s as u64));
+        }
+        slot.child_start = child_start;
+
+        let force_measure_dirty = matches!(mode, ReconcileMode::Live { force_measure_dirty: true });
+        let had_measure = slot.has_context();
+        let has_measure = measure.is_some();
+        let measure_changed = match (had_measure, measure) {
+            (false, None) => false,
+            (false, Some(new_m)) => {
+                slot.measure_hash = new_m;
+                true
+            }
+            (true, None) => {
+                slot.measure_hash = 0;
+                true
+            }
+            (true, Some(new_m)) => {
+                let changed = force_measure_dirty || slot.measure_hash != new_m;
+                slot.measure_hash = new_m;
+                changed
+            }
+        };
+        let was_mutated = slot.has_mutated();
+        let was_commit_dirty = slot.is_commit_dirty();
+        let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
+        let mut inset_bits = slot.child_len_and_flags & INSET_MODE_MASK;
+        let track_grids = !self.uniform_grids.is_empty();
+
+        let (dirty, now_commit_dirty) = match mode {
+            ReconcileMode::Live { .. } => {
+                let dirty = style_changed || kids_changed || measure_changed || children_dirty;
+                if dirty {
+                    slot.cache
+                        .clear(&mut slot.cache_overflow, &mut self.cache_overflows);
+                }
+                (dirty, was_commit_dirty || (dirty && track_grids))
+            }
+            ReconcileMode::Parked(warm) => {
+                if track_grids {
+                    self.uniform_grids.remove(&(s as u64));
+                }
+                let dirty =
+                    if let Some(w) = warm.filter(|w| !children_dirty && !w.cache.is_empty()) {
+                        if slot.cache_overflow != NO_OVERFLOW {
+                            self.cache_overflows.release(&mut slot.cache_overflow);
+                        }
+                        if !self.grid_infos.is_empty() {
+                            self.grid_infos.remove(&(s as u64));
+                        }
+                        slot.cache = w.cache;
+                        if let Some(cf) = w.cold_final {
+                            slot.cache_overflow = self.cache_overflows.alloc_cold_final(cf);
+                        }
+                        slot.box_rect = w.box_rect;
+                        inset_bits = apply_parked_inset(
+                            s,
+                            &slot.style,
+                            slot.inset_mode(),
+                            w.inset,
+                            &mut self.resolved_insets,
+                        );
+                        false
+                    } else {
+                        slot.cache
+                            .clear(&mut slot.cache_overflow, &mut self.cache_overflows);
+                        true
+                    };
+                (dirty, was_commit_dirty || track_grids)
+            }
+        };
+
+        slot.child_len_and_flags = child_len
+            | inset_bits
+            | if has_measure { HAS_CTX_BIT } else { 0 }
+            | if now_mutated { MUTATED_BIT } else { 0 }
+            | if now_commit_dirty {
+                COMMIT_DIRTY_BIT
+            } else {
+                0
+            };
+
+        if now_mutated && !was_mutated {
+            self.mutated_slots.push(s);
+        }
+        if now_commit_dirty && !was_commit_dirty {
+            self.commit_dirty_slots.push(s);
+        }
+
+        match mode {
+            ReconcileMode::Live { .. } => {
+                if track_grids && self.uniform_grids.contains_key(&(s as u64)) {
+                    if !first_visit
+                        || style_changed
+                        || kids_changed
+                        || measure_changed
+                        || slot_display != Display::Grid
+                        || child_len == 0
+                    {
+                        self.uniform_grids.remove(&(s as u64));
+                    } else {
+                        let dirty_slice = &self.dirty_child_positions[dirty_start..];
+                        if !dirty_slice.is_empty() {
+                            let any_oof = dirty_slice.iter().any(|&pos| {
+                                let child_slot = self.child_scratch[pos as usize];
+                                self.slots[child_slot as usize]
+                                    .style
+                                    .position()
+                                    .is_out_of_flow()
+                            });
+                            if any_oof {
+                                self.uniform_grids.remove(&(s as u64));
+                            } else if let Some(ug) = self.uniform_grids.get_mut(&(s as u64)) {
+                                let base = child_mark as u32;
+                                for &pos in dirty_slice {
+                                    ug.dirty.step(UniformDirtyEvent::MarkChild(pos - base));
+                                }
+                            }
+                        } else if children_dirty
+                            && let Some(ug) = self.uniform_grids.get_mut(&(s as u64))
+                        {
+                            ug.dirty.step(UniformDirtyEvent::Overflow);
+                        }
+                    }
+                }
+            }
+            ReconcileMode::Parked(_) => self.mark_box_written(idx),
+        }
+
+        self.dirty_child_positions.truncate(dirty_start);
+        self.child_scratch.truncate(child_mark);
+        (SlotId(s), dirty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_new_slot(
+        &mut self,
+        key: u64,
+        node_idx: u32,
+        style: CompactStyle,
+        measure: Option<u64>,
+        child_mark: usize,
+        children_dirty: bool,
+        dirty_start: usize,
+        warm: Option<&ParkedSlotLayout>,
+    ) -> (SlotId, bool) {
+        let child_len = (self.child_scratch.len() - child_mark) as u32;
         let child_start = self.curr_children.len() as u32;
-        let child_len = new_kids.len() as u32;
-        debug_assert!(child_len <= CHILD_LEN_MASK);
         if child_len > 0 {
+            let new_kids = &self.child_scratch[child_mark..];
             reserve_quarter_octave(&mut self.curr_children, new_kids.len());
             self.curr_children.extend_from_slice(new_kids);
         }
-
-        if let Some(s) = self.key_get(key) {
-            debug_assert!(self.slot_owns_key(key, SlotId(s)));
-            let idx = s as usize;
-            let prev_idx = &mut self.node_idx[idx];
-            let first_visit = *prev_idx == UNMOUNTED;
-            if first_visit {
-                self.visited_existing += 1;
-                reserve_quarter_octave(&mut self.curr_live_slots, 1);
-                self.curr_live_slots.push(s);
-            }
-            *prev_idx = node_idx;
-
-            let slot = &mut self.slots[idx];
-            let old_start = slot.child_start as usize;
-            let old_end = old_start + slot.child_len() as usize;
-            let kids_changed = if first_visit {
-                &self.prev_children[old_start..old_end] != new_kids
-            } else {
-                self.curr_children[old_start..old_end] != self.curr_children[child_start as usize..]
-            };
-            let style_changed = slot.style != style;
-            if style_changed {
-                preserve_inline_inset(slot, s, &style, &mut self.resolved_insets);
-                slot.style = style;
-            }
-            if !self.grid_infos.is_empty()
-                && (slot.style.display() != Display::Grid || child_len == 0)
-            {
-                self.grid_infos.remove(&(s as u64));
-            }
-            slot.child_start = child_start;
-
-            let had_measure = slot.has_context();
-            let has_measure = measure.is_some();
-            let measure_changed = match (had_measure, measure) {
-                (false, None) => false,
-                (false, Some(new_m)) => {
-                    slot.measure_hash = new_m;
-                    true
-                }
-                (true, None) => {
-                    slot.measure_hash = 0;
-                    true
-                }
-                (true, Some(new_m)) => {
-                    let changed = slot.measure_hash != new_m;
-                    slot.measure_hash = new_m;
-                    changed
-                }
-            };
-            let was_mutated = slot.has_mutated();
-            let was_commit_dirty = slot.is_commit_dirty();
-            let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
-            let mut inset_bits = slot.child_len_and_flags & INSET_MODE_MASK;
-            let track_grids = !self.uniform_grids.is_empty();
-            if track_grids {
-                self.uniform_grids.remove(&(s as u64));
-            }
-            let dirty = if let Some(w) = warm.filter(|w| !children_dirty && !w.cache.is_empty()) {
-                if slot.cache_overflow != NO_OVERFLOW {
-                    self.cache_overflows.release(&mut slot.cache_overflow);
-                }
-                if !self.grid_infos.is_empty() {
-                    self.grid_infos.remove(&(s as u64));
-                }
-                slot.cache = w.cache;
-                if let Some(cf) = w.cold_final {
-                    slot.cache_overflow = self.cache_overflows.alloc_cold_final(cf);
-                }
-                slot.box_rect = w.box_rect;
-                inset_bits = apply_parked_inset(
-                    s,
-                    &slot.style,
-                    slot.inset_mode(),
-                    w.inset,
-                    &mut self.resolved_insets,
-                );
-                false
-            } else {
-                slot.cache
-                    .clear(&mut slot.cache_overflow, &mut self.cache_overflows);
-                true
-            };
-            let now_commit_dirty = was_commit_dirty || track_grids;
-            slot.child_len_and_flags = child_len
-                | inset_bits
-                | if has_measure { HAS_CTX_BIT } else { 0 }
-                | if now_mutated { MUTATED_BIT } else { 0 }
-                | if now_commit_dirty {
-                    COMMIT_DIRTY_BIT
+        self.dirty_child_positions.truncate(dirty_start);
+        self.child_scratch.truncate(child_mark);
+        let track_grids = !self.uniform_grids.is_empty();
+        let (cache, cold_final, box_rect, dirty) = match warm {
+            Some(w) => {
+                let (c, cf) = if children_dirty || w.cache.is_empty() {
+                    (CompactCache::new(), None)
                 } else {
-                    0
+                    (w.cache, w.cold_final)
                 };
-            if now_mutated && !was_mutated {
-                self.mutated_slots.push(s);
+                (c, cf, w.box_rect, children_dirty || c.is_empty())
             }
-            if now_commit_dirty && !was_commit_dirty {
-                self.commit_dirty_slots.push(s);
+            None => (CompactCache::new(), None, [0.0; 4], true),
+        };
+        let (s, reused_free) = match self.free.pop() {
+            Some(free_s) => (free_s, true),
+            None => (self.slots.len() as u32, false),
+        };
+        let inset_mode = match warm {
+            Some(w) => {
+                apply_parked_inset(s, &style, INSET_ZERO, w.inset, &mut self.resolved_insets)
             }
-            self.mark_box_written(idx);
-            self.dirty_child_positions.truncate(dirty_start);
-            self.child_scratch.truncate(child_mark);
-            (SlotId(s), dirty)
-        } else {
-            self.dirty_child_positions.truncate(dirty_start);
-            self.child_scratch.truncate(child_mark);
-            let track_grids = !self.uniform_grids.is_empty();
-            let (cache, cold_final, box_rect, dirty) = match warm {
-                Some(w) => {
-                    let (c, cf) = if children_dirty || w.cache.is_empty() {
-                        (CompactCache::new(), None)
-                    } else {
-                        (w.cache, w.cold_final)
-                    };
-                    (c, cf, w.box_rect, children_dirty || c.is_empty())
-                }
-                None => (CompactCache::new(), None, [0.0; 4], true),
-            };
-            let s = if let Some(free_s) = self.free.pop() {
-                free_s
-            } else {
-                let s = self.slots.len() as u32;
-                reserve_quarter_octave(&mut self.slots, 1);
-                reserve_quarter_octave(&mut self.node_idx, 1);
-                reserve_quarter_octave(&mut self.slot_keys, 1);
-                self.slots.push(RetainedSlot::empty());
-                self.node_idx.push(UNMOUNTED);
-                self.slot_keys.push(0);
-                s
-            };
-            let inset_mode = match warm {
-                Some(w) => {
-                    apply_parked_inset(s, &style, INSET_ZERO, w.inset, &mut self.resolved_insets)
-                }
-                None => INSET_ZERO,
-            };
-            let cache_overflow = match cold_final {
-                Some(cf) => self.cache_overflows.alloc_cold_final(cf),
-                None => NO_OVERFLOW,
-            };
-            let idx = s as usize;
-            self.slots[idx] = RetainedSlot {
-                style,
-                cache,
-                box_rect,
-                measure_hash: measure.unwrap_or(0),
-                child_start,
-                child_len_and_flags: child_len
-                    | inset_mode
-                    | if measure.is_some() { HAS_CTX_BIT } else { 0 }
-                    | MUTATED_BIT
-                    | if track_grids { COMMIT_DIRTY_BIT } else { 0 },
-                cache_overflow,
-                born_commit: self.commit_gen,
-            };
+            None => INSET_ZERO,
+        };
+        let cache_overflow = match cold_final {
+            Some(cf) => self.cache_overflows.alloc_cold_final(cf),
+            None => NO_OVERFLOW,
+        };
+        let new_slot = RetainedSlot {
+            style,
+            cache,
+            box_rect,
+            measure_hash: measure.unwrap_or(0),
+            child_start,
+            child_len_and_flags: child_len
+                | inset_mode
+                | if measure.is_some() { HAS_CTX_BIT } else { 0 }
+                | MUTATED_BIT
+                | if track_grids { COMMIT_DIRTY_BIT } else { 0 },
+            cache_overflow,
+            born_commit: self.commit_gen,
+        };
+        let idx = s as usize;
+        if reused_free {
+            self.slots[idx] = new_slot;
             self.node_idx[idx] = node_idx;
             self.slot_keys[idx] = key;
-            reserve_quarter_octave(&mut self.curr_live_slots, 1);
-            self.curr_live_slots.push(s);
-            self.mutated_slots.push(s);
-            if track_grids {
-                self.commit_dirty_slots.push(s);
-            }
-            self.key_insert(key, s);
-            if key == 0 {
-                self.zero_key_slot = Some(s);
-            }
-            self.mark_box_written(idx);
-            (SlotId(s), dirty)
+        } else {
+            reserve_quarter_octave(&mut self.slots, 1);
+            reserve_quarter_octave(&mut self.node_idx, 1);
+            reserve_quarter_octave(&mut self.slot_keys, 1);
+            self.slots.push(new_slot);
+            self.node_idx.push(node_idx);
+            self.slot_keys.push(key);
         }
+        reserve_quarter_octave(&mut self.curr_live_slots, 1);
+        self.curr_live_slots.push(s);
+        self.mutated_slots.push(s);
+        if track_grids {
+            self.commit_dirty_slots.push(s);
+        }
+        self.key_insert(key, s);
+        if key == 0 {
+            self.zero_key_slot = Some(s);
+        }
+        self.mark_box_written(idx);
+        (SlotId(s), dirty)
     }
 
     /// Restores an entire parked subtree in post-order directly into `LayoutStore`, reinstating

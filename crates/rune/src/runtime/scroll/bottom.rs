@@ -282,12 +282,7 @@ impl requests::ScrollTables {
 impl RuntimeCore {
     /// The scroll viewport `key` names (`Node::named`), or the nearest one containing it.
     pub(in crate::runtime) fn scroll_viewport(&self, key: &str) -> Option<usize> {
-        let mut i = self
-            .tree
-            .nodes
-            .iter()
-            .enumerate()
-            .position(|(i, n)| n.named(key) && !self.subtree_exiting(i))?;
+        let mut i = self.find_named_node(key, |i| !self.subtree_exiting(i))?;
         loop {
             if self.tree.nodes[i].scroll.is_some() && self.tree.nodes[i].scroll_axes.y() {
                 return Some(i);
