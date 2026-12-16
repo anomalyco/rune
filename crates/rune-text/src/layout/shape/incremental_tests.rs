@@ -585,8 +585,18 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
         assert_eq!(inc_hits, 1, "ParagraphLayout mid-paragraph edit must hit incremental path");
 
         let mut cold = isolated_inter();
-        let l_cold = cold.layout_rich(&p1_edit, &[], style, 1.0, Some(280.0));
-        assert_layout_0ulp("paragraph_layout_mid_edit", &pl1.paragraphs[1].layout, &l_cold, &p1_edit, style.size);
+        let TextLayout::Paragraphs(cold_pl) =
+            cold.layout_text(&in1, true, 1.0, Some(280.0), Alignment::Start, None)
+        else {
+            panic!("expected cold ParagraphLayout");
+        };
+        assert_layout_0ulp(
+            "paragraph_layout_mid_edit",
+            &pl1.paragraphs[1].layout,
+            &cold_pl.paragraphs[1].layout,
+            &p1_edit,
+            style.size,
+        );
     }
 }
 

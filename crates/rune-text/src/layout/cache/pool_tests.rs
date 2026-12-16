@@ -494,3 +494,66 @@ fn evicting_stage1_owner_transfers_bytes_to_surviving_sibling_width() {
     );
     drop(w_b);
 }
+
+#[test]
+fn moving_stage1_owner_while_sibling_pinned_preserves_exact_cost_on_stage2_growth() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Stage one ownership transfer across widths ".repeat(40);
+
+    // Commit 0: width A owns Stage-1; pin width B sharing Stage-1; release width A so it can move.
+    let w_a = text.layout_rich(&sample, &[], style, 1.0, Some(600.0));
+    let w_b = text.layout_rich(&sample, &[], style, 1.0, Some(400.0));
+    assert!(std::sync::Arc::ptr_eq(&w_a.shaped, &w_b.shaped));
+    drop(w_a);
+    text.end_commit();
+
+    // Commit 1: narrow width C moves width A in place while width B stays pinned, growing Stage-2.
+    let w_c = text.layout_rich(&sample, &[], style, 1.0, Some(80.0));
+    assert!(std::sync::Arc::ptr_eq(&w_b.shaped, &w_c.shaped));
+    assert_eq!(text.layouts.len(), 2);
+    let expected: u64 = text.layouts.values().map(|e| u64::from(e.cost)).sum();
+    assert_eq!(text.layouts.total_bytes(), expected);
+    assert_eq!(
+        text.layouts.total_bytes() as usize,
+        text.layouts.tracked_active_bytes(),
+        "moving Stage-1 owner with Stage-2 growth must keep Cache::bytes equal to tracked_active_bytes",
+    );
+    drop((w_b, w_c));
+}
+
+#[test]
+fn evicting_stage1_owner_in_slru_updates_prob_bytes_after_transfer() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let sample = "Stage one ownership transfer across widths ".repeat(12);
+
+    // Commit 0: both widths are probationary; width A owns Stage-1 and width B stays pinned.
+    let w_a = text.layout_rich(&sample, &[], style, 1.0, Some(320.0));
+    let w_b = text.layout_rich(&sample, &[], style, 1.0, Some(200.0));
+    assert!(std::sync::Arc::ptr_eq(&w_a.shaped, &w_b.shaped));
+    drop(w_a);
+
+    // Advance past `PROB_MAX_AGE_COMMITS` so `evict_shared_slru` evicts width A and credits width B.
+    for _ in 0..3 {
+        text.end_commit();
+    }
+    assert_eq!(text.layouts.len(), 1);
+    let expected_prob: u64 = text
+        .layouts
+        .values()
+        .filter(|e| !e.is_promoted())
+        .map(|e| u64::from(e.cost))
+        .sum();
+    assert!(expected_prob > 0);
+    assert_eq!(
+        text.layouts.prob_bytes(),
+        expected_prob,
+        "prob_bytes must include Stage-1 bytes transferred to a surviving probationary sibling",
+    );
+    assert_eq!(
+        text.layouts.total_bytes() as usize,
+        text.layouts.tracked_active_bytes(),
+    );
+    drop(w_b);
+}

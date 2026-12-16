@@ -623,6 +623,12 @@ impl TextSystem {
             self.engine_scratch.shaper.ascii_font_hint = None;
             res?
         };
+        if keep != Keep::Secret
+            && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES
+            && self.engine_scratch.is_oversized()
+        {
+            self.engine_scratch.note_oversized_shape();
+        }
 
         let diff = IncrementalBreakDiff {
             diff_start_byte: s1.diff_start_byte,
@@ -668,7 +674,10 @@ impl TextSystem {
             max_width.filter(|w| w.is_finite() && *w >= 0.0).map(|_| scan_broken_top2(target))
         };
 
-        if !self.has_unresolved_fallback && s1.window_has_notdef {
+        let window_has_notdef = s1.window_has_notdef;
+        // Drop `s1.shaped` before caching so `Arc::strong_count` is 1 and `layout_cost` counts Stage-1 bytes.
+        drop(s1);
+        if !self.has_unresolved_fallback && window_has_notdef {
             self.has_unresolved_fallback = true;
         }
         let finished = self.finish_cold_layout(
@@ -757,6 +766,18 @@ impl TextSystem {
             slot.layout_id = layout_id;
             slot.top2_width = Some(top2);
             slot.same_commit_diff = None;
+        }
+    }
+
+    /// Rebinds any [`IncrementalEditCache`] slot referencing `old` to `new` after a fractional-`y`
+    /// re-break restamps a paragraph's [`LayoutId`].
+    pub(crate) fn rebind_incremental_layout_id(&mut self, old: LayoutId, new: LayoutId) {
+        if old == 0 || new == 0 || old == new { return; }
+        for slot in self.incremental_edit.slots.iter_mut().flatten() {
+            if slot.layout_id == old { slot.layout_id = new; }
+            if let Some(scd) = slot.same_commit_diff.as_mut() && scd.prev_definite_layout_id == old {
+                scd.prev_definite_layout_id = new;
+            }
         }
     }
 }
