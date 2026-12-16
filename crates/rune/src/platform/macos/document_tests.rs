@@ -1,9 +1,18 @@
+#![allow(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 
-use objc2_foundation::{NSString, NSURL};
+use rune_objc::foundation::NSURL;
+use rune_objc::{BOOL, NSString, from_objc_bool, msg_send};
 
 use super::*;
+
+fn has_directory_path(url: &NSURL) -> bool {
+    // SAFETY: `url` is a live `NSURL`; `hasDirectoryPath` takes no arguments and returns `BOOL`.
+    let ok: BOOL = unsafe { msg_send![url, hasDirectoryPath] };
+    from_objc_bool(ok)
+}
 
 #[derive(Default)]
 struct FakeWindow {
@@ -20,7 +29,7 @@ impl DocumentTarget for FakeWindow {
     fn set_represented_url(&self, url: Option<&NSURL>) {
         self.url_calls.set(self.url_calls.get() + 1);
         *self.url_path.borrow_mut() = url.and_then(|u| u.path().map(|p| p.to_string()));
-        self.url_is_dir.set(url.is_some_and(|u| u.hasDirectoryPath()));
+        self.url_is_dir.set(url.is_some_and(has_directory_path));
     }
 
     fn set_title(&self, title: &NSString) {
@@ -40,19 +49,19 @@ fn file_url_builds_pure_file_urls_without_disk_stat() {
 
     // Path does not need to exist on disk.
     let file = file_url(Path::new("/nonexistent/rune-doc/notes.md")).expect("file URL");
-    assert!(file.isFileURL());
-    assert!(!file.hasDirectoryPath());
+    assert!(file.is_file_url());
+    assert!(!has_directory_path(&file));
     assert_eq!(file.path().map(|p| p.to_string()).as_deref(), Some("/nonexistent/rune-doc/notes.md"));
 
     // Trailing slash marks a directory without calling stat().
     let dir = file_url(Path::new("/nonexistent/rune-doc/")).expect("dir URL");
-    assert!(dir.isFileURL());
-    assert!(dir.hasDirectoryPath());
+    assert!(dir.is_file_url());
+    assert!(has_directory_path(&dir));
     assert_eq!(dir.path().map(|p| p.to_string()).as_deref(), Some("/nonexistent/rune-doc"));
 
     // Spaces and non-ASCII characters round-trip through NSURL::path().
     let unicode = file_url(Path::new("/nonexistent/My Notes (日本語).txt")).expect("unicode URL");
-    assert!(unicode.isFileURL());
+    assert!(unicode.is_file_url());
     assert_eq!(
         unicode.path().map(|p| p.to_string()).as_deref(),
         Some("/nonexistent/My Notes (日本語).txt"),

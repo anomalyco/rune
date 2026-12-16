@@ -38,27 +38,19 @@ fn store_into_reports_only_real_changes_after_first_sample() {
 
 #[test]
 fn text_scale_observer_fires_on_workspace_accessibility_notification_and_detaches_on_drop() {
-    let center_cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-    // SAFETY: `NSNotificationCenter`'s `+new` returns a fresh retained instance.
-    let center: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
+    let center = NSNotificationCenter::new();
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_cb = Arc::clone(&calls);
 
-    let observer = TextScaleObserver::register(center.clone(), std::ptr::null(), move || {
+    let observer = TextScaleObserver::register(center.clone(), None, move || {
         calls_cb.fetch_add(1, Ordering::SeqCst);
-    })
-    .expect("register TextScaleObserver");
+    });
 
     let post = || {
-        // SAFETY: `center` is a live local `NSNotificationCenter` owned by this test; null queue
+        let name = NSString::from_str("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification");
+        // SAFETY: `center` is a live local `NSNotificationCenter` owned by this test; `None` queue
         // delivers synchronously on the posting thread.
-        unsafe {
-            let _: () = msg_send![
-                &*center,
-                postNotificationName: ns_string!("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification"),
-                object: std::ptr::null::<AnyObject>()
-            ];
-        }
+        unsafe { center.post_notification_name(&name, None, None) };
     };
 
     post();

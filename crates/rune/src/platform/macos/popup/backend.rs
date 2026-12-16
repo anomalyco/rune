@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use objc2::MainThreadMarker;
-use objc2::rc::{Retained, Weak};
-use objc2_app_kit::{NSApplication, NSEventType, NSWindow};
+use rune_objc::app_kit::{NSApplication, NSEventType, NSWindow};
+use rune_objc::foundation::NSThread;
+use rune_objc::{Retained, Weak};
 use rune_core::fx::FxHashMap;
 
 use super::geometry::{
@@ -18,7 +18,7 @@ use super::lifecycle::{self, PanelEffect, PanelEvent, PanelLifecycle};
 use super::panel::{NativePopupPanel, query_screen_metrics, window_content_origin_top_left};
 use super::surface::{MacPopupSurface, has_live_gpu};
 use crate::WindowHandle;
-use crate::platform::macos::ns_window;
+use crate::platform::macos::geometry::rune_ns_window;
 use crate::popup::{
     BackendEvent, BackendOpenRequest, PopupAnchorRect, PopupBackend, PopupFallbackReason, PopupId,
     PopupInputKind, PopupPlacement, PresentOutcome, sanitize_scale_factor,
@@ -93,7 +93,6 @@ impl MacPopupBackend {
 
     fn resolve_parent_context(
         &self,
-        mtm: MainThreadMarker,
         parent: Option<&WindowHandle>,
         parent_popup: Option<PopupId>,
     ) -> Result<(Retained<NSWindow>, (f32, f32)), PopupFallbackReason> {
@@ -112,19 +111,18 @@ impl MacPopupBackend {
         let winit_win = handle
             .native_window()
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
-        let ns_win = ns_window(&winit_win).ok_or(PopupFallbackReason::ParentNotAvailable)?;
-        let origin = window_content_origin_top_left(mtm, &ns_win)
+        let ns_win = rune_ns_window(&winit_win).ok_or(PopupFallbackReason::ParentNotAvailable)?;
+        let origin = window_content_origin_top_left(&ns_win)
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
         Ok((ns_win, origin))
     }
 
     fn pick_screen(
-        mtm: MainThreadMarker,
         parent_window: &NSWindow,
         anchor_global_top_left: PopupAnchorRect,
         fallback_scale: f32,
     ) -> Option<MacScreenMetrics> {
-        let screens = query_screen_metrics(mtm);
+        let screens = query_screen_metrics();
         if let Some(picked) = pick_screen_for_anchor(anchor_global_top_left, &screens) {
             return Some(picked);
         }
@@ -132,7 +130,7 @@ impl MacPopupBackend {
         let primary_height = screens
             .first()
             .map_or_else(|| screen.frame().size.height, |s| s.primary_height);
-        let scale = sanitize_scale_factor(screen.backingScaleFactor() as f32);
+        let scale = sanitize_scale_factor(screen.backing_scale_factor() as f32);
         let backing_scale = if scale > 0.0 {
             scale
         } else {
@@ -141,7 +139,7 @@ impl MacPopupBackend {
         Some(MacScreenMetrics {
             primary_height,
             frame: super::panel::ns_rect_to_appkit(screen.frame()),
-            visible_frame: super::panel::ns_rect_to_appkit(screen.visibleFrame()),
+            visible_frame: super::panel::ns_rect_to_appkit(screen.visible_frame()),
             backing_scale,
         })
     }
@@ -180,13 +178,12 @@ impl MacPopupBackend {
         self.sync_monitors();
     }
 
-    fn current_appkit_press_serial(
-        &mut self,
-        mtm: MainThreadMarker,
-    ) -> Option<(u32, u32, PopupInputKind)> {
-        let app = NSApplication::sharedApplication(mtm);
-        let ev = app.currentEvent()?;
-        let kind = match ev.r#type() {
+    #[allow(unsafe_code)]
+    fn current_appkit_press_serial(&mut self) -> Option<(u32, u32, PopupInputKind)> {
+        // SAFETY: Caller verified `NSThread::is_main_thread()`.
+        let app = unsafe { NSApplication::shared_application() };
+        let ev = app.current_event()?;
+        let kind = match ev.event_type() {
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
             | NSEventType::OtherMouseDown
@@ -206,13 +203,13 @@ impl MacPopupBackend {
 
 impl PopupBackend for MacPopupBackend {
     fn is_supported(&self, parent: Option<&WindowHandle>, _scale_factor: f32) -> bool {
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return false;
         }
         let Some(winit_win) = parent.and_then(WindowHandle::native_window) else {
             return false;
         };
-        ns_window(&winit_win).is_some() && has_live_gpu()
+        rune_ns_window(&winit_win).is_some() && has_live_gpu()
     }
 
     fn needs_runtime(&self) -> bool {
@@ -223,11 +220,11 @@ impl PopupBackend for MacPopupBackend {
         self.parent_observers = None;
         let waker = self.effective_waker(Some(parent));
         self.mailbox.borrow_mut().set_waker(waker);
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return;
         }
         if let Some(winit_win) = parent.native_window()
-            && let Some(ns_win) = ns_window(&winit_win)
+            && let Some(ns_win) = rune_ns_window(&winit_win)
         {
             self.parent_observers = Some(ParentWindowObservers::install(
                 &ns_win,
@@ -258,8 +255,10 @@ impl PopupBackend for MacPopupBackend {
         &mut self,
         _parent: Option<&WindowHandle>,
     ) -> Option<(u32, u32, PopupInputKind)> {
-        let mtm = MainThreadMarker::new()?;
-        self.current_appkit_press_serial(mtm)
+        if !NSThread::is_main_thread() {
+            return None;
+        }
+        self.current_appkit_press_serial()
     }
 
     #[allow(unsafe_code)]
@@ -275,21 +274,23 @@ impl PopupBackend for MacPopupBackend {
         } else if parent.and_then(WindowHandle::native_window).is_none() {
             return Err(PopupFallbackReason::ParentNotAvailable);
         }
-        let mtm = MainThreadMarker::new().ok_or(PopupFallbackReason::OffUiThread)?;
+        if !NSThread::is_main_thread() {
+            return Err(PopupFallbackReason::OffUiThread);
+        }
         if !has_live_gpu() {
             return Err(PopupFallbackReason::NoSurfaceRenderer);
         }
         let (parent_window, parent_origin) =
-            self.resolve_parent_context(mtm, parent, req.parent_popup)?;
+            self.resolve_parent_context(parent, req.parent_popup)?;
         let anchor_global =
             parent_local_to_screen_top_left(parent_origin, req.placement.anchor_rect());
-        let screen = Self::pick_screen(mtm, &parent_window, anchor_global, req.scale_factor)
+        let screen = Self::pick_screen(&parent_window, anchor_global, req.scale_factor)
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
         let max_dim = crate::window::max_surface_dim(crate::render::live_surface_gpu().as_deref());
         let resolved = resolve_macos_popup_frame(req.placement, parent_origin, screen, max_dim)
             .ok_or(PopupFallbackReason::InvalidPlacement)?;
 
-        let panel = NativePopupPanel::new(mtm, resolved.appkit_frame, req.passive)
+        let panel = NativePopupPanel::new(resolved.appkit_frame, req.passive)
             .ok_or(PopupFallbackReason::BackendError)?;
 
         // SAFETY: `panel.view()` is a live layer-backed `NSView` on the AppKit main thread, and
@@ -446,7 +447,9 @@ impl PopupBackend for MacPopupBackend {
         scale_factor: f32,
         token: u32,
     ) -> Result<(), PopupFallbackReason> {
-        let mtm = MainThreadMarker::new().ok_or(PopupFallbackReason::OffUiThread)?;
+        if !NSThread::is_main_thread() {
+            return Err(PopupFallbackReason::OffUiThread);
+        }
         let (parent_popup, max_dim) = {
             let entry = self
                 .entries
@@ -459,9 +462,9 @@ impl PopupBackend for MacPopupBackend {
             (entry.parent_popup, dim)
         };
         let (parent_window, parent_origin) =
-            self.resolve_parent_context(mtm, parent, parent_popup)?;
+            self.resolve_parent_context(parent, parent_popup)?;
         let anchor_global = parent_local_to_screen_top_left(parent_origin, placement.anchor_rect());
-        let screen = Self::pick_screen(mtm, &parent_window, anchor_global, scale_factor)
+        let screen = Self::pick_screen(&parent_window, anchor_global, scale_factor)
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
         let resolved = resolve_macos_popup_frame(placement, parent_origin, screen, max_dim)
             .ok_or(PopupFallbackReason::InvalidPlacement)?;

@@ -269,11 +269,24 @@ fn sync_suppresses_and_resets_for_transparent_panel_and_native_materials_then_re
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 #[test]
 fn macos_target_seam_sets_srgb_and_device_rgb_nscolor_only_when_window_is_opaque() {
     use std::cell::{Cell, RefCell};
-    use objc2::rc::Retained;
-    use objc2_app_kit::{NSColor, NSColorSpace};
+    use rune_objc::app_kit::{NSColor, NSColorSpace};
+    use rune_objc::{Retained, msg_send};
+
+    let rgba_of = |c: &NSColor| -> [f64; 4] {
+        // SAFETY: `c` is a live RGB-model `NSColor` returning `CGFloat` components.
+        unsafe {
+            [
+                msg_send![c, redComponent],
+                msg_send![c, greenComponent],
+                msg_send![c, blueComponent],
+                msg_send![c, alphaComponent],
+            ]
+        }
+    };
 
     struct FakeWindow {
         opaque: Cell<bool>,
@@ -288,7 +301,8 @@ fn macos_target_seam_sets_srgb_and_device_rgb_nscolor_only_when_window_is_opaque
 
         fn set_background_color(&self, color: &NSColor) {
             self.calls.set(self.calls.get() + 1);
-            *self.color.borrow_mut() = Some(objc2::Message::retain(color));
+            // SAFETY: `color` is a live borrowed `NSColor`; `retain_raw` adds a `+1` count.
+            *self.color.borrow_mut() = unsafe { Retained::retain_raw(color.as_ptr()) };
         }
     }
 
@@ -306,16 +320,17 @@ fn macos_target_seam_sets_srgb_and_device_rgb_nscolor_only_when_window_is_opaque
     {
         let applied = win.color.borrow();
         let applied = applied.as_deref().expect("opaque window must receive NSColor");
-        let space = applied.colorSpace();
+        let space = applied.color_space();
         assert!(
-            space == NSColorSpace::sRGBColorSpace()
-                || space == NSColorSpace::extendedSRGBColorSpace(),
+            space.is_equal(Some(NSColorSpace::srgb().as_any_object()))
+                || space.is_equal(Some(NSColorSpace::extended_srgb().as_any_object())),
             "expected sRGB or extended sRGB color space",
         );
-        assert!((applied.redComponent() - f64::from(dark[0])).abs() < 1e-6);
-        assert!((applied.greenComponent() - f64::from(dark[1])).abs() < 1e-6);
-        assert!((applied.blueComponent() - f64::from(dark[2])).abs() < 1e-6);
-        assert!((applied.alphaComponent() - 1.0).abs() < 1e-6);
+        let [r, g, b, a] = rgba_of(applied);
+        assert!((r - f64::from(dark[0])).abs() < 1e-6);
+        assert!((g - f64::from(dark[1])).abs() < 1e-6);
+        assert!((b - f64::from(dark[2])).abs() < 1e-6);
+        assert!((a - 1.0).abs() < 1e-6);
     }
 
     // Unmanaged SDR (`BackgroundColorSpace::DeviceRgb`) uses `deviceRGBColorSpace`.
@@ -324,11 +339,12 @@ fn macos_target_seam_sets_srgb_and_device_rgb_nscolor_only_when_window_is_opaque
     {
         let applied = win.color.borrow();
         let applied = applied.as_deref().expect("unmanaged opaque window must receive NSColor");
-        assert_eq!(applied.colorSpace(), NSColorSpace::deviceRGBColorSpace());
-        assert!((applied.redComponent() - f64::from(dark[0])).abs() < 1e-6);
-        assert!((applied.greenComponent() - f64::from(dark[1])).abs() < 1e-6);
-        assert!((applied.blueComponent() - f64::from(dark[2])).abs() < 1e-6);
-        assert!((applied.alphaComponent() - 1.0).abs() < 1e-6);
+        assert!(applied.color_space().is_equal(Some(NSColorSpace::device_rgb().as_any_object())));
+        let [r, g, b, a] = rgba_of(applied);
+        assert!((r - f64::from(dark[0])).abs() < 1e-6);
+        assert!((g - f64::from(dark[1])).abs() < 1e-6);
+        assert!((b - f64::from(dark[2])).abs() < 1e-6);
+        assert!((a - 1.0).abs() < 1e-6);
     }
 
     // Extended sRGB (wide color) preserves extendedSRGBColorSpace.
@@ -338,10 +354,11 @@ fn macos_target_seam_sets_srgb_and_device_rgb_nscolor_only_when_window_is_opaque
     {
         let applied = win.color.borrow();
         let applied = applied.as_deref().expect("wide-color opaque window must receive NSColor");
-        assert_eq!(applied.colorSpace(), NSColorSpace::extendedSRGBColorSpace());
-        assert!((applied.redComponent() - f64::from(wide[0])).abs() < 1e-6);
-        assert!((applied.greenComponent() - f64::from(wide[1])).abs() < 1e-6);
-        assert!((applied.blueComponent() - f64::from(wide[2])).abs() < 1e-6);
+        assert!(applied.color_space().is_equal(Some(NSColorSpace::extended_srgb().as_any_object())));
+        let [r, g, b, _] = rgba_of(applied);
+        assert!((r - f64::from(wide[0])).abs() < 1e-6);
+        assert!((g - f64::from(wide[1])).abs() < 1e-6);
+        assert!((b - f64::from(wide[2])).abs() < 1e-6);
     }
 
     // Non-opaque window skips `setBackgroundColor:` completely, preserving `clearColor()`.

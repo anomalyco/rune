@@ -8,12 +8,13 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 
-use objc2::AnyThread;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{
+use rune_objc::app_kit::{
     NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSCursor, NSDeviceRGBColorSpace, NSImage,
 };
-use objc2_foundation::{NSPoint, NSSize};
+use rune_objc::{
+    BOOL, NSInteger, NSPoint, NSSize, NSString, Retained, autoreleasepool, from_objc_bool,
+    msg_send,
+};
 
 use crate::cursor::CursorImage;
 use crate::cursor::image::{Decoded, ImageCursors, SOURCE_SCALE};
@@ -25,7 +26,7 @@ thread_local! {
 
 /// The NSCursor for `image`, made once. `None` if it didn't decode.
 fn native(image: CursorImage) -> Option<Retained<NSCursor>> {
-    IMAGES.with(|c| c.borrow_mut().get(image, SOURCE_SCALE, ns_cursor))
+    IMAGES.with(|c| c.borrow_mut().get(image, SOURCE_SCALE, build_ns_cursor))
 }
 
 /// Sets an image cursor on `window` itself, with the window's cursor rects off so AppKit doesn't
@@ -33,19 +34,30 @@ fn native(image: CursorImage) -> Option<Retained<NSCursor>> {
 /// for any other cursor. Returns `None` when the image is set; otherwise the cursor to apply
 /// (falling back to the arrow if an image didn't decode).
 pub(crate) fn window_cursor(window: &winit::window::Window, next: Cursor) -> Option<Cursor> {
-    let Some(ns_window) = crate::platform::macos::ns_window(window) else { return Some(next) };
+    let Some(ns_window) = super::geometry::rune_ns_window(window) else { return Some(next) };
     if let Cursor::Image(image) = next
         && let Some(cursor) = native(image)
     {
-        ns_window.disableCursorRects();
+        // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
+        unsafe {
+            let _: () = msg_send![&*ns_window, disableCursorRects];
+        }
         cursor.set();
         return None;
     }
     let next = if matches!(next, Cursor::Image(_)) { Cursor::Default } else { next };
-    if !ns_window.areCursorRectsEnabled() {
-        ns_window.enableCursorRects();
-        if let Some(view) = crate::platform::macos::content_view(window) {
-            ns_window.invalidateCursorRectsForView(&view);
+    // SAFETY: `ns_window` is a live `NSWindow` on the main thread; returns `BOOL`.
+    let enabled: BOOL = unsafe { msg_send![&*ns_window, areCursorRectsEnabled] };
+    if !from_objc_bool(enabled) {
+        // SAFETY: `ns_window` is a live `NSWindow` on the main thread.
+        unsafe {
+            let _: () = msg_send![&*ns_window, enableCursorRects];
+        }
+        if let Some(view) = super::geometry::rune_content_view(window) {
+            // SAFETY: `ns_window` and `view` are live AppKit objects on the main thread.
+            unsafe {
+                let _: () = msg_send![&*ns_window, invalidateCursorRectsForView: view.as_ptr()];
+            }
         }
         // The rects come back on AppKit's next pass, and not at all once the pointer has
         // left: the image mustn't stay until then.
@@ -61,17 +73,16 @@ pub(crate) fn reassert(image: CursorImage) {
     cursor.set();
 }
 
-/// An NSCursor whose image is sized in points with `d`'s pixels as its bitmap, so a 2x PNG is
-/// sharp on Retina and its size in points everywhere.
-pub(crate) fn ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
+fn build_ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
     let (w, h) = (d.width as isize, d.height as isize);
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
+        // SAFETY: `NSDeviceRGBColorSpace` is an immutable AppKit `NSString *` constant.
+        let color_space = unsafe { NSString::retain_ptr(NSDeviceRGBColorSpace) }
+            .ok_or("missing NSDeviceRGBColorSpace")?;
         // Default bitmapFormat: premultiplied alpha-last RGBA.
-        // SAFETY: null planes asks `NSBitmapImageRep` to allocate its own width × height × 4
-        // buffer; `NSDeviceRGBColorSpace` is an immutable AppKit constant.
+        // SAFETY: null planes asks `NSBitmapImageRep` to allocate its own width × height × 4 buffer.
         let rep = unsafe {
-            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
-                NSBitmapImageRep::alloc(),
+            NSBitmapImageRep::with_bitmap_data_planes_format(
                 std::ptr::null_mut(),
                 w,
                 h,
@@ -79,15 +90,16 @@ pub(crate) fn ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
                 4,
                 true,
                 false,
-                NSDeviceRGBColorSpace,
+                &color_space,
                 NSBitmapFormat::empty(),
                 w * 4,
                 32,
             )
         }
         .ok_or("could not allocate a cursor bitmap")?;
-        let data = rep.bitmapData();
-        let stride = rep.bytesPerRow();
+        let data = rep.bitmap_data();
+        // SAFETY: `rep` is a live `NSBitmapImageRep`; `bytesPerRow` returns `NSInteger`.
+        let stride: NSInteger = unsafe { msg_send![&*rep, bytesPerRow] };
         if data.is_null() || stride < w * 4 {
             return Err("the cursor bitmap has no pixels".into());
         }
@@ -104,23 +116,43 @@ pub(crate) fn ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
                 o[3] = p[3];
             }
         }
-        let rep = rep
-            .bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())
-            .unwrap_or(rep);
+        let rep = rep.by_retagging_with_color_space(&NSColorSpace::srgb()).unwrap_or(rep);
         let size = NSSize::new(d.width as f64 / d.scale as f64, d.height as f64 / d.scale as f64);
-        let ns_image = NSImage::initWithSize(NSImage::alloc(), size);
-        ns_image.addRepresentation(&rep);
+        let ns_image = NSImage::with_size(size);
+        ns_image.add_representation(&rep);
         let [x, y] = d.hot.map(|h| h as f64 / d.scale as f64);
-        Ok(NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &ns_image, NSPoint::new(x, y)))
+        Ok(NSCursor::with_image_hot_spot(&ns_image, NSPoint::new(x, y)))
     })
 }
 
+// TODO(rune-objc): Return `rune_objc::Retained<NSCursor>` once `input/cursor/image_tests.rs` migrates.
+fn to_objc2_cursor(cursor: Retained<NSCursor>) -> objc2::rc::Retained<objc2_app_kit::NSCursor> {
+    let raw = cursor.into_raw().cast::<objc2_app_kit::NSCursor>();
+    // SAFETY: Transfers the `+1` retain count from `rune_objc::Retained` to `objc2::rc::Retained`.
+    unsafe { objc2::rc::Retained::from_raw(raw) }.expect("live NSCursor pointer was null")
+}
+
+/// An NSCursor whose image is sized in points with `d`'s pixels as its bitmap, so a 2x PNG is
+/// sharp on Retina and its size in points everywhere.
+// TODO(rune-objc): Return `rune_objc::Retained<NSCursor>` once `input/cursor/image_tests.rs` migrates.
+#[cfg(all(test, feature = "png"))]
+pub(crate) fn ns_cursor(
+    d: &Decoded,
+) -> Result<objc2::rc::Retained<objc2_app_kit::NSCursor>, String> {
+    build_ns_cursor(d).map(to_objc2_cursor)
+}
+
 /// Resolves AppKit's `NSCursor` for `cursor` without calling `-[NSCursor set]`. Main thread.
-pub(crate) fn resolve_ns_cursor(cursor: Cursor) -> Option<Retained<NSCursor>> {
+// TODO(rune-objc): Return `rune_objc::Retained<NSCursor>` once `rune-window` and `image_tests.rs` migrate.
+pub(crate) fn resolve_ns_cursor(
+    cursor: Cursor,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSCursor>> {
     let mtm = objc2::MainThreadMarker::new()?;
     let resolved = match cursor {
         Cursor::Hidden => winit::platform::macos::invisible_ns_cursor(mtm),
-        Cursor::Image(image) => native(image).unwrap_or_else(NSCursor::arrowCursor),
+        Cursor::Image(image) => {
+            to_objc2_cursor(native(image).unwrap_or_else(NSCursor::arrow_cursor))
+        }
         other => winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other), mtm),
     };
     Some(resolved)
@@ -166,8 +198,8 @@ fn sets_cursor_in_background() {
         let main: extern "C" fn() -> i32 = std::mem::transmute(main);
         let set: extern "C" fn(i32, i32, *const c_void, *const c_void) -> i32 =
             std::mem::transmute(set);
-        let key = objc2_foundation::NSString::from_str("SetsCursorInBackground");
+        let key = NSString::from_str("SetsCursorInBackground");
         let connection = main();
-        set(connection, connection, (&*key as *const objc2_foundation::NSString).cast(), kCFBooleanTrue);
+        set(connection, connection, key.as_ptr().cast(), kCFBooleanTrue);
     }
 }

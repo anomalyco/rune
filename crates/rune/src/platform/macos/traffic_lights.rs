@@ -14,24 +14,24 @@ use std::ffi::{c_char, c_void};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-use objc2::{msg_send, sel};
-use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
-use objc2_foundation::NSPoint;
+use rune_objc::app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
+use rune_objc::runtime::{class_addMethod, class_getName, class_getSuperclass, object_getClass};
+use rune_objc::{AnyObject, BOOL, Class, Imp, NSPoint, RcBlock, Retained, Sel, from_objc_bool, msg_send_super, sel};
 use rune_core::fx::{FxHashMap, FxHashSet};
 use winit::window::Window;
 
-use crate::platform::macos::ns_window;
+use super::geometry::rune_ns_window;
 
+// TODO(rune-objc): remove once #8459 lands and a11y/macos/app.rs migrates.
+#[allow(clashing_extern_declarations)]
+#[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
-    fn class_getInstanceMethod(class: *const AnyClass, selector: Sel) -> *const c_void;
+    fn class_getInstanceMethod(class: *const Class, selector: Sel) -> *const c_void;
     fn method_getImplementation(method: *const c_void) -> *const c_void;
     fn method_getTypeEncoding(method: *const c_void) -> *const c_char;
     fn method_setImplementation(method: *const c_void, imp: *const c_void) -> *const c_void;
-    fn class_addMethod(class: *const AnyClass, selector: Sel, imp: *const c_void, types: *const c_char) -> Bool;
     fn imp_implementationWithBlock(block: *const c_void) -> *const c_void;
-    fn imp_removeBlock(imp: *const c_void) -> Bool;
+    fn imp_removeBlock(imp: *const c_void) -> BOOL;
 }
 
 thread_local! {
@@ -51,7 +51,7 @@ pub(crate) struct Spot(usize);
 
 impl Spot {
     pub(crate) fn new(window: &Window) -> Spot {
-        Spot(ns_window(window).map_or(0, |w| Retained::as_ptr(&w) as usize))
+        Spot(rune_ns_window(window).map_or(0, |w| Retained::as_ptr(&w) as usize))
     }
 }
 
@@ -64,15 +64,15 @@ impl Drop for Spot {
 /// Hides or shows the window's standard traffic-light buttons (`Titlebar::controls`).
 /// When hiding, drops any stored placement spot so the `-layout` hook stops repositioning them.
 pub(crate) fn set_hidden(window: &Window, hidden: bool) {
-    let Some(win) = ns_window(window) else { return };
+    let Some(win) = rune_ns_window(window) else { return };
     if hidden {
         SPOTS.with(|s| s.borrow_mut().remove(&(Retained::as_ptr(&win) as usize)));
-    } else if win.styleMask().contains(NSWindowStyleMask::FullScreen) {
+    } else if win.style_mask().contains(NSWindowStyleMask::FullScreen) {
         return;
     }
     for button in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
-        if let Some(view) = win.standardWindowButton(button) {
-            view.setHidden(hidden);
+        if let Some(view) = win.standard_window_button(button) {
+            view.set_hidden(hidden);
         }
     }
 }
@@ -80,23 +80,21 @@ pub(crate) fn set_hidden(window: &Window, hidden: bool) {
 /// Electron's `trafficLightPosition`: the titlebar container grows to the buttons' height
 /// plus twice `y`, and the buttons sit `x, y` from the top-left at AppKit's own pitch.
 pub(crate) fn place(window: &Window, (x, y): (f32, f32)) {
-    let Some(win) = ns_window(window) else { return };
+    let Some(win) = rune_ns_window(window) else { return };
     let spot = (f64::from(x), f64::from(y));
     SPOTS.with(|s| s.borrow_mut().insert(Retained::as_ptr(&win) as usize, spot));
     place_in(&win, spot);
 }
 
 fn place_in(win: &NSWindow, (x, y): (f64, f64)) {
-    if win.styleMask().contains(NSWindowStyleMask::FullScreen) {
+    if win.style_mask().contains(NSWindowStyleMask::FullScreen) {
         return;
     }
     let buttons = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton]
-        .map(|b| win.standardWindowButton(b));
+        .map(|b| win.standard_window_button(b));
     let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
-    // SAFETY: AppKit's own view hierarchy, on the main thread.
-    let Some(parent) = (unsafe { close.superview() }) else { return };
-    // SAFETY: `parent` is a live `NSView` in AppKit's window hierarchy on the main thread.
-    let Some(container) = (unsafe { parent.superview() }) else { return };
+    let Some(parent) = close.superview() else { return };
+    let Some(container) = parent.superview() else { return };
     // SAFETY: live views on the main thread.
     unsafe {
         hold(&parent);
@@ -116,11 +114,11 @@ fn place_in(win: &NSWindow, (x, y): (f64, f64)) {
     frame.size.height = close.frame().size.height + 2.0 * y;
     frame.origin.y = win.frame().size.height - frame.size.height;
     let width = parent.frame().size.width;
-    container.setFrame(frame);
+    container.set_frame(frame);
     for (i, b) in [close, mini, zoom].iter().enumerate() {
         let at = x + i as f64 * pitch;
         let at = if rtl { width - at - b.frame().size.width } else { at };
-        b.setFrameOrigin(NSPoint::new(at, y));
+        b.set_frame_origin(NSPoint::new(at, y));
     }
     PLACING.with(|p| p.set(false));
 }
@@ -140,70 +138,109 @@ unsafe fn after_layout(this: *mut AnyObject) {
     place_in(&win, spot);
 }
 
+/// Returns the runtime class descriptor of `object`, or `None` if null.
+fn object_class(object: &AnyObject) -> Option<&'static Class> {
+    // SAFETY: `object` is a live ObjC instance; `object_getClass` returns a process-global class.
+    unsafe { object_getClass(std::ptr::from_ref(object)).as_ref() }
+}
+
+/// Returns the superclass descriptor of `class`, or `None` for root classes.
+fn class_superclass(class: &'static Class) -> Option<&'static Class> {
+    // SAFETY: `class` is a registered process-global ObjC class.
+    unsafe { class_getSuperclass(std::ptr::from_ref(class)).as_ref() }
+}
+
+/// Returns the raw NUL-free byte name of `class`.
+fn class_name_bytes(class: &'static Class) -> &'static [u8] {
+    // SAFETY: `class` is a registered ObjC class whose name is a static NUL-terminated C string.
+    unsafe { std::ffi::CStr::from_ptr(class_getName(std::ptr::from_ref(class))) }.to_bytes()
+}
+
 /// The view's own class, below any KVO subclass (`NSKVONotifying_`).
-fn own_class(object: &AnyObject) -> Option<&'static AnyClass> {
-    std::iter::successors(Some(object.class()), |c| c.superclass())
-        .find(|c| !c.name().to_bytes().starts_with(b"NSKVONotifying_"))
+fn own_class(object: &AnyObject) -> Option<&'static Class> {
+    std::iter::successors(object_class(object), |&c| class_superclass(c))
+        .find(|c| !class_name_bytes(c).starts_with(b"NSKVONotifying_"))
 }
 
 /// Hooks `-layout` on `view`'s own class once, leaving its isa (and any KVO subclass) intact.
 unsafe fn hold(view: &NSView) {
     // SAFETY: `view` is a live `NSView` on the main thread.
-    unsafe { hold_object(view) };
+    unsafe { hold_object(view.as_any_object()) };
 }
 
 /// Hooks `-layout` on `object`'s own class (below any KVO subclass) once per class.
 unsafe fn hold_object(object: &AnyObject) {
     let Some(class) = own_class(object) else { return };
-    let key = class as *const AnyClass as usize;
+    let key = std::ptr::from_ref(class) as usize;
     let mut guard = HOOKED.lock().unwrap_or_else(|e| e.into_inner());
     let hooked = guard.get_or_insert_with(FxHashSet::default);
     if hooked.contains(&key) {
         return;
     }
     let selector = sel!(layout);
-    // SAFETY: `class` is a registered ObjC class, `HOOKED` serializes installation, and each
-    // block trampoline matches `-(void)layout`'s ABI (`void (^)(id)`).
-    unsafe {
-        let method = class_getInstanceMethod(class, selector);
-        if method.is_null() {
-            return;
-        }
-        let parent = class.superclass();
-        let parent_method = parent.map_or(std::ptr::null(), |p| class_getInstanceMethod(p, selector));
-        if method != parent_method {
-            let original = Arc::new(AtomicUsize::new(method_getImplementation(method) as usize));
-            let call = original.clone();
-            let block = block2::RcBlock::new(move |this: *mut AnyObject| {
-                // `call` holds the original `-(void)layout` IMP replaced on `class`.
-                let imp: unsafe extern "C" fn(*mut AnyObject, Sel) = std::mem::transmute(call.load(Ordering::Acquire));
+    // SAFETY: `class` is a registered ObjC class; `class_getInstanceMethod` returns null or a `Method`.
+    let method = unsafe { class_getInstanceMethod(class, selector) };
+    if method.is_null() {
+        return;
+    }
+    let parent = class_superclass(class);
+    let parent_method = parent.map_or(std::ptr::null(), |p| {
+        // SAFETY: `p` is a registered ObjC superclass.
+        unsafe { class_getInstanceMethod(p, selector) }
+    });
+    if method != parent_method {
+        // SAFETY: `method` is a non-null `Method` on `class`.
+        let initial_imp = unsafe { method_getImplementation(method) } as usize;
+        let original = Arc::new(AtomicUsize::new(initial_imp));
+        let call = original.clone();
+        let block = RcBlock::new(move |this: *mut AnyObject| {
+            // SAFETY: `call` holds the original `-(void)layout` IMP replaced on `class`.
+            unsafe {
+                let imp: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) =
+                    std::mem::transmute(call.load(Ordering::Acquire));
                 imp(this, sel!(layout));
                 after_layout(this);
-            });
-            let imp = imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast());
-            if imp.is_null() {
-                return;
             }
-            let prev = method_setImplementation(method, imp);
-            original.store(prev as usize, Ordering::Release);
-            hooked.insert(key);
-        } else if let Some(parent) = parent {
-            let types = method_getTypeEncoding(method);
-            let block = block2::RcBlock::new(move |this: *mut AnyObject| {
-                // `this` is a live instance of `class` and `parent` implements `-layout`.
-                if !this.is_null() {
-                    let _: () = msg_send![super(&*this, parent), layout];
+        });
+        // SAFETY: `block` is a valid heap block matching `void (^)(id)`; `HOOKED` serializes install.
+        let imp = unsafe { imp_implementationWithBlock(block.as_ptr().cast()) };
+        if imp.is_null() {
+            return;
+        }
+        // SAFETY: `method` is valid and `imp` matches `-(void)layout`'s ABI.
+        let prev = unsafe { method_setImplementation(method, imp) };
+        original.store(prev as usize, Ordering::Release);
+        hooked.insert(key);
+    } else if let Some(parent) = parent {
+        // SAFETY: `method` is a non-null `Method` returning a static type-encoding C string.
+        let types = unsafe { method_getTypeEncoding(method) };
+        let block = RcBlock::new(move |this: *mut AnyObject| {
+            if !this.is_null() {
+                // SAFETY: `this` is a live instance of `class` and `parent` implements `-layout`.
+                unsafe {
+                    let _: () = msg_send_super![this, parent, layout];
                     after_layout(this);
                 }
-            });
-            let imp = imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast());
-            if imp.is_null() {
-                return;
             }
-            if class_addMethod(class, selector, imp, types).as_bool() {
-                hooked.insert(key);
-            } else {
-                imp_removeBlock(imp);
+        });
+        // SAFETY: `block` is a valid heap block matching `void (^)(id)`.
+        let imp = unsafe { imp_implementationWithBlock(block.as_ptr().cast()) };
+        if imp.is_null() {
+            return;
+        }
+        // SAFETY: `imp` is a valid `-(void)layout` trampoline returned by `imp_implementationWithBlock`.
+        let imp_fn: Imp = unsafe { std::mem::transmute(imp) };
+        // SAFETY: `class` is a registered ObjC class, `HOOKED` serializes installation, and `types`
+        // is `method`'s own encoding.
+        let added: BOOL = unsafe {
+            class_addMethod(std::ptr::from_ref(class).cast_mut(), selector, imp_fn, types)
+        };
+        if from_objc_bool(added) {
+            hooked.insert(key);
+        } else {
+            // SAFETY: `imp` was created by `imp_implementationWithBlock` and was not installed.
+            unsafe {
+                let _ = imp_removeBlock(imp);
             }
         }
     }

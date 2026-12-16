@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use objc2::rc::Retained;
-use objc2_app_kit::NSWindow;
-use objc2_foundation::{NSString, NSURL};
+use rune_objc::app_kit::NSWindow;
+use rune_objc::foundation::NSURL;
+use rune_objc::{NSString, Retained};
 
 use crate::window::spec::{represented_file_title, represented_path_is_dir};
 
@@ -23,15 +23,15 @@ pub(super) trait DocumentTarget {
 
 impl DocumentTarget for NSWindow {
     fn set_represented_url(&self, url: Option<&NSURL>) {
-        self.setRepresentedURL(url);
+        self.set_represented_url(url);
     }
 
     fn set_title(&self, title: &NSString) {
-        self.setTitle(title);
+        self.set_title(title);
     }
 
     fn set_document_edited(&self, edited: bool) {
-        self.setDocumentEdited(edited);
+        self.set_document_edited(edited);
     }
 }
 
@@ -43,7 +43,7 @@ pub(super) fn file_url(path: &Path) -> Option<Retained<NSURL>> {
     }
     let raw = path.to_string_lossy();
     let ns_path = NSString::from_str(&raw);
-    Some(NSURL::fileURLWithPath_isDirectory(&ns_path, represented_path_is_dir(path)))
+    Some(NSURL::file_url_with_path_is_directory(&ns_path, represented_path_is_dir(path)))
 }
 
 pub(super) fn apply_represented_file_to(
@@ -69,17 +69,25 @@ pub(super) fn apply_document_edited_to(target: &impl DocumentTarget, edited: boo
 
 /// Applies `represented_file` (and optionally derives the title) to an `NSWindow` or adopted
 /// `NSPanel`.
+// TODO(rune-objc): Take `&rune_objc::app_kit::NSWindow` once `platform/macos.rs` migrates.
+#[allow(unsafe_code)]
 pub(crate) fn apply_represented_file(
-    window: &NSWindow,
+    window: &objc2_app_kit::NSWindow,
     path: Option<&Path>,
     title_from_file: bool,
     fallback_title: Option<&str>,
 ) {
+    // SAFETY: Both `NSWindow` types are align-1 zero-sized opaque wrappers around `NSWindow *`.
+    let window = unsafe { &*std::ptr::from_ref(window).cast::<NSWindow>() };
     apply_represented_file_to(window, path, title_from_file, fallback_title);
 }
 
 /// Applies `documentEdited` to an `NSWindow` or adopted `NSPanel`.
-pub(crate) fn apply_document_edited(window: &NSWindow, edited: bool) {
+// TODO(rune-objc): Take `&rune_objc::app_kit::NSWindow` once `platform/macos.rs` migrates.
+#[allow(unsafe_code)]
+pub(crate) fn apply_document_edited(window: &objc2_app_kit::NSWindow, edited: bool) {
+    // SAFETY: Both `NSWindow` types are align-1 zero-sized opaque wrappers around `NSWindow *`.
+    let window = unsafe { &*std::ptr::from_ref(window).cast::<NSWindow>() };
     apply_document_edited_to(window, edited);
 }
 
@@ -91,14 +99,14 @@ pub(crate) fn set_represented_file(
     title_from_file: bool,
     fallback_title: Option<&str>,
 ) {
-    if let Some(window) = super::ns_window(window) {
-        apply_represented_file(&window, path, title_from_file, fallback_title);
+    if let Some(window) = super::geometry::rune_ns_window(window) {
+        apply_represented_file_to(&*window, path, title_from_file, fallback_title);
     }
 }
 
 /// Updates `documentEdited` on a winit window or its adopted `NSPanel`.
 pub(crate) fn set_document_edited(window: &winit::window::Window, edited: bool) {
-    if let Some(window) = super::ns_window(window) {
-        apply_document_edited(&window, edited);
+    if let Some(window) = super::geometry::rune_ns_window(window) {
+        apply_document_edited_to(&*window, edited);
     }
 }

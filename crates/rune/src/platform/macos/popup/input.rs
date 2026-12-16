@@ -6,15 +6,13 @@ use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use objc2::MainThreadMarker;
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_app_kit::{
+use rune_objc::app_kit::{
     NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventType, NSWindow,
     NSWindowDidChangeBackingPropertiesNotification, NSWindowDidResignKeyNotification,
     NSWindowWillCloseNotification,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread};
+use rune_objc::{AnyObject, NSString, RcBlock, Retained, Weak, autoreleasepool};
 
 use super::geometry::{
     AppKitRect, appkit_screen_point_to_local, appkit_window_point_to_local, macos_wheel_input,
@@ -186,7 +184,7 @@ fn decode_mods(flags: NSEventModifierFlags) -> Mods {
 
 fn decode_wheel_phase(event: &NSEvent) -> (GesturePhase, bool) {
     let p = event.phase();
-    let m = event.momentumPhase();
+    let m = event.momentum_phase();
     let active = if p != NSEventPhase::None { p } else { m };
     if active.contains(NSEventPhase::Cancelled) {
         (GesturePhase::Ended, true)
@@ -225,12 +223,8 @@ fn other_pointer_button(button_number: isize) -> PointerButton {
 
 /// Processes one local AppKit `NSEvent` on the main thread; returns `true` when the event was
 /// consumed by a popup panel and should not propagate further.
-fn handle_local_event(
-    mtm: MainThreadMarker,
-    mailbox: &Rc<RefCell<MacPopupMailbox>>,
-    event: &NSEvent,
-) -> bool {
-    let kind = event.r#type();
+fn handle_local_event(mailbox: &Rc<RefCell<MacPopupMailbox>>, event: &NSEvent) -> bool {
+    let kind = event.event_type();
     let mut wake = false;
     let mut consume = false;
 
@@ -244,7 +238,7 @@ fn handle_local_event(
         | NSEventType::LeftMouseDragged
         | NSEventType::RightMouseDragged
         | NSEventType::OtherMouseDragged => {
-            let screen_pt = NSEvent::mouseLocation();
+            let screen_pt = NSEvent::mouse_location();
             if let Some((cap_id, _)) = mb.captured {
                 if let Some(frame) = mb
                     .panels
@@ -294,17 +288,17 @@ fn handle_local_event(
         | NSEventType::RightMouseUp
         | NSEventType::OtherMouseDown
         | NSEventType::OtherMouseUp => {
-            let Some((button, pressed)) = pointer_button_for_event(kind, event.buttonNumber())
+            let Some((button, pressed)) = pointer_button_for_event(kind, event.button_number())
             else {
                 return false;
             };
-            let ev_win = event.window(mtm);
+            let ev_win = event.window();
             let matched = ev_win
                 .as_deref()
-                .and_then(|w| mb.hit_by_window_number(w.windowNumber()).map(|e| (e.id, w)));
+                .and_then(|w| mb.hit_by_window_number(w.window_number()).map(|e| (e.id, w)));
 
             if let Some((id, win)) = matched {
-                let pt = event.locationInWindow();
+                let pt = event.location_in_window();
                 let (lx, ly) = appkit_window_point_to_local(pt.x, pt.y, win.frame().size.height);
                 if pressed {
                     mb.captured = Some((id, button));
@@ -331,7 +325,7 @@ fn handle_local_event(
                 && cap_btn == button
             {
                 mb.captured = None;
-                let screen_pt = NSEvent::mouseLocation();
+                let screen_pt = NSEvent::mouse_location();
                 let (lx, ly) = mb
                     .panels
                     .iter()
@@ -364,14 +358,14 @@ fn handle_local_event(
         }
 
         NSEventType::ScrollWheel => {
-            let screen_pt = NSEvent::mouseLocation();
+            let screen_pt = NSEvent::mouse_location();
             if let Some((hit_id, lx, ly)) = mb.hit_by_screen_point(screen_pt.x, screen_pt.y) {
-                let mods = decode_mods(event.modifierFlags());
+                let mods = decode_mods(event.modifier_flags());
                 let (phase, cancelled) = decode_wheel_phase(event);
                 let wheel = macos_wheel_input(
-                    event.scrollingDeltaX(),
-                    event.scrollingDeltaY(),
-                    event.hasPreciseScrollingDeltas(),
+                    event.scrolling_delta_x(),
+                    event.scrolling_delta_y(),
+                    event.has_precise_scrolling_deltas(),
                     mods,
                     phase,
                     cancelled,
@@ -389,12 +383,12 @@ fn handle_local_event(
 
         NSEventType::KeyDown | NSEventType::KeyUp => {
             let pressed = kind == NSEventType::KeyDown;
-            let repeat = pressed && event.isARepeat();
-            let mac_mods = decode_mac_flags(event.modifierFlags());
-            let chars = event.characters().map(|s| s.to_string());
-            let unmod = event.charactersIgnoringModifiers().map(|s| s.to_string());
+            let repeat = pressed && event.is_a_repeat();
+            let mac_mods = decode_mac_flags(event.modifier_flags());
+            let chars = event.characters().map(|s| s.to_string_utf8());
+            let unmod = event.characters_ignoring_modifiers().map(|s| s.to_string_utf8());
             if let Some(routed) = mb.key_focus.route_key(MacKeyInput {
-                key_code: event.keyCode(),
+                key_code: event.key_code(),
                 mods: mac_mods,
                 characters: chars.as_deref(),
                 characters_ignoring_modifiers: unmod.as_deref(),
@@ -426,7 +420,7 @@ fn handle_local_event(
         }
 
         NSEventType::FlagsChanged => {
-            let mac_mods = decode_mac_flags(event.modifierFlags());
+            let mac_mods = decode_mac_flags(event.modifier_flags());
             if let Some((target_id, mods, modifier_state)) = mb.key_focus.route_modifiers(mac_mods)
             {
                 mb.push(BackendEvent::KeyboardModifiers {
@@ -474,15 +468,15 @@ impl MacPopupMonitors {
             NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
 
         let local_mailbox = mailbox.clone();
-        let local_block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        let local_block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             let consumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let Some(mtm) = MainThreadMarker::new() else {
+                if !NSThread::is_main_thread() {
                     return false;
-                };
+                }
                 // SAFETY: AppKit passes a live `NSEvent` on the main thread for the duration of
                 // the monitor callback.
                 let ev = unsafe { event.as_ref() };
-                handle_local_event(mtm, &local_mailbox, ev)
+                handle_local_event(&local_mailbox, ev)
             }))
             .unwrap_or(false);
             if consumed {
@@ -492,7 +486,7 @@ impl MacPopupMonitors {
             }
         });
 
-        let global_block = block2::RcBlock::new(move |_event: NonNull<NSEvent>| {
+        let global_block = RcBlock::new(move |_event: NonNull<NSEvent>| {
             drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || {
                     let mut mb = mailbox.borrow_mut();
@@ -507,15 +501,13 @@ impl MacPopupMonitors {
         });
 
         let mut tokens = Vec::with_capacity(2);
-        tokens.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
-            global_mask,
-            &global_block,
-        ));
+        // SAFETY: `global_block` captures only main-thread `'static` state and is removed in `Drop`.
+        let global_token = unsafe { NSEvent::add_global_monitor(global_mask, &global_block) };
+        tokens.extend(global_token);
         // SAFETY: `local_block` either returns the live incoming `event` pointer unchanged or null
         // to consume popup-targeted events; AppKit copies the block and `Drop` removes the token.
-        tokens.extend(unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(local_mask, &local_block)
-        });
+        let local_token = unsafe { NSEvent::add_local_monitor(local_mask, &local_block) };
+        tokens.extend(local_token);
         Self { tokens }
     }
 }
@@ -524,8 +516,8 @@ impl Drop for MacPopupMonitors {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         for token in &self.tokens {
-            // SAFETY: each token was returned by `NSEvent::add*Monitor` and is removed once on main.
-            unsafe { NSEvent::removeMonitor(token) };
+            // SAFETY: each token was returned by `NSEvent::add_*_monitor` and is removed once on main.
+            unsafe { NSEvent::remove_monitor(token) };
         }
     }
 }
@@ -533,7 +525,7 @@ impl Drop for MacPopupMonitors {
 /// Parent `NSWindow` notification observers (`NSWindowWillCloseNotification` and
 /// `NSWindowDidChangeBackingPropertiesNotification`) removed on rebind or host shutdown.
 pub(super) struct ParentWindowObservers {
-    observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    observers: Vec<Retained<AnyObject>>,
 }
 
 impl ParentWindowObservers {
@@ -542,14 +534,15 @@ impl ParentWindowObservers {
         parent: &Retained<NSWindow>,
         mailbox: Rc<RefCell<MacPopupMailbox>>,
     ) -> Self {
-        let center = NSNotificationCenter::defaultCenter();
-        let object: &AnyObject = parent;
+        let center = NSNotificationCenter::default_center();
+        let object = parent.as_any_object();
         let mut observers = Vec::with_capacity(3);
 
         // 1. Parent window closing -> dismiss all popups cleanly before `NSWindow` deallocates.
-        {
+        // SAFETY: `NSWindowWillCloseNotification` is an immutable AppKit `NSString *` static.
+        if let Some(name) = unsafe { NSString::retain_ptr(NSWindowWillCloseNotification) } {
             let mb = mailbox.clone();
-            let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
                 drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || {
                         let mut guard = mb.borrow_mut();
@@ -561,16 +554,11 @@ impl ParentWindowObservers {
                     },
                 )));
             });
-            // SAFETY: `NSWindowWillCloseNotification` is an immutable AppKit constant; `object`
-            // is a live `NSWindow` and `token` is removed in `Drop`.
-            let token = unsafe {
-                center.addObserverForName_object_queue_usingBlock(
-                    Some(NSWindowWillCloseNotification),
-                    Some(object),
-                    None,
-                    &block,
-                )
-            };
+            let token = autoreleasepool(|| {
+                // SAFETY: `object` is a live `NSWindow`, AppKit posts window notifications on the
+                // main thread, and the returned token is retained and removed in `Drop`.
+                unsafe { center.add_observer_for_name(Some(&name), Some(object), None, &block) }
+            });
             observers.push(token);
         }
 
@@ -578,9 +566,10 @@ impl ParentWindowObservers {
         //    popup keyboard focus and notify `PopupHost` to dismiss popups opting into
         //    `dismiss_on_parent_deactivate`. Note: `RunePopupPanel` never becomes key window, so
         //    interacting with our own popups never triggers this notification.
-        {
+        // SAFETY: `NSWindowDidResignKeyNotification` is an immutable AppKit `NSString *` static.
+        if let Some(name) = unsafe { NSString::retain_ptr(NSWindowDidResignKeyNotification) } {
             let mb = mailbox.clone();
-            let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
                 drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || {
                         let mut guard = mb.borrow_mut();
@@ -593,29 +582,26 @@ impl ParentWindowObservers {
                     },
                 )));
             });
-            // SAFETY: `NSWindowDidResignKeyNotification` is an immutable AppKit constant,
-            // `object` is a live `NSWindow`, and the observer token is removed in `Drop`.
-            let token = unsafe {
-                center.addObserverForName_object_queue_usingBlock(
-                    Some(NSWindowDidResignKeyNotification),
-                    Some(object),
-                    None,
-                    &block,
-                )
-            };
+            let token = autoreleasepool(|| {
+                // SAFETY: `object` is a live `NSWindow`, AppKit posts window notifications on the
+                // main thread, and the returned token is retained and removed in `Drop`.
+                unsafe { center.add_observer_for_name(Some(&name), Some(object), None, &block) }
+            });
             observers.push(token);
         }
 
         // 3. Parent backing scale change -> propagate exact Retina `backingScaleFactor` to open popups.
-        {
+        // SAFETY: `NSWindowDidChangeBackingPropertiesNotification` is an immutable AppKit static.
+        let name = unsafe { NSString::retain_ptr(NSWindowDidChangeBackingPropertiesNotification) };
+        if let Some(name) = name {
             let weak_parent = Weak::from_retained(parent);
-            let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
                 drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || {
                         let Some(win) = weak_parent.load() else {
                             return;
                         };
-                        let scale = sanitize_scale_factor(win.backingScaleFactor() as f32);
+                        let scale = sanitize_scale_factor(win.backing_scale_factor() as f32);
                         let mut guard = mailbox.borrow_mut();
                         let ids = guard.panel_ids();
                         if !ids.is_empty() {
@@ -630,16 +616,11 @@ impl ParentWindowObservers {
                     },
                 )));
             });
-            // SAFETY: `NSWindowDidChangeBackingPropertiesNotification` is an immutable AppKit
-            // constant; `object` is a live `NSWindow` and `token` is removed in `Drop`.
-            let token = unsafe {
-                center.addObserverForName_object_queue_usingBlock(
-                    Some(NSWindowDidChangeBackingPropertiesNotification),
-                    Some(object),
-                    None,
-                    &block,
-                )
-            };
+            let token = autoreleasepool(|| {
+                // SAFETY: `object` is a live `NSWindow`, AppKit posts window notifications on the
+                // main thread, and the returned token is retained and removed in `Drop`.
+                unsafe { center.add_observer_for_name(Some(&name), Some(object), None, &block) }
+            });
             observers.push(token);
         }
 
@@ -648,15 +629,13 @@ impl ParentWindowObservers {
 }
 
 impl Drop for ParentWindowObservers {
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
         if self.observers.is_empty() {
             return;
         }
-        let center = NSNotificationCenter::defaultCenter();
+        let center = NSNotificationCenter::default_center();
         for token in &self.observers {
-            // SAFETY: removes an observer token previously returned by `NSNotificationCenter`.
-            unsafe { center.removeObserver((**token).as_ref()) };
+            center.remove_observer(token);
         }
     }
 }

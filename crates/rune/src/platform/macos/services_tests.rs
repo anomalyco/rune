@@ -1,19 +1,29 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::msg_send;
-use objc2_app_kit::{
+use rune_objc::app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardTypeURL,
 };
-use objc2_foundation::{NSArray, NSData, NSNumber, NSString, NSURL};
+use rune_objc::foundation::{NSArray, NSData, NSNumber, NSURL};
+use rune_objc::{AnyObject, BOOL, NSString, from_objc_bool, msg_send};
 
 use super::{
     ServicesProvider, extract_pasteboard_input, register_selector, selector_for_message,
 };
 use crate::app::service::ServiceRequest;
 use crate::platform::macos::test_pasteboard;
+
+// TODO(rune-objc): Remove once `test_pasteboard::Board` in `platform/macos.rs` uses `rune_objc`.
+fn as_rune_pb(pb: &objc2_app_kit::NSPasteboard) -> &NSPasteboard {
+    // SAFETY: Both `NSPasteboard` types are align-1 opaque wrappers around `NSPasteboard *`.
+    unsafe { &*std::ptr::from_ref(pb).cast::<NSPasteboard>() }
+}
+
+fn pb_type(raw: *const AnyObject) -> NSString {
+    // SAFETY: Caller passes a non-null AppKit `NSPasteboardType*` static `NSString *`.
+    unsafe { NSString::retain_ptr(raw) }.expect("NSPasteboardType static was null")
+}
 
 #[test]
 fn register_selector_is_idempotent_and_rejects_invalid_names() {
@@ -30,19 +40,20 @@ fn register_selector_is_idempotent_and_rejects_invalid_names() {
     let sel_ok = selector_for_message("runeServiceIdempotentTest").expect("valid selector");
     let sel_missing = selector_for_message("runeServiceNeverRegistered").expect("valid selector");
     // SAFETY: `provider` is a live `RuneServicesProvider` and both selectors are registered.
-    let (has_ok, has_missing): (Bool, Bool) = unsafe {
+    let (has_ok, has_missing): (BOOL, BOOL) = unsafe {
         (
             msg_send![&*provider, respondsToSelector: sel_ok],
             msg_send![&*provider, respondsToSelector: sel_missing],
         )
     };
-    assert!(has_ok.as_bool());
-    assert!(!has_missing.as_bool());
+    assert!(from_objc_bool(has_ok));
+    assert!(!from_objc_bool(has_missing));
 }
 
 #[test]
 fn objc_service_callback_copies_pasteboard_synchronously_and_clears_error() {
-    let Some(pb) = test_pasteboard::unique() else { return };
+    let Some(pb_guard) = test_pasteboard::unique() else { return };
+    let pb = as_rune_pb(&pb_guard);
     assert!(register_selector("runeServiceAlpha"));
     assert!(register_selector("runeServiceBeta"));
 
@@ -55,40 +66,46 @@ fn objc_service_callback_copies_pasteboard_synchronously_and_clears_error() {
     let temp_dir = std::env::temp_dir();
     let file_a = temp_dir.join("rune-service-alpha.txt");
     let file_b = temp_dir.join("rune-service-beta.txt");
-    let url_a = NSURL::fileURLWithPath(&NSString::from_str(&file_a.to_string_lossy()))
-        .absoluteString()
+    let url_a = NSURL::file_url_with_path(&NSString::from_str(&file_a.to_string_lossy()))
+        .absolute_string()
         .expect("file url a");
-    let url_b = NSURL::fileURLWithPath(&NSString::from_str(&file_b.to_string_lossy()))
-        .absoluteString()
+    let url_b = NSURL::file_url_with_path(&NSString::from_str(&file_b.to_string_lossy()))
+        .absolute_string()
         .expect("file url b");
     let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
 
+    // SAFETY: `NSPasteboardType*` constants are immutable AppKit statics.
+    let (t_str, t_url, t_file, t_png, t_tiff) = unsafe {
+        (
+            pb_type(NSPasteboardTypeString),
+            pb_type(NSPasteboardTypeURL),
+            pb_type(NSPasteboardTypeFileURL),
+            pb_type(NSPasteboardTypePNG),
+            pb_type(NSPasteboardTypeTIFF),
+        )
+    };
     let item1 = NSPasteboardItem::new();
     let item2 = NSPasteboardItem::new();
-    // SAFETY: `pb`, `item1`, and `item2` are live AppKit pasteboard objects and the
-    // `NSPasteboardType*` constants are immutable AppKit statics.
-    unsafe {
-        assert!(item1.setString_forType(&NSString::from_str("captured text"), NSPasteboardTypeString));
-        assert!(item1.setString_forType(&NSString::from_str("https://rune.dev/docs"), NSPasteboardTypeURL));
-        assert!(item1.setString_forType(&url_a, NSPasteboardTypeFileURL));
-        assert!(item1.setData_forType(&NSData::with_bytes(&png_bytes), NSPasteboardTypePNG));
+    assert!(item1.set_string_for_type(&NSString::from_str("captured text"), &t_str));
+    assert!(item1.set_string_for_type(&NSString::from_str("https://rune.dev/docs"), &t_url));
+    assert!(item1.set_string_for_type(&url_a, &t_file));
+    assert!(item1.set_data_for_type(&NSData::with_bytes(&png_bytes), &t_png));
 
-        assert!(item2.setString_forType(&NSString::from_str("https://example.org"), NSPasteboardTypeURL));
-        assert!(item2.setString_forType(&url_b, NSPasteboardTypeFileURL));
+    assert!(item2.set_string_for_type(&NSString::from_str("https://example.org"), &t_url));
+    assert!(item2.set_string_for_type(&url_b, &t_file));
 
-        pb.clearContents();
-        let objs = NSArray::from_retained_slice(&[
-            ProtocolObject::from_retained(item1),
-            ProtocolObject::from_retained(item2),
-        ]);
-        assert!(pb.writeObjects(&objs));
-    }
+    pb.clear_contents();
+    // SAFETY: `item1` and `item2` are valid `NSPasteboardItem` instances implementing `NSPasteboardWriting`.
+    let objs = unsafe { NSArray::from_ptrs(&[item1.as_objc_ptr().cast_const(), item2.as_objc_ptr().cast_const()]) };
+    // SAFETY: `objs` contains only `NSPasteboardItem` objects.
+    let wrote = unsafe { pb.write_objects(&objs) };
+    assert!(wrote);
 
     let user_data = NSString::from_str("inbox-tag");
     let sentinel = NSNumber::new_usize(42);
-    let mut err_out: *mut AnyObject = (&*sentinel as *const NSNumber).cast::<AnyObject>().cast_mut();
-    let pb_ptr = (&*pb as *const NSPasteboard).cast::<AnyObject>().cast_mut();
-    let ud_ptr = (&*user_data as *const NSString).cast::<AnyObject>().cast_mut();
+    let mut err_out: *mut AnyObject = sentinel.as_objc_ptr();
+    let pb_ptr = pb.as_objc_ptr();
+    let ud_ptr = user_data.as_objc_ptr().cast_mut();
 
     // SAFETY: `runeServiceAlpha:userData:error:` was registered above with `v@:@@^@` encoding.
     unsafe {
@@ -102,15 +119,16 @@ fn objc_service_callback_copies_pasteboard_synchronously_and_clears_error() {
     assert!(err_out.is_null(), "callback must clear *error = nil on success");
 
     // Mutate/clear the pasteboard immediately after returning to verify synchronous owned copy.
-    pb.clearContents();
+    pb.clear_contents();
 
     // Dispatch a second distinct message (`runeServiceBeta`) with TIFF fallback & nil userData.
     let tiff_bytes = b"II\x2a\x00\x08\x00\x00\x00".to_vec();
     let tiff_item = NSPasteboardItem::new();
-    // SAFETY: live pasteboard item + immutable `NSPasteboardTypeTIFF` static.
+    assert!(tiff_item.set_data_for_type(&NSData::with_bytes(&tiff_bytes), &t_tiff));
+    // SAFETY: `tiff_item` is a valid `NSPasteboardItem` and `runeServiceBeta` matches `v@:@@^@`.
     unsafe {
-        assert!(tiff_item.setData_forType(&NSData::with_bytes(&tiff_bytes), NSPasteboardTypeTIFF));
-        assert!(pb.writeObjects(&NSArray::from_retained_slice(&[ProtocolObject::from_retained(tiff_item)])));
+        let objs = NSArray::from_ptrs(&[tiff_item.as_objc_ptr().cast_const()]);
+        assert!(pb.write_objects(&objs));
         let _: () = msg_send![
             &*provider,
             runeServiceBeta: pb_ptr,
@@ -118,7 +136,7 @@ fn objc_service_callback_copies_pasteboard_synchronously_and_clears_error() {
             error: std::ptr::null_mut::<*mut AnyObject>()
         ];
     }
-    pb.clearContents();
+    pb.clear_contents();
 
     let log = received.lock().unwrap();
     assert_eq!(log.len(), 2);
@@ -149,7 +167,7 @@ fn objc_service_callback_handles_nil_and_wrong_class_arguments_safely() {
     })));
 
     let not_a_string = NSNumber::new_usize(7);
-    let wrong_ptr = (&*not_a_string as *const NSNumber).cast::<AnyObject>().cast_mut();
+    let wrong_ptr = not_a_string.as_objc_ptr();
     let mut err_out: *mut AnyObject = wrong_ptr;
 
     // SAFETY: `runeServiceNilSafe:userData:error:` was registered with `v@:@@^@`; passing wrong
@@ -183,20 +201,24 @@ fn objc_service_callback_handles_nil_and_wrong_class_arguments_safely() {
 
 #[test]
 fn finder_duplicate_file_url_in_public_url_is_not_duplicated() {
-    let Some(pb) = test_pasteboard::unique() else { return };
+    let Some(pb_guard) = test_pasteboard::unique() else { return };
+    let pb = as_rune_pb(&pb_guard);
     let path = std::env::temp_dir().join("rune-service-finder.txt");
-    let file_url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
-        .absoluteString()
+    let file_url = NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()))
+        .absolute_string()
         .expect("file url");
+    // SAFETY: `NSPasteboardType*` constants are immutable AppKit statics.
+    let (t_file, t_url) = unsafe { (pb_type(NSPasteboardTypeFileURL), pb_type(NSPasteboardTypeURL)) };
     let item = NSPasteboardItem::new();
-    // SAFETY: live pasteboard objects and immutable AppKit type statics.
+    assert!(item.set_string_for_type(&file_url, &t_file));
+    assert!(item.set_string_for_type(&file_url, &t_url));
+    pb.clear_contents();
+    // SAFETY: `item` is a valid `NSPasteboardItem` implementing `NSPasteboardWriting`.
     unsafe {
-        assert!(item.setString_forType(&file_url, NSPasteboardTypeFileURL));
-        assert!(item.setString_forType(&file_url, NSPasteboardTypeURL));
-        pb.clearContents();
-        assert!(pb.writeObjects(&NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)])));
+        let objs = NSArray::from_ptrs(&[item.as_objc_ptr().cast_const()]);
+        assert!(pb.write_objects(&objs));
     }
-    let extracted = extract_pasteboard_input(&pb, None);
+    let extracted = extract_pasteboard_input(pb, None);
     assert_eq!(extracted.files, vec![path]);
     assert!(extracted.urls.is_empty(), "file:// duplicate in public.url should not pollute urls");
 }
