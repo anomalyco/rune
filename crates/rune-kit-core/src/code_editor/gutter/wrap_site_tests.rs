@@ -213,15 +213,19 @@ fn sibling_collapse_never_strands_visible_sibling_and_explicit_zero_width_stays_
         }
         fn exp_view(s: &ExpApp, _: &mut Cx<ExpApp>) -> El {
             let k = Kit::neutral(true);
-            col().w(s.w).child(
-                CodeEditor::new(&s.code)
-                    .plain()
-                    .wrap(true)
-                    .wrap_width(Some(180.0))
-                    .height(160.0)
-                    .layout_handle(&s.layout)
-                    .on_edit(|st: &mut ExpApp| &mut st.code)
-                    .build(&k),
+            // Wrap the fixed-width column inside `row().w_full()` (matching `ed_view`) so
+            // `apply_root_sizing` does not overwrite `s.w` with the viewport width.
+            row().w_full().child(
+                col().w(s.w).child(
+                    CodeEditor::new(&s.code)
+                        .plain()
+                        .wrap(true)
+                        .wrap_width(Some(180.0))
+                        .height(160.0)
+                        .layout_handle(&s.layout)
+                        .on_edit(|st: &mut ExpApp| &mut st.code)
+                        .build(&k),
+                ),
             )
         }
         let exp_l = CodeLayoutHandle::new();
@@ -583,14 +587,18 @@ fn single_site_model_switch_resize_restore_uses_newest_width_without_extra_commi
             s.builds.set(s.builds.get() + 1);
             let k = Kit::neutral(true);
             let active = s.active;
-            col().w(s.width).child(
-                CodeEditor::new(&s.docs[active])
-                    .plain()
-                    .wrap(true)
-                    .height(200.0)
-                    .layout_handle(&s.layout)
-                    .on_edit(move |st: &mut TabApp| &mut st.docs[active])
-                    .build(&k),
+            // Wrap the fixed-width column inside `row().w_full()` (matching `ed_view`) so
+            // `apply_root_sizing` does not overwrite `s.width` with the viewport width.
+            row().w_full().child(
+                col().w(s.width).child(
+                    CodeEditor::new(&s.docs[active])
+                        .plain()
+                        .wrap(true)
+                        .height(200.0)
+                        .layout_handle(&s.layout)
+                        .on_edit(move |st: &mut TabApp| &mut st.docs[active])
+                        .build(&k),
+                ),
             )
         }
 
