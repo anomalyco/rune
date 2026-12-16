@@ -129,10 +129,11 @@ pub struct JpegInfo {
 }
 
 impl JpegInfo {
-    /// Returns the active component descriptors (length [`Self::num_components`]).
+    /// Returns the active component descriptors (length [`Self::num_components`], clamped to at
+    /// most 4).
     #[inline]
     pub fn components(&self) -> &[ComponentInfo] {
-        &self.components[..usize::from(self.num_components)]
+        &self.components[..usize::from(self.num_components).min(MAX_COMPONENTS)]
     }
 
     #[inline]
@@ -143,7 +144,7 @@ impl JpegInfo {
         let Some(total) = px.checked_mul(channels as u64) else {
             return None;
         };
-        if total > (usize::MAX as u64) {
+        if total > (isize::MAX as u64) {
             return None;
         }
         Some(total as usize)
