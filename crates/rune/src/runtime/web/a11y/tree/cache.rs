@@ -159,9 +159,13 @@ impl RuntimeCore {
                 &mut cache.id_counts, &cache.cur.nodes, &cache.node_spans, &mut cache.spatial_dirty,
             );
             id_counts.sync_for_cache(
-                self, commits, nodes_gen, can_use_prev, tree_changed, prev_commits, prev_nodes_gen,
-                strict_preorder, has_spans, prev_nodes_len, |oi| prev_nodes_ref[oi].id, node_spans_ref,
-                spatial_dirty_mut,
+                self, commits, nodes_gen, live_layout_gen, can_use_prev, tree_changed, prev_commits,
+                prev_nodes_gen, strict_preorder, has_spans, prev_nodes_len,
+                |oi| {
+                    let r = &prev_nodes_ref[oi];
+                    (r.id, match r.up as usize { 0 => None, u => oi.checked_sub(u) })
+                },
+                node_spans_ref, spatial_dirty_mut,
             );
         }
         if cache.spatial_dirty.len() > 1 {

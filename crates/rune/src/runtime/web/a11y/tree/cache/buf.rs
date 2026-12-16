@@ -342,8 +342,8 @@ impl MirrorTreeCache {
     #[inline] pub(in super::super::super) fn last_sync_unchanged(&self) -> bool { self.unchanged }
     #[inline] pub(in super::super::super) fn content_id(&self) -> u64 { self.content_id }
     #[inline] pub(in super::super::super) fn scratch_node_spans_mut(&mut self) -> &mut Vec<A11yReusedSpan> { &mut self.node_spans }
-    #[inline] pub(in super::super::super) fn fresh_id_counts(&self, commits: u64, nodes_gen: u64) -> Option<&IdKeyCounts> {
-        self.id_counts.matches_stamp(commits, nodes_gen).then_some(&self.id_counts)
+    #[inline] pub(in super::super::super) fn fresh_id_counts(&self, commits: u64, nodes_gen: u64, live_layout_gen: u64) -> Option<&IdKeyCounts> {
+        self.id_counts.matches_stamp(commits, nodes_gen, live_layout_gen).then_some(&self.id_counts)
     }
     #[cfg(test)] pub(crate) fn last_stats(&self) -> MirrorWalkStats { self.last_stats }
 

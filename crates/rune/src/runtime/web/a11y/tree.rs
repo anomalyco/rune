@@ -183,17 +183,7 @@ impl RuntimeCore {
                 end
             };
         }
-        if n.inert() || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
-            || n.role() == "list-marker"
-            || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i)
-        {
-            state.last_flow_parent = None;
-            sink.note_flow_write();
-            return end;
-        }
-        // Non-input secure text and secure containers stay completely out of the DOM mirror.
-        // Secure inputs (password fields) are handled below with an always-empty value.
-        if n.is_secure() && n.input.is_none() {
+        if self.node_prunes_a11y_subtree(i, n) {
             state.last_flow_parent = None;
             sink.note_flow_write();
             return end;

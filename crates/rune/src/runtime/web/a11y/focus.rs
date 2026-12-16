@@ -201,7 +201,7 @@ impl RuntimeCore {
         mirror.focus_at.7 = caret_digest;
         mirror.focus_at.8 = rect_bits;
         let patch_sent_fl = mirror.patch.has_sent_field_labels();
-        let id_counts = mirror.tree_cache.fresh_id_counts(self.commit.commits, nodes_gen);
+        let id_counts = mirror.tree_cache.fresh_id_counts(self.commit.commits, nodes_gen, self.frame.live_layout_gen);
         let mut emitted_fl: Option<(Cow<'static, str>, Cow<'static, str>)> = None;
         let next = focused.map(|(i, active, _, inline_link, text_owner)| match active {
             Some(row) => {

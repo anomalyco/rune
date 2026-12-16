@@ -522,3 +522,101 @@ fn omitted_a11y_hidden_inert_and_secure_duplicates_do_not_disambiguate_live_anch
     assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
     assert_eq!(item_id(&rt, "ah-memo/anchor-ah").as_deref(), Some("anchor-ah"));
 }
+
+#[test]
+fn keyed_descendants_of_pruned_containers_do_not_disambiguate_visible_anchors() {
+    fn view(hide_wrap: &bool, _: &mut Cx<bool>) -> El {
+        let mut ah_wrap = crate::col().key("ah-wrap").size(120.0, 24.0);
+        if *hide_wrap {
+            ah_wrap = ah_wrap.a11y_hidden();
+        }
+        ah_wrap = ah_wrap.child(crate::memo("ah-inner", 0u64, || {
+            crate::col().size(120.0, 24.0).child(
+                crate::col().key("solo").role("region").label("Hidden Solo").size(100.0, 20.0),
+            )
+        }));
+        crate::col()
+            .key("root")
+            .size(400.0, 260.0)
+            .child(crate::memo("live-wrap", 0u64, || {
+                crate::col()
+                    .size(200.0, 48.0)
+                    .child(
+                        crate::row()
+                            .key("solo-tab")
+                            .role("tab")
+                            .label("Solo Tab")
+                            .focusable(true)
+                            .controls("solo")
+                            .size(80.0, 24.0),
+                    )
+                    .child(crate::col().key("solo").role("region").label("Visible Solo").size(100.0, 20.0))
+            }))
+            .child(ah_wrap)
+            .child(crate::col().key("sec-wrap").secure().size(120.0, 24.0).child(
+                crate::col().key("solo-sec").role("region").label("Secret Solo").size(100.0, 20.0),
+            ))
+            .child(crate::col().key("sec-live").size(120.0, 24.0).child(
+                crate::col().key("solo-sec").role("region").label("Visible Sec").size(100.0, 20.0),
+            ))
+            .child(crate::col().key("inert-wrap").inert().size(120.0, 24.0).child(
+                crate::col().key("solo-in").role("region").label("Inert Solo").size(100.0, 20.0),
+            ))
+            .child(crate::col().key("inert-live").size(120.0, 24.0).child(
+                crate::col().key("solo-in").role("region").label("Visible Inert").size(100.0, 20.0),
+            ))
+    }
+
+    let mut rt = Runtime::new(true, view, (400.0, 260.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("solo-tab", true));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+
+    let item_id = |rt: &Runtime<bool>, suffix: &str| {
+        rt.web_a11y_items()
+            .into_iter()
+            .find(|it| it.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing item ending with {suffix}"))
+            .id
+    };
+    let focus_ct = |rt: &Runtime<bool>, m: &mut A11yMirror| -> String {
+        let v: Value = serde_json::from_str(rt.core().web_a11y_focus(m).expect("focus")).unwrap();
+        v["ct"].as_str().expect("aria-controls").to_owned()
+    };
+    assert_eq!(item_id(&rt, "live-wrap/solo").as_deref(), Some("solo"));
+    assert_eq!(item_id(&rt, "sec-live/solo-sec").as_deref(), Some("solo-sec"));
+    assert_eq!(item_id(&rt, "inert-live/solo-in").as_deref(), Some("solo-in"));
+    assert_eq!(focus_ct(&rt, &mut mirror), "solo");
+    assert_eq!(focus_ct(&rt, &mut A11yMirror::default()), "solo");
+
+    // Unhiding the ancestor exposes the memoized descendant and disambiguates the live anchor.
+    let solo_nid = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.path.ends_with("live-wrap/solo"))
+        .unwrap()
+        .id
+        .0;
+    let solo_disambig = format!("solo--p{solo_nid}");
+    rt.update(|h, _| *h = false);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    assert_eq!(item_id(&rt, "live-wrap/solo").as_deref(), Some(solo_disambig.as_str()));
+    assert_eq!(focus_ct(&rt, &mut mirror), solo_disambig);
+    assert_eq!(focus_ct(&rt, &mut A11yMirror::default()), solo_disambig);
+
+    // Re-hiding the ancestor while keeping its memoized child `box_clean` restores verbatim `solo`.
+    rt.update(|h, _| *h = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().web_a11y_patch(&mut mirror).is_some());
+    assert_eq!(rt.core().web_a11y(&mut mirror).unwrap(), rt.a11y_json());
+    assert_eq!(item_id(&rt, "live-wrap/solo").as_deref(), Some("solo"));
+    assert_eq!(focus_ct(&rt, &mut mirror), "solo");
+    assert_eq!(focus_ct(&rt, &mut A11yMirror::default()), "solo");
+}
