@@ -206,12 +206,7 @@ pub fn eval_lut(rgb: [f32; 3], stage: &LutStage) -> [f32; 3] {
     let rgb = rgb.map(sanitize_sample_f32);
     let intensity = sanitize_clamped(stage.intensity, 0.0, 1.0, 1.0);
     let graded = stage.lut.sample(rgb, stage.interpolation);
-    [
-        rgb[0] + (graded[0] - rgb[0]) * intensity,
-        rgb[1] + (graded[1] - rgb[1]) * intensity,
-        rgb[2] + (graded[2] - rgb[2]) * intensity,
-    ]
-    .map(sanitize_sample_f32)
+    mix3(rgb, graded, intensity).map(sanitize_sample_f32)
 }
 
 /// Evaluates deterministic [`FilmGrain`] at integer pixel `(px, py)`, bit-matching
@@ -574,7 +569,28 @@ fn grain_sample(cx: u32, cy: u32, seed: u32, channel: u32) -> f32 {
 }
 
 #[inline]
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
 fn mix4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
     [
         a[0] + (b[0] - a[0]) * t,
         a[1] + (b[1] - a[1]) * t,

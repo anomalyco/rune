@@ -167,13 +167,23 @@ pub(crate) fn hdr_uniform(transfer: Transfer, peak_nits: Option<f32>, effective_
 
 /// Decodes source-gamut RGB according to `transfer` (without tone mapping).
 ///
-/// `Transfer::Linear` stays completely unclamped; `Transfer::Pq` and `Transfer::Hlg` clamp input
-/// signal codes to `[0, 1]` (mapping `NaN` to `0.0`) and return unclamped linear EDR
-/// (`1.0 == 203 cd/m²`).
+/// `Transfer::Linear` preserves all finite channels unclamped (including HDR `> 1.0` and
+/// negative wide-gamut values) while mapping `NaN` and `-Inf` to `0.0` and `+Inf` to
+/// `f32::MAX`. `Transfer::Pq`, `Transfer::Hlg`, `Transfer::Srgb`, and `Transfer::Bt709`
+/// clamp input signal codes to `[0, 1]` (mapping `NaN` to `0.0`); `Pq` and `Hlg` return
+/// unclamped linear EDR (`1.0 == 203 cd/m²`).
 #[inline]
 pub(crate) fn decode_rgb_linear(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut) -> [f32; 3] {
     match transfer {
-        Transfer::Linear => rgb,
+        Transfer::Linear => rgb.map(|c| {
+            if c.is_finite() {
+                c
+            } else if c > 0.0 {
+                f32::MAX
+            } else {
+                0.0
+            }
+        }),
         Transfer::Hlg => hlg_to_linear_edr_rgb(rgb.map(clamp_unit_clean), gamut),
         Transfer::Pq => rgb.map(|x| pq_to_linear_edr(clamp_unit_clean(x))),
         Transfer::Srgb | Transfer::Bt709 => rgb.map(|x| super::linear(clamp_unit_clean(x), transfer)),

@@ -277,8 +277,11 @@ fn rgba_image_f32_rejects_oversized_dimensions_and_guards_mutated_public_fields(
     assert!(cdl_overflow.iter().all(|v| v.is_finite()), "cdl_overflow={cdl_overflow:?}");
 
     let lut = Arc::new(Lut3d::identity(3).expect("lut"));
-    let lut_out = eval_lut(weird, &LutStage::new(lut).with_intensity(0.5));
+    let lut_out = eval_lut(weird, &LutStage::new(Arc::clone(&lut)).with_intensity(0.5));
     assert!(lut_out.iter().all(|v| v.is_finite()), "lut_out={lut_out:?}");
+    let full_lut = LutStage::new(lut).with_intensity(1.0);
+    assert_eq!(eval_lut([f32::INFINITY; 3], &full_lut), [1.0, 1.0, 1.0]);
+    assert_eq!(eval_lut(weird, &full_lut), [0.0, 1.0, 0.0]);
 
     let grain = eval_grain_pixel(weird, 3, 5, &FilmGrain::new(0.5, 7));
     assert!(grain.iter().all(|v| v.is_finite()), "grain={grain:?}");
@@ -306,4 +309,28 @@ fn rgba_image_f32_rejects_oversized_dimensions_and_guards_mutated_public_fields(
         &WipeComposite::vertical(0.5).with_feather(0.2),
     );
     assert!(wipe_uv.iter().all(|v| v.is_finite()), "wipe_uv={wipe_uv:?}");
+
+    // Endpoint mixes return `a` / `b` directly so sanitized `±1e16` values do not swallow small endpoints.
+    let dest = [0.25, 0.5, 0.75, 1.0];
+    assert_eq!(
+        eval_wipe_pixel([f32::INFINITY; 4], dest, [0.5, 0.5], &WipeComposite::blend(1.0)),
+        dest
+    );
+    assert_eq!(
+        eval_wipe_pixel([f32::INFINITY; 4], dest, [0.75, 0.5], &WipeComposite::vertical(0.5)),
+        dest
+    );
+    assert_eq!(
+        eval_wipe_pixel(dest, [f32::INFINITY; 4], [0.5, 0.5], &WipeComposite::blend(0.0)),
+        dest
+    );
+    assert_eq!(
+        eval_wipe_pixel(
+            [f32::INFINITY; 4],
+            [f32::INFINITY; 4],
+            [0.5, 0.5],
+            &WipeComposite::vertical(0.5).with_divider(0.04, [0.0, 1.0, 0.0, 1.0]),
+        ),
+        [0.0, 1.0, 0.0, 1.0]
+    );
 }

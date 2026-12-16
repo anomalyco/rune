@@ -494,7 +494,13 @@ fn tone_map_bt2390_and_rgba16f_handle_inf_and_nan_without_black_inversion() {
 
     assert_eq!(tone_map_bt2390([f32::NAN, f32::NEG_INFINITY, -2.0], 1000.0, 1.0), [0.0; 3]);
 
-    for transfer in [Transfer::Srgb, Transfer::Bt709, Transfer::Pq, Transfer::Hlg] {
+    for transfer in [
+        Transfer::Linear,
+        Transfer::Srgb,
+        Transfer::Bt709,
+        Transfer::Pq,
+        Transfer::Hlg,
+    ] {
         let decoded = decode_rgb_linear(
             [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
             transfer,
@@ -505,6 +511,18 @@ fn tone_map_bt2390_and_rgba16f_handle_inf_and_nan_without_black_inversion() {
         assert!(decoded[1] > 0.9, "transfer={transfer:?} decoded={decoded:?}");
         assert_eq!(decoded[2], 0.0, "transfer={transfer:?}");
     }
+    assert_eq!(
+        decode_rgb_linear([f32::NAN, 4.5, -0.5], Transfer::Linear, ColorGamut::Bt2020),
+        [0.0, 4.5, -0.5]
+    );
+    assert_eq!(
+        decode_rgb_linear(
+            [f32::INFINITY, f32::NEG_INFINITY, 100_000.0],
+            Transfer::Linear,
+            ColorGamut::Bt2020,
+        ),
+        [f32::MAX, 0.0, 100_000.0]
+    );
 
     let pos_inf = 0x7c00_u16;
     let one = 0x3c00_u16;
