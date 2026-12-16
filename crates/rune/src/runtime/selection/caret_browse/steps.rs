@@ -9,10 +9,12 @@ use crate::runtime::selectable::virtual_selection::EndRef;
 use crate::text::TextLayout;
 
 pub(super) fn para_start(s: &str, at: usize) -> usize {
+    let at = s.floor_char_boundary(at.min(s.len()));
     s[..at].rfind('\n').map_or(0, |k| k + 1)
 }
 
 pub(super) fn para_end(s: &str, at: usize) -> usize {
+    let at = s.floor_char_boundary(at.min(s.len()));
     match s[at..].find('\n') {
         Some(k) => {
             let nl = at + k;
@@ -226,6 +228,7 @@ impl RuntimeCore {
     pub(super) fn step_line_edge(&self, i: usize, byte: usize, affinity: crate::text::Affinity, end: bool) -> (usize, crate::text::Affinity) {
         let n = &self.tree.nodes[i];
         let content = self.content_of(i);
+        let byte = content.floor_char_boundary(byte.min(content.len()));
         if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
             return (pt.line_edge(byte, end), crate::text::Affinity::Downstream);
         }
