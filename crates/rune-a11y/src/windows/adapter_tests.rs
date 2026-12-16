@@ -815,3 +815,176 @@ fn platform_node_com_supports_agile_object_and_free_threaded_marshaler() {
         test_client::value_set_value(&val_prov, ok_wide.as_ptr()).unwrap();
     }
 }
+
+#[test]
+fn placeholder_ignores_incremental_updates_and_focus_without_leaking_node_zero() {
+    use crate::SharedA11yTree;
+    struct AsyncActivation;
+    impl ActivationHandler for AsyncActivation {
+        fn request_initial_tree(&mut self) -> Option<TreeUpdate> { None }
+    }
+    let full = || TreeUpdate {
+        nodes: vec![(NodeId(0), Node::new(Role::Window))],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    };
+    let mut adapter =
+        Adapter::with_wrapped_action_handler(ptr::null_mut(), false, Arc::new(DummyActionHandler));
+    let mut act = AsyncActivation;
+    let held = adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut act);
+    assert!(held.is_some() && adapter.is_placeholder() && adapter.cached_platform_node_count() == 0);
+    let inc = adapter.update_if_active(|| TreeUpdate {
+        nodes: vec![(NodeId(1), Node::new(Role::Button))],
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Incremental,
+    });
+    assert!(inc.is_none() && adapter.is_placeholder() && adapter.cached_platform_node_count() == 0);
+    assert!(adapter.update_window_focus_state(true).is_none());
+    assert!(adapter.is_placeholder() && adapter.cached_platform_node_count() == 0);
+    assert!(format!("{adapter:?}").contains("is_host_focused: true"));
+    let mut shared = SharedA11yTree::new(A11yTree::new(full(), false));
+    assert!(adapter.commit_shared_delta(&mut shared, &mut |_, _| {}).is_none());
+    assert!(adapter.is_placeholder() && adapter.cached_platform_node_count() == 0);
+    drop(adapter.update_if_active(full));
+    assert!(!adapter.is_placeholder() && format!("{adapter:?}").contains("is_host_focused: true"));
+    drop(held);
+}
+
+#[test]
+fn wrapper_overflows_unwraps_range_set_value_and_null_hwnd_client_top_left_are_guarded() {
+    use super::com::{IRangeValueProvider, IValueProvider};
+    use super::util::{client_top_left, element_not_available, element_not_enabled};
+    use super::wrapper::NodeWrapper;
+    let mk = |role: Role, f: fn(&mut Node)| { let mut n = Node::new(role); f(&mut n); n };
+    let mut root = Node::new(Role::Window);
+    root.set_children((1..=12).map(NodeId).collect::<Vec<_>>());
+    let ctx = make_context(vec![
+        (NodeId(0), root),
+        (NodeId(1), mk(Role::ListItem, |n| n.set_position_in_set(i32::MAX as usize))),
+        (NodeId(2), mk(Role::ListItem, |n| n.set_position_in_set(usize::MAX))),
+        (NodeId(3), mk(Role::ListItem, |n| n.set_position_in_set(i32::MAX as usize - 1))),
+        (NodeId(4), mk(Role::Heading, |n| n.set_level(usize::MAX))),
+        (NodeId(5), Node::new(Role::Heading)),
+        (NodeId(6), mk(Role::Slider, |n| {
+            n.set_numeric_value(f64::NAN); n.set_min_numeric_value(f64::NEG_INFINITY);
+            n.set_max_numeric_value(f64::INFINITY); n.set_numeric_value_step(f64::NAN);
+        })),
+        (NodeId(7), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_min_numeric_value(0.0); n.set_max_numeric_value(10.0); })),
+        (NodeId(8), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_read_only(); })),
+        (NodeId(9), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_disabled(); })),
+        (NodeId(10), mk(Role::Slider, |n| { n.set_numeric_value(5.0); n.set_min_numeric_value(10.0); n.set_max_numeric_value(0.0); })),
+        (NodeId(11), mk(Role::TextInput, |n| n.set_read_only())),
+        (NodeId(12), mk(Role::Button, |n| n.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0)))),
+    ]);
+    assert_eq!(client_top_left(WindowHandle(ptr::null_mut())).err(), Some(element_not_available()));
+    assert_eq!(ctx.client_top_left().err(), Some(element_not_available()));
+    {
+        let tree = ctx.read_tree();
+        let w = |id| {
+            let (n, mut b) = (tree.node_by_id(NodeId(id)).unwrap(), Vec::new());
+            let r = NodeWrapper { node: &n, string_buffer: &mut b };
+            (r.position_in_set(), r.heading_level(), r.is_range_value_pattern_supported(),
+             r.numeric_value(), r.min_numeric_value(), r.max_numeric_value(),
+             r.numeric_value_step(), r.toggle_state())
+        };
+        assert_eq!((w(1).0, w(2).0, w(3).0), (None, None, Some(i32::MAX)));
+        assert_eq!((w(4).1, w(5).1), (Some(HeadingLevel1 + 8), Some(HeadingLevel1 + 1)));
+        assert_eq!(w(6), (None, None, false, 0.0, 0.0, 0.0, 0.0, ToggleState_Off));
+        assert_eq!(w(12).3, 0.0);
+    }
+    let simple = |id| ctx.get_or_create_platform_node(NodeId(id)).unwrap().into_simple();
+    let rv = |id| -> ComPtr<IRangeValueProvider> { simple(id).cast().unwrap() };
+    let (s, ro_s, dis_s, inv_s) = (rv(7), rv(8), rv(9), rv(10));
+    let ro_vp: ComPtr<IValueProvider> = simple(11).cast().unwrap();
+    let b_frag: ComPtr<IRawElementProviderFragment> = simple(12).cast().unwrap();
+    let froot: ComPtr<IRawElementProviderFragmentRoot> = simple(0).cast().unwrap();
+    let ok_wide: [u16; 2] = [b'x' as u16, 0];
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 11.0] {
+            assert_eq!((s.vtbl().SetValue)(s.as_raw(), bad), HResult::E_INVALIDARG);
+        }
+        assert_eq!((s.vtbl().SetValue)(s.as_raw(), 5.0), HResult::S_OK);
+        assert_eq!((ro_s.vtbl().SetValue)(ro_s.as_raw(), 5.0), element_not_enabled());
+        assert_eq!((dis_s.vtbl().SetValue)(dis_s.as_raw(), 5.0), element_not_enabled());
+        assert_eq!((inv_s.vtbl().SetValue)(inv_s.as_raw(), 5.0), HResult::S_OK);
+        assert_eq!(test_client::value_set_value(&ro_vp, ok_wide.as_ptr()), Err(element_not_enabled()));
+        assert_eq!(test_client::bounding_rectangle(&b_frag).err(), Some(element_not_available()));
+        assert!(test_client::element_provider_from_point(&froot, f64::NAN, 0.0).unwrap().is_none());
+        assert_eq!(test_client::element_provider_from_point(&froot, 1.0, 1.0).err(), Some(element_not_available()));
+    }
+}
+
+#[test]
+fn range_compare_matches_boundary_runs_clamped_long_offsets_self_compare_and_disconnect() {
+    use super::com::ITextProvider;
+    use super::text::PlatformRange;
+    use super::util::{element_not_available, invalid_arg};
+    use crate::{TextSelection, text::WeakPosition};
+    let mk_long = |id, val: &str| {
+        let mut f = Node::new(Role::MultilineTextInput);
+        f.set_value(val);
+        let z = WeakPosition { node: NodeId(id), character_index: 0 };
+        f.set_text_selection(TextSelection { anchor: z, focus: z });
+        f
+    };
+    let mk_ctx = || {
+        let (mut root, mut input) = (Node::new(Role::Window), Node::new(Role::TextInput));
+        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+        input.set_children(vec![NodeId(10), NodeId(11)]);
+        let (mut r0, mut r1) = (Node::new(Role::TextRun), Node::new(Role::TextRun));
+        r0.set_value("ab"); r0.set_character_lengths(vec![1, 1]); r0.set_next_on_line(NodeId(11));
+        r1.set_value("cd"); r1.set_character_lengths(vec![1, 1]); r1.set_previous_on_line(NodeId(10));
+        make_context(vec![
+            (NodeId(0), root), (NodeId(1), input), (NodeId(10), r0), (NodeId(11), r1),
+            (NodeId(2), mk_long(2, "a\u{00E9}")), (NodeId(3), mk_long(3, "hi")),
+        ])
+    };
+    let (ctx, ctx_b) = (mk_ctx(), mk_ctx());
+    let (weak, weak_b) = (Arc::downgrade(&ctx), Arc::downgrade(&ctx_b));
+    let (r_a, r_b) = {
+        let tree = ctx.read_tree();
+        let mid = tree.node_by_id(NodeId(1)).unwrap().document_start().forward_to_character_start().forward_to_character_start();
+        let (a, b) = (mid.to_degenerate_range(), mid.biased_to_end().to_degenerate_range());
+        assert!(a != b);
+        (PlatformRange::new(&weak, a).into_com(), PlatformRange::new(&weak, b).into_com())
+    };
+    let lng = |w: &std::sync::Weak<Context>, id, a, b| PlatformRange::new_long(w, NodeId(id), a, b).into_com();
+    let (l_raw, l_norm, l_inv, l_end) = (lng(&weak, 2, 2, 99), lng(&weak, 2, 1, 3), lng(&weak, 2, 99, 2), lng(&weak, 2, 3, 3));
+    let (l_mv, l_other, l_dead, l_b) = (lng(&weak, 2, 0, 0), lng(&weak, 3, 0, 1), lng(&weak, 99, 0, 1), lng(&weak_b, 2, 1, 3));
+    let tp: ComPtr<ITextProvider> = ctx.get_or_create_platform_node(NodeId(2)).unwrap().into_simple().cast().unwrap();
+    let (st, en) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        assert_eq!(test_client::range_compare(&r_a, &r_b), Ok(true));
+        assert_eq!(test_client::range_compare(&r_a, &r_a), Ok(true));
+        assert_eq!(test_client::range_compare_endpoints(&r_a, st, &r_b, st), Ok(0));
+        assert_eq!(test_client::range_compare_endpoints(&r_a, st, &r_a, en), Ok(0));
+        assert_eq!(test_client::range_compare(&l_raw, &l_norm), Ok(true));
+        assert_eq!(test_client::range_compare(&l_inv, &l_end), Ok(true));
+        assert_eq!(test_client::range_compare(&l_raw, &l_raw), Ok(true));
+        assert_eq!(test_client::range_compare_endpoints(&l_raw, st, &l_norm, st), Ok(0));
+        assert_eq!(test_client::range_compare_endpoints(&l_inv, en, &l_end, en), Ok(0));
+        assert_eq!(test_client::range_compare_endpoints(&l_raw, st, &l_raw, en), Ok(-1));
+        test_client::range_move_endpoint_by_range(&l_mv, en, &l_inv, en).unwrap();
+        assert_eq!(test_client::range_compare_endpoints(&l_mv, en, &l_end, en), Ok(0));
+        assert_eq!(test_client::range_compare(&l_norm, &l_other), Ok(false));
+        assert_eq!(test_client::range_compare_endpoints(&l_norm, st, &l_other, st), Err(invalid_arg()));
+        assert_eq!(test_client::range_compare(&l_norm, &l_b), Ok(false));
+        assert_eq!(test_client::range_compare_endpoints(&l_norm, st, &l_b, st), Err(invalid_arg()));
+        assert_eq!(test_client::range_compare(&l_norm, &l_dead), Err(element_not_available()));
+        assert_eq!(test_client::range_compare(&l_dead, &l_dead), Err(element_not_available()));
+        assert_eq!(test_client::range_compare(&l_b, &l_dead), Err(element_not_available()));
+        let mut out = ptr::null_mut();
+        assert_eq!((tp.vtbl().RangeFromPoint)(tp.as_raw(), UiaPoint { x: f64::NAN, y: 0.0 }, &mut out), invalid_arg());
+        ctx.mark_disconnected();
+        assert_eq!(test_client::range_compare(&r_a, &r_a), Err(element_not_available()));
+        assert_eq!(test_client::range_compare(&l_norm, &l_b), Err(element_not_available()));
+        assert_eq!(test_client::range_compare(&l_b, &l_norm), Err(element_not_available()));
+        assert_eq!(test_client::range_compare_endpoints(&r_a, st, &r_a, en), Err(element_not_available()));
+    }
+}

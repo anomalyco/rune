@@ -250,7 +250,7 @@ impl Context {
         self.tree.write()
     }
 
-    pub(crate) fn client_top_left(&self) -> Point {
+    pub(crate) fn client_top_left(&self) -> ComResult<Point> {
         client_top_left(self.hwnd)
     }
 

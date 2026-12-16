@@ -431,12 +431,17 @@ pub(crate) const fn not_supported() -> HResult {
     HResult(UIA_E_NOTSUPPORTED as i32)
 }
 
-pub(crate) fn client_top_left(hwnd: WindowHandle) -> Point {
+pub(crate) fn client_top_left(hwnd: WindowHandle) -> ComResult<Point> {
+    if hwnd.0.is_null() {
+        return Err(element_not_available());
+    }
     let mut result = POINT::default();
     // SAFETY: converts client origin `(0, 0)` of a live `HWND` to screen coordinates.
     let ok = unsafe { ClientToScreen(hwnd.0, &mut result) };
-    assert!(ok != 0, "ClientToScreen failed");
-    Point::new(result.x.into(), result.y.into())
+    if ok == 0 {
+        return Err(element_not_available());
+    }
+    Ok(Point::new(result.x.into(), result.y.into()))
 }
 
 pub(crate) fn window_title(hwnd: WindowHandle, buffer: &mut Vec<u16>) -> Option<BStr> {

@@ -2,15 +2,20 @@
 
 #![allow(non_upper_case_globals)]
 
+use core::cmp::Ordering;
+use core::ptr;
+use std::sync::Arc;
+
 use rune_core::com::{ComPtr, ComResult, IUnknown};
 use rune_win32::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
 use rune_win32::core::BOOL;
 
-use crate::long_text::Unit;
+use crate::long_text::{Unit, long_text};
 use crate::text::{TextPosition as Position, TextRange as Range, WeakRange};
 use crate::{A11yTree, NodeId, NodeRef};
 
 use super::com::ITextRangeProvider;
+use super::text::PlatformRange;
 use super::util::{element_not_available, invalid_arg};
 
 /// Range backing either published `Role::TextRun` nodes or a long text field's value.
@@ -69,15 +74,46 @@ pub(crate) fn upgrade_range_node<'a>(
     weak.upgrade_node(tree).ok_or_else(element_not_available)
 }
 
-pub(crate) fn weak_comparable_position_from_endpoint(
-    range: &WeakRange,
+pub(crate) fn long_endpoint(
+    start: usize,
+    end: usize,
     endpoint: TextPatternRangeEndpoint,
-) -> ComResult<&(Vec<usize>, usize)> {
+) -> ComResult<usize> {
     match endpoint {
-        TextPatternRangeEndpoint_Start => Ok(range.start_comparable()),
-        TextPatternRangeEndpoint_End => Ok(range.end_comparable()),
+        TextPatternRangeEndpoint_Start => Ok(start),
+        TextPatternRangeEndpoint_End => Ok(end),
         _ => Err(invalid_arg()),
     }
+}
+
+fn clamp_long_endpoints(
+    tree: &A11yTree,
+    node_id: NodeId,
+    start: usize,
+    end: usize,
+) -> ComResult<(usize, usize)> {
+    let node = tree.node_by_id(node_id).ok_or_else(element_not_available)?;
+    let (text, _) = long_text(&node).ok_or_else(element_not_available)?;
+    let s = text.clamp(start);
+    let e = text.clamp(end).max(s);
+    Ok((s, e))
+}
+
+fn validate_live_range(tree: &A11yTree, state: &State) -> ComResult<()> {
+    match state {
+        State::Long { node, start, end } => {
+            clamp_long_endpoints(tree, *node, *start, *end).map(|_| ())
+        }
+        State::Runs(weak) => upgrade_range(weak, tree).map(|_| ()),
+    }
+}
+
+/// Clones each range state under a single short-lived read lock so two locks are never nested
+/// and self-comparison acquires the lock only once even with a writer queued.
+fn snapshot_states(a: &PlatformRange, b: &PlatformRange) -> (State, State) {
+    let first = a.read_state().clone();
+    let second = if ptr::eq(a, b) { first.clone() } else { b.read_state().clone() };
+    (first, second)
 }
 
 pub(crate) fn position_from_endpoint<'a>(
@@ -284,29 +320,38 @@ impl super::node::PlatformNode {
         &self,
         point: &UiaPoint,
     ) -> ComResult<ComPtr<ITextRangeProvider>> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(invalid_arg());
+        }
         let hit = uia_catch(|| {
             self.resolve_with_context(|node, context| {
                 context.mark_tree_traversed();
-                Ok(crate::long_text::long_text(&node).map(|(text, s)| {
-                    let client_top_left = context.client_top_left();
-                    let pt =
-                        crate::Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
-                    let pt = node.transform().inverse() * pt;
-                    let at = crate::long_text::byte_at_point(&node, text, pt, false)
-                        .unwrap_or_else(|| text.clamp(s.focus.character_index));
-                    super::text::PlatformRange::new_long(&self.context, node.id(), at, at).into_com()
-                }))
+                let Some((text, s)) = long_text(&node) else {
+                    return Ok(None);
+                };
+                let client_top_left = context.client_top_left()?;
+                let pt = node.transform().inverse()
+                    * crate::Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
+                if !pt.x.is_finite() || !pt.y.is_finite() {
+                    return Err(invalid_arg());
+                }
+                let at = crate::long_text::byte_at_point(&node, text, pt, false)
+                    .unwrap_or_else(|| text.clamp(s.focus.character_index));
+                Ok(Some(PlatformRange::new_long(&self.context, node.id(), at, at).into_com()))
             })
         })?;
         if let Some(range) = hit {
             return Ok(range);
         }
         self.resolve_with_context_for_text_pattern(|node, context| {
-            let client_top_left = context.client_top_left();
-            let point = crate::Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
-            let point = node.transform().inverse() * point;
-            let pos = node.text_position_at_point(point);
-            Ok(super::text::PlatformRange::new(&self.context, pos.to_degenerate_range()).into_com())
+            let client_top_left = context.client_top_left()?;
+            let pt = node.transform().inverse()
+                * crate::Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
+            if !pt.x.is_finite() || !pt.y.is_finite() {
+                return Err(invalid_arg());
+            }
+            let pos = node.text_position_at_point(pt);
+            Ok(PlatformRange::new(&self.context, pos.to_degenerate_range()).into_com())
         })
     }
 
@@ -369,7 +414,118 @@ impl super::node::PlatformNode {
         })
     }
 }
-impl super::text::PlatformRange {
+impl PlatformRange {
+    pub(super) fn compare(&self, other: &PlatformRange) -> ComResult<bool> {
+        uia_catch(|| {
+            let mine_ctx = self.upgrade_context()?;
+            let their_ctx = if ptr::eq(self, other) {
+                Arc::clone(&mine_ctx)
+            } else {
+                other.upgrade_context()?
+            };
+            if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
+                {
+                    let tree = mine_ctx.read_tree();
+                    let mine = self.read_state().clone();
+                    validate_live_range(&tree, &mine)?;
+                }
+                {
+                    let tree = their_ctx.read_tree();
+                    let theirs = other.read_state().clone();
+                    validate_live_range(&tree, &theirs)?;
+                }
+                return Ok(false);
+            }
+            let tree = mine_ctx.read_tree();
+            let (mine, theirs) = snapshot_states(self, other);
+            if ptr::eq(self, other) {
+                validate_live_range(&tree, &mine)?;
+                return Ok(true);
+            }
+            match (&mine, &theirs) {
+                (
+                    State::Long { node: n1, start: s1, end: e1 },
+                    State::Long { node: n2, start: s2, end: e2 },
+                ) => {
+                    let (s1, e1) = clamp_long_endpoints(&tree, *n1, *s1, *e1)?;
+                    let (s2, e2) = clamp_long_endpoints(&tree, *n2, *s2, *e2)?;
+                    Ok(*n1 == *n2 && s1 == s2 && e1 == e2)
+                }
+                (State::Runs(r1), State::Runs(r2)) => {
+                    let r1 = upgrade_range(r1, &tree)?;
+                    let r2 = upgrade_range(r2, &tree)?;
+                    if r1.node().id() != r2.node().id() {
+                        return Ok(false);
+                    }
+                    Ok(r1.start().partial_cmp(&r2.start()) == Some(Ordering::Equal)
+                        && r1.end().partial_cmp(&r2.end()) == Some(Ordering::Equal))
+                }
+                _ => {
+                    validate_live_range(&tree, &mine)?;
+                    validate_live_range(&tree, &theirs)?;
+                    Ok(false)
+                }
+            }
+        })
+    }
+
+    pub(super) fn compare_endpoints(
+        &self,
+        endpoint: TextPatternRangeEndpoint,
+        other: &PlatformRange,
+        other_endpoint: TextPatternRangeEndpoint,
+    ) -> ComResult<i32> {
+        uia_catch(|| {
+            let mine_ctx = self.upgrade_context()?;
+            let their_ctx = if ptr::eq(self, other) {
+                Arc::clone(&mine_ctx)
+            } else {
+                other.upgrade_context()?
+            };
+            if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
+                return Err(invalid_arg());
+            }
+            let tree = mine_ctx.read_tree();
+            let (mine, theirs) = snapshot_states(self, other);
+            match (&mine, &theirs) {
+                (
+                    State::Long { node: n1, start: s1, end: e1 },
+                    State::Long { node: n2, start: s2, end: e2 },
+                ) => {
+                    if n1 != n2 {
+                        return Err(invalid_arg());
+                    }
+                    let (s1, e1) = clamp_long_endpoints(&tree, *n1, *s1, *e1)?;
+                    let (s2, e2) = if ptr::eq(self, other) {
+                        (s1, e1)
+                    } else {
+                        clamp_long_endpoints(&tree, *n2, *s2, *e2)?
+                    };
+                    let a = long_endpoint(s1, e1, endpoint)?;
+                    let b = long_endpoint(s2, e2, other_endpoint)?;
+                    Ok(a.cmp(&b) as i32)
+                }
+                (State::Runs(r1), State::Runs(r2)) => {
+                    let range = upgrade_range(r1, &tree)?;
+                    let other_range = if ptr::eq(self, other) {
+                        range
+                    } else {
+                        let other_range = upgrade_range(r2, &tree)?;
+                        if range.node().id() != other_range.node().id() {
+                            return Err(invalid_arg());
+                        }
+                        other_range
+                    };
+                    let pos = position_from_endpoint(&range, endpoint)?;
+                    let other_pos = position_from_endpoint(&other_range, other_endpoint)?;
+                    let result = pos.partial_cmp(&other_pos).ok_or_else(invalid_arg)?;
+                    Ok(result as i32)
+                }
+                _ => Err(invalid_arg()),
+            }
+        })
+    }
+
     pub(super) fn expand_to_enclosing_unit(&self, unit: TextUnit) -> ComResult<()> {
         if self.is_long() {
             return self.long_write(|text, node, _, start, end| {

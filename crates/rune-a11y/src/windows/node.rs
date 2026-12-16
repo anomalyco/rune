@@ -622,15 +622,23 @@ unsafe extern "system" fn fragment_bounding_rectangle(
             if !node.is_root() {
                 context.mark_tree_traversed();
             }
-            Ok(node.bounding_box().map_or(UiaRect::default(), |rect| {
-                let origin = context.client_top_left();
-                UiaRect {
-                    left: rect.x0 + origin.x,
-                    top: rect.y0 + origin.y,
-                    width: rect.width(),
-                    height: rect.height(),
-                }
-            }))
+            let Some(rect) = node.bounding_box() else {
+                return Ok(UiaRect::default());
+            };
+            let origin = context.client_top_left()?;
+            let (left, top) = (rect.x0 + origin.x, rect.y0 + origin.y);
+            let (width, height) = (rect.width(), rect.height());
+            if left.is_finite()
+                && top.is_finite()
+                && width.is_finite()
+                && height.is_finite()
+                && width >= 0.0
+                && height >= 0.0
+            {
+                Ok(UiaRect { left, top, width, height })
+            } else {
+                Ok(UiaRect::default())
+            }
         })
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
@@ -707,8 +715,14 @@ unsafe extern "system" fn froot_element_provider_from_point(
         let node = unsafe { &(*base_from_slot::<PlatformNodeCom, 2>(this)).inner };
         node.resolve_with_context(|node, context| {
             context.mark_tree_traversed();
-            let origin = context.client_top_left();
+            if !x.is_finite() || !y.is_finite() {
+                return Ok(ptr::null_mut());
+            }
+            let origin = context.client_top_left()?;
             let pt = node.transform().inverse() * Point::new(x - origin.x, y - origin.y);
+            if !pt.x.is_finite() || !pt.y.is_finite() {
+                return Ok(ptr::null_mut());
+            }
             match node.node_at_point(pt, &filter) {
                 Some(hit) => Ok(context.get_or_create_platform_node(hit.id())?.into_fragment().into_raw()),
                 None => Ok(ptr::null_mut()),
