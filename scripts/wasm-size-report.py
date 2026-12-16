@@ -187,7 +187,32 @@ def parse_wasm(buf: bytes) -> dict:
     }
 
 
+_LEGACY_ESCAPES = (
+    ("$SP$", "@"),
+    ("$BP$", "*"),
+    ("$RF$", "&"),
+    ("$LT$", "<"),
+    ("$GT$", ">"),
+    ("$LP$", "("),
+    ("$RP$", ")"),
+    ("$C$", ","),
+)
+_LEGACY_UNICODE_RE = re.compile(r"\$u([0-9a-fA-F]{2,6})\$")
+_V0_CRATE_DISAMBIGUATOR_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\[[0-9a-f]{1,16}\](?=::)")
+_TYPE_PREFIX_RE = re.compile(
+    r"^(?:#\[splat\]\s+|&(?:'[A-Za-z0-9_]+\s+)?(?:mut\s+)?|\*(?:const|mut)\s+|(?:dyn|impl)\s+|for<[^>]*>\s+|[\[(]\s*)+"
+)
+
+
+def _decode_legacy_unicode(m: re.Match[str]) -> str:
+    cp = int(m.group(1), 16)
+    return chr(cp) if cp <= 0x10FFFF else m.group(0)
+
+
 def demangle(sym: str) -> str:
+    if not sym:
+        return "<unnamed>"
+    out: str | None = None
     if sym.startswith(("_ZN", "ZN")) and sym.endswith("E"):
         p = 3 if sym.startswith("_ZN") else 2
         end = len(sym) - 1
@@ -208,25 +233,121 @@ def demangle(sym: str) -> str:
         if parts:
             if re.fullmatch(r"h[0-9a-f]{16}", parts[-1]):
                 parts.pop()
-            out = "::".join(x[1:] if x.startswith("_$") else x for x in parts)
-            for k, v in (("$LT$", "<"), ("$GT$", ">"), ("$RF$", "&"), ("$BP$", "*"),
-                         ("$C$", ","), ("$LP$", "("), ("$RP$", ")"), ("$u20$", " ")):
-                out = out.replace(k, v)
-            return out.replace("..", "::")
-    if sym.startswith("_R"):
-        m = re.search(r"C(?:s[0-9a-zA-Z]*_)?(?:u)?(\d+)_?([A-Za-z_][A-Za-z0-9_]*)", sym[2:])
-        if m and len(m.group(2)) >= int(m.group(1)):
-            return f"{m.group(2)[:int(m.group(1))]}::{sym}"
-    return re.sub(r"::h[0-9a-f]{16}$", "", sym)
+            decoded_parts = []
+            for x in parts:
+                s = x[1:] if x.startswith("_$") else x
+                for k, v in _LEGACY_ESCAPES:
+                    if k in s:
+                        s = s.replace(k, v)
+                s = _LEGACY_UNICODE_RE.sub(_decode_legacy_unicode, s)
+                decoded_parts.append(s.replace("..", "::"))
+            out = "::".join(decoded_parts)
+    if out is None and sym.startswith("_R"):
+        body = sym[2:]
+        if body and not body[0].isdigit():
+            m = re.search(r"C(?:s[0-9a-zA-Z]*_)?(?:u)?([1-9]\d*)_?([A-Za-z_][A-Za-z0-9_]*)", body)
+            if m and len(m.group(2)) >= int(m.group(1)):
+                out = f"{m.group(2)[:int(m.group(1))]}::{sym}"
+    if out is None:
+        out = re.sub(r"::h[0-9a-f]{16}$", "", sym)
+    return _V0_CRATE_DISAMBIGUATOR_RE.sub(r"\1", out)
+
+
+def _match_char_literal_end(s: str, i: int) -> int:
+    n = len(s)
+    if i + 2 >= n:
+        return -1
+    if s[i + 1] == "\\":
+        nxt = s[i + 2]
+        if nxt == "x":
+            if i + 5 < n and re.fullmatch(r"[0-9a-fA-F]{2}", s[i + 3 : i + 5]) and s[i + 5] == "'":
+                return i + 5
+            return -1
+        if nxt == "u" and i + 3 < n and s[i + 3] == "{":
+            close_brace = s.find("}", i + 4)
+            if close_brace > i + 4 and close_brace - (i + 4) <= 8 and close_brace + 1 < n and s[close_brace + 1] == "'":
+                return close_brace + 1
+            return -1
+        return i + 3 if i + 3 < n and s[i + 3] == "'" else -1
+    if s[i + 1] == "'":
+        return -1
+    return i + 2 if s[i + 2] == "'" else -1
+
+
+def _find_matching_angle(s: str) -> tuple[int, int] | None:
+    if not s.startswith("<"):
+        return None
+    depth = 0
+    top_as_idx = -1
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if s[i] == "\\":
+                    i += 2
+                    continue
+                if s[i] == '"':
+                    break
+                i += 1
+            i += 1
+            continue
+        if ch == "'":
+            end = _match_char_literal_end(s, i)
+            if end > i:
+                i = end + 1
+                continue
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and (i == 0 or s[i - 1] != "-"):
+            depth -= 1
+            if depth == 0:
+                return (i, top_as_idx)
+        elif depth == 1 and top_as_idx < 0 and s.startswith(" as ", i):
+            top_as_idx = i
+        i += 1
+    return None
+
+
+def _first_crate_from_type_expr(expr: str, depth: int = 0) -> str | None:
+    if depth > 8:
+        return None
+    cleaned = _TYPE_PREFIX_RE.sub("", expr.strip()).strip()
+    if cleaned.startswith("<"):
+        return _extract_crate_from_angle(cleaned, depth + 1)
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)::", cleaned)
+    return m.group(1) if m else None
+
+
+def _extract_crate_from_angle(s: str, depth: int = 0) -> str | None:
+    if depth > 8:
+        return None
+    matched = _find_matching_angle(s)
+    if matched is None or matched[0] <= 1:
+        return None
+    close_idx, top_as_idx = matched
+    if top_as_idx > 1:
+        lhs = _first_crate_from_type_expr(s[1:top_as_idx], depth)
+        if lhs:
+            return lhs
+        rhs = _first_crate_from_type_expr(s[top_as_idx + 4 : close_idx], depth)
+        if rhs:
+            return rhs
+        return None
+    return _first_crate_from_type_expr(s[1:close_idx], depth)
 
 
 def crate_of(sym: str) -> str:
+    if not sym or sym == "<unnamed>":
+        return "<unnamed>"
     d = demangle(sym)
     if d.startswith("<"):
-        m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)::", d)
-        if m:
-            return m.group(1)
-    m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)::", d)
+        from_angle = _extract_crate_from_angle(d, 0)
+        if from_angle:
+            return from_angle
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)::", d)
     if m:
         return m.group(1)
     if d.startswith(("__wbindgen_", "__wbg_", "wasm_bindgen")):
