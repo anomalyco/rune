@@ -67,11 +67,11 @@ impl Ed25519Keypair {
     }
 }
 
-/// Generates a fresh Ed25519 keypair from OS cryptographic randomness (`getrandom`), keeping the
+/// Generates a fresh Ed25519 keypair from OS cryptographic randomness (`rune-rand`), keeping the
 /// seed inside [`Zeroizing`] from creation through drop.
 pub fn generate_keypair() -> Result<Ed25519Keypair, UpdateError> {
     let mut secret_key = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *secret_key)
+    rune_rand::fill_os_random(&mut *secret_key)
         .map_err(|e| UpdateError::io(format!("generating Ed25519 keypair from OS CSPRNG: {e}")))?;
     Ok(Ed25519Keypair::from_secret(secret_key))
 }
