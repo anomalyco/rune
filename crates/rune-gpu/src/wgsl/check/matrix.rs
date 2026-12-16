@@ -144,6 +144,126 @@ pub(super) fn detect_const_cycles(consts: &[ConstDecl]) -> Result<(), WgslError>
     Ok(())
 }
 
+fn visit_fn_calls<'a>(
+    decl: &'a FnDecl,
+    by_name: &HashMap<&'a str, &'a FnDecl>,
+    state: &mut HashMap<&'a str, u8>,
+) -> Result<(), WgslError> {
+    state.insert(decl.name.as_str(), 1);
+    let mut calls = Vec::new();
+    collect_fn_calls(&decl.body, &mut calls);
+    for callee in calls {
+        if let Some(&target) = by_name.get(callee) {
+            if is_entry_point_fn(target) {
+                return Err(WgslError::at(
+                    decl.span,
+                    format!("cannot call entry point '{callee}' from '{}'", decl.name),
+                ));
+            }
+            match state.get(callee).copied().unwrap_or(0) {
+                1 => {
+                    return Err(WgslError::at(
+                        decl.span,
+                        format!("recursive function call involving '{}'", decl.name),
+                    ));
+                }
+                0 => visit_fn_calls(target, by_name, state)?,
+                _ => {}
+            }
+        }
+    }
+    state.insert(decl.name.as_str(), 2);
+    Ok(())
+}
+
+pub(super) fn validate_call_graph(functions: &[FnDecl]) -> Result<(), WgslError> {
+    let by_name: HashMap<&str, &FnDecl> = functions.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut state: HashMap<&str, u8> = HashMap::with_capacity(functions.len());
+    for f in functions {
+        if state.get(f.name.as_str()).copied().unwrap_or(0) == 0 {
+            visit_fn_calls(f, &by_name, &mut state)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_abstract_int_vec_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Call { callee, template_args, args }
+            if matches!(callee.as_str(), "vec2" | "vec3" | "vec4")
+                && template_args.is_empty()
+                && !args.is_empty()
+                && args.iter().all(is_abstract_int_expr)
+    )
+}
+
+pub(super) fn validate_mat_ctor_args(
+    c: u8,
+    r: u8,
+    s: Scalar,
+    args: &[Expr],
+    arg_tys: &[Type],
+    span: Span,
+) -> Result<(), WgslError> {
+    if args.is_empty() {
+        return Ok(());
+    }
+    if args.len() == 1 {
+        if matches!(arg_tys[0], Type::Mat(ac, ar, Scalar::F32 | Scalar::F16) if ac == c && ar == r) {
+            return Ok(());
+        }
+        return Err(WgslError::at(
+            span,
+            format!(
+                "mat{c}x{r} single-argument constructor requires mat{c}x{r}<f32|f16>, got {:?}",
+                arg_tys[0]
+            ),
+        ));
+    }
+    let cols = usize::from(c);
+    let total = cols * usize::from(r);
+    if args.len() == cols {
+        let col_ty = Type::Vec(r, s);
+        for (idx, (arg, got)) in args.iter().zip(arg_tys).enumerate() {
+            let explicit_int_vec =
+                matches!(got, Type::Vec(_, Scalar::I32)) && !is_abstract_int_vec_expr(arg);
+            if explicit_int_vec || !types_compatible_with_expr(&col_ty, got, arg) {
+                return Err(WgslError::at(
+                    span,
+                    format!(
+                        "mat{c}x{r} column {} mismatch: expected {col_ty:?}, got {got:?}",
+                        idx + 1
+                    ),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if args.len() == total {
+        let scalar_ty = Type::Scalar(s);
+        for (idx, (arg, got)) in args.iter().zip(arg_tys).enumerate() {
+            if !types_compatible_with_expr(&scalar_ty, got, arg) {
+                return Err(WgslError::at(
+                    span,
+                    format!(
+                        "mat{c}x{r} component {} mismatch: expected {scalar_ty:?}, got {got:?}",
+                        idx + 1
+                    ),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    Err(WgslError::at(
+        span,
+        format!(
+            "mat{c}x{r} constructor expects 0, 1, {cols}, or {total} arguments, got {}",
+            args.len()
+        ),
+    ))
+}
+
 pub(super) fn resolve_const_types<'a>(
     ast: &'a Module,
     ctx: &'a CheckCtx,

@@ -5,7 +5,10 @@
 
 use std::collections::HashMap;
 
-use super::matrix::{assign_to_bin, check_binary_type, resolve_const_types};
+use super::matrix::{
+    assign_to_bin, check_binary_type, resolve_const_types, validate_call_graph,
+    validate_mat_ctor_args,
+};
 use super::{CheckCtx, Scalar, Type, parse_mat_alias, parse_mat_dims};
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
@@ -48,6 +51,7 @@ pub(super) fn validate_all_bodies(
         global_bindings.insert(&g.name, Binding { ty: g.ty.clone(), mutable });
     }
     let const_types = resolve_const_types(ast, ctx, &fn_sigs, &global_bindings)?;
+    validate_call_graph(&ast.functions)?;
 
     for f in &ast.functions {
         let stage = f.attrs.iter().find_map(|a| match a.name.as_str() {
@@ -394,7 +398,11 @@ impl<'a> BodyChecker<'a> {
             }
             Expr::Member { base, field } => {
                 let bt = self.check_expr(base, span)?;
-                match &bt {
+                let mut cur = &bt;
+                while let Type::Ptr(inner) = cur {
+                    cur = inner;
+                }
+                match cur {
                     Type::Struct(sn) => {
                         let sl = self.ctx.structs.get(sn).ok_or_else(|| {
                             WgslError::at(span, format!("unknown struct '{sn}'"))
@@ -407,16 +415,33 @@ impl<'a> BodyChecker<'a> {
                                 WgslError::at(span, format!("unknown field '{field}' on struct '{sn}'"))
                             })
                     }
-                    Type::Vec(_, s) => {
+                    Type::Vec(vec_len, s) => {
                         let n = field.len();
                         let valid_xyzw = field.bytes().all(|c| matches!(c, b'x' | b'y' | b'z' | b'w'));
                         let valid_rgba = field.bytes().all(|c| matches!(c, b'r' | b'g' | b'b' | b'a'));
                         if n == 0 || n > 4 || (!valid_xyzw && !valid_rgba) {
                             return Err(WgslError::at(span, format!("invalid vector swizzle '.{field}'")));
                         }
+                        for c in field.bytes() {
+                            let idx = match c {
+                                b'x' | b'r' => 0u8,
+                                b'y' | b'g' => 1,
+                                b'z' | b'b' => 2,
+                                _ => 3,
+                            };
+                            if idx >= *vec_len {
+                                return Err(WgslError::at(
+                                    span,
+                                    format!("swizzle '.{field}' component out of range for vec{vec_len}"),
+                                ));
+                            }
+                        }
                         Ok(if n == 1 { Type::Scalar(*s) } else { Type::Vec(n as u8, *s) })
                     }
-                    _ => Ok(Type::Scalar(Scalar::F32)),
+                    other => Err(WgslError::at(
+                        span,
+                        format!("cannot access member '.{field}' on {other:?}"),
+                    )),
                 }
             }
             Expr::Index { base, index } => {
@@ -515,6 +540,9 @@ impl<'a> BodyChecker<'a> {
             "vec4h" => Some(Type::Vec(4, Scalar::F16)),
             other => parse_mat_alias(other).map(|(c, r, s)| Type::Mat(c, r, s)),
         } {
+            if let Type::Mat(c, r, s) = ty {
+                validate_mat_ctor_args(c, r, s, args, arg_tys, span)?;
+            }
             return Ok(Some(ty));
         }
         if matches!(callee, "vec2" | "vec3" | "vec4") {
@@ -557,9 +585,13 @@ impl<'a> BodyChecker<'a> {
                     format!("matrix element type must be floating-point, got {s:?}"),
                 ));
             }
+            validate_mat_ctor_args(c, r, s, args, arg_tys, span)?;
             return Ok(Some(Type::Mat(c, r, s)));
         }
         if let Some(ty) = self.ctx.aliases.get(callee) {
+            if let Type::Mat(c, r, s) = *ty {
+                validate_mat_ctor_args(c, r, s, args, arg_tys, span)?;
+            }
             return Ok(Some(ty.clone()));
         }
         if callee == "array" {
@@ -579,6 +611,9 @@ impl<'a> BodyChecker<'a> {
 
         // Standard WGSL builtins
         let first_ty = || arg_tys.first().cloned().unwrap_or(Type::Scalar(Scalar::F32));
+        let vec_or_first = || {
+            arg_tys.iter().find(|t| matches!(t, Type::Vec(..))).cloned().unwrap_or_else(first_ty)
+        };
         let ty = match callee {
             "select" if arg_tys.len() == 3 => first_ty(),
             "any" | "all" if arg_tys.len() == 1 => Type::Scalar(Scalar::Bool),
@@ -633,16 +668,10 @@ impl<'a> BodyChecker<'a> {
                 }
                 _ => Type::Scalar(Scalar::F32),
             },
-            "cross" | "ldexp" | "max" | "min" | "pow" | "reflect" | "step"
-                if arg_tys.len() == 2 =>
-            {
-                first_ty()
-            }
-            "clamp" | "faceForward" | "fma" | "mix" | "refract" | "smoothstep" | "extractBits"
-                if arg_tys.len() == 3 =>
-            {
-                first_ty()
-            }
+            "min" | "max" | "pow" | "step" if arg_tys.len() == 2 => vec_or_first(),
+            "cross" | "ldexp" | "reflect" if arg_tys.len() == 2 => first_ty(),
+            "clamp" | "fma" | "mix" | "smoothstep" if arg_tys.len() == 3 => vec_or_first(),
+            "faceForward" | "refract" | "extractBits" if arg_tys.len() == 3 => first_ty(),
             "insertBits" if arg_tys.len() == 4 => first_ty(),
             "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm"
             | "pack4x8unorm" | "arrayLength" | "textureNumLevels" | "textureNumLayers"

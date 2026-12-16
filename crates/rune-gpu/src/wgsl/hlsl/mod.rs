@@ -165,6 +165,10 @@ impl<'a> HlslWriter<'a> {
 
         // Top-level constants (topological order so chained consts compile in FXC)
         for c in topo_sorted_consts(&self.module.ast.consts) {
+            if let Some((elem_ty, len, rhs)) = self.try_format_array_init(c.ty.as_ref(), Some(&c.init)) {
+                writeln!(self.out, "static const {elem_ty} {}[{len}] = {rhs};", c.name).ok();
+                continue;
+            }
             let ty_str = c
                 .ty
                 .as_ref()
@@ -213,9 +217,9 @@ impl<'a> HlslWriter<'a> {
         // Bound globals matching `Dx12PipelineLayout` register cursors
         self.write_globals()?;
 
-        // Functions (helpers then entry points)
-        for f in &self.module.ast.functions {
-            if entry_stage(&f.attrs).is_none() && self.reachable.includes_fn(&f.name) {
+        // Functions (helpers in topological callee-first order, then entry points)
+        for f in topo_sorted_helpers(&self.module.ast.functions) {
+            if self.reachable.includes_fn(&f.name) {
                 self.write_function(f, None);
             }
         }
@@ -344,27 +348,11 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
-                if let Expr::Call { callee, template_args, args } = init
-                    && callee == "array"
-                {
-                    let elem_ty = match template_args.first() {
-                        Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                        _ => args
-                            .first()
-                            .map(|e| self.infer_hlsl_expr_type(e))
-                            .unwrap_or_else(|| "float".to_owned()),
-                    };
-                    let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
+                if let Some((elem_ty, len, rhs)) = self.try_format_array_init(ty.as_ref(), Some(init)) {
                     let decl_name = self.alloc_local_ident(name);
                     self.locals.remove(name);
                     self.local_array_elems.insert(name.clone(), elem_ty.clone());
-                    writeln!(
-                        self.out,
-                        "{pad}const {elem_ty} {decl_name}[{}] = {{ {} }};",
-                        elems.len(),
-                        elems.join(", ")
-                    )
-                    .ok();
+                    writeln!(self.out, "{pad}const {elem_ty} {decl_name}[{len}] = {rhs};").ok();
                     return;
                 }
                 let ty_str = ty
@@ -378,27 +366,11 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "{pad}const {ty_str} {decl_name} = {rhs};").ok();
             }
             Stmt::Var { name, ty, init, .. } => {
-                if let Some(Expr::Call { callee, template_args, args }) = init
-                    && callee == "array"
-                {
-                    let elem_ty = match template_args.first() {
-                        Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                        _ => args
-                            .first()
-                            .map(|e| self.infer_hlsl_expr_type(e))
-                            .unwrap_or_else(|| "float".to_owned()),
-                    };
-                    let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
+                if let Some((elem_ty, len, rhs)) = self.try_format_array_init(ty.as_ref(), init.as_ref()) {
                     let decl_name = self.alloc_local_ident(name);
                     self.locals.remove(name);
                     self.local_array_elems.insert(name.clone(), elem_ty.clone());
-                    writeln!(
-                        self.out,
-                        "{pad}{elem_ty} {decl_name}[{}] = {{ {} }};",
-                        elems.len(),
-                        elems.join(", ")
-                    )
-                    .ok();
+                    writeln!(self.out, "{pad}{elem_ty} {decl_name}[{len}] = {rhs};").ok();
                     return;
                 }
                 let ty_str = ty
@@ -657,7 +629,7 @@ impl<'a> HlslWriter<'a> {
                 if self.struct_names.contains(callee) {
                     return format!("_ctor_{callee}({})", a.join(", "));
                 }
-                if let Some(hlsl_ty) = self.hlsl_ctor_name(callee, template_args) {
+                if let Some(hlsl_ty) = self.hlsl_ctor_name(callee, template_args, args) {
                     if self.struct_names.contains(&hlsl_ty) {
                         return format!("_ctor_{hlsl_ty}({})", a.join(", "));
                     }

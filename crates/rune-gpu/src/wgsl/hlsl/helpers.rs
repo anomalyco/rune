@@ -294,8 +294,94 @@ pub(super) fn assign_op_str(op: AssignOp) -> &'static str {
         AssignOp::Shr => ">>=",
     }
 }
+
+fn is_abstract_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(Literal::Int(_, None) | Literal::Float(_, None)) => true,
+        Expr::Unary { expr, .. } => is_abstract_literal(expr),
+        Expr::Binary { left, right, .. } => is_abstract_literal(left) && is_abstract_literal(right),
+        _ => false,
+    }
+}
+
 impl<'a> HlslWriter<'a> {
-    pub(super) fn hlsl_ctor_name(&self, callee: &str, template_args: &[TemplateArg]) -> Option<String> {
+    fn infer_hlsl_ctor_scalar(&self, args: &[Expr], float_only: bool) -> String {
+        for arg in args {
+            if is_abstract_literal(arg) { continue; }
+            let ty = self.infer_hlsl_expr_type(arg);
+            let (HlslShape::Scalar(s) | HlslShape::Vec(s, _) | HlslShape::Mat(s, _, _)) = parse_hlsl_shape(&ty) else { continue };
+            if !float_only || matches!(s, "half" | "float") { return s.to_owned(); }
+        }
+        "float".to_owned()
+    }
+
+    fn eval_array_len_arg(&self, arg: Option<&TemplateArg>) -> Option<u32> {
+        match arg? {
+            TemplateArg::Expr(Expr::Lit(Literal::Int(v, _))) => u32::try_from(*v).ok(),
+            TemplateArg::Expr(Expr::Ident(c)) | TemplateArg::Type(TypeExpr::Named(c)) => self.module.const_u32(c),
+            _ => None,
+        }
+    }
+
+    fn const_array_spec(&self, name: &str) -> Option<(String, u32)> {
+        let c = self.module.ast.consts.iter().find(|c| c.name == name)?;
+        if !self.const_visiting.borrow_mut().insert(name.to_owned()) { return None; }
+        let spec = self.resolve_hlsl_array_spec(c.ty.as_ref(), Some(&c.init));
+        self.const_visiting.borrow_mut().remove(name);
+        spec
+    }
+
+    fn resolve_hlsl_array_spec(&self, ty: Option<&TypeExpr>, init: Option<&Expr>) -> Option<(String, u32)> {
+        let init_call = match init {
+            Some(Expr::Call { callee, template_args, args }) if callee == "array" => Some((template_args.as_slice(), args.as_slice())),
+            _ => None,
+        };
+        match ty {
+            Some(TypeExpr::Template { name, args }) if name == "array" => {
+                let elem_ty = match args.first() {
+                    Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
+                    _ => "float".to_owned(),
+                };
+                let len = self.eval_array_len_arg(args.get(1))
+                    .or_else(|| init_call.filter(|(_, a)| !a.is_empty()).map(|(_, a)| a.len() as u32))?;
+                return Some((elem_ty, len));
+            }
+            Some(TypeExpr::Named(n)) => {
+                if let Some(Type::Array { elem, len: Some(len), .. }) = self.module.aliases.get(n) {
+                    return Some((hlsl_type_from_resolved(elem), *len));
+                }
+            }
+            _ => {}
+        }
+        if let Some((targs, args)) = init_call {
+            let elem_ty = match targs.first() {
+                Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
+                _ => args.first().map(|e| self.infer_hlsl_expr_type(e)).unwrap_or_else(|| "float".to_owned()),
+            };
+            let len = if !args.is_empty() { args.len() as u32 } else { self.eval_array_len_arg(targs.get(1))? };
+            return Some((elem_ty, len));
+        }
+        if let Some(Expr::Ident(n)) = init && !self.locals.contains_key(n) && !self.local_array_elems.contains_key(n) {
+            return self.const_array_spec(n);
+        }
+        None
+    }
+
+    pub(super) fn try_format_array_init(&self, ty: Option<&TypeExpr>, init: Option<&Expr>) -> Option<(String, u32, String)> {
+        let (elem_ty, len) = self.resolve_hlsl_array_spec(ty, init)?;
+        let rhs = match init {
+            Some(Expr::Call { callee, args, .. }) if callee == "array" && !args.is_empty() => {
+                let elems: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
+                format!("{{ {} }}", elems.join(", "))
+            }
+            Some(Expr::Call { callee, .. }) if callee == "array" => format!("({elem_ty}[{len}])0"),
+            Some(other) => self.emit_expr(other),
+            None => format!("({elem_ty}[{len}])0"),
+        };
+        Some((elem_ty, len, rhs))
+    }
+
+    pub(super) fn hlsl_ctor_name(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> Option<String> {
         match callee {
             "f32" => Some("float".to_owned()),
             "f16" => Some("half".to_owned()),
@@ -318,7 +404,7 @@ impl<'a> HlslWriter<'a> {
                 let n = &callee[3..4];
                 let scalar = match template_args.first() {
                     Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                    _ => "float".to_owned(),
+                    _ => self.infer_hlsl_ctor_scalar(args, false),
                 };
                 Some(format!("{scalar}{n}"))
             }
@@ -328,7 +414,7 @@ impl<'a> HlslWriter<'a> {
                 } else if let Some((c, r)) = parse_mat_dims(other) {
                     let scalar = match template_args.first() {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                        _ => "float".to_owned(),
+                        _ => self.infer_hlsl_ctor_scalar(args, true),
                     };
                     Some(format!("{scalar}{c}x{r}"))
                 } else {
@@ -621,7 +707,7 @@ impl<'a> HlslWriter<'a> {
                 if self.struct_names.contains(callee) {
                     return callee.clone();
                 }
-                if let Some(ty) = self.hlsl_ctor_name(callee, template_args) {
+                if let Some(ty) = self.hlsl_ctor_name(callee, template_args, args) {
                     return ty;
                 }
                 if callee == "bitcast" {
@@ -647,13 +733,18 @@ impl<'a> HlslWriter<'a> {
                     if let Some(elem) = self.local_array_elems.get(name) {
                         return elem.clone();
                     }
-                    if let Some(Type::Array { elem, .. }) = self.raw_storage.get(name) {
-                        return hlsl_type_from_resolved(elem);
-                    }
-                    if let Some(g) = self.module.globals().iter().find(|g| g.name == *name)
-                        && let Type::Array { elem, .. } = &g.ty
-                    {
-                        return hlsl_type_from_resolved(elem);
+                    if !self.locals.contains_key(name) {
+                        if let Some(Type::Array { elem, .. }) = self.raw_storage.get(name) {
+                            return hlsl_type_from_resolved(elem);
+                        }
+                        if let Some(g) = self.module.globals().iter().find(|g| g.name == *name)
+                            && let Type::Array { elem, .. } = &g.ty
+                        {
+                            return hlsl_type_from_resolved(elem);
+                        }
+                        if let Some((elem, _)) = self.const_array_spec(name) {
+                            return elem;
+                        }
                     }
                 }
                 if let Expr::Member { base: owner, field } = base.as_ref() {

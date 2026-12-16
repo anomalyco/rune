@@ -292,7 +292,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
                 let (ptr_id, dst_ty) = self.emit_lvalue(lhs)?;
-                let mut val = self.emit_expr(rhs, Some(&dst_ty))?;
+                let rhs_hint = match (*op != AssignOp::Assign, &dst_ty) {
+                    (true, Type::Vec(_, s) | Type::Mat(_, _, s)) => Type::Scalar(*s),
+                    _ => dst_ty.clone(),
+                };
+                let mut val = self.emit_expr(rhs, Some(&rhs_hint))?;
                 if *op != AssignOp::Assign {
                     let dst_spv = self.b.intern_type(self.b.spv_type_for(&dst_ty, false)?)?;
                     let cur_id = self.b.alloc_id();
