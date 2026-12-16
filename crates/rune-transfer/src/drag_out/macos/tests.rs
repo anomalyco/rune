@@ -14,8 +14,8 @@ use rune_objc::app_kit::{
 };
 use rune_objc::foundation::{NSArray, NSCocoaErrorDomain, NSError, NSOperationQueue, NSURL};
 use rune_objc::{
-    AnyObject, BOOL, NSString, RcBlock, Retained, Sel, autoreleasepool, from_objc_bool, msg_send,
-    sel,
+    AnyObject, BOOL, NSString, RcBlock, Retained, Sel, autoreleasepool, from_objc_bool,
+    lookup_class, msg_send, sel,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -798,4 +798,113 @@ fn dragging_writers_include_promised_files_alongside_eager_items() {
         3,
         "1 pasteboard item + 2 file promise providers"
     );
+}
+
+#[test]
+fn promise_uti_maps_folder_mime_to_public_folder_while_mime_to_uti_stays_data() {
+    for (name, mime) in [
+        ("photos", PromisedFile::FOLDER_MIME),
+        ("photos", "INODE/DIRECTORY"),
+        ("photos", "inode/directory;charset=utf-8"),
+        ("archive.2026", PromisedFile::FOLDER_MIME),
+    ] {
+        let folder = PromisedFile::new(name, |dest| std::fs::create_dir(dest)).mime(mime);
+        assert_eq!(
+            promise_uti(&folder).to_string(),
+            "public.folder",
+            "expected public.folder for name={name:?} mime={mime:?}"
+        );
+    }
+
+    let raw = mime_to_uti("inode/directory").expect("inode/directory UTI");
+    let raw_str = raw.to_string();
+    assert!(
+        raw_str.starts_with("dyn."),
+        "mime_to_uti must stay on dyn.* public.data, got {raw_str}"
+    );
+    assert_ne!(raw_str, "public.folder");
+    if let Some(cls) = lookup_class(c"UTType") {
+        let conforms = autoreleasepool(|| {
+            let data_id = NSString::from_str("public.data");
+            // SAFETY: `UTType` is Apple's `UniformTypeIdentifiers` class; `typeWithIdentifier:`
+            // returns an autoreleased `UTType *` or nil, `conformsToType:` returns `BOOL` for a
+            // non-nil `UTType *`, and `autoreleasepool` bounds the temporary objects.
+            unsafe {
+                let raw_ut_ptr: *mut AnyObject =
+                    msg_send![cls, typeWithIdentifier: raw.as_objc_ptr()];
+                let data_ut_ptr: *mut AnyObject =
+                    msg_send![cls, typeWithIdentifier: data_id.as_objc_ptr()];
+                match (
+                    Retained::retain_raw(raw_ut_ptr),
+                    Retained::retain_raw(data_ut_ptr),
+                ) {
+                    (Some(r), Some(d)) => {
+                        let ok: BOOL = msg_send![&r, conformsToType: d.as_ptr()];
+                        from_objc_bool(ok)
+                    }
+                    _ => false,
+                }
+            }
+        });
+        assert!(conforms, "expected {raw_str} to conform to public.data");
+    }
+}
+
+#[test]
+fn promise_provider_handles_mixed_file_and_folder_promises() {
+    let root =
+        std::env::temp_dir().join(format!("rune-mac-promise-mixed-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(&root).expect("create temp dir");
+
+    let file_promise = PromisedFile::new("report.pdf", |dest| std::fs::write(dest, b"hi"))
+        .mime("application/pdf");
+    let folder_promise = PromisedFile::new("bundle.2026", |dest| {
+        std::fs::create_dir(dest)?;
+        std::fs::write(dest.join("inside.txt"), b"nested")
+    })
+    .mime(PromisedFile::FOLDER_MIME);
+
+    let queue = NSOperationQueue::new();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let file_provider = promise_provider(&file_promise, queue.clone(), Arc::clone(&cancelled));
+    let folder_provider = promise_provider(&folder_promise, queue, cancelled);
+
+    let file_type = |provider: &NSFilePromiseProvider| -> String {
+        autoreleasepool(|| {
+            // SAFETY: `provider` is a live `NSFilePromiseProvider`; `fileType` returns an
+            // `NSString *` retained before the pool drains.
+            let raw: *const AnyObject = unsafe { msg_send![provider, fileType] };
+            // SAFETY: `raw` is a valid `NSString *` returned by `fileType`.
+            unsafe { NSString::retain_ptr(raw) }
+                .expect("fileType")
+                .to_string()
+        })
+    };
+    assert_eq!(file_type(&file_provider), "com.adobe.pdf");
+    assert_eq!(file_type(&folder_provider), "public.folder");
+
+    let file_dest = root.join("report.pdf");
+    let folder_dest = root.join("bundle.2026");
+    let file_url = NSURL::file_url_with_path(&NSString::from_str(&file_dest.to_string_lossy()));
+    let folder_url = NSURL::file_url_with_path(&NSString::from_str(&folder_dest.to_string_lossy()));
+
+    let file_err: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let file_err_c = Arc::clone(&file_err);
+    invoke_write_promise(&file_provider, &file_url, move |err| {
+        *file_err_c.lock().unwrap() = Some(!err.is_null());
+    });
+    let folder_err: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let folder_err_c = Arc::clone(&folder_err);
+    invoke_write_promise(&folder_provider, &folder_url, move |err| {
+        *folder_err_c.lock().unwrap() = Some(!err.is_null());
+    });
+
+    assert_eq!(*file_err.lock().unwrap(), Some(false));
+    assert_eq!(*folder_err.lock().unwrap(), Some(false));
+    assert_eq!(std::fs::read(&file_dest).unwrap(), b"hi");
+    assert!(folder_dest.is_dir());
+    assert_eq!(std::fs::read(folder_dest.join("inside.txt")).unwrap(), b"nested");
+
+    std::fs::remove_dir_all(&root).ok();
 }

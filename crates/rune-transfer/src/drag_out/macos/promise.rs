@@ -1,5 +1,6 @@
 use super::uti::{ext_to_uti, mime_to_uti};
 use crate::clipboard::macos::static_nsstring;
+use crate::clipboard::mime::media_type;
 use crate::drag_out::PromisedFile;
 use rune_objc::app_kit::NSFilePromiseProvider;
 use rune_objc::foundation::{
@@ -271,13 +272,17 @@ fn io_error_to_nserror(err: &std::io::Error) -> Retained<NSError> {
     }
 }
 
-/// Resolves the AppKit UTI advertised by `NSFilePromiseProvider`: explicit MIME hint first, then
-/// the sanitized filename's extension, falling back to `public.data`.
+/// Resolves the AppKit UTI advertised by `NSFilePromiseProvider`: `public.folder` for
+/// [`PromisedFile::FOLDER_MIME`] (because `mime_to_uti` constrains lookups to `public.data`), then
+/// the explicit MIME hint, then the sanitized filename's extension, falling back to `public.data`.
 pub(super) fn promise_uti(promise: &PromisedFile) -> NSString {
-    if let Some(mime) = promise.mime_type()
-        && let Some(uti) = mime_to_uti(mime)
-    {
-        return uti;
+    if let Some(mime) = promise.mime_type() {
+        if media_type(mime).eq_ignore_ascii_case(PromisedFile::FOLDER_MIME) {
+            return NSString::from_str("public.folder");
+        }
+        if let Some(uti) = mime_to_uti(mime) {
+            return uti;
+        }
     }
     if let Some(ext) = std::path::Path::new(promise.name())
         .extension()

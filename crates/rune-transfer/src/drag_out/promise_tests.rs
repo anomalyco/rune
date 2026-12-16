@@ -308,4 +308,292 @@ fn sweep_stale_staging_dirs_only_removes_expired_directories() {
     assert!(!sub.exists());
     std::fs::remove_dir_all(&root).ok();
 }
-
+
+#[test]
+fn folder_promise_runs_writer_once_and_deep_copies_to_second_destination() {
+    let dir = temp_test_dir("folder-copy");
+    let first = dir.join("photos");
+    let second = dir.join("photos-copy");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+
+    let promise = PromisedFile::new("photos", move |dest| {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        std::fs::create_dir_all(dest.join("nested"))?;
+        std::fs::write(dest.join("root.txt"), b"top")?;
+        std::fs::write(dest.join("nested").join("leaf.txt"), b"deep")?;
+        std::fs::create_dir(dest.join("empty"))
+    })
+    .mime(PromisedFile::FOLDER_MIME);
+    assert_eq!(promise.mime_type(), Some("inode/directory"));
+
+    promise.fulfill_to(&first).expect("first folder fulfill");
+    promise.fulfill_to(&first).expect("same-dest folder fulfill");
+    promise.fulfill_to(&second).expect("second folder fulfill");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(second.join("root.txt")).unwrap(), b"top");
+    assert_eq!(std::fs::read(second.join("nested").join("leaf.txt")).unwrap(), b"deep");
+    assert!(second.join("empty").is_dir());
+
+    #[cfg(unix)]
+    {
+        let link_src = dir.join("with-link");
+        let link_dst = dir.join("with-link-copy");
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let linked = PromisedFile::new("with-link", move |dest| {
+            std::fs::create_dir(dest)?;
+            std::os::unix::fs::symlink(&outside, dest.join("escape.txt"))
+        })
+        .mime(PromisedFile::FOLDER_MIME);
+        linked.fulfill_to(&link_src).expect("initial fulfill");
+        let err = linked.fulfill_to(&link_dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!link_dst.join("escape.txt").exists());
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stage_promises_removes_partial_directory_from_failed_folder_writer() {
+    let dir = temp_test_dir("folder-partial");
+    let promises = vec![
+        PromisedFile::new("good", |dest| {
+            std::fs::create_dir(dest)?;
+            std::fs::write(dest.join("ok.txt"), b"ok")
+        })
+        .mime(PromisedFile::FOLDER_MIME),
+        PromisedFile::new("broken", |dest| {
+            std::fs::create_dir_all(dest.join("sub"))?;
+            std::fs::write(dest.join("sub").join("half.bin"), b"part")?;
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))
+        })
+        .mime(PromisedFile::FOLDER_MIME),
+    ];
+
+    let staged = super::promise::stage_promises_in(&dir, &promises);
+    assert_eq!(staged, [dir.join("good")]);
+    assert_eq!(std::fs::read(dir.join("good").join("ok.txt")).unwrap(), b"ok");
+    assert!(
+        std::fs::symlink_metadata(dir.join("broken")).is_err(),
+        "partial directory from failed writer must be removed"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn folder_promise_rejects_nested_self_copy_without_creating_dest() {
+    let dir = temp_test_dir("folder-nested");
+    let src = dir.join("photos");
+    let promise = PromisedFile::new("photos", |dest| {
+        std::fs::create_dir(dest)?;
+        std::fs::write(dest.join("a.txt"), b"ok")
+    })
+    .mime(PromisedFile::FOLDER_MIME);
+    promise.fulfill_to(&src).expect("initial folder fulfill");
+
+    let nested = src.join("sub");
+    assert_eq!(promise.fulfill_to(&nested).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(&nested).is_err());
+
+    let deep = src.join("missing").join("leaf");
+    assert_eq!(promise.fulfill_to(&deep).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(src.join("missing")).is_err());
+
+    let alias = src.join("..").join("photos");
+    assert_eq!(promise.fulfill_to(&alias).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    let sibling = dir.join("photos-copy");
+    promise.fulfill_to(&sibling).expect("sibling prefix allowed");
+    assert_eq!(std::fs::read(sibling.join("a.txt")).unwrap(), b"ok");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stage_promises_preserves_preexisting_directory_and_file_on_failure() {
+    let dir = temp_test_dir("folder-preserve");
+    let existing_dir = dir.join("keep");
+    std::fs::create_dir(&existing_dir).unwrap();
+    std::fs::write(existing_dir.join("note.txt"), b"keep-me").unwrap();
+    let existing_file = dir.join("keep.txt");
+    std::fs::write(&existing_file, b"stay").unwrap();
+
+    let promises = vec![
+        PromisedFile::new("keep", |dest| std::fs::create_dir(dest))
+            .mime(PromisedFile::FOLDER_MIME),
+        PromisedFile::new("keep.txt", |_| Err(io::Error::other("boom"))),
+    ];
+    let staged = super::promise::stage_promises_in(&dir, &promises);
+    assert!(staged.is_empty());
+    assert_eq!(std::fs::read(existing_dir.join("note.txt")).unwrap(), b"keep-me");
+    assert_eq!(std::fs::read(&existing_file).unwrap(), b"stay");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn promise_copy_rejects_source_root_and_destination_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_test_dir("symlink-reject");
+    let outside_file = dir.join("outside.txt");
+    let outside_dir = dir.join("outside-dir");
+    let outside_sub = dir.join("outside-sub");
+    std::fs::write(&outside_file, b"secret").unwrap();
+    std::fs::create_dir(&outside_dir).unwrap();
+    std::fs::create_dir(&outside_sub).unwrap();
+
+    let target_file = outside_file.clone();
+    let src_file_link = PromisedFile::new("f.txt", move |dest| symlink(&target_file, dest));
+    src_file_link.fulfill_to(&dir.join("src-f-link")).unwrap();
+    let copied_file = dir.join("copied-file.txt");
+    assert_eq!(src_file_link.fulfill_to(&copied_file).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(&copied_file).is_err());
+
+    let target_dir = outside_dir.clone();
+    let src_dir_link = PromisedFile::new("d", move |dest| symlink(&target_dir, dest))
+        .mime(PromisedFile::FOLDER_MIME);
+    src_dir_link.fulfill_to(&dir.join("src-d-link")).unwrap();
+    let copied_dir = dir.join("copied-dir");
+    assert_eq!(src_dir_link.fulfill_to(&copied_dir).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(&copied_dir).is_err());
+
+    let real_file = PromisedFile::bytes("real.txt", || Ok(b"new".to_vec()));
+    real_file.fulfill_to(&dir.join("real.txt")).unwrap();
+    let dst_file_link = dir.join("dst-file-link");
+    symlink(&outside_file, &dst_file_link).unwrap();
+    assert_eq!(real_file.fulfill_to(&dst_file_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(std::fs::read(&outside_file).unwrap(), b"secret");
+
+    let real_dir_path = dir.join("real-dir");
+    let real_dir = PromisedFile::new("real-dir", |dest| {
+        std::fs::create_dir_all(dest.join("nested"))?;
+        std::fs::write(dest.join("top.txt"), b"top")?;
+        std::fs::write(dest.join("nested").join("leaf.txt"), b"leaf")
+    })
+    .mime(PromisedFile::FOLDER_MIME);
+    real_dir.fulfill_to(&real_dir_path).unwrap();
+
+    let dst_dir_link = dir.join("dst-dir-link");
+    symlink(&outside_dir, &dst_dir_link).unwrap();
+    assert_eq!(real_dir.fulfill_to(&dst_dir_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(!outside_dir.join("top.txt").exists());
+
+    let dangling = dir.join("dangling");
+    symlink(dir.join("nowhere"), &dangling).unwrap();
+    assert_eq!(real_dir.fulfill_to(&dangling).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    let dst_sub_link = dir.join("dst-sub-link");
+    std::fs::create_dir(&dst_sub_link).unwrap();
+    symlink(&outside_sub, dst_sub_link.join("nested")).unwrap();
+    assert_eq!(real_dir.fulfill_to(&dst_sub_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(!outside_sub.join("leaf.txt").exists());
+
+    let dst_leaf_link = dir.join("dst-leaf-link");
+    std::fs::create_dir(&dst_leaf_link).unwrap();
+    symlink(&outside_file, dst_leaf_link.join("top.txt")).unwrap();
+    assert_eq!(real_dir.fulfill_to(&dst_leaf_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(std::fs::read(&outside_file).unwrap(), b"secret");
+
+    let link_to_src = dir.join("link-to-src");
+    symlink(&real_dir_path, &link_to_src).unwrap();
+    let via_link = link_to_src.join("inside");
+    assert_eq!(real_dir.fulfill_to(&via_link).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(std::fs::symlink_metadata(real_dir_path.join("inside")).is_err());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn initial_fulfill_and_staging_reject_symlinks_and_metadata_errors() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_test_dir("initial-symlink-reject");
+    let target_file = dir.join("target.txt");
+    let target_dir = dir.join("target-dir");
+    std::fs::write(&target_file, b"untouched").unwrap();
+    std::fs::create_dir(&target_dir).unwrap();
+
+    let file_link = dir.join("file-link.txt");
+    let dir_link = dir.join("dir-link");
+    let dangling = dir.join("dangling-link");
+    symlink(&target_file, &file_link).unwrap();
+    symlink(&target_dir, &dir_link).unwrap();
+    symlink(dir.join("nowhere"), &dangling).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let promise = PromisedFile::new("payload.txt", move |dest| {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        std::fs::write(dest, b"written")
+    });
+
+    for bad in [&file_link, &dir_link, &dangling] {
+        let err = promise.fulfill_to(bad).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+    let mut raw = dir_link.clone().into_os_string();
+    raw.push("/");
+    let dir_link_slash = PathBuf::from(raw);
+    assert_eq!(
+        promise.fulfill_to(&dir_link_slash).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput,
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
+
+    let valid = dir.join("after-reject.txt");
+    promise.fulfill_to(&valid).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(&valid).unwrap(), b"written");
+
+    let stage_calls = Arc::new(AtomicUsize::new(0));
+    let sc1 = Arc::clone(&stage_calls);
+    let sc2 = Arc::clone(&stage_calls);
+    let sc3 = Arc::clone(&stage_calls);
+    let staged = super::promise::stage_promises_in(
+        &dir,
+        &[
+            PromisedFile::new("file-link.txt", move |dest| {
+                sc1.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(dest, b"overwrite")
+            }),
+            PromisedFile::new("dangling-link", move |dest| {
+                sc2.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(dest, b"create")
+            }),
+            PromisedFile::new("fresh.txt", move |dest| {
+                sc3.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(dest, b"ok")
+            }),
+        ],
+    );
+    assert_eq!(staged, [dir.join("fresh.txt")]);
+    assert_eq!(stage_calls.load(Ordering::SeqCst), 1);
+    assert!(std::fs::symlink_metadata(&file_link).unwrap().file_type().is_symlink());
+    assert!(std::fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
+    assert_eq!(std::fs::read(dir.join("fresh.txt")).unwrap(), b"ok");
+
+    // Non-NotFound symlink_metadata errors (ENOTDIR when staging root is a file) skip without
+    // running the writer or deleting anything.
+    let err_calls = Arc::new(AtomicUsize::new(0));
+    let ec = Arc::clone(&err_calls);
+    let blocked = super::promise::stage_promises_in(
+        &target_file,
+        &[PromisedFile::new("child.txt", move |dest| {
+            ec.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(dest, b"nope")
+        })],
+    );
+    assert!(blocked.is_empty());
+    assert_eq!(err_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

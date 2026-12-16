@@ -114,6 +114,20 @@ impl PartialEq for PromisedFile {
 }
 
 impl PromisedFile {
+    /// MIME type hint marking a promised entry as a folder (`"inode/directory"`).
+    ///
+    /// Pass this to [`PromisedFile::mime`] when the writer closure creates a directory at the
+    /// destination path so macOS advertises `public.folder` on `NSFilePromiseProvider` instead of
+    /// a `public.data`-conforming dynamic UTI.
+    ///
+    /// ```
+    /// # use rune_transfer::PromisedFile;
+    /// let folder = PromisedFile::new("photos", |dest| std::fs::create_dir(dest))
+    ///     .mime(PromisedFile::FOLDER_MIME);
+    /// assert_eq!(folder.mime_type(), Some(PromisedFile::FOLDER_MIME));
+    /// ```
+    pub const FOLDER_MIME: &str = "inode/directory";
+
     /// Promises a file named `name` (sanitized to a safe leaf filename) whose contents are written
     /// to the destination path supplied to `write` when the user drops the drag.
     #[inline]
@@ -193,9 +207,16 @@ impl PromisedFile {
 
     /// Fulfills this promise into `dest` at most once. Concurrent callers wait for the first
     /// execution to finish and reuse its outcome; if already written to a different path, copies
-    /// from the previously written file rather than re-invoking the writer.
+    /// from the previously written file or directory rather than re-invoking the writer.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub fn fulfill_to(&self, dest: &Path) -> io::Result<()> {
+        let normalized_dest: PathBuf = dest.components().collect();
+        if std::fs::symlink_metadata(&normalized_dest).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination is a symlink",
+            ));
+        }
         let (write, on_error) = {
             let mut guard = self.inner.slot.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -209,7 +230,7 @@ impl PromisedFile {
                         }
                         let prev = prev.clone();
                         drop(guard);
-                        std::fs::copy(&prev, dest)?;
+                        copy_fulfilled(&prev, dest)?;
                         return Ok(());
                     }
                     PromiseSlot::Failed(kind, msg) => {
@@ -249,6 +270,164 @@ impl PromisedFile {
         drop(guard);
         result
     }
+}
+
+/// Copies an already-fulfilled regular file or directory from `src` into `dest`, rejecting
+/// symlinked or non-regular sources, symlinked destination roots or children, and overlapping
+/// directory copies.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn copy_fulfilled(src: &Path, dest: &Path) -> io::Result<()> {
+    let src: PathBuf = src.components().collect();
+    let dest: PathBuf = dest.components().collect();
+    let meta = std::fs::symlink_metadata(&src)?;
+    if meta.file_type().is_symlink() || (!meta.is_file() && !meta.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to copy non-regular or symlinked promised source",
+        ));
+    }
+    if meta.is_dir() {
+        copy_dir_no_symlinks(&src, &dest)
+    } else {
+        copy_file_no_symlinks(&src, &dest)
+    }
+}
+
+/// Copies a regular file from `src` to `dest`, refusing to overwrite an existing symlink or
+/// non-regular entry.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn copy_file_no_symlinks(src: &Path, dest: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to overwrite symlink or non-regular destination",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    std::fs::copy(src, dest)?;
+    Ok(())
+}
+
+/// Recursively copies a directory tree from `src` into `dest`, rejecting symlinks and other
+/// non-regular entries on both sides as well as destinations inside `src`.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn copy_dir_no_symlinks(src: &Path, dest: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to copy promised directory into symlink",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let canon_src = std::fs::canonicalize(src)?;
+    let canon_dest = resolve_with_existing_ancestor(dest)?;
+    if canon_dest.starts_with(&canon_src) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination is inside source directory",
+        ));
+    }
+    copy_dir_inner(src, dest)
+}
+
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn copy_dir_inner(src: &Path, dest: &Path) -> io::Result<()> {
+    ensure_dest_dir(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to copy symlink inside promised directory",
+            ));
+        }
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_inner(&from, &to)?;
+        } else if file_type.is_file() {
+            copy_file_no_symlinks(&from, &to)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to copy non-regular entry inside promised directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Creates `dest` with `fs::create_dir`, or accepts an existing non-symlink directory while
+/// rejecting symlinks and non-directory entries.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn ensure_dest_dir(dest: &Path) -> io::Result<()> {
+    match std::fs::create_dir(dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dest)?;
+            if meta.file_type().is_symlink() {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to copy promised directory into symlink",
+                ))
+            } else if meta.is_dir() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Canonicalizes `path` or its nearest existing ancestor joined with any trailing missing
+/// components, rejecting dangling symlinks along the missing suffix.
+#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+fn resolve_with_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut missing = Vec::new();
+    let mut resolved = loop {
+        match std::fs::canonicalize(existing) {
+            Ok(canon) => break canon,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(existing)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to copy promised directory into symlink",
+                    ));
+                }
+                let Some(name) = existing.file_name() else {
+                    return Err(err);
+                };
+                missing.push(name);
+                let Some(parent) = existing.parent() else {
+                    return Err(err);
+                };
+                existing = parent;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    for name in missing.into_iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
 }
 
 /// Returns collision-free leaf filenames matching `promises` order.
@@ -315,7 +494,8 @@ pub fn sweep_stale_staging_dirs_in(
 }
 
 /// Fulfills each promise in `promises` into collision-free sanitized paths inside `dir`, removing
-/// any partial file left by a failing writer. Returns the successfully written paths in order.
+/// any partial file or directory newly created by a failing writer while preserving pre-existing
+/// entries. Returns the successfully written paths in order.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub fn stage_promises_in(dir: &Path, promises: &[PromisedFile]) -> Vec<PathBuf> {
@@ -323,10 +503,22 @@ pub fn stage_promises_in(dir: &Path, promises: &[PromisedFile]) -> Vec<PathBuf> 
     let mut written = Vec::with_capacity(promises.len());
     for (promise, name) in promises.iter().zip(names) {
         let dest = dir.join(name);
+        let created_here = match std::fs::symlink_metadata(&dest) {
+            Ok(m) if m.file_type().is_symlink() => continue,
+            Ok(_) => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => continue,
+        };
         match promise.fulfill_to(&dest) {
             Ok(()) => written.push(dest),
             Err(_) => {
-                std::fs::remove_file(&dest).ok();
+                if created_here
+                    && std::fs::remove_file(&dest).is_err()
+                    && std::fs::symlink_metadata(&dest)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    std::fs::remove_dir_all(&dest).ok();
+                }
             }
         }
     }
