@@ -3243,8 +3243,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
- "windows",
- "windows-registry",
  "windows-sys",
  "winresource",
  "zeroize",

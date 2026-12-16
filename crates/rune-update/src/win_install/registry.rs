@@ -5,7 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+use rune_core::win_reg::{CURRENT_USER, LOCAL_MACHINE, RegKey};
+use windows_sys::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ};
 
 use super::product::ProductSpec;
 use super::scheme::same_path;
@@ -17,15 +18,52 @@ fn entry_key_under(base: &str, id: &str) -> String {
     format!(r"{base}\{id}")
 }
 
-/// Checks `HKLM\<policy_subkey>` and `HKCU\<policy_subkey>` for a non-zero `DisableUpdates` DWORD.
+fn read_u32_lossless(key: &RegKey, name: &str) -> Option<u32> {
+    if let Ok(v) = key.get_u32(name) {
+        return Some(v);
+    }
+    let val = key.get_value(name).ok()?;
+    match (val.ty(), val.as_bytes()) {
+        (REG_DWORD, bytes) => Some(u32::from_le_bytes(bytes.try_into().ok()?)),
+        (REG_QWORD, bytes) => u32::try_from(u64::from_le_bytes(bytes.try_into().ok()?)).ok(),
+        _ => None,
+    }
+}
+
+/// Reads a `REG_SZ` or `REG_EXPAND_SZ` value strictly: trims only trailing UTF-16 NULs and rejects
+/// odd byte lengths, interior NULs, and unpaired UTF-16 surrogates.
+fn read_strict_string(key: &RegKey, name: &str) -> Option<String> {
+    let val = key.get_value(name).ok()?;
+    if val.ty() != REG_SZ && val.ty() != REG_EXPAND_SZ {
+        return None;
+    }
+    let bytes = val.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let wide: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let trimmed_len = wide.iter().rposition(|&u| u != 0).map_or(0, |i| i + 1);
+    let trimmed = &wide[..trimmed_len];
+    if trimmed.contains(&0) {
+        return None;
+    }
+    String::from_utf16(trimmed).ok()
+}
+
+/// Checks `HKLM\<policy_subkey>` and `HKCU\<policy_subkey>` for a non-zero `DisableUpdates` value
+/// (`REG_DWORD`, or `REG_QWORD` fitting in `u32`).
 pub fn updates_disabled_by_policy(policy_subkey: &str) -> bool {
     if policy_subkey.is_empty() {
         return false;
     }
     [LOCAL_MACHINE, CURRENT_USER].into_iter().any(|hive| {
         hive.open(policy_subkey)
-            .and_then(|key| key.get_u32("DisableUpdates"))
-            .is_ok_and(|v| v != 0)
+            .ok()
+            .and_then(|key| read_u32_lossless(&key, "DisableUpdates"))
+            .is_some_and(|v| v != 0)
     })
 }
 
@@ -43,7 +81,7 @@ pub fn write_entry_under(
     size_kb: u32,
 ) -> Result<(), String> {
     let key = CURRENT_USER
-        .create(entry_key_under(base_key, &spec.app_id))
+        .create(&entry_key_under(base_key, &spec.app_id))
         .map_err(|e| format!("uninstall entry: {e}"))?;
     let exe = root.join(&spec.exe);
     let exe = exe.to_string_lossy();
@@ -63,7 +101,7 @@ pub fn write_entry_under(
         strings.push(("URLInfoAbout", spec.homepage.clone()));
     }
     for (name, value) in strings {
-        key.set_string(name, value)
+        key.set_string(name, &value)
             .map_err(|e| format!("uninstall entry {name}: {e}"))?;
     }
     for (name, value) in [
@@ -80,7 +118,7 @@ pub fn write_entry_under(
 /// Reads `DisplayVersion` from `HKCU\<base_key>\<app_id>`.
 pub fn read_display_version_under(base_key: &str, id: &str) -> Option<String> {
     CURRENT_USER
-        .open(entry_key_under(base_key, id))
+        .open(&entry_key_under(base_key, id))
         .ok()?
         .get_string("DisplayVersion")
         .ok()
@@ -96,10 +134,11 @@ pub fn other_entries_under(base_key: &str, spec: &ProductSpec) -> Vec<String> {
     let Ok(key) = CURRENT_USER.open(base_key) else {
         return Vec::new();
     };
-    let Ok(names) = key.keys() else {
+    let Ok(names) = key.subkey_names() else {
         return Vec::new();
     };
     names
+        .into_iter()
         .filter(|name| name != &spec.app_id && spec.in_family(name))
         .collect()
 }
@@ -115,13 +154,14 @@ pub fn entry_at_under(base_key: &str, spec: &ProductSpec, root: &Path) -> bool {
     let Ok(key) = CURRENT_USER.open(base_key) else {
         return false;
     };
-    let Ok(names) = key.keys() else {
+    let Ok(names) = key.subkey_names() else {
         return false;
     };
-    names.filter(|name| spec.in_family(name)).any(|name| {
+    names.into_iter().filter(|name| spec.in_family(name)).any(|name| {
         key.open(&name)
-            .and_then(|entry| entry.get_string("InstallLocation"))
-            .is_ok_and(|location| same_path(Path::new(&location), root))
+            .ok()
+            .and_then(|entry| read_strict_string(&entry, "InstallLocation"))
+            .is_some_and(|location| same_path(Path::new(&location), root))
     })
 }
 
@@ -135,12 +175,12 @@ pub fn find_product_by_root_under(
     version: &str,
 ) -> Option<ProductSpec> {
     let uninstall = CURRENT_USER.open(base_key).ok()?;
-    let names = uninstall.keys().ok()?;
+    let names = uninstall.subkey_names().ok()?;
     for app_id in names {
         let Ok(entry) = uninstall.open(&app_id) else {
             continue;
         };
-        let Ok(location) = entry.get_string("InstallLocation") else {
+        let Some(location) = read_strict_string(&entry, "InstallLocation") else {
             continue;
         };
         if !same_path(Path::new(&location), root) {
@@ -191,7 +231,7 @@ pub fn find_product_by_root_under(
     None
 }
 
-fn extract_exe_name_from_uninstall_entry(entry: &windows_registry::Key) -> Option<String> {
+fn extract_exe_name_from_uninstall_entry(entry: &RegKey) -> Option<String> {
     if let Ok(cmd) = entry.get_string("UninstallString") {
         let trimmed = cmd.trim();
         let prog = if let Some(rest) = trimmed.strip_prefix('"') {
@@ -226,11 +266,8 @@ pub fn entry_root(id: &str) -> Option<PathBuf> {
 
 /// Reads `InstallLocation` for `id` under `HKCU\<base_key>`.
 pub fn entry_root_under(base_key: &str, id: &str) -> Option<PathBuf> {
-    let location = CURRENT_USER
-        .open(entry_key_under(base_key, id))
-        .ok()?
-        .get_string("InstallLocation")
-        .ok()?;
+    let key = CURRENT_USER.open(&entry_key_under(base_key, id)).ok()?;
+    let location = read_strict_string(&key, "InstallLocation")?;
     (!location.is_empty()).then(|| PathBuf::from(location))
 }
 
@@ -287,7 +324,7 @@ pub fn write_identity_under(
 ) -> Result<(), String> {
     let clsid = spec.toast_activator();
     let key = CURRENT_USER
-        .create(identity_key_under(classes_base, spec))
+        .create(&identity_key_under(classes_base, spec))
         .map_err(|e| format!("notification identity: {e}"))?;
     key.set_string("DisplayName", &spec.name)
         .map_err(|e| format!("notification identity name: {e}"))?;
@@ -295,7 +332,7 @@ pub fn write_identity_under(
         .map_err(|e| format!("notification identity activator: {e}"))?;
     let icon = root.join(&spec.notification_icon);
     if !spec.notification_icon.is_empty() && icon.is_file() {
-        key.set_string("IconUri", icon.to_string_lossy())
+        key.set_string("IconUri", &icon.to_string_lossy())
             .map_err(|e| format!("notification identity icon: {e}"))?;
     } else {
         key.remove_value("IconUri").ok();
@@ -303,8 +340,8 @@ pub fn write_identity_under(
     let exe = root.join(&spec.exe);
     let exe = exe.to_string_lossy();
     CURRENT_USER
-        .create(format!(r"{classes_base}\CLSID\{clsid}\LocalServer32"))
-        .and_then(|k| k.set_string("", format!("\"{exe}\" --toast-activated")))
+        .create(&format!(r"{classes_base}\CLSID\{clsid}\LocalServer32"))
+        .and_then(|k| k.set_string("", &format!("\"{exe}\" --toast-activated")))
         .map_err(|e| format!("notification activator server: {e}"))?;
     Ok(())
 }
@@ -368,4 +405,135 @@ pub fn remove_identity_if_ours_under(
         return Vec::new();
     }
     remove_identity_under(classes_base, spec, clear_notifications_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rune_core::win_reg::CURRENT_USER;
+    use windows_sys::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ};
+
+    use super::{
+        entry_root_under, remove_entry_if_ours_under, updates_disabled_by_policy,
+    };
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempKey(String);
+
+    impl TempKey {
+        fn new(tag: &str) -> Self {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = format!(
+                r"Software\RuneUpdateTest\WinReg-{tag}-{}-{seq}",
+                std::process::id()
+            );
+            CURRENT_USER.remove_tree(&path).ok();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempKey {
+        fn drop(&mut self) {
+            CURRENT_USER.remove_tree(&self.0).ok();
+        }
+    }
+
+    fn utf16_bytes(words: &[u16]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn disable_updates_policy_accepts_dword_and_u32_range_qword() {
+        let base = TempKey::new("policy");
+        assert!(!updates_disabled_by_policy(&base.0));
+        let key = CURRENT_USER.create(&base.0).expect("create policy key");
+
+        key.set_bytes("DisableUpdates", REG_DWORD, &0u32.to_le_bytes())
+            .unwrap();
+        assert!(!updates_disabled_by_policy(&base.0));
+
+        key.set_bytes("DisableUpdates", REG_DWORD, &1u32.to_le_bytes())
+            .unwrap();
+        assert!(updates_disabled_by_policy(&base.0));
+
+        key.set_bytes("DisableUpdates", REG_QWORD, &0u64.to_le_bytes())
+            .unwrap();
+        assert!(!updates_disabled_by_policy(&base.0));
+
+        key.set_bytes("DisableUpdates", REG_QWORD, &1u64.to_le_bytes())
+            .unwrap();
+        assert!(updates_disabled_by_policy(&base.0));
+
+        key.set_bytes(
+            "DisableUpdates",
+            REG_QWORD,
+            &u64::from(u32::MAX).to_le_bytes(),
+        )
+        .unwrap();
+        assert!(updates_disabled_by_policy(&base.0));
+
+        key.set_bytes(
+            "DisableUpdates",
+            REG_QWORD,
+            &(u64::from(u32::MAX) + 1).to_le_bytes(),
+        )
+        .unwrap();
+        assert!(!updates_disabled_by_policy(&base.0));
+
+        key.set_string("DisableUpdates", "1").unwrap();
+        assert!(!updates_disabled_by_policy(&base.0));
+    }
+
+    #[test]
+    fn install_location_ownership_rejects_interior_nul_odd_len_and_unpaired_surrogate() {
+        let base = TempKey::new("install-loc");
+        let id = "com.example.demo";
+        let entry_path = format!(r"{}\{id}", base.0);
+        let root = Path::new(r"C:\Apps\Demo");
+        let entry = CURRENT_USER.create(&entry_path).expect("create entry key");
+
+        let mut valid: Vec<u16> = r"C:\Apps\Demo".encode_utf16().collect();
+        valid.push(0);
+        entry
+            .set_bytes("InstallLocation", REG_SZ, &utf16_bytes(&valid))
+            .unwrap();
+        assert_eq!(entry_root_under(&base.0, id), Some(PathBuf::from(root)));
+
+        valid.push(0);
+        entry
+            .set_bytes("InstallLocation", REG_EXPAND_SZ, &utf16_bytes(&valid))
+            .unwrap();
+        assert_eq!(entry_root_under(&base.0, id), Some(PathBuf::from(root)));
+
+        let mut interior_nul: Vec<u16> = r"C:\Apps\Demo".encode_utf16().collect();
+        interior_nul.push(0);
+        interior_nul.extend(r"\Other".encode_utf16());
+        interior_nul.push(0);
+        entry
+            .set_bytes("InstallLocation", REG_SZ, &utf16_bytes(&interior_nul))
+            .unwrap();
+        assert_eq!(entry_root_under(&base.0, id), None);
+        assert_eq!(remove_entry_if_ours_under(&base.0, id, root), None);
+        assert!(CURRENT_USER.open(&entry_path).is_ok());
+
+        entry
+            .set_bytes("InstallLocation", REG_SZ, &[b'C', 0, b':'])
+            .unwrap();
+        assert_eq!(entry_root_under(&base.0, id), None);
+        assert_eq!(remove_entry_if_ours_under(&base.0, id, root), None);
+        assert!(CURRENT_USER.open(&entry_path).is_ok());
+
+        let mut surrogate: Vec<u16> = r"C:\Apps\".encode_utf16().collect();
+        surrogate.push(0xD800);
+        surrogate.push(0);
+        entry
+            .set_bytes("InstallLocation", REG_SZ, &utf16_bytes(&surrogate))
+            .unwrap();
+        assert_eq!(entry_root_under(&base.0, id), None);
+        assert_eq!(remove_entry_if_ours_under(&base.0, id, root), None);
+        assert!(CURRENT_USER.open(&entry_path).is_ok());
+    }
 }

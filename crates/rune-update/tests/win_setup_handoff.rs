@@ -25,7 +25,7 @@ use rune_update::windows::{
     beside, default_updates_dir,
     supervisor::{self, SupervisorConfig},
 };
-use windows_registry::CURRENT_USER;
+use rune_core::win_reg::CURRENT_USER;
 
 use support::probe_builder::{ProbeSpec, stamp_probe_binary};
 
@@ -264,7 +264,7 @@ fn non_admin_overlay_install_in_app_update_and_quiet_uninstall_lifecycle() {
 
     // Seed a foreign ProgID on `.acmedoc` (must NOT be touched by uninstall) plus a leftover `.ready-*` dir.
     CURRENT_USER
-        .create(format!(r"{}\.acmedoc\OpenWithProgids", env.classes_key))
+        .create(&format!(r"{}\.acmedoc\OpenWithProgids", env.classes_key))
         .unwrap()
         .set_string("foreign.editor.doc", "")
         .unwrap();
@@ -539,7 +539,7 @@ fn uninstall_without_explicit_product_spec_hydrates_shortcuts_schemes_and_shared
     // Seed foreign ProgIDs on BOTH extensions sharing our ProgID to prove ownership filtering holds.
     for ext in ["acmedoc", "acmenote"] {
         CURRENT_USER
-            .create(format!(r"{}\.{ext}\OpenWithProgids", env.classes_key))
+            .create(&format!(r"{}\.{ext}\OpenWithProgids", env.classes_key))
             .unwrap()
             .set_string("foreign.viewer.doc", "")
             .unwrap();

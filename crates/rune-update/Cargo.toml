@@ -35,7 +35,7 @@ packaging = ["local-tx", "tar-zst", "diff", "manifest-sign"]
 electron-yaml = ["runtime", "dep:base64"]
 native-dialog = ["dep:windows-sys"]
 authenticode = ["runtime", "dep:windows-sys"]
-win-install = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:miniz_oxide", "dep:windows", "dep:windows-registry"]
+win-install = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:miniz_oxide", "dep:rune-core", "dep:windows-sys"]
 win-resources = ["dep:winresource"]
 test-hooks = ["in-app"]
 
@@ -88,9 +88,7 @@ security-framework = { version = "3.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 schannel = { version = "0.1.31", optional = true }
-windows = { workspace = true, optional = true, features = ["Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
-windows-registry = { version = "0.6", optional = true }
-windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true

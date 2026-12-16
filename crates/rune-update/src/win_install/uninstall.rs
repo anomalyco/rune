@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-use windows::core::HRESULT;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use super::cli::{UninstallCleanupOptions, UninstallCliOptions};
 use super::location::{checked_path, checked_path_for};
@@ -387,14 +388,15 @@ fn wait_pid_exit(pid: u32, timeout_ms: u32) -> bool {
         return true;
     }
     // SAFETY: queries process exit via `PROCESS_SYNCHRONIZE` and closes the owned handle once.
-    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-        Ok(handle) => {
-            // SAFETY: `handle` is an owned live handle closed immediately after waiting.
-            let done = unsafe { WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0 };
-            // SAFETY: closes the owned handle once.
-            unsafe { CloseHandle(handle) }.ok();
-            done
-        }
-        Err(e) => e.code() == HRESULT::from_win32(ERROR_INVALID_PARAMETER.0),
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if !handle.is_null() {
+        // SAFETY: `handle` is an owned live handle closed immediately after waiting.
+        let done = unsafe { WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0 };
+        // SAFETY: closes the owned handle once.
+        unsafe { CloseHandle(handle) };
+        done
+    } else {
+        // SAFETY: reads this thread's last Win32 error set by the failed `OpenProcess` call above.
+        unsafe { GetLastError() == ERROR_INVALID_PARAMETER }
     }
 }

@@ -1,23 +1,38 @@
 //! Windows shell Known Folder lookups and shell association change notifications.
 
 use std::path::PathBuf;
+use std::ptr;
 
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
     FOLDERID_Profile, FOLDERID_ProgramFiles, FOLDERID_Programs, FOLDERID_RoamingAppData,
     FOLDERID_UserProgramFiles, FOLDERID_Windows, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY,
     KNOWN_FOLDER_FLAG, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHGetKnownFolderPath,
 };
-use windows::core::GUID;
+use windows_sys::core::{GUID, PWSTR};
 
 #[allow(unsafe_code)]
 fn known_with(id: &GUID, flags: KNOWN_FOLDER_FLAG) -> Option<PathBuf> {
-    // SAFETY: `SHGetKnownFolderPath` allocates a wide string freed once via `CoTaskMemFree`.
+    let mut path: PWSTR = ptr::null_mut();
+    // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated wide string freed once via
+    // `CoTaskMemFree` whenever a non-null pointer is returned.
     unsafe {
-        let path = SHGetKnownFolderPath(id, flags, None).ok()?;
-        let out = path.to_string().ok().map(PathBuf::from);
-        CoTaskMemFree(Some(path.0 as *const _));
+        let hr = SHGetKnownFolderPath(id, flags as u32, ptr::null_mut(), &raw mut path);
+        if hr < 0 || path.is_null() {
+            if !path.is_null() {
+                CoTaskMemFree(path.cast());
+            }
+            return None;
+        }
+        let mut len = 0usize;
+        while *path.add(len) != 0 {
+            len += 1;
+        }
+        let out = String::from_utf16(std::slice::from_raw_parts(path, len))
+            .ok()
+            .map(PathBuf::from);
+        CoTaskMemFree(path.cast());
         out
     }
 }
@@ -116,5 +131,5 @@ pub fn protected_folders() -> Vec<PathBuf> {
 #[allow(unsafe_code)]
 pub fn associations_changed() {
     // SAFETY: `SHCNE_ASSOCCHANGED` takes no item pointers.
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, ptr::null(), ptr::null()) };
 }
