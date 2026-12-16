@@ -1,6 +1,9 @@
 //! `Tx::launch` / `Tx::launch_gated` state machine, slot clipping, geometry-driven placeholder
 //! clearance, and launch trace events.
 
+mod rise;
+pub(super) use rise::Rise;
+
 use crate::machine::{Attempt, Effects, Seq};
 
 use super::*;
@@ -118,6 +121,7 @@ pub(super) struct WaitingLaunch {
     /// The editor whose placeholder waits, from this commit's pairs; `source` until a handoff.
     receiver: NodeId,
     target: Box<str>,
+    clearance: f32,
     from: [f32; 2],
     from_clip: Option<[f32; 4]>,
     source_rect: [f32; 4],
@@ -151,16 +155,7 @@ pub(super) enum Airborne {
 /// What moves a launch on, from being asked for to landing.
 enum LaunchEvent<'a> {
     /// `Tx::launch` asked for `target` this frame, whose source's text was at `from` on screen.
-    Ask {
-        source: NodeId,
-        target: String,
-        from: [f32; 2],
-        from_clip: Option<[f32; 4]>,
-        source_rect: [f32; 4],
-        from_fill: Option<Color>,
-        gate: Option<crate::Live<f32>>,
-        tracing: bool,
-    },
+    Ask { request: Box<WaitingLaunch>, tracing: bool },
     /// A commit builds: hand out the launches waiting for a destination to mount.
     Commit,
     /// The destination the launch `attempt` waited for mounted, and its flight starts there.
@@ -182,6 +177,7 @@ pub(super) enum LaunchEffect {
         source: NodeId,
         receiver: NodeId,
         target: String,
+        clearance: f32,
         from: [f32; 2],
         from_clip: Option<[f32; 4]>,
         source_rect: [f32; 4],
@@ -234,6 +230,7 @@ pub(super) struct Launched {
     pub(super) id: NodeId,
     pub(super) source: NodeId,
     pub(super) target: String,
+    pub(super) rise: Option<Rise>,
     pub(super) shift: [f32; 2],
     pub(super) drawn: Option<Drawn>,
     pub(super) drift: [f32; 2],
@@ -378,9 +375,14 @@ impl Launches {
         source_rect: [f32; 4],
         from_fill: Option<Color>,
         gate: Option<crate::Live<f32>>,
+        clearance: f32,
         tracing: bool,
     ) {
-        self.step(LaunchEvent::Ask { source, target, from, from_clip, source_rect, from_fill, gate, tracing });
+        let request = Box::new(WaitingLaunch {
+            source, receiver: source, target: target.into_boxed_str(), clearance,
+            from, from_clip, source_rect, from_fill, gate,
+        });
+        self.step(LaunchEvent::Ask { request, tracing });
     }
 
     /// What this commit mounts, in the order they were asked for. Each launch waits for its
@@ -411,25 +413,13 @@ impl Launches {
     /// hands out, and whether any live gate released to `1.0`.
     fn step(&mut self, event: LaunchEvent) -> (Effects<LaunchEffect>, bool) {
         match event {
-            LaunchEvent::Ask { source, target, from, from_clip, source_rect, from_fill, gate, tracing } => {
-                if let Some(g) = &gate {
-                    g.set(0.0);
+            LaunchEvent::Ask { request, tracing } => {
+                if let Some(g) = &request.gate { g.set(0.0); }
+                if tracing {
+                    self.push_trace(true, LaunchTraceEvent::ask(request.target.to_string(), request.from, request.from_clip));
                 }
-                self.push_trace(tracing, LaunchTraceEvent::ask(target.clone(), from, from_clip));
                 let attempt = self.seq.next();
-                self.launches.push(Launch {
-                    attempt,
-                    phase: LaunchPhase::Waiting(Box::new(WaitingLaunch {
-                        source,
-                        receiver: source,
-                        target: target.into_boxed_str(),
-                        from,
-                        from_clip,
-                        source_rect,
-                        from_fill,
-                        gate,
-                    })),
-                });
+                self.launches.push(Launch { attempt, phase: LaunchPhase::Waiting(request) });
                 (Effects::none(), false)
             }
             LaunchEvent::Commit => {
@@ -441,6 +431,7 @@ impl Launches {
                             source: w.source,
                             receiver: w.receiver,
                             target: String::from(&*w.target),
+                            clearance: w.clearance,
                             from: w.from,
                             from_clip: w.from_clip,
                             source_rect: w.source_rect,
@@ -721,9 +712,11 @@ impl Launches {
     pub(in crate::runtime) fn restart(&mut self, scene: &Scene, id: NodeId) -> [rune_motion::Vec2; 2] {
         let Some(l) = self.flight_mut(id) else { return [rune_motion::Vec2::ZERO; 2] };
         let ([ox, oy], [vx, vy]) = l.blend(scene);
+        // The new path takes over the bend as well as its speed. Never lift twice.
+        let carried = l.carried(scene);
+        if let Some(rise) = &mut l.rise { rise.retarget(); }
         l.pass = None;
         if let Some(drawn) = l.drawn {
-            let carried = l.carried(scene);
             let travel = scene.store().sample(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
             (l.folded, l.folded_at) = (carried, [1.0 - travel.x, 1.0 - travel.y]);
             l.shift = drawn.offset;
@@ -796,9 +789,10 @@ impl Launched {
         let travel = scene.store().sample(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
         let rate = scene.store().sample_velocity(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::ZERO);
         let (t, r) = ([travel.x, travel.y], [rate.x, rate.y]);
+        let (arc, speed) = self.rise.as_ref().map_or(([0.0; 2], [0.0; 2]), Rise::lead);
         (
-            [0, 1].map(|k| (self.shift[k] - last[k]) * (1.0 - t[k])),
-            [0, 1].map(|k| (last[k] - self.shift[k]) * r[k]),
+            [0, 1].map(|k| arc[k] + (self.shift[k] - last[k]) * (1.0 - t[k])),
+            [0, 1].map(|k| speed[k] + (last[k] - self.shift[k]) * r[k]),
         )
     }
 }

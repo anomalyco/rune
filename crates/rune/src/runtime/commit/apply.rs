@@ -725,7 +725,7 @@ impl RuntimeCore {
         }
         arrivals.clear();
         if self.motion.launches().pending() {
-            self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, tx, instant, now, self.env.scale, self.reduced_motion, tracing);
+            self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, &self.commit, tx, instant, now, self.env.scale, self.reduced_motion, tracing);
             flights_may_have_changed = true;
         }
         if flights_may_have_changed && any_gone {

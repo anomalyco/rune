@@ -466,14 +466,14 @@ impl Measurement<'_> {
                                 }
                                 if let Some(ppos) = plan.pinned_headers.position(row_i) {
                                     let pinned_top = plan.pinned_tops.as_slice()[ppos];
-                                    let depth = v.sticky_header_depth(row_i).unwrap_or(0);
-                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, depth, Some((pinned_top, v.pad_left, v.pad_right)));
+                                    let depth = v.sticky_header_depth(row_i);
+                                    crate::el::virtual_rows::prepare_pinned_row(&mut row, depth, Some((pinned_top, v.pad_left, v.pad_right)));
                                 } else {
                                     if v.is_grid_full_row(row_i) {
                                         crate::el::virtual_rows::prepare_grid_full_row(&mut row, v.grid_full_row_width());
                                     }
                                     if let Some(depth) = v.sticky_header_depth(row_i) {
-                                        crate::el::virtual_rows::prepare_sticky_row(&mut row, depth, None);
+                                        crate::el::virtual_rows::prepare_pinned_row(&mut row, Some(depth), None);
                                     }
                                 }
                                 plan.built_rows.push((pos, row_i, row));

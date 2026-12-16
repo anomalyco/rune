@@ -165,8 +165,8 @@ tx_cold_fields! {
             keep_on_screen: Vec<String>,
             /// `Tx::fly_text`: (source, destination).
             text_flights: Vec<(String, String)>,
-            /// `Tx::launch` / `Tx::launch_gated`: (source, destination, optional landing gate).
-            launches: Vec<(String, String, Option<crate::Live<f32>>)>,
+            /// Text-aligned launches requested by this transaction.
+            launches: Vec<crate::flight::LaunchRequest>,
             /// `Tx::grow_visible_tail_from`: (stack, row, panel).
             tail_rooms: Vec<(String, String, String)>,
             pick_reads: Vec<PickRead>,

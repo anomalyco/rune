@@ -209,8 +209,8 @@ pub enum VirtualFill {
     pub sticky_headers: Option<Rc<[(usize, u8)]>>,
     /// Precomputed `O(1)` parent/section-end metadata and non-sticky grid breaks.
     #[doc(hidden)] pub sticky_index: Option<Rc<StickyIndex>>,
-    /// Active out-of-window sticky ancestor headers mounted alongside `range` (strictly ascending,
-    /// all `< range.start`), stored inline for `0–2` entries with zero heap allocation.
+    /// Out-of-flow rows: ancestor headers above the window, then any launch
+    /// destinations below it. The first two entries are stored inline.
     pub pinned_headers: PinnedHeaders,
     #[doc(hidden)] pub gap: f32,
     /// `El::no_scroll_anchor` on the virtual list or its scroll viewport: disables anchoring.
@@ -462,11 +462,10 @@ impl VirtualList {
         self.range.contains(&index) || self.pinned_headers.contains(index)
     }
 
-    /// Every mounted row index in strictly ascending order (`pinned_headers` first if present,
-    /// followed by `range`).
+    /// Every mounted row in document order.
     #[inline]
     #[doc(hidden)] pub fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_headers.into_iter_owned().chain(self.range.clone())
+        self.pinned_headers.with_window(self.range.clone())
     }
 
     #[inline]

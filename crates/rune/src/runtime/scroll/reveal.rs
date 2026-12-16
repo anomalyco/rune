@@ -43,7 +43,7 @@ fn row_index(list: &VirtualList, candidate: &str) -> Option<usize> {
 /// Direct row matches (plain key or `scope/row`) take precedence over descendant-path matches
 /// (`scope/row/mark`, then `row/mark`) so a scoped row in a later list beats an earlier list
 /// whose row key happens to equal that scope name.
-pub(super) fn resolve_virtual_row_in(
+pub(in crate::runtime) fn resolve_virtual_row_in(
     lists: &[(&str, &VirtualList)],
     scope: Option<&str>,
     key: &str,

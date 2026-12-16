@@ -490,6 +490,10 @@ name = "integration"
 required-features = ["devtools", "desktop-shell"]
 
 [[test]]
+name = "rising_launch"
+required-features = ["devtools"]
+
+[[test]]
 name = "pixel_stability"
 required-features = ["devtools"]
 

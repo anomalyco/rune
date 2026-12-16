@@ -321,9 +321,12 @@ impl RuntimeCore {
         let mut scroll_anim = self.step_scroll(step as f32);
         self.settle_stick_bottom_stops(app);
         scroll_anim |= self.step_glide_reveal(app);
-        if (growth_anim || scroll_anim)
+        // A hand scroll can stop before a launch reaches the visible window.
+        // Release its offscreen row even when there is no further scroll.
+        let release = pruned && self.commit.virtuals.iter().any(|(path, v)| self.motion.launches().has_expired_pin(path, v));
+        if release || ((growth_anim || scroll_anim)
             && !self.commit.virtuals.is_empty()
-            && self.virtual_viewport_uncovered()
+            && self.virtual_viewport_uncovered())
         {
             self.commit_uncovered_virtual_scroll_cold(app);
         }

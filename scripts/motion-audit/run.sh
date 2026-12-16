@@ -9,6 +9,7 @@ mkdir -p "$O"
 # Absolute: the gate scenarios run inside `cargo test`, whose working directory is the package's.
 O=$(CDPATH= cd -P -- "$O" && pwd)
 MOTION_GATE_OUT="$O/live-tail.gate.txt" sh scripts/motion-audit/scenarios/live-tail.sh
+MOTION_GATE_OUT="$O/rising-launch.gate.txt" sh scripts/motion-audit/scenarios/rising-launch.sh
 MOTION_GATE_OUT="$O/matched-crop.gate.txt" sh scripts/motion-audit/scenarios/matched-crop.sh
 MOTION_GATE_OUT="$O/matched-offset.gate.txt" sh scripts/motion-audit/scenarios/matched-offset.sh
 MOTION_GATE_OUT="$O/matched-rotation.gate.txt" sh scripts/motion-audit/scenarios/matched-rotation.sh

@@ -210,6 +210,26 @@ impl<T> PinnedSlot<T> {
 }
 
 impl PinnedHeaders {
+    /// Two sends in one transaction needn't name their destinations in row order.
+    #[doc(hidden)] pub fn insert_row(&mut self, value: usize) {
+        self.push(value);
+        match &mut self.0 {
+            PinnedSlotInner::Two(rows) => rows.sort_unstable(),
+            PinnedSlotInner::Many(rows) => rows.sort_unstable(),
+            _ => {}
+        }
+    }
+
+    /// Iterate out-of-flow headers, the visible window, then any launch
+    /// destinations below it. A row crossing the edge occurs exactly once.
+    #[doc(hidden)] pub fn with_window(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + Clone + use<> {
+        let first = range.start;
+        let end = range.end;
+        self.into_iter_owned().take_while(move |&i| i < first)
+            .chain(range)
+            .chain(self.into_iter_owned().skip_while(move |&i| i < end))
+    }
+
     #[inline]
     pub fn contains(&self, index: usize) -> bool {
         self.as_slice().contains(&index)

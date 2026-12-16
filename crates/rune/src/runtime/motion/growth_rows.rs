@@ -21,6 +21,22 @@ pub(in crate::runtime) fn virtual_growth_origin_in(
     }
 }
 
+impl commit::CommitState {
+    /// Paint's inherited offset already restores the scene origin of each
+    /// virtual growth list. Convert the layout target the same way as its
+    /// row's frame in apply, or a flight adds that origin a second time.
+    pub(in crate::runtime) fn flight_target_y(&self, nodes: &[Node], i: usize) -> f32 {
+        let mut y = f64::from(nodes[i].target[1]);
+        for p in std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()) {
+            let n = &nodes[p];
+            if n.virtual_list() && let Some(v) = self.virtuals.get(n.path.as_str()) && v.uses_growth_rows() {
+                y -= v.scene_before();
+            }
+        }
+        y as f32
+    }
+}
+
 impl RuntimeCore {
     /// Device-pixel top clip edge for lifted fold row `i` (`GrowTrack::hide_above`), flush with
     /// its held/sticky header's painted top edge (exact continuous `f32`, matching `r[3]`) so

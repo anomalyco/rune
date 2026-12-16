@@ -7,6 +7,14 @@ use crate::growth::GROWTH;
 use crate::render::Instance;
 use crate::Tx;
 
+#[derive(Clone, Debug)]
+#[doc(hidden)] pub struct LaunchRequest {
+    pub source: String,
+    pub target: String,
+    pub gate: Option<crate::Live<f32>>,
+    pub clearance: f32,
+}
+
 impl Tx {
     /// Fly the visible text of an existing keyed field to a newly mounted keyed text node.
     /// The runtime captures the previous presentation and measures the live destination each
@@ -26,7 +34,17 @@ impl Tx {
     /// work as in [`Tx::fly_text`]. Under Reduce Motion, or when the destination was already
     /// mounted, it does nothing.
     pub fn launch(&mut self, source: impl Into<String>, destination: impl Into<String>) {
-        self.cold_mut().launches.push((source.into(), destination.into(), None));
+        self.launch_rising(source, destination, 0.0);
+    }
+
+    /// Like [`Self::launch`], but rise out of the source before crossing to a moving
+    /// destination. `clearance` is the rise in points to aim for while the destination
+    /// scrolls into place. The same spring releases that clearance as it lands.
+    /// Non-positive or non-finite clearance uses the straight path.
+    pub fn launch_rising(&mut self, source: impl Into<String>, destination: impl Into<String>, clearance: f32) {
+        self.cold_mut().launches.push(LaunchRequest {
+            source: source.into(), target: destination.into(), gate: None, clearance,
+        });
     }
 
     /// Like [`Self::launch`], and holds `gate` at `0.0` while this launch is waiting or airborne,
@@ -34,7 +52,9 @@ impl Tx {
     /// misses under Reduce Motion). Lets captions such as `Pending` stay invisible while a bubble
     /// flies through their band and fade in cleanly the moment it settles — with zero timers.
     pub fn launch_gated(&mut self, source: impl Into<String>, destination: impl Into<String>, gate: crate::Live<f32>) {
-        self.cold_mut().launches.push((source.into(), destination.into(), Some(gate)));
+        self.cold_mut().launches.push(LaunchRequest {
+            source: source.into(), target: destination.into(), gate: Some(gate), clearance: 0.0,
+        });
     }
 
     /// The `El::matched` flights this change starts draw outside every clip until they land, as

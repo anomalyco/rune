@@ -377,6 +377,7 @@ impl crate::runtime::tracks::MotionState {
         paint: &mut paint_state::PaintState,
         scene: &Scene,
         commit_gen: u64,
+        scroll: &crate::runtime::scroll::requests::ScrollTables,
         node_id: NodeId,
         node_parent: Option<usize>,
         lifted: bool,
@@ -393,14 +394,16 @@ impl crate::runtime::tracks::MotionState {
     ) -> Option<FlightDest> {
         let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
         if lifted && self.launches().launched(node_id) {
-            let orig_clip_top = if paint.inh_mod_of(pinh).turn != 0 {
-                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)[1]
+            let dest_clip = if paint.inh_mod_of(pinh).turn != 0 {
+                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)
             } else {
-                pinh_clips.0[1]
+                pinh_clips.0
             };
+            let orig_clip_top = dest_clip[1];
             // An ancestor paint layer folds `paint_clip` / `paint_fade` into `clip` / `fade` and
             // resets them, so keep hit-test and paint top fades distinct while falling back cleanly.
             let dest_paint_top = pinh_clips.1[1].max(orig_clip_top);
+            let dest_bottom = pinh_clips.1[3].min(dest_clip[3]);
             let orig_hit_top_fade = (pcold.fade[1], pcold.fade_origin[1]);
             let orig_paint_top_fade = if pcold.paint_fade[1] != 0.0
                 && (pinh_clips.1[1] >= orig_clip_top
@@ -415,11 +418,22 @@ impl crate::runtime::tracks::MotionState {
             let raw_dy = pinh.dy;
             let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen, live);
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
-            let cur_top_pt = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
+            let straight = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
             let dest_top_pt = anchor_to[1] + (target_y + raw_dy - anchor[1]) * scale;
+            let height = scene.presented(node_id).map_or(0.0, |p| p.rect.h * scale);
+            let ([dx, dy], cleared) = self.launches_mut().rise_offset(
+                scene, node_id, scroll, scale, straight, dest_top_pt, dest_bottom / env_scale - height, live,
+            );
+            pinh.dx += dx;
+            pinh.dy += dy;
+            let cur_top_pt = straight + dy * scale;
             let mut clip = self.launches().slot_clip(scene, node_id, cur_top_pt, dest_top_pt, env_scale)
                 .unwrap_or(crate::render::NO_CLIP);
             let mut paint_clip = clip;
+            if cleared {
+                clip[3] = clip[3].min(dest_clip[3]);
+                paint_clip[3] = paint_clip[3].min(dest_bottom);
+            }
             let slot_top = clip[1];
             let upward = self.launches().source_top(node_id).is_some_and(|st| st * env_scale >= dest_paint_top - 1.0);
             // When launching upward from below the destination's top clip (e.g. a prompt rising

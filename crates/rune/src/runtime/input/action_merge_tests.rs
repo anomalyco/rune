@@ -61,7 +61,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     assert_eq!(cold.trackpad_momentum, Some(false), "the later trackpad_momentum wins");
     assert_eq!(cold.text_flights, [("from".to_owned(), "to".to_owned())]);
     assert_eq!(cold.launches.len(), 1);
-    assert_eq!((cold.launches[0].0.as_str(), cold.launches[0].1.as_str()), ("composer", "message"));
+    assert_eq!((cold.launches[0].source.as_str(), cold.launches[0].target.as_str()), ("composer", "message"));
     assert!(cold.unclipped_flights);
     assert_eq!(base.growth_asked(), [("rows".to_owned(), true), ("other".to_owned(), false)], "one entry per stack, the ink added up");
     assert_eq!(base.tail_rooms_asked(), [("other".to_owned(), "row".to_owned(), "panel".to_owned())]);

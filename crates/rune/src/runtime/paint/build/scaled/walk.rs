@@ -491,9 +491,9 @@ impl RuntimeCore {
 
             let flight_dest = if is_flight {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                let (root_dy, target_y) = (self.root_y_offset(), self.tree.nodes[i].target[1]);
+                let (root_dy, target_y) = (self.root_y_offset(), self.commit.flight_target_y(&self.tree.nodes, i));
                 let dest = self.motion.flight_inh(
-                    &self.tree.nodes, &mut self.paint, &self.scene, self.commit.commit_gen(), node_id,
+                    &self.tree.nodes, &mut self.paint, &self.scene, self.commit.commit_gen(), &self.scroll, node_id,
                     node_parent, !is_sub_root && !flight_in_place, presented_y, target_y, root_dy, s, mode.target_scale(s), self.viewport, false, &mut pinh, &mut pinh_clips, &mut pc,
                 );
                 pcold_buf = Some(pc);

@@ -436,19 +436,7 @@ impl RuntimeCore {
             && !(n.vis.flight_in_place && !self.motion.launches().launched(n.id));
         let mut clip = if is_lifted_flight {
             if self.motion.launches().flying(n.id) {
-                let dest_top = n
-                    .parent()
-                    .and_then(|pi| self.paint.inh_scratch.get(pi))
-                    .map_or(n.target[1], |ph| {
-                        let c = self.paint.inh_cold_of(ph);
-                        let (k, a, ato) = c.still;
-                        let dy = ph.dy - c.cover[1];
-                        ato[1] + (n.target[1] + dy - a[1]) * k
-                    });
-                self.motion
-                    .launches()
-                    .slot_clip(&self.scene, n.id, d[1], dest_top, s)
-                    .unwrap_or(NO_CLIP)
+                self.presented_node_clip_px(i, d[1])
             } else {
                 self.motion.flight_clips().drawn_px(n.id, s).unwrap_or(NO_CLIP)
             }

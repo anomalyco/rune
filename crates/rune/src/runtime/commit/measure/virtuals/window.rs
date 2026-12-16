@@ -691,7 +691,8 @@ impl Measurement<'_> {
             v.anchor_offset = None;
         }
         if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_headers.clear(); }
-        // Keys are unique, so a key is mounted when its row's index is in the window or pinned header.
+        if let Some(motion) = self.motion { motion.launches().mount_destinations(path, v); }
+        // Keys are unique, including any out-of-flow rows.
         for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
             self.virtual_culled.insert(node_path(path, Some(key), 0));
         }
