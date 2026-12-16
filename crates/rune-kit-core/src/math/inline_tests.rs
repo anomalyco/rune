@@ -177,3 +177,43 @@ fn dropping_last_active_client_releases_cached_bitmaps_while_active_sibling_reta
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     assert_eq!(raster::font_store_bytes(), 0);
 }
+
+#[test]
+fn late_finish_job_after_last_client_drops_does_not_repopulate_cache() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const LATE_TEX: &str = "__test_late_finish_after_drop__";
+    let key = MathKey::new(LATE_TEX, 14.0, Color::WHITE, 2.0);
+    let mk_raster = || raster::Rasterized {
+        pixels: Pixels::new(),
+        width_pt: 12.0,
+        height_pt: 12.0,
+        baseline_pt: 9.0,
+        margin_pt: 2.0,
+        byte_len: 64,
+    };
+
+    let client = Client::default();
+    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), CacheEntry::Pending);
+    drop(client);
+
+    finish_job(key.clone(), Some(mk_raster()));
+    assert!(!is_rendered(LATE_TEX), "late finish_job after last Client drops must not store a Ready bitmap");
+    assert!(
+        !cache().lock().unwrap_or_else(|e| e.into_inner()).entries.contains_key(&key),
+        "discarded late finish_job must not leave a stale Pending entry behind",
+    );
+
+    let resting = Client::default();
+    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), CacheEntry::Pending);
+    resting.rest();
+    finish_job(key.clone(), Some(mk_raster()));
+    assert!(!is_rendered(LATE_TEX), "late finish_job while all Clients rest must not store a Ready bitmap");
+
+    resting.hold();
+    finish_job(key, Some(mk_raster()));
+    assert!(is_rendered(LATE_TEX), "finish_job must populate the cache once a Client resumes");
+    drop(resting);
+    assert!(!is_rendered(LATE_TEX));
+}

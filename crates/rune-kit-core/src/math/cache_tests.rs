@@ -169,6 +169,8 @@ fn rows_isolate_same_key_across_runtimes_on_one_thread() {
         el()
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let id_a = Rc::new(Cell::new(0));
     let id_b = Rc::new(Cell::new(0));
     let ver_a = Rc::new(Cell::new(u64::MAX));
@@ -219,6 +221,8 @@ fn collect_pops_frame_when_closure_unwinds() {
     const SRC_INNER_PANIC: &str = "__test_4029_panic_inner__";
     const SRC_OUTER_OK: &str = "__test_4029_outer_ok__";
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let seen_top = cache().lock().unwrap().finished.get(SRC_TOP_PANIC, true);
     let top_res = std::panic::catch_unwind(|| {
         collect("panic-top-4029", || {
@@ -332,6 +336,8 @@ fn clear_failed_drops_only_failed_entries_and_keeps_lru_consistent() {
 fn base_url_epoch_invalidates_memoized_fallback_and_unseen_rows() {
     const SRC_RECOVER: &str = "__test_base_url_epoch_recover__";
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Row built while assets were failed: no pending math recorded (`waiting` is empty).
     collect("fallback-row-epoch", || ());
     let v0 = version_with_epoch("fallback-row-epoch", 0);
@@ -392,6 +398,8 @@ fn math_key_separates_inline_and_display_without_prefix_alloc() {
 
 #[test]
 fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mk = |id| RenderedMath {
         id,
         pixels: Pixels::new(),
@@ -448,6 +456,8 @@ fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
 #[test]
 fn finished_and_row_tracking_separate_inline_and_display_styles() {
     const SRC: &str = "__test_8078_style_dep_isolation__";
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let seen_display = cache().lock().unwrap().finished.get(SRC, true);
     let seen_inline = cache().lock().unwrap().finished.get(SRC, false);
 
