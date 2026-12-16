@@ -9,7 +9,7 @@
 
 use std::ptr::NonNull;
 
-use objc2_app_kit::NSView;
+use rune_objc::app_kit::NSView;
 use winit::raw_window_handle::{
     AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle,
 };

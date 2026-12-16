@@ -2,20 +2,33 @@
 
 use super::*;
 use crate::platform::macos::test_pasteboard::{self, Board};
-use objc2_foundation::NSData;
+use rune_objc::foundation::NSData;
+
+// TODO(rune-objc): Remove wrapper once `test_pasteboard::Board` in `platform/macos.rs` uses `rune_objc`.
+struct RuneBoard(Board);
+
+impl std::ops::Deref for RuneBoard {
+    type Target = NSPasteboard;
+
+    fn deref(&self) -> &NSPasteboard {
+        // SAFETY: Both `NSPasteboard` types are align-1 opaque wrappers around `NSPasteboard *`.
+        unsafe { &*std::ptr::from_ref(&*self.0).cast::<NSPasteboard>() }
+    }
+}
 
 /// A private pasteboard holding `items`, or None without a pasteboard.
-fn board(items: &[&[(&str, &[u8])]]) -> Option<Board> {
-    let pb = test_pasteboard::unique()?;
-    pb.clearContents();
+fn board(items: &[&[(&str, &[u8])]]) -> Option<RuneBoard> {
+    let pb = RuneBoard(test_pasteboard::unique()?);
+    pb.clear_contents();
     let items: Vec<Retained<NSPasteboardItem>> = items.iter().map(|types| {
         let item = NSPasteboardItem::new();
-        for (t, data) in *types { item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(t)); }
+        for (t, data) in *types { item.set_data_for_type(&NSData::with_bytes(data), &NSString::from_str(t)); }
         item
     }).collect();
-    let objects: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
-        items.into_iter().map(objc2::runtime::ProtocolObject::from_retained).collect();
-    assert!(pb.writeObjects(&NSArray::from_retained_slice(&objects)));
+    let ptrs: Vec<*const AnyObject> = items.iter().map(|i| i.as_objc_ptr().cast_const()).collect();
+    // SAFETY: Every pointer in `ptrs` is a live `NSPasteboardItem` implementing `NSPasteboardWriting`.
+    let wrote = unsafe { pb.write_objects(&NSArray::from_ptrs(&ptrs)) };
+    assert!(wrote);
     Some(pb)
 }
 
@@ -132,17 +145,16 @@ fn images_are_written_named_for_their_url() {
 
 #[test]
 fn staged_image_drop_offloads_dir_transcode_and_write_off_calling_thread() {
-    use objc2_app_kit::NSBitmapImageRep;
+    use rune_objc::app_kit::NSBitmapImageRep;
     use std::sync::mpsc;
 
     // Encode a valid 2x1 TIFF to verify off-thread TIFF -> PNG transcoding as well as raw PNG.
     let png_bytes = png();
-    let tiff_bytes = autoreleasepool(|_| {
-        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png_bytes))
+    let tiff_bytes = autoreleasepool(|| {
+        let rep = NSBitmapImageRep::with_data(&NSData::with_bytes(&png_bytes))
             .expect("NSBitmapImageRep from test PNG");
-        let tiff = rep.TIFFRepresentation().expect("TIFFRepresentation");
-        // SAFETY: `tiff` is retained for this closure and not mutated while borrowed.
-        unsafe { tiff.as_bytes_unchecked() }.to_vec()
+        let tiff = rep.tiff_representation().expect("TIFFRepresentation");
+        tiff.to_vec()
     });
     let Some(pb) = board(&[
         &[(FILE_URL, b"file:///tmp/first.txt")],
@@ -498,10 +510,10 @@ fn ephemeral_file_snapshot_survives_immediate_source_deletion_and_strips_leading
     std::fs::write(&ephemeral, &png_bytes).unwrap();
     assert!(is_ephemeral_drop_path(&ephemeral));
 
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&ephemeral.to_string_lossy()))
-        .absoluteString()
+    let url = NSURL::file_url_with_path(&NSString::from_str(&ephemeral.to_string_lossy()))
+        .absolute_string()
         .expect("file URL string")
-        .to_string();
+        .to_string_utf8();
     let Some(pb) = board(&[&[(FILE_URL, url.as_bytes())]]) else {
         std::fs::remove_dir_all(&scratch).ok();
         return;

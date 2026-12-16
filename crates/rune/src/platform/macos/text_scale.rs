@@ -10,11 +10,13 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{ClassType, MainThreadMarker, msg_send, sel};
-use objc2_app_kit::{NSFont, NSFontTextStyleBody, NSFontTextStyleOptionKey};
-use objc2_foundation::{NSDictionary, ns_string};
+use std::ptr::NonNull;
+
+use rune_objc::app_kit::{NSFont, NSFontTextStyleBody, NSWorkspace};
+use rune_objc::foundation::{
+    NSDictionary, NSNotification, NSNotificationCenter, NSOperationQueue, NSThread,
+};
+use rune_objc::{AnyObject, NSString, RcBlock, Retained, autoreleasepool, lookup_class};
 use winit::window::Window;
 
 use crate::platform::text_scale::{DEFAULT, resolve_macos_scale};
@@ -26,32 +28,20 @@ static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
 /// Reads AppKit's preferred body font point size via
 /// `+[NSFont preferredFontForTextStyle:NSFontTextStyleBody options:@{}]` (macOS 11+).
 fn read_preferred_body_points() -> Option<f64> {
-    objc2::rc::autoreleasepool(|_| {
-        let cls = NSFont::class();
-        // `+[NSFont preferredFontForTextStyle:options:]` is macOS 11+; check at runtime so
-        // older AppKit builds never raise an unrecognized-selector exception.
-        // SAFETY: `NSFont::class()` is a valid AppKit class object and `respondsToSelector:`
-        // takes a selector and returns `BOOL`.
-        let responds: bool = unsafe {
-            msg_send![cls, respondsToSelector: sel!(preferredFontForTextStyle:options:)]
-        };
-        if !responds {
-            return None;
-        }
-        let options: Retained<NSDictionary<NSFontTextStyleOptionKey, AnyObject>> =
-            NSDictionary::new();
-        // SAFETY: `NSFontTextStyleBody` is an immutable AppKit `NSFontTextStyle` constant,
-        // `options` is an empty `NSDictionary<NSFontTextStyleOptionKey, AnyObject>`, and
-        // `NSFont` answered `respondsToSelector:` above.
-        let font =
-            unsafe { NSFont::preferredFontForTextStyle_options(NSFontTextStyleBody, &options) };
-        Some(f64::from(font.pointSize()))
+    autoreleasepool(|| {
+        // SAFETY: `NSFontTextStyleBody` is an immutable AppKit `NSString *` constant.
+        let style = unsafe { NSString::retain_ptr(NSFontTextStyleBody) }?;
+        let options = NSDictionary::new();
+        // SAFETY: `style` is a valid `NSFontTextStyle` constant and `options` is an empty
+        // `NSDictionary` containing no `NSFontTextStyleOptionKey` entries.
+        let font = unsafe { NSFont::preferred_font_for_text_style(&style, &options) }?;
+        Some(f64::from(font.point_size()))
     })
 }
 
 /// Reads AppKit's standard system font size (`+[NSFont systemFontSize]`).
 fn read_system_font_size() -> f64 {
-    f64::from(NSFont::systemFontSize())
+    f64::from(NSFont::system_font_size())
 }
 
 /// Samples macOS's preferred text-size scale factor (`preferredFontForTextStyle:options:` for
@@ -105,46 +95,37 @@ fn refresh_and_redraw() {
 }
 
 struct TextScaleObserver {
-    center: Retained<AnyObject>,
+    center: Retained<NSNotificationCenter>,
     token: Retained<AnyObject>,
 }
 
 impl TextScaleObserver {
     fn register(
-        center: Retained<AnyObject>,
-        queue: *const AnyObject,
+        center: Retained<NSNotificationCenter>,
+        queue: Option<&NSOperationQueue>,
         handler: impl Fn() + 'static,
-    ) -> Option<Self> {
-        let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+    ) -> Self {
+        let handler: Box<dyn Fn()> = Box::new(handler);
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&handler)).is_err() {
                 eprintln!("rune: macOS text-scale notification callback panicked");
             }
         });
-        let name = ns_string!("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification");
-        // SAFETY: `center` is a live `NSNotificationCenter`, `queue` is either null or a live
-        // `NSOperationQueue`, `name` is a static `NSString`, and
-        // `addObserverForName:object:queue:usingBlock:` copies `block` and returns a retained
-        // observer token.
-        let token: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
-                &*center,
-                addObserverForName: name,
-                object: std::ptr::null::<AnyObject>(),
-                queue: queue,
-                usingBlock: &*block
-            ]
-        };
-        token.map(|token| Self { center, token })
+        let name = NSString::from_str("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification");
+        let token = autoreleasepool(|| {
+            // SAFETY: `center` is a live `NSNotificationCenter`, `queue` is `None` or a live
+            // `NSOperationQueue`, and `block` boxes the generic handler (align <= 16) and catches
+            // panics before returning across Objective-C. `add_observer_for_name` retains the token
+            // before the pool drains, and `Drop` removes it.
+            unsafe { center.add_observer_for_name(Some(&name), None, queue, &block) }
+        });
+        Self { center, token }
     }
 }
 
 impl Drop for TextScaleObserver {
     fn drop(&mut self) {
-        // SAFETY: `self.token` was returned by `self.center`'s
-        // `addObserverForName:object:queue:usingBlock:`.
-        unsafe {
-            let _: () = msg_send![&*self.center, removeObserver: &*self.token];
-        }
+        self.center.remove_observer(&self.token);
     }
 }
 
@@ -156,33 +137,18 @@ fn watch_text_scale() {
     thread_local! {
         static WATCHING: Cell<bool> = const { Cell::new(false) };
     }
-    if MainThreadMarker::new().is_none() || WATCHING.replace(true) {
+    if !NSThread::is_main_thread() || WATCHING.replace(true) {
         return;
     }
-    let workspace_center: Option<Retained<AnyObject>> =
-        AnyClass::get(c"NSWorkspace").and_then(|cls| {
-            // SAFETY: main thread checked above; `NSWorkspace.sharedWorkspace` and its
-            // `notificationCenter` are process-lifetime AppKit singletons.
-            unsafe {
-                let workspace: *mut AnyObject = msg_send![cls, sharedWorkspace];
-                if workspace.is_null() {
-                    return None;
-                }
-                msg_send![workspace, notificationCenter]
-            }
-        });
+    let workspace_center = autoreleasepool(|| {
+        lookup_class(c"NSWorkspace").map(|_| NSWorkspace::shared_workspace().notification_center())
+    });
     if let Some(center) = workspace_center {
-        let main_queue: Option<Retained<AnyObject>> =
-            AnyClass::get(c"NSOperationQueue").and_then(|cls| {
-                // SAFETY: `mainQueue` is a Foundation singleton `NSOperationQueue`.
-                unsafe { msg_send![cls, mainQueue] }
-            });
-        let queue_ptr = main_queue
-            .as_deref()
-            .map_or(std::ptr::null(), std::ptr::from_ref);
-        if let Some(observer) = TextScaleObserver::register(center, queue_ptr, refresh_and_redraw) {
-            std::mem::forget(observer);
-        }
+        let main_queue = autoreleasepool(|| {
+            lookup_class(c"NSOperationQueue").map(|_| NSOperationQueue::main_queue())
+        });
+        let observer = TextScaleObserver::register(center, main_queue.as_deref(), refresh_and_redraw);
+        std::mem::forget(observer);
     }
     // Sample after installing the observer so a change racing startup is never missed.
     refresh_and_redraw();

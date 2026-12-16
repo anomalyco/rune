@@ -258,7 +258,7 @@ fn display_link_native_source_detaches_callback_observes_wake_and_avoids_instant
         assert!(rec_src.contains(notice), "display_link_recovery.rs must observe {notice}");
     }
     assert!(
-        rec_src.contains("removeObserver:"),
+        rec_src.contains("remove_observer("),
         "display_link_recovery.rs must remove notification observers in Drop"
     );
     for (name, src) in [("display_link.rs", link_src), ("display_link_recovery.rs", rec_src)] {
@@ -275,20 +275,15 @@ fn macos_wake_observer_records_sleep_wake_reconfig_coalesces_and_removes_on_drop
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::{NSObject, NSString};
+    use rune_objc::foundation::{NSNotificationCenter, NSObject};
+    use rune_objc::{AnyObject, NSString};
 
-    let center_cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-    // SAFETY: `NSNotificationCenter` is a Foundation class whose `+new` returns a retained instance.
-    let workspace: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
-    // SAFETY: same as above for the local test default center.
-    let default: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
+    let workspace = NSNotificationCenter::new();
+    let default = NSNotificationCenter::new();
     let this_win = NSObject::new();
     let other_win = NSObject::new();
-    let this_obj: &AnyObject = &this_win;
-    let other_obj: &AnyObject = &other_win;
+    let this_obj = this_win.as_any_object();
+    let other_obj = other_win.as_any_object();
     let signal = Arc::new(WakeSignal::default());
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
@@ -304,18 +299,11 @@ fn macos_wake_observer_records_sleep_wake_reconfig_coalesces_and_removes_on_drop
     )
     .expect("register DisplayWakeObserver on test notification centers");
 
-    let post = |center: &AnyObject, name: &str, object: Option<&AnyObject>| {
+    let post = |center: &NSNotificationCenter, name: &str, object: Option<&AnyObject>| {
         let ns_name = NSString::from_str(name);
-        let obj_ptr: *const AnyObject = object.map_or(std::ptr::null(), std::ptr::from_ref);
-        // SAFETY: `center` is a live local `NSNotificationCenter` owned by this test and `obj_ptr`
-        // is either null or a live `NSObject` for the duration of the call.
-        unsafe {
-            let _: () = msg_send![
-                center,
-                postNotificationName: &*ns_name,
-                object: obj_ptr
-            ];
-        }
+        // SAFETY: `center` is a live local `NSNotificationCenter` owned by this test and `object`
+        // is `None` or a live `NSObject` for the duration of the call.
+        unsafe { center.post_notification_name(&ns_name, object, None) };
     };
 
     // Stopped link: notifications mark stale without waking the event loop.

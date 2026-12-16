@@ -185,12 +185,9 @@ impl WindowBackgroundSync {
 mod native {
     use std::ptr::NonNull;
 
-    use objc2::rc::Retained;
-    use objc2_app_kit::{NSColor, NSColorSpace, NSWindow};
-    use objc2_core_foundation::{CFRetained, CGFloat};
-    use objc2_core_graphics::{
-        CGColor, CGColorSpace, kCGColorSpaceExtendedSRGB, kCGColorSpaceSRGB,
-    };
+    use rune_objc::app_kit::{NSColor, NSColorSpace, NSWindow};
+    use rune_objc::core_graphics::{CGColor, CGColorSpace};
+    use rune_objc::{CGFloat, CfRef, Retained};
 
     use super::{BackgroundColorSpace, WindowBackground};
 
@@ -211,22 +208,16 @@ mod native {
         let comps: [CGFloat; 4] = rgba.map(|c| f64::from(c) as CGFloat);
         match space {
             BackgroundColorSpace::Srgb if has_extended_rgb(rgba) => {
-                let cs = NSColorSpace::extendedSRGBColorSpace();
+                let cs = NSColorSpace::extended_srgb();
                 // SAFETY: `comps` is a live 4-element `CGFloat` array matching
                 // `extendedSRGBColorSpace` (3 color components + alpha = 4).
-                unsafe {
-                    NSColor::colorWithColorSpace_components_count(
-                        &cs,
-                        NonNull::from(&comps).cast::<CGFloat>(),
-                        4,
-                    )
-                }
+                unsafe { NSColor::with_color_space_components(&cs, &comps) }
             }
             BackgroundColorSpace::Srgb => {
-                NSColor::colorWithSRGBRed_green_blue_alpha(comps[0], comps[1], comps[2], comps[3])
+                NSColor::with_srgb(comps[0], comps[1], comps[2], comps[3])
             }
             BackgroundColorSpace::DeviceRgb => {
-                NSColor::colorWithDeviceRed_green_blue_alpha(comps[0], comps[1], comps[2], comps[3])
+                NSColor::with_device_rgb(comps[0], comps[1], comps[2], comps[3])
             }
         }
     }
@@ -235,25 +226,30 @@ mod native {
     /// channels in `space`, bypassing `-[NSColor CGColor]` so `DeviceRgb` stays
     /// `kCGColorSpaceDeviceRGB` and extended-sRGB Display P3 channels stay unclamped in
     /// `kCGColorSpaceExtendedSRGB` across macOS SDKs.
-    pub(crate) fn cg_color(
+    pub(crate) fn rune_cg_color(
         rgba: [f32; 4],
         space: BackgroundColorSpace,
-    ) -> Option<CFRetained<CGColor>> {
+    ) -> Option<CfRef<CGColor>> {
         let cs = match space {
             BackgroundColorSpace::DeviceRgb => CGColorSpace::new_device_rgb(),
-            BackgroundColorSpace::Srgb if has_extended_rgb(rgba) => {
-                // SAFETY: `kCGColorSpaceExtendedSRGB` is an immutable CoreGraphics static constant.
-                CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedSRGB }))
-            }
-            BackgroundColorSpace::Srgb => {
-                // SAFETY: `kCGColorSpaceSRGB` is an immutable CoreGraphics static constant.
-                CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-            }
+            BackgroundColorSpace::Srgb if has_extended_rgb(rgba) => CGColorSpace::extended_srgb(),
+            BackgroundColorSpace::Srgb => CGColorSpace::srgb(),
         }?;
         let comps: [CGFloat; 4] = rgba.map(|c| f64::from(c) as CGFloat);
         // SAFETY: `comps` is a live 4-element `CGFloat` array matching the 3-channel RGB + alpha
         // layout of `cs`; `CGColorCreate` copies the components synchronously.
         unsafe { CGColor::new(Some(&cs), comps.as_ptr()) }
+    }
+
+    // TODO(rune-objc): Return `Option<CfRef<CGColor>>` once `dot_cycle.rs` migrates.
+    pub(crate) fn cg_color(
+        rgba: [f32; 4],
+        space: BackgroundColorSpace,
+    ) -> Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGColor>> {
+        let raw = rune_cg_color(rgba, space)?.into_raw().cast_mut().cast();
+        let ptr = NonNull::new(raw)?;
+        // SAFETY: Transfers the `+1` CoreFoundation retain count from `CfRef` to `CFRetained`.
+        Some(unsafe { objc2_core_foundation::CFRetained::from_raw(ptr) })
     }
 
     /// Small seam over `NSWindow` so macOS unit tests verify `NSWindow::setBackgroundColor:`
@@ -265,11 +261,11 @@ mod native {
 
     impl BackgroundColorTarget for NSWindow {
         fn is_opaque(&self) -> bool {
-            self.isOpaque()
+            self.is_opaque()
         }
 
         fn set_background_color(&self, color: &NSColor) {
-            self.setBackgroundColor(Some(color));
+            self.set_background_color(Some(color));
         }
     }
 
@@ -294,7 +290,7 @@ mod native {
         window: &winit::window::Window,
         bg: WindowBackground,
     ) -> bool {
-        let Some(ns) = crate::platform::macos::ns_window(window) else {
+        let Some(ns) = crate::platform::macos::geometry::rune_ns_window(window) else {
             return false;
         };
         apply_opaque_to(&*ns, bg)
@@ -302,7 +298,8 @@ mod native {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use native::{apply_window_background, cg_color};
+#[allow(unused_imports)]
+pub(crate) use native::{apply_window_background, cg_color, rune_cg_color};
 
 #[cfg(test)]
 #[path = "background_tests.rs"]

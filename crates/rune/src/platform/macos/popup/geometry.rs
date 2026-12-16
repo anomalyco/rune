@@ -1,7 +1,7 @@
 //! Pure macOS popup coordinate conversions, multi-display `visibleFrame` flip/clamp solver,
 //! Retina drawable sizing, and `NSEvent` wheel translation.
 //!
-//! Kept free of `objc2` imports so unit tests run natively on both Windows/Linux and macOS.
+//! Kept free of Objective-C imports so unit tests run natively on both Windows/Linux and macOS.
 
 use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::popup::{PopupAnchorRect, PopupPlacement, sanitize_scale_factor};

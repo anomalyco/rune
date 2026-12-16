@@ -277,19 +277,18 @@ pub(super) fn begin_with(
 /// registered default: the user's own setting and that argument still win.
 /// `RUNE_APPKIT_RESTORES` keeps AppKit's order.
 pub(crate) fn ignore_saved_windows() {
-    use objc2::rc::autoreleasepool;
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSDictionary, NSNumber, NSString, NSUserDefaults};
+    use rune_objc::foundation::{NSDictionary, NSNumber, NSUserDefaults};
+    use rune_objc::{NSString, autoreleasepool};
     if !ignores_saved_windows() { return; }
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let key = NSString::from_str(IGNORE_SAVED_WINDOWS);
-        let yes = NSNumber::numberWithBool(true);
-        let yes: &AnyObject = &yes;
-        let values = NSDictionary::<NSString, AnyObject>::from_slices(&[&*key], &[yes]);
+        let yes = NSNumber::new_bool(true);
+        // SAFETY: `key` is a non-null `NSString *` and `yes` is a non-null `NSNumber *`.
+        let values = unsafe { NSDictionary::from_pairs(&[key.as_objc_ptr()], &[yes.as_objc_ptr().cast_const()]) };
         // SAFETY: `registerDefaults:` wants a property-list dictionary: its one key is an
         // `NSString` and its one value an `NSNumber` (a Boolean), both property-list types. A
         // registered default is not written to the user's preferences.
-        unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&values) };
+        unsafe { NSUserDefaults::standard_user_defaults().register_defaults(&values) };
     });
 }
 
@@ -552,9 +551,9 @@ fn window_server_session() -> bool {
 /// Whether the app is the active one. `NSRunningApplication` answers on any thread; the object
 /// is read and released on this thread, in this thread's own pool.
 fn active() -> bool {
-    use objc2::rc::autoreleasepool;
-    use objc2_app_kit::NSRunningApplication;
-    autoreleasepool(|_| NSRunningApplication::currentApplication().isActive())
+    use rune_objc::app_kit::NSRunningApplication;
+    use rune_objc::autoreleasepool;
+    autoreleasepool(|| NSRunningApplication::current_application().is_active())
 }
 
 /// Makes one system symbol image, which loads AppKit's symbol catalogs. `NSImage` may be made
@@ -562,13 +561,24 @@ fn active() -> bool {
 /// macOS 11 and later (`NSImage.h`), and Rune's generic Intel target deploys to older macOS, so
 /// earlier systems skip the warm-up.
 fn symbol_image() {
-    use objc2::rc::autoreleasepool;
-    use objc2_app_kit::NSImage;
-    use objc2_foundation::NSString;
-    if !objc2::available!(macos = 11.0) { return; }
-    autoreleasepool(|_| {
+    use rune_objc::{AnyObject, BOOL, NSString, autoreleasepool, class, from_objc_bool, msg_send, sel};
+    let cls = class!(NSImage);
+    // SAFETY: `NSImage` is a loaded AppKit class; `respondsToSelector:` returns `BOOL`.
+    let supported: BOOL = unsafe {
+        msg_send![cls, respondsToSelector: sel!(imageWithSystemSymbolName:accessibilityDescription:)]
+    };
+    if !from_objc_bool(supported) { return; }
+    autoreleasepool(|| {
         let name = NSString::from_str("info.circle");
-        let _image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None);
+        // SAFETY: Verified above that `NSImage` implements the macOS 11+ symbol selector; returns
+        // an autoreleased `NSImage *` (or nil) drained by the enclosing pool.
+        let _image: *mut AnyObject = unsafe {
+            msg_send![
+                cls,
+                imageWithSystemSymbolName: name.as_objc_ptr(),
+                accessibilityDescription: std::ptr::null::<AnyObject>()
+            ]
+        };
     });
 }
 

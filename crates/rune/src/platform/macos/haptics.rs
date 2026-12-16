@@ -1,8 +1,7 @@
 //! macOS Force Touch trackpad haptic feedback via `NSHapticFeedbackManager`.
 
-use objc2_app_kit::{
+use rune_objc::app_kit::{
     NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
-    NSHapticFeedbackPerformer,
 };
 
 use crate::{Haptic, HapticOutcome, ImpactStrength};
@@ -30,8 +29,7 @@ impl HapticPerformer for DefaultPerformer {
         pattern: NSHapticFeedbackPattern,
         time: NSHapticFeedbackPerformanceTime,
     ) {
-        NSHapticFeedbackManager::defaultPerformer()
-            .performFeedbackPattern_performanceTime(pattern, time);
+        NSHapticFeedbackManager::perform(pattern, time);
     }
 }
 

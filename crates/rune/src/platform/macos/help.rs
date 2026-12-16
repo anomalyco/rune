@@ -5,10 +5,8 @@
 //! doesn't restart a still toolbar button's tooltip. A tooltip's owner is its text: AppKit
 //! shows the owner's `description` when it doesn't answer
 //! `view:stringForToolTip:point:userData:`, and an `NSString` describes itself.
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2_app_kit::NSView;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use rune_objc::app_kit::NSView;
+use rune_objc::{NSPoint, NSRect, NSSize, NSString, Retained, msg_send};
 use rune_core::fx::FxHashMap;
 
 struct Region {
@@ -16,7 +14,7 @@ struct Region {
     text: String,
     tag: isize,
     /// AppKit doesn't retain tooltip owners: each lives here until its rect is removed.
-    _owner: Retained<NSString>,
+    _owner: NSString,
 }
 
 #[derive(Default)]
@@ -164,7 +162,7 @@ impl NativeHelp {
             self.regions = ordered.into_iter().flatten().collect();
             return;
         }
-        let Some(view) = crate::platform::macos::content_view(window) else { return };
+        let Some(view) = super::geometry::rune_content_view(window) else { return };
         let mut ordered: Vec<Option<Region>> = (0..want.len()).map(|_| None).collect();
         for (g, slot) in std::mem::take(&mut self.regions).into_iter().zip(matched) {
             if let Some(k) = slot {
@@ -180,7 +178,7 @@ impl NativeHelp {
             let rect = NSRect::new(NSPoint::new(r[0] as f64, r[1] as f64), NSSize::new((r[2] - r[0]) as f64, (r[3] - r[1]) as f64));
             // SAFETY: an AppKit call on the main thread; `regions` keeps the owner alive until
             // its tag is removed.
-            let tag: isize = unsafe { msg_send![&view, addToolTipRect: rect, owner: &*owner, userData: std::ptr::null_mut::<std::ffi::c_void>()] };
+            let tag: isize = unsafe { msg_send![&view, addToolTipRect: rect, owner: owner.as_objc_ptr(), userData: std::ptr::null_mut::<std::ffi::c_void>()] };
             ordered[k] = Some(Region { rect: *r, text: (*text).to_owned(), tag, _owner: owner });
         }
         self.regions = ordered.into_iter().flatten().collect();

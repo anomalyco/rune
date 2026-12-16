@@ -84,7 +84,7 @@ fn is_lookup_chord_matches_only_plain_ctrl_cmd_d() {
 
 #[test]
 fn build_attributed_word_preserves_multibyte_text() {
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let attr = build_attributed_word("café", 16.0);
         assert_eq!(attr.string().to_string(), "café");
     });

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use objc2_app_kit::{NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime};
+use rune_objc::app_kit::{NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime};
 
 use super::*;
 use crate::{Env, Runtime, el};
