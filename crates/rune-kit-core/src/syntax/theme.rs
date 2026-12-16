@@ -75,9 +75,11 @@ impl SyntaxTheme {
         self
     }
 
-    /// Draws one kind of token at font weight `weight` (100 to 900).
+    /// Draws one kind of token at font weight `weight` (100 to 900), ignoring non-finite values.
     pub fn with_weight(mut self, kind: Syntax, weight: f32) -> SyntaxTheme {
-        self.weights[kind as usize] = weight.clamp(1.0, 1000.0) as u16;
+        if weight.is_finite() {
+            self.weights[kind as usize] = weight.clamp(1.0, 1000.0) as u16;
+        }
         self
     }
 

@@ -196,7 +196,16 @@ impl StreamSpanBuf {
 
     fn truncate(&mut self, len: usize) {
         match self {
-            Self::Full(s) => s.truncate(len),
+            Self::Full(s) => {
+                let tail_weighted = len > 0
+                    && len < s.len()
+                    && !s.is_paint_only()
+                    && s.as_slice()[len..].iter().any(|sp| sp.weight.is_some());
+                s.truncate(len);
+                if tail_weighted {
+                    s.recertify();
+                }
+            }
             Self::Color { spans, rc } if len < spans.len() => { spans.truncate(len); *rc = None; }
             Self::Color { .. } => {}
         }
@@ -259,6 +268,10 @@ pub(super) struct CachedStream {
     /// Consecutive [`lexers::Lexers::trim_unused`] ticks elapsed without this stream being accessed or
     /// extended; reset to `0` on access, reset, or extension.
     idle_trims: u8,
+    #[cfg(test)]
+    pub(super) fault_on_next_update: bool,
+    #[cfg(test)]
+    faulted_for_test: bool,
 }
 
 impl CachedStream {
@@ -284,6 +297,10 @@ impl CachedStream {
             themed: None,
             commit: rune::commit_generation(),
             idle_trims: 0,
+            #[cfg(test)]
+            fault_on_next_update: false,
+            #[cfg(test)]
+            faulted_for_test: false,
         };
         cs.flush_and_collect(code);
         cs
@@ -304,7 +321,7 @@ impl CachedStream {
     }
 
     pub(super) fn continues(&mut self, code: &str) -> bool {
-        if self.settled_bytes == 0 || code.len() < self.settled_bytes || self.session.is_faulted() {
+        if self.settled_bytes == 0 || code.len() < self.settled_bytes || self.is_faulted() {
             return false;
         }
         let prefix = &code.as_bytes()[..self.settled_bytes];
@@ -417,12 +434,20 @@ impl CachedStream {
 
     #[inline]
     pub(super) fn is_faulted(&self) -> bool {
+        #[cfg(test)]
+        if self.faulted_for_test {
+            return true;
+        }
         self.session.is_faulted()
     }
 
     fn flush_and_collect(&mut self, code: &str) {
         let _ = self.session.flush();
-        if self.session.is_faulted() {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fault_on_next_update) {
+            self.faulted_for_test = true;
+        }
+        if self.is_faulted() {
             self.clear_settled();
             return;
         }
