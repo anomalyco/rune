@@ -75,15 +75,7 @@ pub(crate) fn begin(
     {
         let picture = picture(&start.item, snapshot);
         rune_transfer::drag_out::macos::begin_in(
-            || {
-                // TODO(rune-objc): drop bridge once platform/macos switches
-                let view = crate::platform::macos::content_view(window)?;
-                let raw =
-                    objc2::rc::Retained::into_raw(view).cast::<rune_objc::app_kit::NSView>();
-                // SAFETY: `view` transfers its owned `+1` retain count directly via `into_raw`
-                // into `rune_objc::Retained::from_retained` with no extra retain or release.
-                unsafe { rune_objc::Retained::from_retained(raw) }
-            },
+            || crate::platform::macos::content_view(window),
             start,
             picture,
             done,

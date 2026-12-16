@@ -67,23 +67,15 @@ impl DispatchState {
         state
     }
 
-    // TODO(rune-objc): take `Option<Retained<NSView>>` once `native_view/macos/mod.rs` migrates.
     pub(super) fn set_views(
         &self,
-        content_view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
-        host_view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
-        under_host_view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
+        content_view: Option<Retained<NSView>>,
+        host_view: Option<Retained<NSView>>,
+        under_host_view: Option<Retained<NSView>>,
     ) {
-        let adopt = |v: Option<objc2::rc::Retained<objc2_app_kit::NSView>>| {
-            v.and_then(|r| {
-                let raw = objc2::rc::Retained::into_raw(r).cast::<NSView>();
-                // SAFETY: transfers the `+1` retain count of a live `NSView` from `objc2`.
-                unsafe { Retained::from_retained(raw) }
-            })
-        };
-        *self.content_view.borrow_mut() = adopt(content_view);
-        *self.host_view.borrow_mut() = adopt(host_view);
-        *self.under_host_view.borrow_mut() = adopt(under_host_view);
+        *self.content_view.borrow_mut() = content_view;
+        *self.host_view.borrow_mut() = host_view;
+        *self.under_host_view.borrow_mut() = under_host_view;
     }
 
     pub(super) fn set_slots(&self, slots: Vec<(NativeViewId, RcWeak<NativeViewInner>)>) {
@@ -342,13 +334,7 @@ pub(super) struct FirstResponderWatch {
 
 impl FirstResponderWatch {
     /// Registers a KVO observer on `window` for `"firstResponder"`.
-    // TODO(rune-objc): take `&NSWindow` once `native_view/macos/mod.rs` migrates.
-    pub(super) fn attach(
-        window: &objc2::rc::Retained<objc2_app_kit::NSWindow>,
-        dispatch: &Rc<DispatchState>,
-    ) -> Option<Self> {
-        // SAFETY: both `NSWindow` types are align-1 ZST wrappers around `NSWindow`.
-        let window = unsafe { &*objc2::rc::Retained::as_ptr(window).cast::<NSWindow>() };
+    pub(super) fn attach(window: &NSWindow, dispatch: &Rc<DispatchState>) -> Option<Self> {
         let observer = kvo_observer_object()?;
         let key_path = NSString::from_str("firstResponder");
         let target = ObjcWeak::new(window);
@@ -376,9 +362,8 @@ impl FirstResponderWatch {
         })
     }
 
-    // TODO(rune-objc): take `*const NSWindow` once `native_view/macos/mod.rs` migrates.
     #[inline]
-    pub(super) fn watches_ptr(&self, window: *const objc2_app_kit::NSWindow) -> bool {
+    pub(super) fn watches_ptr(&self, window: *const NSWindow) -> bool {
         self.window_ptr == window as usize
     }
 

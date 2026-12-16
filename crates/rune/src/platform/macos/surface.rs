@@ -20,22 +20,6 @@ use rune_objc::{
     lookup_class, msg_send, objc_bool, register_once, sel,
 };
 
-/// Bridges `rune_gpu::with_layer` (`&rune_objc::AnyObject`) to `&objc2::runtime::AnyObject`
-/// while `platform/macos.rs` still re-exports it.
-// TODO(rune-objc): remove once `platform/macos.rs` drops its `with_objc_layer` re-export.
-#[allow(dead_code)]
-pub(crate) fn with_objc_layer<R>(
-    surface: &rune_gpu::Surface<'_>,
-    f: impl FnOnce(&objc2::runtime::AnyObject) -> R,
-) -> Option<R> {
-    crate::gpu::with_layer(surface, |layer| {
-        // SAFETY: `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are both align-1
-        // zero-sized opaque wrappers around `struct objc_object`; the borrow stays within `f`.
-        let objc = unsafe { &*ptr::from_ref(layer).cast::<objc2::runtime::AnyObject>() };
-        f(objc)
-    })
-}
-
 /// Presents the surface's drawables inside the current Core Animation transaction, so a
 /// window frame change and the frame drawn for it reach the screen together. Costs a
 /// wait for the GPU to schedule each frame, so it is on only while a frame moves.
@@ -104,21 +88,13 @@ fn anchor_gravity(anchor: crate::ResizeAnchor, contents_flipped: bool) -> *const
 
 /// Small seam over `NSWindow` so unit tests verify `NSWindow.colorSpace` wiring without
 /// opening a native window.
-// TODO(rune-objc): take `Option<&NSColorSpace>` once `surface_tests.rs`, `platform/macos.rs`,
-// and `popup/panel.rs` drop their `objc2_app_kit` bridges.
 pub(super) trait ColorSpaceTarget {
-    fn set_color_space(&self, color_space: Option<&objc2_app_kit::NSColorSpace>);
+    fn set_color_space(&self, color_space: Option<&NSColorSpace>);
 }
 
-impl ColorSpaceTarget for objc2_app_kit::NSWindow {
-    fn set_color_space(&self, color_space: Option<&objc2_app_kit::NSColorSpace>) {
-        // SAFETY: `objc2_app_kit::NSWindow` and `rune_objc::app_kit::NSWindow` are align-1 opaque ZSTs.
-        let win = unsafe { &*ptr::from_ref(self).cast::<NSWindow>() };
-        let cs = color_space.map(|c| {
-            // SAFETY: `objc2_app_kit::NSColorSpace` and `rune_objc::app_kit::NSColorSpace` are align-1 opaque ZSTs.
-            unsafe { &*ptr::from_ref(c).cast::<NSColorSpace>() }
-        });
-        win.set_color_space(cs);
+impl ColorSpaceTarget for NSWindow {
+    fn set_color_space(&self, color_space: Option<&NSColorSpace>) {
+        NSWindow::set_color_space(self, color_space);
     }
 }
 
@@ -135,20 +111,15 @@ pub(super) fn apply_window_color_space_to(
             crate::MacColorSpace::Unmanaged => None,
         }
     };
-    let objc_space = space.as_deref().map(|cs| {
-        // SAFETY: both `NSColorSpace` wrappers are align-1 opaque ZSTs; `space` stays alive.
-        unsafe { &*ptr::from_ref(cs).cast::<objc2_app_kit::NSColorSpace>() }
-    });
-    target.set_color_space(objc_space);
+    target.set_color_space(space.as_deref());
 }
 
 /// Applies `color_space` (or `extendedSRGBColorSpace` when `wide_color` is set) to an
 /// `NSWindow` or adopted `NSPanel`: `Srgb` sets `NSColorSpace.sRGBColorSpace` (which
 /// colour-manages an untagged `CAMetalLayer`, covering wgpu-backed windows and overlay panels),
 /// `Unmanaged` clears it to `nil`, and `wide_color` uses `NSColorSpace.extendedSRGBColorSpace`.
-// TODO(rune-objc): take `&NSWindow` once `platform/macos.rs` and `popup/panel.rs` migrate.
 pub(crate) fn apply_window_color_space(
-    window: &objc2_app_kit::NSWindow,
+    window: &NSWindow,
     color_space: crate::MacColorSpace,
     wide_color: bool,
 ) {
@@ -223,9 +194,12 @@ pub(crate) fn has_metal_device() -> bool {
     !copy_all_devices().is_empty() || create_system_default_device().is_some()
 }
 
+/// Updates `CALayer.contentsGravity` on `layer` to match `anchor`, accounting for flipped
+/// ancestor geometry (such as winit's `isFlipped` content view).
+///
 /// # Safety
 /// `layer` must be a live `CALayer` accessed on the AppKit main thread.
-unsafe fn set_layer_contents_gravity_rune(layer: &AnyObject, anchor: crate::ResizeAnchor) {
+pub(crate) unsafe fn set_layer_contents_gravity(layer: &AnyObject, anchor: crate::ResizeAnchor) {
     // SAFETY: caller guarantees `layer` is a live `CALayer` on the main thread.
     unsafe {
         let flipped: BOOL = msg_send![layer, contentsAreFlipped];
@@ -236,25 +210,12 @@ unsafe fn set_layer_contents_gravity_rune(layer: &AnyObject, anchor: crate::Resi
     }
 }
 
-/// Updates `CALayer.contentsGravity` on `layer` to match `anchor`, accounting for flipped
-/// ancestor geometry (such as winit's `isFlipped` content view).
+/// Disables Core Animation's implicit 0.25 s animations for scale, geometry, gravity, and
+/// `contents` swaps on `layer`.
 ///
 /// # Safety
 /// `layer` must be a live `CALayer` accessed on the AppKit main thread.
-// TODO(rune-objc): take `&AnyObject` directly once `platform/cpu_frames/macos.rs` drops `as_objc2_object`.
-pub(crate) unsafe fn set_layer_contents_gravity(
-    layer: &objc2::runtime::AnyObject,
-    anchor: crate::ResizeAnchor,
-) {
-    // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
-    let layer = unsafe { &*ptr::from_ref(layer).cast::<AnyObject>() };
-    // SAFETY: forwarded from caller.
-    unsafe { set_layer_contents_gravity_rune(layer, anchor) };
-}
-
-/// # Safety
-/// `layer` must be a live `CALayer` accessed on the AppKit main thread.
-unsafe fn disable_layer_actions_rune(layer: &AnyObject) {
+pub(crate) unsafe fn disable_layer_actions(layer: &AnyObject) {
     let Some(null_cls) = lookup_class(c"NSNull") else { return };
     // SAFETY: caller guarantees `layer` is a live `CALayer` on the main thread; `+[NSNull null]`
     // returns the process-lifetime `NSNull` singleton.
@@ -272,24 +233,11 @@ unsafe fn disable_layer_actions_rune(layer: &AnyObject) {
     }
 }
 
-/// Disables Core Animation's implicit 0.25 s animations for scale, geometry, gravity, and
-/// `contents` swaps on `layer`.
-///
-/// # Safety
-/// `layer` must be a live `CALayer` accessed on the AppKit main thread.
-// TODO(rune-objc): take `&AnyObject` directly once `platform/cpu_frames/macos.rs` drops `as_objc2_object`.
-pub(crate) unsafe fn disable_layer_actions(layer: &objc2::runtime::AnyObject) {
-    // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
-    let layer = unsafe { &*ptr::from_ref(layer).cast::<AnyObject>() };
-    // SAFETY: forwarded from caller.
-    unsafe { disable_layer_actions_rune(layer) };
-}
-
 /// Updates `CAMetalLayer.contentsGravity` on a live surface to match `anchor`.
 pub(crate) fn set_contents_gravity(surface: &rune_gpu::Surface, anchor: crate::ResizeAnchor) {
     crate::gpu::with_layer(surface, |layer| {
         // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-        unsafe { set_layer_contents_gravity_rune(layer, anchor); }
+        unsafe { set_layer_contents_gravity(layer, anchor); }
     });
 }
 
@@ -304,8 +252,8 @@ pub(crate) fn pin_contents(
     crate::gpu::with_layer(surface, |layer| {
         // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
         unsafe {
-            set_layer_contents_gravity_rune(layer, anchor);
-            disable_layer_actions_rune(layer);
+            set_layer_contents_gravity(layer, anchor);
+            disable_layer_actions(layer);
             let (): () = msg_send![layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
             if let Some(space) = wide_color_space {
                 set_wide_color_layer(layer, space);
@@ -362,7 +310,7 @@ pub(crate) fn sync_contents_scale(surface: &rune_gpu::Surface, scale: f32) {
 /// state from the window server's notifications, so reading it costs one message send. wgpu
 /// declines a drawable on the same check.
 pub(crate) fn window_occluded(window: &winit::window::Window) -> bool {
-    super::geometry::rune_ns_window(window).is_some_and(|window| occlusion_hidden_rune(&window))
+    super::geometry::rune_ns_window(window).is_some_and(|window| occlusion_hidden(&window))
 }
 
 /// Whether wgpu will decline this surface a drawable as occluded. It reads the window hosting
@@ -372,14 +320,18 @@ pub(crate) fn window_occluded(window: &winit::window::Window) -> bool {
 pub(crate) fn surface_occluded(surface: &rune_gpu::Surface<'_>) -> bool {
     crate::gpu::with_layer(surface, |layer| {
         // SAFETY: only reads the layer wgpu presents into, a CALayer, under wgpu's own lock.
-        unsafe { layer_occluded_rune(layer) }
+        unsafe { layer_occluded(layer) }
     })
     .unwrap_or(false)
 }
 
+/// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`, except that a
+/// delegate without a `window` (not a view) is passed over rather than sent one, and a window
+/// without an `occlusionState` reads as on screen.
+///
 /// # Safety
 /// `layer` is a CALayer.
-unsafe fn layer_occluded_rune(layer: &AnyObject) -> bool {
+pub(crate) unsafe fn layer_occluded(layer: &AnyObject) -> bool {
     let mut current: *const AnyObject = ptr::from_ref(layer);
     // SAFETY: CALayer and NSView property reads, each sent only to an object that responds to it;
     // each pointer is live while its layer is.
@@ -397,21 +349,6 @@ unsafe fn layer_occluded_rune(layer: &AnyObject) -> bool {
         }
     }
     false
-}
-
-/// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`, except that a
-/// delegate without a `window` (not a view) is passed over rather than sent one, and a window
-/// without an `occlusionState` reads as on screen.
-///
-/// # Safety
-/// `layer` is a CALayer.
-// TODO(rune-objc): take `&AnyObject` directly once `surface_tests.rs` and `occluded_surface_tests.rs` drop casts.
-#[cfg(test)]
-pub(crate) unsafe fn layer_occluded(layer: &objc2::runtime::AnyObject) -> bool {
-    // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
-    let layer = unsafe { &*ptr::from_ref(layer).cast::<AnyObject>() };
-    // SAFETY: forwarded from caller.
-    unsafe { layer_occluded_rune(layer) }
 }
 
 /// Whether `object` answers `selector`, so sending it can't raise an unrecognized-selector
@@ -513,17 +450,10 @@ impl Drop for PresumeShown {
     }
 }
 
-fn occlusion_hidden_rune(window: &NSWindow) -> bool {
+pub(super) fn occlusion_hidden(window: &NSWindow) -> bool {
     // SAFETY: a property read on the main thread.
     let state: usize = unsafe { msg_send![window, occlusionState] };
     state & OCCLUSION_VISIBLE == 0
-}
-
-// TODO(rune-objc): take `&NSWindow` directly once `platform/macos.rs` migrates.
-pub(super) fn occlusion_hidden(window: &objc2_app_kit::NSWindow) -> bool {
-    // SAFETY: both `NSWindow` wrappers are align-1 opaque ZSTs.
-    let window = unsafe { &*ptr::from_ref(window).cast::<NSWindow>() };
-    occlusion_hidden_rune(window)
 }
 
 #[cfg(test)]

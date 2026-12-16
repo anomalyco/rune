@@ -17,29 +17,7 @@ use rune_objc::{
 };
 use winit::platform::macos::WindowExtMacOS;
 use winit::window::Window;
-use crate::platform::macos::is_panel;
-
-// TODO(rune-objc): import directly from `crate::platform::macos` once it migrates off `objc2`.
-fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
-    let raw = objc2::rc::Retained::into_raw(crate::platform::macos::ns_window(window)?);
-    // SAFETY: `into_raw` transfers one owned `+1` retain count on a live `NSWindow` to `Retained`.
-    unsafe { Retained::from_retained(raw.cast()) }
-}
-
-// TODO(rune-objc): import directly from `crate::platform::macos` once it migrates off `objc2`.
-fn content_view(window: &Window) -> Option<Retained<NSView>> {
-    let raw = objc2::rc::Retained::into_raw(crate::platform::macos::content_view(window)?);
-    // SAFETY: `into_raw` transfers one owned `+1` retain count on a live `NSView` to `Retained`.
-    unsafe { Retained::from_retained(raw.cast()) }
-}
-
-// TODO(rune-objc): import directly from `crate::platform::macos` once it migrates off `objc2`.
-fn is_panel_object(window: &AnyObject) -> bool {
-    // SAFETY: `window` is a live ObjC instance borrowed (`+0`) for the call; both `AnyObject`
-    // wrappers are align-1 opaque `#[repr(C)]` types.
-    let raw = unsafe { &*std::ptr::from_ref(window).cast::<objc2::runtime::AnyObject>() };
-    crate::platform::macos::is_panel_object(raw)
-}
+use crate::platform::macos::{content_view, is_panel, is_panel_object, ns_window};
 
 fn window_content_layout_rect(win: &NSWindow) -> NSRect {
     // SAFETY: `win` is a live `NSWindow` on the main thread; `contentLayoutRect` returns `NSRect`.

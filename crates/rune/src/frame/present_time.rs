@@ -681,31 +681,15 @@ pub(crate) mod metal {
             // SAFETY: `isKindOfClass:` takes any registered class pointer and returns `BOOL`.
             let is_metal: BOOL = unsafe { msg_send![&*layer, isKindOfClass: ptr::from_ref(metal)] };
             if !from_objc_bool(is_metal) { return None; }
-            Self::hook_instance_rune(layer, log)
+            Self::hook_instance(layer, log)
         }
 
-        // TODO(rune-objc): take `Retained<AnyObject>` directly once `present_time_tests.rs`
-        // drops its `to_objc2` bridge.
-        #[cfg(test)]
-        pub(super) fn hook_instance(
-            layer: objc2::rc::Retained<objc2::runtime::AnyObject>,
-            log: Arc<Log>,
-        ) -> Option<Self> {
-            let raw = objc2::rc::Retained::into_raw(layer).cast::<AnyObject>();
-            // SAFETY: transfers the `+1` retain count of a non-null Objective-C object from `objc2`.
-            let layer = unsafe { Retained::from_retained(raw) }?;
-            Self::hook_instance_rune(layer, log)
-        }
-
-        fn hook_instance_rune(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
-            // TODO(rune-objc): remove cast once `platform/macos.rs` migrates `kvo_observed` and `has_subclass`.
-            // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
-            let objc_layer = unsafe { &*layer.as_ptr().cast::<objc2::runtime::AnyObject>() };
-            // SAFETY: `objc_layer` is a live ObjC object; never place a subclass above KVO's.
-            let observed = unsafe { crate::platform::macos::kvo_observed(objc_layer) };
+        pub(super) fn hook_instance(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
+            // SAFETY: `layer` is a live ObjC object; never place a subclass above KVO's.
+            let observed = unsafe { crate::platform::macos::kvo_observed(&layer) };
             if observed { return None; }
             let current = object_class(&layer)?;
-            let (base, class) = if crate::platform::macos::has_subclass(objc_layer, HOOKED_PREFIX.as_bytes()) {
+            let (base, class) = if crate::platform::macos::has_subclass(&layer, HOOKED_PREFIX.as_bytes()) {
                 (original_class(current), current)
             } else {
                 (current, hooked_class(current)?)

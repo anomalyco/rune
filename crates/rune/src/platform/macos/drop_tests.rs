@@ -4,21 +4,9 @@ use super::*;
 use crate::platform::macos::test_pasteboard::{self, Board};
 use rune_objc::foundation::NSData;
 
-// TODO(rune-objc): Remove wrapper once `test_pasteboard::Board` in `platform/macos.rs` uses `rune_objc`.
-struct RuneBoard(Board);
-
-impl std::ops::Deref for RuneBoard {
-    type Target = NSPasteboard;
-
-    fn deref(&self) -> &NSPasteboard {
-        // SAFETY: Both `NSPasteboard` types are align-1 opaque wrappers around `NSPasteboard *`.
-        unsafe { &*std::ptr::from_ref(&*self.0).cast::<NSPasteboard>() }
-    }
-}
-
 /// A private pasteboard holding `items`, or None without a pasteboard.
-fn board(items: &[&[(&str, &[u8])]]) -> Option<RuneBoard> {
-    let pb = RuneBoard(test_pasteboard::unique()?);
+fn board(items: &[&[(&str, &[u8])]]) -> Option<Board> {
+    let pb = test_pasteboard::unique()?;
     pb.clear_contents();
     let items: Vec<Retained<NSPasteboardItem>> = items.iter().map(|types| {
         let item = NSPasteboardItem::new();

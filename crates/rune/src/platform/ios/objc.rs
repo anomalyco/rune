@@ -174,19 +174,6 @@ pub(in crate::platform::ios) fn opt_obj_ptr<T>(obj: Option<&T>) -> *const T {
     obj.map_or(ptr::null(), ptr::from_ref)
 }
 
-/// Reborrows a `rune_objc::AnyObject` reference across a temporary crate-internal FFI boundary
-/// that still expects another `#[repr(C)]` align-1 opaque Objective-C object wrapper (e.g.
-/// `objc2::runtime::AnyObject`).
-///
-/// # Safety
-/// `U` must be a `#[repr(C)]` align-1 zero-sized opaque wrapper for `struct objc_object` whose
-/// borrowing invariants match `AnyObject`.
-#[inline]
-pub(in crate::platform::ios) unsafe fn bridge_obj_ref<U>(obj: &AnyObject) -> &U {
-    // SAFETY: caller guarantees `U` is ABI-identical to `AnyObject`.
-    unsafe { &*ptr::from_ref(obj).cast::<U>() }
-}
-
 /// Declares the boxed-state [`IVARS_SLOT`] ivar on `builder`.
 #[inline]
 pub(in crate::platform::ios) fn add_boxed_ivars_slot(builder: &mut ClassBuilder) {

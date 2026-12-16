@@ -147,14 +147,28 @@ fn decode_reports_missing_png_feature() {
 
 #[cfg(all(target_os = "macos", feature = "png"))]
 #[test]
+#[allow(unsafe_code)]
 fn a_macos_image_cursor_is_sized_in_points() {
+    use rune_objc::app_kit::{NSImage, NSImageRep};
+    use rune_objc::foundation::NSArray;
+    use rune_objc::{NSPoint, Retained, msg_send};
+
     let d = decode(CursorImage::png(png(64, 40), [2.0, 30.0]), SOURCE_SCALE).unwrap();
     let cursor = crate::platform::macos::cursor::ns_cursor(&d).unwrap();
-    let image = cursor.image();
+    // SAFETY: `cursor` is a live `NSCursor`; `image` and `hotSpot` are standard getters.
+    let (image_raw, hot): (*mut NSImage, NSPoint) =
+        unsafe { (msg_send![&*cursor, image], msg_send![&*cursor, hotSpot]) };
+    // SAFETY: retains the `+0` `NSImage *` returned by `-[NSCursor image]`.
+    let image = unsafe { Retained::retain_raw(image_raw) }.expect("NSCursor image");
     let size = image.size();
-    let hot = cursor.hotSpot();
-    let rep = image.representations().firstObject().unwrap();
-    let pixels = (rep.pixelsWide(), rep.pixelsHigh());
+    // SAFETY: `image` is a live `NSImage`; `representations` returns a `+0` `NSArray *`.
+    let reps_raw: *mut NSArray = unsafe { msg_send![&*image, representations] };
+    // SAFETY: retains the `+0` `NSArray *` returned by `-[NSImage representations]`.
+    let reps = unsafe { Retained::retain_raw(reps_raw) }.expect("NSImage representations");
+    let rep_obj = reps.object_at_index(0).unwrap();
+    // SAFETY: `-[NSImage representations]` holds `NSImageRep` instances.
+    let rep = unsafe { rep_obj.cast::<NSImageRep>() };
+    let pixels = (rep.pixels_wide(), rep.pixels_high());
     println!("NSCursor image {}×{} pt, bitmap {}×{} px, hot spot ({}, {}) pt", size.width, size.height, pixels.0, pixels.1, hot.x, hot.y);
     assert_eq!((size.width, size.height), (32.0, 20.0), "points, not pixels");
     assert_eq!(pixels, (64, 40), "the 2x pixels stay");
@@ -188,7 +202,7 @@ fn macos_resize_cursors_resolve_distinct_nscursors_on_main(_mtm: crate::testing:
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert!(!a.is_equal(Some(b.as_any_object())), "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }
@@ -244,7 +258,7 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert!(!a.is_equal(Some(b.as_any_object())), "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }

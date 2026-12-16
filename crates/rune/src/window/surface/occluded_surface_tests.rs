@@ -83,13 +83,8 @@ fn an_occluded_surface_never_asks_wgpu_and_draws_once_visible() {
     surface.configure(&gpu.device, &config);
 
     OCCLUSION.store(0, Ordering::Relaxed);
-    // TODO(rune-objc): pass `layer.as_any_object()` directly once `platform::macos::layer_occluded`
-    // migrates off `objc2`.
-    // SAFETY: `layer` is a live `CAMetalLayer` whose delegate is the live `FakeView` above;
-    // both `AnyObject` wrappers are align-1 opaque types borrowed (`+0`) for the call.
-    assert!(unsafe {
-        crate::platform::macos::layer_occluded(&*layer.as_objc_ptr().cast::<objc2::runtime::AnyObject>())
-    });
+    // SAFETY: `layer` is a live `CAMetalLayer` whose delegate is the live `FakeView` above.
+    assert!(unsafe { crate::platform::macos::layer_occluded(layer.as_any_object()) });
     let mut meter = SurfaceMeter::new("occluded", Arc::default());
     let start = crate::time::now();
     let (mut at, mut backoff, mut checks) = (start, Backoff::default(), 0u64);

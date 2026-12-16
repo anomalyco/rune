@@ -211,15 +211,6 @@ mod core_animation {
 
     use super::{FrameUpload, LayerSink, MacFrames, sanitize_scale};
 
-    // TODO(rune-objc): remove once `platform::macos::{disable_layer_actions,
-    // set_layer_contents_gravity}` accept `&rune_objc::AnyObject`.
-    #[inline]
-    fn as_objc2_object(obj: &AnyObject) -> &objc2::runtime::AnyObject {
-        // SAFETY: both `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are align-1
-        // zero-sized opaque `#[repr(C)]` wrappers around a live Objective-C `objc_object`.
-        unsafe { &*std::ptr::from_ref(obj).cast::<objc2::runtime::AnyObject>() }
-    }
-
     /// Runs `f` inside a `CATransaction` with implicit animations disabled so frame swaps, scale
     /// changes, and resizes land immediately without Core Animation's 0.25 s cross-fade.
     unsafe fn with_disabled_actions(f: impl FnOnce()) {
@@ -269,17 +260,14 @@ mod core_animation {
             // SAFETY: `root_layer` and `layer` are live `CALayer` instances on the main thread.
             unsafe {
                 with_disabled_actions(|| {
-                    crate::platform::macos::disable_layer_actions(as_objc2_object(&layer));
+                    crate::platform::macos::disable_layer_actions(&layer);
                     let (): () = msg_send![&*layer, setOpaque: objc_bool(!alpha)];
                     let (): () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: NO];
                     let (): () = msg_send![&*layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
                     let bounds: CGRect = msg_send![&*root_layer, bounds];
                     let (): () = msg_send![&*layer, setFrame: bounds];
                     let (): () = msg_send![&*root_layer, addSublayer: &*layer];
-                    crate::platform::macos::set_layer_contents_gravity(
-                        as_objc2_object(&layer),
-                        anchor,
-                    );
+                    crate::platform::macos::set_layer_contents_gravity(&layer, anchor);
                     let (): () = msg_send![&*layer, setContentsScale: scale];
                 });
             }
@@ -294,16 +282,11 @@ mod core_animation {
             anchor: crate::ResizeAnchor,
         ) -> Option<Self> {
             let view = crate::platform::macos::content_view(window)?;
-            view.setWantsLayer(true);
-            // TODO(rune-objc): use `rune_objc::app_kit::NSView` directly once
-            // `platform::macos::content_view` migrates off `objc2`.
-            let view_ptr = objc2::rc::Retained::as_ptr(&view).cast::<AnyObject>();
-            // SAFETY: `view_ptr` is a live layer-backed `NSView` on the main thread; `layer`
-            // returns a borrowed/autoreleased `+0` `CALayer *` retained before returning.
-            let root_layer = unsafe {
-                let raw: *mut AnyObject = msg_send![view_ptr, layer];
-                Retained::retain_raw(raw)
-            };
+            view.set_wants_layer(true);
+            let root_layer = view.layer().map(|layer| {
+                // SAFETY: `CALayer` is an Objective-C object; `cast` preserves the `+1` retain count.
+                unsafe { layer.cast::<AnyObject>() }
+            });
             Self::from_root_layer(root_layer?, alpha, scale, color_space, anchor)
         }
 
@@ -327,10 +310,7 @@ mod core_animation {
             // SAFETY: `self.layer` is a live `CALayer` on the main thread.
             unsafe {
                 with_disabled_actions(|| {
-                    crate::platform::macos::set_layer_contents_gravity(
-                        as_objc2_object(&self.layer),
-                        anchor,
-                    );
+                    crate::platform::macos::set_layer_contents_gravity(&self.layer, anchor);
                 });
             }
         }

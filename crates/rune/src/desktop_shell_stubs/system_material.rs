@@ -105,19 +105,7 @@ impl Materials {
             && let (Some(win), Some(metal)) =
                 (crate::platform::macos::ns_window(window), self.metal.as_ref())
         {
-            // TODO(rune-objc): pass `rune_objc` references directly once `platform/macos.rs`
-            // and `system_material/macos/live.rs` drop their `objc2` bridges.
-            let raw = metal.clone().into_raw().cast::<objc2::runtime::AnyObject>();
-            // SAFETY: transfers one owned `+1` retain count on `metal` to `objc2::rc::Retained`.
-            let objc_metal = unsafe { objc2::rc::Retained::from_raw(raw) };
-            if let Some(objc_metal) = objc_metal {
-                self.live_end =
-                    live::watch_live_end(&win, &objc_metal, self.flag.clone()).and_then(|token| {
-                        let raw = objc2::rc::Retained::into_raw(token).cast::<AnyObject>();
-                        // SAFETY: transfers the `+1` retain count of the observer token from `objc2`.
-                        unsafe { Retained::from_retained(raw) }
-                    });
-            }
+            self.live_end = live::watch_live_end(win.as_any_object(), metal, self.flag.clone());
         }
         if let Some(on) = self.update_flag(|f| f.live(on)) {
             crate::platform::macos::present_with_transaction(surface, on);
@@ -143,14 +131,13 @@ impl Materials {
         }
     }
 
-    // TODO(rune-objc): take `&Retained<AnyObject>` once `platform::cpu_frames` migrates.
     #[inline]
     pub(crate) fn update_cpu(
         &mut self,
         _transparent: bool,
         _found: bool,
         _window: &winit::window::Window,
-        _layer: &objc2::rc::Retained<objc2::runtime::AnyObject>,
+        _layer: &Retained<AnyObject>,
     ) -> bool {
         self.metal = None;
         false
@@ -195,12 +182,7 @@ impl Materials {
 impl Drop for Materials {
     fn drop(&mut self) {
         if let Some(token) = self.live_end.as_deref() {
-            // TODO(rune-objc): pass `token` directly once `system_material/macos/live.rs`
-            // drops its `#[cfg(not(feature = "desktop-shell"))]` `objc2` bridge.
-            // SAFETY: `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are both align-1
-            // zero-sized opaque wrappers around `struct objc_object`.
-            let objc_token = unsafe { &*ptr::from_ref(token).cast::<objc2::runtime::AnyObject>() };
-            live::unwatch_live_end(objc_token);
+            live::unwatch_live_end(token);
         }
     }
 }

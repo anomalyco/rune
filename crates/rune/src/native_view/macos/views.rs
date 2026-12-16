@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::ffi::CStr;
+use std::ffi::{CStr, c_void};
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
 use rune_objc::app_kit::{NSAutoresizingMaskOptions, NSView};
-use rune_objc::foundation::NSArray;
+use rune_objc::foundation::{NSArray, NSThread};
 use rune_objc::{
     AnyObject, BOOL, CGPoint, CGRect, CGSize, Class, Imp, NO, Retained, Sel, Weak as ObjcWeak, YES,
     class, from_objc_bool, ivar_ptr_mut, lookup_class, msg_send, msg_send_super, objc_bool,
@@ -26,18 +26,11 @@ use super::focus::{
 };
 use super::watch::FirstResponderWatch;
 
-pub(super) use self::objc_bridge::{ClipView, HostView, alloc_clip};
-
 /// Objective-C class name for Rune's zero-size key-view exit sentinel views.
 pub(super) const TAB_STOP_CLASS_NAME: &CStr = c"RuneNativeViewTabStop";
 
-/// `NSViewWidthSizable | NSViewHeightSizable` for `native_view::macos::mod`.
-// TODO(rune-objc): switch to `rune_objc::app_kit::NSAutoresizingMaskOptions` once `mod.rs` migrates.
-pub(super) const AUTORESIZE_WIDTH_HEIGHT: objc2_app_kit::NSAutoresizingMaskOptions =
-    objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
-        .union(objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable);
-
-const RUNE_AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOptions(
+/// `NSViewWidthSizable | NSViewHeightSizable` for `native_view::macos`.
+pub(super) const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOptions(
     NSAutoresizingMaskOptions::ViewWidthSizable.0 | NSAutoresizingMaskOptions::ViewHeightSizable.0,
 );
 
@@ -47,6 +40,17 @@ const IVAR_NAME: &CStr = c"_rune_ivars";
 const BOOL_GETTER_TYPES: &CStr = c"B@:";
 #[cfg(not(target_arch = "aarch64"))]
 const BOOL_GETTER_TYPES: &CStr = c"c@:";
+
+#[cfg(target_arch = "aarch64")]
+const BOOL_OBJ_TYPES: &CStr = c"B@:@";
+#[cfg(not(target_arch = "aarch64"))]
+const BOOL_OBJ_TYPES: &CStr = c"c@:@";
+
+#[link(name = "System", kind = "dylib")]
+unsafe extern "C" {
+    static _dispatch_main_q: u8;
+    fn dispatch_async_f(queue: *const u8, context: *mut c_void, work: extern "C" fn(*mut c_void));
+}
 
 #[inline]
 pub(super) fn cg_rect(r: [f64; 4]) -> CGRect {
@@ -188,166 +192,298 @@ fn clip_accessibility_hit_test(view: &NSView, ivars: &ClipIvars, point: CGPoint)
     .unwrap_or(ptr::null_mut())
 }
 
-/// Thin `objc2::define_class!` shells for `HostView` and `ClipView`, kept until
-/// `native_view/macos/mod.rs` drops `mtm.alloc::<HostView>().set_ivars(...)` and
-/// `Retained::into_super` on `clip`. All method logic delegates to the `rune_objc` helpers above.
-// TODO(rune-objc): replace `HostView` and `ClipView` with `rune_objc::ClassBuilder` once
-// `native_view/macos/mod.rs` migrates.
-mod objc_bridge {
-    use std::cell::{Cell, RefCell};
-    use std::ptr;
-    use std::rc::Rc;
+unsafe fn ivars_ref<'a, T>(this: *mut AnyObject) -> Option<&'a T> {
+    // SAFETY: `this` is a live instance whose `IVAR_NAME` slot holds null or a boxed `T`
+    // alive until `dealloc_ivars::<T>`.
+    let slot = unsafe { ivar_ptr_mut::<*mut T>(this, IVAR_NAME) }?;
+    // SAFETY: reading the aligned pointer-sized ivar written in `alloc_view_with_ivars`.
+    let raw = unsafe { ptr::read(slot) };
+    // SAFETY: non-null pointer remains valid while `this` is alive on the main thread.
+    unsafe { raw.as_ref() }
+}
 
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{DefinedClass, MainThreadMarker, define_class, msg_send};
-    use objc2_app_kit::{NSResponder, NSView};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::NSObject;
+extern "C" fn drop_boxed_on_main<T>(raw: *mut c_void) {
+    // SAFETY: `raw` is a uniquely owned `Box<T>` dispatched once to `_dispatch_main_q`.
+    let boxed = unsafe { Box::from_raw(raw.cast::<T>()) };
+    drop(catch_unwind(AssertUnwindSafe(move || drop(boxed))));
+}
 
-    use super::{ClipIvars, HostIvars};
-    use crate::native_view::cutout::ClipMask;
-
-    define_class!(
-        /// Transparent, flipped overlay host added above `CAMetalLayer`. Passes clicks on empty areas
-        /// straight through to winit's content view and detaches the window KVO observer before
-        /// moving off an `NSWindow`.
-        #[unsafe(super(NSView, NSResponder, NSObject))]
-        #[name = "RuneNativeViewHost"]
-        #[ivars = HostIvars]
-        pub(in crate::native_view::macos) struct HostView;
-
-        impl HostView {
-            #[unsafe(method(isFlipped))]
-            fn is_flipped(&self) -> bool {
-                true
-            }
-
-            #[unsafe(method(viewWillMoveToWindow:))]
-            fn view_will_move_to_window(&self, new_window: *mut AnyObject) {
-                super::host_view_will_move_to_window(
-                    self.as_rune_view(),
-                    self.ivars(),
-                    new_window.cast(),
-                );
-            }
-
-            #[unsafe(method(hitTest:))]
-            fn hit_test(&self, point: CGPoint) -> *mut AnyObject {
-                super::host_hit_test(self.as_rune_view(), rune_objc::CGPoint::new(point.x, point.y))
-                    .cast()
-            }
-
-            #[unsafe(method(isAccessibilityElement))]
-            fn is_accessibility_element(&self) -> bool {
-                false
-            }
-        }
-    );
-
-    impl HostView {
-        #[inline]
-        pub(in crate::native_view::macos) fn as_rune_view(&self) -> &rune_objc::app_kit::NSView {
-            // SAFETY: `HostView` is an `NSView` subclass; `rune_objc::app_kit::NSView` is an
-            // align-1 ZST opaque wrapper around `NSView`.
-            unsafe { &*ptr::from_ref(self).cast::<rune_objc::app_kit::NSView>() }
-        }
+unsafe extern "C-unwind" fn dealloc_ivars<T>(this: *mut AnyObject, _cmd: Sel) {
+    if this.is_null() {
+        return;
     }
-
-    define_class!(
-        /// Per-slot outer clipping wrapper. Clips the inner container to the visible intersection of
-        /// ancestor clips and window bounds, punches non-modal overlay cutouts out of both its layer
-        /// mask and `hitTest:`, disables hit testing & VoiceOver while `El::inert`, and gates
-        /// `performKeyEquivalent:` so unfocused, hidden, or inert native views never hijack `Cmd+*`
-        /// shortcuts.
-        #[unsafe(super(NSView, NSResponder, NSObject))]
-        #[name = "RuneNativeViewClip"]
-        #[ivars = ClipIvars]
-        pub(in crate::native_view::macos) struct ClipView;
-
-        impl ClipView {
-            #[unsafe(method(isFlipped))]
-            fn is_flipped(&self) -> bool {
-                true
-            }
-
-            #[unsafe(method(hitTest:))]
-            fn hit_test(&self, point: CGPoint) -> *mut AnyObject {
-                super::clip_hit_test(
-                    self.as_rune_view(),
-                    self.ivars(),
-                    rune_objc::CGPoint::new(point.x, point.y),
-                )
-                .cast()
-            }
-
-            #[unsafe(method(performKeyEquivalent:))]
-            fn perform_key_equivalent(&self, event: *mut AnyObject) -> bool {
-                super::clip_perform_key_equivalent(self.as_rune_view(), self.ivars(), event.cast())
-            }
-
-            #[unsafe(method(isAccessibilityElement))]
-            fn is_accessibility_element(&self) -> bool {
-                false
-            }
-
-            #[unsafe(method(accessibilityIsIgnored))]
-            fn accessibility_is_ignored(&self) -> bool {
-                !self.ivars().hit_enabled.get()
-            }
-
-            #[unsafe(method(accessibilityChildren))]
-            fn accessibility_children(&self) -> *mut AnyObject {
-                super::clip_accessibility_children(self.as_rune_view(), self.ivars()).cast()
-            }
-
-            #[unsafe(method(accessibilityHitTest:))]
-            fn accessibility_hit_test(&self, point: CGPoint) -> *mut AnyObject {
-                super::clip_accessibility_hit_test(
-                    self.as_rune_view(),
-                    self.ivars(),
-                    rune_objc::CGPoint::new(point.x, point.y),
-                )
-                .cast()
+    // SAFETY: `this` is an `NSView` subclass owning null or a boxed `T` in `IVAR_NAME`.
+    // Swap to null before dropping or chaining to `super dealloc`, and marshal `!Send`
+    // `Rc`/`Weak`/`RefCell` teardown onto the main queue if released off the main thread.
+    unsafe {
+        if let Some(slot) = ivar_ptr_mut::<*mut T>(this, IVAR_NAME) {
+            let raw = ptr::replace(slot, ptr::null_mut());
+            if !raw.is_null() {
+                if NSThread::is_main_thread() {
+                    drop(catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(raw)))));
+                } else {
+                    dispatch_async_f(
+                        &raw const _dispatch_main_q,
+                        raw.cast(),
+                        drop_boxed_on_main::<T>,
+                    );
+                }
             }
         }
-    );
-
-    impl ClipView {
-        #[inline]
-        pub(in crate::native_view::macos) fn as_rune_view(&self) -> &rune_objc::app_kit::NSView {
-            // SAFETY: `ClipView` is an `NSView` subclass; `rune_objc::app_kit::NSView` is an
-            // align-1 ZST opaque wrapper around `NSView`.
-            unsafe { &*ptr::from_ref(self).cast::<rune_objc::app_kit::NSView>() }
-        }
-
-        #[inline]
-        pub(in crate::native_view::macos) fn hit_enabled(&self) -> &Rc<Cell<bool>> {
-            &self.ivars().hit_enabled
-        }
-
-        #[inline]
-        pub(in crate::native_view::macos) fn mask(&self) -> &Rc<RefCell<ClipMask>> {
-            &self.ivars().mask
-        }
+        let (): () = msg_send_super![this, class!(NSView), dealloc];
     }
+}
 
-    pub(in crate::native_view::macos) fn alloc_clip(
-        ivars: ClipIvars,
-        frame: rune_objc::CGRect,
-    ) -> Option<Retained<ClipView>> {
-        let mtm = MainThreadMarker::new()?;
-        let frame = CGRect {
-            origin: CGPoint { x: frame.origin.x, y: frame.origin.y },
-            size: CGSize { width: frame.size.width, height: frame.size.height },
+fn alloc_view_with_ivars<T>(
+    cls: &'static Class,
+    ivars: T,
+    frame: CGRect,
+) -> Option<Retained<NSView>> {
+    // SAFETY: `cls` is a registered `NSView` subclass with `IVAR_NAME`. Writing the boxed
+    // pointer before `initWithFrame:` guarantees `dealloc_ivars::<T>` releases it both on
+    // normal deallocation and if `initWithFrame:` returns `nil`.
+    unsafe {
+        let alloc: *mut AnyObject = msg_send![cls, alloc];
+        if alloc.is_null() {
+            return None;
+        }
+        let Some(slot) = ivar_ptr_mut::<*mut T>(alloc, IVAR_NAME) else {
+            let (): () = msg_send![alloc, release];
+            return None;
         };
-        // SAFETY: `mtm` proves AppKit main thread; `initWithFrame:` is `NSView`'s designated
-        // initializer immediately following `set_ivars`.
-        let clip: Retained<ClipView> = unsafe {
-            msg_send![super(mtm.alloc::<ClipView>().set_ivars(ivars)), initWithFrame: frame]
-        };
-        Some(clip)
+        ptr::write(slot, Box::into_raw(Box::new(ivars)));
+        let raw: *mut NSView = msg_send![alloc, initWithFrame: frame];
+        Retained::from_retained(raw)
     }
+}
+
+unsafe extern "C-unwind" fn host_view_will_move_to_window_imp(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    new_window: *mut AnyObject,
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a live `RuneNativeViewHost` on the AppKit main thread.
+    let (view, ivars) = unsafe { (&*this.cast::<NSView>(), ivars_ref::<HostIvars>(this)) };
+    if let Some(ivars) = ivars {
+        host_view_will_move_to_window(view, ivars, new_window);
+    } else {
+        // SAFETY: `RuneNativeViewHost` inherits `NSView::viewWillMoveToWindow:`.
+        unsafe {
+            let (): () = msg_send_super![view, class!(NSView), viewWillMoveToWindow: new_window];
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn host_hit_test_imp(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    point: CGPoint,
+) -> *mut AnyObject {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `this` is a live `RuneNativeViewHost` on the AppKit main thread.
+    host_hit_test(unsafe { &*this.cast::<NSView>() }, point)
+}
+
+unsafe extern "C-unwind" fn clip_hit_test_imp(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    point: CGPoint,
+) -> *mut AnyObject {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `this` is a live `RuneNativeViewClip` on the AppKit main thread.
+    let (view, ivars) = unsafe { (&*this.cast::<NSView>(), ivars_ref::<ClipIvars>(this)) };
+    let Some(ivars) = ivars else {
+        return ptr::null_mut();
+    };
+    clip_hit_test(view, ivars, point)
+}
+
+unsafe extern "C-unwind" fn clip_perform_key_equivalent_imp(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    event: *mut AnyObject,
+) -> BOOL {
+    if this.is_null() {
+        return NO;
+    }
+    // SAFETY: `this` is a live `RuneNativeViewClip` on the AppKit main thread.
+    let (view, ivars) = unsafe { (&*this.cast::<NSView>(), ivars_ref::<ClipIvars>(this)) };
+    let Some(ivars) = ivars else {
+        return NO;
+    };
+    objc_bool(clip_perform_key_equivalent(view, ivars, event))
+}
+
+unsafe extern "C-unwind" fn clip_accessibility_is_ignored_imp(
+    this: *mut AnyObject,
+    _cmd: Sel,
+) -> BOOL {
+    if this.is_null() {
+        return NO;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `this` is a live `RuneNativeViewClip` on the AppKit main thread.
+        unsafe { ivars_ref::<ClipIvars>(this) }.is_some_and(|iv| !iv.hit_enabled.get())
+    }))
+    .map_or(NO, objc_bool)
+}
+
+unsafe extern "C-unwind" fn clip_accessibility_children_imp(
+    this: *mut AnyObject,
+    _cmd: Sel,
+) -> *mut AnyObject {
+    if this.is_null() {
+        return empty_ns_array();
+    }
+    // SAFETY: `this` is a live `RuneNativeViewClip` on the AppKit main thread.
+    let (view, ivars) = unsafe { (&*this.cast::<NSView>(), ivars_ref::<ClipIvars>(this)) };
+    let Some(ivars) = ivars else {
+        return empty_ns_array();
+    };
+    clip_accessibility_children(view, ivars)
+}
+
+unsafe extern "C-unwind" fn clip_accessibility_hit_test_imp(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    point: CGPoint,
+) -> *mut AnyObject {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `this` is a live `RuneNativeViewClip` on the AppKit main thread.
+    let (view, ivars) = unsafe { (&*this.cast::<NSView>(), ivars_ref::<ClipIvars>(this)) };
+    let Some(ivars) = ivars else {
+        return ptr::null_mut();
+    };
+    clip_accessibility_hit_test(view, ivars, point)
+}
+
+/// Transparent, flipped overlay host added above `CAMetalLayer`. Passes clicks on empty areas
+/// straight through to winit's content view and detaches the window KVO observer before
+/// moving off an `NSWindow`.
+fn host_class() -> Option<&'static Class> {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    let ns_view = lookup_class(c"NSView")?;
+    Some(register_once(&CLASS, ns_view, c"RuneNativeViewHost", |builder| {
+        type BoolFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL;
+        type ObjFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+        type HitFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject;
+        type VoidFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel);
+        // SAFETY: ivar encoding `^v` matches `*mut HostIvars`; method signatures match `NSView`.
+        unsafe {
+            let _ = builder.add_ivar::<*mut HostIvars>(IVAR_NAME, c"^v");
+            let _ = builder.add_method(
+                sel!(isFlipped),
+                mem::transmute::<BoolFn, Imp>(return_yes),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(
+                sel!(viewWillMoveToWindow:),
+                mem::transmute::<ObjFn, Imp>(host_view_will_move_to_window_imp),
+                c"v@:@",
+            );
+            let _ = builder.add_method(
+                sel!(hitTest:),
+                mem::transmute::<HitFn, Imp>(host_hit_test_imp),
+                c"@@:{CGPoint=dd}",
+            );
+            let _ = builder.add_method(
+                sel!(isAccessibilityElement),
+                mem::transmute::<BoolFn, Imp>(return_no),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(
+                sel!(dealloc),
+                mem::transmute::<VoidFn, Imp>(dealloc_ivars::<HostIvars>),
+                c"v@:",
+            );
+        }
+    }))
+}
+
+/// Allocates a `RuneNativeViewHost` `NSView` on the main thread owning `ivars`.
+pub(super) fn alloc_host(ivars: HostIvars, frame: CGRect) -> Option<Retained<NSView>> {
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    alloc_view_with_ivars(host_class()?, ivars, frame)
+}
+
+/// Per-slot outer clipping wrapper. Clips the inner container to the visible intersection of
+/// ancestor clips and window bounds, punches non-modal overlay cutouts out of both its layer
+/// mask and `hitTest:`, disables hit testing & VoiceOver while `El::inert`, and gates
+/// `performKeyEquivalent:` so unfocused, hidden, or inert native views never hijack `Cmd+*`
+/// shortcuts.
+fn clip_class() -> Option<&'static Class> {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    let ns_view = lookup_class(c"NSView")?;
+    Some(register_once(&CLASS, ns_view, c"RuneNativeViewClip", |builder| {
+        type BoolFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL;
+        type BoolObjFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL;
+        type HitFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject;
+        type RetObjFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject;
+        type VoidFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel);
+        // SAFETY: ivar encoding `^v` matches `*mut ClipIvars`; method signatures match `NSView`.
+        unsafe {
+            let _ = builder.add_ivar::<*mut ClipIvars>(IVAR_NAME, c"^v");
+            let _ = builder.add_method(
+                sel!(isFlipped),
+                mem::transmute::<BoolFn, Imp>(return_yes),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(
+                sel!(hitTest:),
+                mem::transmute::<HitFn, Imp>(clip_hit_test_imp),
+                c"@@:{CGPoint=dd}",
+            );
+            let _ = builder.add_method(
+                sel!(performKeyEquivalent:),
+                mem::transmute::<BoolObjFn, Imp>(clip_perform_key_equivalent_imp),
+                BOOL_OBJ_TYPES,
+            );
+            let _ = builder.add_method(
+                sel!(isAccessibilityElement),
+                mem::transmute::<BoolFn, Imp>(return_no),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(
+                sel!(accessibilityIsIgnored),
+                mem::transmute::<BoolFn, Imp>(clip_accessibility_is_ignored_imp),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(
+                sel!(accessibilityChildren),
+                mem::transmute::<RetObjFn, Imp>(clip_accessibility_children_imp),
+                c"@@:",
+            );
+            let _ = builder.add_method(
+                sel!(accessibilityHitTest:),
+                mem::transmute::<HitFn, Imp>(clip_accessibility_hit_test_imp),
+                c"@@:{CGPoint=dd}",
+            );
+            let _ = builder.add_method(
+                sel!(dealloc),
+                mem::transmute::<VoidFn, Imp>(dealloc_ivars::<ClipIvars>),
+                c"v@:",
+            );
+        }
+    }))
+}
+
+/// Allocates a `RuneNativeViewClip` `NSView` on the main thread owning `ivars`.
+pub(super) fn alloc_clip(ivars: ClipIvars, frame: CGRect) -> Option<Retained<NSView>> {
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    alloc_view_with_ivars(clip_class()?, ivars, frame)
 }
 
 pub(super) struct TabStopIvars {
@@ -357,23 +493,13 @@ pub(super) struct TabStopIvars {
     pub(super) inbox: Rc<RefCell<Option<Weak<FocusInbox>>>>,
 }
 
-unsafe fn tab_stop_ivars<'a>(this: *mut AnyObject) -> Option<&'a TabStopIvars> {
-    // SAFETY: `this` is a live `RuneNativeViewTabStop` whose `_rune_ivars` slot holds null or a
-    // boxed `TabStopIvars` alive until `tab_stop_dealloc`.
-    let slot = unsafe { ivar_ptr_mut::<*mut TabStopIvars>(this, IVAR_NAME) }?;
-    // SAFETY: reading the aligned pointer-sized ivar initialized in `alloc_tab_stop`.
-    let raw = unsafe { ptr::read(slot) };
-    // SAFETY: non-null pointer remains valid while `this` is alive and on the main thread.
-    unsafe { raw.as_ref() }
-}
-
 unsafe extern "C-unwind" fn tab_stop_accepts_first_responder(
     this: *mut AnyObject,
     _cmd: Sel,
 ) -> BOOL {
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: AppKit calls `acceptsFirstResponder` on a live `RuneNativeViewTabStop`.
-        unsafe { tab_stop_ivars(this) }.is_some_and(|iv| iv.hit_enabled.get())
+        unsafe { ivars_ref::<TabStopIvars>(this) }.is_some_and(|iv| iv.hit_enabled.get())
     }))
     .map_or(NO, objc_bool)
 }
@@ -384,7 +510,7 @@ unsafe extern "C-unwind" fn tab_stop_become_first_responder(
 ) -> BOOL {
     let ok = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: AppKit calls `becomeFirstResponder` on a live `RuneNativeViewTabStop`.
-        let Some(iv) = (unsafe { tab_stop_ivars(this) }) else {
+        let Some(iv) = (unsafe { ivars_ref::<TabStopIvars>(this) }) else {
             return false;
         };
         if !iv.hit_enabled.get() {
@@ -419,20 +545,6 @@ unsafe extern "C-unwind" fn return_yes(_this: *mut AnyObject, _cmd: Sel) -> BOOL
     YES
 }
 
-unsafe extern "C-unwind" fn tab_stop_dealloc(this: *mut AnyObject, _cmd: Sel) {
-    // SAFETY: `this` is a `RuneNativeViewTabStop` being deallocated; swap `_rune_ivars` to null
-    // before dropping the boxed `TabStopIvars` so it cannot be double-freed, then chain to super.
-    unsafe {
-        if let Some(slot) = ivar_ptr_mut::<*mut TabStopIvars>(this, IVAR_NAME) {
-            let raw = ptr::replace(slot, ptr::null_mut());
-            if !raw.is_null() {
-                drop(catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(raw)))));
-            }
-        }
-        let (): () = msg_send_super![this, class!(NSView), dealloc];
-    }
-}
-
 fn tab_stop_class() -> Option<&'static Class> {
     static CLASS: OnceLock<&'static Class> = OnceLock::new();
     let ns_view = lookup_class(c"NSView")?;
@@ -448,7 +560,7 @@ fn tab_stop_class() -> Option<&'static Class> {
             let hit = mem::transmute::<HitFn, Imp>(tab_stop_hit_test);
             let no = mem::transmute::<BoolFn, Imp>(return_no);
             let yes = mem::transmute::<BoolFn, Imp>(return_yes);
-            let dealloc = mem::transmute::<VoidFn, Imp>(tab_stop_dealloc);
+            let dealloc = mem::transmute::<VoidFn, Imp>(dealloc_ivars::<TabStopIvars>);
             let _ = builder.add_method(sel!(acceptsFirstResponder), accepts, BOOL_GETTER_TYPES);
             let _ = builder.add_method(sel!(canBecomeKeyView), accepts, BOOL_GETTER_TYPES);
             let _ = builder.add_method(sel!(becomeFirstResponder), become_fr, BOOL_GETTER_TYPES);
@@ -463,23 +575,7 @@ fn tab_stop_class() -> Option<&'static Class> {
 /// Allocates a zero-size, hit-test- and accessibility-transparent `RuneNativeViewTabStop` sentinel
 /// `NSView` owning `ivars` (freed in `-dealloc`).
 pub(super) fn alloc_tab_stop(ivars: TabStopIvars, frame: CGRect) -> Option<Retained<NSView>> {
-    let cls = tab_stop_class()?;
-    // SAFETY: `cls` is a registered `NSView` subclass with `_rune_ivars`. Writing the boxed
-    // pointer before `initWithFrame:` guarantees `tab_stop_dealloc` releases it both on normal
-    // deallocation and if `initWithFrame:` returns `nil`.
-    unsafe {
-        let alloc: *mut AnyObject = msg_send![cls, alloc];
-        if alloc.is_null() {
-            return None;
-        }
-        let Some(slot) = ivar_ptr_mut::<*mut TabStopIvars>(alloc, IVAR_NAME) else {
-            let (): () = msg_send![alloc, release];
-            return None;
-        };
-        ptr::write(slot, Box::into_raw(Box::new(ivars)));
-        let raw: *mut NSView = msg_send![alloc, initWithFrame: frame];
-        Retained::from_retained(raw)
-    }
+    alloc_view_with_ivars(tab_stop_class()?, ivars, frame)
 }
 
 unsafe extern "C-unwind" fn container_layout(this: *mut AnyObject, _cmd: Sel) {
@@ -535,7 +631,7 @@ unsafe extern "C-unwind" fn container_did_add_subview(
         };
         if let Some(child) = child.and_then(downcast_view) {
             let bounds = view.bounds();
-            child.set_autoresizing_mask(RUNE_AUTORESIZE_WIDTH_HEIGHT);
+            child.set_autoresizing_mask(AUTORESIZE_WIDTH_HEIGHT);
             if !cg_rect_eq(child.frame(), bounds) {
                 child.set_frame(bounds);
             }

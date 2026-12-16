@@ -463,29 +463,17 @@ fn macos_miniaturize_observer_tracks_notifications_and_unregisters_on_drop() {
 
         let handle = WindowHandle::new("mac-obs");
         let weak = Arc::downgrade(&handle.native);
-        // TODO(rune-objc): pass `center.clone()` and `this_obj` directly once
-        // `platform::macos::MiniaturizeObserver::from_center` migrates off `objc2`.
-        // SAFETY: `clone().into_raw()` transfers one owned `+1` retain count on the live
-        // `NSNotificationCenter` to `objc2::rc::Retained::from_raw`, and `objc2_this` borrows
-        // (`+0`) the live `this_win` for the call (both `AnyObject`s are align-1 opaque wrappers).
-        let observer = unsafe {
-            let objc2_center = objc2::rc::Retained::from_raw(
-                center.clone().into_raw().cast::<objc2_foundation::NSNotificationCenter>(),
-            )
-                .expect("non-null NSNotificationCenter");
-            let objc2_this = &*std::ptr::from_ref(this_obj).cast::<objc2::runtime::AnyObject>();
-            crate::platform::macos::MiniaturizeObserver::from_center(
-                objc2_center,
-                objc2_this,
-                Arc::new(move |minimized| {
-                    if let Some(native) = weak.upgrade() {
-                        native
-                            .minimized
-                            .store(encode_minimized(Some(minimized)), Ordering::Release);
-                    }
-                }),
-            )
-        };
+        let observer = crate::platform::macos::MiniaturizeObserver::from_center(
+            center.clone(),
+            this_obj,
+            Arc::new(move |minimized| {
+                if let Some(native) = weak.upgrade() {
+                    native
+                        .minimized
+                        .store(encode_minimized(Some(minimized)), Ordering::Release);
+                }
+            }),
+        );
 
         let post = |name: &str, object: &AnyObject| {
             let ns_name = NSString::from_str(name);

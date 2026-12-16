@@ -18,7 +18,6 @@ use crate::platform::main_queue;
 use crate::platform::ios::accessibility::{self, PendingNotification};
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::files::{self, ActivePicker, SecurityScopedGuard};
-use crate::platform::ios::host::objc::bridge_obj_ref;
 use crate::platform::ios::machine::{self, Effect, Event};
 use crate::platform::ios::pacing;
 use crate::platform::ios::photos::{self, ActivePhotoPicker};
@@ -638,13 +637,9 @@ unsafe fn run_event(
                         // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
                         unsafe { inner.haptics.flush(view, haptics, frame.drew) };
                         let (nv_draws, nv_scale) = inner.app.native_view_draws();
-                        // TODO(rune-objc): pass `view` directly once `native_view::ios` migrates to `rune_objc`.
-                        // SAFETY: both `rune_objc::AnyObject` and `objc2::runtime::AnyObject` are
-                        // `#[repr(C)]` align-1 opaque wrappers for `struct objc_object`.
-                        let nv_parent = unsafe { bridge_obj_ref(view) };
-                        inner.native_views.sync(nv_parent, nv_draws, nv_scale);
+                        inner.native_views.sync(view, nv_draws, nv_scale);
                         if let Some(cmd) = inner.app.take_native_view_focus_command() {
-                            inner.native_views.schedule_focus(nv_parent, cmd);
+                            inner.native_views.schedule_focus(view, cmd);
                         }
                         #[cfg(feature = "accessibility")]
                         if let Some((rt, _)) = inner.app.runtime_core_mut() {

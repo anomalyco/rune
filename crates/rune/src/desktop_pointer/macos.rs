@@ -84,12 +84,8 @@ fn event_kind(ev: &NSEvent) -> Option<DesktopPointerKind> {
     }
 }
 
-#[allow(unsafe_code)]
 fn event_screen_point(ev: &NSEvent) -> Option<(f32, f32)> {
-    // TODO(rune-objc): call `primary_screen_height()` directly once `platform::macos::geometry` migrates.
-    // SAFETY: Caller verified execution on the main thread via `NSThread::is_main_thread()`.
-    let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
-    let primary_h = primary_screen_height(mtm)?;
+    let primary_h = primary_screen_height()?;
     let pt = ev.window().map_or_else(
         || ev.location_in_window(),
         |w| w.convert_point_to_screen(ev.location_in_window()),
@@ -107,7 +103,6 @@ fn handle_ns_event(ev: &NSEvent, on_sample: &SampleSink) {
     on_sample(DesktopPointerEvent { x, y, kind });
 }
 
-#[allow(unsafe_code)]
 fn install_on_main(
     generation: u64,
     on_sample: SampleSink,
@@ -120,22 +115,10 @@ fn install_on_main(
     }
     let global_sink = on_sample.clone();
     let local_sink = on_sample;
-    // TODO(rune-objc): pass `pointer_mask()` directly once `platform::macos::MouseMonitors` migrates.
-    let mask = objc2_app_kit::NSEventMask(pointer_mask().bits());
     let monitors = MouseMonitors::install(
-        mask,
-        move |ev| {
-            // SAFETY: `objc2_app_kit::NSEvent` and `rune_objc::app_kit::NSEvent` are both align-1
-            // ZST `#[repr(C)]` wrappers over `objc_object`; `ev` is a live borrowed `+0` event.
-            let ev = unsafe { &*std::ptr::from_ref(ev).cast::<NSEvent>() };
-            handle_ns_event(ev, &global_sink);
-        },
-        move |ev| {
-            // SAFETY: `objc2_app_kit::NSEvent` and `rune_objc::app_kit::NSEvent` are both align-1
-            // ZST `#[repr(C)]` wrappers over `objc_object`; `ev` is a live borrowed `+0` event.
-            let ev = unsafe { &*std::ptr::from_ref(ev).cast::<NSEvent>() };
-            handle_ns_event(ev, &local_sink);
-        },
+        pointer_mask(),
+        move |ev| handle_ns_event(ev, &global_sink),
+        move |ev| handle_ns_event(ev, &local_sink),
     );
     if !monitors.both_installed() {
         drop(monitors);

@@ -70,10 +70,9 @@ mod uikit {
                 return NO;
             }
             if action == sel!(runeMenuCommand:) {
-                // TODO(rune-objc): drop `.cast()` once `native_menu::ios` migrates to `rune_objc`.
                 // SAFETY: UIKit calls `canPerformAction:withSender:` on the main thread.
                 return objc_bool(unsafe {
-                    crate::native_menu::ios::can_perform_menu_command(sender.cast())
+                    crate::native_menu::ios::can_perform_menu_command(sender)
                 });
             }
             if let Some(edit_action) = action.name().to_str().ok().and_then(from_selector_name) {

@@ -1,7 +1,7 @@
 //! iOS (`UIKit`) native view hosting (`UIView`).
 //!
 //! Uses runtime `ClassBuilder` subclasses of `UIView` (matching `platform::ios::view::uiview`,
-//! since `objc2-ui-kit` is not a dependency of `rune`). Each [`NativeView`](super::NativeView)
+//! via `rune-objc` without a separate UIKit bindings crate). Each [`NativeView`](super::NativeView)
 //! owns an outer clipping `UIView` (`RuneIosNativeViewClip`) and an inner container `UIView`
 //! (`RuneIosNativeViewContainer`) exposed through `HasWindowHandle` (`UiKitWindowHandle`).
 
@@ -528,14 +528,7 @@ impl NativeViews {
 
     /// Queues a deferred UIKit first-responder transition onto the main dispatch queue so
     /// synchronous `becomeFirstResponder` callbacks never double-borrow `ViewCell`.
-    // TODO(rune-objc): take `&AnyObject` once `platform::ios::view` migrates.
-    pub(crate) fn schedule_focus(&self, parent: &objc2::runtime::AnyObject, cmd: ResponderCommand) {
-        // SAFETY: both `AnyObject` types are align-1 ZST wrappers around `struct objc_object`.
-        let parent = unsafe { &*ptr::from_ref(parent).cast::<AnyObject>() };
-        self.schedule_focus_inner(parent, cmd);
-    }
-
-    fn schedule_focus_inner(&self, parent: &AnyObject, cmd: ResponderCommand) {
+    pub(crate) fn schedule_focus(&self, parent: &AnyObject, cmd: ResponderCommand) {
         // SAFETY: retains live `RuneView` on the main thread.
         *self.dispatch.parent.borrow_mut() =
             unsafe { Retained::retain_raw(ptr::from_ref(parent).cast_mut()) };
@@ -549,14 +542,7 @@ impl NativeViews {
 
     /// Synchronizes hosted `UIView` containers inside `parent` (`RuneView`) using an
     /// action-disabled `CATransaction` so frames track layout without implicit UIKit animation.
-    // TODO(rune-objc): take `&AnyObject` once `platform::ios::view` migrates.
-    pub(crate) fn sync(&mut self, parent: &objc2::runtime::AnyObject, draws: &[NativeViewDraw], scale: f32) {
-        // SAFETY: both `AnyObject` types are align-1 ZST wrappers around `struct objc_object`.
-        let parent = unsafe { &*ptr::from_ref(parent).cast::<AnyObject>() };
-        self.sync_inner(parent, draws, scale);
-    }
-
-    fn sync_inner(&mut self, parent: &AnyObject, draws: &[NativeViewDraw], scale: f32) {
+    pub(crate) fn sync(&mut self, parent: &AnyObject, draws: &[NativeViewDraw], scale: f32) {
         self.tracked.retain(|t| t.weak.strong_count() > 0);
         if draws.is_empty() && self.shown.is_empty() {
             return;

@@ -409,14 +409,10 @@ mod mac_fast_exit_tests {
             .join()
             .expect("off-main order_out_own_windows must not panic");
 
-        // TODO(rune-objc): pass `MainThreadMarker` (or drop it) once
-        // `platform::macos::appearance::existing_shared_app` migrates off `objc2`.
-        // SAFETY: `MainThreadMarker` proves we are on the main thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
         // On the real main thread: must never initialize `NSApp` when nil.
-        let had_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
+        let had_app = crate::platform::macos::appearance::existing_shared_app().is_some();
         super::super::mac::order_out_own_windows();
-        let has_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
+        let has_app = crate::platform::macos::appearance::existing_shared_app().is_some();
         assert_eq!(had_app, has_app, "order_out_own_windows must not initialize NSApplication");
     }
 }

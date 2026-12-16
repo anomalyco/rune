@@ -14,12 +14,6 @@ use super::{
 use crate::app::service::ServiceRequest;
 use crate::platform::macos::test_pasteboard;
 
-// TODO(rune-objc): Remove once `test_pasteboard::Board` in `platform/macos.rs` uses `rune_objc`.
-fn as_rune_pb(pb: &objc2_app_kit::NSPasteboard) -> &NSPasteboard {
-    // SAFETY: Both `NSPasteboard` types are align-1 opaque wrappers around `NSPasteboard *`.
-    unsafe { &*std::ptr::from_ref(pb).cast::<NSPasteboard>() }
-}
-
 fn pb_type(raw: *const AnyObject) -> NSString {
     // SAFETY: Caller passes a non-null AppKit `NSPasteboardType*` static `NSString *`.
     unsafe { NSString::retain_ptr(raw) }.expect("NSPasteboardType static was null")
@@ -53,7 +47,7 @@ fn register_selector_is_idempotent_and_rejects_invalid_names() {
 #[test]
 fn objc_service_callback_copies_pasteboard_synchronously_and_clears_error() {
     let Some(pb_guard) = test_pasteboard::unique() else { return };
-    let pb = as_rune_pb(&pb_guard);
+    let pb: &NSPasteboard = &pb_guard;
     assert!(register_selector("runeServiceAlpha"));
     assert!(register_selector("runeServiceBeta"));
 
@@ -202,7 +196,7 @@ fn objc_service_callback_handles_nil_and_wrong_class_arguments_safely() {
 #[test]
 fn finder_duplicate_file_url_in_public_url_is_not_duplicated() {
     let Some(pb_guard) = test_pasteboard::unique() else { return };
-    let pb = as_rune_pb(&pb_guard);
+    let pb: &NSPasteboard = &pb_guard;
     let path = std::env::temp_dir().join("rune-service-finder.txt");
     let file_url = NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()))
         .absolute_string()

@@ -156,16 +156,7 @@ impl Presenter {
         let answered = self.open_core_with(rt, |kind, multiple, options| {
             #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
             {
-                // TODO(rune-objc): remove cast once `platform::macos::ns_window` returns `rune_objc::Retained`.
-                sheet_parent = crate::platform::macos::ns_window(window).and_then(|win| {
-                    // SAFETY: `objc2::rc::Retained::into_raw` transfers the exact `+1` retain
-                    // count of the live `NSWindow` into `rune_objc::Retained::from_retained`.
-                    unsafe {
-                        rune_objc::Retained::from_retained(
-                            objc2::rc::Retained::into_raw(win).cast::<rune_objc::app_kit::NSWindow>(),
-                        )
-                    }
-                });
+                sheet_parent = crate::platform::macos::ns_window(window);
             }
             show_over_impl(kind, multiple, options, window)
         });

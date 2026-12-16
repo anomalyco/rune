@@ -1,8 +1,8 @@
 //! Per-frame reconciliation of material views and the host view's layer order for
 //! [`super::Materials`].
 
-use super::views::{make_view_with_params, rect as objc_rect};
-use super::{Materials, Slot, as_objc_obj, as_rune_obj, host_class};
+use super::views::{make_view_with_params, rect};
+use super::{Materials, Slot, host_class};
 #[cfg(feature = "macos-backdrop")]
 use crate::system_material::{BackdropConfig, backdrop_mask_digest, compute_backdrop_mask};
 use crate::system_material::{
@@ -10,17 +10,7 @@ use crate::system_material::{
     visual_effect_config,
 };
 use rune_objc::quartz_core::{kCACornerCurveCircular, kCACornerCurveContinuous};
-use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, Retained, YES, msg_send};
-
-#[inline]
-fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
-    // TODO(rune-objc): construct `CGRect` directly once `views.rs` migrates off `objc2`.
-    let r = objc_rect(x, y, w, h);
-    CGRect::new(
-        CGPoint::new(r.origin.x, r.origin.y),
-        CGSize::new(r.size.width, r.size.height),
-    )
-}
+use rune_objc::{AnyObject, CGRect, Retained, YES, msg_send};
 
 impl Materials {
     pub(super) fn sync(&mut self, draws: &[MaterialDraw], scale: f32) {
@@ -45,12 +35,11 @@ impl Materials {
             let k = match at {
                 Some(k) => k,
                 None => {
-                    let objc_host = as_objc_obj(&host);
-                    let slot = match make_view_with_params(material, draw.params, objc_host) {
+                    let slot = match make_view_with_params(material, draw.params, &host) {
                         Some(slot) => Some(slot),
                         None if material == SystemMaterial::Backdrop => {
                             self.backdrop_failed = true;
-                            make_view_with_params(SystemMaterial::Popover, draw.params, objc_host)
+                            make_view_with_params(SystemMaterial::Popover, draw.params, &host)
                         }
                         None => None,
                     };
@@ -69,7 +58,7 @@ impl Materials {
                     // SAFETY: live main-thread backdrop view owned by `self.slots[k]`.
                     let ok = unsafe {
                         super::backdrop::apply_filters(
-                            as_rune_obj(&self.slots[k].view),
+                            &self.slots[k].view,
                             next_backdrop,
                         )
                     };
@@ -81,12 +70,12 @@ impl Materials {
                         // SAFETY: removes failed backdrop view before replacing it with Popover.
                         unsafe {
                             let (): () =
-                                msg_send![as_rune_obj(&self.slots[k].view), removeFromSuperview];
+                                msg_send![&*self.slots[k].view, removeFromSuperview];
                         }
                         let Some(replacement) = make_view_with_params(
                             SystemMaterial::Popover,
                             draw.params,
-                            as_objc_obj(&host),
+                            &host,
                         ) else {
                             self.slots[k].shown = None;
                             self.slots[k].owner = None;
@@ -119,7 +108,7 @@ impl Materials {
             let shape = (frame, radius, draw.continuous);
             let alpha = f64::from(draw.opacity.clamp(0.0, 1.0));
             let shape_changed = slot.shape != Some(shape);
-            let view = as_rune_obj(&slot.view);
+            let view: &AnyObject = &slot.view;
             // SAFETY: NSView, NSVisualEffectView, NSGlassEffectView, and opt-in backdrop view
             // setters and CALayer properties on the main thread; `ve_changed` and `fade_changed`
             // are always false when `!is_ve` so non-visual-effect views never receive
@@ -209,7 +198,7 @@ impl Materials {
         for (slot, _) in
             self.slots.iter_mut().zip(taken).filter(|(s, taken)| !taken && s.shown.is_some())
         {
-            let view = as_rune_obj(&slot.view);
+            let view: &AnyObject = &slot.view;
             // SAFETY: NSView / NSVisualEffectView / backdrop setters on the main thread. Zero
             // alpha rather than hidden keeps the view's backdrop layers, as at creation; clearing
             // `maskImage` / cutout masks releases masks before the slot rests in the spare pool.
@@ -242,7 +231,7 @@ impl Materials {
                 let removed = self.slots.remove(k);
                 // SAFETY: removes a view this struct added to the host.
                 unsafe {
-                    let (): () = msg_send![as_rune_obj(&removed.view), removeFromSuperview];
+                    let (): () = msg_send![&*removed.view, removeFromSuperview];
                 }
             }
         }

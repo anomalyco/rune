@@ -38,29 +38,6 @@ impl MainThreadMarker {
     }
 }
 
-/// Marker accepted by a [`register_main_thread_tests!`] body.
-// TODO(rune-objc): remove once `platform/macos/drop.rs`'s inline test migrates to
-// `crate::testing::MainThreadMarker`, then cast `$body` directly to
-// `fn($crate::testing::MainThreadMarker)`.
-pub(crate) trait MainThreadArg: Sized {
-    /// Converts a main-thread witness into the test body's expected marker type.
-    fn from_marker(mtm: MainThreadMarker) -> Self;
-}
-
-impl MainThreadArg for MainThreadMarker {
-    #[inline]
-    fn from_marker(mtm: MainThreadMarker) -> Self { mtm }
-}
-
-impl MainThreadArg for ::objc2::MainThreadMarker {
-    #[inline]
-    #[allow(unsafe_code)]
-    fn from_marker(_mtm: MainThreadMarker) -> Self {
-        // SAFETY: `MainThreadMarker` proves we are on the main thread.
-        unsafe { ::objc2::MainThreadMarker::new_unchecked() }
-    }
-}
-
 /// A main-thread test's body, and the name libtest gives the test: its module path without the
 /// crate name (`tray::native::tests::x`).
 pub(crate) type MainThreadTest = (&'static str, fn(MainThreadMarker));
@@ -141,12 +118,7 @@ macro_rules! register_main_thread_tests {
     ($($test:ident => $body:ident),+ $(,)?) => {
         const MAIN_THREAD_TESTS: &[$crate::testing::MainThreadTest] = &[$((
             concat!(module_path!(), "::", stringify!($test)),
-            {
-                fn __rune_main_thread_test_invoke(mtm: $crate::testing::MainThreadMarker) {
-                    $body($crate::testing::MainThreadArg::from_marker(mtm))
-                }
-                __rune_main_thread_test_invoke as fn($crate::testing::MainThreadMarker)
-            },
+            $body as fn($crate::testing::MainThreadMarker),
         )),+];
 
         #[allow(unsafe_code)]

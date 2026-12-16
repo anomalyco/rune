@@ -8,36 +8,6 @@ use crate::input::pointer_observer::FollowMode;
 use crate::{OverlayInput, OverlaySupport};
 use super::{Panel, cursor::set_ns_cursor, geometry::{contains_pointer, follow_rect_in_appkit_screen, overlay_rect_on_sized_with, resolve_follow_screen_id, rune_screen_id, rune_screens}, hold::{self, Effect, Event, Hold, Point}};
 
-// TODO(rune-objc): Remove once `Panel` in `platform/macos.rs` uses `rune_objc` types.
-#[allow(unsafe_code)]
-fn borrow_objc2_panel(panel: &objc2_app_kit::NSPanel) -> &NSPanel {
-    // SAFETY: Both `NSPanel` types are align-1 zero-sized opaque wrappers around `NSPanel *`.
-    unsafe { &*std::ptr::from_ref(panel).cast::<NSPanel>() }
-}
-
-// TODO(rune-objc): Remove once `Panel` in `platform/macos.rs` uses `rune_objc` types.
-#[allow(unsafe_code)]
-fn borrow_objc2_window(window: &objc2_app_kit::NSWindow) -> &NSWindow {
-    // SAFETY: Both `NSWindow` types are align-1 zero-sized opaque wrappers around `NSWindow *`.
-    unsafe { &*std::ptr::from_ref(window).cast::<NSWindow>() }
-}
-
-// TODO(rune-objc): Remove once `Panel` in `platform/macos.rs` uses `rune_objc` types.
-#[allow(unsafe_code)]
-fn retain_objc2_panel(panel: &objc2_app_kit::NSPanel) -> Retained<NSPanel> {
-    let raw = std::ptr::from_ref(panel).cast_mut().cast::<NSPanel>();
-    // SAFETY: `panel` is a live `NSPanel`; `retain_raw` adds a balanced `+1` retain count.
-    unsafe { Retained::retain_raw(raw) }.expect("live NSPanel pointer was null")
-}
-
-// TODO(rune-objc): Remove once `Panel` in `platform/macos.rs` uses `rune_objc` types.
-#[allow(unsafe_code)]
-fn retain_objc2_window(window: &objc2_app_kit::NSWindow) -> Retained<NSWindow> {
-    let raw = std::ptr::from_ref(window).cast_mut().cast::<NSWindow>();
-    // SAFETY: `window` is a live `NSWindow`; `retain_raw` adds a balanced `+1` retain count.
-    unsafe { Retained::retain_raw(raw) }.expect("live NSWindow pointer was null")
-}
-
 #[allow(unsafe_code)]
 fn ignores_mouse_events(panel: &NSPanel) -> bool {
     // SAFETY: `panel` is a live `NSPanel` on the main thread; `ignoresMouseEvents` returns `BOOL`.
@@ -286,11 +256,7 @@ impl PointerState {
             }
         });
     }
-    // TODO(rune-objc): Take `&rune_objc::app_kit::NSPanel` once `platform/macos.rs` migrates.
-    pub(super) fn observe(&self, panel: &objc2_app_kit::NSPanel, wake: Option<&crate::Waker>) {
-        self.observe_rune(borrow_objc2_panel(panel), wake);
-    }
-    fn observe_rune(&self, panel: &NSPanel, wake: Option<&crate::Waker>) {
+    pub(super) fn observe(&self, panel: &NSPanel, wake: Option<&crate::Waker>) {
         let pointer = NSEvent::mouse_location();
         let buttons = NSEvent::pressed_mouse_buttons();
         let frame = panel.frame();
@@ -321,30 +287,8 @@ impl MouseMonitors {
     /// Installs a non-consuming global + local `NSEvent` monitor pair for `mask` on the AppKit
     /// main thread. `on_local` observes events targeted at this process without swallowing them
     /// (the local monitor always returns the incoming event pointer unchanged).
-    // TODO(rune-objc): Take `rune_objc` types once `desktop_pointer/macos.rs` migrates.
     #[allow(unsafe_code)]
     pub(crate) fn install(
-        mask: objc2_app_kit::NSEventMask,
-        on_global: impl Fn(&objc2_app_kit::NSEvent) + 'static,
-        on_local: impl Fn(&objc2_app_kit::NSEvent) + 'static,
-    ) -> Self {
-        Self::install_rune(
-            NSEventMask::from_bits_retain(mask.bits()),
-            move |ev| {
-                // SAFETY: Both `NSEvent` types are align-1 opaque wrappers around `NSEvent *`.
-                let objc_ev = unsafe { &*std::ptr::from_ref(ev).cast::<objc2_app_kit::NSEvent>() };
-                on_global(objc_ev);
-            },
-            move |ev| {
-                // SAFETY: Both `NSEvent` types are align-1 opaque wrappers around `NSEvent *`.
-                let objc_ev = unsafe { &*std::ptr::from_ref(ev).cast::<objc2_app_kit::NSEvent>() };
-                on_local(objc_ev);
-            },
-        )
-    }
-
-    #[allow(unsafe_code)]
-    fn install_rune(
         mask: NSEventMask,
         on_global: impl Fn(&NSEvent) + 'static,
         on_local: impl Fn(&NSEvent) + 'static,
@@ -403,8 +347,7 @@ impl Panel {
     pub fn take_display_changed(&self) -> bool { self.pointer.display_changed.replace(false) }
     pub fn clear_pinned_screen(&self) { self.pointer.pinned_screen.set(None); }
     pub(super) fn pinned_or_panel_screen(&self) -> Option<u32> {
-        let panel = borrow_objc2_panel(&self.panel);
-        self.pointer.pinned_screen.get().or_else(|| panel.screen().map(|s| rune_screen_id(&s)))
+        self.pointer.pinned_screen.get().or_else(|| self.panel.screen().map(|s| rune_screen_id(&s)))
     }
     pub(super) fn record_pinned_screen(&self, sid: u32) { self.pointer.pinned_screen.set(Some(sid)); }
     pub fn place_follow(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
@@ -418,11 +361,10 @@ impl Panel {
             policy,
         ) else { return };
         self.record_pinned_screen(sid);
-        let panel = borrow_objc2_panel(&self.panel);
-        if panel.frame() != rect {
-            borrow_objc2_window(&self.window).set_frame(rect, false);
-            panel.set_frame(rect, false);
-            if self.presence.get().visible() { self.pointer.observe_rune(panel, self.wake.as_ref()); }
+        if self.panel.frame() != rect {
+            self.window.set_frame(rect, false);
+            self.panel.set_frame(rect, false);
+            if self.presence.get().visible() { self.pointer.observe(&self.panel, self.wake.as_ref()); }
         }
     }
     pub fn place_sized_live(&self, at: crate::overlay::Placement, options: &crate::OverlayOptions, sizing: crate::ContentSizing, policy: crate::PointerEdgePolicy) {
@@ -431,20 +373,19 @@ impl Panel {
             && !options.follow_pointer
             && options.placement.is_some_and(|p| p.pointer_offset().is_some())
             && pinned.is_some();
-        let panel = borrow_objc2_panel(&self.panel);
         let Some((rect, sid)) = overlay_rect_on_sized_with(
             at,
             options,
-            pinned.or_else(|| panel.screen().map(|s| rune_screen_id(&s))),
+            pinned.or_else(|| self.panel.screen().map(|s| rune_screen_id(&s))),
             sizing,
             prefer_previous,
             policy,
         ) else { return };
         self.record_pinned_screen(sid);
-        if panel.frame() != rect {
-            borrow_objc2_window(&self.window).set_frame(rect, false);
-            panel.set_frame(rect, true);
-            if self.presence.get().visible() { self.pointer.observe_rune(panel, self.wake.as_ref()); }
+        if self.panel.frame() != rect {
+            self.window.set_frame(rect, false);
+            self.panel.set_frame(rect, true);
+            if self.presence.get().visible() { self.pointer.observe(&self.panel, self.wake.as_ref()); }
         }
     }
     pub(crate) fn pointer_state(&self) -> std::rc::Rc<PointerState> { self.pointer.clone() }
@@ -458,9 +399,8 @@ impl Panel {
     /// Samples the pointer if its poll is due; true if it did.
     fn poll_pointer(&self, now: Instant) -> bool {
         if self.pointer.poll_due(now) {
-            let panel = borrow_objc2_panel(&self.panel);
-            self.pointer.trace(panel, "poll", None);
-            self.pointer.observe_rune(panel, None);
+            self.pointer.trace(&self.panel, "poll", None);
+            self.pointer.observe(&self.panel, None);
             self.pointer.rearm_poll(now);
             return true;
         }
@@ -506,9 +446,8 @@ impl Panel {
     pub fn set_regions(&self, regions: &[[f32; 4]]) {
         let visible = self.presence.get().visible();
         if !self.pointer.set_regions(regions, visible, crate::time::now()) { return; }
-        let panel = borrow_objc2_panel(&self.panel);
-        self.pointer.trace(panel, "regions", None);
-        if visible { self.pointer.observe_rune(panel, None); }
+        self.pointer.trace(&self.panel, "regions", None);
+        if visible { self.pointer.observe(&self.panel, None); }
     }
 
     fn needs_monitors(&self) -> bool {
@@ -516,7 +455,6 @@ impl Panel {
             || self.pointer.cursor.get().is_some()
     }
 
-    #[allow(unsafe_code)]
     fn start_monitors(&self) {
         if self.monitors.borrow().is_some() || !self.needs_monitors() { return; }
         // Monitors wake the loop; position/button state is sampled there. A local down
@@ -528,8 +466,8 @@ impl Panel {
         let mask = movement | NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
         let (pointer, panel, window, wake) = (
             self.pointer.clone(),
-            retain_objc2_panel(&self.panel),
-            retain_objc2_window(&self.window),
+            self.panel.clone(),
+            self.window.clone(),
             self.wake.clone(),
         );
         let global = move |ev: &NSEvent| {
@@ -540,8 +478,8 @@ impl Panel {
         };
         let (pointer, panel, window, wake) = (
             self.pointer.clone(),
-            retain_objc2_panel(&self.panel),
-            retain_objc2_window(&self.window),
+            self.panel.clone(),
+            self.window.clone(),
             self.wake.clone(),
         );
         let local = move |ev: &NSEvent| {
@@ -554,10 +492,7 @@ impl Panel {
             if (is_down || kind == NSEventType::LeftMouseUp)
                 && ev.window().as_deref().is_some_and(|w| std::ptr::eq(w, panel_win))
             {
-                // TODO(rune-objc): Drop cast once `popup_menu` takes `&rune_objc::app_kit::NSEvent`.
-                // SAFETY: Both `NSEvent` types are align-1 opaque wrappers around `NSEvent *`.
-                let objc_ev = unsafe { &*std::ptr::from_ref(ev).cast::<objc2_app_kit::NSEvent>() };
-                if is_down && crate::popup_menu::will_suppress_left_mouse_down(objc_ev) {
+                if is_down && crate::popup_menu::will_suppress_left_mouse_down(ev) {
                     return;
                 }
                 let point = ev.location_in_window();
@@ -567,8 +502,8 @@ impl Panel {
             }
             if let Some(wake) = &wake { wake(); }
         };
-        *self.monitors.borrow_mut() = Some(MouseMonitors::install_rune(mask, global, local));
-        self.pointer.observe_rune(borrow_objc2_panel(&self.panel), self.wake.as_ref());
+        *self.monitors.borrow_mut() = Some(MouseMonitors::install(mask, global, local));
+        self.pointer.observe(&self.panel, self.wake.as_ref());
     }
 
     pub(super) fn stop_pointer(&self) {

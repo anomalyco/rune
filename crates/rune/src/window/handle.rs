@@ -721,7 +721,7 @@ pub(super) fn extract_startup_activation_token(events: Vec<WakeEvent>) -> (Optio
 
 #[cfg(target_os = "macos")]
 pub(super) fn native_window_number(window: &Window) -> Option<u32> {
-    u32::try_from(crate::platform::macos::ns_window(window)?.windowNumber()).ok().filter(|n| *n != 0)
+    u32::try_from(crate::platform::macos::ns_window(window)?.window_number()).ok().filter(|n| *n != 0)
 }
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn native_window_number(_: &Window) -> Option<u32> { None }
