@@ -70,6 +70,73 @@ pub(crate) fn should_activate_dom_event(
     }
 }
 
+/// How a web `TouchPhase::Ended` event should schedule its commit and mark `WebFrameTouch`.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebTouchEndPlan {
+    /// Whether `window_input` must run `app.frame(0.0)` synchronously inside the DOM handler.
+    pub(crate) immediate: bool,
+    /// Whether the release is a pure touch-scroll lift that keeps `WebFrameTouch::ScrollOnly`
+    /// instead of promoting the next rAF to `WebFrameTouch::Full`.
+    pub(crate) scroll_only: bool,
+}
+
+/// Plans whether lifting a touch after a single-finger scroll pan can skip the synchronous
+/// `app.frame(0.0)` inside the `touchend` DOM handler and stay on `WebFrameTouch::ScrollOnly` for
+/// the next `rAF`, avoiding a full-frame hitch on fling lift while preserving immediate commits for
+/// taps, stylus lifts, selection drags, menus, keyboard dismissals, pending handlers, and commits.
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+pub(crate) fn plan_web_touch_end(
+    rt: &RuntimeCore,
+    was_touch_pan: bool,
+    is_finger: bool,
+    was_select_drag: bool,
+) -> WebTouchEndPlan {
+    let pure_scroll_lift = was_touch_pan
+        && is_finger
+        && !was_select_drag
+        && !rt.touch_in_menu()
+        && !rt.touch_in_select_drag()
+        && !rt.web_release_needs_frame()
+        && !rt.keyboard_dismiss_requested()
+        && !rt.needs_commit();
+    WebTouchEndPlan {
+        immediate: !pure_scroll_lift,
+        scroll_only: pure_scroll_lift,
+    }
+}
+
+/// Resolves how a web `TouchPhase::Ended` event should activate DOM focus after its immediate
+/// `app.frame(0.0)` commits.
+///
+/// Lifting an active touch gesture (such as a `PanOrigin::Pressed` scroll pan or drag) leaves DOM
+/// focus alone when focus did not move during the release frame, so a dismissed iOS soft keyboard
+/// never re-opens on a pre-focused `text_input`, while an explicit focus transition from a release
+/// handler (`focus_gen` advanced) still activates an editable field via
+/// [`WebActivate::IfFieldFocused`].
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+pub(crate) fn resolve_web_touch_end_activate(
+    rt: &RuntimeCore,
+    document: bool,
+    suppress_activate: bool,
+    was_gesture: bool,
+    focus_gen_before: u64,
+) -> WebActivate {
+    if suppress_activate || rt.popup_menu().is_some() {
+        return WebActivate::Never;
+    }
+    if was_gesture {
+        return if rt.focus_gen() != focus_gen_before {
+            WebActivate::IfFieldFocused
+        } else {
+            WebActivate::Never
+        };
+    }
+    crate::input::host_events::web_touch_end_activate(rt, document, false)
+}
+
 #[cfg(test)]
 #[path = "focus_policy_tests.rs"]
 mod tests;
