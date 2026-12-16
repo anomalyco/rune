@@ -107,15 +107,15 @@ thread_local! {
 /// `max`) so shrinking the widest paragraph on Backspace resolves the new document max in O(1)
 /// without scanning every paragraph.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Top2Width {
-    pub(super) max: f32,
-    pub(super) second: f32,
-    pub(super) max_count: u32,
+pub(crate) struct Top2Width {
+    pub(crate) max: f32,
+    pub(crate) second: f32,
+    pub(crate) max_count: u32,
 }
 
 impl Top2Width {
     #[inline]
-    pub(super) fn push(&mut self, w: f32) {
+    pub(crate) fn push(&mut self, w: f32) {
         if w > self.max {
             self.second = self.max;
             self.max = w;
@@ -138,7 +138,7 @@ impl Top2Width {
 
     pub(super) fn scan_paragraphs(paragraphs: &[Paragraph]) -> (Self, Self) { note_top2_scan(); Self::scan_paragraphs_uncounted(paragraphs) }
 
-    pub(super) fn try_update(
+    pub(crate) fn try_update(
         self,
         old_max_hits: u32,
         old_touched_second: bool,

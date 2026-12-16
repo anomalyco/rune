@@ -459,59 +459,7 @@ impl BrokenParagraph {
 
         for li in 0..line_count {
             let start = broken_glyphs.len() as u32;
-            if let Some(line) = self.get(li) {
-                byte_table.clear();
-                for run in line.runs() {
-                    for cl in run.visual_clusters() {
-                        let n = cl.glyphs().count();
-                        if n > 0 {
-                            byte_table.resize(byte_table.len() + n, cl.text_range().start as u32);
-                        }
-                    }
-                }
-                let mut gi = 0usize;
-                for item in line.items() {
-                    let crate::engine::PositionedItem::GlyphRun(glyph_run) = item else {
-                        continue;
-                    };
-                    if crate::is_hidden_size(glyph_run.font_size()) {
-                        gi += glyph_run.glyphs().count();
-                        continue;
-                    }
-                    let run_meta_idx = broken_runs.len() as u16;
-                    let coords_key = glyph_run
-                        .normalized_coords()
-                        .iter()
-                        .fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
-                    broken_runs.push(BrokenRunMeta {
-                        coords_key,
-                        run_index: glyph_run.raw_run_index(),
-                        baseline: glyph_run.baseline(),
-                    });
-                    let shift_x = glyph_run.mono_shift_px();
-                    let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
-                    let mut glyphs = glyph_run.positioned_glyphs();
-                    while let Some((rel, g)) = glyphs.next_with_pen() {
-                        let byte = byte_table.get(gi).copied().unwrap_or(0);
-                        gi += 1;
-                        let gy = mark_y.next_y(&glyph_run, g);
-                        let small_id = match u16::try_from(g.id) {
-                            Ok(v) if v != LARGE_BROKEN_GLYPH_ID => v,
-                            _ => {
-                                large_ids.push((broken_glyphs.len() as u32, g.id));
-                                LARGE_BROKEN_GLYPH_ID
-                            }
-                        };
-                        broken_glyphs.push(BrokenGlyph {
-                            pen_x: rel + (g.x + shift_x),
-                            y: gy,
-                            byte,
-                            id: small_id,
-                            run_meta: run_meta_idx,
-                        });
-                    }
-                }
-            }
+            self.emit_line_inline_glyphs(li, byte_table, &mut broken_runs, &mut broken_glyphs, &mut large_ids);
             line_glyph_ranges.push((start, broken_glyphs.len() as u32));
         }
         glyph_masks.resize(broken_glyphs.len(), Cell::new(PackedMask::UNKNOWN));
@@ -521,6 +469,251 @@ impl BrokenParagraph {
         self.broken_glyphs = broken_glyphs;
         self.glyph_masks = glyph_masks;
         self.large_broken_glyph_ids = large_ids;
+    }
+
+    fn emit_line_inline_glyphs(
+        &self,
+        li: usize,
+        byte_table: &mut Vec<u32>,
+        broken_runs: &mut Vec<BrokenRunMeta>,
+        broken_glyphs: &mut Vec<BrokenGlyph>,
+        large_ids: &mut Vec<(u32, u32)>,
+    ) {
+        let Some(line) = self.get(li) else { return };
+        byte_table.clear();
+        for run in line.runs() {
+            for cl in run.visual_clusters() {
+                let n = cl.glyphs().count();
+                if n > 0 {
+                    byte_table.resize(byte_table.len() + n, cl.text_range().start as u32);
+                }
+            }
+        }
+        let mut gi = 0usize;
+        for item in line.items() {
+            let crate::engine::PositionedItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            if crate::is_hidden_size(glyph_run.font_size()) {
+                gi += glyph_run.glyphs().count();
+                continue;
+            }
+            let run_meta_idx = broken_runs.len() as u16;
+            let coords_key = glyph_run
+                .normalized_coords()
+                .iter()
+                .fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
+            broken_runs.push(BrokenRunMeta {
+                coords_key,
+                run_index: glyph_run.raw_run_index(),
+                baseline: glyph_run.baseline(),
+            });
+            let shift_x = glyph_run.mono_shift_px();
+            let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
+            let mut glyphs = glyph_run.positioned_glyphs();
+            while let Some((rel, g)) = glyphs.next_with_pen() {
+                let byte = byte_table.get(gi).copied().unwrap_or(0);
+                gi += 1;
+                let gy = mark_y.next_y(&glyph_run, g);
+                let small_id = match u16::try_from(g.id) {
+                    Ok(v) if v != LARGE_BROKEN_GLYPH_ID => v,
+                    _ => {
+                        large_ids.push((broken_glyphs.len() as u32, g.id));
+                        LARGE_BROKEN_GLYPH_ID
+                    }
+                };
+                broken_glyphs.push(BrokenGlyph {
+                    pen_x: rel + (g.x + shift_x),
+                    y: gy,
+                    byte,
+                    id: small_id,
+                    run_meta: run_meta_idx,
+                });
+            }
+        }
+    }
+
+    fn clear_and_shrink_inline_glyphs(&mut self) {
+        self.mask_stamp.set(MaskEpochStamp::default());
+        self.line_glyph_ranges.clear();
+        self.line_glyph_ranges.shrink_to(0);
+        self.broken_runs.clear();
+        self.broken_runs.shrink_to(0);
+        self.broken_glyphs.clear();
+        self.broken_glyphs.shrink_to(0);
+        self.glyph_masks.clear();
+        self.glyph_masks.shrink_to(0);
+        self.large_broken_glyph_ids.clear();
+        self.large_broken_glyph_ids.shrink_to(0);
+    }
+
+    /// Incrementally splices inline glyph geometry and warm prefix/suffix `Cell<PackedMask>` +
+    /// `mask_stamp` from `old`, re-emitting only changed middle lines `keep_prefix..mid_end_line`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn splice_inline_glyphs(
+        &mut self,
+        old: &BrokenParagraph,
+        keep_prefix: usize,
+        mid_end_line: usize,
+        old_tail_line: usize,
+        byte_delta: isize,
+        run_delta: isize,
+        d_y_zero: bool,
+        byte_table: &mut Vec<u32>,
+    ) {
+        if !old.has_inline_glyphs() || old.broken_runs.len() != old.items.len() {
+            self.populate_inline_glyphs(byte_table);
+            return;
+        }
+        let line_count = self.lines.len();
+        if line_count == 0 {
+            self.clear_and_shrink_inline_glyphs();
+            return;
+        }
+
+        let prefix_runs = if keep_prefix == 0 { 0 } else { old.line_item_range(keep_prefix - 1).end };
+        let prefix_glyphs = if keep_prefix == 0 { 0 } else { old.line_glyph_ranges[keep_prefix - 1].1 as usize };
+        let old_tail_runs = if old_tail_line < old.lines.len() {
+            old.line_item_range(old_tail_line).start
+        } else {
+            old.broken_runs.len()
+        };
+        let old_tail_glyphs = if old_tail_line < old.lines.len() {
+            old.line_glyph_ranges[old_tail_line].0 as usize
+        } else {
+            old.broken_glyphs.len()
+        };
+        let suffix_runs = old.broken_runs.len() - old_tail_runs;
+        let suffix_glyphs = old.broken_glyphs.len() - old_tail_glyphs;
+
+        // Admission check on changed middle lines only (O(changed lines)).
+        let mut mid_runs = 0usize;
+        let mut mid_glyphs = 0usize;
+        for li in keep_prefix..mid_end_line {
+            let item_range = self.line_item_range(li);
+            for &it in &self.items[item_range] {
+                if it.is_inline_box() {
+                    continue;
+                }
+                let sl = self.glyph_slices[it.index as usize];
+                let run = &self.shaped.runs[sl.run_index as usize];
+                if crate::is_hidden_size(run.font_size) {
+                    continue;
+                }
+                mid_runs += 1;
+                if prefix_runs + mid_runs + suffix_runs > usize::from(u16::MAX) {
+                    self.clear_and_shrink_inline_glyphs();
+                    return;
+                }
+                for ci in sl.cluster_start as usize..sl.cluster_end as usize {
+                    let c = self.shaped.clusters[ci];
+                    if c.is_ligature_cont() {
+                        continue;
+                    }
+                    mid_glyphs += self.shaped.cluster_glyph_len(ci);
+                    if prefix_glyphs + mid_glyphs + suffix_glyphs > MAX_INLINE_GLYPHS {
+                        self.clear_and_shrink_inline_glyphs();
+                        return;
+                    }
+                }
+            }
+        }
+
+        let total_runs = prefix_runs + mid_runs + suffix_runs;
+        let total_glyphs = prefix_glyphs + mid_glyphs + suffix_glyphs;
+
+        let mut line_glyph_ranges = std::mem::take(&mut self.line_glyph_ranges);
+        let mut broken_runs = std::mem::take(&mut self.broken_runs);
+        let mut broken_glyphs = std::mem::take(&mut self.broken_glyphs);
+        let mut glyph_masks = std::mem::take(&mut self.glyph_masks);
+        let mut large_ids = std::mem::take(&mut self.large_broken_glyph_ids);
+
+        line_glyph_ranges.clear();
+        broken_runs.clear();
+        broken_glyphs.clear();
+        glyph_masks.clear();
+        large_ids.clear();
+
+        line_glyph_ranges.reserve(line_count);
+        broken_runs.reserve(total_runs);
+        broken_glyphs.reserve(total_glyphs);
+        glyph_masks.reserve(total_glyphs);
+
+        // 1. Copy untouched prefix verbatim, preserving warm PackedMask slots.
+        line_glyph_ranges.extend_from_slice(&old.line_glyph_ranges[..keep_prefix]);
+        broken_runs.extend_from_slice(&old.broken_runs[..prefix_runs]);
+        broken_glyphs.extend_from_slice(&old.broken_glyphs[..prefix_glyphs]);
+        glyph_masks.extend(old.glyph_masks[..prefix_glyphs].iter().map(|c| Cell::new(c.get())));
+        let pre_large = old
+            .large_broken_glyph_ids
+            .partition_point(|&(idx, _)| (idx as usize) < prefix_glyphs);
+        large_ids.extend_from_slice(&old.large_broken_glyph_ids[..pre_large]);
+
+        // 2. Emit changed middle lines with fresh MASK_UNKNOWN slots.
+        for li in keep_prefix..mid_end_line {
+            let start = broken_glyphs.len() as u32;
+            self.emit_line_inline_glyphs(li, byte_table, &mut broken_runs, &mut broken_glyphs, &mut large_ids);
+            line_glyph_ranges.push((start, broken_glyphs.len() as u32));
+        }
+        glyph_masks.resize(broken_glyphs.len(), Cell::new(PackedMask::UNKNOWN));
+
+        // 3. Copy & shift untouched suffix, preserving warm PackedMask slots.
+        if old_tail_line < old.lines.len() {
+            let d_glyph = broken_glyphs.len() as isize - old_tail_glyphs as isize;
+            let d_run_meta = broken_runs.len() as isize - old_tail_runs as isize;
+            let d_lines = mid_end_line as isize - old_tail_line as isize;
+            for &(gs, ge) in &old.line_glyph_ranges[old_tail_line..] {
+                line_glyph_ranges.push((
+                    (gs as isize + d_glyph) as u32,
+                    (ge as isize + d_glyph) as u32,
+                ));
+            }
+            if d_y_zero {
+                for &m in &old.broken_runs[old_tail_runs..] {
+                    broken_runs.push(BrokenRunMeta {
+                        coords_key: m.coords_key,
+                        run_index: (m.run_index as isize + run_delta) as u32,
+                        baseline: m.baseline,
+                    });
+                }
+            } else {
+                for old_li in old_tail_line..old.lines.len() {
+                    let new_li = (old_li as isize + d_lines) as usize;
+                    let old_base = old.lines[old_li].baseline;
+                    let new_base = self.lines[new_li].baseline;
+                    for &m in &old.broken_runs[old.line_item_range(old_li)] {
+                        broken_runs.push(BrokenRunMeta {
+                            coords_key: m.coords_key,
+                            run_index: (m.run_index as isize + run_delta) as u32,
+                            baseline: (m.baseline - old_base) + new_base,
+                        });
+                    }
+                }
+            }
+            for &g in &old.broken_glyphs[old_tail_glyphs..] {
+                broken_glyphs.push(BrokenGlyph {
+                    pen_x: g.pen_x,
+                    y: g.y,
+                    byte: (g.byte as isize + byte_delta) as u32,
+                    id: g.id,
+                    run_meta: (g.run_meta as isize + d_run_meta) as u16,
+                });
+            }
+            glyph_masks.extend(old.glyph_masks[old_tail_glyphs..].iter().map(|c| Cell::new(c.get())));
+            let suf_large = old
+                .large_broken_glyph_ids
+                .partition_point(|&(idx, _)| (idx as usize) < old_tail_glyphs);
+            for &(idx, full_id) in &old.large_broken_glyph_ids[suf_large..] {
+                large_ids.push(((idx as isize + d_glyph) as u32, full_id));
+            }
+        }
+
+        self.line_glyph_ranges = line_glyph_ranges;
+        self.broken_runs = broken_runs;
+        self.broken_glyphs = broken_glyphs;
+        self.glyph_masks = glyph_masks;
+        self.large_broken_glyph_ids = large_ids;
+        self.mask_stamp.set(old.mask_stamp.get());
     }
 }
 

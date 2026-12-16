@@ -6,6 +6,7 @@
 
 pub mod align;
 pub mod glyph_masks;
+pub(crate) mod splice;
 mod step;
 
 use std::cell::Cell;

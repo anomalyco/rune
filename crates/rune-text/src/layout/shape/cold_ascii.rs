@@ -437,6 +437,7 @@ impl TextSystem {
         keep: Keep,
         no_wrap_analysis: bool,
         stamp_id: bool,
+        allow_keyboard_route: bool,
         byte_order: bool,
         base: BaseDirection,
         cache: bool,
@@ -547,7 +548,12 @@ impl TextSystem {
         if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout_rc) {
             self.has_unresolved_fallback = true;
         }
-        Some(self.finish_cold_layout(
+        let owned_span = (keep != Keep::Secret
+            && !spec.redacted
+            && stamp_id
+            && text.len() <= super::super::incremental::MAX_INCR_TEXT_BYTES)
+            .then(|| super::super::incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, plan.hint));
+        let finished = self.finish_cold_layout(
             layout_rc,
             recycled_cap,
             text,
@@ -559,6 +565,13 @@ impl TextSystem {
             shape_key,
             key,
             g,
-        ))
+        );
+        if let Some(span) = owned_span {
+            self.record_incremental_slot(
+                spec, scale, max_width, keep, stamp_id, base, byte_order,
+                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, span,
+            );
+        }
+        Some(finished)
     }
 }

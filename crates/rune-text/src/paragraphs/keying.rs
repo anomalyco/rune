@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 
 use super::*;
 
-mod hints;
+pub(crate) mod hints;
 pub(super) use hints::*;
 
 /// A paragraph found in a text: its bytes, direction, key and isolated pills, and for a run of

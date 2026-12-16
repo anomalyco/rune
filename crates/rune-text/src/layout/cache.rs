@@ -605,6 +605,13 @@ const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
 /// so boundary widths within 1/64 px still run Parley's exact line breaker.
 const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
 
+impl<T> Entry<T> {
+    #[inline]
+    pub(in crate::layout) fn shape(&self) -> u64 {
+        self.shape
+    }
+}
+
 impl<T: CacheValue> Entry<T> {
     pub(crate) fn new(value: T, used: u32, text_len: usize, shape: u64) -> Self {
         let cost = value.layout_cost(text_len).min(u32::MAX as usize) as u32;

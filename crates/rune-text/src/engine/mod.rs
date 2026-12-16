@@ -16,6 +16,7 @@ pub mod ascii_table;
 pub mod bidi;
 pub mod break_table;
 pub mod breaker;
+pub(crate) mod incremental;
 pub mod shaped;
 pub mod shaper;
 pub mod spans;
@@ -574,6 +575,24 @@ impl EngineScratch {
             quantize,
             collection,
         )
+    }
+
+    /// Runs Stage-1 incremental windowed analysis, shaping, guard-collar verification, and
+    /// lossless 21-field `ShapedParagraph` splice. Returns `None` on any fail-closed fallback.
+    pub(crate) fn try_shape_incremental(
+        &mut self,
+        collection: &FontCollection,
+        params: &incremental::IncrementalShapeParams<'_>,
+    ) -> Option<incremental::IncrementalShapeOutcome> {
+        let out = incremental::try_shape_incremental(
+            &mut self.analyzer,
+            &mut self.analysis,
+            &mut self.shaper,
+            collection,
+            params,
+        )?;
+        self.shape_passes = self.shape_passes.saturating_add(1);
+        Some(out)
     }
 
     /// Runs Stage 2: break `shaped` into lines without cloning run/cluster/glyph arrays.

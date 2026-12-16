@@ -337,7 +337,19 @@ impl TextSystem {
         align: Alignment,
         keep: Keep,
     ) -> Rc<BrokenParagraph> {
-        self.layout_input_mode(spec, scale, max_width, align, keep, false, true, true)
+        self.layout_input_with_prev(spec, scale, max_width, align, keep, None)
+    }
+
+    pub(crate) fn layout_input_with_prev(
+        &mut self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        keep: Keep,
+        prev_hint: Option<&BrokenParagraph>,
+    ) -> Rc<BrokenParagraph> {
+        self.layout_input_mode_with_prev(spec, scale, max_width, align, keep, false, true, true, prev_hint)
     }
 
     #[inline]
@@ -412,6 +424,24 @@ impl TextSystem {
         stamp_id: bool,
         allow_keyboard_route: bool,
     ) -> Rc<BrokenParagraph> {
+        self.layout_input_mode_with_prev(
+            spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id, allow_keyboard_route, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_input_mode_with_prev(
+        &mut self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        keep: Keep,
+        no_wrap_analysis: bool,
+        stamp_id: bool,
+        allow_keyboard_route: bool,
+        prev_hint: Option<&BrokenParagraph>,
+    ) -> Rc<BrokenParagraph> {
         let byte_order = spec.is_byte_order();
         let (text_indent, hanging_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, base) = (
             spec.text_indent,
@@ -477,7 +507,7 @@ impl TextSystem {
         let l = self.layout_with_scratch(
             spec, scale, max_width, align, keep, no_wrap_analysis, stamp_id,
             allow_keyboard_route, byte_order, base, has_indented_blocks, fit, pretty,
-            cache, no_inline_extras, shape_key, key, g, &mut scratch,
+            cache, no_inline_extras, shape_key, key, g, &mut scratch, prev_hint,
         );
         if keep != Keep::Secret {
             self.family_stacks.put_scratch(scratch);
@@ -587,27 +617,46 @@ impl TextSystem {
             source = Source::Pooled(promoted, cap);
         }
         let target = Rc::get_mut(&mut l).expect("exclusive BrokenParagraph");
-        line_break::break_new(
-            &mut self.engine_scratch,
-            target,
-            shaped,
-            spec.content,
-            spec.blocks,
-            spec.code_block,
-            spec.text_indent,
-            spec.hanging_indent,
-            spec.line_layouts,
-            indented,
-            spec.style.size,
-            scale,
-            max_width,
-            spec.wrap_anywhere,
-            pretty,
-            no_wrap,
-            fit.then_some(-justify::BASE_EM * spec.style.size * scale),
-            align,
-        );
-        crate::layout::id::stamp(&l);
+        let same_commit_rebreak = if !fit
+            && !pretty
+            && !indented
+            && !has_indented_blocks
+            && spec.line_layouts.is_empty()
+            && no_wrap.is_empty()
+            && max_width.is_some_and(|w| w > 0.0)
+        {
+            self.try_rebreak_incremental_same_commit(
+                g, shape_key, spec, scale, max_width, align, &shaped, target,
+            )
+        } else {
+            None
+        };
+        if same_commit_rebreak.is_none() {
+            line_break::break_new(
+                &mut self.engine_scratch,
+                target,
+                shaped,
+                spec.content,
+                spec.blocks,
+                spec.code_block,
+                spec.text_indent,
+                spec.hanging_indent,
+                spec.line_layouts,
+                indented,
+                spec.style.size,
+                scale,
+                max_width,
+                spec.wrap_anywhere,
+                pretty,
+                no_wrap,
+                fit.then_some(-justify::BASE_EM * spec.style.size * scale),
+                align,
+            );
+        }
+        let new_id = crate::layout::id::stamp(&l);
+        if let Some((slot_idx, top2)) = same_commit_rebreak {
+            self.finish_same_commit_rebreak(slot_idx, key, new_id, top2);
+        }
         let adv = super::cache::single_line_advance(&l, spec.content, plain_single);
         let entry = match source {
             Source::Intrinsic => Entry::new(l.clone(), g, spec.content.len(), shape_key)
@@ -631,6 +680,7 @@ impl TextSystem {
 
 mod cold;
 pub(crate) mod compose;
+pub(crate) mod incremental;
 pub(crate) use cold::printable_ascii_fully_covered_rune;
 pub(crate) mod prepare;
 

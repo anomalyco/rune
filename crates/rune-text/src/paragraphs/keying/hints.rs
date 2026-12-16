@@ -9,7 +9,7 @@ use super::super::{Flow, ParagraphLayout, Span};
 /// Fast 64-bit FxHash matching `rune_edit::secure::fx_hash_bytes` to verify document identity
 /// across `LastEdit` and IME preedit splice hints without retaining a duplicate `Rc<str>` copy.
 #[inline]
-pub(in crate::paragraphs) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = 0u64;
     let (chunks, rem) = bytes.as_chunks::<8>();
@@ -26,46 +26,46 @@ pub(in crate::paragraphs) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
 
 /// Byte-level splice bounds and pre/post content hashes recorded by an upstream `TextEdit` edit.
 #[derive(Clone, Copy)]
-pub(in crate::paragraphs) struct EditSplice {
-    pub(in crate::paragraphs) prev_rev: u64,
-    pub(in crate::paragraphs) new_rev: u64,
-    pub(in crate::paragraphs) prev_hash: u64,
-    pub(in crate::paragraphs) new_hash: u64,
-    pub(in crate::paragraphs) at: u32,
-    pub(in crate::paragraphs) removed: u32,
-    pub(in crate::paragraphs) inserted: u32,
+pub(crate) struct EditSplice {
+    pub(crate) prev_rev: u64,
+    pub(crate) new_rev: u64,
+    pub(crate) prev_hash: u64,
+    pub(crate) new_hash: u64,
+    pub(crate) at: u32,
+    pub(crate) removed: u32,
+    pub(crate) inserted: u32,
 }
 
 /// Active IME preedit splice layered over a `TextEdit`'s committed base text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::paragraphs) struct DisplaySplice {
-    pub(in crate::paragraphs) display_hash: u64,
-    pub(in crate::paragraphs) at: u32,
-    pub(in crate::paragraphs) removed: u32,
-    pub(in crate::paragraphs) inserted: u32,
+pub(crate) struct DisplaySplice {
+    pub(crate) display_hash: u64,
+    pub(crate) at: u32,
+    pub(crate) removed: u32,
+    pub(crate) inserted: u32,
 }
 
 /// Model identity, revision, content hash, optional IME preedit splice, and optional single-range
 /// edit splice hint registered for a `TextEdit` buffer `(ptr, len)` just before layout.
 #[derive(Clone, Copy)]
-pub(in crate::paragraphs) struct EditHint {
+pub(crate) struct EditHint {
     ptr: usize,
     len: usize,
-    pub(in crate::paragraphs) model_id: u64,
-    pub(in crate::paragraphs) rev: u64,
-    pub(in crate::paragraphs) text_hash: u64,
-    pub(in crate::paragraphs) preedit: Option<DisplaySplice>,
+    pub(crate) model_id: u64,
+    pub(crate) rev: u64,
+    pub(crate) text_hash: u64,
+    pub(crate) preedit: Option<DisplaySplice>,
     /// Optional `TextInput::shape_key` bound to this exact certified `(ptr, len, content_hash)`
     /// snapshot in the same commit; when matched, `reuse_bounds` skips re-hashing `content`.
-    pub(in crate::paragraphs) certified_shape_key: Option<u64>,
-    pub(in crate::paragraphs) last_edit: Option<EditSplice>,
+    pub(crate) certified_shape_key: Option<u64>,
+    pub(crate) last_edit: Option<EditSplice>,
 }
 
 impl EditHint {
     /// Expected FxHash of the live layout `content` slice (`display_hash` during IME preedit,
     /// committed `text_hash` otherwise).
     #[inline]
-    pub(in crate::paragraphs) fn content_hash(self) -> u64 {
+    pub(crate) fn content_hash(self) -> u64 {
         self.preedit.map_or(self.text_hash, |p| p.display_hash)
     }
 }
@@ -207,7 +207,7 @@ pub(in crate::paragraphs) fn clear_edit_hints() {
         .ok();
 }
 
-pub(in crate::paragraphs) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
+pub(crate) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
     let ptr = content.as_ptr().addr();
     let len = content.len();
     EDIT_HINTS

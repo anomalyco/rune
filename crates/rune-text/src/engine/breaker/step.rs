@@ -576,3 +576,138 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     *out_full_width = full_width;
     *out_height = if sink.lines.is_empty() { 0.0 } else { (sink.line_y - params.y_frac) as f32 };
 }
+
+/// Output of [`break_range_until_converged`].
+pub(super) struct IncrementalRangeResult {
+    pub(super) converged_old_tail: Option<usize>,
+    pub(super) end_y: f64,
+}
+
+/// Breaks greedy single-paragraph lines starting at `(start_item, start_cluster)` and stops as
+/// soon as a committed line ends at a verified suffix line start in `old` past `diff_end_new_byte`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn break_range_until_converged(
+    old: &super::BrokenParagraph,
+    shaped: &ShapedParagraph,
+    params: &BreakParams<'_>,
+    scratch: &mut BreakerScratch,
+    sink: &mut LineSink<'_>,
+    mut start_item: u32,
+    mut start_cluster: u32,
+    start_line_in_para: usize,
+    diff_end_old_byte: usize,
+    diff_end_new_byte: usize,
+    byte_delta: isize,
+    cluster_delta: isize,
+    run_delta: isize,
+) -> Option<IncrementalRangeResult> {
+    let max_w = params.max_width?;
+    let item_count = shaped.logical_items.len() as u32;
+    let indent_for = |l_in_p: usize| if l_in_p == 0 { params.first_indent } else { params.hanging_indent };
+
+    let mut cur = BreakerCursor::default();
+    cur.reset_for_line(shaped);
+    cur.item_idx = start_item;
+    cur.cluster_idx = start_cluster;
+    let mut line_in_para = start_line_in_para;
+    let mut line_indent = indent_for(line_in_para);
+    let mut avail = max_w - line_indent;
+    let (mut soft_break, mut emerg_break) = (None::<BreakerCursor>, None::<BreakerCursor>);
+
+    let check_converged = |next_item: u32, next_cluster: u32, next_line_in_para: usize| -> Option<usize> {
+        if next_line_in_para == 0 || next_item >= item_count { return None; }
+        let LogicalItem::TextRun(new_run) = shaped.logical_items[next_item as usize] else { return None; };
+        let run = &shaped.runs[new_run as usize];
+        let next_ci = next_cluster.max(run.cluster_start) as usize;
+        if next_ci >= shaped.clusters.len() { return None; }
+        let new_next_byte = shaped.clusters[next_ci].byte_start as usize;
+        if new_next_byte < diff_end_new_byte { return None; }
+        let old_next_byte = usize::try_from(new_next_byte as isize - byte_delta).ok()?;
+        if old_next_byte < diff_end_old_byte { return None; }
+        let old_tail_line = old.line_byte_ranges.partition_point(|&(s, _)| (s as usize) < old_next_byte);
+        if old_tail_line < 1 || old_tail_line >= old.lines.len()
+            || old.line_byte_ranges[old_tail_line].0 as usize != old_next_byte
+            || old.lines[old_tail_line - 1].break_reason() == BreakReason::Explicit
+        {
+            return None;
+        }
+        let old_run = old.shaped.runs.partition_point(|r| (r.byte_end as usize) <= old_next_byte);
+        if old_run >= old.shaped.runs.len() || (new_run as isize - old_run as isize) != run_delta {
+            return None;
+        }
+        let old_r = &old.shaped.runs[old_run];
+        let old_slice = &old.shaped.clusters[old_r.cluster_start as usize..old_r.cluster_end as usize];
+        let old_next_ci = old_r.cluster_start as usize + old_slice.partition_point(|c| (c.byte_start as usize) < old_next_byte);
+        if old_next_ci >= old.shaped.clusters.len()
+            || old.shaped.clusters[old_next_ci].byte_start as usize != old_next_byte
+            || (next_ci as isize - old_next_ci as isize) != cluster_delta
+        {
+            return None;
+        }
+        Some(old_tail_line)
+    };
+
+    while cur.item_idx < item_count {
+        let LogicalItem::TextRun(ri) = shaped.logical_items[cur.item_idx as usize] else { return None; };
+        let run = &shaped.runs[ri as usize];
+        if cur.cluster_idx < run.cluster_start { cur.cluster_idx = run.cluster_start; }
+        let mut broke = false;
+        while cur.cluster_idx < run.cluster_end {
+            let ci = cur.cluster_idx as usize;
+            let mut atom_end = ci + 1;
+            while atom_end < run.cluster_end as usize && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
+            let c = shaped.clusters[ci];
+            let ws = c.whitespace();
+            if ws == Whitespace::Newline { return None; }
+            let style_idx = shaped.cluster_style_index(ri as usize, ci);
+            let prev_wrap = cur.text_wrap();
+            cur.set_text_wrap(shaped.span_text_wrap(style_idx));
+            let overflow_wrap = params.wrap_anywhere || shaped.span_overflow_wrap(style_idx);
+
+            if !cur.no_break_after() && prev_wrap && cur.x != 0.0 {
+                if c.is_soft_wrap_before() { soft_break = Some(cur); }
+                else if overflow_wrap { emerg_break = Some(cur); }
+            }
+
+            let next_x = cur.x + shaped.atom_raw_advance(ci, atom_end);
+            let hangs_full = matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator);
+            if next_x <= avail || hangs_full {
+                cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
+                if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
+                if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
+                if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }
+                cur.cluster_idx = atom_end as u32;
+            } else if let Some(prev) = soft_break.take() {
+                cur = prev; emerg_break = None;
+                sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Regular, 0.0, max_w, line_indent, None, scratch);
+                line_in_para += 1;
+                if let Some(old_tail) = check_converged(start_item, start_cluster, line_in_para) {
+                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y });
+                }
+                line_indent = indent_for(line_in_para); avail = max_w - line_indent;
+                broke = true; break;
+            } else if let Some(prev) = emerg_break.take() {
+                cur = prev;
+                sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Emergency, 0.0, max_w, line_indent, None, scratch);
+                line_in_para += 1;
+                if let Some(old_tail) = check_converged(start_item, start_cluster, line_in_para) {
+                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y });
+                }
+                line_indent = indent_for(line_in_para); avail = max_w - line_indent;
+                broke = true; break;
+            } else {
+                cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
+                if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
+                if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
+                if !is_horizontal_ws(ws) { cur.set_no_break_after(false); }
+                cur.cluster_idx = atom_end as u32;
+            }
+        }
+        if !broke { cur.item_idx += 1; }
+    }
+
+    if cur.has_content() || sink.lines.is_empty() {
+        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::None, 0.0, max_w, line_indent, None, scratch);
+    }
+    Some(IncrementalRangeResult { converged_old_tail: None, end_y: sink.line_y })
+}
