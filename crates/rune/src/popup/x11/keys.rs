@@ -20,6 +20,43 @@ const X11_NOTIFY_DETAIL_POINTER: u8 = 5;
 const X11_NOTIFY_DETAIL_POINTER_ROOT: u8 = 6;
 const X11_NOTIFY_DETAIL_NONE: u8 = 7;
 
+/// Applies a modifier key's own press or release transition to a core X11 `KeyButMask` bitfield.
+///
+/// Core X11 `KeyPress` and `KeyRelease` events report the modifier state *before* the key
+/// transition (pressing Shift carries `0`; releasing Shift still carries `SHIFT`). Callers keep
+/// the raw pre-transition mask for [`lookup_x11_keysym`] and decode Rune's reported
+/// `(Mods, KeyModifierState)` from this post-transition mask so modifiers do not lag or stick.
+///
+/// Because core X11 exposes only a single bit per modifier group, releasing either side (such as
+/// `ShiftLeft` while `ShiftRight` is also held) clears that group's bit until a subsequent X11
+/// event reports the remaining key.
+pub(super) const fn post_transition_x11_mask(
+    mask_bits: u16,
+    physical: Option<PhysicalKeyCode>,
+    logical_modifier: Option<Modifier>,
+    pressed: bool,
+) -> u16 {
+    let bit = match logical_modifier {
+        Some(Modifier::ShiftLeft | Modifier::ShiftRight) => X11_MOD_SHIFT,
+        Some(Modifier::ControlLeft | Modifier::ControlRight) => X11_MOD_CONTROL,
+        Some(Modifier::AltLeft | Modifier::AltRight) => X11_MOD_MOD1,
+        Some(Modifier::SuperLeft | Modifier::SuperRight) => X11_MOD_MOD4,
+        Some(Modifier::AltGraph) => X11_MOD_MOD5,
+        _ => match physical {
+            Some(PhysicalKeyCode::ShiftLeft | PhysicalKeyCode::ShiftRight) => X11_MOD_SHIFT,
+            Some(PhysicalKeyCode::ControlLeft | PhysicalKeyCode::ControlRight) => X11_MOD_CONTROL,
+            Some(PhysicalKeyCode::AltLeft | PhysicalKeyCode::AltRight) => X11_MOD_MOD1,
+            Some(PhysicalKeyCode::SuperLeft | PhysicalKeyCode::SuperRight) => X11_MOD_MOD4,
+            _ => 0,
+        },
+    };
+    if pressed {
+        mask_bits | bit
+    } else {
+        mask_bits & !bit
+    }
+}
+
 /// Decodes X11 `KeyButMask` bits into Rune `(Mods, KeyModifierState)`.
 pub(crate) fn decode_x11_modifiers(mask_bits: u16) -> (Mods, KeyModifierState) {
     let ctrl = (mask_bits & X11_MOD_CONTROL) != 0;
@@ -278,9 +315,10 @@ pub(crate) fn translate_x11_key(
     mask_bits: u16,
     pressed: bool,
 ) -> TranslatedX11Key {
-    let (mods, modifier_state) = decode_x11_modifiers(mask_bits);
     let physical = x11_keycode_to_physical(x11_keycode);
     let logical_modifier = effective_keysym.and_then(modifier_x11_keysym);
+    let post_mask = post_transition_x11_mask(mask_bits, physical, logical_modifier, pressed);
+    let (mods, modifier_state) = decode_x11_modifiers(post_mask);
 
     if let Some(sym) = effective_keysym
         && let Some(named) = named_x11_keysym(sym)

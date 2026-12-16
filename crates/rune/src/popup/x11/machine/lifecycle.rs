@@ -52,6 +52,7 @@ pub(crate) fn step_lifecycle(
                 configure_serial,
                 grab_attached,
                 passive,
+                captured_buttons: 0,
             };
             Effects::one(X11PopupEffect::MapAndRaise)
         }
@@ -60,6 +61,7 @@ pub(crate) fn step_lifecycle(
             X11PopupState::Open {
                 grab_attached,
                 passive,
+                captured_buttons,
                 ..
             },
             X11PopupEvent::Reposition {
@@ -77,6 +79,7 @@ pub(crate) fn step_lifecycle(
                 configure_serial,
                 grab_attached,
                 passive,
+                captured_buttons,
             };
             let mut out = Effects::two(
                 X11PopupEffect::ConfigureGeometry {
@@ -123,6 +126,7 @@ pub(crate) fn step_lifecycle(
                 configure_serial,
                 grab_attached,
                 passive,
+                captured_buttons,
                 ..
             },
             X11PopupEvent::ScaleChanged {
@@ -137,6 +141,7 @@ pub(crate) fn step_lifecycle(
                 configure_serial,
                 grab_attached,
                 passive,
+                captured_buttons,
             };
             Effects::one(X11PopupEffect::ConfigureGeometry {
                 rect: physical_rect,
@@ -182,6 +187,7 @@ pub(crate) fn step_lifecycle(
                 configure_serial,
                 grab_attached,
                 passive,
+                captured_buttons,
             },
             X11PopupEvent::SyncPhysicalSize { width, height },
         ) => {
@@ -199,6 +205,7 @@ pub(crate) fn step_lifecycle(
                 configure_serial,
                 grab_attached,
                 passive,
+                captured_buttons,
             };
             Effects::one(X11PopupEffect::ConfigureGeometry {
                 rect: physical_rect,

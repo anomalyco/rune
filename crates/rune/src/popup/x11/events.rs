@@ -4,14 +4,16 @@
 
 use rune_core::linux_x11::{Event as XEvent, xproto::KeyButMask};
 
+use crate::machine::Effects;
 use crate::popup::{BackendEvent, BackendKeyEvent, PopupInputKind};
-use crate::{Key, Mods};
+use crate::{Key, KeyModifierState, Mods};
 
 use super::backend::X11PopupBackend;
 use super::geometry::physical_to_logical;
 use super::keys::{decode_x11_modifiers, should_dismiss_on_x11_focus_out, translate_x11_key};
 use super::machine::{
-    X11ButtonAction, X11GrabEvent, X11PointerHit, decode_x11_button, hit_test_root_point,
+    X11GrabEvent, X11HitWindow, X11PointerCapture, X11PointerEffect, decode_x11_button,
+    route_x11_pointer_button, route_x11_pointer_motion,
 };
 use super::window::{key_but_mask_bits, notify_detail_u8, notify_mode_u8};
 
@@ -68,6 +70,9 @@ impl X11PopupBackend {
             }
 
             XEvent::EnterNotify(e) => {
+                if self.active_pointer_capture().is_some() {
+                    return;
+                }
                 let Some(&id) = self.window_to_id.get(&e.event) else {
                     return;
                 };
@@ -84,6 +89,9 @@ impl X11PopupBackend {
             }
 
             XEvent::LeaveNotify(e) => {
+                if self.active_pointer_capture().is_some() {
+                    return;
+                }
                 let Some(&id) = self.window_to_id.get(&e.event) else {
                     return;
                 };
@@ -96,35 +104,15 @@ impl X11PopupBackend {
 
             XEvent::MotionNotify(m) => {
                 let windows = self.hit_windows_snapshot();
-                match hit_test_root_point(i32::from(m.root_x), i32::from(m.root_y), &windows) {
-                    X11PointerHit::InsidePopup {
-                        id,
-                        local_x,
-                        local_y,
-                    } => {
-                        if self.hovered != Some(id) {
-                            if let Some(prev) = self.hovered.replace(id) {
-                                self.push_event(BackendEvent::PointerLeave { id: prev });
-                            }
-                            self.push_event(BackendEvent::PointerEnter {
-                                id,
-                                x: local_x,
-                                y: local_y,
-                            });
-                        } else {
-                            self.push_event(BackendEvent::PointerMotion {
-                                id,
-                                x: local_x,
-                                y: local_y,
-                            });
-                        }
-                    }
-                    X11PointerHit::OutsideAllPopups => {
-                        if let Some(prev) = self.hovered.take() {
-                            self.push_event(BackendEvent::PointerLeave { id: prev });
-                        }
-                    }
-                }
+                let capture = self.active_pointer_capture();
+                let effects = route_x11_pointer_motion(
+                    i32::from(m.root_x),
+                    i32::from(m.root_y),
+                    &windows,
+                    capture,
+                    &mut self.hovered,
+                );
+                self.apply_pointer_effects(effects, None);
             }
 
             XEvent::ButtonPress(b) => {
@@ -147,27 +135,62 @@ impl X11PopupBackend {
         }
     }
 
-    fn handle_button_event(
+    fn active_pointer_capture(&self) -> Option<X11PointerCapture> {
+        self.creation_order.iter().copied().rev().find_map(|id| {
+            let entry = self.popups.get(&id)?;
+            let buttons = entry.state.captured_buttons();
+            if buttons == 0 {
+                return None;
+            }
+            Some(X11PointerCapture {
+                window: X11HitWindow {
+                    id,
+                    rect: entry.state.physical_rect()?,
+                    passive: entry.state.is_passive(),
+                    scale: entry.state.scale_factor().unwrap_or(1.0),
+                },
+                buttons,
+            })
+        })
+    }
+
+    fn apply_pointer_effects(
         &mut self,
-        detail: u8,
-        root_x: i16,
-        root_y: i16,
-        state: KeyButMask,
-        pressed: bool,
+        effects: Effects<X11PointerEffect>,
+        press_mods: Option<(Mods, KeyModifierState)>,
     ) {
-        let (mods, _) = decode_x11_modifiers(key_but_mask_bits(state));
-        let Some(action) = decode_x11_button(detail, mods) else {
-            return;
-        };
-        let windows = self.hit_windows_snapshot();
-        match hit_test_root_point(i32::from(root_x), i32::from(root_y), &windows) {
-            X11PointerHit::InsidePopup {
-                id,
-                local_x,
-                local_y,
-            } => match action {
-                X11ButtonAction::Pointer(button) => {
+        for effect in effects {
+            match effect {
+                X11PointerEffect::Enter { id, x, y } => {
+                    self.push_event(BackendEvent::PointerEnter { id, x, y });
+                }
+                X11PointerEffect::Motion { id, x, y } => {
+                    self.push_event(BackendEvent::PointerMotion { id, x, y });
+                }
+                X11PointerEffect::Leave { id } => {
+                    self.push_event(BackendEvent::PointerLeave { id });
+                }
+                X11PointerEffect::SetCapture { id, buttons } => {
+                    if let Some(entry) = self.popups.get_mut(&id) {
+                        entry.state.set_captured_buttons(buttons);
+                    }
+                }
+                X11PointerEffect::Button {
+                    id,
+                    button,
+                    pressed,
+                    x,
+                    y,
+                } => {
                     let serial = if pressed {
+                        if let Some((mods, modifier_state)) = press_mods {
+                            let _ = self.grab.update_modifiers(id, (mods, modifier_state));
+                            self.push_event(BackendEvent::KeyboardModifiers {
+                                id,
+                                mods,
+                                modifier_state,
+                            });
+                        }
                         self.alloc_input_serial(PopupInputKind::Pointer)
                     } else {
                         0
@@ -178,33 +201,51 @@ impl X11PopupBackend {
                         serial,
                         button,
                         pressed,
-                        x: local_x,
-                        y: local_y,
+                        x,
+                        y,
                     });
                 }
-                X11ButtonAction::Wheel(wheel) if pressed => {
-                    self.push_event(BackendEvent::PointerWheel {
-                        id,
-                        x: local_x,
-                        y: local_y,
-                        wheel,
-                    });
+                X11PointerEffect::Wheel { id, x, y, wheel } => {
+                    self.push_event(BackendEvent::PointerWheel { id, x, y, wheel });
                 }
-                X11ButtonAction::Wheel(_) => {}
-            },
-            X11PointerHit::OutsideAllPopups => {
-                if pressed && matches!(action, X11ButtonAction::Pointer(_)) {
+                X11PointerEffect::OutsidePress => {
                     self.push_event(BackendEvent::OutsidePointerPress);
                 }
             }
         }
     }
 
+    fn handle_button_event(
+        &mut self,
+        detail: u8,
+        root_x: i16,
+        root_y: i16,
+        state: KeyButMask,
+        pressed: bool,
+    ) {
+        let (mods, modifier_state) = decode_x11_modifiers(key_but_mask_bits(state));
+        let Some(action) = decode_x11_button(detail, mods) else {
+            return;
+        };
+        let windows = self.hit_windows_snapshot();
+        let capture = self.active_pointer_capture();
+        let effects = route_x11_pointer_button(
+            action,
+            pressed,
+            i32::from(root_x),
+            i32::from(root_y),
+            &windows,
+            capture,
+            &mut self.hovered,
+        );
+        self.apply_pointer_effects(effects, pressed.then_some((mods, modifier_state)));
+    }
+
     fn handle_key_event(&mut self, keycode: u8, state: KeyButMask, pressed: bool) {
         let mask_bits = key_but_mask_bits(state);
-        let (mods, mod_state) = decode_x11_modifiers(mask_bits);
+        let (pre_mods, pre_mod_state) = decode_x11_modifiers(mask_bits);
         let (eff_sym, base_sym) = self.conn.as_ref().map_or((None, None), |c| {
-            c.lookup_keysym(keycode, mods.shift, mod_state.caps_lock())
+            c.lookup_keysym(keycode, pre_mods.shift, pre_mod_state.caps_lock())
         });
         let translated = translate_x11_key(keycode, eff_sym, base_sym, mask_bits, pressed);
 
@@ -222,6 +263,16 @@ impl X11PopupBackend {
         let Some(target_id) = target else {
             return;
         };
+        if self
+            .grab
+            .update_modifiers(target_id, (translated.mods, translated.modifier_state))
+        {
+            self.push_event(BackendEvent::KeyboardModifiers {
+                id: target_id,
+                mods: translated.mods,
+                modifier_state: translated.modifier_state,
+            });
+        }
         let serial = if pressed {
             self.alloc_input_serial(PopupInputKind::Keyboard)
         } else {

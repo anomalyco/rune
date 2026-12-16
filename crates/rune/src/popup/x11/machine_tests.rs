@@ -297,3 +297,401 @@ fn root_hit_testing_prefers_topmost_interactive_popup_and_detects_outside_clicks
         other => panic!("expected horizontal right wheel (button 7), got {other:?}"),
     }
 }
+
+#[test]
+fn x11_captured_popup_receives_off_popup_drag_motion_and_release_then_reconciles_hover() {
+    let a = PopupId::from_raw(10);
+    let b = PopupId::from_raw(20);
+    let win_a = X11HitWindow {
+        id: a,
+        rect: X11Rect::new(100, 100, 200, 160),
+        passive: false,
+        scale: 2.0,
+    };
+    let win_b = X11HitWindow {
+        id: b,
+        rect: X11Rect::new(400, 100, 160, 160),
+        passive: false,
+        scale: 2.0,
+    };
+    let windows = [win_a, win_b];
+    let mut hovered = Some(a);
+
+    // All five standard pointer buttons and extra buttons map to distinct non-zero bits.
+    let named = [
+        pointer_button_bit(PointerButton::Primary),
+        pointer_button_bit(PointerButton::Secondary),
+        pointer_button_bit(PointerButton::Middle),
+        pointer_button_bit(PointerButton::Back),
+        pointer_button_bit(PointerButton::Forward),
+    ];
+    for (i, &bit) in named.iter().enumerate() {
+        assert_ne!(bit, 0);
+        for &other in &named[i + 1..] {
+            assert_ne!(bit, other);
+        }
+    }
+    assert_ne!(pointer_button_bit(PointerButton::Other(10)), 0);
+    assert_ne!(pointer_button_bit(PointerButton::Other(11)), 0);
+    assert_ne!(pointer_button_bit(PointerButton::Other(12)), 0);
+
+    // Invalid scales fall back to 1.0 without NaN or Inf.
+    for bad_scale in [0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let (x, y) = project_root_to_popup(130, 80, win_a.rect, bad_scale);
+        assert_eq!((x, y), (30.0, -20.0));
+        assert!(x.is_finite() && y.is_finite());
+    }
+
+    // 1. Initial press inside popup A acquires capture.
+    let primary = pointer_button_bit(PointerButton::Primary);
+    let secondary = pointer_button_bit(PointerButton::Secondary);
+    let press_eff: Vec<_> = route_x11_pointer_button(
+        X11ButtonAction::Pointer(PointerButton::Primary),
+        true,
+        120,
+        140,
+        &windows,
+        None,
+        &mut hovered,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        press_eff,
+        vec![
+            X11PointerEffect::SetCapture {
+                id: a,
+                buttons: primary,
+            },
+            X11PointerEffect::Button {
+                id: a,
+                button: PointerButton::Primary,
+                pressed: true,
+                x: 10.0,
+                y: 20.0,
+            },
+        ]
+    );
+    assert_eq!(hovered, Some(a));
+
+    // 2. Dragging outside popup A (negative local coords) stays routed to A with hover pinned.
+    let cap_a1 = Some(X11PointerCapture {
+        window: win_a,
+        buttons: primary,
+    });
+    let drag_out: Vec<_> =
+        route_x11_pointer_motion(80, 70, &windows, cap_a1, &mut hovered)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        drag_out,
+        vec![X11PointerEffect::Motion {
+            id: a,
+            x: -10.0,
+            y: -15.0,
+        }]
+    );
+    assert_eq!(hovered, Some(a));
+
+    // 3. Dragging over popup B and chording Secondary keeps ownership on A (no dual capture).
+    let drag_over_b: Vec<_> =
+        route_x11_pointer_motion(420, 140, &windows, cap_a1, &mut hovered)
+            .into_iter()
+            .collect();
+    assert_eq!(
+        drag_over_b,
+        vec![X11PointerEffect::Motion {
+            id: a,
+            x: 160.0,
+            y: 20.0,
+        }]
+    );
+    let chord_eff: Vec<_> = route_x11_pointer_button(
+        X11ButtonAction::Pointer(PointerButton::Secondary),
+        true,
+        420,
+        140,
+        &windows,
+        cap_a1,
+        &mut hovered,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        chord_eff,
+        vec![
+            X11PointerEffect::SetCapture {
+                id: a,
+                buttons: primary | secondary,
+            },
+            X11PointerEffect::Button {
+                id: a,
+                button: PointerButton::Secondary,
+                pressed: true,
+                x: 160.0,
+                y: 20.0,
+            },
+        ]
+    );
+    assert_eq!(hovered, Some(a));
+
+    // 4. Releasing Primary while Secondary remains held keeps capture and hover on A.
+    let cap_a2 = Some(X11PointerCapture {
+        window: win_a,
+        buttons: primary | secondary,
+    });
+    let rel_primary: Vec<_> = route_x11_pointer_button(
+        X11ButtonAction::Pointer(PointerButton::Primary),
+        false,
+        420,
+        140,
+        &windows,
+        cap_a2,
+        &mut hovered,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        rel_primary,
+        vec![
+            X11PointerEffect::SetCapture {
+                id: a,
+                buttons: secondary,
+            },
+            X11PointerEffect::Button {
+                id: a,
+                button: PointerButton::Primary,
+                pressed: false,
+                x: 160.0,
+                y: 20.0,
+            },
+        ]
+    );
+    assert_eq!(hovered, Some(a));
+
+    // 5. Releasing Secondary over B delivers release to A, then leaves A and enters B.
+    let cap_a_sec = Some(X11PointerCapture {
+        window: win_a,
+        buttons: secondary,
+    });
+    let rel_sec: Vec<_> = route_x11_pointer_button(
+        X11ButtonAction::Pointer(PointerButton::Secondary),
+        false,
+        420,
+        140,
+        &windows,
+        cap_a_sec,
+        &mut hovered,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        rel_sec,
+        vec![
+            X11PointerEffect::SetCapture { id: a, buttons: 0 },
+            X11PointerEffect::Button {
+                id: a,
+                button: PointerButton::Secondary,
+                pressed: false,
+                x: 160.0,
+                y: 20.0,
+            },
+            X11PointerEffect::Leave { id: a },
+            X11PointerEffect::Enter {
+                id: b,
+                x: 10.0,
+                y: 20.0,
+            },
+        ]
+    );
+    assert_eq!(hovered, Some(b));
+
+    // 6. Releasing Back on B outside all popups emits Leave(B) and clears hover.
+    let back = pointer_button_bit(PointerButton::Back);
+    let rel_outside: Vec<_> = route_x11_pointer_button(
+        X11ButtonAction::Pointer(PointerButton::Back),
+        false,
+        10,
+        10,
+        &windows,
+        Some(X11PointerCapture {
+            window: win_b,
+            buttons: back,
+        }),
+        &mut hovered,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        rel_outside,
+        vec![
+            X11PointerEffect::SetCapture { id: b, buttons: 0 },
+            X11PointerEffect::Button {
+                id: b,
+                button: PointerButton::Back,
+                pressed: false,
+                x: -195.0,
+                y: -45.0,
+            },
+            X11PointerEffect::Leave { id: b },
+        ]
+    );
+    assert_eq!(hovered, None);
+
+    // 7. Releasing still inside A emits no redundant Leave/Enter; uncaptured outside press emits OutsidePress.
+    hovered = Some(a);
+    let rel_inside: Vec<_> = route_x11_pointer_button(
+        X11ButtonAction::Pointer(PointerButton::Primary),
+        false,
+        120,
+        140,
+        &windows,
+        cap_a1,
+        &mut hovered,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        rel_inside,
+        vec![
+            X11PointerEffect::SetCapture { id: a, buttons: 0 },
+            X11PointerEffect::Button {
+                id: a,
+                button: PointerButton::Primary,
+                pressed: false,
+                x: 10.0,
+                y: 20.0,
+            },
+        ]
+    );
+    assert_eq!(hovered, Some(a));
+
+    let outside_press: Vec<_> = route_x11_pointer_button(
+        X11ButtonAction::Pointer(PointerButton::Primary),
+        true,
+        10,
+        10,
+        &windows,
+        None,
+        &mut hovered,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(outside_press, vec![X11PointerEffect::OutsidePress]);
+}
+
+#[test]
+fn x11_capture_preserves_across_reposition_and_scale_change_and_clears_on_close() {
+    let open_popup = || {
+        let mut state = X11PopupState::Closed;
+        state.set_captured_buttons(0xFF);
+        assert_eq!(state.captured_buttons(), 0);
+        let _ = step_lifecycle(
+            &mut state,
+            X11PopupEvent::BeginOpen {
+                physical_rect: X11Rect::new(100, 100, 200, 120),
+                logical_rect: PopupAnchorRect::new(0.0, 0.0, 200.0, 120.0),
+                scale_factor: 1.0,
+                configure_serial: 1,
+                grab_attached: true,
+                passive: false,
+            },
+        );
+        state.set_captured_buttons(0xFF);
+        assert_eq!(state.captured_buttons(), 0);
+        let _ = step_lifecycle(
+            &mut state,
+            X11PopupEvent::FramePresented {
+                configure_serial: 1,
+            },
+        );
+        assert!(state.is_open());
+        assert_eq!(state.captured_buttons(), 0);
+        state
+    };
+
+    let mask =
+        pointer_button_bit(PointerButton::Primary) | pointer_button_bit(PointerButton::Secondary);
+    let mut state = open_popup();
+    state.set_captured_buttons(mask);
+    assert_eq!(state.captured_buttons(), mask);
+
+    // Reposition preserves captured_buttons and updates geometry for subsequent projection.
+    let _ = step_lifecycle(
+        &mut state,
+        X11PopupEvent::Reposition {
+            physical_rect: X11Rect::new(200, 150, 400, 240),
+            logical_rect: PopupAnchorRect::new(100.0, 50.0, 200.0, 120.0),
+            scale_factor: 2.0,
+            token: 1,
+            configure_serial: 2,
+        },
+    );
+    assert_eq!(state.captured_buttons(), mask);
+    assert_eq!(
+        project_root_to_popup(
+            240,
+            190,
+            state.physical_rect().unwrap(),
+            state.scale_factor().unwrap(),
+        ),
+        (20.0, 20.0)
+    );
+
+    // ScaleChanged and SyncPhysicalSize preserve captured_buttons.
+    let _ = step_lifecycle(
+        &mut state,
+        X11PopupEvent::ScaleChanged {
+            physical_rect: X11Rect::new(200, 150, 300, 180),
+            scale_factor: 1.5,
+        },
+    );
+    assert_eq!(state.captured_buttons(), mask);
+
+    let _ = step_lifecycle(
+        &mut state,
+        X11PopupEvent::SyncPhysicalSize {
+            width: 320,
+            height: 200,
+        },
+    );
+    assert_eq!(state.captured_buttons(), mask);
+
+    // BeginClose drops captured_buttons naturally.
+    let _ = step_lifecycle(&mut state, X11PopupEvent::BeginClose);
+    assert_eq!(state.captured_buttons(), 0);
+
+    // ExternalDestroyed also clears captured_buttons.
+    let mut external = open_popup();
+    external.set_captured_buttons(pointer_button_bit(PointerButton::Primary));
+    let _ = step_lifecycle(&mut external, X11PopupEvent::ExternalDestroyed);
+    assert_eq!(external.captured_buttons(), 0);
+
+    // Grab modifier tracking deduplicates unchanged states and resets on focus handoff.
+    let root = PopupId::from_raw(1);
+    let child = PopupId::from_raw(2);
+    let mut grab = X11GrabState::Ungrabbed;
+    let _ = step_grab(&mut grab, X11GrabEvent::Acquire { id: root, window: 1 });
+    let none = (Mods::default(), KeyModifierState::default());
+    let shift = (
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+        KeyModifierState::default(),
+    );
+    assert!(!grab.update_modifiers(root, none));
+    assert!(grab.update_modifiers(root, shift));
+    assert!(!grab.update_modifiers(root, shift));
+    let _ = step_grab(&mut grab, X11GrabEvent::Acquire { id: child, window: 2 });
+    assert!(grab.update_modifiers(child, shift));
+    let _ = step_grab(
+        &mut grab,
+        X11GrabEvent::ReleaseForPopup {
+            id: child,
+            next_grab: Some((root, 1)),
+        },
+    );
+    assert!(grab.update_modifiers(root, none));
+    assert!(!grab.update_modifiers(root, none));
+}

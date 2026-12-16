@@ -84,3 +84,111 @@ fn focus_out_classifier_ignores_grab_and_pointer_artifacts() {
     assert!(!should_dismiss_on_x11_focus_out(0, 5)); // POINTER
     assert!(!should_dismiss_on_x11_focus_out(0, 7)); // NONE
 }
+
+#[test]
+fn x11_modifier_key_press_and_release_apply_post_transition_mask_without_sticking() {
+    use crate::{KeyModifierState, Modifier};
+
+    let none = Mods::default();
+
+    // Left & right Shift: X11 reports 0 on press and SHIFT on release.
+    for (keycode, sym, expected_phys, expected_mod) in [
+        (50, 0xFFE1, PhysicalKeyCode::ShiftLeft, Modifier::ShiftLeft),
+        (
+            62,
+            0xFFE2,
+            PhysicalKeyCode::ShiftRight,
+            Modifier::ShiftRight,
+        ),
+    ] {
+        let down = translate_x11_key(keycode, Some(sym), Some(sym), 0, true);
+        assert_eq!(down.physical, Some(expected_phys));
+        assert_eq!(down.logical_modifier, Some(expected_mod));
+        assert_eq!(down.logical, None);
+        assert!(down.mods.shift);
+        assert!(!down.mods.ctrl && !down.mods.alt && !down.mods.logo && !down.mods.cmd);
+
+        let up = translate_x11_key(keycode, Some(sym), Some(sym), X11_MOD_SHIFT, false);
+        assert_eq!(up.mods, none);
+        assert_eq!(up.modifier_state, KeyModifierState::default());
+    }
+
+    // Control sets/clears both `ctrl` and `cmd` while preserving held Shift and lock bits.
+    let locks = X11_MOD_LOCK | X11_MOD_MOD2;
+    let ctrl_down = translate_x11_key(37, Some(0xFFE3), Some(0xFFE3), X11_MOD_SHIFT | locks, true);
+    assert!(ctrl_down.mods.shift && ctrl_down.mods.ctrl && ctrl_down.mods.cmd);
+    assert!(ctrl_down.modifier_state.caps_lock() && ctrl_down.modifier_state.num_lock());
+
+    let ctrl_up = translate_x11_key(
+        105,
+        Some(0xFFE4),
+        Some(0xFFE4),
+        X11_MOD_SHIFT | X11_MOD_CONTROL | locks,
+        false,
+    );
+    assert!(ctrl_up.mods.shift && !ctrl_up.mods.ctrl && !ctrl_up.mods.cmd);
+    assert!(ctrl_up.modifier_state.caps_lock() && ctrl_up.modifier_state.num_lock());
+
+    // Alt (MOD1) and Super (MOD4).
+    let alt_down = translate_x11_key(64, Some(0xFFE9), Some(0xFFE9), 0, true);
+    assert!(alt_down.mods.alt && !alt_down.modifier_state.alt_graph());
+    let alt_up = translate_x11_key(108, Some(0xFFEA), Some(0xFFEA), X11_MOD_MOD1, false);
+    assert_eq!(alt_up.mods, none);
+
+    let super_down = translate_x11_key(133, Some(0xFFEB), Some(0xFFEB), 0, true);
+    assert!(super_down.mods.logo);
+    let super_up = translate_x11_key(134, Some(0xFFEC), Some(0xFFEC), X11_MOD_MOD4, false);
+    assert_eq!(super_up.mods, none);
+
+    // Physical AltRight mapped to ISO_Level3_Shift (AltGraph) toggles MOD5, not MOD1.
+    let altgr_down = translate_x11_key(108, Some(0xFE03), Some(0xFE03), 0, true);
+    assert_eq!(altgr_down.physical, Some(PhysicalKeyCode::AltRight));
+    assert_eq!(altgr_down.logical_modifier, Some(Modifier::AltGraph));
+    assert!(!altgr_down.mods.alt);
+    assert!(altgr_down.modifier_state.alt_graph());
+    let altgr_up = translate_x11_key(108, Some(0xFE03), Some(0xFE03), X11_MOD_MOD5, false);
+    assert!(!altgr_up.mods.alt);
+    assert!(!altgr_up.modifier_state.alt_graph());
+
+    // Remapped key (physical CapsLock -> Control_L) honors logical modifier.
+    let caps_ctrl_down = translate_x11_key(66, Some(0xFFE3), Some(0xFFE3), 0, true);
+    assert!(caps_ctrl_down.mods.ctrl && caps_ctrl_down.mods.cmd);
+    let caps_ctrl_up = translate_x11_key(66, Some(0xFFE3), Some(0xFFE3), X11_MOD_CONTROL, false);
+    assert_eq!(caps_ctrl_up.mods, none);
+
+    // Synthetic/unmapped keycode (physical = None) uses logical_modifier fallback.
+    assert_eq!(
+        post_transition_x11_mask(0, None, Some(Modifier::ShiftLeft), true),
+        X11_MOD_SHIFT
+    );
+    assert_eq!(
+        post_transition_x11_mask(X11_MOD_SHIFT, None, Some(Modifier::ShiftLeft), false),
+        0
+    );
+
+    // Missing keysym (logical_modifier = None) falls back to physical keycode.
+    assert_eq!(
+        post_transition_x11_mask(0, Some(PhysicalKeyCode::ControlRight), None, true),
+        X11_MOD_CONTROL
+    );
+    assert_eq!(
+        post_transition_x11_mask(
+            X11_MOD_CONTROL,
+            Some(PhysicalKeyCode::ControlRight),
+            None,
+            false,
+        ),
+        0
+    );
+
+    // Non-modifier keys leave the mask untouched on press and release.
+    let a_mask = X11_MOD_SHIFT | X11_MOD_LOCK;
+    assert_eq!(
+        post_transition_x11_mask(a_mask, Some(PhysicalKeyCode::KeyA), None, true),
+        a_mask
+    );
+    assert_eq!(
+        post_transition_x11_mask(a_mask, Some(PhysicalKeyCode::KeyA), None, false),
+        a_mask
+    );
+}
