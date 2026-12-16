@@ -4,8 +4,9 @@
 //! layer plans its scope records stand for, whether it starts cleared or covered and the clear
 //! colour, the atlas generation for glyphs and the image texels images sample.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
+
+use rune_core::fx::FxHashMap;
 
 use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, interior};
@@ -74,7 +75,7 @@ pub(super) fn hashes(
     each.resize(scene.instances.len(), 0);
     if exec.threads() > 1 && scene.instances.len() >= PARALLEL_HASH_MIN {
         let work = Mutex::new((0usize, each.chunks_mut(HASH_CHUNK)));
-        let misses: Mutex<HashMap<CropKey, u64>> = Mutex::new(HashMap::new());
+        let misses: Mutex<FxHashMap<CropKey, u64>> = Mutex::new(FxHashMap::default());
         let stamps_ref: &ImageStamps = stamps;
         exec.run(&|| loop {
             let next = {
@@ -105,10 +106,18 @@ pub(super) fn hashes(
             }
         }
     }
-    // Turned layers (`raster::turn`) and inline leaf cutouts (`raster::cutout`) draw only
-    // through their end: their end stands for their whole scope.
+    // Turned layers (`raster::turn`), CPU-effect layers, and inline leaf cutouts (`raster::cutout`)
+    // draw only through their end: their end stands for their whole scope. `bins.layers` is sorted
+    // by ascending `begin` with properly nested spans, so any matching inner scope inside an outer
+    // matching scope is skipped here (its `bounds[end]` is already empty), avoiding O(depth * N)
+    // re-hashing while computing each `k` at most once.
+    let mut covered_end = 0usize;
     for l in bins.layers.iter().filter(|l| ((l.turn.is_some() || l.cpu_effect) && l.show == Show::Render) || matches!(l.show, Show::InlineCutout(_))) {
         let end = l.end as usize;
+        if end <= covered_end {
+            continue;
+        }
+        covered_end = end;
         let mut h = each[end];
         for k in l.begin as usize..end {
             h = mix(h, instance(scene, bins, k, stamps));
@@ -143,7 +152,6 @@ pub(super) fn hashes(
         }
     }
     let flat_slice: &[(u32, Flat)] = flats;
-    let has_flat = !flat_slice.is_empty();
     let base = base_hash(scene);
     let tile_count = bins.tile_count();
     out.clear();
@@ -162,16 +170,12 @@ pub(super) fn hashes(
             };
             let Some((start, chunk)) = next else { break };
             for (off, slot) in chunk.iter_mut().enumerate() {
-                *slot = tile(scene, bins, each_slice, start + off, base, has_flat, |n| {
-                    flat_slice.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flat_slice[k].1)
-                });
+                *slot = tile(scene, bins, each_slice, start + off, base, flat_slice);
             }
         });
     } else {
         for (t, slot) in out.iter_mut().enumerate() {
-            *slot = tile(scene, bins, each_slice, t, base, has_flat, |n| {
-                flat_slice.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flat_slice[k].1)
-            });
+            *slot = tile(scene, bins, each_slice, t, base, flat_slice);
         }
     }
 }
@@ -191,9 +195,7 @@ pub(super) fn rehash(
             flats.push((n, f));
         }
     }
-    tile(scene, bins, each, t, base_hash(scene), !flats.is_empty(), |n| {
-        flats.binary_search_by_key(&n, |f| f.0).ok().map(|k| &flats[k].1)
-    })
+    tile(scene, bins, each, t, base_hash(scene), flats)
 }
 
 /// Common non-image instance inputs: its 128 bytes, clipped bounds, layer plan, or glyph resets.
@@ -245,7 +247,7 @@ fn instance_shared(
     bins: &Bins,
     n: usize,
     stamps: &ImageStamps,
-    misses: &Mutex<HashMap<CropKey, u64>>,
+    misses: &Mutex<FxHashMap<CropKey, u64>>,
 ) -> u64 {
     let h = instance_base(scene, bins, n);
     let i = &scene.instances[n];
@@ -279,34 +281,74 @@ fn flat(i: &crate::render::Instance) -> Option<Flat> {
     Some(Flat { solid, clip, token, sure })
 }
 
+/// Advances `cur` to the first index in strictly ascending `flats[cur..]` with `entry.0 >= target`,
+/// using exponential (galloping) search (`1, 2, 4, 8, ...`) followed by `partition_point`.
+#[inline]
+fn gallop_flat(flats: &[(u32, Flat)], mut cur: usize, target: u32) -> usize {
+    let len = flats.len();
+    if cur >= len || flats[cur].0 >= target {
+        return cur;
+    }
+    let mut step = 1usize;
+    loop {
+        let next = cur.saturating_add(step);
+        if next >= len || flats[next].0 >= target {
+            let hi = next.min(len);
+            return cur + 1 + flats[cur + 1..hi].partition_point(|f| f.0 < target);
+        }
+        cur = next;
+        step <<= 1;
+    }
+}
+
 /// Tile `t`'s hash: how it starts, then each instance it draws, by its colour where it fills the
-/// tile (`flat_of`), else by its inputs.
-fn tile<'f>(
+/// tile (`flat_slice`, strictly sorted ascending alongside `bins.tile(t)`), else by its inputs.
+fn tile(
     scene: &Scene<'_>,
     bins: &Bins,
     each: &[u64],
     t: usize,
     base: u64,
-    has_flat: bool,
-    flat_of: impl Fn(u32) -> Option<&'f Flat>,
+    flat_slice: &[(u32, Flat)],
 ) -> u64 {
     let mut hash = mix(mix(base, u64::from(bins.covered[t])), u64::from(bins.quiet[t]));
-    if !has_flat {
-        for &n in bins.tile(t) {
+    let entries = bins.tile(t);
+    let Some(&first_n) = entries.first() else {
+        return hash;
+    };
+    let Some(&(last_flat_idx, _)) = flat_slice.last().filter(|f| first_n <= f.0) else {
+        for &n in entries {
             hash = mix(hash, each[n as usize]);
         }
         return hash;
-    }
+    };
     let (w, h) = scene.size;
     let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
     let r = [(tx * TILE_W) as f32, (ty * TILE_H) as f32, ((tx + 1) * TILE_W).min(w) as f32, ((ty + 1) * TILE_H).min(h) as f32];
-    for &n in bins.tile(t) {
+    let mut f_cur = flat_slice.partition_point(|f| f.0 < first_n);
+    for (pos, &n) in entries.iter().enumerate() {
+        if n > last_flat_idx {
+            for &rem in &entries[pos..] {
+                hash = mix(hash, each[rem as usize]);
+            }
+            return hash;
+        }
+        if flat_slice[f_cur].0 < n {
+            f_cur = gallop_flat(flat_slice, f_cur, n);
+            if f_cur == flat_slice.len() {
+                for &rem in &entries[pos..] {
+                    hash = mix(hash, each[rem as usize]);
+                }
+                return hash;
+            }
+        }
         let idx = n as usize;
-        let token = if bounds_cover(bins.bounds[idx], r)
-            && let Some(f) = flat_of(n)
-            && (inside(r, f.sure) || covers(Some(&f.solid), &f.clip, r))
+        let token = if flat_slice[f_cur].0 == n
+            && bounds_cover(bins.bounds[idx], r)
+            && (inside(r, flat_slice[f_cur].1.sure)
+                || covers(Some(&flat_slice[f_cur].1.solid), &flat_slice[f_cur].1.clip, r))
         {
-            f.token
+            flat_slice[f_cur].1.token
         } else {
             each[idx]
         };

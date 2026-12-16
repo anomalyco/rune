@@ -66,14 +66,46 @@ struct Level {
 }
 
 impl Level {
-    /// Resizes this level in place to `w × h` zeroed texels, reusing existing capacity.
+    /// Resizes this level in place to `w × h` texels without zeroing existing entries, reusing
+    /// existing capacity. Callers writing a partial scissor must call [`Self::zero_outside`] when
+    /// border texels outside the scissor may be observed.
     fn prepare(&mut self, w: u32, h: u32) {
         self.w = w;
         self.h = h;
         let len = (w as usize).saturating_mul(h as usize);
-        self.px.clear();
-        self.px.resize(len, [0; 4]);
+        if self.px.len() < len {
+            self.px.resize(len, [0; 4]);
+        } else {
+            self.px.truncate(len);
+        }
         self.peak_px = self.peak_px.max(len);
+    }
+
+    /// Zeroes only the unwritten border strips outside `(sx0..sx1, sy0..sy1)` so partial-scissor
+    /// writes never leak stale `f16` bits from a previous dirty frame.
+    fn zero_outside(&mut self, (sx0, sy0, sx1, sy1): (u32, u32, u32, u32)) {
+        if sx0 == 0 && sy0 == 0 && sx1 == self.w && sy1 == self.h {
+            return;
+        }
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (x0, y0) = ((sx0 as usize).min(w), (sy0 as usize).min(h));
+        let (x1, y1) = ((sx1 as usize).min(w), (sy1 as usize).min(h));
+        if x0 >= x1 || y0 >= y1 {
+            self.px.fill([0; 4]);
+            return;
+        }
+        if y0 > 0 {
+            self.px[..y0 * w].fill([0; 4]);
+        }
+        if x0 > 0 || x1 < w {
+            for row in self.px[y0 * w..y1 * w].chunks_exact_mut(w) {
+                row[..x0].fill([0; 4]);
+                row[x1..].fill([0; 4]);
+            }
+        }
+        if y1 < h {
+            self.px[y1 * w..].fill([0; 4]);
+        }
     }
 
     #[cfg_attr(
@@ -124,6 +156,13 @@ struct Axis {
     i0: u32,
     i1: u32,
     f: f32,
+}
+
+impl Axis {
+    #[inline(always)]
+    fn same_bits(self, other: Self) -> bool {
+        self.i0 == other.i0 && self.i1 == other.i1 && self.f.to_bits() == other.f.to_bits()
+    }
 }
 
 fn axis(u: f32, n: u32) -> Axis {
@@ -291,22 +330,35 @@ fn run_up_pass(
     let fine_texel = |x: u32, y: u32| fine.texel(x, y);
     rows(exec, out, sy0, sy1, &|ty, row| {
         let ay = &ys[(ty - sy0) as usize];
+        let add = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] { std::array::from_fn(|c| a[c] + b[c]) };
+        let scale = |a: [f32; 4], k: f32| a.map(|v| v * k);
+        let eval_col = |x: &Axis| {
+            [
+                tap(x, &ay.0[0], coarse_texel),
+                tap(x, &ay.0[1], coarse_texel),
+                tap(x, &ay.0[2], coarse_texel),
+            ]
+        };
+        let mut prev_coarse: [Option<([Axis; 3], [[[f32; 4]; 3]; 3])>; 2] = [None, None];
         for (tx, ax) in (sx0..sx1).zip(xs) {
-            // `s(dx, dy)`: the coarse level at offset (dx, dy) texels, each −1, 0 or 1.
-            let s = |dx: usize, dy: usize| tap(&ax.0[dx], &ay.0[dy], coarse_texel);
-            let add =
-                |a: [f32; 4], b: [f32; 4]| -> [f32; 4] { std::array::from_fn(|c| a[c] + b[c]) };
-            let scale = |a: [f32; 4], k: f32| a.map(|v| v * k);
-            // `fs_up`'s sums, in its order.
-            let mut c = scale(s(1, 1), shader_consts::BACKDROP_UP_CENTER_WEIGHT);
+            let slot = ((tx - sx0) & 1) as usize;
+            let cols = match prev_coarse[slot] {
+                Some((pax, pcols)) if ax.0[0].same_bits(pax[1]) && ax.0[1].same_bits(pax[2]) => {
+                    [pcols[1], pcols[2], eval_col(&ax.0[2])]
+                }
+                _ => [eval_col(&ax.0[0]), eval_col(&ax.0[1]), eval_col(&ax.0[2])],
+            };
+            prev_coarse[slot] = Some((ax.0, cols));
+            // `fs_up`'s sums, in its exact order: `cols[dx][dy]` at offset `(dx, dy)` in `−1..=1`.
+            let mut c = scale(cols[1][1], shader_consts::BACKDROP_UP_CENTER_WEIGHT);
             c = add(
                 c,
                 scale(
-                    add(add(add(s(2, 1), s(0, 1)), s(1, 2)), s(1, 0)),
+                    add(add(add(cols[2][1], cols[0][1]), cols[1][2]), cols[1][0]),
                     shader_consts::BACKDROP_UP_AXIAL_WEIGHT,
                 ),
             );
-            c = add(c, add(add(add(s(2, 2), s(0, 0)), s(2, 0)), s(0, 2)));
+            c = add(c, add(add(add(cols[2][2], cols[0][0]), cols[2][0]), cols[0][2]));
             let c = c.map(|v| v / shader_consts::BACKDROP_UP_DIVISOR);
             let f = tap(&ax.1, &ay.1, fine_texel);
             row[tx as usize] =
@@ -445,6 +497,9 @@ impl BlurScratch {
                     &mut self.down[0]
                 };
                 out.prepare(w, h);
+                if rec.levels == 0 {
+                    out.zero_outside((sx0, sy0, sx1, sy1));
+                }
                 let t = [1.0 / v[0], 1.0 / v[1]];
                 self.down_xs.clear();
                 self.down_xs.extend((sx0..sx1).map(|tx| {
@@ -473,16 +528,7 @@ impl BlurScratch {
                 let xs = &self.down_xs;
                 let ys = &self.down_ys;
                 rows(exec, out, sy0, sy1, &|ty, row| {
-                    let ay = &ys[(ty - sy0) as usize];
-                    for (tx, ax) in (sx0..sx1).zip(xs) {
-                        row[tx as usize] = f32x4_to_f16_bits(down13(|o| {
-                            tap(
-                                &ax[(o[0] + 2.0) as usize],
-                                &ay[(o[1] + 2.0) as usize],
-                                &window,
-                            )
-                        }));
-                    }
+                    down13_row(row, sx0, xs, &ys[(ty - sy0) as usize], &window);
                 });
             } else {
                 let (prev_slice, rest) = self.down.split_at_mut(m);
@@ -506,12 +552,7 @@ impl BlurScratch {
                 let ys = &self.down_ys;
                 let texel = |x: u32, y: u32| src.texel(x, y);
                 rows(exec, out, sy0, sy1, &|ty, row| {
-                    let ay = &ys[(ty - sy0) as usize];
-                    for (tx, ax) in (sx0..sx1).zip(xs) {
-                        row[tx as usize] = f32x4_to_f16_bits(down13(|o| {
-                            tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], texel)
-                        }));
-                    }
+                    down13_row(row, sx0, xs, &ys[(ty - sy0) as usize], texel);
                 });
             }
         }
@@ -544,8 +585,10 @@ impl BlurScratch {
                 } else {
                     &self.up_b
                 };
+                let out_scissor = geom.scissor;
                 let out = &mut self.current.blurred.up;
                 run_up_pass(exec, src, fine, out, &mut self.up_axes, geom);
+                out.zero_outside(out_scissor);
             } else if !has_coarse {
                 has_coarse = true;
                 coarse_in_a = true;
@@ -663,15 +706,43 @@ impl BlurScratch {
     }
 }
 
-/// `fs_down`'s 13 taps, `s` sampling at a texel offset, summed in canonical shader order.
-fn down13(s: impl Fn([f32; 2]) -> [f32; 4]) -> [f32; 4] {
-    crate::render::backdrop_blur::jimenez_down13([
-        s([-2.0, -2.0]), s([0.0, -2.0]), s([2.0, -2.0]),
-        s([-1.0, -1.0]), s([1.0, -1.0]),
-        s([-2.0, 0.0]), s([0.0, 0.0]), s([2.0, 0.0]),
-        s([-1.0, 1.0]), s([1.0, 1.0]),
-        s([-2.0, 2.0]), s([0.0, 2.0]), s([2.0, 2.0]),
-    ])
+/// Evaluates `fs_down`'s 13 taps along one scanline, reusing the 8 overlapping taps from `tx - 1`
+/// whenever the shifted x-axes are bit-identical and preserving `jimenez_down13`'s exact order.
+#[inline]
+fn down13_row(
+    row: &mut [[u16; 4]],
+    sx0: u32,
+    xs: &[[Axis; 5]],
+    ay: &[Axis; 5],
+    texel: impl Fn(u32, u32) -> [f32; 4],
+) {
+    let mut prev: Option<([Axis; 5], [[f32; 4]; 13])> = None;
+    for (i, ax) in xs.iter().enumerate() {
+        let taps = match prev {
+            Some((pax, pt))
+                if ax[0].same_bits(pax[2])
+                    && ax[2].same_bits(pax[4])
+                    && ax[1].same_bits(pax[3]) =>
+            {
+                [
+                    pt[1], pt[2], tap(&ax[4], &ay[0], &texel),
+                    pt[4], tap(&ax[3], &ay[1], &texel),
+                    pt[6], pt[7], tap(&ax[4], &ay[2], &texel),
+                    pt[9], tap(&ax[3], &ay[3], &texel),
+                    pt[11], pt[12], tap(&ax[4], &ay[4], &texel),
+                ]
+            }
+            _ => [
+                tap(&ax[0], &ay[0], &texel), tap(&ax[2], &ay[0], &texel), tap(&ax[4], &ay[0], &texel),
+                tap(&ax[1], &ay[1], &texel), tap(&ax[3], &ay[1], &texel),
+                tap(&ax[0], &ay[2], &texel), tap(&ax[2], &ay[2], &texel), tap(&ax[4], &ay[2], &texel),
+                tap(&ax[1], &ay[3], &texel), tap(&ax[3], &ay[3], &texel),
+                tap(&ax[0], &ay[4], &texel), tap(&ax[2], &ay[4], &texel), tap(&ax[4], &ay[4], &texel),
+            ],
+        };
+        prev = Some((*ax, taps));
+        row[sx0 as usize + i] = f32x4_to_f16_bits(crate::render::backdrop_blur::jimenez_down13(taps));
+    }
 }
 
 #[cfg(test)]

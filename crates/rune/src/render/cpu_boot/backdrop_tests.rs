@@ -750,3 +750,213 @@ fn backdrop_clip_boundary_one_ulp_matches_scalar_oracle() {
         }
     }
 }
+
+fn reference_blur_no_slide(
+    rec: &Record,
+    viewport: (u32, u32),
+    window: &impl Fn(u32, u32) -> [f32; 4],
+) -> Vec<[u16; 4]> {
+    use super::super::raster::{f16_bits_to_f32x4, f32x4_to_f16_bits};
+    use super::bilinear;
+    use crate::render::backdrop_blur::{jimenez_down13, level_scissor};
+    use crate::render::instance::shader_consts;
+
+    let [pw, ph] = rec.size;
+    let extent = [pw as f32 * 2.0, ph as f32 * 2.0];
+    let v = [viewport.0 as f32, viewport.1 as f32];
+    let inside = [
+        (rec.region[0] - rec.origin[0]) / extent[0],
+        (rec.region[1] - rec.origin[1]) / extent[1],
+        (rec.region[2] - rec.origin[0]) / extent[0],
+        (rec.region[3] - rec.origin[1]) / extent[1],
+    ];
+    let w_reg = [rec.region[0] / v[0], rec.region[1] / v[1], rec.region[2] / v[0], rec.region[3] / v[1]];
+    let w_map = [extent[0] / v[0], extent[1] / v[1], rec.origin[0] / v[0], rec.origin[1] / v[1]];
+    let dims = |m: usize| ((pw >> m).max(1), (ph >> m).max(1));
+    let mut down: Vec<(u32, u32, Vec<[u16; 4]>)> = Vec::new();
+    let offs = [
+        [-2.0f32, -2.0], [0.0, -2.0], [2.0, -2.0],
+        [-1.0, -1.0], [1.0, -1.0],
+        [-2.0, 0.0], [0.0, 0.0], [2.0, 0.0],
+        [-1.0, 1.0], [1.0, 1.0],
+        [-2.0, 2.0], [0.0, 2.0], [2.0, 2.0],
+    ];
+    for m in 0..=rec.levels {
+        let (w, h) = dims(m);
+        let (sx0, sy0, sx1, sy1) = level_scissor(rec.region, rec.origin, rec.size, m);
+        let mut px = vec![[0u16; 4]; (w * h) as usize];
+        let t = if m == 0 {
+            [1.0 / v[0], 1.0 / v[1]]
+        } else {
+            [1.0 / down[m - 1].0 as f32, 1.0 / down[m - 1].1 as f32]
+        };
+        for ty in sy0..sy1 {
+            let uy = (ty as f32 + 0.5) / h as f32;
+            for tx in sx0..sx1 {
+                let ux = (tx as f32 + 0.5) / w as f32;
+                let taps = offs.map(|o| {
+                    if m == 0 {
+                        let uv = [
+                            (ux * w_map[0] + w_map[2] + t[0] * o[0]).clamp(w_reg[0], w_reg[2]),
+                            (uy * w_map[1] + w_map[3] + t[1] * o[1]).clamp(w_reg[1], w_reg[3]),
+                        ];
+                        bilinear(uv, viewport.0, viewport.1, window)
+                    } else {
+                        let (sw, sh, spx) = (down[m - 1].0, down[m - 1].1, &down[m - 1].2);
+                        let uv = [
+                            (ux + t[0] * o[0]).clamp(inside[0], inside[2]),
+                            (uy + t[1] * o[1]).clamp(inside[1], inside[3]),
+                        ];
+                        bilinear(uv, sw, sh, |x, y| f16_bits_to_f32x4(spx[(y * sw + x) as usize]))
+                    }
+                });
+                px[(ty * w + tx) as usize] = f32x4_to_f16_bits(jimenez_down13(taps));
+            }
+        }
+        down.push((w, h, px));
+    }
+    if rec.levels == 0 {
+        return down.pop().unwrap().2;
+    }
+    let add = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] { std::array::from_fn(|c| a[c] + b[c]) };
+    let scale = |a: [f32; 4], k: f32| a.map(|x| x * k);
+    let mut coarse = down[rec.levels].clone();
+    for m in (0..rec.levels).rev() {
+        let (w, h) = dims(m);
+        let (sx0, sy0, sx1, sy1) = level_scissor(rec.region, rec.origin, rec.size, m);
+        let weight = if m + 1 == rec.levels { rec.share } else { 1.0 };
+        let (cw, ch, cpx) = (coarse.0, coarse.1, &coarse.2);
+        let (fw, fh, fpx) = (down[m].0, down[m].1, &down[m].2);
+        let t = [1.0 / cw as f32, 1.0 / ch as f32];
+        let mut out = vec![[0u16; 4]; (w * h) as usize];
+        for ty in sy0..sy1 {
+            let uy = (ty as f32 + 0.5) / h as f32;
+            for tx in sx0..sx1 {
+                let ux = (tx as f32 + 0.5) / w as f32;
+                let s = |dx: f32, dy: f32| {
+                    let uv = [
+                        (ux + dx * t[0]).clamp(inside[0], inside[2]),
+                        (uy + dy * t[1]).clamp(inside[1], inside[3]),
+                    ];
+                    bilinear(uv, cw, ch, |x, y| f16_bits_to_f32x4(cpx[(y * cw + x) as usize]))
+                };
+                let mut c = scale(s(0.0, 0.0), shader_consts::BACKDROP_UP_CENTER_WEIGHT);
+                c = add(
+                    c,
+                    scale(
+                        add(add(add(s(1.0, 0.0), s(-1.0, 0.0)), s(0.0, 1.0)), s(0.0, -1.0)),
+                        shader_consts::BACKDROP_UP_AXIAL_WEIGHT,
+                    ),
+                );
+                c = add(c, add(add(add(s(1.0, 1.0), s(-1.0, -1.0)), s(1.0, -1.0)), s(-1.0, 1.0)));
+                let c = c.map(|x| x / shader_consts::BACKDROP_UP_DIVISOR);
+                let f = bilinear(
+                    [ux.clamp(inside[0], inside[2]), uy.clamp(inside[1], inside[3])],
+                    fw,
+                    fh,
+                    |x, y| f16_bits_to_f32x4(fpx[(y * fw + x) as usize]),
+                );
+                out[(ty * w + tx) as usize] =
+                    f32x4_to_f16_bits(std::array::from_fn(|k| f[k] * (1.0 - weight) + c[k] * weight));
+            }
+        }
+        coarse = (w, h, out);
+    }
+    coarse.2
+}
+
+#[test]
+fn sliding_blur_and_dirty_scratch_match_scalar_reference_zero_ulp() {
+    use crate::render::backdrop_blur::level_scissor;
+
+    const DIRTY: [u16; 4] = [0x3c00, 0x7bff, 0xbc00, 0x4000];
+    let mut scratch = BlurScratch::default();
+    scratch.current.blurred.up.px = vec![DIRTY; 2048];
+    scratch.up_a.px = vec![DIRTY; 2048];
+    scratch.up_b.px = vec![DIRTY; 2048];
+    let mut saw_partial = false;
+    let mut phase = 0u32;
+
+    let shapes: &[((u32, u32), [u32; 2], [f32; 2], [f32; 4])] = &[
+        ((31, 19), [31, 19], [0.0, 0.0], [0.0, 0.0, 31.0, 19.0]),
+        ((31, 19), [31, 19], [0.0, 0.0], [10.0, 6.0, 22.0, 14.0]),
+        ((31, 19), [31, 19], [0.0, 0.0], [26.0, 14.0, 31.0, 19.0]),
+        ((63, 45), [63, 45], [0.0, 0.0], [0.0, 0.0, 63.0, 45.0]),
+        ((63, 45), [63, 45], [0.0, 0.0], [18.0, 12.0, 44.0, 30.0]),
+        ((63, 45), [63, 45], [0.0, 0.0], [0.0, 0.0, 4.0, 4.0]),
+        ((320, 240), [160, 120], [0.0, 0.0], [0.0, 0.0, 320.0, 240.0]),
+        ((320, 240), [160, 120], [0.0, 0.0], [72.0, 54.0, 196.0, 148.0]),
+        ((320, 240), [64, 64], [128.0, 64.0], [150.0, 80.0, 210.0, 130.0]),
+    ];
+
+    for &(viewport, size, origin, region) in shapes {
+        for levels in 0..=5usize {
+            let share = if levels == 5 { 1.0 } else if levels % 2 == 0 { 0.81 } else { 0.37 };
+            let rec = Record { levels, share, region, origin, size };
+            if level_scissor(region, origin, size, 0) != (0, 0, size[0], size[1]) {
+                saw_partial = true;
+            }
+            scratch.current.blurred.up.px.fill(DIRTY);
+            scratch.up_a.px.fill(DIRTY);
+            scratch.up_b.px.fill(DIRTY);
+            for lvl in &mut scratch.down {
+                lvl.px.fill(DIRTY);
+            }
+            let cur_phase = phase;
+            phase += 1;
+            let win = |x: u32, y: u32| pattern_pixel(x, y, cur_phase);
+            scratch.begin_frame();
+            scratch.compute(cur_phase, &rec, viewport, &Spawn(2), win);
+            let got = scratch.current().valid_for(cur_phase).expect("slot valid");
+            let want = reference_blur_no_slide(&rec, viewport, &win);
+            assert_eq!(got.up.px, want, "viewport={viewport:?} size={size:?} region={region:?} levels={levels}");
+        }
+    }
+    assert!(saw_partial, "expected at least one partial level_scissor case");
+}
+
+#[test]
+fn blurred_row_sample_quad_matches_sample_and_filter_zero_ulp() {
+    use crate::color_matrix::ColorMatrix;
+
+    let filters = [
+        None,
+        Some(ColorMatrix::default()),
+        Some(ColorMatrix::saturate(1.4).then(ColorMatrix::brightness(0.9))),
+    ];
+    for &w in &[1u32, 2, 3, 5, 13, 31, 64] {
+        for &h in &[1u32, 3] {
+            for &origin in &[[0.0f32, 0.0], [10.75, 2.25]] {
+                let b = synthetic_blurred(w, h, origin);
+                let py = h as f32 * 0.75 + 0.5;
+                for &filter in &filters {
+                    for srgb in [false, true] {
+                        let mut rq = super::BlurredRow::new(&b, py).expect("row");
+                        let mut rs = super::BlurredRow::new(&b, py).expect("row");
+                        let mut x = -4i32;
+                        let end = (w as i32) * 2 + 12;
+                        while x + 4 <= end {
+                            let px0 = x as f32 + 0.5;
+                            let got = rq.sample_quad_filtered(px0, filter, srgb);
+                            let want = [0, 1, 2, 3].map(|d| rs.sample_filtered(px0 + d as f32, filter, srgb));
+                            assert_eq!(
+                                got.map(|c| c.map(f32::to_bits)),
+                                want.map(|c| c.map(f32::to_bits)),
+                                "w={w} x={x} srgb={srgb}",
+                            );
+                            x += 4;
+                        }
+                        while x < end {
+                            let px = x as f32 + 0.5;
+                            assert_eq!(
+                                rq.sample_filtered(px, filter, srgb).map(f32::to_bits),
+                                rs.sample_filtered(px, filter, srgb).map(f32::to_bits),
+                            );
+                            x += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

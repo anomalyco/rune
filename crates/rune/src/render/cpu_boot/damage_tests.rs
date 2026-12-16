@@ -229,3 +229,120 @@ fn rehash_reuses_flats_scratch_and_matches_full_hashes() {
         "rehash must reuse flats scratch across tiles"
     );
 }
+
+#[test]
+fn tile_two_pointer_matches_binary_search_with_empty_and_trailing_entries() {
+    use super::super::bin::covers;
+    use super::{base_hash, bounds_cover, inside, mix, tile};
+
+    let size = (256u32, 128u32);
+    let insts = [
+        rect([2.0, 2.0, 12.0, 12.0], [0.2, 0.2, 0.2, 0.5]),
+        rect([0.0, 0.0, 256.0, 128.0], [0.1, 0.2, 0.3, 1.0]),
+        rect([0.0, 0.0, 128.0, 64.0], [0.4, 0.5, 0.6, 0.6]),
+        rect([8.0, 8.0, 10.0, 10.0], [0.9, 0.1, 0.1, 0.8]),
+        rect([64.0, 32.0, 128.0, 64.0], [0.3, 0.8, 0.2, 0.7]),
+        rect([16.0, 16.0, 20.0, 12.0], [0.7, 0.3, 0.9, 0.5]),
+        rect([200.0, 100.0, 16.0, 12.0], [0.5, 0.5, 0.5, 0.9]),
+    ];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(&insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+    let bins = Bins::of(&scene);
+    let (mut each, mut out, mut flats, mut stamps) =
+        (Vec::new(), Vec::new(), Vec::new(), ImageStamps::default());
+    hashes(&scene, &bins, &mut each, &mut out, &mut flats, &mut stamps, &Spawn(1));
+    assert!(flats.len() >= 2);
+    assert!(flats.windows(2).all(|w| w[0].0 < w[1].0));
+    let base = base_hash(&scene);
+    for t in 0..bins.tile_count() {
+        let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
+        let r = [
+            (tx * TILE_W) as f32,
+            (ty * TILE_H) as f32,
+            ((tx + 1) * TILE_W).min(size.0) as f32,
+            ((ty + 1) * TILE_H).min(size.1) as f32,
+        ];
+        let mut want = mix(mix(base, u64::from(bins.covered[t])), u64::from(bins.quiet[t]));
+        for &n in bins.tile(t) {
+            let idx = n as usize;
+            let tok = if bounds_cover(bins.bounds[idx], r)
+                && let Ok(k) = flats.binary_search_by_key(&n, |f| f.0)
+                && (inside(r, flats[k].1.sure) || covers(Some(&flats[k].1.solid), &flats[k].1.clip, r))
+            {
+                flats[k].1.token
+            } else {
+                each[idx]
+            };
+            want = mix(want, tok);
+        }
+        assert_eq!(tile(&scene, &bins, &each, t, base, &flats), want, "tile {t} diverged");
+    }
+}
+
+#[test]
+fn tile_gallop_matches_binary_search_with_disjoint_and_sparse_flats() {
+    use super::super::bin::covers;
+    use super::{base_hash, bounds_cover, gallop_flat, inside, mix, tile};
+
+    let (cols, rows) = (8u32, 5u32);
+    let size = (cols * TILE_W, rows * TILE_H);
+    // Non-flat strictly before the first flat rect.
+    let mut insts = vec![rect([((cols - 2) * TILE_W + 4) as f32, ((rows - 1) * TILE_H + 4) as f32, 10.0, 10.0], [0.2, 0.3, 0.4, 0.5])];
+    // One disjoint tile-sized flat rect per tile across the first three rows (24 tiles).
+    for t in 0..24u32 {
+        let (tx, ty) = (t % cols, t / cols);
+        insts.push(rect(
+            [(tx * TILE_W) as f32, (ty * TILE_H) as f32, TILE_W as f32, TILE_H as f32],
+            [(t as f32 + 1.0) / 32.0, 0.4, 0.6, 0.8],
+        ));
+    }
+    // Second flat rect on tile 0 after a 23-flat gap to exercise exponential galloping.
+    insts.push(rect([0.0, 0.0, TILE_W as f32, TILE_H as f32], [0.9, 0.2, 0.1, 0.7]));
+    // Non-flat strictly after `last_flat_idx` in the bottom-right tile.
+    insts.push(rect([((cols - 1) * TILE_W + 4) as f32, ((rows - 1) * TILE_H + 4) as f32, 10.0, 10.0], [0.5, 0.6, 0.7, 0.9]));
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(&insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+    let bins = Bins::of(&scene);
+    let (mut each, mut out, mut flats, mut stamps) =
+        (Vec::new(), Vec::new(), Vec::new(), ImageStamps::default());
+    hashes(&scene, &bins, &mut each, &mut out, &mut flats, &mut stamps, &Spawn(1));
+    assert!(flats.len() >= 25);
+    for start in 0..=flats.len() {
+        for target in 0..=(insts.len() as u32 + 2) {
+            let want = start + flats[start..].partition_point(|f| f.0 < target);
+            assert_eq!(gallop_flat(&flats, start, target), want, "start={start} target={target}");
+        }
+    }
+    let base = base_hash(&scene);
+    for t in 0..bins.tile_count() {
+        let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
+        let r = [
+            (tx * TILE_W) as f32,
+            (ty * TILE_H) as f32,
+            ((tx + 1) * TILE_W).min(size.0) as f32,
+            ((ty + 1) * TILE_H).min(size.1) as f32,
+        ];
+        let mut want = mix(mix(base, u64::from(bins.covered[t])), u64::from(bins.quiet[t]));
+        for &n in bins.tile(t) {
+            let idx = n as usize;
+            let tok = if bounds_cover(bins.bounds[idx], r)
+                && let Ok(k) = flats.binary_search_by_key(&n, |f| f.0)
+                && (inside(r, flats[k].1.sure) || covers(Some(&flats[k].1.solid), &flats[k].1.clip, r))
+            {
+                flats[k].1.token
+            } else {
+                each[idx]
+            };
+            want = mix(want, tok);
+        }
+        assert_eq!(tile(&scene, &bins, &each, t, base, &flats), want, "tile {t} diverged");
+    }
+    assert_eq!(
+        tile(&scene, &bins, &each, 0, base, &[]),
+        bins.tile(0).iter().fold(
+            mix(mix(base, u64::from(bins.covered[0])), u64::from(bins.quiet[0])),
+            |h, &n| mix(h, each[n as usize]),
+        ),
+    );
+}

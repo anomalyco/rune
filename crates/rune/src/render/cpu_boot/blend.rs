@@ -171,10 +171,15 @@ pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
 /// Matches [`lerp_rgba`] byte-for-byte for every `col[3]` in `0.0..=1.0` whenever
 /// `steps(cov) == 255.0` (callers pass `col.map(|v| v * cov)` when `cov != 1.0`).
 #[inline]
-pub(super) fn write_opaque_row(dst: &mut [u8], mut sample: impl FnMut(usize) -> [f32; 4]) {
-    for (idx, p) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        *p = opaque(sample(idx));
-    }
+pub(super) fn write_opaque_row(dst: &mut [u8], sample: impl FnMut(usize) -> [f32; 4]) {
+    lanes::write_opaque_row(dst, sample);
+}
+
+/// Writes premultiplied RGBA pixels from `src` directly into B, G, R, A row `dst` via 4-pixel SIMD
+/// batches with exact scalar tails.
+#[inline]
+pub(super) fn write_opaque_slice(dst: &mut [u8], src: &[[f32; 4]]) {
+    lanes::write_opaque_slice(dst, src);
 }
 
 /// Interpolates each B, G, R, A pixel in `dst` toward `sample(idx)` by constant coverage `cov`
@@ -185,13 +190,16 @@ pub(super) fn lerp_row_const_cov(
     dst: &mut [u8],
     cov: f32,
     keep: f32,
-    mut sample: impl FnMut(usize) -> [f32; 4],
+    sample: impl FnMut(usize) -> [f32; 4],
 ) {
-    for (idx, p) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let col = sample(idx);
-        let s = [steps(col[2] * cov), steps(col[1] * cov), steps(col[0] * cov), steps(col[3] * cov)];
-        for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep); }
-    }
+    lanes::lerp_row_const_cov(dst, cov, keep, sample);
+}
+
+/// Interpolates each B, G, R, A pixel in `dst` toward `src` by constant coverage `cov` using the
+/// row-hoisted `keep = 1.0 - steps(cov) / 255.0`, via 4-pixel SIMD batches with exact tails.
+#[inline]
+pub(super) fn lerp_slice_const_cov(dst: &mut [u8], src: &[[f32; 4]], cov: f32, keep: f32) {
+    lanes::lerp_slice_const_cov(dst, src, cov, keep);
 }
 
 /// Blends one premultiplied sRGB `Bgra8` pixel `s` over destination `Bgra8` pixel `p`,

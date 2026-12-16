@@ -21,6 +21,12 @@ macro_rules! steps_neon {
     };
 }
 
+macro_rules! q_neon {
+    ($v:expr, $lo:expr, $hi:expr, $magic:expr, $byte:expr) => {
+        vandq_u32(vreinterpretq_u32_f32(vaddq_f32(vminq_f32(vmaxq_f32($v, $lo), $hi), $magic)), $byte)
+    };
+}
+
 macro_rules! blend_ch_neon {
     ($s:expr, $d:expr, $keep:expr, $lo:expr, $hi:expr, $magic:expr, $byte:expr) => {
         vandq_u32(
@@ -164,4 +170,45 @@ pub(super) fn over_lcd_row_neon(
         }
     }
     drawn
+}
+
+#[inline]
+pub(super) fn write_opaque_row_neon(dst: &mut [u8], src: &[[f32; 4]]) {
+    // SAFETY: NEON is enabled via `#[cfg(target_feature = "neon")]`; each `p` holds 16 bytes and each `s` holds 16 contiguous `f32` values.
+    unsafe {
+        let (lo, hi, magic, byte) =
+            (vdupq_n_f32(0.0), vdupq_n_f32(255.0), vdupq_n_f32(MAGIC), vdupq_n_u32(0xff));
+        for (p, s) in dst.as_chunks_mut::<16>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            let t = vld4q_f32(s.as_ptr().cast::<f32>());
+            let ob = q_neon!(vmulq_f32(t.2, hi), lo, hi, magic, byte);
+            let og = q_neon!(vmulq_f32(t.1, hi), lo, hi, magic, byte);
+            let or = q_neon!(vmulq_f32(t.0, hi), lo, hi, magic, byte);
+            let oa = q_neon!(vmulq_f32(t.3, hi), lo, hi, magic, byte);
+            let packed = vorrq_u32(vorrq_u32(ob, vshlq_n_u32::<8>(og)), vorrq_u32(vshlq_n_u32::<16>(or), vshlq_n_u32::<24>(oa)));
+            vst1q_u8(p.as_mut_ptr(), vreinterpretq_u8_u32(packed));
+        }
+    }
+}
+
+#[inline]
+pub(super) fn lerp_row_const_cov_neon(dst: &mut [u8], src: &[[f32; 4]], cov: f32, keep: f32) {
+    // SAFETY: NEON is enabled via `#[cfg(target_feature = "neon")]`; each `p` holds 16 bytes and each `s` holds 16 contiguous `f32` values.
+    unsafe {
+        let (lo, hi, magic) = (vdupq_n_f32(0.0), vdupq_n_f32(255.0), vdupq_n_f32(MAGIC));
+        let (vcov, vkeep, byte) = (vdupq_n_f32(cov), vdupq_n_f32(keep), vdupq_n_u32(0xff));
+        for (p, s) in dst.as_chunks_mut::<16>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            let t = vld4q_f32(s.as_ptr().cast::<f32>());
+            let sb = steps_neon!(vmulq_f32(t.2, vcov), lo, hi, magic);
+            let sg = steps_neon!(vmulq_f32(t.1, vcov), lo, hi, magic);
+            let sr = steps_neon!(vmulq_f32(t.0, vcov), lo, hi, magic);
+            let sa = steps_neon!(vmulq_f32(t.3, vcov), lo, hi, magic);
+            let px = vreinterpretq_u32_u8(vld1q_u8(p.as_ptr()));
+            let ob = blend_ch_neon!(sb, vcvtq_f32_u32(vandq_u32(px, byte)), vkeep, lo, hi, magic, byte);
+            let og = blend_ch_neon!(sg, vcvtq_f32_u32(vandq_u32(vshrq_n_u32::<8>(px), byte)), vkeep, lo, hi, magic, byte);
+            let or = blend_ch_neon!(sr, vcvtq_f32_u32(vandq_u32(vshrq_n_u32::<16>(px), byte)), vkeep, lo, hi, magic, byte);
+            let oa = blend_ch_neon!(sa, vcvtq_f32_u32(vshrq_n_u32::<24>(px)), vkeep, lo, hi, magic, byte);
+            let packed = vorrq_u32(vorrq_u32(ob, vshlq_n_u32::<8>(og)), vorrq_u32(vshlq_n_u32::<16>(or), vshlq_n_u32::<24>(oa)));
+            vst1q_u8(p.as_mut_ptr(), vreinterpretq_u8_u32(packed));
+        }
+    }
 }

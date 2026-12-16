@@ -684,31 +684,16 @@ impl Painter<'_, '_> {
         srgb_blend: bool,
     ) {
         self.stats.span_px += u64::from(x1 - x0);
-        let mut sample = |idx: usize| row.sample_filtered((x0 + idx as u32) as f32 + 0.5, filter, srgb_blend);
         if self.depth == 0 {
-            if steps_cov == 255.0 {
-                if cov == 1.0 {
-                    self.surface.write_opaque_row(x0, x1, y, sample);
-                } else {
-                    self.surface.write_opaque_row(x0, x1, y, |idx| sample(idx).map(|v| v * cov));
-                }
-            } else {
-                self.surface.lerp_row_const_cov(x0, x1, y, cov, keep, sample);
-            }
+            let dst = self.surface.row(x0, y, x1 - x0);
+            row.composite_bgra_row(dst, x0, cov, steps_cov, keep, filter, srgb_blend);
             return;
         }
         let top = &mut self.layers[self.depth - 1];
         let row_off = ((y - self.tile[1]) * TILE_W) as usize;
         let x0t = self.tile[0];
         let dst = &mut top.px[row_off + (x0 - x0t) as usize..row_off + (x1 - x0t) as usize];
-        if cov == 1.0 {
-            for (idx, d) in dst.iter_mut().enumerate() { *d = f16x4(sample(idx)); }
-        } else {
-            for (idx, d) in dst.iter_mut().enumerate() {
-                let src = f16x4(sample(idx).map(|v| v * cov));
-                *d = f16x4(std::array::from_fn(|ch| src[ch] + d[ch] * keep));
-            }
-        }
+        row.composite_f16_row(dst, x0, cov, keep, filter, srgb_blend);
     }
 
 }
