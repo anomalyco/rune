@@ -16,5 +16,14 @@ pub(crate) use defaults::SharedWindowDefaults;
 pub(crate) use headless::HeadlessSharedState;
 pub(crate) use headless_lifecycle::HeadlessLifecycle;
 pub(crate) use host_runtime::HostRuntime;
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+#[cfg_attr(
+    any(
+        target_arch = "wasm32",
+        all(
+            target_os = "ios",
+            not(any(feature = "devtools", feature = "tooling", test))
+        ),
+    ),
+    allow(unused_imports)
+)]
 pub(crate) use window_parts::shared_runtime_for_spec;

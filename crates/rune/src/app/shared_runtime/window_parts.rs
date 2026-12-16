@@ -123,7 +123,16 @@ pub(super) fn shared_window_parts<S: 'static>(
 }
 
 /// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(
+    any(
+        target_arch = "wasm32",
+        all(
+            target_os = "ios",
+            not(any(feature = "devtools", feature = "tooling", test))
+        ),
+    ),
+    allow(dead_code)
+)]
 pub(crate) fn shared_runtime_for_spec<S: 'static>(
     spec: &SharedWindowSpec<S>,
     shared: Rc<SharedState<S>>,
