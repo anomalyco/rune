@@ -384,12 +384,34 @@ fn non_adjacent_pending_barrier_coalescing_eliminates_duplicate_subresource_tran
     assert!(!coalesce_transition_entry(&mut b, &10, all, copy_src | ps, copy_dst));
     assert_eq!(b, [tb(11, all, copy_dst, uav)]);
 
-    // Transitioning away from UAV drops redundant un-flushed UAV barriers for the same subresource only.
+    // Pending UAV barriers stay untouched across transition coalescing, including `UAV -> SRV -> UAV`.
+    b = vec![ub(1, 0)];
+    assert!(coalesce_transition_entry(&mut b, &1, 0, uav, ps));
+    assert_eq!(b, [ub(1, 0), tb(1, 0, uav, ps)]);
+    assert!(coalesce_transition_entry(&mut b, &2, 0, rt, ps));
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, ps, uav));
+    assert_eq!(b, [ub(1, 0), tb(2, 0, rt, ps)]);
+
+    // A cancelling `UAV -> SRV -> UAV` round-trip without a prior UAV barrier converts into one.
+    b.clear();
+    assert!(coalesce_transition_entry(&mut b, &1, 0, uav, ps));
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, ps, uav));
+    assert_eq!(b, [ub(1, 0)]);
+
+    b = vec![ub(10, all)];
+    assert!(coalesce_transition_entry(&mut b, &10, all, uav, ps));
+    assert!(!coalesce_transition_entry(&mut b, &10, all, ps, uav));
+    assert_eq!(b, [ub(10, all)]);
+
     b = vec![tb(1, 0, rt, uav), ub(1, 0), ub(1, 1), ub(2, 0)];
     assert!(!coalesce_transition_entry(&mut b, &1, 0, uav, ps));
-    assert_eq!(b, [tb(1, 0, rt, ps), ub(1, 1), ub(2, 0)]);
+    assert_eq!(b, [tb(1, 0, rt, ps), ub(1, 0), ub(1, 1), ub(2, 0)]);
 
     b = vec![ub(1, 0), tb(1, 0, rt, uav)];
+    assert!(!coalesce_transition_entry(&mut b, &1, 0, uav, rt));
+    assert_eq!(b, [ub(1, 0)]);
+
+    b = vec![tb(1, 0, rt, uav)];
     assert!(!coalesce_transition_entry(&mut b, &1, 0, uav, rt));
     assert!(b.is_empty());
 
@@ -397,4 +419,47 @@ fn non_adjacent_pending_barrier_coalescing_eliminates_duplicate_subresource_tran
     b = vec![tb(3, 0, dw, dr), tb(3, all, dr, ps)];
     assert!(coalesce_transition_entry(&mut b, &3, 0, ps, copy_src));
     assert_eq!(b, [tb(3, 0, dw, dr), tb(3, all, dr, ps), tb(3, 0, ps, copy_src)]);
+}
+
+#[test]
+fn writable_dsv_ops_masks_read_only_and_aspect_excluded_planes() {
+    use super::clear::{plan_dsv_attachment, writable_dsv_ops};
+    use crate::types::{LoadOp, Operations, StoreOp, TextureAspect as Ta, TextureFormat as Tf};
+
+    let dw = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    let d_clear = Some(Operations { load: LoadOp::Clear(1.0_f32), store: StoreOp::Store });
+    let d_discard = Some(Operations { load: LoadOp::Load, store: StoreOp::Discard });
+    let s_clear = Some(Operations { load: LoadOp::Clear(7_u32), store: StoreOp::Store });
+    let s_discard = Some(Operations { load: LoadOp::Load, store: StoreOp::Discard });
+
+    let mask = |fmt: Tf, aspect: Ta, d: Option<Operations<f32>>, s: Option<Operations<u32>>| {
+        let (flags, planes) = plan_dsv_attachment(fmt, aspect, d.is_some(), s.is_some());
+        let (out_d, out_s) = writable_dsv_ops(fmt, flags, d, s);
+        assert_eq!(out_d.is_some(), planes[0] == Some(dw), "{fmt:?} {aspect:?}");
+        assert_eq!(out_s.is_some(), planes[1] == Some(dw), "{fmt:?} {aspect:?}");
+        (out_d, out_s)
+    };
+
+    for fmt in [Tf::Depth24PlusStencil8, Tf::Depth32FloatStencil8] {
+        assert_eq!(mask(fmt, Ta::All, d_clear, s_clear), (d_clear, s_clear));
+        assert_eq!(mask(fmt, Ta::All, None, s_clear), (None, s_clear));
+        assert_eq!(mask(fmt, Ta::All, d_clear, None), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::DepthOnly, d_clear, s_clear), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::DepthOnly, d_clear, s_discard), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::StencilOnly, d_clear, s_clear), (None, s_clear));
+        assert_eq!(mask(fmt, Ta::StencilOnly, d_discard, s_clear), (None, s_clear));
+    }
+
+    assert_eq!(mask(Tf::Stencil8, Ta::All, d_clear, s_clear), (None, s_clear));
+    assert_eq!(mask(Tf::Stencil8, Ta::StencilOnly, d_clear, s_clear), (None, s_clear));
+    assert_eq!(mask(Tf::Stencil8, Ta::DepthOnly, d_clear, s_clear), (None, None));
+
+    for fmt in [Tf::Depth16Unorm, Tf::Depth24Plus, Tf::Depth32Float] {
+        assert_eq!(mask(fmt, Ta::All, d_clear, s_clear), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::DepthOnly, d_clear, s_clear), (d_clear, None));
+        assert_eq!(mask(fmt, Ta::StencilOnly, d_clear, s_clear), (None, None));
+    }
+
+    let (flags, _) = plan_dsv_attachment(Tf::Rgba8Unorm, Ta::All, true, true);
+    assert_eq!(writable_dsv_ops(Tf::Rgba8Unorm, flags, d_clear, s_clear), (None, None));
 }

@@ -572,12 +572,14 @@ impl Dx12CommandEncoder {
                 .view
                 .dsv_with_flags(dsv_flags)?
                 .ok_or_else(|| Dx12Error::InvalidArgument("depth attachment lacks DSV".into()))?;
-            init::push_depth_stencil_lazy_init(&mut pending_lazy, ds.view, ds.depth_ops, ds.stencil_ops);
+            let (depth_ops, stencil_ops) =
+                clear::writable_dsv_ops(ds.view.format, dsv_flags, ds.depth_ops, ds.stencil_ops);
+            init::push_depth_stencil_lazy_init(&mut pending_lazy, ds.view, depth_ops, stencil_ops);
             if vp_w == 0 {
                 vp_w = (ds.view.texture.size.width >> ds.view.base_mip).max(1);
                 vp_h = (ds.view.texture.size.height >> ds.view.base_mip).max(1);
             }
-            Some((ds, dsv, dsv_flags, ds_planes))
+            Some((ds, dsv, ds_planes, depth_ops, stencil_ops))
         } else {
             None
         };
@@ -597,16 +599,16 @@ impl Dx12CommandEncoder {
             }
             raw_rtvs.push(rtv);
         }
-        let dsv_info = validated_ds.map(|(ds, dsv, dsv_flags, ds_planes)| {
+        let dsv_info = validated_ds.map(|(ds, dsv, ds_planes, depth_ops, stencil_ops)| {
             self.queue_dsv_attachment_planes(ds.view, ds_planes);
             self.retained.views.push(ds.view.clone());
             self.retained.textures.push(ds.view.texture.clone());
-            (dsv, dsv_flags, ds.view.format, ds.depth_ops, ds.stencil_ops)
+            (dsv, depth_ops, stencil_ops)
         });
 
         self.flush_pending_barriers();
         let list = self.list.as_deref().expect("list opened above");
-        let dsv_raw = dsv_info.map(|(h, _, _, _, _)| h);
+        let dsv_raw = dsv_info.map(|(h, _, _)| h);
         // SAFETY: all RTV/DSV handles belong to live views retained until fence completion.
         unsafe {
             list.OMSetRenderTargets(
@@ -623,28 +625,25 @@ impl Dx12CommandEncoder {
                 unsafe { list.ClearRenderTargetView(rtv, &rgba, None) };
             }
         }
-        if let Some((dsv, dsv_flags, ds_format, d_ops, s_ops)) = dsv_info {
+        if let Some((dsv, d_ops, s_ops)) = dsv_info {
             let mut flags = D3D12_CLEAR_FLAGS(0);
             let mut depth = 1.0f32;
             let mut stencil = 0u8;
-            if !dsv_flags.contains(D3D12_DSV_FLAG_READ_ONLY_DEPTH)
-                && ds_format.has_depth_aspect()
-                && let Some(ops) = d_ops
+            if let Some(ops) = d_ops
                 && let types::LoadOp::Clear(v) = ops.load
             {
                 flags |= D3D12_CLEAR_FLAG_DEPTH;
                 depth = v;
             }
-            if !dsv_flags.contains(D3D12_DSV_FLAG_READ_ONLY_STENCIL)
-                && ds_format.has_stencil_aspect()
-                && let Some(ops) = s_ops
+            if let Some(ops) = s_ops
                 && let types::LoadOp::Clear(v) = ops.load
             {
                 flags |= D3D12_CLEAR_FLAG_STENCIL;
                 stencil = v as u8;
             }
             if flags.0 != 0 {
-                // SAFETY: every cleared plane is in `DEPTH_WRITE` (not marked read-only on `dsv`).
+                // SAFETY: `writable_dsv_ops` only yields `Some` for writable, aspect-present
+                // planes transitioned to `DEPTH_WRITE` (never marked read-only on `dsv`).
                 unsafe { list.ClearDepthStencilView(dsv, flags, depth, stencil, None) };
             }
         }

@@ -79,14 +79,34 @@ pub(crate) fn plan_dsv_attachment(
     }
 }
 
+/// Masks render-pass depth/stencil operations to planes that are writable under `dsv_flags` and
+/// `view_format`, matching [`plan_dsv_attachment`] and `ClearDepthStencilView`.
+///
+/// Read-only or aspect-excluded planes map to `None` so lazy-init tracking neither treats a
+/// suppressed `LoadOp::Clear` as initializing the plane nor honors a `StoreOp::Discard` on it.
+#[inline]
+pub(super) fn writable_dsv_ops(
+    view_format: types::TextureFormat,
+    dsv_flags: D3D12_DSV_FLAGS,
+    depth_ops: Option<types::Operations<f32>>,
+    stencil_ops: Option<types::Operations<u32>>,
+) -> (Option<types::Operations<f32>>, Option<types::Operations<u32>>) {
+    let depth_write =
+        !dsv_flags.contains(D3D12_DSV_FLAG_READ_ONLY_DEPTH) && view_format.has_depth_aspect();
+    let stencil_write =
+        !dsv_flags.contains(D3D12_DSV_FLAG_READ_ONLY_STENCIL) && view_format.has_stencil_aspect();
+    (if depth_write { depth_ops } else { None }, if stencil_write { stencil_ops } else { None })
+}
+
 /// Inserts or coalesces a non-UAV transition `(resource, subresource, before -> after)` across
 /// the un-flushed `barriers` batch, returning `true` only when a new entry was pushed.
 ///
 /// Scanning in reverse merges non-adjacent transitions for the same `(resource, subresource)` so
 /// a single `ResourceBarrier` call never contains duplicate subresource transitions, and drops
-/// entries whose combined `before == after`. Because pending barriers flush before every draw,
-/// dispatch, copy, clear, or resolve, transitioning away from `UNORDERED_ACCESS` also drops any
-/// redundant un-flushed UAV barrier for the matching `(resource, subresource)`.
+/// entries whose combined `before == after` — except when `before == after == UNORDERED_ACCESS`,
+/// which becomes a UAV barrier unless one is already pending for the same
+/// `(resource, subresource)`. Existing `is_uav` entries stay untouched so a pending UAV barrier
+/// followed by a cancelling `UAV -> SRV -> UAV` round-trip never loses UAV ordering.
 pub(super) fn coalesce_transition_entry<R: PartialEq + Clone>(
     barriers: &mut Vec<PendingBarrier<R>>,
     resource: &R,
@@ -97,26 +117,30 @@ pub(super) fn coalesce_transition_entry<R: PartialEq + Clone>(
     if before == after {
         return false;
     }
-    if after != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
-        barriers.retain(|b| !(b.is_uav && b.resource == *resource && b.subresource == subresource));
-    }
     for idx in (0..barriers.len()).rev() {
-        let entry = &mut barriers[idx];
-        if entry.is_uav || entry.resource != *resource {
+        if barriers[idx].is_uav || barriers[idx].resource != *resource {
             continue;
         }
-        if entry.subresource != subresource {
-            if entry.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+        if barriers[idx].subresource != subresource {
+            if barriers[idx].subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
                 || subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
             {
                 break;
             }
             continue;
         }
-        if entry.after == before {
-            entry.after = after;
-            if entry.before == entry.after {
-                barriers.remove(idx);
+        if barriers[idx].after == before {
+            barriers[idx].after = after;
+            if barriers[idx].before == after {
+                if after == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                    && !barriers.iter().any(|b| {
+                        b.is_uav && b.resource == *resource && b.subresource == subresource
+                    })
+                {
+                    barriers[idx].is_uav = true;
+                } else {
+                    barriers.remove(idx);
+                }
             }
             return false;
         }
