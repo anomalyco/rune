@@ -293,6 +293,7 @@ pub(super) struct ColdMeta {
     pub(super) ime_purpose: crate::ImePurpose,
     pub(super) motion_overflow: Option<Spring>,
     pub(super) hover_within_overflow: Option<Box<(Anim, Anim)>>,
+    pub(super) lang_overflow: Option<crate::text::Language>,
     pub(super) mirror: bool,
     pub(super) mirror_shadows: bool,
     pub(super) pixel_aspect: Option<f32>,

@@ -51,6 +51,7 @@ struct MeasureKey {
     kind: MeasureKind,
     max_width_bits: Option<u32>,
     options_bits: u32,
+    language: Option<crate::Language>,
     style: TextStyle,
 }
 
@@ -180,7 +181,7 @@ impl MeasureCache {
     #[inline]
     fn hash_key(text: &str, meta: MeasureKey) -> u64 {
         let mut h = FxHasher::default();
-        (meta.kind, text, meta.style, meta.max_width_bits, meta.options_bits).hash(&mut h);
+        (meta.kind, text, meta.style, meta.max_width_bits, meta.options_bits, meta.language).hash(&mut h);
         h.finish()
     }
 
@@ -413,7 +414,7 @@ pub(super) fn get_or_measure(
     let Some(max_width_bits) = normalize_max_width(max_width) else {
         return compute(t);
     };
-    let meta = MeasureKey { kind, max_width_bits, options_bits: encode_options(options), style };
+    let meta = MeasureKey { kind, max_width_bits, options_bits: encode_options(options), language: options.language_value(), style };
     let hash = MeasureCache::hash_key(text, meta);
     let scope_before = scope_of(t);
     let hit = CACHE.with_borrow_mut(|c| {

@@ -25,6 +25,7 @@ pub(crate) struct Line {
     pub rtl: bool,
     pub continues_line: bool,
     pub spelling_error: bool,
+    pub lang: Option<crate::text::Language>,
 }
 
 /// `content`'s BiDi-split `TextRun`s from `layout` (device px at `s`), placed from `origin` in points.
@@ -95,7 +96,7 @@ pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, o
             rect: [origin[0] + l.rect[0] * z, origin[1] + l.rect[1] * z, l.rect[2] * z, l.rect[3] * z],
             lengths, positions: (0..n).map(|k| (at(k) - l.rect[0]) * z).collect(),
             widths: (0..n).map(|k| (at(k + 1) - at(k)) * z).collect(),
-            word_starts, rtl: false, continues_line: false, spelling_error: false,
+            word_starts, rtl: false, continues_line: false, spelling_error: false, lang: None,
         }, content, &mut out);
     }
     out
@@ -141,7 +142,7 @@ fn push_waiting_ascii_line(
     out.push(Line {
         range: line_start..(line_end + br), text: None, raw_offsets: None,
         rect: [origin[0] + px / s, origin[1] + py / s, max_x, ascii.height / s],
-        lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false,
+        lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false, lang: None,
     });
     true
 }
@@ -331,7 +332,7 @@ fn build_visual_line_with(
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
     let rect = [origin[0] + line_start / s, origin[1] + top, (max_right - line_start).max(0.0) / s, height];
-    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false, spelling_error: false })
+    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false, spelling_error: false, lang: None })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,7 +363,7 @@ pub(super) fn push_piece_lines_in(
                 word_starts: Vec::new(),
                 rtl: p.flow == crate::el::Flow::Rtl,
                 continues_line: false,
-                spelling_error: false,
+                spelling_error: false, lang: None,
             });
             if let DrawnText::Full(s) = content {
                 finish_piece_newline(&p, s, first, true, false, out);
@@ -420,7 +421,7 @@ pub(super) fn push_piece_lines_in(
             word_starts: Vec::new(),
             rtl: p.flow == crate::el::Flow::Rtl,
             continues_line: false,
-            spelling_error: false,
+            spelling_error: false, lang: None,
         });
         if let DrawnText::Full(s) = content {
             finish_piece_newline(&p, s, first, true, false, out);
@@ -705,7 +706,7 @@ pub(super) fn build_custom_line_in(
         word_starts,
         rtl,
         continues_line: false,
-        spelling_error: false,
+        spelling_error: false, lang: None,
     })
 }
 

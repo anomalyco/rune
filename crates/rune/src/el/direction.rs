@@ -83,7 +83,84 @@ impl El {
         self.vis.cold_mut().mirror_rtl = true;
         self
     }
+
+    /// Sets the content language of this element and its descendants to a canonical BCP 47 tag
+    /// (such as `"ja"`, `"zh-Hant"`, or `"fr"`), overriding script-based CJK fallback guessing
+    /// and exposing it to assistive technologies and the web DOM mirror.
+    ///
+    /// Passing an empty or whitespace-only string explicitly clears any inherited `El::lang` for
+    /// this subtree, returning to the app's interface language and default detection. Malformed
+    /// non-empty tags are ignored without allocating cold element storage.
+    pub fn lang(mut self, tag: impl AsRef<str>) -> Self {
+        self.lang_inner(tag.as_ref());
+        self
+    }
+
+    /// In-place form of [`El::lang`].
+    pub fn set_lang(&mut self, tag: impl AsRef<str>) {
+        self.lang_inner(tag.as_ref());
+    }
+
+    #[inline(never)]
+    fn lang_inner(&mut self, tag: &str) {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            self.cold_mut().lang = Some(None);
+        } else if let Ok(lang) = crate::text::Language::parse(trimmed) {
+            self.cold_mut().lang = Some(Some(lang));
+        }
+    }
+
+    /// The canonical BCP 47 language tag explicitly set on this element via [`El::lang`], or
+    /// `None` when inherited or cleared.
+    pub fn lang_ref(&self) -> Option<&str> {
+        self.cold.rare_get()?.lang.as_ref()?.as_ref().map(crate::text::Language::as_str)
+    }
 }
+
+/// Flattens overlapping `SpanStyle::span_lang` intervals (later wins) into sorted, disjoint,
+/// coalesced `(start, end, Language)` ranges.
+#[cfg(any(feature = "a11y-tree", feature = "json", target_arch = "wasm32", test))]
+pub(crate) fn flatten_lang_ranges(span_styles: &[crate::text::SpanStyle]) -> Vec<(usize, usize, crate::text::Language)> {
+    let mut bounds = Vec::with_capacity(span_styles.len() * 2);
+    let mut active_src: Vec<(usize, usize, crate::text::Language)> = Vec::new();
+    for s in span_styles {
+        let (a, b) = (s.start() as usize, s.end() as usize);
+        if a < b
+            && let Some(lang) = s.span_lang()
+        {
+            bounds.push(a);
+            bounds.push(b);
+            active_src.push((a, b, lang));
+        }
+    }
+    if active_src.is_empty() {
+        return Vec::new();
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut out: Vec<(usize, usize, crate::text::Language)> = Vec::with_capacity(bounds.len());
+    for w in bounds.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let mut chosen = None;
+        for &(sa, sb, lang) in &active_src {
+            if sa <= a && sb >= b {
+                chosen = Some(lang);
+            }
+        }
+        let Some(lang) = chosen else { continue };
+        if let Some(last) = out.last_mut()
+            && last.1 == a
+            && last.2 == lang
+        {
+            last.1 = b;
+        } else {
+            out.push((a, b, lang));
+        }
+    }
+    out
+}
+
 
 /// Where an element sits in its parent: where its parent's flow puts it, or where left-to-right
 /// layout does whatever the flow (`El::unmirrored`).

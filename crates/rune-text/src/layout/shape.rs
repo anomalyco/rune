@@ -390,6 +390,7 @@ impl TextSystem {
             let k = hash::mix_element_features(k, spec.element_features);
             let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
             let k = hash::mix_line_height_mode(k, spec.line_height_mode);
+            let k = hash::mix_language(k, spec.language);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
         let sk = hash::mix_family_features_hash(sk, self.family_features_hash);

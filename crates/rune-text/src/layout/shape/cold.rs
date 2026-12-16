@@ -172,7 +172,10 @@ impl TextSystem {
         if !scan.is_ascii {
             Self::populate_non_ascii_routes(text, style.family, allow_keyboard_route, &flat_styles, scratch);
         }
-        let language = prepare::resolve_paragraph_languages(text, self.language, scan, scratch);
+        let language = match spec.language {
+            Some(explicit) => Some(explicit),
+            None => prepare::resolve_paragraph_languages(text, self.language, scan, scratch),
+        };
         let mono_spans = if has_mono_span
             && (!scan.is_ascii || !flat_styles.is_empty() || !self.family_features.is_empty())
         {
@@ -184,6 +187,11 @@ impl TextSystem {
             self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &scratch.routes, language);
             if !scratch.lang_overrides.is_empty() {
                 self.load_cjk_overrides(text, style, &scratch.lang_overrides);
+            }
+            for s in &flat_styles {
+                if let Some(slang) = s.span_lang() {
+                    self.load_cjk_overrides(text, style, &[(s.range(), Some(slang))]);
+                }
             }
         }
         let resolved_features = self.feature_cache.resolve(style.features, element_features);

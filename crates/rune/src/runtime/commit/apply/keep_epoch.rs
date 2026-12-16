@@ -63,7 +63,7 @@ fn same_node_rare(
         scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
         help_cut_rest, help_delay, help_anchor, large_content, data, retained_layer, window_drag, ime_purpose,
-        motion_overflow: _, hover_within_overflow: _, inset_overflow: _, scroll_chrome,
+        motion_overflow: _, hover_within_overflow: _, inset_overflow: _, lang_overflow: _, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -168,7 +168,7 @@ fn same_node(
         id, path: _, key,
         handlers, cold, vis, target: _, local,
         taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags,
-        hover_within_idx: _, motion_idx: _, inset_idx: _, layout_flags,
+        hover_within_idx: _, motion_idx: _, inset_idx: _, layout_flags, lang_idx: _,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -188,6 +188,7 @@ fn same_node(
         || old.text_epoch() != cold.text_ref().map_or(0, |t| t.epoch)
         || !old.same_motion(new)
         || !old.same_hover_within(new)
+        || !old.same_lang(new)
         || old.key != *key
     {
         return false;

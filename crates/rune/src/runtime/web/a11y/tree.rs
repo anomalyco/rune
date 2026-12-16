@@ -8,6 +8,7 @@ use super::{
 };
 use crate::a11y::roles;
 use crate::el::{Align, Flow, ScrollAxes};
+use crate::text::Language;
 use crate::runtime::{RuntimeCore, text_height, text_y};
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -29,13 +30,24 @@ trait MirrorSink {
     fn len(&self) -> usize;
     fn flow_at(&self, idx: usize) -> Flow;
     fn last_flow(&self) -> Option<Flow>;
+    fn lang_at(&self, idx: usize) -> Option<Language>;
+    fn last_lang(&self) -> Option<Option<Language>>;
     fn last_item(&self) -> Option<&A11yItem>;
     fn last_item_mut(&mut self) -> Option<&mut A11yItem>;
-    fn push(&mut self, item: A11yItem, flow: Flow);
-    fn emit(&mut self, mut item: A11yItem, parent: Option<usize>, dir: Option<&'static str>, flow: Flow) {
+    fn push(&mut self, item: A11yItem, flow: Flow, lang: Option<Language>);
+    fn emit(
+        &mut self,
+        mut item: A11yItem,
+        parent: Option<usize>,
+        dir: Option<&'static str>,
+        flow: Flow,
+        lang: Option<Option<Language>>,
+        eff_lang: Option<Language>,
+    ) {
         item.parent = parent;
         item.dir = dir;
-        self.push(item, flow);
+        item.lang = lang;
+        self.push(item, flow, eff_lang);
     }
     fn note_container(&mut self, _kind: u8) {}
     fn note_merged(&mut self) {}
@@ -47,6 +59,7 @@ trait MirrorSink {
 struct VecSink {
     out: Vec<A11yItem>,
     flows: Vec<Flow>,
+    langs: Vec<Option<Language>>,
 }
 
 impl MirrorSink for VecSink {
@@ -57,13 +70,18 @@ impl MirrorSink for VecSink {
     #[inline]
     fn last_flow(&self) -> Option<Flow> { self.flows.last().copied() }
     #[inline]
+    fn lang_at(&self, idx: usize) -> Option<Language> { self.langs[idx] }
+    #[inline]
+    fn last_lang(&self) -> Option<Option<Language>> { self.langs.last().copied() }
+    #[inline]
     fn last_item(&self) -> Option<&A11yItem> { self.out.last() }
     #[inline]
     fn last_item_mut(&mut self) -> Option<&mut A11yItem> { self.out.last_mut() }
     #[inline]
-    fn push(&mut self, item: A11yItem, flow: Flow) {
+    fn push(&mut self, item: A11yItem, flow: Flow, lang: Option<Language>) {
         self.out.push(item);
         self.flows.push(flow);
+        self.langs.push(lang);
     }
 }
 
@@ -77,6 +95,7 @@ struct WalkState<'a> {
     last_flow_parent: Option<usize>,
     inline: Option<Inline>,
     root_flow: Flow,
+    root_lang: Option<Language>,
     zoom: f32,
 }
 
@@ -185,13 +204,19 @@ impl RuntimeCore {
         let node_flow = n.flow();
         let item_dir = (node_flow != parent_flow).then(|| flow_name(node_flow));
         let last_item_flow = sink.last_flow();
+        let node_secure = n.is_secure() || n.in_secure();
+        let parent_lang = parent.map_or(state.root_lang, |p| sink.lang_at(p));
+        let node_lang = (!node_secure).then(|| self.tree.tables.node_lang(n)).flatten();
+        let eff_lang = node_lang.or(state.root_lang);
+        let item_lang = (!node_secure && eff_lang != parent_lang).then_some(eff_lang);
+        let last_item_lang = sink.last_lang();
         if self.host.page.is_some() && n.scroll_axes == ScrollAxes::X {
             let shift = self.node_scroll_shift(i, true);
             let mut item = A11yItem::new("scroll_x", &n.path, rect);
             item.tag = Some("div");
             item.busy = busy;
             item.test_id = test_id;
-            sink.emit(item, parent, item_dir, node_flow);
+            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             sink.note_container(OWN_SCROLL_X);
             state.open.push((end, sink.len() - 1));
             state.scrollers.push((end, shift));
@@ -229,7 +254,7 @@ impl RuntimeCore {
                     }
                     item.value = value;
                     self.stamp_mirror_item(&mut item, i, label, help_as_name, self.node_disabled(i), busy, test_id, Some(aria));
-                    sink.emit(item, parent, item_dir, node_flow);
+                    sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 }
             }
             state.last_flow_parent = None;
@@ -260,7 +285,7 @@ impl RuntimeCore {
             && (in_control || (!keep_pres_group && !keep_pres_live_box && !keep_pres_live_text))
         {
             if !in_control && let Some(ti) = test_id {
-                sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow);
+                sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow, item_lang, eff_lang);
                 sink.note_container(OWN_PRES_TEST_ID);
                 state.open.push((end, sink.len() - 1));
                 state.inline = None;
@@ -301,11 +326,11 @@ impl RuntimeCore {
                 item.scroll = Some(app_scroll_value(s_shift, zoom));
                 state.scrollers.push((end, s_shift));
             }
-            sink.emit(item, parent, item_dir, node_flow);
+            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             sink.note_container(if app_scroll { OWN_APP_SCROLL } else { OWN_CONTAINER });
             let host = sink.len() - 1;
             state.open.push((end, host));
-            self.push_web_custom_actions(i, rect, Some(host), None, |act| sink.push(act, node_flow));
+            self.push_web_custom_actions(i, rect, Some(host), None, None, |act| sink.push(act, node_flow, eff_lang));
             state.last_flow_parent = None;
             sink.note_flow_write();
             return i + 1;
@@ -318,7 +343,7 @@ impl RuntimeCore {
                 item.href = Some(href);
                 item.id = self.mirror_node_id(i);
                 self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None);
-                sink.emit(item, parent, item_dir, node_flow);
+                sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             }
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -327,7 +352,7 @@ impl RuntimeCore {
         if !in_control && matches!(n.role(), "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
             let mut item = A11yItem::new("image", &n.path, rect);
             self.stamp_mirror_item(&mut item, i, label, help_as_name, false, busy, test_id, None);
-            sink.emit(item, parent, item_dir, node_flow);
+            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             state.last_flow_parent = None;
             sink.note_flow_write();
             return end;
@@ -341,7 +366,7 @@ impl RuntimeCore {
                 item.range = finite_range(n);
                 item.value_text = self.mirror_value(i).unwrap_or_default().to_owned();
                 self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None);
-                sink.emit(item, parent, item_dir, node_flow);
+                sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = None;
                 sink.note_flow_write();
                 return end;
@@ -397,8 +422,8 @@ impl RuntimeCore {
                         None => {}
                     }
                 }
-                sink.emit(item, parent, item_dir, node_flow);
-                self.push_web_custom_actions(i, rect, parent, item_dir, |act| sink.push(act, node_flow));
+                sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
+                self.push_web_custom_actions(i, rect, parent, item_dir, item_lang, |act| sink.push(act, node_flow, eff_lang));
                 state.last_flow_parent = None;
                 sink.note_flow_write();
                 return if nested_press { state.control_end = state.control_end.max(end); i + 1 } else { end };
@@ -415,9 +440,9 @@ impl RuntimeCore {
                     Some(_) => pt.scale_for(tr[2], tr[3]),
                     None => [z * zoom, z * zoom],
                 };
-                (tr, positioned_runs(&n.path, spec, pt, scale))
+                (tr, positioned_runs(&n.path, spec, pt, scale, eff_lang))
             } else {
-                (inset_rect(rect, nins.map(|v| v * zoom)), text_runs(&n.path, spec))
+                (inset_rect(rect, nins.map(|v| v * zoom)), text_runs(&n.path, spec, eff_lang))
             };
             let selectable = spec.selectable || state.selects.get(i).copied().unwrap_or(false);
             if !runs.is_empty() || is_live_text || test_id.is_some() {
@@ -436,6 +461,7 @@ impl RuntimeCore {
                 let text_transform = text_transform_name(spec.case());
                 if plain_text && flow_group.is_some() && flow_group == state.last_flow_parent
                     && last_item_flow == Some(node_flow)
+                    && last_item_lang == Some(eff_lang)
                     && sink.last_item().is_some_and(|it| {
                         is_mergeable_text(it) && it.font.as_ref().and_then(|f| f.text_transform) == text_transform
                     })
@@ -456,7 +482,7 @@ impl RuntimeCore {
                 let inline_candidate = plain_text && !caret_browsable && flow_group.is_none();
                 if inline_candidate
                     && let Some(prev) = state.inline.filter(|l| l.item + 1 == sink.len() && l.parent == n.parent())
-                    && let Some(gap) = prev.gap(n.target, spec.style, spec.case(), selectable, node_flow)
+                    && let Some(gap) = prev.gap(n.target, spec.style, spec.case(), selectable, node_flow, eff_lang)
                     && sink.last_item().is_some_and(is_mergeable_text)
                 {
                     if let Some(item) = sink.last_item_mut() {
@@ -499,13 +525,13 @@ impl RuntimeCore {
                     text_transform,
                 });
                 if self.host.page.is_some() { item.selectable = selectable; }
-                sink.emit(item, parent, item_dir, node_flow);
+                sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 state.last_flow_parent = if plain_text { flow_group } else { None };
                 sink.note_flow_write();
                 state.inline = inline_candidate.then(|| Inline {
                     parent: n.parent(), item: sink.len() - 1, right: n.target[2],
                     top: n.target[1], bottom: n.target[3], style: spec.style,
-                    case: spec.case(), selectable, flow: node_flow,
+                    case: spec.case(), selectable, flow: node_flow, lang: eff_lang,
                 });
                 sink.note_inline_write();
                 if inline_candidate { sink.note_inline_candidate(); }
@@ -521,7 +547,7 @@ impl RuntimeCore {
             item.test_id = test_id;
             item.text = lbl;
             item.id = self.mirror_node_id(i);
-            sink.emit(item, parent, item_dir, node_flow);
+            sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             state.last_flow_parent = None;
             sink.note_flow_write();
             state.inline = None;
@@ -532,7 +558,7 @@ impl RuntimeCore {
         // role-less `<div>` holding its mirrored children so `getByTestId` resolves it
         // without altering the accessibility tree.
         if !in_control && let Some(ti) = test_id {
-            sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow);
+            sink.emit(test_id_div(&n.path, rect, busy, ti), parent, item_dir, node_flow, item_lang, eff_lang);
             state.open.push((end, sink.len() - 1));
             state.last_flow_parent = None;
             sink.note_flow_write();
@@ -556,7 +582,7 @@ impl RuntimeCore {
         // Open scrollers and their drawn scroll shift [sx, sy] in view points: kept for the
         // `mirror_rect_drawn` fallback on rotated, flying, anchored, and non-contiguous subtrees.
         let mut scrollers: Vec<(usize, [f64; 2])> = Vec::new();
-        let mut sink = VecSink { out: Vec::new(), flows: Vec::new() };
+        let mut sink = VecSink { out: Vec::new(), flows: Vec::new(), langs: Vec::new() };
         let mut state = WalkState {
             ends: &ends,
             selects: &selects,
@@ -567,6 +593,7 @@ impl RuntimeCore {
             last_flow_parent: None,
             inline: None,
             root_flow: self.web_a11y_root_flow(),
+            root_lang: self.web_a11y_root_lang(),
             zoom: self.zoom(),
         };
         let mut i = 0;

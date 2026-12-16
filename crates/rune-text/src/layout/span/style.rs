@@ -161,6 +161,7 @@ pub struct SpanStyle {
     expand_line_height: Option<bool>,
     line_height_mode: Option<LineHeightMode>,
     letter_spacing: Option<FinitePt>,
+    lang: Option<crate::Language>,
 }
 
 impl SpanStyle {
@@ -175,6 +176,7 @@ impl SpanStyle {
             expand_line_height: None,
             line_height_mode: None,
             letter_spacing: None,
+            lang: None,
         }
     }
 
@@ -269,6 +271,18 @@ impl SpanStyle {
         self
     }
 
+    /// Overrides the content language (BCP 47 tag, such as `"ja"`, `"zh-Hant"`, or `"fr"`) for
+    /// this range. Empty or malformed tags are ignored.
+    pub fn lang(mut self, tag: impl AsRef<str>) -> Self {
+        let trimmed = tag.as_ref().trim();
+        if !trimmed.is_empty()
+            && let Ok(lang) = crate::Language::parse(trimmed)
+        {
+            self.lang = Some(lang);
+        }
+        self
+    }
+
     /// Start UTF-8 byte offset of this range.
     pub const fn start(&self) -> u32 {
         self.start
@@ -321,6 +335,11 @@ impl SpanStyle {
         self.letter_spacing.map(FinitePt::get)
     }
 
+    /// The canonical BCP 47 language override for this range, if any.
+    pub const fn span_lang(&self) -> Option<crate::Language> {
+        self.lang
+    }
+
     /// Whether this range sets a font family, at least one OpenType feature, a baseline offset,
     /// a line-height mode override, or letter spacing.
     pub fn has_effect(&self) -> bool {
@@ -330,7 +349,8 @@ impl SpanStyle {
                 || self.baseline_offset.is_some()
                 || self.expand_line_height.is_some()
                 || self.line_height_mode.is_some()
-                || self.letter_spacing.is_some())
+                || self.letter_spacing.is_some()
+                || self.lang.is_some())
     }
 
     /// Returns a clone of this override with its byte range replaced by `start..end`.
@@ -345,6 +365,7 @@ impl SpanStyle {
             expand_line_height: self.expand_line_height,
             line_height_mode: self.line_height_mode,
             letter_spacing: self.letter_spacing,
+            lang: self.lang,
         }
     }
 
@@ -363,6 +384,7 @@ impl SpanStyle {
             expand_line_height: None,
             line_height_mode: None,
             letter_spacing: self.letter_spacing,
+            lang: self.lang,
         };
         out.has_effect().then_some(out)
     }
@@ -441,6 +463,7 @@ impl SpanStyle {
             expand_line_height,
             line_height_mode,
             letter_spacing,
+            lang,
         } = other;
         self.family == *family
             && self.features == *features
@@ -448,6 +471,7 @@ impl SpanStyle {
             && self.expand_line_height == *expand_line_height
             && self.line_height_mode == *line_height_mode
             && self.letter_spacing == *letter_spacing
+            && self.lang == *lang
     }
 }
 
@@ -516,6 +540,9 @@ pub(crate) fn flatten_span_styles(styles: &[SpanStyle]) -> Vec<SpanStyle> {
             }
             if s.letter_spacing.is_some() {
                 merged.letter_spacing = s.letter_spacing;
+            }
+            if s.lang.is_some() {
+                merged.lang = s.lang;
             }
         }
         if let Some(last) = out.last_mut()

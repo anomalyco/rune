@@ -756,6 +756,7 @@ pub(super) fn diff_node(old: &Node, new: &Node) -> ChangeFlags {
                 || old.author_id() != new.author_id()
                 || old.class_name() != new.class_name()
                 || old.keyboard_shortcut() != new.keyboard_shortcut()
+                || old.language() != new.language()
                 || old.orientation() != new.orientation()
                 || old.list_style() != new.list_style()
                 || old.tree_id() != new.tree_id()

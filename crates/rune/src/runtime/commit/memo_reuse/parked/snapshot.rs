@@ -226,6 +226,7 @@ fn build_parked_subtree(
     let mut measures = Vec::new();
     let mut motions = Vec::new();
     let mut hover_withins = Vec::new();
+    let mut langs = Vec::new();
     let mut child_counts = vec![0u32; len];
     let mut parked_virtuals: Vec<ParkedVirtualMeta> = Vec::new();
     let mut has_pixel_aspect = false;
@@ -321,6 +322,12 @@ fn build_parked_subtree(
             }
             n.hover_within_idx = types::NodeTables::NO_HOVER_WITHIN;
         }
+        if n.lang_idx >= 1 && n.lang_idx != types::NodeTables::OVERFLOW {
+            if let Some(lang) = tables.node_lang(&n) {
+                langs.push((k as u32, lang));
+            }
+            n.lang_idx = types::NodeTables::NO_LANG;
+        }
         nodes.push(n);
     }
 
@@ -372,6 +379,7 @@ fn build_parked_subtree(
         .saturating_add(children.len().saturating_mul(size_of::<u32>()))
         .saturating_add(motions.len().saturating_mul(size_of::<(u32, Spring)>()))
         .saturating_add(hover_withins.len().saturating_mul(size_of::<(u32, (Anim, Anim))>()))
+        .saturating_add(langs.len().saturating_mul(size_of::<(u32, crate::text::Language)>()))
         .saturating_add(nested_flats.len().saturating_mul(size_of::<NestedFlat>()))
         .saturating_add(virtuals_bytes);
     if estimated_bytes > max_bytes {
@@ -396,6 +404,7 @@ fn build_parked_subtree(
         children: children.into_boxed_slice(),
         motions: motions.into_boxed_slice(),
         hover_withins: hover_withins.into_boxed_slice(),
+        langs: langs.into_boxed_slice(),
         nested_flats,
         virtuals: Arc::from(parked_virtuals),
         estimated_bytes,

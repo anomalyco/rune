@@ -13,6 +13,7 @@ use super::super::pose::MirrorPose;
 use super::super::{MirrorSink, OWN_NONE};
 use crate::TextCase;
 use crate::el::Flow;
+use crate::text::Language;
 use crate::runtime::{HashMap, HashSet, Node};
 use crate::tok::TextStyle;
 
@@ -60,6 +61,7 @@ pub(in super::super::super) struct CachedItem {
     pub(in super::super::super) parent: Option<usize>,
     pub(in super::super::super) key: Rc<str>,
     pub(in super::super::super) flow: Flow,
+    pub(in super::super::super) lang: Option<Language>,
     pub(in super::super::super) rev: u64,
     pub(super) owner: u32,
     /// Total items covered by this container's `open` scope (including itself), or `1` for leaves.
@@ -84,6 +86,7 @@ pub(super) struct GlobalStamp {
     pub(super) page_offset_bits: u32,
     pub(super) labels_epoch: u64,
     pub(super) root_flow: Flow,
+    pub(super) root_lang: Option<Language>,
     pub(super) is_page: bool,
     pub(super) web_automation: bool,
     pub(super) web_focus_default: bool,
@@ -94,6 +97,7 @@ pub(super) struct GlobalStamp {
 pub(super) struct WebInh {
     pub(super) bits: u16,
     pub(super) parent_flow: Flow,
+    pub(super) parent_lang: Option<Language>,
     pub(super) anc_semantic_role: Option<Role>,
 }
 
@@ -116,6 +120,7 @@ pub(super) struct CachedInline {
     case: Option<TextCase>,
     selectable: bool,
     flow: Flow,
+    lang: Option<Language>,
 }
 
 #[derive(Clone, Copy)]
@@ -444,6 +449,7 @@ pub(super) fn copy_subtree(
             parent: remap_parent(old_ci.parent, old_outer, new_outer, old_is, new_is),
             key: Rc::clone(&old_ci.key),
             flow: old_ci.flow,
+            lang: old_ci.lang,
             rev: old_ci.rev,
             owner: (i + (old_ci.owner as usize - o)) as u32,
             skip_len: old_ci.skip_len,
@@ -489,7 +495,7 @@ pub(super) fn close_web_node(
         cur.inlines.push(CachedInline {
             rel_parent, rel_item: (inl.item - items_start) as u32,
             right: inl.right, top: inl.top, bottom: inl.bottom,
-            style: inl.style, case: inl.case, selectable: inl.selectable, flow: inl.flow,
+            style: inl.style, case: inl.case, selectable: inl.selectable, flow: inl.flow, lang: inl.lang,
         });
         idx
     } else { NONE };
@@ -508,7 +514,7 @@ pub(super) fn restore_inline(
         *inline = Some(Inline {
             parent, item: new_is + ci.rel_item as usize,
             right: ci.right, top: ci.top, bottom: ci.bottom,
-            style: ci.style, case: ci.case, selectable: ci.selectable, flow: ci.flow,
+            style: ci.style, case: ci.case, selectable: ci.selectable, flow: ci.flow, lang: ci.lang,
         });
         *inline_gen = inline_gen.wrapping_add(1);
     }
@@ -534,6 +540,8 @@ impl MirrorSink for CacheSink<'_> {
     #[inline] fn len(&self) -> usize { self.cur_items.len() }
     #[inline] fn flow_at(&self, idx: usize) -> Flow { self.cur_items[idx].flow }
     #[inline] fn last_flow(&self) -> Option<Flow> { self.cur_items.last().map(|c| c.flow) }
+    #[inline] fn lang_at(&self, idx: usize) -> Option<Language> { self.cur_items[idx].lang }
+    #[inline] fn last_lang(&self) -> Option<Option<Language>> { self.cur_items.last().map(|c| c.lang) }
     #[inline] fn last_item(&self) -> Option<&A11yItem> { self.cur_items.last().map(|c| c.item.as_ref()) }
     #[inline] fn note_container(&mut self, kind: u8) { self.own_kind = kind; }
     #[inline] fn note_merged(&mut self) { self.merged = true; }
@@ -556,14 +564,14 @@ impl MirrorSink for CacheSink<'_> {
         Some(Rc::make_mut(&mut ci.item))
     }
 
-    fn push(&mut self, mut item: A11yItem, flow: Flow) {
+    fn push(&mut self, mut item: A11yItem, flow: Flow, lang: Option<Language>) {
         let parent = item.parent.take();
         self.key_buf.clear();
         let _ = patch::push_item_key(self.key_buf, &item);
         let key: Rc<str> = Rc::from(self.key_buf.as_str());
         *self.next_rev = self.next_rev.wrapping_add(1).max(1);
         self.cur_items.push(CachedItem {
-            item: Rc::new(item), parent, key, flow, rev: *self.next_rev, owner: self.node_idx as u32, skip_len: 1,
+            item: Rc::new(item), parent, key, flow, lang, rev: *self.next_rev, owner: self.node_idx as u32, skip_len: 1,
         });
         #[cfg(test)] { *self.items_rebuilt += 1; }
     }

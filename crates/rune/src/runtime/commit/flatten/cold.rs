@@ -13,6 +13,7 @@ fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
         || meta.ime_purpose != crate::ImePurpose::Normal
         || meta.motion_overflow.is_some()
         || meta.hover_within_overflow.is_some()
+        || meta.lang_overflow.is_some()
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
@@ -140,6 +141,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             motion_overflow: meta.motion_overflow,
             hover_within_overflow: meta.hover_within_overflow,
             inset_overflow: None,
+            lang_overflow: meta.lang_overflow,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
@@ -257,6 +259,7 @@ macro_rules! node_cold_from {
                 motion_overflow: $m.motion_overflow,
                 hover_within_overflow: $m.hover_within_overflow,
                 inset_overflow: None,
+                lang_overflow: $m.lang_overflow,
                 scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]
                 scroll_source: r.scroll_source,

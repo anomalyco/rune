@@ -250,8 +250,9 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     rels.active_descendant(view, i).map(|j| nodes[j].id.0).hash(&mut h);
     n.text_cut(view.node_tables(), view.scale()).hash(&mut h);
     let secure = n.is_secure();
+    let node_secure = secure || view.node_is_secure(i);
     let long_field = text::uses_long_field(view, i);
-    (secure, long_field).hash(&mut h);
+    (secure, node_secure, long_field, (!node_secure).then(|| view.node_lang(n)).flatten()).hash(&mut h);
     let long_key = long_field.then(|| {
         n.text_spec().and_then(|t| t.shape().map(|(_, k)| k))
             .or_else(|| n.text_layout().and_then(crate::text::TextLayout::content_key))
@@ -298,6 +299,9 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
             t.cold.blocks.hash(&mut h);
             t.cold.soft_breaks.hash(&mut h);
             crate::text::mix_line_layouts(0, &t.cold.line_layouts).hash(&mut h);
+            for s in &t.cold.span_styles {
+                if let Some(lang) = s.span_lang() { (s.start(), s.end(), lang).hash(&mut h); }
+            }
         }
     }
     // A text's lines come from its layout and where it scrolled; a long field's drawn lines
@@ -525,6 +529,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
         node.set_description(d.as_ref());
     }
     if let Some(rd) = role_description(view, i) { node.set_role_description(rd); }
+    if !secure && !view.node_is_secure(i) && let Some(lang) = view.node_lang(n) { node.set_language(lang.as_str()); }
     if let Some(m) = more {
         if m.invalid() { node.set_invalid(rune_a11y::Invalid::True); }
         if m.read_only() { node.set_read_only(); }

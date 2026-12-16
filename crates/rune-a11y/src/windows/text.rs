@@ -37,7 +37,7 @@ use super::text_move::{
     upgrade_range, upgrade_range_node, weak_comparable_position_from_endpoint,
 };
 use super::util::{
-    AnnotationTypes, StringBuffer, Variant, WideString, element_not_available, invalid_arg,
+    AnnotationTypes, StringBuffer, Variant, WideString, element_not_available, invalid_arg, locale_lcid_variant, range_culture_variant,
     invalid_operation, reserved_not_supported_value, safe_array_from_com_slice,
     safe_array_from_f64_slice,
 };
@@ -360,6 +360,7 @@ impl PlatformRange {
             return self.long_read(|text, node, _, start, end| {
                 let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => node.is_read_only().into(),
+                    UIA_CultureAttributeId => locale_lcid_variant(node.language()),
                     UIA_CaretPositionAttributeId => {
                         let at = start;
                         let state = drawn_state(&node, text);
@@ -395,6 +396,7 @@ impl PlatformRange {
         self.read(|range| {
             let val: Variant = match id {
                 UIA_IsReadOnlyAttributeId => range.node().is_read_only().into(),
+                UIA_CultureAttributeId => range_culture_variant(range.language()),
                 UIA_CaretPositionAttributeId => {
                     let mut value = CaretPosition_Unknown;
                     if range.is_degenerate() {

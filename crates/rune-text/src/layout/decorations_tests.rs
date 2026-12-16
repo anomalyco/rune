@@ -779,7 +779,7 @@ fn range_boxes_matches_linear_scan_across_multiline_pills_and_inline_only_lines(
         redacted: false, masked_display: false,
         by_line: false,
         by_paragraph: false,
-        dir: TextDir::Fixed(Flow::Ltr),
+        dir: TextDir::Fixed(Flow::Ltr), language: None,
     };
     let layout = ts.layout_for_spec(&spec, scale, Some(150.0 * scale), Alignment::Start);
     assert!(layout.len() >= 5);
@@ -940,7 +940,7 @@ fn strike_and_highlight_match_reference_for_unsorted_overlaps_bidi_and_paragraph
             redacted: false, masked_display: false,
             by_line: false,
             by_paragraph: true,
-            dir: TextDir::Fixed(Flow::Ltr),
+            dir: TextDir::Fixed(Flow::Ltr), language: None,
         },
         true,
         scale,

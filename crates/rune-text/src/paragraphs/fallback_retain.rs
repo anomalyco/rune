@@ -531,7 +531,7 @@ impl TextSystem {
                     line_height_mode: spec.line_height_mode,
                     wrap_anywhere: spec.wrap_anywhere,
                     pretty: para_pretty,
-                    dir: para_dir,
+                    dir: para_dir, language: spec.language,
                     ..TextInput::plain(words, &spans_vec, spec.style)
                 };
                 let new_layout = self.layout_input(&para_in, scale, max_width, align, Keep::Owned);

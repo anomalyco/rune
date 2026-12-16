@@ -99,6 +99,8 @@ pub(crate) struct ElRare {
     pub(crate) animated_changes: bool,
     /// `El::unmirrored`: a right-to-left parent doesn't mirror where it sits.
     pub(crate) unmirrored: bool,
+    /// `El::lang`: `None` = inherit, `Some(None)` = explicit clear (`""`), `Some(Some(lang))` = canonical tag.
+    pub(crate) lang: Option<Option<crate::text::Language>>,
     /// `El::width_leads`: the X axis springs faster when resizing or traveling.
     pub(crate) width_leads: bool,
     /// `El::instant_entrances`: what this subtree gains mounts whole.
@@ -238,7 +240,7 @@ impl Empty for ElRare {
         looping: None, loop_times: None, transition: None, motion: None,
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
-        animated_changes: false, unmirrored: false, width_leads: false, instant_entrances: false, mount_whole: false, option_as_alt: OptionAsAlt::None,
+        animated_changes: false, unmirrored: false, lang: None, width_leads: false, instant_entrances: false, mount_whole: false, option_as_alt: OptionAsAlt::None,
         ime_purpose: ImePurpose::Normal, window_drag_cold: WindowDrag::None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,

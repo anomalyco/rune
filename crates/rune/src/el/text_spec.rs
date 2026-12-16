@@ -386,6 +386,7 @@ impl TextSpec {
             by_line: self.by_line,
             by_paragraph: self.by_paragraph_for(content, input),
             dir: self.dir(),
+            language: self.cold.lang,
         }
     }
 
@@ -508,6 +509,7 @@ impl TextSpec {
         let key = crate::text::mix_element_features(key, &self.cold.font_features);
         let key = crate::text::mix_mono_tab_columns(key, self.cold.mono_tab_columns);
         let key = crate::text::mix_line_height_mode(key, self.cold.line_height_mode);
+        let key = crate::text::mix_language(key, self.cold.lang);
         let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
         crate::text::byte_ordered(crate::text::directed(key, self.base_for(content)), self.dir() == TextDir::ByteOrder)
     }

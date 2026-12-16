@@ -25,6 +25,8 @@ pub(crate) struct ResolvedSpanStyles {
     pub(crate) baselines: Vec<(Range<usize>, f32, bool)>,
     /// Per-`SpanStyle` letter-spacing overrides `(clamped_range, spacing_pt)`.
     pub(crate) letter_spacings: Vec<(Range<usize>, f32)>,
+    /// Per-`SpanStyle` content language overrides `(clamped_range, language)`.
+    pub(crate) locales: Vec<(Range<usize>, crate::Language)>,
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
@@ -40,6 +42,7 @@ impl ResolvedSpanStyles {
         clear_vec(&mut self.features);
         clear_vec(&mut self.baselines);
         clear_vec(&mut self.letter_spacings);
+        clear_vec(&mut self.locales);
         clear_vec(&mut self.scripts);
         clear_vec(&mut self.math_script);
     }
@@ -50,6 +53,7 @@ impl ResolvedSpanStyles {
             + self.features.capacity()
             + self.baselines.capacity()
             + self.letter_spacings.capacity()
+            + self.locales.capacity()
             + self.scripts.capacity()
             + self.math_script.capacity()
     }
@@ -259,7 +263,10 @@ impl TextSystem {
                 resolved.baselines.push((range.clone(), offset, s.expands_line_height()));
             }
             if let Some(ls) = s.span_letter_spacing() {
-                resolved.letter_spacings.push((range, ls));
+                resolved.letter_spacings.push((range.clone(), ls));
+            }
+            if let Some(slang) = s.span_lang() {
+                resolved.locales.push((range, slang));
             }
         }
 

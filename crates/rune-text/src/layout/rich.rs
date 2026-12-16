@@ -42,6 +42,7 @@ pub struct TextInput<'a> {
     pub by_line: bool,
     pub by_paragraph: bool,
     pub dir: TextDir,
+    pub language: Option<Language>,
 }
 
 pub(crate) fn text_dir_of(base: crate::BaseDirection) -> TextDir {
@@ -86,6 +87,7 @@ impl<'a> TextInput<'a> {
             by_line: false,
             by_paragraph: false,
             dir: TextDir::Auto,
+            language: None,
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -190,6 +192,7 @@ impl TextInput<'_> {
         let key = crate::mix_element_features(key, self.element_features);
         let key = crate::mix_mono_tab_columns(key, self.mono_tab_columns);
         let key = crate::mix_line_height_mode(key, self.line_height_mode);
+        let key = crate::mix_language(key, self.language);
         crate::byte_ordered(crate::directed(key, self.base()), self.is_byte_order())
     }
 }
@@ -204,6 +207,7 @@ pub struct RichLayoutOptions {
     byte_order: bool,
     mono_tab_columns: NonZeroU8,
     line_height_mode: LineHeightMode,
+    language: Option<Language>,
 }
 
 impl Default for RichLayoutOptions {
@@ -215,6 +219,7 @@ impl Default for RichLayoutOptions {
             byte_order: false,
             mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
             line_height_mode: LineHeightMode::Relative,
+            language: None,
         }
     }
 }
@@ -283,9 +288,21 @@ impl RichLayoutOptions {
     }
 
     #[inline]
-    pub(crate) const fn line_height_mode_value(self) -> LineHeightMode {
-        self.line_height_mode
+    pub(crate) const fn line_height_mode_value(self) -> LineHeightMode { self.line_height_mode }
+
+    /// Overrides the content language (BCP 47 tag, e.g. `"ja"`, `"zh-Hant"`, `"fr"`).
+    /// Empty or whitespace-only tags clear it; malformed tags are ignored.
+    pub fn language(mut self, tag: impl AsRef<str>) -> Self {
+        let t = tag.as_ref().trim();
+        if t.is_empty() { self.language = None; } else if let Ok(l) = Language::parse(t) { self.language = Some(l); }
+        self
     }
+
+    #[doc(hidden)]
+    pub const fn with_language(mut self, language: Option<Language>) -> Self { self.language = language; self }
+
+    #[inline]
+    pub(crate) const fn language_value(self) -> Option<Language> { self.language }
 
     fn text_dir(self) -> TextDir {
         if self.byte_order {
@@ -450,6 +467,7 @@ impl TextSystem {
                 line_height_mode: options.line_height_mode,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
+                language: options.language,
                 ..TextInput::plain(text, spans, style)
             },
             scale,
@@ -495,6 +513,7 @@ impl TextSystem {
         if self.has_measurer()
             && spans.is_empty()
             && span_styles.is_empty()
+            && options.language.is_none()
             && options.text_dir() != TextDir::Fixed(Flow::Rtl)
         {
             let wrap = if options.wrap_anywhere {
@@ -535,6 +554,7 @@ impl TextSystem {
             line_height_mode: options.line_height_mode,
             wrap_anywhere: options.wrap_anywhere,
             dir: options.text_dir(),
+            language: options.language,
             ..TextInput::plain(text, spans, style)
         };
         // Match the display cache's font invalidation before consulting the
@@ -595,6 +615,7 @@ impl TextSystem {
                 line_height_mode: options.line_height_mode,
                 wrap_anywhere: options.wrap_anywhere,
                 dir: options.text_dir(),
+                language: options.language,
                 ..TextInput::plain(text, spans, style)
             },
             scale,

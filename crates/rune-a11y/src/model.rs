@@ -155,6 +155,7 @@ pub(crate) struct NodeMore {
     pub(crate) author_id: Option<Box<str>>,
     pub(crate) class_name: Option<Box<str>>,
     pub(crate) keyboard_shortcut: Option<Box<str>>,
+    pub(crate) language: Option<Box<str>>,
     pub(crate) placeholder: Option<Box<str>>,
     pub(crate) role_description: Option<Box<str>>,
     pub(crate) url: Option<Box<str>>,
@@ -301,6 +302,7 @@ impl NodeMore {
             author_id,
             class_name,
             keyboard_shortcut,
+            language,
             placeholder,
             role_description,
             url,
@@ -344,6 +346,7 @@ impl NodeMore {
             author_id,
             class_name,
             keyboard_shortcut,
+            language,
             placeholder,
             role_description,
             url,
@@ -369,6 +372,7 @@ impl NodeMore {
             author_id,
             class_name,
             keyboard_shortcut,
+            language,
             placeholder,
             role_description,
             url,
@@ -413,6 +417,7 @@ impl NodeMore {
             && *author_id == other.author_id
             && *class_name == other.class_name
             && *keyboard_shortcut == other.keyboard_shortcut
+            && *language == other.language
             && *placeholder == other.placeholder
             && *role_description == other.role_description
             && *url == other.url

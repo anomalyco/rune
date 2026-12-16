@@ -165,6 +165,7 @@ pub(crate) struct ParkedFlatCore {
     pub(super) children: Box<[u32]>,
     pub(super) motions: Box<[(u32, Spring)]>,
     pub(super) hover_withins: Box<[(u32, (Anim, Anim))]>,
+    pub(super) langs: Box<[(u32, crate::text::Language)]>,
     pub(super) nested_flats: Box<[NestedFlat]>,
     pub(super) virtuals: Arc<[ParkedVirtualMeta]>,
     pub(super) estimated_bytes: usize,

@@ -13,6 +13,7 @@ impl RuntimeCore {
         rect: [f32; 4],
         host: Option<usize>,
         dir: Option<&'static str>,
+        lang: Option<Option<crate::text::Language>>,
         mut push: impl FnMut(A11yItem),
     ) {
         if self.node_disabled(i) || !self.allowed(i) {
@@ -28,6 +29,7 @@ impl RuntimeCore {
             item.custom_action = Some(a.id.clone());
             item.parent = host;
             item.dir = dir;
+            item.lang = lang;
             push(item);
         }
     }

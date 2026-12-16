@@ -268,6 +268,7 @@ fn make_item(kind: &'static str, path: &str, rect: [f32; 4]) -> A11yItem {
         scroll: None,
         aria: Default::default(),
         dir: None,
+        lang: None,
         custom_action: None,
         test_id: None,
         secure: false,
@@ -350,7 +351,7 @@ fn differential_random_patch_sequences_match_full_rebuild() {
             });
             if r % 3 == 0 {
                 row.runs = vec![
-                    A11yRun { text: format!("Row {r} "), href: None, path: None, link: None, description: None, rect: None },
+                    A11yRun { text: format!("Row {r} "), href: None, path: None, link: None, description: None, rect: None, lang: None },
                     A11yRun {
                         text: "link".into(),
                         href: Some("https://example.com".into()),
@@ -358,6 +359,7 @@ fn differential_random_patch_sequences_match_full_rebuild() {
                         link: Some(0),
                         description: next_u64(&mut seed).is_multiple_of(2).then(|| "Open link".into()),
                         rect: None,
+                        lang: None,
                     },
                 ];
             } else {

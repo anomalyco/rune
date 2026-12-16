@@ -156,6 +156,7 @@ pub(crate) fn lines_box_print_impl(view: SemanticView<'_>, i: usize, w: &Walk) -
     let secure = n.is_secure() || view.node_is_secure(i);
     let read_only = view.is_node_read_only(i);
     (secure, read_only).hash(&mut h);
+    if !secure && let Some(spec) = n.text_spec() { for s in &spec.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } } }
     if let Some(input) = n.input.as_deref() {
         let e = &input.edit;
         let upstream = e.focused && e.anchor == e.focus && e.affinity == rune_core::Affinity::Upstream;
@@ -305,6 +306,31 @@ pub(crate) fn build_lines_box_impl(view: SemanticView<'_>, i: usize, w: &Walk) -
             }
         }
     }
+    if !drawn.is_empty()
+        && !n.is_secure()
+        && !view.node_is_secure(i)
+        && let Some(spec) = n.text_spec()
+        && super::lang::has_span_lang(&spec.cold.span_styles)
+    {
+        let flat = super::lang::flatten_lang_ranges(&spec.cold.span_styles);
+        if let Some(el) = n.elided {
+            let drawn_len = drawn_text.len();
+            let mut mapped = Vec::with_capacity(flat.len());
+            for (da, db, lang) in flat {
+                for (pa, pb) in el.visible_parts(da, db).into_iter().flatten() {
+                    if pb <= drawn_len
+                        && drawn_text.floor_char_boundary(pa) == pa
+                        && drawn_text.floor_char_boundary(pb) == pb
+                    {
+                        mapped.push((pa, pb, lang));
+                    }
+                }
+            }
+            drawn = super::lang::split_lines_for_lang_ranges(None, drawn, &mapped, MAX_DRAWN_RUNS, false);
+        } else {
+            drawn = super::lang::split_lines_for_lang_ranges(None, drawn, &flat, MAX_DRAWN_RUNS, false);
+        }
+    }
     drawn.truncate(MAX_DRAWN_RUNS);
 
     let preedit_info = input.edit.preedit().map(|(p, cur)| {
@@ -357,6 +383,9 @@ pub(crate) fn build_lines_box_impl(view: SemanticView<'_>, i: usize, w: &Walk) -
         }
         if l.spelling_error {
             line_node.set_is_spelling_error();
+        }
+        if let Some(lang) = l.lang {
+            line_node.set_language(lang.as_str());
         }
         let bounds = AkRect {
             x0: round(f64::from(l.rect[0]) + w.shift[0]), y0: round(f64::from(l.rect[1]) + w.shift[1]),

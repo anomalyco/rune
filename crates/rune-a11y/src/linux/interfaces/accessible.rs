@@ -50,7 +50,7 @@ impl Interface for NodeAccessibleInterface {
             "Description": "s" => self.node.description().map_err(self.map_err()),
             "Parent": "(so)" => self.parent(),
             "ChildCount": "i" => self.node.child_count().map_err(self.map_err()),
-            "Locale": "s" => Ok::<_, MethodError>(""),
+            "Locale": "s" => self.node.locale().map_err(self.map_err()),
             "AccessibleId": "s" => self.node.accessible_id().map_err(self.map_err()),
         }
     );

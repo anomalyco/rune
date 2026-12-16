@@ -353,7 +353,7 @@ pub(crate) fn split_lines_for_spelling_with(
                 } else {
                     true
                 },
-                spelling_error: seg.err,
+                spelling_error: seg.err, lang: line.lang,
             });
         }
     }

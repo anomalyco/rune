@@ -129,7 +129,7 @@ pub(in crate::a11y::text) fn push_chunked_line(line: Line, content: &str, out: &
             word_starts,
             rtl: line.rtl,
             continues_line: c_start > 0 || line.continues_line,
-            spelling_error: line.spelling_error,
+            spelling_error: line.spelling_error, lang: line.lang,
         });
         (c_start, t_start) = (c_end, t_end);
     }
@@ -169,7 +169,7 @@ pub(super) fn push_piece_runs(
             word_starts: Vec::new(),
             rtl: p.flow == crate::el::Flow::Rtl,
             continues_line: false,
-            spelling_error: false,
+            spelling_error: false, lang: None,
         });
     }
     finish_piece_newline(&p, content, first, true, true, out);
@@ -308,7 +308,7 @@ fn push_bidi_line_runs(
             word_starts: Vec::new(),
             rtl: line_rtl,
             continues_line: false,
-            spelling_error: false,
+            spelling_error: false, lang: None,
         });
         return true;
     }
@@ -426,7 +426,7 @@ fn push_bidi_line_runs(
                 word_starts,
                 rtl: run_rtl,
                 continues_line: si > 0,
-                spelling_error: false,
+                spelling_error: false, lang: None,
             });
         } else {
             for (r, vis_left, vis_w, wb, _, _) in slice {
@@ -475,7 +475,7 @@ fn push_bidi_line_runs(
                 word_starts,
                 rtl: run_rtl,
                 continues_line: si > 0,
-                spelling_error: false,
+                spelling_error: false, lang: None,
             });
         }
         si += 1;

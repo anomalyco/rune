@@ -2,6 +2,44 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::{A11yItem, A11yRun, round1};
+use crate::text::Language;
+
+fn for_each_lang_subrange(
+    a: usize,
+    b: usize,
+    ranges: &[(usize, usize, Language)],
+    base_lang: Option<Language>,
+    mut f: impl FnMut(usize, usize, Option<Language>),
+) {
+    if a >= b {
+        return;
+    }
+    if ranges.is_empty() {
+        f(a, b, None);
+        return;
+    }
+    let mut cur = a;
+    let mut idx = ranges.partition_point(|&(_, re, _)| re <= a);
+    while idx < ranges.len() && cur < b {
+        let (ra, rb, lang) = ranges[idx];
+        if ra >= b {
+            break;
+        }
+        if ra > cur {
+            f(cur, ra, None);
+            cur = ra;
+        }
+        let end = rb.min(b);
+        if end > cur {
+            f(cur, end, Some(lang).filter(|&l| Some(l) != base_lang));
+            cur = end;
+        }
+        idx += 1;
+    }
+    if cur < b {
+        f(cur, b, None);
+    }
+}
 
 pub(super) use super::helpers::clean_slice;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -72,13 +110,15 @@ pub(super) fn positioned_runs(
     spec: &crate::el::TextSpec,
     pt: &crate::text::PositionedText,
     scale: [f32; 2],
+    base_lang: Option<Language>,
 ) -> Vec<A11yRun> {
     if pt.is_empty() {
         return Vec::new();
     }
     if pt.len() > MAX_POSITIONED_MIRROR_BYTES || pt.line_count() > MAX_POSITIONED_MIRROR_LINES {
-        return text_runs(path, spec);
+        return text_runs(path, spec, base_lang);
     }
+    let lang_ranges = crate::el::flatten_lang_ranges(&spec.cold.span_styles);
     let mut lines: Vec<(std::ops::Range<usize>, [f32; 4])> = Vec::with_capacity(pt.line_count());
     let mut last_line_idx: Option<usize> = None;
     for chunk in pt.a11y_lines() {
@@ -94,19 +134,21 @@ pub(super) fn positioned_runs(
     }
     let total_len = pt.len();
     let mut out = Vec::with_capacity(lines.len());
-    for (range, line_rect) in lines {
-        if spec.cold.links.is_empty() {
-            let text = clean_slice(spec, range.start, range.end);
+    let push_pos_plain = |out: &mut Vec<A11yRun>, a: usize, b: usize, line_rect: [f32; 4], whole_line: bool| {
+        for_each_lang_subrange(a, b, &lang_ranges, base_lang, |sa, sb, lang| {
+            let text = clean_slice(spec, sa, sb);
             if !text.is_empty() {
+                let r = if whole_line && sa == a && sb == b { line_rect } else { positioned_range_rect(pt, sa, sb, line_rect) };
                 out.push(A11yRun {
-                    text,
-                    href: None,
-                    path: None,
-                    link: None,
-                    description: None,
-                    rect: Some(scale_positioned_rect(line_rect, scale)),
+                    text, href: None, path: None, link: None, description: None,
+                    rect: Some(scale_positioned_rect(r, scale)), lang,
                 });
             }
+        });
+    };
+    for (range, line_rect) in lines {
+        if spec.cold.links.is_empty() {
+            push_pos_plain(&mut out, range.start, range.end, line_rect, true);
             continue;
         }
         let mut at = range.start;
@@ -118,68 +160,41 @@ pub(super) fn positioned_runs(
             let la = raw_a.max(at);
             let lb = raw_b.min(range.end);
             if la > at {
-                let text = clean_slice(spec, at, la);
-                if !text.is_empty() {
-                    let r = positioned_range_rect(pt, at, la, line_rect);
-                    out.push(A11yRun {
-                        text,
-                        href: None,
-                        path: None,
-                        link: None,
-                        description: None,
-                        rect: Some(scale_positioned_rect(r, scale)),
-                    });
-                }
+                push_pos_plain(&mut out, at, la, line_rect, false);
             }
             if lb > la {
-                let label = clean_slice(spec, la, lb);
-                if !label.is_empty() {
-                    let r = positioned_range_rect(pt, la, lb, line_rect);
-                    let scaled = Some(scale_positioned_rect(r, scale));
-                    if let Ok(href) = crate::open_url::check_href(link.href.as_deref().unwrap_or(&link.id)) {
-                        let description = link_description(link.help.as_deref(), &label);
-                        let real_href = (link.href.is_some() || is_inline_url(&href)).then_some(href);
-                        out.push(A11yRun {
-                            text: label,
-                            href: real_href,
-                            path: Some(path.to_owned()),
-                            link: Some(idx),
-                            description,
-                            rect: scaled,
-                        });
-                    } else {
-                        out.push(A11yRun {
-                            text: label,
-                            href: None,
-                            path: None,
-                            link: None,
-                            description: None,
-                            rect: scaled,
-                        });
+                let checked = crate::open_url::check_href(link.href.as_deref().unwrap_or(&link.id)).ok();
+                let full_label = checked.as_ref().map(|_| clean_slice(spec, la, lb));
+                for_each_lang_subrange(la, lb, &lang_ranges, base_lang, |sa, sb, lang| {
+                    let label = clean_slice(spec, sa, sb);
+                    if !label.is_empty() {
+                        let r = positioned_range_rect(pt, sa, sb, line_rect);
+                        let scaled = Some(scale_positioned_rect(r, scale));
+                        if let Some(href) = checked.as_ref() {
+                            let description = link_description(link.help.as_deref(), full_label.as_deref().unwrap_or(&label));
+                            let real_href = (link.href.is_some() || is_inline_url(href)).then(|| href.clone());
+                            out.push(A11yRun {
+                                text: label, href: real_href, path: Some(path.to_owned()),
+                                link: Some(idx), description, rect: scaled, lang,
+                            });
+                        } else {
+                            out.push(A11yRun {
+                                text: label, href: None, path: None, link: None, description: None, rect: scaled, lang,
+                            });
+                        }
                     }
-                }
+                });
             }
             at = at.max(lb);
         }
         if at < range.end {
-            let text = clean_slice(spec, at, range.end);
-            if !text.is_empty() {
-                let r = positioned_range_rect(pt, at, range.end, line_rect);
-                out.push(A11yRun {
-                    text,
-                    href: None,
-                    path: None,
-                    link: None,
-                    description: None,
-                    rect: Some(scale_positioned_rect(r, scale)),
-                });
-            }
+            push_pos_plain(&mut out, at, range.end, line_rect, false);
         }
     }
     out
 }
 
-pub(super) fn text_runs(path: &str, spec: &crate::el::TextSpec) -> Vec<A11yRun> {
+pub(super) fn text_runs(path: &str, spec: &crate::el::TextSpec, base_lang: Option<Language>) -> Vec<A11yRun> {
     let content_len = spec.content_str().len();
     if content_len == 0 {
         let t = spec
@@ -188,48 +203,56 @@ pub(super) fn text_runs(path: &str, spec: &crate::el::TextSpec) -> Vec<A11yRun> 
             .unwrap_or_default();
         return if t.is_empty() { Vec::new() } else { vec![A11yRun::plain(t)] };
     }
-    if spec.cold.links.is_empty() {
+    let lang_ranges = crate::el::flatten_lang_ranges(&spec.cold.span_styles);
+    if spec.cold.links.is_empty() && lang_ranges.is_empty() {
         let t = clean_slice(spec, 0, content_len);
         return if t.is_empty() { Vec::new() } else { vec![A11yRun::plain(t)] };
     }
-    let mut out: Vec<A11yRun> = Vec::with_capacity(spec.cold.links.len().saturating_mul(2).saturating_add(1));
-    let mut at = 0usize;
-    let push_plain = |out: &mut Vec<A11yRun>, text: String| {
+    let mut out: Vec<A11yRun> = Vec::with_capacity(
+        (spec.cold.links.len() + lang_ranges.len()).saturating_mul(2).saturating_add(1),
+    );
+    let push_plain = |out: &mut Vec<A11yRun>, text: String, lang: Option<Language>| {
         if text.is_empty() { return; }
-        if let Some(last) = out.last_mut().filter(|r| r.is_plain()) {
+        if lang.is_none() && let Some(last) = out.last_mut().filter(|r| r.is_plain()) {
             last.text.push_str(&text);
         } else {
-            out.push(A11yRun::plain(text));
+            out.push(A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang });
         }
     };
+    let push_plain_range = |out: &mut Vec<A11yRun>, a: usize, b: usize| {
+        for_each_lang_subrange(a, b, &lang_ranges, base_lang, |sa, sb, lang| {
+            push_plain(out, clean_slice(spec, sa, sb), lang);
+        });
+    };
+    let mut at = 0usize;
     for (idx, link) in spec.cold.links.iter().enumerate() {
         let (la, lb) = ((link.start as usize).min(content_len), (link.end as usize).min(content_len));
         if la > at {
-            push_plain(&mut out, clean_slice(spec, at, la));
+            push_plain_range(&mut out, at, la);
         }
         if lb > la {
-            let label = clean_slice(spec, la, lb);
-            if !label.is_empty() {
-                if let Ok(href) = crate::open_url::check_href(link.href.as_deref().unwrap_or(&link.id)) {
-                    let description = link_description(link.help.as_deref(), &label);
-                    let real_href = (link.href.is_some() || is_inline_url(&href)).then_some(href);
-                    out.push(A11yRun {
-                        text: label,
-                        href: real_href,
-                        path: Some(path.to_owned()),
-                        link: Some(idx),
-                        description,
-                        rect: None,
-                    });
-                } else {
-                    push_plain(&mut out, label);
+            let checked = crate::open_url::check_href(link.href.as_deref().unwrap_or(&link.id)).ok();
+            let full_label = checked.as_ref().map(|_| clean_slice(spec, la, lb));
+            for_each_lang_subrange(la, lb, &lang_ranges, base_lang, |sa, sb, lang| {
+                let label = clean_slice(spec, sa, sb);
+                if !label.is_empty() {
+                    if let Some(href) = checked.as_ref() {
+                        let description = link_description(link.help.as_deref(), full_label.as_deref().unwrap_or(&label));
+                        let real_href = (link.href.is_some() || is_inline_url(href)).then(|| href.clone());
+                        out.push(A11yRun {
+                            text: label, href: real_href, path: Some(path.to_owned()),
+                            link: Some(idx), description, rect: None, lang,
+                        });
+                    } else {
+                        push_plain(&mut out, label, lang);
+                    }
                 }
-            }
+            });
         }
         at = at.max(lb);
     }
     if at < content_len {
-        push_plain(&mut out, clean_slice(spec, at, content_len));
+        push_plain_range(&mut out, at, content_len);
     }
     out
 }
@@ -280,6 +303,7 @@ pub(super) struct Inline {
     pub(super) case: Option<crate::TextCase>,
     pub(super) selectable: bool,
     pub(super) flow: crate::el::Flow,
+    pub(super) lang: Option<Language>,
 }
 
 impl Inline {
@@ -292,10 +316,11 @@ impl Inline {
         case: Option<crate::TextCase>,
         selectable: bool,
         flow: crate::el::Flow,
+        lang: Option<Language>,
     ) -> Option<f32> {
         let a = self.style;
         let same_face = (a.family, a.size, a.weight, a.tracking) == (style.family, style.size, style.weight, style.tracking)
-            && self.case == case && self.selectable == selectable && self.flow == flow;
+            && self.case == case && self.selectable == selectable && self.flow == flow && self.lang == lang;
         let height = (self.bottom - self.top).min(target[3] - target[1]);
         let overlap = self.bottom.min(target[3]) - self.top.max(target[1]);
         let gap = target[0] - self.right;

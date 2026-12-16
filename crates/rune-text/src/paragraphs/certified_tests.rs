@@ -37,7 +37,7 @@ fn by_line_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> T
         redacted: false, masked_display: false,
         by_line: true,
         by_paragraph: true,
-        dir: TextDir::Fixed(Flow::Ltr),
+        dir: TextDir::Fixed(Flow::Ltr), language: None,
     }
 }
 

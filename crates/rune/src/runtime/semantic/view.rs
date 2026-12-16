@@ -27,6 +27,11 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn node_lang(self, n: &Node) -> Option<crate::text::Language> {
+        self.core.tree.tables.node_lang(n)
+    }
+
+    #[inline(always)]
     pub(crate) fn drawn(self) -> &'a [[f32; 4]] {
         &self.core.paint.drawn
     }

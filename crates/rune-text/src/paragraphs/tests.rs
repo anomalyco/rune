@@ -24,7 +24,7 @@ fn input<'a>(content: &'a str, blocks: &'a [Block], style: TextStyle, dir: TextD
         redacted: false, masked_display: false,
         by_line: false,
         by_paragraph: true,
-        dir,
+        dir, language: None,
     }
 }
 
@@ -153,7 +153,7 @@ fn rich_input<'a>(
         redacted: false, masked_display: false,
         by_line,
         by_paragraph: true,
-        dir,
+        dir, language: None,
     }
 }
 

@@ -352,7 +352,7 @@ fn measure_inline_matches_layout_to_the_bit() {
             masked_display: false,
             by_line: false,
             by_paragraph: false,
-            dir: crate::TextDir::Auto,
+            dir: crate::TextDir::Auto, language: None,
         };
         let laid = ts.layout_for_spec(&input, 1.0, max_w, Alignment::Start);
         let w = text_width(if max_w.is_some() { laid.width() } else { laid.full_width() });
@@ -456,7 +456,7 @@ fn lay_spec(
         masked_display: false,
         by_line: false,
         by_paragraph: false,
-        dir,
+        dir, language: None,
     };
     ts.layout_for_spec(&input, 1.0, max_width, alignment)
 }

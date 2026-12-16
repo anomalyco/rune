@@ -446,7 +446,7 @@ fn split_lines_for_spelling_preserves_leading_errors_under_tight_budget() {
         word_starts: Vec::new(),
         rtl: false,
         continues_line: false,
-        spelling_error: false,
+        spelling_error: false, lang: None,
     };
     let misspelled = [(2, 5), (8, 11), (14, 17)];
     let split = super::spelling::split_lines_for_spelling_with(

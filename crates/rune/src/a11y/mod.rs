@@ -55,6 +55,8 @@ pub(crate) mod ios;
 mod ios_tests;
 pub(crate) mod key_index;
 #[cfg(test)]
+mod lang_tests;
+#[cfg(test)]
 mod macos_tests;
 pub(crate) mod node;
 #[cfg(test)]

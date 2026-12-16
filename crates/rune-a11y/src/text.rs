@@ -172,6 +172,13 @@ impl<'a> TextPosition<'a> {
     #[inline]
     pub fn is_format_start(&self) -> bool {
         self.is_document_start()
+            || (self.inner.character_index == 0
+                && self
+                    .inner
+                    .node
+                    .preceding_text_runs(&self.root_node)
+                    .next()
+                    .is_some_and(|prev| self.inner.node.text_attributes_differ(&prev)))
     }
 
     pub fn is_word_start(&self) -> bool {
@@ -351,6 +358,14 @@ impl<'a> TextPosition<'a> {
 
     #[inline]
     pub fn forward_to_format_start(&self) -> Self {
+        for node in self.inner.node.following_text_runs(&self.root_node) {
+            if self.inner.node.text_attributes_differ(&node) {
+                return Self {
+                    root_node: self.root_node,
+                    inner: InnerPosition { node, character_index: 0 },
+                };
+            }
+        }
         self.document_end()
     }
 

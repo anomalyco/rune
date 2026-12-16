@@ -235,7 +235,7 @@ fn range_box_cache_and_styled_line_are_linear_and_bit_exact_across_bidi_images_a
             line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
             hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
             wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false,
-            by_line: false, by_paragraph: false, dir,
+            by_line: false, by_paragraph: false, dir, language: None,
         };
         let layout = ts.layout_for_spec(&input, scale, Some(180.0), Alignment::Start);
         let ranges = [
@@ -272,7 +272,7 @@ fn range_box_cache_and_styled_line_are_linear_and_bit_exact_across_bidi_images_a
             line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
             hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
             wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false,
-            by_line: false, by_paragraph: true, dir: TextDir::Fixed(Flow::Ltr),
+            by_line: false, by_paragraph: true, dir: TextDir::Fixed(Flow::Ltr), language: None,
         },
         true, scale, None, Alignment::Start, None,
     );

@@ -41,9 +41,14 @@ macro_rules! inherited_text_properties {
 
 inherited_text_properties! {
     (text_direction, TextDirection),
+    (language, &'a str),
 }
 
 impl<'a> NodeRef<'a> {
+
+    pub(crate) fn text_attributes_differ(&self, other: &Self) -> bool {
+        self.language() != other.language()
+    }
 
     pub(crate) fn text_runs(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
         let id = self.id();

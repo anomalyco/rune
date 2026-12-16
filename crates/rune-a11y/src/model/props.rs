@@ -518,6 +518,7 @@ more_str_methods! {
     (author_id, author_id, set_author_id, clear_author_id),
     (class_name, class_name, set_class_name, clear_class_name),
     (keyboard_shortcut, keyboard_shortcut, set_keyboard_shortcut, clear_keyboard_shortcut),
+    (language, language, set_language, clear_language),
     (placeholder, placeholder, set_placeholder, clear_placeholder),
     (role_description, role_description, set_role_description, clear_role_description),
     (url, url, set_url, clear_url),

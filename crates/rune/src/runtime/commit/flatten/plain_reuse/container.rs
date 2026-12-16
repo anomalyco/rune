@@ -121,6 +121,7 @@ fn begin_plain_container_body<'e>(
         motion_idx: old_motion_idx,
         inset_idx: types::NodeTables::ZERO_INSET,
         layout_flags: old_layout_flags,
+        lang_idx: matched.lang_idx,
     });
     t.memo_ctx.old_cursor = oi + 1;
     let env = ChildEnv {

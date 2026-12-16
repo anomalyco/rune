@@ -51,6 +51,8 @@ pub(crate) struct TextCold {
     /// Set exclusively by [`TextSpec::conceal`] once `content` has been wiped and replaced with
     /// Rune's static bullet mask; cleared on any content replacement.
     pub(crate) secure_concealed: bool,
+    /// Resolved non-secure content language stamped during flatten (`El::lang`).
+    pub(crate) lang: Option<crate::text::Language>,
 }
 
 impl std::ops::Deref for TextCold {
@@ -154,6 +156,7 @@ impl Empty for TextCold {
         link_cursor: None,
         secure_revealed: false,
         secure_concealed: false,
+        lang: None,
     };
 }
 

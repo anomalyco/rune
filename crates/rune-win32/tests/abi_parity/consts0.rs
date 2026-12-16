@@ -72,6 +72,7 @@ fn consts0() {
     check_val!(Win32::Globalization::CORRECTIVE_ACTION_GET_SUGGESTIONS);
     check_val!(Win32::Globalization::CORRECTIVE_ACTION_REPLACE);
     check_val!(Win32::Globalization::LINGUISTIC_IGNORECASE);
+    check_val!(Win32::Globalization::LOCALE_ALLOW_NEUTRAL_NAMES);
     check_val!(Win32::Globalization::LOCALE_SENGLISHDISPLAYNAME);
     check_val!(Win32::Globalization::MUI_LANGUAGE_NAME);
     check_val!(Win32::Globalization::NORM_LINGUISTIC_CASING);
@@ -368,6 +369,8 @@ fn consts0() {
     check_val!(Win32::UI::Accessibility::UIA_ComboBoxControlTypeId);
     check_val!(Win32::UI::Accessibility::UIA_ControllerForPropertyId);
     check_val!(Win32::UI::Accessibility::UIA_ControlTypePropertyId);
+    check_val!(Win32::UI::Accessibility::UIA_CultureAttributeId);
+    check_val!(Win32::UI::Accessibility::UIA_CulturePropertyId);
     check_val!(Win32::UI::Accessibility::UIA_CustomControlTypeId);
     check_val!(Win32::UI::Accessibility::UIA_CustomLandmarkTypeId);
     check_val!(Win32::UI::Accessibility::UIA_DataGridControlTypeId);

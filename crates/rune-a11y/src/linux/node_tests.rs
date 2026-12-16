@@ -667,3 +667,50 @@ fn text_attribute_value_reports_invalid_spelling_for_misspelled_and_clean_runs()
         assert!(matches!(field.text_attribute_value(99, "invalid"), Err(Error::IndexOutOfRange)));
     }
 }
+#[test]
+fn locale_and_language_text_attribute_reflect_node_and_runs() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_author_id("lang_field");
+    field.set_language("en");
+    field.set_value("Hi monde");
+    field.set_children(vec![NodeId(10), NodeId(11)]);
+    field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(10), character_index: 0 },
+        focus: TextPosition { node: NodeId(10), character_index: 0 },
+    });
+
+    let mut r0 = Node::new(Role::TextRun);
+    r0.set_value("Hi ");
+    r0.set_character_lengths(vec![1; 3]);
+    r0.set_character_positions(vec![0.0, 8.0, 16.0]);
+    r0.set_character_widths(vec![8.0; 3]);
+    r0.set_bounds(Rect::new(0.0, 0.0, 24.0, 16.0));
+    r0.set_next_on_line(NodeId(11));
+
+    let mut r1 = Node::new(Role::TextRun);
+    r1.set_value("monde");
+    r1.set_language("fr");
+    r1.set_character_lengths(vec![1; 5]);
+    r1.set_character_positions(vec![0.0, 8.0, 16.0, 24.0, 32.0]);
+    r1.set_character_widths(vec![8.0; 5]);
+    r1.set_bounds(Rect::new(24.0, 0.0, 64.0, 16.0));
+    r1.set_previous_on_line(NodeId(10));
+
+    let adapter = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), field),
+        (NodeId(10), r0),
+        (NodeId(11), r1),
+    ]);
+    let node = node_by_key(&adapter, "lang_field");
+    assert_eq!(node.locale().unwrap(), "en");
+    assert_eq!(node.default_text_attributes().unwrap().get("language").map(String::as_str), Some("en"));
+    assert_eq!(node.text_attribute_value(0, "language").unwrap(), "en");
+    assert_eq!(node.text_attribute_value(3, "language").unwrap(), "fr");
+    let (attrs, start, end) = node.text_attributes(3).unwrap();
+    assert_eq!(attrs.get("language").map(String::as_str), Some("fr"));
+    assert_eq!((start, end), (3, 8));
+}

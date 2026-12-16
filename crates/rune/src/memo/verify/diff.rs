@@ -597,6 +597,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         || a.link_cursor != b.link_cursor
         || a.secure_revealed != b.secure_revealed
         || a.secure_concealed != b.secure_concealed
+        || a.lang != b.lang
     {
         return false;
     }

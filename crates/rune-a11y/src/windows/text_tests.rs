@@ -658,3 +658,58 @@ fn platform_range_com_supports_agile_object_and_free_threaded_marshaler() {
     assert_eq!(marshal_unk.as_raw(), canonical_unk.as_raw());
     drop((marshal_unk, marshal0, marshal1, canonical_unk, range));
 }
+#[test]
+fn uia_culture_property_and_text_attribute_map_bcp47_and_mixed() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+
+    let mut plain = Node::new(Role::Label);
+    plain.set_label("Plain");
+
+    let mut en_lbl = Node::new(Role::Label);
+    en_lbl.set_label("Hello");
+    en_lbl.set_language("en-US");
+
+    let mut mixed_in = Node::new(Role::TextInput);
+    mixed_in.set_children(vec![NodeId(10), NodeId(11)]);
+    let mut r0 = Node::new(Role::TextRun);
+    r0.set_value("Hi ");
+    r0.set_language("en-US");
+    r0.set_character_lengths(vec![1; 3]);
+    r0.set_next_on_line(NodeId(11));
+    let mut r1 = Node::new(Role::TextRun);
+    r1.set_value("ja");
+    r1.set_language("ja-JP");
+    r1.set_character_lengths(vec![1; 2]);
+    r1.set_previous_on_line(NodeId(10));
+
+    let ctx = make_context(vec![
+        (NodeId(0), root),
+        (NodeId(1), plain),
+        (NodeId(2), en_lbl),
+        (NodeId(3), mixed_in),
+        (NodeId(10), r0),
+        (NodeId(11), r1),
+    ]);
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        let plain_el = ctx.get_or_create_platform_node(NodeId(1)).unwrap().into_simple();
+        let plain_v = test_client::get_property_value(&plain_el, UIA_CulturePropertyId).unwrap();
+        assert_eq!(plain_v.vt(), VT_EMPTY);
+
+        let en_el = ctx.get_or_create_platform_node(NodeId(2)).unwrap().into_simple();
+        let en_v = test_client::get_property_value(&en_el, UIA_CulturePropertyId).unwrap();
+        assert_eq!(en_v.vt(), VT_I4);
+        assert_eq!(en_v.as_raw().Anonymous.Anonymous.Anonymous.lVal, 0x0409);
+
+        let in_el = ctx.get_or_create_platform_node(NodeId(3)).unwrap().into_simple();
+        let tp: ComPtr<ITextProvider> = test_client::get_pattern_provider(&in_el, UIA_TextPatternId)
+            .unwrap()
+            .unwrap()
+            .cast()
+            .unwrap();
+        let doc = test_client::document_range(&tp).unwrap();
+        let mixed_v = test_client::range_get_attribute_value(&doc, UIA_CultureAttributeId).unwrap();
+        assert_mixed(&mixed_v);
+    }
+}
