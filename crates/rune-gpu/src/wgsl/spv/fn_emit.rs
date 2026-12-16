@@ -570,7 +570,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) })
             }
             Expr::Ident(name) => {
-                if let Some(slot) = self.locals.get(name).cloned() {
+                if self.const_visiting.is_empty()
+                    && let Some(slot) = self.locals.get(name).cloned()
+                {
                     return match slot {
                         LocalSlot::Value(v) | LocalSlot::Const { val: v, .. } => Ok(v),
                         LocalSlot::Var { ptr_id, ty } => self.load_from_ptr(ptr_id, &ty, SC_FUNCTION),

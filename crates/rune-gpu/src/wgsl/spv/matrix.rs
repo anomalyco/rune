@@ -378,6 +378,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         base: &Expr,
         field: &str,
     ) -> Result<Option<Val>, WgslError> {
+        if !self.is_addressable_uniform_field(base, field) {
+            return Ok(None);
+        }
         let snap = self.snapshot_body();
         let Ok((base_ptr, Type::Struct(sn))) = self.emit_lvalue(base) else {
             self.restore_body(snap);
@@ -418,12 +421,19 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if !self.const_visiting.insert(name.to_owned()) {
             return Err(WgslError::msg(format!("SPIR-V: cyclic constant '{name}'")));
         }
+        // Suspend function-local bindings while resolving a module-level const initializer so
+        // shadowing locals cannot leak into its value or poison `const_memo`.
+        let saved_locals =
+            (self.const_visiting.len() == 1).then(|| std::mem::take(&mut self.locals));
         let res = c
             .ty
             .as_ref()
             .map(|t| resolve_ast_type(self.b.module, t))
             .transpose()
             .and_then(|h| self.emit_expr(&c.init, h.as_ref()));
+        if let Some(locals) = saved_locals {
+            self.locals = locals;
+        }
         self.const_visiting.remove(name);
         let val = res?;
         self.const_memo.insert(name.to_owned(), val.clone());
@@ -448,7 +458,8 @@ pub(super) fn resolve_array_len(
 }
 
 /// Iteratively evaluates an integer constant expression against `locals` (honoring shadowing)
-/// and module constants, capping expression depth at [`MAX_CONST_DEPTH`].
+/// and module constants (excluding pipeline-overridable `override` defaults), capping expression
+/// depth at [`MAX_CONST_DEPTH`].
 pub(super) fn eval_const_int(
     module: &ValidatedModule,
     locals: &HashMap<String, LocalSlot>,
@@ -491,6 +502,9 @@ pub(super) fn eval_const_int(
                             };
                             vals.push(*iv);
                             continue;
+                        }
+                        if module.overrides.contains_key(name) {
+                            return Ok(None);
                         }
                         let iv = match module.const_value(name) {
                             Some(ConstValue::U32(v)) => {

@@ -8,12 +8,23 @@ use crate::wgsl::check::{InterpolationSampling, InterpolationType, Scalar, Type}
 use crate::wgsl::spv::matrix::{self, body_branches_to};
 use crate::wgsl::spv::{
     DEC_FLAT, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_DECORATE, OP_LABEL, OP_LOOP_MERGE,
-    OP_SELECTION_MERGE, OP_SWITCH, SC_INPUT, SC_OUTPUT, SpvBuilder, SpvType, Val,
-    field_binding_is_flat, push_inst,
+    OP_SELECTION_MERGE, OP_SWITCH, SC_FUNCTION, SC_INPUT, SC_OUTPUT, SC_UNIFORM, SpvBuilder,
+    SpvType, Val, field_binding_is_flat, push_inst,
 };
 use crate::wgsl::{WgslError, WgslStage};
 
-use super::{BodySnapshot, FnCtx};
+use super::{BodySnapshot, FnCtx, LocalSlot};
+
+enum PlaceStep<'e> {
+    Member(&'e str),
+    Index,
+}
+
+enum PlaceTy<'s> {
+    Ref(&'s Type),
+    Vec,
+    Scalar,
+}
 
 /// SPIR-V `OpPhi` opcode (245).
 pub(in crate::wgsl::spv) const OP_PHI: u16 = 245;
@@ -97,9 +108,93 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         self.const_memo = snap.const_memo;
     }
 
-    /// Attempts to address and load `expr` directly, rolling back any emitted instructions,
-    /// temporaries, labels, and `const_memo` entries if `emit_lvalue` returns `Err`.
+    /// Walks `expr` iteratively from root to leaf without emitting instructions or evaluating
+    /// index sub-expressions, returning its place type and storage class iff `emit_lvalue` can
+    /// address it.
+    fn probe_place_ty<'s>(&'s self, expr: &Expr) -> Option<(PlaceTy<'s>, u32)> {
+        let mut steps = Vec::new();
+        let mut cur = expr;
+        let root = loop {
+            match cur {
+                Expr::Member { base, field } => {
+                    steps.push(PlaceStep::Member(field.as_str()));
+                    cur = base;
+                }
+                Expr::Index { base, .. } => {
+                    steps.push(PlaceStep::Index);
+                    cur = base;
+                }
+                Expr::Ident(name) => break name.as_str(),
+                _ => return None,
+            }
+        };
+        let (mut ty, sc) = if let Some(slot) = self.locals.get(root) {
+            match slot {
+                LocalSlot::Var { ty, .. } => (PlaceTy::Ref(ty), SC_FUNCTION),
+                _ => return None,
+            }
+        } else if let Some(g) = self.b.globals.get(root) {
+            if g.wrapped_block
+                && g.storage_class == SC_UNIFORM
+                && matches!(g.ty, Type::Mat(_, 2, _))
+            {
+                return None;
+            }
+            (PlaceTy::Ref(&g.ty), g.storage_class)
+        } else {
+            return None;
+        };
+        let is_uniform = sc == SC_UNIFORM;
+        for step in steps.into_iter().rev() {
+            ty = match (step, ty) {
+                (PlaceStep::Member(field), PlaceTy::Ref(Type::Struct(sn))) => {
+                    let sl = self.b.module.struct_layout_for(sn, is_uniform)?;
+                    let fl = sl.fields.iter().find(|f| f.name == field)?;
+                    if is_uniform && matches!(fl.ty, Type::Mat(_, 2, _)) {
+                        return None;
+                    }
+                    PlaceTy::Ref(&fl.ty)
+                }
+                (PlaceStep::Index, PlaceTy::Ref(Type::Mat(_, 2, _))) if is_uniform => return None,
+                (PlaceStep::Index, PlaceTy::Ref(Type::Array { elem, .. })) => PlaceTy::Ref(elem),
+                (PlaceStep::Index, PlaceTy::Ref(Type::Vec(..)) | PlaceTy::Vec) => PlaceTy::Scalar,
+                (PlaceStep::Index, PlaceTy::Ref(Type::Mat(..))) => PlaceTy::Vec,
+                _ => return None,
+            };
+        }
+        Some((ty, sc))
+    }
+
+    /// Returns `true` if `expr` is addressable by `emit_lvalue` without emitting instructions or
+    /// evaluating index sub-expressions.
+    pub(super) fn is_addressable_place(&self, expr: &Expr) -> bool {
+        self.probe_place_ty(expr).is_some()
+    }
+
+    /// Returns `true` if `base` is an addressable uniform struct containing `field`.
+    pub(in crate::wgsl::spv) fn is_addressable_uniform_field(
+        &self,
+        base: &Expr,
+        field: &str,
+    ) -> bool {
+        matches!(
+            self.probe_place_ty(base),
+            Some((PlaceTy::Ref(Type::Struct(sn)), SC_UNIFORM))
+                if self
+                    .b
+                    .module
+                    .struct_layout_for(sn, true)
+                    .is_some_and(|sl| sl.fields.iter().any(|f| f.name == field))
+        )
+    }
+
+    /// Attempts to address and load `expr` directly, skipping non-addressable expressions up front
+    /// to avoid exponential rollback on nested indexed swizzles and keeping a rollback guard if
+    /// `emit_lvalue` still returns `Err`.
     pub(super) fn try_load_place(&mut self, expr: &Expr) -> Result<Option<Val>, WgslError> {
+        if !self.is_addressable_place(expr) {
+            return Ok(None);
+        }
         let snap = self.snapshot_body();
         match self.emit_lvalue(expr) {
             Ok((ptr_id, ty)) => {

@@ -15,8 +15,8 @@ use super::{
     OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE, OP_ENTRY_POINT, OP_F_ADD,
     OP_F_ORD_GREATER_THAN, OP_F_UNORD_NOT_EQUAL, OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_END,
     OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_MEMBER_DECORATE,
-    OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_TYPE_POINTER, OP_VARIABLE, SC_FUNCTION, SC_INPUT,
-    SC_OUTPUT, SC_STORAGE_BUFFER, SC_UNIFORM, SpvOptions,
+    OP_SELECTION_MERGE, OP_STORE, OP_SWITCH, OP_TYPE_POINTER, OP_VARIABLE, OP_VECTOR_SHUFFLE,
+    SC_FUNCTION, SC_INPUT, SC_OUTPUT, SC_STORAGE_BUFFER, SC_UNIFORM, SpvOptions, emit_spv,
 };
 use crate::wgsl::tests::verify_spirv_with_spirv_val;
 use crate::wgsl::{compile_to_spv, parse_and_validate};
@@ -899,4 +899,98 @@ fn fs_direct(
             "{label}: invalid local switch selector must fail"
         );
     }
+}
+
+#[test]
+fn module_const_composite_ignores_shadowing_locals() {
+    let src = r#"
+struct Pair { x: i32, y: i32, }
+const A: i32 = 1;
+const B: vec2<i32> = vec2<i32>(A, A);
+const P: Pair = Pair(3, 4);
+const Q: vec2<i32> = vec2<i32>(P.x, P.y);
+fn use_with_let() -> vec2<i32> {
+    let A: i32 = 88;
+    let v = B;
+    return v;
+}
+@group(0) @binding(0) var<storage, read_write> out: vec4<i32>;
+@compute @workgroup_size(1)
+fn cs_main() {
+    const A: i32 = 99;
+    let v = B;
+    var bx: i32 = 0;
+    { const B: vec2<i32> = vec2<i32>(55, 66); bx = B.x; }
+    let v2 = B;
+    var P: Pair = Pair(77, 77);
+    let q = Q;
+    let w = use_with_let();
+    out = vec4<i32>(v.x + v2.y, q.x + q.y, w.x + A, bx + P.x);
+}
+"#;
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("shader must compile");
+    let mut const_i32: HashMap<u32, i32> = HashMap::new();
+    let mut pairs: Vec<(Option<i32>, Option<i32>)> = Vec::new();
+    for_each_spv_inst(&spv, |op, inst| match op {
+        OP_CONSTANT if inst.len() >= 4 => { const_i32.insert(inst[2], inst[3] as i32); }
+        OP_COMPOSITE_CONSTRUCT if inst.len() == 5 => {
+            pairs.push((const_i32.get(&inst[3]).copied(), const_i32.get(&inst[4]).copied()));
+        }
+        _ => {}
+    });
+    assert_eq!(pairs.iter().filter(|&&p| p == (Some(1), Some(1))).count(), 2, "B must emit vec2(1, 1) once per fn: {pairs:?}");
+    assert!(!pairs.contains(&(Some(99), Some(99))), "local const A leaked into B: {pairs:?}");
+    assert!(!pairs.contains(&(Some(88), Some(88))), "local let A leaked into B: {pairs:?}");
+    assert!(pairs.contains(&(Some(3), Some(4))), "local var P shadowed module const P in Q: {pairs:?}");
+    assert!(pairs.contains(&(Some(55), Some(66))), "local const B must still override module B: {pairs:?}");
+    verify_spirv_with_spirv_val("module_const_composite_shadowing", &spv);
+}
+
+#[test]
+fn switch_case_rejects_override_selectors() {
+    for (label, src) in [
+        ("i32_override", "override K: i32 = 1i; fn f(x: i32) { switch (x) { case K: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}"),
+        ("u32_override", "override K: u32 = 2u; fn f(x: u32) { switch (x) { case K: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}"),
+        ("override_expr", "override K: i32 = 1i; fn f(x: i32) { switch (x) { case K + 1i: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}"),
+        ("local_from_override", "override K: i32 = 1i; fn f(x: i32) { const L: i32 = K; switch (x) { case L: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}"),
+    ] {
+        let m = parse_and_validate(src).unwrap_or_else(|e| panic!("{label}: unexpected parse error: {e}"));
+        assert!(emit_spv(&m, &SpvOptions::default()).is_err(), "{label}: override selector must fail");
+    }
+    let shadowed = "override K: i32 = 1i; fn f(x: i32) { const K: i32 = 5i; switch (x) { case K: {} default: {} } } @compute @workgroup_size(1) fn cs_main() {}";
+    let spv = compile_to_spv(shadowed, &SpvOptions::default()).expect("local const shadowing override must compile");
+    verify_spirv_with_spirv_val("switch_local_const_shadows_override", &spv);
+}
+
+#[test]
+fn nested_indexed_swizzle_avoids_exponential_rollback() {
+    let (mut swiz, mut elem, mut unif) = ("0u".to_owned(), "0u".to_owned(), "0u".to_owned());
+    for _ in 0..24 {
+        swiz = format!("v.xy[{swiz}]");
+        elem = format!("arr[{elem}].xy[0u]");
+        unif = format!("u.a[{unif}].x");
+    }
+    let src = format!(
+        "struct U {{ a: array<vec4<u32>, 2>, }}\nstruct Named {{ xy: u32, }}\n\
+         @group(0) @binding(0) var<uniform> u: U;\n\
+         @group(0) @binding(1) var<storage, read> named: Named;\n\
+         @group(0) @binding(2) var<storage, read_write> out: vec4<u32>;\n\
+         @compute @workgroup_size(1) fn cs_main() {{\n\
+             var v = vec4<u32>(0u, 1u, 0u, 1u);\n\
+             var arr: array<vec4<u32>, 2>;\n\
+             arr[0u] = vec4<u32>(0u, 1u, 0u, 1u); arr[1u] = vec4<u32>(1u, 0u, 1u, 0u);\n\
+             out = vec4<u32>({swiz}, {elem}, {unif}, named.xy);\n\
+         }}"
+    );
+    let spv = compile_to_spv(&src, &SpvOptions::default()).expect("nested indexed swizzles must compile linearly");
+    let (mut shuffles, mut extracts) = (0usize, 0usize);
+    for_each_spv_inst(&spv, |op, _| match op {
+        OP_VECTOR_SHUFFLE => shuffles += 1,
+        OP_COMPOSITE_EXTRACT => extracts += 1,
+        _ => {}
+    });
+    assert_eq!(shuffles, 48, "expected 24 v.xy + 24 arr[...].xy shuffles");
+    assert_eq!(extracts, 24, "expected 24 u.a[...].x extracts (named.xy loads via access chain)");
+    assert!(spv.len() < 4_000, "unexpected SPIR-V bloat: {} words", spv.len());
+    verify_spirv_with_spirv_val("nested_indexed_swizzle", &spv);
 }
