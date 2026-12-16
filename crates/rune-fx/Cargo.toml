@@ -14,7 +14,8 @@ bytemuck = { workspace = true }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
-ab_glyph = "0.2.32"
+rune-font = { workspace = true }
+rune-svg = { workspace = true }
 png = { workspace = true }
 
 [[test]]
