@@ -177,13 +177,13 @@ impl Renderer {
     }
 
     /// Submits any staged atlas fills (and the staging writes preceding them) on a dedicated
-    /// encoder, claiming any staged globals fallback write before calling [`Self::submit_fills`]
+    /// encoder, claiming any staged globals fallback write before calling [`Self::submit_fills_raw`]
     /// so `flush_uploads` still copies the staged bytes into the encoder without recording an
     /// unconfirmed `EncodeTracker` token for the immediately submitted encoder.
     ///
-    /// Restores `unsubmitted_flush` to its prior value on return (callers such as
-    /// [`Self::submit_uploads`] then clear it to `false`), and resets globals fallback tracking
-    /// if submission unwinds. Returns `true` when pending fills were present.
+    /// Restores `unsubmitted_flush` to its prior value on return and on unwind (callers such as
+    /// [`Self::submit_uploads`] then clear it to `false`), and resets claimed globals fallback
+    /// tracking if submission unwinds. Returns `true` when pending fills were present.
     pub(crate) fn submit_pending_fills_synchronized(&self) -> bool {
         struct FillSubmitGuard<'a> {
             uploads: &'a Uploads,
@@ -197,22 +197,17 @@ impl Renderer {
                     if self.claimed_fallback {
                         self.uploads.confirm_flushed_fills_globals_fallback();
                     }
-                    self.uploads
-                        .unsubmitted_flush
-                        .store(self.prev_unsubmitted, Ordering::Release);
                 } else if self.claimed_fallback {
                     self.uploads.reset_globals_fallback();
                 }
+                self.uploads
+                    .unsubmitted_flush
+                    .store(self.prev_unsubmitted, Ordering::Release);
             }
         }
-        if self
-            .fills
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-        {
+        let Some((device, queue)) = self.pending_fill_handles() else {
             return false;
-        }
+        };
         let prev_unsubmitted = self.uploads.unsubmitted_flush.load(Ordering::Acquire);
         let claimed_fallback =
             self.uploads.staging.is_some() && self.uploads.take_staged_globals_fallback();
@@ -222,7 +217,7 @@ impl Renderer {
             claimed_fallback,
             committed: false,
         };
-        self.submit_fills();
+        self.submit_fills_raw(&device, &queue);
         guard.committed = true;
         true
     }
