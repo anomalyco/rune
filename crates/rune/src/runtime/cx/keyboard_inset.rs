@@ -191,12 +191,13 @@ impl KeyboardInsetTracker {
     }
 
     /// Sets the keyboard inset immediately, cancelling any in-flight animation or interactive drag.
-    /// Returns whether `current` or `target` changed.
+    /// Returns whether `current` or `target` changed, or an active animation or engaged drag ended.
     pub(crate) fn set_immediate(&mut self, points: f32) -> bool {
         let clean = sanitize_inset(points);
-        self.anim = None;
-        self.interactive = None;
-        if self.current == clean && self.target == clean {
+        let had_anim = self.anim.take().is_some();
+        let had_engaged = self.interactive.take().is_some_and(|d| d.engaged);
+        let had_active = had_anim || had_engaged;
+        if !had_active && self.current == clean && self.target == clean {
             return false;
         }
         self.current = clean;
@@ -216,14 +217,14 @@ impl KeyboardInsetTracker {
     ) -> bool {
         let clean_target = sanitize_inset(target);
         let clean_dur = sanitize_duration(duration_secs);
-        self.interactive = None;
+        let had_engaged = self.interactive.take().is_some_and(|d| d.engaged);
 
         if reduced_motion || clean_dur == 0.0 || (self.current - clean_target).abs() <= 1e-4 {
-            self.anim = None;
+            let had_anim = self.anim.take().is_some();
             let changed = self.current != clean_target || self.target != clean_target;
             self.current = clean_target;
             self.target = clean_target;
-            return changed;
+            return changed || had_anim || had_engaged;
         }
 
         // Deduplicate back-to-back identical UIKit notifications (e.g. WillChangeFrame + WillShow).
@@ -278,10 +279,10 @@ impl KeyboardInsetTracker {
         (changed, false)
     }
 
-    /// Arms interactive tracking on a scroll viewport if a software keyboard is open.
+    /// Arms interactive tracking on a scroll viewport if a software keyboard is open or opening.
     pub(crate) fn begin_interactive(&mut self, y: f32, time: f64) -> bool {
-        let base = self.target.max(self.current);
-        if base <= 0.0 {
+        let base = self.target;
+        if base <= 0.0 || !y.is_finite() {
             return false;
         }
         self.interactive = Some(InteractiveKeyboardDrag {
@@ -289,7 +290,7 @@ impl KeyboardInsetTracker {
             engaged: false,
             current_inset: self.current.min(base),
             last_y: y,
-            last_time: time,
+            last_time: if time.is_finite() { time } else { 0.0 },
             velocity_y: 0.0,
         });
         true
@@ -311,20 +312,35 @@ impl KeyboardInsetTracker {
             return false;
         }
         let k = if zoom.is_finite() && zoom > 1e-3 { zoom } else { 1.0 };
-        let dt = time - drag.last_time;
-        if dt.is_finite() && dt > 1e-4 {
-            let inst_v = (y - drag.last_y) / dt as f32;
-            drag.velocity_y = if drag.engaged {
-                drag.velocity_y * 0.4 + inst_v * 0.6
+        if time.is_finite() {
+            if time < drag.last_time {
+                drag.last_time = time;
             } else {
-                inst_v
-            };
-            drag.last_time = time;
+                let dt = time - drag.last_time;
+                if !dt.is_finite() {
+                    drag.last_time = time;
+                } else if dt > 1e-4 {
+                    let inst_v = (y - drag.last_y) / dt as f32;
+                    if inst_v.is_finite() {
+                        drag.velocity_y = if drag.engaged {
+                            drag.velocity_y * 0.4 + inst_v * 0.6
+                        } else {
+                            inst_v
+                        };
+                    }
+                    drag.last_time = time;
+                }
+            }
         }
         drag.last_y = y;
 
-        let keyboard_top = (view_h - drag.base_inset / k).max(0.0);
-        if y > keyboard_top {
+        let live_inset = if self.anim.is_some() {
+            self.current.min(drag.base_inset)
+        } else {
+            drag.base_inset
+        };
+        let engage_top = (view_h - live_inset / k).max(0.0);
+        if y > engage_top && live_inset > 0.0 {
             drag.engaged = true;
         }
         if !drag.engaged {
@@ -416,7 +432,7 @@ impl RuntimeCore {
         if !self.host.keyboard_inset_animating() {
             return;
         }
-        let step_dt = if self.time_scale > 0.0 {
+        let step_dt = if self.time_scale.is_finite() && self.time_scale > 0.0 {
             elapsed.max(0.0) * f64::from(self.time_scale)
         } else {
             0.0

@@ -11,7 +11,10 @@ use crate::{
     Cx, El, Env, KeyboardCurve, Runtime, ScrollSpec, TextStyle, TouchPhase, col, el, text_input,
 };
 
-use super::{InteractiveEndOutcome, KeyboardInsetTracker, sanitize_duration, sanitize_inset};
+use super::{
+    InteractiveEndOutcome, KeyboardInsetAnim, KeyboardInsetTracker, sanitize_duration,
+    sanitize_inset,
+};
 
 fn focus_key<S: 'static>(rt: &mut Runtime<S>, key: &str) {
     let (x, y) = rt.find(key).expect("key exists");
@@ -514,4 +517,287 @@ fn web_on_drag_dismiss_blurs_without_synthetic_inset_animation_fighting_visual_v
     assert_eq!(rt.keyboard_inset(), 180.0);
     assert!(rt.core_mut().sync_keyboard_inset(0.0));
     assert_eq!(rt.keyboard_inset(), 0.0);
+}
+
+#[test]
+fn touch_during_closing_keyboard_animation_never_resurrects_phantom_inset() {
+    let mut tracker = KeyboardInsetTracker::default();
+    assert!(tracker.set_immediate(320.0));
+    assert!(tracker.animate_to(0.0, 0.25, KeyboardCurve::Linear, false));
+    let (changed, landed) = tracker.step(0.125, false);
+    assert!(changed && !landed);
+    assert!((tracker.current() - 160.0).abs() < 1e-3);
+    assert_eq!(tracker.target(), 0.0);
+
+    // An already-closing keyboard (target == 0) must never arm or resurrect a phantom inset.
+    assert!(!tracker.begin_interactive(400.0, 0.0));
+    assert!(!tracker.has_interactive());
+    assert!(!tracker.update_interactive(740.0, 0.016, 852.0, 1.0));
+    assert_eq!(tracker.end_interactive(true, false), InteractiveEndOutcome::None);
+    assert_eq!(tracker.target(), 0.0);
+    assert!((tracker.current() - 160.0).abs() < 1e-3);
+
+    // `set_immediate` clears both an active animation and an armed drag even when both exist.
+    assert!(tracker.animate_to(320.0, 0.25, KeyboardCurve::Linear, false));
+    assert!(tracker.begin_interactive(400.0, 0.0));
+    assert!(tracker.is_animating() && tracker.has_interactive());
+    assert!(tracker.set_immediate(tracker.current()));
+    assert!(!tracker.is_animating() && !tracker.has_interactive());
+
+    // Cancelling an engaged drag or active animation reports `true` even when current == target.
+    assert!(tracker.set_immediate(320.0));
+    assert!(tracker.begin_interactive(400.0, 0.0));
+    assert!(tracker.update_interactive(600.0, 0.016, 852.0, 1.0));
+    assert!(tracker.update_interactive(500.0, 0.032, 852.0, 1.0));
+    assert!(tracker.is_interactive_engaged());
+    assert_eq!((tracker.current(), tracker.target()), (320.0, 320.0));
+    assert!(tracker.set_immediate(320.0));
+    assert!(!tracker.has_interactive());
+    assert!(!tracker.set_immediate(320.0));
+
+    // Unengaged armed drag is cleared silently when current and target are unchanged.
+    assert!(tracker.begin_interactive(400.0, 0.5));
+    assert!(!tracker.is_interactive_engaged());
+    assert!(!tracker.set_immediate(320.0));
+    assert!(!tracker.has_interactive());
+
+    // `animate_to` immediate-snap branch also reports `true` when ending an engaged drag or anim.
+    assert!(tracker.begin_interactive(400.0, 1.0));
+    assert!(tracker.update_interactive(600.0, 1.016, 852.0, 1.0));
+    assert!(tracker.update_interactive(500.0, 1.032, 852.0, 1.0));
+    assert!(tracker.is_interactive_engaged());
+    assert!(tracker.animate_to(320.0, 0.0, KeyboardCurve::Linear, false));
+    assert!(!tracker.has_interactive());
+    assert!(!tracker.animate_to(320.0, 0.0, KeyboardCurve::Linear, false));
+
+    let same_anim = KeyboardInsetAnim {
+        from: 320.0,
+        to: 320.0,
+        elapsed: 0.0,
+        duration: 0.25,
+        curve: KeyboardCurve::Linear,
+    };
+    tracker.anim = Some(same_anim);
+    assert!(tracker.set_immediate(320.0));
+    assert!(!tracker.is_animating());
+    tracker.anim = Some(same_anim);
+    assert!(tracker.animate_to(320.0, 0.0, KeyboardCurve::Linear, false));
+    assert!(!tracker.is_animating());
+
+    // End-to-end: cancelling a touch on an interactive scroll view mid-close keeps closing to 0.
+    let mut rt = Runtime::new(
+        ChatState {
+            mode: KeyboardDismissMode::Interactive,
+            draft: TextEdit::new("closing"),
+            focused: false,
+            rows: 30,
+        },
+        chat_view,
+        (393.0, 852.0),
+        Env::default(),
+    );
+    rt.window_focus(true);
+    _ = rt.frame(0.0);
+    focus_key(&mut rt, "composer");
+    rt.set_keyboard_inset(320.0);
+    _ = rt.frame(0.0);
+
+    rt.animate_keyboard_inset(0.0, 0.25, KeyboardCurve::Linear);
+    assert!(rt.frame(0.125));
+    assert!((rt.keyboard_inset() - 160.0).abs() < 1e-2);
+    assert_eq!(rt.keyboard_inset_target(), 0.0);
+
+    rt.touch(1, TouchPhase::Started, 100.0, 400.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 100.0, 430.0, 0.02);
+    rt.touch(1, TouchPhase::Moved, 100.0, 740.0, 0.08);
+    rt.touch(1, TouchPhase::Cancelled, 100.0, 740.0, 0.10);
+    assert!(!rt.keyboard_interactive_dismiss_active());
+    assert!(!rt.core().host.keyboard_inset.has_interactive());
+    assert_eq!(rt.keyboard_inset_target(), 0.0);
+    assert!((rt.keyboard_inset() - 160.0).abs() < 1e-2);
+
+    _ = rt.frame(0.25);
+    assert!(!rt.core().host.keyboard_inset_animating());
+    assert_eq!(rt.keyboard_inset(), 0.0);
+    assert_eq!(rt.keyboard_inset_target(), 0.0);
+}
+
+#[test]
+fn touch_above_mid_open_keyboard_does_not_jump_inset_upward_and_cancel_restores_target() {
+    let mut rt = Runtime::new(
+        ChatState {
+            mode: KeyboardDismissMode::Interactive,
+            draft: TextEdit::new("opening"),
+            focused: false,
+            rows: 30,
+        },
+        chat_view,
+        (393.0, 852.0),
+        Env::default(),
+    );
+    rt.window_focus(true);
+    _ = rt.frame(0.0);
+    focus_key(&mut rt, "composer");
+
+    // Advance 0 -> 320 linear opening animation 1/4 of the way to live inset 80 (live top = 772,
+    // target top = 532).
+    rt.animate_keyboard_inset(320.0, 0.25, KeyboardCurve::Linear);
+    assert!(rt.frame(0.0625));
+    assert!((rt.keyboard_inset() - 80.0).abs() < 1e-2);
+    assert_eq!(rt.keyboard_inset_target(), 320.0);
+
+    // Dragging into the future target band (y = 620, below 532) but above the live visible top
+    // (772) must neither engage nor snap the keyboard inset upward.
+    rt.touch(1, TouchPhase::Started, 100.0, 400.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 100.0, 430.0, 0.02);
+    rt.touch(1, TouchPhase::Moved, 100.0, 620.0, 0.05);
+    assert!(!rt.keyboard_interactive_dismiss_active());
+    assert!((rt.keyboard_inset() - 80.0).abs() < 1e-2);
+    assert!(rt.core().host.keyboard_inset_animating());
+
+    // Crossing the live visible keyboard edge (y = 792 > 772) engages smoothly at inset 60.
+    rt.touch(1, TouchPhase::Moved, 100.0, 792.0, 0.08);
+    assert!(rt.keyboard_interactive_dismiss_active());
+    assert!((rt.keyboard_inset() - 60.0).abs() < 1e-2);
+    assert!(!rt.core().host.keyboard_inset_animating());
+
+    // Cancelling the drag restores the full settled target (320) without dismissing.
+    rt.touch(1, TouchPhase::Cancelled, 100.0, 792.0, 0.10);
+    assert!(!rt.keyboard_interactive_dismiss_active());
+    assert!(!rt.keyboard_dismiss_requested());
+    assert_eq!(rt.keyboard_inset_target(), 320.0);
+    assert!(rt.core().host.keyboard_inset_animating());
+    _ = rt.frame(0.30);
+    assert!(!rt.core().host.keyboard_inset_animating());
+    assert_eq!(rt.keyboard_inset(), 320.0);
+    assert!(rt.state.focused);
+
+    // A just-started animation at live inset 0 must not engage even below the viewport bottom.
+    let mut tracker = KeyboardInsetTracker::default();
+    assert!(tracker.animate_to(320.0, 0.25, KeyboardCurve::Linear, false));
+    assert!(tracker.begin_interactive(400.0, 0.0));
+    assert!(!tracker.update_interactive(860.0, 0.016, 852.0, 1.0));
+    assert!(!tracker.is_interactive_engaged());
+    assert!(tracker.is_animating());
+}
+
+#[test]
+fn non_finite_and_non_monotonic_interactive_samples_keep_velocity_finite_and_fling_working() {
+    let mut tracker = KeyboardInsetTracker::default();
+    assert!(tracker.set_immediate(312.0));
+
+    // Non-finite origin coordinates are rejected; non-finite start timestamps sanitize to 0.0.
+    assert!(!tracker.begin_interactive(f32::NAN, 0.0));
+    assert!(!tracker.begin_interactive(f32::INFINITY, 0.0));
+    assert!(!tracker.has_interactive());
+    assert!(tracker.begin_interactive(400.0, f64::NAN));
+    assert_eq!(tracker.interactive.unwrap().last_time, 0.0);
+
+    // Non-finite `y`, invalid `view_h`, and non-finite `time` never poison velocity or `last_time`.
+    assert!(!tracker.update_interactive(f32::NAN, 0.016, 852.0, 1.0));
+    assert!(!tracker.update_interactive(f32::INFINITY, 0.032, 852.0, 1.0));
+    assert!(!tracker.update_interactive(600.0, 0.048, f32::NAN, 1.0));
+    assert!(!tracker.update_interactive(600.0, 0.048, 0.0, 1.0));
+    assert!(tracker.update_interactive(560.0, f64::NAN, 852.0, 1.0));
+    assert!(tracker.is_interactive_engaged());
+    assert!((tracker.current() - 292.0).abs() < 1e-3);
+    assert_eq!(tracker.interactive.unwrap().last_time, 0.0);
+    assert_eq!(tracker.interactive.unwrap().velocity_y, 0.0);
+    assert!(!tracker.update_interactive(560.0, f64::INFINITY, 852.0, 1.0));
+    assert_eq!(tracker.interactive.unwrap().last_time, 0.0);
+
+    // Overflowing `inst_v` leaves `velocity_y` finite while still advancing `last_time`.
+    tracker.interactive.as_mut().unwrap().last_y = -f32::MAX;
+    assert!(tracker.update_interactive(f32::MAX, 10.0, 852.0, 1.0));
+    let after_overflow = tracker.interactive.unwrap();
+    assert!(after_overflow.velocity_y.is_finite());
+    assert_eq!(after_overflow.velocity_y, 0.0);
+    assert_eq!(after_overflow.last_time, 10.0);
+
+    // Non-monotonic finite timestamps reset `last_time` so subsequent flings still compute velocity.
+    assert!(tracker.update_interactive(560.0, 1.0, 852.0, 1.0));
+    assert_eq!(tracker.interactive.unwrap().last_time, 1.0);
+    assert_eq!(tracker.interactive.unwrap().velocity_y, 0.0);
+
+    // Fast downward fling (40 pt / 0.02 s = 2000 pt/s, blended 1200 pt/s > 300 pt/s) above the
+    // midpoint (inset 252 > 156) still commits dismissal.
+    assert!(tracker.update_interactive(600.0, 1.02, 852.0, 1.0));
+    let fling = tracker.interactive.unwrap();
+    assert!(fling.velocity_y.is_finite() && fling.velocity_y > 300.0);
+    assert_eq!(tracker.end_interactive(false, false), InteractiveEndOutcome::Dismissed);
+    assert!(tracker.dismiss_requested());
+    assert_eq!(tracker.target(), 0.0);
+}
+
+#[test]
+fn paused_or_non_finite_time_scale_lets_runtime_rest_without_nan_and_resumes_cleanly() {
+    let mut rt = Runtime::new(
+        1.0_f32,
+        |scale: &f32, cx: &mut Cx<f32>| {
+            cx.time_scale(*scale);
+            _ = cx.keyboard_inset();
+            el().size(393.0, 852.0)
+        },
+        (393.0, 852.0),
+        Env::default(),
+    );
+    assert!(!rt.frame(0.0));
+    assert!(rt.rests());
+
+    // Start 0 -> 320 linear over 0.25 s and advance 0.0625 s to 80.0.
+    rt.animate_keyboard_inset(320.0, 0.25, KeyboardCurve::Linear);
+    assert!(rt.frame(0.0625));
+    let mid = rt.keyboard_inset();
+    assert!((mid - 80.0).abs() < 1e-3, "expected 80.0, got {mid}");
+    assert!(!rt.rests());
+    assert_eq!(rt.core().waiting_work(), Some("a settle or window frame"));
+
+    // Pausing via `Cx::time_scale(0.0)` parks the animation and lets the runtime rest with no wake.
+    rt.update(|scale, _| *scale = 0.0);
+    assert!(!rt.frame(0.0));
+    assert_eq!(rt.time_scale(), 0.0);
+    assert!((rt.keyboard_inset() - mid).abs() < 1e-4);
+    assert!(rt.core().host.keyboard_inset_animating());
+    assert_eq!(rt.core().waiting_work(), None);
+    assert!(rt.rests());
+    assert_eq!(rt.wake_deadline(), None);
+
+    assert!(!rt.frame(0.25));
+    assert!((rt.keyboard_inset() - mid).abs() < 1e-4);
+    assert_eq!(rt.core().waiting_work(), None);
+    assert!(rt.rests());
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Non-finite or negative `time_scale` never produces `NaN` (including `0.0 * inf`) or wakes.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        rt.core_mut().time_scale = bad;
+        rt.core_mut().step_keyboard_inset(0.0);
+        rt.core_mut().step_keyboard_inset(0.125);
+        assert!(rt.keyboard_inset().is_finite(), "time_scale={bad} produced non-finite inset");
+        assert!(
+            (rt.keyboard_inset() - mid).abs() < 1e-4,
+            "time_scale={bad} moved inset from {mid} to {}",
+            rt.keyboard_inset()
+        );
+        assert!(rt.core().host.keyboard_inset_animating());
+        assert_eq!(rt.core().waiting_work(), None, "time_scale={bad} blocked waiting_work");
+        assert!(rt.rests(), "time_scale={bad} blocked rest");
+    }
+
+    // Resume via `Cx::time_scale(1.0)` and verify the animation finishes cleanly at 320.0.
+    rt.core_mut().time_scale = 0.0;
+    rt.update(|scale, _| *scale = 1.0);
+    assert!(rt.frame(0.0));
+    assert_eq!(rt.time_scale(), 1.0);
+    assert!((rt.keyboard_inset() - mid).abs() < 1e-4);
+    assert!(!rt.rests());
+
+    assert!(rt.frame(0.0625));
+    assert!((rt.keyboard_inset() - 160.0).abs() < 1e-3);
+    assert!(!rt.frame(0.25));
+    assert!(!rt.core().host.keyboard_inset_animating());
+    assert_eq!(rt.keyboard_inset(), 320.0);
+    assert_eq!(rt.keyboard_inset_target(), 320.0);
+    assert_eq!(rt.core().waiting_work(), None);
+    assert!(rt.rests());
 }
