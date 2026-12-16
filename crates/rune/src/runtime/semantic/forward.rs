@@ -61,14 +61,16 @@ impl RuntimeCore {
     /// Whether an assistive client has activated this runtime's accessibility tree.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
-    pub(crate) fn a11y_active(&self) -> bool {
+    #[doc(hidden)]
+    pub fn a11y_active(&self) -> bool {
         crate::a11y::tree::active(self.semantic_view())
     }
 
     /// Whether continuous scroll or drag motion is active (used to pace desktop AccessKit turns).
     #[cfg_attr(not(any(test, all(feature = "accessibility", target_os = "windows"))), allow(dead_code))]
     #[inline]
-    pub(crate) fn a11y_motion_active(&self) -> bool {
+    #[doc(hidden)]
+    pub fn a11y_motion_active(&self) -> bool {
         self.semantic_view().motion_active()
     }
 
@@ -111,7 +113,8 @@ impl RuntimeCore {
         allow(dead_code)
     )]
     #[inline]
-    pub(crate) fn a11y_changes(&self) -> Changes {
+    #[doc(hidden)]
+    pub fn a11y_changes(&self) -> Changes {
         crate::a11y::tree::changes(self.semantic_view())
     }
 

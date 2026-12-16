@@ -45,7 +45,8 @@ pub(in crate::a11y) enum BoundsMode {
 /// Platform-bridge commit target allowing [`sync_in_place`] to mutate the shared canonical
 /// [`CanonicalTree`] under the active adapter's change handler without allocating an intermediate
 /// [`TreeUpdate`] `Vec`.
-pub(in crate::a11y) trait TreeCommitTarget {
+#[doc(hidden)]
+pub trait TreeCommitTarget {
     /// Commits a full tree build: `apply_reset` populates a newly adopted tree with no diff
     /// callbacks; `apply_diff` diffs against an already-active tree through `BridgeChangeHandler`.
     fn commit_full(

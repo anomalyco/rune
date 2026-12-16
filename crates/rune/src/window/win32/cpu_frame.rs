@@ -527,7 +527,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         a11y_start: native::A11yStart,
         frame: Option<crate::platform::win32::CustomFrame>,
         cloak: crate::platform::win32::Cloak,

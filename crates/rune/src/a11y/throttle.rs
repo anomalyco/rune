@@ -46,8 +46,9 @@ pub(crate) fn adaptive_interval(last_sync_dur: Duration) -> Duration {
 }
 
 /// Mode of the desktop AccessKit motion-deferral and commit pacer.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum State {
+pub enum State {
     /// At rest: every turn's changes sync immediately.
     #[default]
     Rest,
@@ -78,7 +79,8 @@ impl State {
     /// [`MOTION_MAX_DEFER`] (1000 ms) safety cap — never an 80 ms mid-animation timer.
     #[cfg(any(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")), test))]
     #[inline]
-    pub(crate) fn deadline(&self) -> Option<Instant> {
+    #[doc(hidden)]
+    pub fn deadline(&self) -> Option<Instant> {
         match *self {
             Self::Defer { cap_due: due } | Self::Holding { due } | Self::HoldingCommit { due } => {
                 Some(due)
@@ -90,13 +92,15 @@ impl State {
     /// True while geometry-only updates are held in [`State::Defer`] waiting for motion to settle.
     #[cfg(any(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")), test))]
     #[inline]
-    pub(crate) fn is_deferred(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_deferred(&self) -> bool {
         matches!(*self, Self::Defer { .. })
     }
 
     /// Resets the pacer back to [`State::Rest`] without emitting effects.
     #[inline]
-    pub(crate) fn reset(&mut self) {
+    #[doc(hidden)]
+    pub fn reset(&mut self) {
         for Effect::SyncNow in step(self, Event::Reset) {}
     }
 

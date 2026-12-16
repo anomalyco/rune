@@ -18,7 +18,7 @@ pub(in crate::window) struct CpuWinInit {
 pub(in crate::window) fn install_cpu_win(
     host: &mut Host,
     window: Arc<Window>,
-    a11y: Option<crate::a11y::Adapter>,
+    a11y: Option<crate::a11y_host::Adapter>,
     native: Native,
     init: CpuWinInit,
 ) {

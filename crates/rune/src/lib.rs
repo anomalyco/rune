@@ -58,6 +58,7 @@ pub mod a11y;
 #[cfg(not(any(feature = "a11y-tree", test)))]
 #[path = "a11y_stub.rs"]
 pub mod a11y;
+pub(crate) mod a11y_host;
 pub mod app_drag;
 pub mod clipboard;
 pub mod clock;

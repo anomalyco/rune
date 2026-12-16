@@ -49,7 +49,7 @@ fn host_adapter_creation_and_deferred_start_gate_when_env_disabled() {
 fn overlay_windowless_adapter_is_skipped_when_env_disabled_and_runtime_tree_stays_available() {
     let wake: crate::Waker = Arc::new(|| {});
     assert!(
-        crate::a11y::Adapter::windowless_gated(wake, true).is_none(),
+        crate::a11y_host::Adapter::windowless_gated(wake, true).is_none(),
         "overlay windowless adapter creation must return None when RUNE_DISABLE_A11Y is enabled",
     );
 

@@ -205,7 +205,7 @@ impl Host {
         #[cfg(target_os = "linux")]
         let a11y_start = a11y::initial_a11y_start(false, a11y_disabled);
         #[cfg(target_os = "macos")]
-        let a11y_start = a11y::initial_a11y_start(!a11y_disabled && crate::a11y::macos_assistive_client_active(), a11y_disabled);
+        let a11y_start = a11y::initial_a11y_start(!a11y_disabled && crate::a11y_host::macos_assistive_client_active(), a11y_disabled);
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let mut a11y = if !a11y_disabled && a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };

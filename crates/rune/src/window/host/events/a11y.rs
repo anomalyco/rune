@@ -107,7 +107,7 @@ impl Host {
             let Some(w) = self.win.as_mut() else { return };
             let Some(adapter) = w.a11y.as_mut() else { return };
             let was_screen_reader = self.app.rt().host.system_screen_reader;
-            let screen_reader = crate::a11y::system_screen_reader_active();
+            let screen_reader = crate::a11y_host::system_screen_reader_active();
             self.app.rt_mut().set_system_screen_reader(screen_reader);
             let queued = adapter.receive_core(self.app.rt_mut(), self.geometry.title);
             let covered = self.life.shown() && (self.life.covered() || w.minimized());
@@ -163,11 +163,11 @@ impl Host {
             let sync_deadline = self
                 .win
                 .as_ref()
-                .and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline));
+                .and_then(|w| w.a11y.as_ref().and_then(crate::a11y_host::Adapter::sync_deadline));
             let deferred_motion_settled = self
                 .win
                 .as_ref()
-                .is_some_and(|w| w.a11y.as_ref().is_some_and(crate::a11y::Adapter::is_deferred))
+                .is_some_and(|w| w.a11y.as_ref().is_some_and(crate::a11y_host::Adapter::is_deferred))
                 && !self.app.rt().a11y_non_streaming_motion_active();
             let a11y_urgent = turn.unchanged_only
                 && !turn.drawn
@@ -184,7 +184,7 @@ impl Host {
             #[cfg(target_os = "linux")]
             self.a11y_after_frame();
             if self.app.rt().a11y_active() || a11y_owed || turn.a11y_wake {
-                self.app.rt_mut().set_system_screen_reader(crate::a11y::system_screen_reader_active());
+                self.app.rt_mut().set_system_screen_reader(crate::a11y_host::system_screen_reader_active());
             }
             let Some(adapter) = self.win.as_mut().and_then(|w| w.a11y.as_mut()) else { return };
             adapter.sync_core(self.app.rt_mut());
@@ -332,12 +332,12 @@ mod tests {
             feature = "accessibility",
             any(target_os = "windows", target_os = "macos", target_os = "linux")
         )))]
-        assert_eq!(std::mem::size_of::<Option<crate::a11y::Adapter>>(), 0);
+        assert_eq!(std::mem::size_of::<Option<crate::a11y_host::Adapter>>(), 0);
         #[cfg(all(
             feature = "accessibility",
             any(target_os = "windows", target_os = "macos", target_os = "linux")
         ))]
-        assert_ne!(std::mem::size_of::<Option<crate::a11y::Adapter>>(), 0);
+        assert_ne!(std::mem::size_of::<Option<crate::a11y_host::Adapter>>(), 0);
 
         let mut rt = crate::Runtime::new(
             (),

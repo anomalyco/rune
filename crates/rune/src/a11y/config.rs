@@ -19,7 +19,8 @@ pub(crate) fn parse_disable_a11y_env(raw: &str) -> bool {
 /// When `true`, desktop OS accessibility adapters and host/overlay `FrameStage::A11y` turns
 /// are skipped so assistive tools never latch accessibility active, while direct
 /// [`crate::Runtime::accessibility_tree`] calls remain unaffected.
-pub(crate) fn env_a11y_disabled() -> bool {
+#[doc(hidden)]
+pub fn env_a11y_disabled() -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
     *DISABLED.get_or_init(|| {
         rune_core::env::var("RUNE_DISABLE_A11Y")

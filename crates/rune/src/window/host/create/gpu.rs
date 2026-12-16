@@ -98,7 +98,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: &Arc<Window>,
-        a11y: &mut Option<crate::a11y::Adapter>,
+        a11y: &mut Option<crate::a11y_host::Adapter>,
         #[cfg(target_os = "linux")]
         wayland_transient: &mut Option<crate::platform::wayland::transient::TransientGuard>,
         stage: CreateStage,

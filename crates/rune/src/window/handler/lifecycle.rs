@@ -11,7 +11,7 @@ impl Windows {
             crate::marks::mark("loop.resumed");
             #[cfg(all(feature = "accessibility", target_os = "macos"))]
             if !crate::a11y::env_a11y_disabled() {
-                crate::a11y::install_macos_app_accessibility();
+                crate::a11y_host::install_macos_app_accessibility();
             }
             let wayland = is_wayland(event_loop);
             let displays = displays::collect(event_loop);
