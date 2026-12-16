@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/rune",
     "crates/rune-a11y",
+    "crates/rune-alloc",
     "crates/rune-base64",
     "crates/rune-cli",
     "crates/rune-codecs",
@@ -158,6 +159,7 @@ license = "MIT"
 procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
 rune-a11y = { path = "crates/rune-a11y" }
+rune-alloc = { path = "crates/rune-alloc" }
 rune-base64 = { path = "crates/rune-base64" }
 rune-codecs = { path = "crates/rune-codecs" }
 rune-core = { path = "crates/rune-core", default-features = false }

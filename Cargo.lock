@@ -2567,6 +2567,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-alloc"
+version = "0.1.0"
+
+[[package]]
 name = "rune-base64"
 version = "0.1.0"
 
