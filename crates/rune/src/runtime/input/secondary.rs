@@ -675,6 +675,7 @@ impl RuntimeCore {
                 if self.tree.nodes[i].handlers.on_secondary_press.is_none() && self.editable_field_menu(i) {
                     return self.field_menu(app, path, up, Some(up), touch, one);
                 }
+                if self.node_disabled(i) { return false; }
                 let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() else { return false };
                 log_event!(self, "secondary press {path}");
                 one.press_clicks = self.count_secondary_press(&path, up, touch, had_press_held, true);
@@ -722,7 +723,7 @@ impl RuntimeCore {
                     x = x.clamp(fx0, fx1);
                     y = y.clamp(fy0, fy1);
                 }
-                if let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
+                if !self.node_disabled(active) && let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
                     let path = self.tree.nodes[active].path.clone();
                     let point = self.pointer_event(active, x, y).with_mouse();
                     log_event!(self, "secondary press {path}");
