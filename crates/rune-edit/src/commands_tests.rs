@@ -479,8 +479,32 @@ fn crlf_line_end_kill_select_page_and_transpose_never_split_crlf() {
         assert_eq!(kill, "\r\n");
     }
 
+    // Collapsed mid-CRLF Ctrl+K / DeleteToEndOfLine / DeleteToEndOfParagraph snap back before `\r`
+    // and delete `\r\n` atomically without leaving a dangling `\r`.
+    let mut k_mid = TextEdit::new("ab\r\ncd");
+    k_mid.set_caret(3);
+    k_mid.key_in_on(&ev(Key::Text("k".into()), ctrl), None, KeyPlatform::Mac);
+    assert_eq!(k_mid.text, "abcd");
+    assert_eq!((k_mid.anchor, k_mid.focus), (2, 2));
+
+    for del_cmd in [EditCmd::DeleteToEndOfLine, EditCmd::DeleteToEndOfParagraph] {
+        let mut kill = String::new();
+        let mut e = TextEdit::new("ab\r\ncd");
+        e.set_caret(3);
+        e.apply_command(del_cmd, None, false, Some(&mut kill), 10);
+        assert_eq!(e.text, "abcd", "{del_cmd:?} from mid-CRLF");
+        assert_eq!((e.anchor, e.focus), (2, 2), "{del_cmd:?} caret from mid-CRLF");
+        assert_eq!(kill, "\r\n", "{del_cmd:?} kill buffer from mid-CRLF");
+    }
+
+    // Non-collapsed selections ending mid-CRLF are deleted verbatim without widening.
+    let mut k_sel = TextEdit::new("ab\r\ncd");
+    k_sel.set_selection(0, 3);
+    k_sel.key_in_on(&ev(Key::Text("k".into()), ctrl), None, KeyPlatform::Mac);
+    assert_eq!(k_sel.text, "\ncd");
+
     // Transpose before `\r\n` or mid-CRLF swaps "ab" -> "ba" and lands before `\r\n`,
-    // and never swaps across `\r` or `\n`.
+    // snaps mid-CRLF no-op carets back before `\r`, and never swaps across `\r` or `\n`.
     for start in [2, 3] {
         let mut t = TextEdit::new("ab\r\ncd");
         t.set_caret(start);
@@ -488,10 +512,18 @@ fn crlf_line_end_kill_select_page_and_transpose_never_split_crlf() {
         assert_eq!(t.text, "ba\r\ncd", "Transpose from {start}");
         assert_eq!((t.anchor, t.focus), (2, 2), "Transpose caret from {start}");
     }
-    for (sample, pos) in [("ab\r\ncd", 4), ("a\r\ncd", 1), ("a\r\ncd", 2), ("\r\ncd", 1), ("ab\rcd", 3)] {
+    for (sample, pos, expected_pos) in [
+        ("ab\r\ncd", 4, 4),
+        ("a\r\ncd", 1, 1),
+        ("a\r\ncd", 2, 1),
+        ("\r\ncd", 1, 0),
+        ("ab\r\nc\r\nd", 6, 5),
+        ("ab\rcd", 3, 3),
+    ] {
         let mut t = TextEdit::new(sample);
         t.set_caret(pos);
         t.apply_command(EditCmd::Transpose, None, false, None, 10);
         assert_eq!(t.text, sample, "Transpose must not cross line break in {sample:?} at {pos}");
+        assert_eq!((t.anchor, t.focus), (expected_pos, expected_pos), "Transpose caret in {sample:?} at {pos}");
     }
 }
