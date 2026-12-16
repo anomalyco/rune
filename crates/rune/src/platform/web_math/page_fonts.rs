@@ -265,10 +265,10 @@ enum NameLookup {
     Found(String),
 }
 
-/// Picks the best English (or index-0 fallback) string for `target_id` from an OpenType `name`
-/// table, mirroring `scan::english_or_first` 1:1 (enumerating all records before
-/// filtering by `name_id`, skipping non-English records after index 0, and reporting matched
-/// empty/undecodable records distinctly from absence).
+/// Picks the best English (`0x0409`), language-0, or first matching record string for `target_id`
+/// from an OpenType `name` table, mirroring `scan::pick_english_or_first` 1:1 (filtering by
+/// `name_id` before enumerating so the first matching non-English record still counts as index 0,
+/// and reporting matched empty/undecodable records distinctly from absence).
 fn pick_name(name: &[u8], target_id: u16) -> NameLookup {
     let Some(count) = read_u16(name, 2).map(usize::from) else {
         return NameLookup::Absent;
@@ -290,11 +290,11 @@ fn pick_name(name: &[u8], target_id: u16) -> NameLookup {
     let mut best_rank: i8 = -1;
     let mut best: Option<&[u8]> = None;
 
-    for (i, rec) in name[6..records_end].chunks_exact(12).enumerate() {
-        let name_id = u16::from_be_bytes([rec[6], rec[7]]);
-        if name_id != target_id {
-            continue;
-        }
+    for (i, rec) in name[6..records_end]
+        .chunks_exact(12)
+        .filter(|rec| u16::from_be_bytes([rec[6], rec[7]]) == target_id)
+        .enumerate()
+    {
         let language_id = u16::from_be_bytes([rec[4], rec[5]]);
         let rank = match (i, language_id) {
             (_, 0x0409) => {

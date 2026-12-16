@@ -297,7 +297,9 @@ fn matches_collection_on_name_ranking_empty_typographic_name_min_table_sizes_and
     assert_eq!(extract_face0_meta(&empty_typo), None);
     assert_eq!(collection_face0_meta(empty_typo), None);
 
-    // 2. Non-English record at index > 0 is skipped (returns None), whereas at index == 0 it wins.
+    // 2. Filtering by NameId precedes indexing (matching `scan::pick_english_or_first`), so
+    //    the first non-English record for NameId(1) wins even after an earlier NameId(2) record,
+    //    and a non-English empty NameId(16) after record 0 still rejects without falling back.
     let french_after_other = build_sfnt(
         SFNT_TRUETYPE,
         &[
@@ -306,13 +308,36 @@ fn matches_collection_on_name_ranking_empty_typographic_name_min_table_sizes_and
                 *b"name",
                 build_name_table(&[
                     (3, 1, 0x0409, 2, utf16be("Regular")), // index 0 is subfamily (NameId 2)
-                    (3, 1, 0x040C, NAME_ID_FAMILY, utf16be("Famille")), // index 1, non-English
+                    (3, 1, 0x040C, NAME_ID_FAMILY, utf16be("Famille")), // first NameId 1, non-English
                 ]),
             ),
         ],
     );
-    assert_eq!(extract_face0_meta(&french_after_other), None);
-    assert_eq!(collection_face0_meta(french_after_other), None);
+    let got_french_after_other = extract_face0_meta(&french_after_other);
+    assert_eq!(
+        got_french_after_other.as_ref().map(|m| m.family.as_str()),
+        Some("Famille")
+    );
+    assert_eq!(
+        got_french_after_other,
+        collection_face0_meta(french_after_other)
+    );
+
+    let empty_french_typo = build_sfnt(
+        SFNT_TRUETYPE,
+        &[
+            (*b"cmap", minimal_cmap()),
+            (
+                *b"name",
+                build_name_table(&[
+                    (3, 1, 0x0409, NAME_ID_FAMILY, utf16be("LegacyFamily")),
+                    (3, 1, 0x040C, NAME_ID_TYPOGRAPHIC_FAMILY, Vec::new()),
+                ]),
+            ),
+        ],
+    );
+    assert_eq!(extract_face0_meta(&empty_french_typo), None);
+    assert_eq!(collection_face0_meta(empty_french_typo), None);
 
     let french_at_zero = build_sfnt(
         SFNT_TRUETYPE,

@@ -559,8 +559,34 @@ fn kotlin_and_jni_register_predictive_back_callback_dynamically() {
     // Rust JNI bridge binds setBackGestureInterceptEnabled(Z)V and syncs on init, reattach, and dispatch.
     assert!(host_mod_src.contains(r#"get_method(c"setBackGestureInterceptEnabled", c"(Z)V")"#));
     assert!(host_mod_src.contains("pub(super) fn take_back_gesture_intercept_sync"));
-    assert!(host_mod_src.contains("self.back_gesture_intercept = false;"));
+    let reset_start = host_mod_src
+        .find("pub(super) fn reset_view_state_for_reattach")
+        .expect("Host::reset_view_state_for_reattach");
+    let reset_end = host_mod_src[reset_start..]
+        .find("pub(super) fn take_exclude_from_capture_sync")
+        .expect("Host::reset_view_state_for_reattach end");
+    assert!(
+        host_mod_src[reset_start..reset_start + reset_end]
+            .contains("self.back_gesture_intercept = false;"),
+        "reset_view_state_for_reattach must reset self.back_gesture_intercept",
+    );
     assert!(emit_src.contains("host.take_back_gesture_intercept_sync(env)"));
     assert!(jni_src.contains("host.take_back_gesture_intercept_sync(env)"));
-    assert!(jni_src.contains("host.back_gesture_intercept = false;"));
+    let reattach_start = jni_src
+        .find(r#"unsafe extern "system" fn native_reattach"#)
+        .expect("native_reattach");
+    let reattach_end = jni_src[reattach_start..]
+        .find(r#"unsafe extern "system" fn native_open_url"#)
+        .expect("native_reattach end");
+    let reattach_slice = &jni_src[reattach_start..reattach_start + reattach_end];
+    let reset_pos = reattach_slice
+        .find("host.reset_view_state_for_reattach()")
+        .expect("native_reattach must call host.reset_view_state_for_reattach()");
+    let sync_pos = reattach_slice
+        .find("host.take_back_gesture_intercept_sync(env)")
+        .expect("native_reattach must call host.take_back_gesture_intercept_sync(env)");
+    assert!(
+        reset_pos < sync_pos,
+        "native_reattach must reset view state before re-syncing back_gesture_intercept",
+    );
 }
