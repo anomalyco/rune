@@ -343,7 +343,8 @@ impl<'a> Colr<'a> {
         if index >= count {
             return None;
         }
-        let rel = u32_at(list, 4 + index as usize * 4)? as usize;
+        let off = (index as usize).checked_mul(4)?.checked_add(4)?;
+        let rel = u32_at(list, off)? as usize;
         let abs = self.layer_list_off.checked_add(rel)?;
         (abs < self.data.len()).then_some(PaintRef::new(abs))
     }

@@ -548,6 +548,24 @@ pub(crate) fn apply_gvar_ascii_advances(
     Ok(())
 }
 
+/// Computes `gvar` phantom-point-varied advances for shaped glyphs when `HVAR` is absent.
+pub(crate) fn apply_gvar_glyph_advances(
+    font: &FontRef<'_>,
+    glyphs: &mut [crate::ot::layout::GlyphInfo],
+    coords: &[F2Dot14],
+    scratch: &mut GlyphScratch,
+) -> Result<(), FontError> {
+    let mut ctx = OutlineCtx::from_font(font, coords)?;
+    for g in glyphs {
+        if g.gid.0 < ctx.maxp.num_glyphs {
+            scratch.reset();
+            ctx.visited_components = 0;
+            g.x_advance = ctx.load_glyph(g.gid, 0, scratch)?.advance;
+        }
+    }
+    Ok(())
+}
+
 /// Emits the TrueType outline of `gid` in unscaled font units (y-up) at `coords`.
 pub(crate) fn outline_glyf_glyph<S: OutlineSink + ?Sized>(
     font: &FontRef<'_>,

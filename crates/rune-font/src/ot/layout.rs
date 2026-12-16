@@ -31,6 +31,8 @@ pub(crate) struct GlyphInfo {
     pub y_offset: f32,
     pub lig_id: u16,
     pub lig_comp: u8,
+    pub lig_num_comps: u8,
+    pub allow_rtlm: bool,
     pub attach_type: u8,
     pub attach_chain: i32,
 }
@@ -40,6 +42,7 @@ pub(crate) struct GlyphInfo {
 pub(crate) struct LookupEntry {
     pub index: u16,
     pub value: u32,
+    pub only_rtlm: bool,
 }
 
 /// Shared zero-copy header for OpenType `GSUB` and `GPOS` tables (v1.0 and v1.1).
@@ -170,8 +173,23 @@ impl<'a> LayoutTable<'a> {
         }
 
         out.sort_unstable_by_key(|e| e.index);
-        out.dedup_by_key(|e| e.index);
-        out.retain(|e| e.index < self.lookup_count);
+        let mut write = 0usize;
+        for read in 0..out.len() {
+            let entry = out[read];
+            if entry.index >= self.lookup_count {
+                continue;
+            }
+            if write > 0 && out[write - 1].index == entry.index {
+                out[write - 1].only_rtlm &= entry.only_rtlm;
+                if out[write - 1].value == 0 {
+                    out[write - 1].value = entry.value;
+                }
+            } else {
+                out[write] = entry;
+                write += 1;
+            }
+        }
+        out.truncate(write);
         Ok(has_kern)
     }
 
@@ -213,7 +231,7 @@ impl<'a> LayoutTable<'a> {
         try_reserve(out, take)?;
         for i in 0..take {
             if let Some(li) = u16_at(feat, 4 + i * 2) {
-                out.push(LookupEntry { index: li, value });
+                out.push(LookupEntry { index: li, value, only_rtlm: tag == tags::RTLM });
             }
         }
         Ok(tag == tags::KERN && take > 0)
@@ -369,14 +387,14 @@ impl<'a> LookupHeader<'a> {
                 if (self.flag & lookup_flag::IGNORE_MARKS) != 0 {
                     return true;
                 }
-                let mac = (self.flag & lookup_flag::MARK_ATTACHMENT_TYPE_MASK) >> 8;
-                if mac != 0 && gdef.mark_attach_class(gid) != mac {
-                    return true;
-                }
                 if (self.flag & lookup_flag::USE_MARK_FILTERING_SET) != 0 {
                     if let Some(set_idx) = self.mark_filtering_set {
                         return !gdef.mark_glyph_set_contains(set_idx, gid);
                     }
+                }
+                let mac = (self.flag & lookup_flag::MARK_ATTACHMENT_TYPE_MASK) >> 8;
+                if mac != 0 && gdef.mark_attach_class(gid) != mac {
+                    return true;
                 }
                 false
             }

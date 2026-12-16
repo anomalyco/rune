@@ -1,4 +1,5 @@
 pub(crate) mod charstring;
+mod charset;
 mod dict;
 mod index;
 
@@ -6,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::be::{F2Dot14, GlyphId, slice_at, tags, tail_at, u8_at, u16_at};
 use crate::cff::charstring::{CharStringCtx, evaluate};
+use crate::cff::charset::Charset;
 use crate::cff::dict::{PrivateDict, TopDict, parse_private_dict, parse_top_dict};
 use crate::cff::index::{FdSelect, Index};
 use crate::error::FontError;
@@ -25,6 +27,7 @@ pub struct Cff<'a> {
     global_subrs: Index<'a>,
     charstrings: Index<'a>,
     local_subrs: Index<'a>,
+    charset: Charset<'a>,
     fd_array: Option<Index<'a>>,
     fd_select: Option<FdSelect<'a>>,
 }
@@ -67,8 +70,16 @@ impl<'a> Cff<'a> {
             None => None,
         };
         let fd_select = match top_dict.fd_select_offset {
-            Some(off) => Some(FdSelect::parse(data, off, charstrings.count(), tags::CFF)?),
+            Some(off) => {
+                let fd_count = fd_array.map_or(0, |a| a.count());
+                Some(FdSelect::parse(data, off, charstrings.count(), fd_count, false, tags::CFF)?)
+            }
             None => None,
+        };
+        let charset = if top_dict.is_cid {
+            Charset::IsoAdobe
+        } else {
+            Charset::parse(data, top_dict.charset_offset.unwrap_or(0), charstrings.count())?
         };
 
         Ok(Self {
@@ -77,6 +88,7 @@ impl<'a> Cff<'a> {
             global_subrs,
             charstrings,
             local_subrs,
+            charset,
             fd_array,
             fd_select,
         })
@@ -129,7 +141,35 @@ impl<'a> Cff<'a> {
             coords: &[],
             vsindex: 0,
         };
-        evaluate(program, &ctx, scratch, sink)
+        let mut ops = 0usize;
+        if let Some(seac) = evaluate(program, &ctx, 0, &mut ops, false, scratch, sink)? {
+            if seac.depth >= MAX_SUBR_DEPTH {
+                return Err(FontError::SubroutineDepthExceeded);
+            }
+            if self.is_cid() {
+                return Err(FontError::InvalidCharString);
+            }
+            let base_gid = self
+                .charset
+                .seac_to_gid(seac.bchar, self.num_glyphs())
+                .ok_or(FontError::InvalidCharString)?;
+            let accent_gid = self
+                .charset
+                .seac_to_gid(seac.achar, self.num_glyphs())
+                .ok_or(FontError::InvalidCharString)?;
+            let base_prog = self
+                .charstrings
+                .get(base_gid.0 as u32)
+                .ok_or(FontError::InvalidCharString)?;
+            let accent_prog = self
+                .charstrings
+                .get(accent_gid.0 as u32)
+                .ok_or(FontError::InvalidCharString)?;
+            let _ = evaluate(base_prog, &ctx, seac.depth + 1, &mut ops, true, scratch, sink)?;
+            let mut shifted = OffsetSink { inner: sink, dx: seac.adx, dy: seac.ady };
+            let _ = evaluate(accent_prog, &ctx, seac.depth + 1, &mut ops, true, scratch, &mut shifted)?;
+        }
+        Ok(())
     }
 
     fn resolve_subfont(
@@ -190,16 +230,27 @@ impl<'a> Cff2<'a> {
         let (fd_array, _) = Index::parse_cff2(data, fda_off, tags::CFF2)?;
 
         let fd_select = match top_dict.fd_select_offset {
-            Some(off) => Some(FdSelect::parse(data, off, charstrings.count(), tags::CFF2)?),
+            Some(off) => Some(FdSelect::parse(
+                data,
+                off,
+                charstrings.count(),
+                fd_array.count(),
+                true,
+                tags::CFF2,
+            )?),
             None => None,
         };
 
         let vstore = match top_dict.vstore_offset {
             Some(off) => {
-                // CFF2 VariationStore is prefixed by a 16-bit byte length.
+                // CFF2 VariationStore is prefixed by a 16-bit byte length; 0xFFFF indicates >= 65535 bytes.
                 let vs_len = u16_at(data, off).ok_or(err)? as usize;
-                let vs_bytes = slice_at(data, off.checked_add(2).ok_or(FontError::Overflow)?, vs_len)
-                    .ok_or(err)?;
+                let vs_start = off.checked_add(2).ok_or(FontError::Overflow)?;
+                let vs_bytes = if vs_len == 0xFFFF {
+                    tail_at(data, vs_start).ok_or(err)?
+                } else {
+                    slice_at(data, vs_start, vs_len).ok_or(err)?
+                };
                 Some(ItemVariationStore::parse_with_tag(vs_bytes, tags::CFF2)?)
             }
             None => None,
@@ -263,10 +314,47 @@ impl<'a> Cff2<'a> {
             coords,
             vsindex: priv_dict.vsindex,
         };
-        evaluate(program, &ctx, scratch, sink)
+        let mut ops = 0usize;
+        let _ = evaluate(program, &ctx, 0, &mut ops, false, scratch, sink)?;
+        Ok(())
     }
 }
 
+struct OffsetSink<'a, S: OutlineSink + ?Sized> {
+    inner: &'a mut S,
+    dx: f32,
+    dy: f32,
+}
+
+impl<S: OutlineSink + ?Sized> OutlineSink for OffsetSink<'_, S> {
+    #[inline]
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.inner.move_to(x + self.dx, y + self.dy);
+    }
+    #[inline]
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.inner.line_to(x + self.dx, y + self.dy);
+    }
+    #[inline]
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.inner.quad_to(cx + self.dx, cy + self.dy, x + self.dx, y + self.dy);
+    }
+    #[inline]
+    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.inner.curve_to(
+            c1x + self.dx,
+            c1y + self.dy,
+            c2x + self.dx,
+            c2y + self.dy,
+            x + self.dx,
+            y + self.dy,
+        );
+    }
+    #[inline]
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
 fn load_local_subrs<'a>(
     data: &'a [u8],
     size: usize,

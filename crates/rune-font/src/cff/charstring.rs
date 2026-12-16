@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, round_f32_to_i32, try_reserve};
+use crate::be::{F2Dot14, round_f32, round_f32_to_i32, try_reserve};
 use crate::cff::index::Index;
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
@@ -29,6 +29,16 @@ impl CffScratch {
             scalars: Vec::new(),
         }
     }
+}
+
+/// Deferred CFF v1 deprecated `endchar` 4-operand `seac` composite component request.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seac {
+    pub adx: f32,
+    pub ady: f32,
+    pub bchar: u8,
+    pub achar: u8,
+    pub depth: usize,
 }
 
 /// Execution context for a single CFF v1 or CFF2 CharString.
@@ -95,9 +105,15 @@ impl<'a, S: OutlineSink + ?Sized> Pen<'a, S> {
 pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
     program: &[u8],
     ctx: &CharStringCtx<'_>,
+    initial_depth: usize,
+    ops: &mut usize,
+    in_seac: bool,
     scratch: &mut CffScratch,
     sink: &mut S,
-) -> Result<(), FontError> {
+) -> Result<Option<Seac>, FontError> {
+    if initial_depth > MAX_SUBR_DEPTH {
+        return Err(FontError::SubroutineDepthExceeded);
+    }
     let max_stack = if ctx.is_cff2 { CFF2_MAX_STACK } else { CFF1_MAX_STACK };
     scratch.stack.clear();
     scratch.scalars.clear();
@@ -107,7 +123,6 @@ pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
     let mut vsindex = ctx.vsindex;
     let mut has_width = ctx.is_cff2;
     let mut num_stems = 0usize;
-    let mut ops = 0usize;
     let mut pen = Pen::new(sink);
 
     let mut frames: [(&[u8], usize); MAX_SUBR_DEPTH + 1] = [(&[], 0); MAX_SUBR_DEPTH + 1];
@@ -119,7 +134,7 @@ pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
         if pos >= code.len() {
             if depth == 0 {
                 pen.close_if_open();
-                return Ok(());
+                return Ok(None);
             }
             depth -= 1;
             continue;
@@ -136,8 +151,8 @@ pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
             continue;
         }
 
-        ops += 1;
-        if ops > MAX_CHARSTRING_OPS {
+        *ops = ops.saturating_add(1);
+        if *ops > MAX_CHARSTRING_OPS {
             return Err(FontError::CharStringLimitExceeded);
         }
 
@@ -265,7 +280,7 @@ pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
                 if !raw.is_finite() {
                     return Err(FontError::InvalidCharString);
                 }
-                if depth >= MAX_SUBR_DEPTH {
+                if initial_depth + depth >= MAX_SUBR_DEPTH {
                     return Err(FontError::SubroutineDepthExceeded);
                 }
                 let index = if b0 == 10 { ctx.local_subrs } else { ctx.global_subrs };
@@ -281,21 +296,30 @@ pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
             11 => {
                 if depth == 0 {
                     pen.close_if_open();
-                    return Ok(());
+                    return Ok(None);
                 }
                 depth -= 1;
             }
-            // endchar (CFF v1 only)
+            // endchar (CFF v1 only, including deprecated 4-operand seac composite)
             14 => {
                 if ctx.is_cff2 {
                     return Err(FontError::InvalidCharString);
                 }
-                if !has_width && (scratch.stack.len() == 1 || scratch.stack.len() == 5) {
-                    scratch.stack.remove(0);
-                }
+                let seac = if scratch.stack.len() == 4 || (!has_width && scratch.stack.len() == 5) {
+                    if in_seac {
+                        return Err(FontError::InvalidCharString);
+                    }
+                    let achar = seac_code(scratch.stack.pop().ok_or(FontError::InvalidCharString)?)?;
+                    let bchar = seac_code(scratch.stack.pop().ok_or(FontError::InvalidCharString)?)?;
+                    let ady = scratch.stack.pop().ok_or(FontError::InvalidCharString)?;
+                    let adx = scratch.stack.pop().ok_or(FontError::InvalidCharString)?;
+                    Some(Seac { adx, ady, bchar, achar, depth: initial_depth + depth })
+                } else {
+                    None
+                };
                 scratch.stack.clear();
                 pen.close_if_open();
-                return Ok(());
+                return Ok(seac);
             }
             // vsindex (CFF2 only)
             15 if ctx.is_cff2 => {
@@ -330,6 +354,14 @@ pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
             _ => return Err(FontError::UnsupportedFormat),
         }
     }
+}
+
+#[inline]
+fn seac_code(v: f32) -> Result<u8, FontError> {
+    if !v.is_finite() || v < 0.0 || v > 255.0 || round_f32(v) != v {
+        return Err(FontError::InvalidCharString);
+    }
+    Ok(v as u8)
 }
 
 fn read_number(b0: u8, code: &[u8], pos: &mut usize) -> Result<Option<f32>, FontError> {

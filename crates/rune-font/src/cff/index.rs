@@ -61,12 +61,25 @@ impl<'a> Index<'a> {
         let data_start = offsets_start
             .checked_add(offsets_len)
             .ok_or(FontError::Overflow)?;
+        let first_off = read_offset(offsets, 0, off_size).ok_or(err)?;
+        if first_off != 1 {
+            return Err(err);
+        }
         let last_off = read_offset(offsets, count as usize, off_size).ok_or(err)?;
-        if last_off == 0 {
+        if last_off < 1 {
             return Err(err);
         }
         let data_len = (last_off - 1) as usize;
         let data = slice_at(table, data_start, data_len).ok_or(err)?;
+        // Validate every intermediate offset is monotonic non-decreasing and within `data`.
+        let mut prev = first_off;
+        for i in 1..=count as usize {
+            let cur = read_offset(offsets, i, off_size).ok_or(err)?;
+            if cur < prev || cur > last_off {
+                return Err(err);
+            }
+            prev = cur;
+        }
         let next = data_start.checked_add(data_len).ok_or(FontError::Overflow)?;
         Ok((
             Self {
@@ -130,19 +143,29 @@ pub enum FdSelect<'a> {
     Format0(&'a [u8]),
     /// Format 3: sorted `(first: u16, fd: u8)` ranges plus trailing `u16` sentinel.
     Format3 { ranges: &'a [u8], count: usize, sentinel: u16 },
-    /// Format 4 (CFF2): sorted `(first: u32, fd: u16)` ranges plus trailing `u32` sentinel.
+    /// Format 4 (CFF2-only): sorted `(first: u32, fd: u16)` ranges plus trailing `u32` sentinel.
     Format4 { ranges: &'a [u8], count: usize, sentinel: u32 },
 }
 
 impl<'a> FdSelect<'a> {
-    /// Parses an `FDSelect` table at `offset` within `table`.
-    pub fn parse(table: &'a [u8], offset: usize, num_glyphs: u32, tag: Tag) -> Result<Self, FontError> {
+    /// Parses and validates an `FDSelect` table at `offset` within `table`.
+    pub fn parse(
+        table: &'a [u8],
+        offset: usize,
+        num_glyphs: u32,
+        fd_count: u32,
+        is_cff2: bool,
+        tag: Tag,
+    ) -> Result<Self, FontError> {
         let err = FontError::InvalidTable(tag);
         let data = tail_at(table, offset).ok_or(err)?;
         let format = u8_at(data, 0).ok_or(err)?;
         match format {
             0 => {
                 let fds = slice_at(data, 1, num_glyphs as usize).ok_or(err)?;
+                if fds.iter().any(|&fd| fd as u32 >= fd_count) {
+                    return Err(err);
+                }
                 Ok(Self::Format0(fds))
             }
             3 => {
@@ -150,13 +173,48 @@ impl<'a> FdSelect<'a> {
                 let ranges_len = count.checked_mul(3).ok_or(FontError::Overflow)?;
                 let ranges = slice_at(data, 3, ranges_len).ok_or(err)?;
                 let sentinel = u16_at(data, 3 + ranges_len).ok_or(err)?;
+                if count == 0 || sentinel as u32 != num_glyphs {
+                    return Err(err);
+                }
+                let mut prev = 0u16;
+                for i in 0..count {
+                    let first = u16_at(ranges, i * 3).ok_or(err)?;
+                    let fd = u8_at(ranges, i * 3 + 2).ok_or(err)?;
+                    if (i == 0 && first != 0)
+                        || (i > 0 && first <= prev)
+                        || first >= sentinel
+                        || fd as u32 >= fd_count
+                    {
+                        return Err(err);
+                    }
+                    prev = first;
+                }
                 Ok(Self::Format3 { ranges, count, sentinel })
             }
             4 => {
+                if !is_cff2 {
+                    return Err(FontError::UnsupportedFormat);
+                }
                 let count = u32_at(data, 1).ok_or(err)? as usize;
                 let ranges_len = count.checked_mul(6).ok_or(FontError::Overflow)?;
                 let ranges = slice_at(data, 5, ranges_len).ok_or(err)?;
                 let sentinel = u32_at(data, 5 + ranges_len).ok_or(err)?;
+                if count == 0 || sentinel != num_glyphs {
+                    return Err(err);
+                }
+                let mut prev = 0u32;
+                for i in 0..count {
+                    let first = u32_at(ranges, i * 6).ok_or(err)?;
+                    let fd = u16_at(ranges, i * 6 + 4).ok_or(err)?;
+                    if (i == 0 && first != 0)
+                        || (i > 0 && first <= prev)
+                        || first >= sentinel
+                        || fd as u32 >= fd_count
+                    {
+                        return Err(err);
+                    }
+                    prev = first;
+                }
                 Ok(Self::Format4 { ranges, count, sentinel })
             }
             _ => Err(FontError::UnsupportedFormat),

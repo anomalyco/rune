@@ -9,6 +9,7 @@ const MAX_DICT_STACK: usize = 513;
 /// Parsed fields of a CFF/CFF2 Top DICT or FDArray Font DICT.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TopDict {
+    pub charset_offset: Option<usize>,
     pub charstrings_offset: Option<usize>,
     pub private: Option<(usize, usize)>,
     pub fd_array_offset: Option<usize>,
@@ -83,6 +84,7 @@ pub(crate) fn parse_top_dict(data: &[u8], is_cff2: bool) -> Result<TopDict, Font
                 b0 as u16
             };
             match op {
+                15 if !is_cff2 && sp >= 1 => out.charset_offset = stack[0].as_usize(),
                 17 if sp >= 1 => out.charstrings_offset = stack[0].as_usize(),
                 18 if sp >= 2 => {
                     if let (Some(sz), Some(off)) = (stack[0].as_usize(), stack[1].as_usize()) {

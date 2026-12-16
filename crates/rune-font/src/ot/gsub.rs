@@ -49,6 +49,7 @@ impl<'a> Gsub<'a> {
         &self,
         lookup_idx: u16,
         alt_value: u32,
+        only_rtlm: bool,
         gdef: Option<&Gdef<'_>>,
         glyphs: &mut Vec<GlyphInfo>,
         next_lig_id: &mut u16,
@@ -68,7 +69,7 @@ impl<'a> Gsub<'a> {
             let mut pos = glyphs.len();
             while pos > 0 {
                 pos -= 1;
-                if header.should_skip(gdef, glyphs[pos].gid) {
+                if (only_rtlm && !glyphs[pos].allow_rtlm) || header.should_skip(gdef, glyphs[pos].gid) {
                     continue;
                 }
                 let _ = self.apply_at(
@@ -89,7 +90,7 @@ impl<'a> Gsub<'a> {
 
         let mut pos = 0usize;
         while pos < glyphs.len() {
-            if header.should_skip(gdef, glyphs[pos].gid) {
+            if (only_rtlm && !glyphs[pos].allow_rtlm) || header.should_skip(gdef, glyphs[pos].gid) {
                 pos += 1;
                 continue;
             }
@@ -217,6 +218,9 @@ impl<'a> Gsub<'a> {
             let Some(inner) = self.layout.lookup(lookup_idx) else {
                 continue;
             };
+            if target >= glyphs.len() || inner.should_skip(gdef, glyphs[target].gid) {
+                continue;
+            }
             let before = glyphs.len() as isize;
             let _ = self.apply_at(
                 &inner,
@@ -235,11 +239,8 @@ impl<'a> Gsub<'a> {
                 .clamp(pos as isize, glyphs.len() as isize) as usize;
         }
         let total_delta = glyphs.len() as isize - orig_len;
-        let next_pos = if span_end > pos {
-            span_end
-        } else {
-            (pos + 1).min(glyphs.len())
-        };
+        // When the entire matched span was deleted (span_end == pos), stay at `pos` for the shifted glyph.
+        let next_pos = span_end.min(glyphs.len());
         Ok(SubStep { next_pos, _delta: total_delta })
     }
 }
@@ -417,21 +418,57 @@ fn apply_ligature(
         for g in &glyphs[pos..=span_last] {
             min_cluster = min_cluster.min(g.cluster);
         }
-        // Tag intervening skipped glyphs (marks) with the component they followed (1-based).
+        // Track cumulative leaf-component offsets and any consumed existing ligatures.
+        let mut comp_ends = [0usize; 64];
+        let mut consumed = [(0u16, 0usize); 64];
+        let mut num_consumed = 0usize;
+        let mut total_comps = 0usize;
+        for c in 0..comp_count {
+            let g = glyphs[matched_indices[c]];
+            let is_lig = g.lig_id != 0 && g.lig_comp == 0;
+            if is_lig {
+                consumed[num_consumed] = (g.lig_id, total_comps);
+                num_consumed += 1;
+            }
+            let count = if is_lig { g.lig_num_comps.max(1) as usize } else { 1 };
+            total_comps = total_comps.saturating_add(count);
+            comp_ends[c] = total_comps;
+        }
+        let consumed_slice = &consumed[..num_consumed];
+        // Tag intervening skipped glyphs (marks) and remap marks belonging to consumed ligatures.
         for c in 0..comp_count - 1 {
-            let comp_tag = (c + 1).min(u8::MAX as usize) as u8;
+            let comp_tag = comp_ends[c].min(u8::MAX as usize) as u8;
             for g in &mut glyphs[matched_indices[c] + 1..matched_indices[c + 1]] {
-                if g.lig_id == 0 {
+                if let Some(&(_, offset)) = consumed_slice.iter().find(|&&(id, _)| id == g.lig_id) {
+                    g.lig_id = lig_id;
+                    if g.lig_comp > 0 {
+                        g.lig_comp = offset.saturating_add(g.lig_comp as usize).min(u8::MAX as usize) as u8;
+                    }
+                } else if g.lig_id == 0 {
                     g.lig_id = lig_id;
                     g.lig_comp = comp_tag;
                 }
                 g.cluster = min_cluster;
             }
         }
+        // Remap trailing marks immediately following `span_last` that belonged to a consumed ligature.
+        if !consumed_slice.is_empty() {
+            for g in &mut glyphs[span_last + 1..] {
+                if let Some(&(_, offset)) = consumed_slice.iter().find(|&&(id, _)| id == g.lig_id) {
+                    g.lig_id = lig_id;
+                    if g.lig_comp > 0 {
+                        g.lig_comp = offset.saturating_add(g.lig_comp as usize).min(u8::MAX as usize) as u8;
+                    }
+                } else if gdef.is_none_or(|gd| !gd.is_mark(g.gid)) {
+                    break;
+                }
+            }
+        }
         glyphs[pos].gid = GlyphId(lig_gid);
         glyphs[pos].cluster = min_cluster;
         glyphs[pos].lig_id = lig_id;
         glyphs[pos].lig_comp = 0;
+        glyphs[pos].lig_num_comps = total_comps.min(u8::MAX as usize) as u8;
 
         for &idx in matched_indices[1..comp_count].iter().rev() {
             glyphs.remove(idx);

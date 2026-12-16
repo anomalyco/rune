@@ -7,6 +7,7 @@ use crate::hvar::{DeltaSetIndexMap, ItemVariationStore};
 
 const F2DOT14_SCALE: f32 = 1.0 / 16_384.0;
 const FIXED_SCALE: f32 = 1.0 / 65_536.0;
+const NO_VARIATION_INDEX: u32 = 0xFFFF_FFFF;
 
 /// Gradient extend mode in `COLR` v1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -334,7 +335,7 @@ pub(super) fn var_delta(
     idx: u32,
     coords: &[F2Dot14],
 ) -> f32 {
-    if coords.is_empty() {
+    if base == NO_VARIATION_INDEX || coords.is_empty() {
         return 0.0;
     }
     let Some(store) = ivs else {

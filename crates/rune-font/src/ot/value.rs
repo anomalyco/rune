@@ -160,11 +160,49 @@ pub(crate) fn read_mark_record(
     Some((class, anchor))
 }
 
+/// Reverses an existing cursive attachment chain starting at `i` so it hangs off `new_parent`.
+pub(crate) fn reverse_cursive_minor_offset(
+    glyphs: &mut [GlyphInfo],
+    i: usize,
+    new_parent: usize,
+    depth: usize,
+) {
+    if depth >= MAX_NESTING_DEPTH || glyphs[i].attach_type != ATTACH_CURSIVE {
+        return;
+    }
+    let chain = glyphs[i].attach_chain;
+    if chain == 0 {
+        return;
+    }
+    glyphs[i].attach_chain = 0;
+    let Ok(delta) = isize::try_from(chain) else {
+        return;
+    };
+    let Some(j) = i.checked_add_signed(delta) else {
+        return;
+    };
+    if j >= glyphs.len() || j == new_parent {
+        return;
+    }
+    reverse_cursive_minor_offset(glyphs, j, new_parent, depth + 1);
+    glyphs[j].y_offset = -glyphs[i].y_offset;
+    glyphs[j].attach_chain = -chain;
+    glyphs[j].attach_type = ATTACH_CURSIVE;
+}
+
 /// Resolves deferred cursive and mark attachment chains in visual glyph order (cycle-safe, zero-alloc).
-pub(crate) fn resolve_attachments(glyphs: &mut [GlyphInfo]) {
-    for i in 0..glyphs.len() {
-        if glyphs[i].attach_type != ATTACH_NONE {
-            resolve_one(glyphs, i, 0);
+pub(crate) fn resolve_attachments(glyphs: &mut [GlyphInfo], is_rtl: bool) {
+    if is_rtl {
+        for i in (0..glyphs.len()).rev() {
+            if glyphs[i].attach_type != ATTACH_NONE {
+                resolve_one(glyphs, i, 0);
+            }
+        }
+    } else {
+        for i in 0..glyphs.len() {
+            if glyphs[i].attach_type != ATTACH_NONE {
+                resolve_one(glyphs, i, 0);
+            }
         }
     }
 }

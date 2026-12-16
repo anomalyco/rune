@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use crate::be::{F2Dot14, GlyphId, Tag, tags, try_reserve};
 use crate::cmap::VariationGlyph;
 use crate::error::FontError;
+use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
 use crate::latin::ShapedGlyph;
 use crate::ot::value::resolve_attachments;
 use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR};
@@ -68,6 +69,7 @@ impl FeatureSetting {
 pub struct ShapeBuffer {
     glyphs: Vec<GlyphInfo>,
     output: Vec<ShapedGlyph>,
+    glyf_scratch: GlyphScratch,
     next_lig_id: u16,
 }
 
@@ -78,6 +80,7 @@ impl ShapeBuffer {
         Self {
             glyphs: Vec::new(),
             output: Vec::new(),
+            glyf_scratch: GlyphScratch::new(),
             next_lig_id: 1,
         }
     }
@@ -213,29 +216,33 @@ impl ShapePlan {
 
         let mut iter = text.char_indices().peekable();
         while let Some((byte_idx, ch)) = iter.next() {
-            let mapped_ch = if is_rtl {
-                rune_unicode::bidi_mirroring_glyph(ch)
+            if is_variation_selector(ch) {
+                continue;
+            }
+            // Match HarfBuzz `rotate_chars`: skip `rtlm` on glyphs already mirrored via cmap.
+            let (mapped_ch, allow_rtlm) = if is_rtl {
+                match rune_unicode::bidi_mirroring_glyph(ch)
                     .mirroring_glyph
                     .filter(|&m| cmap.map(m).is_some())
-                    .unwrap_or(ch)
+                {
+                    Some(m) => (m, false),
+                    None => (ch, true),
+                }
             } else {
-                ch
+                (ch, false)
             };
             let mut gid = cmap.map(mapped_ch).unwrap_or(GlyphId::NOTDEF);
-            if let Some(&(_, next_ch)) = iter.peek() {
-                if is_variation_selector(next_ch) {
-                    if let Some(var) = cmap.map_variant(mapped_ch, next_ch) {
-                        if let VariationGlyph::Found(vg) = var {
-                            gid = vg;
-                        }
-                        let _ = iter.next();
-                    }
+            if let Some(&(_, next_ch)) = iter.peek() && is_variation_selector(next_ch) {
+                if let Some(VariationGlyph::Found(vg)) = cmap.map_variant(mapped_ch, next_ch) {
+                    gid = vg;
                 }
+                let _ = iter.next();
             }
             try_reserve(&mut buf.glyphs, 1)?;
             buf.glyphs.push(GlyphInfo {
                 gid,
                 cluster: byte_idx as u32,
+                allow_rtlm,
                 ..GlyphInfo::default()
             });
         }
@@ -252,6 +259,7 @@ impl ShapePlan {
                     gsub.apply_lookup(
                         entry.index,
                         entry.value,
+                        entry.only_rtlm,
                         gdef.as_ref(),
                         &mut buf.glyphs,
                         &mut buf.next_lig_id,
@@ -267,6 +275,14 @@ impl ShapePlan {
             let delta = hvar.map_or(0.0, |h| h.advance_delta(g.gid, coords));
             g.x_advance = base + delta;
         }
+        if varied
+            && hvar.is_none()
+            && font.table_record(tags::GVAR).is_some()
+            && font.table_record(tags::GLYF).is_some()
+            && font.table_record(tags::LOCA).is_some()
+        {
+            apply_gvar_glyph_advances(font, &mut buf.glyphs, coords, &mut buf.glyf_scratch)?;
+        }
 
         let mut gpos_budget = buf.glyphs.len().saturating_mul(64).saturating_add(65_536);
         if !self.gpos_lookups.is_empty() {
@@ -274,6 +290,7 @@ impl ShapePlan {
                 for &entry in &self.gpos_lookups {
                     gpos.apply_lookup(
                         entry.index,
+                        self.direction,
                         gdef.as_ref(),
                         ivs,
                         coords,
@@ -300,7 +317,7 @@ impl ShapePlan {
             }
         }
 
-        resolve_attachments(&mut buf.glyphs);
+        resolve_attachments(&mut buf.glyphs, is_rtl);
 
         try_reserve(&mut buf.output, buf.glyphs.len())?;
         for g in &buf.glyphs {
@@ -320,5 +337,8 @@ impl ShapePlan {
 #[inline]
 const fn is_variation_selector(ch: char) -> bool {
     let cp = ch as u32;
-    (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF)
+    (cp >= 0xFE00 && cp <= 0xFE0F)
+        || (cp >= 0xE0100 && cp <= 0xE01EF)
+        || (cp >= 0x180B && cp <= 0x180D)
+        || cp == 0x180F
 }
