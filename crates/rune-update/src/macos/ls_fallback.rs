@@ -17,12 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::Bool;
-use objc2::{class, msg_send};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-use objc2_foundation::{NSArray, NSError, NSString, NSURL};
 use rune_core::time::now;
+use rune_objc::app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use rune_objc::foundation::{NSArray, NSError, NSURL};
+use rune_objc::{AnyObject, NSString, RcBlock, Retained, autoreleasepool, msg_send};
 
 use crate::tx::macos as tx_mac;
 
@@ -51,7 +49,7 @@ unsafe extern "C" {
 
 /// Whether the running app currently holds OS focus (thread-safe via `NSRunningApplication`).
 pub fn current_app_is_active() -> bool {
-    autoreleasepool(|_| NSRunningApplication::currentApplication().isActive())
+    autoreleasepool(|| NSRunningApplication::current_application().is_active())
 }
 
 /// Waits briefly for Launch Services to retire `prev_pid`'s ASN before AppKit registers the
@@ -62,16 +60,8 @@ pub fn drain_prev_pid_asn(prev_pid: u32) {
     }
     let start = now();
     loop {
-        let still_registered = autoreleasepool(|_| {
-            // SAFETY: `runningApplicationWithProcessIdentifier:` returns nil or a live
-            // `NSRunningApplication` for `prev_pid`.
-            let app: Option<Retained<NSRunningApplication>> = unsafe {
-                msg_send![
-                    class!(NSRunningApplication),
-                    runningApplicationWithProcessIdentifier: prev_pid as i32
-                ]
-            };
-            app.is_some()
+        let still_registered = autoreleasepool(|| {
+            NSRunningApplication::with_process_identifier(prev_pid as i32).is_some()
         });
         if !still_registered {
             return;
@@ -110,48 +100,46 @@ pub fn drain_launch_services(
     let mut signalled = false;
 
     loop {
-        let (wait_still_registered, siblings) = autoreleasepool(|_| {
-            let wait_app: Option<Retained<NSRunningApplication>> = if wait_pid != 0 {
-                // SAFETY: `runningApplicationWithProcessIdentifier:` returns nil or a live
-                // `NSRunningApplication` for `wait_pid`.
-                unsafe {
-                    msg_send![
-                        class!(NSRunningApplication),
-                        runningApplicationWithProcessIdentifier: wait_pid as i32
-                    ]
-                }
+        let (wait_still_registered, siblings) = autoreleasepool(|| {
+            let wait_app = if wait_pid != 0 {
+                NSRunningApplication::with_process_identifier(wait_pid as i32)
             } else {
                 None
             };
-            let workspace = NSWorkspace::sharedWorkspace();
-            // SAFETY: `runningApplications` returns a live `NSArray<NSRunningApplication>`.
-            let apps: Retained<NSArray<NSRunningApplication>> =
-                unsafe { msg_send![&*workspace, runningApplications] };
+            let workspace = NSWorkspace::shared_workspace();
+            // SAFETY: `runningApplications` returns an autoreleased `NSArray<NSRunningApplication>`.
+            let apps_raw: *mut NSArray = unsafe { msg_send![&workspace, runningApplications] };
+            // SAFETY: `apps_raw` is null or a live `NSArray` returned by `NSWorkspace`.
+            let apps = unsafe { Retained::retain_raw(apps_raw) };
             let mut matching_pids = Vec::new();
-            for app in apps.iter() {
-                // SAFETY: standard `NSRunningApplication` accessors.
-                let spid: i32 = unsafe { msg_send![&*app, processIdentifier] };
-                if spid <= 0 || spid == self_pid || spid == wait_pid as i32 {
-                    continue;
-                }
-                // SAFETY: `bundleURL` returns nil or a live `NSURL`.
-                let url: Option<Retained<NSURL>> = unsafe { msg_send![&*app, bundleURL] };
-                let Some(url) = url else { continue };
-                // SAFETY: `path` returns nil or a live `NSString`.
-                let path: Option<Retained<NSString>> = unsafe { msg_send![&*url, path] };
-                let Some(path) = path else { continue };
-                if normalize_bundle_path(Path::new(&path.to_string())) == target
-                    && is_swept_gui_pid(
-                        spid,
-                        &dest_exe,
-                        None,
-                        &dest_macos,
-                        None,
-                        gui_exe_names,
-                        excluded_sibling_binaries,
-                    )
-                {
-                    matching_pids.push(spid);
+            if let Some(apps) = apps {
+                for idx in 0..apps.count() {
+                    let Some(raw_app) = apps.object_at_index(idx) else {
+                        continue;
+                    };
+                    // SAFETY: `NSWorkspace.runningApplications` contains only `NSRunningApplication` items.
+                    let app: Retained<NSRunningApplication> = unsafe { raw_app.cast() };
+                    let spid = app.process_identifier();
+                    if spid <= 0 || spid == self_pid || spid == wait_pid as i32 {
+                        continue;
+                    }
+                    let Some(url) = app.bundle_url() else {
+                        continue;
+                    };
+                    let Some(path) = url.path() else { continue };
+                    if normalize_bundle_path(Path::new(&path.to_string_utf8())) == target
+                        && is_swept_gui_pid(
+                            spid,
+                            &dest_exe,
+                            None,
+                            &dest_macos,
+                            None,
+                            gui_exe_names,
+                            excluded_sibling_binaries,
+                        )
+                    {
+                        matching_pids.push(spid);
+                    }
                 }
             }
             (wait_app.is_some(), matching_pids)
@@ -400,91 +388,76 @@ fn open_bundle_once(
     let reply = Arc::new(Mutex::new(Some(tx)));
     let wake_rl = Arc::new(WakeRunLoop::current());
 
-    autoreleasepool(|_| {
-        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path_str), true);
-        let workspace = NSWorkspace::sharedWorkspace();
+    autoreleasepool(|| {
+        let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true);
+        let workspace = NSWorkspace::shared_workspace();
         let config = NSWorkspaceOpenConfiguration::configuration();
-        // SAFETY: standard macOS 10.15+ `NSWorkspaceOpenConfiguration` property setters.
-        unsafe {
-            let _: () =
-                msg_send![&*config, setCreatesNewApplicationInstance: Bool::new(create_new)];
-            let _: () = msg_send![&*config, setActivates: Bool::new(activate)];
-        }
+        config.set_creates_new_application_instance(create_new);
+        config.set_activates(activate);
         if !args.is_empty() {
-            let ns_args: Vec<Retained<NSString>> = args
+            let ns_args: Vec<NSString> = args
                 .iter()
                 .map(|a| NSString::from_str(&a.to_string_lossy()))
                 .collect();
-            let array = NSArray::from_retained_slice(&ns_args);
+            let ptrs: Vec<*const AnyObject> = ns_args.iter().map(NSString::as_objc_ptr).collect();
+            // SAFETY: `ns_args` owns every `NSString` across this call, so each pointer is valid and non-null.
+            let array = unsafe { NSArray::from_ptrs(&ptrs) };
             // SAFETY: `setArguments:` copies the `NSArray<NSString *>`.
             unsafe {
-                let _: () = msg_send![&*config, setArguments: &*array];
+                let _: () = msg_send![&config, setArguments: array.as_ptr()];
             }
         }
         let done_reply = reply.clone();
         let done_rl = wake_rl.clone();
-        let done =
-            block2::RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
-                let outcome = autoreleasepool(|_| {
-                    // SAFETY: AppKit passes null or a live `NSError` pointer for this callback.
-                    if let Some(err) = unsafe { error.as_ref() } {
-                        Err(OpenError::Failed(err.localizedDescription().to_string()))
-                    // SAFETY: AppKit passes null or a live `NSRunningApplication` pointer for this callback.
-                    } else if let Some(running) = unsafe { app.as_ref() } {
-                        // SAFETY: `processIdentifier` is a plain `pid_t` getter on a live object.
-                        let pid: i32 = unsafe { msg_send![running, processIdentifier] };
-                        if pid <= 0 {
-                            Err(OpenError::Failed(
-                                "Launch Services returned an application with no valid PID"
-                                    .to_owned(),
-                            ))
-                        } else if pid == self_pid || (wait_pid != 0 && pid == wait_pid as i32) {
-                            Err(OpenError::Failed(format!(
-                                "Launch Services returned stale/self PID {pid}"
-                            )))
-                        } else {
-                            // SAFETY: `bundleURL` returns nil or a live `NSURL`.
-                            let url: Option<Retained<NSURL>> =
-                                unsafe { msg_send![running, bundleURL] };
-                            let actual_path = url.and_then(|u| {
-                                // SAFETY: `path` returns nil or a live `NSString`.
-                                let path: Option<Retained<NSString>> =
-                                    unsafe { msg_send![&*u, path] };
-                                path.map(|p| normalize_bundle_path(Path::new(&p.to_string())))
-                            });
-                            match actual_path {
-                                Some(actual_path) if actual_path == expected_target => Ok(pid),
-                                Some(actual_path) => {
-                                    Err(OpenError::WrongBundle { pid, actual_path })
-                                }
-                                None => Err(OpenError::Failed(format!(
-                                    "Launch Services returned pid {pid} with no bundle URL"
-                                ))),
-                            }
-                        }
-                    } else {
+        let done = RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
+            let outcome = autoreleasepool(|| {
+                // SAFETY: AppKit passes null or a live `NSError` pointer for this callback.
+                if let Some(err) = unsafe { error.as_ref() } {
+                    Err(OpenError::Failed(
+                        err.localized_description().to_string_utf8(),
+                    ))
+                // SAFETY: AppKit passes null or a live `NSRunningApplication` pointer for this callback.
+                } else if let Some(running) = unsafe { app.as_ref() } {
+                    let pid = running.process_identifier();
+                    if pid <= 0 {
                         Err(OpenError::Failed(
-                            "Launch Services returned neither an application nor an error"
-                                .to_owned(),
+                            "Launch Services returned an application with no valid PID".to_owned(),
                         ))
+                    } else if pid == self_pid || (wait_pid != 0 && pid == wait_pid as i32) {
+                        Err(OpenError::Failed(format!(
+                            "Launch Services returned stale/self PID {pid}"
+                        )))
+                    } else {
+                        let actual_path = running.bundle_url().and_then(|u| {
+                            u.path()
+                                .map(|p| normalize_bundle_path(Path::new(&p.to_string_utf8())))
+                        });
+                        match actual_path {
+                            Some(actual_path) if actual_path == expected_target => Ok(pid),
+                            Some(actual_path) => Err(OpenError::WrongBundle { pid, actual_path }),
+                            None => Err(OpenError::Failed(format!(
+                                "Launch Services returned pid {pid} with no bundle URL"
+                            ))),
+                        }
                     }
-                });
-                if let Ok(mut slot) = done_reply.lock()
-                    && let Some(sender) = slot.take()
-                {
-                    sender.send(outcome).ok();
+                } else {
+                    Err(OpenError::Failed(
+                        "Launch Services returned neither an application nor an error".to_owned(),
+                    ))
                 }
-                done_rl.wake();
             });
+            if let Ok(mut slot) = done_reply.lock()
+                && let Some(sender) = slot.take()
+            {
+                sender.send(outcome).ok();
+            }
+            done_rl.wake();
+        });
         // SAFETY: `openApplicationAtURL:configuration:completionHandler:` copies `done` and invokes
-        // it once Launch Services completes or fails the launch.
+        // it once Launch Services completes or fails the launch; `done` captures only `'static`,
+        // thread-safe state.
         unsafe {
-            let _: () = msg_send![
-                &*workspace,
-                openApplicationAtURL: &*url,
-                configuration: &*config,
-                completionHandler: &*done
-            ];
+            workspace.open_application_at_url(&url, &config, Some(&*done));
         }
     });
 

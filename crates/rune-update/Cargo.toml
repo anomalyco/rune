@@ -23,11 +23,7 @@ manifest-sign = ["ed25519-sign", "dep:rune-rand", "dep:zeroize"]
 local-tx = [
     "runtime",
     "dep:libc",
-    "dep:block2",
-    "dep:objc2",
-    "dep:objc2-app-kit",
-    "dep:objc2-core-foundation",
-    "dep:objc2-foundation",
+    "dep:rune-objc",
     "dep:rune-win32",
 ]
 packaging = ["local-tx", "tar-zst", "diff", "manifest-sign"]
@@ -73,12 +69,8 @@ zeroize = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
-objc2 = { workspace = true, optional = true }
-objc2-app-kit = { workspace = true, features = ["std", "block2", "NSRunningApplication", "NSWorkspace"], optional = true }
-objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFString", "CFURL"], optional = true }
-objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSEnumerator", "NSError", "NSObject", "NSString", "NSURL"], optional = true }
+rune-objc = { workspace = true, features = ["app-kit", "foundation"], optional = true }
 security-framework = { version = "3.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]

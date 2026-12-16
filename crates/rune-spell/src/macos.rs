@@ -6,20 +6,51 @@
 //! on the main thread so AppKit's `AppleSpell.service` XPC round-trip never blocks the UI thread
 //! during typing while preserving AppKit's main-thread initialization contract and automatic
 //! language identification.
+
+#![allow(unsafe_code)]
+
 use std::cell::RefCell;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use block2::RcBlock;
-use objc2::runtime::AnyObject;
-use objc2_app_kit::NSSpellChecker;
-use objc2_foundation::{
-    NSArray, NSDictionary, NSInteger, NSNumber, NSOrthography, NSRange, NSString,
-    NSTextCheckingResult, NSTextCheckingType, NSUserDefaults,
-};
 use rune_core::fx::FxHashSet as HashSet;
+use rune_objc::app_kit::NSSpellChecker;
+use rune_objc::foundation::{
+    NSArray, NSDictionary, NSNumber, NSOrthography, NSTextCheckingResult, NSTextCheckingType,
+    NSThread, NSUserDefaults,
+};
+use rune_objc::{
+    AnyObject, BOOL, Class, NSInteger, NSRange, NSString, RcBlock, Retained, class, from_objc_bool,
+    msg_send,
+};
+
+#[inline]
+fn is_kind_of(obj: &AnyObject, cls: &Class) -> bool {
+    // SAFETY: Every element read from Foundation/AppKit collections conforms to `NSObject`'s
+    // `isKindOfClass:`, and `cls` is a valid registered `Class`.
+    let ok: BOOL = unsafe { msg_send![obj, isKindOfClass: ptr::from_ref(cls)] };
+    from_objc_bool(ok)
+}
+
+#[inline]
+fn as_string(obj: &AnyObject) -> Option<String> {
+    is_kind_of(obj, class!(NSString)).then(|| {
+        // SAFETY: Verified above via `isKindOfClass:` that `obj` is an `NSString`.
+        unsafe { NSString::read_ptr(ptr::from_ref(obj)) }
+    })
+}
+
+#[inline]
+fn shared_spell_checker() -> Option<Retained<NSSpellChecker>> {
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    // SAFETY: `NSThread::is_main_thread()` returned `true` above, enforcing
+    // `NSSpellChecker::shared_spell_checker()`'s macOS main-thread contract.
+    Some(unsafe { NSSpellChecker::shared_spell_checker() })
+}
 
 /// AppKit's `NSSpellChecker` must be initialized on the main thread; async XPC checking is
 /// handled natively via `requestCheckingOfString:...`, not a Rust background thread.
@@ -79,7 +110,11 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
     n
 }
 
-fn preserved_prefix_ranges(last_text: &str, last_ranges: &[(usize, usize)], text: &str) -> Vec<(usize, usize)> {
+fn preserved_prefix_ranges(
+    last_text: &str,
+    last_ranges: &[(usize, usize)],
+    text: &str,
+) -> Vec<(usize, usize)> {
     if last_ranges.is_empty() || last_text.is_empty() {
         return Vec::new();
     }
@@ -128,13 +163,15 @@ pub(super) fn drain_async(generation: u64, checked: &mut super::CheckedCache) {
 /// Schedules a non-blocking AppKit XPC spell check for `text` and immediately returns any
 /// unchanged prefix misspellings so existing squiggles before the caret do not flicker while
 /// typing. The UI thread never waits on `AppleSpell.service`.
-#[allow(unsafe_code)]
 pub(super) fn request_misspelled(
     key: u64,
     generation: u64,
     text: &str,
     wake: &Arc<rune_core::live::Wake>,
 ) -> Rc<[(usize, usize)]> {
+    let Some(checker) = shared_spell_checker() else {
+        return Rc::from([]);
+    };
     let (should_dispatch, fallback, prev_had_marks) = ASYNC_STATE.with_borrow_mut(|st| {
         if st.generation != generation {
             st.generation = generation;
@@ -165,18 +202,25 @@ pub(super) fn request_misspelled(
 
     let string = NSString::from_str(text);
     let range = NSRange::new(0, string.length());
-    let checker = NSSpellChecker::sharedSpellChecker();
 
     let completion = RcBlock::new(
         move |_seq: NSInteger,
-              results: NonNull<NSArray<NSTextCheckingResult>>,
+              results: NonNull<NSArray>,
               _orthography: NonNull<NSOrthography>,
               _word_count: NSInteger| {
-            // SAFETY: AppKit passes a valid NSArray<NSTextCheckingResult> for the callback duration.
+            // SAFETY: AppKit passes a valid `NSArray<NSTextCheckingResult>` for the callback duration.
             let arr = unsafe { results.as_ref() };
             let mut found = Vec::new();
-            for item in arr.iter() {
-                if item.resultType().contains(NSTextCheckingType::Spelling) {
+            for idx in 0..arr.count() {
+                let Some(raw_item) = arr.object_at_index(idx) else {
+                    continue;
+                };
+                if !is_kind_of(&raw_item, class!(NSTextCheckingResult)) {
+                    continue;
+                }
+                // SAFETY: Verified above via `isKindOfClass:` that `raw_item` is an `NSTextCheckingResult`.
+                let item: Retained<NSTextCheckingResult> = unsafe { raw_item.cast() };
+                if item.result_type().contains(NSTextCheckingType::Spelling) {
                     let r = item.range();
                     if r.location == NOT_FOUND || r.length == 0 {
                         continue;
@@ -209,12 +253,13 @@ pub(super) fn request_misspelled(
         },
     );
 
-    // SAFETY: `options` is `None`; `completion` is a valid RcBlock copied by AppKit.
+    // SAFETY: `range` lies within `0..=string.length()`, `options` is `None`, and `completion` is
+    // a `'static` `RcBlock` capturing only thread-safe owned state, copied by AppKit.
     unsafe {
-        checker.requestCheckingOfString_range_types_options_inSpellDocumentWithTag_completionHandler(
+        let _ = checker.request_checking_of_string(
             &string,
             range,
-            NSTextCheckingType::Spelling.0,
+            NSTextCheckingType::Spelling.bits(),
             None,
             0,
             Some(&*completion),
@@ -227,15 +272,17 @@ pub(super) fn request_misspelled(
 /// Synchronous check used only when no wake handle is available (e.g. context menu `misspelled_at`
 /// or headless snapshots/tests without a live event loop).
 pub(super) fn misspelled(text: &str) -> Vec<(usize, usize)> {
+    let Some(checker) = shared_spell_checker() else {
+        return Vec::new();
+    };
     let is_ascii = text.is_ascii();
     let bytes = (!is_ascii).then(|| utf16_to_byte_map(text));
     let utf16_len = bytes.as_ref().map_or(text.len(), |b| b.len() - 1);
     let string = NSString::from_str(text);
     let mut found = Vec::new();
     let mut from = 0usize;
-    let checker = NSSpellChecker::sharedSpellChecker();
     while from < utf16_len {
-        let range = checker.checkSpellingOfString_startingAt(&string, from as isize);
+        let range = checker.check_spelling_of_string(&string, from as isize);
         if range.location == NOT_FOUND || range.length == 0 || range.location < from {
             break;
         }
@@ -255,38 +302,53 @@ pub(super) fn misspelled(text: &str) -> Vec<(usize, usize)> {
 }
 
 pub(super) fn suggest(word: &str) -> Vec<String> {
-    let string = NSString::from_str(word);
-    let range = NSRange::new(0, string.length());
-    let checker = NSSpellChecker::sharedSpellChecker();
-    let Some(guesses) =
-        checker.guessesForWordRange_inString_language_inSpellDocumentWithTag(range, &string, None, 0)
-    else {
+    let Some(checker) = shared_spell_checker() else {
         return Vec::new();
     };
-    guesses.iter().map(|g| g.to_string()).collect()
+    let string = NSString::from_str(word);
+    let range = NSRange::new(0, string.length());
+    let Some(guesses) = checker.guesses_for_word_range(range, &string, None, 0) else {
+        return Vec::new();
+    };
+    (0..guesses.count())
+        .filter_map(|idx| guesses.object_at_index(idx).as_deref().and_then(as_string))
+        .collect()
 }
 
 /// None to choose: AppKit finds each text's language itself, as Desktop leaves it on macOS.
-pub(super) fn available() -> Vec<String> { Vec::new() }
+pub(super) fn available() -> Vec<String> {
+    Vec::new()
+}
 
-pub(super) fn preferred() -> Vec<String> { Vec::new() }
+pub(super) fn preferred() -> Vec<String> {
+    Vec::new()
+}
 
-pub(super) fn english_name(tag: &str) -> String { tag.to_owned() }
+pub(super) fn english_name(tag: &str) -> String {
+    tag.to_owned()
+}
 
 /// Unused: macOS has no dictionaries to choose, so no list names them.
-pub(super) fn name_in(_: &str, _: &str) -> Option<String> { None }
+pub(super) fn name_in(_: &str, _: &str) -> Option<String> {
+    None
+}
 
-pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
+pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool {
+    false
+}
 
 pub(super) fn learn(word: &str) {
-    NSSpellChecker::sharedSpellChecker().learnWord(&NSString::from_str(word));
+    let Some(checker) = shared_spell_checker() else {
+        return;
+    };
+    checker.learn_word(&NSString::from_str(word));
 }
 
 pub(super) fn system_substitution_prefs() -> crate::SystemSubstitutionPrefs {
     crate::SystemSubstitutionPrefs {
-        smart_quotes: NSSpellChecker::isAutomaticQuoteSubstitutionEnabled(),
-        smart_dashes: NSSpellChecker::isAutomaticDashSubstitutionEnabled(),
-        text_replacement: NSSpellChecker::isAutomaticTextReplacementEnabled(),
+        smart_quotes: NSSpellChecker::is_automatic_quote_substitution_enabled(),
+        smart_dashes: NSSpellChecker::is_automatic_dash_substitution_enabled(),
+        text_replacement: NSSpellChecker::is_automatic_text_replacement_enabled(),
     }
 }
 
@@ -294,26 +356,28 @@ pub(super) fn system_substitution_prefs() -> crate::SystemSubstitutionPrefs {
 /// `NSUserDictionaryReplacementItems` merged with `NSSpellChecker.userReplacementsDictionary`.
 pub(super) fn user_replacements() -> Vec<(String, String)> {
     let mut defaults_items = Vec::new();
-    let defaults = NSUserDefaults::standardUserDefaults();
+    let defaults = NSUserDefaults::standard_user_defaults();
     let items_key = NSString::from_str("NSUserDictionaryReplacementItems");
-    if let Some(arr) = defaults.arrayForKey(&items_key) {
+    if let Some(arr) = defaults.array_for_key(&items_key) {
         let replace_key = NSString::from_str("replace");
         let with_key = NSString::from_str("with");
         let on_key = NSString::from_str("on");
-        let replace_obj: &AnyObject = &replace_key;
-        let with_obj: &AnyObject = &with_key;
-        let on_obj: &AnyObject = &on_key;
         for idx in 0..arr.count() {
-            let entry = arr.objectAtIndex(idx);
-            let Some(dict) = entry.downcast_ref::<NSDictionary>() else {
+            let Some(entry) = arr.object_at_index(idx) else {
                 continue;
             };
-            let enabled = match dict.objectForKey(on_obj) {
+            if !is_kind_of(&entry, class!(NSDictionary)) {
+                continue;
+            }
+            // SAFETY: Verified above via `isKindOfClass:` that `entry` is an `NSDictionary`.
+            let dict: Retained<NSDictionary> = unsafe { entry.cast() };
+            let enabled = match dict.object_for_str_key(&on_key) {
                 Some(val) => {
-                    if let Some(num) = val.downcast_ref::<NSNumber>() {
-                        num.boolValue()
-                    } else if let Some(s) = val.downcast_ref::<NSString>() {
-                        !matches!(s.to_string().as_str(), "0" | "NO" | "no" | "false" | "FALSE")
+                    if is_kind_of(&val, class!(NSNumber)) {
+                        // SAFETY: Verified above via `isKindOfClass:` that `val` is an `NSNumber`.
+                        unsafe { val.cast::<NSNumber>() }.bool_value()
+                    } else if let Some(s) = as_string(&val) {
+                        !matches!(s.as_str(), "0" | "NO" | "no" | "false" | "FALSE")
                     } else {
                         true
                     }
@@ -321,11 +385,13 @@ pub(super) fn user_replacements() -> Vec<(String, String)> {
                 None => true,
             };
             let replace = dict
-                .objectForKey(replace_obj)
-                .and_then(|v| v.downcast_ref::<NSString>().map(ToString::to_string));
+                .object_for_str_key(&replace_key)
+                .as_deref()
+                .and_then(as_string);
             let with = dict
-                .objectForKey(with_obj)
-                .and_then(|v| v.downcast_ref::<NSString>().map(ToString::to_string));
+                .object_for_str_key(&with_key)
+                .as_deref()
+                .and_then(as_string);
             if let (Some(r), Some(w)) = (replace, with) {
                 defaults_items.push((r, w, enabled));
             }
@@ -333,12 +399,22 @@ pub(super) fn user_replacements() -> Vec<(String, String)> {
     }
 
     let mut checker_items = Vec::new();
-    let dict = NSSpellChecker::sharedSpellChecker().userReplacementsDictionary();
-    let keys = dict.allKeys();
-    for idx in 0..keys.count() {
-        let key = keys.objectAtIndex(idx);
-        if let Some(val) = dict.objectForKey(&key) {
-            checker_items.push((key.to_string(), val.to_string()));
+    if let Some(checker) = shared_spell_checker() {
+        let dict = checker.user_replacements_dictionary();
+        let keys = dict.all_keys();
+        for idx in 0..keys.count() {
+            let Some(key) = keys.object_at_index(idx) else {
+                continue;
+            };
+            let Some(key_str) = as_string(&key) else {
+                continue;
+            };
+            // SAFETY: `key` is a retained key object returned by `dict.all_keys()`.
+            if let Some(val) = unsafe { dict.object_for_key(key.as_ptr().cast_const()) }
+                && let Some(val_str) = as_string(&val)
+            {
+                checker_items.push((key_str, val_str));
+            }
         }
     }
 
@@ -346,15 +422,16 @@ pub(super) fn user_replacements() -> Vec<(String, String)> {
 }
 
 pub(super) fn user_quotes(language: &str) -> Option<[String; 4]> {
+    let checker = shared_spell_checker()?;
     let lang = NSString::from_str(language);
-    let arr = NSSpellChecker::sharedSpellChecker().userQuotesArrayForLanguage(&lang);
+    let arr = checker.user_quotes_array_for_language(&lang);
     if arr.count() < 4 {
         return None;
     }
     Some([
-        arr.objectAtIndex(0).to_string(),
-        arr.objectAtIndex(1).to_string(),
-        arr.objectAtIndex(2).to_string(),
-        arr.objectAtIndex(3).to_string(),
+        as_string(arr.object_at_index(0).as_deref()?)?,
+        as_string(arr.object_at_index(1).as_deref()?)?,
+        as_string(arr.object_at_index(2).as_deref()?)?,
+        as_string(arr.object_at_index(3).as_deref()?)?,
     ])
 }
