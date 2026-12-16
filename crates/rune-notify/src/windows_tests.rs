@@ -860,3 +860,43 @@ fn windows_callback_guard_invokes_once_on_deliver_or_drop_fallback() {
     assert!(double_unwind.is_err());
     assert!(fallback_ran.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[test]
+fn toast_key_and_group_enforce_64_utf16_code_unit_winrt_hstring_limit() {
+    let emoji = "🔔"; // U+1F514: 4 UTF-8 bytes, 2 UTF-16 code units (surrogate pair).
+    let group_max = TOAST_KEY_MAX - USER_GROUP_PREFIX.len();
+
+    let exact_tag = emoji.repeat(TOAST_KEY_MAX / 2);
+    assert_eq!(exact_tag.encode_utf16().count(), TOAST_KEY_MAX);
+    assert_eq!(toast_key(&exact_tag), exact_tag);
+
+    let boundary_tag = format!("{}{emoji}", "a".repeat(TOAST_KEY_MAX - 1));
+    assert_eq!(boundary_tag.chars().count(), TOAST_KEY_MAX);
+    assert_eq!(boundary_tag.encode_utf16().count(), TOAST_KEY_MAX + 1);
+    let hashed_boundary_tag = toast_key(&boundary_tag);
+    assert_eq!(hashed_boundary_tag.len(), 16);
+    assert_eq!(hashed_boundary_tag, hash_toast_key(&boundary_tag));
+
+    let over_tag = emoji.repeat(TOAST_KEY_MAX);
+    assert_eq!(over_tag.chars().count(), TOAST_KEY_MAX);
+    assert_eq!(over_tag.encode_utf16().count(), TOAST_KEY_MAX * 2);
+    let hashed_over_tag = toast_key(&over_tag);
+    assert_eq!(hashed_over_tag.len(), 16);
+    assert_eq!(hashed_over_tag, hash_toast_key(&over_tag));
+
+    let exact_group = emoji.repeat(group_max / 2);
+    assert_eq!(exact_group.encode_utf16().count(), group_max);
+    let encoded_exact_group = toast_group(Some(&exact_group));
+    assert_eq!(encoded_exact_group, format!("{USER_GROUP_PREFIX}{exact_group}"));
+    assert_eq!(encoded_exact_group.encode_utf16().count(), TOAST_KEY_MAX);
+    assert_eq!(group_from_toast(&encoded_exact_group), Some(exact_group));
+
+    let boundary_group = format!("{}{emoji}", "a".repeat(group_max - 1));
+    assert_eq!(boundary_group.chars().count(), group_max);
+    assert_eq!(boundary_group.encode_utf16().count(), group_max + 1);
+    let encoded_boundary_group = toast_group(Some(&boundary_group));
+    let expected_group_hash = hash_toast_key(&boundary_group);
+    assert_eq!(encoded_boundary_group, format!("{USER_GROUP_PREFIX}{expected_group_hash}"));
+    assert_eq!(encoded_boundary_group.encode_utf16().count(), USER_GROUP_PREFIX.len() + 16);
+    assert_eq!(group_from_toast(&encoded_boundary_group), Some(expected_group_hash));
+}
