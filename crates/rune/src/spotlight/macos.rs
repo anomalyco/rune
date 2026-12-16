@@ -10,14 +10,15 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_void};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use block2::RcBlock;
-use objc2::rc::{Allocated, Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{MainThreadMarker, class, msg_send, sel};
-use objc2_foundation::{NSArray, NSData, NSError, NSString, NSURL};
+use rune_objc::foundation::{NSArray, NSData, NSDate, NSError, NSThread, NSURL};
+use rune_objc::{
+    AnyObject, BOOL, Class, NSString, RcBlock, Retained, autoreleasepool, class, from_objc_bool,
+    lookup_class, msg_send, sel,
+};
 
 use super::queue::{Completion, Op, SerialQueue, Step};
 use super::{
@@ -29,18 +30,12 @@ const CORESPOTLIGHT_PATH: &CStr =
     c"/System/Library/Frameworks/CoreSpotlight.framework/CoreSpotlight";
 
 pub(super) struct CoreSpotlight {
-    index_cls: &'static AnyClass,
-    item_cls: &'static AnyClass,
-    attr_set_cls: &'static AnyClass,
+    index_cls: &'static Class,
+    item_cls: &'static Class,
+    attr_set_cls: &'static Class,
     action_type: String,
     activity_id_key: String,
 }
-
-// SAFETY: Objective-C `AnyClass` pointers live for the duration of the process and are safe to
-// share across threads; `String` is `Send + Sync`.
-unsafe impl Send for CoreSpotlight {}
-// SAFETY: all fields are immutable static class pointers or `String`s.
-unsafe impl Sync for CoreSpotlight {}
 
 static CORESPOTLIGHT: OnceLock<Option<CoreSpotlight>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -54,8 +49,8 @@ unsafe fn read_nsstring_symbol(handle: *mut c_void, name: &CStr) -> Option<Strin
     // SAFETY: CoreSpotlight exports `CSSearchableItemActionType` and
     // `CSSearchableItemActivityIdentifier` as live `NSString * const` global pointers.
     unsafe {
-        let ptr: *const NSString = *(sym as *const *const NSString);
-        ptr.as_ref().map(NSString::to_string)
+        let str_ptr: *const AnyObject = *sym.cast::<*const AnyObject>();
+        (!str_ptr.is_null()).then(|| NSString::read_ptr(str_ptr))
     }
 }
 
@@ -71,10 +66,10 @@ fn load() -> Option<&'static CoreSpotlight> {
             if handle.is_null() {
                 return None;
             }
-            let index_cls = AnyClass::get(c"CSSearchableIndex")?;
-            let item_cls = AnyClass::get(c"CSSearchableItem")?;
-            let attr_set_cls = AnyClass::get(c"CSSearchableItemAttributeSet")?;
-            let (action_type, activity_id_key) = autoreleasepool(|_| {
+            let index_cls = lookup_class(c"CSSearchableIndex")?;
+            let item_cls = lookup_class(c"CSSearchableItem")?;
+            let attr_set_cls = lookup_class(c"CSSearchableItemAttributeSet")?;
+            let (action_type, activity_id_key) = autoreleasepool(|| {
                 // SAFETY: `handle` is the loaded CoreSpotlight framework handle.
                 unsafe {
                     (
@@ -98,27 +93,28 @@ fn load() -> Option<&'static CoreSpotlight> {
 
 fn default_index(cs: &CoreSpotlight) -> Result<Retained<AnyObject>, SpotlightError> {
     // SAFETY: `+[CSSearchableIndex isIndexingAvailable]` and
-    // `+[CSSearchableIndex defaultSearchableIndex]` are documented thread-safe class methods.
+    // `+[CSSearchableIndex defaultSearchableIndex]` are documented thread-safe class methods;
+    // `defaultSearchableIndex` returns a `+0` singleton or nil.
     unsafe {
-        let available: Bool = msg_send![cs.index_cls, isIndexingAvailable];
-        if !available.as_bool() {
+        let available: BOOL = msg_send![cs.index_cls, isIndexingAvailable];
+        if !from_objc_bool(available) {
             return Err(SpotlightError::Unsupported);
         }
-        let index: Option<Retained<AnyObject>> = msg_send![cs.index_cls, defaultSearchableIndex];
-        index.ok_or(SpotlightError::Unsupported)
+        let raw: *mut AnyObject = msg_send![cs.index_cls, defaultSearchableIndex];
+        Retained::retain_raw(raw).ok_or(SpotlightError::Unsupported)
     }
 }
 
 pub(super) fn is_available() -> bool {
     let Some(cs) = load() else { return false };
-    autoreleasepool(|_| default_index(cs).is_ok())
+    autoreleasepool(|| default_index(cs).is_ok())
 }
 
-struct SendNsArray(Retained<NSArray<AnyObject>>);
+struct SendNsArray(Retained<NSArray>);
 
-// SAFETY: `NSArray::from_retained_slice` produces an immutable `NSArray` of immutable
-// `CSSearchableItem` objects; Objective-C reference counting is atomic and `CSSearchableIndex`
-// accepts the array from any queue.
+// SAFETY: `NSArray::from_ptrs` produces an immutable `NSArray` of immutable `CSSearchableItem`
+// objects; Objective-C reference counting is atomic and `CSSearchableIndex` accepts the array
+// from any queue.
 unsafe impl Send for SendNsArray {}
 
 static QUEUE: OnceLock<Arc<SerialQueue<SendNsArray>>> = OnceLock::new();
@@ -130,7 +126,7 @@ fn queue() -> &'static Arc<SerialQueue<SendNsArray>> {
 unsafe fn nserror_to_result(error: *mut NSError) -> Result<(), SpotlightError> {
     // SAFETY: CoreSpotlight passes nil on success or a live `NSError *` on failure.
     match unsafe { error.as_ref() } {
-        Some(err) => Err(SpotlightError::Failed(err.localizedDescription().to_string())),
+        Some(err) => Err(SpotlightError::Failed(err.localized_description().to_string_utf8())),
         None => Ok(()),
     }
 }
@@ -153,7 +149,7 @@ fn step_completion_block(
             return;
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            autoreleasepool(|_| {
+            autoreleasepool(|| {
                 // SAFETY: CoreSpotlight passes nil on success or a live `NSError *` on failure.
                 let outcome = unsafe { nserror_to_result(error) };
                 queue.complete(step_id, outcome);
@@ -174,7 +170,7 @@ fn dispatch_macos_step(
         queue.complete(step_id, Err(SpotlightError::Unsupported));
         return;
     };
-    let dispatch_res: Result<(), SpotlightError> = autoreleasepool(|_| {
+    let dispatch_res: Result<(), SpotlightError> = autoreleasepool(|| {
         let index = default_index(cs)?;
         let done = step_completion_block(Arc::clone(queue), step_id);
         match step {
@@ -183,42 +179,47 @@ fn dispatch_macos_step(
                 // and runs asynchronously on CoreSpotlight's queue.
                 unsafe {
                     let _: () = msg_send![
-                        &*index,
-                        indexSearchableItems: &*ns_items.0,
-                        completionHandler: &*done
+                        index.as_ptr(),
+                        indexSearchableItems: ns_items.0.as_ptr(),
+                        completionHandler: done.as_ptr()
                     ];
                 }
             }
             Step::DeleteIds(ids) => {
-                let ns_ids: Vec<Retained<NSString>> =
-                    ids.iter().map(|id| NSString::from_str(id)).collect();
-                let array = NSArray::from_retained_slice(&ns_ids);
+                let ns_ids: Vec<NSString> = ids.iter().map(|id| NSString::from_str(id)).collect();
+                let ptrs: Vec<*const AnyObject> = ns_ids.iter().map(NSString::as_objc_ptr).collect();
+                // SAFETY: `ns_ids` keeps every `NSString` alive across `NSArray::from_ptrs`.
+                let array = unsafe { NSArray::from_ptrs(&ptrs) };
                 // SAFETY: `deleteSearchableItemsWithIdentifiers:completionHandler:` copies the block.
                 unsafe {
                     let _: () = msg_send![
-                        &*index,
-                        deleteSearchableItemsWithIdentifiers: &*array,
-                        completionHandler: &*done
+                        index.as_ptr(),
+                        deleteSearchableItemsWithIdentifiers: array.as_ptr(),
+                        completionHandler: done.as_ptr()
                     ];
                 }
             }
             Step::DeleteDomain(domain) => {
-                let ns_domains = [NSString::from_str(&domain)];
-                let array = NSArray::from_retained_slice(&ns_domains);
+                let ns_domain = NSString::from_str(&domain);
+                let ptrs = [ns_domain.as_objc_ptr()];
+                // SAFETY: `ns_domain` stays alive across `NSArray::from_ptrs`.
+                let array = unsafe { NSArray::from_ptrs(&ptrs) };
                 // SAFETY: `deleteSearchableItemsWithDomainIdentifiers:completionHandler:` copies the block.
                 unsafe {
                     let _: () = msg_send![
-                        &*index,
-                        deleteSearchableItemsWithDomainIdentifiers: &*array,
-                        completionHandler: &*done
+                        index.as_ptr(),
+                        deleteSearchableItemsWithDomainIdentifiers: array.as_ptr(),
+                        completionHandler: done.as_ptr()
                     ];
                 }
             }
             Step::DeleteAll => {
                 // SAFETY: `deleteAllSearchableItemsWithCompletionHandler:` copies the completion block.
                 unsafe {
-                    let _: () =
-                        msg_send![&*index, deleteAllSearchableItemsWithCompletionHandler: &*done];
+                    let _: () = msg_send![
+                        index.as_ptr(),
+                        deleteAllSearchableItemsWithCompletionHandler: done.as_ptr()
+                    ];
                 }
             }
         }
@@ -232,10 +233,10 @@ fn dispatch_macos_step(
 fn file_nsurl(url_or_path: &str) -> Option<Retained<NSURL>> {
     if url_or_path.starts_with("file://") {
         let ns = NSString::from_str(url_or_path);
-        let url = NSURL::URLWithString(&ns)?;
-        url.isFileURL().then_some(url)
+        let url = NSURL::with_string(&ns)?;
+        url.is_file_url().then_some(url)
     } else {
-        Some(NSURL::fileURLWithPath(&NSString::from_str(url_or_path)))
+        Some(NSURL::file_url_with_path(&NSString::from_str(url_or_path)))
     }
 }
 
@@ -243,46 +244,54 @@ pub(super) unsafe fn build_attribute_set(
     cs: &CoreSpotlight,
     item: &SpotlightItem,
 ) -> Option<Retained<AnyObject>> {
+    let uti_ns = NSString::from_str(&item.content_type);
     // SAFETY: caller holds an autoreleasepool and valid CoreSpotlight class pointers.
-    unsafe {
-        let alloc: Allocated<AnyObject> = msg_send![cs.attr_set_cls, alloc];
-        let uti_ns = NSString::from_str(&item.content_type);
-        let responds_uttype: Bool =
+    // `alloc`/`init*` returns `+1` (releasing the shell on nil); `typeWithIdentifier:` returns `+0`.
+    let attrs = unsafe {
+        let alloc: *mut AnyObject = msg_send![cs.attr_set_cls, alloc];
+        let responds_uttype: BOOL =
             msg_send![cs.attr_set_cls, instancesRespondToSelector: sel!(initWithContentType:)];
-        let ut_obj: Option<Retained<AnyObject>> = if responds_uttype.as_bool() {
-            AnyClass::get(c"UTType")
-                .and_then(|ut_cls| msg_send![ut_cls, typeWithIdentifier: &*uti_ns])
+        let ut_obj: Option<Retained<AnyObject>> = if from_objc_bool(responds_uttype) {
+            lookup_class(c"UTType").and_then(|ut_cls| {
+                let raw: *mut AnyObject =
+                    msg_send![ut_cls, typeWithIdentifier: uti_ns.as_objc_ptr()];
+                Retained::retain_raw(raw)
+            })
         } else {
             None
         };
-        let attrs: Option<Retained<AnyObject>> = match ut_obj {
-            Some(ut_obj) => msg_send![alloc, initWithContentType: &*ut_obj],
-            None => msg_send![alloc, initWithItemContentType: &*uti_ns],
+        let raw: *mut AnyObject = match ut_obj {
+            Some(ut_obj) => msg_send![alloc, initWithContentType: ut_obj.as_ptr()],
+            None => msg_send![alloc, initWithItemContentType: uti_ns.as_objc_ptr()],
         };
-        let attrs = attrs?;
-        let title = NSString::from_str(&item.title);
-        let _: () = msg_send![&*attrs, setTitle: &*title];
+        Retained::from_retained(raw)?
+    };
+    let title = NSString::from_str(&item.title);
+    // SAFETY: `attrs` is a live `CSSearchableItemAttributeSet` and all arguments are valid objects.
+    unsafe {
+        let _: () = msg_send![attrs.as_ptr(), setTitle: title.as_objc_ptr()];
         if let Some(desc) = &item.description {
             let desc = NSString::from_str(desc);
-            let _: () = msg_send![&*attrs, setContentDescription: &*desc];
+            let _: () = msg_send![attrs.as_ptr(), setContentDescription: desc.as_objc_ptr()];
         }
         if !item.keywords.is_empty() {
-            let words: Vec<Retained<NSString>> =
+            let words: Vec<NSString> =
                 item.keywords.iter().map(|k| NSString::from_str(k)).collect();
-            let array = NSArray::from_retained_slice(&words);
-            let _: () = msg_send![&*attrs, setKeywords: &*array];
+            let ptrs: Vec<*const AnyObject> = words.iter().map(NSString::as_objc_ptr).collect();
+            let array = NSArray::from_ptrs(&ptrs);
+            let _: () = msg_send![attrs.as_ptr(), setKeywords: array.as_ptr()];
         }
         if let Some(png) = &item.thumbnail_png {
             let data = NSData::with_bytes(png);
-            let _: () = msg_send![&*attrs, setThumbnailData: &*data];
+            let _: () = msg_send![attrs.as_ptr(), setThumbnailData: data.as_ptr()];
         }
         if let Some(url_str) = &item.thumbnail_url
             && let Some(url) = file_nsurl(url_str)
         {
-            let _: () = msg_send![&*attrs, setThumbnailURL: &*url];
+            let _: () = msg_send![attrs.as_ptr(), setThumbnailURL: url.as_ptr()];
         }
-        Some(attrs)
     }
+    Some(attrs)
 }
 
 pub(super) unsafe fn build_searchable_item_with_default_domain(
@@ -291,27 +300,29 @@ pub(super) unsafe fn build_searchable_item_with_default_domain(
     default_domain: Option<&str>,
 ) -> Option<Retained<AnyObject>> {
     // SAFETY: caller holds an autoreleasepool and valid CoreSpotlight class pointers.
-    unsafe {
-        let attrs = build_attribute_set(cs, item)?;
-        let id = NSString::from_str(&item.id);
-        let domain = effective_domain(item, default_domain).map(NSString::from_str);
-        let alloc: Allocated<AnyObject> = msg_send![cs.item_cls, alloc];
-        let cs_item: Option<Retained<AnyObject>> = msg_send![
+    let attrs = unsafe { build_attribute_set(cs, item) }?;
+    let id = NSString::from_str(&item.id);
+    let domain = effective_domain(item, default_domain).map(NSString::from_str);
+    let domain_ptr = domain.as_ref().map_or(ptr::null(), NSString::as_objc_ptr);
+    // SAFETY: `alloc`/`initWithUniqueIdentifier:domainIdentifier:attributeSet:` returns `+1` or nil.
+    let cs_item = unsafe {
+        let alloc: *mut AnyObject = msg_send![cs.item_cls, alloc];
+        let raw: *mut AnyObject = msg_send![
             alloc,
-            initWithUniqueIdentifier: &*id,
-            domainIdentifier: domain.as_deref(),
-            attributeSet: &*attrs
+            initWithUniqueIdentifier: id.as_objc_ptr(),
+            domainIdentifier: domain_ptr,
+            attributeSet: attrs.as_ptr()
         ];
-        let cs_item = cs_item?;
-        if let Some(secs) = item.expiration_unix_secs {
-            let date: Option<Retained<AnyObject>> =
-                msg_send![class!(NSDate), dateWithTimeIntervalSince1970: secs as f64];
-            if let Some(date) = date {
-                let _: () = msg_send![&*cs_item, setExpirationDate: &*date];
-            }
+        Retained::from_retained(raw)?
+    };
+    if let Some(secs) = item.expiration_unix_secs {
+        let date = NSDate::with_time_interval_since_1970(secs as f64);
+        // SAFETY: `cs_item` is a live `CSSearchableItem` and `date` is a live `NSDate`.
+        unsafe {
+            let _: () = msg_send![cs_item.as_ptr(), setExpirationDate: date.as_ptr()];
         }
-        Some(cs_item)
     }
+    Some(cs_item)
 }
 
 #[cfg(test)]
@@ -337,12 +348,14 @@ fn build_items_array(
             })?;
         built.push(cs_item);
     }
-    Ok(SendNsArray(NSArray::from_retained_slice(&built)))
+    let ptrs: Vec<*const AnyObject> = built.iter().map(|it| it.as_ptr().cast_const()).collect();
+    // SAFETY: `built` keeps every `CSSearchableItem` alive across `NSArray::from_ptrs`.
+    Ok(SendNsArray(unsafe { NSArray::from_ptrs(&ptrs) }))
 }
 
 pub(super) fn index(items: &[SpotlightItem]) -> Result<(), SpotlightError> {
     let cs = load().ok_or(SpotlightError::Unsupported)?;
-    let prepared = autoreleasepool(|_| -> Result<Option<SendNsArray>, SpotlightError> {
+    let prepared = autoreleasepool(|| -> Result<Option<SendNsArray>, SpotlightError> {
         default_index(cs)?;
         if items.is_empty() {
             Ok(None)
@@ -358,7 +371,7 @@ pub(super) fn index(items: &[SpotlightItem]) -> Result<(), SpotlightError> {
 
 pub(super) fn delete(ids: &[String]) -> Result<(), SpotlightError> {
     let cs = load().ok_or(SpotlightError::Unsupported)?;
-    autoreleasepool(|_| default_index(cs).map(|_| ()))?;
+    autoreleasepool(|| default_index(cs).map(|_| ()))?;
     if ids.is_empty() {
         return Ok(());
     }
@@ -368,7 +381,7 @@ pub(super) fn delete(ids: &[String]) -> Result<(), SpotlightError> {
 
 pub(super) fn delete_domain(domain: &str) -> Result<(), SpotlightError> {
     let cs = load().ok_or(SpotlightError::Unsupported)?;
-    autoreleasepool(|_| default_index(cs).map(|_| ()))?;
+    autoreleasepool(|| default_index(cs).map(|_| ()))?;
     queue().enqueue(Op::DeleteDomain {
         domain: domain.to_owned(),
         on_done: log_completion("delete_domain"),
@@ -378,7 +391,7 @@ pub(super) fn delete_domain(domain: &str) -> Result<(), SpotlightError> {
 
 pub(super) fn delete_all() -> Result<(), SpotlightError> {
     let cs = load().ok_or(SpotlightError::Unsupported)?;
-    autoreleasepool(|_| default_index(cs).map(|_| ()))?;
+    autoreleasepool(|| default_index(cs).map(|_| ()))?;
     queue().enqueue(Op::DeleteAll { on_done: log_completion("delete_all") });
     Ok(())
 }
@@ -389,7 +402,7 @@ pub(super) fn replace_domain(
     on_done: Completion,
 ) -> Result<(), SpotlightError> {
     let cs = load().ok_or(SpotlightError::Unsupported)?;
-    let prepared = autoreleasepool(|_| -> Result<Option<SendNsArray>, SpotlightError> {
+    let prepared = autoreleasepool(|| -> Result<Option<SendNsArray>, SpotlightError> {
         default_index(cs)?;
         if items.is_empty() {
             Ok(None)
@@ -415,35 +428,37 @@ pub(super) fn is_spotlight_activity_type(activity_type: &str) -> bool {
 /// for non-Spotlight activities (such as universal links or Handoff), missing `userInfo`,
 /// non-string values, or empty identifiers.
 pub(super) fn extract_spotlight_id_from_user_activity(activity: &AnyObject) -> Option<String> {
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         // SAFETY: `activity` is a live `NSUserActivity`; `activityType` and `userInfo` return
-        // Objective-C objects or nil.
+        // `+0` Objective-C objects or nil.
         unsafe {
-            let activity_type: Option<Retained<NSString>> = msg_send![activity, activityType];
-            let activity_type = activity_type?.to_string();
+            let activity_type_raw: *const AnyObject = msg_send![activity, activityType];
+            let activity_type = NSString::retain_ptr(activity_type_raw)?.to_string_utf8();
             if !is_spotlight_activity_type(&activity_type) {
                 return None;
             }
-            let user_info: Option<Retained<AnyObject>> = msg_send![activity, userInfo];
-            let user_info = user_info?;
+            let user_info_raw: *mut AnyObject = msg_send![activity, userInfo];
+            let user_info = Retained::retain_raw(user_info_raw)?;
             let primary_key = CORESPOTLIGHT
                 .get()
                 .and_then(Option::as_ref)
                 .map_or(SPOTLIGHT_ACTIVITY_ID_KEY, |cs| cs.activity_id_key.as_str());
+            let primary_ns = NSString::from_str(primary_key);
             let mut val: *mut AnyObject =
-                msg_send![&*user_info, objectForKey: &*NSString::from_str(primary_key)];
+                msg_send![user_info.as_ptr(), objectForKey: primary_ns.as_objc_ptr()];
             if val.is_null() && primary_key != SPOTLIGHT_ACTIVITY_ID_KEY {
-                val = msg_send![
-                    &*user_info,
-                    objectForKey: &*NSString::from_str(SPOTLIGHT_ACTIVITY_ID_KEY)
-                ];
+                let fallback_ns = NSString::from_str(SPOTLIGHT_ACTIVITY_ID_KEY);
+                val = msg_send![user_info.as_ptr(), objectForKey: fallback_ns.as_objc_ptr()];
             }
-            let val = val.as_ref()?;
-            let is_string: Bool = msg_send![val, isKindOfClass: class!(NSString)];
-            if !is_string.as_bool() {
+            if val.is_null() {
                 return None;
             }
-            let id = (&*(val as *const AnyObject).cast::<NSString>()).to_string();
+            let is_string: BOOL =
+                msg_send![val, isKindOfClass: ptr::from_ref(class!(NSString))];
+            if !from_objc_bool(is_string) {
+                return None;
+            }
+            let id = NSString::read_ptr(val.cast_const());
             (!id.trim().is_empty()).then_some(id)
         }
     })
@@ -464,6 +479,14 @@ fn handle_continue_user_activity(activity: &AnyObject) -> bool {
     .unwrap_or(false)
 }
 
+// TODO(rune-objc): pass `handle_continue_user_activity` directly once `rune-window` migrates.
+fn handle_continue_user_activity_objc2(activity: &objc2::runtime::AnyObject) -> bool {
+    // SAFETY: `objc2::runtime::AnyObject` and `rune_objc::AnyObject` are both align-1 ZST
+    // `#[repr(C)]` wrappers over `objc_object`; `activity` is a live borrowed `+0` `NSUserActivity`.
+    let activity = unsafe { &*ptr::from_ref(activity).cast::<AnyObject>() };
+    handle_continue_user_activity(activity)
+}
+
 /// Whether the current `NSApplication` delegate already implements
 /// `application:continueUserActivity:restorationHandler:` from outside Rune.
 pub(crate) fn delegate_handled_elsewhere() -> bool {
@@ -473,11 +496,11 @@ pub(crate) fn delegate_handled_elsewhere() -> bool {
 /// Registers Spotlight routing directly on `RuneApplicationDelegate` (when no foreign delegate
 /// owns `application:continueUserActivity:restorationHandler:`). Main thread only.
 pub(crate) fn install_delegate() -> bool {
-    if MainThreadMarker::new().is_none() {
+    if !NSThread::is_main_thread() {
         return false;
     }
     if !winit::platform::macos::set_continue_user_activity_handler(Some(
-        handle_continue_user_activity,
+        handle_continue_user_activity_objc2,
     )) {
         return false;
     }

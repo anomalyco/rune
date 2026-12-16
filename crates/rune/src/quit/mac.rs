@@ -26,11 +26,10 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use block2::{Block, RcBlock};
-use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{MainThreadMarker, class, msg_send};
-use objc2_app_kit::NSApplication;
+use rune_objc::app_kit::{NSApplication, NSWindow};
+use rune_objc::foundation::NSThread;
+use rune_objc::quartz_core::CATransaction;
+use rune_objc::{AnyObject, Block, RcBlock, Retained, autoreleasepool, class, lookup_class, msg_send};
 
 use super::request::{self, ConsentEffect, ConsentEvent, ReplyDecision};
 use super::{QuitReason, mac_ae};
@@ -44,6 +43,12 @@ static WARNED_FOREIGN: AtomicBool = AtomicBool::new(false);
 unsafe extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
     fn CFRunLoopGetMain() -> *mut c_void;
+    // TODO(rune-objc): drop `#[allow(clashing_extern_declarations)]` once `platform/macos.rs`
+    // migrates `CFRunLoopPerformBlock` from `block2::Block` to `rune_objc::Block`. Both types are
+    // `#[repr(C)]` thin single-word pointers to `Block_layout`; `platform` precedes `quit` in
+    // `lib.rs`, so this allow suppresses the temporary cross-module declaration mismatch here
+    // without re-introducing `block2`.
+    #[allow(clashing_extern_declarations)]
     fn CFRunLoopPerformBlock(run_loop: *mut c_void, mode: *const c_void, block: &Block<dyn Fn()>);
     fn CFRunLoopWakeUp(run_loop: *mut c_void);
 }
@@ -61,7 +66,7 @@ pub(super) fn classify_apple_event(event: Option<&AnyObject>) -> QuitReason {
     };
     // SAFETY: `event` is an `NSAppleEventDescriptor`; every selector below is a standard
     // Foundation method returning an `OSType` (`u32`) or an autoreleased descriptor / nil.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let class_code: u32 = msg_send![event, eventClass];
         let id_code: u32 = msg_send![event, eventID];
         if class_code != mac_ae::CORE_EVENT_CLASS || id_code != mac_ae::QUIT_APPLICATION {
@@ -88,7 +93,7 @@ pub(super) fn classify_apple_event(event: Option<&AnyObject>) -> QuitReason {
 fn current_quit_reason() -> QuitReason {
     // SAFETY: called on the main thread inside `applicationShouldTerminate:`;
     // `sharedAppleEventManager` and `currentAppleEvent` are standard Foundation selectors.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let manager: *mut AnyObject = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
         let Some(manager) = manager.as_ref() else {
             return QuitReason::User;
@@ -206,7 +211,9 @@ pub(super) fn schedule_reply() {
 }
 
 fn flush_reply() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    if !NSThread::is_main_thread() {
+        return;
+    }
     for effect in request::send(ConsentEvent::FlushReply { loop_state: super::loop_state() }) {
         if let ConsentEffect::SendMacReply { decision } = effect {
             let allow = match decision {
@@ -220,14 +227,21 @@ fn flush_reply() {
                 }
                 ReplyDecision::Defer => false,
             };
-            // SAFETY: on the main thread, outside any winit handler (`Loop::Idle`), replying once
-            // to a prior `NSTerminateLater` return from `applicationShouldTerminate:`.
-            unsafe {
-                let app = NSApplication::sharedApplication(mtm);
-                let _: () = msg_send![&app, replyToApplicationShouldTerminate: Bool::new(allow)];
-            }
+            // SAFETY: Verified above that we are on the main thread, outside any winit handler
+            // (`Loop::Idle`), replying once to a prior `NSTerminateLater` return.
+            let app = unsafe { NSApplication::shared_application() };
+            app.reply_to_application_should_terminate(allow);
         }
     }
+}
+
+// TODO(rune-objc): remove bridge once `platform::macos::appearance::existing_shared_app` migrates.
+fn existing_shared_app() -> Option<Retained<NSApplication>> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    let app = crate::platform::macos::appearance::existing_shared_app(mtm)?;
+    // SAFETY: `objc2::rc::Retained::into_raw` transfers the exact `+1` retain count of the live
+    // `NSApplication` pointer into `rune_objc::Retained::from_retained`.
+    unsafe { Retained::from_retained(objc2::rc::Retained::into_raw(app).cast::<NSApplication>()) }
 }
 
 /// Orders every `NSWindow` in `NSApp.windows` off screen and flushes Core Animation
@@ -237,32 +251,33 @@ fn flush_reply() {
 /// No-ops off the main thread or when `NSApp` has not been initialized yet so headless CLI and
 /// unit-test exits never initialize `NSApplication`.
 pub(super) fn order_out_own_windows() {
-    let Some(mtm) = MainThreadMarker::new() else {
+    if !NSThread::is_main_thread() {
+        return;
+    }
+    let Some(app) = existing_shared_app() else {
         return;
     };
-    let Some(app) = crate::platform::macos::appearance::existing_shared_app(mtm) else {
-        return;
-    };
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let windows = app.windows();
-        if windows.is_empty() {
+        let count = windows.count();
+        if count == 0 {
             return;
         }
-        for window in windows.iter() {
-            window.orderOut(None);
-        }
-        if let Some(transaction) = AnyClass::get(c"CATransaction") {
-            // SAFETY: main thread (`mtm`); `+[CATransaction flush]` commits the pending
-            // window removals to WindowServer before `quit.last` runs.
-            unsafe {
-                let _: () = msg_send![transaction, flush];
+        for i in 0..count {
+            if let Some(window) = windows.object_at_index(i) {
+                // SAFETY: `NSApplication.windows` contains `NSWindow` instances.
+                let window = unsafe { window.cast::<NSWindow>() };
+                window.order_out(None);
             }
+        }
+        if lookup_class(c"CATransaction").is_some() {
+            CATransaction::flush();
         }
     });
 }
 
 pub(super) fn install() {
-    if MainThreadMarker::new().is_none() {
+    if !NSThread::is_main_thread() {
         return;
     }
     if !winit::platform::macos::set_should_terminate_handler(Some(should_terminate)) {

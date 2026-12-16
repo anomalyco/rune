@@ -4,10 +4,12 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObject, Sel};
-use objc2::{ClassType, MainThreadMarker, class, msg_send, sel};
-use objc2_foundation::{NSString, NSURL};
+use std::mem;
+
+use rune_objc::foundation::{NSNotificationCenter, NSThread, NSURL};
+use rune_objc::{
+    AnyObject, Class, Imp, NSString, Sel, autoreleasepool, class, msg_send, register_once, sel,
+};
 
 /// `'GURL'`: `kInternetEventClass` and `kAEGetURL`.
 const GET_URL: u32 = u32::from_be_bytes(*b"GURL");
@@ -43,10 +45,10 @@ unsafe extern "C" {
 pub(super) fn url_of(event: &AnyObject) -> Option<String> {
     // SAFETY: `event` is an NSAppleEventDescriptor; both messages are nil-safe and return
     // an autoreleased object or nil, released with the pool.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let param: *mut AnyObject = msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT];
-        let string: *mut NSString = msg_send![param.as_ref()?, stringValue];
-        Some(string.as_ref()?.to_string())
+        let string: *const AnyObject = msg_send![param.as_ref()?, stringValue];
+        (!string.is_null()).then(|| NSString::read_ptr(string))
     })
 }
 
@@ -64,15 +66,15 @@ fn path_of_descriptor(desc: &AnyObject) -> Option<PathBuf> {
         let ptr: *mut NSURL = msg_send![desc, fileURLValue];
         ptr.as_ref()?
     };
-    if !url.isFileURL() { return None; }
+    if !url.is_file_url() { return None; }
     let resolved;
-    let url = if url.isFileReferenceURL() {
-        resolved = url.filePathURL()?;
+    let url = if url.is_file_reference_url() {
+        resolved = url.file_path_url()?;
         &*resolved
     } else {
         url
     };
-    let path = url.path()?.to_string();
+    let path = url.path()?.to_string_utf8();
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
@@ -80,7 +82,7 @@ fn path_of_descriptor(desc: &AnyObject) -> Option<PathBuf> {
 pub(super) fn files_of(event: &AnyObject) -> Vec<PathBuf> {
     // SAFETY: `event` is an NSAppleEventDescriptor; every message is nil-safe and returns
     // autoreleased objects released with the pool.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let param: *mut AnyObject = msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT];
         let Some(param) = param.as_ref() else { return Vec::new() };
         let desc_type: u32 = msg_send![param, descriptorType];
@@ -102,7 +104,12 @@ pub(super) fn files_of(event: &AnyObject) -> Vec<PathBuf> {
     })
 }
 
-extern "C" fn get_url(_: &AnyObject, _: Sel, event: *mut AnyObject, _reply: *mut AnyObject) {
+unsafe extern "C-unwind" fn get_url(
+    _: *mut AnyObject,
+    _: Sel,
+    event: *mut AnyObject,
+    _reply: *mut AnyObject,
+) {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: AppKit passes the event, or nil.
         if let Some(url) = unsafe { event.as_ref() }.and_then(url_of) { super::INBOX.receive(url); }
@@ -110,7 +117,12 @@ extern "C" fn get_url(_: &AnyObject, _: Sel, event: *mut AnyObject, _reply: *mut
     if caught.is_err() { eprintln!("rune: open-url handler panicked"); }
 }
 
-extern "C" fn open_documents(_: &AnyObject, _: Sel, event: *mut AnyObject, _reply: *mut AnyObject) {
+unsafe extern "C-unwind" fn open_documents(
+    _: *mut AnyObject,
+    _: Sel,
+    event: *mut AnyObject,
+    _reply: *mut AnyObject,
+) {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: AppKit passes the event, or nil.
         let files = unsafe { event.as_ref() }.map(files_of).unwrap_or_default();
@@ -119,7 +131,11 @@ extern "C" fn open_documents(_: &AnyObject, _: Sel, event: *mut AnyObject, _repl
     if caught.is_err() { eprintln!("rune: open-files handler panicked"); }
 }
 
-extern "C" fn will_finish_launching(_: &AnyObject, _: Sel, _notification: *mut AnyObject) {
+unsafe extern "C-unwind" fn will_finish_launching(
+    _: *mut AnyObject,
+    _: Sel,
+    _notification: *mut AnyObject,
+) {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // AppKit installs its own default core Apple Event handlers (`'aevt'`/`'odoc'`)
         // during `finishLaunching` right before posting this notification and dispatching
@@ -143,47 +159,70 @@ pub(super) fn files_handled_elsewhere() -> bool {
     unsafe { AEGetEventHandler(CORE_EVENT, OPEN_DOCUMENTS, &mut handler, &mut refcon, 0) == 0 }
 }
 
+#[derive(Copy, Clone)]
+struct SendPtr(*mut AnyObject);
+
+// SAFETY: The singleton handler instances have no mutable ivars and are kept alive for the process.
+unsafe impl Send for SendPtr {}
+// SAFETY: Handlers are only ever messaged on the main thread via Foundation dispatch.
+unsafe impl Sync for SendPtr {}
+
 /// Rune's handler object, made once and never released (the event manager doesn't retain it).
 fn handler() -> Option<*mut AnyObject> {
-    static HANDLER: OnceLock<usize> = OnceLock::new();
-    let made = *HANDLER.get_or_init(|| {
-        const NAME: &std::ffi::CStr = c"RuneOpenUrlHandler";
-        let class = AnyClass::get(NAME).or_else(|| {
-            let mut builder = ClassBuilder::new(NAME, NSObject::class())?;
+    static CLS: OnceLock<&'static Class> = OnceLock::new();
+    static HANDLER: OnceLock<SendPtr> = OnceLock::new();
+    let made = HANDLER.get_or_init(|| {
+        let cls = register_once(&CLS, class!(NSObject), c"RuneOpenUrlHandler", |builder| {
+            // SAFETY: `get_url` matches `void (*)(id, SEL, id, id)`.
+            let imp = unsafe {
+                mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                    Imp,
+                >(get_url)
+            };
             // SAFETY: the function matches `handleGetURLEvent:withReplyEvent:` (two objects, void).
-            unsafe { builder.add_method(sel!(handleGetURLEvent:withReplyEvent:), get_url as extern "C" fn(_, _, _, _)); }
-            Some(builder.register())
+            unsafe {
+                let _ = builder.add_method(sel!(handleGetURLEvent:withReplyEvent:), imp, c"v@:@@");
+            }
         });
-        let Some(class) = class else { return 0 };
         // SAFETY: `new` on an NSObject subclass; the +1 reference is kept for the process.
-        let made: *mut AnyObject = unsafe { msg_send![class, new] };
-        made as usize
-    });
-    (made != 0).then_some(made as *mut AnyObject)
+        SendPtr(unsafe { msg_send![cls, new] })
+    }).0;
+    (!made.is_null()).then_some(made)
 }
 
 /// Rune's open-documents handler object, made once and never released (the event manager
 /// doesn't retain it).
 fn files_handler() -> Option<*mut AnyObject> {
-    static HANDLER: OnceLock<usize> = OnceLock::new();
-    let made = *HANDLER.get_or_init(|| {
-        const NAME: &std::ffi::CStr = c"RuneOpenFilesHandler";
-        let class = AnyClass::get(NAME).or_else(|| {
-            let mut builder = ClassBuilder::new(NAME, NSObject::class())?;
+    static CLS: OnceLock<&'static Class> = OnceLock::new();
+    static HANDLER: OnceLock<SendPtr> = OnceLock::new();
+    let made = HANDLER.get_or_init(|| {
+        let cls = register_once(&CLS, class!(NSObject), c"RuneOpenFilesHandler", |builder| {
+            // SAFETY: `open_documents` matches `void (*)(id, SEL, id, id)`.
+            let open_imp = unsafe {
+                mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                    Imp,
+                >(open_documents)
+            };
+            // SAFETY: `will_finish_launching` matches `void (*)(id, SEL, id)`.
+            let launch_imp = unsafe {
+                mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(will_finish_launching)
+            };
             // SAFETY: the functions match `handleOpenDocuments:withReplyEvent:` (two objects,
             // void) and `willFinishLaunching:` (one object, void).
             unsafe {
-                builder.add_method(sel!(handleOpenDocuments:withReplyEvent:), open_documents as extern "C" fn(_, _, _, _));
-                builder.add_method(sel!(willFinishLaunching:), will_finish_launching as extern "C" fn(_, _, _));
+                let _ = builder.add_method(sel!(handleOpenDocuments:withReplyEvent:), open_imp, c"v@:@@");
+                let _ = builder.add_method(sel!(willFinishLaunching:), launch_imp, c"v@:@");
             }
-            Some(builder.register())
         });
-        let Some(class) = class else { return 0 };
         // SAFETY: `new` on an NSObject subclass; the +1 reference is kept for the process.
-        let made: *mut AnyObject = unsafe { msg_send![class, new] };
-        made as usize
-    });
-    (made != 0).then_some(made as *mut AnyObject)
+        SendPtr(unsafe { msg_send![cls, new] })
+    }).0;
+    (!made.is_null()).then_some(made)
 }
 
 fn manager() -> *mut AnyObject {
@@ -193,10 +232,10 @@ fn manager() -> *mut AnyObject {
 
 /// Makes Rune's object the handler of get-URL Apple events. Main thread only.
 pub(super) fn install() -> bool {
-    if MainThreadMarker::new().is_none() { return false; }
+    if !NSThread::is_main_thread() { return false; }
     let Some(handler) = handler() else { return false };
     // SAFETY: Foundation calls on the main thread, with the handler alive for the process.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let Some(manager) = manager().as_ref() else { return false };
         let _: () = msg_send![manager, setEventHandler: handler, andSelector: sel!(handleGetURLEvent:withReplyEvent:),
             forEventClass: GET_URL, andEventID: GET_URL];
@@ -205,9 +244,9 @@ pub(super) fn install() -> bool {
 }
 
 pub(super) fn remove() {
-    if MainThreadMarker::new().is_none() { return; }
+    if !NSThread::is_main_thread() { return; }
     // SAFETY: Foundation calls on the main thread.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         if let Some(manager) = manager().as_ref() {
             let _: () = msg_send![manager, removeEventHandlerForEventClass: GET_URL, andEventID: GET_URL];
         }
@@ -215,10 +254,10 @@ pub(super) fn remove() {
 }
 
 fn install_files_event_handler() -> bool {
-    if MainThreadMarker::new().is_none() { return false; }
+    if !NSThread::is_main_thread() { return false; }
     let Some(handler) = files_handler() else { return false };
     // SAFETY: Foundation calls on the main thread, with the handler alive for the process.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let Some(manager) = manager().as_ref() else { return false };
         let _: () = msg_send![manager, setEventHandler: handler, andSelector: sel!(handleOpenDocuments:withReplyEvent:),
             forEventClass: CORE_EVENT, andEventID: OPEN_DOCUMENTS];
@@ -233,34 +272,35 @@ pub(super) fn files_install() -> bool {
     if !install_files_event_handler() { return false; }
     let Some(handler) = files_handler() else { return false };
     FILES_INSTALLED.store(true, Ordering::Release);
-    // SAFETY: Foundation calls on the main thread; remove any prior observer on this singleton
-    // before adding it so repeated installs never double-register.
-    autoreleasepool(|_| unsafe {
-        let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-        if let Some(center) = center.as_ref() {
-            let name = NSString::from_str(WILL_FINISH_LAUNCHING);
-            let _: () = msg_send![center, removeObserver: handler, name: &*name, object: std::ptr::null_mut::<AnyObject>()];
-            let _: () = msg_send![center, addObserver: handler, selector: sel!(willFinishLaunching:),
-                name: &*name, object: std::ptr::null_mut::<AnyObject>()];
+    autoreleasepool(|| {
+        let center = NSNotificationCenter::default_center();
+        let name = NSString::from_str(WILL_FINISH_LAUNCHING);
+        // SAFETY: `handler` is the process-lifetime `RuneOpenFilesHandler` implementing
+        // `willFinishLaunching:`; remove any prior observer before adding it.
+        unsafe {
+            let handler_ref = &*handler;
+            center.remove_observer_name_object(handler_ref, Some(&name), None);
+            center.add_observer_selector(handler_ref, sel!(willFinishLaunching:), Some(&name), None);
         }
     });
     true
 }
 
 pub(super) fn files_remove() {
-    if MainThreadMarker::new().is_none() { return; }
+    if !NSThread::is_main_thread() { return; }
     FILES_INSTALLED.store(false, Ordering::Release);
-    // SAFETY: Foundation calls on the main thread.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| {
         if let Some(handler) = files_handler() {
-            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-            if let Some(center) = center.as_ref() {
-                let name = NSString::from_str(WILL_FINISH_LAUNCHING);
-                let _: () = msg_send![center, removeObserver: handler, name: &*name, object: std::ptr::null_mut::<AnyObject>()];
-            }
+            let center = NSNotificationCenter::default_center();
+            let name = NSString::from_str(WILL_FINISH_LAUNCHING);
+            // SAFETY: `handler` is the process-lifetime `RuneOpenFilesHandler` instance.
+            center.remove_observer_name_object(unsafe { &*handler }, Some(&name), None);
         }
-        if let Some(manager) = manager().as_ref() {
-            let _: () = msg_send![manager, removeEventHandlerForEventClass: CORE_EVENT, andEventID: OPEN_DOCUMENTS];
+        // SAFETY: Foundation calls on the main thread.
+        unsafe {
+            if let Some(manager) = manager().as_ref() {
+                let _: () = msg_send![manager, removeEventHandlerForEventClass: CORE_EVENT, andEventID: OPEN_DOCUMENTS];
+            }
         }
     });
 }

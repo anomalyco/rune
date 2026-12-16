@@ -289,19 +289,16 @@ fn on_open_url_and_on_open_files_listen_independently() {
 #[test]
 #[allow(unsafe_code)]
 fn the_url_is_the_events_direct_object() {
-    use objc2::rc::autoreleasepool;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
+    use rune_objc::{AnyObject, NSString, autoreleasepool, class, msg_send};
     let code = |s: &[u8; 4]| u32::from_be_bytes(*s);
     // SAFETY: Foundation constructors; the event is built, never sent.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let event: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), appleEventWithEventClass: code(b"GURL"),
             eventID: code(b"GURL"), targetDescriptor: std::ptr::null_mut::<AnyObject>(), returnID: -1i16, transactionID: 0i32];
         let event = event.as_ref().unwrap();
         assert_eq!(super::mac::url_of(event), None, "no direct object");
         let url = NSString::from_str("myapp://open?id=1");
-        let param: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), descriptorWithString: &*url];
+        let param: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), descriptorWithString: url.as_objc_ptr()];
         let _: () = msg_send![event, setParamDescriptor: param, forKeyword: code(b"----")];
         assert_eq!(super::mac::url_of(event).as_deref(), Some("myapp://open?id=1"));
     });
@@ -312,20 +309,18 @@ fn the_url_is_the_events_direct_object() {
 #[allow(unsafe_code)]
 fn open_documents_extracts_file_paths_and_skips_non_file_urls() {
     use std::path::PathBuf;
-    use objc2::rc::autoreleasepool;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::{NSData, NSString, NSURL};
+    use rune_objc::foundation::{NSData, NSURL};
+    use rune_objc::{AnyObject, NSString, autoreleasepool, class, msg_send};
     let code = |s: &[u8; 4]| u32::from_be_bytes(*s);
     // SAFETY: Foundation constructors only; synthetic events are built in memory, never sent.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let make_event = || -> *mut AnyObject {
             msg_send![class!(NSAppleEventDescriptor), appleEventWithEventClass: code(b"aevt"),
                 eventID: code(b"odoc"), targetDescriptor: std::ptr::null_mut::<AnyObject>(), returnID: -1i16, transactionID: 0i32]
         };
         let make_furl = |raw: &str| -> *mut AnyObject {
             let data = NSData::with_bytes(raw.as_bytes());
-            msg_send![class!(NSAppleEventDescriptor), descriptorWithDescriptorType: code(b"furl"), data: &*data]
+            msg_send![class!(NSAppleEventDescriptor), descriptorWithDescriptorType: code(b"furl"), data: data.as_ptr()]
         };
 
         // Missing direct object yields nothing.
@@ -342,7 +337,7 @@ fn open_documents_extracts_file_paths_and_skips_non_file_urls() {
         let first = make_furl("file:///tmp/first.torrent");
         let https = make_furl("https://example.com/not-a-file");
         let plain_str = NSString::from_str("not-a-file-url");
-        let plain: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), descriptorWithString: &*plain_str];
+        let plain: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), descriptorWithString: plain_str.as_objc_ptr()];
         let second = make_furl("file:///tmp/my%20folder/caf%C3%A9.txt");
         let _: () = msg_send![list, insertDescriptor: first, atIndex: 1isize];
         let _: () = msg_send![list, insertDescriptor: https, atIndex: 2isize];
@@ -362,14 +357,14 @@ fn open_documents_extracts_file_paths_and_skips_non_file_urls() {
         assert_eq!(super::mac::files_of(single_event.as_ref().unwrap()), [PathBuf::from("/tmp/solo.torrent")]);
 
         // Coercion from typeBookmarkData ('bmrk'), which Finder/NSWorkspace send in real 'odoc' events.
-        let root_url = NSURL::fileURLWithPath(&NSString::from_str("/"));
-        let bmrk_data: *mut NSData = msg_send![&*root_url,
+        let root_url = NSURL::file_url_with_path(&NSString::from_str("/"));
+        let bmrk_data: *mut NSData = msg_send![root_url.as_objc_ptr(),
             bookmarkDataWithOptions: 0usize,
             includingResourceValuesForKeys: std::ptr::null_mut::<AnyObject>(),
             relativeToURL: std::ptr::null_mut::<AnyObject>(),
             error: std::ptr::null_mut::<*mut AnyObject>()];
         let bmrk_data = bmrk_data.as_ref().expect("bookmark data for /");
-        let bmrk: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), descriptorWithDescriptorType: code(b"bmrk"), data: bmrk_data];
+        let bmrk: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), descriptorWithDescriptorType: code(b"bmrk"), data: bmrk_data.as_ptr()];
         let bmrk_list: *mut AnyObject = msg_send![class!(NSAppleEventDescriptor), listDescriptor];
         let _: () = msg_send![bmrk_list, insertDescriptor: bmrk, atIndex: 1isize];
         let bmrk_event = make_event();

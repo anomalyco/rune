@@ -292,16 +292,15 @@ fn windows_shell_execute_info_uses_explicit_open_and_no_ui() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_file_url_sets_directory_flag_without_stat() {
-    use objc2::rc::autoreleasepool;
-    autoreleasepool(|_| {
+    rune_objc::autoreleasepool(|| {
         let file = build_macos_file_url("/nonexistent/path/with space/file.txt", false);
         assert_eq!(
-            file.absoluteString().expect("absoluteString").to_string(),
+            file.absolute_string().expect("absoluteString").to_string_utf8(),
             "file:///nonexistent/path/with%20space/file.txt",
         );
         let dir = build_macos_file_url("/nonexistent/path/folder", true);
         assert_eq!(
-            dir.absoluteString().expect("absoluteString").to_string(),
+            dir.absolute_string().expect("absoluteString").to_string_utf8(),
             "file:///nonexistent/path/folder/",
         );
     });

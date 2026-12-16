@@ -326,15 +326,73 @@ fn save_outcome_from_response_maps_selected_index_cancel_and_oob() {
 }
 
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
+#[allow(unsafe_code)]
 mod appkit {
     use std::path::PathBuf;
 
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSOpenPanel, NSSavePanel};
+    use rune_objc::app_kit::{
+        NSApplication, NSControlStateValueOn, NSOpenPanel, NSPopUpButton, NSSavePanel,
+    };
+    use rune_objc::foundation::{NSArray, NSURL};
+    use rune_objc::{AnyObject, BOOL, NSInteger, NSString, Retained, from_objc_bool, msg_send};
 
     use super::super::live::{active_panel_count_for_test, configure_panel, configure_save_panel, drop_cancels_registered_panel_for_test};
     use super::super::{OpenPanelConfig, SavePanelConfig, save_outcome_from_response};
     use crate::file_dialog::{FileDialogKind, FileDialogOptions, SaveFileChoice};
+
+    macro_rules! get_bool {
+        ($obj:expr, $sel:ident) => {{
+            // SAFETY: `$obj` is a live AppKit panel on the main thread and `$sel` returns `BOOL`.
+            let ok: BOOL = unsafe { msg_send![$obj.as_objc_ptr(), $sel] };
+            from_objc_bool(ok)
+        }};
+    }
+
+    macro_rules! get_str {
+        ($obj:expr, $sel:ident) => {{
+            // SAFETY: `$obj` is a live AppKit object on the main thread and `$sel` returns `NSString *`.
+            unsafe {
+                let raw: *const AnyObject = msg_send![$obj.as_objc_ptr(), $sel];
+                NSString::retain_ptr(raw).map(|s| s.to_string_utf8()).unwrap_or_default()
+            }
+        }};
+    }
+
+    fn panel_directory_path(panel: &NSSavePanel) -> Option<String> {
+        // SAFETY: `panel` is a live `NSSavePanel` on the main thread; `directoryURL` returns `+0` or nil.
+        let url = unsafe {
+            let raw: *mut NSURL = msg_send![panel.as_objc_ptr(), directoryURL];
+            Retained::retain_raw(raw)
+        }?;
+        url.path().map(|p| p.to_string_utf8())
+    }
+
+    fn panel_allowed_file_types(panel: &NSSavePanel) -> Option<Vec<String>> {
+        // SAFETY: `panel` is a live `NSSavePanel` on the main thread; `allowedFileTypes` returns `+0` or nil.
+        let arr = unsafe {
+            let raw: *mut NSArray = msg_send![panel.as_objc_ptr(), allowedFileTypes];
+            Retained::retain_raw(raw)
+        }?;
+        let mut out = Vec::with_capacity(arr.count());
+        for i in 0..arr.count() {
+            if let Some(obj) = arr.object_at_index(i) {
+                // SAFETY: `allowedFileTypes` contains `NSString` elements.
+                out.push(unsafe { NSString::read_ptr(obj.as_ptr().cast_const()) });
+            }
+        }
+        Some(out)
+    }
+
+    fn panel_has_accessory_view(panel: &NSSavePanel) -> bool {
+        // SAFETY: `panel` is a live `NSSavePanel` on the main thread.
+        let raw: *mut AnyObject = unsafe { msg_send![panel.as_objc_ptr(), accessoryView] };
+        !raw.is_null()
+    }
+
+    fn popup_number_of_items(popup: &NSPopUpButton) -> NSInteger {
+        // SAFETY: `popup` is a live `NSPopUpButton` on the main thread.
+        unsafe { msg_send![popup.as_objc_ptr(), numberOfItems] }
+    }
 
     crate::testing::register_main_thread_tests!(
         ns_open_panel_sets_can_choose_files_and_directories => ns_open_panel_sets_can_choose_files_and_directories_on_main,
@@ -347,8 +405,10 @@ mod appkit {
         crate::testing::on_main();
     }
 
-    fn ns_open_panel_sets_can_choose_files_and_directories_on_main(mtm: MainThreadMarker) {
-        let _app = NSApplication::sharedApplication(mtm);
+    // TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
+    fn ns_open_panel_sets_can_choose_files_and_directories_on_main(_mtm: objc2::MainThreadMarker) {
+        // SAFETY: `register_main_thread_tests!` invokes this body on the process's real main thread.
+        let _app = unsafe { NSApplication::shared_application() };
 
         let multi_opts = FileDialogOptions {
             title: "Attach".into(),
@@ -362,48 +422,43 @@ mod appkit {
         .filter("Media", &["image/*", ".png", "*.md"]);
         let multi_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, true, &multi_opts);
 
-        let panel = NSOpenPanel::openPanel(mtm);
-        let checkboxes = configure_panel(mtm, &panel, &multi_cfg);
+        // SAFETY: running on the macOS main thread.
+        let panel = unsafe { NSOpenPanel::open_panel() };
+        let checkboxes = configure_panel(&panel, &multi_cfg);
         assert!(checkboxes.is_empty());
 
-        assert!(panel.canChooseFiles());
-        assert!(panel.canChooseDirectories());
-        assert!(panel.allowsMultipleSelection());
-        assert_eq!(panel.title().to_string(), "Attach");
-        assert_eq!(panel.nameFieldStringValue().to_string(), "notes.md");
-        assert_eq!(panel.prompt().to_string(), "Select");
-        assert_eq!(panel.message().to_string(), "Choose files or folders to attach.");
+        assert!(get_bool!(panel, canChooseFiles));
+        assert!(get_bool!(panel, canChooseDirectories));
+        assert!(get_bool!(panel, allowsMultipleSelection));
+        assert_eq!(get_str!(panel, title), "Attach");
+        assert_eq!(get_str!(panel, nameFieldStringValue), "notes.md");
+        assert_eq!(get_str!(panel, prompt), "Select");
+        assert_eq!(get_str!(panel, message), "Choose files or folders to attach.");
+        assert_eq!(panel_directory_path(&panel), Some("/".to_owned()));
         assert_eq!(
-            panel
-                .directoryURL()
-                .and_then(|u| u.path())
-                .map(|p| p.to_string()),
-            Some("/".to_owned())
+            panel_allowed_file_types(&panel).unwrap_or_default(),
+            vec!["png".to_owned(), "md".to_owned()]
         );
-        #[allow(deprecated)]
-        let types: Vec<String> = panel
-            .allowedFileTypes()
-            .map(|arr| arr.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
-        assert_eq!(types, vec!["png".to_owned(), "md".to_owned()]);
 
         let single_opts = FileDialogOptions::default().allow_directories(true);
         let single_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &single_opts);
-        let single_panel = NSOpenPanel::openPanel(mtm);
-        let _ = configure_panel(mtm, &single_panel, &single_cfg);
+        // SAFETY: running on the macOS main thread.
+        let single_panel = unsafe { NSOpenPanel::open_panel() };
+        let _ = configure_panel(&single_panel, &single_cfg);
 
-        assert!(single_panel.canChooseFiles());
-        assert!(single_panel.canChooseDirectories());
-        assert!(!single_panel.allowsMultipleSelection());
+        assert!(get_bool!(single_panel, canChooseFiles));
+        assert!(get_bool!(single_panel, canChooseDirectories));
+        assert!(!get_bool!(single_panel, allowsMultipleSelection));
 
         let folder_opts = FileDialogOptions::new().confirm_label("Use Folder");
         let folder_cfg = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &folder_opts);
-        let folder_panel = NSOpenPanel::openPanel(mtm);
-        let _ = configure_panel(mtm, &folder_panel, &folder_cfg);
-        assert!(!folder_panel.canChooseFiles());
-        assert!(folder_panel.canChooseDirectories());
-        assert!(folder_panel.canCreateDirectories());
-        assert_eq!(folder_panel.prompt().to_string(), "Use Folder");
+        // SAFETY: running on the macOS main thread.
+        let folder_panel = unsafe { NSOpenPanel::open_panel() };
+        let _ = configure_panel(&folder_panel, &folder_cfg);
+        assert!(!get_bool!(folder_panel, canChooseFiles));
+        assert!(get_bool!(folder_panel, canChooseDirectories));
+        assert!(get_bool!(folder_panel, canCreateDirectories));
+        assert_eq!(get_str!(folder_panel, prompt), "Use Folder");
     }
 
     #[test]
@@ -411,10 +466,12 @@ mod appkit {
         crate::testing::on_main();
     }
 
+    // TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
     fn ns_save_panel_configures_format_menu_and_switches_allowed_types_on_main(
-        mtm: MainThreadMarker,
+        _mtm: objc2::MainThreadMarker,
     ) {
-        let _app = NSApplication::sharedApplication(mtm);
+        // SAFETY: `register_main_thread_tests!` invokes this body on the process's real main thread.
+        let _app = unsafe { NSApplication::shared_application() };
 
         let opts = FileDialogOptions {
             title: "Export Plan".into(),
@@ -431,44 +488,36 @@ mod appkit {
         .name_field_label("Save as:")
         .message("Choose an export file.");
         let cfg = SavePanelConfig::from_options(&opts);
-        let panel = NSSavePanel::savePanel(mtm);
-        let accessory = configure_save_panel(mtm, &panel, &cfg).expect("accessory attached");
+        // SAFETY: running on the macOS main thread.
+        let panel = unsafe { NSSavePanel::save_panel() };
+        let accessory = configure_save_panel(&panel, &cfg).expect("accessory attached");
         let filter = accessory.filter.as_ref().expect("filter attached");
 
-        assert!(panel.accessoryView().is_some());
-        assert_eq!(panel.title().to_string(), "Export Plan");
-        assert_eq!(panel.nameFieldStringValue().to_string(), "plan");
-        assert_eq!(panel.prompt().to_string(), "Export");
-        assert_eq!(panel.nameFieldLabel().to_string(), "Save as:");
-        assert_eq!(panel.message().to_string(), "Choose an export file.");
-        assert_eq!(filter.label.stringValue().to_string(), "Export format:");
+        assert!(panel_has_accessory_view(&panel));
+        assert_eq!(get_str!(panel, title), "Export Plan");
+        assert_eq!(get_str!(panel, nameFieldStringValue), "plan");
+        assert_eq!(get_str!(panel, prompt), "Export");
+        assert_eq!(get_str!(panel, nameFieldLabel), "Save as:");
+        assert_eq!(get_str!(panel, message), "Choose an export file.");
+        assert_eq!(get_str!(filter.label, stringValue), "Export format:");
         // Duplicate "Export" labels must not be collapsed by NSPopUpButton.
-        assert_eq!(filter.popup.numberOfItems(), 3);
-        assert_eq!(filter.popup.indexOfSelectedItem(), 0);
+        assert_eq!(popup_number_of_items(&filter.popup), 3);
+        assert_eq!(filter.popup.index_of_selected_item(), 0);
 
-        #[allow(deprecated)]
-        let initial_types: Vec<String> = panel
-            .allowedFileTypes()
-            .map(|arr| arr.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
-        assert_eq!(initial_types, vec!["hrt".to_owned()]);
-        assert!(!panel.allowsOtherFileTypes());
+        assert_eq!(panel_allowed_file_types(&panel).unwrap_or_default(), vec!["hrt".to_owned()]);
+        assert!(!get_bool!(panel, allowsOtherFileTypes));
 
         // Switching to the second duplicate-titled entry updates allowedFileTypes to dxf.
-        filter.popup.selectItemAtIndex(1);
+        // SAFETY: popup has 3 items (verified above).
+        unsafe { filter.popup.select_item_at_index(1) };
         filter.target.invoke_filter_changed(&filter.popup);
-        #[allow(deprecated)]
-        let second_types: Vec<String> = panel
-            .allowedFileTypes()
-            .map(|arr| arr.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
-        assert_eq!(second_types, vec!["dxf".to_owned()]);
-        assert!(!panel.allowsOtherFileTypes());
+        assert_eq!(panel_allowed_file_types(&panel).unwrap_or_default(), vec!["dxf".to_owned()]);
+        assert!(!get_bool!(panel, allowsOtherFileTypes));
         assert_eq!(
             save_outcome_from_response(
                 true,
                 Some(PathBuf::from("/tmp/plan.dxf")),
-                filter.popup.indexOfSelectedItem(),
+                filter.popup.index_of_selected_item(),
                 &cfg.filters,
             )
             .unwrap()
@@ -480,11 +529,11 @@ mod appkit {
         );
 
         // Switching to the wildcard entry clears allowedFileTypes and enables other types.
-        filter.popup.selectItemAtIndex(2);
+        // SAFETY: popup has 3 items (verified above).
+        unsafe { filter.popup.select_item_at_index(2) };
         filter.target.invoke_filter_changed(&filter.popup);
-        #[allow(deprecated)]
-        assert!(panel.allowedFileTypes().is_none());
-        assert!(panel.allowsOtherFileTypes());
+        assert!(panel_allowed_file_types(&panel).is_none());
+        assert!(get_bool!(panel, allowsOtherFileTypes));
 
         drop(accessory);
 
@@ -493,11 +542,12 @@ mod appkit {
             .confirm_label("Guardar")
             .name_field_label("Guardar como:");
         let plain_cfg = SavePanelConfig::from_options(&plain_opts);
-        let plain_panel = NSSavePanel::savePanel(mtm);
-        assert!(configure_save_panel(mtm, &plain_panel, &plain_cfg).is_none());
-        assert!(plain_panel.accessoryView().is_none());
-        assert_eq!(plain_panel.prompt().to_string(), "Guardar");
-        assert_eq!(plain_panel.nameFieldLabel().to_string(), "Guardar como:");
+        // SAFETY: running on the macOS main thread.
+        let plain_panel = unsafe { NSSavePanel::save_panel() };
+        assert!(configure_save_panel(&plain_panel, &plain_cfg).is_none());
+        assert!(!panel_has_accessory_view(&plain_panel));
+        assert_eq!(get_str!(plain_panel, prompt), "Guardar");
+        assert_eq!(get_str!(plain_panel, nameFieldLabel), "Guardar como:");
         // Save panel with both filters and checkboxes stacks the format row above checkboxes,
         // and checkboxes-only Save panels attach a checkbox accessory view.
         let stacked_opts = FileDialogOptions::new()
@@ -505,16 +555,17 @@ mod appkit {
             .checkbox("headers", "Include headers", true)
             .checkbox("compress", "Compress output", false);
         let stacked_cfg = SavePanelConfig::from_options(&stacked_opts);
-        let stacked_panel = NSSavePanel::savePanel(mtm);
-        let stacked_acc = configure_save_panel(mtm, &stacked_panel, &stacked_cfg).expect("stacked accessory");
-        assert!(stacked_panel.accessoryView().is_some());
+        // SAFETY: running on the macOS main thread.
+        let stacked_panel = unsafe { NSSavePanel::save_panel() };
+        let stacked_acc = configure_save_panel(&stacked_panel, &stacked_cfg).expect("stacked accessory");
+        assert!(panel_has_accessory_view(&stacked_panel));
         assert!(stacked_acc.filter.is_some());
         assert_eq!(stacked_acc.checkboxes.len(), 2);
         assert_eq!(
             super::super::live::collect_checked_ids(&stacked_acc.checkboxes),
             vec!["headers".to_owned()]
         );
-        stacked_acc.checkboxes[1].1.setState(objc2_app_kit::NSControlStateValueOn);
+        stacked_acc.checkboxes[1].1.set_state(NSControlStateValueOn);
         assert_eq!(
             super::super::live::collect_checked_ids(&stacked_acc.checkboxes),
             vec!["headers".to_owned(), "compress".to_owned()]
@@ -523,9 +574,10 @@ mod appkit {
 
         let open_cb_opts = FileDialogOptions::new().checkbox("readonly", "Open read-only", true);
         let open_cb_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &open_cb_opts);
-        let open_cb_panel = NSOpenPanel::openPanel(mtm);
-        let open_cbs = configure_panel(mtm, &open_cb_panel, &open_cb_cfg);
-        assert!(open_cb_panel.accessoryView().is_some());
+        // SAFETY: running on the macOS main thread.
+        let open_cb_panel = unsafe { NSOpenPanel::open_panel() };
+        let open_cbs = configure_panel(&open_cb_panel, &open_cb_cfg);
+        assert!(panel_has_accessory_view(&open_cb_panel));
         assert_eq!(super::super::live::collect_checked_ids(&open_cbs), vec!["readonly".to_owned()]);
     }
 
@@ -534,10 +586,13 @@ mod appkit {
         crate::testing::on_main();
     }
 
-    fn standalone_panel_future_drop_cancels_registered_panel_on_main(mtm: MainThreadMarker) {
-        let _app = NSApplication::sharedApplication(mtm);
+    // TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!` migrates.
+    fn standalone_panel_future_drop_cancels_registered_panel_on_main(_mtm: objc2::MainThreadMarker) {
+        // SAFETY: `register_main_thread_tests!` invokes this body on the process's real main thread.
+        let _app = unsafe { NSApplication::shared_application() };
         let before = active_panel_count_for_test();
-        let panel = NSSavePanel::savePanel(mtm);
+        // SAFETY: running on the macOS main thread.
+        let panel = unsafe { NSSavePanel::save_panel() };
         drop_cancels_registered_panel_for_test(panel);
         assert_eq!(active_panel_count_for_test(), before);
     }

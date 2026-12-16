@@ -390,9 +390,9 @@ fn macos_url_prep_preserves_host_and_encodes_rest() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_build_url_idna_encodes_host_without_double_encoding() {
-    use objc2::rc::autoreleasepool;
-    use objc2_foundation::{NSString, NSURLComponents};
-    autoreleasepool(|_| {
+    use rune_objc::foundation::NSURLComponents;
+    use rune_objc::{NSString, autoreleasepool};
+    autoreleasepool(|| {
         for (input, want) in [
             ("https://münchen.de", "https://xn--mnchen-3ya.de"),
             ("https://MÜNCHEN.DE/Path", "https://xn--mnchen-3ya.de/Path"),
@@ -415,18 +415,18 @@ fn macos_build_url_idna_encodes_host_without_double_encoding() {
             ),
         ] {
             let built = build_macos_url(input).unwrap_or_else(|| panic!("expected NSURL for {input:?}"));
-            let got = built.absoluteString().expect("absoluteString").to_string();
+            let got = built.absolute_string().expect("absoluteString").to_string_utf8();
             assert_eq!(got, want, "{input:?}");
         }
         assert!(build_macos_url("https://-münchen.de/").is_none(), "invalid IDNA host must be rejected");
         // The macOS 13 fallback path (NSURLComponents) must also IDNA-encode the host without
         // double-encoding existing %XX escapes in the path, query, or fragment.
         let prepared = encode_outside_host("https://münchen.de/a%20b/straße?q=café%20latte#ü%20x");
-        let fallback = NSURLComponents::componentsWithString(&NSString::from_str(&prepared))
-            .and_then(|c| c.URL())
+        let fallback = NSURLComponents::with_string(&NSString::from_str(&prepared))
+            .and_then(|c| c.url())
             .expect("NSURLComponents fallback");
         assert_eq!(
-            fallback.absoluteString().expect("absoluteString").to_string(),
+            fallback.absolute_string().expect("absoluteString").to_string_utf8(),
             "https://xn--mnchen-3ya.de/a%20b/stra%C3%9Fe?q=caf%C3%A9%20latte#%C3%BC%20x",
         );
     });
