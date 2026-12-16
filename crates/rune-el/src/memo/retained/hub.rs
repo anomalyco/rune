@@ -72,7 +72,7 @@ impl IngressQueue {
     #[doc(hidden)] pub fn drain_ordered(&self) -> Vec<IngressEntry> {
         let mut entries = lock_unpoisoned(&self.entries);
         let mut out = std::mem::take(&mut *entries);
-        out.sort_unstable_by_key(|e| e.seq);
+        rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a.seq < b.seq);
         out
     }
 

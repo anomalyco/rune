@@ -468,7 +468,7 @@ impl GestureArena {
         }
 
         if !accepts.is_empty() {
-            accepts.sort_unstable_by_key(|&(prio, id)| (Reverse(prio), id));
+            rune_core::sort::small_sort_unstable_by(&mut accepts, |a, b| (b.0, a.1) < (a.0, b.1));
             for (_, id) in accepts {
                 if self.member_status(id) != Some(ArenaMemberStatus::Pending) {
                     continue;

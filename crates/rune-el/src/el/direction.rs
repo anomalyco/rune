@@ -137,7 +137,7 @@ impl El {
     if active_src.is_empty() {
         return Vec::new();
     }
-    bounds.sort_unstable();
+    rune_core::sort::sort_usize(&mut bounds);
     bounds.dedup();
     let mut out: Vec<(usize, usize, crate::text::Language)> = Vec::with_capacity(bounds.len());
     for w in bounds.windows(2) {

@@ -147,7 +147,11 @@ impl ScrollFade {
                 }
             }
         }
-        arr[..len].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        rune_core::sort::small_sort_unstable_by(&mut arr[..len], |a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .is_lt()
+        });
         let mut max_a = 0.0f32;
         for pt in &mut arr[..len] {
             debug_assert!(pt.1 >= max_a, "ScrollFade::stops requires non-decreasing alpha (got {} after {max_a})", pt.1);

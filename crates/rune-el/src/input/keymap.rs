@@ -541,7 +541,7 @@ impl Keymap {
             })
             .map(|(idx, b)| (precedence_of(b, idx, root_to_leaf), b))
             .collect();
-        active.sort_unstable_by_key(|b| Reverse(b.0));
+        rune_core::sort::small_sort_unstable_by(&mut active, |a, b| b.0 < a.0);
         let mut best: Option<(LabelPrecedence, &KeySequence)> = None;
         for (prec, binding) in &active {
             if binding.action.as_deref() != Some(action) {
@@ -664,8 +664,8 @@ impl Keymap {
                 longer.push((prec, binding));
             }
         }
-        exact.sort_unstable_by_key(|b| Reverse(b.0));
-        longer.sort_unstable_by_key(|b| Reverse(b.0));
+        rune_core::sort::small_sort_unstable_by(&mut exact, |a, b| b.0 < a.0);
+        rune_core::sort::small_sort_unstable_by(&mut longer, |a, b| b.0 < a.0);
 
         // A longer sequence stays active only if no higher-precedence explicit unbind suppresses it.
         let mut prefix_chord: Option<Chord> = None;

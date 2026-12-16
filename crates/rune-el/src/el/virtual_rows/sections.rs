@@ -136,7 +136,7 @@ impl El {
     /// be called before or after [`El::virtual_grid`].
     pub fn virtual_grid_full_rows(mut self, indices: impl IntoIterator<Item = usize>) -> Self {
         let mut sorted: Vec<usize> = indices.into_iter().collect();
-        sorted.sort_unstable();
+        rune_core::sort::sort_usize(&mut sorted);
         sorted.dedup();
         let entries: Vec<GridFullRow> =
             sorted.into_iter().map(|item| GridFullRow { item, height: None }).collect();

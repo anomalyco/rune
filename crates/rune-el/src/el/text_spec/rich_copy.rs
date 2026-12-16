@@ -150,7 +150,7 @@ fn display_segments_excluding_authored(
     if cuts.is_empty() {
         return vec![da..db];
     }
-    cuts.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut cuts, |a, b| a < b);
     let mut segs = Vec::with_capacity(cuts.len() + 1);
     let mut at = da;
     for (ca, cb) in cuts {

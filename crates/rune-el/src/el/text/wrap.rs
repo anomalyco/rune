@@ -486,7 +486,7 @@ fn reveal_duration(seconds: f32) -> f32 {
 
 #[doc(hidden)] pub fn merge_no_wrap_ranges(list: &mut Vec<(u32, u32)>) {
     if list.len() > 1 {
-        list.sort_unstable();
+        rune_core::sort::sort_u32_pairs(list);
         list.dedup_by(|next, prev| {
             if next.0 < prev.1 {
                 prev.1 = prev.1.max(next.1);

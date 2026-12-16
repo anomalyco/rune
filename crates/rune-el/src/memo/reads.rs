@@ -157,7 +157,7 @@ impl Seen {
     if states.len() < 2 || states.windows(2).all(|w| w[0].0 < w[1].0) {
         return;
     }
-    states.sort_unstable_by_key(|&(id, v)| (id, std::cmp::Reverse(v)));
+    rune_core::sort::small_sort_unstable_by(states, |a, b| (a.0, b.1) < (b.0, a.1));
     states.dedup_by_key(|(id, _)| *id);
 }
 
