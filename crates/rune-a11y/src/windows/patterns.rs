@@ -512,15 +512,30 @@ unsafe extern "system" fn text_get_caret_range(
     is_active: *mut BOOL,
     ret_val: *mut *mut c_void,
 ) -> HResult {
-    let body = || {
+    if !is_active.is_null() {
+        // SAFETY: COM caller guarantees non-null `is_active` is aligned and writable for `BOOL`.
+        unsafe { is_active.write(0) };
+    }
+    if !ret_val.is_null() {
+        // SAFETY: COM caller guarantees non-null `ret_val` is aligned and writable for `*mut c_void`.
+        unsafe { ret_val.write(ptr::null_mut()) };
+    }
+    if ret_val.is_null() || is_active.is_null() || this.is_null() {
+        return HResult::E_POINTER;
+    }
+    ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
         let node = unsafe { node_at_slot::<11>(&this) };
-        // SAFETY: COM caller provides a valid aligned writable `is_active` out-pointer when non-null.
-        let range = unsafe { node.text_get_caret_range(is_active) }?;
-        Ok(range.into_raw())
-    };
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
+        let mut active: BOOL = 0;
+        // SAFETY: `active` is a valid aligned writable local `BOOL`.
+        let range = unsafe { node.text_get_caret_range(&mut active) }?;
+        // SAFETY: `is_active` and `ret_val` were checked non-null and are writable per COM ABI.
+        unsafe {
+            is_active.write(active);
+            ret_val.write(range.into_raw());
+        }
+        Ok(())
+    })
 }
 
 // Slot 12: IExpandCollapseProvider
@@ -556,24 +571,29 @@ unsafe extern "system" fn win_close(this: *mut c_void) -> HResult {
     if this.is_null() { HResult::E_POINTER } else { not_supported() }
 }
 unsafe extern "system" fn win_wait_for_input_idle(this: *mut c_void, _: i32, out: *mut BOOL) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 unsafe extern "system" fn win_can_maximize(this: *mut c_void, out: *mut BOOL) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 unsafe extern "system" fn win_can_minimize(this: *mut c_void, out: *mut BOOL) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 prop_getter!(win_is_modal, 13, UIA_WindowPatternId, is_modal, bool);
 unsafe extern "system" fn win_visual_state(this: *mut c_void, out: *mut WindowVisualState) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 unsafe extern "system" fn win_interaction_state(this: *mut c_void, out: *mut WindowInteractionState) -> HResult {
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, out, 0, || Ok(WindowInteractionState_ReadyForUserInteraction)) }
 }
 unsafe extern "system" fn win_is_topmost(this: *mut c_void, out: *mut BOOL) -> HResult {
-    if this.is_null() || out.is_null() { HResult::E_POINTER } else { not_supported() }
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, out, 0, || Err(not_supported())) }
 }
 
 // Slot 14: IGridItemProvider

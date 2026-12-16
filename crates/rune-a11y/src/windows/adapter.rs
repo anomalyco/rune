@@ -10,11 +10,13 @@ use rune_core::com::{ComPtr, HResult};
 use rune_core::time::{Instant, now};
 use rune_win32::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    System::Variant::VARIANT,
     UI::{
         Accessibility::{
-            AutomationIdentifierType_Property, ControlType_Property_GUID, UiaClientsAreListening,
-            UiaDisconnectProvider, UiaLookupId, UiaRaiseAutomationEvent,
-            UiaRaiseAutomationPropertyChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
+            AutomationIdentifierType_Property, ControlType_Property_GUID, UIA_EVENT_ID,
+            UIA_PROPERTY_ID, UiaClientsAreListening, UiaDisconnectProvider, UiaLookupId,
+            UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
+            UiaReturnRawElementProvider, UiaRootObjectId,
         },
         WindowsAndMessaging::{IsWindow, OBJID_CLIENT},
     },
@@ -27,7 +29,7 @@ use crate::{
 };
 
 use super::changes::{
-    AdapterChangeHandler, focus_event, raise_notification_with,
+    AdapterChangeHandler, UiaRaiseNotificationEventFn, focus_event, raise_notification_with,
     resolve_uia_raise_notification_event,
 };
 use super::com::IRawElementProviderSimple;
@@ -577,15 +579,53 @@ impl From<WmGetObjectResult> for LRESULT {
 pub struct QueuedEvents(Vec<QueuedEvent>);
 
 impl QueuedEvents {
+    #[cfg(test)]
+    pub(crate) fn from_events(events: Vec<QueuedEvent>) -> Self {
+        Self(events)
+    }
+
     /// Raises all queued events synchronously on the window's owning thread outside locks.
+    ///
+    /// Non-fatal `HRESULT` failures (such as a closing `HWND`, removed node, or
+    /// `RPC_E_DISCONNECTED`) are discarded so one failing event never panics across `WndProc`
+    /// or drops subsequent events in the batch.
     pub fn raise(self) {
+        self.raise_with(
+            |element, event_id| {
+                // SAFETY: `element` is a live `IRawElementProviderSimple`.
+                HResult(unsafe { UiaRaiseAutomationEvent(element.as_raw(), event_id) })
+            },
+            |element, property_id, old_value, new_value| {
+                // SAFETY: `element` is a live `IRawElementProviderSimple` and both `Variant`s
+                // remain owned and cleared on drop after the synchronous call borrows them.
+                HResult(unsafe {
+                    UiaRaiseAutomationPropertyChangedEvent(
+                        element.as_raw(),
+                        property_id,
+                        old_value,
+                        new_value,
+                    )
+                })
+            },
+            resolve_uia_raise_notification_event(),
+        );
+    }
+
+    pub(crate) fn raise_with(
+        self,
+        mut raise_event: impl FnMut(&ComPtr<IRawElementProviderSimple>, UIA_EVENT_ID) -> HResult,
+        mut raise_property_changed: impl FnMut(
+            &ComPtr<IRawElementProviderSimple>,
+            UIA_PROPERTY_ID,
+            VARIANT,
+            VARIANT,
+        ) -> HResult,
+        raise_notification: Option<UiaRaiseNotificationEventFn>,
+    ) {
         for event in self.0 {
             match event {
                 QueuedEvent::Simple { element, event_id } => {
-                    // SAFETY: `element` is a live `IRawElementProviderSimple`.
-                    HResult(unsafe { UiaRaiseAutomationEvent(element.as_raw(), event_id) })
-                        .ok()
-                        .unwrap();
+                    let _ = raise_event(&element, event_id);
                 }
                 QueuedEvent::PropertyChanged {
                     element,
@@ -593,18 +633,12 @@ impl QueuedEvents {
                     old_value,
                     new_value,
                 } => {
-                    // SAFETY: `element` is a live `IRawElementProviderSimple` and both `Variant`s
-                    // remain owned and cleared on drop after the synchronous call borrows them.
-                    HResult(unsafe {
-                        UiaRaiseAutomationPropertyChangedEvent(
-                            element.as_raw(),
-                            property_id,
-                            *old_value.as_raw(),
-                            *new_value.as_raw(),
-                        )
-                    })
-                    .ok()
-                    .unwrap();
+                    let _ = raise_property_changed(
+                        &element,
+                        property_id,
+                        *old_value.as_raw(),
+                        *new_value.as_raw(),
+                    );
                 }
                 QueuedEvent::Notification {
                     element,
@@ -619,14 +653,10 @@ impl QueuedEvents {
                         processing,
                         &display_string,
                         &activity_id,
-                        resolve_uia_raise_notification_event(),
-                        |el, event_id| {
-                            // SAFETY: `el` is a live `IRawElementProviderSimple` and `event_id` is
-                            // `UIA_LiveRegionChangedEventId`.
-                            HResult(unsafe { UiaRaiseAutomationEvent(el.as_raw(), event_id) }).ok()
-                        },
+                        raise_notification,
+                        |el, event_id| raise_event(el, event_id).ok(),
                     )
-                    .unwrap();
+                    .ok();
                 }
             }
         }

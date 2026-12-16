@@ -96,6 +96,51 @@ impl<'a> WideString<'a> {
     pub(crate) fn to_bstr(&self) -> ComResult<BStr> {
         BStr::from_wide(self.0)
     }
+
+    pub(crate) fn to_bstr_max(&self, max_length: i32) -> ComResult<BStr> {
+        if max_length < -1 {
+            return Err(invalid_arg());
+        }
+        if max_length == -1 {
+            return BStr::from_wide(self.0);
+        }
+        BStr::from_wide(truncate_wide_no_split_surrogate(self.0, max_length as usize))
+    }
+}
+
+/// Truncates `wide` to at most `max_utf16` UTF-16 code units without splitting a surrogate pair.
+pub(crate) fn truncate_wide_no_split_surrogate(wide: &[u16], max_utf16: usize) -> &[u16] {
+    let mut n = max_utf16.min(wide.len());
+    if n > 0 && n < wide.len() && (0xD800..=0xDBFF).contains(&wide[n - 1]) {
+        n -= 1;
+    }
+    &wide[..n]
+}
+
+/// Allocates a `BStr` from `s` honoring `ITextRangeProvider::GetText`'s `maxLength` contract:
+/// `E_INVALIDARG` for `< -1`, full text for `-1`, and a surrogate-safe UTF-16 limit for `>= 0`.
+pub(crate) fn bstr_from_str_max_utf16(s: &str, max_length: i32) -> ComResult<BStr> {
+    if max_length < -1 {
+        return Err(invalid_arg());
+    }
+    if max_length == -1 {
+        return BStr::new(s);
+    }
+    let limit = max_length as usize;
+    if limit == 0 {
+        return BStr::from_wide(&[]);
+    }
+    let mut utf16 = 0usize;
+    let mut end = 0usize;
+    for ch in s.chars() {
+        let n = ch.len_utf16();
+        if utf16 + n > limit {
+            break;
+        }
+        utf16 += n;
+        end += ch.len_utf8();
+    }
+    BStr::new(&s[..end])
 }
 
 /// Strips leading/trailing whitespace and zero-width space (`U+200B`, used by Rune's
