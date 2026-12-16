@@ -22,6 +22,7 @@ use super::resolve_normal_alignment;
 #[derive(Clone, Copy)]
 pub(super) struct FastChild {
     pub(super) main: f32,
+    pub(super) main_clamped: bool,
     pub(super) cross: f32,
     pub(super) margin: Rect<f32>,
     pub(super) border: Rect<f32>,
@@ -175,9 +176,11 @@ pub(super) fn resolve_fast_child(
             return None;
         }
     }
-    let main = main_val
-        .maybe_clamp(min_main_s.maybe_resolve(main_pct), max_main_s.maybe_resolve(main_pct))
-        .max(cpb_main);
+    let cmin_main = min_main_s.maybe_resolve(main_pct);
+    let cmax_main = max_main_s.maybe_resolve(main_pct);
+    let main_clamped =
+        cmin_main.is_some_and(|mn| mn > main_val) || cmax_main.is_some_and(|mx| mx < main_val);
+    let main = main_val.maybe_clamp(cmin_main, cmax_main).max(cpb_main);
     let aself = resolve_normal_alignment(cs.align_self().unwrap_or(align_items))
         .resolve_self_relative(cs_dir, Direction::Ltr, is_col);
     let overflow = cs.overflow();
@@ -206,6 +209,7 @@ pub(super) fn resolve_fast_child(
     };
     Some(FastChild {
         main,
+        main_clamped,
         cross,
         margin,
         border,
@@ -362,6 +366,9 @@ pub(super) fn try_enter_fast_row(
             false,
             false,
         )?;
+        if inner_w.is_none() && fc.main_clamped {
+            return None;
+        }
         if fc.aself.keyword == AlignItemsKeyword::Baseline {
             baseline_cnt += 1;
             if baseline_cnt > 1 {

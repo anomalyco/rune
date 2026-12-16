@@ -763,3 +763,202 @@ fn fast_row_and_col_handle_stretched_bordered_hidden_scrollbar_and_non_leaf_chil
     assert_eq!(st.box_layout(b).y.to_bits(), 14.0f32.to_bits());
     assert_eq!(st.first_baseline(root).unwrap().to_bits(), 24.0f32.to_bits());
 }
+
+fn add_node(st: &mut LayoutStore, key: u64, idx: u32, s: LayoutStyle, meas: Option<u64>, kids: &[SlotId]) -> SlotId {
+    let m = st.begin_children();
+    for &k in kids { st.push_child(k); }
+    st.sync_node(key, idx, s, meas, false, m, false).0
+}
+
+#[test]
+fn fast_path_auto_main_conflicting_min_max_matches_full_solver() {
+    let build = |dir: FlexDirection, min_px: Option<f32>, max_px: Option<f32>, fallback: bool| {
+        let (mut st, is_row) = (LayoutStore::new(), dir == FlexDirection::Row);
+        st.begin_commit();
+        let mut cs = if is_row { fixed_style(100.0, 20.0) } else { fixed_style(20.0, 100.0) };
+        if let Some(mn) = min_px { if is_row { cs.set_min_width(length(mn)); } else { cs.set_min_height(length(mn)); } }
+        if let Some(mx) = max_px { if is_row { cs.set_max_width(length(mx)); } else { cs.set_max_height(length(mx)); } }
+        if fallback { cs.set_order(1); }
+        let child = add_node(&mut st, 2, 1, cs, None, &[]);
+        let mut rs = LayoutStyle::rune_base(dir);
+        rs.set_justify_content(JustifyContent::CENTER);
+        let root = add_node(&mut st, 1, 0, rs, None, &[child]);
+        st.finish_flatten();
+        (st, root, child)
+    };
+    let avails = [Size::new(AvailableSpace::Definite(400.0), AvailableSpace::Definite(400.0)), Size::MAX_CONTENT];
+    for dir in [FlexDirection::Row, FlexDirection::Column] {
+        let is_row = dir == FlexDirection::Row;
+        for (mn, mx, exp_r, exp_c) in [(None, Some(50.0f32), 100.0f32, 50.0f32), (Some(120.0), None, 120.0, 120.0)] {
+            for avail in avails {
+                let (mut fast, fr, fc) = build(dir, mn, mx, false);
+                let (mut slow, sr, sc) = build(dir, mn, mx, true);
+                fast.compute_layout(fr, avail, def_leaf);
+                slow.compute_layout(sr, avail, def_leaf);
+                let (frl, fcl) = (fast.box_layout(fr), fast.box_layout(fc));
+                assert!(frl.bit_eq(&slow.box_layout(sr)), "{dir:?} {mn:?}/{mx:?} {avail:?}");
+                assert!(fcl.bit_eq(&slow.box_layout(sc)), "{dir:?} {mn:?}/{mx:?} {avail:?}");
+                let (rm, cm) = if is_row { (frl.w, fcl.w) } else { (frl.h, fcl.h) };
+                assert_eq!((rm.to_bits(), cm.to_bits()), (exp_r.to_bits(), exp_c.to_bits()));
+            }
+        }
+    }
+}
+
+#[test]
+fn indefinite_cross_and_intrinsic_keywords_do_not_prefill_stretch() {
+    let measure_var = |inp: LayoutInput, s: &LayoutStyle| {
+        compute_leaf_layout(inp, s, |_, av| {
+            Size::new(if av.width == AvailableSpace::MinContent { 60.0 } else { 120.0 }, 20.0)
+        })
+    };
+    // Auto/intrinsic-height `Row` inside auto-height `Column` gets an indefinite `cross_parent`
+    // and must not prefill `known_dimensions.height` on `Horizontal` probes.
+    for mid_h in [auto(), min_content(), max_content()] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut ls = LayoutStyle::rune_base(FlexDirection::Row);
+        ls.set_flex_grow(1.0);
+        ls.set_flex_shrink(1.0);
+        let leaf = add_node(&mut st, 3, 2, ls, Some(1), &[]);
+        let mut ms = LayoutStyle::rune_base(FlexDirection::Row);
+        ms.set_height(mid_h);
+        let mid = add_node(&mut st, 2, 1, ms, None, &[leaf]);
+        let outer = add_node(&mut st, 1, 0, LayoutStyle::rune_base(FlexDirection::Column), None, &[mid]);
+        st.finish_flatten();
+        let mut saw_indef = 0usize;
+        st.compute_layout(outer, Size::MAX_CONTENT, |inp, ctx, s| {
+            if ctx == Some(2) && inp.run_mode == RunMode::ComputeSize && inp.axis == RequestedAxis::Horizontal {
+                assert_eq!(inp.known_dimensions.height, None, "indefinite cross_parent for {mid_h:?}");
+                saw_indef += usize::from(inp.available_space.height.is_definite());
+            }
+            measure_var(inp, s)
+        });
+        assert!(saw_indef >= 1, "expected probe with indefinite cross_parent for {mid_h:?}");
+    }
+    // Intrinsic cross-size keywords must not prefill from a definite container cross size; `auto` does.
+    for (child_h, exp_known, exp_h) in [
+        (min_content(), None, 20.0f32),
+        (max_content(), None, 20.0),
+        (fit_content(length(80.0)), None, 20.0),
+        (auto(), Some(200.0), 200.0),
+    ] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut ls = LayoutStyle::rune_base(FlexDirection::Row);
+        ls.set_height(child_h);
+        ls.set_flex_grow(1.0);
+        ls.set_flex_shrink(1.0);
+        let leaf = add_node(&mut st, 2, 1, ls, Some(1), &[]);
+        let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+        rs.set_height(length(200.0));
+        let root = add_node(&mut st, 1, 0, rs, None, &[leaf]);
+        st.finish_flatten();
+        let mut probes = 0usize;
+        st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+            if ctx == Some(1) && inp.run_mode == RunMode::ComputeSize && inp.axis == RequestedAxis::Horizontal {
+                assert_eq!(inp.known_dimensions.height, exp_known, "child_h={child_h:?}");
+                probes += 1;
+            }
+            measure_var(inp, s)
+        });
+        assert!(probes >= 1);
+        assert_eq!(st.box_layout(leaf).h.to_bits(), exp_h.to_bits());
+    }
+}
+
+#[test]
+fn safety_modified_stretch_matches_between_fast_and_full_solver() {
+    let build = |dir: FlexDirection, safety: AlignmentSafety, auto_cross: bool, fallback: bool| {
+        let (mut st, is_row) = (LayoutStore::new(), dir == FlexDirection::Row);
+        st.begin_commit();
+        let mk = |mut s: LayoutStyle| { if fallback { s.set_order(1); } s };
+        let mut sa = LayoutStyle::rune_base(FlexDirection::Row);
+        if is_row { sa.set_width(length(40.0)); } else { sa.set_height(length(40.0)); }
+        sa.set_align_self(Some(AlignSelf { keyword: AlignItemsKeyword::Stretch, safety }));
+        let a = add_node(&mut st, 2, 1, mk(sa), None, &[]);
+        let sb = if is_row { fixed_style(40.0, 80.0) } else { fixed_style(80.0, 40.0) };
+        let b = add_node(&mut st, 3, 2, mk(sb), None, &[]);
+        let mut rs = LayoutStyle::rune_base(dir);
+        let cross = if auto_cross { auto() } else { length(80.0) };
+        rs.set_size(if is_row { Size::new(length(200.0), cross) } else { Size::new(cross, length(200.0)) });
+        let root = add_node(&mut st, 1, 0, rs, None, &[a, b]);
+        st.finish_flatten();
+        (st, root, a, b)
+    };
+    for dir in [FlexDirection::Row, FlexDirection::Column] {
+        for safety in [AlignmentSafety::Safe, AlignmentSafety::Unsafe] {
+            for auto_cross in [false, true] {
+                let (mut fast, fr, fa, fb) = build(dir, safety, auto_cross, false);
+                let (mut slow, sr, sa, sb) = build(dir, safety, auto_cross, true);
+                fast.compute_layout(fr, Size::MAX_CONTENT, def_leaf);
+                slow.compute_layout(sr, Size::MAX_CONTENT, def_leaf);
+                assert!(fast.box_layout(fr).bit_eq(&slow.box_layout(sr)));
+                assert!(fast.box_layout(fa).bit_eq(&slow.box_layout(sa)));
+                assert!(fast.box_layout(fb).bit_eq(&slow.box_layout(sb)));
+                let ac = if dir == FlexDirection::Row { fast.box_layout(fa).h } else { fast.box_layout(fa).w };
+                assert_eq!(ac.to_bits(), 80.0f32.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn safe_baseline_overflow_clamps_to_start_edge() {
+    let safe_b = Some(AlignSelf::safe(AlignItemsKeyword::Baseline));
+    let unsafe_b = Some(AlignSelf { keyword: AlignItemsKeyword::Baseline, safety: AlignmentSafety::Unsafe });
+    let aligned = |w: f32, h: f32, a: Option<AlignSelf>| { let mut s = fixed_style(w, h); s.set_align_self(a); s };
+    // Constrained 30px line: 20px child shifted down 14px would reach 34px -> safe falls back to 0.
+    for dir in [FlexDirection::Row, FlexDirection::RowReverse] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let a = add_node(&mut st, 2, 1, aligned(40.0, 30.0, safe_b), Some(1), &[]);
+        let b = add_node(&mut st, 3, 2, aligned(40.0, 20.0, safe_b), Some(2), &[]);
+        let c = add_node(&mut st, 4, 3, aligned(40.0, 20.0, unsafe_b), Some(3), &[]);
+        let mut rs = LayoutStyle::rune_base(dir);
+        rs.set_height(length(30.0));
+        let root = add_node(&mut st, 1, 0, rs, None, &[a, b, c]);
+        st.finish_flatten();
+        st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+            let mut out = compute_leaf_layout(inp, s, |_, _| Size::ZERO);
+            out.baselines.first = match ctx { Some(1) => Some(24.0), Some(2 | 3) => Some(10.0), _ => None };
+            out
+        });
+        assert_eq!(st.box_layout(a).y.to_bits(), 0.0f32.to_bits());
+        assert_eq!(st.box_layout(b).y.to_bits(), 0.0f32.to_bits(), "{dir:?} safe child must clamp");
+        assert_eq!(st.box_layout(c).y.to_bits(), 14.0f32.to_bits(), "{dir:?} unsafe child keeps shift");
+    }
+    // WrapReverse negative baseline shift overflows start edge -> safe falls back to 0.
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let a = add_node(&mut st, 2, 1, aligned(40.0, 10.0, safe_b), Some(1), &[]);
+    let b = add_node(&mut st, 3, 2, aligned(40.0, 20.0, safe_b), Some(2), &[]);
+    let c = add_node(&mut st, 4, 3, aligned(40.0, 10.0, Some(AlignSelf::BASELINE)), Some(3), &[]);
+    let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+    rs.set_flex_wrap(FlexWrap::WrapReverse);
+    let root = add_node(&mut st, 1, 0, rs, None, &[a, b, c]);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+        let mut out = compute_leaf_layout(inp, s, |_, _| Size::ZERO);
+        out.baselines.first = match ctx { Some(1 | 3) => Some(30.0), Some(2) => Some(25.0), _ => None };
+        out
+    });
+    assert_eq!(st.box_layout(a).y.to_bits(), 0.0f32.to_bits());
+    assert_eq!(st.box_layout(b).y.to_bits(), 0.0f32.to_bits());
+    assert_eq!(st.box_layout(c).y.to_bits(), (-5.0f32).to_bits());
+    // Column LTR and RTL (reversed cross start) with overflowing and fitting `safe baseline` items.
+    for (text_dir, exp_wide_x, exp_narrow_x) in [(Direction::Ltr, 0.0f32, 0.0f32), (Direction::Rtl, -10.0, 10.0)] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let wide = add_node(&mut st, 2, 1, aligned(40.0, 20.0, safe_b), None, &[]);
+        let narrow = add_node(&mut st, 3, 2, aligned(20.0, 20.0, safe_b), None, &[]);
+        let mut rs = LayoutStyle::rune_base(FlexDirection::Column);
+        rs.set_width(length(30.0));
+        rs.set_direction(text_dir);
+        let root = add_node(&mut st, 1, 0, rs, None, &[wide, narrow]);
+        st.finish_flatten();
+        st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+        assert_eq!(st.box_layout(wide).x.to_bits(), exp_wide_x.to_bits(), "{text_dir:?}");
+        assert_eq!(st.box_layout(narrow).x.to_bits(), exp_narrow_x.to_bits(), "{text_dir:?}");
+    }
+}

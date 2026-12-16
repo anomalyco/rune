@@ -1,6 +1,7 @@
 //! Iterative flex-basis resolution, automatic minimum sizing, line breaking, and container main sizing.
 
 use crate::geom::{AvailableSpace, MaybeMath, MaybeResolve, Rect, Size};
+use crate::length::Dimension;
 use crate::scratch::{
     FlexLineRange, PointAxisExt, RectAxisExt, RectAxisSumExt, SizeAxisExt, SizingKeywordResolution,
     SolverScratch, dir_main_axis, overflow_auto_min, resolve_sizing_keyword, sum_axis_gaps,
@@ -12,11 +13,36 @@ use crate::types::{AlignItemsKeyword, AlignSelf, BoxSizing, LayoutOutput, Sizing
 
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
+#[inline(always)]
+fn stretched_cross_size(
+    c: &AlgoConstants,
+    align_self: AlignSelf,
+    cross_style: Dimension,
+    margin_is_auto: Rect<bool>,
+    margin_cross: f32,
+    min_cross: Option<f32>,
+    max_cross: Option<f32>,
+) -> Option<f32> {
+    let dir = c.dir;
+    let cross_parent = c.node_inner_size.cross_axis(dir)?;
+    if c.is_wrap
+        || !c.has_definite_cross_size
+        || align_self.keyword != AlignItemsKeyword::Stretch
+        || !(cross_style.is_auto() || cross_style.is_stretch())
+        || margin_is_auto.cross_start(dir)
+        || margin_is_auto.cross_end(dir)
+    {
+        return None;
+    }
+    Some((cross_parent - margin_cross).max(0.0).maybe_clamp(min_cross, max_cross))
+}
+
 #[inline]
 pub(super) fn child_cross_avail_and_known_dims(
     c: &AlgoConstants,
     avail: Size<AvailableSpace>,
     size: Size<Option<f32>>,
+    size_style: Size<Dimension>,
     min_size: Size<Option<f32>>,
     max_size: Size<Option<f32>>,
     aspect: Option<f32>,
@@ -42,18 +68,19 @@ pub(super) fn child_cross_avail_and_known_dims(
     let mut cross_def = size.cross_axis(dir).is_some();
     let mut ckd = size.with_main_axis(dir, None);
     ckd.set_cross_axis(dir, ckd.cross_axis(dir).maybe_clamp(min_c, max_c));
-    if !c.is_wrap
-        && align_self.keyword == AlignItemsKeyword::Stretch
-        && !margin_is_auto.cross_start(dir)
-        && !margin_is_auto.cross_end(dir)
-        && ckd.cross_axis(dir).is_none()
-        && let Some(cp) = cross_parent
+    if ckd.cross_axis(dir).is_none()
+        && let Some(stretched) = stretched_cross_size(
+            c,
+            align_self,
+            size_style.cross_axis(dir),
+            margin_is_auto,
+            margin.cross_axis_sum(dir),
+            min_c,
+            max_c,
+        )
     {
-        ckd.set_cross_axis(
-            dir,
-            Some((cp - margin.cross_axis_sum(dir)).max(0.0).maybe_clamp(min_c, max_c)),
-        );
-        cross_def = c.has_definite_cross_size;
+        ckd.set_cross_axis(dir, Some(stretched));
+        cross_def = true;
     }
     (t_min, t_max, cross_avail, ckd, cross_def)
 }
@@ -86,7 +113,7 @@ pub(super) fn step_flex_base_size(
         };
         let slot = SlotId::from_node(node);
         let (t_min, t_max, cross_avail, ckd, cross_def) = child_cross_avail_and_known_dims(
-            &c, s.available_space, size, min_size, max_size, aspect, align_self, margin, m_auto,
+            &c, s.available_space, size, size_style, min_size, max_size, aspect, align_self, margin, m_auto,
         );
         let pb_main = (pad + border).main_axis_sum(dir);
 
@@ -356,12 +383,12 @@ pub(super) fn step_container_main_size(
         let line = solver.store.scratch.flex_lines[*li as usize];
         if *i < line.end {
             let idx = *i as usize;
-            let (node, style_min, style_pref, style_max, fb, ifb, fg, fs, rmin, mm, pb, is_scroll, isz, imin, imax, ar, aself, mc, m_auto) = {
+            let (node, style_min, style_pref, style_max, fb, ifb, fg, fs, rmin, mm, pb, is_scroll, isz, isz_style, imin, imax, ar, aself, mc, m_auto) = {
                 let it = &solver.store.scratch.flex_items[idx];
                 (it.node, it.min_size.main_axis(dir), it.size.main_axis(dir), it.max_size.main_axis(dir),
                  it.flex_basis, it.inner_flex_basis, it.flex_grow, it.flex_shrink, it.resolved_minimum_main_size,
                  it.margin.main_axis_sum(dir), (it.padding + it.border).main_axis_sum(dir), it.is_scroll_container(),
-                 it.size, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin.cross_axis_sum(dir),
+                 it.size, it.size_style, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin.cross_axis_sum(dir),
                  it.margin_is_auto)
             };
             let contrib = if *waiting {
@@ -395,17 +422,18 @@ pub(super) fn step_container_main_size(
                         let tmin = imin.maybe_apply_aspect_ratio(ar);
                         let tmax = imax.maybe_apply_aspect_ratio(ar);
                         ckd.set_cross_axis(dir, ckd.cross_axis(dir).maybe_clamp(tmin.cross_axis(dir), tmax.cross_axis(dir)));
-                        if !c.is_wrap
-                            && aself.keyword == AlignItemsKeyword::Stretch
-                            && !m_auto.cross_start(dir)
-                            && !m_auto.cross_end(dir)
-                            && ckd.cross_axis(dir).is_none()
-                            && let Some(cp) = cross_parent
+                        if ckd.cross_axis(dir).is_none()
+                            && let Some(stretched) = stretched_cross_size(
+                                &c,
+                                aself,
+                                isz_style.cross_axis(dir),
+                                m_auto,
+                                mc,
+                                tmin.cross_axis(dir),
+                                tmax.cross_axis(dir),
+                            )
                         {
-                            ckd.set_cross_axis(
-                                dir,
-                                Some((cp - mc).max(0.0).maybe_clamp(tmin.cross_axis(dir), tmax.cross_axis(dir))),
-                            );
+                            ckd.set_cross_axis(dir, Some(stretched));
                         }
                         let slot = SlotId::from_node(node);
                         let inp = measure_input(ckd, c.node_inner_size, c_avail, SizingMode::ContentSize, main_axis.into());

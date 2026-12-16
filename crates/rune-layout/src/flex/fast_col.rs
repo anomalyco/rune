@@ -130,6 +130,9 @@ pub(super) fn try_enter_fast_col(
             true,
             whole_rows,
         )?;
+        if inner_h.is_none() && fc.main_clamped {
+            return None;
+        }
         total_h += fc.main + fc.margin.vertical_axis_sum();
         if inner_w.is_none() {
             max_w = max_w.max(fc.cross + fc.margin.horizontal_axis_sum());
