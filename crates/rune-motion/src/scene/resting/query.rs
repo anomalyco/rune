@@ -115,7 +115,7 @@ impl Scene {
                     rest_x64: rx,
                     rest_y64: ry,
                     moving,
-                    anc_parent_intent: an.last.parent_intent_bits(),
+                    anc_parent_intent: an.last.cascaded_intent_bits(),
                 })
             }
             Some(SlotRef::Resting(pr)) => self.resting_world_pose_chain(r as u32, pr as u32),
@@ -130,6 +130,7 @@ impl Scene {
         let mut len = 1usize;
         let mut overflow: Vec<u32> = Vec::new();
         let mut cur = first_parent;
+        let mut intent_broken = false;
         let active_anc = loop {
             if len < stack.len() {
                 stack[len] = cur;
@@ -137,6 +138,7 @@ impl Scene {
             } else {
                 overflow.push(cur);
             }
+            intent_broken |= !nodes[cur as usize].ancestor_presented();
             match decode_slot(nodes[cur as usize].parent) {
                 None => break None,
                 Some(SlotRef::Active(ap)) => break Some(ap),
@@ -151,14 +153,8 @@ impl Scene {
                     return None;
                 }
                 let ar = &self.rests[ap];
-                (
-                    ar.origin_x,
-                    ar.origin_y,
-                    ar.rest_x,
-                    ar.rest_y,
-                    ar.moving,
-                    an.last.parent_intent_bits(),
-                )
+                let anc_intent = if intent_broken { 0 } else { an.last.cascaded_intent_bits() };
+                (ar.origin_x, ar.origin_y, ar.rest_x, ar.rest_y, ar.moving, anc_intent)
             }
         };
         if anc_moving {
@@ -221,7 +217,7 @@ impl Scene {
         let disp = rn.display_frame();
         let shown = Rect::new(origin_x64 as f32, origin_y64 as f32, disp.w, disp.h);
         let (radius, fill) = self.visuals.get(rn.visual, rn.id);
-        let fl = if rn.ancestor_presented() || anc_parent_intent != 0 {
+        let fl = if rn.ancestor_presented() {
             flags::ANCESTOR_ANIMATED | (anc_parent_intent << 16)
         } else {
             flags::ANIMATED
