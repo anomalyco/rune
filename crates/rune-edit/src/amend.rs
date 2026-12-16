@@ -378,6 +378,7 @@ impl TextEdit {
                 at: pre,
                 removed: shared(&old[pre..old_end]),
                 inserted: shared(&self.text[pre..pre + new_mid]),
+                extra: Vec::new(),
                 lens: [old.len(), self.text.len()],
                 before: before_meta,
                 after: after_meta,
@@ -389,30 +390,18 @@ impl TextEdit {
                 let h = Arc::make_mut(&mut self.history);
                 if let Some(last) = h.undo.back_mut() {
                     let old_bytes = last.bytes();
-                    let last_end = last.at + last.inserted.len();
-                    let amend_end = amend.at + amend.removed.len();
-                    if last.shifts.is_empty() && (last_end < amend.at || amend_end < last.at) {
-                        push_transform_shift(
-                            &mut last.shifts,
-                            TransformShift {
-                                at: last.at,
-                                del: last.removed.len(),
-                                ins: last.inserted.len(),
-                            },
-                        );
+                    if last.shifts.is_empty()
+                        && (!last.extra.is_empty()
+                            || last.is_disjoint_from(amend.at, amend.removed.len()))
+                    {
+                        for shift in last.hunk_shifts() {
+                            push_transform_shift(&mut last.shifts, shift);
+                        }
                     }
-                    let (s, e) = last.window(&amend);
-                    last.join(&old[s..e], amend);
-                    let (p, rem_len, ins_len) = diff(last.removed.as_str(), last.inserted.as_str());
-                    if p > 0 || rem_len < last.removed.len() || ins_len < last.inserted.len() {
-                        let trimmed_removed = shared(&last.removed[p..p + rem_len]);
-                        let trimmed_inserted = shared(&last.inserted[p..p + ins_len]);
-                        last.at += p;
-                        last.removed = trimmed_removed;
-                        last.inserted = trimmed_inserted;
-                    }
+                    last.join_with(amend, |s, e| &old[s..e]);
                     let unchanged = last.removed.is_empty()
                         && last.inserted.is_empty()
+                        && last.extra.is_empty()
                         && last.before.marks == last.after.marks
                         && last.before.blocks == last.after.blocks
                         && last.before.soft_breaks == last.after.soft_breaks;

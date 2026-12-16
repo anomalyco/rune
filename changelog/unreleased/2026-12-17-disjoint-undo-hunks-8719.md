@@ -1,0 +1,1 @@
+- Store distant folded edits as strictly disjoint hunks in `rune-edit` undo history (and serialize them as `"h": [[at, r, i], ...]` in `v: 2` history JSON) so folding two small edits far apart via `TextEdit::amend_text` avoids copying the untouched gap or evicting earlier undo steps. Single-hunk steps keep their existing allocation-free layout and JSON format. Closes #8719.
