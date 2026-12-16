@@ -231,6 +231,7 @@ struct AuditCx<'a> {
     view: SemanticView<'a>,
     options: &'a A11yAuditOptions,
     redact_secure: bool,
+    secure_ids: Option<HashSet<u64>>,
     modal_active: bool,
     ak_map: HashMap<u64, &'a AkNode>,
     active_descendants: HashSet<u64>,
@@ -258,11 +259,25 @@ fn audit_inner(
             }
         }
     }
+    let secure_ids = redact_secure.then(|| {
+        let mut ids = HashSet::default();
+        for &(id, _) in &update.nodes {
+            if id == ROOT || id == TOOLTIP || id == ANNOUNCER {
+                continue;
+            }
+            let (nid, _) = split_id(id);
+            if view.index_of_id(nid).is_some_and(|i| view.node_is_secure(i)) {
+                ids.insert(id.0);
+            }
+        }
+        ids
+    });
     let root = update.tree.as_ref().map_or(ROOT, |t| t.root);
     let mut cx = AuditCx {
         view,
         options,
         redact_secure,
+        secure_ids,
         modal_active: view.active_modal().is_some(),
         ak_map,
         active_descendants,
@@ -381,6 +396,10 @@ impl AuditCx<'_> {
         let role_name = roles::name(role);
         let key = n.author_id().map(str::to_owned);
         let inline_link = sub_link(split_id(id).1).is_some();
+        let is_caret_host = rt_own.is_some_and(|i| {
+            let rn = &self.view.nodes()[i];
+            self.view.is_caret_browsing_node(rn) || self.view.is_caret_row_stops_host(rn)
+        });
 
         // 1. UnnamedControl
         if self.options.is_enabled(A11yAuditRule::UnnamedControl) && is_control_role(role) {
@@ -400,13 +419,13 @@ impl AuditCx<'_> {
         if self.options.is_enabled(A11yAuditRule::FocusRoleMismatch) {
             let focusable = n.supports_action(Ak::Focus);
             if focusable && !is_allowed_focus_role(role) {
-                let caret_or_link_host = rt_own.is_some_and(|i| {
-                    let rn = &self.view.nodes()[i];
-                    self.view.is_caret_browsing_node(rn)
-                        || self.view.is_caret_row_stops_host(rn)
-                        || (role == Role::Label
-                            && rn.text_spec().is_some_and(|t| !t.cold.links.is_empty()))
-                });
+                let caret_or_link_host = is_caret_host
+                    || rt_own.is_some_and(|i| {
+                        role == Role::Label
+                            && self.view.nodes()[i]
+                                .text_spec()
+                                .is_some_and(|t| !t.cold.links.is_empty())
+                    });
                 if !caret_or_link_host {
                     self.push_issue(
                         key.clone(),
@@ -447,7 +466,11 @@ impl AuditCx<'_> {
                         .text_spec()
                         .is_some_and(|t| !t.cold.links.is_empty())
                 });
-            if interactive && !n.is_disabled() && !inline_link && !inline_link_host
+            if interactive
+                && !n.is_disabled()
+                && !inline_link
+                && !inline_link_host
+                && !is_caret_host
                 && let Some(b) = n.bounds()
             {
                 let w = b.width() as f32;
@@ -479,8 +502,9 @@ impl AuditCx<'_> {
             }
         }
 
-        // 5. LabelInNameMismatch (WCAG 2.5.3)
+        // 5. LabelInNameMismatch (WCAG 2.5.3) — interactive controls only, never containers.
         if self.options.is_enabled(A11yAuditRule::LabelInNameMismatch)
+            && is_control_role(role)
             && !inline_link
             && let Some(i) = rt_own
             && let Some(explicit_label) = self.view.nodes()[i]
@@ -489,7 +513,7 @@ impl AuditCx<'_> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            let visible = visible_descendant_text(&self.ak_map, n, None)
+            let visible = visible_descendant_text(&self.ak_map, n, self.secure_ids.as_ref())
                 .or_else(|| visible_runtime_text(self.view, i));
             if let Some(vis) = visible.as_deref().map(str::trim)
                 && vis.chars().any(char::is_alphanumeric)
@@ -529,7 +553,7 @@ impl AuditCx<'_> {
             if !eligible {
                 continue;
             }
-            let Some(raw_name) = computed_name(&self.ak_map, child, None) else { continue };
+            let Some(raw_name) = computed_name(&self.ak_map, child, self.secure_ids.as_ref()) else { continue };
             let norm = normalize_words(&raw_name);
             if norm.is_empty() {
                 continue;

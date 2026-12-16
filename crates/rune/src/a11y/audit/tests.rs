@@ -2,8 +2,8 @@ use crate::color::Color;
 use crate::pixels::Pixels;
 use crate::tok::TextStyle;
 use crate::{
-    A11yAuditOptions, A11yAuditRule, A11yIssue, Cx, El, Env, Link, Runtime, TextEdit, col, el, row,
-    text, text_input,
+    A11yAuditOptions, A11yAuditRule, A11yIssue, Cx, El, Env, Gradient, Link, Runtime, TextEdit,
+    col, el, row, text, text_input,
 };
 
 fn run_frame(view: fn(&(), &mut Cx<()>) -> El) -> Runtime<()> {
@@ -31,7 +31,7 @@ fn done_when_unnamed_icon_button_and_small_pressable_return_exact_two_issues() {
             .child(
                 el().key("tiny-hit")
                     .size(16.0, 16.0)
-                    .on_press(|_: &mut ()| {}),
+                    .on_background_press(|_: &mut ()| {}),
             )
     }
 
@@ -172,7 +172,7 @@ fn small_target_catches_unkeyed_on_press_and_respects_threshold() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().w_full().gap(8.0)
             // Unkeyed pressable omitted from AccessKit must still be audited.
-            .child(el().size(14.0, 14.0).on_press(|_: &mut ()| {}))
+            .child(el().size(14.0, 14.0).on_background_press(|_: &mut ()| {}))
             // Keyed small button.
             .child(
                 el().key("small-btn")
@@ -360,6 +360,16 @@ fn low_text_contrast_is_opt_in_and_skips_unresolvable_backdrops() {
                     .pixels(&img)
                     .child(text("On image").key("img-txt").color(Color::srgb(0xcccccc))),
             )
+            // Gradient-painted text: must be skipped instead of checking its flat fallback color.
+            .child(
+                text("Gradient ink")
+                    .key("grad-ink")
+                    .color(Color::srgb(0xcccccc))
+                    .text_gradient(Gradient::linear(
+                        0.0,
+                        [(0.0, Color::BLACK), (1.0, Color::srgb(0x222222))],
+                    )),
+            )
     }
 
     let rt = run_frame(view);
@@ -431,7 +441,7 @@ fn modal_inert_background_controls_are_skipped_while_modal_content_is_audited() 
             .child(
                 el().key("bg-tiny")
                     .size(12.0, 12.0)
-                    .on_press(|_: &mut ()| {}),
+                    .on_background_press(|_: &mut ()| {}),
             )
             // Open modal dialog containing one real issue.
             .child(
@@ -486,4 +496,97 @@ fn secure_node_details_are_redacted_for_strict_inspect_audit() {
     assert_eq!(redacted[0].rule, A11yAuditRule::UnnamedControl);
     assert!(redacted[0].detail.contains("redacted"), "got: {:?}", redacted[0].detail);
     assert!(!redacted[0].detail.contains("hunter2"));
+}
+
+#[test]
+fn containers_like_dialog_do_not_trigger_label_in_name_mismatch() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().gap(8.0).child(
+            col().key("settings-dlg")
+                .role("dialog")
+                .label("Settings")
+                .size(300.0, 200.0)
+                .child(text("Choose your preferred notification cadence.")),
+        )
+    }
+
+    let rt = run_frame(view);
+    let issues = rt.a11y_audit();
+    assert!(issues.is_empty(), "dialog container must not trigger LabelInNameMismatch, got: {issues:#?}");
+}
+
+#[test]
+fn strict_redaction_never_leaks_secure_child_image_label_into_public_ancestor_detail() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().gap(8.0)
+            // Public button wrapping a secure image with a sensitive label.
+            .child(
+                row().key("public-btn")
+                    .role("button")
+                    .label("Submit")
+                    .size(80.0, 32.0)
+                    .on_press(|_: &mut ()| {})
+                    .child(
+                        el().key("secret-badge")
+                            .role("img")
+                            .secure()
+                            .label("SECRET_CHILD_TOKEN")
+                            .size(16.0, 16.0),
+                    ),
+            )
+            // Toolbar with two public buttons whose only child is a secure image carrying a secret.
+            .child(
+                row().key("bar")
+                    .role("toolbar")
+                    .gap(4.0)
+                    .child(
+                        row().key("dup-a")
+                            .role("button")
+                            .size(48.0, 32.0)
+                            .focusable(true)
+                            .on_press(|_: &mut ()| {})
+                            .child(
+                                el().key("sec-img-a")
+                                    .role("img")
+                                    .secure()
+                                    .label("SECRET_SIBLING_NAME")
+                                    .size(16.0, 16.0),
+                            ),
+                    )
+                    .child(
+                        row().key("dup-b")
+                            .role("button")
+                            .size(48.0, 32.0)
+                            .focusable(true)
+                            .on_press(|_: &mut ()| {})
+                            .child(
+                                el().key("sec-img-b")
+                                    .role("img")
+                                    .secure()
+                                    .label("SECRET_SIBLING_NAME")
+                                    .size(16.0, 16.0),
+                            ),
+                    ),
+            )
+    }
+
+    let rt = run_frame(view);
+    let unredacted = rt.a11y_audit();
+    assert!(
+        find_issue(&unredacted, Some("public-btn"), A11yAuditRule::LabelInNameMismatch).is_some(),
+        "expected unredacted audit to detect LabelInNameMismatch, got: {unredacted:#?}"
+    );
+    assert!(
+        find_issue(&unredacted, Some("dup-b"), A11yAuditRule::DuplicateSiblingName).is_some(),
+        "expected unredacted audit to detect DuplicateSiblingName, got: {unredacted:#?}"
+    );
+
+    let redacted = rt.core().a11y_audit_redacted(&A11yAuditOptions::new(), true);
+    for issue in &redacted {
+        assert!(
+            !issue.detail.contains("SECRET_CHILD_TOKEN")
+                && !issue.detail.contains("SECRET_SIBLING_NAME"),
+            "secure child label leaked into public ancestor issue detail: {issue:#?}"
+        );
+    }
 }

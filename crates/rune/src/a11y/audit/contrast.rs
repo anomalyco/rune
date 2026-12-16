@@ -45,7 +45,7 @@ impl AuditCx<'_> {
             }
             let Some(bg_color) = bg.filter(|c| c.a >= 0.995) else { continue };
             let Some(spec) = n.text_spec().filter(|_| n.input.is_none()) else { continue };
-            if spec.redacted || text::spoken_text(spec).trim().is_empty() {
+            if spec.redacted || spec.has_text_gradient() || text::spoken_text(spec).trim().is_empty() {
                 continue;
             }
             let fg_alpha = (spec.color.a * eff_op).clamp(0.0, 1.0);

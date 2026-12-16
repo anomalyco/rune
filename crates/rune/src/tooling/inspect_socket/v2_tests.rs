@@ -757,7 +757,23 @@ fn parse_and_eval_a11y_audit_roundtrip_and_strict_redaction() {
                 crate::el()
                     .key("tiny-hit")
                     .size(16.0, 16.0)
-                    .on_press(|_: &mut AuditState| {}),
+                    .on_background_press(|_: &mut AuditState| {}),
+            )
+            .child(
+                crate::row()
+                    .key("public-wrap")
+                    .role("button")
+                    .label("Action")
+                    .size(80.0, 32.0)
+                    .on_press(|_: &mut AuditState| {})
+                    .child(
+                        crate::el()
+                            .key("secure-child-img")
+                            .role("img")
+                            .secure()
+                            .label("SECRET_IMG_MUST_NOT_LEAK")
+                            .size(16.0, 16.0),
+                    ),
             )
             .child(
                 crate::text_input(&s.secret, crate::tok::type_::BODY)
@@ -794,5 +810,7 @@ fn parse_and_eval_a11y_audit_roundtrip_and_strict_redaction() {
         secret_issue["detail"].as_str().unwrap_or("").contains("redacted"),
         "expected redacted detail on secure node, got: {secret_issue}"
     );
-    assert!(!payload.to_string().contains("TOP_SECRET_VALUE"));
+    let serialized = payload.to_string();
+    assert!(!serialized.contains("TOP_SECRET_VALUE"));
+    assert!(!serialized.contains("SECRET_IMG_MUST_NOT_LEAK"));
 }
