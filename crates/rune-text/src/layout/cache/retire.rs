@@ -1,25 +1,24 @@
+#![forbid(unsafe_code)]
 //! Bounded, time-sliced retirement of evicted and superseded large [`ParagraphLayout`]s.
 //!
-//! Dropping a settled multi-thousand-paragraph document synchronously inside `end_commit` or
-//! `Node::drop` frees thousands of `Rc<BrokenParagraph>` trees (and `munmap`s a large
-//! `Vec<Paragraph>`) in one frame. This queue transfers ownership of unpinned large layouts out
-//! of the cache or dying node, warms [`BrokenParagraphPool`] from up to `512` tail records when
-//! recycling is enabled, and slices the remaining `Paragraph` drops across subsequent frames
-//! while maintaining exact, zero-ABA `LAYOUTS_GAUGE` accounting.
+//! Transfers unpinned large `ParagraphLayout`s (`> 256` shaped records) out of `Cache` or dying
+//! nodes, warms [`BrokenParagraphPool`] from up to `512` tail records when recycling is enabled,
+//! and slices the remaining `Paragraph` drops across subsequent frames with exact, zero-ABA
+//! `LAYOUTS_GAUGE` accounting.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
 use super::pool::{BrokenParagraphPool, RECYCLE_POOL_MAX_BYTES, RECYCLE_POOL_MAX_SLOTS};
-use super::tracker::{DetachedWeak, LayoutTracker, LayoutTrackerHandle};
+use super::tracker::{DetachedWeak, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
 use super::{Cache, LAYOUTS_GAUGE};
 use crate::{BrokenParagraph, Paragraph, ParagraphLayout, TextLayout, TextSystem};
 
 /// Unpinned [`ParagraphLayout`]s with at most this many shaped records drop synchronously.
 pub(crate) const RETIRE_SYNC_SHAPED_CAP: usize = 256;
 /// Number of `Paragraph` drops between `rune_core::time::now()` elapsed checks.
-const RETIRE_CLOCK_STRIDE: usize = 16;
+pub(super) const RETIRE_CLOCK_STRIDE: usize = 16;
 /// Maximum queued retired batches before oldest batches drain synchronously as backpressure.
 pub(super) const RETIRE_MAX_BATCHES: usize = 4;
 /// Maximum queued `Paragraph` records across all retired batches before oldest batches drain
@@ -38,22 +37,17 @@ const RETIRE_RECYCLE_WARM_SCAN: usize = 512;
 
 /// Tracker transfer mode for a `ParagraphLayout` evicted directly from `Cache<Rc<ParagraphLayout>>`.
 pub(super) enum RetiredEntryMode {
-    /// Container `vec_addr` was already released from `LayoutTracker.active`; inner shaped
-    /// `p.layout` pointers remain active-tracked and release incrementally per popped tail record.
     ActivePerParagraph { released_meta: u32 },
-    /// Container + inner layouts were tracked as a single `TRACKED_WHOLE_BIT` charge already
-    /// removed from `LayoutTracker.active`.
     WholeLease { released_bytes: u32 },
 }
 
 enum RetireTrackerMode {
-    ActivePerParagraph {
-        vec_bytes: usize,
-    },
+    ActivePerParagraph { vec_bytes: usize },
     WholeLease {
         vec_bytes: usize,
         payload_bytes: usize,
-        total_records: usize,
+        total_shaped: usize,
+        remaining_shaped: usize,
         prune_detached_on_finish: bool,
     },
 }
@@ -71,23 +65,32 @@ impl RetiredBatch {
 
     #[inline]
     fn needs_prune_on_finish(&self) -> bool {
-        matches!(
-            self.mode,
-            RetireTrackerMode::WholeLease { prune_detached_on_finish: true, .. }
-        )
+        matches!(self.mode, RetireTrackerMode::WholeLease { prune_detached_on_finish: true, .. })
+    }
+
+    #[inline]
+    fn note_shaped_popped(&mut self) {
+        if let RetireTrackerMode::WholeLease { remaining_shaped, .. } = &mut self.mode {
+            *remaining_shaped = remaining_shaped.saturating_sub(1);
+        }
     }
 
     #[inline]
     fn leased_bytes(&self) -> usize {
         match self.mode {
             RetireTrackerMode::ActivePerParagraph { vec_bytes } => vec_bytes,
-            RetireTrackerMode::WholeLease { vec_bytes, payload_bytes, total_records, .. } => {
-                let rem = self.paragraphs.len();
-                let payload = if rem == 0 || total_records == 0 || payload_bytes == 0 {
+            RetireTrackerMode::WholeLease {
+                vec_bytes, payload_bytes, total_shaped, remaining_shaped, ..
+            } => {
+                let payload = if self.paragraphs.is_empty()
+                    || total_shaped == 0
+                    || remaining_shaped == 0
+                    || payload_bytes == 0
+                {
                     0
                 } else {
-                    ((payload_bytes as u64).saturating_mul(rem as u64) / (total_records as u64))
-                        as usize
+                    ((payload_bytes as u64).saturating_mul(remaining_shaped as u64)
+                        / (total_shaped as u64)) as usize
                 };
                 vec_bytes.saturating_add(payload)
             }
@@ -156,8 +159,7 @@ impl ParagraphRetireQueue {
     fn release_active_paragraph(tr: &mut LayoutTracker, p: &Paragraph) {
         let addr = Rc::as_ptr(&p.layout).addr();
         tr.release_ptr(addr, || {
-            (Rc::strong_count(&p.layout) > 1)
-                .then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
+            (Rc::strong_count(&p.layout) > 1).then(|| DetachedWeak::Layout(Rc::downgrade(&p.layout)))
         });
     }
 
@@ -173,6 +175,46 @@ impl ParagraphRetireQueue {
         }
     }
 
+    /// Computes deduplicated Stage-1 + Stage-2 heap bytes and shaped record count for an
+    /// untracked `Vec<Paragraph>` (skipping layouts already accounted in `LayoutTracker`).
+    fn untracked_payload_stats(
+        tracker: &LayoutTrackerHandle,
+        paragraphs: &[Paragraph],
+    ) -> (usize, usize) {
+        if !procwatch::gauges_enabled() {
+            return (0, 0);
+        }
+        let (mut total_bytes, mut shaped_count) = (0usize, 0usize);
+        let (mut seen_buf, mut seen_len) = ([0usize; 4], 0usize);
+        let mut seen_overflow: Option<rune_core::fx::FxHashSet<usize>> = None;
+        let mut scan = |tr: Option<&LayoutTracker>| {
+            for p in paragraphs {
+                if !p.is_shaped() {
+                    continue;
+                }
+                shaped_count += 1;
+                if Rc::strong_count(&p.layout) > 1 {
+                    let addr = Rc::as_ptr(&p.layout).addr();
+                    if tr.is_some_and(|t| t.is_tracked(addr)) || seen_buf[..seen_len].contains(&addr) {
+                        continue;
+                    }
+                    if seen_len < seen_buf.len() {
+                        seen_buf[seen_len] = addr;
+                        seen_len += 1;
+                    } else if !seen_overflow
+                        .get_or_insert_with(rune_core::fx::FxHashSet::default)
+                        .insert(addr)
+                    {
+                        continue;
+                    }
+                }
+                total_bytes = total_bytes.saturating_add(layout_heap_bytes(&p.layout));
+            }
+        };
+        if let Some(rc) = &tracker.0 { scan(Some(&rc.borrow())); } else { scan(None); }
+        (total_bytes, shaped_count)
+    }
+
     fn warm_recycle_tail(
         tracker: &LayoutTrackerHandle,
         batch: &mut RetiredBatch,
@@ -184,23 +226,16 @@ impl ParagraphRetireQueue {
         if slots_left == 0 || budget == 0 || batch.paragraphs.is_empty() {
             return;
         }
-        let rem_before = batch.paragraphs.len();
         let mut has_owned_caps = pool.as_deref().is_some_and(BrokenParagraphPool::has_owned_caps);
-        let mut scanned = 0usize;
-        let mut recycled_bytes = 0usize;
+        let (mut scanned, mut shaped_popped, mut recycled_bytes) = (0usize, 0usize, 0usize);
         Self::with_active_tracker(tracker, batch.is_active_per_paragraph(), |mut tr| {
             while scanned < RETIRE_RECYCLE_WARM_SCAN && slots_left > 0 && budget > 0 {
                 let Some(p) = batch.paragraphs.pop() else { break };
                 scanned += 1;
-                if !p.is_shaped() {
-                    continue;
-                }
-                if let Some(tr) = tr.as_deref_mut() {
-                    Self::release_active_paragraph(tr, &p);
-                }
-                if Rc::strong_count(&p.layout) != 1 {
-                    continue;
-                }
+                if !p.is_shaped() { continue; }
+                shaped_popped += 1;
+                if let Some(tr) = tr.as_deref_mut() { Self::release_active_paragraph(tr, &p); }
+                if Rc::strong_count(&p.layout) != 1 { continue; }
                 Self::clear_owned_cap(pool, &mut has_owned_caps, &p.layout);
                 let added = BrokenParagraphPool::push_rc_within_budget(pool, p.layout, budget);
                 if added > 0 {
@@ -210,16 +245,20 @@ impl ParagraphRetireQueue {
                 }
             }
         });
-        if let RetireTrackerMode::WholeLease { payload_bytes, total_records, .. } = &mut batch.mode {
-            let rem_after = batch.paragraphs.len();
-            let prop_rem = if rem_before == 0 {
+        if let RetireTrackerMode::WholeLease {
+            payload_bytes, total_shaped, remaining_shaped, ..
+        } = &mut batch.mode
+        {
+            let after_rem = remaining_shaped.saturating_sub(shaped_popped);
+            let prop_rem = if *total_shaped == 0 || after_rem == 0 {
                 0
             } else {
-                ((*payload_bytes as u64).saturating_mul(rem_after as u64) / (rem_before as u64))
+                ((*payload_bytes as u64).saturating_mul(after_rem as u64) / (*total_shaped as u64))
                     as usize
             };
             *payload_bytes = prop_rem.min(payload_bytes.saturating_sub(recycled_bytes));
-            *total_records = rem_after;
+            *total_shaped = after_rem;
+            *remaining_shaped = after_rem;
         }
     }
 
@@ -235,12 +274,8 @@ impl ParagraphRetireQueue {
             .is_some_and(BrokenParagraphPool::has_owned_caps);
         Self::with_active_tracker(tracker, batch.is_active_per_paragraph(), |mut tr| {
             while let Some(p) = batch.paragraphs.pop() {
-                if !p.is_shaped() {
-                    continue;
-                }
-                if let Some(tr) = tr.as_deref_mut() {
-                    Self::release_active_paragraph(tr, &p);
-                }
+                if !p.is_shaped() { continue; }
+                if let Some(tr) = tr.as_deref_mut() { Self::release_active_paragraph(tr, &p); }
                 if let Some(p_pool) = pool.as_deref_mut() {
                     Self::clear_owned_cap(p_pool, &mut has_owned_caps, &p.layout);
                 }
@@ -262,22 +297,16 @@ impl ParagraphRetireQueue {
         if batch.paragraphs.is_empty() {
             let prune = batch.needs_prune_on_finish();
             drop(batch);
-            if prune {
-                self.tracker.with_mut(LayoutTracker::prune_detached);
-            }
+            if prune { self.tracker.with_mut(LayoutTracker::prune_detached); }
             self.sync_lease();
-            if recycle && let Some(p) = pool.as_deref_mut() {
-                p.sync_gauge();
-            }
+            if recycle && let Some(p) = pool.as_deref_mut() { p.sync_gauge(); }
             return;
         }
         self.queued_records = self.queued_records.saturating_add(batch.paragraphs.len());
         self.batches.push_back(batch);
         self.enforce_backpressure(pool);
         self.sync_lease();
-        if recycle && let Some(p) = pool.as_deref_mut() {
-            p.sync_gauge();
-        }
+        if recycle && let Some(p) = pool.as_deref_mut() { p.sync_gauge(); }
     }
 
     fn enforce_backpressure(&mut self, pool: &mut Option<Box<BrokenParagraphPool>>) {
@@ -303,16 +332,14 @@ impl ParagraphRetireQueue {
             let mut popped = 0usize;
             let front_emptied = {
                 let front = self.batches.front_mut().expect("front batch present");
-                Self::with_active_tracker(&self.tracker, front.is_active_per_paragraph(), |mut tr| {
+                let is_active = front.is_active_per_paragraph();
+                Self::with_active_tracker(&self.tracker, is_active, |mut tr| {
                     while popped < excess {
                         let Some(p) = front.paragraphs.pop() else { break };
                         popped += 1;
-                        if !p.is_shaped() {
-                            continue;
-                        }
-                        if let Some(tr) = tr.as_deref_mut() {
-                            Self::release_active_paragraph(tr, &p);
-                        }
+                        if !p.is_shaped() { continue; }
+                        front.note_shaped_popped();
+                        if let Some(tr) = tr.as_deref_mut() { Self::release_active_paragraph(tr, &p); }
                         Self::clear_owned_cap(pool, &mut has_owned_caps, &p.layout);
                     }
                 });
@@ -325,14 +352,12 @@ impl ParagraphRetireQueue {
                 drop(oldest);
             }
         }
-        if needs_prune {
-            self.tracker.with_mut(LayoutTracker::prune_detached);
-        }
+        if needs_prune { self.tracker.with_mut(LayoutTracker::prune_detached); }
     }
 
-    /// Pops retired paragraphs within `max_shaped` and `budget`, always making forward progress
-    /// (`>= 1` shaped record or completing a deferred large empty `Vec<Paragraph>` `munmap`) even
-    /// when `budget == Duration::ZERO`. Returns `true` while retired batches remain queued.
+    /// Pops retired paragraphs within `max_shaped` and `budget`, always making bounded forward
+    /// progress (at least 1 shaped record, `RETIRE_CLOCK_STRIDE` unshaped records, or completing
+    /// a deferred large empty `Vec<Paragraph>` `munmap`) even when `budget == Duration::ZERO`.
     pub(super) fn drain_step(
         &mut self,
         pool: &mut Option<Box<BrokenParagraphPool>>,
@@ -345,12 +370,9 @@ impl ParagraphRetireQueue {
         }
         let started = rune_core::time::now();
         let half_budget = budget / 2;
-        let mut shaped_dropped = 0usize;
-        let mut drops_since_clock = 0usize;
+        let (mut shaped_dropped, mut drops_since_clock) = (0usize, 0usize);
         let mut has_owned_caps = pool.as_deref().is_some_and(BrokenParagraphPool::has_owned_caps);
-        let mut spent_over_half = false;
-        let mut hit_budget = false;
-        let mut needs_prune = false;
+        let (mut spent_over_half, mut hit_budget, mut needs_prune) = (false, false, false);
 
         loop {
             let Some(front_empty) = self.batches.front().map(|b| b.paragraphs.is_empty()) else {
@@ -360,21 +382,19 @@ impl ParagraphRetireQueue {
                 let finished = self.batches.pop_front().expect("front batch present");
                 needs_prune |= finished.needs_prune_on_finish();
                 drop(finished);
-                if budget.is_zero() || started.elapsed() >= budget {
-                    break;
-                }
+                if budget.is_zero() || started.elapsed() >= budget { break; }
                 continue;
             }
             let mut popped = 0usize;
             let empty_cap = {
                 let front = self.batches.front_mut().expect("front batch present");
-                Self::with_active_tracker(&self.tracker, front.is_active_per_paragraph(), |mut tr| {
+                let is_active = front.is_active_per_paragraph();
+                Self::with_active_tracker(&self.tracker, is_active, |mut tr| {
                     while let Some(p) = front.paragraphs.pop() {
                         popped += 1;
                         if p.is_shaped() {
-                            if let Some(tr) = tr.as_deref_mut() {
-                                Self::release_active_paragraph(tr, &p);
-                            }
+                            front.note_shaped_popped();
+                            if let Some(tr) = tr.as_deref_mut() { Self::release_active_paragraph(tr, &p); }
                             Self::clear_owned_cap(pool, &mut has_owned_caps, &p.layout);
                             shaped_dropped += 1;
                         }
@@ -384,15 +404,12 @@ impl ParagraphRetireQueue {
                             hit_budget = true;
                             break;
                         }
-                        let check_clock = (shaped_dropped >= 1
-                            && (budget.is_zero() || drops_since_clock >= RETIRE_CLOCK_STRIDE))
-                            || (!budget.is_zero() && drops_since_clock >= RETIRE_CLOCK_STRIDE * 16);
-                        if check_clock {
+                        if drops_since_clock >= RETIRE_CLOCK_STRIDE
+                            || (budget.is_zero() && shaped_dropped >= 1)
+                        {
                             drops_since_clock = 0;
                             let elapsed = started.elapsed();
-                            if elapsed >= half_budget {
-                                spent_over_half = true;
-                            }
+                            if elapsed >= half_budget { spent_over_half = true; }
                             if elapsed >= budget {
                                 hit_budget = true;
                                 break;
@@ -404,27 +421,20 @@ impl ParagraphRetireQueue {
             };
             self.queued_records = self.queued_records.saturating_sub(popped);
             if let Some(cap) = empty_cap {
-                let defer_unmap = cap >= RETIRE_DEFER_UNMAP_CAP
-                    && (spent_over_half || started.elapsed() >= half_budget);
-                if defer_unmap {
+                if cap >= RETIRE_DEFER_UNMAP_CAP && (spent_over_half || started.elapsed() >= half_budget) {
                     break;
                 }
                 let finished = self.batches.pop_front().expect("front batch present");
                 needs_prune |= finished.needs_prune_on_finish();
                 drop(finished);
             }
-            if hit_budget {
-                break;
-            }
+            if hit_budget { break; }
         }
-        if needs_prune {
-            self.tracker.with_mut(LayoutTracker::prune_detached);
-        }
+        if needs_prune { self.tracker.with_mut(LayoutTracker::prune_detached); }
         self.sync_lease();
         !self.batches.is_empty()
     }
 
-    /// Synchronously drains all queued retired batches and releases their gauge accounting.
     pub(super) fn flush_all(&mut self, mut pool: Option<&mut Option<Box<BrokenParagraphPool>>>) {
         if self.batches.is_empty() {
             self.queued_records = 0;
@@ -436,14 +446,24 @@ impl ParagraphRetireQueue {
             needs_prune |= Self::drain_batch_sync(&self.tracker, batch, pool.as_deref_mut());
         }
         self.queued_records = 0;
-        if needs_prune {
-            self.tracker.with_mut(LayoutTracker::prune_detached);
-        }
+        if needs_prune { self.tracker.with_mut(LayoutTracker::prune_detached); }
         self.lease.set(0);
     }
 }
 
 impl Cache<Rc<BrokenParagraph>> {
+    #[inline]
+    pub(crate) fn begin_runtime_frame(&mut self) {
+        self.in_runtime_frame = true;
+        self.retired_stepped_in_frame = false;
+    }
+
+    #[inline]
+    pub(crate) fn end_runtime_frame(&mut self) {
+        self.in_runtime_frame = false;
+        self.retired_stepped_in_frame = false;
+    }
+
     #[inline]
     pub(crate) fn has_retired_paragraphs(&self) -> bool {
         self.retired.as_deref().is_some_and(|r| !r.is_empty())
@@ -475,9 +495,7 @@ impl Cache<Rc<BrokenParagraph>> {
             .retired
             .get_or_insert_with(|| Box::new(ParagraphRetireQueue::new(tracker)));
         queue.enqueue_batch(batch, &mut self.recycle, recycle);
-        if queue.is_empty() {
-            self.retired = None;
-        }
+        if queue.is_empty() { self.retired = None; }
     }
 
     /// Enqueues a cache-evicted unpinned `ParagraphLayout` whose `vec_addr` was already removed
@@ -488,6 +506,7 @@ impl Cache<Rc<BrokenParagraph>> {
         entry_mode: RetiredEntryMode,
         recycle: bool,
     ) {
+        let shaped_hint = para.shaped_record_hint();
         let Ok(pl) = Rc::try_unwrap(para) else { return };
         let Ok(paragraphs) = Rc::try_unwrap(pl.paragraphs) else { return };
         let raw_vec_bytes = paragraphs.capacity().saturating_mul(std::mem::size_of::<Paragraph>());
@@ -500,10 +519,12 @@ impl Cache<Rc<BrokenParagraph>> {
             RetiredEntryMode::WholeLease { released_bytes } => {
                 let total = released_bytes as usize;
                 let vec_bytes = raw_vec_bytes.min(total);
+                let total_shaped = shaped_hint.min(paragraphs.len());
                 RetireTrackerMode::WholeLease {
                     vec_bytes,
                     payload_bytes: total.saturating_sub(vec_bytes),
-                    total_records: paragraphs.len(),
+                    total_shaped,
+                    remaining_shaped: total_shaped,
                     prune_detached_on_finish: false,
                 }
             }
@@ -511,19 +532,18 @@ impl Cache<Rc<BrokenParagraph>> {
         self.enqueue_retired_batch(RetiredBatch { paragraphs, mode }, recycle);
     }
 
-    /// Enqueues a standalone unpinned `ParagraphLayout` (e.g. from `Node::drop`, `last_paragraphs`,
-    /// or `exits/retire.rs`), releasing `vec_addr` from `LayoutTracker.detached` / `active` BEFORE
-    /// `Rc::try_unwrap(pl.paragraphs)` so address reuse cannot ABA-collide.
+    /// Enqueues a standalone unpinned `ParagraphLayout`, releasing `vec_addr` from
+    /// `LayoutTracker.detached` / `active` BEFORE `Rc::try_unwrap(pl.paragraphs)` (zero ABA).
     pub(crate) fn retire_standalone_paragraph(&mut self, para: Rc<ParagraphLayout>, recycle: bool) {
+        let shaped_hint = para.shaped_record_hint();
         if Rc::strong_count(&para) != 1
             || Rc::strong_count(&para.paragraphs) != 1
-            || para.shaped_record_hint() <= RETIRE_SYNC_SHAPED_CAP
+            || shaped_hint <= RETIRE_SYNC_SHAPED_CAP
         {
             return;
         }
         let vec_addr = Rc::as_ptr(&para.paragraphs).addr();
-        let mut released_bytes = 0u32;
-        let mut was_detached = false;
+        let (mut released_bytes, mut was_detached) = (0u32, false);
         if procwatch::gauges_enabled() {
             self.tracker.with_mut(|tr| {
                 if let Some(cost) = tr.take_detached_paragraph(vec_addr) {
@@ -537,50 +557,59 @@ impl Cache<Rc<BrokenParagraph>> {
         let Ok(pl) = Rc::try_unwrap(para) else { return };
         let Ok(paragraphs) = Rc::try_unwrap(pl.paragraphs) else { return };
         let raw_vec_bytes = paragraphs.capacity().saturating_mul(std::mem::size_of::<Paragraph>());
-        let (vec_bytes, payload_bytes) = if released_bytes > 0 {
+        let (vec_bytes, payload_bytes, total_shaped) = if released_bytes > 0 {
             let total = released_bytes as usize;
             let vb = raw_vec_bytes.min(total);
-            (vb, total.saturating_sub(vb))
+            (vb, total.saturating_sub(vb), shaped_hint.min(paragraphs.len()))
         } else if procwatch::gauges_enabled() {
-            (raw_vec_bytes, 0)
+            let (pb, sc) = ParagraphRetireQueue::untracked_payload_stats(&self.tracker, &paragraphs);
+            (raw_vec_bytes, pb, sc)
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
         let mode = RetireTrackerMode::WholeLease {
             vec_bytes,
             payload_bytes,
-            total_records: paragraphs.len(),
+            total_shaped,
+            remaining_shaped: total_shaped,
             prune_detached_on_finish: was_detached,
         };
         self.enqueue_retired_batch(RetiredBatch { paragraphs, mode }, recycle);
     }
 
-    /// Enqueues an already-untracked `Vec<Paragraph>` (from `RebreakSource::Owned` or a large
-    /// in-place splice) for time-sliced destruction.
+    /// Enqueues an untracked `Vec<Paragraph>` (from `RebreakSource::Owned` or a large in-place
+    /// splice), charging both its `Vec<Paragraph>` buffer and its unique untracked shaped
+    /// `BrokenParagraph` payload bytes onto `LAYOUTS_GAUGE`.
     pub(crate) fn enqueue_retired_vec(&mut self, paragraphs: Vec<Paragraph>, recycle: bool) {
-        if paragraphs.is_empty() {
-            return;
-        }
-        let vec_bytes = if procwatch::gauges_enabled() {
-            paragraphs.capacity().saturating_mul(std::mem::size_of::<Paragraph>())
+        if paragraphs.is_empty() { return; }
+        let (vec_bytes, payload_bytes, total_shaped) = if procwatch::gauges_enabled() {
+            let vb = paragraphs.capacity().saturating_mul(std::mem::size_of::<Paragraph>());
+            let (pb, sc) = ParagraphRetireQueue::untracked_payload_stats(&self.tracker, &paragraphs);
+            (vb, pb, sc)
         } else {
-            0
+            (0, 0, 0)
         };
         let mode = RetireTrackerMode::WholeLease {
             vec_bytes,
-            payload_bytes: 0,
-            total_records: paragraphs.len(),
+            payload_bytes,
+            total_shaped,
+            remaining_shaped: total_shaped,
             prune_detached_on_finish: false,
         };
         self.enqueue_retired_batch(RetiredBatch { paragraphs, mode }, recycle);
     }
 
-    /// Drives one time-sliced retirement step from the host/runtime frame loop.
+    /// Drives one time-sliced retirement step, enforcing at most one slice per outer `Runtime::frame`.
     pub(crate) fn step_retired_paragraphs(&mut self, budget: Duration) -> bool {
+        if self.in_runtime_frame && self.retired_stepped_in_frame {
+            return self.has_retired_paragraphs();
+        }
+        if self.in_runtime_frame {
+            self.retired_stepped_in_frame = true;
+        }
         self.step_retired_paragraphs_capped(usize::MAX, budget)
     }
 
-    /// Deterministic test/internal driver capping the number of shaped records dropped per slice.
     #[cfg(test)]
     pub(crate) fn step_retired_paragraphs_max_shaped(
         &mut self,
@@ -591,32 +620,24 @@ impl Cache<Rc<BrokenParagraph>> {
     }
 
     fn step_retired_paragraphs_capped(&mut self, max_shaped: usize, budget: Duration) -> bool {
-        let Some(queue) = self.retired.as_deref_mut() else {
-            return false;
-        };
+        let Some(queue) = self.retired.as_deref_mut() else { return false };
         queue.mark_stepped_in_frame();
         let more = queue.drain_step(&mut self.recycle, max_shaped, budget);
-        if !more {
-            self.retired = None;
-        }
+        if !more { self.retired = None; }
         more
     }
 
-    /// Fallback slice inside `TextSystem::end_commit` for standalone callers that do not drive
-    /// `step_retired_paragraphs`; skipped when the frame loop already stepped retirement.
+    /// Fallback slice inside `TextSystem::end_commit` for standalone callers; skipped during an
+    /// active outer `Runtime::frame` or when the caller already stepped retirement.
     pub(super) fn step_retired_end_commit_fallback(&mut self) {
-        let Some(queue) = self.retired.as_deref_mut() else {
-            return;
-        };
-        if queue.take_stepped_in_frame() {
-            return;
-        }
+        if self.in_runtime_frame { return; }
+        let Some(queue) = self.retired.as_deref_mut() else { return };
+        if queue.take_stepped_in_frame() { return; }
         if !queue.drain_step(&mut self.recycle, usize::MAX, RETIRE_ACTIVE_BUDGET) {
             self.retired = None;
         }
     }
 
-    /// Synchronously drains all queued retired batches and releases the queue box (`0 B` heap).
     pub(crate) fn flush_retired(&mut self) {
         if let Some(mut queue) = self.retired.take() {
             queue.flush_all(Some(&mut self.recycle));
@@ -625,58 +646,47 @@ impl Cache<Rc<BrokenParagraph>> {
 }
 
 impl TextSystem {
+    /// Marks the start of an outer `Runtime::frame` so `end_commit` skips its standalone fallback
+    /// slice and retirement runs at most once per outer frame.
+    #[doc(hidden)] #[inline]
+    pub fn begin_runtime_frame(&mut self) { self.layouts.begin_runtime_frame(); }
+
+    /// Marks the end of an outer `Runtime::frame`.
+    #[doc(hidden)] #[inline]
+    pub fn end_runtime_frame(&mut self) { self.layouts.end_runtime_frame(); }
+
     /// Whether large evicted or superseded [`ParagraphLayout`]s are awaiting time-sliced drop.
-    #[doc(hidden)]
-    #[inline]
-    pub fn has_retired_paragraphs(&self) -> bool {
-        self.layouts.has_retired_paragraphs()
-    }
+    #[doc(hidden)] #[inline]
+    pub fn has_retired_paragraphs(&self) -> bool { self.layouts.has_retired_paragraphs() }
 
     /// Number of queued `Paragraph` records currently awaiting time-sliced retirement.
-    #[doc(hidden)]
-    #[inline]
-    pub fn retired_paragraph_records(&self) -> usize {
-        self.layouts.retired_paragraph_records()
-    }
+    #[doc(hidden)] #[inline]
+    pub fn retired_paragraph_records(&self) -> usize { self.layouts.retired_paragraph_records() }
 
     /// Recycled `BrokenParagraph` pool capacity currently held by this text system.
-    #[doc(hidden)]
-    #[inline]
-    pub fn recycled_layout_bytes(&self) -> usize {
-        self.layouts.recycled_bytes()
-    }
+    #[doc(hidden)] #[inline]
+    pub fn recycled_layout_bytes(&self) -> usize { self.layouts.recycled_bytes() }
 
-    /// Retires a dying node's [`TextLayout`], deferring unpinned large [`ParagraphLayout`]s into
-    /// the incremental retirement queue instead of stalling `Node::drop`.
-    #[doc(hidden)]
-    #[inline]
+    /// Retires a dying node's [`TextLayout`], deferring unpinned large [`ParagraphLayout`]s.
+    #[doc(hidden)] #[inline]
     pub fn retire_text_layout(&mut self, layout: TextLayout) {
-        if let TextLayout::Paragraphs(pl) = layout {
-            self.retire_paragraph_layout(pl);
-        }
+        if let TextLayout::Paragraphs(pl) = layout { self.retire_paragraph_layout(pl); }
     }
 
-    /// Retires a standalone [`Rc<ParagraphLayout>`] incrementally when unpinned and large.
     #[inline]
     pub(crate) fn retire_paragraph_layout(&mut self, layout: Rc<ParagraphLayout>) {
         self.layouts.retire_standalone_paragraph(layout, true);
     }
 
     /// Steps incremental retirement of queued [`ParagraphLayout`]s for up to `budget`.
-    /// Returns `true` while retired batches remain queued.
-    #[doc(hidden)]
-    #[inline]
+    #[doc(hidden)] #[inline]
     pub fn step_retired_paragraphs(&mut self, budget: Duration) -> bool {
         self.layouts.step_retired_paragraphs(budget)
     }
 
-    /// Synchronously drains all queued retired [`ParagraphLayout`]s (used on idle rest and
-    /// critical/unseen memory pressure).
-    #[doc(hidden)]
-    #[inline]
-    pub fn flush_retired_paragraphs(&mut self) {
-        self.layouts.flush_retired();
-    }
+    /// Synchronously drains all queued retired [`ParagraphLayout`]s.
+    #[doc(hidden)] #[inline]
+    pub fn flush_retired_paragraphs(&mut self) { self.layouts.flush_retired(); }
 }
 
 #[cfg(test)]

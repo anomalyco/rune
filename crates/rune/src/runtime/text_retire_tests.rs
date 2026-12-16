@@ -357,3 +357,64 @@ fn time_scale_zero_preserves_text_fill_and_drains_retired_paragraphs() {
     assert!(!rt.core().text.has_retired_paragraphs());
     assert!(!rt.animating());
 }
+
+#[test]
+fn post_frame_cold_trim_enqueuing_retirement_arms_quiet_wakeup_without_dirtying_view() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut rt = setup_settled_editor(2_500, false);
+    // Touch the editor layout in a second commit so it promotes into protected SLRU (`< 16 MiB`),
+    // surviving ordinary `end_commit` when switching to Home and only evicting on `ColdTrim`.
+    rt.update(|s, _| s.time_scale = Some(1.0));
+    rt.frame(1.0 / 60.0);
+
+    // Switch to Home and request post-frame cold trim; commit finishes settled (`!animating`).
+    rt.update(|s, tx| {
+        s.route = Route::Home;
+        tx.request_cold_trim();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().text.has_retired_paragraphs(), "promoted layout stays until post-frame ColdTrim");
+    assert!(!rt.animating(), "Home frame settled before post-frame ColdTrim");
+
+    let commits_before = rt.stats.commits;
+    assert!(rt.core_mut().apply_pending_cold_trim());
+    assert!(
+        rt.core().text.has_retired_paragraphs(),
+        "post-frame ColdTrim must enqueue evicted large promoted ParagraphLayout"
+    );
+    assert!(
+        rt.animating(),
+        "post-frame ColdTrim must wake the frame loop when retirement is enqueued"
+    );
+    assert!(
+        rt.text_fill_only_animating(),
+        "post-frame ColdTrim wakeup must report text_fill_only_animating"
+    );
+    assert!(
+        !rt.core().commit.dirty,
+        "post-frame ColdTrim wakeup must not mark the view dirty"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        rt.core().has_immediate_wake_pending(),
+        "post-frame ColdTrim must schedule an immediate wake deadline"
+    );
+
+    // Following woken frames drain via `IdleBuildSkip::Skipped` with zero commits or rebuilds.
+    let mut drain_frames = 0usize;
+    while rt.core().text.has_retired_paragraphs() {
+        let paint_before = rt.core().paint_count();
+        let skips_before = rt.core().paint.fast.idle_build_skips;
+        rt.frame(1.0 / 60.0);
+        drain_frames += 1;
+        assert_eq!(rt.stats.commits, commits_before);
+        assert_eq!(rt.core().paint_count(), paint_before);
+        assert!(
+            rt.core().paint.fast.idle_build_skips > skips_before,
+            "woken drain frame {drain_frames} must take IdleBuildSkip::Skipped"
+        );
+        assert!(drain_frames < 2_000);
+    }
+    assert!(drain_frames >= 1);
+    assert!(!rt.animating());
+}

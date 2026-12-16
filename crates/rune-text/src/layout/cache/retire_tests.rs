@@ -8,7 +8,8 @@ use std::time::Duration;
 use super::super::pool::{RECYCLE_POOL_MAX_BYTES, RECYCLE_POOL_MAX_SLOTS};
 use super::super::{Entry, LAYOUTS_GAUGE, LayoutTracker};
 use super::{
-    RETIRE_DEFER_UNMAP_CAP, RETIRE_HARD_CAP_RECORDS, RETIRE_MAX_BATCHES, RETIRE_SYNC_SHAPED_CAP,
+    RETIRE_CLOCK_STRIDE, RETIRE_DEFER_UNMAP_CAP, RETIRE_HARD_CAP_RECORDS, RETIRE_MAX_BATCHES,
+    RETIRE_SYNC_SHAPED_CAP,
 };
 use crate::{
     Alignment, Flow, Paragraph, ParagraphLayout, TextDir, TextInput, TextLayout, TextStyle,
@@ -286,8 +287,9 @@ fn duration_zero_makes_forward_progress_and_defers_large_vec_unmap_to_next_slice
 fn backpressure_enforces_max_batches_and_hard_record_cap() {
     let mut ts = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0).mono();
-    let pl = layout_settled_doc(&mut ts, "seed line", style, Some(300.0));
+    let pl = layout_settled_doc(&mut ts, "seed line a\nseed line b", style, Some(300.0));
     let sample_p = pl.paragraphs[0].clone();
+    assert!(sample_p.is_shaped());
     drop(pl);
     ts.rest();
 
@@ -364,6 +366,18 @@ fn rebreak_source_and_large_splice_retire_and_end_commit_fallback_respects_stepp
         ts.has_retired_paragraphs(),
         "large splice deleting >256 shaped paragraphs must defer superseded drops"
     );
+    // Catch 2: splice retirement must charge surviving shaped BrokenParagraph payload bytes
+    // (strictly greater than bare Vec<Paragraph> capacity) with zero undercount until drained.
+    if procwatch::gauges_enabled() {
+        let (_, cap) = ts.layouts.retired_front_len_and_cap().expect("retired splice batch");
+        let bare_vec_bytes = cap.saturating_mul(std::mem::size_of::<Paragraph>());
+        assert!(
+            ts.layouts.retired_gauge_bytes() > bare_vec_bytes,
+            "splice retired batch must account shaped payload bytes ({} > bare vec {})",
+            ts.layouts.retired_gauge_bytes(),
+            bare_vec_bytes
+        );
+    }
 
     // 3. Stepping once marks `stepped_in_frame`, so the next `end_commit` skips fallback draining,
     //    while a following standalone `end_commit` runs a bounded fallback slice.
@@ -383,4 +397,93 @@ fn rebreak_source_and_large_splice_retire_and_end_commit_fallback_respects_stepp
     );
     ts.flush_retired_paragraphs();
     assert_eq!(ts.retired_paragraph_records(), 0);
+    assert_eq!(ts.layouts.retired_gauge_bytes(), 0);
+}
+
+#[test]
+fn unshaped_sentinel_batch_is_bounded_by_clock_stride_under_duration_zero() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0).mono();
+    // Construct a lazy (unsettled) document so interior records are unshaped (`!is_shaped()`).
+    let doc = build_mixed_doc(64, 0, 0);
+    let spec = editor_spec(&doc, style);
+    let TextLayout::Paragraphs(pl) =
+        ts.layout_text(&spec, true, 1.0, Some(600.0), Alignment::Start, None)
+    else {
+        panic!("expected ParagraphLayout");
+    };
+    let unshaped = pl
+        .paragraphs
+        .iter()
+        .find(|p| !p.is_shaped())
+        .expect("lazy doc must contain an unshaped waiting record")
+        .clone();
+    drop(pl);
+    ts.rest();
+
+    let count = RETIRE_CLOCK_STRIDE * 8;
+    ts.layouts.enqueue_retired_vec(vec![unshaped; count], false);
+    assert_eq!(ts.retired_paragraph_records(), count);
+
+    // Under `Duration::ZERO`, unshaped pops must stop at `RETIRE_CLOCK_STRIDE` (16), never
+    // draining the whole sentinel batch synchronously.
+    assert!(ts.layouts.step_retired_paragraphs_max_shaped(usize::MAX, Duration::ZERO));
+    assert_eq!(
+        ts.retired_paragraph_records(),
+        count - RETIRE_CLOCK_STRIDE,
+        "unshaped sentinel batch must stop after RETIRE_CLOCK_STRIDE pops under Duration::ZERO"
+    );
+    let mut slices = 1usize;
+    loop {
+        slices += 1;
+        if !ts.layouts.step_retired_paragraphs_max_shaped(usize::MAX, Duration::ZERO) {
+            break;
+        }
+        assert!(slices <= 16);
+    }
+    assert_eq!(slices, 8, "128 unshaped records at stride 16 must take 8 Duration::ZERO slices");
+    assert!(!ts.has_retired_paragraphs());
+}
+
+#[test]
+fn outer_runtime_frame_guard_suppresses_end_commit_fallback_and_double_stepping() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let doc = build_mixed_doc(720, 0, 0);
+    let pl = layout_settled_doc(&mut ts, &doc, style, Some(400.0));
+    let shape = shape_of(&pl);
+    drop(pl);
+    ts.end_commit();
+    ts.supersede(shape);
+    ts.end_commit();
+    assert!(ts.has_retired_paragraphs());
+
+    // Inside an outer `Runtime::frame`, `end_commit()` never burns a fallback slice and a second
+    // `step_retired_paragraphs()` call in the same frame is a no-op.
+    ts.begin_runtime_frame();
+    let before = ts.retired_paragraph_records();
+    ts.end_commit();
+    assert_eq!(
+        ts.retired_paragraph_records(),
+        before,
+        "end_commit inside outer runtime frame must not drain fallback slice"
+    );
+    assert!(ts.step_retired_paragraphs(Duration::ZERO));
+    let after_first = ts.retired_paragraph_records();
+    assert!(after_first < before, "first step in outer frame must make forward progress");
+    assert!(ts.step_retired_paragraphs(Duration::MAX));
+    assert_eq!(
+        ts.retired_paragraph_records(),
+        after_first,
+        "second step_retired_paragraphs in same outer frame must not double-drain"
+    );
+    ts.end_runtime_frame();
+
+    // After leaving the outer frame, stepping resumes normally and drains cleanly.
+    ts.begin_runtime_frame();
+    let _ = ts.step_retired_paragraphs(Duration::ZERO);
+    assert!(ts.retired_paragraph_records() < after_first);
+    ts.end_runtime_frame();
+    ts.flush_retired_paragraphs();
+    assert_eq!(ts.layouts.retired_gauge_bytes(), 0);
 }

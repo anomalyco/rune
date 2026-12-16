@@ -175,6 +175,7 @@ impl LayoutTracker {
 
     #[inline] pub(super) fn detached_cost(&self, addr: usize) -> Option<u32> { self.detached.get(&addr).map(|e| e.cost) }
     #[inline] pub(super) fn active_refs(&self, addr: usize) -> u32 { self.active.get(&addr).map_or(0, |e| e.active_refs) }
+    #[inline] pub(super) fn is_tracked(&self, addr: usize) -> bool { self.active.contains_key(&addr) || self.detached.contains_key(&addr) }
     #[inline] pub(super) fn remove_active_exact(&mut self, addr: usize) -> u32 {
         match self.active.remove(&addr) { Some(e) => { self.active_bytes = self.active_bytes.saturating_sub(u64::from(e.cost)); e.cost } None => 0 }
     }

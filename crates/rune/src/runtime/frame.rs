@@ -361,11 +361,15 @@ impl RuntimeCore {
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 if self.owned {
+                    self.core.text.end_runtime_frame();
                     self.core.frame.end_outer_frame();
                 }
             }
         }
         let owned = self.frame.begin_outer_frame();
+        if owned {
+            self.text.begin_runtime_frame();
+        }
         let mut guard = Guard { core: self, owned };
         guard.core.frame_split_inner(app, catch_up, dt)
     }

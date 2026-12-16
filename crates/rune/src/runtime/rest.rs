@@ -369,6 +369,19 @@ impl RuntimeCore {
         }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
+        self.note_post_trim_retired_paragraphs();
+    }
+
+    /// Arms a quiet follow-up frame when an out-of-frame trim (`trim_unused` or
+    /// `trim_after_view_close`) enqueues retired paragraph layouts, preserving `IdleBuildSkip`
+    /// and `text_fill_only_animating()` without marking the view dirty.
+    fn note_post_trim_retired_paragraphs(&mut self) {
+        if !self.text.has_retired_paragraphs() {
+            return;
+        }
+        self.motion.add_anim_sources(AnimSource::TEXT_FILL);
+        self.animating = true;
+        self.schedule_wakes([std::time::Duration::ZERO]);
     }
 
     /// Post-close cold-cache trim requested via [`Tx::request_cold_trim`]: drops `spare_nodes`
@@ -398,6 +411,7 @@ impl RuntimeCore {
         }
         self.host.companion.trim_unused(self.commit.commits);
         run_thread_trim_hooks();
+        self.note_post_trim_retired_paragraphs();
     }
 
     /// Executes [`Self::trim_after_view_close`] once if a handler requested [`Tx::request_cold_trim`].
