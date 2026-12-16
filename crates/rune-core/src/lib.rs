@@ -31,6 +31,18 @@ pub mod hour_cycle;
 pub mod languages;
 pub mod latest;
 pub mod lazy;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "redox"
+    )),
+    feature = "x11"
+))]
+#[doc(hidden)]
+pub mod linux_x11;
 pub mod live;
 pub mod locale;
 pub mod machine;

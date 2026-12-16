@@ -11,13 +11,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use winit::platform::x11::WindowExtX11;
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, EventMask, KeyButMask, MapState, PropMode,
+use rune_core::linux_x11::{
+    self as x11, Event as XEvent, XcbConn,
+    xproto::{
+        AtomEnum, EventMask, KeyButMask, MapState, PropMode, SELECTION_NOTIFY_EVENT,
+        SelectionNotifyEvent, SelectionRequestEvent,
+    },
 };
-use x11rb::rust_connection::RustConnection;
-use x11rb::wrapper::ConnectionExt as _;
 
 use super::icon::window::DragIconWindow;
 use super::machine::TargetInfo;
@@ -30,7 +30,7 @@ pub(super) use grab::setup_session;
 const XK_ESCAPE: u32 = 0xFF1B;
 const MAX_TREE_DEPTH: usize = 64;
 
-pub(super) fn intern_xdnd_atoms(conn: &RustConnection) -> Option<XdndAtoms> {
+pub(super) fn intern_xdnd_atoms(conn: &XcbConn) -> Option<XdndAtoms> {
     let c_aware = conn.intern_atom(false, b"XdndAware").ok()?;
     let c_sel = conn.intern_atom(false, b"XdndSelection").ok()?;
     let c_enter = conn.intern_atom(false, b"XdndEnter").ok()?;
@@ -76,15 +76,15 @@ pub(super) fn intern_xdnd_atoms(conn: &RustConnection) -> Option<XdndAtoms> {
     })
 }
 
-pub(super) fn acquire_timestamp(conn: &RustConnection, window: u32, prop: u32) -> u32 {
+pub(super) fn acquire_timestamp(conn: &XcbConn, window: u32, prop: u32) -> u32 {
     if conn.change_property8(PropMode::REPLACE, window, prop, AtomEnum::STRING, &[]).is_err() {
-        return x11rb::CURRENT_TIME;
+        return x11::CURRENT_TIME;
     }
     if conn.flush().is_err() {
-        return x11rb::CURRENT_TIME;
+        return x11::CURRENT_TIME;
     }
     let deadline = crate::time::now() + Duration::from_millis(100);
-    let fd = conn.stream().as_raw_fd();
+    let fd = conn.as_raw_fd();
     loop {
         while let Ok(Some(ev)) = conn.poll_for_event() {
             if let XEvent::PropertyNotify(pn) = ev
@@ -96,18 +96,18 @@ pub(super) fn acquire_timestamp(conn: &RustConnection, window: u32, prop: u32) -
         }
         let rem = deadline.saturating_duration_since(crate::time::now());
         if rem.is_zero() {
-            return x11rb::CURRENT_TIME;
+            return x11::CURRENT_TIME;
         }
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // SAFETY: `fd` is the live X11 connection socket owned by `conn`.
         let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms(rem)) };
         if ret <= 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return x11rb::CURRENT_TIME;
+            return x11::CURRENT_TIME;
         }
     }
 }
 
-pub(super) fn find_escape_keycode(conn: &RustConnection) -> Option<u8> {
+pub(super) fn find_escape_keycode(conn: &XcbConn) -> Option<u8> {
     let min = conn.setup().min_keycode;
     let max = conn.setup().max_keycode;
     if max < min {
@@ -146,7 +146,7 @@ pub(super) fn ungrab_winit_pointer(window: &winit::window::Window) {
 /// Walks the X11 window tree from `root` at `(root_x, root_y)` to find the first XDND-aware
 /// target window (skipping `source_window` and `icon_window`), validating `XdndProxy` if set.
 pub(super) fn find_xdnd_target(
-    conn: &RustConnection,
+    conn: &XcbConn,
     root: u32,
     root_x: i16,
     root_y: i16,
@@ -170,7 +170,7 @@ pub(super) fn find_xdnd_target(
 }
 
 fn topmost_child_at(
-    conn: &RustConnection,
+    conn: &XcbConn,
     root: u32,
     root_x: i16,
     root_y: i16,
@@ -211,7 +211,7 @@ fn topmost_child_at(
     Some(root)
 }
 
-fn query_xdnd_aware(conn: &RustConnection, window: u32, atoms: &XdndAtoms) -> Option<TargetInfo> {
+fn query_xdnd_aware(conn: &XcbConn, window: u32, atoms: &XdndAtoms) -> Option<TargetInfo> {
     // Check XdndProxy first per XDND v4/v5: proxy must point back to itself and hold XdndAware.
     if let Ok(c) = conn.get_property(false, window, atoms.proxy, AtomEnum::WINDOW, 0, 1)
         && let Ok(r) = c.reply()
@@ -231,7 +231,7 @@ fn query_xdnd_aware(conn: &RustConnection, window: u32, atoms: &XdndAtoms) -> Op
     Some(TargetInfo { window, proxy: window, version })
 }
 
-fn read_aware_version(conn: &RustConnection, window: u32, aware_atom: u32) -> Option<u32> {
+fn read_aware_version(conn: &XcbConn, window: u32, aware_atom: u32) -> Option<u32> {
     let reply = conn
         .get_property(false, window, aware_atom, AtomEnum::ATOM, 0, 1)
         .ok()?
@@ -251,7 +251,7 @@ pub(super) struct XdsState {
 }
 
 pub(super) struct SessionSetup {
-    pub(super) conn: RustConnection,
+    pub(super) conn: XcbConn,
     pub(super) root: u32,
     pub(super) source_window: u32,
     pub(super) atoms: XdndAtoms,
@@ -266,8 +266,8 @@ pub(super) struct SessionSetup {
 }
 
 pub(super) fn cleanup_setup(setup: SessionSetup) {
-    setup.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-    setup.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+    setup.conn.ungrab_pointer(x11::CURRENT_TIME).ok();
+    setup.conn.ungrab_keyboard(x11::CURRENT_TIME).ok();
     setup.conn.unmap_window(setup.source_window).ok();
     if let Some(icon) = setup.icon_window {
         icon.destroy(&setup.conn);
@@ -282,13 +282,13 @@ pub(super) fn cleanup_setup(setup: SessionSetup) {
 /// was sent, `false` otherwise.
 pub(super) fn handle_xds_selection(
     setup: &SessionSetup,
-    sr: &x11rb::protocol::xproto::SelectionRequestEvent,
+    sr: &SelectionRequestEvent,
 ) -> bool {
     let Some(xds) = &setup.xds else { return false };
     if sr.selection != setup.atoms.selection || sr.target != xds.xds_atom {
         return false;
     }
-    let dest_prop = if sr.property == x11rb::NONE { sr.target } else { sr.property };
+    let dest_prop = if sr.property == x11::NONE { sr.target } else { sr.property };
     let status: u8 = setup
         .conn
         .get_property(false, setup.source_window, xds.xds_atom, AtomEnum::ANY, 0, 1024)
@@ -303,14 +303,14 @@ pub(super) fn handle_xds_selection(
         .conn
         .change_property8(PropMode::REPLACE, sr.requestor, dest_prop, xds.text_plain_atom, &[status])
         .is_ok();
-    let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
-        response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+    let notify = SelectionNotifyEvent {
+        response_type: SELECTION_NOTIFY_EVENT,
         sequence: 0,
         time: sr.time,
         requestor: sr.requestor,
         selection: sr.selection,
         target: sr.target,
-        property: if write_ok { dest_prop } else { x11rb::NONE },
+        property: if write_ok { dest_prop } else { x11::NONE },
     };
     setup.conn.send_event(false, sr.requestor, EventMask::NO_EVENT, notify).ok();
     setup.conn.flush().ok();

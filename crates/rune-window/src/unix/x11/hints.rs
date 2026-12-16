@@ -1,8 +1,6 @@
 //! X11 `WM_NORMAL_HINTS` DPI math, Motif decoration hints, and EWMH property helpers.
 
-use x11rb::protocol::xproto::{self, PropMode};
-use x11rb::wrapper::ConnectionExt as _;
-use x11rb::xcb_ffi::XCBConnection;
+use rune_core::linux_x11::{XcbConn, xproto::{self, PropMode}};
 
 use crate::dpi::Size;
 use crate::icon::Icon;
@@ -81,7 +79,7 @@ pub(crate) fn adjust_size_for_dpi(
 
 /// Writes `_MOTIF_WM_HINTS` to enable or disable window-manager decorations.
 pub(crate) fn set_motif_decorations(
-    xcb: &XCBConnection,
+    xcb: &XcbConn,
     atoms: &Atoms,
     xwindow: xproto::Window,
     decorations: bool,

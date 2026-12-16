@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use x11rb::protocol::randr::{self, ConnectionExt as _};
+use rune_core::linux_x11::{self as x11, randr};
 
 use crate::dpi::{PhysicalPosition, PhysicalSize, validate_scale_factor};
 use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo};
@@ -97,10 +97,10 @@ impl XConnection {
             .ok()
             .and_then(|c| c.reply().ok())
             .map(|r| r.output)
-            .unwrap_or(x11rb::NONE);
+            .unwrap_or(x11::NONE);
         let monitors = self.available_monitors();
-        if primary_output != x11rb::NONE {
-            if let Ok(c) = self.xcb().randr_get_output_info(primary_output, x11rb::CURRENT_TIME) {
+        if primary_output != x11::NONE {
+            if let Ok(c) = self.xcb().randr_get_output_info(primary_output, x11::CURRENT_TIME) {
                 if let Ok(info) = c.reply() {
                     if let Some(m) = monitors
                         .iter()
@@ -158,7 +158,7 @@ impl XConnection {
         for crtc_id in crtcs {
             let Ok(crtc) = self
                 .xcb()
-                .randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)
+                .randr_get_crtc_info(crtc_id, x11::CURRENT_TIME)
                 .map(|c| c.reply())
             else {
                 continue;
@@ -171,7 +171,7 @@ impl XConnection {
             }
             let Ok(out_info) = self
                 .xcb()
-                .randr_get_output_info(crtc.outputs[0], x11rb::CURRENT_TIME)
+                .randr_get_output_info(crtc.outputs[0], x11::CURRENT_TIME)
                 .map(|c| c.reply())
             else {
                 continue;

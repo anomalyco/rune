@@ -1,5 +1,5 @@
 #[test]
-fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_x11rb_and_linux_arboard() {
+fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_and_rune_core_x11() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     let transfer_manifest = std::fs::read_to_string(concat!(
@@ -7,10 +7,15 @@ fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_x11rb_and_linux_a
         "/../rune-transfer/Cargo.toml"
     ))
     .expect("read crates/rune-transfer/Cargo.toml");
+    let window_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-window/Cargo.toml"
+    ))
+    .expect("read crates/rune-window/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"x11 = ["rune-window/x11", "dep:x11rb", "rune-transfer/x11"]"#),
-        "rune must define x11 feature enabling rune-window/x11, dep:x11rb, and rune-transfer/x11"
+        rune_manifest.contains(r#"x11 = ["rune-window/x11", "rune-core/x11", "rune-transfer/x11"]"#),
+        "rune must define x11 feature enabling rune-window/x11, rune-core/x11, and rune-transfer/x11"
     );
 
     let default_line = rune_manifest
@@ -38,37 +43,19 @@ fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_x11rb_and_linux_a
         "base Linux rune-window dependency must not hardcode x11 so default-features = false can omit X11"
     );
 
-    let x11rb_line = rune_manifest
-        .lines()
-        .find(|line| line.trim_start().starts_with("x11rb = {"))
-        .expect("crates/rune/Cargo.toml must declare x11rb dependency");
     assert!(
-        x11rb_line.contains("optional = true"),
-        "x11rb must be optional so Wayland-only builds omit it"
+        !rune_manifest.contains("x11rb")
+            && !transfer_manifest.contains("x11rb")
+            && !window_manifest.contains("x11rb"),
+        "workspace must use first-party rune-core::linux_x11 without x11rb"
     );
-
     assert!(
-        transfer_manifest.contains(r#"x11 = ["dep:x11rb"]"#),
-        "rune-transfer must define x11 feature enabling only dep:x11rb without arboard"
-    );
-    let linux_section = transfer_manifest
-        .split(
-            r#"[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]"#,
-        )
-        .nth(1)
-        .expect("crates/rune-transfer/Cargo.toml must declare Linux/BSD target dependencies");
-    let linux_x11rb_line = linux_section
-        .lines()
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .find(|line| line.trim_start().starts_with("x11rb = {"))
-        .expect("crates/rune-transfer/Cargo.toml must declare Linux x11rb dependency");
-    assert!(
-        linux_x11rb_line.contains("optional = true"),
-        "Linux x11rb must be optional so Wayland-only builds omit X11 dependencies"
+        transfer_manifest.contains(r#"x11 = ["rune-core/x11"]"#),
+        "rune-transfer must define x11 feature enabling only rune-core/x11 without arboard"
     );
     assert!(
         !transfer_manifest.contains("arboard")
             && !transfer_manifest.contains("wl-clipboard-rs"),
-        "rune-transfer must use its first-party Wayland data-control and X11 x11rb backends without arboard or wl-clipboard-rs"
+        "rune-transfer must use its first-party Wayland data-control and X11 libxcb backends without arboard or wl-clipboard-rs"
     );
 }

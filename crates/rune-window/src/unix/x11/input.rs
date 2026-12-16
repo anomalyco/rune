@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use x11rb::protocol::xinput::{self, ConnectionExt as _, NotifyDetail, NotifyMode};
+use rune_core::linux_x11::xinput::{self, NotifyDetail, NotifyMode};
 
 use crate::event::MouseButton;
 

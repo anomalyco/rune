@@ -3,9 +3,10 @@
 
 use std::os::fd::AsRawFd;
 
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Property};
+use rune_core::linux_x11::{
+    self as x11, Event as XEvent,
+    xproto::{AtomEnum, Property},
+};
 
 use super::super::{
     IncrReceiveStep, IncrReceiver, X11_TEXT_PROBE_ORDER, x11_filter_advertised_targets,
@@ -24,7 +25,7 @@ impl X11State {
                 selection,
                 target,
                 self.atoms.prop_data,
-                x11rb::CURRENT_TIME,
+                x11::CURRENT_TIME,
             )
             .ok()?;
         self.conn.flush().ok();
@@ -32,7 +33,7 @@ impl X11State {
         let mut deadline = start + READ_TIMEOUT;
         let total_deadline = start + INCR_TOTAL_TIMEOUT;
         let long_length = u32::try_from(max_bytes.div_ceil(4)).unwrap_or(u32::MAX).saturating_add(1);
-        let fd = self.conn.stream().as_raw_fd();
+        let fd = self.conn.as_raw_fd();
         let mut incr: Option<(u32, IncrReceiver)> = None;
         loop {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
@@ -43,7 +44,7 @@ impl X11State {
                     XEvent::SelectionNotify(sn)
                         if sn.requestor == self.window && sn.selection == selection =>
                     {
-                        if sn.property == x11rb::NONE {
+                        if sn.property == x11::NONE {
                             return None;
                         }
                         let reply = self
@@ -81,7 +82,7 @@ impl X11State {
                         let Some((ty, rx)) = incr.as_mut() else {
                             continue;
                         };
-                        if reply.type_ != x11rb::NONE && !reply.value.is_empty() {
+                        if reply.type_ != x11::NONE && !reply.value.is_empty() {
                             *ty = reply.type_;
                         }
                         match rx.push_chunk(&reply.value) {

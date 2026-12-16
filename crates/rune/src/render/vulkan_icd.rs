@@ -262,22 +262,21 @@ pub(crate) const fn dri3_reply_rdev(
 #[cfg(all(target_os = "linux", x11))]
 mod x11_dri3 {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-    use x11rb::connection::Connection as _;
-    use x11rb::protocol::dri3::ConnectionExt as _;
+    use rune_core::linux_x11 as x11;
 
     /// Queries the X server's DRM render device `st_rdev` via DRI3 `Open` on the default
     /// screen's root window (`provider = None`, as Mesa's `wsi_dri3_open` does) over a
-    /// short-lived `x11rb` connection. Returns `None` if connecting fails, DRI3 is absent or
+    /// short-lived `libxcb` connection. Returns `None` if connecting fails, DRI3 is absent or
     /// below 1.0, `Open` fails or returns `nfd != 1` (Xvfb, remote X11, NVIDIA proprietary
     /// Xorg), or the returned descriptor is not a character device.
     pub(super) fn main_device_rdev() -> Option<u64> {
-        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let (conn, screen_num) = x11::connect(None).ok()?;
         let root = conn.setup().roots.get(screen_num)?.root;
         let version = conn.dri3_query_version(1, 0).ok()?.reply().ok()?;
         if version.major_version < 1 {
             return None;
         }
-        let reply = conn.dri3_open(root, x11rb::NONE).ok()?.reply().ok()?;
+        let reply = conn.dri3_open(root, x11::NONE).ok()?.reply().ok()?;
         if reply.nfd != 1 {
             return None;
         }

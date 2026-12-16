@@ -1,7 +1,7 @@
-//! X11 two-window (`clip_win` + `container_win`) container host via `x11rb` + `shape`.
+//! X11 two-window (`clip_win` + `container_win`) container host via `rune_core::linux_x11` + `shape`.
 //!
 //! Pure safe Rust (`#![deny(unsafe_code)]` inherited from workspace): all X11 protocol operations
-//! go through `x11rb::rust_connection::RustConnection` and `RawWindowHandle` / `RawDisplayHandle`
+//! go through `rune_core::linux_x11::XcbConn` and `RawWindowHandle` / `RawDisplayHandle`
 //! values are constructed safely from live XIDs and the host window's display handle.
 
 use std::cell::RefCell;
@@ -13,15 +13,14 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{
     HandleError, RawDisplayHandle, RawWindowHandle, XcbWindowHandle, XlibWindowHandle,
 };
-use x11rb::connection::Connection;
-use x11rb::cookie::VoidCookie;
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-use x11rb::protocol::xproto::{
-    ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus,
-    Rectangle, StackMode, WindowClass,
+use rune_core::linux_x11::{
+    self as x11, ConnectionError, Event as XEvent, VoidCookie, XcbConn,
+    shape::{SK, SO},
+    xproto::{
+        ClipOrdering, ConfigureWindowAux, CreateWindowAux, EventMask, InputFocus, Rectangle,
+        StackMode, WindowClass,
+    },
 };
-use x11rb::rust_connection::RustConnection;
 
 use super::super::focus::FocusDir;
 use super::events::{X11EventRouter, X11HostEventBatch, X11RoutedEvent};
@@ -34,7 +33,7 @@ const MAX_FOCUS_TREE_DEPTH: usize = 32;
 /// Process-local UI-thread shared X11 connection so multiple windows share one socket and
 /// reparented child windows stay owned by a live connection even if their original host closes.
 pub(super) struct SharedX11Conn {
-    pub(super) conn: RustConnection,
+    pub(super) conn: XcbConn,
     pub(super) default_screen: usize,
     pub(super) caps: X11Capabilities,
     router: RefCell<X11EventRouter>,
@@ -50,7 +49,7 @@ impl SharedX11Conn {
         {
             return Some(existing);
         }
-        let (conn, default_screen) = x11rb::connect(None).ok()?;
+        let (conn, default_screen) = x11::connect(None).ok()?;
         let caps = conn
             .shape_query_version()
             .ok()
@@ -121,7 +120,7 @@ fn to_x11_rects(rects: &[X11ShapeRect]) -> Vec<Rectangle> {
         .collect()
 }
 
-fn ignore_void(res: Result<VoidCookie<'_, RustConnection>, x11rb::errors::ConnectionError>) {
+fn ignore_void(res: Result<VoidCookie<'_>, ConnectionError>) {
     if let Ok(cookie) = res {
         cookie.ignore_error();
     }
@@ -398,7 +397,7 @@ impl X11Slot {
                         self.container_win,
                         0,
                         0,
-                        x11rb::NONE,
+                        x11::NONE,
                     ));
                 }
             }
@@ -434,7 +433,7 @@ impl X11Slot {
                         self.clip_win,
                         0,
                         0,
-                        x11rb::NONE,
+                        x11::NONE,
                     ));
                 }
             }
@@ -489,7 +488,7 @@ impl X11Slot {
                             self.clip_win,
                             0,
                             0,
-                            x11rb::NONE,
+                            x11::NONE,
                         ));
                     }
                 }
@@ -570,7 +569,7 @@ impl X11Slot {
         };
         self.conn
             .conn
-            .set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
+            .set_input_focus(InputFocus::PARENT, target, x11::CURRENT_TIME)
             .ok()
             .and_then(|c| c.check().ok())
             .is_some()
@@ -637,17 +636,17 @@ impl Drop for X11Slot {
     }
 }
 
-pub(super) fn current_input_focus(conn: &RustConnection) -> Option<u32> {
+pub(super) fn current_input_focus(conn: &XcbConn) -> Option<u32> {
     let reply = conn.get_input_focus().ok()?.reply().ok()?;
     (reply.focus > 1).then_some(reply.focus)
 }
 
-pub(super) fn reclaim_focus_to_parent(conn: &RustConnection, parent_win: u32) {
-    ignore_void(conn.set_input_focus(InputFocus::PARENT, parent_win, x11rb::CURRENT_TIME));
+pub(super) fn reclaim_focus_to_parent(conn: &XcbConn, parent_win: u32) {
+    ignore_void(conn.set_input_focus(InputFocus::PARENT, parent_win, x11::CURRENT_TIME));
     conn.flush().ok();
 }
 
-pub(super) fn query_parent_child_order(conn: &RustConnection, parent_win: u32) -> Vec<u32> {
+pub(super) fn query_parent_child_order(conn: &XcbConn, parent_win: u32) -> Vec<u32> {
     conn.query_tree(parent_win)
         .ok()
         .and_then(|c| c.reply().ok())
@@ -655,7 +654,7 @@ pub(super) fn query_parent_child_order(conn: &RustConnection, parent_win: u32) -
         .unwrap_or_default()
 }
 
-pub(super) fn apply_z_order_steps(conn: &RustConnection, steps: &[(u32, u32)]) {
+pub(super) fn apply_z_order_steps(conn: &XcbConn, steps: &[(u32, u32)]) {
     for &(win, sibling) in steps {
         let aux = ConfigureWindowAux::new()
             .sibling(sibling)
@@ -664,7 +663,7 @@ pub(super) fn apply_z_order_steps(conn: &RustConnection, steps: &[(u32, u32)]) {
     }
 }
 
-pub(super) fn flush_connection(conn: &RustConnection) {
+pub(super) fn flush_connection(conn: &XcbConn) {
     conn.flush().ok();
 }
 

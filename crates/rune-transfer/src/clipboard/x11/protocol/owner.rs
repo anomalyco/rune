@@ -1,13 +1,13 @@
 //! Owner side of the selection: answers `SelectionRequest`s (`TARGETS`, `TIMESTAMP`, `MULTIPLE`, data and
 //! INCR starts), feeds INCR chunks on property deletes and drops ownership on `SelectionClear`.
 
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, PropMode, Property,
-    SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent,
+use rune_core::linux_x11::{
+    self as x11, Event as XEvent,
+    xproto::{
+        AtomEnum, ChangeWindowAttributesAux, EventMask, PropMode, Property,
+        SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent,
+    },
 };
-use x11rb::wrapper::ConnectionExt as _;
 
 use super::super::{
     IncrSender, x11_advertised_metadata_atoms, x11_encode_string_target, x11_offered_target_names,
@@ -31,7 +31,7 @@ impl X11State {
     }
 
     fn answer_target(&mut self, requestor: u32, target: u32, prop: u32) -> bool {
-        if prop == x11rb::NONE {
+        if prop == x11::NONE {
             return false;
         }
         if target == self.atoms.targets {
@@ -127,21 +127,21 @@ impl X11State {
 
     fn handle_selection_request(&mut self, req: SelectionRequestEvent) {
         if req.selection != self.owned_selection() || self.owned.is_none() {
-            self.send_notify(&req, x11rb::NONE);
+            self.send_notify(&req, x11::NONE);
             return;
         }
-        let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+        let prop = if req.property == x11::NONE { req.target } else { req.property };
         if req.target == self.atoms.multiple {
             let ok = self.handle_multiple(req.requestor, prop);
-            self.send_notify(&req, if ok { prop } else { x11rb::NONE });
+            self.send_notify(&req, if ok { prop } else { x11::NONE });
             return;
         }
         let ok = self.answer_target(req.requestor, req.target, prop);
-        self.send_notify(&req, if ok { prop } else { x11rb::NONE });
+        self.send_notify(&req, if ok { prop } else { x11::NONE });
     }
 
     fn handle_multiple(&mut self, requestor: u32, prop: u32) -> bool {
-        if prop == x11rb::NONE {
+        if prop == x11::NONE {
             return false;
         }
         let Some(reply) = self.conn.get_property(false, requestor, prop, AtomEnum::ANY, 0, 1024).ok().and_then(|c| c.reply().ok()) else {
@@ -154,7 +154,7 @@ impl X11State {
         while i + 1 < pairs.len() {
             let (t, p) = (pairs[i], pairs[i + 1]);
             if !self.answer_target(requestor, t, p) {
-                pairs[i + 1] = x11rb::NONE;
+                pairs[i + 1] = x11::NONE;
             }
             i += 2;
         }

@@ -1,0 +1,1 @@
+- Replace `x11rb`, `x11rb-protocol`, `as-raw-xcb-connection`, and `gethostname` across `rune-window`, `rune-transfer`, and `rune` with a minimal first-party `dlopen("libxcb.so.1")` wire client in `rune-core::linux_x11` (`feature = "x11"`), preserving genuine `xcb_connection_t*` handles for Vulkan WSI and `libxkbcommon-x11` while cutting Linux compile time and binary size.

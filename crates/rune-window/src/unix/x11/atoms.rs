@@ -1,6 +1,6 @@
 //! Interned X11 atoms (ICCCM, EWMH, Motif, XSync, GTK, XDND, XSettings, startup-notify).
 
-x11rb::atom_manager! {
+rune_core::linux_x11::atom_manager! {
     pub(crate) Atoms: AtomsCookie {
         UTF8_STRING,
         WM_PROTOCOLS,

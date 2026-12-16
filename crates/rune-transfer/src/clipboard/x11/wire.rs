@@ -1,4 +1,4 @@
-//! Live `x11rb` X11 clipboard worker loop and [`X11Board`] backend.
+//! Live `libxcb` X11 clipboard worker loop and [`X11Board`] backend.
 
 #![allow(unsafe_code)]
 
@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::ConnectionExt as _;
+
 use zeroize::Zeroizing;
 
 use super::protocol::{READ_TIMEOUT, WIRE_READ_TIMEOUT, X11State};
@@ -63,7 +62,7 @@ fn run_loop(
     wake: Arc<StopSignal>,
     ownership: Arc<SelectionOwnership>,
 ) {
-    let xfd = state.conn.stream().as_raw_fd();
+    let xfd = state.conn.as_raw_fd();
     let wfd = wake.poll_fd();
     loop {
         while let Ok(Some(ev)) = state.conn.poll_for_event() {
@@ -136,7 +135,7 @@ fn run_loop(
     state.conn.flush().ok();
 }
 
-/// Live X11 clipboard backend owning a private `x11rb` connection on a background `poll(2)`
+/// Live X11 clipboard backend owning a private `libxcb` connection on a background `poll(2)`
 /// thread (zero idle polling).
 pub(in crate::clipboard) struct X11Board {
     tx: mpsc::Sender<Cmd>,

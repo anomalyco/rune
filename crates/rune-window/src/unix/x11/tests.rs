@@ -1,11 +1,12 @@
 use std::sync::Mutex;
 
-use x11rb::protocol::Event as XrbEvent;
-use x11rb::protocol::xproto::{
-    AtomEnum, CONFIGURE_NOTIFY_EVENT, ConfigureNotifyEvent, GetPropertyReply, MAP_NOTIFY_EVENT,
-    MapNotifyEvent, REPARENT_NOTIFY_EVENT, ReparentNotifyEvent,
+use rune_core::linux_x11::{
+    Event as XrbEvent, ExtensionSet,
+    xproto::{
+        AtomEnum, CONFIGURE_NOTIFY_EVENT, ConfigureNotifyEvent, GetPropertyReply, MAP_NOTIFY_EVENT,
+        MapNotifyEvent, REPARENT_NOTIFY_EVENT, ReparentNotifyEvent,
+    },
 };
-use x11rb::x11_utils::{ExtInfoProvider, ExtensionInformation, Serialize, TryParse};
 
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize};
@@ -22,25 +23,8 @@ use super::events::{
 use super::window::inner::parse_net_wm_state_reply;
 use super::window::{Visibility, X11WindowInner, X11WindowState};
 
-struct NoExtensions;
-
-impl ExtInfoProvider for NoExtensions {
-    fn get_from_major_opcode(&self, _major_opcode: u8) -> Option<(&str, ExtensionInformation)> {
-        None
-    }
-    fn get_from_event_code(&self, _event_code: u8) -> Option<(&str, ExtensionInformation)> {
-        None
-    }
-    fn get_from_error_code(&self, _error_code: u8) -> Option<(&str, ExtensionInformation)> {
-        None
-    }
-}
-
 fn wire_configure_notify(ev: &ConfigureNotifyEvent) -> [u8; 32] {
-    let mut wire = [0u8; 32];
-    let serialized = ev.serialize();
-    wire[..serialized.len()].copy_from_slice(&serialized);
-    wire
+    ev.serialize()
 }
 
 fn make_window_state(
@@ -121,7 +105,7 @@ fn x11rb_configure_notify_dispatch_handles_reparented_synthetic_and_root_parent(
         override_redirect: false,
     };
     let wire_real = wire_configure_notify(&raw_non_synthetic);
-    let parsed_real = match XrbEvent::parse(&wire_real, &NoExtensions).expect("parse real event") {
+    let parsed_real = match XrbEvent::parse(&wire_real, &ExtensionSet::default()).expect("parse real event") {
         XrbEvent::ConfigureNotify(ev) => ev,
         other => panic!("expected ConfigureNotify, got {other:?}"),
     };
@@ -156,7 +140,7 @@ fn x11rb_configure_notify_dispatch_handles_reparented_synthetic_and_root_parent(
         ..raw_non_synthetic
     };
     let wire_synth = wire_configure_notify(&raw_synthetic);
-    let parsed_synth = match XrbEvent::parse(&wire_synth, &NoExtensions).expect("parse synthetic") {
+    let parsed_synth = match XrbEvent::parse(&wire_synth, &ExtensionSet::default()).expect("parse synthetic") {
         XrbEvent::ConfigureNotify(ev) => ev,
         other => panic!("expected ConfigureNotify, got {other:?}"),
     };

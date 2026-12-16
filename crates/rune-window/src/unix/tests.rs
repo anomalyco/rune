@@ -278,8 +278,8 @@ mod wayland_tests {
 mod x11_tests {
     use std::path::PathBuf;
 
-    use x11rb::protocol::sync;
-    use x11rb::protocol::xinput::{NotifyDetail, NotifyMode};
+    use rune_core::linux_x11::sync;
+    use rune_core::linux_x11::xinput::{NotifyDetail, NotifyMode};
 
     use crate::dpi::{LogicalSize, PhysicalSize, Size};
     use crate::unix::x11::dnd::{Dnd, DndDataParseError, DndState};
