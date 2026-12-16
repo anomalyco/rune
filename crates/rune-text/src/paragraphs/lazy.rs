@@ -20,7 +20,7 @@ pub(crate) use ascii::{AsciiFastBreak, scan_printable_or_tab, scan_printable_or_
 use ascii::{AsciiKern, AsciiShapePlan};
 pub(super) use ascii::{AsciiPairCache, advance_waiting_y, printable, printable_or_tab, tab_advance};
 #[cfg(test)]
-pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds};
+pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds, take_unit_pair_table_builds};
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
 pub(crate) use fixed_wrap::FixedWrapCfg;
 #[cfg(test)]

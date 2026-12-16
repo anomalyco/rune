@@ -190,6 +190,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             let flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
             let mut has_tab = false;
             let mut row_cached = cached_row.is_some();
+            let active_pairs = if allow_pairs { r.pairs } else { None };
             let fits = if near || has_span || words.is_empty() || (spec.by_line && flow == Flow::Rtl) {
                 None
             } else if let Some((vlines, widths, _)) = cached_row {
@@ -202,12 +203,12 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 Some((lazy::advance_waiting_y(0.0, vlines, line_h) as f32, row_w, vlines, wrapped))
             } else if is_narrow {
                 (printable != Some(false) && spec.hanging_indent.is_none()).then(|| r.ascii.narrowest(words, floor)).flatten().map(|(h, w)| (h, [w, w], 1u32, false))
-            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), if allow_pairs { r.pairs } else { None }) {
+            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) {
                 if flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
                     && let Some(plan) = group_plan
                     && let Some(ws) = wrap_stage.as_deref_mut().filter(|ws| ws.can_stage_groups())
-                    && lazy::encode_break_groups(plan, fw, r.ascii, words.as_bytes(), flow, false, !fw.proportional, &mut group_buf)
+                    && lazy::encode_break_groups(plan, fw, r.ascii, words.as_bytes(), flow, false, !fw.proportional, active_pairs, &mut group_buf)
                     && let Some(m) = lazy::measure_break_groups(plan, &group_buf, fw.max_width, line_h, &mut mono_sums)
                 {
                     ws.push_row_with_groups(a, words.len(), m, letter(), words.len() < raw_len, &group_buf);
@@ -215,7 +216,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 }
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
-                && let Some((m, has_g)) = fw.measure_or_encode_groups(r.ascii, words, tab_ok == Some(true), if allow_pairs { r.pairs } else { None }, group_plan.filter(|_| wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
+                && let Some((m, has_g)) = fw.measure_or_encode_groups(r.ascii, words, tab_ok == Some(true), active_pairs, group_plan.filter(|_| wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
             {
                 has_tab = m.has_tab;
                 if let Some(ws) = wrap_stage.as_deref_mut() {

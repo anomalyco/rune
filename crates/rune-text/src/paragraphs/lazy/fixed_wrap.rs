@@ -291,7 +291,7 @@ impl FixedWrapCfg {
             && !self.wrap_anywhere
             && bytes.len() >= super::GROUP_MIN_BYTES
             && let Some(plan) = group_plan
-            && super::encode_break_groups(plan, self, ascii, bytes, super::super::Flow::Ltr, false, true, group_buf)
+            && super::encode_break_groups(plan, self, ascii, bytes, super::super::Flow::Ltr, false, true, pairs, group_buf)
             && let Some(m) = super::measure_break_groups(plan, group_buf, self.max_width, ascii.height, mono_sums)
         {
             return Some((m, true));

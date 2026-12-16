@@ -6,12 +6,17 @@
 use std::cell::RefCell;
 use std::num::NonZeroU8;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::engine::ascii_table::{AsciiShapeTable, take_pair_delta_lookups};
 use crate::layout::cache::CACHES_GAUGE;
 
 use super::super::super::*;
-use super::super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics, PROP_WRAP_MAX_BYTES};
+use super::super::{
+    AsciiFastBreak, AsciiLine, AsciiPairCache, AsciiShapePlan, FixedWrapCfg, FixedWrapMetrics,
+    PAIR_TABLE_MIN_BYTES, PROP_WRAP_MAX_BYTES, take_unit_pair_table_builds,
+};
 use super::{
     BreakGroupPlan, FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, GROUP_MIN_BYTES, MonoCellSums,
     WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache, measure_break_groups,
@@ -21,6 +26,8 @@ use super::{
 };
 
 const INTER: &[u8] = include_bytes!("../../../../../rune/assets/Inter-Regular.ttf");
+const INTER_MED: &[u8] = include_bytes!("../../../../../rune/assets/Inter-Medium.ttf");
+const INTER_SEMI: &[u8] = include_bytes!("../../../../../rune/assets/Inter-SemiBold.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../../rune/assets/IBMPlexMono-Regular.ttf");
 
 fn local_text_system() -> TextSystem {
@@ -151,20 +158,20 @@ fn break_groups_match_full_uncached_layout_0_ulp_across_styles_scales_and_edge_t
             }
 
             // Boundary rejections.
-            assert!(!encode_break_groups(plan, fw0, &ascii, exact_47.as_bytes(), Flow::Ltr, false, false, &mut buf));
+            assert!(!encode_break_groups(plan, fw0, &ascii, exact_47.as_bytes(), Flow::Ltr, false, false, None, &mut buf));
             assert!(buf.is_empty());
-            assert!(!encode_break_groups(plan, fw0, &ascii, exact_48.as_bytes(), Flow::Rtl, false, false, &mut buf));
-            assert!(!encode_break_groups(plan, fw0, &ascii, exact_48.as_bytes(), Flow::Ltr, true, false, &mut buf));
-            assert!(!encode_break_groups(plan, fw0, &ascii, format!("\t{exact_48}").as_bytes(), Flow::Ltr, false, false, &mut buf));
-            assert!(!encode_break_groups(plan, fw0, &ascii, format!("é{exact_48}").as_bytes(), Flow::Ltr, false, false, &mut buf));
-            assert!(!encode_break_groups(plan, fw0, &ascii, over_1024.as_bytes(), Flow::Ltr, false, false, &mut buf));
+            assert!(!encode_break_groups(plan, fw0, &ascii, exact_48.as_bytes(), Flow::Rtl, false, false, None, &mut buf));
+            assert!(!encode_break_groups(plan, fw0, &ascii, exact_48.as_bytes(), Flow::Ltr, true, false, None, &mut buf));
+            assert!(!encode_break_groups(plan, fw0, &ascii, format!("\t{exact_48}").as_bytes(), Flow::Ltr, false, false, None, &mut buf));
+            assert!(!encode_break_groups(plan, fw0, &ascii, format!("é{exact_48}").as_bytes(), Flow::Ltr, false, false, None, &mut buf));
+            assert!(!encode_break_groups(plan, fw0, &ascii, over_1024.as_bytes(), Flow::Ltr, false, false, None, &mut buf));
             if !is_mono {
-                assert!(!encode_break_groups(plan, fw0, &ascii, overflow_word.as_bytes(), Flow::Ltr, false, false, &mut buf));
-                assert!(!encode_break_groups(plan, fw0, &ascii, over_prop.as_bytes(), Flow::Ltr, false, false, &mut buf));
+                assert!(!encode_break_groups(plan, fw0, &ascii, overflow_word.as_bytes(), Flow::Ltr, false, false, None, &mut buf));
+                assert!(!encode_break_groups(plan, fw0, &ascii, over_prop.as_bytes(), Flow::Ltr, false, false, None, &mut buf));
             } else {
-                assert!(encode_break_groups(plan, fw0, &ascii, max_1023.as_bytes(), Flow::Ltr, false, false, &mut buf));
+                assert!(encode_break_groups(plan, fw0, &ascii, max_1023.as_bytes(), Flow::Ltr, false, false, None, &mut buf));
                 assert_eq!(buf.len(), 1023);
-                assert!(encode_break_groups(plan, fw0, &ascii, " leading single space alpha beta gamma delta epsilon".as_bytes(), Flow::Ltr, false, false, &mut buf));
+                assert!(encode_break_groups(plan, fw0, &ascii, " leading single space alpha beta gamma delta epsilon".as_bytes(), Flow::Ltr, false, false, None, &mut buf));
                 assert_eq!(buf[0], 0x8000, "single leading space must encode as 1-word 0x8000");
             }
 
@@ -172,7 +179,7 @@ fn break_groups_match_full_uncached_layout_0_ulp_across_styles_scales_and_edge_t
             let mut checked = 0usize;
             for &line in cases {
                 if !is_mono && !fw0.can_defer_printable(&ascii, line.as_bytes()) { continue; }
-                assert!(encode_break_groups(plan, fw0, &ascii, line.as_bytes(), Flow::Ltr, false, false, &mut buf), "{name}@{scale}: encode {line:?}");
+                assert!(encode_break_groups(plan, fw0, &ascii, line.as_bytes(), Flow::Ltr, false, false, None, &mut buf), "{name}@{scale}: encode {line:?}");
                 if !is_mono && line == escape_word { assert!(buf.contains(&0), "{name}@{scale}: >0x7FFF word must use 3-word escape"); }
                 checked += 1;
                 for &w in &widths {
@@ -672,5 +679,295 @@ fn shared_cap_cow_chunks_gauge_and_clear_caches_stay_byte_exact() {
             .output()
             .expect("spawn gauge child");
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+fn warm_unit_cache(bytes: usize) -> AsciiPairCache {
+    let cache = AsciiPairCache::default();
+    cache.add_scan_bytes(bytes);
+    cache
+}
+
+fn with_shape_table(base: &AsciiLine, table: Arc<AsciiShapeTable>) -> AsciiLine {
+    let sp = base.shape_plan.as_ref().expect("base shape_plan");
+    let has_kern = table.has_any_kerning();
+    AsciiLine {
+        advance: base.advance, widest: base.widest, height: base.height,
+        line_height: base.line_height, over: base.over, empty_line_height: base.empty_line_height,
+        box_bounds: base.box_bounds, caret_bounds: base.caret_bounds, kern: None,
+        shape_plan: Some(AsciiShapePlan { table, px_scale: sp.px_scale, letter_spacing: 0.0, word_spacing: 0.0, has_kern }),
+        fast_break: AsciiFastBreak::Ineligible, fixed_pitch: base.fixed_pitch,
+        all_positive: base.all_positive, has_letter_spacing: base.has_letter_spacing,
+        empty: Rc::clone(&base.empty),
+    }
+}
+
+#[test]
+fn unit_pair_table_exhaustive_matrix_and_encode_token_parity() {
+    let mut ts = TextSystem::new_local(&[INTER, INTER_MED, INTER_SEMI, PLEX], ("Inter", "IBM Plex Mono"));
+    let tab = NonZeroU8::new(4).unwrap();
+    let escape_word = format!("{} tail word alpha beta gamma delta epsilon", "W".repeat(20));
+    let row0 = long_row(7);
+    let cases: &[&str] = &[
+        "alpha beta gamma delta epsilon zeta eta theta ab",
+        "AV To Wa Ta Yo We LT P. F, amber lantern orchard quiet harbor!",
+        " leading single space AV To alpha beta gamma delta epsilon zeta",
+        "trailing spaces Wa Ta alpha beta gamma delta epsilon zeta    ",
+        &escape_word,
+        &row0,
+    ];
+    let mut tables_1x = Vec::new();
+    let mut want_matrix = Vec::with_capacity(95 * 95);
+    let mut want_buf = Vec::new();
+    let mut got_buf = Vec::new();
+
+    for (name, weight) in [("regular", 400.0), ("medium", 500.0), ("semibold", 600.0)] {
+        let style = TextStyle::new(14.0, weight).lh(20.0);
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let ascii = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+            let sp = ascii.shape_plan.as_ref().expect("shape_plan");
+            assert!(sp.has_kern, "{name}@{scale}: expected kerning");
+            if scale == 1.0 { tables_1x.push(Arc::clone(&sp.table)); }
+            let fw = FixedWrapCfg::from_ascii(&ascii, style.family, scale, Some(300.0 * scale), tab, false).unwrap();
+            let plan = BreakGroupPlan::from_ascii_cfg(&ascii, fw).unwrap();
+
+            want_matrix.clear();
+            for b1 in 0x20u8..0x7f {
+                let base = sp.table.base_x_advance(b1);
+                for b2 in 0x20u8..0x7f {
+                    want_matrix.push(base.checked_add(sp.table.pair_delta(b1, b2)).unwrap_or(0));
+                }
+            }
+            let eligible: Vec<(&str, Vec<u16>)> = cases.iter().copied()
+                .filter(|line| fw.can_defer_printable(&ascii, line.as_bytes()))
+                .map(|line| {
+                    assert!(encode_break_groups(plan, fw, &ascii, line.as_bytes(), Flow::Ltr, false, false, None, &mut want_buf));
+                    (line, want_buf.clone())
+                })
+                .collect();
+            assert!(eligible.len() >= 4, "{name}@{scale}: expected >= 4 eligible cases");
+
+            let cache = warm_unit_cache(PAIR_TABLE_MIN_BYTES);
+            let _ = (take_unit_pair_table_builds(), take_pair_delta_lookups());
+            for (line, want) in &eligible {
+                for validated in [false, true] {
+                    assert!(encode_break_groups(plan, fw, &ascii, line.as_bytes(), Flow::Ltr, false, validated, Some(&cache), &mut got_buf));
+                    assert_eq!(&got_buf, want, "{name}@{scale} validated={validated}: {line:?}");
+                }
+            }
+            assert_eq!(take_unit_pair_table_builds(), 1, "{name}@{scale}: expected 1 unit table build");
+            assert_eq!(take_pair_delta_lookups(), 0, "{name}@{scale}: expected 0 pair_delta lookups");
+            for (idx, &want) in want_matrix.iter().enumerate() {
+                let (b1, b2) = (0x20 + (idx / 95) as u8, 0x20 + (idx % 95) as u8);
+                assert_eq!(cache.cached_unit_pair(b1, b2), Some(want), "{name}@{scale} ({b1:#x},{b2:#x})");
+            }
+        }
+    }
+    assert!(!Arc::ptr_eq(&tables_1x[0], &tables_1x[1]) && !Arc::ptr_eq(&tables_1x[1], &tables_1x[2]) && !Arc::ptr_eq(&tables_1x[0], &tables_1x[2]));
+}
+
+#[test]
+fn unit_pair_table_bypass_and_rejection_controls() {
+    let mut ts = local_text_system();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let tab = NonZeroU8::new(4).unwrap();
+    let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("inter ascii");
+    let fw = FixedWrapCfg::from_ascii(&ascii, style.family, 1.0, Some(760.0), tab, false).unwrap();
+    let plan = BreakGroupPlan::from_ascii_cfg(&ascii, fw).unwrap();
+    let exact_48 = "alpha beta gamma delta epsilon zeta eta theta ab";
+    let arrow = format!("a->b {exact_48}");
+    assert!(!fw.can_defer_printable(&ascii, arrow.as_bytes()), "Inter must reject a->b");
+    let mut buf = Vec::new();
+
+    // Below threshold must bypass.
+    let cold_cache = warm_unit_cache(PAIR_TABLE_MIN_BYTES - 1);
+    let _ = take_unit_pair_table_builds();
+    assert!(encode_break_groups(plan, fw, &ascii, exact_48.as_bytes(), Flow::Ltr, false, false, Some(&cold_cache), &mut buf));
+    assert_eq!(take_unit_pair_table_builds(), 0, "< PAIR_TABLE_MIN_BYTES must bypass");
+
+    // Rejected rows must never materialize the unit table, including non-ASCII/tab when validated=true.
+    let reject_cache = warm_unit_cache(PAIR_TABLE_MIN_BYTES);
+    let _ = take_unit_pair_table_builds();
+    let short_47 = "a".repeat(GROUP_MIN_BYTES - 1);
+    let non_ascii = format!("é{exact_48}");
+    let with_tab = format!("\t{exact_48}");
+    assert!(!encode_break_groups(plan, fw, &ascii, short_47.as_bytes(), Flow::Ltr, false, false, Some(&reject_cache), &mut buf));
+    assert!(!encode_break_groups(plan, fw, &ascii, exact_48.as_bytes(), Flow::Rtl, false, false, Some(&reject_cache), &mut buf));
+    assert!(!encode_break_groups(plan, fw, &ascii, exact_48.as_bytes(), Flow::Ltr, true, false, Some(&reject_cache), &mut buf));
+    assert!(!encode_break_groups(plan, fw, &ascii, arrow.as_bytes(), Flow::Ltr, false, false, Some(&reject_cache), &mut buf));
+    for bad in [&non_ascii, &with_tab] {
+        for validated in [false, true] {
+            assert!(!encode_break_groups(plan, fw, &ascii, bad.as_bytes(), Flow::Ltr, false, validated, Some(&reject_cache), &mut buf));
+        }
+    }
+    assert_eq!(take_unit_pair_table_builds(), 0, "rejected rows must not allocate unit table");
+    assert!(encode_break_groups(plan, fw, &ascii, exact_48.as_bytes(), Flow::Ltr, false, false, Some(&reject_cache), &mut buf));
+    assert_eq!(take_unit_pair_table_builds(), 1, "first accepted row must materialize unit table");
+
+    // End-to-end layout_text bypass controls.
+    let small_doc = build_doc(200, long_row);
+    assert!(small_doc.len() < PAIR_TABLE_MIN_BYTES);
+    let big_doc = build_doc(900, long_row);
+    assert!(big_doc.len() >= 64 * 1024);
+    let short_doc = build_doc(1_200, |i| format!("AV short {i:04} alpha beta ok"));
+    assert!(short_doc.len() >= PAIR_TABLE_MIN_BYTES);
+    let eager_doc = build_doc(EAGER_START + EAGER_END, |i| format!("AV {i:02} {}", "To Wa ".repeat(400)));
+    assert!(eager_doc.len() >= 64 * 1024);
+    let mono_style = TextStyle::new(13.0, 400.0).mono().lh(18.0);
+    let non_ascii_doc = build_doc(100, |i| format!("AV {} {i:02}", "café Ω ".repeat(90)));
+    let tab_doc = build_doc(100, |i| format!("\tAV {} {i:02}", "To Wa ".repeat(120)));
+    let arrow_doc = build_doc(1_000, |i| format!("row {i:04} a->b alpha beta gamma delta epsilon zeta eta theta iota kappa"));
+    assert!(non_ascii_doc.len() >= 64 * 1024 && tab_doc.len() >= 64 * 1024 && arrow_doc.len() >= 64 * 1024);
+
+    let cases_e2e: &[(&str, &str, TextStyle, f32, Option<f32>, TextDir)] = &[
+        ("<32KiB", &small_doc, style, 1.0, Some(760.0), TextDir::Plaintext(Some(Flow::Ltr))),
+        ("mono", &big_doc, mono_style, 1.0, Some(760.0), TextDir::Plaintext(Some(Flow::Ltr))),
+        ("scale-1.333", &big_doc, style, 1.333, Some(760.0), TextDir::Plaintext(Some(Flow::Ltr))),
+        ("min-content", &big_doc, style, 1.0, Some(0.0), TextDir::Plaintext(Some(Flow::Ltr))),
+        ("<48B-only", &short_doc, style, 1.0, Some(760.0), TextDir::Plaintext(Some(Flow::Ltr))),
+        ("<=28-eager", &eager_doc, style, 1.0, Some(760.0), TextDir::Plaintext(Some(Flow::Ltr))),
+        ("rtl", &big_doc, style, 1.0, Some(760.0), TextDir::Fixed(Flow::Rtl)),
+        ("non-ascii", &non_ascii_doc, style, 1.0, Some(760.0), TextDir::Plaintext(Some(Flow::Ltr))),
+        ("tab", &tab_doc, style, 1.0, Some(760.0), TextDir::Plaintext(Some(Flow::Ltr))),
+        ("a->b", &arrow_doc, style, 1.0, Some(760.0), TextDir::Plaintext(Some(Flow::Ltr))),
+    ];
+    for &(label, doc, st, scale, mw, dir) in cases_e2e {
+        let mut ts_case = local_text_system();
+        let spec = TextInput { dir, ..editor_input(doc, st) };
+        let _ = take_unit_pair_table_builds();
+        let _ = ts_case.layout_text(&spec, true, scale, mw, Alignment::Start, None);
+        assert_eq!(take_unit_pair_table_builds(), 0, "{label} must bypass unit pair table");
+    }
+
+    // Prewarmed Some(0.0) min-content probe must stay bypassed even with wrap_stage present.
+    for wrap_anywhere in [false, true] {
+        let ascii_wa = ts.ascii_line_with(style, 1.0, wrap_anywhere, &[]).expect("inter ascii");
+        let prewarmed = warm_unit_cache(PAIR_TABLE_MIN_BYTES);
+        let fw_ok = FixedWrapCfg::from_ascii(&ascii_wa, style.family, 1.0, Some(760.0), tab, wrap_anywhere);
+        let mut stage = WrapStage::default();
+        let (mut scan, mut found) = (None, Vec::new());
+        let spec_min = TextInput { wrap_anywhere, ..editor_input(&big_doc, style) };
+        let runs = keying::Runs { ascii: &ascii_wa, max_width: Some(0.0), edit: true, eager: (EAGER_START, EAGER_END), fixed_wrap: fw_ok, pairs: Some(&prewarmed), wrap_stage: fw_ok.is_some().then_some(&mut stage), wrap_lookup: None };
+        let _ = take_unit_pair_table_builds();
+        keying::key_paragraphs(&spec_min, &[], 0x55aa, true, 0, big_doc.len(), Flow::Ltr, None, Some(runs), &mut scan, &mut found);
+        assert_eq!(take_unit_pair_table_builds(), 0, "prewarmed Some(0.0) (wrap_anywhere={wrap_anywhere}) must bypass");
+    }
+}
+
+#[test]
+fn unit_pair_table_mismatch_fallback_and_synthetic_overflow_parity() {
+    let mut ts = local_text_system();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let tab = NonZeroU8::new(4).unwrap();
+    let ascii_a = ts.ascii_line_with(style, 1.0, false, &[]).expect("inter ascii");
+    let sp_a = ascii_a.shape_plan.as_ref().expect("shape_plan");
+    let fw_a = FixedWrapCfg::from_ascii(&ascii_a, style.family, 1.0, Some(760.0), tab, false).unwrap();
+    let plan_a = BreakGroupPlan::from_ascii_cfg(&ascii_a, fw_a).unwrap();
+    let clean = "alpha beta gamma delta epsilon zeta eta theta ab";
+    let with_av = "AV alpha beta gamma delta epsilon zeta eta theta ab";
+
+    // Mismatched Arc<AsciiShapeTable> falls back to pair_delta without rebuilding or mixing entries.
+    let cache = warm_unit_cache(PAIR_TABLE_MIN_BYTES);
+    let mut want_a = Vec::new();
+    let mut got_a = Vec::new();
+    assert!(encode_break_groups(plan_a, fw_a, &ascii_a, with_av.as_bytes(), Flow::Ltr, false, false, None, &mut want_a));
+    assert!(encode_break_groups(plan_a, fw_a, &ascii_a, with_av.as_bytes(), Flow::Ltr, false, false, Some(&cache), &mut got_a));
+    assert_eq!(got_a, want_a);
+
+    let orig_av = sp_a.table.pair_delta(b'A', b'V');
+    let alt_av = if orig_av == 123 { 124 } else { 123 };
+    let ascii_b = with_shape_table(&ascii_a, Arc::new(sp_a.table.clone_with_overrides(&[], &[(b'A', b'V', alt_av)])));
+    let sp_b = ascii_b.shape_plan.as_ref().unwrap();
+    let fw_b = FixedWrapCfg::from_ascii(&ascii_b, style.family, 1.0, Some(760.0), tab, false).unwrap();
+    let plan_b = BreakGroupPlan::from_ascii_cfg(&ascii_b, fw_b).unwrap();
+    assert!(cache.unit_table(sp_b, with_av.as_bytes(), true).is_none());
+    let mut want_b = Vec::new();
+    let mut got_b = Vec::new();
+    assert!(encode_break_groups(plan_b, fw_b, &ascii_b, with_av.as_bytes(), Flow::Ltr, false, false, None, &mut want_b));
+    let _ = (take_unit_pair_table_builds(), take_pair_delta_lookups());
+    assert!(encode_break_groups(plan_b, fw_b, &ascii_b, with_av.as_bytes(), Flow::Ltr, false, false, Some(&cache), &mut got_b));
+    assert_eq!(take_unit_pair_table_builds(), 0, "mismatch must not rebuild cached table");
+    assert!(take_pair_delta_lookups() > 0, "mismatch must fall back to pair_delta");
+    assert_eq!(got_b, want_b);
+    assert_ne!(got_b, want_a);
+
+    // Zero, negative, and overflowed pair advances fail closed identically to the uncached path.
+    let base_a = sp_a.table.base_x_advance(b'A');
+    let synth_cases: &[(&str, &[(u8, i32)], &[(u8, u8, i32)], i32)] = &[
+        ("zero", &[], &[(b'A', b'V', -base_a)], 0),
+        ("negative", &[], &[(b'A', b'V', -base_a - 1)], -1),
+        ("overflow", &[(b'A', i32::MAX)], &[(b'A', b'V', 1)], 0),
+    ];
+    for &(label, base_ov, pair_ov, expected_entry) in synth_cases {
+        let ascii_s = with_shape_table(&ascii_a, Arc::new(sp_a.table.clone_with_overrides(base_ov, pair_ov)));
+        let fw_s = FixedWrapCfg::from_ascii(&ascii_s, style.family, 1.0, Some(760.0), tab, false).unwrap();
+        let plan_s = BreakGroupPlan::from_ascii_cfg(&ascii_s, fw_s).unwrap();
+        let cache_s = warm_unit_cache(PAIR_TABLE_MIN_BYTES);
+        assert!(encode_break_groups(plan_s, fw_s, &ascii_s, clean.as_bytes(), Flow::Ltr, false, false, None, &mut want_b), "{label}: clean uncached");
+        let _ = (take_unit_pair_table_builds(), take_pair_delta_lookups());
+        assert!(encode_break_groups(plan_s, fw_s, &ascii_s, clean.as_bytes(), Flow::Ltr, false, false, Some(&cache_s), &mut got_b), "{label}: clean cached");
+        assert_eq!(got_b, want_b, "{label}: clean parity");
+        assert_eq!((take_unit_pair_table_builds(), take_pair_delta_lookups()), (1, 0), "{label}: clean counters");
+        assert_eq!(cache_s.cached_unit_pair(b'A', b'V'), Some(expected_entry), "{label}: cached entry");
+
+        assert!(!encode_break_groups(plan_s, fw_s, &ascii_s, with_av.as_bytes(), Flow::Ltr, false, false, None, &mut want_b), "{label}: AV uncached must fail closed");
+        assert!(want_b.is_empty(), "{label}: uncached buf cleared");
+        let _ = take_pair_delta_lookups();
+        assert!(!encode_break_groups(plan_s, fw_s, &ascii_s, with_av.as_bytes(), Flow::Ltr, false, false, Some(&cache_s), &mut got_b), "{label}: AV cached must fail closed");
+        assert!(got_b.is_empty(), "{label}: cached buf cleared");
+        assert_eq!(take_pair_delta_lookups(), 0, "{label}: cached reject must avoid pair_delta");
+
+        let cold_s = warm_unit_cache(PAIR_TABLE_MIN_BYTES);
+        assert!(!encode_break_groups(plan_s, fw_s, &ascii_s, with_av.as_bytes(), Flow::Ltr, false, false, Some(&cold_s), &mut got_b), "{label}: cold AV cached must fail closed");
+        assert!(got_b.is_empty());
+    }
+}
+
+#[test]
+fn unit_pair_table_first_layout_six_width_resize_and_teardown() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let doc = build_doc(EAGER_START + 640 + EAGER_END, long_row);
+    assert!(doc.len() >= PAIR_TABLE_MIN_BYTES);
+    let spec = editor_input(&doc, style);
+    let widths = [760.0_f32, 388.0, 760.0, 386.0, 758.0, 384.0, 760.0];
+    let mut ts = local_text_system();
+    let mut cold_ts = local_text_system();
+
+    let _ = (take_unit_pair_table_builds(), take_wrap_cache_merge_peak_bytes());
+    let mut pl = unwrap_pl(ts.layout_text_owned(&spec, true, scale, Some(widths[0] * scale), Alignment::Start, None));
+    assert_eq!(take_unit_pair_table_builds(), 1, "first layout must build unit table once");
+    assert!(take_wrap_cache_merge_peak_bytes() <= FIXED_WRAP_CACHE_MAX_BYTES, "first layout merge peak");
+    let cold0 = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(widths[0] * scale), Alignment::Start, None));
+    assert_layout_bits_eq(&pl, &cold0, "unit-pair-init-760");
+
+    for (step, &w) in widths[1..].iter().enumerate() {
+        ts.last_paragraphs = None;
+        ts.paragraphs.clear();
+        let _ = (take_unit_pair_table_builds(), take_wrap_cache_merge_peak_bytes(), layout::take_rebreak_run_rescans());
+        pl = unwrap_pl(ts.layout_text_owned(&spec, true, scale, Some(w * scale), Alignment::Start, Some(TextLayout::Paragraphs(pl))));
+        assert_eq!(take_unit_pair_table_builds(), 0, "resize step {step} (w={w}) must not rebuild unit table");
+        assert_eq!(layout::take_rebreak_run_rescans(), 0, "resize step {step} (w={w}) must have 0 rescans");
+        assert!(take_wrap_cache_merge_peak_bytes() <= FIXED_WRAP_CACHE_MAX_BYTES, "resize step {step} merge peak");
+        let cold = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(w * scale), Alignment::Start, None));
+        assert_layout_bits_eq(&pl, &cold, &format!("unit-pair-resize-{step}-{w}"));
+    }
+
+    let lineage_weak = wc_of(&pl).borrow().lineage_weak().expect("lineage");
+    drop(pl);
+    ts.end_commit();
+    let _ = ts.rest();
+    ts.last_paragraphs = None;
+    let keys: Vec<u64> = ts.paragraphs.iter().map(|(&k, _)| k).collect();
+    let live_before = ts.paragraphs.wrap_cache_heap_bytes();
+    let g_before = CACHES_GAUGE.get();
+    for k in keys { assert!(ts.paragraphs.remove(&k).is_some()); }
+    let g_after = CACHES_GAUGE.get();
+    ts.paragraphs.clear();
+    ts.engine_scratch.reset();
+    assert_eq!(ts.paragraphs.wrap_cache_heap_bytes(), 0);
+    assert!(lineage_weak.upgrade().is_none(), "WrapLineage must drop after cache clear");
+    if std::env::var_os("NEXTEST_RUN_ID").is_some() && procwatch::gauges_enabled() {
+        assert_eq!(g_before - g_after, live_before as i64, "CACHES_GAUGE teardown delta");
     }
 }
