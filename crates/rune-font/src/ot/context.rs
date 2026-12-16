@@ -1,6 +1,11 @@
-use crate::be::{slice_at, tail_at, u16_at};
+use crate::be::{GlyphId, slice_at, tail_at, u16_at};
 use crate::ot::gdef::Gdef;
-use crate::ot::layout::{GlyphInfo, LookupHeader, class_def, coverage_index, next_glyph, prev_glyph};
+use crate::ot::layout::{
+    GlyphInfo, LookupHeader, class_def, coverage_index, next_glyph, prev_glyph,
+};
+
+/// Maximum number of matched input glyphs tracked for a single contextual rule (matches HarfBuzz).
+pub(crate) const MAX_CONTEXT_LENGTH: usize = 64;
 
 /// Per-glyph filter applied to the matched input sequence of contextual lookups.
 #[derive(Clone, Copy, Debug, Default)]
@@ -10,7 +15,10 @@ pub(crate) struct ContextFilter {
 }
 
 impl ContextFilter {
-    pub const NONE: Self = Self { mask: 0, syllable: 0 };
+    pub const NONE: Self = Self {
+        mask: 0,
+        syllable: 0,
+    };
 
     #[inline]
     pub const fn matches(self, g: GlyphInfo) -> bool {
@@ -25,8 +33,140 @@ pub(crate) struct ContextMatch<'a> {
     /// Raw packed `SequenceLookupRecord` array (`(u16 sequenceIndex, u16 lookupListIndex)`).
     pub records: &'a [u8],
     pub count: usize,
+    /// Buffer indices of each matched input glyph (`positions[..match_count]`).
+    pub positions: [u32; MAX_CONTEXT_LENGTH],
+    pub match_count: usize,
     /// Exclusive upper index of the matched input span (`last_input_index + 1`).
     pub match_end: usize,
+}
+
+/// Single buffer-length mutation emitted by `GSUB` for replaying onto enclosing contextual matches.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BufEdit {
+    /// One glyph removed at `idx` (in buffer coordinates right before removal).
+    Remove(u32),
+    /// `count` glyphs inserted at `at`, expanding the glyph at `at - 1`.
+    Insert { at: u32, count: u32 },
+}
+
+/// Adjusts an exclusive `span_end` index for `edit` without touching matched slot positions.
+#[inline]
+pub(crate) fn adjust_span_end(span_end: &mut usize, edit: BufEdit) {
+    match edit {
+        BufEdit::Remove(idx) if (idx as usize) < *span_end => *span_end -= 1,
+        BufEdit::Insert { at, count } if (at as usize) <= *span_end => {
+            *span_end = span_end.saturating_add(count as usize);
+        }
+        _ => {}
+    }
+}
+
+impl ContextMatch<'_> {
+    /// Replays a single `GSUB` length mutation onto `positions[..match_count]` and `span_end`.
+    ///
+    /// Returns `false` if expanding a matched slot exceeds [`MAX_CONTEXT_LENGTH`] (or overflows
+    /// `u32`); `span_end` is still updated.
+    pub(crate) fn apply_edit(&mut self, span_end: &mut usize, edit: BufEdit) -> bool {
+        adjust_span_end(span_end, edit);
+        match edit {
+            BufEdit::Remove(raw_idx) => {
+                let mut write = 0usize;
+                for read in 0..self.match_count {
+                    let p = self.positions[read];
+                    if p != raw_idx {
+                        self.positions[write] = p - u32::from(p > raw_idx);
+                        write += 1;
+                    }
+                }
+                self.match_count = write;
+                true
+            }
+            BufEdit::Insert { at, count } if count > 0 => {
+                let n = count as usize;
+                if at.checked_add(count).is_none() {
+                    return false;
+                }
+                let parent = at.checked_sub(1).and_then(|p| {
+                    self.positions[..self.match_count]
+                        .iter()
+                        .position(|&s| s == p)
+                });
+                let shift_from = if let Some(k) = parent {
+                    if self.match_count.saturating_add(n) > MAX_CONTEXT_LENGTH {
+                        return false;
+                    }
+                    let ins = k + 1;
+                    self.positions.copy_within(ins..self.match_count, ins + n);
+                    for j in 0..n {
+                        self.positions[ins + j] = at + j as u32;
+                    }
+                    self.match_count += n;
+                    ins + n
+                } else {
+                    0
+                };
+                for slot in &mut self.positions[shift_from..self.match_count] {
+                    if *slot >= at {
+                        let Some(next) = slot.checked_add(count) else {
+                            return false;
+                        };
+                        *slot = next;
+                    }
+                }
+                true
+            }
+            BufEdit::Insert { .. } => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MatchCtx<'a, 'b> {
+    glyphs: &'a [GlyphInfo],
+    limit: usize,
+    filter: ContextFilter,
+    gdef: Option<&'a Gdef<'b>>,
+    header: &'a LookupHeader<'b>,
+}
+
+#[derive(Clone, Copy)]
+enum RuleMatcher<'a> {
+    Glyph,
+    Class(Option<&'a [u8]>),
+}
+
+impl RuleMatcher<'_> {
+    #[inline]
+    fn matches(self, gid: GlyphId, expected: u16) -> bool {
+        match self {
+            Self::Glyph => gid.0 == expected,
+            Self::Class(Some(table)) => class_def(table, gid) == expected,
+            Self::Class(None) => expected == 0,
+        }
+    }
+
+    #[inline]
+    fn class_of(self, gid: GlyphId) -> u16 {
+        match self {
+            Self::Class(Some(table)) => class_def(table, gid),
+            Self::Class(None) | Self::Glyph => 0,
+        }
+    }
+}
+
+#[inline]
+fn opt_class_def(sub: &[u8], off: u16) -> Option<RuleMatcher<'_>> {
+    if off == 0 {
+        Some(RuleMatcher::Class(None))
+    } else {
+        tail_at(sub, off as usize).map(|cd| RuleMatcher::Class(Some(cd)))
+    }
+}
+
+#[inline]
+fn non_null_tail(data: &[u8], off_pos: usize) -> Option<&[u8]> {
+    let off = u16_at(data, off_pos)? as usize;
+    if off == 0 { None } else { tail_at(data, off) }
 }
 
 /// Matches a `SequenceContext` subtable (GSUB Type 5 / GPOS Type 7, formats 1–3) at `pos`.
@@ -39,54 +179,66 @@ pub(crate) fn match_context<'a>(
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
-    if !filter.matches(glyphs[pos]) {
+    if pos >= glyphs.len()
+        || pos >= limit
+        || pos > u32::MAX as usize
+        || !filter.matches(glyphs[pos])
+    {
         return None;
     }
-    let format = u16_at(sub, 0)?;
-    match format {
+    let ctx = MatchCtx {
+        glyphs,
+        limit,
+        filter,
+        gdef,
+        header,
+    };
+    match u16_at(sub, 0)? {
         1 => {
-            let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
-            let cov_idx = coverage_index(cov, glyphs[pos].gid)?;
-            let set_count = u16_at(sub, 4)? as usize;
-            if cov_idx >= set_count {
+            let cov_idx = coverage_index(non_null_tail(sub, 2)?, glyphs[pos].gid)?;
+            if cov_idx >= u16_at(sub, 4)? as usize {
                 return None;
             }
-            let set_off = u16_at(sub, 6 + cov_idx * 2)? as usize;
-            if set_off == 0 {
-                return None;
-            }
-            let set = tail_at(sub, set_off)?;
-            match_seq_rule_set(set, None, glyphs, pos, limit, filter, gdef, header)
+            let set = non_null_tail(sub, 6 + cov_idx * 2)?;
+            match_seq_rule_set(set, RuleMatcher::Glyph, ctx, pos)
         }
         2 => {
-            let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
-            coverage_index(cov, glyphs[pos].gid)?;
-            let cd = tail_at(sub, u16_at(sub, 4)? as usize)?;
-            let cls = class_def(cd, glyphs[pos].gid) as usize;
-            let set_count = u16_at(sub, 6)? as usize;
-            if cls >= set_count {
+            coverage_index(non_null_tail(sub, 2)?, glyphs[pos].gid)?;
+            let matcher = opt_class_def(sub, u16_at(sub, 4)?)?;
+            let cls = matcher.class_of(glyphs[pos].gid) as usize;
+            if cls >= u16_at(sub, 6)? as usize {
                 return None;
             }
-            let set_off = u16_at(sub, 8 + cls * 2)? as usize;
-            if set_off == 0 {
-                return None;
-            }
-            let set = tail_at(sub, set_off)?;
-            match_seq_rule_set(set, Some(cd), glyphs, pos, limit, filter, gdef, header)
+            let set = non_null_tail(sub, 8 + cls * 2)?;
+            match_seq_rule_set(set, matcher, ctx, pos)
         }
         3 => {
             let glyph_count = u16_at(sub, 2)? as usize;
             let rec_count = u16_at(sub, 4)? as usize;
-            if glyph_count == 0 {
+            if glyph_count == 0 || glyph_count > MAX_CONTEXT_LENGTH {
                 return None;
             }
             let cov_offs = slice_at(sub, 6, glyph_count.checked_mul(2)?)?;
-            let last = match_cov_forward(sub, cov_offs, glyph_count, true, glyphs, pos, limit, filter, gdef, header)?;
-            let recs_off = 6 + glyph_count * 2;
-            let records = slice_at(sub, recs_off, rec_count.checked_mul(4)?)?;
+            let records = slice_at(sub, 6 + glyph_count * 2, rec_count.checked_mul(4)?)?;
+            let mut positions = [0u32; MAX_CONTEXT_LENGTH];
+            let last = match_cov_forward(
+                sub,
+                cov_offs,
+                glyph_count,
+                true,
+                glyphs,
+                pos,
+                limit,
+                filter,
+                gdef,
+                header,
+                Some(&mut positions[..glyph_count]),
+            )?;
             Some(ContextMatch {
                 records,
                 count: rec_count,
+                positions,
+                match_count: glyph_count,
                 match_end: last + 1,
             })
         }
@@ -104,58 +256,52 @@ pub(crate) fn match_chain_context<'a>(
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
-    if !filter.matches(glyphs[pos]) {
+    if pos >= glyphs.len()
+        || pos >= limit
+        || pos > u32::MAX as usize
+        || !filter.matches(glyphs[pos])
+    {
         return None;
     }
-    let format = u16_at(sub, 0)?;
-    match format {
+    let ctx = MatchCtx {
+        glyphs,
+        limit,
+        filter,
+        gdef,
+        header,
+    };
+    match u16_at(sub, 0)? {
         1 => {
-            let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
-            let cov_idx = coverage_index(cov, glyphs[pos].gid)?;
-            let set_count = u16_at(sub, 4)? as usize;
-            if cov_idx >= set_count {
+            let cov_idx = coverage_index(non_null_tail(sub, 2)?, glyphs[pos].gid)?;
+            if cov_idx >= u16_at(sub, 4)? as usize {
                 return None;
             }
-            let set_off = u16_at(sub, 6 + cov_idx * 2)? as usize;
-            if set_off == 0 {
-                return None;
-            }
-            let set = tail_at(sub, set_off)?;
-            match_chain_rule_set(set, None, glyphs, pos, limit, filter, gdef, header)
-        }
-        2 => {
-            let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
-            coverage_index(cov, glyphs[pos].gid)?;
-            let back_cd = tail_at(sub, u16_at(sub, 4)? as usize)?;
-            let in_cd = tail_at(sub, u16_at(sub, 6)? as usize)?;
-            let look_cd = tail_at(sub, u16_at(sub, 8)? as usize)?;
-            let cls = class_def(in_cd, glyphs[pos].gid) as usize;
-            let set_count = u16_at(sub, 10)? as usize;
-            if cls >= set_count {
-                return None;
-            }
-            let set_off = u16_at(sub, 12 + cls * 2)? as usize;
-            if set_off == 0 {
-                return None;
-            }
-            let set = tail_at(sub, set_off)?;
+            let set = non_null_tail(sub, 6 + cov_idx * 2)?;
             match_chain_rule_set(
                 set,
-                Some((back_cd, in_cd, look_cd)),
-                glyphs,
+                (RuleMatcher::Glyph, RuleMatcher::Glyph, RuleMatcher::Glyph),
+                ctx,
                 pos,
-                limit,
-                filter,
-                gdef,
-                header,
             )
+        }
+        2 => {
+            coverage_index(non_null_tail(sub, 2)?, glyphs[pos].gid)?;
+            let back_m = opt_class_def(sub, u16_at(sub, 4)?)?;
+            let in_m = opt_class_def(sub, u16_at(sub, 6)?)?;
+            let look_m = opt_class_def(sub, u16_at(sub, 8)?)?;
+            let cls = in_m.class_of(glyphs[pos].gid) as usize;
+            if cls >= u16_at(sub, 10)? as usize {
+                return None;
+            }
+            let set = non_null_tail(sub, 12 + cls * 2)?;
+            match_chain_rule_set(set, (back_m, in_m, look_m), ctx, pos)
         }
         3 => {
             let back_count = u16_at(sub, 2)? as usize;
             let back_offs = slice_at(sub, 4, back_count.checked_mul(2)?)?;
             let in_pos = 4 + back_count * 2;
             let in_count = u16_at(sub, in_pos)? as usize;
-            if in_count == 0 {
+            if in_count == 0 || in_count > MAX_CONTEXT_LENGTH {
                 return None;
             }
             let in_offs = slice_at(sub, in_pos + 2, in_count.checked_mul(2)?)?;
@@ -166,14 +312,41 @@ pub(crate) fn match_chain_context<'a>(
             let rec_count = u16_at(sub, rec_pos)? as usize;
             let records = slice_at(sub, rec_pos + 2, rec_count.checked_mul(4)?)?;
 
-            let last = match_cov_forward(sub, in_offs, in_count, true, glyphs, pos, limit, filter, gdef, header)?;
+            let mut positions = [0u32; MAX_CONTEXT_LENGTH];
+            let last = match_cov_forward(
+                sub,
+                in_offs,
+                in_count,
+                true,
+                glyphs,
+                pos,
+                limit,
+                filter,
+                gdef,
+                header,
+                Some(&mut positions[..in_count]),
+            )?;
             if !match_cov_backward(sub, back_offs, back_count, glyphs, pos, gdef, header) {
                 return None;
             }
-            match_cov_forward(sub, look_offs, look_count, false, glyphs, last, glyphs.len(), ContextFilter::NONE, gdef, header)?;
+            match_cov_forward(
+                sub,
+                look_offs,
+                look_count,
+                false,
+                glyphs,
+                last,
+                glyphs.len(),
+                ContextFilter::NONE,
+                gdef,
+                header,
+                None,
+            )?;
             Some(ContextMatch {
                 records,
                 count: rec_count,
+                positions,
+                match_count: in_count,
                 match_end: last + 1,
             })
         }
@@ -183,45 +356,51 @@ pub(crate) fn match_chain_context<'a>(
 
 fn match_seq_rule_set<'a>(
     set: &'a [u8],
-    cd: Option<&[u8]>,
-    glyphs: &[GlyphInfo],
+    matcher: RuleMatcher<'_>,
+    ctx: MatchCtx<'_, '_>,
     pos: usize,
-    limit: usize,
-    filter: ContextFilter,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
     let rule_count = u16_at(set, 0)? as usize;
+    let mut positions = [0u32; MAX_CONTEXT_LENGTH];
+    positions[0] = pos as u32;
     for i in 0..rule_count {
-        let rule_off = u16_at(set, 2 + i * 2)? as usize;
-        let Some(rule) = tail_at(set, rule_off) else {
+        let Some(rule) = non_null_tail(set, 2 + i * 2) else {
             continue;
         };
         let Some(glyph_count) = u16_at(rule, 0).map(|c| c as usize) else {
             continue;
         };
-        if glyph_count == 0 {
+        if glyph_count == 0 || glyph_count > MAX_CONTEXT_LENGTH {
             continue;
         }
         let Some(rec_count) = u16_at(rule, 2).map(|c| c as usize) else {
             continue;
         };
-        let tail_count = glyph_count - 1;
-        let Some(seq) = tail_count.checked_mul(2).and_then(|n| slice_at(rule, 4, n)) else {
-            continue;
-        };
-        let Some(last) = match_vals_forward(seq, tail_count, cd, glyphs, pos, limit, filter, gdef, header) else {
+        let tail = glyph_count - 1;
+        let Some(seq) = tail.checked_mul(2).and_then(|n| slice_at(rule, 4, n)) else {
             continue;
         };
         let Some(records) = rec_count
             .checked_mul(4)
-            .and_then(|n| slice_at(rule, 4 + tail_count * 2, n))
+            .and_then(|n| slice_at(rule, 4 + tail * 2, n))
         else {
+            continue;
+        };
+        let Some(last) = match_vals_forward(
+            seq,
+            tail,
+            matcher,
+            ctx,
+            pos,
+            Some(&mut positions[1..glyph_count]),
+        ) else {
             continue;
         };
         return Some(ContextMatch {
             records,
             count: rec_count,
+            positions,
+            match_count: glyph_count,
             match_end: last + 1,
         });
     }
@@ -230,22 +409,21 @@ fn match_seq_rule_set<'a>(
 
 fn match_chain_rule_set<'a>(
     set: &'a [u8],
-    cds: Option<(&[u8], &[u8], &[u8])>,
-    glyphs: &[GlyphInfo],
+    matchers: (RuleMatcher<'_>, RuleMatcher<'_>, RuleMatcher<'_>),
+    ctx: MatchCtx<'_, '_>,
     pos: usize,
-    limit: usize,
-    filter: ContextFilter,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
 ) -> Option<ContextMatch<'a>> {
-    let (back_cd, in_cd, look_cd) = match cds {
-        Some((b, i, l)) => (Some(b), Some(i), Some(l)),
-        None => (None, None, None),
-    };
+    let (back_m, in_m, look_m) = matchers;
     let rule_count = u16_at(set, 0)? as usize;
+    let look_ctx = MatchCtx {
+        limit: ctx.glyphs.len(),
+        filter: ContextFilter::NONE,
+        ..ctx
+    };
+    let mut positions = [0u32; MAX_CONTEXT_LENGTH];
+    positions[0] = pos as u32;
     for i in 0..rule_count {
-        let rule_off = u16_at(set, 2 + i * 2)? as usize;
-        let Some(rule) = tail_at(set, rule_off) else {
+        let Some(rule) = non_null_tail(set, 2 + i * 2) else {
             continue;
         };
         let Some(back_count) = u16_at(rule, 0).map(|c| c as usize) else {
@@ -258,11 +436,14 @@ fn match_chain_rule_set<'a>(
         let Some(in_count) = u16_at(rule, in_pos).map(|c| c as usize) else {
             continue;
         };
-        if in_count == 0 {
+        if in_count == 0 || in_count > MAX_CONTEXT_LENGTH {
             continue;
         }
         let in_tail = in_count - 1;
-        let Some(in_seq) = in_tail.checked_mul(2).and_then(|n| slice_at(rule, in_pos + 2, n)) else {
+        let Some(in_seq) = in_tail
+            .checked_mul(2)
+            .and_then(|n| slice_at(rule, in_pos + 2, n))
+        else {
             continue;
         };
         let look_pos = in_pos + 2 + in_tail * 2;
@@ -279,51 +460,55 @@ fn match_chain_rule_set<'a>(
         let Some(rec_count) = u16_at(rule, rec_pos).map(|c| c as usize) else {
             continue;
         };
-        let Some(records) = rec_count.checked_mul(4).and_then(|n| slice_at(rule, rec_pos + 2, n)) else {
+        let Some(records) = rec_count
+            .checked_mul(4)
+            .and_then(|n| slice_at(rule, rec_pos + 2, n))
+        else {
             continue;
         };
-        let Some(last) = match_vals_forward(in_seq, in_tail, in_cd, glyphs, pos, limit, filter, gdef, header) else {
+        let Some(last) = match_vals_forward(
+            in_seq,
+            in_tail,
+            in_m,
+            ctx,
+            pos,
+            Some(&mut positions[1..in_count]),
+        ) else {
             continue;
         };
-        if !match_vals_backward(back_seq, back_count, back_cd, glyphs, pos, gdef, header) {
+        if !match_vals_backward(back_seq, back_count, back_m, ctx, pos) {
             continue;
         }
-        if match_vals_forward(look_seq, look_count, look_cd, glyphs, last, glyphs.len(), ContextFilter::NONE, gdef, header).is_none() {
+        if match_vals_forward(look_seq, look_count, look_m, look_ctx, last, None).is_none() {
             continue;
         }
         return Some(ContextMatch {
             records,
             count: rec_count,
+            positions,
+            match_count: in_count,
             match_end: last + 1,
         });
     }
     None
 }
 
-#[inline]
-fn val_matches(gid: crate::be::GlyphId, expected: u16, cd: Option<&[u8]>) -> bool {
-    match cd {
-        Some(table) => class_def(table, gid) == expected,
-        None => gid.0 == expected,
-    }
-}
-
 fn match_vals_forward(
     seq: &[u8],
     count: usize,
-    cd: Option<&[u8]>,
-    glyphs: &[GlyphInfo],
+    matcher: RuleMatcher<'_>,
+    ctx: MatchCtx<'_, '_>,
     mut cur: usize,
-    limit: usize,
-    filter: ContextFilter,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
+    mut out_pos: Option<&mut [u32]>,
 ) -> Option<usize> {
     for i in 0..count {
-        cur = next_glyph(glyphs, cur, limit, gdef, header)?;
+        cur = next_glyph(ctx.glyphs, cur, ctx.limit, ctx.gdef, ctx.header)?;
         let expected = u16_at(seq, i * 2)?;
-        if !filter.matches(glyphs[cur]) || !val_matches(glyphs[cur].gid, expected, cd) {
+        if !ctx.filter.matches(ctx.glyphs[cur]) || !matcher.matches(ctx.glyphs[cur].gid, expected) {
             return None;
+        }
+        if let Some(slot) = out_pos.as_deref_mut().and_then(|s| s.get_mut(i)) {
+            *slot = u32::try_from(cur).ok()?;
         }
     }
     Some(cur)
@@ -332,20 +517,18 @@ fn match_vals_forward(
 fn match_vals_backward(
     seq: &[u8],
     count: usize,
-    cd: Option<&[u8]>,
-    glyphs: &[GlyphInfo],
+    matcher: RuleMatcher<'_>,
+    ctx: MatchCtx<'_, '_>,
     mut cur: usize,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
 ) -> bool {
     for i in 0..count {
-        let Some(prev) = prev_glyph(glyphs, cur, gdef, header) else {
+        let Some(prev) = prev_glyph(ctx.glyphs, cur, ctx.gdef, ctx.header) else {
             return false;
         };
         let Some(expected) = u16_at(seq, i * 2) else {
             return false;
         };
-        if !val_matches(glyphs[prev].gid, expected, cd) {
+        if !matcher.matches(ctx.glyphs[prev].gid, expected) {
             return false;
         }
         cur = prev;
@@ -364,6 +547,7 @@ pub(crate) fn match_cov_forward(
     filter: ContextFilter,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
+    mut out_pos: Option<&mut [u32]>,
 ) -> Option<usize> {
     let mut cur = start;
     for i in 0..count {
@@ -373,9 +557,11 @@ pub(crate) fn match_cov_forward(
         if !filter.matches(glyphs[cur]) {
             return None;
         }
-        let off = u16_at(cov_offs, i * 2)? as usize;
-        let cov = tail_at(parent, off)?;
+        let cov = cov_at(parent, cov_offs, i)?;
         coverage_index(cov, glyphs[cur].gid)?;
+        if let Some(slot) = out_pos.as_deref_mut().and_then(|s| s.get_mut(i)) {
+            *slot = u32::try_from(cur).ok()?;
+        }
     }
     Some(cur)
 }
@@ -393,10 +579,7 @@ pub(crate) fn match_cov_backward(
         let Some(prev) = prev_glyph(glyphs, cur, gdef, header) else {
             return false;
         };
-        let Some(off) = u16_at(cov_offs, i * 2).map(|o| o as usize) else {
-            return false;
-        };
-        let Some(cov) = tail_at(parent, off) else {
+        let Some(cov) = cov_at(parent, cov_offs, i) else {
             return false;
         };
         if coverage_index(cov, glyphs[prev].gid).is_none() {
@@ -407,21 +590,8 @@ pub(crate) fn match_cov_backward(
     true
 }
 
-/// Returns the index of the `seq_index`-th non-ignored glyph starting at `start` (`< limit`).
-pub(crate) fn nth_non_ignored(
-    glyphs: &[GlyphInfo],
-    start: usize,
-    limit: usize,
-    seq_index: usize,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
-) -> Option<usize> {
-    let mut cur = start;
-    if cur >= limit || cur >= glyphs.len() {
-        return None;
-    }
-    for _ in 0..seq_index {
-        cur = next_glyph(glyphs, cur, limit, gdef, header)?;
-    }
-    Some(cur)
+#[inline]
+fn cov_at<'a>(parent: &'a [u8], offs: &[u8], i: usize) -> Option<&'a [u8]> {
+    let off = u16_at(offs, i * 2)? as usize;
+    if off == 0 { None } else { tail_at(parent, off) }
 }

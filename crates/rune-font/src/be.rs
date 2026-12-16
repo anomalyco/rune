@@ -128,6 +128,12 @@ pub mod tags {
     pub const MLYM: Tag = Tag::new(*b"mlym");
     pub const MLM2: Tag = Tag::new(*b"mlm2");
     pub const SINH: Tag = Tag::new(*b"sinh");
+    pub const THAI: Tag = Tag::new(*b"thai");
+    pub const LAO: Tag = Tag::new(*b"lao ");
+    pub const KHMR: Tag = Tag::new(*b"khmr");
+    pub const MYMR: Tag = Tag::new(*b"mymr");
+    pub const MYM2: Tag = Tag::new(*b"mym2");
+    pub const TIBT: Tag = Tag::new(*b"tibt");
     pub const CCMP: Tag = Tag::new(*b"ccmp");
     pub const LOCL: Tag = Tag::new(*b"locl");
     pub const LIGA: Tag = Tag::new(*b"liga");
@@ -161,6 +167,7 @@ pub mod tags {
     pub const ABVF: Tag = Tag::new(*b"abvf");
     pub const HALF: Tag = Tag::new(*b"half");
     pub const PSTF: Tag = Tag::new(*b"pstf");
+    pub const CFAR: Tag = Tag::new(*b"cfar");
     pub const VATU: Tag = Tag::new(*b"vatu");
     pub const CJCT: Tag = Tag::new(*b"cjct");
     pub const PRES: Tag = Tag::new(*b"pres");

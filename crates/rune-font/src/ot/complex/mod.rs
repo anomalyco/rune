@@ -2,19 +2,233 @@ pub(crate) mod arabic;
 pub(crate) mod hangul;
 pub(crate) mod hebrew;
 pub(crate) mod indic;
+pub(crate) mod khmer;
+pub(crate) mod myanmar;
+pub(crate) mod thai_lao;
+pub(crate) mod tibetan;
 
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
 use crate::be::{F2Dot14, Tag, tags, try_reserve, u16_at, u32_at};
+use crate::cmap::Cmap;
 use crate::error::FontError;
-use crate::ot::layout::{LayoutTable, LookupEntry};
+use crate::ot::context::BufEdit;
+use crate::ot::gdef::Gdef;
+use crate::ot::gsub::Gsub;
+use crate::ot::layout::{GlyphInfo, LayoutTable, LookupEntry};
 use crate::ot::shape::FeatureSetting;
 
-pub(crate) use indic::FINAL_STAGE as INDIC_FINAL_STAGE;
 pub use arabic::{JOINING_TABLE_BYTES, JoiningType, compute_joining_masks, joining_type};
 pub use hangul::{compose_syllable, decompose_syllable, is_hangul_syllable};
 pub use hebrew::modified_combining_class as hebrew_combining_class;
 pub use indic::{IndicCategory, IndicScript, MAX_SYLLABLE_LEN, categorize as indic_category};
+pub use thai_lao::modified_combining_class as thai_combining_class;
+pub use tibetan::modified_combining_class as tibetan_combining_class;
+
+const INSERTION_SORT_LIMIT: usize = 32;
+
+/// Runs script-specific preprocessing (decomposition, syllable segmentation, masks, reordering).
+pub(crate) fn preprocess(
+    shaper: ComplexShaper,
+    cmap: &Cmap<'_>,
+    glyphs: &mut Vec<GlyphInfo>,
+    scratch: &mut Vec<GlyphInfo>,
+    has_rphf: bool,
+    has_thai_ot: bool,
+    max_len: usize,
+) -> Result<(), FontError> {
+    match shaper {
+        ComplexShaper::Default | ComplexShaper::Myanmar { is_v2: false } => Ok(()),
+        ComplexShaper::Arabic { syriac } => {
+            arabic::apply_masks(glyphs, syriac);
+            Ok(())
+        }
+        ComplexShaper::Hebrew => hebrew::reorder_marks(glyphs, scratch),
+        ComplexShaper::Hangul => hangul::preprocess(cmap, glyphs, scratch, max_len),
+        ComplexShaper::Indic { script, is_v2 } => {
+            indic::preprocess(cmap, glyphs, scratch, script, is_v2, has_rphf, max_len)
+        }
+        ComplexShaper::ThaiLao { is_lao } => {
+            thai_lao::preprocess(cmap, glyphs, scratch, is_lao, has_thai_ot, max_len)
+        }
+        ComplexShaper::Khmer => khmer::preprocess(cmap, glyphs, scratch, max_len),
+        ComplexShaper::Myanmar { is_v2: true } => myanmar::preprocess(glyphs, scratch),
+        ComplexShaper::Tibetan => tibetan::preprocess(cmap, glyphs, scratch, max_len),
+    }
+}
+
+/// Runs staged `GSUB` lookups interleaved with any script-specific reorder/syllable-clear pauses.
+pub(crate) fn run_gsub(
+    shaper: ComplexShaper,
+    gsub: Option<Gsub<'_>>,
+    lookups: &[LookupEntry],
+    gdef: Option<&Gdef<'_>>,
+    glyphs: &mut Vec<GlyphInfo>,
+    next_lig_id: &mut u16,
+    edits: &mut Vec<BufEdit>,
+    has_rphf: bool,
+    max_len: usize,
+    budget: &mut usize,
+) -> Result<(), FontError> {
+    let mut step =
+        |stages: RangeInclusive<u8>, glyphs: &mut Vec<GlyphInfo>| -> Result<(), FontError> {
+            let Some(gsub) = gsub else {
+                return Ok(());
+            };
+            for &e in lookups {
+                if stages.contains(&e.stage) {
+                    gsub.apply_lookup(
+                        e.index,
+                        e.value,
+                        e.only_rtlm,
+                        e.mask,
+                        gdef,
+                        glyphs,
+                        next_lig_id,
+                        edits,
+                        max_len,
+                        budget,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+    match shaper {
+        ComplexShaper::Indic { script, .. } => {
+            step(0..=indic::FINAL_STAGE - 1, glyphs)?;
+            indic::final_reorder(glyphs, script, has_rphf);
+            step(indic::FINAL_STAGE..=u8::MAX, glyphs)
+        }
+        ComplexShaper::Khmer => {
+            step(0..=khmer::CLEAR_STAGE - 1, glyphs)?;
+            clear_syllables(glyphs);
+            step(khmer::CLEAR_STAGE..=u8::MAX, glyphs)
+        }
+        ComplexShaper::Myanmar { is_v2: true } => {
+            step(0..=myanmar::REORDER_STAGE - 1, glyphs)?;
+            myanmar::reorder(glyphs);
+            step(myanmar::REORDER_STAGE..=myanmar::CLEAR_STAGE - 1, glyphs)?;
+            clear_syllables(glyphs);
+            step(myanmar::CLEAR_STAGE..=u8::MAX, glyphs)
+        }
+        _ => step(0..=u8::MAX, glyphs),
+    }
+}
+
+/// Clears syllable IDs after a script's per-syllable shaping stage so presentation lookups and
+/// cross-syllable context rules can match freely.
+pub(crate) fn clear_syllables(glyphs: &mut [GlyphInfo]) {
+    for g in glyphs {
+        g.syllable = 0;
+    }
+}
+
+/// Merges clusters across `start..end`, extending both boundaries to cover any adjacent glyphs
+/// sharing the same original cluster (matching HarfBuzz `Buffer::try_merge_clusters`).
+pub(crate) fn merge_cluster_range(glyphs: &mut [GlyphInfo], mut start: usize, end: usize) {
+    let mut end = end.min(glyphs.len());
+    if end.saturating_sub(start) < 2 {
+        return;
+    }
+    let mut min_c = glyphs[start].cluster;
+    for g in &glyphs[start + 1..end] {
+        min_c = min_c.min(g.cluster);
+    }
+    if min_c != glyphs[end - 1].cluster {
+        while end < glyphs.len() && glyphs[end - 1].cluster == glyphs[end].cluster {
+            end += 1;
+        }
+    }
+    if min_c != glyphs[start].cluster {
+        while start > 0 && glyphs[start - 1].cluster == glyphs[start].cluster {
+            start -= 1;
+        }
+    }
+    for g in &mut glyphs[start..end] {
+        g.cluster = min_c;
+    }
+}
+
+/// Merges all glyph clusters in `slice` to the minimum cluster value present.
+#[inline]
+pub(crate) fn merge_clusters(slice: &mut [GlyphInfo]) {
+    merge_cluster_range(slice, 0, slice.len());
+}
+
+/// Stably sorts contiguous runs of glyphs with non-zero class from `class_of`, using a counting
+/// sort via `scratch` for long runs and merging clusters on any run whose order changes.
+pub(crate) fn sort_marks_by_class(
+    glyphs: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+    class_of: fn(char) -> u8,
+) -> Result<(), FontError> {
+    let n = glyphs.len();
+    let mut i = 0usize;
+    while i < n {
+        if class_of(glyphs[i].codepoint) == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && class_of(glyphs[i].codepoint) != 0 {
+            i += 1;
+        }
+        let end = i;
+        let run_len = end - start;
+        if run_len < 2 {
+            continue;
+        }
+        let mut changed = false;
+        if run_len <= INSERTION_SORT_LIMIT {
+            for a in (start + 1)..end {
+                let key = glyphs[a];
+                let key_cls = class_of(key.codepoint);
+                let mut b = a;
+                while b > start && class_of(glyphs[b - 1].codepoint) > key_cls {
+                    glyphs[b] = glyphs[b - 1];
+                    b -= 1;
+                    changed = true;
+                }
+                glyphs[b] = key;
+            }
+        } else {
+            let mut counts = [0usize; 256];
+            let mut prev = 0u8;
+            let mut sorted = true;
+            for g in &glyphs[start..end] {
+                let cls = class_of(g.codepoint);
+                if cls < prev {
+                    sorted = false;
+                }
+                prev = cls;
+                counts[cls as usize] += 1;
+            }
+            if !sorted {
+                let mut total = 0usize;
+                for c in &mut counts {
+                    let count = *c;
+                    *c = total;
+                    total += count;
+                }
+                scratch.clear();
+                try_reserve(scratch, run_len)?;
+                scratch.extend_from_slice(&glyphs[start..end]);
+                for &g in scratch.iter() {
+                    let cls = class_of(g.codepoint) as usize;
+                    glyphs[start + counts[cls]] = g;
+                    counts[cls] += 1;
+                }
+                scratch.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            merge_clusters(&mut glyphs[start..end]);
+        }
+    }
+    Ok(())
+}
 
 /// Non-overlapping per-glyph OpenType feature bitmasks stored on [`crate::ShapeBuffer`].
 ///
@@ -47,6 +261,8 @@ pub mod glyph_mask {
     pub const RKRF: u32 = 1 << 20;
     pub const NUKT: u32 = 1 << 21;
     pub const AKHN: u32 = 1 << 22;
+    /// Khmer conjoining form applied to glyphs following reordered `Coeng + Ro`.
+    pub const CFAR: u32 = 1 << 23;
     pub const PRES: u32 = 1 << 24;
     pub const ABVS: u32 = 1 << 25;
     pub const BLWS: u32 = 1 << 26;
@@ -71,6 +287,15 @@ pub enum ComplexShaper {
     Hangul,
     /// Indic syllable shaper (`is_v2 = true` for v2 tags like `dev2`/`bng2`/`sinh`).
     Indic { script: IndicScript, is_v2: bool },
+    /// Thai (`thai`, `is_lao = false`) or Lao (`lao `, `is_lao = true`) shaper.
+    ThaiLao { is_lao: bool },
+    /// Khmer (`khmr`) syllable shaper (split matras, `Coeng + Ro` reordering, `cfar` masks).
+    Khmer,
+    /// Myanmar shaper (`mym2` when `is_v2 = true`; legacy pre-spec `mymr` when `is_v2 = false`,
+    /// which skips `mym2` syllable reordering to match HarfBuzz).
+    Myanmar { is_v2: bool },
+    /// Tibetan (`tibt`) vowel decomposition, mark ordering, and `abvs`/`blws` shaper.
+    Tibetan,
 }
 
 impl ComplexShaper {
@@ -82,25 +307,88 @@ impl ComplexShaper {
             tags::SYRC => Self::Arabic { syriac: true },
             tags::HEBR => Self::Hebrew,
             tags::HANG | tags::JAMO => Self::Hangul,
-            tags::DEVA => Self::Indic { script: IndicScript::Devanagari, is_v2: false },
-            tags::DEV2 => Self::Indic { script: IndicScript::Devanagari, is_v2: true },
-            tags::BENG => Self::Indic { script: IndicScript::Bengali, is_v2: false },
-            tags::BNG2 => Self::Indic { script: IndicScript::Bengali, is_v2: true },
-            tags::GURU => Self::Indic { script: IndicScript::Gurmukhi, is_v2: false },
-            tags::GUR2 => Self::Indic { script: IndicScript::Gurmukhi, is_v2: true },
-            tags::GUJR => Self::Indic { script: IndicScript::Gujarati, is_v2: false },
-            tags::GJR2 => Self::Indic { script: IndicScript::Gujarati, is_v2: true },
-            tags::ORYA => Self::Indic { script: IndicScript::Oriya, is_v2: false },
-            tags::ORY2 => Self::Indic { script: IndicScript::Oriya, is_v2: true },
-            tags::TAML => Self::Indic { script: IndicScript::Tamil, is_v2: false },
-            tags::TML2 => Self::Indic { script: IndicScript::Tamil, is_v2: true },
-            tags::TELU => Self::Indic { script: IndicScript::Telugu, is_v2: false },
-            tags::TEL2 => Self::Indic { script: IndicScript::Telugu, is_v2: true },
-            tags::KNDA => Self::Indic { script: IndicScript::Kannada, is_v2: false },
-            tags::KND2 => Self::Indic { script: IndicScript::Kannada, is_v2: true },
-            tags::MLYM => Self::Indic { script: IndicScript::Malayalam, is_v2: false },
-            tags::MLM2 => Self::Indic { script: IndicScript::Malayalam, is_v2: true },
-            tags::SINH => Self::Indic { script: IndicScript::Sinhala, is_v2: true },
+            tags::DEVA => Self::Indic {
+                script: IndicScript::Devanagari,
+                is_v2: false,
+            },
+            tags::DEV2 => Self::Indic {
+                script: IndicScript::Devanagari,
+                is_v2: true,
+            },
+            tags::BENG => Self::Indic {
+                script: IndicScript::Bengali,
+                is_v2: false,
+            },
+            tags::BNG2 => Self::Indic {
+                script: IndicScript::Bengali,
+                is_v2: true,
+            },
+            tags::GURU => Self::Indic {
+                script: IndicScript::Gurmukhi,
+                is_v2: false,
+            },
+            tags::GUR2 => Self::Indic {
+                script: IndicScript::Gurmukhi,
+                is_v2: true,
+            },
+            tags::GUJR => Self::Indic {
+                script: IndicScript::Gujarati,
+                is_v2: false,
+            },
+            tags::GJR2 => Self::Indic {
+                script: IndicScript::Gujarati,
+                is_v2: true,
+            },
+            tags::ORYA => Self::Indic {
+                script: IndicScript::Oriya,
+                is_v2: false,
+            },
+            tags::ORY2 => Self::Indic {
+                script: IndicScript::Oriya,
+                is_v2: true,
+            },
+            tags::TAML => Self::Indic {
+                script: IndicScript::Tamil,
+                is_v2: false,
+            },
+            tags::TML2 => Self::Indic {
+                script: IndicScript::Tamil,
+                is_v2: true,
+            },
+            tags::TELU => Self::Indic {
+                script: IndicScript::Telugu,
+                is_v2: false,
+            },
+            tags::TEL2 => Self::Indic {
+                script: IndicScript::Telugu,
+                is_v2: true,
+            },
+            tags::KNDA => Self::Indic {
+                script: IndicScript::Kannada,
+                is_v2: false,
+            },
+            tags::KND2 => Self::Indic {
+                script: IndicScript::Kannada,
+                is_v2: true,
+            },
+            tags::MLYM => Self::Indic {
+                script: IndicScript::Malayalam,
+                is_v2: false,
+            },
+            tags::MLM2 => Self::Indic {
+                script: IndicScript::Malayalam,
+                is_v2: true,
+            },
+            tags::SINH => Self::Indic {
+                script: IndicScript::Sinhala,
+                is_v2: true,
+            },
+            tags::THAI => Self::ThaiLao { is_lao: false },
+            tags::LAO => Self::ThaiLao { is_lao: true },
+            tags::KHMR => Self::Khmer,
+            tags::MYM2 => Self::Myanmar { is_v2: true },
+            tags::MYMR => Self::Myanmar { is_v2: false },
+            tags::TIBT => Self::Tibetan,
             _ => Self::Default,
         }
     }
@@ -112,6 +400,10 @@ impl ComplexShaper {
             Self::Hebrew => hebrew::gsub_feature_stage(tag, is_rtl),
             Self::Hangul => hangul::gsub_feature_stage(tag),
             Self::Indic { .. } => indic::gsub_feature_stage(tag),
+            Self::ThaiLao { .. } => thai_lao::gsub_feature_stage(tag),
+            Self::Khmer => khmer::gsub_feature_stage(tag),
+            Self::Myanmar { is_v2 } => myanmar::gsub_feature_stage(tag, is_v2),
+            Self::Tibetan => tibetan::gsub_feature_stage(tag),
         }
     }
 
@@ -122,6 +414,10 @@ impl ComplexShaper {
             Self::Hebrew => hebrew::gpos_feature_stage(tag),
             Self::Hangul => hangul::gpos_feature_stage(tag),
             Self::Indic { .. } => indic::gpos_feature_stage(tag),
+            Self::ThaiLao { .. } => thai_lao::gpos_feature_stage(tag),
+            Self::Khmer => khmer::gpos_feature_stage(tag),
+            Self::Myanmar { is_v2 } => myanmar::gpos_feature_stage(tag, is_v2),
+            Self::Tibetan => tibetan::gpos_feature_stage(tag),
         }
     }
 }
@@ -150,7 +446,15 @@ pub(crate) fn collect_staged_lookups(
     let req_idx = u16_at(lang_sys, 2).unwrap_or(0xFFFF);
     if req_idx != 0xFFFF {
         has_kern |= add_staged_feature(
-            layout, shaper, is_gpos, req_idx, true, is_rtl, features, subst_table, out,
+            layout,
+            shaper,
+            is_gpos,
+            req_idx,
+            true,
+            is_rtl,
+            features,
+            subst_table,
+            out,
         )?;
     }
     let feat_count = u16_at(lang_sys, 4).unwrap_or(0) as usize;
@@ -158,7 +462,15 @@ pub(crate) fn collect_staged_lookups(
     for i in 0..feat_count.min(max_feats) {
         if let Some(fi) = u16_at(lang_sys, 6 + i * 2) {
             has_kern |= add_staged_feature(
-                layout, shaper, is_gpos, fi, false, is_rtl, features, subst_table, out,
+                layout,
+                shaper,
+                is_gpos,
+                fi,
+                false,
+                is_rtl,
+                features,
+                subst_table,
+                out,
             )?;
         }
     }
@@ -170,10 +482,7 @@ pub(crate) fn collect_staged_lookups(
         if entry.index >= layout.lookup_count {
             continue;
         }
-        if write > 0
-            && out[write - 1].stage == entry.stage
-            && out[write - 1].index == entry.index
-        {
+        if write > 0 && out[write - 1].stage == entry.stage && out[write - 1].index == entry.index {
             out[write - 1].only_rtlm &= entry.only_rtlm;
             out[write - 1].mask = if out[write - 1].mask == 0 || entry.mask == 0 {
                 0
@@ -214,7 +523,11 @@ fn add_staged_feature(
         return Ok(false);
     };
     let tag = Tag::from_u32(raw_tag);
-    let user_val = features.iter().rev().find(|s| s.tag == tag).map(|s| s.value);
+    let user_val = features
+        .iter()
+        .rev()
+        .find(|s| s.tag == tag)
+        .map(|s| s.value);
     if user_val == Some(0) {
         return Ok(false);
     }
