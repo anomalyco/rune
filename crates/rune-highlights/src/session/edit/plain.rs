@@ -6,7 +6,7 @@ use super::super::types::EditRange;
 use super::super::{EditError, LineChange, LineEnding, SessionEdit};
 use super::{
     ResolvedEdit, append_merged, checked_byte_to_utf16, checked_utf16_to_byte,
-    sort_and_check_overlaps,
+    push_coalesced_line_change, sort_and_check_overlaps,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +37,7 @@ impl PlainDoc {
         self.text.capacity() + self.lines.capacity() * size_of::<PlainLine>()
     }
 
-    fn line_of_byte(&self, byte: usize) -> usize {
+    pub(in crate::session) fn line_of_byte(&self, byte: usize) -> usize {
         let clamped = byte.min(self.text.len());
         let idx = self.lines.partition_point(|l| l.start <= clamped);
         idx.saturating_sub(1)
@@ -153,10 +153,19 @@ pub(super) fn apply_edits_plain(
         let a = doc.lines[e.sl].start + e.sc_byte;
         let b = doc.lines[e.el].start + e.ec_byte;
         next_text.push_str(&doc.text[cur..a]);
-        let new_start_byte = next_text.len();
+        let coalesces_prev_cr = e.sl > 0
+            && e.sc_byte == 0
+            && next_text.ends_with('\r')
+            && (e.new_text.starts_with('\n')
+                || (e.new_text.is_empty() && doc.text[b..].starts_with('\n')));
+        let (old_start, new_start_byte) = if coalesces_prev_cr {
+            (e.sl - 1, next_text.len() - 1)
+        } else {
+            (e.sl, next_text.len())
+        };
         next_text.push_str(&e.new_text);
         let new_end_byte = next_text.len();
-        spans.push((e.sl..e.el + 1, new_start_byte, new_end_byte));
+        spans.push((old_start..e.el + 1, new_start_byte, new_end_byte));
         cur = b;
     }
     next_text.push_str(&doc.text[cur..]);
@@ -167,7 +176,7 @@ pub(super) fn apply_edits_plain(
     for (old_lines, new_start_byte, new_end_byte) in spans {
         let ns = doc.line_of_byte(new_start_byte);
         let ne = (doc.line_of_byte(new_end_byte) + 1).min(doc.lines.len());
-        changes.push(LineChange { old_lines, new_lines: ns..ne });
+        push_coalesced_line_change(&mut changes, old_lines, ns..ne);
     }
     Ok(changes)
 }
