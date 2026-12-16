@@ -12,9 +12,12 @@ use crate::lazy::{LazyError, LazyOptions, LazySlot, LazyState, LazyView, lazy_el
 use crate::{Cx, El, Env, Runtime, Tx, WakeKey, Waker};
 
 use super::error::SplitError;
-use super::loader::{ChunkState, DEFAULT_SPLIT_DEADLINE, SplitLoader};
+use super::loader::{
+    ChunkState, DEFAULT_SPLIT_DEADLINE, STALE_TEST_LOCK, SplitEffect, SplitLoader,
+    reset_stale_build, set_stale_build_waker, stale_build,
+};
 use super::prefetch::IdlePrefetchQueue;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::prefetch::{chunk_state, is_chunk_loaded, manifest_chunks, prefetch, prefetch_idle};
 use super::slot::{
     DEFAULT_SPLIT_MAX_RETRIES, DEFAULT_SPLIT_SLOT_OPTIONS, SplitSlot, slot, slot_with,
@@ -178,8 +181,19 @@ fn default_options_and_auto_minted_wake_keys_are_distinct() {
     assert_eq!(c.wake_key(), custom);
 }
 
+struct StaleResetGuard;
+
+impl Drop for StaleResetGuard {
+    fn drop(&mut self) {
+        reset_stale_build();
+    }
+}
+
 #[test]
 fn stale_error_skips_retries_immediately_even_when_max_retries_nonzero() {
+    let _stale_lock = STALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_stale_build();
+    let _reset = StaleResetGuard;
     let calls = Rc::new(Cell::new(0usize));
     let calls_entry = Rc::clone(&calls);
     let opts = LazyOptions::default()
@@ -523,7 +537,7 @@ fn idle_prefetch_queue_deduplicates_and_skips_active_or_loaded_chunks() {
     assert!(queue.is_empty());
 
     // Native prefetch helpers are safe no-ops / consistent queries.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         prefetch("inspector");
         prefetch_idle();
@@ -533,4 +547,191 @@ fn idle_prefetch_queue_deduplicates_and_skips_active_or_loaded_chunks() {
         assert_eq!(chunk_state("inspector"), ChunkState::Loaded);
         assert!(is_chunk_loaded("inspector"));
     }
+}
+
+struct DualSplitApp {
+    first: SplitSlot<String>,
+    second: SplitSlot<String>,
+}
+
+fn dual_split_view(_: &DualSplitApp, _: &mut Cx<DualSplitApp>) -> El {
+    crate::col().size(200.0, 100.0)
+}
+
+fn dual_split_poll(s: &mut DualSplitApp, _now: f64, tx: &mut Tx) -> bool {
+    let a = s.first.poll(tx);
+    let b = s.second.poll(tx);
+    a || b
+}
+
+#[test]
+fn two_split_slots_hitting_stale_do_not_retry_latch_stale_build_and_fire_waker_once() {
+    let _stale_lock = STALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_stale_build();
+    let _reset = StaleResetGuard;
+
+    assert!(!stale_build());
+    let (stale_waker, stale_wakes) = counting_waker();
+    set_stale_build_waker(stale_waker);
+    assert_eq!(stale_wakes.load(Ordering::SeqCst), 0);
+
+    let first_calls = Rc::new(Cell::new(0usize));
+    let first_gate = GateHandle::<String>::new();
+    let second_calls = Rc::new(Cell::new(0usize));
+    let second_gate = GateHandle::<String>::new();
+
+    let opts = LazyOptions::default()
+        .with_deadline(Some(Duration::from_secs(10)))
+        .with_max_retries(3)
+        .with_backoff(Duration::from_millis(100), Duration::from_secs(1));
+
+    let first_calls_entry = Rc::clone(&first_calls);
+    let first_gate_entry = first_gate.clone();
+    let first = slot_with(opts, move || {
+        first_calls_entry.set(first_calls_entry.get() + 1);
+        GateFuture {
+            inner: Rc::clone(&first_gate_entry.0),
+            drop_counter: None,
+        }
+    });
+
+    let second_calls_entry = Rc::clone(&second_calls);
+    let second_gate_entry = second_gate.clone();
+    let second = slot_with(opts, move || {
+        second_calls_entry.set(second_calls_entry.get() + 1);
+        GateFuture {
+            inner: Rc::clone(&second_gate_entry.0),
+            drop_counter: None,
+        }
+    });
+
+    let mut rt = Runtime::new(
+        DualSplitApp { first, second },
+        dual_split_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(dual_split_poll);
+
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        assert!(s.first.load(tx));
+        assert!(s.second.load(tx));
+    });
+    assert!(!stale_build());
+    assert_eq!(stale_wakes.load(Ordering::SeqCst), 0);
+
+    // First slot settles with Stale during poll() -> 0 retries, latches stale_build, wakes once.
+    first_gate.complete(Err(SplitError::stale(MAIN_BUILD, OLD_BUILD)));
+    rt.frame(0.1);
+    assert!(rt.state.first.is_failed());
+    assert_eq!(rt.state.first.retries_used(), 0);
+    assert_eq!(first_calls.get(), 1);
+    assert!(stale_build());
+    assert_eq!(stale_wakes.load(Ordering::SeqCst), 1);
+
+    // Second slot also settles with Stale (e.g. HTTP 404/410) -> 0 retries, waker still fired once.
+    second_gate.complete(Err(SplitError::stale(MAIN_BUILD, "http-404")));
+    rt.frame(0.2);
+    assert!(rt.state.second.is_failed());
+    assert_eq!(rt.state.second.retries_used(), 0);
+    assert_eq!(second_calls.get(), 1);
+    assert!(stale_build());
+    assert_eq!(stale_wakes.load(Ordering::SeqCst), 1);
+
+    // Advancing virtual time triggers zero retries on either slot.
+    rt.frame(5.0);
+    assert_eq!(first_calls.get(), 1);
+    assert_eq!(second_calls.get(), 1);
+
+    // Registering a waker while already latched fires immediately outside the lock (re-entrant safe).
+    let late_wakes = Arc::new(AtomicUsize::new(0));
+    let late_count = Arc::clone(&late_wakes);
+    let late_waker: Waker = Arc::new(move || {
+        assert!(stale_build());
+        late_count.fetch_add(1, Ordering::SeqCst);
+    });
+    set_stale_build_waker(late_waker);
+    assert_eq!(late_wakes.load(Ordering::SeqCst), 1);
+
+    // Resetting clears the latch and lets SplitLoader::step latch again on Stale (including prefetch).
+    reset_stale_build();
+    assert!(!stale_build());
+    let (loader_waker, loader_wakes) = counting_waker();
+    set_stale_build_waker(loader_waker);
+
+    let mut loader = SplitLoader::new(MAIN_BUILD);
+    let start_fx: Vec<_> = loader.prefetch("inspector", 0.0).into_iter().collect();
+    let attempt = start_fx
+        .into_iter()
+        .find_map(|fx| match fx {
+            SplitEffect::StartFetch { attempt, .. } => Some(attempt),
+            _ => None,
+        })
+        .expect("prefetch attempt");
+    let _ = loader.fail("inspector", attempt, SplitError::stale(MAIN_BUILD, "http-410"));
+    assert!(stale_build());
+    assert_eq!(loader_wakes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn split_slot_poll_latches_stale_build_when_settled_via_lazy_completer() {
+    let _stale_lock = STALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_stale_build();
+    let _reset = StaleResetGuard;
+
+    let (stale_waker, stale_wakes) = counting_waker();
+    set_stale_build_waker(stale_waker);
+
+    let gate = GateHandle::<String>::new();
+    let gate_entry = gate.clone();
+    let feature = slot_with(
+        LazyOptions::default()
+            .with_deadline(Some(Duration::from_secs(10)))
+            .with_max_retries(2),
+        move || GateFuture {
+            inner: Rc::clone(&gate_entry.0),
+            drop_counter: None,
+        },
+    );
+
+    let mut rt = Runtime::new(
+        SplitApp {
+            feature,
+            use_lazy_el: false,
+        },
+        split_view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(split_poll);
+
+    rt.frame(0.0);
+    let mut completer = None;
+    rt.update(|s, tx| {
+        assert!(s.feature.load(tx));
+        let attempt = s.feature.active_attempt().expect("active attempt");
+        completer = Some(s.feature.completer(attempt));
+    });
+    assert!(!stale_build());
+    assert_eq!(stale_wakes.load(Ordering::SeqCst), 0);
+
+    // Reject via LazyCompleter (bypassing the in-flight future) -> SplitSlot::poll drains it,
+    // settles immediately without retrying, latches stale_build(), and fires the waker once.
+    assert!(
+        completer
+            .take()
+            .expect("completer")
+            .reject(SplitError::stale(MAIN_BUILD, "http-410"))
+    );
+    rt.frame(0.1);
+    assert!(rt.state.feature.is_failed());
+    assert_eq!(rt.state.feature.retries_used(), 0);
+    assert_eq!(
+        rt.state.feature.error(),
+        Some(&LazyError::Load(SplitError::stale(MAIN_BUILD, "http-410")))
+    );
+    assert!(stale_build());
+    assert_eq!(stale_wakes.load(Ordering::SeqCst), 1);
+    assert!(gate.is_dropped());
 }

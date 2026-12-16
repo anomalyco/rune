@@ -11,8 +11,8 @@ use rune_core::machine::Attempt;
 use super::error::SplitError;
 use super::hook;
 use super::loader::{
-    BUILD_ID_LEN, CallerId, ChunkState, DEFAULT_SPLIT_DEADLINE, SplitEffect, SplitLoader,
-    ensure_loaded, is_valid_build_id, validate_chunk_build_id,
+    BUILD_ID_LEN, CallerId, ChunkState, DEFAULT_SPLIT_DEADLINE, STALE_TEST_LOCK, SplitEffect,
+    SplitLoader, ensure_loaded, is_valid_build_id, reset_stale_build, validate_chunk_build_id,
 };
 
 const MAIN_BUILD: &str = "0123456789abcdef";
@@ -86,6 +86,8 @@ fn split_error_compact_size_and_display() {
 
 #[test]
 fn build_id_validation_enforces_16_lowercase_hex_and_fails_closed() {
+    let _stale_guard = STALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_stale_build();
     assert_eq!(BUILD_ID_LEN, 16);
     assert!(is_valid_build_id(MAIN_BUILD));
     assert!(is_valid_build_id("deadbeefcafebabe"));
@@ -318,6 +320,8 @@ fn loader_deadline_expiry_times_out_and_resets_for_retry() {
 
 #[test]
 fn loader_build_id_mismatch_returns_stale_and_resets() {
+    let _stale_guard = STALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_stale_build();
     let mut loader = SplitLoader::new(MAIN_BUILD);
     let c1 = loader.next_caller();
     let c2 = loader.next_caller();

@@ -376,6 +376,25 @@ fn notify_clients() {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) fn read_stamped_math_urls() -> (Option<String>, Option<String>) {
+    let Some(window) = web_sys::window() else {
+        return (None, None);
+    };
+    let Ok(map) = js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("__runeAssetUrls")) else {
+        return (None, None);
+    };
+    if !map.is_object() {
+        return (None, None);
+    }
+    let read = |key: &str| {
+        js_sys::Reflect::get(&map, &wasm_bindgen::JsValue::from_str(key))
+            .ok()
+            .and_then(|v| v.as_string())
+    };
+    (read("math/ratex-math.wasm.deflate"), read("math/katex-fonts.pack.deflate"))
+}
+
 /// Marks every render buffered in `MathCache::waiting` as `Failed` (called on browser `wasm32`
 /// when lazy asset fetching fails so no `Pending` entries remain stuck in the cache).
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

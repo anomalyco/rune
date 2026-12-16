@@ -727,7 +727,8 @@ pub(super) fn set_base_url(base_url: &str) -> SetBaseUrlOutcome {
     SANDBOX.with(|cell| {
         let (had_prior_state, aborted_fetches) = {
             let mut st = cell.borrow_mut();
-            if st.assets.base_url() == normalized.as_str() {
+            if !st.assets.base_url_changes_effective_urls(normalized.as_str()) {
+                let _ = st.assets.step(AssetEvent::SetBaseUrl(normalized));
                 return SetBaseUrlOutcome { changed: false, had_prior_state: false };
             }
             let had_prior_state = !st.assets.is_unloaded();
@@ -767,6 +768,10 @@ pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool 
                 true
             }
             BundleStatus::Pending => {
+                if cell.borrow().assets.can_apply_stamped_urls() {
+                    let (w, f) = super::read_stamped_math_urls();
+                    cell.borrow_mut().assets.apply_stamped_urls(w.as_deref(), f.as_deref());
+                }
                 cell.borrow_mut().awaiting_assets.push_back(job);
                 drive_assets(cell, AssetEvent::EnsureLoaded);
                 true

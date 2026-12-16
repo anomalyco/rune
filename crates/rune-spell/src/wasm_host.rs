@@ -200,6 +200,9 @@ pub(crate) fn set_url(url: &str) {
 /// Returns `true` if `spell.wasm` is already compiled and validated; otherwise starts lazy
 /// fetching (if unloaded) and returns `false`.
 pub(crate) fn ensure_requested() -> bool {
+    if let Some(url) = LOADER.with(|c| c.borrow().can_apply_stamped_url()).then(bridge::read_stamped_spell_url).flatten() {
+        LOADER.with(|c| c.borrow_mut().apply_stamped_url(Some(&url)));
+    }
     let (ready, effect) = LOADER.with(|cell| {
         let mut machine = cell.borrow_mut();
         if machine.ready_module().is_some() {
