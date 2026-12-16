@@ -9,7 +9,7 @@ use rune_core::linux_x11::{
 };
 
 use crate::cursor::Cursor;
-use crate::dpi::{PhysicalPosition, PhysicalSize};
+use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::platform::x11::{
     X11_SEND_EVENT_MASK, X11MapOrVisibleAction, X11NetWmStateAtoms, X11NetWmStateTransport,
     build_initial_net_wm_state_atoms, should_defer_x11_fullscreen,
@@ -20,7 +20,7 @@ use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
 use super::events::{
     apply_configure_notify_state, apply_map_notify_state, apply_reparent_notify_state,
 };
-use super::window::inner::parse_net_wm_state_reply;
+use super::window::inner::{clamp_hint_size, parse_net_wm_state_reply};
 use super::window::{
     Visibility, X11WindowInner, X11WindowState, clamp_x11_coord_i16, clamp_x11_dim_u16,
     ime_spot_coords, outer_pos_from_extents, pack_net_wm_moveresize, window_center_point,
@@ -293,6 +293,15 @@ fn moveresize_sign_extends_negative_root_coords_and_window_coord_math_never_over
     assert_eq!(clamp_x11_dim_u16(1920), 1920);
     assert_eq!(clamp_x11_dim_u16(u32::from(u16::MAX) + 1), u32::from(u16::MAX));
     assert_eq!(clamp_x11_dim_u16(u32::MAX), u32::from(u16::MAX));
+
+    assert_eq!(
+        clamp_hint_size(Size::Physical(PhysicalSize::new(u32::MAX, 600))),
+        Size::Physical(PhysicalSize::new(i32::MAX as u32, 600))
+    );
+    assert_eq!(
+        clamp_hint_size(Size::Logical(LogicalSize::new(800.0, 600.0))),
+        Size::Logical(LogicalSize::new(800.0, 600.0))
+    );
 
     let pos = PhysicalPosition::new(100, 200);
     assert_eq!(outer_pos_from_extents(pos, &[8, 8, 32, 8]), PhysicalPosition::new(92, 168));

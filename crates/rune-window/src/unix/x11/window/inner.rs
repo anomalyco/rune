@@ -340,10 +340,10 @@ impl X11WindowInner {
         let height = i32::try_from(st.inner_size.height).unwrap_or(i32::MAX);
         if st.resizable {
             let computed = dpi_normal_hints(
-                st.max_inner_size,
-                st.min_inner_size,
-                st.resize_increments,
-                st.base_size,
+                st.max_inner_size.map(clamp_hint_size),
+                st.min_inner_size.map(clamp_hint_size),
+                st.resize_increments.map(clamp_hint_size),
+                st.base_size.map(clamp_hint_size),
                 st.scale_factor,
             );
             hints.min_size = computed.min_size;
@@ -370,6 +370,7 @@ impl X11WindowInner {
         let (new_w, new_h) = {
             let mut st = self.state.lock().unwrap();
             let (w, h) = adjust_size_for_dpi(old_scale, new_scale, st.inner_size.width, st.inner_size.height);
+            let (w, h) = (super::clamp_x11_dim_u16(w), super::clamp_x11_dim_u16(h));
             st.scale_factor = new_scale;
             st.inner_size = PhysicalSize::new(w, h);
             (w, h)
@@ -682,6 +683,19 @@ impl X11WindowInner {
 
     pub(crate) fn on_mapped_or_visible(&self) {
         self.finish_mapped_or_visible(Self::apply_mapped_or_visible_state(&self.state));
+    }
+}
+
+/// Clamps physical dimensions to `i32::MAX` so `hints::cast_size_to_hint` never wraps `u32` into
+/// negative `WM_NORMAL_HINTS` values.
+#[inline]
+pub(crate) fn clamp_hint_size(size: Size) -> Size {
+    match size {
+        Size::Physical(p) => Size::Physical(PhysicalSize::new(
+            p.width.min(i32::MAX as u32),
+            p.height.min(i32::MAX as u32),
+        )),
+        other => other,
     }
 }
 
