@@ -282,9 +282,7 @@ fn try_consume_block(
             }
             if matches!(kind, TableKind::Iconv | TableKind::Oconv | TableKind::Rep) {
                 let mut peek = parts.clone();
-                if peek.next().is_some_and(is_ascii_usize)
-                    && peek.next().is_none_or(|tok| tok.starts_with('#'))
-                {
+                if peek.next().is_some_and(is_ascii_usize) && peek.next().is_none() {
                     return Ok(None);
                 }
             }

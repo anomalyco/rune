@@ -764,7 +764,8 @@ SFX R Y 1
 SFX R Y 1 .
 ICONV 5
 ICONV ~ '
-ICONV 1 # second iconv header
+ICONV 2
+ICONV 0 #
 ICONV ^ a
 OCONV 5
 OCONV ' ~
@@ -772,7 +773,7 @@ OCONV 1
 OCONV z Z
 REP 5
 REP ph f
-REP 2 #second rep header
+REP 2
 REP ck k
 REP 1 2
 ";
@@ -803,6 +804,7 @@ a#b
     assert!(dict.check("don~t"));
     assert!(dict.check("c^t"));
     assert!(dict.check("a#b"));
+    assert!(dict.check("a0b"));
     assert!(!dict.check("a1b"));
 
     let mut out = Vec::new();
