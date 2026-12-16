@@ -3,7 +3,7 @@
 //! EXIF orientation, APP2 ICC profile extraction, bounded allocation, mid-decode cancellation
 //! polling, and direct RGB8 downsampling (or direct RGBA8 decode when unscaled).
 
-use rune_jpeg::{DecodeLimits, JpegError};
+use rune_jpeg::{DecodeLimits, Encoding, JpegError};
 
 use crate::mips::ResizeTarget;
 use crate::{ImageError, ImageLimits, icc, mips};
@@ -61,6 +61,22 @@ pub(crate) fn decode_jpeg_alive(
     let (dw, dh) = (info.width, info.height);
     let rgb8_len = info.rgb8_byte_len();
     let rgba8_len = info.rgba8_byte_len();
+    let coeff_scratch_bytes = if info.encoding == Encoding::Progressive {
+        let comps = info.components();
+        let max_h = comps.iter().map(|c| u64::from(c.h_samp)).max().unwrap_or(1).max(1);
+        let max_v = comps.iter().map(|c| u64::from(c.v_samp)).max().unwrap_or(1).max(1);
+        let mcus_x = u64::from(dw).div_ceil(max_h * 8);
+        let mcus_y = u64::from(dh).div_ceil(max_v * 8);
+        let mut total = 0u64;
+        for c in comps {
+            let pbx = mcus_x.saturating_mul(u64::from(c.h_samp));
+            let pby = mcus_y.saturating_mul(u64::from(c.v_samp));
+            total = total.saturating_add(pbx.saturating_mul(pby).saturating_mul(64 * 2));
+        }
+        total.min(source_alloc.saturating_mul(3))
+    } else {
+        0
+    };
     let orientation = info
         .exif
         .as_deref()
@@ -89,6 +105,12 @@ pub(crate) fn decode_jpeg_alive(
         return None;
     }
 
+    let decode_max_bytes = usize::try_from(
+        source_alloc.max(coeff_scratch_bytes).max(JPEG_SCRATCH_FLOOR_BYTES),
+    )
+    .unwrap_or(usize::MAX);
+    let decode_limits = DecodeLimits::new(source_side, source_side, source_pixels, decode_max_bytes);
+
     if downscaling {
         let Some(out_size) = rgb8_len else {
             return Some(Err(over_budget()));
@@ -101,7 +123,7 @@ pub(crate) fn decode_jpeg_alive(
             return Some(Err(over_budget()));
         }
         rgb.resize(out_size, 0);
-        if let Err(e) = rune_jpeg::decode_rgb8_into(bytes, limits, &mut rgb) {
+        if let Err(e) = rune_jpeg::decode_rgb8_into(bytes, decode_limits, &mut rgb) {
             return Some(Err(map_jpeg_err(e)));
         }
         if !alive() {
@@ -150,7 +172,7 @@ pub(crate) fn decode_jpeg_alive(
             return Some(Err(over_budget()));
         }
         rgba.resize(rgba_len, 0);
-        if let Err(e) = rune_jpeg::decode_rgba8_into(bytes, limits, &mut rgba) {
+        if let Err(e) = rune_jpeg::decode_rgba8_into(bytes, decode_limits, &mut rgba) {
             return Some(Err(map_jpeg_err(e)));
         }
         if !alive() {

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Direct still WebP decoding via first-party `rune-webp` (zero external WebP dependencies).
 
-use rune_webp::{DecodeLimits, WebpError, WebpKind};
+use rune_webp::{AlphaMode, AnimDecoder, DecodeLimits, WebpError};
 
 use crate::mips::ResizeTarget;
 use crate::{ImageError, ImageLimits, icc, mips};
@@ -60,8 +60,8 @@ pub(crate) fn decode_webp_alive(
     };
 
     let (dw, dh) = info.dimensions();
-    let kind = info.kind;
     let has_alpha = info.has_alpha;
+    let is_animated = info.is_animated;
     let rgb8_len = info.rgb8_byte_len();
     let rgba8_len = info.rgba8_byte_len();
     let mut orientation = info
@@ -78,7 +78,7 @@ pub(crate) fn decode_webp_alive(
     let (tw, th) = sensor_resize.map_or((dw, dh), |r| r.dimensions(dw, dh));
     let intrinsic = oriented_intrinsic(dw, dh, orientation, resize);
     let downscaling = (tw, th) != (dw, dh);
-    let is_rgb8_downscale = !has_alpha && downscaling && kind == WebpKind::Lossy;
+    let is_rgb8_downscale = !has_alpha && !is_animated && downscaling;
     let check_bpp = if is_rgb8_downscale { 3 } else { 4 };
 
     if resize.is_some() {
@@ -107,10 +107,19 @@ pub(crate) fn decode_webp_alive(
         return Some(Err(over_budget()));
     }
     raw.resize(raw_size, 0);
-    let decode_res = if is_rgb8_downscale {
-        rune_webp::decode_rgb8_into(bytes, &mut raw, limits)
+    let decode_res: Result<(), WebpError> = if is_rgb8_downscale {
+        rune_webp::decode_rgb8_into(bytes, &mut raw, limits).map(|_| ())
+    } else if is_animated {
+        // Composite frame 0 onto transparent black rather than the embedded `ANIM` background
+        // color, matching `WebPFrames` and browser behaviour for still/scaled loads.
+        AnimDecoder::new(bytes, limits).and_then(|mut anim| {
+            anim.set_background_color([0, 0, 0, 0]);
+            anim.read_frame_into(&mut raw, AlphaMode::Straight).and_then(|dur| {
+                if dur.is_some() { Ok(()) } else { Err(WebpError::MissingData) }
+            })
+        })
     } else {
-        rune_webp::decode_rgba8_into(bytes, &mut raw, limits)
+        rune_webp::decode_rgba8_into(bytes, &mut raw, limits).map(|_| ())
     };
     if let Err(e) = decode_res {
         return Some(Err(map_webp_err(e)));

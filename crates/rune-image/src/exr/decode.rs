@@ -36,7 +36,8 @@ pub(crate) struct DecodedExr {
     pub(crate) samples: Vec<f32>,
 }
 
-/// Decodes a single-part scanline OpenEXR image containing `R`, `G`, and `B` channels into linear
+/// Decodes an OpenEXR image (single-part scanline, single-part `ONE_LEVEL` tiled, or the first
+/// non-deep RGB part of a multipart flat file) containing `R`, `G`, and `B` channels into linear
 /// `f32` samples placed in `displayWindow`, enforcing `limits` before any pixel buffer allocation.
 pub(crate) fn decode_f32(
     bytes: &[u8],

@@ -1,5 +1,6 @@
 //! Zero-external-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` + `alloc` OpenEXR v2
-//! single-part scanline image codec built exclusively on [`rune_deflate`].
+//! image codec (single-part scanline, single-part `ONE_LEVEL` tiled, and multipart flat decode;
+//! single-part scanline encode) built exclusively on [`rune_deflate`].
 //!
 //! - **IEEE 754 binary16 ([`f16`]):** Exact `const fn` conversions between `binary16` (`u16` bits)
 //!   and `binary32` (`f32`), covering subnormals, `±0`, `±Inf`, round-to-nearest-even narrowing,
@@ -37,6 +38,7 @@ mod error;
 pub mod f16;
 mod header;
 mod piz;
+mod tiled;
 mod types;
 
 pub use compress::DecodeScratch;
