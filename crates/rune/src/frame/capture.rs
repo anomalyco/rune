@@ -36,67 +36,7 @@ pub use rune_el::frame::capture::{CaptureError, FramePixels, LinearFramePixels};
 pub(crate) use rune_el::frame::capture::{CaptureFn, CaptureKind, CaptureRequest, CapturedData};
 
 
-/// One pending capture waiting for the next rendered frame.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PendingCapture {
-    pub(crate) id: u64,
-    pub(crate) rect: Option<[f32; 4]>,
-    pub(crate) kind: CaptureKind,
-}
-
-/// Per-runtime capture request queue and callback registry owned by `HostState`.
-#[derive(Default)]
-pub(crate) struct CaptureQueue {
-    next_id: u64,
-    pending: Vec<PendingCapture>,
-    callbacks: Vec<(u64, CaptureFn)>,
-}
-
-impl CaptureQueue {
-    pub(crate) fn enqueue(&mut self, request: CaptureRequest) {
-        let Some((rect, kind, f)) = request.take() else { return };
-        self.enqueue_raw(rect, kind, f);
-    }
-
-    /// Enqueues a type-erased capture callback directly (used by `--inspect-socket`'s `snap`).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn enqueue_raw(&mut self, rect: Option<[f32; 4]>, kind: CaptureKind, callback: CaptureFn) {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.pending.push(PendingCapture { id, rect, kind });
-        self.callbacks.push((id, callback));
-    }
-
-    #[inline]
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub(crate) fn take_pending(&mut self) -> Vec<PendingCapture> {
-        std::mem::take(&mut self.pending)
-    }
-
-    pub(crate) fn take_callback(&mut self, id: u64) -> Option<CaptureFn> {
-        let i = self.callbacks.iter().position(|(cb_id, _)| *cb_id == id)?;
-        Some(self.callbacks.remove(i).1)
-    }
-
-    /// Drains all unrendered pending entries and returns the ids of every still-unanswered
-    /// callback (including in-flight readbacks) so a closing window answers every one once.
-    pub(crate) fn take_all_unanswered_ids(&mut self) -> Vec<u64> {
-        self.pending.clear();
-        self.callbacks.iter().map(|(id, _)| *id).collect()
-    }
-
-    pub(crate) fn len_callbacks(&self) -> usize {
-        self.callbacks.len()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.pending.clear();
-        self.callbacks.clear();
-    }
-}
+pub(crate) use rune_el::runtime_pods::frame::{CaptureQueue, PendingCapture};
 
 /// Thread-safe reply handle handed to async readback workers so finished captures wake the host.
 #[derive(Clone)]

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod frame;
 pub mod titlebar;
 
 /// App configuration normalization helpers and pure app PODs.
@@ -69,6 +70,27 @@ pub mod app {
         Backward,
         /// An unhandled `Escape` released Rune focus back to the host page.
         Escape,
+    }
+
+    /// Decision returned by `App::on_close_request` and `WindowSpec::on_close_request` when a
+    /// native window receives a close request (`WindowEvent::CloseRequested`).
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, CloseResponse, el};
+    ///
+    /// let spec = AppSpec::new("Draft", (480.0, 320.0), || true, |_, _| el());
+    /// App::new(spec)
+    ///     .on_close_request(|dirty, _| if *dirty { CloseResponse::Defer } else { CloseResponse::Close })
+    ///     .run();
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CloseResponse {
+        /// Proceed with closing the window as usual (running `App::on_close`, and finishing or
+        /// hiding the window according to `App::keep_running`).
+        Close,
+        /// Keep the window open and commit any state or `Tx` changes made in the hook. Close the
+        /// window later with `Tx::close_window`, `AppHandle::close`, or `WindowHandle::close`.
+        Defer,
     }
 }
 
@@ -501,7 +523,105 @@ pub mod quit {
     }
 }
 
-/// Window-spec normalization re-exports.
+/// Window-spec normalization re-exports, resize-edge policy POD, and pure key helpers.
 pub mod window {
+    use rune_core::keys::Mods;
+
     pub use crate::window::limits::normalize_represented_file;
+
+    /// Controls whether Rune adds interior pointer resize bands inside a window's edges when the
+    /// Wayland compositor draws server-side decorations (`DecorationMode::Server`).
+    ///
+    /// Configure per window with `App::resize_edges`, `WindowSpec::resize_edges`, or
+    /// `WindowOptions::resize_edges`. Defaults to [`ResizeEdges::Auto`].
+    ///
+    /// Interior resize bands are always skipped when the window is full screen, maximized,
+    /// non-resizable, borderless, or already using Rune's own client-side frame. Unlike Rune's
+    /// own client-side frame edges, server-decoration resize bands stay outside modal scope so a
+    /// press near a window edge while a modal is open dismisses the modal instead of resizing.
+    ///
+    /// Ignored on macOS, Windows, X11, Wayland `DecorationMode::Client`, iOS, Android, and web.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, ResizeEdges, el};
+    ///
+    /// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+    ///     .resize_edges(ResizeEdges::Never)
+    ///     .run();
+    /// ```
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum ResizeEdges {
+        /// Framework default: enable interior resize bands (including on tiled sides) on Wayland
+        /// `DecorationMode::Server` compositors that draw a frame without exterior grab borders
+        /// (currently niri, detected via `NIRI_SOCKET` or `XDG_CURRENT_DESKTOP` containing `niri`),
+        /// while leaving compositors with outer grab handles (such as KWin and labwc) untouched so
+        /// edge-flush controls and scrollbars keep their hits.
+        #[default]
+        Auto,
+        /// Always add interior resize bands on resizable, non-maximized, non-full-screen Wayland
+        /// `DecorationMode::Server` windows, regardless of compositor.
+        Always,
+        /// Never add Rune's interior resize bands in `DecorationMode::Server`, for apps that draw
+        /// their own `.window_resize()` edges.
+        Never,
+    }
+
+    /// `unmodified` is the key's text with no modifiers held, `None` when the host doesn't know
+    /// it; then any text counts as differing. Alt is spent when the text differs from it, Shift
+    /// when it does and Ctrl is not held. On Windows, Ctrl+Alt that typed text is AltGr: Ctrl
+    /// (with `cmd`, which is Ctrl there) and Alt are spent, and Shift too when it is held and the
+    /// text differs. `logo` is never spent, and nothing is without text or for control text
+    /// (Enter's `"\r"`, Tab's `"\t"`, Backspace, Escape, Delete), so Alt+Enter keeps Alt and
+    /// Shift+Tab keeps Shift.
+    pub fn consumed_from(
+        windows: bool,
+        mods: Mods,
+        text: Option<&str>,
+        unmodified: Option<&str>,
+    ) -> Mods {
+        let Some(text) = text.filter(|t| !t.chars().any(char::is_control)) else {
+            return Mods::default();
+        };
+        let differs = unmodified != Some(text);
+        if windows && mods.ctrl && mods.alt {
+            return Mods {
+                ctrl: true,
+                cmd: mods.cmd,
+                alt: true,
+                shift: mods.shift && differs,
+                logo: false,
+            };
+        }
+        Mods {
+            alt: mods.alt && differs,
+            shift: mods.shift && !mods.ctrl && differs,
+            ..Mods::default()
+        }
+    }
+
+    /// Same rule as `web_key_base` for a raw DOM `KeyboardEvent.key` string (`bridge.js` ->
+    /// `web_key`).
+    pub fn web_key_base_str(name: &str, mods: Mods) -> Option<char> {
+        if name == " " {
+            return Some(' ');
+        }
+        web_char_base(name, mods)
+    }
+
+    /// Resolves a non-space DOM character string to its lowercased base character under `mods`.
+    pub fn web_char_base(s: &str, mods: Mods) -> Option<char> {
+        if mods.alt {
+            return None;
+        }
+        let mut chars = s.chars();
+        let c = chars.next().filter(|_| chars.next().is_none())?;
+        if c.is_control() {
+            return None;
+        }
+        if mods.shift && !c.is_alphabetic() {
+            return None;
+        }
+        Some(crate::input::chord::lower(c))
+    }
 }

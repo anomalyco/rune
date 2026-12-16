@@ -4,67 +4,7 @@ pub use rune_el::frame::after_presented::PresentedOutcome;
 pub(crate) use rune_el::frame::after_presented::{AfterPresentedFn, AfterPresentedRequest, MAX_PENDING, MAX_WAYLAND_DISCARD_RETRIES};
 
 
-mod inline_ids;
-pub(crate) use inline_ids::InlineU64s;
-
-/// Per-runtime queue of pending and in-flight `after_presented` callbacks owned by `HostState`.
-#[derive(Default)]
-pub(crate) struct AfterPresentedQueue {
-    next_id: u64,
-    pending: InlineU64s,
-    callbacks: VecDeque<(u64, AfterPresentedFn)>,
-}
-
-impl AfterPresentedQueue {
-    pub(crate) fn enqueue(&mut self, request: AfterPresentedRequest) {
-        let Some(f) = request.take() else { return };
-        self.enqueue_fn(f);
-    }
-
-    pub(crate) fn enqueue_fn(&mut self, f: AfterPresentedFn) {
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let id = self.next_id;
-        self.pending.push_back(id);
-        self.callbacks.push_back((id, f));
-    }
-
-    #[inline]
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    /// Claims all pending callback IDs inline with zero heap allocation in the common case.
-    #[inline]
-    pub(crate) fn take_pending_inline(&mut self) -> InlineU64s {
-        std::mem::take(&mut self.pending)
-    }
-
-    /// Claims all pending callback IDs for the frame about to be presented.
-    pub(crate) fn take_pending(&mut self) -> Vec<u64> {
-        self.take_pending_inline().into_vec()
-    }
-
-    pub(crate) fn take_callback(&mut self, id: u64) -> Option<AfterPresentedFn> {
-        let pos = self.callbacks.iter().position(|(cb_id, _)| *cb_id == id)?;
-        self.callbacks.remove(pos).map(|(_, f)| f)
-    }
-
-    /// Drains all unpresented pending entries and returns the IDs of every still-unanswered
-    /// callback (pending and in-flight) so teardown answers every one once.
-    pub(crate) fn take_all_unanswered_ids(&mut self) -> Vec<u64> {
-        self.pending.clear();
-        self.callbacks.iter().map(|(id, _)| *id).collect()
-    }
-
-    pub(crate) fn len_callbacks(&self) -> usize {
-        self.callbacks.len()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.pending.clear();
-        self.callbacks.clear();
-    }
-}
+pub(crate) use rune_el::runtime_pods::frame::{AfterPresentedQueue, InlineU64s};
 
 /// How one committed frame's `after_presented` callbacks wait for presentation confirmation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

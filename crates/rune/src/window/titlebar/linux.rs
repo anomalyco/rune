@@ -507,6 +507,7 @@ pub(crate) fn server_resize_edges(
         crate::ResizeEdges::Auto => no_grab_compositor,
         crate::ResizeEdges::Always => true,
         crate::ResizeEdges::Never => false,
+        _ => false,
     };
     if !enabled {
         return None;
