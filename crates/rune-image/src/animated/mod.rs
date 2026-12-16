@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use super::{Decoded, ImageError, ImageLimits, MipChain};
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_imports))]
 use super::Mip;
 
 #[cfg(any(
