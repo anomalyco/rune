@@ -47,10 +47,18 @@ fn sanitize_dim(points: f32) -> f32 {
     if points.is_finite() { points.max(1.0) } else { 1.0 }
 }
 
+/// What a [`SegmentedControl`] segment draws in its leading icon slot: a static vector [`Icon`], a
+/// fixed caller-supplied [`El`], or a closure producing an [`El`] from the resolved ink colour.
+pub(super) enum SegmentGlyph {
+    Icon(&'static Icon),
+    El(El),
+    ElWith(Box<dyn FnMut(Color) -> El>),
+}
+
 #[derive(Default)]
 struct Segment {
     key: Option<String>,
-    icon: Option<&'static Icon>,
+    glyph: Option<SegmentGlyph>,
     trailing: Option<El>,
     help: Option<String>,
     shortcut: Option<String>,
@@ -175,7 +183,7 @@ impl SegmentedControl {
         let mut segments = Vec::with_capacity(cap);
         for (l, ic) in items {
             labels.push(l.to_owned());
-            segments.push(Segment { icon: Some(ic), ..Segment::default() });
+            segments.push(Segment { glyph: Some(SegmentGlyph::Icon(ic)), ..Segment::default() });
         }
         SegmentedControl {
             key: None,
@@ -318,7 +326,56 @@ impl SegmentedControl {
     /// ```
     pub fn icon(mut self, i: usize, icon: &'static Icon) -> Self {
         if let Some(seg) = self.segment_mut(i) {
-            seg.icon = Some(icon);
+            seg.glyph = Some(SegmentGlyph::Icon(icon));
+        }
+        self
+    }
+    /// Custom leading glyph element for segment `i` (for example an icon-font glyph, a rasterized
+    /// image, or a colour swatch), centred inside an `icon_size × icon_size` box and hidden from
+    /// assistive technology. Keeps its own colours (use [`Self::icon_with`] to tint with the
+    /// segment's resolved ink and hover colour); out-of-range indices are ignored.
+    ///
+    /// ```
+    /// # use rune::el;
+    /// # use rune_kit_core::{Kit, SegmentedControl};
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// SegmentedControl::new(&["List", "Grid"], Some(0))
+    ///     .icon_el(0, el().size(12.0, 12.0).fill(k.c.text_base))
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn icon_el(mut self, i: usize, el: El) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.glyph = Some(SegmentGlyph::El(el));
+        }
+        self
+    }
+    /// Custom leading glyph element for segment `i` built from the segment's resolved ink colour
+    /// (for example a PUA icon-font glyph or an `El::pixels` alpha mask), centred inside an
+    /// `icon_size × icon_size` box and hidden from assistive technology. Out-of-range indices are
+    /// ignored.
+    ///
+    /// For live (`State::Rest`, unselected, interactive) segments whose rest ink differs from the
+    /// look's `active_ink`, `f` is called twice — first with the rest ink and then with
+    /// `active_ink` — and both layers cross-fade inside the segment's own pointer hover group so
+    /// hovering an enclosing `.hover_group()` or moving keyboard focus onto the segment does not
+    /// tint it prematurely. In every other state (or when both inks match), `f` is called once.
+    ///
+    /// ```
+    /// # use rune::text;
+    /// # use rune_kit_core::{Kit, SegmentedControl};
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// SegmentedControl::new(&["Preview", "Code"], Some(0))
+    ///     .icon_with(0, |ink| text("\u{e9b0}").color(ink))
+    ///     .icon_only(true)
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn icon_with(mut self, i: usize, f: impl FnMut(Color) -> El + 'static) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.glyph = Some(SegmentGlyph::ElWith(Box::new(f)));
         }
         self
     }
@@ -343,7 +400,7 @@ impl SegmentedControl {
             self.segments.resize_with(count, Segment::default);
         }
         for (idx, seg) in self.segments.iter_mut().enumerate() {
-            seg.icon = icons.get(idx).copied().flatten();
+            seg.glyph = icons.get(idx).copied().flatten().map(SegmentGlyph::Icon);
         }
         self
     }
@@ -555,7 +612,7 @@ impl SegmentedControl {
     }
 
     fn has_icon(&self, i: usize) -> bool {
-        self.segments.get(i).is_some_and(|s| s.icon.is_some())
+        self.segments.get(i).is_some_and(|s| s.glyph.is_some())
     }
 
     fn resolve_width(&self, k: &Kit, r: &Resolved) -> ResolvedWidth {
