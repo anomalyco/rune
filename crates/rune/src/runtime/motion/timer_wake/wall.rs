@@ -231,6 +231,9 @@ impl WallWakeState {
     /// Counts how many unkeyed, keyed, and view wall-clock deadlines are due at logical `clock`.
     #[inline]
     pub(in crate::runtime) fn due_counts(&self, clock: f64) -> (usize, usize, bool) {
+        if !self.has_any() {
+            return (0, 0, false);
+        }
         let now_ns = self.now_ns(clock);
         let unkeyed = self.unkeyed.partition_point(|&t| t <= now_ns);
         let keyed = self.keyed.partition_point(|e| e.deadline_ns <= now_ns);
@@ -264,9 +267,12 @@ impl WallWakeState {
         self.view_deadline = None;
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn has_any(&self) -> bool {
         !self.unkeyed.is_empty() || !self.keyed.is_empty() || self.view_deadline.is_some()
     }
 }
+
+#[cfg(test)]
+#[path = "wall_tests.rs"]
+mod tests;

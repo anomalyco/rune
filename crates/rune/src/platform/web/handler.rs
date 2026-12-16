@@ -295,7 +295,7 @@ impl ApplicationHandler<Wake> for Browser {
                             if r.app.covered_wake() || r.app.rt().needs_commit() {
                                 r.note_covered_dirty();
                             }
-                            let _ = r.note_covered_trim_wake(Instant::now());
+                            let _ = r.note_covered_trim_wake(crate::time::turn_now());
                             r.commit_requests(window);
                             should_end = r.take_quit_or_consent();
                         } else {
@@ -395,7 +395,7 @@ impl ApplicationHandler<Wake> for Browser {
                     }
                 };
                 if needs_redraw {
-                    self.request_primary_redraw_capped(Instant::now());
+                    self.request_primary_redraw_capped(crate::time::turn_now());
                 }
                 self.islands.wake_live();
                 return;
@@ -512,7 +512,7 @@ impl ApplicationHandler<Wake> for Browser {
                             if outcome.covered_dirty || in_canvas_changed {
                                 r.note_covered_dirty();
                             }
-                            let _ = r.note_covered_trim_wake(Instant::now());
+                            let _ = r.note_covered_trim_wake(crate::time::turn_now());
                         }
                         r.commit_requests(window);
                         should_end |= r.take_quit_or_consent();
@@ -530,7 +530,7 @@ impl ApplicationHandler<Wake> for Browser {
             if !is_app_wake || urgent_redraw {
                 self.request_primary_redraw();
             } else {
-                self.request_primary_redraw_capped(Instant::now());
+                self.request_primary_redraw_capped(crate::time::turn_now());
             }
         }
         if should_end { self.retire_primary_or_end(event_loop); return; }
@@ -640,7 +640,7 @@ impl ApplicationHandler<Wake> for Browser {
                 && let Some(r) = &mut *running
             {
                 let _island = r.panic_target.enter();
-                let now = Instant::now();
+                let now = crate::time::turn_now();
                 let hidden = !self.shared.is_visible();
                 if let Some(window) = self.window.as_ref() { should_end |= r.poll_first_ready_fallback(window, now); }
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
@@ -721,7 +721,7 @@ impl ApplicationHandler<Wake> for Browser {
         if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.terminal.failed() { return; }
         if matches!(cause, rune_window::event::StartCause::ResumeTimeReached { .. }) {
-            let now = Instant::now();
+            let now = crate::time::turn_now();
             let ready_end = self.window.as_ref().is_some_and(|w| self.running.borrow_mut().as_mut().is_some_and(|r| r.poll_first_ready_fallback(w, now)));
             if ready_end { self.retire_primary_or_end(event_loop); return; }
             let (covered, primary_due) = self.running.borrow().as_ref().map_or((false, false), |r| {
