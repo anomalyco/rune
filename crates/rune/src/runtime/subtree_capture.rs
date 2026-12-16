@@ -121,21 +121,6 @@ impl RuntimeCore {
         any
     }
 
-    /// Compatibility forwarder for [`crate::render::runtime_hooks::fail_gpu_subtree_captures`].
-    #[doc(hidden)]
-    #[cfg_attr(
-        any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
-        allow(dead_code)
-    )]
-    #[inline(always)]
-    pub(crate) fn fail_gpu_subtree_captures(
-        &mut self,
-        queue: &mut crate::render::subtree_readback::SubtreeReadbackQueue,
-        reason: &str,
-    ) {
-        crate::render::runtime_hooks::fail_gpu_subtree_captures(self, queue, reason);
-    }
-
     /// Runs the stored callback for `Action::SubtreeCapture`.
     pub(in crate::runtime) fn run_subtree_capture(
         &mut self,

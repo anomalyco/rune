@@ -497,9 +497,11 @@ pub(in crate::window::host) fn submit_and_present_window(
             host, damage, whole_why, size,
         );
     } else {
-        host.app
-            .rt_mut()
-            .fail_gpu_subtree_captures(&mut host.subtree_readbacks, "GPU device lost");
+        crate::render::runtime_hooks::fail_gpu_subtree_captures(
+            host.app.rt_mut(),
+            &mut host.subtree_readbacks,
+            "GPU device lost",
+        );
     }
     #[cfg(feature = "frame-profile")]
     profile.build_frame(

@@ -795,6 +795,9 @@ fn virtual_constructors_register_virtual_hook_and_mount_window_identically() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn overlay_constructors_register_overlay_hook_and_drain_pending_overlays() {
+    use crate::overlay::runtime_hooks::{
+        has_pending_overlays, overlay, overlay_registered, take_pending_overlays,
+    };
     use crate::{App, AppSpec, OverlaySpec};
 
     // Process-global OnceLock may already be populated by sibling tests; verify each entrypoint

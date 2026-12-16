@@ -247,8 +247,8 @@ impl WindowFrame<'_> {
     pub(super) fn macos_quiet_native_blocking(&self, win: &Win) -> bool {
         let ignore_live_resize = self.state.live_resize && !self.resizing;
         let rt = self.host.app.rt();
-        let (draws, scale) = crate::system_material::present_draws(rt);
-        let (nv_draws, _) = crate::native_view::present_draws(rt);
+        let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
+        let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
         let dc_draws = rt.paint.host_dot_cycles();
         let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
             color_space: self.host.macos_window.color_space,
