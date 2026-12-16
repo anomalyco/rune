@@ -468,6 +468,7 @@ fn empty_and_stale_preedit_clear_stuck_composing_so_plain_typing_resumes() {
         preedit_ev(&a, "old", 0, 0, "に"),
         preedit_ev(&a, "hi!", 2, 1, "に"),
         json!({ "kind": "preedit", "key": a.as_str(), "text": "に" }),
+        json!({ "kind": "preedit", "key": a.as_str(), "base": 0, "text": "に" }),
     ] {
         bridge.composing = true;
         bridge.dom = "hi!に".into();
@@ -478,13 +479,7 @@ fn empty_and_stale_preedit_clear_stuck_composing_so_plain_typing_resumes() {
         bridge.sync_input(&mut rt, false, false);
         assert!(!bridge.composing && bridge.dom == "hi!");
         assert_eq!(rt.state.a.text, "hi!");
-        if bad.get("base").is_some() {
-            assert!(rt.state.a.preedit().is_none());
-        } else {
-            rt.update(|s, _| s.a.cancel_composition());
-            rt.frame(0.0);
-            bridge.sync_input(&mut rt, false, false);
-        }
+        assert!(rt.state.a.preedit().is_none());
     }
 }
 
@@ -653,6 +648,49 @@ fn touch_deferred_mirror_sync_latches_reset_and_blocks_zombie_preedit() {
     bridge.sync_input(&mut rt, false, true);
     assert!(!bridge.composing && bridge.key.is_empty() && bridge.dom.is_empty());
     rt.touch(3, crate::TouchPhase::Cancelled, 250.0, 150.0, 0.25);
+    // 5. Empty preedit during touch deferral must not drop a newer preedit/commit or plain edit.
+    rt.frame(0.0);
+    rt.set_focus(Some(a.clone()), true);
+    rt.update(|s, _| s.a.replace_text("hi"));
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    bridge.composing = true;
+    bridge.dom = "hiか".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, "か"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.touch(4, crate::TouchPhase::Started, 250.0, 150.0, 0.30);
+    bridge.dom = "hi".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, ""), &mut bridge.mirror);
+    rt.frame(0.0);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(rt.core().edit.ime_reset);
+    // New composition and commit before touch ends both succeed (and lifting mid-composition keeps it).
+    bridge.dom = "hiき".into();
+    rt.web_edit(&preedit_ev(&a, "hi", 2, 2, "き"), &mut bridge.mirror);
+    rt.frame(0.0);
+    assert_eq!(rt.state.a.preedit().map(|(t, _)| t), Some("き"));
+    rt.touch(4, crate::TouchPhase::Cancelled, 250.0, 150.0, 0.35);
+    let c_mid = bridge.cancels;
+    bridge.sync_input(&mut rt, false, false);
+    assert_eq!(bridge.cancels, c_mid, "newer preedit clears empty-preedit reset");
+    rt.web_edit(&edit_ev(&a, "hi", 2, 2, "き"), &mut bridge.mirror);
+    assert!(bridge.sync_live_edit(&mut rt));
+    assert_eq!((rt.state.a.text.as_str(), bridge.dom.as_str()), ("hiき", "hiき"));
+    // Direct edit after an empty preedit during touch deferral also commits and clears composing.
+    rt.frame(0.0);
+    bridge.composing = true;
+    bridge.dom = "hiきく".into();
+    rt.web_edit(&preedit_ev(&a, "hiき", 3, 3, "く"), &mut bridge.mirror);
+    rt.frame(0.0);
+    rt.touch(5, crate::TouchPhase::Started, 250.0, 150.0, 0.40);
+    bridge.dom = "hiき".into();
+    rt.web_edit(&preedit_ev(&a, "hiき", 3, 3, ""), &mut bridge.mirror);
+    rt.web_edit(&edit_ev(&a, "hiき", 3, 3, "!"), &mut bridge.mirror);
+    assert_eq!(rt.state.a.text, "hiき!");
+    rt.frame(0.0);
+    rt.touch(5, crate::TouchPhase::Cancelled, 250.0, 150.0, 0.45);
+    bridge.sync_input(&mut rt, false, false);
+    assert!(!bridge.composing && bridge.dom == "hiき!");
 }
 
 #[test]

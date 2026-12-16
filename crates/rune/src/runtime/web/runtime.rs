@@ -153,6 +153,8 @@ pub(crate) struct Mirror {
     composing: bool,
     /// Set by `web_edit_context` when `cancelIme` must precede the fast-path `sync()` call.
     pending_cancel_ime: bool,
+    /// True when the pending `ime_reset` came solely from an empty no-op browser preedit.
+    empty_preedit_reset: bool,
 }
 
 /// Read at most 512 UTF-16 units on each side, without scanning the document prefix.
@@ -225,7 +227,7 @@ impl Mirror {
         autocorrect: Option<bool>, peer: Option<CredentialPeer>, test_id: &str,
         app_ime: bool, reset: bool,
     ) -> WebSyncStep {
-        self.pending_cancel_ime = false;
+        self.pending_cancel_ime = false; self.empty_preedit_reset = false;
         let secure = edit.is_some_and(|e| e.is_secure());
         let now_composing = !key.is_empty() && !secure && edit.is_some_and(|e| e.is_composing());
         let was_composing = self.composing;
@@ -678,30 +680,41 @@ impl RuntimeCore {
         if kind == "edit" && (matches_focus || mirror.key == key || mirror.key.is_empty()) { mirror.invalidate(); }
         if !matches_focus { return; }
         let number = |k: &str| event[k].as_u64().and_then(|n| usize::try_from(n).ok());
-        let Some((base, expected)) = (!self.has_secure_focus() && !self.focused_input_read_only())
-            .then(|| number("base").zip(event["expected"].as_str())).flatten()
-        else {
-            if kind == "preedit" { mirror.invalidate(); self.edit.ime_reset = true; }
+        let has_queued_finish = self.frame.queue.iter().any(|a| matches!(a, Action::FinishIme { reset_ime: true }));
+        let editable = !self.has_secure_focus() && !self.focused_input_read_only();
+        let Some((base, expected)) = editable.then(|| number("base").zip(event["expected"].as_str())).flatten() else {
+            if kind == "preedit" {
+                if editable && !has_queued_finish && self.composing(app) {
+                    let mut tx = self.transaction(app);
+                    if self.with_focused(app, crate::InputCause::Other, |e| { e.cancel_composition(); EditOutcome::default() }, &mut tx) {
+                        self.commit.dirty = true;
+                    }
+                    merge(&mut self.frame.pending, tx);
+                }
+                mirror.invalidate(); self.edit.ime_reset = true; mirror.empty_preedit_reset = false;
+            }
             return;
         };
-        let has_queued_finish = self.frame.queue.iter().any(|a| matches!(a, Action::FinishIme { reset_ime: true }));
-        let reset_pending = self.edit.ime_reset || has_queued_finish;
+        // A reset latched solely by an empty no-op browser preedit (e.g. while touch deferred
+        // sync) must not discard a newer preedit/commit that arrives before sync flushes.
+        let soft_reset = !has_queued_finish && self.edit.ime_reset && mirror.empty_preedit_reset;
+        let hard_reset = has_queued_finish || (self.edit.ime_reset && !soft_reset);
         let mirror_was_composing = mirror.composing;
         let mut tx = self.transaction(app);
         let composing_before = self.composing(app);
-        let (mut reset_ime, mut invalidate_mirror, mut mirror_composing) = (false, false, None);
+        let (mut reset_ime, mut empty_reset, mut invalidate_mirror, mut mirror_composing) = (None, None, false, None);
         let changed = self.with_focused(app, crate::InputCause::Other, |edit| {
-            // Drop composition events from a session invalidated by a pending IME reset so they
-            // cannot resurrect or duplicate text; preserve `edit`'s preedit while `FinishIme` waits.
-            if reset_pending && (kind == "preedit" || (kind == "edit" && (mirror_was_composing || composing_before))) {
+            // Drop composition events from a session invalidated by a host/runtime reset; keep
+            // `edit`'s preedit intact while a queued `FinishIme` awaits its commit.
+            if hard_reset && (kind == "preedit" || (kind == "edit" && (mirror_was_composing || composing_before))) {
                 if !has_queued_finish { edit.cancel_composition(); }
-                invalidate_mirror = true; reset_ime = true;
+                invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
                 return EditOutcome::default();
             }
             // Browser edits belong to the snapshot from which its context was mirrored.
             if !edit.text.get(base..).is_some_and(|s| s.starts_with(expected)) {
                 if kind == "preedit" || (kind == "edit" && composing_before) {
-                    edit.cancel_composition(); invalidate_mirror = true; reset_ime = true;
+                    edit.cancel_composition(); invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
                 }
                 return EditOutcome::default();
             }
@@ -710,7 +723,7 @@ impl RuntimeCore {
                     .and_then(|(s, e)| byte_at(expected, s).zip(byte_at(expected, e))).filter(|&(a, b)| a <= b)
                 else {
                     if kind == "preedit" || composing_before {
-                        edit.cancel_composition(); invalidate_mirror = true; reset_ime = true;
+                        edit.cancel_composition(); invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
                     }
                     return EditOutcome::default();
                 };
@@ -722,12 +735,14 @@ impl RuntimeCore {
                 let text = event["text"].as_str().unwrap_or_default();
                 if kind == "preedit" {
                     if text.is_empty() && a == b {
-                        // Empty no-op preedit (cancel/backspace without `compositionend`): reset.
-                        invalidate_mirror = true; reset_ime = true;
+                        // Empty no-op preedit (cancel/backspace without `compositionend`): soft reset.
+                        invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(true);
                     } else if text.is_empty() {
                         // Recomposition range deleted to empty: await `compositionend` intact.
+                        if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
                         mirror_composing = Some(false);
                     } else {
+                        if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
                         edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
                         mirror_composing = Some(true);
                     }
@@ -753,7 +768,8 @@ impl RuntimeCore {
             EditOutcome::default()
         }, &mut tx);
         if invalidate_mirror { mirror.invalidate(); }
-        if reset_ime { self.edit.ime_reset = true; }
+        if let Some(r) = reset_ime { self.edit.ime_reset = r; }
+        if let Some(er) = empty_reset { mirror.empty_preedit_reset = er; }
         if let Some(comp) = mirror_composing && mirror.key == key && !mirror.app_ime {
             mirror.composing = comp;
         }
