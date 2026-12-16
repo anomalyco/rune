@@ -26,40 +26,57 @@ pub struct GlyphMetrics {
     pub bbox: Option<Rect>,
 }
 
-pub(crate) fn points_x_min(points: &[Point]) -> Option<f32> {
-    let mut iter = points.iter();
-    let mut min_x = iter.next()?.x;
-    for pt in iter {
-        if pt.x < min_x {
-            min_x = pt.x;
+#[inline]
+fn include_bbox(bbox: &mut Option<Rect>, x: f32, y: f32) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    match bbox {
+        Some(r) => {
+            if x < r.x_min {
+                r.x_min = x;
+            }
+            if y < r.y_min {
+                r.y_min = y;
+            }
+            if x > r.x_max {
+                r.x_max = x;
+            }
+            if y > r.y_max {
+                r.y_max = y;
+            }
+        }
+        None => {
+            *bbox = Some(Rect {
+                x_min: x,
+                y_min: y,
+                x_max: x,
+                y_max: y,
+            });
         }
     }
-    Some(min_x)
+}
+
+pub(crate) fn points_x_min(points: &[Point]) -> Option<f32> {
+    let mut min_x: Option<f32> = None;
+    for pt in points {
+        if !pt.x.is_finite() {
+            continue;
+        }
+        min_x = Some(match min_x {
+            Some(cur) if cur <= pt.x => cur,
+            _ => pt.x,
+        });
+    }
+    min_x
 }
 
 pub(crate) fn compute_bbox(points: &[Point]) -> Option<Rect> {
-    let first = *points.first()?;
-    let mut rect = Rect {
-        x_min: first.x,
-        y_min: first.y,
-        x_max: first.x,
-        y_max: first.y,
-    };
-    for &pt in &points[1..] {
-        if pt.x < rect.x_min {
-            rect.x_min = pt.x;
-        }
-        if pt.y < rect.y_min {
-            rect.y_min = pt.y;
-        }
-        if pt.x > rect.x_max {
-            rect.x_max = pt.x;
-        }
-        if pt.y > rect.y_max {
-            rect.y_max = pt.y;
-        }
+    let mut bbox = None;
+    for &pt in points {
+        include_bbox(&mut bbox, pt.x, pt.y);
     }
-    Some(rect)
+    bbox
 }
 
 pub(crate) fn emit_contours<S: OutlineSink + ?Sized>(
@@ -129,44 +146,77 @@ fn emit_contour<S: OutlineSink + ?Sized>(pts: &[Point], sink: &mut S) {
 pub(crate) struct ScaledSink<'a, S: OutlineSink + ?Sized> {
     pub inner: &'a mut S,
     pub scale: f32,
+    pub overflowed: bool,
+}
+
+impl<S: OutlineSink + ?Sized> ScaledSink<'_, S> {
+    #[inline]
+    fn map(&mut self, v: f32) -> Option<f32> {
+        let scaled = v * self.scale;
+        if scaled.is_finite() {
+            Some(scaled)
+        } else {
+            self.overflowed = true;
+            None
+        }
+    }
 }
 
 impl<S: OutlineSink + ?Sized> OutlineSink for ScaledSink<'_, S> {
     #[inline]
     fn move_to(&mut self, x: f32, y: f32) {
-        self.inner.move_to(x * self.scale, y * self.scale);
+        if self.overflowed {
+            return;
+        }
+        if let (Some(x), Some(y)) = (self.map(x), self.map(y)) {
+            self.inner.move_to(x, y);
+        }
     }
 
     #[inline]
     fn line_to(&mut self, x: f32, y: f32) {
-        self.inner.line_to(x * self.scale, y * self.scale);
+        if self.overflowed {
+            return;
+        }
+        if let (Some(x), Some(y)) = (self.map(x), self.map(y)) {
+            self.inner.line_to(x, y);
+        }
     }
 
     #[inline]
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        self.inner.quad_to(
-            cx * self.scale,
-            cy * self.scale,
-            x * self.scale,
-            y * self.scale,
-        );
+        if self.overflowed {
+            return;
+        }
+        if let (Some(cx), Some(cy), Some(x), Some(y)) =
+            (self.map(cx), self.map(cy), self.map(x), self.map(y))
+        {
+            self.inner.quad_to(cx, cy, x, y);
+        }
     }
 
     #[inline]
     fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
-        self.inner.curve_to(
-            c1x * self.scale,
-            c1y * self.scale,
-            c2x * self.scale,
-            c2y * self.scale,
-            x * self.scale,
-            y * self.scale,
-        );
+        if self.overflowed {
+            return;
+        }
+        if let (Some(c1x), Some(c1y), Some(c2x), Some(c2y), Some(x), Some(y)) = (
+            self.map(c1x),
+            self.map(c1y),
+            self.map(c2x),
+            self.map(c2y),
+            self.map(x),
+            self.map(y),
+        ) {
+            self.inner.curve_to(c1x, c1y, c2x, c2y, x, y);
+        }
     }
 
     #[inline]
     fn close(&mut self) {
-        self.inner.close();
+        if !self.overflowed {
+            self.inner.close();
+        }
     }
 }
 
@@ -184,33 +234,7 @@ impl<'a, S: OutlineSink + ?Sized> BboxSink<'a, S> {
 
     #[inline]
     fn include(&mut self, x: f32, y: f32) {
-        if !x.is_finite() || !y.is_finite() {
-            return;
-        }
-        match &mut self.bbox {
-            Some(r) => {
-                if x < r.x_min {
-                    r.x_min = x;
-                }
-                if y < r.y_min {
-                    r.y_min = y;
-                }
-                if x > r.x_max {
-                    r.x_max = x;
-                }
-                if y > r.y_max {
-                    r.y_max = y;
-                }
-            }
-            None => {
-                self.bbox = Some(Rect {
-                    x_min: x,
-                    y_min: y,
-                    x_max: x,
-                    y_max: y,
-                });
-            }
-        }
+        include_bbox(&mut self.bbox, x, y);
     }
 }
 
@@ -280,19 +304,34 @@ pub fn outline_glyph_scaled<S: OutlineSink + ?Sized>(
     scratch: &mut crate::glyf::GlyphScratch,
     sink: &mut S,
 ) -> Result<GlyphMetrics, crate::error::FontError> {
-    let mut scaled = ScaledSink { inner: sink, scale };
+    if !scale.is_finite() {
+        return Err(crate::error::FontError::Overflow);
+    }
+    let mut scaled = ScaledSink {
+        inner: sink,
+        scale,
+        overflowed: false,
+    };
     let mut metrics = outline_glyph(font, gid, coords, scratch, &mut scaled)?;
+    if scaled.overflowed {
+        return Err(crate::error::FontError::Overflow);
+    }
     metrics.advance_width *= scale;
     metrics.lsb *= scale;
-    if let Some(rect) = &mut metrics.bbox {
+    if !metrics.advance_width.is_finite() || !metrics.lsb.is_finite() {
+        return Err(crate::error::FontError::Overflow);
+    }
+    metrics.bbox = metrics.bbox.and_then(|rect| {
         let x0 = rect.x_min * scale;
         let x1 = rect.x_max * scale;
         let y0 = rect.y_min * scale;
         let y1 = rect.y_max * scale;
-        rect.x_min = x0.min(x1);
-        rect.x_max = x0.max(x1);
-        rect.y_min = y0.min(y1);
-        rect.y_max = y0.max(y1);
-    }
+        (x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()).then_some(Rect {
+            x_min: x0.min(x1),
+            y_min: y0.min(y1),
+            x_max: x0.max(x1),
+            y_max: y0.max(y1),
+        })
+    });
     Ok(metrics)
 }

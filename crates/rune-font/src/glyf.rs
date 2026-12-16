@@ -18,6 +18,10 @@ use crate::var::has_non_zero_coords;
 pub const MAX_COMPOSITE_DEPTH: usize = 64;
 /// Maximum total component expansions permitted within a single composite glyph.
 pub const MAX_COMPOSITE_COMPONENTS: usize = 4096;
+/// Maximum total decoded points accumulated across a single glyph outline.
+const MAX_GLYF_POINTS: usize = u16::MAX as usize + 1;
+/// Maximum total decoded contours accumulated across a single glyph outline.
+const MAX_GLYF_CONTOURS: usize = u16::MAX as usize + 1;
 
 const ON_CURVE_POINT: u8 = 0x01;
 const X_SHORT_VECTOR: u8 = 0x02;
@@ -273,6 +277,9 @@ impl<'a> OutlineCtx<'a> {
     ) -> Result<LoadedGlyph, FontError> {
         let err = FontError::InvalidTable(tags::GLYF);
         let point_base = scratch.points.len();
+        if num_contours > MAX_GLYF_CONTOURS.saturating_sub(scratch.contour_ends.len()) {
+            return Err(FontError::Overflow);
+        }
         scratch.local_contour_ends.clear();
         try_reserve(&mut scratch.local_contour_ends, num_contours)?;
         try_reserve(&mut scratch.contour_ends, num_contours)?;
@@ -288,6 +295,9 @@ impl<'a> OutlineCtx<'a> {
             scratch.contour_ends.push(point_base + end as usize);
         }
         let num_points = prev_end.map_or(0, |e| e as usize + 1);
+        if num_points > MAX_GLYF_POINTS.saturating_sub(point_base) {
+            return Err(FontError::Overflow);
+        }
         let instr_len = cur.read_u16().map_err(|_| err)? as usize;
         cur.skip(instr_len).map_err(|_| err)?;
 
