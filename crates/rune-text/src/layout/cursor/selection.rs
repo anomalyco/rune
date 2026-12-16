@@ -3,7 +3,7 @@
 use crate::*;
 
 use super::{
-    font_newline_width, line_for_cursor, line_vertical_bounds,
+    font_newline_width, line_for_cursor, line_is_rtl, line_vertical_bounds,
     primary_x_on_line, replaced_inline_cluster, snap_to_line_cluster, trailing_affinity,
 };
 
@@ -589,7 +589,7 @@ fn nth_visual_cluster<'a>(line: &LineView<'a>, idx: usize) -> Option<VisualClust
 
 pub fn visual_step(layout: &BrokenParagraph, at: usize, side: crate::Affinity, right: bool, word: bool) -> Option<(usize, crate::Affinity)> {
     let (line_ix, line) = line_for_cursor(layout, at, side)?;
-    let rtl = layout.is_rtl();
+    let rtl = line_is_rtl(layout, &line);
     let stops = line_stops(&line, rtl);
     let snapped = snap_to_line_cluster(&line, at);
     let mut pos = stops.iter().position(|&(b, _)| b == snapped).unwrap_or_else(|| {
@@ -642,7 +642,7 @@ pub fn visual_step(layout: &BrokenParagraph, at: usize, side: crate::Affinity, r
 #[doc(hidden)]
 pub fn space_ahead(layout: &BrokenParagraph, at: usize, side: crate::Affinity, right: bool) -> bool {
     let Some((_, line)) = line_for_cursor(layout, at, side) else { return false };
-    let rtl = layout.is_rtl();
+    let rtl = line_is_rtl(layout, &line);
     let stops = line_stops(&line, rtl);
     let cluster_count = line.visual_clusters().filter(|vc| !vc.cluster.is_hard_line_break()).count();
     let snapped = snap_to_line_cluster(&line, at);

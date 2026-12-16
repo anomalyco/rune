@@ -310,11 +310,12 @@ fn primary_x_unidirectional(line: &LineView<'_>, base_rtl: bool, at: usize) -> O
 /// Resolved base direction of the paragraph owning `line` (accurate on mixed-direction
 /// multi-paragraph auto layouts such as `"Hello\nمرحبا"`).
 #[inline]
-fn line_is_rtl(layout: &BrokenParagraph, line: &LineView<'_>) -> bool {
-    if layout.text_len() == 0 {
+pub(super) fn line_is_rtl(layout: &BrokenParagraph, line: &LineView<'_>) -> bool {
+    let r = line.text_range();
+    if layout.text_len() == 0 || r.start > r.end {
         return layout.is_rtl();
     }
-    layout.shaped.paragraph_level_at_byte(line.text_range().start as u32).is_rtl()
+    layout.shaped.paragraph_level_at_byte(r.start.min(u32::MAX as usize) as u32).is_rtl()
 }
 
 /// Primary caret x on `line` at byte `at`, using the zero-allocation unidirectional scan when
@@ -348,11 +349,11 @@ pub fn cursor_geometry(cursor: &Cursor, layout: &BrokenParagraph, size: f32) -> 
     let Some((_, line)) = line_for_cursor(layout, at, cursor.affinity()) else { return BoundingBox::default(); };
     let (y0, y1) = line_vertical_bounds(&line.metrics());
     let x = primary_x(layout, &line, at);
-    let mut bb = BoundingBox::new(x, y0 as f32, x + size, y1 as f32);
+    let w = if size.is_finite() && size > 0.0 { size } else { 0.0 };
+    let mut bb = BoundingBox::new(x, y0 as f32, x + w, y1 as f32);
     if let Some(px) = pill_edge(layout, &line, at) {
-        let w = bb.x1 - bb.x0;
         bb.x0 = px;
-        bb.x1 = bb.x0 + w;
+        bb.x1 = px + w;
     }
     bb
 }
@@ -411,6 +412,7 @@ pub(crate) fn line_for_offset_in(layout: &BrokenParagraph, lines: std::ops::Rang
 
 /// Visual line within `start..end` clamped vertically to `[first, last]` for `y`.
 fn clamped_line_for_y(layout: &BrokenParagraph, start: usize, end: usize, y: f32) -> Option<(usize, LineView<'_>)> {
+    let y = if y.is_nan() { 0.0 } else { y };
     let first = layout.get(start)?;
     if y <= first.metrics().block_min_coord { return Some((start, first)); }
     let last_idx = end - 1;
@@ -439,6 +441,7 @@ pub fn cursor_from_point(layout: &BrokenParagraph, x: f32, y: f32) -> Cursor {
 /// Like [`cursor_from_point`], clamped strictly to visual lines inside `lines` (used by
 /// multi-column hit-testing so clicks above or below a column never escape into a neighbour).
 pub(crate) fn cursor_from_point_in_lines(layout: &BrokenParagraph, lines: std::ops::Range<usize>, x: f32, y: f32) -> Cursor {
+    let (x, y) = (if x.is_nan() { 0.0 } else { x }, if y.is_nan() { 0.0 } else { y });
     let end = lines.end.min(layout.len());
     let start = lines.start.min(end);
     if start >= end { return Cursor::from_byte_index(layout, 0, Affinity::Downstream); }
@@ -581,7 +584,7 @@ fn byte_and_affinity_from_point_on_line(
 /// Hit-tests horizontal coordinate `x` (layout device px) directly on visual line `line_ix`
 /// without scanning unrelated lines in `layout`.
 fn cursor_from_point_on_line(layout: &BrokenParagraph, line_ix: usize, line: LineView<'_>, x: f32) -> Cursor {
-    let rtl = layout.is_rtl();
+    let rtl = line_is_rtl(layout, &line);
     let (m, r) = (line.metrics(), line.text_range());
     // Trailing empty line (e.g. after a final `\n`, or an empty layout): match Parley's
     // `Cursor::from_point` EOF `Affinity::Downstream` rather than `from_byte_index`'s `Upstream`.
@@ -651,11 +654,12 @@ pub(crate) fn cluster_start_at_point(layout: &BrokenParagraph, x: f32, y: f32) -
 }
 
 pub(crate) fn cluster_start_at_point_in_lines(layout: &BrokenParagraph, lines: std::ops::Range<usize>, x: f32, y: f32) -> Option<usize> {
+    if !x.is_finite() || !y.is_finite() { return None; }
     let end = lines.end.min(layout.len());
     let start = lines.start.min(end);
     if start >= end { return None; }
     let (_, line) = clamped_line_for_y(layout, start, end, y)?;
-    if !line_has_mixed_dir(&line, layout.is_rtl()) { return None; }
+    if !line_has_mixed_dir(&line, line_is_rtl(layout, &line)) { return None; }
     line.visual_clusters().find(|vc| !vc.cluster.is_hard_line_break() && x >= vc.x0 && x <= vc.x1).map(|vc| vc.cluster.text_range().start)
 }
 
@@ -684,6 +688,7 @@ pub fn line_edge_with_affinity(layout: &BrokenParagraph, byte: usize, side: crat
 /// The caret a hit at `x` on line `idx` puts down, at that line's vertical middle: where a run of
 /// Up and Down lands.
 pub(crate) fn hit_line_middle(layout: &BrokenParagraph, idx: usize, x: f32) -> Option<Cursor> {
+    let x = if x.is_nan() { 0.0 } else { x };
     let line = layout.get(idx)?;
     Some(cursor_from_point_on_line(layout, idx, line, x))
 }
@@ -698,7 +703,7 @@ pub fn move_line(layout: &BrokenParagraph, byte: usize, down: bool, goal: Option
     let limit = layout.len() - 1;
     if down && idx >= limit { return None; }
     let plain = layout.inline_boxes().next().is_none();
-    let x = match goal {
+    let x = match goal.filter(|gx| gx.is_finite()) {
         Some(gx) => gx,
         None => {
             let at = if plain {
@@ -729,7 +734,7 @@ pub fn move_line_strict(layout: &BrokenParagraph, byte: usize, side: crate::Affi
     let (idx, line) = line_for_cursor(layout, byte, side)?;
     if (!down && idx == 0) || (down && idx + 1 >= layout.len()) { return None; }
     let plain = layout.inline_boxes().next().is_none();
-    let x = match goal {
+    let x = match goal.filter(|gx| gx.is_finite()) {
         Some(gx) => gx,
         None => {
             let at = if plain {
