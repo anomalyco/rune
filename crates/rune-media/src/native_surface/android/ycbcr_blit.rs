@@ -36,7 +36,7 @@ struct DescriptorPoolGuard {
 
 impl Drop for DescriptorPoolGuard {
     fn drop(&mut self) {
-        let pool = *crate::lock::lock(&self.pool);
+        let pool = *crate::native_surface::lock::lock(&self.pool);
         if pool == vk::DescriptorPool::null() {
             return;
         }
@@ -99,7 +99,7 @@ impl BlitInFlight {
         if let Some(raw) = device.try_raw_vk_device() {
             match self.desc {
                 DescOwnership::Shared { guard, set } => {
-                    let pool = crate::lock::lock(&guard.pool);
+                    let pool = crate::native_surface::lock::lock(&guard.pool);
                     if *pool != vk::DescriptorPool::null() {
                         // SAFETY: `pool` was created with `FREE_DESCRIPTOR_SET`, serialized by
                         // `guard.pool`, and the submission using `set` has finished.
@@ -382,7 +382,7 @@ impl YcbcrBlitCache {
         }
 
         if let Some(guard) = &self.shared_pool {
-            let pool = crate::lock::lock(&guard.pool);
+            let pool = crate::native_surface::lock::lock(&guard.pool);
             if *pool != vk::DescriptorPool::null() {
                 let layouts = [layout];
                 let alloc = vk::DescriptorSetAllocateInfo {

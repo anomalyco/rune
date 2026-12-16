@@ -27,7 +27,6 @@ mod stream;
 mod target;
 mod vsync;
 
-pub(crate) use gpu::release_removed_device;
 pub use headless::{LayerStatus, LayerSurface};
 pub(crate) use headless::{layer, layer_showing, unlayer};
 pub(super) use headless::{

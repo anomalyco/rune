@@ -251,15 +251,15 @@ impl SharedTexture {
     }
 
     fn has_release(&self) -> bool {
-        self.on_release.as_ref().is_some_and(|slot| crate::lock::lock(slot).is_some())
+        self.on_release.as_ref().is_some_and(|slot| crate::native_surface::lock::lock(slot).is_some())
     }
 
     pub(super) fn take_release(&self) -> Option<Arc<release::ReleaseGuard>> {
-        self.on_release.as_ref().and_then(|slot| crate::lock::lock(slot).take())
+        self.on_release.as_ref().and_then(|slot| crate::native_surface::lock::lock(slot).take())
     }
 
     pub(super) fn take_slot_lease(&self) -> Option<Arc<()>> {
-        self.slot_lease.as_ref().and_then(|slot| crate::lock::lock(slot).take())
+        self.slot_lease.as_ref().and_then(|slot| crate::native_surface::lock::lock(slot).take())
     }
 
     pub(super) fn set_acquire(&mut self, fence: fence::WinFence) {

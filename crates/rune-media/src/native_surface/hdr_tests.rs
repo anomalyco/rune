@@ -431,51 +431,7 @@ fn assert_p010_bt2020_shader_parity(device: &rune_gpu::Device, queue: &rune_gpu:
 }
 
 #[test]
-fn pq_and_hlg_p010_thumbnails_tone_map_monotonically_to_sdr() {
-    let pack = |words: &[u16]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-    let pq_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Pq, gamut: ColorGamut::Bt2020 };
-    let mut prev = 0u8;
-    for nits in [0.0f32, 100.0, 203.0, 1000.0] {
-        let code10 = (64.0 + pq_inv_eotf(nits / PQ_PEAK_NITS) * 876.0).round() as u16;
-        let frame = ByteFrame {
-            width: 2,
-            height: 2,
-            format: Format::P010Video,
-            color: pq_color,
-            planes: [pack(&[code10 << 6; 4]), pack(&[512 << 6, 512 << 6])],
-        };
-        let (_, _, rgba) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP).unwrap();
-        assert_eq!(rgba[3], 255);
-        assert!(rgba[0] >= prev, "PQ thumbnail non-monotonic at {nits}: {} < {prev}", rgba[0]);
-        if nits == 0.0 {
-            assert_eq!(rgba[0], 0);
-        } else if nits == 1000.0 {
-            assert_eq!(rgba[0], 255);
-        } else {
-            assert!(rgba[0] > prev && rgba[0] < 255, "PQ {nits} nit clipped prematurely: {}", rgba[0]);
-        }
-        prev = rgba[0];
-    }
-
-    let hlg_color = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Hlg, gamut: ColorGamut::Bt2020 };
-    let mut prev_hlg = 0u8;
-    for code10 in [64u16, 502, 721, 940] {
-        let frame = ByteFrame {
-            width: 2,
-            height: 2,
-            format: Format::P010Video,
-            color: hlg_color,
-            planes: [pack(&[code10 << 6; 4]), pack(&[512 << 6, 512 << 6])],
-        };
-        let (_, _, rgba) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP).unwrap();
-        assert!(rgba[0] >= prev_hlg, "HLG thumbnail non-monotonic at {code10}: {} < {prev_hlg}", rgba[0]);
-        prev_hlg = rgba[0];
-    }
-    assert_eq!(prev_hlg, 255);
-}
-
-#[test]
-fn tone_map_bt2390_and_rgba16f_handle_inf_and_nan_without_black_inversion() {
+fn tone_map_bt2390_and_decode_handle_inf_and_nan_without_black_inversion() {
     let white_inf = tone_map_bt2390([f32::INFINITY; 3], 1000.0, 1.0);
     for ch in white_inf {
         assert!(ch.is_finite() && (ch - 1.0).abs() < 1e-4, "white_inf={white_inf:?}");
@@ -523,22 +479,4 @@ fn tone_map_bt2390_and_rgba16f_handle_inf_and_nan_without_black_inversion() {
         ),
         [f32::MAX, 0.0, 100_000.0]
     );
-
-    let pos_inf = 0x7c00_u16;
-    let one = 0x3c00_u16;
-    let payload: Vec<u8> = [pos_inf, pos_inf, pos_inf, one]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    for gamut in [ColorGamut::DisplayP3, ColorGamut::Bt2020] {
-        let frame = ByteFrame {
-            width: 1,
-            height: 1,
-            format: Format::Rgba16Float,
-            color: ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Linear, gamut },
-            planes: [payload.clone(), Vec::new()],
-        };
-        let (_, _, rgba) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP).unwrap();
-        assert_eq!(rgba, [255, 255, 255, 255], "gamut={gamut:?}");
-    }
 }

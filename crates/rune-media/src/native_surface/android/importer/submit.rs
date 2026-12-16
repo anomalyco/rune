@@ -63,7 +63,7 @@ impl Importer {
 
         let mut in_flight = Vec::with_capacity(self.pending_batch.len());
         for item in self.pending_batch.drain(..) {
-            crate::lock::lock(&item.state.copies).push((
+            crate::native_surface::lock::lock(&item.state.copies).push((
                 self.device.clone(),
                 item.textures,
                 item.lease,

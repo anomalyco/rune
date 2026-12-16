@@ -40,7 +40,7 @@ pub fn fold(signature: u64, generation: u64, key: usize) -> u64 {
 /// last heard, without pulling a frame. Nothing for a surface with no video.
 #[doc(hidden)]
 pub fn fold_unpulled(signature: u64, surface: &NativeSurface) -> u64 {
-    match surface.video() {
+    match super::surface_shared(surface) {
         Some(video) => fold(signature, lock(&video.ctl).generation, surface.key()),
         None => signature,
     }

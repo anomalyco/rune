@@ -5,14 +5,14 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 
 /// Locks `m`, taking back the data a panicking thread left behind instead of panicking on it.
 #[inline]
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Attempts to lock `m` without blocking, recovering the data if a panicking thread poisoned it.
 /// Returns `None` only when another thread currently holds the lock.
 #[inline]
-pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+pub fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     match m.try_lock() {
         Ok(guard) => Some(guard),
         Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),

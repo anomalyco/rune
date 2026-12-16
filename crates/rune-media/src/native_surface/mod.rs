@@ -39,6 +39,8 @@ mod hdr_tests;
 mod importer_tests;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[doc(hidden)]
+pub mod lock;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos;
 #[cfg(any(
@@ -192,6 +194,14 @@ pub struct FrameTiming {
 
 pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
 
+/// Type-erased video source attached to a [`NativeSurface`].
+#[doc(hidden)]
+pub trait SurfaceVideoSource: std::any::Any + Send + Sync + 'static {
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);
+    #[cfg(target_os = "linux")]
+    fn note_surface_submitted(&self, frame_id: u64);
+}
+
 struct State {
     latest: Option<Arc<Frame>>,
     /// Owned incremental delta bound to `latest` under the mailbox lock (zero global registry).
@@ -205,7 +215,7 @@ struct State {
     error: Option<String>,
     mirrored: bool,
     /// The player feeding this surface, pulled once per frame that draws it.
-    video: Option<Arc<crate::video::Shared>>,
+    video: Option<Arc<dyn SurfaceVideoSource>>,
 }
 
 impl Default for State {
@@ -246,32 +256,24 @@ impl NativeSurface {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        crate::lock::lock(&self.0)
+        lock::lock(&self.0)
     }
 
-    pub(crate) fn with_video(video: Arc<crate::video::Shared>) -> Self {
+    #[doc(hidden)]
+    pub fn with_video_source(video: Arc<dyn SurfaceVideoSource>) -> Self {
         let surface = Self::default();
         surface.state().video = Some(video);
         surface
     }
 
     #[doc(hidden)]
-    pub fn video(&self) -> Option<Arc<crate::video::Shared>> {
+    pub fn video_source(&self) -> Option<Arc<dyn SurfaceVideoSource>> {
         self.state().video.clone()
     }
 
-    /// Pull this frame's picture from the surface's video, if it has one.
-    /// `drawn_px` is the surface's drawn pixel size `(width, height)` when known, allowing
-    /// virtual-clock decodes to scale down to the drawn size instead of full natural resolution.
     #[doc(hidden)]
-    pub fn pull_video(
-        &self,
-        clock: crate::video::Clock,
-        wake: &Arc<rune_core::live::Wake>,
-        drawn_px: Option<(u32, u32)>,
-    ) -> Option<crate::video::Pulled> {
-        let video = self.video()?;
-        Some(video.pull(self, clock, wake, drawn_px))
+    pub fn has_video_source(&self) -> bool {
+        self.state().video.is_some()
     }
 
     pub fn set_waker(&self, waker: rune_core::Waker) {
@@ -727,7 +729,7 @@ impl NativeSurface {
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    None::<Arc<crate::video::Shared>>
+                    None::<Arc<dyn SurfaceVideoSource>>
                 }
             };
             if s.timing
@@ -740,7 +742,7 @@ impl NativeSurface {
         };
         #[cfg(target_os = "linux")]
         if let Some(video) = submitted_video {
-            crate::video::note_surface_submitted(&video, timing.frame_id);
+            video.note_surface_submitted(timing.frame_id);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = submitted_video;
@@ -770,6 +772,15 @@ pub fn note_device(device: &rune_gpu::Device, presented: bool) {
     let _ = (device, presented);
 }
 
+#[cfg(target_os = "windows")]
+static REMOVED_DEVICE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn register_removed_device_hook(hook: fn()) {
+    let _ = REMOVED_DEVICE_HOOK.get_or_init(|| hook);
+}
+
 /// Lets go of a removed D3D12 device that video decoding still holds (the last window's, and
 /// the decoders' D3D11 device on it), so a new device can be made on its adapter: D3D12 gives
 /// a process one device per adapter, and the removed one again while anything holds it. Rune
@@ -779,6 +790,8 @@ pub fn release_removed_device() {
     #[cfg(target_os = "windows")]
     {
         windows::release_removed_device();
-        crate::video::release_removed_device();
+        if let Some(&hook) = REMOVED_DEVICE_HOOK.get() {
+            hook();
+        }
     }
 }

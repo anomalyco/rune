@@ -175,7 +175,7 @@ impl Importer {
         self.pending_sources.clear();
         let mut callbacks = Vec::with_capacity(self.pending_batch.len());
         for item in self.pending_batch.drain(..) {
-            crate::lock::lock(&item.state.copies)
+            crate::native_surface::lock::lock(&item.state.copies)
                 .push((self.device.clone(), item.textures, item.lease));
             if let Some(f) = item.state.tell() {
                 callbacks.push(f);
@@ -198,7 +198,7 @@ impl Importer {
         frame: &Dmabuf,
         batch: bool,
     ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], bool)>, String> {
-        if let Some(ds) = crate::lock::lock(&frame.state.direct).as_ref() {
+        if let Some(ds) = crate::native_surface::lock::lock(&frame.state.direct).as_ref() {
             if ds.device == self.device {
                 return Ok(fence::ImportStep::Ready((ds.textures.clone(), ds.lease.is_some())));
             }
@@ -207,7 +207,7 @@ impl Importer {
                     .into(),
             );
         }
-        if let Some((_, copy, lease)) = crate::lock::lock(&frame.state.copies)
+        if let Some((_, copy, lease)) = crate::native_surface::lock::lock(&frame.state.copies)
             .iter()
             .find(|(d, _, _)| *d == self.device)
         {
@@ -290,7 +290,7 @@ impl Importer {
                 };
                 let reusable = lease.is_some();
                 let textures = [entry.texture.clone(), entry.texture];
-                *crate::lock::lock(&frame.state.direct) = Some(DirectSampleState {
+                *crate::native_surface::lock::lock(&frame.state.direct) = Some(DirectSampleState {
                     device: self.device.clone(),
                     textures: textures.clone(),
                     raw_image: entry.raw_image,

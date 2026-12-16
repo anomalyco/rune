@@ -443,38 +443,3 @@ fn oriented_frames_draw_like_frames_turned_upright_on(gpu: Gpu) {
         }
     }
 }
-
-// A portrait clip stored sideways (display matrix rotate=90): its player buffers, drawn with
-// the track's orientation, match the upright poster AVFoundation decodes, quadrant by quadrant.
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
-on_each_backend!(rotated_clip_buffers_draw_upright_like_its_poster, rotated_clip_on_metal, rotated_clip_buffers_draw_upright_like_its_poster_on);
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
-fn rotated_clip_buffers_draw_upright_like_its_poster_on(gpu: Gpu) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/quadrants-rot90.mp4");
-    let (upright, raw, o) = crate::video::test_frames(&crate::MediaSource::File(path), 0.125).unwrap();
-    assert_eq!((raw.width, raw.height), (64, 32), "stored landscape");
-    assert_eq!((upright.width, upright.height), (32, 64), "shown portrait");
-    assert!(o.swaps(), "{o:?}");
-    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    for native in [false, true] {
-        let (oriented, poster) = (NativeSurface::new(), NativeSurface::new());
-        publish_oriented(&oriented, ByteFrame { planes: raw.planes.clone(), ..raw }, 1, native, o);
-        publish(&poster, ByteFrame { planes: upright.planes.clone(), ..upright }, 1, native);
-        for scale in [1, 2] {
-            let (w, h) = (32 / scale, 64 / scale);
-            let rect = [0.0, 0.0, w as f32, h as f32];
-            let got = render(&gpu, &mut renderer, &[draw(&oriented, rect)], (w, h));
-            let want = render(&gpu, &mut renderer, &[draw(&poster, rect)], (w, h));
-            // Inside each quadrant, clear of chroma bleed at its edges.
-            let mut colours = Vec::new();
-            for (qx, qy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let (x, y) = ((qx * 16 + 8) / scale, (qy * 32 + 16) / scale);
-                let (g, r) = (super::gpu_tests::pixel(&got, w, x, y), super::gpu_tests::pixel(&want, w, x, y));
-                assert!(g.iter().zip(r).all(|(g, r)| g.abs_diff(r) <= 8), "native={native} 1/{scale} quadrant ({qx},{qy}): {g:?} != {r:?}");
-                colours.push(r);
-            }
-            colours.dedup();
-            assert_eq!(colours.len(), 4, "four distinct quadrants: {colours:?}");
-        }
-    }
-}

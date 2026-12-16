@@ -343,3 +343,280 @@ fn non_iosurface_bt709_bgra_converts_to_srgb_pixels() {
         "BT.709 mid-tone must convert to sRGB instead of passing raw BT.709 bytes through"
     );
 }
+
+mod rotated_clip_gpu {
+    use super::fixture;
+    use crate::native_surface::{ByteFrame, NativeSurface, Orient, SurfaceDraw, SurfaceRenderer, macos};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
+
+    const OFFSCREEN_FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8UnormSrgb;
+    static GPU_INIT: Mutex<()> = Mutex::new(());
+
+    struct TestGpu {
+        adapter: rune_gpu::Adapter,
+        device: rune_gpu::Device,
+        queue: rune_gpu::Queue,
+        lost: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Drop for TestGpu {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                self.assert_alive();
+            }
+        }
+    }
+
+    impl TestGpu {
+        fn try_new(instance: rune_gpu::Instance) -> Option<Self> {
+            let _init = crate::lock::lock(&GPU_INIT);
+            let pick = match rune_gpu::pick::pick(&instance, None, false) {
+                Ok(pick) => pick,
+                Err(error) => {
+                    rune_gpu::skip_test_without_gpu(&error);
+                    return None;
+                }
+            };
+            let required_features = pick.adapter.features()
+                & (rune_gpu::Features::TIMESTAMP_QUERY
+                    | rune_gpu::backend::free_features(&pick.adapter));
+            let adapter_limits = pick.adapter.limits();
+            let required_limits = if adapter_limits.max_inter_stage_shader_variables
+                < rune_gpu::Limits::default().max_inter_stage_shader_variables
+                || adapter_limits.max_color_attachments
+                    < rune_gpu::Limits::default().max_color_attachments
+                || adapter_limits.max_compute_workgroup_storage_size
+                    < rune_gpu::Limits::default().max_compute_workgroup_storage_size
+            {
+                rune_gpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter_limits.clone())
+                    .using_alignment(adapter_limits)
+            } else {
+                rune_gpu::Limits::default()
+                    .using_resolution(adapter_limits.clone())
+                    .using_alignment(adapter_limits)
+            };
+            let (device, queue) = rune_core::task::block_on(pick.adapter.request_device(
+                &rune_gpu::DeviceDescriptor {
+                    label: Some("rune-media-reader-test"),
+                    required_features,
+                    required_limits,
+                    memory_hints: rune_gpu::MemoryHints::MemoryUsage,
+                    ..Default::default()
+                },
+            ))
+            .expect("request GPU device");
+            let lost = Arc::new(Mutex::new(None));
+            let heard = lost.clone();
+            device.set_device_lost_callback(move |reason, message| {
+                if reason != rune_gpu::DeviceLostReason::Destroyed {
+                    *crate::lock::lock(&heard) = Some(format!("{reason:?}: {message}"));
+                }
+            });
+            Some(Self { adapter: pick.adapter, device, queue, lost })
+        }
+
+        fn headless_wgpu() -> Option<Self> {
+            static INSTANCE: OnceLock<rune_gpu::Instance> = OnceLock::new();
+            let instance = INSTANCE.get_or_init(|| {
+                let _init = crate::lock::lock(&GPU_INIT);
+                let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+                desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+                rune_gpu::Instance::new(desc)
+            });
+            Self::try_new(instance.clone())
+        }
+
+        fn assert_alive(&self) {
+            if rune_gpu::health::removed(&self.device) {
+                panic!(
+                    "the GPU device was removed during this test, on {}",
+                    self.adapter.get_info().name
+                );
+            }
+            if let Some(why) = crate::lock::lock(&self.lost).clone() {
+                panic!(
+                    "the GPU device was lost during this test ({why}), on {}",
+                    self.adapter.get_info().name
+                );
+            }
+        }
+    }
+
+    fn render_surface(
+        gpu: &TestGpu,
+        renderer: &mut SurfaceRenderer,
+        surface: &NativeSurface,
+        size: (u32, u32),
+    ) -> Vec<u8> {
+        let draw = SurfaceDraw::new(surface.clone(), [0.0, 0.0, size.0 as f32, size.1 as f32]);
+        let (completed, completion) = std::sync::mpsc::channel();
+        draw.surface.set_observer(Arc::new(move |t| {
+            if t.completed_at.is_some() {
+                completed.send(()).ok();
+            }
+        }));
+        renderer.prepare(&gpu.device, &gpu.queue, &[draw], size);
+        assert_eq!(surface.last_error(), None);
+        let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("offscreen"),
+            size: rune_gpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: OFFSCREEN_FORMAT,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let padded_row = (size.0 * 4).div_ceil(256) * 256;
+        let buffer = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("readback"),
+            size: u64::from(padded_row) * u64::from(size.1),
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode_waits(&mut encoder);
+        {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: renderer.timestamp_writes(),
+                ..Default::default()
+            });
+            for i in 0..renderer.len() {
+                renderer.draw(&mut pass, i);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            rune_gpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: rune_gpu::Origin3d::ZERO,
+                aspect: rune_gpu::TextureAspect::All,
+            },
+            rune_gpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: rune_gpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(size.1),
+                },
+            },
+            rune_gpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        renderer.submit(&gpu.queue, encoder);
+        let slice = buffer.slice(..);
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
+        let row = (size.0 * 4) as usize;
+        let stride = padded_row as usize;
+        let pixels = {
+            let data = slice.get_mapped_range().expect("mapped range");
+            let mut out = Vec::with_capacity(row * size.1 as usize);
+            for y in 0..size.1 as usize {
+                out.extend_from_slice(&data[y * stride..y * stride + row]);
+            }
+            out
+        };
+        buffer.unmap();
+        let until = rune_core::time::now() + Duration::from_secs(10);
+        loop {
+            if completion.recv_timeout(Duration::from_millis(5)).is_ok() {
+                gpu.assert_alive();
+                break;
+            }
+            gpu.assert_alive();
+            assert!(rune_core::time::now() < until, "frame completion");
+        }
+        pixels
+    }
+
+    fn push_frame(surface: &NativeSurface, frame: ByteFrame, native: bool, orient: Option<Orient>) {
+        match (native, orient) {
+            (true, Some(o)) => {
+                surface.push_oriented(macos::PixelBuffer::from_bytes(&frame).unwrap(), 1, o).unwrap();
+            }
+            (true, None) => {
+                surface.push(macos::PixelBuffer::from_bytes(&frame).unwrap(), 1).unwrap();
+            }
+            (false, Some(o)) => surface.push_bytes_oriented(frame, 1, o).unwrap(),
+            (false, None) => surface.push_bytes(frame, 1).unwrap(),
+        }
+    }
+
+    fn pixel(p: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        p[i..i + 4].try_into().unwrap()
+    }
+
+    fn run_on(gpu: TestGpu) {
+        let (upright, raw, o) =
+            super::super::super::test_frames(&crate::MediaSource::File(fixture("quadrants-rot90.mp4")), 0.125)
+                .unwrap();
+        assert_eq!((raw.width, raw.height), (64, 32), "stored landscape");
+        assert_eq!((upright.width, upright.height), (32, 64), "shown portrait");
+        assert!(o.swaps(), "{o:?}");
+        let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        for native in [false, true] {
+            let (oriented, poster) = (NativeSurface::new(), NativeSurface::new());
+            push_frame(&oriented, ByteFrame { planes: raw.planes.clone(), ..raw }, native, Some(o));
+            push_frame(
+                &poster,
+                ByteFrame { planes: upright.planes.clone(), ..upright },
+                native,
+                None,
+            );
+            for scale in [1, 2] {
+                let (w, h) = (32 / scale, 64 / scale);
+                let got = render_surface(&gpu, &mut renderer, &oriented, (w, h));
+                let want = render_surface(&gpu, &mut renderer, &poster, (w, h));
+                // Inside each quadrant, clear of chroma bleed at its edges.
+                let mut colours = Vec::new();
+                for (qx, qy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (x, y) = ((qx * 16 + 8) / scale, (qy * 32 + 16) / scale);
+                    let (g, r) = (pixel(&got, w, x, y), pixel(&want, w, x, y));
+                    assert!(
+                        g.iter().zip(r).all(|(g, r)| g.abs_diff(r) <= 8),
+                        "native={native} 1/{scale} quadrant ({qx},{qy}): {g:?} != {r:?}"
+                    );
+                    colours.push(r);
+                }
+                colours.dedup();
+                assert_eq!(colours.len(), 4, "four distinct quadrants: {colours:?}");
+            }
+        }
+    }
+
+    // A portrait clip stored sideways (display matrix rotate=90): its player buffers, drawn with
+    // the track's orientation, match the upright poster AVFoundation decodes, quadrant by quadrant.
+    #[test]
+    fn rotated_clip_buffers_draw_upright_like_its_poster() {
+        let Some(gpu) = TestGpu::headless_wgpu() else { return };
+        run_on(gpu);
+    }
+
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+    #[test]
+    fn rotated_clip_on_metal() {
+        let Some(gpu) = TestGpu::try_new(rune_gpu::metal::instance()) else { return };
+        run_on(gpu);
+    }
+}
