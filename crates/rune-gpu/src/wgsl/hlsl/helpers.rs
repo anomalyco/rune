@@ -298,8 +298,13 @@ pub(super) fn assign_op_str(op: AssignOp) -> &'static str {
 fn is_abstract_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Lit(Literal::Int(_, None) | Literal::Float(_, None)) => true,
-        Expr::Unary { expr, .. } => is_abstract_literal(expr),
-        Expr::Binary { left, right, .. } => is_abstract_literal(left) && is_abstract_literal(right),
+        Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => is_abstract_literal(expr),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            left,
+            right,
+        } => is_abstract_literal(left) && is_abstract_literal(right),
         _ => false,
     }
 }
@@ -317,8 +322,8 @@ impl<'a> HlslWriter<'a> {
 
     fn eval_array_len_arg(&self, arg: Option<&TemplateArg>) -> Option<u32> {
         match arg? {
-            TemplateArg::Expr(Expr::Lit(Literal::Int(v, _))) => u32::try_from(*v).ok(),
-            TemplateArg::Expr(Expr::Ident(c)) | TemplateArg::Type(TypeExpr::Named(c)) => self.module.const_u32(c),
+            TemplateArg::Expr(e) => self.module.eval_const_u32(e).filter(|&n| n > 0),
+            TemplateArg::Type(TypeExpr::Named(c)) => self.module.const_u32(c).filter(|&n| n > 0),
             _ => None,
         }
     }
@@ -379,6 +384,16 @@ impl<'a> HlslWriter<'a> {
             None => format!("({elem_ty}[{len}])0"),
         };
         Some((elem_ty, len, rhs))
+    }
+
+    pub(super) fn is_array_decl(&self, ty: Option<&TypeExpr>, init: Option<&Expr>) -> bool {
+        matches!(ty, Some(TypeExpr::Template { name, .. }) if name == "array")
+            || matches!(
+                ty,
+                Some(TypeExpr::Named(n))
+                    if matches!(self.module.aliases.get(n), Some(Type::Array { .. }))
+            )
+            || matches!(init, Some(Expr::Call { callee, .. }) if callee == "array")
     }
 
     pub(super) fn hlsl_ctor_name(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> Option<String> {
@@ -697,6 +712,10 @@ impl<'a> HlslWriter<'a> {
                 }
                 "float".to_owned()
             }
+            Expr::Unary { op: UnOp::Not, expr } => match parse_hlsl_shape(&self.infer_hlsl_expr_type(expr)) {
+                HlslShape::Vec(_, n) => format!("bool{n}"),
+                _ => "bool".to_owned(),
+            },
             Expr::Unary { expr, .. } => self.infer_hlsl_expr_type(expr),
             Expr::Binary { op, left, right } => {
                 let lt = self.infer_hlsl_expr_type(left);

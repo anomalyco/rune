@@ -352,3 +352,79 @@ fn cs_ptr() {
         assert!(parse_and_validate(&bad).is_err(), "expected error for `{label}`");
     }
 }
+
+#[test]
+fn matrix_ctor_rejects_comparison_and_logical_abstract_ints() {
+    let cases = [
+        "mat2x2f(1 == 1, 0, 0, 1)",
+        "mat2x2(1 == 1, 0, 0, 1)",
+        "mat2x2f(1 != 2, 0, 0, 1)",
+        "mat2x2f(1 < 2, 0, 0, 1)",
+        "mat2x2f(1 <= 2, 0, 0, 1)",
+        "mat2x2f(1 > 2, 0, 0, 1)",
+        "mat2x2f(1 >= 2, 0, 0, 1)",
+        "mat2x2f(true, 0, 0, 1)",
+        "mat2x2f(!true, 0, 0, 1)",
+        "mat2x2f(true && false, 0, 0, 1)",
+        "mat2x2f(true || false, 0, 0, 1)",
+        "mat2x2f(1 && 0, 0, 0, 1)",
+        "mat2x2f(1, 0, 1 == 1, 1)",
+    ];
+    for expr in cases {
+        let src = format!("@compute @workgroup_size(1) fn f() {{ let _m = {expr}; }}");
+        assert!(parse_and_validate(&src).is_err(), "expected error for `{expr}`");
+    }
+}
+
+#[test]
+fn vec_ctor_infers_bool_from_comparison_and_logical_args() {
+    let src = r#"
+@fragment
+fn f() -> @location(0) vec4f {
+    let cmp = vec2(1 == 1, 2 == 3);
+    let flags = vec2(1 < 2 && 3 >= 2, !(4 != 5));
+    return vec4f(select(0.0, 1.0, cmp.x), select(0.0, 1.0, flags.y), 0.0, 1.0);
+}
+"#;
+    let hlsl = compile_to_hlsl(src, &HlslOptions::default()).expect("compile bool vec ctor HLSL");
+    assert!(
+        hlsl.source.contains("const bool2 cmp = bool2((1 == 1), (2 == 3));"),
+        "HLSL:\n{}",
+        hlsl.source
+    );
+    assert!(hlsl.source.contains("const bool2 flags = bool2("), "HLSL:\n{}", hlsl.source);
+    assert!(!hlsl.source.contains("float2((1 == 1)"), "HLSL:\n{}", hlsl.source);
+    verify_hlsl_with_fxc("compositor_bool_vec_ctor", &hlsl.source, &hlsl.entry_points);
+}
+
+#[test]
+fn hlsl_local_array_lowers_const_expr_length() {
+    let src = r#"
+const BASE = 2;
+@fragment
+fn f() -> @location(0) vec4f {
+    var taps: array<vec2f, 1 + 1>;
+    var scaled: array<vec2f, (BASE * 2) - 1>;
+    return vec4f(taps[0u].y, scaled[2u].y, 0.0, 1.0);
+}
+"#;
+    let hlsl =
+        compile_to_hlsl(src, &HlslOptions::default()).expect("compile const-expr array HLSL");
+    assert!(hlsl.source.contains("float2 taps[2] = (float2[2])0;"), "HLSL:\n{}", hlsl.source);
+    assert!(hlsl.source.contains("float2 scaled[3] = (float2[3])0;"), "HLSL:\n{}", hlsl.source);
+    assert!(!hlsl.source.contains("array taps"), "HLSL:\n{}", hlsl.source);
+    verify_hlsl_with_fxc("compositor_const_expr_array", &hlsl.source, &hlsl.entry_points);
+
+    let unsized = "@compute @workgroup_size(1) fn f() { var bad: array<vec2f>; }";
+    assert!(compile_to_hlsl(unsized, &HlslOptions::default()).is_err(), "expected unsized error");
+}
+
+#[test]
+fn incr_decr_validates_vector_swizzle_bounds() {
+    for stmt in ["v.z++;", "v.w--;"] {
+        let bad = format!("@compute @workgroup_size(1) fn f() {{ var v = vec2i(1, 2); {stmt} }}");
+        assert!(parse_and_validate(&bad).is_err(), "expected error for `{stmt}`");
+    }
+    let ok = "@compute @workgroup_size(1) fn f() { var v = vec2i(1, 2); v.x++; v.y--; }";
+    parse_and_validate(ok).expect("in-range vec2i component incr/decr must validate");
+}

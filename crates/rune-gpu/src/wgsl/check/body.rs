@@ -218,7 +218,11 @@ impl<'a> BodyChecker<'a> {
                 let _ = self.check_expr(rhs, *span)?;
                 Ok(())
             }
-            Stmt::IncrDecr { lhs, span, .. } => self.check_lvalue_mutable(lhs, *span),
+            Stmt::IncrDecr { lhs, span, .. } => {
+                self.check_lvalue_mutable(lhs, *span)?;
+                let _ = self.check_expr(lhs, *span)?;
+                Ok(())
+            }
             Stmt::Return { value, span } => match (&self.ret_ty, value) {
                 (Type::Void, Some(_)) => {
                     Err(WgslError::at(*span, "void function cannot return a value"))
@@ -721,8 +725,13 @@ fn types_return_compatible(expected: &Type, got: &Type) -> bool {
 pub(super) fn is_abstract_int_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Lit(Literal::Int(_, None)) => true,
-        Expr::Unary { expr, .. } => is_abstract_int_expr(expr),
-        Expr::Binary { left, right, .. } => is_abstract_int_expr(left) && is_abstract_int_expr(right),
+        Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => is_abstract_int_expr(expr),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            left,
+            right,
+        } => is_abstract_int_expr(left) && is_abstract_int_expr(right),
         _ => false,
     }
 }

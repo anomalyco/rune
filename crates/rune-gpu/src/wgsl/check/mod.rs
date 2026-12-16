@@ -209,6 +209,10 @@ impl ValidatedModule {
         self.const_value(name)?.as_u32()
     }
 
+    pub(crate) fn eval_const_u32(&self, expr: &Expr) -> Option<u32> {
+        eval::eval_const_in(&self.consts, expr, None).ok()?.as_u32()
+    }
+
     pub fn const_i32(&self, name: &str) -> Option<i32> {
         self.const_value(name)?.as_i32()
     }
