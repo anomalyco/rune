@@ -34,8 +34,10 @@ pub(super) mod physical;
 pub(super) mod pointer;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use pointer::PointerTarget;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) use pointer::InputWarmupScratch;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
-pub(crate) use pointer::{InputWarmupScratch, WarmupStage};
+pub(crate) use pointer::WarmupStage;
 pub(super) mod pointer_lock;
 pub(super) mod popup;
 pub(super) mod popup_fallback;

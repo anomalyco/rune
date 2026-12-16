@@ -165,46 +165,47 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
     Ok(template(
         r#"
         #[allow(unexpected_cfgs)]
-        #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
-        #[allow(unsafe_code)]
         const _: () = {
-            const _RUNE_SPLIT_MODULE: &str = ::core::module_path!();
-            #[used]
-            #[unsafe(link_section = ".rune_split_points")]
-            static __RUNE_SPLIT_POINT: [u8; $section_len] = *$section_bytes;
-            #[used]
-            #[unsafe(export_name = $guard_symbol_name)]
-            static __RUNE_SPLIT_UNIQUE_GUARD: u8 = 0;
-        };
+            #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+            #[allow(unsafe_code)]
+            const _: () = {
+                const _RUNE_SPLIT_MODULE: &str = ::core::module_path!();
+                #[used]
+                #[unsafe(link_section = ".rune_split_points")]
+                static __RUNE_SPLIT_POINT: [u8; $section_len] = *$section_bytes;
+                #[used]
+                #[unsafe(export_name = $guard_symbol_name)]
+                static __RUNE_SPLIT_UNIQUE_GUARD: u8 = 0;
+            };
 
-        #[allow(unexpected_cfgs)]
-        #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
-        #[doc(hidden)]
-        #[allow(
-            missing_docs,
-            unsafe_code,
-            clippy::missing_safety_doc,
-            clippy::undocumented_unsafe_blocks
-        )]
-        #[inline(never)]
-        #[unsafe(export_name = $symbol_name)]
-        pub unsafe extern "C" fn $impl_ident($wasm_param) -> *mut ::core::ffi::c_void {
-            $wasm_unpack
-            let __rune_split_fut: ::std::boxed::Box<
-                ::std::pin::Pin<::std::boxed::Box<dyn ::core::future::Future<Output = $ret_ty>>>,
-            > = ::std::boxed::Box::new(::std::boxed::Box::pin(async move {
-                $arg_rebinds
-                $block
-            }));
-            ::std::boxed::Box::into_raw(__rune_split_fut) as *mut ::core::ffi::c_void
-        }
+            #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+            #[doc(hidden)]
+            #[allow(
+                missing_docs,
+                dead_code,
+                unsafe_code,
+                clippy::missing_safety_doc,
+                clippy::undocumented_unsafe_blocks
+            )]
+            #[inline(never)]
+            #[unsafe(export_name = $symbol_name)]
+            pub unsafe extern "C" fn $impl_ident($wasm_param) -> *mut ::core::ffi::c_void {
+                $wasm_unpack
+                let __rune_split_fut: ::std::boxed::Box<
+                    ::std::pin::Pin<::std::boxed::Box<dyn ::core::future::Future<Output = $ret_ty>>>,
+                > = ::std::boxed::Box::new(::std::boxed::Box::pin(async move {
+                    $arg_rebinds
+                    $block
+                }));
+                ::std::boxed::Box::into_raw(__rune_split_fut) as *mut ::core::ffi::c_void
+            }
+        };
 
         $attrs
         #[allow(unexpected_cfgs)]
         $vis async fn $fn_ident(
             $wrapper_params
         ) -> ::core::result::Result<$ret_ty, ::rune::split::SplitError> {
-            #[allow(unexpected_cfgs)]
             #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
             {
                 ::rune::split::hook::dispatch($logical_name, move || async move {
@@ -213,7 +214,6 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
                 })
                 .await
             }
-            #[allow(unexpected_cfgs)]
             #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
             {
                 #[allow(unsafe_code, clippy::undocumented_unsafe_blocks)]
