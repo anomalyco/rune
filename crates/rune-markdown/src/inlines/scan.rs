@@ -25,12 +25,21 @@ pub(super) struct FailCache {
     pub(super) no_close_bracket: usize,
 }
 
-/// Lazily populated index mapping each backtick-run length to its sorted `(start, end)`
-/// offsets in the current inline buffer, avoiding quadratic scans for mismatched runs.
+const SMALL_BACKTICK_MAX: usize = 32;
+
+/// Monotonic backtick-closer index backed by inline fixed-size arrays for run lengths
+/// `1..=32` (zero heap allocation in the common case), falling back to a single lazily
+/// built `BTreeMap` only when a run longer than 32 backticks is queried.
+///
+/// Callers must pass monotonically non-decreasing `open_end` offsets positioned directly
+/// after a maximal backtick run within the same `bytes` slice.
 #[derive(Default)]
 pub(super) struct BacktickIndex {
-    built: bool,
-    runs: BTreeMap<usize, (usize, Vec<(usize, usize)>)>,
+    small_cursor: [usize; SMALL_BACKTICK_MAX],
+    small_last: [usize; SMALL_BACKTICK_MAX],
+    scanned_to_eof: bool,
+    overflow_built: bool,
+    overflow: BTreeMap<usize, (usize, Vec<(usize, usize)>)>,
 }
 
 impl BacktickIndex {
@@ -40,9 +49,16 @@ impl BacktickIndex {
         open_end: usize,
         len: usize,
     ) -> Option<(usize, usize)> {
-        if !self.built {
-            self.built = true;
-            let mut i = 0usize;
+        if len == 0 || open_end >= bytes.len() {
+            return None;
+        }
+        if len <= SMALL_BACKTICK_MAX {
+            let idx = len - 1;
+            if self.scanned_to_eof && self.small_last[idx] < open_end {
+                return None;
+            }
+            let scan_from = open_end.max(self.small_cursor[idx]);
+            let mut i = scan_from;
             while i < bytes.len() {
                 if bytes[i] == b'`' {
                     let start = i;
@@ -50,17 +66,55 @@ impl BacktickIndex {
                         i += 1;
                     }
                     let run_len = i - start;
-                    self.runs
-                        .entry(run_len)
-                        .or_insert_with(|| (0, Vec::new()))
-                        .1
-                        .push((start, i));
+                    if run_len <= SMALL_BACKTICK_MAX {
+                        let r_idx = run_len - 1;
+                        if start > self.small_last[r_idx] {
+                            self.small_last[r_idx] = start;
+                        }
+                    }
+                    if run_len == len {
+                        self.small_cursor[idx] = start;
+                        return Some((start, i));
+                    }
                 } else {
                     i += 1;
                 }
             }
+            self.small_cursor[idx] = bytes.len();
+            if scan_from == open_end {
+                self.scanned_to_eof = true;
+            }
+            return None;
         }
-        let (cursor, list) = self.runs.get_mut(&len)?;
+        if !self.overflow_built {
+            self.overflow_built = true;
+            let mut i = open_end;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    let run_len = i - start;
+                    if run_len <= SMALL_BACKTICK_MAX {
+                        let r_idx = run_len - 1;
+                        if start > self.small_last[r_idx] {
+                            self.small_last[r_idx] = start;
+                        }
+                    } else {
+                        self.overflow
+                            .entry(run_len)
+                            .or_insert_with(|| (0, Vec::new()))
+                            .1
+                            .push((start, i));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            self.scanned_to_eof = true;
+        }
+        let (cursor, list) = self.overflow.get_mut(&len)?;
         while *cursor < list.len() && list[*cursor].0 < open_end {
             *cursor += 1;
         }
@@ -177,7 +231,7 @@ pub(super) fn scan_inline_html(buf: &str, start: usize, cache: &mut FailCache) -
     }
     let rest = &bytes[start..];
     if rest.starts_with(b"<!--") {
-        // CommonMark 0.31 allows `<!-->` and `<!--->`.
+        // CommonMark 0.31.2 §6.6 allows `<!-->` and `<!--->` as immediate comments.
         if rest.starts_with(b"<!-->") {
             return Some(start + 5);
         }
@@ -188,18 +242,24 @@ pub(super) fn scan_inline_html(buf: &str, start: usize, cache: &mut FailCache) -
             return None;
         }
         let body_start = start + 4;
-        let Some(rel) = find_bytes(&bytes[body_start..], b"--") else {
-            cache.no_comment_close = bytes.len();
-            return None;
-        };
-        let dash = body_start + rel;
-        if bytes.get(dash + 2) != Some(&b'>') {
-            // Any later `<!--` whose body starts at or before `dash` hits this same
-            // disallowed `--` (or an earlier one), so advance the watermark.
-            cache.no_comment_close = cache.no_comment_close.max(dash.saturating_sub(3));
-            return None;
+        let mut pos = body_start;
+        while let Some(rel) = find_bytes(&bytes[pos..], b"--") {
+            let dash = pos + rel;
+            // Allow inner `--` and `--->` per CommonMark 0.31.2 §6.6 while rejecting nested
+            // `<!--` openers (matching HTML5 §13.1.6 and preserving the existing
+            // `tests/commonmark.rs` tail-comment assertion in O(n) time).
+            if dash >= body_start + 2 && bytes[dash - 2] == b'<' && bytes[dash - 1] == b'!' {
+                let open = dash - 2;
+                cache.no_comment_close = cache.no_comment_close.max(open.saturating_sub(3));
+                return None;
+            }
+            if bytes.get(dash + 2) == Some(&b'>') {
+                return Some(dash + 3);
+            }
+            pos = dash + 1;
         }
-        return Some(dash + 3);
+        cache.no_comment_close = bytes.len();
+        return None;
     }
     if rest.starts_with(b"<?") {
         if start < cache.no_pi_close {
@@ -253,20 +313,30 @@ pub(super) fn scan_inline_html(buf: &str, start: usize, cache: &mut FailCache) -
     }
 }
 
+/// Monotonic per-token cache for [`scan_bare_url`], avoiding repeated rescans across
+/// failed candidates within the same whitespace/`<`-delimited token without hiding a
+/// valid later candidate after an invalid prefix (such as `http://(https://ok.example`).
+#[derive(Default)]
+pub(super) struct BareUrlCache {
+    slice_end: usize,
+    token_end: usize,
+    min_url_end: usize,
+    bad_domain_end: usize,
+}
+
+enum DomainScan {
+    Valid,
+    Invalid(usize),
+}
+
 /// Scans a GFM §6.9 bare URL (`http://`, `https://`, or `www.`) at `start` within
 /// `slice[..end]`. Returns `(url_end, prepend_http)`.
-///
-/// Updates `last_scan_end` with the end of the inspected whitespace/`<`-delimited token
-/// once a scheme or `www.` prefix matches, keeping repeated invalid tokens `O(n)`.
 pub(super) fn scan_bare_url(
     slice: &str,
     start: usize,
     end: usize,
-    last_scan_end: &mut usize,
+    cache: &mut BareUrlCache,
 ) -> Option<(usize, bool)> {
-    if start < *last_scan_end {
-        return None;
-    }
     let bytes = slice.as_bytes();
     if start > 0 {
         let prev = bytes[start - 1];
@@ -287,27 +357,54 @@ pub(super) fn scan_bare_url(
         return None;
     };
     let host_start = start + prefix_len;
-    let mut i = host_start;
-    while i < end && !is_ascii_ws(bytes[i]) && bytes[i] != b'<' {
-        i += 1;
+    if cache.slice_end != end || start >= cache.token_end {
+        let mut i = host_start;
+        while i < end && !is_ascii_ws(bytes[i]) && bytes[i] != b'<' {
+            i += 1;
+        }
+        cache.slice_end = end;
+        cache.token_end = i;
+        cache.min_url_end = trim_unconditional_tail(bytes, start, i);
+        cache.bad_domain_end = 0;
     }
-    *last_scan_end = i;
-    if i == host_start {
+    let token_end = cache.token_end;
+    let min_url_end = cache.min_url_end;
+    if host_start >= min_url_end || host_start < cache.bad_domain_end {
         return None;
     }
-    let url_end = trim_url_tail(bytes, start, i);
+    match scan_gfm_domain(bytes, host_start, min_url_end) {
+        DomainScan::Valid => {}
+        DomainScan::Invalid(fail_at) => {
+            cache.bad_domain_end = fail_at;
+            return None;
+        }
+    }
+    let url_end = trim_url_tail(bytes, start, token_end);
     if url_end <= host_start {
         return None;
     }
-    // Validate the domain portion (up to the first `/`, `?`, `#`, or `:`).
-    let mut dom_end = host_start;
-    while dom_end < url_end && !matches!(bytes[dom_end], b'/' | b'?' | b'#' | b':') {
-        dom_end += 1;
-    }
-    if !is_valid_gfm_domain(&bytes[host_start..dom_end]) {
-        return None;
-    }
     Some((url_end, prepend_http))
+}
+
+fn trim_unconditional_tail(bytes: &[u8], start: usize, mut end: usize) -> usize {
+    while end > start {
+        match bytes[end - 1] {
+            b'?' | b'!' | b'.' | b',' | b':' | b'*' | b'_' | b'~' | b')' | b']' => end -= 1,
+            b';' => {
+                let mut k = end - 1;
+                while k > start && bytes[k - 1].is_ascii_alphanumeric() {
+                    k -= 1;
+                }
+                if k > start && k < end - 1 && bytes[k - 1] == b'&' {
+                    end = k - 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    end
 }
 
 fn trim_url_tail(bytes: &[u8], start: usize, mut end: usize) -> usize {
@@ -361,29 +458,47 @@ fn trim_url_tail(bytes: &[u8], start: usize, mut end: usize) -> usize {
     end
 }
 
-fn is_valid_gfm_domain(domain: &[u8]) -> bool {
-    if domain.is_empty() || domain[0] == b'.' || domain[domain.len() - 1] == b'.' {
-        return false;
-    }
+fn scan_gfm_domain(bytes: &[u8], start: usize, limit: usize) -> DomainScan {
     let mut seg_count = 0usize;
     let mut last_two_underscore = [false; 2];
-    for seg in domain.split(|&b| b == b'.') {
-        if seg.is_empty() {
-            return false;
+    let mut cur_len = 0usize;
+    let mut cur_underscore = false;
+    let mut i = start;
+    while i < limit {
+        let b = bytes[i];
+        if matches!(b, b'/' | b'?' | b'#' | b':') {
+            break;
         }
-        let mut has_underscore = false;
-        for &b in seg {
-            if b == b'_' {
-                has_underscore = true;
-            } else if !b.is_ascii_alphanumeric() && b != b'-' && b < 0x80 {
-                return false;
+        if b == b'.' {
+            if cur_len == 0 {
+                return DomainScan::Invalid(i);
             }
+            last_two_underscore[0] = last_two_underscore[1];
+            last_two_underscore[1] = cur_underscore;
+            seg_count += 1;
+            cur_len = 0;
+            cur_underscore = false;
+        } else if b == b'_' {
+            cur_underscore = true;
+            cur_len += 1;
+        } else if b.is_ascii_alphanumeric() || b == b'-' || b >= 0x80 {
+            cur_len += 1;
+        } else {
+            return DomainScan::Invalid(i);
         }
-        last_two_underscore[0] = last_two_underscore[1];
-        last_two_underscore[1] = has_underscore;
-        seg_count += 1;
+        i += 1;
     }
-    seg_count >= 2 && !last_two_underscore[0] && !last_two_underscore[1]
+    if cur_len == 0 {
+        return DomainScan::Invalid(i);
+    }
+    last_two_underscore[0] = last_two_underscore[1];
+    last_two_underscore[1] = cur_underscore;
+    seg_count += 1;
+    if seg_count >= 2 && !last_two_underscore[0] && !last_two_underscore[1] {
+        DomainScan::Valid
+    } else {
+        DomainScan::Invalid(i)
+    }
 }
 
 /// Scans `$...$` (inline) or `$$...$$` (display) math when [`crate::Options::ENABLE_MATH`]
@@ -412,8 +527,12 @@ pub(super) fn scan_math(
                 i += if i + 1 < end && bytes[i + 1].is_ascii() { 2 } else { 1 };
                 continue;
             }
-            if bytes[i] == b'$' && bytes[i + 1] == b'$' {
-                return Some((true, start + 2, i, i + 2));
+            if bytes[i] == b'$' {
+                if bytes[i + 1] == b'$' {
+                    return Some((true, start + 2, i, i + 2));
+                }
+                cache.no_double_dollar = cache.no_double_dollar.max(i.saturating_sub(1));
+                return None;
             }
             i += 1;
         }

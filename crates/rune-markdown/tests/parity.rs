@@ -435,3 +435,190 @@ fn bare_autolinks_coalesce_unmatched_delimiters_and_brackets() {
         ],
     );
 }
+
+fn collect_autolinks(src: &str, opts: Options) -> Vec<String> {
+    Parser::new_ext(src, opts)
+        .filter_map(|e| match e {
+            Event::Start(Tag::Link {
+                link_type: rune_markdown::LinkType::Autolink,
+                dest_url,
+                ..
+            }) => Some(dest_url.into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn collect_text(src: &str, opts: Options) -> String {
+    let mut out = String::new();
+    for ev in Parser::new_ext(src, opts) {
+        if let Event::Text(t) = ev {
+            out.push_str(&t);
+        }
+    }
+    out
+}
+
+#[test]
+fn inline_html_comments_allow_double_hyphens_and_close_short_forms() {
+    let html_events = |src: &str| -> Vec<String> {
+        Parser::new(src)
+            .filter_map(|e| match e {
+                Event::InlineHtml(h) => Some(h.into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(html_events("x <!-- foo -- bar --> y"), vec!["<!-- foo -- bar -->"]);
+    assert_eq!(html_events("x <!-- a --- b --> y"), vec!["<!-- a --- b -->"]);
+    assert_eq!(html_events("x <!-- a ---> y"), vec!["<!-- a --->"]);
+    assert_eq!(html_events("x <!----> y"), vec!["<!---->"]);
+    assert_eq!(html_events("x <!-----> y"), vec!["<!----->"]);
+
+    assert_eq!(html_events("x <!--> foo -->"), vec!["<!-->"]);
+    assert_eq!(collect_text("x <!--> foo -->", Options::empty()), "x  foo -->");
+    assert_eq!(html_events("x <!---> foo -->"), vec!["<!--->"]);
+    assert_eq!(collect_text("x <!---> foo -->", Options::empty()), "x  foo -->");
+    assert_eq!(html_events("x <!--<!--> y"), vec!["<!-->"]);
+
+    assert!(html_events("x <!-- a -- b").is_empty());
+    let repeated = format!("x <!-- {}", "--".repeat(5_000));
+    assert!(html_events(&repeated).is_empty());
+}
+
+#[test]
+fn bare_url_cache_keeps_invalid_tokens_linear_and_recovers_valid_urls() {
+    let opts = Options::ENABLE_AUTOLINKS;
+    assert_eq!(collect_autolinks("(https://x/(https://good.example)", opts), vec!["https://good.example"]);
+    assert_eq!(collect_autolinks("http://(http://(https://ok.example", opts), vec!["https://ok.example"]);
+    assert_eq!(collect_autolinks("(https://bad),(https://good.example)", opts), vec!["https://good.example"]);
+    assert_eq!(collect_autolinks("_www.a..b_www.good.example", opts), vec!["http://www.good.example"]);
+    assert_eq!(collect_autolinks("_www.a_b_https://good.example", opts), vec!["https://good.example"]);
+
+    let rep_www = format!("{}((https://tail.example", "_www.a_b".repeat(5_000));
+    assert_eq!(collect_autolinks(&rep_www, opts), vec!["https://tail.example"]);
+    let rep_scheme = format!("{} https://after.example", "(http://".repeat(5_000));
+    assert_eq!(collect_autolinks(&rep_scheme, opts), vec!["https://after.example"]);
+}
+
+#[test]
+fn smart_punctuation_preserves_urls_and_handles_dash_runs() {
+    let opts = Options::ENABLE_SMART_PUNCTUATION | Options::ENABLE_AUTOLINKS;
+    let src = "a--b https://example.com/a--b---c...d www.example.com/x--y ... <https://angle.example/p--q> https://example.com/foo's";
+    assert_eq!(
+        collect_autolinks(src, opts),
+        vec![
+            "https://example.com/a--b---c...d",
+            "http://www.example.com/x--y",
+            "https://angle.example/p--q",
+            "https://example.com/foo's",
+        ],
+    );
+    assert_eq!(
+        collect_text(src, opts),
+        "a\u{2013}b https://example.com/a--b---c...d www.example.com/x--y \u{2026} https://angle.example/p--q https://example.com/foo's",
+    );
+    assert_eq!(
+        collect_autolinks("(https://example.com/a--b) [https://example.com/c---d]", opts),
+        vec!["https://example.com/a--b", "https://example.com/c---d"],
+    );
+    assert_eq!(collect_autolinks("https://example.com/a--b...", opts), vec!["https://example.com/a--b"]);
+    assert_eq!(collect_text("https://example.com/a--b...", opts), "https://example.com/a--b\u{2026}");
+    assert_eq!(collect_text("\\-- -\\- \\... ..\\.", opts), "-- -- ... ...");
+    assert_eq!(
+        collect_text("<https://angle.example/a--b>", Options::ENABLE_SMART_PUNCTUATION),
+        "https://angle.example/a--b",
+    );
+
+    let expected_runs = [
+        (1usize, "-"),
+        (2, "\u{2013}"),
+        (3, "\u{2014}"),
+        (4, "\u{2013}\u{2013}"),
+        (5, "\u{2014}\u{2013}"),
+        (6, "\u{2014}\u{2014}"),
+        (7, "\u{2014}\u{2013}\u{2013}"),
+        (8, "\u{2013}\u{2013}\u{2013}\u{2013}"),
+        (9, "\u{2014}\u{2014}\u{2014}"),
+        (10, "\u{2013}\u{2013}\u{2013}\u{2013}\u{2013}"),
+    ];
+    for (count, expected) in expected_runs {
+        let line = format!("x {} y", "-".repeat(count));
+        assert_eq!(collect_text(&line, Options::ENABLE_SMART_PUNCTUATION), format!("x {expected} y"));
+    }
+
+    let dash_offsets: Vec<_> = Parser::new_ext("x ---- y", Options::ENABLE_SMART_PUNCTUATION)
+        .into_offset_iter()
+        .filter_map(|(ev, r)| match ev {
+            Event::Text(t) if t == "\u{2013}" => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dash_offsets, vec![2..4, 4..6]);
+}
+
+#[test]
+fn math_rejects_unescaped_inner_dollar_and_preserves_escapes() {
+    let check_math = |src: &str, want_inline: &[&str], want_display: &[&str]| {
+        let mut inline: Vec<String> = Vec::new();
+        let mut display: Vec<String> = Vec::new();
+        for ev in Parser::new_ext(src, Options::ENABLE_MATH) {
+            match ev {
+                Event::InlineMath(s) => inline.push(s.into_owned()),
+                Event::DisplayMath(s) => display.push(s.into_owned()),
+                _ => {}
+            }
+        }
+        let got_inline: Vec<&str> = inline.iter().map(String::as_str).collect();
+        let got_display: Vec<&str> = display.iter().map(String::as_str).collect();
+        assert_eq!(got_inline.as_slice(), want_inline, "{src:?}");
+        assert_eq!(got_display.as_slice(), want_display, "{src:?}");
+    };
+
+    check_math("$$ $ $$", &[], &[]);
+    check_math("$$ 1 $ 2 $$", &[], &[]);
+    check_math("$$a $ b$$", &[], &[]);
+    check_math("$$a $ $$b$$", &[], &["b"]);
+    check_math("$$a \\$ b$$", &[], &["a \\$ b"]);
+    check_math("$$a \\\\ $ b$$", &[], &[]);
+    check_math("$$a\\\\$ b$$", &["a\\\\"], &[]);
+    check_math("$a $ b$", &[], &[]);
+    check_math("$a \\$ b$", &["a \\$ b"], &[]);
+    check_math("$5 and $x$", &["x"], &[]);
+    check_math("$a$$b$", &["a", "b"], &[]);
+    check_math("$$$$", &[], &[""]);
+}
+
+#[test]
+fn backtick_index_handles_inline_and_overflow_run_lengths() {
+    let codes = |src: &str| -> Vec<String> {
+        Parser::new(src)
+            .filter_map(|e| match e {
+                Event::Code(c) => Some(c.into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let t32 = "`".repeat(32);
+    let t33 = "`".repeat(33);
+    let mixed = format!("p `a` `` `b` `` {t32} c {t32} {t33} d {t33}");
+    assert_eq!(codes(&mixed), vec!["a", "`b`", "c", "d"]);
+
+    let overflow_then_small = format!("p {t33} x {t32} mid {t32} y");
+    assert_eq!(codes(&overflow_then_small), vec!["mid"]);
+
+    let overflow_then_unclosed = format!("p {t33} x {t32} y");
+    assert!(codes(&overflow_then_unclosed).is_empty());
+
+    assert_eq!(codes("p `` a `b` c"), vec!["b"]);
+
+    let mut unclosed_small = String::from("p ");
+    for k in 1..=32 {
+        unclosed_small.push_str(&"`".repeat(k));
+        unclosed_small.push(' ');
+    }
+    unclosed_small.push_str(&"x".repeat(5_000));
+    assert!(codes(&unclosed_small).is_empty());
+}
