@@ -1,0 +1,1 @@
+- **Harden `rune_core::zeroize::Zeroizing<Z>` `Debug` and `Clone`:** Replace derived `Debug` with an unconditional redacted `fmt::Debug` implementation (`Zeroizing { .. }`, without requiring `Z: Debug`) and replace derived `Clone` with a manual implementation whose `clone_from` calls `self.0.zeroize()` before `self.0.clone_from(&source.0)`, matching `zeroize` 1.9.1.

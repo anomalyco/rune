@@ -3,7 +3,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{Ordering, compiler_fence};
-use std::{mem, ptr};
+use std::{fmt, mem, ptr};
 
 /// Overwrites a value with zeros using volatile stores so the compiler cannot eliminate the wipe.
 pub trait Zeroize {
@@ -105,10 +105,30 @@ impl<Z: Zeroize> Zeroize for Option<Z> {
 
 /// Wrapper that calls [`Zeroize::zeroize`] on its inner value when dropped.
 ///
-/// Derives `Debug` (delegating to `Z`); wrap in a custom-`Debug` newtype to redact secrets.
+/// Redacts the inner value in [`fmt::Debug`] (without requiring `Z: fmt::Debug`) and zeroizes
+/// `self` before overwriting it in [`Clone::clone_from`], matching upstream `zeroize` 1.9.1.
 #[repr(transparent)]
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Zeroizing<Z: Zeroize>(Z);
+
+impl<Z: Zeroize> fmt::Debug for Zeroizing<Z> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Zeroizing").finish_non_exhaustive()
+    }
+}
+
+impl<Z: Zeroize + Clone> Clone for Zeroizing<Z> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        self.0.zeroize();
+        self.0.clone_from(&source.0);
+    }
+}
 
 impl<Z: Zeroize> Zeroizing<Z> {
     /// Wraps `value` so it is zeroized when the returned guard is dropped.
@@ -238,11 +258,82 @@ mod tests {
         let (as_s, as_b): (&str, &[u8]) = (a.as_ref(), a.as_ref());
         assert_eq!((a.as_str(), as_s, as_b), ("abc", "abc", b"abc".as_slice()));
         assert_eq!((&a, a.clone()), (&b, b.clone()));
-        assert!(format!("{a:?}").contains("abc"));
+        assert_eq!(format!("{a:?}"), "Zeroizing { .. }");
         b.push('d');
         let ms: &mut str = b.as_mut();
         ms.make_ascii_uppercase();
         assert_eq!(b.as_str(), "ABCD");
         assert!(Zeroizing::<String>::default().is_empty());
+    }
+    #[test]
+    fn zeroizing_debug_redacts_and_clone_from_zeroizes() {
+        let secret = Zeroizing::new(String::from("super-secret"));
+        let dbg = format!("{secret:?}");
+        assert_eq!(dbg, "Zeroizing { .. }");
+        assert!(!dbg.contains("super-secret"));
+        assert!(!format!("{secret:#?}").contains("super-secret"));
+
+        struct NoDebug(u8);
+        impl Zeroize for NoDebug {
+            fn zeroize(&mut self) {
+                self.0.zeroize();
+            }
+        }
+        let opaque = Zeroizing::new(NoDebug(7));
+        assert_eq!((*opaque).0, 7);
+        assert_eq!(format!("{opaque:?}"), "Zeroizing { .. }");
+
+        struct Probe {
+            val: u8,
+            wipes: Rc<Cell<usize>>,
+            wiped_before_copy: Rc<Cell<bool>>,
+        }
+        impl Zeroize for Probe {
+            fn zeroize(&mut self) {
+                self.val.zeroize();
+                self.wipes.set(self.wipes.get() + 1);
+            }
+        }
+        impl Clone for Probe {
+            fn clone(&self) -> Self {
+                Self {
+                    val: self.val,
+                    wipes: Rc::clone(&self.wipes),
+                    wiped_before_copy: Rc::clone(&self.wiped_before_copy),
+                }
+            }
+            fn clone_from(&mut self, source: &Self) {
+                self.wiped_before_copy.set(self.val == 0);
+                self.val = source.val;
+            }
+        }
+        let (wipes, wiped_before_copy) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+        let mut dst = Zeroizing::new(Probe {
+            val: 9,
+            wipes: Rc::clone(&wipes),
+            wiped_before_copy: Rc::clone(&wiped_before_copy),
+        });
+        let src = Zeroizing::new(Probe {
+            val: 4,
+            wipes: Rc::new(Cell::new(0)),
+            wiped_before_copy: Rc::new(Cell::new(false)),
+        });
+        dst.clone_from(&src);
+        assert_eq!(
+            (dst.val, wipes.get(), wiped_before_copy.get()),
+            (4, 1, true)
+        );
+        drop(dst);
+        assert_eq!(wipes.get(), 2);
+
+        let mut buf = Zeroizing::new(vec![0xAAu8; 32]);
+        let cap = buf.capacity();
+        buf.clone_from(&Zeroizing::new(vec![1u8, 2]));
+        assert_eq!(buf.as_slice(), [1u8, 2].as_slice());
+        assert_eq!(buf.capacity(), cap);
+
+        let mut text = Zeroizing::new(String::from("super-secret-value"));
+        text.clone_from(&Zeroizing::new(String::from("ok")));
+        assert_eq!(text.as_str(), "ok");
     }
 }
