@@ -287,9 +287,8 @@ fn event_action_classifies_synthetic_nsevent_clicks() {
 #[test]
 fn fake_host_lifecycle_menu_tooltip_clicks_and_drop() { crate::testing::on_main(); }
 
-// TODO(rune-objc): remove MainThreadMarker parameters once testing::register_main_thread_tests migrates
 /// AppKit requires the main thread; `on_main` runs this body on it.
-fn fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main(_mtm: objc2::MainThreadMarker) {
+fn fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main(_mtm: crate::testing::MainThreadMarker) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let spec = TraySpec::new("dev.rune.test", "Test Tray", TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]).template(true))
@@ -392,7 +391,7 @@ fn fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main(_mtm: objc2::MainThr
 #[test]
 fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored() { crate::testing::on_main(); }
 
-fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main(_mtm: objc2::MainThreadMarker) {
+fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main(_mtm: crate::testing::MainThreadMarker) {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let spec = TraySpec::new("dev.rune.panic", "Panic", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
@@ -421,7 +420,7 @@ fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main(_mtm: ob
 #[test]
 fn fake_host_set_icon_set_title_rect_and_check_menu_items() { crate::testing::on_main(); }
 
-fn fake_host_set_icon_set_title_rect_and_check_menu_items_on_main(_mtm: objc2::MainThreadMarker) {
+fn fake_host_set_icon_set_title_rect_and_check_menu_items_on_main(_mtm: crate::testing::MainThreadMarker) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let spec = TraySpec::new(
@@ -516,7 +515,7 @@ fn fake_host_set_icon_set_title_rect_and_check_menu_items_on_main(_mtm: objc2::M
 #[test]
 fn set_highlighted_survives_icon_title_and_menu_updates() { crate::testing::on_main(); }
 
-fn set_highlighted_survives_icon_title_and_menu_updates_on_main(_mtm: objc2::MainThreadMarker) {
+fn set_highlighted_survives_icon_title_and_menu_updates_on_main(_mtm: crate::testing::MainThreadMarker) {
     let spec = TraySpec::new("dev.rune.pill", "Pill", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
         .menu(vec![TrayItem::action("a", "A")]);
     let (native, fake, target) = new_with_fake(spec, 22.0, |_| {}).unwrap();
@@ -624,7 +623,7 @@ fn drop_tray_then_check<T: ObjcObject + 'static>(
 #[test]
 fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns() { crate::testing::on_main(); }
 
-fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns_on_main(_mtm: objc2::MainThreadMarker) {
+fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns_on_main(_mtm: crate::testing::MainThreadMarker) {
     let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
     let spec = TraySpec::new("dev.rune.drop-activate", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
     let on_event = drop_tray_then_check::<ButtonTarget>(&tray, &watch, &seen, |e| matches!(e, TrayEvent::Activate { .. }));
@@ -645,7 +644,7 @@ fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click
 #[test]
 fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns() { crate::testing::on_main(); }
 
-fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns_on_main(_mtm: objc2::MainThreadMarker) {
+fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns_on_main(_mtm: crate::testing::MainThreadMarker) {
     let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
     let spec = TraySpec::new("dev.rune.drop-menu", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
         .menu(vec![TrayItem::action("a", "A")]);
@@ -680,7 +679,7 @@ fn menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight() {
 }
 
 fn menu_on_primary_click_attaches_refills_detaches_and_reapplies_highlight_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -777,7 +776,7 @@ fn set_accessibility_label_updates_host_with_spec_id_and_subsequent_icons() {
 }
 
 fn set_accessibility_label_updates_host_with_spec_id_and_subsequent_icons_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     let spec = TraySpec::new("dev.rune.a11y", "Initial", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
     let (native, fake, _) = new_with_fake(spec, 22.0, |_| {}).unwrap();
@@ -817,7 +816,7 @@ fn tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns()
 }
 
 fn tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
     let spec = TraySpec::new("dev.rune.drop-attached", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
@@ -849,7 +848,7 @@ fn tray_dropped_in_attached_menu_callback_keeps_menu_target_until_pick_returns_o
 #[test]
 fn menu_opened_refreshes_popup_and_attached_menus_before_display() { crate::testing::on_main(); }
 
-fn menu_opened_refreshes_popup_and_attached_menus_before_display_on_main(_mtm: objc2::MainThreadMarker) {
+fn menu_opened_refreshes_popup_and_attached_menus_before_display_on_main(_mtm: crate::testing::MainThreadMarker) {
     let tray_slot: Slot<Native> = Default::default();
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let phase = Arc::new(AtomicUsize::new(0));
@@ -926,7 +925,7 @@ fn menu_opened_refreshes_popup_and_attached_menus_before_display_on_main(_mtm: o
 #[test]
 fn tray_dropped_in_menu_opened_keeps_button_target_and_skips_popup() { crate::testing::on_main(); }
 
-fn tray_dropped_in_menu_opened_keeps_button_target_and_skips_popup_on_main(_mtm: objc2::MainThreadMarker) {
+fn tray_dropped_in_menu_opened_keeps_button_target_and_skips_popup_on_main(_mtm: crate::testing::MainThreadMarker) {
     let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
     let spec = TraySpec::new("dev.rune.drop-open", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
         .menu(vec![TrayItem::action("a", "A")]);

@@ -7,13 +7,11 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-// TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!`
-// migrates off `objc2`.
-use objc2::MainThreadMarker;
 use rune_objc::Retained;
 use rune_objc::quartz_core::CAMetalLayer;
 
 use super::{LayerHost, LayerHostOptions};
+use crate::testing::MainThreadMarker;
 use crate::tooling::AppSpec;
 use crate::{App, WideColorBlend, WideColorDepth, col};
 

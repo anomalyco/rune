@@ -6,14 +6,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-// TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!`
-// migrates off `objc2`.
-use objc2::MainThreadMarker;
 use rune_objc::Retained;
 use rune_objc::quartz_core::CAMetalLayer;
 
 use super::LayerHost;
 use crate::render::KeptDraw;
+use crate::testing::MainThreadMarker;
 use crate::tooling::AppSpec;
 use crate::{Color, Cx, El, col};
 

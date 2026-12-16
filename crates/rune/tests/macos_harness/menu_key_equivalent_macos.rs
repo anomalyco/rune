@@ -104,9 +104,7 @@ pub fn main() {
             let item = NSMenuItem::with_title_action_key_equivalent(&NSString::from_str(accelerator),
                 Some(sel!(hit:)), &NSString::from_str(""));
             item.set_target(Some(&target));
-            // TODO(rune-objc): pass `&item` directly once `crates/rune/src/native_menu/key_equivalent.rs` migrates to `rune_objc`.
-            let objc2_item = &*item.as_ptr().cast::<objc2_app_kit::NSMenuItem>();
-            set_key_equivalent(objc2_item, Some(&accelerator.parse::<Shortcut>().unwrap()));
+            set_key_equivalent(&item, Some(&accelerator.parse::<Shortcut>().unwrap()));
             view.add_item(&item);
             items.push(item);
         }

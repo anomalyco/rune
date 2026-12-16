@@ -383,9 +383,8 @@ mod macos_tests {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
     fn macos_drop_registration_delivers_local_files_rejects_remote_and_unregisters_on_drop_on_main(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let frame = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
@@ -533,7 +532,7 @@ mod macos_tests {
     }
 
     fn macos_kvo_observed_view_uses_transparent_overlay_subview_and_cleans_up_on_main(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let frame = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
@@ -611,7 +610,7 @@ mod macos_tests {
     }
 
     fn macos_tray_spec_wires_file_drops_opt_in_and_preserves_click_and_menu_on_main(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         struct SpyHost {
             log: Rc<RefCell<Vec<bool>>>,
