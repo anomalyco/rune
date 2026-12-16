@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::error::Error;
-use crate::proxy::{ProxyConfig, parse_proxy_url, resolve_proxy_with};
+use crate::proxy::{ProxyConfig, matches_no_proxy, parse_proxy_url, resolve_proxy_with};
 use crate::url::{Scheme, Url};
 
 fn lookup_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -209,4 +209,90 @@ fn parse_http_and_https_proxy_urls() {
         let err = parse_proxy_url(bad).expect_err(bad);
         assert!(matches!(err, Error::ProxyFailed(_)), "{bad}: {err:?}");
     }
+}
+
+#[test]
+fn proxy_auth_percent_decoding_and_no_proxy_edge_cases() {
+    // Split on the first raw ':' before decoding and encode as RFC 7617 `user-id ":" password`.
+    let encoded = parse_proxy_url("http://corp%5Calice:p%40ss%3A1%232%20!@proxy.example:8080")
+        .expect("percent-encoded credentials");
+    assert_eq!(
+        encoded.auth_header.as_deref(),
+        Some("Basic Y29ycFxhbGljZTpwQHNzOjEjMiAh")
+    );
+
+    let raw_pass_colon = parse_proxy_url("http://corp%5calice:p%40ss:1%232%20!@proxy.example:8080")
+        .expect("raw colon in password");
+    assert_eq!(
+        raw_pass_colon.auth_header.as_deref(),
+        Some("Basic Y29ycFxhbGljZTpwQHNzOjEjMiAh")
+    );
+
+    let simple_encoded = parse_proxy_url("http://corp%5Calice:p%40ss@proxy.example:8080")
+        .expect("encoded backslash and at-sign");
+    assert_eq!(
+        simple_encoded.auth_header.as_deref(),
+        Some("Basic Y29ycFxhbGljZTpwQHNz")
+    );
+
+    // Username without ':' still emits the RFC 7617 trailing ':'.
+    let user_only = parse_proxy_url("http://tok_123@proxy.example:8080").expect("user only");
+    assert_eq!(
+        user_only.auth_header.as_deref(),
+        Some("Basic dG9rXzEyMzo=")
+    );
+
+    // Empty username with password preserves the leading ':'.
+    let pass_only = parse_proxy_url("http://:s3cr3t@proxy.example:8080").expect("pass only");
+    assert_eq!(
+        pass_only.auth_header.as_deref(),
+        Some("Basic OnMzY3IzdA==")
+    );
+
+    // Reject percent-encoded ':' in username, malformed '%' escapes, and control bytes.
+    for bad in [
+        "http://a%3Ab:pass@proxy.example:8080",
+        "http://a%3ab:pass@proxy.example:8080",
+        "http://a%3Ab@proxy.example:8080",
+        "http://user%:pass@proxy.example:8080",
+        "http://user%2:pass@proxy.example:8080",
+        "http://user%ZZ:pass@proxy.example:8080",
+        "http://user:pass%@proxy.example:8080",
+        "http://user:pass%2@proxy.example:8080",
+        "http://user:pass%2G@proxy.example:8080",
+        "http://user%00:pass@proxy.example:8080",
+        "http://user%0A:pass@proxy.example:8080",
+        "http://user:pass%0D@proxy.example:8080",
+        "http://user:pass%09@proxy.example:8080",
+        "http://user:pass%1F@proxy.example:8080",
+        "http://user:pass%7F@proxy.example:8080",
+    ] {
+        let err = parse_proxy_url(bad).expect_err(bad);
+        assert!(matches!(err, Error::ProxyFailed(_)), "{bad}: {err:?}");
+    }
+
+    // Trailing FQDN dots match; empty and dot-only rules or hosts never match.
+    assert!(matches_no_proxy("example.com.", "example.com", 443));
+    assert!(matches_no_proxy("example.com", "example.com.", 443));
+    assert!(matches_no_proxy(".example.com.", "SUB.EXAMPLE.COM.", 443));
+    assert!(matches_no_proxy("example.com.:8080", "sub.example.com.", 8080));
+    assert!(!matches_no_proxy("example.com.:8080", "sub.example.com.", 443));
+    assert!(!matches_no_proxy(".", "example.com", 443));
+    assert!(!matches_no_proxy("..", "example.com", 443));
+    assert!(!matches_no_proxy("..", ".", 443));
+    assert!(!matches_no_proxy("example.com", ".", 443));
+    assert!(!matches_no_proxy("example.com", "", 443));
+
+    // Leading-dot rules must not match IP literals.
+    assert!(!matches_no_proxy(".127.0.0.1", "127.0.0.1", 80));
+    assert!(!matches_no_proxy(".::1", "::1", 443));
+    assert!(matches_no_proxy("127.0.0.1", "127.0.0.1", 80));
+
+    // Bracketed IPv6 CIDRs.
+    assert!(matches_no_proxy("[fc00::]/7", "fd12:3456::1", 443));
+    assert!(matches_no_proxy("[fc00::]/7", "[fd12:3456::1]", 443));
+    assert!(!matches_no_proxy("[fc00::]/7", "fe00::1", 443));
+    assert!(!matches_no_proxy("[fc00::]/129", "fd12::1", 443));
+    assert!(!matches_no_proxy("[10.0.0.0]/8", "10.0.0.1", 80));
+    assert!(!matches_no_proxy("[fc00::]/7", "example.com", 443));
 }

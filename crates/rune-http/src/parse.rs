@@ -51,6 +51,14 @@ pub struct ParsedHead {
 /// - Rejects duplicate or comma-separated `Content-Length` values that disagree, as well as
 ///   non-digit, signed, empty, or overflowing values.
 pub fn parse_response_head(raw: &[u8], max_headers: usize) -> Result<ParsedHead> {
+    parse_response_head_inner(raw, max_headers, false)
+}
+
+fn parse_response_head_inner(
+    raw: &[u8],
+    max_headers: usize,
+    is_connect: bool,
+) -> Result<ParsedHead> {
     let head = raw.strip_suffix(b"\r\n\r\n").ok_or_else(|| {
         Error::InvalidResponse("response head missing CRLFCRLF terminator".to_owned())
     })?;
@@ -61,6 +69,8 @@ pub fn parse_response_head(raw: &[u8], max_headers: usize) -> Result<ParsedHead>
     };
 
     let (version, status, reason) = parse_status_line(status_line)?;
+    // RFC 9110 section 9.3.6: ignore Transfer-Encoding and Content-Length on 2xx CONNECT responses.
+    let connect_2xx = is_connect && (200..=299).contains(&status);
 
     let mut entries = Vec::new();
     let mut saw_transfer_encoding = false;
@@ -112,29 +122,33 @@ pub fn parse_response_head(raw: &[u8], max_headers: usize) -> Result<ParsedHead>
         let name = std::str::from_utf8(name_bytes)
             .map_err(|_| Error::InvalidResponse("response header name is not UTF-8".to_owned()))?;
 
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            if version == HttpVersion::Http10 {
-                return Err(Error::InvalidResponse(
-                    "Transfer-Encoding is not permitted in HTTP/1.0 responses".to_owned(),
-                ));
+        if !connect_2xx {
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                if version == HttpVersion::Http10 {
+                    return Err(Error::InvalidResponse(
+                        "Transfer-Encoding is not permitted in HTTP/1.0 responses".to_owned(),
+                    ));
+                }
+                saw_transfer_encoding = true;
+                parse_transfer_encoding(trimmed, &mut transfer_codings)?;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                parse_content_length(trimmed, &mut content_length)?;
             }
-            saw_transfer_encoding = true;
-            parse_transfer_encoding(trimmed, &mut transfer_codings)?;
-        } else if name.eq_ignore_ascii_case("content-length") {
-            parse_content_length(trimmed, &mut content_length)?;
         }
 
-        let value = std::str::from_utf8(trimmed)
-            .map_err(|_| Error::InvalidResponse("response header value is not UTF-8".to_owned()))?;
-        entries.push((name.to_owned(), value.to_owned()));
+        entries.push((name.to_owned(), decode_field_text(trimmed)));
     }
 
+    // RFC 9112 section 6.3 and RFC 9110 section 9.3.6: 1xx, 204, 304, and 2xx CONNECT responses
+    // never carry a message body.
+    let is_bodyless = connect_2xx || matches!(status, 100..=199 | 204 | 304);
     let framing = match (saw_transfer_encoding, content_length) {
         (true, Some(_)) => {
             return Err(Error::InvalidResponse(
                 "response contains both Transfer-Encoding and Content-Length".to_owned(),
             ));
         }
+        (true, None) if is_bodyless => BodyFraming::None,
         (true, None) => {
             if transfer_codings.len() == 1 && transfer_codings[0] == "chunked" {
                 BodyFraming::Chunked
@@ -145,15 +159,9 @@ pub fn parse_response_head(raw: &[u8], max_headers: usize) -> Result<ParsedHead>
                 )));
             }
         }
+        (false, _) if is_bodyless => BodyFraming::None,
         (false, Some(len)) => BodyFraming::ContentLength(len),
         (false, None) => BodyFraming::UntilEof,
-    };
-
-    // RFC 9112 section 6.3: 1xx, 204, and 304 responses never carry a message body.
-    let framing = if matches!(status, 100..=199 | 204 | 304) {
-        BodyFraming::None
-    } else {
-        framing
     };
 
     Ok(ParsedHead {
@@ -174,10 +182,32 @@ pub(crate) fn read_final_response_head(
     max_header_bytes: usize,
     max_headers: usize,
 ) -> Result<ParsedHead> {
+    read_response_head_inner(reader, seed, max_header_bytes, max_headers, false)
+}
+
+/// Reads and parses `CONNECT` response heads from `reader`, skipping up to
+/// `MAX_INTERIM_RESPONSES` `1xx` interim responses (other than `101 Switching Protocols`) and
+/// ignoring `Transfer-Encoding` / `Content-Length` on `2xx` responses per RFC 9110 section 9.3.6.
+pub(crate) fn read_connect_response_head(
+    reader: &mut dyn Read,
+    seed: &mut Vec<u8>,
+    max_header_bytes: usize,
+    max_headers: usize,
+) -> Result<ParsedHead> {
+    read_response_head_inner(reader, seed, max_header_bytes, max_headers, true)
+}
+
+fn read_response_head_inner(
+    reader: &mut dyn Read,
+    seed: &mut Vec<u8>,
+    max_header_bytes: usize,
+    max_headers: usize,
+    is_connect: bool,
+) -> Result<ParsedHead> {
     let mut interim_count = 0usize;
     loop {
         let raw = read_head(reader, seed, max_header_bytes)?;
-        let parsed = parse_response_head(&raw, max_headers)?;
+        let parsed = parse_response_head_inner(&raw, max_headers, is_connect)?;
         if (100..=199).contains(&parsed.status) && parsed.status != 101 {
             interim_count += 1;
             if interim_count > MAX_INTERIM_RESPONSES {
@@ -240,11 +270,18 @@ fn parse_status_line(line: &[u8]) -> Result<(HttpVersion, u16, String)> {
             "HTTP reason phrase contains disallowed control byte".to_owned(),
         ));
     }
-    let reason = std::str::from_utf8(reason_bytes)
-        .map_err(|_| Error::InvalidResponse("HTTP reason phrase is not UTF-8".to_owned()))?
-        .to_owned();
+    let reason = decode_field_text(reason_bytes);
 
     Ok((version, status, reason))
+}
+
+/// Decodes incoming RFC 9110 field text as UTF-8 when valid, otherwise widening each byte
+/// (including `obs-text` `0x80..=0xFF`) to its ISO-8859-1 Unicode scalar value.
+fn decode_field_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => bytes.iter().copied().map(char::from).collect(),
+    }
 }
 
 fn parse_transfer_encoding(value: &[u8], out: &mut Vec<String>) -> Result<()> {
