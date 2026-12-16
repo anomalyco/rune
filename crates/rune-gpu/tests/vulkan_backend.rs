@@ -20,7 +20,7 @@ use rune_gpu::vk;
 use rune_gpu::vulkan::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
 use rune_gpu::vulkan::device::supports_dedicated_allocation;
 use rune_gpu::vulkan::pipeline::is_valid_pipeline_cache_blob;
-use rune_gpu::vulkan::swapchain::select_present_mode;
+use rune_gpu::vulkan::swapchain::{select_pre_transform, select_present_mode};
 use rune_gpu::vulkan::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
     DeviceDescriptor, Extent3d, InstanceFlags, LoadOp, MapMode, Operations, Origin3d, PollType,
@@ -228,6 +228,46 @@ fn retained_resources_fifo_serial_retirement_and_present_modes() {
     assert_eq!(select_present_mode(PresentMode::Mailbox, &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]), vk::PresentModeKHR::MAILBOX);
     assert_eq!(select_present_mode(PresentMode::Immediate, &[vk::PresentModeKHR::FIFO]), vk::PresentModeKHR::FIFO);
     with_direct_drivers(vec![PathBuf::from("/nonexistent/icd.so")], || {});
+}
+
+#[test]
+fn select_pre_transform_prefers_identity_and_preserves_vuid_01279() {
+    type T = vk::SurfaceTransformFlagsKHR;
+
+    // Android rotated surface: request IDENTITY so the compositor rotates on present.
+    let android_all = T::IDENTITY | T::ROTATE_90 | T::ROTATE_180 | T::ROTATE_270 | T::INHERIT;
+    for current in [T::IDENTITY, T::ROTATE_90, T::ROTATE_180, T::ROTATE_270] {
+        assert_eq!(select_pre_transform(android_all, current), T::IDENTITY);
+    }
+
+    // Surface without IDENTITY support: keep a valid single-bit current transform.
+    let rotated_only = T::ROTATE_90 | T::ROTATE_270;
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_270), T::ROTATE_270);
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_90), T::ROTATE_90);
+
+    // Malformed multi-bit or empty current without IDENTITY: isolate lowest supported bit.
+    let picked_multi = select_pre_transform(rotated_only, T::ROTATE_90 | T::ROTATE_270);
+    assert_eq!(picked_multi, T::ROTATE_90);
+    assert_eq!(picked_multi.as_raw().count_ones(), 1);
+    assert!(rotated_only.contains(picked_multi));
+
+    let picked_empty_cur = select_pre_transform(T::ROTATE_180 | T::HORIZONTAL_MIRROR, T::empty());
+    assert_eq!(picked_empty_cur, T::ROTATE_180);
+    assert_eq!(picked_empty_cur.as_raw().count_ones(), 1);
+
+    // Unsupported single-bit current without IDENTITY: isolate lowest supported bit.
+    let supported_hi = T::ROTATE_180 | T::INHERIT;
+    let picked_unsup = select_pre_transform(supported_hi, T::ROTATE_90);
+    assert_eq!(picked_unsup, T::ROTATE_180);
+    assert_eq!(picked_unsup.as_raw().count_ones(), 1);
+    assert!(supported_hi.contains(picked_unsup));
+
+    // Degenerate empty or high-bit-only supported mask: never panic, always single bit.
+    let picked_empty = select_pre_transform(T::empty(), T::ROTATE_90);
+    assert_eq!(picked_empty, T::IDENTITY);
+    assert_eq!(picked_empty.as_raw().count_ones(), 1);
+    let high_bit = T::from_raw(0x8000_0000);
+    assert_eq!(select_pre_transform(high_bit, T::ROTATE_90), high_bit);
 }
 
 #[test]

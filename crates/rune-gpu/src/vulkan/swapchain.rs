@@ -406,7 +406,7 @@ impl VulkanSwapchain {
             image_array_layers: 1,
             image_usage,
             image_sharing_mode: vk::SharingMode::EXCLUSIVE,
-            pre_transform: caps.current_transform,
+            pre_transform: select_pre_transform(caps.supported_transforms, caps.current_transform),
             composite_alpha: select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha),
             present_mode: select_present_mode(config.present_mode, &modes),
             clipped: vk::TRUE,
@@ -653,6 +653,31 @@ pub fn select_present_mode(requested: PresentMode, supported: &[vk::PresentModeK
             else { vk::PresentModeKHR::FIFO }
         }
         _ => vk::PresentModeKHR::FIFO,
+    }
+}
+
+/// Selects a single-bit swapchain `preTransform` (`VUID-VkSwapchainCreateInfoKHR-preTransform-01279`).
+///
+/// Prefers `IDENTITY` whenever `supported` includes it because Rune does not pre-rotate rendered
+/// frames, letting the compositor (such as Android SurfaceFlinger after rotation) rotate on
+/// present. Otherwise keeps `current` if it is a single supported bit, or falls back to the lowest
+/// set bit of `supported` (or `IDENTITY` if `supported` is empty).
+#[must_use]
+pub fn select_pre_transform(
+    supported: vk::SurfaceTransformFlagsKHR,
+    current: vk::SurfaceTransformFlagsKHR,
+) -> vk::SurfaceTransformFlagsKHR {
+    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+        vk::SurfaceTransformFlagsKHR::IDENTITY
+    } else if current.as_raw().count_ones() == 1 && supported.contains(current) {
+        current
+    } else {
+        let raw = supported.as_raw();
+        if raw == 0 {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            vk::SurfaceTransformFlagsKHR::from_raw(raw & raw.wrapping_neg())
+        }
     }
 }
 
