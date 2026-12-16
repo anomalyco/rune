@@ -9,7 +9,7 @@
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune_a11y::Role;
+use crate::a11y::Role;
 use rune_core::fx::FxHasher;
 
 use super::pose::MirrorPose;

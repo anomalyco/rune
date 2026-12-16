@@ -33,6 +33,7 @@ pub(crate) use edit::{ime_install, ime_take_layout_changed, prewarm_win32_ime};
 pub(crate) use edit::spell_refresh_user_replacements;
 #[cfg(test)]
 pub(crate) use edit::edit;
+#[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
 pub(crate) use edit::{
     a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
     a11y_field_display_misspelled_in_bands, a11y_field_display_selection, a11y_field_select_bytes,
@@ -54,6 +55,7 @@ pub(in crate::runtime) use edit::{
 };
 #[cfg(test)]
 pub(crate) use grid::grid;
+#[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
 pub(crate) use grid::{a11y_grid_rows, a11y_grid_sub_print, a11y_hash_grid_node, register_grid};
 pub(in crate::runtime) use grid::paint_grid;
 pub(crate) use icon::register_icon;

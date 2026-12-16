@@ -49,6 +49,10 @@ mod testing;
 mod web_image;
 mod window;
 
+#[cfg(any(feature = "a11y-tree", test))]
+pub mod a11y;
+#[cfg(not(any(feature = "a11y-tree", test)))]
+#[path = "a11y_stub.rs"]
 pub mod a11y;
 pub mod app_drag;
 pub mod clipboard;
@@ -455,6 +459,7 @@ pub use render::{
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache, shutdown_gpu, warm_gpu,
     warm_gpu_cache, warm_gpu_with,
 };
+#[cfg(any(feature = "a11y-tree", test))]
 pub use rune_a11y;
 pub use rune_core::{
     Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder,

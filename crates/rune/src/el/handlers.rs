@@ -353,7 +353,7 @@ pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, boo
 }
 
 pub(crate) type A11yActionFn =
-    Rc<dyn Fn(crate::states::States<'_>, &str, rune_a11y::Action, &mut Tx) -> bool>;
+    Rc<dyn Fn(crate::states::States<'_>, &str, crate::a11y::Action, &mut Tx) -> bool>;
 pub(crate) type MagicTapFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx) -> bool>;
 pub(crate) type BackGestureFn = Rc<dyn Fn(crate::states::States<'_>, crate::BackGestureEvent, &mut Tx) -> bool>;
 pub(crate) type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;

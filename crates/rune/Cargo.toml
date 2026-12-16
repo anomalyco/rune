@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -289,12 +289,17 @@ metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-c
 gles = []
 metal-ray-query = []
 wgpu-metal-fallback = []
+# Accessibility tree builder, audit rules, semantic actions, and `rune-a11y` data model
+# (`crates/rune/src/a11y/**` and `rune-a11y`). Enabled by `default`, implied by `accessibility`,
+# and enabled in unit-test builds. Disable with `default-features = false` so lean builds omit
+# `rune-a11y` and compile no-op stubs (`a11y_stub.rs`).
+a11y-tree = ["dep:rune-a11y"]
 # Every window and overlay exposes its elements to the OS accessibility API through `rune-a11y`:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
 # assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
 # and `--tree` still report the tree.
-accessibility = ["rune-a11y/macos", "rune-a11y/windows", "rune-a11y/linux", "rune-a11y/android"]
+accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
 # Enable from `[dev-dependencies]` only.
 test-support = []
@@ -308,7 +313,7 @@ text-compare = ["png", "json"]
 
 [dependencies]
 # Rune's owned accessibility tree, text/long-text model, and native macOS bridge.
-rune-a11y = { workspace = true }
+rune-a11y = { workspace = true, optional = true }
 procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 rune-core = { workspace = true }
@@ -393,6 +398,8 @@ rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
 rune-render = { workspace = true, features = ["test-hooks"] }
 serde_json = { workspace = true }
+# Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
+rune-a11y = { workspace = true }
 # Experimental skrifa + rune-svg oracle in `examples/text_quality.rs`.
 rune-svg = { workspace = true }
 skrifa = { workspace = true }

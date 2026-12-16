@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use rune_a11y::Role;
+use crate::a11y::Role;
 use rune_motion::NodeId;
 
 use super::super::super::text::Inline;

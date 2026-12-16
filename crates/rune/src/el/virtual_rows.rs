@@ -166,9 +166,9 @@ fn eager_row_kind(el: &El) -> EagerRowKind {
     let crate::a11y::roles::AkRole::Fixed(role) = spec.ak else {
         return EagerRowKind::None;
     };
-    if role == rune_a11y::Role::Row {
+    if role == crate::a11y::Role::Row {
         EagerRowKind::Row
-    } else if crate::a11y::roles::ordered_set_item_in(role, rune_a11y::Role::Window) {
+    } else if crate::a11y::roles::ordered_set_item_in(role, crate::a11y::Role::Window) {
         EagerRowKind::Item
     } else {
         EagerRowKind::None

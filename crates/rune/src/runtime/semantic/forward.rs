@@ -1,7 +1,7 @@
 //! Thin `RuntimeCore` accessibility forwarders delegating to `crate::a11y` through
 //! [`SemanticView`] and [`SemanticHost`].
 
-use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TreeUpdate};
+use crate::a11y::{Action as Ak, ActionData, ActionRequest, Role, TreeUpdate};
 
 use super::{SemanticHost, SemanticView};
 use crate::a11y::actions::A11yAct;

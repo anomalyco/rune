@@ -1,4 +1,4 @@
-use rune_a11y::Role;
+use crate::a11y::Role;
 
 use crate::LiveRegion;
 
