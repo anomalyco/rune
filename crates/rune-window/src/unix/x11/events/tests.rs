@@ -1,4 +1,4 @@
-use rune_core::linux_x11::xinput::Fp3232;
+use rune_core::linux_x11::{CURRENT_TIME, xinput::Fp3232};
 
 use crate::dpi::{LogicalSize, PhysicalSize, Size};
 use crate::unix::x11::hints::{adjust_size_for_dpi, cast_size_to_hint, dpi_normal_hints};
@@ -8,7 +8,7 @@ use crate::unix::x11::monitor::{
 };
 
 use super::input::{decode_xi_raw_valuators, decode_xi_scroll_valuators, xi_valuator_index};
-use super::matches_pending_dnd_request;
+use super::{PendingDndRequest, matches_pending_dnd_request};
 
 fn fp(integral: i32) -> Fp3232 {
     Fp3232 { integral, frac: 0 }
@@ -169,10 +169,20 @@ fn hints_and_x11_scale_guards_reject_non_normal_huge_and_negative_inputs() {
 }
 
 #[test]
-fn pending_dnd_request_ignores_stale_window_and_source_replies() {
-    assert!(matches_pending_dnd_request(Some((2, 10)), Some(10), 2));
-    assert!(!matches_pending_dnd_request(Some((2, 10)), Some(10), 1));
-    assert!(!matches_pending_dnd_request(Some((2, 10)), Some(20), 2));
-    assert!(!matches_pending_dnd_request(Some((2, 10)), None, 2));
-    assert!(!matches_pending_dnd_request(None, Some(10), 2));
+fn pending_dnd_request_ignores_stale_window_source_target_and_time_replies() {
+    let req = PendingDndRequest { requestor: 2, source: 10, target: 42, time: 200 };
+    assert!(matches_pending_dnd_request(Some(req), Some(10), 2, 42, 200));
+    assert!(!matches_pending_dnd_request(Some(req), Some(10), 1, 42, 200));
+    assert!(!matches_pending_dnd_request(Some(req), Some(20), 2, 42, 200));
+    assert!(!matches_pending_dnd_request(Some(req), None, 2, 42, 200));
+    assert!(!matches_pending_dnd_request(Some(req), Some(10), 2, 99, 200));
+    assert!(!matches_pending_dnd_request(Some(req), Some(10), 2, 42, 100));
+    assert!(!matches_pending_dnd_request(Some(req), Some(10), 2, 42, CURRENT_TIME));
+    assert!(!matches_pending_dnd_request(None, Some(10), 2, 42, 200));
+
+    let current = PendingDndRequest { time: CURRENT_TIME, ..req };
+    assert!(matches_pending_dnd_request(Some(current), Some(10), 2, 42, CURRENT_TIME));
+    assert!(matches_pending_dnd_request(Some(current), Some(10), 2, 42, 250));
+    assert!(!matches_pending_dnd_request(Some(current), Some(10), 2, 99, CURRENT_TIME));
+    assert!(!matches_pending_dnd_request(Some(current), Some(10), 1, 42, CURRENT_TIME));
 }

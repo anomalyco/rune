@@ -30,12 +30,21 @@ use super::make_window_id;
 use super::window::{X11WindowInner, X11WindowState};
 use super::xim::{ImeEvent, ImeRequest, XimDrainedEvent, XimManager};
 
+/// In-flight `XdndSelection` conversion request awaiting a matching `SelectionNotify`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingDndRequest {
+    pub(crate) requestor: xproto::Window,
+    pub(crate) source: xproto::Window,
+    pub(crate) target: xproto::Atom,
+    pub(crate) time: xproto::Timestamp,
+}
+
 /// Stateful X11 event translator owning XKB, XDND, XI2 valuators, and XIM generation gating.
 pub(crate) struct X11EventProcessor {
     pub(crate) xconn: Arc<XConnection>,
     pub(crate) xkb: xkb::KeyboardContext,
     pub(crate) dnd: Dnd,
-    pub(crate) pending_dnd_request: Option<(xproto::Window, xproto::Window)>,
+    pub(crate) pending_dnd_request: Option<PendingDndRequest>,
     pub(crate) valuators: DeviceValuators,
     pub(crate) xim: Option<XimManager>,
     pub(crate) ime_rx: Receiver<ImeRequest>,
@@ -271,7 +280,7 @@ impl X11EventProcessor {
                 self.ime_generations.remove(&ev.window);
                 if self
                     .pending_dnd_request
-                    .is_some_and(|(req, src)| req == ev.window || src == ev.window)
+                    .is_some_and(|req| req.requestor == ev.window || req.source == ev.window)
                 {
                     self.pending_dnd_request = None;
                 }
@@ -481,7 +490,12 @@ impl X11EventProcessor {
                 .is_some_and(|list| list.contains(&atoms.TextUriList));
             if wants_uri {
                 if self.dnd.result.is_none() {
-                    self.pending_dnd_request = Some((ev.window, source));
+                    self.pending_dnd_request = Some(PendingDndRequest {
+                        requestor: ev.window,
+                        source,
+                        target: atoms.TextUriList,
+                        time,
+                    });
                     self.dnd.convert_selection(ev.window, time);
                 }
                 let status = Dnd::status_state(self.dnd.result.as_ref());
@@ -534,6 +548,8 @@ impl X11EventProcessor {
                 self.pending_dnd_request,
                 self.dnd.source_window,
                 ev.requestor,
+                ev.target,
+                ev.time,
             )
             || (ev.property != x11::NONE && ev.property != atoms.XdndSelection)
         {
@@ -696,14 +712,26 @@ pub(crate) fn apply_map_notify_state(
     Some(X11WindowInner::apply_mapped_or_visible_state(state))
 }
 
-/// Returns `true` when `requestor` matches the pending `XdndSelection` request for the active
-/// drag source window.
+/// Returns `true` when a `SelectionNotify` reply matches the pending `XdndSelection` conversion
+/// request for the active drag source window.
+///
+/// Per ICCCM §2.2, owners echo the requested `target` and `time` from `SelectionRequest`, so
+/// non-zero timestamps must match strictly; when the request used `CURRENT_TIME` (e.g. XDND v0),
+/// any reply timestamp is accepted in case a source substitutes its own timestamp instead of `0`.
 fn matches_pending_dnd_request(
-    pending: Option<(xproto::Window, xproto::Window)>,
+    pending: Option<PendingDndRequest>,
     source_window: Option<xproto::Window>,
     requestor: xproto::Window,
+    target: xproto::Atom,
+    time: xproto::Timestamp,
 ) -> bool {
-    source_window.is_some_and(|source| pending == Some((requestor, source)))
+    let Some(req) = pending else {
+        return false;
+    };
+    source_window == Some(req.source)
+        && requestor == req.requestor
+        && target == req.target
+        && (req.time == x11::CURRENT_TIME || time == req.time)
 }
 
 #[cfg(test)]
