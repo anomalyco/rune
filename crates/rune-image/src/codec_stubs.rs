@@ -3,7 +3,7 @@
 //! builds skip lexing, parsing, and lowering disabled codec implementations while preserving exact
 //! public API and runtime contracts.
 
-#[cfg(not(feature = "icc"))]
+#[cfg(all(feature = "runtime", not(feature = "icc")))]
 pub(crate) mod icc {
     use crate::ColorGamut;
 
@@ -134,7 +134,7 @@ pub(crate) mod icc {
     pub(crate) fn convert_rgba_to_srgb(_icc: Option<&[u8]>, _rgba: &mut [u8]) {}
 }
 
-#[cfg(not(any(test, all(target_os = "macos", feature = "pdf-preview"))))]
+#[cfg(not(all(feature = "runtime", any(test, all(target_os = "macos", feature = "pdf-preview")))))]
 pub(crate) mod pdf {
     use std::fmt;
     use std::sync::Arc;

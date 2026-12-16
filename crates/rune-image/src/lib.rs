@@ -4,92 +4,140 @@
 //! shared decoder workers, never in a view or a render frame. Apps normally reach this crate
 //! through `rune` (`rune::image`, `rune::Pixels`).
 
+#[cfg(feature = "runtime")]
 use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "runtime")]
 pub(crate) mod animated;
+#[cfg(feature = "runtime")]
 mod app_icon;
+#[cfg(feature = "runtime")]
 mod atlas;
+#[cfg(feature = "runtime")]
 mod avif;
+#[cfg(feature = "runtime")]
 mod blocks;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "bmp", feature = "ico")))]
 mod bmp;
+#[cfg(feature = "runtime")]
 mod cache;
 #[cfg(any(
+    not(feature = "runtime"),
     not(feature = "icc"),
     not(any(test, all(target_os = "macos", feature = "pdf-preview")))
 ))]
 mod codec_stubs;
 #[doc(hidden)]
 pub mod color_info;
+#[cfg(feature = "runtime")]
 mod contain;
+#[cfg(feature = "runtime")]
 mod cover;
+#[cfg(feature = "runtime")]
 mod decode;
+#[cfg(feature = "runtime")]
 mod decoded;
 #[cfg(all(test, feature = "png", feature = "gif"))]
 mod decode_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 mod downsample_tests;
+#[cfg(feature = "runtime")]
 mod exr;
+#[cfg(feature = "runtime")]
 mod freedesktop;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
 mod freedesktop_tests;
+#[cfg(feature = "runtime")]
 mod from_url;
+#[cfg(feature = "runtime")]
 mod gpu_only;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
 mod gpu_only_tests;
+#[cfg(feature = "runtime")]
 mod gpu_upload;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod gpu_upload_tests;
-#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+#[cfg(all(feature = "runtime", any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
 mod gzip;
+#[cfg(feature = "runtime")]
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg")), allow(dead_code))]
 mod header;
+#[cfg(feature = "runtime")]
 mod heif;
-#[cfg(feature = "icc")]
+#[cfg(all(feature = "runtime", feature = "icc"))]
 mod icc;
-#[cfg(not(feature = "icc"))]
+#[cfg(all(feature = "runtime", not(feature = "icc")))]
 #[allow(unused_imports)]
 pub(crate) use codec_stubs::icc;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 #[path = "fixtures_tests.rs"]
 pub(crate) mod test_fixtures;
 #[cfg(all(test, feature = "icc", feature = "png"))]
 mod icc_tests;
-#[cfg(all(test, feature = "icc"))]
+#[cfg(all(test, feature = "runtime", feature = "icc"))]
 mod icc_engine_tests;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico"))]
 mod ico;
 #[cfg(test)]
 mod codec_feature_tests;
+#[cfg(feature = "runtime")]
 mod image;
 mod jpeg_encode;
+#[cfg(feature = "runtime")]
 mod jxl;
+#[cfg(feature = "runtime")]
 pub(crate) mod ktx2;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code))]
 mod limits;
+#[cfg(feature = "runtime")]
 mod lottie;
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif"))]
 mod mip_tests;
+#[cfg(feature = "runtime")]
 mod mips;
-#[cfg(any(test, all(target_os = "macos", feature = "pdf-preview")))]
+#[cfg(all(feature = "runtime", any(test, all(target_os = "macos", feature = "pdf-preview"))))]
 mod pdf;
-#[cfg(not(any(test, all(target_os = "macos", feature = "pdf-preview"))))]
+#[cfg(not(all(feature = "runtime", any(test, all(target_os = "macos", feature = "pdf-preview")))))]
 pub(crate) use codec_stubs::pdf;
+#[cfg(feature = "runtime")]
 #[doc(hidden)]
 pub mod pixels;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code))]
 #[doc(hidden)]
 pub mod place;
 mod png_encode;
+#[cfg(feature = "runtime")]
 mod probe;
+#[cfg(feature = "runtime")]
 mod readback;
+#[cfg(feature = "runtime")]
 mod residency;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod residency_ready_tests;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod residency_tests;
+#[cfg(not(feature = "runtime"))]
+mod runtime_stub;
+#[cfg(not(feature = "runtime"))]
+use runtime_stub::{
+    animated, app_icon, blocks, cache, contain, cover, decode, freedesktop, gpu_upload, heif,
+    image, lottie, mips, probe, readback, residency, shelf,
+};
+#[cfg(all(not(feature = "runtime"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+use runtime_stub::from_url;
+#[cfg(all(not(feature = "runtime"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[path = "from_url/path.rs"]
+mod url_path;
+#[cfg(not(feature = "runtime"))]
+#[doc(hidden)]
+pub use runtime_stub::pixels;
+#[cfg(feature = "runtime")]
 mod scaled;
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "bmp"))]
 mod scaled_tests;
+#[cfg(feature = "runtime")]
 mod shelf;
+#[cfg(feature = "runtime")]
 mod slots;
 #[cfg(feature = "svg")]
 mod svg;
@@ -99,9 +147,12 @@ mod svg {
 
     use crate::{ImageError, ImageLimits};
 
-    #[cfg(any(
-        test,
-        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
+    #[cfg(all(
+        feature = "runtime",
+        any(
+            test,
+            all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
+        )
     ))]
     pub(crate) mod header;
     pub(crate) mod sanitize;
@@ -201,8 +252,10 @@ mod svg {
         Err(svg_disabled_error())
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn clear_compiled_svg_cache() {}
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn svg_mip_chain_alive(
         _: &[u8],
         _: u32,
@@ -262,10 +315,10 @@ pub use gpu_upload::{
     PublishedTail, STANDALONE_IMAGE_THRESHOLD, StandalonePageMeta, flush_pending_pre_device_tails,
     register_gpu_uploader, register_gpu_uploader_no_flush, unregister_gpu_uploader,
 };
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(all(feature = "runtime", any(test, feature = "test-hooks")))]
 #[doc(hidden)]
 pub use gpu_upload::set_allowed_gpu_uploaders_for_test;
-#[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(feature = "runtime", any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[doc(hidden)]
 pub use gpu_upload::test_scope::{
     ScopeGuard as GpuBudgetTestScopeGuard, enter as enter_gpu_budget_test_scope,
@@ -281,10 +334,10 @@ pub use mips::downsample_rgba;
 pub use mips::mip_chain_bytes;
 #[doc(hidden)]
 pub use mips::scaled_dimensions;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(all(feature = "runtime", any(test, feature = "test-hooks")))]
 #[doc(hidden)]
 pub use ktx2::{ktx2_body_decodes, take_fs_ops_on_current_thread};
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(all(feature = "runtime", any(test, feature = "test-hooks")))]
 #[doc(hidden)]
 pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
@@ -304,7 +357,7 @@ pub use residency::{
     register_device_tail_page, rgba_head_bytes, unpin_atlas_after_submit,
     unregister_device_tail_page,
 };
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(all(feature = "runtime", any(test, feature = "test-hooks")))]
 #[doc(hidden)]
 pub use residency::{
     head_state_for_test, purge_all_volatile_for_test, reset_residency_for_test,
@@ -336,18 +389,21 @@ pub use svg::svg_rgba_cover;
 pub use webp::encode_webp_lossless;
 
 // Sibling modules and the crate's tests still reach these through the crate root.
+#[cfg(feature = "runtime")]
 pub(crate) use decode::icon_pixels;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) use decode::read_regular_file;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 #[allow(unused_imports)]
 pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted};
+#[cfg(feature = "runtime")]
 pub(crate) use gpu_only::{GpuOnlyImage, ReloadSpec};
+#[cfg(feature = "runtime")]
 pub(crate) use image::Input;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 #[allow(unused_imports)]
 use mips::byte;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 #[allow(unused_imports)]
 use mips::mip_chain;
 #[cfg(all(
@@ -360,6 +416,7 @@ use mips::mip_chain_eager;
 
 /// Rust-heap breakdown gauge tracking `ImageAtlas` CPU slot/page tables, `ImageCache` index
 /// storage, and `Decoded` pixel/mip heap bytes (strictly disjoint from `rune.image.lottie`).
+#[cfg(feature = "runtime")]
 pub(crate) static IMAGE_CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.image.caches");
 
 /// Largest image side Rune decodes or accepts on native and web: 8192 pixels, so 8-bit RGBA
@@ -397,26 +454,31 @@ impl std::fmt::Display for ImageError {
 }
 impl std::error::Error for ImageError {}
 
+#[cfg(feature = "runtime")]
 pub(crate) use decoded::{Decoded, Mip, MipChain};
+#[cfg(feature = "runtime")]
 pub(crate) struct DecodeFailure {
     pub error: ImageError,
     pub not_found: bool,
 }
+#[cfg(feature = "runtime")]
 impl DecodeFailure {
     pub(crate) fn not_found(msg: impl Into<String>) -> Self {
         Self { error: ImageError(msg.into()), not_found: true }
     }
 }
+#[cfg(feature = "runtime")]
 impl From<ImageError> for DecodeFailure {
     fn from(error: ImageError) -> Self { Self { error, not_found: false } }
 }
 
+#[cfg(feature = "runtime")]
 pub(crate) enum DecodedSlot {
     Retained(Arc<Decoded>),
     GpuOnly(Arc<GpuOnlyImage>),
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) enum Followers {
     /// Canonical has not finished CPU decode yet.
     Decoding(Vec<(std::sync::Weak<State>, rune_core::Waker)>),
@@ -427,17 +489,17 @@ pub(crate) enum Followers {
     Done,
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const WAIT_PENDING: u8 = 0;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const WAIT_DEFERRED: u8 = 1;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const WAIT_READY: u8 = 2;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 type ReadyWait = (std::sync::Mutex<u8>, std::sync::Condvar);
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 std::thread_local! {
     /// Stack of `ReadyWait` allocation addresses whose post-ready notifications
     /// (`pixels.notify_all`, follower drains, cache `waker`) are currently running on this thread
@@ -451,6 +513,7 @@ std::thread_local! {
 /// calls on the current thread without holding a strong `Arc<State>`, and unconditionally
 /// broadcasts `target_wait` (`WAIT_READY` or `WAIT_DEFERRED`) on drop, even if a subscriber or
 /// waker panics.
+#[cfg(feature = "runtime")]
 pub(crate) struct ReadyNotifyGuard {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     ready_wait: Arc<ReadyWait>,
@@ -458,6 +521,7 @@ pub(crate) struct ReadyNotifyGuard {
     target_wait: u8,
 }
 
+#[cfg(feature = "runtime")]
 impl Drop for ReadyNotifyGuard {
     fn drop(&mut self) {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -483,16 +547,17 @@ impl Drop for ReadyNotifyGuard {
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 static REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Allocates a strictly increasing draw/request epoch sequence number for LIFO decode priority.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[inline]
 pub(crate) fn next_request_seq() -> u64 {
     REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(feature = "runtime")]
 pub(crate) struct State {
     id: ImageId,
     pixels: Pixels,
@@ -515,6 +580,7 @@ pub(crate) struct State {
     pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
 }
 
+#[cfg(feature = "runtime")]
 impl State {
     #[cfg(test)]
     #[allow(dead_code)]

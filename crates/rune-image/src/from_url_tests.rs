@@ -109,7 +109,7 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must enable png, icc, and svg by default, got {image_default:?}"
     );
     assert!(
-        image_manifest.contains(r#"png = ["dep:rune-codecs"]"#),
+        image_manifest.contains(r#"png = ["runtime", "dep:rune-codecs"]"#),
         "rune-image png feature must wire directly to dep:rune-codecs without dep:png or dep:image"
     );
     assert!(
@@ -125,15 +125,15 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune-image must not depend on the image crate"
     );
     assert!(
-        image_manifest.contains(r#"exr = ["dep:rune-exr"]"#),
+        image_manifest.contains(r#"exr = ["runtime", "dep:rune-exr"]"#),
         "rune-image exr feature must wire directly to dep:rune-exr"
     );
     assert!(
-        image_manifest.contains(r#"jpeg = ["dep:rune-jpeg"]"#),
+        image_manifest.contains(r#"jpeg = ["runtime", "dep:rune-jpeg"]"#),
         "rune-image jpeg feature must wire directly to dep:rune-jpeg"
     );
     assert!(
-        image_manifest.contains(r#"webp = ["dep:rune-webp"]"#),
+        image_manifest.contains(r#"webp = ["runtime", "dep:rune-webp"]"#),
         "rune-image webp feature must wire directly to dep:rune-webp"
     );
     for dep in ["rune-jpeg", "rune-webp", "rune-exr"] {
@@ -180,7 +180,7 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
     );
 
     let image_jxl = feature_list(&image_manifest, "jxl").expect("rune-image manifest must declare a jxl feature");
-    assert_eq!(image_jxl, vec!["icc", "dep:jxl-oxide"]);
+    assert_eq!(image_jxl, vec!["runtime", "icc", "dep:jxl-oxide"]);
     let rune_jxl = feature_list(&rune_manifest, "jxl").expect("rune manifest must declare a jxl feature");
     assert_eq!(rune_jxl, vec!["rune-image/jxl"]);
 }
