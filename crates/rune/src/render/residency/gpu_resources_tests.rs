@@ -290,7 +290,7 @@ fn renderer_gpu_resource_usage_tracks_creation_growth_retention_and_release() {
         }
         let mut enc = device.create_command_encoder(&Default::default());
         renderer.draw(&mut enc, &view_tex, rt.clear_color());
-        queue.submit([enc.finish()]);
+        renderer.submit(queue, enc);
         rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).ok();
     };
 

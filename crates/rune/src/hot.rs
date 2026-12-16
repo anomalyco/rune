@@ -457,7 +457,7 @@ fn headless_core(
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, core.clear_color_for([w as f32, h as f32]));
             target.copy(&mut enc);
-            gpu.queue.submit([enc.finish()]);
+            renderer.submit(&gpu.queue, enc);
             let pixels = target.read(&gpu.device);
             let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
             let mut tree = tree_json_core(core, core.clock);

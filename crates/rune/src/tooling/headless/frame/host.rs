@@ -440,11 +440,14 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                     self.pending_cpu_frame = Some((prepared.shot, frame));
                 }
             }
-            PreparedHeadlessFrame::Gpu(prepared) => {
+            PreparedHeadlessFrame::Gpu(mut prepared) => {
                 {
                     let g = s.gpu.as_mut().unwrap();
                     let submission = {
                         let _submit = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Submit);
+                        if let Some((_, ui)) = g.overlay.as_ref() {
+                            ui.before_submit(&mut prepared.encoder);
+                        }
                         g.renderer.submit(&g.gpu.queue, prepared.encoder)
                     };
                     if let Some((_, ui)) = g.overlay.as_ref() {

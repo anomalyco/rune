@@ -676,6 +676,11 @@ impl Renderer {
     }
 
     pub fn validate_layer_range(&self, range: &Range<u32>) {
+        assert!(
+            range.start <= self.count && range.end <= self.count,
+            "draw_range {range:?} exceeds instance count {}",
+            self.count,
+        );
         for l in &self.layers.plan {
             assert!(!(l.begin < range.start && range.start <= l.end)
                 && !(l.begin < range.end && range.end <= l.end), "draw_range must not split a layer scope");

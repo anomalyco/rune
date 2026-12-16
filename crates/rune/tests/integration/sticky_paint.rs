@@ -17,7 +17,7 @@ fn pixels<S: 'static>(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<S>, s
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
     target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
+    renderer.submit(&gpu.queue, encoder);
     target.read(&gpu.device)
 }
 

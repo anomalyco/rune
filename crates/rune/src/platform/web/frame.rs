@@ -476,9 +476,9 @@ impl FrameHost for WebFrameHost<'_> {
                 if !gpu_failed && let Some(prepared_gpu) = gpu {
                     let window = self.window;
                     let submitted = if flipping {
-                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify())
+                        gpu::submit_gpu_frame(side, &self.r.in_canvas, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify())
                     } else {
-                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || {})
+                        gpu::submit_gpu_frame(side, &self.r.in_canvas, prepared_gpu, &self.r.frame_capture, || {})
                     };
                     gpu_failed = side.gpu.error_gen() != *baseline_error_gen;
                     if !gpu_failed && submitted.present_ok {
@@ -531,7 +531,7 @@ impl FrameHost for WebFrameHost<'_> {
             }
             (Draw::Gpu(side), PreparedWeb::Gpu(prepared_gpu)) => {
                 let window = self.window;
-                let submitted = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
+                let submitted = gpu::submit_gpu_frame(side, &self.r.in_canvas, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 if submitted.present_ok {
                     if side.backend == rune_gpu::Backend::BrowserWebGpu {
                         self.gpu_presented_gen = Some(side.surface_generation());

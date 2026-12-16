@@ -659,7 +659,7 @@ fn secure_label_masks_reveals_conceals_and_never_leaks_plaintext() {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, [0.07, 0.08, 0.09, 1.0]);
             target.copy(&mut enc);
-            gpu.queue.submit([enc.finish()]);
+            renderer.submit(&gpu.queue, enc);
             let out = target.read(&gpu.device);
             write_png(&dir.join(name), w, h, &out).unwrap();
         }

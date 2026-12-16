@@ -620,13 +620,14 @@ pub(super) struct SubmittedGpu {
 
 pub(super) fn submit_gpu_frame(
     side: &mut GpuSide,
+    in_canvas: &super::windows::WebWindows,
     prepared: PreparedGpu,
     frame_capture: &crate::frame::capture::CaptureClient,
     before_present: impl FnOnce(),
 ) -> SubmittedGpu {
     let PreparedGpu {
         frame,
-        encoder,
+        mut encoder,
         pose_only,
         encoded_present_frame_id,
         copy,
@@ -640,6 +641,7 @@ pub(super) fn submit_gpu_frame(
         drop((encoder, frame));
         return SubmittedGpu { present_ok: false, pose_only, encoded_present_frame_id, copy: None };
     }
+    in_canvas.before_submit(encoder.encoder_mut());
     side.renderer.core.submit_tracked(&side.gpu.queue, encoder);
     if side.gpu.is_lost() {
         if let Some((batch, _)) = capture {

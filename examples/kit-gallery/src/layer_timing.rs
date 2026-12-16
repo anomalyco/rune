@@ -64,7 +64,7 @@ fn disabled_controls_match_legacy_pixels() {
                 renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &instances, ((1024.0 * scale) as u32, (800.0 * scale) as u32));
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 renderer.draw(&mut encoder, &target.view, [0.0; 4]); target.copy(&mut encoder);
-                gpu.queue.submit([encoder.finish()]);
+                renderer.submit(&gpu.queue, encoder);
                 let pixels = target.read(&gpu.device);
                 let path = directory.join(format!("{story}-{dark}-{scale}.rgba"));
                 if record { std::fs::write(path, pixels).unwrap(); }
@@ -102,7 +102,7 @@ fn disabled_controls_gpu_cost() {
         for renderer in &renderers {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, [0.0; 4]);
-            gpu.queue.submit([enc.finish()]);
+            renderer.submit(&gpu.queue, enc);
             gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         }
     }
@@ -121,7 +121,7 @@ fn disabled_controls_gpu_cost() {
             renderers[mode as usize].draw_timed(&mut enc, &target.view, [0.0; 4], Some(rune_gpu::RenderPassTimestampWrites {
                 query_set: &queries, beginning_of_pass_write_index: Some(query), end_of_pass_write_index: Some(query + 1),
             }));
-            gpu.queue.submit([enc.finish()]);
+            renderers[mode as usize].submit(&gpu.queue, enc);
             gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
         }
     }

@@ -233,7 +233,7 @@ fn main() {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &target.view, bg.premul(1.0));
             target.copy(&mut encoder);
-            gpu.queue.submit([encoder.finish()]);
+            renderer.submit(&gpu.queue, encoder);
             let name = format!("{}-{}x", if dark { "dark" } else { "light" }, scale);
             write_png(
                 &out.join(format!("rune-{name}.png")),
@@ -346,7 +346,7 @@ fn main() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &sweep.view, [0.0, 0.0, 0.0, 1.0]);
         sweep.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.submit(&gpu.queue, encoder);
         write_png(
             &out.join(format!("phases-{scale}x.png")),
             sw,

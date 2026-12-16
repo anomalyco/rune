@@ -172,7 +172,7 @@ impl GpuRenderer {
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         self.renderer.draw(&mut encoder, &target.view, scene.clear);
         target.copy(&mut encoder);
-        self.gpu.queue.submit([encoder.finish()]);
+        self.renderer.submit(&self.gpu.queue, encoder);
         target.read(&self.gpu.device)
     }
 }

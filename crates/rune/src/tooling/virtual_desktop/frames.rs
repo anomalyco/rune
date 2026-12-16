@@ -351,6 +351,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
         }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         comp.draw(&mut enc, &target, drawn.iter().map(|&(i, shadow, srgb)| (slots[i].as_ref().unwrap(), shadow, srgb)));
+        let mut overlay_drawn = false;
         if let Some((ov, ui)) = overlay.as_mut() {
             let app_dark = key.and_then(|i| desk.members[i].backdrop_dark()).unwrap_or(dark);
             let ort = ov.frame(real_t, step, app_dark);
@@ -359,6 +360,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 ui.set_element_shaders(ort.element_shaders()); ui.set_layer_masks(ort.layer_masks()); ui.set_layer_motion_blurs(ort.layer_motion_blurs()); ui.set_layer_drop_shadows(ort.layer_drop_shadows()); ui.set_backdrop_filters(ort.backdrop_filters()); ui.set_effect_backdrops(ort.effect_backdrops());
                 ui.prepare_ui(&gpu.device, &gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                 ui.draw_over(&mut enc, &target.view);
+                overlay_drawn = true;
             }
         }
         let in_range = k >= start_frame && k < start_frame + frames;
@@ -375,6 +377,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             for (shot, px) in readback.try_make_room(&gpu.device).map_err(StartError::Headless)? { deliver(shot, px)?; }
             readback.copy_texture(&mut enc, target.texture(), shot);
         }
+        if overlay_drawn && let Some((_, ui)) = overlay.as_ref() { ui.before_submit(&mut enc); }
         in_flight.push(gpu.queue.submit([enc.finish()]));
         if want_pixels { readback.submitted(); }
         let ms = frame_start.elapsed().as_secs_f64() * 1000.0;

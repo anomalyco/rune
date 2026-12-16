@@ -297,6 +297,9 @@ pub(super) fn run_shuttered_frame(
             let g = state.gpu.as_mut().expect("shuttered capture requires GPU resources");
             g.target.copy(&mut encoder);
             let _submit = StageGuard::enter(FrameStage::Submit);
+            if let Some((_, ui)) = g.overlay.as_ref() {
+                ui.before_submit(&mut encoder);
+            }
             let submission = g.renderer.submit(&g.gpu.queue, encoder);
             g.in_flight.push(submission);
         }

@@ -195,28 +195,52 @@ impl Renderer {
         owns_ring: bool,
         allow_cached_blur: bool,
     ) -> Option<u64> {
-        if range.is_empty() && range.end != self.count { return None; }
-        self.validate_layer_range(&range);
+        assert!(
+            range.start <= self.count && range.end <= self.count,
+            "draw_range {range:?} exceeds instance count {}",
+            self.count,
+        );
+        let load_preserves = matches!(load, rune_gpu::LoadOp::Load);
+        let (raw_range, empty_pass_only) = match plan_target_range(
+            range,
+            self.count,
+            load_preserves,
+            timestamps.is_some(),
+            self.has_active_surfaces(),
+        ) {
+            TargetRangePlan::Skip => return None,
+            TargetRangePlan::EmptyPass { end } => (end..end, true),
+            TargetRangePlan::Draw { start, end } => {
+                let normalized = start..end;
+                self.validate_layer_range(&normalized);
+                (normalized, false)
+            }
+        };
         self.flush_uploads(encoder);
-        let raw_range = range;
-        let range = self.cleared_range(view, &load, format, raw_range.clone());
         if owns_ring {
             self.frame_draw_counters.mark_timestamps_written();
         }
         self.frame_draw_counters.add_pass();
-        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+        let color_attachments = [Some(rune_gpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
+        })];
+        let pass_desc = rune_gpu::RenderPassDescriptor {
             label: Some("frame"),
-            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
-            })],
+            color_attachments: &color_attachments,
             depth_stencil_attachment: None,
             timestamp_writes: timestamps.clone(),
             occlusion_query_set: None,
             multiview_mask: None,
-        }).forget_lifetime();
+        };
+        if empty_pass_only {
+            drop(encoder.begin_render_pass(&pass_desc));
+            return None;
+        }
+        let range = self.cleared_range(view, &load, format, raw_range.clone());
+        let mut pass = encoder.begin_render_pass(&pass_desc).forget_lifetime();
         let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
         let root_clear_bits = allow_cached_blur.then(|| self.root_pass_clear_bits(view, &load, &raw_range, unscaled)).flatten();
         let cached_blur_epoch = allow_cached_blur.then(|| self.whole_pass_cached_blur_epoch(view, format, &load, &raw_range, unscaled)).flatten();
@@ -236,6 +260,9 @@ impl Renderer {
 
     /// Encodes isolated layers and draws the frame into `view` (cleared to `clear`).
     ///
+    /// Submit `encoder` via [`Self::submit`] (or call [`Self::before_submit`] immediately before
+    /// `Queue::submit`) so upload-tracking state clears in sync with GPU submission.
+    ///
     /// Backdrop copies (`El::backdrop_blur`) require the target texture backing `view` to include
     /// `wgpu::TextureUsages::COPY_SRC` (or `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
     pub fn draw(&self, encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView, clear: [f32; 4]) {
@@ -252,6 +279,9 @@ impl Renderer {
     /// disarming any pending partial-damage state so retained buffers never overwrite pre-existing
     /// target pixels.
     ///
+    /// Submit `encoder` via [`Self::submit`] (or call [`Self::before_submit`] immediately before
+    /// `Queue::submit`) so upload-tracking state clears in sync with GPU submission.
+    ///
     /// Backdrop copies (`El::backdrop_blur`) require the target texture backing `view` to include
     /// `wgpu::TextureUsages::COPY_SRC` (or `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
     pub fn draw_over(&self, encoder: &mut rune_gpu::CommandEncoder, view: &rune_gpu::TextureView) {
@@ -265,6 +295,9 @@ impl Renderer {
 
     /// Encodes isolated layers and draws the frame into `view` (cleared to `clear`) with explicit
     /// render-pass GPU timestamp writes.
+    ///
+    /// Submit `encoder` via [`Self::submit`] (or call [`Self::before_submit`] immediately before
+    /// `Queue::submit`) so upload-tracking state clears in sync with GPU submission.
     ///
     /// Backdrop copies (`El::backdrop_blur`) require the target texture backing `view` to include
     /// `wgpu::TextureUsages::COPY_SRC` (or `wgpu::TextureUsages::TEXTURE_BINDING` on Metal).
@@ -312,10 +345,10 @@ impl Renderer {
         });
         let unscaled = pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
         if !blurs {
-            if range.is_empty() && range.end != self.count { return None; }
-            self.submit_uploads();
             self.validate_layer_range(&range);
-            let mut active = ActivePass::borrowed(&mut pass).with_unscaled_viewport(unscaled);
+            let mut active = ActivePass::borrowed(&mut pass)
+                .with_opaque(load_is_opaque(&load))
+                .with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
             let read_tiled = active.read_tiled();
             drop(active);
@@ -342,7 +375,72 @@ impl Renderer {
     }
 }
 
+/// Execution plan for `Renderer::draw_target_range_with_timed` after checking range emptiness,
+/// load preservation, timestamps, and tail-surface visibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetRangePlan {
+    /// No render pass is needed.
+    Skip,
+    /// Open and immediately end a render pass (applying `load` / timestamps) without drawing.
+    EmptyPass { end: u32 },
+    /// Open a render pass and validate/draw `start..end` (instances or tail native surfaces).
+    Draw { start: u32, end: u32 },
+}
+
+/// Whether `draw_target_range_with_timed` must open a render pass for `range`.
+///
+/// Non-empty ranges always open a pass. Empty or inverted ranges still open a pass when `load`
+/// does not preserve existing target pixels (`LoadOp::Clear` or `LoadOp::DontCare`) or when GPU
+/// timestamps are requested; a preserving empty range only opens a pass at the tail
+/// (`count..count`) when active native surfaces may sit after the final instance.
+fn target_range_opens_pass(
+    range: &std::ops::Range<u32>,
+    count: u32,
+    load_preserves_target: bool,
+    has_timestamps: bool,
+    has_active_surfaces: bool,
+) -> bool {
+    if range.start < range.end {
+        return true;
+    }
+    if !load_preserves_target || has_timestamps {
+        return true;
+    }
+    range.start == range.end && range.end == count && has_active_surfaces
+}
+
+/// Classifies `range` for `draw_target_range_with_timed`, normalizing inverted ranges
+/// (`start > end`) to `end..end` without promoting them to the tail-surface draw path.
+fn plan_target_range(
+    range: std::ops::Range<u32>,
+    count: u32,
+    load_preserves_target: bool,
+    has_timestamps: bool,
+    has_active_surfaces: bool,
+) -> TargetRangePlan {
+    if !target_range_opens_pass(
+        &range,
+        count,
+        load_preserves_target,
+        has_timestamps,
+        has_active_surfaces,
+    ) {
+        return TargetRangePlan::Skip;
+    }
+    if range.start < range.end {
+        return TargetRangePlan::Draw { start: range.start, end: range.end };
+    }
+    if range.start == range.end && range.end == count && has_active_surfaces {
+        return TargetRangePlan::Draw { start: count, end: count };
+    }
+    TargetRangePlan::EmptyPass { end: range.end }
+}
+
 /// Whether `load` initializes every destination pixel with opaque alpha (`>= 1.0`).
 fn load_is_opaque(load: &rune_gpu::LoadOp<rune_gpu::Color>) -> bool {
     matches!(load, rune_gpu::LoadOp::Clear(c) if c.a >= 1.0)
 }
+
+#[cfg(test)]
+#[path = "frame_tests.rs"]
+mod tests;

@@ -26,7 +26,7 @@ fn render_gpu<S>(gpu: &Gpu, rt: &mut Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
     target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
+    renderer.submit(&gpu.queue, encoder);
     target.read(&gpu.device)
 }
 
@@ -568,7 +568,7 @@ fn thirty_two_rounded_avatars_with_cutout_circle_allocate_zero_isolated_layers_o
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);
         target.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.submit(&gpu.queue, encoder);
         let gpu_buf = target.read(&gpu.device);
 
         assert_eq!(
@@ -637,7 +637,7 @@ fn container_with_children_and_cutout_circle_still_uses_isolated_layer_pass() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);
         target.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.submit(&gpu.queue, encoder);
         let gpu_buf = target.read(&gpu.device);
 
         assert!(
@@ -729,7 +729,7 @@ fn two_hole_inline_cutout_image_inside_isolated_parent_binds_image_on_cpu_and_gp
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);
         target.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.submit(&gpu.queue, encoder);
         let gpu_buf = target.read(&gpu.device);
 
         assert_eq!(

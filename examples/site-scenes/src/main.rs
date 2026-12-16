@@ -179,11 +179,11 @@ impl Ctx {
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, &p.out, (PW, PH));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, &self.base, [clear.r, clear.g, clear.b, 1.0]);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, &[], (PW, PH));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, &self.text, [0.0; 4]);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
     }
 
     fn pass<'e>(enc: &'e mut rune_gpu::CommandEncoder, view: &'e rune_gpu::TextureView, load: rune_gpu::LoadOp<rune_gpu::Color>) -> rune_gpu::RenderPass<'e> {

@@ -130,7 +130,7 @@ fn a_blur_alone_pools_a_copy_of_its_region_not_of_the_window() {
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);
         target.copy(&mut encoder);
-        queue.submit([encoder.finish()]);
+        renderer.submit(queue, encoder);
         target.read(device)
     };
     let pixels = frame(&mut renderer, [480.0, 600.0, 64.0, 32.0]);
