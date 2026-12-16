@@ -392,11 +392,12 @@ fn chip_delete_backspace_repeat_guard_neighbor_focus_labels_and_two_step_backspa
     assert!(polite_announcements(&rt).iter().any(|m| m == "Gamma entfernt"));
 
     // Default backspace_focuses_chip(false) removes immediately on empty search Backspace.
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.selected = vec!["alpha".into(), "beta".into()];
         s.backspace_focuses_chip = false;
         s.mode = ChipMode::InnerSlot;
         s.labels = ComboboxLabels::new().no_announcements();
+        tx.instant();
     });
     rt.frame(0.0);
     assert!(find_el(&rt, "tags-chip-alpha").rect[3] >= 28.0);

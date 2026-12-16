@@ -812,6 +812,8 @@ fn multi_select_row_clicks_support_shift_cmd_shift_and_default_ids() {
 
     // After reverse, r1 sits at rendered index 4 and r0 at rendered index 5; truncating live
     // rows to 2 before the queued Shift-click fires must not panic out of bounds.
+    rt_mut.settle_all();
+    rt_mut.frame(0.0);
     click_row(&mut rt_mut, "multi-row-r1", plain);
     let (x0, y0) = center_of(&rt_mut, "multi-row-r0");
     rt_mut.physical_input(PhysicalInput::Modifiers(shift));
