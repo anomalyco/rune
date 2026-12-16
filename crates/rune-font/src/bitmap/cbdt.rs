@@ -313,7 +313,7 @@ fn decode_image<'a>(
     bit_depth: u8,
     err: FontError,
 ) -> Result<BitmapGlyph<'a>, FontError> {
-    let (metrics, vert_metrics, format, data) = match image_format {
+    let (metrics, vert_metrics, format, mut data) = match image_format {
         1 => (
             read_small_metrics(raw, 0).ok_or(err)?,
             None,
@@ -360,9 +360,7 @@ fn decode_image<'a>(
     };
     if format != BitmapDataFormat::Png {
         let required = min_bitmap_bytes(metrics, bit_depth, format).ok_or(err)?;
-        if data.len() < required {
-            return Err(err);
-        }
+        data = slice_at(data, 0, required).ok_or(err)?;
     }
     Ok(BitmapGlyph {
         metrics,

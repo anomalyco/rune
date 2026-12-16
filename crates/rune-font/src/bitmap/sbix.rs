@@ -48,6 +48,21 @@ impl<'a> SbixStrike<'a> {
         self.resolution
     }
 
+    fn raw_entry(&self, gid: u16) -> Option<(Tag, &'a [u8])> {
+        if gid >= self.num_glyphs {
+            return None;
+        }
+        let off_pos = 4 + gid as usize * 4;
+        let start = u32_at(self.data, off_pos)? as usize;
+        let end = u32_at(self.data, off_pos + 4)? as usize;
+        if end <= start {
+            return None;
+        }
+        let entry = slice_at(self.data, start, end - start)?;
+        let tag = Tag::from_u32(u32_at(entry, 4)?);
+        Some((tag, entry.get(8..).unwrap_or(&[])))
+    }
+
     /// Returns the bitmap payload for `gid`, following `'dupe'` references up to
     /// [`MAX_SBIX_DUPE_DEPTH`] hops. Returns `Ok(None)` when `gid` has no bitmap in this strike.
     pub fn glyph(&self, gid: GlyphId) -> Result<Option<SbixGlyph<'a>>, FontError> {
@@ -165,6 +180,34 @@ impl<'a> Sbix<'a> {
             resolution,
             num_glyphs: self.num_glyphs,
         }))
+    }
+
+    /// Returns `true` when any strike holds a non-PNG image for `gid`, following a single `'dupe'`
+    /// hop within the same strike (a second `'dupe'` counts as non-PNG).
+    pub fn has_non_png_glyph(&self, gid: u16) -> bool {
+        for i in 0..self.num_strikes {
+            let Ok(Some(strike)) = self.strike(i) else {
+                continue;
+            };
+            let Some((tag, payload)) = strike.raw_entry(gid) else {
+                continue;
+            };
+            let tag = if tag == sbix_type::DUPE {
+                let Some(other) = u16_at(payload, 0) else {
+                    continue;
+                };
+                let Some((target_tag, _)) = strike.raw_entry(other) else {
+                    continue;
+                };
+                target_tag
+            } else {
+                tag
+            };
+            if tag != sbix_type::PNG {
+                return true;
+            }
+        }
+        false
     }
 
     /// Selects the smallest valid strike with `ppem >= target_ppem`, or the largest available.
