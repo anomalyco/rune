@@ -399,8 +399,8 @@ impl Renderer {
     }
 
     /// Transitions `OutlineStore` to `OutlineBacking::Gpu` after `fill_atlas` has
-    /// finished consuming CPU texels (e.g. `RUNE_FILL_RECORD` / `RUNE_FILL_DRIFT`), dropping the
-    /// CPU shadow to `0 B`.
+    /// finished consuming CPU texels (skipped when `retain_cpu` is set for handover or CPU atlas
+    /// fills, or under `RUNE_FILL_RECORD` / `RUNE_FILL_DRIFT`), dropping the CPU shadow to `0 B`.
     pub fn release_cpu_outlines(atlas: &mut Atlas, retain_cpu: bool) {
         if GPU_OUTLINE_BACKING
             && !retain_cpu

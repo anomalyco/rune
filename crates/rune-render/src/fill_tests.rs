@@ -175,6 +175,204 @@ fn fill_pass_packs_projections_caches_views_shrinks_and_reports_zero_used_when_i
     assert_eq!(fill.buffer_residency_usage(), (expected_proj_bytes + FILL_INSTANCE_MIN_BYTES, 0, 2));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cpu_atlas_fills_without_t2t_copy_survives_handover_and_page_growth_bit_for_bit() {
+    const ICON: rune_text::Icon = rune_text::Icon {
+        name: "box",
+        view: 16.0,
+        body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"#,
+    };
+
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let Ok(mut renderer) = Renderer::try_create(&device, OFFSCREEN_FORMAT, false) else {
+        return;
+    };
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
+        return;
+    }
+
+    // Simulate a legacy hardware Intel DX12 adapter (not a software device) with CPU Windfoil
+    // atlas fills and sub-4-byte R8Unorm T2T copies disabled.
+    renderer.is_software_adapter = false;
+    renderer.cpu_atlas_fills = true;
+    renderer.allow_atlas_t2t_copy = false;
+    renderer.atlas = renderer.new_atlas_texture(&device, ATLAS_PAGE0_START_ROWS).into();
+    renderer.rebind_all(&device);
+    let initial_usage = renderer.atlas.usage();
+    assert!(!initial_usage.contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT));
+    assert!(!initial_usage.contains(rune_gpu::TextureUsages::COPY_SRC));
+
+    let assert_no_gpu_fill_pass = |r: &Renderer, phase: &str| {
+        assert!(
+            r.fills.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "{phase}: no GPU FillPass may be staged when cpu_atlas_fills is enabled",
+        );
+        if let variant::Uber::Windfoil { fill, .. } = &r.uber {
+            assert!(!fill.is_ready(), "{phase}: FillPass must stay unmaterialized");
+        }
+    };
+
+    // 1. CPU-first boot with handover retention active.
+    let mut text = rune_text::TextSystem::default();
+    let _respect = text.set_respect_user_font_smoothing(false);
+    text.set_font_smoothing(rune_text::FontSmoothing::WindfoilChromium);
+    renderer.set_retain_cpu_for_handover(true);
+    renderer.attach_text(&mut text.atlas);
+    assert_eq!(text.atlas.outlines.support(), rune_text::outline::Support::MasksOnly);
+
+    text.begin_frame();
+    let boot = text.layout_rich("Boot HD 520 01234", &[], rune_core::TextStyle::new(15.0, 400.0), 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_lines_cached(&boot, 0..boot.len(), [4.0, 20.0], 1.0, false, &mut quads);
+    quads.push(text.icon_quad(&ICON, 48, [4.0, 80.0]).expect("boot icon quad"));
+    assert!(text.atlas.has_pending_fills());
+
+    let viewport = (512, 160);
+    renderer.prepare(&device, &queue, &mut text.atlas, &[], viewport);
+    assert!(!text.atlas.has_pending_fills());
+    assert_eq!(text.atlas.backing(), rune_text::AtlasBacking::Cpu);
+    assert_eq!(text.atlas.outlines.backing(), rune_text::OutlineBacking::Cpu);
+    assert!(text.atlas.outlines.has_records());
+    assert_no_gpu_fill_pass(&renderer, "handover boot");
+
+    // 2. Handover commits: flat CPU pages release, while OutlineStore stays CPU-backed.
+    renderer.set_retain_cpu_for_handover(false);
+    renderer.attach_text(&mut text.atlas);
+    assert_eq!(text.atlas.outlines.support(), rune_text::outline::Support::Drawn);
+    renderer.prepare(&device, &queue, &mut text.atlas, &[], viewport);
+    assert_eq!(text.atlas.backing(), rune_text::AtlasBacking::Gpu);
+    assert_eq!(text.atlas.outlines.backing(), rune_text::OutlineBacking::Cpu);
+
+    // 3. Post-handover glyphs must still fill on CPU without dropping records or encoding FillPass.
+    text.begin_frame();
+    let post = text.layout_rich("Post-handover XYZ!", &[], rune_core::TextStyle::new(18.0, 400.0), 1.0, None);
+    text.glyphs_in_lines_cached(&post, 0..post.len(), [4.0, 48.0], 1.0, false, &mut quads);
+    assert!(text.atlas.has_pending_fills());
+    renderer.prepare(&device, &queue, &mut text.atlas, &[], viewport);
+    assert!(!text.atlas.has_pending_fills());
+    assert_eq!(text.atlas.outlines.backing(), rune_text::OutlineBacking::Cpu);
+    assert!(!text.atlas.has_gpu_masks_on_page(0));
+    assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS);
+    assert_no_gpu_fill_pass(&renderer, "post-handover");
+
+    // Even a texture with COPY_SRC must be refused for T2T growth and oversized T2T shrink.
+    let copy_src_probe = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("copy-src probe"),
+        size: rune_gpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_PAGE0_START_ROWS, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::R8Unorm,
+        usage: rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    assert!(!renderer.can_copy_grown_atlas_page(&text.atlas, 0, &copy_src_probe, false));
+    if !rune_gpu::uses_shared_textures(&device) {
+        let oversized = device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("oversized probe"),
+            size: rune_gpu::Extent3d { width: ATLAS_SIZE, height: ATLAS_START_ROWS * 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::R8Unorm,
+            usage: rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let saved = std::mem::replace(&mut renderer.atlas, oversized.into());
+        assert!(!renderer.shrink_oversized_glyph_atlas());
+        renderer.atlas = saved;
+    }
+
+    let instances: Vec<Instance> = quads
+        .iter()
+        .filter(|q| q.color == 0 && q.outline.is_none() && q.atlas_page() == 0)
+        .map(|q| {
+            let [ux, uy] = q.atlas_uv();
+            Instance {
+                rect: q.rect,
+                radii: [q.lcd as u8 as f32, 0.0, 0.0, 0.0],
+                fill: [1.0, 1.0, 1.0, 1.0],
+                border: [0.0; 4],
+                params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                uv: [ux, uy, 0.0, 0.0],
+                clip: NO_CLIP,
+                fade: [0; 4],
+            }
+        })
+        .collect();
+    let is_noop = device.adapter_info().backend == rune_gpu::Backend::Noop;
+    let target = (!is_noop).then(|| Offscreen::new(&device, viewport.0, viewport.1));
+    let render_snapshot = |r: &mut Renderer, atlas: &mut Atlas, tgt: &Option<Offscreen>| -> Option<Vec<u8>> {
+        let tgt = tgt.as_ref()?;
+        r.prepare(&device, &queue, atlas, &instances, viewport);
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &tgt.view, [0.0; 4]);
+        tgt.copy(&mut enc);
+        r.submit(&queue, enc);
+        Some(tgt.read(&device))
+    };
+    let before_gpu = render_snapshot(&mut renderer, &mut text.atlas, &target);
+    let before_alpha = text.atlas.read_page_alpha(0);
+
+    // 4. Grow page 0 (256 -> 512): resend_page(0) uploads all live sparse masks via B2T.
+    let stats_before = renderer.uploads.stats();
+    let clock_before = text.atlas.global_clock();
+    let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, grow_icon, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) > ATLAS_PAGE0_START_ROWS);
+    renderer.prepare(&device, &queue, &mut text.atlas, &[], viewport);
+    let stats_after = renderer.uploads.stats();
+    renderer.submit_uploads();
+
+    assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
+    let grown_usage = renderer.atlas.usage();
+    assert!(!grown_usage.contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT));
+    assert!(!grown_usage.contains(rune_gpu::TextureUsages::COPY_SRC));
+    assert_eq!(text.atlas.outlines.backing(), rune_text::OutlineBacking::Cpu);
+    assert_eq!(text.atlas.global_clock(), clock_before);
+    assert_no_gpu_fill_pass(&renderer, "post-growth");
+
+    let direct = stats_after.direct > stats_before.direct;
+    let side = u64::from(grow_icon) + 4;
+    let row = if direct {
+        side
+    } else {
+        side.next_multiple_of(u64::from(rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+    };
+    assert!(
+        stats_after.bytes - stats_before.bytes > row * side,
+        "page-0 growth must resend prior glyph and icon masks via resend_page(0)",
+    );
+
+    let after_alpha = text.atlas.read_page_alpha(0);
+    let mut non_zero = false;
+    for q in &quads {
+        if q.color != 0 || q.outline.is_some() || q.atlas_page() != 0 {
+            continue;
+        }
+        let [uxf, uyf] = q.atlas_uv();
+        let (ux, uy) = (uxf as usize, uyf as usize);
+        let (w, h) = (q.rect[2].round() as usize, q.rect[3].round() as usize);
+        for r in 0..h {
+            let off = (uy + r) * ATLAS_SIZE as usize + ux;
+            assert_eq!(&after_alpha[off..off + w], &before_alpha[off..off + w]);
+            non_zero |= after_alpha[off..off + w].iter().any(|&b| b > 0);
+        }
+    }
+    assert!(non_zero, "expected non-zero glyph and icon coverage on page 0");
+
+    if let Some(before) = before_gpu {
+        let after = render_snapshot(&mut renderer, &mut text.atlas, &target).expect("after snapshot");
+        assert!(before.iter().any(|&b| b > 0), "expected visible rendered glyphs before growth");
+        assert_eq!(after, before, "rendered glyphs and icon must match bit-for-bit after growth");
+        assert_no_gpu_fill_pass(&renderer, "post-growth draw");
+    }
+}
+
 #[test]
 fn lazy_fill_pass_reports_zero_resources_until_initialized() {
     let mut fill = FillPass::lazy();

@@ -190,13 +190,21 @@ impl Renderer {
         if !cfg!(target_os = "macos") {
             crate::host::maybe_trim_heap_post_compile();
         }
-        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture(
+        let adapter_info = device.adapter_info();
+        let is_software_adapter = crate::upload::is_software_device_type(adapter_info.device_type);
+        let cpu_atlas_fills = is_software_adapter
+            || rune_gpu::present_policy::dx12_uses_cpu_glyph_atlas_fills(&adapter_info);
+        let allow_atlas_t2t_copy =
+            !rune_gpu::present_policy::dx12_disables_sub4byte_t2t_copy(&adapter_info);
+        let atlas_filled = !cpu_atlas_fills
+            && variant::windfoil_warm::atlas_needs_render_attachment(matches!(uber, variant::Uber::Windfoil { .. }));
+        let atlas = rune_staging::OwnedTexture::from(Self::atlas_texture_for(
             device,
-            variant::windfoil_warm::atlas_needs_render_attachment(matches!(uber, variant::Uber::Windfoil { .. })),
+            atlas_filled,
+            allow_atlas_t2t_copy,
             ATLAS_PAGE0_START_ROWS,
         ));
         let bind_group = Self::bind_group(device, &bgl, &globals, uber.outlines(), &atlas, &stand_in, &image_sampler, None);
-        let adapter_info = device.adapter_info();
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
@@ -263,7 +271,9 @@ impl Renderer {
             uploads: Default::default(),
             fills: Default::default(),
             device_key: crate::DeviceKey::next(),
-            is_software_adapter: crate::upload::is_software_device_type(adapter_info.device_type),
+            is_software_adapter,
+            cpu_atlas_fills,
+            allow_atlas_t2t_copy,
             max_texture_dim: {
                 let max = limits.max_texture_dimension_2d;
                 rune_image::pixels::limit_side(max);
