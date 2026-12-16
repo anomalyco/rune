@@ -5,7 +5,7 @@ use super::{
     register_effects_dxbc_library, register_uber_dxbc_library, registered_occurrences, stage_key,
     table,
 };
-use crate::builtin_spv::source_hash;
+use crate::shader_hash::source_hash;
 
 #[test]
 fn flat_uber_and_effects_dxbc_archives_are_sorted_and_valid() {

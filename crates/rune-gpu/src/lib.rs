@@ -54,13 +54,38 @@ mod query_check;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android", all(target_vendor = "apple", feature = "metal-backend")))]
 mod retire;
 pub mod selector;
+mod shader_hash;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;
+#[cfg(any(
+    test,
+    feature = "test-gpu-noop",
+    all(target_vendor = "apple", not(feature = "metal-backend")),
+    not(any(
+        target_vendor = "apple",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+        all(target_arch = "wasm32", target_os = "unknown"),
+    )),
+))]
 pub mod noop;
+#[cfg(any(
+    test,
+    feature = "test-gpu-noop",
+    all(target_vendor = "apple", not(feature = "metal-backend")),
+    not(any(
+        target_vendor = "apple",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "android",
+        all(target_arch = "wasm32", target_os = "unknown"),
+    )),
+))]
 mod noop_interop;
 pub mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]

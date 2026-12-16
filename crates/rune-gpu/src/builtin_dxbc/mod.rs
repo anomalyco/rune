@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_core::sync::RwLock;
 
-use crate::builtin_spv::{source_hash, variant_key};
+use crate::shader_hash::{source_hash, variant_key};
 
 /// FourCC magic header shared by FXC DXBC containers (`"DXBC"`).
 pub const DXBC_MAGIC: &[u8; 4] = b"DXBC";
