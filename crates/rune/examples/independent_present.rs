@@ -3,15 +3,20 @@
 //! - Two crossing spring-animated retained cards (front card uses isolated group opacity `0.75`).
 //! - A scrollable retained card stack clamped strictly to its contiguous `PopulatedRange`.
 //! - A toggleable popover overlay painted ABOVE the retained layers proving z-order hit blocking.
-//! - A "Stall 50 ms" button simulating a main-thread parse stall while `ThreadedPresenter` keeps
-//!   sampling frames independently.
+//! - A "Stall 50 ms" button that flips motion and defers a 50 ms UI sleep by 95 ms via
+//!   `Tx::wake_at_key` + `AppSpec::poll` so the stall fires after retained motion has started.
 //! - Optional `--summary` CLI flag running the deterministic inline + native 50 ms stall readout.
+//! - Optional `--stall-check` native CLI flag running 3 ABBA blocks (12 trials) and reporting
+//!   worker samples, host `Drawn`/`Skipped`/`Unchanged` attempts, and `on_frame_presented` gaps.
 //!
 //! Run live window:
 //! `cargo run -p rune --example independent_present`
 //!
 //! Run headless summary:
 //! `cargo run -p rune --example independent_present -- --summary`
+//!
+//! Run native ABBA stall check:
+//! `cargo run -p rune --example independent_present -- --stall-check`
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -22,80 +27,34 @@ use rune::present::{
     SceneGeneration, ScenePatch, SceneSnapshot, ScrollConfig, SurfaceGeneration, TargetGeneration,
     TargetId,
 };
-use rune::{App, AppSpec, Color, Cx, El, Spring, Vec2, col, el, row, text};
+use rune::{
+    App, AppSpec, Color, Cx, El, IntoPressHandler, Spring, Tx, Vec2, WakeKey, col, el, row, text,
+};
 
-const BG: Color = Color {
-    r: 0.04,
-    g: 0.05,
-    b: 0.07,
-    a: 1.0,
-};
-const SURFACE: Color = Color {
-    r: 0.09,
-    g: 0.11,
-    b: 0.15,
-    a: 1.0,
-};
-const BORDER: Color = Color {
-    r: 0.22,
-    g: 0.26,
-    b: 0.34,
-    a: 1.0,
-};
-const INK: Color = Color {
-    r: 0.92,
-    g: 0.94,
-    b: 0.98,
-    a: 1.0,
-};
-const MUTED: Color = Color {
-    r: 0.62,
-    g: 0.67,
-    b: 0.76,
-    a: 1.0,
-};
-const CARD_BACK: Color = Color {
-    r: 0.17,
-    g: 0.45,
-    b: 0.88,
-    a: 1.0,
-};
-const CARD_FRONT: Color = Color {
-    r: 0.84,
-    g: 0.29,
-    b: 0.36,
-    a: 1.0,
-};
-const INNER_BADGE: Color = Color {
-    r: 0.96,
-    g: 0.76,
-    b: 0.26,
-    a: 1.0,
-};
-const POPOVER_BG: Color = Color {
-    r: 0.14,
-    g: 0.17,
-    b: 0.23,
-    a: 0.96,
-};
-const BTN_BG: Color = Color {
-    r: 0.16,
-    g: 0.20,
-    b: 0.28,
-    a: 1.0,
-};
-const ROW_A: Color = Color {
-    r: 0.11,
-    g: 0.14,
-    b: 0.20,
-    a: 1.0,
-};
-const ROW_B: Color = Color {
-    r: 0.13,
-    g: 0.17,
-    b: 0.24,
-    a: 1.0,
-};
+const STALL_DELAY_S: f64 = 0.095;
+const STALL_WAKE_KEY: WakeKey = WakeKey::new(1);
+#[cfg(not(target_arch = "wasm32"))]
+const STALL_DURATION: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PendingStall {
+    #[default]
+    Idle,
+    Armed { due_s: f64 },
+}
+
+const BG: Color = Color { r: 0.04, g: 0.05, b: 0.07, a: 1.0 };
+const SURFACE: Color = Color { r: 0.09, g: 0.11, b: 0.15, a: 1.0 };
+const BORDER: Color = Color { r: 0.22, g: 0.26, b: 0.34, a: 1.0 };
+const INK: Color = Color { r: 0.92, g: 0.94, b: 0.98, a: 1.0 };
+const MUTED: Color = Color { r: 0.62, g: 0.67, b: 0.76, a: 1.0 };
+const CARD_BACK: Color = Color { r: 0.17, g: 0.45, b: 0.88, a: 1.0 };
+const CARD_FRONT: Color = Color { r: 0.84, g: 0.29, b: 0.36, a: 1.0 };
+const INNER_BADGE: Color = Color { r: 0.96, g: 0.76, b: 0.26, a: 1.0 };
+const POPOVER_BG: Color = Color { r: 0.14, g: 0.17, b: 0.23, a: 0.96 };
+const BTN_BG: Color = Color { r: 0.16, g: 0.20, b: 0.28, a: 1.0 };
+const ROW_A: Color = Color { r: 0.11, g: 0.14, b: 0.20, a: 1.0 };
+const ROW_B: Color = Color { r: 0.13, g: 0.17, b: 0.24, a: 1.0 };
 
 struct DemoState {
     swapped: bool,
@@ -110,6 +69,7 @@ struct DemoState {
     popover_hits: u32,
     stage_hits: u32,
     stalls_run: u32,
+    pending_stall: PendingStall,
 }
 
 impl Default for DemoState {
@@ -127,11 +87,12 @@ impl Default for DemoState {
             popover_hits: 0,
             stage_hits: 0,
             stalls_run: 0,
+            pending_stall: PendingStall::Idle,
         }
     }
 }
 
-fn button(key: &str, label: &str, on_click: impl Fn(&mut DemoState) + 'static) -> El {
+fn button<M>(key: &str, label: &str, on_click: impl IntoPressHandler<M>) -> El {
     el().key(key)
         .padding(8.0)
         .radius(6.0)
@@ -143,16 +104,8 @@ fn button(key: &str, label: &str, on_click: impl Fn(&mut DemoState) + 'static) -
 
 fn view(s: &DemoState, _: &mut Cx<DemoState>) -> El {
     let spring = Spring::new(0.45, 0.08);
-    let back_tx = if s.swapped {
-        Vec2::new(360.0, 0.0)
-    } else {
-        Vec2::ZERO
-    };
-    let front_tx = if s.swapped {
-        Vec2::new(-360.0, 0.0)
-    } else {
-        Vec2::ZERO
-    };
+    let back_tx = if s.swapped { Vec2::new(360.0, 0.0) } else { Vec2::ZERO };
+    let front_tx = if s.swapped { Vec2::new(-360.0, 0.0) } else { Vec2::ZERO };
     let front_opacity = if s.faded { 0.72 } else { 1.0 };
 
     let back_spec = RetainedLayerSpec::new(RetainedLayerId(1))
@@ -273,57 +226,40 @@ fn view(s: &DemoState, _: &mut Cx<DemoState>) -> El {
         .child(
             row()
                 .gap(8.0)
-                .child(button("btn_swap", "Swap Cards", |s| s.swapped = !s.swapped))
+                .child(button("btn_swap", "Swap Cards", |s: &mut DemoState| {
+                    s.swapped = !s.swapped;
+                }))
                 .child(button(
                     "btn_fade",
-                    if s.faded {
-                        "Opacity: 0.72"
-                    } else {
-                        "Opacity: 1.00"
-                    },
-                    |s| {
-                        s.faded = !s.faded;
-                    },
+                    if s.faded { "Opacity: 0.72" } else { "Opacity: 1.00" },
+                    |s: &mut DemoState| s.faded = !s.faded,
                 ))
                 .child(button(
                     "btn_pop",
-                    if s.show_popover {
-                        "Hide Popover"
-                    } else {
-                        "Show Popover"
-                    },
-                    |s| {
-                        s.show_popover = !s.show_popover;
-                    },
+                    if s.show_popover { "Hide Popover" } else { "Show Popover" },
+                    |s: &mut DemoState| s.show_popover = !s.show_popover,
                 ))
                 .child(button(
                     "btn_mode",
-                    if s.threaded {
-                        "Exec: Threaded"
-                    } else {
-                        "Exec: Inline"
-                    },
-                    |s| {
-                        s.threaded = !s.threaded;
-                    },
+                    if s.threaded { "Exec: Threaded" } else { "Exec: Inline" },
+                    |s: &mut DemoState| s.threaded = !s.threaded,
                 ))
                 .child(button(
                     "btn_blur",
-                    if s.fallback_blur {
-                        "Fallback: Blur"
-                    } else {
-                        "Eligible 2D"
-                    },
-                    |s| {
-                        s.fallback_blur = !s.fallback_blur;
-                    },
+                    if s.fallback_blur { "Fallback: Blur" } else { "Eligible 2D" },
+                    |s: &mut DemoState| s.fallback_blur = !s.fallback_blur,
                 ))
-                .child(button("btn_stall", "Stall 50ms", |s| {
-                    s.swapped = !s.swapped;
-                    s.stalls_run += 1;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    std::thread::sleep(Duration::from_millis(50));
-                })),
+                .child(button(
+                    "btn_stall",
+                    "Stall 50ms",
+                    |s: &mut DemoState, tx: &mut Tx| {
+                        s.swapped = !s.swapped;
+                        s.stalls_run += 1;
+                        let due_s = tx.clock() + STALL_DELAY_S;
+                        s.pending_stall = PendingStall::Armed { due_s };
+                        tx.wake_at_key(STALL_WAKE_KEY, due_s);
+                    },
+                )),
         )
         .child(
             text(format!(
@@ -336,11 +272,11 @@ fn view(s: &DemoState, _: &mut Cx<DemoState>) -> El {
         .child(
             row()
                 .gap(8.0)
-                .child(button("btn_fling_down", "Fling List Down", |s| {
+                .child(button("btn_fling_down", "Fling List Down", |s: &mut DemoState| {
                     s.impulse_seq += 1;
                     s.impulse_vel = Vec2::new(0.0, 1800.0);
                 }))
-                .child(button("btn_fling_up", "Fling List Up", |s| {
+                .child(button("btn_fling_up", "Fling List Up", |s: &mut DemoState| {
                     s.impulse_seq += 1;
                     s.impulse_vel = Vec2::new(0.0, -1800.0);
                 })),
@@ -512,16 +448,299 @@ fn run_summary() {
     }
 }
 
-fn main() {
-    if std::env::args().any(|a| a == "--summary") {
-        run_summary();
-        return;
+fn poll(s: &mut DemoState, now_s: f64, _tx: &mut Tx) -> bool {
+    if let PendingStall::Armed { due_s } = s.pending_stall
+        && now_s >= due_s
+    {
+        s.pending_stall = PendingStall::Idle;
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::sleep(STALL_DURATION);
     }
-    App::new(AppSpec::new(
-        "Independent Presentation (Retained Layers)",
-        (680.0, 590.0),
-        DemoState::default,
-        view,
-    ))
-    .run();
+    false
+}
+
+fn app_spec() -> AppSpec<DemoState> {
+    AppSpec {
+        poll: Some(poll),
+        ..AppSpec::new("Independent Presentation (Retained Layers)", (680.0, 590.0), DemoState::default, view)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod stall_check {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+    use std::time::Duration;
+
+    use rune::present::{
+        ArmSummary, EncodedAttempt, FeedbackAvailability, FrameId, PresentFeedback,
+        RetainedLayerId, StallTrialWindow, WorkerSample, analyze_stall_trial, summarize_arm,
+    };
+    use rune::time::Instant;
+    use rune::{App, AppHandle, FrameOutcome, Runtime};
+
+    use super::{DemoState, STALL_DURATION, app_spec};
+
+    const ABBA_BLOCK: [bool; 4] = [false, true, true, false];
+    const ABBA_BLOCKS: usize = 3;
+    const TRACKED_LAYER: RetainedLayerId = RetainedLayerId(1);
+    fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+
+    struct Trial {
+        block_ui: bool,
+        start: Instant,
+        end: Instant,
+        actual_cb: Duration,
+        window_s: Option<(f64, f64)>,
+        ev_before: u64,
+        ev_after: Option<u64>,
+        moved: bool,
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        ready: bool,
+        threaded: bool,
+        refresh_hz: Option<f64>,
+        drawn_total: u64,
+        pending: HashSet<u64>,
+        last_fid: u64,
+        evictions: u64,
+        samples: Vec<WorkerSample>,
+        attempts: Vec<EncodedAttempt>,
+        feedback: HashMap<u64, PresentFeedback>,
+        any_fb: bool,
+        back_x: Option<f32>,
+        flip_x: Option<f32>,
+        moved: bool,
+        trials: Vec<Trial>,
+    }
+
+    impl Recorder {
+        fn harvest(&mut self, rt: &Runtime<DemoState>) {
+            self.threaded |= rt.present_is_threaded();
+            if let Some((rect, _)) = rt.presented("card_back") {
+                self.back_x = Some(rect[0]);
+                if let Some(x0) = self.flip_x && (rect[0] - x0).abs() > 0.01 { self.moved = true; }
+            }
+            if let Some(latest) = rt.present_latest_frame() && latest.frame_id.0 > self.last_fid {
+                let top = latest.frame_id.0;
+                for raw in (self.last_fid + 1)..=top {
+                    let frame = if raw == top { Some(Arc::clone(&latest)) } else { rt.present_frame(FrameId(raw)) };
+                    if let Some(f) = frame {
+                        if let Some(l) = f.layer(TRACKED_LAYER) {
+                            let x = if l.translation.x == 0.0 { 0.0 } else { l.translation.x };
+                            self.samples.push(WorkerSample { frame_id: f.frame_id, sample_time_s: f.timing.sample_time_s, translation_x_bits: x.to_bits() });
+                        }
+                    } else {
+                        self.evictions = self.evictions.saturating_add(1);
+                    }
+                }
+                self.last_fid = top;
+            }
+            let now = rune::time::now();
+            for t in &mut self.trials {
+                if t.window_s.is_none() && let (Some(a), Some(b)) = (rt.present_secs_for_instant(t.start), rt.present_secs_for_instant(t.end)) {
+                    t.window_s = Some((a, b));
+                }
+                if t.ev_after.is_none() && now >= t.end { t.ev_after = Some(self.evictions); }
+            }
+        }
+    }
+
+    fn lock(rec: &Mutex<Recorder>) -> MutexGuard<'_, Recorder> { rec.lock().unwrap_or_else(PoisonError::into_inner) }
+
+    fn recv_wait<T>(rx: &mpsc::Receiver<T>, exited: &AtomicBool) -> Option<T> {
+        let deadline = rune::time::now() + ms(5_000);
+        while !exited.load(Ordering::Acquire) {
+            let wait = deadline.saturating_duration_since(rune::time::now()).min(ms(25));
+            match rx.recv_timeout(wait) {
+                Ok(v) => return Some(v),
+                Err(mpsc::RecvTimeoutError::Timeout) if rune::time::now() < deadline => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn wait_ready(h: &AppHandle<DemoState>, rec: &Mutex<Recorder>, cv: &Condvar, exited: &AtomicBool) -> bool {
+        let deadline = rune::time::now() + ms(5_000);
+        while !exited.load(Ordering::Acquire) && h.window_error().is_none() {
+            let guard = lock(rec);
+            if guard.ready { return true; }
+            let now = rune::time::now();
+            if now >= deadline {
+                drop(guard);
+                eprintln!("stall-check: timed out waiting for on_ready");
+                return false;
+            }
+            let wait = deadline.saturating_duration_since(now).min(ms(25));
+            drop(cv.wait_timeout(guard, wait).unwrap_or_else(PoisonError::into_inner));
+        }
+        false
+    }
+
+    fn drive(h: AppHandle<DemoState>, rec: Arc<Mutex<Recorder>>, cv: Arc<Condvar>, exited: Arc<AtomicBool>) {
+        if !wait_ready(&h, &rec, &cv, &exited) {
+            h.quit();
+            return;
+        }
+        std::thread::sleep(ms(1_800));
+        for block_ui in ABBA_BLOCK.into_iter().cycle().take(ABBA_BLOCKS * ABBA_BLOCK.len()) {
+            let (tx, rx) = mpsc::channel();
+            let rf = Arc::clone(&rec);
+            h.update(move |s, _| {
+                s.swapped = !s.swapped;
+                {
+                    let mut g = lock(&rf);
+                    g.flip_x = g.back_x;
+                    g.moved = false;
+                }
+                tx.send(()).ok();
+            });
+            if recv_wait(&rx, &exited).is_none() { h.quit(); return; }
+            std::thread::sleep(ms(95));
+            let (tx, rx) = mpsc::channel();
+            let rt = Arc::clone(&rec);
+            h.update_if(move |_, _| {
+                let start = rune::time::now();
+                let (ev_before, moved) = { let g = lock(&rt); (g.evictions, g.moved) };
+                if block_ui { std::thread::sleep(STALL_DURATION); }
+                let cb = rune::time::now().saturating_duration_since(start);
+                tx.send((start, cb, ev_before, moved)).ok();
+                false
+            });
+            let Some((start, actual_cb, ev_before, moved)) = recv_wait(&rx, &exited) else { h.quit(); return; };
+            if !block_ui { std::thread::sleep(STALL_DURATION); }
+            lock(&rec).trials.push(Trial {
+                block_ui, start, end: start + STALL_DURATION, actual_cb,
+                window_s: None, ev_before, ev_after: None, moved,
+            });
+            std::thread::sleep(ms(850));
+        }
+        h.wake();
+        let drain_end = rune::time::now() + ms(400);
+        while rune::time::now() < drain_end && !exited.load(Ordering::Acquire) {
+            let done = {
+                let g = lock(&rec);
+                g.any_fb && g.pending.is_empty()
+            };
+            if done {
+                break;
+            }
+            std::thread::sleep(ms(10));
+            h.wake();
+        }
+        h.quit();
+    }
+
+    fn fmt_ms(v: Option<f64>) -> String { v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:.2}ms")) }
+    fn fmt_rng(v: Option<(f64, f64)>) -> String { v.map_or_else(|| "n/a".to_owned(), |(a, b)| format!("[{a:.2}..{b:.2}]ms")) }
+
+    fn print_arm(label: &str, a: &ArmSummary, moved: usize) {
+        let dr = a.drawn_range.map_or_else(|| "n/a".to_owned(), |(lo, hi)| format!("[{lo}..{hi}]"));
+        println!(
+            "{label}: trials={} moved={moved}/{} cb={} {} | s1 w={} x={} ev={} | s2 d={} {dr}/trial u={} sk={}(t={},c={},s={},o={})",
+            a.trials, a.trials, fmt_ms(a.actual_callback_ms_median), fmt_rng(a.actual_callback_ms_range),
+            a.total_worker_samples, a.total_worker_distinct_x, a.total_worker_evictions,
+            a.total_drawn, a.total_unchanged, a.total_skipped(),
+            a.total_skipped_timeout, a.total_skipped_covered, a.total_skipped_surface, a.total_skipped_other,
+        );
+        if a.feedback_availability == FeedbackAvailability::Unavailable {
+            println!("  s3 presented: n/a");
+        } else {
+            println!(
+                "  s3 presented: pre={} post={} none={} unrep={} gap={} {} clean={} {} ({}/{}) fresh={} {}",
+                a.total_pre_entry_positive_presents, a.total_post_entry_positive_presents,
+                a.total_drawn_none_reported, a.total_drawn_unreported,
+                fmt_ms(a.largest_gap_ms_median), fmt_rng(a.largest_gap_ms_range),
+                fmt_ms(a.clean_gap_ms_median), fmt_rng(a.clean_gap_ms_range),
+                a.clean_gap_trials, a.trials,
+                fmt_ms(a.first_fresh_present_ms_median), fmt_rng(a.first_fresh_present_ms_range),
+            );
+        }
+    }
+
+    pub fn run() {
+        rune::orderly_exit();
+        let rec = Arc::new(Mutex::new(Recorder::default()));
+        let cv = Arc::new(Condvar::new());
+        let exited = Arc::new(AtomicBool::new(false));
+        let (r0, cv0, r1, r2, r3) = (Arc::clone(&rec), Arc::clone(&cv), Arc::clone(&rec), Arc::clone(&rec), Arc::clone(&rec));
+        let app = App::new(app_spec())
+            .on_ready(move |_| {
+                lock(&r0).ready = true;
+                cv0.notify_all();
+            })
+            .on_frame_encoded(move |f| {
+                let mut g = lock(&r1);
+                if g.refresh_hz.is_none() {
+                    g.refresh_hz = f.refresh_hz();
+                }
+                if f.outcome() == FrameOutcome::Drawn {
+                    g.drawn_total = g.drawn_total.saturating_add(1);
+                    if !g.feedback.contains_key(&f.seq()) {
+                        g.pending.insert(f.seq());
+                    }
+                }
+                g.attempts.push(EncodedAttempt { seq: f.seq(), at: f.at(), outcome: f.outcome(), skipped: f.skipped() });
+            })
+            .on_frame_presented(move |p| {
+                let fb = p.presented_at().map_or(PresentFeedback::NoneReported, PresentFeedback::Positive);
+                let mut g = lock(&r2);
+                g.any_fb = true;
+                g.pending.remove(&p.seq());
+                g.feedback.insert(p.seq(), fb);
+            })
+            .on_frame_drawn(move |rt| lock(&r3).harvest(rt));
+        let handle = app.handle();
+        let (hh, rh, cvh, exh) = (handle.clone(), Arc::clone(&rec), Arc::clone(&cv), Arc::clone(&exited));
+        let helper = std::thread::spawn(move || drive(hh, rh, cvh, exh));
+        app.run();
+        exited.store(true, Ordering::Release);
+        cv.notify_all();
+        if let Err(err) = helper.join() {
+            eprintln!("stall-check: helper thread panicked: {err:?}");
+        }
+        if let Some(err) = handle.window_error() {
+            eprintln!("stall-check: window error: {err}");
+            return;
+        }
+        let g = lock(&rec);
+        if !g.ready || g.trials.is_empty() {
+            eprintln!("stall-check: incomplete run (ready={}, trials={})", g.ready, g.trials.len());
+            return;
+        }
+        let hz = g.refresh_hz.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2}Hz"));
+        let fb_tag = if g.any_fb { "available" } else { "n/a" };
+        println!("stall-check (50ms): trials={} ({}xABBA) threaded={} refresh={hz} drawn={} fb={fb_tag}", g.trials.len(), ABBA_BLOCKS, g.threaded, g.drawn_total);
+        let (mut ctrl, mut stall, mut cm, mut sm) = (Vec::new(), Vec::new(), 0, 0);
+        for (i, t) in g.trials.iter().enumerate() {
+            let (start_s, end_s) = t.window_s.unwrap_or((0.0, 0.0));
+            let win = StallTrialWindow {
+                start: t.start, nominal_duration: STALL_DURATION, actual_callback: t.actual_cb,
+                start_s, end_s, evicted_before: t.ev_before, evicted_after: t.ev_after.unwrap_or(g.evictions),
+            };
+            let s = analyze_stall_trial(&win, &g.samples, &g.attempts, &g.feedback);
+            let tag = if t.block_ui { "ui-sleep" } else { "helper  " };
+            let unk = if s.has_unknown_between_positives { "*" } else { "" };
+            let s3 = if s.feedback_availability == FeedbackAvailability::Unavailable {
+                "n/a".to_owned()
+            } else {
+                format!("pre={} post={} none={} unrep={} gap={}{unk} fresh={}", s.pre_entry_positive_presents, s.post_entry_positive_presents, s.drawn_none_reported, s.drawn_unreported, fmt_ms(s.largest_positive_gap_ms), fmt_ms(s.first_fresh_present_ms))
+            };
+            println!("  #{:02} [{tag}] moved={} cb={:.2}ms | s1 w={} x={} ev={} | s2 d={} u={} sk={} | s3 {s3}", i + 1, t.moved, s.actual_callback_ms, s.worker_samples, s.worker_distinct_x, s.worker_evictions, s.drawn, s.unchanged, s.skipped_total());
+            if t.block_ui { sm += usize::from(t.moved); stall.push(s); } else { cm += usize::from(t.moved); ctrl.push(s); }
+        }
+        print_arm("helper-sleep", &summarize_arm(&ctrl), cm);
+        print_arm("ui-sleep    ", &summarize_arm(&stall), sm);
+    }
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--summary") { return run_summary(); }
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::args().any(|a| a == "--stall-check") { return stall_check::run(); }
+    App::new(app_spec()).run();
 }

@@ -71,6 +71,13 @@ impl ThreadedPresenter {
         guard.history.latest().cloned()
     }
 
+    /// Zero-copy `Arc` handle to the retained published frame matching `frame_id`, if still in the
+    /// bounded history ring.
+    pub fn frame(&self, frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        let guard = lock_unpoisoned(&self.published.state);
+        guard.history.get(frame_id).cloned()
+    }
+
     pub fn frame_status(&self, frame_id: FrameId) -> Option<FrameStatus> {
         let guard = lock_unpoisoned(&self.published.state);
         guard.history.status_of(frame_id)

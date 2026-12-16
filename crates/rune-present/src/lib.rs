@@ -177,6 +177,15 @@ pub use timing::stage::{
     FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
     WindowKeyEvent,
 };
+pub use timing::stall::ArmSummary;
+pub use timing::stall::EncodedAttempt;
+pub use timing::stall::FeedbackAvailability;
+pub use timing::stall::PresentFeedback;
+pub use timing::stall::StallTrialWindow;
+pub use timing::stall::TrialStageSummary;
+pub use timing::stall::WorkerSample;
+pub use timing::stall::analyze_stall_trial;
+pub use timing::stall::summarize_arm;
 pub use timing::surface_stats::{Pacing, SurfaceCounts, SurfaceStats};
 pub use types::CompositingMode;
 pub use types::DEFAULT_CHANNEL_CAPACITY;

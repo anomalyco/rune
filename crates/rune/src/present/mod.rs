@@ -163,3 +163,16 @@ impl crate::El {
         self
     }
 }
+
+#[cfg(test)]
+mod stall_check_tests;
+
+pub use rune_present::ArmSummary;
+pub use rune_present::EncodedAttempt;
+pub use rune_present::FeedbackAvailability;
+pub use rune_present::PresentFeedback;
+pub use rune_present::StallTrialWindow;
+pub use rune_present::TrialStageSummary;
+pub use rune_present::WorkerSample;
+pub use rune_present::analyze_stall_trial;
+pub use rune_present::summarize_arm;
