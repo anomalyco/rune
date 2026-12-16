@@ -702,7 +702,7 @@ impl RuntimeCore {
             if len == 0 {
                 return None;
             }
-            indexed[..len].sort_unstable_by_key(|&(idx, _, _)| idx);
+            rune_core::sort::small_sort_unstable_by(&mut indexed[..len], |a, b| a.0 < b.0);
             let mut lists: [(&str, &VirtualList); INLINE] = [("", indexed[0].2); INLINE];
             for k in 0..len {
                 lists[k] = (indexed[k].1, indexed[k].2);
@@ -716,7 +716,7 @@ impl RuntimeCore {
                 indexed.push((idx, path.as_str(), list));
             }
         }
-        indexed.sort_unstable_by_key(|&(idx, _, _)| idx);
+        rune_core::sort::small_sort_unstable_by(&mut indexed, |a, b| a.0 < b.0);
         let lists: Vec<(&str, &VirtualList)> = indexed.iter().map(|&(_, p, l)| (p, l)).collect();
         let (list_idx, row_idx) = resolve_virtual_row_in(&lists, scope, key)?;
         Some((lists[list_idx].1, row_idx))

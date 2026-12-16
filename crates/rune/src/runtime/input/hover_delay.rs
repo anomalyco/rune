@@ -239,7 +239,7 @@ impl RuntimeCore {
                 })
                 .cloned(),
         );
-        paths.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut paths, |a, b| a < b);
         paths.dedup();
         let now = self.now_clock();
         // A held button, or a press or blur until the pointer next moves, never starts the

@@ -269,7 +269,9 @@ impl PresentedRunCache {
             self.runs.push(HitRun { content_idx, hit_slot, prefix_targets: self.prefix_targets[content_idx], start, end: i });
         }
         if needs_sort {
-            self.runs.sort_unstable_by_key(|r| (std::cmp::Reverse(r.hit_slot), r.start));
+            rune_core::sort::small_sort_unstable_by(&mut self.runs, |a, b| {
+                (b.hit_slot, a.start) < (a.hit_slot, b.start)
+            });
         }
         self.stamp = Some(stamp);
         #[cfg(test)]

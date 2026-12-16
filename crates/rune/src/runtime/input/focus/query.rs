@@ -48,7 +48,7 @@ pub(super) fn resolve_modals_by_host(
             by_host.push((h, m));
         }
     }
-    by_host.sort_unstable_by_key(|&(h, _)| h);
+    rune_core::sort::small_sort_unstable_by(&mut by_host, |a, b| a.0 < b.0);
     by_host
 }
 

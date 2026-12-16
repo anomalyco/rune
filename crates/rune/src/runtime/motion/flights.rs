@@ -123,7 +123,7 @@ impl tracks::MotionState {
             }
         }
         let mut ordered: Vec<(usize, &Rc<str>)> = by_id.values().map(|&(i, _, key)| (i, key)).collect();
-        ordered.sort_unstable_by_key(|&(i, _)| i);
+        rune_core::sort::small_sort_unstable_by(&mut ordered, |a, b| a.0 < b.0);
         let current: Vec<(Rc<str>, NodeId)> =
             ordered.into_iter().map(|(i, key)| (Rc::clone(key), nodes[i].id)).collect();
         let old = std::mem::replace(&mut self.matched, current);

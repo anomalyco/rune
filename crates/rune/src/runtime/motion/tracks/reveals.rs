@@ -190,7 +190,7 @@ impl MotionState {
             .filter(|id| !node_index.contains_key(id) && !kept.contains(id))
             .collect();
         if !gone.is_empty() {
-            gone.sort_unstable_by(|a, b| b.cmp(a));
+            rune_core::sort::small_sort_unstable_by(&mut gone, |a, b| b < a);
             gone.append(&mut kept);
             kept = gone;
         }
