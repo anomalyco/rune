@@ -16,7 +16,10 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use clear::{build_dsv_desc, build_rtv_desc, d3d12_plane_count, srv_plane_slice};
+pub(crate) use clear::{
+    build_dsv_desc, build_rtv_desc, build_srv_desc, build_uav_desc, d3d12_plane_count,
+    infer_view_dimension, srv_plane_slice,
+};
 pub(crate) use init::{
     LazyInitShadow, RecordedLazyInit, build_lazy_init_preamble,
     ensure_subresource_initialized_direct, lazy_init_plane_count,

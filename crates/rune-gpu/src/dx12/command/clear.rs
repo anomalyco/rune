@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
-use crate::dx12::{Dx12Error, map_texture_format};
+use crate::dx12::{Dx12Error, map_texture_format, map_texture_format_srv};
 use crate::types;
 use crate::win_com::d3d12::*;
 
@@ -186,6 +186,154 @@ pub(crate) fn build_rtv_desc(
         desc.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: base_mip, PlaneSlice: 0 };
     }
     desc
+}
+
+/// Infers the default `TextureViewDimension` when `desc.dimension` is `None`.
+///
+/// Matches WebGPU / Metal / Vulkan / Noop for 2D textures: any multi-layer texture or slice
+/// with `base_layer > 0` or `layer_count > 1` infers `D2Array` so D3D12 views preserve
+/// `FirstArraySlice` and `ArraySize` instead of silently collapsing to layer 0.
+#[inline]
+pub(crate) fn infer_view_dimension(
+    tex_dim: types::TextureDimension,
+    tex_layers: u32,
+    base_layer: u32,
+    layer_count: u32,
+) -> types::TextureViewDimension {
+    match tex_dim {
+        types::TextureDimension::D1 => types::TextureViewDimension::D1,
+        types::TextureDimension::D2 if tex_layers > 1 || base_layer > 0 || layer_count > 1 => {
+            types::TextureViewDimension::D2Array
+        }
+        types::TextureDimension::D2 => types::TextureViewDimension::D2,
+        types::TextureDimension::D3 => types::TextureViewDimension::D3,
+    }
+}
+
+/// Builds a `D3D12_SHADER_RESOURCE_VIEW_DESC` targeting the exact mip, array slice, and plane.
+///
+/// D3D12's non-array `Texture2D` / `Texture2DMS` SRVs have no `FirstArraySlice`, so `D2` views
+/// with `base_layer > 0` or `layer_count > 1` use `Texture2DArray` / `Texture2DMSArray`
+/// (matching `build_rtv_desc` and `build_dsv_desc`) instead of silently aliasing layer 0.
+pub(crate) fn build_srv_desc(
+    sample_count: u32,
+    format: types::TextureFormat,
+    aspect: types::TextureAspect,
+    view_dim: types::TextureViewDimension,
+    base_mip: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    plane_slice: u32,
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: map_texture_format_srv(format, aspect),
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    let use_2d_array =
+        base_layer > 0 || layer_count > 1 || view_dim == types::TextureViewDimension::D2Array;
+    match view_dim {
+        types::TextureViewDimension::D1 => {
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            srv_desc.Anonymous.Texture1D = D3D12_TEX1D_SRV {
+                MostDetailedMip: base_mip,
+                MipLevels: mip_count,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        types::TextureViewDimension::D2 | types::TextureViewDimension::D2Array
+            if sample_count > 1 && use_2d_array =>
+        {
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            srv_desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV {
+                FirstArraySlice: base_layer,
+                ArraySize: layer_count,
+            };
+        }
+        types::TextureViewDimension::D2 | types::TextureViewDimension::D2Array
+            if sample_count > 1 =>
+        {
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        }
+        types::TextureViewDimension::D2 | types::TextureViewDimension::D2Array
+            if !use_2d_array =>
+        {
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                MostDetailedMip: base_mip,
+                MipLevels: mip_count,
+                PlaneSlice: plane_slice,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        types::TextureViewDimension::D2 | types::TextureViewDimension::D2Array => {
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            srv_desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                MostDetailedMip: base_mip,
+                MipLevels: mip_count,
+                FirstArraySlice: base_layer,
+                ArraySize: layer_count,
+                PlaneSlice: plane_slice,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        types::TextureViewDimension::Cube => {
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            srv_desc.Anonymous.TextureCube = D3D12_TEXCUBE_SRV {
+                MostDetailedMip: base_mip,
+                MipLevels: mip_count,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        types::TextureViewDimension::CubeArray => {
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+            srv_desc.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV {
+                MostDetailedMip: base_mip,
+                MipLevels: mip_count,
+                First2DArrayFace: base_layer,
+                NumCubes: layer_count / 6,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        types::TextureViewDimension::D3 => {
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            srv_desc.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+                MostDetailedMip: base_mip,
+                MipLevels: mip_count,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+    }
+    srv_desc
+}
+
+/// Builds a `D3D12_UNORDERED_ACCESS_VIEW_DESC` for 2D / 2D-array storage texture views, using
+/// `Texture2DArray` whenever `view_dim` is `D2Array` or `base_layer > 0 || layer_count > 1`.
+pub(crate) fn build_uav_desc(
+    format: types::TextureFormat,
+    view_dim: types::TextureViewDimension,
+    base_mip: u32,
+    base_layer: u32,
+    layer_count: u32,
+) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let mut uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: map_texture_format(format),
+        ..Default::default()
+    };
+    if view_dim == types::TextureViewDimension::D2Array || base_layer > 0 || layer_count > 1 {
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        uav_desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
+            MipSlice: base_mip,
+            FirstArraySlice: base_layer,
+            ArraySize: layer_count,
+            PlaneSlice: 0,
+        };
+    } else {
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        uav_desc.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: base_mip, PlaneSlice: 0 };
+    }
+    uav_desc
 }
 
 /// Builds a `D3D12_DEPTH_STENCIL_VIEW_DESC` targeting the exact mip and array slice.

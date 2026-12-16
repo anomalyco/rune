@@ -186,3 +186,66 @@ fn view_transition_and_srv_planes_respect_aspect_and_bounds() {
         check(fmt, fmt, Ta::Plane2, 0, 2, srv, &[0]);
     }
 }
+
+#[test]
+fn inferred_view_dimension_and_srv_uav_array_slice_descriptors() {
+    use super::clear::{build_srv_desc, build_uav_desc, infer_view_dimension};
+    use crate::types::{
+        TextureAspect as Ta, TextureDimension as Td, TextureFormat as Tf, TextureViewDimension as Tvd,
+    };
+    use crate::win_com::DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+
+    assert_eq!(infer_view_dimension(Td::D2, 2, 1, 1), Tvd::D2Array);
+    assert_eq!(infer_view_dimension(Td::D2, 2, 0, 1), Tvd::D2Array);
+    assert_eq!(infer_view_dimension(Td::D2, 2, 0, 2), Tvd::D2Array);
+    assert_eq!(infer_view_dimension(Td::D2, 1, 1, 1), Tvd::D2Array);
+    assert_eq!(infer_view_dimension(Td::D2, 1, 0, 1), Tvd::D2);
+    assert_eq!(infer_view_dimension(Td::D1, 1, 0, 1), Tvd::D1);
+    assert_eq!(infer_view_dimension(Td::D3, 4, 0, 1), Tvd::D3);
+
+    // Single-slice stencil SRV at layer 1 (both inferred D2Array and explicit D2) targets slice 1.
+    for dim in [Tvd::D2Array, Tvd::D2] {
+        let srv = build_srv_desc(1, Tf::Depth24PlusStencil8, Ta::StencilOnly, dim, 1, 1, 1, 1, 1);
+        assert_eq!(srv.Format, DXGI_FORMAT_X24_TYPELESS_G8_UINT);
+        assert_eq!(srv.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: `ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY` verified above.
+        let arr = unsafe { srv.Anonymous.Texture2DArray };
+        assert_eq!(
+            (arr.MostDetailedMip, arr.MipLevels, arr.FirstArraySlice, arr.ArraySize, arr.PlaneSlice),
+            (1, 1, 1, 1, 1)
+        );
+    }
+
+    // Explicit D2 at layer 0, count 1 remains non-array Texture2D.
+    let srv_d2 = build_srv_desc(1, Tf::Rgba8Unorm, Ta::All, Tvd::D2, 0, 1, 0, 1, 0);
+    assert_eq!(srv_d2.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
+    // SAFETY: `ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D` verified above.
+    let t2d = unsafe { srv_d2.Anonymous.Texture2D };
+    assert_eq!((t2d.MostDetailedMip, t2d.MipLevels, t2d.PlaneSlice), (0, 1, 0));
+
+    // MSAA views upgrade to Texture2DMSArray when targeting a non-zero layer or D2Array.
+    assert_eq!(
+        build_srv_desc(4, Tf::Rgba8Unorm, Ta::All, Tvd::D2, 0, 1, 0, 1, 0).ViewDimension,
+        D3D12_SRV_DIMENSION_TEXTURE2DMS
+    );
+    for dim in [Tvd::D2Array, Tvd::D2] {
+        let ms = build_srv_desc(4, Tf::Rgba8Unorm, Ta::All, dim, 0, 1, 1, 1, 0);
+        assert_eq!(ms.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY);
+        // SAFETY: `ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY` verified above.
+        let arr = unsafe { ms.Anonymous.Texture2DMSArray };
+        assert_eq!((arr.FirstArraySlice, arr.ArraySize), (1, 1));
+    }
+
+    // Storage UAVs use Texture2DArray for D2Array or non-zero layer slices.
+    assert_eq!(
+        build_uav_desc(Tf::Rgba8Unorm, Tvd::D2, 0, 0, 1).ViewDimension,
+        D3D12_UAV_DIMENSION_TEXTURE2D
+    );
+    for dim in [Tvd::D2Array, Tvd::D2] {
+        let uav = build_uav_desc(Tf::Rgba8Unorm, dim, 1, 1, 1);
+        assert_eq!(uav.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: `ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY` verified above.
+        let arr = unsafe { uav.Anonymous.Texture2DArray };
+        assert_eq!((arr.MipSlice, arr.FirstArraySlice, arr.ArraySize, arr.PlaneSlice), (1, 1, 1, 0));
+    }
+}

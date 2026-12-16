@@ -890,7 +890,7 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
         aspect, base_mip_level: m, mip_level_count: Some(1), base_array_layer: l, array_layer_count: Some(1), ..Default::default()
     }).expect("view");
     let (all_v, st_v, dp_v) = (mk_v(&ds_s, TextureAspect::All, 1, 1), mk_v(&ds_s, TextureAspect::StencilOnly, 1, 1), mk_v(&ds_s, TextureAspect::DepthOnly, 1, 1));
-    assert_eq!((st_v.aspect, dp_v.aspect), (TextureAspect::StencilOnly, TextureAspect::DepthOnly));
+    assert_eq!((st_v.aspect, dp_v.aspect, st_v.dimension, st_v.base_layer, st_v.layer_count), (TextureAspect::StencilOnly, TextureAspect::DepthOnly, crate::types::TextureViewDimension::D2Array, 1, 1));
     let mut e = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
     e.queue_texture_view(&all_v, dw);
     e.queue_texture_view(&st_v, srv);

@@ -12,13 +12,16 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
-use crate::dx12::command::{build_dsv_desc, build_rtv_desc, d3d12_plane_count, lazy_init_plane_count, srv_plane_slice};
+use crate::dx12::command::{
+    build_dsv_desc, build_rtv_desc, build_srv_desc, build_uav_desc, d3d12_plane_count,
+    infer_view_dimension, lazy_init_plane_count, srv_plane_slice,
+};
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
 use crate::dx12::readback::{ActiveMapLeases, BufferMapState};
 use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::{
-    Dx12Error, borrow_interface_temporarily, map_texture_format, map_texture_format_srv,
-    map_texture_format_typeless, set_debug_name,
+    Dx12Error, borrow_interface_temporarily, map_texture_format, map_texture_format_typeless,
+    set_debug_name,
 };
 use crate::lazy_init::LazyInit;
 use crate::types;
@@ -530,16 +533,8 @@ impl Dx12Texture {
                 self.array_layer_count.saturating_sub(base_layer).max(1)
             }
         });
-        let view_dim = desc.dimension.unwrap_or(match self.dimension {
-            types::TextureDimension::D1 => types::TextureViewDimension::D1,
-            types::TextureDimension::D2 => {
-                if layer_count > 1 {
-                    types::TextureViewDimension::D2Array
-                } else {
-                    types::TextureViewDimension::D2
-                }
-            }
-            types::TextureDimension::D3 => types::TextureViewDimension::D3,
+        let view_dim = desc.dimension.unwrap_or_else(|| {
+            infer_view_dimension(self.dimension, self.array_layer_count, base_layer, layer_count)
         });
         let is_depth = format.has_depth_aspect() || format.has_stencil_aspect();
 
@@ -565,71 +560,12 @@ impl Dx12Texture {
 
         let srv = if self.usage.contains(types::TextureUsages::TEXTURE_BINDING) {
             let h = self.heaps.cbv_cpu.alloc(&self.device)?;
-            let srv_plane = srv_plane_slice(self.format, format, desc.aspect, self.plane_slice, self.plane_count());
-            let mut srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: map_texture_format_srv(format, desc.aspect),
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                ..Default::default()
-            };
-            match view_dim {
-                types::TextureViewDimension::D1 => {
-                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
-                    srv_desc.Anonymous.Texture1D = D3D12_TEX1D_SRV {
-                        MostDetailedMip: base_mip,
-                        MipLevels: mip_count,
-                        ResourceMinLODClamp: 0.0,
-                    };
-                }
-                types::TextureViewDimension::D2 if self.sample_count > 1 => {
-                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
-                }
-                types::TextureViewDimension::D2 => {
-                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    srv_desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
-                        MostDetailedMip: base_mip,
-                        MipLevels: mip_count,
-                        PlaneSlice: srv_plane,
-                        ResourceMinLODClamp: 0.0,
-                    };
-                }
-                types::TextureViewDimension::D2Array => {
-                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-                    srv_desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: base_mip,
-                        MipLevels: mip_count,
-                        FirstArraySlice: base_layer,
-                        ArraySize: layer_count,
-                        PlaneSlice: srv_plane,
-                        ResourceMinLODClamp: 0.0,
-                    };
-                }
-                types::TextureViewDimension::Cube => {
-                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-                    srv_desc.Anonymous.TextureCube = D3D12_TEXCUBE_SRV {
-                        MostDetailedMip: base_mip,
-                        MipLevels: mip_count,
-                        ResourceMinLODClamp: 0.0,
-                    };
-                }
-                types::TextureViewDimension::CubeArray => {
-                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-                    srv_desc.Anonymous.TextureCubeArray = D3D12_TEXCUBE_ARRAY_SRV {
-                        MostDetailedMip: base_mip,
-                        MipLevels: mip_count,
-                        First2DArrayFace: base_layer,
-                        NumCubes: layer_count / 6,
-                        ResourceMinLODClamp: 0.0,
-                    };
-                }
-                types::TextureViewDimension::D3 => {
-                    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-                    srv_desc.Anonymous.Texture3D = D3D12_TEX3D_SRV {
-                        MostDetailedMip: base_mip,
-                        MipLevels: mip_count,
-                        ResourceMinLODClamp: 0.0,
-                    };
-                }
-            }
+            let srv_plane =
+                srv_plane_slice(self.format, format, desc.aspect, self.plane_slice, self.plane_count());
+            let srv_desc = build_srv_desc(
+                self.sample_count, format, desc.aspect, view_dim,
+                base_mip, mip_count, base_layer, layer_count, srv_plane,
+            );
             // SAFETY: `self.resource` and `h.raw` are valid for creating an SRV.
             unsafe { self.device.CreateShaderResourceView(&self.resource, Some(&srv_desc), h.raw) };
             Some(h)
@@ -639,12 +575,7 @@ impl Dx12Texture {
 
         let uav = if self.usage.contains(types::TextureUsages::STORAGE_BINDING) {
             let h = self.heaps.cbv_cpu.alloc(&self.device)?;
-            let mut uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: map_texture_format(format),
-                ..Default::default()
-            };
-            uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            uav_desc.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: base_mip, PlaneSlice: 0 };
+            let uav_desc = build_uav_desc(format, view_dim, base_mip, base_layer, layer_count);
             // SAFETY: `self.resource` and `h.raw` are valid for creating a UAV.
             unsafe {
                 self.device
@@ -658,6 +589,7 @@ impl Dx12Texture {
         Ok(Dx12TextureView {
             texture: self.clone(),
             format,
+            dimension: view_dim,
             base_mip,
             mip_count,
             base_layer,
@@ -699,6 +631,7 @@ impl Dx12Texture {
         Ok(Some(Dx12TextureView {
             texture: self.clone(),
             format: self.format,
+            dimension: view_dim,
             base_mip: mip,
             mip_count: 1,
             base_layer: layer,
@@ -735,6 +668,7 @@ impl Drop for Dx12TextureViewInner {
 pub struct Dx12TextureView {
     pub texture: Dx12Texture,
     pub format: types::TextureFormat,
+    pub dimension: types::TextureViewDimension,
     pub base_mip: u32,
     pub mip_count: u32,
     pub base_layer: u32,
