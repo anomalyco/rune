@@ -129,9 +129,9 @@ impl AaaMask {
 /// (0) and the tail (1).
 fn sort_and_link(edges: &mut [Edge]) {
     let mut order: Vec<usize> = (2..edges.len()).collect();
-    order.sort_unstable_by(|&a, &b| {
+    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| {
         let (ea, eb) = (&edges[a], &edges[b]);
-        (ea.upper_y, ea.x, ea.dx, a).cmp(&(eb.upper_y, eb.x, eb.dx, b))
+        (ea.upper_y, ea.x, ea.dx, a) < (eb.upper_y, eb.x, eb.dx, b)
     });
     let mut prev = 0;
     for &i in &order {
