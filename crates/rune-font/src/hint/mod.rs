@@ -1,0 +1,521 @@
+//! TrueType v40 (ClearType / subpixel) bytecode hinting interpreter.
+//!
+//! Pure Rust, zero-external-dependency, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`.
+//! Executes `fpgm`, `prep`, `cvt `, and per-glyph `glyf` bytecode with FreeType/skrifa v40
+//! backward-compatibility semantics (preserving horizontal widths and linear metrics in
+//! [`HintMode::Vertical`] and [`HintMode::SmoothLcd`]).
+
+mod composite;
+mod delta;
+mod exec;
+mod gasp;
+mod glyph;
+mod math;
+mod misc;
+mod ops_math;
+mod ops_point;
+mod state;
+mod zone;
+
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::be::{i16_at, tags, try_reserve, try_resize_fill, u16_at, u32_at};
+use crate::error::FontError;
+use crate::gvar::PHANTOM_POINTS;
+use crate::sfnt::FontRef;
+
+pub use gasp::{Gasp, GaspRange, gasp_behavior, gasp_flags};
+pub use glyph::outline_glyph_hinted;
+pub use math::{
+    F2Dot14, F26Dot6, ONE_14, Point26, PointI32, RoundMode, RoundState, ceil_26, compute_hinted_scale,
+    compute_rounded_ppem, div_16dot16, div_26dot6, dot14, floor_26, mul_16dot16, mul_26dot6,
+    mul_div, mul_div_no_round, mul14, normalize14, round_26, scale_funit,
+};
+pub use misc::getinfo_bits;
+pub use state::{GraphicsState, MAX_CALL_DEPTH, MAX_INSTRUCTIONS, RetainedState, Vm};
+pub use zone::{CoordAxis, DefTable, FuncDef, ON_CURVE, ProgramKind, TOUCH_BOTH, TOUCH_X, TOUCH_Y, Zone, ZoneId};
+
+/// Extra stack slots reserved above `maxp.maxStackElements` (FreeType heuristic).
+const STACK_SLACK: usize = 32;
+/// Largest `ppem` accepted so `ppem * 64.0` fits cleanly inside `i32`.
+const MAX_PPEM: f32 = 16_777_216.0;
+
+/// TrueType hinting target mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HintMode {
+    /// Disable TrueType hinting and emit scaled design outlines.
+    None,
+    /// TrueType v40 ClearType grayscale / vertical-only hinting (backward-compatibility enabled,
+    /// linear horizontal metrics preserved; matches DirectWrite natural mode).
+    #[default]
+    Vertical,
+    /// Full monochrome (bi-level) hinting along both X and Y axes without v40 backward
+    /// compatibility.
+    Mono,
+    /// TrueType v40 horizontal LCD smooth hinting with symmetrical rendering and linear horizontal
+    /// metrics preserved.
+    SmoothLcd,
+}
+
+impl HintMode {
+    /// Returns `true` for smooth / ClearType hinting modes ([`Self::Vertical`] and
+    /// [`Self::SmoothLcd`]).
+    #[inline]
+    pub const fn is_smooth(self) -> bool {
+        matches!(self, Self::Vertical | Self::SmoothLcd)
+    }
+
+    /// Returns `true` when horizontal linear metrics are preserved (locking v40 backward
+    /// compatibility on).
+    #[inline]
+    pub const fn preserves_linear_metrics(self) -> bool {
+        matches!(self, Self::Vertical | Self::SmoothLcd)
+    }
+
+    /// Resolves whether v40 backward-compatibility mode is active for a given `instruct_control`
+    /// bitmask.
+    #[inline]
+    pub const fn backward_compatibility(self, instruct_control: u8) -> bool {
+        self.preserves_linear_metrics() || (self.is_smooth() && (instruct_control & 0x04) == 0)
+    }
+}
+
+/// Error returned while initializing or executing the TrueType hinting interpreter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintError {
+    Font(FontError),
+    UnexpectedEof,
+    StackOverflow,
+    StackUnderflow,
+    CallStackOverflow,
+    CallStackUnderflow,
+    InstructionBudgetExceeded,
+    DivideByZero,
+    InvalidJump,
+    InvalidZone(i32),
+    InvalidCvtIndex(usize),
+    InvalidStorageIndex(usize),
+    InvalidPointIndex(usize),
+    InvalidContourIndex(usize),
+    InvalidDefinition(i32),
+    TooManyDefinitions,
+    DefinitionInGlyphProgram,
+    NestedDefinition,
+    UnhandledOpcode(u8),
+    InvalidStackValue(i32),
+    NegativeLoopCounter,
+    InvalidPpem,
+}
+
+impl From<FontError> for HintError {
+    #[inline]
+    fn from(err: FontError) -> Self {
+        Self::Font(err)
+    }
+}
+
+impl fmt::Display for HintError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Font(e) => fmt::Display::fmt(e, f),
+            Self::UnexpectedEof => f.write_str("unexpected end of TrueType bytecode"),
+            Self::StackOverflow => f.write_str("TrueType value stack overflow"),
+            Self::StackUnderflow => f.write_str("TrueType value stack underflow"),
+            Self::CallStackOverflow => f.write_str("TrueType call stack overflow"),
+            Self::CallStackUnderflow => f.write_str("TrueType call stack underflow"),
+            Self::InstructionBudgetExceeded => {
+                f.write_str("TrueType bytecode exceeded instruction or loop budget")
+            }
+            Self::DivideByZero => f.write_str("TrueType division by zero"),
+            Self::InvalidJump => f.write_str("TrueType relative jump out of bounds"),
+            Self::InvalidZone(z) => write!(f, "invalid TrueType zone index {z}"),
+            Self::InvalidCvtIndex(i) => write!(f, "TrueType CVT index {i} out of bounds"),
+            Self::InvalidStorageIndex(i) => write!(f, "TrueType storage index {i} out of bounds"),
+            Self::InvalidPointIndex(i) => write!(f, "TrueType point index {i} out of bounds"),
+            Self::InvalidContourIndex(i) => write!(f, "TrueType contour index {i} out of bounds"),
+            Self::InvalidDefinition(k) => write!(f, "undefined TrueType function or instruction {k}"),
+            Self::TooManyDefinitions => f.write_str("too many TrueType function definitions"),
+            Self::DefinitionInGlyphProgram => {
+                f.write_str("FDEF/IDEF is not permitted inside a glyph program")
+            }
+            Self::NestedDefinition => f.write_str("nested FDEF/IDEF definition"),
+            Self::UnhandledOpcode(op) => write!(f, "unhandled TrueType opcode 0x{op:02X}"),
+            Self::InvalidStackValue(v) => write!(f, "invalid TrueType stack argument {v}"),
+            Self::NegativeLoopCounter => f.write_str("negative TrueType SLOOP count"),
+            Self::InvalidPpem => f.write_str("invalid non-positive or non-finite hinting ppem"),
+        }
+    }
+}
+
+impl core::error::Error for HintError {}
+
+/// Hinting resource limits parsed from `maxp` version 1.0 (zeroed for version 0.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HintLimits {
+    pub max_zones: u16,
+    pub max_twilight_points: u16,
+    pub max_storage: u16,
+    pub max_function_defs: u16,
+    pub max_instruction_defs: u16,
+    pub max_stack_elements: u16,
+    pub max_size_of_instructions: u16,
+}
+
+impl HintLimits {
+    /// Parses `maxp` v1.0 hinting limits from raw `maxp` table bytes.
+    pub fn parse_maxp(data: &[u8]) -> Result<Self, FontError> {
+        let err = FontError::InvalidTable(tags::MAXP);
+        if data.len() < 6 {
+            return Err(err);
+        }
+        let version = u32_at(data, 0).ok_or(err)?;
+        if version == 0x0001_0000 && data.len() >= 28 {
+            Ok(Self {
+                max_zones: u16_at(data, 14).ok_or(err)?,
+                max_twilight_points: u16_at(data, 16).ok_or(err)?,
+                max_storage: u16_at(data, 18).ok_or(err)?,
+                max_function_defs: u16_at(data, 20).ok_or(err)?,
+                max_instruction_defs: u16_at(data, 22).ok_or(err)?,
+                max_stack_elements: u16_at(data, 24).ok_or(err)?,
+                max_size_of_instructions: u16_at(data, 26).ok_or(err)?,
+            })
+        } else {
+            Ok(Self::default())
+        }
+    }
+}
+
+/// Zero-copy view of a font's TrueType hinting tables (`fpgm`, `prep`, `cvt `, `cvar`, and `maxp`
+/// limits).
+#[derive(Clone, Copy, Debug)]
+pub struct HintProgram<'a> {
+    pub fpgm: &'a [u8],
+    pub prep: &'a [u8],
+    pub cvt: &'a [u8],
+    pub cvar: &'a [u8],
+    pub limits: HintLimits,
+    pub units_per_em: u16,
+    pub head_flags: u16,
+    pub axis_count: u16,
+    pub has_glyf: bool,
+}
+
+impl<'a> HintProgram<'a> {
+    /// Parses TrueType hinting tables and limits from `font`.
+    pub fn parse(font: &FontRef<'a>) -> Result<Self, FontError> {
+        let head = font.head()?;
+        let limits = HintLimits::parse_maxp(font.expect_table(tags::MAXP)?)?;
+        let fpgm = font.table_data(tags::FPGM).unwrap_or(&[]);
+        let prep = font.table_data(tags::PREP).unwrap_or(&[]);
+        let cvt = font.table_data(tags::CVT).unwrap_or(&[]);
+        let cvar = font.table_data(tags::CVAR).unwrap_or(&[]);
+        let axis_count = match font.gvar()? {
+            Some(g) => g.axis_count(),
+            None => font.fvar()?.map_or(0, |f| f.axis_count()),
+        };
+        let has_glyf = font.table_record(tags::GLYF).is_some()
+            && font.table_record(tags::LOCA).is_some();
+        Ok(Self {
+            fpgm,
+            prep,
+            cvt,
+            cvar,
+            limits,
+            units_per_em: head.units_per_em,
+            head_flags: head.flags,
+            axis_count,
+            has_glyf,
+        })
+    }
+
+    /// Returns the number of 16-bit Control Value Table entries.
+    #[inline]
+    pub const fn cvt_len(&self) -> usize {
+        self.cvt.len() / 2
+    }
+
+    /// Returns `true` when this face contains `glyf` outlines and any TrueType bytecode.
+    #[inline]
+    pub const fn has_hinting(&self) -> bool {
+        self.has_glyf
+            && !(self.limits.max_size_of_instructions == 0
+                && self.fpgm.is_empty()
+                && self.prep.is_empty())
+    }
+}
+
+/// Returns `true` when `font` contains TrueType `glyf` outlines and embedded bytecode (`fpgm`,
+/// `prep`, or glyph instructions), matching FreeType/skrifa's `prefer_interpreter`.
+pub fn has_hinting(font: &FontRef<'_>) -> bool {
+    if font.table_record(tags::GLYF).is_none() || font.table_record(tags::LOCA).is_none() {
+        return false;
+    }
+    let fpgm_len = font.table_record(tags::FPGM).map_or(0, |r| r.length);
+    let prep_len = font.table_record(tags::PREP).map_or(0, |r| r.length);
+    let max_ins = font
+        .table_data(tags::MAXP)
+        .and_then(|d| HintLimits::parse_maxp(d).ok())
+        .map_or(0, |l| l.max_size_of_instructions);
+    !(max_ins == 0 && fpgm_len == 0 && prep_len == 0)
+}
+
+/// Cached per-size TrueType hinting state produced by executing `fpgm` and `prep`.
+///
+/// Reused immutably across all glyphs of the same face, `ppem`, variation location, and
+/// [`HintMode`].
+#[derive(Clone, Debug)]
+pub struct HintInstance {
+    pub(crate) fdefs: Vec<FuncDef>,
+    pub(crate) idefs: Vec<FuncDef>,
+    pub(crate) cvt: Vec<i32>,
+    pub(crate) storage: Vec<i32>,
+    pub(crate) twilight_orig: Vec<Point26>,
+    pub(crate) twilight_cur: Vec<Point26>,
+    pub(crate) twilight_tags: Vec<u8>,
+    pub(crate) retained: RetainedState,
+    pub(crate) max_stack: usize,
+    pub(crate) axis_count: u16,
+    pub(crate) units_per_em: u16,
+    pub(crate) ppem: f32,
+    pub(crate) coords: Vec<F2Dot14>,
+    pub(crate) has_glyf: bool,
+}
+
+impl HintInstance {
+    /// Creates a new hinting instance for `font` at `ppem`, normalized `coords`, and `mode`.
+    pub fn new(
+        font: &FontRef<'_>,
+        ppem: f32,
+        coords: &[F2Dot14],
+        mode: HintMode,
+    ) -> Result<Self, HintError> {
+        let program = HintProgram::parse(font)?;
+        Self::from_program(&program, ppem, coords, mode)
+    }
+
+    /// Creates a new hinting instance from a parsed [`HintProgram`].
+    pub fn from_program(
+        program: &HintProgram<'_>,
+        ppem: f32,
+        coords: &[F2Dot14],
+        mode: HintMode,
+    ) -> Result<Self, HintError> {
+        if !ppem.is_finite() || ppem <= 0.0 || ppem >= MAX_PPEM {
+            return Err(HintError::InvalidPpem);
+        }
+        let mut owned_coords = Vec::new();
+        copy_into(&mut owned_coords, coords)?;
+        if mode == HintMode::None || !program.has_glyf {
+            return Ok(Self {
+                fdefs: Vec::new(),
+                idefs: Vec::new(),
+                cvt: Vec::new(),
+                storage: Vec::new(),
+                twilight_orig: Vec::new(),
+                twilight_cur: Vec::new(),
+                twilight_tags: Vec::new(),
+                retained: RetainedState::new(mode, 0, 0),
+                max_stack: 0,
+                axis_count: program.axis_count,
+                units_per_em: program.units_per_em,
+                ppem,
+                coords: owned_coords,
+                has_glyf: program.has_glyf,
+            });
+        }
+
+        let scale = compute_hinted_scale(ppem, program.units_per_em, program.head_flags)
+            .ok_or(HintError::InvalidPpem)?;
+        let r_ppem = compute_rounded_ppem(scale, program.units_per_em);
+        let cvt_len = program.cvt_len();
+        let mut cvt = Vec::new();
+        try_reserve(&mut cvt, cvt_len)?;
+        for i in 0..cvt_len {
+            let raw = i16_at(program.cvt, i * 2).unwrap_or(0) as i32;
+            cvt.push(raw * 64);
+        }
+        if !program.cvar.is_empty() {
+            misc::apply_cvar_deltas(program.cvar, program.axis_count, coords, &mut cvt)?;
+        }
+        let cvt_scale = scale >> 6;
+        for value in &mut cvt {
+            *value = mul_16dot16(*value, cvt_scale);
+        }
+
+        let mut storage = Vec::new();
+        try_resize_fill(&mut storage, program.limits.max_storage as usize, 0)?;
+        let mut fdefs = Vec::new();
+        try_resize_fill(
+            &mut fdefs,
+            program.limits.max_function_defs as usize,
+            FuncDef::default(),
+        )?;
+        let mut idefs = Vec::new();
+        try_resize_fill(
+            &mut idefs,
+            program.limits.max_instruction_defs as usize,
+            FuncDef::default(),
+        )?;
+        let tw_len = program
+            .limits
+            .max_twilight_points
+            .saturating_add(PHANTOM_POINTS as u16) as usize;
+        let mut twilight = Zone::new();
+        twilight.resize_zero(tw_len)?;
+        twilight.unscaled.clear();
+        copy_into(&mut twilight.contours, &[tw_len.min(u16::MAX as usize) as u16])?;
+        let mut glyph = Zone::new();
+        let max_stack = (program.limits.max_stack_elements as usize).saturating_add(STACK_SLACK);
+        let mut stack = Vec::new();
+        try_resize_fill(&mut stack, max_stack, 0)?;
+
+        let retained = {
+            let mut vm = Vm::new(
+                RetainedState::new(mode, scale, r_ppem),
+                &mut stack,
+                &mut cvt,
+                &mut storage,
+                &mut twilight,
+                &mut glyph,
+                DefTable::Mut(&mut fdefs),
+                DefTable::Mut(&mut idefs),
+                &owned_coords,
+                program.axis_count,
+            );
+            vm.graphics.pedantic = false;
+            vm.run(ProgramKind::Font, program.fpgm, program.prep, &[], false)?;
+            vm.run(ProgramKind::Prep, program.fpgm, program.prep, &[], false)?;
+            vm.graphics.retained
+        };
+
+        Ok(Self {
+            fdefs,
+            idefs,
+            cvt,
+            storage,
+            twilight_orig: twilight.orig,
+            twilight_cur: twilight.cur,
+            twilight_tags: twilight.tags,
+            retained,
+            max_stack,
+            axis_count: program.axis_count,
+            units_per_em: program.units_per_em,
+            ppem,
+            coords: owned_coords,
+            has_glyf: true,
+        })
+    }
+
+    #[inline]
+    pub const fn mode(&self) -> HintMode {
+        self.retained.mode
+    }
+
+    #[inline]
+    pub const fn ppem(&self) -> f32 {
+        self.ppem
+    }
+
+    #[inline]
+    pub const fn rounded_ppem(&self) -> i32 {
+        self.retained.ppem
+    }
+
+    #[inline]
+    pub const fn scale(&self) -> i32 {
+        self.retained.scale
+    }
+
+    #[inline]
+    pub const fn units_per_em(&self) -> u16 {
+        self.units_per_em
+    }
+
+    #[inline]
+    pub fn coords(&self) -> &[F2Dot14] {
+        &self.coords
+    }
+
+    /// Returns `true` when glyph-level bytecode execution is enabled (neither [`HintMode::None`]
+    /// nor disabled by `prep` via `INSTCTRL`).
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        self.has_glyf
+            && !matches!(self.retained.mode, HintMode::None)
+            && (self.retained.instruct_control & 1) == 0
+    }
+
+    /// Returns `true` when TrueType v40 backward-compatibility mode is active.
+    #[inline]
+    pub const fn backward_compatibility(&self) -> bool {
+        self.retained
+            .mode
+            .backward_compatibility(self.retained.instruct_control)
+    }
+
+    #[inline]
+    pub fn cvt(&self) -> &[i32] {
+        &self.cvt
+    }
+
+    #[inline]
+    pub fn storage(&self) -> &[i32] {
+        &self.storage
+    }
+
+    /// Returns the number of active `FDEF` entries populated by `fpgm`/`prep`.
+    #[inline]
+    pub fn function_count(&self) -> usize {
+        self.fdefs.iter().filter(|d| d.active).count()
+    }
+}
+
+/// Reusable scratch storage embedded inside [`crate::glyf::GlyphScratch`] for hinted decoding.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HintScratch {
+    pub out_scaled: Vec<Point26>,
+    pub out_tags: Vec<u8>,
+    pub out_contours: Vec<u16>,
+    pub stack: Vec<i32>,
+    pub cvt: Vec<i32>,
+    pub storage: Vec<i32>,
+    pub twilight: Zone,
+    pub glyph: Zone,
+    pub components: Vec<composite::HintComponent>,
+    pub comp_deltas: Vec<(i32, i32)>,
+}
+
+impl HintScratch {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            out_scaled: Vec::new(),
+            out_tags: Vec::new(),
+            out_contours: Vec::new(),
+            stack: Vec::new(),
+            cvt: Vec::new(),
+            storage: Vec::new(),
+            twilight: Zone::new(),
+            glyph: Zone::new(),
+            components: Vec::new(),
+            comp_deltas: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.out_scaled.clear();
+        self.out_tags.clear();
+        self.out_contours.clear();
+        self.components.clear();
+        self.comp_deltas.clear();
+    }
+}
+
+#[inline]
+pub(crate) fn copy_into<T: Copy>(dst: &mut Vec<T>, src: &[T]) -> Result<(), FontError> {
+    dst.clear();
+    try_reserve(dst, src.len())?;
+    dst.extend_from_slice(src);
+    Ok(())
+}

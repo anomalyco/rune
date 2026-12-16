@@ -36,6 +36,7 @@ mod color;
 mod error;
 mod glyf;
 mod gvar;
+pub mod hint;
 mod hvar;
 mod kern;
 mod latin;
@@ -61,6 +62,10 @@ pub use color::{
 pub use error::FontError;
 pub use glyf::{GlyphScratch, MAX_COMPOSITE_COMPONENTS, MAX_COMPOSITE_DEPTH};
 pub use gvar::Gvar;
+pub use hint::{
+    F26Dot6, Gasp, GaspRange, HintError, HintInstance, HintLimits, HintMode, HintProgram, Point26,
+    PointI32, RoundMode, RoundState, gasp_behavior, gasp_flags, has_hinting, outline_glyph_hinted,
+};
 pub use hvar::{DeltaSetIndexMap, Hvar, ItemVariationStore};
 pub use kern::{GposKern, Kern};
 pub use latin::{AsciiCache, LatinKern, ShapedGlyph};

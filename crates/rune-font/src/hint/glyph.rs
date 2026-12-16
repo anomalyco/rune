@@ -1,0 +1,508 @@
+use crate::be::{
+    Cursor, GlyphId, i16_at, round_f32_to_i32, tags, try_reserve, try_resize_fill, u16_at, u32_at,
+};
+use crate::error::FontError;
+use crate::glyf::{GlyphScratch, MAX_COMPOSITE_DEPTH};
+use crate::gvar::{Gvar, GvarInput, PHANTOM_POINTS, Point};
+use crate::hint::math::{F26Dot6, Point26, PointI32, mul_16dot16, scale_funit};
+use crate::hint::state::Vm;
+use crate::hint::zone::{DefTable, ON_CURVE, ProgramKind};
+use crate::hint::{HintError, HintInstance, HintMode, HintScratch, copy_into};
+use crate::hvar::Hvar;
+use crate::metrics::{Head, Hmtx, Maxp, Vmtx};
+use crate::outline::{GlyphMetrics, OutlineSink, compute_bbox, emit_contours, outline_glyph_scaled};
+use crate::sfnt::FontRef;
+use crate::var::has_non_zero_coords;
+
+const X_SHORT_VECTOR: u8 = 0x02;
+const Y_SHORT_VECTOR: u8 = 0x04;
+const REPEAT_FLAG: u8 = 0x08;
+const X_IS_SAME_OR_POSITIVE: u8 = 0x10;
+const Y_IS_SAME_OR_POSITIVE: u8 = 0x20;
+
+/// Emits a glyph outline in scaled pixel coordinates (`ppem`, y-up) hinted with `instance`.
+///
+/// Falls back to scaled unhinted outlines when `instance.mode()` is [`HintMode::None`] or when
+/// the font carries `CFF `/`CFF2` outlines instead of TrueType `glyf`.
+pub fn outline_glyph_hinted(
+    font: &FontRef<'_>,
+    instance: &HintInstance,
+    gid: GlyphId,
+    scratch: &mut GlyphScratch,
+    sink: &mut dyn OutlineSink,
+) -> Result<GlyphMetrics, HintError> {
+    if !instance.has_glyf || instance.mode() == HintMode::None {
+        let scale = instance.ppem() / instance.units_per_em().max(1) as f32;
+        return outline_glyph_scaled(font, gid, instance.coords(), scale, scratch, sink)
+            .map_err(HintError::Font);
+    }
+    scratch.hint.reset();
+    let mut loader = HintLoader::from_font(font, instance)?;
+    loader.load_glyph(gid, 0, scratch)?;
+    let x_shift = loader.phantom[0].x;
+    if x_shift != F26Dot6::ZERO {
+        for pt in &mut scratch.hint.out_scaled {
+            pt.x -= x_shift;
+        }
+    }
+    let count = scratch.hint.out_scaled.len();
+    scratch.points.clear();
+    try_reserve(&mut scratch.points, count)?;
+    for i in 0..count {
+        let pt = scratch.hint.out_scaled[i];
+        let tag = scratch.hint.out_tags[i];
+        scratch.points.push(Point {
+            x: pt.x.to_f32(),
+            y: pt.y.to_f32(),
+            on_curve: (tag & ON_CURVE) != 0,
+        });
+    }
+    scratch.contour_ends.clear();
+    try_reserve(&mut scratch.contour_ends, scratch.hint.out_contours.len())?;
+    for &end in &scratch.hint.out_contours {
+        scratch.contour_ends.push(end as usize);
+    }
+    let bbox = compute_bbox(&scratch.points);
+    emit_contours(&scratch.points, &scratch.contour_ends, sink);
+    let advance_width = if instance.mode().preserves_linear_metrics() {
+        loader.linear_advance * (instance.ppem() / instance.units_per_em().max(1) as f32)
+    } else {
+        (loader.phantom[1].x - loader.phantom[0].x).to_f32()
+    };
+    let lsb = match bbox {
+        Some(r) => r.x_min,
+        None => scale_funit(loader.top_lsb, instance.scale()).to_f32(),
+    };
+    Ok(GlyphMetrics {
+        advance_width,
+        lsb,
+        bbox,
+    })
+}
+
+pub(super) struct HintLoader<'a> {
+    head: Head,
+    maxp: Maxp,
+    hmtx: Hmtx<'a>,
+    vmtx: Option<Vmtx<'a>>,
+    v_ascender: i32,
+    v_height: i32,
+    loca: &'a [u8],
+    glyf: &'a [u8],
+    pub(super) fpgm: &'a [u8],
+    pub(super) prep: &'a [u8],
+    pub(super) hvar: Option<Hvar<'a>>,
+    pub(super) gvar: Option<Gvar<'a>>,
+    pub(super) instance: &'a HintInstance,
+    pub(super) visited_components: usize,
+    pub(super) phantom: [Point26; PHANTOM_POINTS],
+    pub(super) linear_advance: f32,
+    top_lsb: i32,
+}
+
+impl<'a> HintLoader<'a> {
+    fn from_font(font: &FontRef<'a>, instance: &'a HintInstance) -> Result<Self, HintError> {
+        let head = font.head()?;
+        let maxp = font.maxp()?;
+        let hhea = font.hhea()?;
+        let hmtx = Hmtx::parse(
+            font.expect_table(tags::HMTX)?,
+            hhea.number_of_h_metrics,
+            maxp.num_glyphs,
+        )?;
+        let (v_ascender, v_height) = match font.os2() {
+            Ok(os2) if os2.s_typo_ascender != 0 || os2.s_typo_descender != 0 => (
+                os2.s_typo_ascender as i32,
+                os2.s_typo_ascender as i32 - os2.s_typo_descender as i32,
+            ),
+            _ => (
+                hhea.ascender as i32,
+                hhea.ascender as i32 - hhea.descender as i32,
+            ),
+        };
+        let vmtx = font.vmtx()?;
+        let loca = font.expect_table(tags::LOCA)?;
+        let glyf = font.expect_table(tags::GLYF)?;
+        let fpgm = font.table_data(tags::FPGM).unwrap_or(&[]);
+        let prep = font.table_data(tags::PREP).unwrap_or(&[]);
+        let varied = has_non_zero_coords(instance.coords());
+        let hvar = if varied { font.hvar()? } else { None };
+        let gvar = if varied { font.gvar()? } else { None };
+        Ok(Self {
+            head,
+            maxp,
+            hmtx,
+            vmtx,
+            v_ascender,
+            v_height,
+            loca,
+            glyf,
+            fpgm,
+            prep,
+            hvar,
+            gvar,
+            instance,
+            visited_components: 0,
+            phantom: [Point26::ZERO; PHANTOM_POINTS],
+            linear_advance: 0.0,
+            top_lsb: 0,
+        })
+    }
+
+    fn glyph_slice(&self, gid: GlyphId) -> Result<&'a [u8], FontError> {
+        if gid.0 >= self.maxp.num_glyphs {
+            return Err(FontError::InvalidGlyphId);
+        }
+        let err = FontError::InvalidTable(tags::LOCA);
+        let idx = gid.0 as usize;
+        let (start, end) = if self.head.is_long_loca() {
+            (
+                u32_at(self.loca, idx.checked_mul(4).ok_or(FontError::Overflow)?)
+                    .ok_or(err)? as usize,
+                u32_at(
+                    self.loca,
+                    (idx + 1).checked_mul(4).ok_or(FontError::Overflow)?,
+                )
+                .ok_or(err)? as usize,
+            )
+        } else {
+            (
+                u16_at(self.loca, idx.checked_mul(2).ok_or(FontError::Overflow)?)
+                    .ok_or(err)? as usize
+                    * 2,
+                u16_at(
+                    self.loca,
+                    (idx + 1).checked_mul(2).ok_or(FontError::Overflow)?,
+                )
+                .ok_or(err)? as usize
+                    * 2,
+            )
+        };
+        if end < start || end > self.glyf.len() {
+            return Err(err);
+        }
+        Ok(&self.glyf[start..end])
+    }
+
+    fn setup_phantom(
+        &mut self,
+        gid: GlyphId,
+        x_min: i16,
+        y_max: i16,
+        is_top: bool,
+    ) -> Result<(), FontError> {
+        let (adv, lsb) = self.hmtx.h_metrics(gid).ok_or(FontError::InvalidGlyphId)?;
+        let (adv_eff, lsb_eff) = if let Some(hvar) = self.hvar {
+            (
+                adv as f32 + hvar.advance_delta(gid, self.instance.coords()),
+                lsb as f32 + hvar.lsb_delta(gid, self.instance.coords()).unwrap_or(0.0),
+            )
+        } else {
+            (adv as f32, lsb as f32)
+        };
+        self.linear_advance = adv_eff;
+        let adv_i = round_f32_to_i32(adv_eff);
+        let lsb_i = round_f32_to_i32(lsb_eff);
+        if is_top {
+            self.top_lsb = lsb_i;
+        }
+        let (vadv, tsb) = match self.vmtx.and_then(|v| v.v_metrics(gid)) {
+            Some((a, t)) => (a as i32, t as i32),
+            None => (self.v_height, self.v_ascender - y_max as i32),
+        };
+        let p0x = x_min as i32 - lsb_i;
+        let p2y = y_max as i32 + tsb;
+        // Raw unscaled font units stored in `.0` until scaled by the caller.
+        self.phantom[0] = Point26::new(F26Dot6(p0x), F26Dot6::ZERO);
+        self.phantom[1] = Point26::new(F26Dot6(p0x + adv_i), F26Dot6::ZERO);
+        self.phantom[2] = Point26::new(F26Dot6::ZERO, F26Dot6(p2y));
+        self.phantom[3] = Point26::new(F26Dot6::ZERO, F26Dot6(p2y - vadv));
+        Ok(())
+    }
+
+    pub(super) fn load_glyph(
+        &mut self,
+        gid: GlyphId,
+        depth: usize,
+        scratch: &mut GlyphScratch,
+    ) -> Result<(), HintError> {
+        if depth >= MAX_COMPOSITE_DEPTH {
+            return Err(FontError::CompositeDepthExceeded.into());
+        }
+        let slice = self.glyph_slice(gid)?;
+        if slice.is_empty() {
+            self.setup_phantom(gid, 0, 0, depth == 0)?;
+            return self.finish_empty(gid, scratch);
+        }
+        let err = FontError::InvalidTable(tags::GLYF);
+        if slice.len() < 10 {
+            return Err(err.into());
+        }
+        let num_contours = i16_at(slice, 0).ok_or(err)?;
+        let x_min = i16_at(slice, 2).ok_or(err)?;
+        let y_max = i16_at(slice, 8).ok_or(err)?;
+        self.setup_phantom(gid, x_min, y_max, depth == 0)?;
+        if num_contours == 0 {
+            return self.finish_empty(gid, scratch);
+        }
+        let body = Cursor::at(slice, 10)?;
+        if num_contours > 0 {
+            self.load_simple(gid, num_contours as usize, body, scratch)
+        } else {
+            self.load_composite(gid, body, depth, scratch)
+        }
+    }
+
+    fn finish_empty(&mut self, gid: GlyphId, scratch: &mut GlyphScratch) -> Result<(), HintError> {
+        if self.hvar.is_none() {
+            if let Some(gvar) = self.gvar {
+                let input = GvarInput {
+                    gid,
+                    coords: self.instance.coords(),
+                    point_count: 0,
+                    orig_points: &[],
+                    contour_ends: &[],
+                };
+                if gvar.compute_deltas(&input, &mut scratch.gvar)? {
+                    let pp0_dx = scratch.gvar.total_dx[0];
+                    let pp1_dx = scratch.gvar.total_dx[1];
+                    self.phantom[0].x.0 += round_f32_to_i32(pp0_dx);
+                    self.phantom[1].x.0 += round_f32_to_i32(pp1_dx);
+                    self.linear_advance += pp1_dx - pp0_dx;
+                }
+            }
+        }
+        let scale = self.instance.scale();
+        for p in &mut self.phantom {
+            *p = Point26::new(scale_funit(p.x.0, scale), scale_funit(p.y.0, scale));
+        }
+        Ok(())
+    }
+
+    fn load_simple(
+        &mut self,
+        gid: GlyphId,
+        num_contours: usize,
+        mut cur: Cursor<'_>,
+        scratch: &mut GlyphScratch,
+    ) -> Result<(), HintError> {
+        let err = FontError::InvalidTable(tags::GLYF);
+        let point_base = scratch.hint.out_scaled.len();
+        scratch.local_contour_ends.clear();
+        try_reserve(&mut scratch.local_contour_ends, num_contours)?;
+        let mut prev_end: Option<u16> = None;
+        for _ in 0..num_contours {
+            let end = cur.read_u16().map_err(|_| err)?;
+            if let Some(prev) = prev_end {
+                if end <= prev {
+                    return Err(err.into());
+                }
+            }
+            prev_end = Some(end);
+            scratch.local_contour_ends.push(end);
+        }
+        let num_points = prev_end.map_or(0, |e| e as usize + 1);
+        if point_base + num_points > u16::MAX as usize {
+            return Err(FontError::Overflow.into());
+        }
+        let instr_len = cur.read_u16().map_err(|_| err)? as usize;
+        let ins = cur.read_bytes(instr_len).map_err(|_| err)?;
+
+        scratch.flags.clear();
+        try_reserve(&mut scratch.flags, num_points)?;
+        while scratch.flags.len() < num_points {
+            let flag = cur.read_u8().map_err(|_| err)?;
+            scratch.flags.push(flag);
+            if (flag & REPEAT_FLAG) != 0 {
+                let repeat = cur.read_u8().map_err(|_| err)? as usize;
+                if scratch.flags.len() + repeat > num_points {
+                    return Err(err.into());
+                }
+                scratch.flags.resize(scratch.flags.len() + repeat, flag);
+            }
+        }
+
+        let total = num_points + PHANTOM_POINTS;
+        scratch.hint.glyph.resize_zero(total)?;
+        let mut x = 0i32;
+        for (i, &flag) in scratch.flags.iter().enumerate() {
+            let dx = read_coord_delta(&mut cur, flag, X_SHORT_VECTOR, X_IS_SAME_OR_POSITIVE, err)?;
+            x = x.wrapping_add(dx);
+            scratch.hint.glyph.unscaled[i].x = x;
+            scratch.hint.glyph.tags[i] = flag & ON_CURVE;
+        }
+        let mut y = 0i32;
+        for (i, &flag) in scratch.flags.iter().enumerate() {
+            let dy = read_coord_delta(&mut cur, flag, Y_SHORT_VECTOR, Y_IS_SAME_OR_POSITIVE, err)?;
+            y = y.wrapping_add(dy);
+            scratch.hint.glyph.unscaled[i].y = y;
+        }
+        for i in 0..PHANTOM_POINTS {
+            scratch.hint.glyph.unscaled[num_points + i] =
+                PointI32::new(self.phantom[i].x.0, self.phantom[i].y.0);
+        }
+
+        let scale = self.instance.scale();
+        let mut have_deltas = false;
+        if let Some(gvar) = self.gvar {
+            scratch.points.clear();
+            try_reserve(&mut scratch.points, num_points)?;
+            for i in 0..num_points {
+                let u = scratch.hint.glyph.unscaled[i];
+                scratch.points.push(Point {
+                    x: u.x as f32,
+                    y: u.y as f32,
+                    on_curve: (scratch.hint.glyph.tags[i] & ON_CURVE) != 0,
+                });
+            }
+            let input = GvarInput {
+                gid,
+                coords: self.instance.coords(),
+                point_count: num_points,
+                orig_points: &scratch.points,
+                contour_ends: &scratch.local_contour_ends,
+            };
+            if gvar.compute_deltas(&input, &mut scratch.gvar)? {
+                have_deltas = true;
+                let apply_h_gvar = self.hvar.is_none();
+                for i in 0..total {
+                    let is_h_phantom = i == num_points || i == num_points + 1;
+                    let u = scratch.hint.glyph.unscaled[i];
+                    if is_h_phantom && !apply_h_gvar {
+                        scratch.hint.glyph.cur[i] =
+                            Point26::new(scale_funit(u.x, scale), scale_funit(u.y, scale));
+                        continue;
+                    }
+                    let dx_f = scratch.gvar.total_dx.get(i).copied().unwrap_or(0.0);
+                    let dy_f = scratch.gvar.total_dy.get(i).copied().unwrap_or(0.0);
+                    let dx26 = round_f32_to_i32(dx_f * 64.0);
+                    let dy26 = round_f32_to_i32(dy_f * 64.0);
+                    let sx = mul_16dot16(u.x.wrapping_shl(6).wrapping_add(dx26), scale);
+                    let sy = mul_16dot16(u.y.wrapping_shl(6).wrapping_add(dy26), scale);
+                    scratch.hint.glyph.cur[i] =
+                        Point26::new(F26Dot6(F26Dot6(sx).to_i32()), F26Dot6(F26Dot6(sy).to_i32()));
+                    scratch.hint.glyph.unscaled[i] = PointI32::new(
+                        u.x.wrapping_add(round_f32_to_i32(dx_f)),
+                        u.y.wrapping_add(round_f32_to_i32(dy_f)),
+                    );
+                }
+                if apply_h_gvar {
+                    let pp0_dx = scratch.gvar.total_dx.get(num_points).copied().unwrap_or(0.0);
+                    let pp1_dx = scratch.gvar.total_dx.get(num_points + 1).copied().unwrap_or(0.0);
+                    self.linear_advance += pp1_dx - pp0_dx;
+                }
+            }
+        }
+        if !have_deltas {
+            for i in 0..total {
+                let u = scratch.hint.glyph.unscaled[i];
+                scratch.hint.glyph.cur[i] =
+                    Point26::new(scale_funit(u.x, scale), scale_funit(u.y, scale));
+            }
+        }
+
+        self.phantom
+            .copy_from_slice(&scratch.hint.glyph.cur[num_points..total]);
+        if self.instance.is_enabled() {
+            if !ins.is_empty() {
+                scratch
+                    .hint
+                    .glyph
+                    .orig
+                    .copy_from_slice(&scratch.hint.glyph.cur);
+                for p in &mut scratch.hint.glyph.cur[num_points..total] {
+                    *p = p.round();
+                }
+                copy_into(&mut scratch.hint.glyph.contours, &scratch.local_contour_ends)?;
+                let update_phantom = run_glyph_vm(
+                    self.instance,
+                    self.fpgm,
+                    self.prep,
+                    ins,
+                    false,
+                    &mut scratch.hint,
+                )?;
+                if update_phantom {
+                    self.phantom
+                        .copy_from_slice(&scratch.hint.glyph.cur[num_points..total]);
+                }
+            } else if !self.instance.backward_compatibility() {
+                for p in &mut self.phantom {
+                    *p = p.round();
+                }
+            }
+        }
+
+        try_reserve(&mut scratch.hint.out_scaled, num_points)?;
+        try_reserve(&mut scratch.hint.out_tags, num_points)?;
+        try_reserve(&mut scratch.hint.out_contours, num_contours)?;
+        scratch
+            .hint
+            .out_scaled
+            .extend_from_slice(&scratch.hint.glyph.cur[..num_points]);
+        scratch
+            .hint
+            .out_tags
+            .extend_from_slice(&scratch.hint.glyph.tags[..num_points]);
+        let base_u16 = point_base as u16;
+        for &end in &scratch.local_contour_ends {
+            scratch.hint.out_contours.push(end + base_u16);
+        }
+        Ok(())
+    }
+}
+
+fn read_coord_delta(
+    cur: &mut Cursor<'_>,
+    flag: u8,
+    short_bit: u8,
+    same_or_pos_bit: u8,
+    err: FontError,
+) -> Result<i32, FontError> {
+    if (flag & short_bit) != 0 {
+        let v = cur.read_u8().map_err(|_| err)? as i32;
+        Ok(if (flag & same_or_pos_bit) != 0 { v } else { -v })
+    } else if (flag & same_or_pos_bit) != 0 {
+        Ok(0)
+    } else {
+        Ok(cur.read_i16().map_err(|_| err)? as i32)
+    }
+}
+
+pub(super) fn run_glyph_vm(
+    instance: &HintInstance,
+    fpgm: &[u8],
+    prep: &[u8],
+    ins: &[u8],
+    is_composite: bool,
+    scratch: &mut HintScratch,
+) -> Result<bool, HintError> {
+    try_resize_fill(&mut scratch.stack, instance.max_stack, 0)?;
+    copy_into(&mut scratch.cvt, &instance.cvt)?;
+    copy_into(&mut scratch.storage, &instance.storage)?;
+    copy_into(&mut scratch.twilight.orig, &instance.twilight_orig)?;
+    copy_into(&mut scratch.twilight.cur, &instance.twilight_cur)?;
+    copy_into(&mut scratch.twilight.tags, &instance.twilight_tags)?;
+    scratch.twilight.unscaled.clear();
+    let tw_len = scratch.twilight.cur.len().min(u16::MAX as usize) as u16;
+    copy_into(&mut scratch.twilight.contours, &[tw_len])?;
+    let mut vm = Vm::new(
+        instance.retained,
+        &mut scratch.stack,
+        &mut scratch.cvt,
+        &mut scratch.storage,
+        &mut scratch.twilight,
+        &mut scratch.glyph,
+        DefTable::Ref(&instance.fdefs),
+        DefTable::Ref(&instance.idefs),
+        &instance.coords,
+        instance.axis_count,
+    );
+    vm.graphics.pedantic = false;
+    // Matches FreeType/skrifa: non-pedantic per-glyph bytecode errors retain the outline
+    // accumulated so far without overwriting phantom metrics or discarding the glyph.
+    let ok = vm
+        .run(ProgramKind::Glyph, fpgm, prep, ins, is_composite)
+        .is_ok();
+    Ok(ok && !vm.graphics.backward_compatibility)
+}
