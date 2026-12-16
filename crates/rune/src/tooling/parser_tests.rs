@@ -672,3 +672,84 @@ fn test_script_helpers_panic_instead_of_exiting_on_invalid_script() {
         assert!(msg.contains("unknown key down"), "unexpected panic message: {msg:?}");
     }
 }
+
+#[test]
+fn clipboard_and_custom_paste_formats_parse_validate_and_seed() {
+    let script = parse_script(json!([
+        {"t": 0.0, "clipboard": "plain-copy"},
+        {"t": 0.1, "clipboard": {
+            "text": "fallback",
+            "html": "<b>bold</b><script>evil()</script>",
+            "formats": {
+                "application/x-doc": "doc-utf8",
+                "application/octet-stream": [1, 2, 255],
+                "text/csv": {"text": "a,b"},
+                "application/x-bin": {"bytes": [9, 10]}
+            }
+        }},
+        {"t": 0.2, "type": "clipboard", "text": "typed", "formats": {"application/x-id": "42"}},
+        {"t": 0.3, "paste": {"text": "p1", "formats": {"application/x-node": "n1"}}},
+        {"t": 0.4, "type": "paste", "text": "p2", "formats": {"application/x-node": [7, 8]}}
+    ]));
+    assert_eq!(script.len(), 5);
+    assert!(!script[0].kind.stamps_input_time());
+    assert!(!script[1].kind.stamps_input_time());
+    assert!(script[3].kind.stamps_input_time());
+
+    let Kind::Clipboard(c0) = &script[0].kind else { panic!("expected Clipboard") };
+    assert_eq!(c0.text(), "plain-copy");
+    let ScriptEvent::Clipboard(pub0) = script[0].public().event else { panic!("expected ScriptEvent::Clipboard") };
+    assert_eq!(pub0, *c0);
+
+    let Kind::Clipboard(c1) = &script[1].kind else { panic!("expected Clipboard") };
+    assert_eq!(c1.text(), "fallback");
+    assert_eq!(c1.html(), Some("<b>bold</b><script>evil()</script>"));
+    assert_eq!(c1.custom_type("application/x-doc"), Some(b"doc-utf8".as_slice()));
+    assert_eq!(c1.custom_type("application/octet-stream"), Some(&[1u8, 2, 255][..]));
+    assert_eq!(c1.custom_type("text/csv"), Some(b"a,b".as_slice()));
+    assert_eq!(c1.custom_type("application/x-bin"), Some(&[9u8, 10][..]));
+
+    let Kind::Clipboard(c2) = &script[2].kind else { panic!("expected typed Clipboard") };
+    assert_eq!(c2.text(), "typed");
+    assert_eq!(c2.custom_type("application/x-id"), Some(b"42".as_slice()));
+
+    let Kind::Paste(p1) = &script[3].kind else { panic!("expected Paste") };
+    assert!(p1.is_rich());
+    assert_eq!(p1.custom_type("application/x-node"), Some(b"n1".as_slice()));
+    let ScriptEvent::PasteContent(pub_p1) = script[3].public().event else { panic!("expected PasteContent") };
+    assert_eq!(pub_p1, *p1);
+
+    let Kind::Paste(p2) = &script[4].kind else { panic!("expected typed Paste") };
+    assert_eq!(p2.custom_type("application/x-node"), Some(&[7u8, 8][..]));
+
+    // Validation errors: invalid MIME, >255 / negative bytes, conflicting text+bytes, bad shapes.
+    for bad in [
+        json!([{"clipboard": 123}]),
+        json!([{"paste": {"formats": "not-an-object"}}]),
+        json!([{"paste": {"formats": {"bad mime": "v"}}}]),
+        json!([{"paste": {"formats": {"": "v"}}}]),
+        json!([{"paste": {"formats": {"application/x-a": [256]}}}]),
+        json!([{"paste": {"formats": {"application/x-a": [-1]}}}]),
+        json!([{"paste": {"formats": {"application/x-a": {"text": "a", "bytes": [1]}}}}]),
+        json!([{"paste": {"formats": {"application/x-a": {"unknown": "x"}}}}]),
+        json!([{"paste": {"formats": {"application/x-a": {}}}}]),
+    ] {
+        assert!(try_parse_script(bad.clone()).is_err(), "expected error for {bad}");
+    }
+
+    // `seed_script_clipboard` attaches lazily when absent, sanitizes HTML, and reuses existing board.
+    let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| crate::el(), (40.0, 40.0), Env::new(false, 1.0));
+    assert!(!rt.core().has_memory_clipboard());
+    seed_script_clipboard(rt.core_mut(), None, c1);
+    assert!(rt.core().has_memory_clipboard());
+    let board = rt.core().memory_clipboard().cloned().expect("attached clipboard");
+    assert_eq!(board.read_format("application/x-doc"), Some(b"doc-utf8".to_vec()));
+    assert_eq!(board.read_format("application/octet-stream"), Some(vec![1, 2, 255]));
+    let seeded = board.content().expect("seeded content");
+    assert!(seeded.html().is_some_and(|h| !h.contains("<script>")), "HTML must be sanitized: {:?}", seeded.html());
+
+    let other = crate::clipboard::memory();
+    seed_script_clipboard(rt.core_mut(), Some(&other), c0);
+    assert_eq!(board.text().as_deref().map(String::as_str), Some("plain-copy"));
+    assert!(other.content().is_none(), "must keep runtime's existing memory clipboard");
+}

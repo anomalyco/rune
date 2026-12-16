@@ -41,6 +41,20 @@ pub(super) enum PendingKind {
     WindowAppearance,
 }
 
+impl PendingKind {
+    fn is_settled(&self, rt: &crate::runtime::RuntimeCore) -> bool {
+        match self {
+            Self::InputAck { .. } | Self::ActionAck { .. } => {
+                !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+            }
+            Self::Wait
+            | Self::ClockAdvance { .. }
+            | Self::WindowResize { .. }
+            | Self::WindowAppearance => true,
+        }
+    }
+}
+
 struct PendingWait {
     window: String,
     condition: WaitCondition,
@@ -146,7 +160,9 @@ impl HeadlessInspectBridge {
             let win = &pool.windows[idx];
             let frame = win.inspect.presented_frame;
             let idle = win.is_inspect_idle();
-            if item.condition.matches(win.app.rt(), frame, idle) {
+            if item.condition.matches(win.app.rt(), frame, idle)
+                && item.kind.is_settled(win.app.rt())
+            {
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window, "idle": idle, "matched": true,

@@ -236,6 +236,14 @@ fn dispatch_headless_input_inner(
                     }
                 }
             }
+            Kind::Clipboard(content) => {
+                crate::tooling::seed_script_clipboard(
+                    pool.windows[cur_idx].app.rt_mut(),
+                    Some(&pool.clipboard),
+                    content,
+                );
+                pool.windows[cur_idx].inspect.redraw = true;
+            }
             Kind::CloseRequest => {
                 if !pool.quitting() {
                     pool.close_requested_at(cur_idx, now_t);

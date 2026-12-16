@@ -30,6 +30,7 @@ pub(super) fn window_needs_immediate_render(win: &HostedWindow) -> bool {
         || win.inspect.woken
         || win.inspect.host.has_pending_virtual_dt()
         || rt.has_pending_input()
+        || rt.has_pending_clipboard()
         || rt.has_pending_frame_captures()
         || rt.stale()
 }

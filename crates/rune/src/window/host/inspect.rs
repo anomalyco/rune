@@ -31,10 +31,11 @@ mod live;
 mod offscreen;
 
 use hosts::{
-    HostWindowSet, check_batch_input_denied, dispatch_overlay_inspect_batch, find_host_by_key_mut,
-    find_overlay_by_key_mut, find_overlay_by_key_ref, find_overlay_with_file_dialog_mut,
-    host_ref_at, is_file_dialog_only_batch, request_inspect_redraws, resolve_host_index,
-    resolve_host_mut, send_window_not_found, summarize_windows,
+    HostWindowSet, attach_live_inspect_clipboard, check_batch_input_denied,
+    dispatch_overlay_inspect_batch, find_host_by_key_mut, find_overlay_by_key_mut,
+    find_overlay_by_key_ref, find_overlay_with_file_dialog_mut, host_ref_at,
+    is_file_dialog_only_batch, request_inspect_host_redraw, request_inspect_redraws,
+    resolve_host_index, resolve_host_mut, send_window_not_found, summarize_windows,
 };
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
@@ -67,6 +68,7 @@ pub(in crate::window) struct InspectBridge {
     snap_fallbacks: Vec<(String, Instant)>,
     pending_snaps: Arc<AtomicUsize>,
     offscreen: offscreen::OffscreenFallbackCache,
+    inspect_clipboard: Option<crate::clipboard::MemoryClipboard>,
     server: InspectServer,
     default_window: Option<String>,
     background_locked: bool,
@@ -90,6 +92,7 @@ impl InspectBridge {
             snap_fallbacks: Vec::new(),
             pending_snaps: Arc::new(AtomicUsize::new(0)),
             offscreen: offscreen::OffscreenFallbackCache::default(),
+            inspect_clipboard: None,
         }
     }
 
@@ -118,6 +121,9 @@ impl InspectBridge {
         event_loop: &ActiveEventLoop,
         now: Instant,
     ) {
+        if let Some(board) = &self.inspect_clipboard {
+            attach_live_inspect_clipboard(hosts, board);
+        }
         if self.server.take_idle_disconnect() {
             for slot in hosts.iter_mut().flatten() {
                 if let Some(h) = slot.as_inspect_host() {
@@ -159,7 +165,9 @@ impl InspectBridge {
             let mut frame = host.presented_frame();
             let mut idle = host.is_inspect_idle();
             let mut used_offscreen = false;
-            if !item.condition.matches(host.app.rt(), frame, idle)
+            let mut ready = item.condition.matches(host.app.rt(), frame, idle)
+                && item.kind.is_settled(host.app.rt());
+            if !ready
                 && item.fallback_at.is_some_and(|fb| now >= fb)
                 && host.can_offscreen_render()
                 && offscreen::render_inspect_offscreen_frame(host, &mut self.offscreen, now)
@@ -167,9 +175,11 @@ impl InspectBridge {
                 used_offscreen = true;
                 frame = host.presented_frame();
                 idle = host.is_inspect_idle();
+                ready = item.condition.matches(host.app.rt(), frame, idle)
+                    && item.kind.is_settled(host.app.rt());
                 item.fallback_at = now.checked_add(offscreen::OFFSCREEN_FALLBACK_DELAY);
             }
-            if item.condition.matches(host.app.rt(), frame, idle) {
+            if ready {
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
                         "frame": frame,
@@ -353,9 +363,7 @@ impl InspectBridge {
                     custom_id.as_deref(),
                 ) {
                     Ok(()) => {
-                        if let Some(w) = &host.win {
-                            w.request_redraw();
-                        }
+                        request_inspect_host_redraw(host);
                         if await_frame {
                             let fallback = self.fallback_instant_for(host, now);
                             self.push_wait_with_fallback(
@@ -575,7 +583,11 @@ impl InspectBridge {
                     self.start_paced_input(hosts, key, events, await_frame, timeout, now, reply);
                     return;
                 }
-                match dispatch_inspect_window_batch(&mut HostWindowSet(hosts), initial_idx, &events) {
+                match dispatch_inspect_window_batch(
+                    &mut HostWindowSet { hosts, inspect_clipboard: &mut self.inspect_clipboard },
+                    initial_idx,
+                    &events,
+                ) {
                     Ok(out) if out.dispatched == 0 => {
                         let final_frame = host_ref_at(hosts, out.final_idx).presented_frame();
                         reply.send_ok(json!({ "frame": final_frame, "window": out.final_key, "dispatched": 0, "presented": true }));
@@ -630,11 +642,7 @@ impl InspectBridge {
                         Some(json!({ "frame": frame, "window": key, "idle": idle })),
                     );
                 } else {
-                    let fallback = condition
-                        .frame
-                        .is_some()
-                        .then(|| self.fallback_instant_for(host, now))
-                        .flatten();
+                    let fallback = self.fallback_instant_for(host, now);
                     self.push_wait_with_fallback(key, condition, now, timeout, fallback, PendingKind::Wait, reply);
                 }
             }
@@ -648,11 +656,8 @@ impl InspectBridge {
                 if let Some(new_mode) = mode {
                     let virtual_on = new_mode == ClockMode::Virtual;
                     host.inspect.virtual_clock.set_enabled(virtual_on);
-                    if !virtual_on
-                        && host.app.rt().animating
-                        && let Some(w) = host.shown_win()
-                    {
-                        w.request_redraw();
+                    if !virtual_on && host.app.rt().animating && host.shown_win().is_some() {
+                        request_inspect_host_redraw(host);
                     }
                 }
                 if let Some(dt) = advance {
@@ -672,9 +677,7 @@ impl InspectBridge {
                         );
                         return;
                     }
-                    if let Some(w) = &host.win {
-                        w.request_redraw();
-                    }
+                    request_inspect_host_redraw(host);
                     if await_frame {
                         let fallback = self.fallback_instant_for(host, now);
                         self.push_wait_with_fallback(

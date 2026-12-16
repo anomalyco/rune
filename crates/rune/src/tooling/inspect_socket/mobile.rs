@@ -104,6 +104,17 @@ pub(super) enum PendingKind {
     WindowAppearance,
 }
 
+impl PendingKind {
+    fn is_settled(&self, rt: &RuntimeCore) -> bool {
+        match self {
+            Self::InputAck { .. } | Self::ActionAck { .. } => {
+                !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+            }
+            Self::Wait | Self::ClockAdvance { .. } | Self::WindowAppearance => true,
+        }
+    }
+}
+
 struct PendingWait {
     window: String,
     condition: WaitCondition,
@@ -183,7 +194,7 @@ impl MobileInspectBridge {
             let idle = host.is_idle(&item.window);
             let matched = host.with_rt(&item.window, |rt| {
                 (
-                    item.condition.matches(rt, frame, idle),
+                    item.condition.matches(rt, frame, idle) && item.kind.is_settled(rt),
                     rt.commit_generation(),
                     rt.clock,
                     rt.t,

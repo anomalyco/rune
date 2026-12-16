@@ -12,7 +12,12 @@ impl WindowPool {
         dark: bool,
         wake: HeadlessWake,
     ) -> Result<Self, crate::tooling::StartError> {
+        let clipboard = rune_transfer::clipboard::memory();
         for w in &mut windows {
+            let rt = w.app.rt_mut();
+            if !rt.has_memory_clipboard() {
+                rt.use_clipboard(&clipboard);
+            }
             w.start_on_desktop(desktop);
         }
         let target_key = args.window.clone();
@@ -35,7 +40,7 @@ impl WindowPool {
             target_key,
             scale,
             dark,
-            wake, script_prefs: Default::default(), quit: quit::PoolQuit::default(), consent: quit::PoolConsent::default(),
+            wake, clipboard, script_prefs: Default::default(), quit: quit::PoolQuit::default(), consent: quit::PoolConsent::default(),
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         pool.drain_opened(args, desktop, None, true)?;
@@ -140,6 +145,9 @@ impl WindowPool {
                 let is_target = self.target_key.as_deref() == Some(spec.key());
                 let mut win = spec.into_headless(args, is_target, false, self.scale, self.dark, self.wake.clone())?;
                 self.script_prefs.apply_to(win.app.rt_mut());
+                if !win.app.rt().has_memory_clipboard() {
+                    win.app.rt_mut().use_clipboard(&self.clipboard);
+                }
                 win.start_on_desktop(desktop);
                 win.opened_on_frame = current_frame;
                 let idx = self.windows.len();
