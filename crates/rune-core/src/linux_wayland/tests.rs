@@ -30,9 +30,12 @@ use super::types::{
     RawMessage, WEnum, WaylandError,
 };
 use super::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
-use super::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback;
+#[cfg(feature = "wayland")]
 use super::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1;
+#[cfg(feature = "wayland")]
 use super::wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
+#[cfg(feature = "wayland")]
+use super::wp::presentation_time::client::wp_presentation_feedback::WpPresentationFeedback;
 use super::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use super::{Connection, Dispatch, QueueHandle};
 
@@ -70,7 +73,10 @@ fn wl_argument_and_array_abi_layout() {
 
 #[test]
 fn all_static_wl_interface_tables_are_consistent() {
+    #[cfg(feature = "wayland")]
     assert_eq!(ALL_INTERFACES.len(), 93);
+    #[cfg(not(feature = "wayland"))]
+    assert_eq!(ALL_INTERFACES.len(), 38);
     for iface in ALL_INTERFACES {
         let c: &WlInterface = iface.c_ptr;
         assert!(!c.name.is_null(), "null name for {}", iface.name);
@@ -184,13 +190,16 @@ fn opcodes_signatures_and_destructors_match_spec() {
     assert_eq!(cb.events[wl_callback::EVT_DONE_OPCODE as usize].name, "done");
     assert!(cb.events[wl_callback::EVT_DONE_OPCODE as usize].is_destructor);
 
-    let fb = WpPresentationFeedback::interface();
-    assert!(!fb.events[0].is_destructor);
-    assert!(fb.events[1].is_destructor);
-    assert!(fb.events[2].is_destructor);
+    #[cfg(feature = "wayland")]
+    {
+        let fb = WpPresentationFeedback::interface();
+        assert!(!fb.events[0].is_destructor);
+        assert!(fb.events[1].is_destructor);
+        assert!(fb.events[2].is_destructor);
 
-    let lock = ExtSessionLockV1::interface();
-    assert!(lock.requests.iter().any(|r| r.name == "unlock_and_destroy" && r.is_destructor));
+        let lock = ExtSessionLockV1::interface();
+        assert!(lock.requests.iter().any(|r| r.name == "unlock_and_destroy" && r.is_destructor));
+    }
 
     let dd = WlDataDevice::interface();
     assert_eq!(dd.events[wl_data_device::EVT_DATA_OFFER_OPCODE as usize].name, "data_offer");
@@ -208,6 +217,7 @@ fn opcodes_signatures_and_destructors_match_spec() {
     let stub_ptr = unsafe { *(*csm.c_ptr.methods.add(2)).types.add(1) };
     assert!(ptr::eq(stub_ptr, &DUMMY_ZWP_TABLET_TOOL_V2_INTERFACE));
 
+    #[cfg(feature = "wayland")]
     assert_eq!(ZwlrLayerShellV1::interface().name, "zwlr_layer_shell_v1");
 }
 
