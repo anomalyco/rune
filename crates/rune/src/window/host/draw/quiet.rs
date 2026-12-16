@@ -542,7 +542,7 @@ impl WindowFrame<'_> {
         if !l.surface_ok || surface.swap == 0 || !self.may_skip_native_present(l) {
             return false;
         }
-        #[cfg(x11)]
+        #[cfg(any(x11, target_os = "windows"))]
         if l.has_pending_surface_resize() {
             return false;
         }

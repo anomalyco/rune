@@ -122,3 +122,79 @@ fn needs_turn_cleanup_reconciles_pending_shared_and_opened_windows_before_waitin
     assert!(needs_turn_cleanup([idle], false, true, false));
     assert!(needs_turn_cleanup([idle], false, false, true));
 }
+
+#[test]
+fn display_tick_dispatches_inline_during_win32_size_move_and_defers_otherwise() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use winit::event::WindowEvent;
+    use winit::event_loop::ActiveEventLoop;
+    use winit::window::WindowId;
+
+    use super::super::{AnyHost, WakeEvent};
+    use super::{DisplayTickRoute, clear_pending_hover, dispatch_or_defer_display_tick};
+
+    struct SizeMoveHost {
+        in_size_move: Rc<Cell<bool>>,
+    }
+
+    impl AnyHost for SizeMoveHost {
+        fn resumed(&mut self, _: &ActiveEventLoop) {}
+        fn user_event(&mut self, _: &ActiveEventLoop, _: WakeEvent) {}
+        fn owns(&self, _: WindowId) -> bool { false }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        fn is_in_win32_size_move(&self) -> bool { self.in_size_move.get() }
+    }
+
+    fn send(
+        hosts: &mut [Option<Box<dyn AnyHost>>],
+        slot: usize,
+        deferred: &mut PendingDisplayTicks,
+        inline_slots: &mut Vec<usize>,
+    ) -> DisplayTickRoute {
+        dispatch_or_defer_display_tick(
+            hosts,
+            slot,
+            |s| deferred.push(s),
+            |host| {
+                assert!(host.is_in_win32_size_move());
+                inline_slots.push(slot);
+            },
+        )
+    }
+
+    clear_pending_hover();
+    let dragging = Rc::new(Cell::new(true));
+    let idle = Rc::new(Cell::new(false));
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(SizeMoveHost { in_size_move: Rc::clone(&dragging) })),
+        Some(Box::new(SizeMoveHost { in_size_move: Rc::clone(&idle) })),
+        None,
+    ];
+    let mut deferred = PendingDisplayTicks::default();
+    let mut inline_slots = Vec::new();
+
+    // Host 0 is inside WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE: dispatch inline rather than deferring.
+    assert_eq!(send(&mut hosts, 0, &mut deferred, &mut inline_slots), DisplayTickRoute::Inline);
+    assert_eq!(inline_slots, vec![0]);
+    assert!(deferred.take().is_empty());
+
+    // Host 1 is outside the modal loop: defer and deduplicate until about_to_wait.
+    assert_eq!(send(&mut hosts, 1, &mut deferred, &mut inline_slots), DisplayTickRoute::Defer);
+    assert_eq!(send(&mut hosts, 1, &mut deferred, &mut inline_slots), DisplayTickRoute::Defer);
+    assert_eq!(inline_slots, vec![0]);
+    assert_eq!(deferred.take(), vec![1]);
+
+    // Empty and out-of-bounds slots defer safely without invoking dispatch.
+    assert_eq!(send(&mut hosts, 2, &mut deferred, &mut inline_slots), DisplayTickRoute::Defer);
+    assert_eq!(send(&mut hosts, 9, &mut deferred, &mut inline_slots), DisplayTickRoute::Defer);
+    assert_eq!(inline_slots, vec![0]);
+    assert_eq!(deferred.take(), vec![2, 9]);
+
+    // Once host 0 leaves the modal loop, ticks resume deferring to about_to_wait.
+    dragging.set(false);
+    assert_eq!(send(&mut hosts, 0, &mut deferred, &mut inline_slots), DisplayTickRoute::Defer);
+    assert_eq!(inline_slots, vec![0]);
+    assert_eq!(deferred.take(), vec![0]);
+}

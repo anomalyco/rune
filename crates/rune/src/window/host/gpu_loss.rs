@@ -381,7 +381,7 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return false };
         w.surface = Some(surface);
         w.config = config;
-        #[cfg(x11)]
+        #[cfg(any(x11, target_os = "windows"))]
         w.clear_pending_surface_resize();
         w.surface_ok = true;
         w.bump_swap_generation();

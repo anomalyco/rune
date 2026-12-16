@@ -471,3 +471,100 @@ fn win11_monitor_change_preserves_flip_sequential_guard_and_subscription() {
     assert!(!pace.allows_preserving_copy_ring());
     assert!(pace.forces_whole_present());
 }
+
+#[test]
+fn modal_resize_burst_within_one_160hz_tick_admits_once_and_subscribes_for_next_tick() {
+    let (clock, mut pace) = new_win11_pace();
+    let hz = Some(160.0);
+    let period = Duration::from_micros(6_250);
+    let t0 = crate::time::now();
+    clock.0.tick_seq.store(100, Ordering::Release);
+
+    // Five modal WM_SIZE events within tick T (160 Hz / 6.25 ms): first claims and draws
+    // immediately; the remaining four wait while subscribing the clock exactly once.
+    let mut admitted = 0usize;
+    let mut waited = 0usize;
+    for i in 0..5u64 {
+        let now = t0 + Duration::from_millis(i);
+        match pace.gate(false, true, true, false, false, now, hz) {
+            CompositorGateOutcome::Admitted { urgent } => {
+                assert!(!urgent);
+                admitted += 1;
+                pace.note_presented(now + Duration::from_micros(400));
+                pace.coast_immediate();
+            }
+            CompositorGateOutcome::Wait => {
+                waited += 1;
+                assert!(pace.paced(), "deferred modal resize #{i} must stay subscribed to clock");
+            }
+            other => panic!("unexpected gate outcome on modal resize #{i}: {other:?}"),
+        }
+    }
+    assert_eq!(admitted, 1, "only the first modal WM_SIZE in tick T may draw");
+    assert_eq!(waited, 4, "remaining 4 modal WM_SIZE events in tick T must coalesce");
+    assert_eq!(clock.0.active_subs.load(Ordering::Acquire), 1);
+    assert_eq!(clock.0.total_subscribes.load(Ordering::Acquire), 1);
+
+    // Tick T + 1 DisplayTick admits the coalesced trailing size and then settles idle.
+    let t1 = t0 + period;
+    clock.0.tick_seq.store(101, Ordering::Release);
+    assert_eq!(
+        pace.gate(false, false, false, true, false, t1, hz),
+        CompositorGateOutcome::Admitted { urgent: false },
+    );
+    pace.note_presented(t1 + Duration::from_micros(400));
+    pace.coast_immediate();
+    assert!(!pace.paced());
+    assert_eq!(clock.0.active_subs.load(Ordering::Acquire), 0);
+
+    // Active (non-coasted) modal resize burst in tick T + 2 behaves identically and admits tick T + 3.
+    let t2 = t1 + period;
+    clock.0.tick_seq.store(102, Ordering::Release);
+    assert_eq!(
+        pace.gate(false, true, true, false, false, t2, hz),
+        CompositorGateOutcome::Admitted { urgent: false },
+    );
+    pace.note_presented(t2 + Duration::from_micros(400));
+    for i in 1..5u64 {
+        assert_eq!(
+            pace.gate(false, true, true, false, false, t2 + Duration::from_millis(i), hz),
+            CompositorGateOutcome::Wait,
+        );
+    }
+    assert!(pace.paced());
+    clock.0.tick_seq.store(103, Ordering::Release);
+    assert_eq!(
+        pace.gate(false, true, true, false, false, t2 + period, hz),
+        CompositorGateOutcome::Admitted { urgent: false },
+    );
+}
+
+#[test]
+fn non_modal_resize_admits_immediately_and_hidden_or_quiet_modal_resizes_behave_safely() {
+    let (clock, mut pace) = new_win11_pace();
+    let hz = Some(160.0);
+    let t0 = crate::time::now();
+    clock.0.tick_seq.store(50, Ordering::Release);
+
+    // Modal resize never enters DeferredQuiet even if quiet_timer is set.
+    assert_eq!(
+        pace.gate(false, true, true, false, true, t0, hz),
+        CompositorGateOutcome::Admitted { urgent: false },
+    );
+    pace.note_presented(t0 + Duration::from_micros(300));
+    pace.coast_immediate();
+
+    // Non-modal programmatic resize (in_size_move == false) in the same tick still draws
+    // immediately via begin_unpaced_or_resize_frame without subscribing to the clock.
+    assert_eq!(
+        pace.gate(false, true, false, false, false, t0 + Duration::from_millis(1), hz),
+        CompositorGateOutcome::Admitted { urgent: false },
+    );
+    assert_eq!(clock.0.total_subscribes.load(Ordering::Acquire), 0);
+
+    // Hidden windows bypass compositor pacing regardless of resize state.
+    assert_eq!(
+        pace.gate(true, true, true, false, false, t0 + Duration::from_millis(2), hz),
+        CompositorGateOutcome::Bypass,
+    );
+}

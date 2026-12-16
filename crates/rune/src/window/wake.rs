@@ -185,6 +185,9 @@ pub(crate) trait AnyHost {
     fn finish_covered_app_drag_release(&mut self, _outside: bool, _screen: Option<(i32, i32)>) -> bool { false }
     /// Requests a redraw if this host has pending cross-window in-app drag outcomes or stale hover.
     fn wake_if_app_drag_pending(&mut self) {}
+    /// Whether this host is inside a Windows modal size-move loop
+    /// (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`), where winit's `about_to_wait` does not run.
+    fn is_in_win32_size_move(&self) -> bool { false }
     /// Draws what has no redraw event (a layer surface); true while it needs more frames.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host owns a live Wayland layer-shell surface sharing winit's `wl_display`.

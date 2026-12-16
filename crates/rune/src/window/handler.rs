@@ -56,6 +56,39 @@ fn clear_pending_display_ticks() {
     PENDING_DISPLAY_TICKS.with(|q| q.borrow_mut().clear());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayTickRoute {
+    Inline,
+    Defer,
+}
+
+/// Dispatches `WakeEvent::DisplayTick(slot)` inline when `hosts[slot]` is inside a Windows modal
+/// size-move loop (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`), where `about_to_wait` does not run,
+/// and defers it via `defer` otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_or_defer_display_tick(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    slot: usize,
+    mut defer: impl FnMut(usize),
+    dispatch: impl FnOnce(&mut dyn AnyHost),
+) -> DisplayTickRoute {
+    if hosts
+        .get(slot)
+        .and_then(Option::as_ref)
+        .is_some_and(|host| host.is_in_win32_size_move())
+    {
+        step_pending_hover(hosts, HoverCoalesceEvent::Flush);
+        if let Some(Some(host)) = hosts.get_mut(slot) {
+            dispatch(&mut **host);
+        }
+        DisplayTickRoute::Inline
+    } else {
+        defer(slot);
+        DisplayTickRoute::Defer
+    }
+}
+
 /// Latest coalesced pure-hover `CursorMoved` payload (verified mouse + arrival timestamp) waiting
 /// to flush before the next non-hover event or `about_to_wait`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -211,7 +244,15 @@ impl ApplicationHandler<WakeEvent> for Windows {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
             if let WakeEvent::DisplayTick(slot) = event {
-                defer_display_tick(slot);
+                if dispatch_or_defer_display_tick(
+                    &mut this.hosts,
+                    slot,
+                    defer_display_tick,
+                    |host| host.user_event(event_loop, WakeEvent::DisplayTick(slot)),
+                ) == DisplayTickRoute::Inline
+                {
+                    this.cleanup(event_loop);
+                }
                 return;
             }
             step_pending_hover(&mut this.hosts, HoverCoalesceEvent::Flush);

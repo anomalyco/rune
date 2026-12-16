@@ -21,7 +21,7 @@ pub(in crate::window) struct ModalDemandInputs {
     /// detaching DirectComposition.
     pub resize_sync_priming: bool,
     /// Active continuous motion, compositor animation, pending live values, stale view, pending
-    /// input, or an active counted trace.
+    /// input, an active counted trace, or an unpaced pending surface resize.
     pub active_motion: bool,
     /// A redraw was already requested (`Redraw::Wants`, `Redraw::PaintingAgain`, or `Redraw::Asked`).
     pub redraw_pending: bool,
@@ -69,7 +69,8 @@ impl Host {
             || rt.live_pending()
             || rt.text.async_fallbacks_ready()
             || rt.has_pending_input()
-            || self.has_trace_frames();
+            || self.has_trace_frames()
+            || (w.has_pending_surface_resize() && !w.paced() && !w.waits_for_slot());
         let redraw_pending = matches!(
             w.redraw.get(),
             Redraw::Wants | Redraw::PaintingAgain | Redraw::Asked { .. }

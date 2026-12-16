@@ -504,3 +504,77 @@ fn noop_scale_factor_changed_preserves_damage_and_real_change_resets() {
     assert!(reset_damage_if_scale_changed(&mut damage, true, (800.0, 500.0), (800.0, 500.0), 2.0, 2.0));
     assert!(!damage.current(size, clear, 1), "surface resize must reset Damage");
 }
+
+#[test]
+fn pending_surface_resize_coalesces_bursts_round_trips_and_zero_size_before_acquire() {
+    use crate::window::host::draw::{AcquirePrep, prepare_window_acquire};
+    use crate::window::surface::configure::{PendingSurfaceResize, should_defer_surface_configure};
+
+    const MAX_DIM: u32 = 16_384;
+    let a = (800, 600);
+    let b = (920, 660);
+    let c = (1080, 740);
+
+    for defer in [false, true] {
+        for has_surface in [false, true] {
+            for has_gpu in [false, true] {
+                assert_eq!(
+                    should_defer_surface_configure(defer, has_surface, has_gpu),
+                    defer && has_surface && has_gpu,
+                );
+            }
+        }
+    }
+
+    let mut configured = a;
+    let mut pending = PendingSurfaceResize::default();
+
+    // A -> B -> C while gated: coalesces to a single Reconfigure(C) when acquire runs.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert!(pending.is_pending());
+    assert_eq!(pending.effective(configured), b);
+    assert_eq!(pending.stage(configured, c), (true, c));
+    assert!(pending.is_pending());
+    assert_eq!(pending.effective(configured), c);
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Reconfigure(c.0, c.1),
+    );
+    configured = c;
+    pending.clear();
+    assert!(!pending.is_pending());
+
+    // Round-trip C -> B -> C before acquire: 0 reconfigures, pending cleared, still reports changed.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert!(pending.is_pending());
+    assert_eq!(pending.stage(configured, c), (true, c));
+    assert!(!pending.is_pending());
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Ready,
+    );
+    assert_eq!(pending.take(), None);
+
+    // Stale staged B when live inner_size already reverted to C: 0 reconfigures, take() reports Some(B)
+    // so prepare_surface_for_acquire reconciles the runtime viewport back to C.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Ready,
+    );
+    assert_eq!(pending.take(), Some(b));
+    assert!(!pending.is_pending());
+
+    // Zero-size minimize after staging clears pending state and skips acquire with 0 reconfigures.
+    assert_eq!(pending.stage(configured, a), (true, a));
+    pending.clear();
+    assert!(!pending.is_pending());
+    assert_eq!(
+        prepare_window_acquire(false, (0, 0), configured, true, MAX_DIM),
+        AcquirePrep::SkipOccluded,
+    );
+    assert_eq!(
+        prepare_window_acquire(true, a, configured, true, MAX_DIM),
+        AcquirePrep::SkipOccluded,
+    );
+}

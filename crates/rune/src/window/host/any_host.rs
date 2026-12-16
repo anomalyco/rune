@@ -73,6 +73,10 @@ impl AnyHost for Host {
     fn owns(&self, id: WindowId) -> bool {
         self.win.as_ref().is_some_and(|w| w.window.id() == id)
     }
+    #[cfg(target_os = "windows")]
+    fn is_in_win32_size_move(&self) -> bool {
+        self.win.as_ref().is_some_and(|w| crate::platform::win32::in_size_move(&w.window))
+    }
     fn has_live_wayland_layer(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         return self.wayland
