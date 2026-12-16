@@ -12,9 +12,14 @@ const BOTH_SIGN_BITS_MASK: u64 = SIGN_BIT_1 | SIGN_BIT_2;
 const NON_SIGN_BITS_MASK: u64 = !BOTH_SIGN_BITS_MASK;
 
 #[inline(always)]
+fn normalize_zero(value: f32) -> f32 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+#[inline(always)]
 fn option_cache_key(input: Option<f32>) -> u32 {
     match input {
-        Some(value) => value.to_bits(),
+        Some(value) => normalize_zero(value).to_bits(),
         None => INFINITY_BITS,
     }
 }
@@ -27,7 +32,9 @@ fn size_option_cache_key(input: Size<Option<f32>>) -> u64 {
 #[inline(always)]
 fn available_space_cache_key(input: AvailableSpace) -> u32 {
     match input {
-        AvailableSpace::Definite(value) => (-value).to_bits(),
+        // Normalize before negating so `Definite(±0.0)` both encode as `-0.0` (`0x8000_0000`),
+        // staying disjoint from `Some(±0.0)` (`0x0000_0000`) and `±INFINITY_BITS`.
+        AvailableSpace::Definite(value) => (-normalize_zero(value)).to_bits(),
         AvailableSpace::MinContent => NEG_INFINITY_BITS,
         AvailableSpace::MaxContent => INFINITY_BITS,
     }
@@ -35,7 +42,46 @@ fn available_space_cache_key(input: AvailableSpace) -> u32 {
 
 #[inline(always)]
 fn mixed_cache_key(kd: Option<f32>, avs: AvailableSpace) -> u32 {
-    kd.map(f32::to_bits).unwrap_or_else(|| available_space_cache_key(avs))
+    match kd {
+        Some(value) => normalize_zero(value).to_bits(),
+        None => available_space_cache_key(avs),
+    }
+}
+
+/// Maps a `RunMode::ComputeSize` probe's `(known_dimensions, available_space)` into one of 9
+/// exhaustive, mutually disjoint direct-mapped buckets (`0..9`):
+/// - `0`: `(Some(_), Some(_))`
+/// - `1`: `(Some(_), None)` with non-`MinContent` height
+/// - `2`: `(Some(_), None)` with `MinContent` height
+/// - `3`: `(None, Some(_))` with non-`MinContent` width
+/// - `4`: `(None, Some(_))` with `MinContent` width
+/// - `5`: `(None, None)` with `MaxContent` width and non-`MinContent` height
+/// - `6`: `(None, None)` with `Definite(_)` width and non-`MinContent` height
+/// - `7`: `(None, None)` with `MinContent` width
+/// - `8`: `(None, None)` with non-`MinContent` width and `MinContent` height
+#[inline(always)]
+pub(super) const fn compute_cache_slot(
+    kd: Size<Option<f32>>,
+    avs: Size<AvailableSpace>,
+) -> usize {
+    use AvailableSpace::{Definite, MaxContent, MinContent};
+    match (kd.width.is_some(), kd.height.is_some()) {
+        (true, true) => 0,
+        (true, false) => match avs.height {
+            MinContent => 2,
+            Definite(_) | MaxContent => 1,
+        },
+        (false, true) => match avs.width {
+            MinContent => 4,
+            Definite(_) | MaxContent => 3,
+        },
+        (false, false) => match (avs.width, avs.height) {
+            (MinContent, _) => 7,
+            (Definite(_) | MaxContent, MinContent) => 8,
+            (MaxContent, Definite(_) | MaxContent) => 5,
+            (Definite(_), Definite(_) | MaxContent) => 6,
+        },
+    }
 }
 
 #[inline(always)]
