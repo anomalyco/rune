@@ -323,7 +323,7 @@ pub(crate) fn parse_proc_net_route(text: &str) -> Vec<String> {
             .unwrap_or(u32::MAX);
         routes.push((metric, iface.to_owned()));
     }
-    routes.sort_by_key(|(metric, _)| *metric);
+    rune_core::sort::sort_by_u64_key_stable(&mut routes, |(metric, _)| u64::from(*metric));
     routes.into_iter().map(|(_, iface)| iface).collect()
 }
 
@@ -354,7 +354,7 @@ pub(crate) fn parse_proc_net_ipv6_route(text: &str) -> Vec<String> {
         let metric = u32::from_str_radix(metric_hex, 16).unwrap_or(u32::MAX);
         routes.push((metric, iface.to_owned()));
     }
-    routes.sort_by_key(|(metric, _)| *metric);
+    rune_core::sort::sort_by_u64_key_stable(&mut routes, |(metric, _)| u64::from(*metric));
     routes.into_iter().map(|(_, iface)| iface).collect()
 }
 

@@ -154,7 +154,9 @@ pub(super) fn plan_rects(rects: &[[u32; 4]], size: (u32, u32), out: &mut Vec<[u3
         }
     }
 
-    out.sort_unstable_by_key(|r| (r[1], r[0], r[3], r[2]));
+    rune_core::sort::small_sort_unstable_by(out, |a, b| {
+        (a[1], a[0], a[3], a[2]) < (b[1], b[0], b[3], b[2])
+    });
 }
 
 /// Splits `rect` into `PutImage` strips each strictly `<= max_image_bytes` and within X11
