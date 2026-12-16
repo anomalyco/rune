@@ -27,8 +27,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use rune_sha::Sha256;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use super::product::{ProductSpec, WinFileAssoc};
 
@@ -490,7 +490,7 @@ pub fn append_overlay(
     let payload_len = payload.len() as u64;
     let mut hasher = Sha256::new();
     hasher.update(payload);
-    let payload_sha256: [u8; 32] = hasher.finalize().into();
+    let payload_sha256: [u8; 32] = hasher.finalize();
     pe_bytes.extend_from_slice(payload);
 
     pad_to_8(pe_bytes);
@@ -641,7 +641,7 @@ fn hash_range<R: Read + Seek>(reader: &mut R, offset: u64, len: u64) -> Result<[
         hasher.update(&buf[..n]);
         remaining -= n as u64;
     }
-    Ok(hasher.finalize().into())
+    Ok(hasher.finalize())
 }
 
 /// Extracts the verified payload from an `RNWINSETUP_V1` overlay into `dest_dir`, refusing path
@@ -665,7 +665,7 @@ pub fn extract_overlay_payload<R: Read + Seek>(
         .map_err(|e| format!("reading overlay payload: {e}"))?;
     let mut hasher = Sha256::new();
     hasher.update(&payload);
-    let actual: [u8; 32] = hasher.finalize().into();
+    let actual: [u8; 32] = hasher.finalize();
     if actual != info.footer.payload_sha256 {
         return Err("setup overlay payload SHA-256 mismatch during extraction".to_owned());
     }

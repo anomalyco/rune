@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[cfg(unix)]
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 #[cfg(unix)]
 use super::format;

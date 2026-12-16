@@ -1,7 +1,7 @@
 //! Pure-Rust strict RFC 8032 Ed25519 signature verification (and optional signing).
 //!
 //! Uses radix-2^51 `GF(2^255 - 19)` arithmetic, complete twisted Edwards extended coordinates
-//! (`add-2008-hwcd-3`, `a = -1`, `d = -121665/121666 mod p`), and `sha2::Sha512` (already a
+//! (`add-2008-hwcd-3`, `a = -1`, `d = -121665/121666 mod p`), and `rune_sha::Sha512` (already a
 //! direct dependency of `rune-update`).
 //!
 //! [`verify_strict`] rejects:
@@ -14,7 +14,7 @@
 
 #![forbid(unsafe_code)]
 
-use sha2::{Digest as _, Sha512};
+use rune_sha::Sha512;
 
 const MASK51: u64 = (1u64 << 51) - 1;
 
@@ -516,7 +516,7 @@ pub(crate) fn verify_strict(public_key: &[u8; 32], message: &[u8], signature: &[
     hasher.update(r_bytes);
     hasher.update(public_key);
     hasher.update(message);
-    let k_hash: [u8; 64] = hasher.finalize().into();
+    let k_hash: [u8; 64] = hasher.finalize();
     let k_bytes = reduce_512_mod_l(&k_hash);
 
     let expected_r = Point::BASE
@@ -531,7 +531,7 @@ pub(crate) fn verify_strict(public_key: &[u8; 32], message: &[u8], signature: &[
 pub(crate) fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
     use zeroize::Zeroizing;
 
-    let h = Zeroizing::new(<[u8; 64]>::from(Sha512::digest(secret_key)));
+    let h = Zeroizing::new(Sha512::digest(secret_key));
     let mut a = Zeroizing::new([0u8; 32]);
     a.copy_from_slice(&h[..32]);
     a[0] &= 248;
@@ -545,7 +545,7 @@ pub(crate) fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
 pub(crate) fn sign_message(secret_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
     use zeroize::Zeroizing;
 
-    let h = Zeroizing::new(<[u8; 64]>::from(Sha512::digest(secret_key)));
+    let h = Zeroizing::new(Sha512::digest(secret_key));
     let mut a = Zeroizing::new([0u8; 32]);
     a.copy_from_slice(&h[..32]);
     a[0] &= 248;
@@ -556,7 +556,7 @@ pub(crate) fn sign_message(secret_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
     let mut r_hasher = Sha512::new();
     r_hasher.update(&h[32..64]);
     r_hasher.update(message);
-    let r_digest = Zeroizing::new(<[u8; 64]>::from(r_hasher.finalize()));
+    let r_digest = Zeroizing::new(r_hasher.finalize());
     let r = Zeroizing::new(reduce_512_mod_l(&r_digest));
     let r_enc = Point::BASE.scalar_mul(&r).compress();
 
@@ -564,7 +564,7 @@ pub(crate) fn sign_message(secret_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
     k_hasher.update(r_enc);
     k_hasher.update(public_key);
     k_hasher.update(message);
-    let k_digest: [u8; 64] = k_hasher.finalize().into();
+    let k_digest: [u8; 64] = k_hasher.finalize();
     let k = reduce_512_mod_l(&k_digest);
 
     let s = scalar_mul_add_mod_l(&r, &k, &a);

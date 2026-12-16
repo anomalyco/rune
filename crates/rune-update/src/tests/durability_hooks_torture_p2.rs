@@ -52,7 +52,7 @@ mod win_thin_tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use sha2::{Digest as _, Sha256};
+    use rune_sha::Sha256;
 
     use super::tmp_dir;
     use crate::config::UpdaterConfig;

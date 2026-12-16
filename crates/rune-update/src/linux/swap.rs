@@ -10,8 +10,8 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use rune_sha::Sha256;
 use rustix::fs::Mode;
-use sha2::{Digest as _, Sha256};
 
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::tx::linux::FAULT_ROLLBACK_RENAME;

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rune_base64::STANDARD;
-use sha2::{Digest as _, Sha256, Sha512};
+use rune_sha::{Sha256, Sha512};
 
 use super::loopback_server::{FaultBehavior, LoopbackFaultServer};
 use crate::config::UpdaterConfig;
@@ -39,13 +39,13 @@ use crate::tx::{BundleTx, InstallLock, TxState};
 fn sha256_of(bytes: &[u8]) -> Checksum {
     let mut h = Sha256::new();
     h.update(bytes);
-    Checksum::Sha256(h.finalize().into())
+    Checksum::Sha256(h.finalize())
 }
 
 fn sha512_of(bytes: &[u8]) -> Checksum {
     let mut h = Sha512::new();
     h.update(bytes);
-    Checksum::Sha512(h.finalize().into())
+    Checksum::Sha512(h.finalize())
 }
 
 fn linux_platform() -> TargetPlatform {

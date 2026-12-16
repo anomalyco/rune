@@ -11,7 +11,7 @@ default = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"]
 # Core updater models, feeds, trust verification, persistence, streaming checksums, and state
 # machines. Disable (`default-features = false, features = ["win-resources"]`) in build scripts so
 # host `build.rs` compiles only `winresource`.
-runtime = ["dep:serde", "dep:serde_json", "dep:sha2"]
+runtime = ["dep:serde", "dep:serde_json", "dep:rune-sha"]
 in-app = ["runtime", "dep:rune-core", "local-tx"]
 net = ["runtime", "dep:ureq", "dep:libc", "dep:schannel", "dep:security-framework"]
 tar-zst = ["runtime", "dep:zstd"]
@@ -35,7 +35,7 @@ packaging = ["local-tx", "tar-zst", "diff", "manifest-sign"]
 electron-yaml = ["runtime", "dep:rune-base64"]
 native-dialog = ["dep:windows-sys"]
 authenticode = ["runtime", "dep:windows-sys"]
-win-install = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:rune-deflate", "dep:rune-core", "dep:windows-sys"]
+win-install = ["dep:serde", "dep:serde_json", "dep:rune-sha", "dep:rune-deflate", "dep:rune-core", "dep:windows-sys"]
 win-resources = ["dep:winresource"]
 test-hooks = ["in-app"]
 
@@ -65,7 +65,7 @@ bipatch = { version = "1.0.0", optional = true }
 getrandom = { version = "0.4", optional = true }
 rune-base64 = { workspace = true, optional = true }
 rune-deflate = { workspace = true, default-features = false, optional = true }
-sha2 = { version = "0.10", optional = true }
+rune-sha = { workspace = true, default-features = false, optional = true }
 ureq = { version = "3", default-features = false, optional = true }
 winresource = { version = "0.1", default-features = false, optional = true }
 zeroize = { workspace = true, optional = true }

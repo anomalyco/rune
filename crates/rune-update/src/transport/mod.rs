@@ -105,22 +105,20 @@ pub trait Transport: Send + Sync {
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 enum StreamingHasher {
-    Sha256(sha2::Sha256),
-    Sha512(sha2::Sha512),
+    Sha256(rune_sha::Sha256),
+    Sha512(rune_sha::Sha512),
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 impl StreamingHasher {
     fn for_checksum(expected: &Checksum) -> Self {
-        use sha2::Digest as _;
         match expected {
-            Checksum::Sha256(_) => Self::Sha256(sha2::Sha256::new()),
-            Checksum::Sha512(_) => Self::Sha512(sha2::Sha512::new()),
+            Checksum::Sha256(_) => Self::Sha256(rune_sha::Sha256::new()),
+            Checksum::Sha512(_) => Self::Sha512(rune_sha::Sha512::new()),
         }
     }
 
     fn update(&mut self, data: &[u8]) {
-        use sha2::Digest as _;
         match self {
             Self::Sha256(h) => h.update(data),
             Self::Sha512(h) => h.update(data),
@@ -128,7 +126,6 @@ impl StreamingHasher {
     }
 
     fn matches(self, expected: &Checksum) -> bool {
-        use sha2::Digest as _;
         match (self, expected) {
             (Self::Sha256(h), Checksum::Sha256(exp)) => ct_eq(&h.finalize(), exp),
             (Self::Sha512(h), Checksum::Sha512(exp)) => ct_eq(&h.finalize(), exp),

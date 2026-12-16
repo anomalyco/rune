@@ -569,7 +569,7 @@ fn dest_lock_filename(
     parent_id: Option<(u64, u64)>,
     dest_name: &std::ffi::OsStr,
 ) -> String {
-    use sha2::{Digest as _, Sha256};
+    use rune_sha::Sha256;
 
     let mut hasher = Sha256::new();
     hasher.update(b"rune-macos-dest-lock-v1\0");
