@@ -392,17 +392,45 @@ pub(crate) mod metal {
     pub(crate) use super::metal_log::Log;
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     use super::{Presented, Source};
-    use objc2_metal::MTLDrawable;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, ProtocolObject, Sel};
-    use objc2::{Message, msg_send, sel};
-    use std::ffi::{CString, c_void};
-    use std::ptr::NonNull;
+    use rune_objc::metal::MTLDrawable;
+    use rune_objc::runtime::{class_getName, class_getSuperclass, object_getClass};
+    use rune_objc::{
+        AnyObject, BOOL, Class, ClassBuilder, Imp, RcBlock, Retained, Sel, from_objc_bool,
+        lookup_class, msg_send, msg_send_super, sel,
+    };
+    use std::ffi::{CStr, CString, c_void};
+    use std::mem;
+    use std::ptr::{self, NonNull};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
 
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn object_setClass(obj: *mut AnyObject, cls: *const Class) -> *const Class;
+    }
+
     #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
+
+    fn object_class(obj: &AnyObject) -> Option<&'static Class> {
+        // SAFETY: `obj` is a live Objective-C object; `object_getClass` reads its real `isa`.
+        let cls = unsafe { object_getClass(ptr::from_ref(obj)) };
+        // SAFETY: Registered Objective-C classes live for the rest of the process.
+        unsafe { cls.as_ref() }
+    }
+
+    fn class_name(class: &Class) -> &'static CStr {
+        // SAFETY: `class` is a registered Objective-C class; `class_getName` returns a static
+        // NUL-terminated string.
+        unsafe { CStr::from_ptr(class_getName(ptr::from_ref(class))) }
+    }
+
+    fn class_superclass(class: &Class) -> Option<&'static Class> {
+        // SAFETY: `class` is a registered Objective-C class.
+        let sup = unsafe { class_getSuperclass(ptr::from_ref(class)) };
+        // SAFETY: Registered Objective-C classes live for the rest of the process.
+        unsafe { sup.as_ref() }
+    }
 
     #[repr(C)]
     struct CfRunLoopSourceContext {
@@ -549,33 +577,40 @@ pub(crate) mod metal {
     }
 
     /// A hooked layer: its address, original class and log.
-    struct Hooked { addr: usize, base: &'static AnyClass, log: Arc<Log> }
+    struct Hooked { addr: usize, base: &'static Class, log: Arc<Log> }
 
     static LAYERS: Mutex<Vec<Hooked>> = Mutex::new(Vec::new());
 
-    unsafe extern "C-unwind" fn next_drawable(this: &AnyObject, _: Sel) -> *mut AnyObject {
-        let addr = this as *const AnyObject as usize;
+    unsafe extern "C-unwind" fn next_drawable(this: *mut AnyObject, _: Sel) -> *mut AnyObject {
+        let addr = this.addr();
         let hooked = LAYERS.lock().unwrap().iter().find(|h| h.addr == addr).map(|h| (h.base, h.log.clone()));
         let base = match hooked {
             Some((base, _)) => base,
             // The hook dropped while another subclass (key-value observing) sat on top of ours,
             // so the class stayed. Skip every hooked class, or `super` lands back here.
-            None => original_class(this.class()),
+            None => {
+                // SAFETY: `this` is a valid hooked Objective-C object pointer.
+                let this_ref = unsafe { this.as_ref() };
+                let Some(cls) = this_ref.and_then(object_class) else { return ptr::null_mut(); };
+                original_class(cls)
+            }
         };
         // SAFETY: `base` is the layer's original CAMetalLayer class; the result is +0.
-        let drawable: *mut AnyObject = unsafe { msg_send![super(this, base), nextDrawable] };
+        let drawable: *mut AnyObject = unsafe { msg_send_super![this, ptr::from_ref(base), nextDrawable] };
         if let (Some((_, log)), Some(raw)) = (hooked, NonNull::new(drawable)) {
             let seq = log.claim_drawable();
-            let handler = block2::RcBlock::new(move |d: NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                // SAFETY: Metal passes the presented drawable for the handler's duration.
-                let at = unsafe { d.as_ref() }.presentedTime();
-                if log.record_presented(seq, at) { wake_main(); }
-            });
+            // Captures only `Arc<Log>` (align 8) and `u64` (align 8), so closure align <= 16.
+            let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> =
+                RcBlock::new(move |d: NonNull<MTLDrawable>| {
+                    // SAFETY: Metal passes the presented drawable for the handler's duration.
+                    let at = unsafe { d.as_ref() }.presented_time();
+                    if log.record_presented(seq, at) { wake_main(); }
+                });
             // SAFETY: nextDrawable returns a CAMetalDrawable, which conforms to MTLDrawable;
-            // Metal copies the block.
+            // Metal copies the block, which is `'static` and captures only `Arc<Log>` and `u64`.
             unsafe {
-                let drawable = raw.cast::<ProtocolObject<dyn MTLDrawable>>().as_ref();
-                drawable.addPresentedHandler(block2::RcBlock::as_ptr(&handler));
+                let drawable = raw.cast::<MTLDrawable>().as_ref();
+                drawable.add_presented_handler(handler.as_ptr());
             }
         }
         drawable
@@ -584,30 +619,36 @@ pub(crate) mod metal {
     const HOOKED_PREFIX: &str = "RunePresentTimed_";
 
     /// The superclass of the hooked class nearest the root in `class`'s chain.
-    fn original_class(class: &'static AnyClass) -> &'static AnyClass {
+    fn original_class(class: &'static Class) -> &'static Class {
         let mut hooked = None;
         let mut next = Some(class);
         while let Some(class) = next {
-            if class.name().to_bytes().starts_with(HOOKED_PREFIX.as_bytes()) { hooked = Some(class); }
-            next = class.superclass();
+            if class_name(class).to_bytes().starts_with(HOOKED_PREFIX.as_bytes()) { hooked = Some(class); }
+            next = class_superclass(class);
         }
-        hooked.and_then(AnyClass::superclass).expect("next_drawable only runs on a hooked class")
+        hooked.and_then(class_superclass).expect("next_drawable only runs on a hooked class")
     }
 
     /// The hooked subclass of `base`, made once per class.
-    fn hooked_class(base: &AnyClass) -> Option<&'static AnyClass> {
-        static CLASSES: Mutex<Vec<(usize, &'static AnyClass)>> = Mutex::new(Vec::new());
+    fn hooked_class(base: &Class) -> Option<&'static Class> {
+        static CLASSES: Mutex<Vec<(usize, &'static Class)>> = Mutex::new(Vec::new());
         let mut classes = CLASSES.lock().unwrap();
-        let key = base as *const AnyClass as usize;
+        let key = ptr::from_ref(base).addr();
         if let Some((_, class)) = classes.iter().find(|(k, _)| *k == key) { return Some(class); }
-        let name = CString::new(format!("{HOOKED_PREFIX}{}", base.name().to_str().ok()?)).ok()?;
-        let class = match ClassBuilder::new(&name, base) {
+        let name = CString::new(format!("{HOOKED_PREFIX}{}", class_name(base).to_str().ok()?)).ok()?;
+        let class = match ClassBuilder::new(base, &name) {
             Some(mut builder) => {
-                // SAFETY: the signature matches -[CAMetalLayer nextDrawable].
-                unsafe { builder.add_method(sel!(nextDrawable), next_drawable as unsafe extern "C-unwind" fn(_, _) -> _); }
+                // SAFETY: the signature matches `-[CAMetalLayer nextDrawable]` (`@@:`).
+                unsafe {
+                    let imp = mem::transmute::<
+                        unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject,
+                        Imp,
+                    >(next_drawable);
+                    let _ = builder.add_method(sel!(nextDrawable), imp, c"@@:");
+                }
                 builder.register()
             }
-            None => AnyClass::get(&name)?,
+            None => lookup_class(&name)?,
         };
         classes.push((key, class));
         Some(class)
@@ -616,8 +657,8 @@ pub(crate) mod metal {
     /// A surface's layer, reporting present times to a [`Log`] until dropped.
     pub(crate) struct LayerHook {
         layer: Retained<AnyObject>,
-        base: &'static AnyClass,
-        class: &'static AnyClass,
+        base: &'static Class,
+        class: &'static Class,
     }
 
     impl LayerHook {
@@ -626,35 +667,53 @@ pub(crate) mod metal {
             // Install the shared main-thread CFRunLoopSource0 ahead of the first drawable so
             // Metal's background presented handler only signals and wakes.
             let _ = MainWakeSource::global();
-            // SAFETY: the layer is only retained and has its class swapped for a subclass of its
-            // class without state; wgpu keeps using it as a CAMetalLayer.
             // Under wgpu's lock until the class is swapped, so wgpu doesn't use the layer in between.
-            crate::platform::macos::with_objc_layer(surface, |layer| Self::hook(layer.retain(), log))?
+            crate::gpu::with_layer(surface, |layer| {
+                // SAFETY: the layer is live for the closure duration; retaining it yields a `+1`
+                // handle and `hook` only swaps its class for a stateless subclass.
+                let retained = unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }?;
+                Self::hook(retained, log)
+            })?
         }
 
         fn hook(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
-            let metal = AnyClass::get(c"CAMetalLayer")?;
-            // SAFETY: isKindOfClass: takes any class.
-            let is_metal: bool = unsafe { msg_send![&*layer, isKindOfClass: metal] };
-            if !is_metal { return None; }
-            Self::hook_instance(layer, log)
+            let metal = lookup_class(c"CAMetalLayer")?;
+            // SAFETY: `isKindOfClass:` takes any registered class pointer and returns `BOOL`.
+            let is_metal: BOOL = unsafe { msg_send![&*layer, isKindOfClass: ptr::from_ref(metal)] };
+            if !from_objc_bool(is_metal) { return None; }
+            Self::hook_instance_rune(layer, log)
         }
 
-        pub(super) fn hook_instance(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
-            // SAFETY: `layer` is a live ObjC object; never place a subclass above KVO's.
-            if unsafe { crate::platform::macos::kvo_observed(&layer) } { return None; }
-            let (base, class) = if crate::platform::macos::has_subclass(&layer, HOOKED_PREFIX.as_bytes()) {
-                let top = layer.class();
-                (original_class(top), top)
+        // TODO(rune-objc): take `Retained<AnyObject>` directly once `present_time_tests.rs`
+        // drops its `to_objc2` bridge.
+        #[cfg(test)]
+        pub(super) fn hook_instance(
+            layer: objc2::rc::Retained<objc2::runtime::AnyObject>,
+            log: Arc<Log>,
+        ) -> Option<Self> {
+            let raw = objc2::rc::Retained::into_raw(layer).cast::<AnyObject>();
+            // SAFETY: transfers the `+1` retain count of a non-null Objective-C object from `objc2`.
+            let layer = unsafe { Retained::from_retained(raw) }?;
+            Self::hook_instance_rune(layer, log)
+        }
+
+        fn hook_instance_rune(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {
+            // TODO(rune-objc): remove cast once `platform/macos.rs` migrates `kvo_observed` and `has_subclass`.
+            // SAFETY: both `AnyObject` types are align-1 opaque wrappers around `struct objc_object`.
+            let objc_layer = unsafe { &*layer.as_ptr().cast::<objc2::runtime::AnyObject>() };
+            // SAFETY: `objc_layer` is a live ObjC object; never place a subclass above KVO's.
+            let observed = unsafe { crate::platform::macos::kvo_observed(objc_layer) };
+            if observed { return None; }
+            let current = object_class(&layer)?;
+            let (base, class) = if crate::platform::macos::has_subclass(objc_layer, HOOKED_PREFIX.as_bytes()) {
+                (original_class(current), current)
             } else {
-                let base = layer.class();
-                let class = hooked_class(base)?;
-                (base, class)
+                (current, hooked_class(current)?)
             };
-            LAYERS.lock().unwrap().push(Hooked { addr: Retained::as_ptr(&layer) as usize, base, log });
-            if !std::ptr::eq(layer.class(), class) {
+            LAYERS.lock().unwrap().push(Hooked { addr: layer.as_ptr().addr(), base, log });
+            if !ptr::eq(current, class) {
                 // SAFETY: the subclass adds no ivars, so the instance layout is unchanged.
-                unsafe { AnyObject::set_class(&layer, class) };
+                unsafe { let _ = object_setClass(layer.as_ptr(), ptr::from_ref(class)); }
             }
             Some(LayerHook { layer, base, class })
         }
@@ -663,11 +722,11 @@ pub(crate) mod metal {
     impl Drop for LayerHook {
         fn drop(&mut self) {
             // Leave a class someone else swapped in since (key-value observing) alone.
-            if std::ptr::eq(self.layer.class(), self.class) {
+            if object_class(&self.layer).is_some_and(|cur| ptr::eq(cur, self.class)) {
                 // SAFETY: restores the original class; layouts are identical.
-                unsafe { AnyObject::set_class(&self.layer, self.base) };
+                unsafe { let _ = object_setClass(self.layer.as_ptr(), ptr::from_ref(self.base)); }
             }
-            let addr = Retained::as_ptr(&self.layer) as usize;
+            let addr = self.layer.as_ptr().addr();
             LAYERS.lock().unwrap().retain(|h| h.addr != addr);
         }
     }
