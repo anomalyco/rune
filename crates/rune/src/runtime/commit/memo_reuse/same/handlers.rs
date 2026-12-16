@@ -12,7 +12,7 @@ pub(super) fn same_handlers(
         return true;
     }
     let crate::el::Handlers {
-        rare,
+        mid,
         on_press,
         on_secondary_press,
         on_hover,
@@ -32,6 +32,39 @@ pub(super) fn same_handlers(
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor
         && a.press_on_down == *press_on_down
+        && (crate::cold::Cold::ptr_eq(&a.mid, mid) || same_handlers_mid(&a.mid, mid))
+}
+
+fn same_handlers_mid(a: &crate::el::HandlersMid, b: &crate::el::HandlersMid) -> bool {
+    let crate::el::HandlersMid {
+        rare,
+        on_double_press,
+        on_middle_press,
+        on_focus_change,
+        on_focus_within_change,
+        on_pressing_change,
+        on_pointer_move,
+        on_escape,
+        on_layout,
+        on_visible,
+        hover_delay,
+        hover_tracks_bounds,
+        wheel_passes_below,
+        on_layout_exact,
+    } = b;
+    opt_rc_eq(&a.on_double_press, on_double_press)
+        && opt_rc_eq(&a.on_middle_press, on_middle_press)
+        && opt_rc_eq(&a.on_focus_change, on_focus_change)
+        && opt_rc_eq(&a.on_focus_within_change, on_focus_within_change)
+        && opt_rc_eq(&a.on_pressing_change, on_pressing_change)
+        && opt_rc_eq(&a.on_pointer_move, on_pointer_move)
+        && opt_rc_eq(&a.on_escape, on_escape)
+        && opt_rc_eq(&a.on_layout, on_layout)
+        && opt_rc_eq(&a.on_visible, on_visible)
+        && a.hover_delay == *hover_delay
+        && a.hover_tracks_bounds == *hover_tracks_bounds
+        && a.wheel_passes_below == *wheel_passes_below
+        && a.on_layout_exact == *on_layout_exact
         && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_handlers_rare(&a.rare, rare))
 }
 
@@ -45,25 +78,15 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_spellcheck,
         on_spellcheck_languages,
         modal,
-        on_escape,
         on_back_gesture,
         key_layer,
         key_layer_up,
         menu_bar_key,
         menu_shortcut,
         menu_shortcut_fallback,
-        on_double_press,
-        on_middle_press,
         modified_presses,
         on_any_press,
-        on_pressing_change,
-        on_focus_change,
-        on_focus_within_change,
-        hover_delay,
-        hover_tracks_bounds,
-        wheel_passes_below,
         secondary_repost,
-        on_pointer_move,
         pointer_lock,
         gestures,
         on_drag,
@@ -93,13 +116,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_visible_rows,
         on_fully_visible_rows,
         on_visible_rows_detail,
-        on_layout,
-        on_layout_exact,
         on_screen_layout,
         on_drawn_layout,
-        on_visible,
         on_intersection,
         on_mount,
+        on_unmount,
         drawn_rect,
         reveal_caret,
         on_scroll_offset,
@@ -113,7 +134,6 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
     } = b;
     a.modal.is_none()
         && modal.is_none()
-        && opt_rc_eq(&a.on_escape, on_escape)
         && opt_rc_eq(&a.on_back_gesture, on_back_gesture)
         && opt_rc_eq(&a.key_layer, key_layer)
         && opt_rc_eq(&a.key_layer_up, key_layer_up)
@@ -144,8 +164,6 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && opt_rc_eq(&a.on_spellcheck_languages, on_spellcheck_languages)
-        && opt_rc_eq(&a.on_double_press, on_double_press)
-        && opt_rc_eq(&a.on_middle_press, on_middle_press)
         && match (&a.modified_presses, modified_presses) {
             (None, None) => true,
             (Some(ma), Some(mb)) => {
@@ -158,14 +176,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && opt_rc_eq(&a.on_any_press, on_any_press)
-        && opt_rc_eq(&a.on_pressing_change, on_pressing_change)
-        && opt_rc_eq(&a.on_focus_change, on_focus_change)
-        && opt_rc_eq(&a.on_focus_within_change, on_focus_within_change)
-        && a.hover_delay == *hover_delay
-        && a.hover_tracks_bounds == *hover_tracks_bounds
-        && a.wheel_passes_below == *wheel_passes_below
         && a.secondary_repost == *secondary_repost
-        && opt_rc_eq(&a.on_pointer_move, on_pointer_move)
         && opt_rc_eq(&a.pointer_lock, pointer_lock)
         && same_gestures(&a.gestures, gestures)
         && opt_rc_eq(&a.on_drag, on_drag)
@@ -223,17 +234,15 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && opt_rc_eq(&a.on_visible_rows, on_visible_rows)
         && opt_rc_eq(&a.on_fully_visible_rows, on_fully_visible_rows)
         && opt_rc_eq(&a.on_visible_rows_detail, on_visible_rows_detail)
-        && opt_rc_eq(&a.on_layout, on_layout)
-        && a.on_layout_exact == *on_layout_exact
         && opt_rc_eq(&a.on_screen_layout, on_screen_layout)
         && opt_rc_eq(&a.on_drawn_layout, on_drawn_layout)
-        && opt_rc_eq(&a.on_visible, on_visible)
         && match (&a.on_intersection, on_intersection) {
             (None, None) => true,
             (Some(ia), Some(ib)) => ia.same(ib),
             _ => false,
         }
         && opt_rc_eq(&a.on_mount, on_mount)
+        && opt_rc_eq(&a.on_unmount, on_unmount)
         && match (&a.drawn_rect, drawn_rect) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),

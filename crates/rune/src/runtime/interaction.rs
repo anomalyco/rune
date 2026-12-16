@@ -92,6 +92,7 @@ impl RuntimeCore {
             Action::HoverChange(p, _) => ("on_hover_change", 1, Some(p)),
             Action::PressingChange(p, ..) => ("on_pressing_change", 2, Some(p)),
             Action::LinkHover(p, ..) => ("on_link_hover", 1, Some(p)),
+            Action::TextHoverOffset(p, ..) => ("on_hover_offset", 1, Some(p)),
             Action::PointerMove(p, _) => ("on_pointer_move", 1, Some(p)),
             Action::PointerLockMotion(p, _) => ("pointer_lock", 1, Some(p)),
             _ => return None,
@@ -112,6 +113,7 @@ impl RuntimeCore {
 
     /// A frame starts.
     pub(super) fn interaction_frame_begins(&mut self) {
+        self.edit.reflow_caret = None;
         if !interaction::on() { return; }
         let queued = !self.frame.queue.is_empty();
         if let Some(finished) = self.commit.watch.interaction.frame_begins(queued) { self.interaction_finished(finished); }

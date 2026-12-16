@@ -306,7 +306,22 @@ impl RuntimeCore {
     /// an open fallback menu whose key anchor left the tree or was superseded by a fresh
     /// request, and delivers any queued pop-up to `App::on_popup_menu`. Returns `true` when
     /// state changed and was committed (so the caller repaints the newly mounted menu).
+    #[inline]
     pub(in crate::runtime) fn deliver_popup_menu_fallback_after_paint(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
+    ) -> bool {
+        if !self.host.popup_fallback.is_active() && self.host.popups.is_empty() {
+            return false;
+        }
+        self.deliver_popup_menu_fallback_after_paint_cold(app, tx, end_of_frame)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn deliver_popup_menu_fallback_after_paint_cold(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,

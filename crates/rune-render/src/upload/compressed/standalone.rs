@@ -13,12 +13,14 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload_standalone_page(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         images: &mut ImageAtlas,
         index: usize,
         meta: StandalonePageMeta,
         #[cfg(not(target_arch = "wasm32"))] uploader_key: Option<u64>,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        mipmap_encoder: &mut Option<rune_gpu::CommandEncoder>,
         is_new_append: bool,
         dropped_or_replaced: &mut bool,
     ) -> bool {
@@ -118,7 +120,7 @@ impl Renderer {
             let mut base_mip = 0usize;
             let mut base_dims = (0u32, 0u32);
             while base_mip < total_mips {
-                if let Some((w, h, _)) = upload.mip(base_mip)
+                if let Some((w, h)) = upload.mip_dimensions(base_mip)
                     && w > 0
                     && h > 0
                     && w.max(h) <= self.max_texture_dim
@@ -133,35 +135,40 @@ impl Renderer {
                 return false;
             }
             let gpu_mips = (total_mips - base_mip) as u32;
-            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-            let texture = Self::standalone_image_texture(
+            let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let texture = match self.try_upload_external_standalone(
                 device,
-                format,
+                queue,
+                &upload,
                 base_dims.0,
                 base_dims.1,
                 gpu_mips,
-            );
-            for lv in 0..gpu_mips {
-                if let Some((w, h, bytes)) = upload.mip(base_mip + lv as usize) {
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    crate::upload::worker::note_texture_write();
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: lv,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytes,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(w * 4),
-                            rows_per_image: Some(h),
-                        },
-                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    );
+                meta.gamut,
+                mipmap_encoder,
+            ) {
+                ExternalUpload::Uploaded(texture) => texture,
+                ExternalUpload::Failed => {
+                    images.clear_page_uploads(index);
+                    return false;
                 }
-            }
+                ExternalUpload::Unavailable => {
+                    let Some(texture) = Self::upload_cpu_standalone_texture(
+                        device, queue, &upload, format, base_mip, base_dims, gpu_mips,
+                    ) else {
+                        images.clear_page_uploads(index);
+                        return false;
+                    };
+                    texture
+                }
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let Some(texture) = Self::upload_cpu_standalone_texture(
+                device, queue, &upload, format, base_mip, base_dims, gpu_mips,
+            ) else {
+                images.clear_page_uploads(index);
+                return false;
+            };
             if images.is_gpu_budget_active() {
                 let supports_purgeable = rune_gpu::supports_purgeable_textures(device);
                 let logical_bytes = crate::residency::texture_logical_bytes(&texture);
@@ -241,4 +248,145 @@ impl Renderer {
         }
         false
     }
+
+    /// Uploads every required mip `0..gpu_mips` from CPU memory, returning `None` if any mip level
+    /// is missing so callers never publish or mark a half-populated texture uploaded.
+    fn upload_cpu_standalone_texture(
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        upload: &rune_image::pixels::StandaloneUpload,
+        format: rune_gpu::TextureFormat,
+        base_mip: usize,
+        base_dims: (u32, u32),
+        gpu_mips: u32,
+    ) -> Option<rune_gpu::Texture> {
+        let mut texture: Option<rune_gpu::Texture> = None;
+        for lv in 0..gpu_mips {
+            let (w, h, bytes) = upload.mip(base_mip + lv as usize)?;
+            let tex = texture.get_or_insert_with(|| {
+                Self::standalone_image_texture(device, format, base_dims.0, base_dims.1, gpu_mips)
+            });
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::upload::worker::note_texture_write();
+            queue.write_texture(
+                rune_gpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: lv,
+                    origin: rune_gpu::Origin3d::ZERO,
+                    aspect: rune_gpu::TextureAspect::All,
+                },
+                bytes,
+                rune_gpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
+        texture
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_upload_external_standalone(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        upload: &rune_image::pixels::StandaloneUpload,
+        width: u32,
+        height: u32,
+        gpu_mips: u32,
+        gamut: rune_image::ColorGamut,
+        mipmap_encoder: &mut Option<rune_gpu::CommandEncoder>,
+    ) -> ExternalUpload {
+        struct ReleaseGuard<'a>(&'a rune_image::pixels::StandaloneUpload);
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.release_external_gpu_source();
+            }
+        }
+
+        if !upload.has_external_gpu_source() {
+            return ExternalUpload::Unavailable;
+        }
+        // Create the destination texture before acquiring the external source so a synchronous JS
+        // throw from `createTexture` under `panic = "abort"` never leaves a staging canvas behind.
+        let texture = Self::external_standalone_image_texture(device, width, height, gpu_mips);
+        let Some(raw_source) = upload.take_external_gpu_source(width, height) else {
+            return ExternalUpload::Unavailable;
+        };
+        // Bind the guard before `raw_source` so `raw_source` drops first on early return; also
+        // release explicitly right after the `catch`-wrapped copy so cleanup runs even under
+        // `panic = "abort"` (where JS throws do not unwind Rust `Drop` handlers).
+        let release_guard = ReleaseGuard(upload);
+        let raw_source = raw_source;
+        let Some(source) = rune_gpu::ExternalImageSource::from_any_js(&*raw_source) else {
+            return ExternalUpload::Unavailable;
+        };
+        let color_space = match gamut {
+            rune_image::ColorGamut::DisplayP3 => rune_gpu::PredefinedColorSpace::DisplayP3,
+            _ => rune_gpu::PredefinedColorSpace::Srgb,
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::upload::worker::note_texture_write();
+        // `WebBitmap` is only created for provably opaque images (`A == 1.0`), where browser
+        // `copyExternalImageToTexture` premultiplication matches linear-light premultiplication.
+        let copy_res = queue.try_copy_external_image_to_texture(
+            &rune_gpu::CopyExternalImageSourceInfo {
+                source,
+                origin: rune_gpu::Origin2d::ZERO,
+                flip_y: false,
+            },
+            rune_gpu::CopyExternalImageDestInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: rune_gpu::Origin3d::ZERO,
+                aspect: rune_gpu::TextureAspect::All,
+                color_space,
+                premultiplied_alpha: true,
+            },
+            rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        drop(raw_source);
+        upload.release_external_gpu_source();
+        std::mem::forget(release_guard);
+        if let Err(err) = copy_res {
+            web_sys::console::warn_1(
+                &format!("rune: copyExternalImageToTexture failed: {err}").into(),
+            );
+            return ExternalUpload::Failed;
+        }
+        if gpu_mips > 1 {
+            let needs_init = self
+                .uploads
+                .block_images
+                .mipmap_gen
+                .as_ref()
+                .is_none_or(|(d, _)| d != device);
+            if needs_init {
+                self.uploads.block_images.mipmap_gen =
+                    Some((device.clone(), rune_gpu::MipmapGenerator::new(device)));
+            }
+            let encoder = mipmap_encoder.get_or_insert_with(|| {
+                device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+                    label: Some("standalone image mipmaps"),
+                })
+            });
+            let Some((_, generator)) = self.uploads.block_images.mipmap_gen.as_mut() else {
+                return ExternalUpload::Failed;
+            };
+            if generator.generate(encoder, &texture).is_err() {
+                return ExternalUpload::Failed;
+            }
+        }
+        ExternalUpload::Uploaded(texture)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+enum ExternalUpload {
+    Unavailable,
+    Uploaded(rune_gpu::Texture),
+    Failed,
 }

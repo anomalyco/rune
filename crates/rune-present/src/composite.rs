@@ -1,12 +1,13 @@
 //! Pure composition of sampled [`PresentedFrame`] layers (`LayerSample` translation, rectangular
 //! clip, and isolated group opacity) with the non-retained base [`Instance`] stream.
 
+use rune_core::fx::FxHashMap;
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
 use super::content::RetainedLayerContent;
 use super::frame::{LayerSample, PresentedFrame};
 use super::geom::PresentRect;
-use super::types::{CompositingMode, sanitize_scale};
+use super::types::{CompositingMode, RetainedLayerId, sanitize_scale};
 
 mod clip;
 mod shifts;
@@ -259,6 +260,37 @@ pub fn append_sampled_layer_instances(
     out.len() - start
 }
 
+/// Resolves `sample_id`'s index in `contents` in `O(1)` when aligned with `frame.layers` (the
+/// steady-state fast path), using a tiny scan for `<= 8` layers or lazily populating
+/// `index_scratch` once on the first mismatch for larger layer counts.
+#[inline]
+fn resolve_content_index(
+    contents: &[RetainedLayerContent],
+    sample_idx: usize,
+    sample_id: RetainedLayerId,
+    index_scratch: &mut FxHashMap<RetainedLayerId, usize>,
+    index_built: &mut bool,
+) -> Option<usize> {
+    if contents
+        .get(sample_idx)
+        .is_some_and(|c| c.layer_id == sample_id)
+    {
+        return Some(sample_idx);
+    }
+    if contents.len() <= 8 {
+        return contents.iter().position(|c| c.layer_id == sample_id);
+    }
+    if !*index_built {
+        index_scratch.clear();
+        index_scratch.reserve(contents.len());
+        for (i, c) in contents.iter().enumerate() {
+            index_scratch.insert(c.layer_id, i);
+        }
+        *index_built = true;
+    }
+    index_scratch.get(&sample_id).copied()
+}
+
 /// Rebuilds `out_overlay_hits` by splicing each visible retained layer's `.hit()` rectangles at
 /// their live presented screen positions into `base_overlay_hits` at `content.overlay_slot`, so
 /// `Runtime::hit_regions()` (and `OverlayInput::Regions`) stays accurate with zero click-through.
@@ -268,6 +300,27 @@ pub fn splice_presented_overlay_hits(
     contents: &[RetainedLayerContent],
     out_overlay_hits: &mut Vec<[f32; 4]>,
 ) {
+    let mut plan = Vec::new();
+    let mut index = FxHashMap::default();
+    splice_presented_overlay_hits_with_scratch(
+        base_overlay_hits,
+        frame,
+        contents,
+        out_overlay_hits,
+        &mut plan,
+        &mut index,
+    );
+}
+
+/// [`splice_presented_overlay_hits`] reusing caller-owned `plan` and `content_index` scratch.
+pub(crate) fn splice_presented_overlay_hits_with_scratch(
+    base_overlay_hits: &[[f32; 4]],
+    frame: &PresentedFrame,
+    contents: &[RetainedLayerContent],
+    out_overlay_hits: &mut Vec<[f32; 4]>,
+    plan: &mut Vec<(usize, usize, usize)>,
+    content_index: &mut FxHashMap<RetainedLayerId, usize>,
+) {
     out_overlay_hits.clear();
     let has_any = contents.iter().any(|c| !c.overlay_local_rects.is_empty());
     if !has_any || frame.layers.is_empty() {
@@ -275,9 +328,12 @@ pub fn splice_presented_overlay_hits(
         return;
     }
     let base_len = base_overlay_hits.len();
-    let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(contents.len());
+    plan.clear();
+    let mut index_built = false;
     for (sample_idx, sample) in frame.layers.iter().enumerate() {
-        if let Some(content_idx) = contents.iter().position(|c| c.layer_id == sample.id) {
+        if let Some(content_idx) =
+            resolve_content_index(contents, sample_idx, sample.id, content_index, &mut index_built)
+        {
             let content = &contents[content_idx];
             if sample.is_visible() && !content.overlay_local_rects.is_empty() {
                 plan.push((content.overlay_slot.min(base_len), sample_idx, content_idx));
@@ -287,7 +343,7 @@ pub fn splice_presented_overlay_hits(
     plan.sort_unstable_by_key(|&(slot, sample_idx, _)| (slot, sample_idx));
 
     let mut cursor = 0usize;
-    for (slot, sample_idx, content_idx) in plan {
+    for &(slot, sample_idx, content_idx) in plan.iter() {
         if slot > cursor {
             out_overlay_hits.extend_from_slice(&base_overlay_hits[cursor..slot]);
             cursor = slot;
@@ -326,6 +382,8 @@ pub fn composite_presented_instances(
     out_marks: Option<&mut Vec<u32>>,
     shifts: &mut CompositeShifts,
 ) {
+    let mut plan = Vec::new();
+    let mut index = FxHashMap::default();
     composite_presented_instances_with_captures(
         base_instances,
         base_marks,
@@ -335,6 +393,8 @@ pub fn composite_presented_instances(
         out_marks,
         shifts,
         None,
+        &mut plan,
+        &mut index,
     );
 }
 
@@ -348,6 +408,8 @@ pub(crate) fn composite_presented_instances_with_captures(
     mut out_marks: Option<&mut Vec<u32>>,
     shifts: &mut CompositeShifts,
     mut spliced_captures: Option<&mut Vec<(usize, usize, usize, usize)>>,
+    plan: &mut Vec<(usize, usize, usize)>,
+    content_index: &mut FxHashMap<RetainedLayerId, usize>,
 ) {
     out_instances.clear();
     if let Some(marks) = out_marks.as_deref_mut() {
@@ -366,13 +428,16 @@ pub(crate) fn composite_presented_instances_with_captures(
         return;
     }
 
-    // Collect `(clamped_z_slot, frame_order, content_index, sample_index)` sorted by `z_slot` then
-    // `frame.layers` back-to-front painter order.
+    // Collect `(clamped_z_slot, frame_order, content_index)` sorted by `z_slot` then
+    // `frame.layers` back-to-front painter order, reusing caller scratch.
     let base_len = base_instances.len();
-    let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(contents.len());
+    plan.clear();
+    let mut index_built = false;
     let mut extra_cap = 0usize;
     for (sample_idx, sample) in frame.layers.iter().enumerate() {
-        if let Some(content_idx) = contents.iter().position(|c| c.layer_id == sample.id) {
+        if let Some(content_idx) =
+            resolve_content_index(contents, sample_idx, sample.id, content_index, &mut index_built)
+        {
             let content = &contents[content_idx];
             if sample.is_visible() && !content.instances.is_empty() {
                 let slot = content.z_slot.min(base_len);
@@ -395,7 +460,7 @@ pub(crate) fn composite_presented_instances_with_captures(
     }
 
     let mut cursor = 0usize;
-    for (slot, sample_idx, content_idx) in plan {
+    for &(slot, sample_idx, content_idx) in plan.iter() {
         if slot > cursor {
             out_instances.extend_from_slice(&base_instances[cursor..slot]);
             if let (Some(src), Some(dst)) = (base_marks, out_marks.as_deref_mut()) {
@@ -422,18 +487,7 @@ pub(crate) fn composite_presented_instances_with_captures(
             if let Some(caps) = spliced_captures.as_deref_mut() {
                 caps.push((slot, content_idx, content.surface_slot, inserted));
             }
-            if let Some(last) = shifts.entries.last_mut()
-                && last.z_slot == slot
-                && last.surface_slot == content.surface_slot
-            {
-                last.inserted = last.inserted.saturating_add(inserted);
-            } else {
-                shifts.entries.push(CompositeShift {
-                    z_slot: slot,
-                    surface_slot: content.surface_slot,
-                    inserted,
-                });
-            }
+            shifts.push_merged(slot, content.surface_slot, inserted);
         }
     }
     if cursor < base_len {

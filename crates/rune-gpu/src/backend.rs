@@ -38,21 +38,21 @@ const DEFAULT: GpuBackend = if cfg!(all(target_os = "macos", feature = "metal-ba
 /// The wgpu backends Rune creates instances for and enumerates adapters on: DX12 alone on
 /// Windows (the backend that composites transparent surfaces, avoiding Vulkan ICD probing and
 /// broken vendor drivers), and all wgpu backends elsewhere.
-pub const fn default_wgpu_backends() -> wgpu::Backends {
+pub const fn default_wgpu_backends() -> crate::Backends {
     default_wgpu_backends_for(cfg!(target_os = "windows"))
 }
 
 /// Target-parameterized form of [`default_wgpu_backends`] for cross-platform tests.
-pub(crate) const fn default_wgpu_backends_for(windows: bool) -> wgpu::Backends {
-    if windows { wgpu::Backends::DX12 } else { wgpu::Backends::all() }
+pub(crate) const fn default_wgpu_backends_for(windows: bool) -> crate::Backends {
+    if windows { crate::Backends::DX12 } else { crate::Backends::all() }
 }
 
 /// Parses an explicit wgpu backend override from `RUNE_GPU_BACKEND` (`"gl"` or `"gles"`,
 /// case-insensitive). Returns `None` for `"wgpu"`, `"metal"`, unset, or unrecognized values.
-pub fn wgpu_backends_override_for(env: Option<&str>) -> Option<wgpu::Backends> {
+pub fn wgpu_backends_override_for(env: Option<&str>) -> Option<crate::Backends> {
     match env.map(str::trim) {
         Some(val) if val.eq_ignore_ascii_case("gl") || val.eq_ignore_ascii_case("gles") => {
-            Some(wgpu::Backends::GL)
+            Some(crate::Backends::GL)
         }
         _ => None,
     }
@@ -70,12 +70,12 @@ pub fn active_wgpu_backends_for(
     linux: bool,
     gles_enabled: bool,
     env: Option<&str>,
-) -> wgpu::Backends {
+) -> crate::Backends {
     if gles_enabled && let Some(backends) = wgpu_backends_override_for(env) {
         return backends;
     }
     if linux {
-        return wgpu::Backends::VULKAN;
+        return crate::Backends::VULKAN;
     }
     default_wgpu_backends_for(windows)
 }
@@ -85,7 +85,10 @@ pub fn active_wgpu_backends_for(
 /// `Backends::VULKAN` by default so healthy Vulkan machines never eagerly initialize EGL (GL
 /// fallback is created lazily only when no usable hardware Vulkan adapter exists), and uses
 /// [`default_wgpu_backends`] elsewhere.
-pub fn active_wgpu_backends() -> wgpu::Backends {
+pub fn active_wgpu_backends() -> crate::Backends {
+    if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
+        return crate::Backends::VULKAN;
+    }
     active_wgpu_backends_for(
         cfg!(target_os = "windows"),
         cfg!(target_os = "linux"),
@@ -102,21 +105,24 @@ pub fn linux_lazy_gl_enabled_for(linux: bool, env: Option<&str>) -> bool {
 /// Whether Linux lazy GL/GLES fallback should probe a `Backends::GL` instance when the
 /// Vulkan-only pass finds no usable hardware Vulkan adapter.
 pub fn linux_lazy_gl_enabled() -> bool {
+    if cfg!(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))) {
+        return false;
+    }
     linux_lazy_gl_enabled_for(cfg!(all(target_os = "linux", feature = "gles")), env().as_deref())
 }
 
 /// Ordered single-backend wgpu masks probed sequentially for Android `ANativeWindow` surfaces:
 /// Vulkan first, then GLES. Using a separate cached `wgpu::Instance` per backend ensures Vulkan
 /// and EGL never attach HAL surfaces to the same `ANativeWindow` concurrently (`EGL_BAD_ALLOC`).
-pub const ANDROID_SURFACE_BACKENDS: [wgpu::Backends; 2] = [
-    wgpu::Backends::VULKAN,
-    wgpu::Backends::GL,
+pub const ANDROID_SURFACE_BACKENDS: [crate::Backends; 2] = [
+    crate::Backends::VULKAN,
+    crate::Backends::GL,
 ];
 
 /// Returns `true` when `expected` selects exactly one wgpu backend bit and `adapter_backend`
 /// matches it, rejecting both cross-backend pairings and combined backend masks.
-pub fn single_backend_matches(adapter_backend: wgpu::Backend, expected: wgpu::Backends) -> bool {
-    expected.bits().count_ones() == 1 && expected.contains(wgpu::Backends::from(adapter_backend))
+pub fn single_backend_matches(adapter_backend: crate::Backend, expected: crate::Backends) -> bool {
+    expected.bits().count_ones() == 1 && expected.contains(crate::Backends::from(adapter_backend))
 }
 
 /// Makes GPUs from now on with `backend`, process-wide. Returns `true` when the active backend
@@ -154,7 +160,7 @@ fn env() -> Option<String> {
 static UNAVAILABLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Whether `instance` is Rune's native Metal backend's.
-pub fn native_instance(instance: &wgpu::Instance) -> bool {
+pub fn native_instance(instance: &crate::Instance) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     return crate::metal::owns_instance(instance);
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
@@ -233,7 +239,7 @@ fn os_major() -> Option<u32> { None }
 
 /// What `RUNE_GPU_LOG` calls the backend `adapter` is on.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn label(adapter: &wgpu::Adapter) -> &'static str {
+pub(crate) fn label(adapter: &crate::Adapter) -> &'static str {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     if crate::metal::owns_adapter(adapter) {
         return "rune backend";
@@ -243,7 +249,7 @@ pub(crate) fn label(adapter: &wgpu::Adapter) -> &'static str {
 }
 
 /// Whether `device` is the native Metal backend's.
-pub fn native(device: &wgpu::Device) -> bool {
+pub fn native(device: &crate::Device) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     return crate::metal::raw_device(device).is_some();
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
@@ -256,31 +262,31 @@ pub fn native(device: &wgpu::Device) -> bool {
 /// Features a device on `adapter` gets whether or not a compositor asks: all the native backend
 /// offers on that adapter, which cost it nothing, so a prewarmed device serves any compositor it
 /// can draw for.
-pub fn free_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+pub fn free_features(adapter: &crate::Adapter) -> crate::Features {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     if crate::metal::owns_adapter(adapter) {
-        return adapter.features() - wgpu::Features::all_experimental_mask();
+        return adapter.features() - crate::Features::all_experimental_mask();
     }
     let _ = adapter;
     // Dmabuf frames from other processes (`native_surface::linux`): extensions the device enables
     // whenever the driver has them; the feature only lets wgpu import with them.
     #[cfg(target_os = "linux")]
-    return wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    return crate::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
     #[cfg(not(target_os = "linux"))]
-    wgpu::Features::empty()
+    crate::Features::empty()
 }
 
 /// The features the last compositor that fell back to wgpu wanted and the native backend lacks.
 #[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
-static MISSING: std::sync::Mutex<wgpu::Features> = std::sync::Mutex::new(wgpu::Features::empty());
+static MISSING: std::sync::Mutex<crate::Features> = std::sync::Mutex::new(crate::Features::empty());
 
 /// Requested features absent from `native`, ignoring experimental bits unless opted in.
-#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn missing_for_native(
-    wanted: wgpu::Features,
-    native: wgpu::Features,
-    experimental: wgpu::ExperimentalFeatures,
-) -> wgpu::Features {
+    wanted: crate::Features,
+    native: crate::Features,
+    experimental: crate::ExperimentalFeatures,
+) -> crate::Features {
     crate::experimental::filter_with(wanted, experimental) - native
 }
 
@@ -288,20 +294,7 @@ fn missing_for_native(
 /// backend: only when the native backend is the default, neither the app nor the environment
 /// asked for it, and it lacks one of `wanted`'s effective (experimental-filtered) features.
 /// Says so once.
-#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback")), allow(unused_variables))]
-pub fn wgpu_for(wanted: wgpu::Features) -> bool {
-    #[cfg(all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))]
-    {
-        let missing = missing_for_native(wanted, crate::metal::FEATURES, crate::experimental::current());
-        if !missing.is_empty() && DEFAULT == GpuBackend::Metal && defaulted(env().as_deref(), chosen()) {
-            *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                report_metal_feature_fallback(missing);
-            }
-            return true;
-        }
-    }
+pub fn wgpu_for(_wanted: crate::Features) -> bool {
     false
 }
 
@@ -309,7 +302,7 @@ pub fn wgpu_for(wanted: wgpu::Features) -> bool {
 /// backend on Apple M4 (the default)", or "wgpu Metal on Apple M4 (a compositor wants
 /// POLYGON_MODE_LINE, which Rune's Metal backend lacks)". A window's compositor gets its device in
 /// `compose::Frame::device`. `RUNE_GPU_LOG=1` prints it for each window and overlay GPU Rune makes.
-pub fn describe(device: &wgpu::Device) -> String {
+pub fn describe(device: &crate::Device) -> String {
     let info = device.adapter_info();
     let is_native = native(device);
     // Borrows the fixed native label instead of allocating it; only wgpu's needs formatting.
@@ -363,7 +356,7 @@ fn reason_for(
     default_backend: GpuBackend,
     os_major: Option<u32>,
     unavailable: Option<&str>,
-    missing: wgpu::Features,
+    missing: crate::Features,
 ) -> String {
     let requested = if wgpu_backends_override_for(env).is_some() {
         GpuBackend::Wgpu
@@ -394,7 +387,7 @@ fn reason_for(
 
 /// Whether a GPU on `device` serves a compositor that wants `wanted`: false for a native
 /// backend device when `wgpu_for(wanted)`.
-pub fn serves(device: &wgpu::Device, wanted: wgpu::Features) -> bool {
+pub fn serves(device: &crate::Device, wanted: crate::Features) -> bool {
     #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
     if crate::metal::raw_device(device).is_some() {
         return !wgpu_for(wanted);
@@ -465,10 +458,10 @@ fn report_metal_os_unsupported() {
     );
 }
 
-#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend", feature = "wgpu-metal-fallback"))), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[cold]
 #[inline(never)]
-fn report_metal_feature_fallback(missing: wgpu::Features) {
+fn report_metal_feature_fallback(missing: crate::Features) {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureFallback,
         &format!("the compositor wants {missing}, which Rune's Metal backend lacks; drawing with wgpu"),

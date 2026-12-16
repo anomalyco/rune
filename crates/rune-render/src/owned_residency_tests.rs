@@ -15,14 +15,14 @@ use crate::{
     LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
 };
 
-fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(target_os = "windows")]
     {
-        desc.backends = wgpu::Backends::DX12;
+        desc.backends = rune_gpu::Backends::DX12;
     }
-    desc.flags &= !wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-    let instance = wgpu::Instance::new(desc);
+    desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+    let instance = rune_gpu::Instance::new(desc);
     let pick = match rune_gpu::pick::pick(&instance, None, false) {
         Ok(pick) => pick,
         Err(err) => {
@@ -30,15 +30,15 @@ fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
             return None;
         }
     };
-    let limits = wgpu::Limits::downlevel_defaults()
+    let limits = rune_gpu::Limits::downlevel_defaults()
         .using_resolution(pick.adapter.limits())
         .using_alignment(pick.adapter.limits());
     let (device, queue) =
-        rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+        rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("rune-render-owned-residency-test"),
             required_features: rune_gpu::backend::free_features(&pick.adapter),
             required_limits: limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .ok()?;
@@ -158,22 +158,22 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
     let live_view = live_tex.create_view(&Default::default());
     let mut enc = device.create_command_encoder(&Default::default());
     {
-        let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("live into_texture check"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &live_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::GREEN),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
         });
     }
     queue.submit([enc.finish()]);
-    rune_gpu::health::poll(&device, wgpu::PollType::wait_indefinitely()).expect("poll device");
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll device");
 }
 
 #[test]
@@ -256,4 +256,51 @@ fn image_slot_ownership_distinguishes_shelf_owned_from_shared_multimip_siblings(
 
     assert!(renderer.unbind_image_page(shelf_placed.page));
     assert!(renderer.images[shelf_placed.page].is_none());
+}
+
+#[test]
+fn renderer_asymmetric_clipped_rect_orientation_and_readback() {
+    let Some((device, queue)) = test_gpu() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let target = Offscreen::new(&device, 128, 128);
+    let inst = [Instance {
+        rect: [24.0, 32.0, 56.0, 40.0],
+        fill: [1.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: [28.0, 36.0, 72.0, 64.0],
+        ..Zeroable::zeroed()
+    }];
+    renderer.prepare(&device, &queue, &mut atlas, &inst, (128, 128));
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [1.0, 1.0, 1.0, 1.0]);
+    target.copy(&mut enc);
+    renderer.submit(&queue, enc);
+
+    let pixels = target.read(&device);
+    assert_eq!(pixels.len(), 128 * 128 * 4);
+    let mut red_count = 0usize;
+    for y in 0..128usize {
+        for x in 0..128usize {
+            let off = (y * 128 + x) * 4;
+            let px = &pixels[off..off + 4];
+            if (36..64).contains(&y) && (28..72).contains(&x) {
+                assert_eq!(px, &[255, 0, 0, 255], "expected red at ({x}, {y}), got {px:?}");
+                red_count += 1;
+            } else if (64..96).contains(&y) {
+                assert_eq!(
+                    px,
+                    &[255, 255, 255, 255],
+                    "expected white in vertically mirrored band at ({x}, {y}), got {px:?}",
+                );
+            } else {
+                assert_eq!(
+                    px,
+                    &[255, 255, 255, 255],
+                    "expected white outside clipped rect at ({x}, {y}), got {px:?}",
+                );
+            }
+        }
+    }
+    assert_eq!(red_count, 1_232, "expected exact 44x28 = 1,232 red pixels");
 }

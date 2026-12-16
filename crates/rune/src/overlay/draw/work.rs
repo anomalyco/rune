@@ -191,7 +191,7 @@ pub(in crate::overlay) fn sync_after_step(overlay: &mut OverlayFrame<'_>, info: 
 
 
 #[inline]
-pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawable: wgpu::SurfaceTexture, _info: &mut StepInfo) -> RenderPrep<PreparedOverlayFrame> {
+pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawable: rune_gpu::SurfaceTexture, _info: &mut StepInfo) -> RenderPrep<PreparedOverlayFrame> {
     let (Some(live), Some(renderer), Some(gpu)) = (
         overlay.core.surface.live_mut(),
         overlay.core.renderer.as_mut(),
@@ -200,7 +200,7 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
         unreachable!("overlay surface, renderer and gpu live across frame");
     };
     let target_format = crate::window::blend_target(live.config.format, overlay.app.rt().srgb_blend());
-    let view = drawable.texture.create_view(&wgpu::TextureViewDescriptor {
+    let view = drawable.texture.create_view(&rune_gpu::TextureViewDescriptor {
         format: (target_format != live.config.format).then_some(target_format),
         ..Default::default()
     });
@@ -297,7 +297,7 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
     if !captures.is_empty() {
         let (src_texture, can_copy) = match &live.alpha {
             Some(alpha) => (alpha.texture(), true),
-            None => (&prepared.frame.texture, live.config.usage.contains(wgpu::TextureUsages::COPY_SRC)),
+            None => (&prepared.frame.texture, live.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC)),
         };
         let scale = overlay.app.rt().env.scale;
         prepared.capture = crate::frame::capture::encode_gpu_captures(
@@ -563,7 +563,7 @@ pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Inst
     let next_tick = None;
     overlay.core.idle = idle_after(overlay.app.rt(), info.animating, next_tick);
     overlay.core.runtime_idle = !overlay.prewarm && idle_after(overlay.app.rt(), info.runtime_animating, next_tick);
-    let async_pending = overlay.core.renderer.as_ref().is_some_and(crate::render::Renderer::async_pipelines_pending);
+    let async_pending = overlay.core.renderer.as_ref().is_some_and(|r| r.async_pipelines_pending());
     let rt = overlay.app.rt();
     overlay.core.quiet.presented_frame(!overlay.prewarm && overlay.core.idle && !overlay.app.has_compositor() && !async_pending, |slot| {
         crate::window::Presented::record_core(slot, rt, &live.config, false);

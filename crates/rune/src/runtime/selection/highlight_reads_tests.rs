@@ -4,7 +4,7 @@
 use crate::runtime::count_span_box_queries;
 use crate::{
     Color, Cx, El, Env, GrowthSpec, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, Runtime,
-    ScrollSpec, TextHighlight, TextStyle, Tx, col, el, row, text,
+    ScrollSpec, TextEdit, TextHighlight, TextStyle, Tx, col, el, row, text, text_input,
 };
 
 fn font() -> TextStyle {
@@ -695,4 +695,245 @@ fn elided_and_empty_highlights_do_not_capture_anchors_or_report_geometry() {
     assert!(b.highlights[0].is_none(), "fully elided highlight -> None");
     assert!(b.highlights[1].is_none(), "empty highlight range -> None");
     assert!(b.highlights[2].is_some(), "visible head highlight resolves");
+}
+
+#[test]
+fn previous_anchor_reports_pre_commit_rects_and_visibility_across_fold() {
+    let state = ListState {
+        rows: (0..12).map(|i| make_row(i, "needle", &format!("m-{i}"))).collect(),
+        header_h: 30.0,
+        ..ListState::default()
+    };
+    let mut rt = Runtime::new(state, list_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Scroll down 60pt so m-0 sits above fold (-60..-40), m-4 is on-screen (20..40), and m-9
+    // sits below the 80pt viewport fold (120..140).
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 60.0));
+    rt.frame(0.0);
+
+    rt.update(|_, tx| {
+        for prev in ["m-0", "m-4", "m-9"] {
+            let q = HighlightLayoutQuery::new("scroll", ["m-0", "m-4", "m-9"]).previous_key(prev);
+            tx.read_highlights_after_layout_with(q, |s: &mut ListState, batch, tx| {
+                s.batches.push(batch);
+                tx.live_only();
+            });
+        }
+    });
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.batches.len(), 3);
+    for (idx, expect_visible, label) in [(0, false, "above"), (1, true, "on-screen"), (2, false, "below")] {
+        let batch = &rt.state.batches[idx];
+        let hl = batch.highlights[idx].as_ref().expect(label);
+        let anchor = batch.previous_anchor.as_ref().expect(label);
+        assert_eq!(anchor.node, hl.node, "{label} node");
+        assert_eq!(anchor.range, hl.range, "{label} range");
+        assert_eq!(anchor.visible, expect_visible, "{label} visible");
+        assert_eq!(anchor.is_visible(), expect_visible, "{label} is_visible");
+        approx_rect(anchor.viewport_rect.expect(label), hl.viewport_rect, 0.01, label);
+        approx_rect(anchor.window_rect.expect(label), hl.window_rect, 0.01, label);
+        assert!(approx(anchor.top().unwrap(), hl.top(), 0.01), "{label} top");
+        assert!(approx(anchor.bottom().unwrap(), hl.bottom(), 0.01), "{label} bottom");
+    }
+
+    let above = rt.state.batches[0].previous_anchor.as_ref().unwrap();
+    let on_screen = rt.state.batches[1].previous_anchor.as_ref().unwrap();
+    let below = rt.state.batches[2].previous_anchor.as_ref().unwrap();
+    assert!(above.bottom().unwrap() <= -40.0 + 0.5, "m-0 above fold: {:?}", above.viewport_rect);
+    assert!(on_screen.top().unwrap() >= 20.0 - 0.5 && on_screen.bottom().unwrap() <= 40.5);
+    assert!(below.top().unwrap() >= 120.0 - 0.5, "m-9 below fold: {:?}", below.viewport_rect);
+    assert!(approx(on_screen.window_rect.unwrap()[1], on_screen.viewport_rect.unwrap()[1] + 30.0, 0.01));
+}
+
+#[test]
+fn previous_anchor_visibility_uses_pre_commit_viewport_on_same_commit_find_bar_shrink() {
+    #[derive(Default)]
+    struct FindBar { open: bool, batches: Vec<HighlightLayoutBatch> }
+
+    fn view(s: &FindBar, _: &mut Cx<FindBar>) -> El {
+        let vp_h = if s.open { 160.0 } else { 200.0 };
+        let content = col().w_full().children([
+            el().w_full().h(185.0),
+            text("bottom needle").key("row-btm").font(TextStyle::new(12.0, 400.0).lh(15.0)).w_full().h(15.0)
+                .text_highlight(TextHighlight::new(7..13, Color::WHITE).key("m-btm")),
+            el().w_full().h(40.0),
+        ]);
+        let mut kids = vec![col().key("scroll").size(200.0, vp_h).scroll(ScrollSpec { stick_bottom: false }).child(content)];
+        if s.open { kids.push(el().key("find-bar").size(200.0, 40.0)); }
+        col().size(200.0, 200.0).children(kids)
+    }
+
+    let mut rt = Runtime::new(FindBar::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Open the 40pt Find bar in the same commit as the highlight read: viewport shrinks from
+    // 200pt to 160pt post-commit, yet `m-btm` (y = 185..200) was visible pre-commit.
+    rt.update(|s, tx| {
+        s.open = true;
+        let q = HighlightLayoutQuery::new("scroll", ["m-btm"]).previous_key("m-btm");
+        tx.read_highlights_after_layout_with(q, |s: &mut FindBar, b, tx| { s.batches.push(b); tx.live_only(); });
+    });
+    rt.frame(0.0);
+
+    let b0 = &rt.state.batches[0];
+    approx_rect(b0.viewport_rect.expect("shrunk viewport"), [0.0, 0.0, 200.0, 160.0], 0.01, "shrunk vp");
+    let post = b0.highlights[0].as_ref().expect("post-commit m-btm");
+    assert!(post.top() >= 184.0 && post.bottom() <= 200.5, "m-btm sits in 185..200: {:?}", post.viewport_rect);
+    let pre = b0.previous_anchor.as_ref().expect("pre-commit anchor");
+    assert!(pre.visible && pre.is_visible(), "pre-commit 200pt viewport contained y=185..200: {pre:?}");
+    approx_rect(pre.viewport_rect.unwrap(), post.viewport_rect, 0.01, "pre viewport_rect");
+    approx_rect(pre.window_rect.unwrap(), post.window_rect, 0.01, "pre window_rect");
+
+    // Once the 160pt viewport is settled pre-commit, the same y = 185..200 highlight is offscreen.
+    rt.update(|_, tx| {
+        let q = HighlightLayoutQuery::new("scroll", ["m-btm"]).previous_key("m-btm");
+        tx.read_highlights_after_layout_with(q, |s: &mut FindBar, b, tx| { s.batches.push(b); tx.live_only(); });
+    });
+    rt.frame(0.0);
+
+    let after = rt.state.batches[1].previous_anchor.as_ref().expect("post-shrink anchor");
+    assert!(!after.visible && !after.is_visible(), "160pt pre-commit viewport excludes y=185..200: {after:?}");
+}
+
+#[test]
+fn previous_anchor_unions_partially_scrolled_wrapped_match_and_handles_collapsed_caret() {
+    #[derive(Default)]
+    struct WrapCaret { batches: Vec<HighlightLayoutBatch> }
+    const BODY: &str = "intro alpha beta gamma delta epsilon zeta eta theta iota kappa outro";
+
+    fn view(_: &WrapCaret, _: &mut Cx<WrapCaret>) -> El {
+        let start = BODY.find("alpha").unwrap();
+        let end = BODY.find("kappa").unwrap() + "kappa".len();
+        let caret_row = text("caret target").key("caret-row").font(font()).w_full().h(20.0)
+            .text_highlight(TextHighlight::caret(5, Color::WHITE).key("caret"));
+        let para = text(BODY).key("para").font(font()).wrap().w_full()
+            .text_highlight(TextHighlight::new(start..end, Color::WHITE).key("wrap"));
+        let content = col().w_full().children([caret_row, para, el().w_full().h(160.0)]);
+        col().size(120.0, 120.0).children([
+            el().w_full().h(20.0),
+            col().key("scroll").size(120.0, 80.0).scroll(ScrollSpec { stick_bottom: false }).child(content),
+        ])
+    }
+
+    let mut rt = Runtime::new(WrapCaret::default(), view, (120.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        let q = HighlightLayoutQuery::new("scroll", ["caret", "wrap"]).previous_key("caret");
+        tx.read_highlights_after_layout_with(q, |s: &mut WrapCaret, b, tx| { s.batches.push(b); tx.live_only(); });
+    });
+    rt.frame(0.0);
+
+    let b0 = &rt.state.batches[0];
+    let caret_hl = b0.highlights[0].as_ref().expect("caret layout");
+    let wrap_hl = b0.highlights[1].as_ref().expect("wrapped layout");
+    assert!(wrap_hl.lines.len() >= 2, "expected multi-line wrap, got {} lines", wrap_hl.lines.len());
+    let caret_anchor = b0.previous_anchor.as_ref().expect("on-screen caret anchor");
+    assert_eq!(caret_anchor.range, 5..5);
+    assert!(caret_anchor.visible && caret_anchor.is_visible());
+    approx_rect(caret_anchor.viewport_rect.unwrap(), caret_hl.viewport_rect, 0.01, "caret viewport_rect");
+    approx_rect(caret_anchor.window_rect.unwrap(), caret_hl.window_rect, 0.01, "caret window_rect");
+
+    // Scroll past caret_row and the first line of `wrap` so `wrap` straddles the top viewport edge.
+    let first_line_bottom = wrap_hl.lines[0][1] + wrap_hl.lines[0][3];
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, first_line_bottom + 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        for prev in ["wrap", "caret"] {
+            let q = HighlightLayoutQuery::new("scroll", ["caret", "wrap"]).previous_key(prev);
+            tx.read_highlights_after_layout_with(q, |s: &mut WrapCaret, b, tx| { s.batches.push(b); tx.live_only(); });
+        }
+    });
+    rt.frame(0.0);
+
+    let wrap_scrolled = rt.state.batches[1].highlights[1].as_ref().expect("scrolled wrap");
+    let wrap_anchor = rt.state.batches[1].previous_anchor.as_ref().expect("scrolled wrap anchor");
+    assert!(wrap_anchor.top().unwrap() < 0.0 && wrap_anchor.bottom().unwrap() > 0.0, "straddles top fold: {:?}", wrap_anchor.viewport_rect);
+    assert!(wrap_anchor.visible, "partially scrolled wrapped match must stay visible");
+    approx_rect(wrap_anchor.viewport_rect.unwrap(), wrap_scrolled.viewport_rect, 0.01, "wrap union viewport_rect");
+    approx_rect(wrap_anchor.window_rect.unwrap(), wrap_scrolled.window_rect, 0.01, "wrap union window_rect");
+
+    let caret_off = rt.state.batches[2].previous_anchor.as_ref().expect("offscreen caret anchor");
+    assert!(!caret_off.visible && caret_off.bottom().unwrap() <= 0.0, "scrolled-above caret: {caret_off:?}");
+
+    // Zero-width collapsed caret boundary semantics (`w == 0.0 && h > 0.0`) and empty viewports.
+    for (rect, vp, want) in [
+        ([0.0, 10.0, 0.0, 16.0], (200.0, 80.0), true),
+        ([200.0, 10.0, 0.0, 16.0], (200.0, 80.0), true),
+        ([-0.5, 10.0, 0.0, 16.0], (200.0, 80.0), false),
+        ([200.5, 10.0, 0.0, 16.0], (200.0, 80.0), false),
+        ([10.0, -16.0, 0.0, 16.0], (200.0, 80.0), false),
+        ([10.0, 80.0, 0.0, 16.0], (200.0, 80.0), false),
+        ([10.0, 10.0, 0.0, 0.0], (200.0, 80.0), false),
+        ([10.0, 10.0, 20.0, 16.0], (0.0, 80.0), false),
+        ([10.0, 10.0, 20.0, 16.0], (200.0, 0.0), false),
+    ] {
+        assert_eq!(super::rect_visible_in_viewport(rect, vp.0, vp.1), want, "rect={rect:?} vp={vp:?}");
+    }
+}
+
+#[test]
+fn previous_anchor_applies_single_line_text_input_horizontal_scroll() {
+    struct SingleLine { edit: TextEdit, batches: Vec<HighlightLayoutBatch> }
+    let body = format!("head_hit {} tail_hit", "abcdefghij".repeat(12));
+    let tail_end = body.len();
+
+    fn view(s: &SingleLine, _: &mut Cx<SingleLine>) -> El {
+        let tail_start = s.edit.text.rfind("tail_hit").unwrap();
+        let tail_end = s.edit.text.len();
+        let field = text_input(&s.edit, font()).key("field").single_line().size(180.0, 28.0)
+            .on_edit(|s: &mut SingleLine| &mut s.edit)
+            .text_highlight(TextHighlight::new(0..8, Color::WHITE).key("head"))
+            .text_highlight(TextHighlight::new(tail_start..tail_end, Color::WHITE).key("tail"))
+            .text_highlight(TextHighlight::caret(tail_end, Color::WHITE).key("end-caret"));
+        let vp = col().key("scroll").size(200.0, 80.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().children([field, el().w_full().h(120.0)]));
+        col().size(240.0, 120.0).children([
+            el().w_full().h(20.0),
+            row().size(240.0, 80.0).children([el().size(20.0, 80.0), vp]),
+        ])
+    }
+
+    let mut edit = TextEdit::new(body);
+    edit.focused = true;
+    edit.set_caret(tail_end);
+    let mut rt = Runtime::new(SingleLine { edit, batches: Vec::new() }, view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    let scroll_x = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).unwrap().single_line_scroll;
+    assert!(scroll_x > 200.0, "expected single-line horizontal scroll > 200pt, got {scroll_x}");
+
+    rt.update(|_, tx| {
+        for prev in ["head", "tail", "end-caret"] {
+            let q = HighlightLayoutQuery::new("scroll", ["head", "tail", "end-caret"]).previous_key(prev);
+            tx.read_highlights_after_layout_with(q, |s: &mut SingleLine, b, tx| { s.batches.push(b); tx.live_only(); });
+        }
+    });
+    rt.frame(0.0);
+
+    let head_hl = rt.state.batches[0].highlights[0].as_ref().expect("head layout");
+    let head = rt.state.batches[0].previous_anchor.as_ref().expect("head anchor");
+    let hv = head.viewport_rect.expect("head viewport_rect");
+    assert!(!head.visible && !head.is_visible() && hv[0] + hv[2] < 0.0, "head scrolled left: {hv:?}");
+    approx_rect(hv, head_hl.viewport_rect, 0.01, "head viewport_rect");
+    approx_rect(head.window_rect.unwrap(), head_hl.window_rect, 0.01, "head window_rect");
+
+    let tail_hl = rt.state.batches[1].highlights[1].as_ref().expect("tail layout");
+    let tail = rt.state.batches[1].previous_anchor.as_ref().expect("tail anchor");
+    let tv = tail.viewport_rect.expect("tail viewport_rect");
+    let tw = tail.window_rect.expect("tail window_rect");
+    assert!(tail.visible && tail.is_visible(), "scrolled tail must be visible: {tv:?}");
+    assert!(tv[0] >= -1.0 && tv[0] + tv[2] <= 200.5, "scrolled tail inside viewport: {tv:?}");
+    approx_rect(tv, tail_hl.viewport_rect, 0.01, "tail viewport_rect");
+    approx_rect(tw, tail_hl.window_rect, 0.01, "tail window_rect");
+    approx_rect(tw, [tv[0] + 20.0, tv[1] + 20.0, tv[2], tv[3]], 0.01, "tail window vs viewport");
+
+    let caret_hl = rt.state.batches[2].highlights[2].as_ref().expect("caret layout");
+    let caret = rt.state.batches[2].previous_anchor.as_ref().expect("caret anchor");
+    let cv = caret.viewport_rect.expect("caret viewport_rect");
+    assert!(caret.visible && caret.is_visible(), "scrolled end caret must stay visible: {cv:?}");
+    approx_rect(cv, caret_hl.viewport_rect, 0.01, "caret viewport_rect");
+    assert!((cv[0] - (tv[0] + tv[2])).abs() <= 4.0, "end caret ({cv:?}) aligns with scrolled tail ({tv:?})");
 }

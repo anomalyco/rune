@@ -1,0 +1,771 @@
+//! WGSL semantic validation, constant evaluation, and std140/std430/WGSL struct layouter.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::ast::*;
+use super::lexer::Span;
+mod body;
+mod eval;
+mod matrix;
+use super::{WgslCapabilities, WgslError, WgslStage};
+
+/// Scalar element type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scalar {
+    Bool,
+    I32,
+    U32,
+    F32,
+    F16,
+}
+
+impl Scalar {
+    pub const fn size(self) -> u32 {
+        match self {
+            Self::F16 => 2,
+            Self::Bool | Self::I32 | Self::U32 | Self::F32 => 4,
+        }
+    }
+}
+
+/// Resolved WGSL type.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    Void,
+    Scalar(Scalar),
+    Vec(u8, Scalar),
+    Mat(u8, u8, Scalar),
+    Array {
+        elem: Box<Type>,
+        len: Option<u32>,
+        stride: u32,
+    },
+    Struct(String),
+    Atomic(Scalar),
+    Texture2d(Scalar),
+    Texture3d(Scalar),
+    Texture2dArray(Scalar),
+    TextureCube(Scalar),
+    TextureDepth2d,
+    TextureStorage2d {
+        format: String,
+        access: AccessMode,
+    },
+    TextureExternal,
+    Sampler,
+    SamplerComparison,
+    Ptr(Box<Type>),
+}
+
+/// Evaluated compile-time constant scalar value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConstValue {
+    Bool(bool),
+    U32(u32),
+    I32(i32),
+    F32(f32),
+    AbstractInt(i64),
+    AbstractFloat(f64),
+}
+
+impl ConstValue {
+    pub fn as_u32(self) -> Option<u32> {
+        match self {
+            Self::U32(v) => Some(v),
+            Self::I32(v) => u32::try_from(v).ok(),
+            Self::AbstractInt(v) => u32::try_from(v).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(self) -> Option<i32> {
+        match self {
+            Self::I32(v) => Some(v),
+            Self::U32(v) => i32::try_from(v).ok(),
+            Self::AbstractInt(v) => i32::try_from(v).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32(self) -> Option<f32> {
+        match self {
+            Self::F32(v) => Some(v),
+            Self::AbstractFloat(v) => Some(v as f32),
+            Self::AbstractInt(v) => Some(v as f32),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::Bool(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Field-level I/O binding attribute (`@location`, `@builtin`, `@blend_src`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldBinding {
+    Location { location: u32, blend_src: Option<u32> },
+    Builtin(String),
+}
+
+/// Layout metadata for one field inside a WGSL struct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldLayout {
+    pub name: String,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+    pub ty: Type,
+    pub binding: Option<FieldBinding>,
+}
+
+/// Exact WGSL/std140/std430 memory layout for a struct declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructLayout {
+    pub name: String,
+    pub size: u32,
+    pub align: u32,
+    pub fields: Vec<FieldLayout>,
+}
+
+/// Reflected entry-point metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryPointInfo {
+    pub name: String,
+    pub stage: WgslStage,
+    pub workgroup_size: [u32; 3],
+    pub input_locations: Vec<u32>,
+    pub output_locations: Vec<u32>,
+}
+
+/// Reflected `@group/@binding` or `var<immediate>` global variable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalBindingInfo {
+    pub name: String,
+    pub space: AddressSpace,
+    pub access: Option<AccessMode>,
+    pub group: Option<u32>,
+    pub binding: Option<u32>,
+    pub ty: Type,
+}
+
+/// Validated WGSL module carrying AST, resolved struct layouts, evaluated constants/overrides,
+/// and reflected entry points and bindings.
+#[derive(Clone, Debug)]
+pub struct ValidatedModule {
+    pub(crate) ast: Module,
+    pub(crate) structs: BTreeMap<String, StructLayout>,
+    pub(crate) uniform_structs: BTreeMap<String, StructLayout>,
+    pub(crate) consts: BTreeMap<String, ConstValue>,
+    pub(crate) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
+    pub(crate) entry_points: Vec<EntryPointInfo>,
+    pub(crate) globals: Vec<GlobalBindingInfo>,
+    pub(crate) aliases: HashMap<String, Type>,
+}
+
+impl ValidatedModule {
+    pub fn entry_points(&self) -> &[EntryPointInfo] {
+        &self.entry_points
+    }
+
+    pub fn entry_point(&self, name: &str) -> Option<&EntryPointInfo> {
+        self.entry_points.iter().find(|e| e.name == name)
+    }
+
+    pub fn struct_layout(&self, name: &str) -> Option<&StructLayout> {
+        self.structs.get(name)
+    }
+
+    pub(crate) fn struct_layout_for(&self, name: &str, is_uniform: bool) -> Option<&StructLayout> {
+        if is_uniform {
+            self.uniform_structs.get(name).or_else(|| self.structs.get(name))
+        } else {
+            self.structs.get(name)
+        }
+    }
+
+    pub fn structs(&self) -> &BTreeMap<String, StructLayout> {
+        &self.structs
+    }
+
+    pub fn globals(&self) -> &[GlobalBindingInfo] {
+        &self.globals
+    }
+
+    pub fn has_function(&self, name: &str) -> bool {
+        self.ast.functions.iter().any(|f| f.name == name)
+    }
+
+    pub fn const_value(&self, name: &str) -> Option<ConstValue> {
+        self.consts.get(name).copied()
+    }
+
+    pub fn const_u32(&self, name: &str) -> Option<u32> {
+        self.const_value(name)?.as_u32()
+    }
+
+    pub fn const_i32(&self, name: &str) -> Option<i32> {
+        self.const_value(name)?.as_i32()
+    }
+
+    pub fn const_f32(&self, name: &str) -> Option<f32> {
+        self.const_value(name)?.as_f32()
+    }
+
+    pub fn const_bool(&self, name: &str) -> Option<bool> {
+        self.const_value(name)?.as_bool()
+    }
+
+    pub fn override_default(&self, name: &str) -> Option<ConstValue> {
+        self.overrides.get(name)?.1
+    }
+
+    pub fn override_u32(&self, name: &str) -> Option<u32> {
+        self.override_default(name)?.as_u32()
+    }
+
+    pub fn override_bool(&self, name: &str) -> Option<bool> {
+        self.override_default(name)?.as_bool()
+    }
+
+    pub fn override_f32(&self, name: &str) -> Option<f32> {
+        self.override_default(name)?.as_f32()
+    }
+}
+
+pub fn round_up(val: u32, align: u32) -> u32 {
+    checked_round_up(val, align).unwrap_or(u32::MAX)
+}
+
+pub fn checked_round_up(val: u32, align: u32) -> Result<u32, WgslError> {
+    if align <= 1 {
+        return Ok(val);
+    }
+    let rem = val % align;
+    if rem == 0 {
+        Ok(val)
+    } else {
+        val.checked_add(align - rem)
+            .ok_or_else(|| WgslError::msg("WGSL layout byte offset overflowed u32"))
+    }
+}
+
+pub fn validate_module(
+    ast: Module,
+    caps: WgslCapabilities,
+) -> Result<ValidatedModule, WgslError> {
+    let mut dual_enabled = false;
+    for ext in &ast.enables {
+        match ext.as_str() {
+            "dual_source_blending" => {
+                if !caps.contains(WgslCapabilities::DUAL_SOURCE_BLENDING) {
+                    return Err(WgslError::msg(
+                        "shader requires `enable dual_source_blending;` capability",
+                    ));
+                }
+                dual_enabled = true;
+            }
+            "f16" | "clip_distances" | "subgroups" => {}
+            other => {
+                return Err(WgslError::msg(format!("unsupported WGSL enable extension '{other}'")));
+            }
+        }
+    }
+
+    let mut ctx = CheckCtx {
+        aliases: HashMap::new(),
+        structs: BTreeMap::new(),
+        uniform_structs: BTreeMap::new(),
+        consts: BTreeMap::new(),
+        overrides: BTreeMap::new(),
+        dual_enabled,
+    };
+
+    // 1. Evaluate top-level constants (multi-pass tolerant for forward references).
+    for c in &ast.consts {
+        if let Ok(val) = ctx.eval_const(&c.init, c.ty.as_ref()) {
+            ctx.consts.insert(c.name.clone(), val);
+        }
+    }
+    // Second pass in case of out-of-order const references.
+    for c in &ast.consts {
+        if !ctx.consts.contains_key(&c.name)
+            && let Ok(val) = ctx.eval_const(&c.init, c.ty.as_ref())
+        {
+            ctx.consts.insert(c.name.clone(), val);
+        }
+    }
+
+    // 2. Resolve type aliases and structs in declaration order (handling dependencies).
+    for a in &ast.aliases {
+        let ty = ctx.resolve_type(&a.ty, a.span)?;
+        ctx.aliases.insert(a.name.clone(), ty);
+    }
+
+    let uniform_names = matrix::collect_space_structs(&ast, &ctx.aliases, AddressSpace::Uniform);
+    let storage_names = matrix::collect_space_structs(&ast, &ctx.aliases, AddressSpace::Storage);
+    let mut seen_structs = HashSet::new();
+    for s in &ast.structs {
+        if !seen_structs.insert(s.name.clone()) {
+            return Err(WgslError::at(s.span, format!("duplicate struct '{}'", s.name)));
+        }
+        let in_u = uniform_names.contains(&s.name);
+        let in_s = storage_names.contains(&s.name);
+        if in_u {
+            let u_layout = ctx.layout_struct(s, true)?;
+            ctx.uniform_structs.insert(s.name.clone(), u_layout.clone());
+            if !in_s {
+                ctx.structs.insert(s.name.clone(), u_layout);
+                continue;
+            }
+        }
+        let layout = ctx.layout_struct(s, false)?;
+        ctx.structs.insert(s.name.clone(), layout);
+    }
+
+    // 3. Evaluate overrides.
+    for o in &ast.overrides {
+        let ty = match &o.ty {
+            Some(t) => ctx.resolve_type(t, o.span)?,
+            None => o
+                .init
+                .as_ref()
+                .map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
+        };
+        let default = match &o.init {
+            Some(expr) => Some(ctx.eval_const(expr, o.ty.as_ref())?),
+            None => None,
+        };
+        if let Some(v) = default {
+            ctx.consts.entry(o.name.clone()).or_insert(v);
+        }
+        ctx.overrides.insert(o.name.clone(), (ty, default));
+    }
+
+    // 4. Resolve globals & binding coordinates.
+    let mut globals = Vec::with_capacity(ast.globals.len());
+    let mut seen_bindings = HashSet::new();
+    for g in &ast.globals {
+        let ty = match &g.ty {
+            Some(t) => ctx.resolve_type_with_uniform(t, g.span, g.space == AddressSpace::Uniform)?,
+            None => {
+                if let Some(init) = &g.init {
+                    ctx.infer_const_type(init)
+                } else {
+                    return Err(WgslError::at(g.span, format!("global '{}' requires type annotation", g.name)));
+                }
+            }
+        };
+        let group = ctx.attr_u32(&g.attrs, "group")?;
+        let binding = ctx.attr_u32(&g.attrs, "binding")?;
+        if let (Some(gr), Some(bi)) = (group, binding)
+            && !seen_bindings.insert((gr, bi))
+        {
+            return Err(WgslError::at(g.span, format!("duplicate @group({gr}) @binding({bi}) on '{}'", g.name)));
+        }
+        if g.space == AddressSpace::Immediate && !caps.contains(WgslCapabilities::IMMEDIATES) {
+            return Err(WgslError::at(g.span, "var<immediate> requires WgslCapabilities::IMMEDIATES"));
+        }
+        if ty == Type::TextureExternal && !caps.contains(WgslCapabilities::EXTERNAL_TEXTURE) {
+            return Err(WgslError::at(g.span, "texture_external requires WgslCapabilities::EXTERNAL_TEXTURE"));
+        }
+        let access = match (g.space, g.access) {
+            (AddressSpace::Storage, None) => Some(AccessMode::Read),
+            (_, a) => a,
+        };
+        globals.push(GlobalBindingInfo {
+            name: g.name.clone(),
+            space: g.space,
+            access,
+            group,
+            binding,
+            ty,
+        });
+    }
+
+    // 5. Validate functions & collect entry points.
+    let mut seen_fns = HashSet::new();
+    let mut entry_points = Vec::new();
+    for f in &ast.functions {
+        if !seen_fns.insert(f.name.clone()) {
+            return Err(WgslError::at(f.span, format!("duplicate function '{}'", f.name)));
+        }
+        let mut stage = None;
+        let mut wg_size = [1u32, 1, 1];
+        for attr in &f.attrs {
+            match attr.name.as_str() {
+                "vertex" => stage = Some(WgslStage::Vertex),
+                "fragment" => stage = Some(WgslStage::Fragment),
+                "compute" => stage = Some(WgslStage::Compute),
+                "workgroup_size" => {
+                    for (idx, arg) in attr.args.iter().enumerate().take(3) {
+                        if let AttrArg::Expr(e) = arg {
+                            let val = ctx
+                                .eval_const(e, None)?
+                                .as_u32()
+                                .ok_or_else(|| {
+                                    WgslError::at(attr.span, "workgroup_size must be positive integer")
+                                })?;
+                            if val == 0 {
+                                return Err(WgslError::at(attr.span, "workgroup_size dimension cannot be 0"));
+                            }
+                            wg_size[idx] = val;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for p in &f.params {
+            let _ = ctx.resolve_type(&p.ty, p.span)?;
+        }
+        if let Some(rt) = &f.return_ty {
+            let _ = ctx.resolve_type(rt, f.span)?;
+        }
+        if let Some(stage) = stage {
+            let mut input_locations = Vec::new();
+            for p in &f.params {
+                if let Some(loc) = ctx.attr_u32(&p.attrs, "location")? {
+                    input_locations.push(loc);
+                } else if let TypeExpr::Named(sn) = &p.ty
+                    && let Some(sl) = ctx.structs.get(sn)
+                {
+                    for field in &sl.fields {
+                        if let Some(FieldBinding::Location { location, .. }) = field.binding {
+                            input_locations.push(location);
+                        }
+                    }
+                }
+            }
+            let mut output_locations = Vec::new();
+            if let Some(loc) = ctx.attr_u32(&f.return_attrs, "location")? {
+                output_locations.push(loc);
+            } else if let Some(TypeExpr::Named(sn)) = &f.return_ty
+                && let Some(sl) = ctx.structs.get(sn)
+            {
+                for field in &sl.fields {
+                    if let Some(FieldBinding::Location { location, .. }) = field.binding {
+                        output_locations.push(location);
+                    }
+                }
+            }
+            entry_points.push(EntryPointInfo {
+                name: f.name.clone(),
+                stage,
+                workgroup_size: wg_size,
+                input_locations,
+                output_locations,
+            });
+        }
+    }
+
+    // 6. Validate function bodies (undefined identifiers, immutability, return types, arity).
+    body::validate_all_bodies(&ast, &ctx, &globals)?;
+
+    Ok(ValidatedModule {
+        ast,
+        structs: ctx.structs,
+        uniform_structs: ctx.uniform_structs,
+        consts: ctx.consts,
+        overrides: ctx.overrides,
+        entry_points,
+        globals,
+        aliases: ctx.aliases,
+    })
+}
+
+pub(super) struct CheckCtx {
+    pub(super) aliases: HashMap<String, Type>,
+    pub(super) structs: BTreeMap<String, StructLayout>,
+    uniform_structs: BTreeMap<String, StructLayout>,
+    pub(super) consts: BTreeMap<String, ConstValue>,
+    pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
+    dual_enabled: bool,
+}
+
+impl CheckCtx {
+    fn attr_u32(&self, attrs: &[Attribute], name: &str) -> Result<Option<u32>, WgslError> {
+        for a in attrs {
+            if a.name == name {
+                if let Some(AttrArg::Expr(e)) = a.args.first() {
+                    let v = self.eval_const(e, None)?.as_u32().ok_or_else(|| {
+                        WgslError::at(a.span, format!("@{name} argument must be a u32 constant"))
+                    })?;
+                    return Ok(Some(v));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn attr_ident(&self, attrs: &[Attribute], name: &str) -> Option<String> {
+        for a in attrs {
+            if a.name == name {
+                match a.args.first() {
+                    Some(AttrArg::Ident(s)) => return Some(s.clone()),
+                    Some(AttrArg::Expr(Expr::Ident(s))) => return Some(s.clone()),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {
+        let mut fields = Vec::with_capacity(decl.fields.len());
+        let mut offset = 0u32;
+        let mut max_align = 1u32;
+
+        for f in &decl.fields {
+            let ty = self.resolve_type_with_uniform(&f.ty, f.span, in_uniform)?;
+            let (base_size, mut base_align) = self.size_and_align_for(&ty, in_uniform)?;
+            if in_uniform && matches!(ty, Type::Array { .. }) {
+                base_align = checked_round_up(base_align, 16)?;
+            }
+            let explicit_align = self.attr_u32(&f.attrs, "align")?;
+            let explicit_size = self.attr_u32(&f.attrs, "size")?;
+            let align = explicit_align.unwrap_or(base_align).max(base_align);
+            let size = explicit_size.unwrap_or(base_size).max(base_size);
+            offset = checked_round_up(offset, align)?;
+            max_align = max_align.max(align);
+
+            let blend_src = self.attr_u32(&f.attrs, "blend_src")?;
+            if blend_src.is_some() && !self.dual_enabled {
+                return Err(WgslError::at(f.span, "@blend_src requires `enable dual_source_blending;`"));
+            }
+            let binding = if let Some(location) = self.attr_u32(&f.attrs, "location")? {
+                Some(FieldBinding::Location { location, blend_src })
+            } else {
+                self.attr_ident(&f.attrs, "builtin").map(FieldBinding::Builtin)
+            };
+
+            fields.push(FieldLayout {
+                name: f.name.clone(),
+                offset,
+                size,
+                align,
+                ty,
+                binding,
+            });
+            offset = offset
+                .checked_add(size)
+                .ok_or_else(|| WgslError::at(f.span, "struct size overflowed u32"))?;
+        }
+        let total_size = checked_round_up(offset, max_align)?;
+        Ok(StructLayout {
+            name: decl.name.clone(),
+            size: total_size,
+            align: max_align,
+            fields,
+        })
+    }
+
+    pub(crate) fn size_and_align_for(&self, ty: &Type, in_uniform: bool) -> Result<(u32, u32), WgslError> {
+        Ok(match ty {
+            Type::Scalar(s) | Type::Atomic(s) => (s.size(), s.size()),
+            Type::Vec(n, s) => {
+                let ss = s.size();
+                let align = if *n == 3 { ss * 4 } else { ss * u32::from(*n) };
+                (ss * u32::from(*n), align)
+            }
+            Type::Mat(cols, rows, s) => {
+                let (_, col_align) = self.size_and_align_for(&Type::Vec(*rows, *s), in_uniform)?;
+                let col_stride = checked_round_up(s.size() * u32::from(*rows), col_align)?;
+                let total = col_stride
+                    .checked_mul(u32::from(*cols))
+                    .ok_or_else(|| WgslError::msg("matrix size overflowed u32"))?;
+                (total, col_align)
+            }
+            Type::Array { elem, len, stride } => {
+                let (_, align) = self.size_and_align_for(elem, in_uniform)?;
+                let size = match len {
+                    Some(n) => stride
+                        .checked_mul(*n)
+                        .ok_or_else(|| WgslError::msg("array byte size overflowed u32"))?,
+                    None => *stride,
+                };
+                (size, align)
+            }
+            Type::Struct(name) => {
+                let map = if in_uniform { &self.uniform_structs } else { &self.structs };
+                map.get(name).or_else(|| self.structs.get(name)).map_or((0, 1), |s| (s.size, s.align))
+            }
+            _ => (0, 1),
+        })
+    }
+
+    pub(crate) fn resolve_type(&self, expr: &TypeExpr, span: Span) -> Result<Type, WgslError> {
+        self.resolve_type_with_uniform(expr, span, false)
+    }
+
+    fn resolve_type_with_uniform(&self, expr: &TypeExpr, span: Span, in_uniform: bool) -> Result<Type, WgslError> {
+        match expr {
+            TypeExpr::Named(name) => {
+                if let Some(aliased) = self.aliases.get(name) {
+                    return if in_uniform {
+                        matrix::apply_uniform_array_stride(aliased.clone())
+                    } else {
+                        Ok(aliased.clone())
+                    };
+                }
+                if self.structs.contains_key(name) {
+                    return Ok(Type::Struct(name.clone()));
+                }
+                match name.as_str() {
+                    "bool" => Ok(Type::Scalar(Scalar::Bool)),
+                    "i32" => Ok(Type::Scalar(Scalar::I32)),
+                    "u32" => Ok(Type::Scalar(Scalar::U32)),
+                    "f32" => Ok(Type::Scalar(Scalar::F32)),
+                    "f16" => Ok(Type::Scalar(Scalar::F16)),
+                    "vec2f" => Ok(Type::Vec(2, Scalar::F32)),
+                    "vec3f" => Ok(Type::Vec(3, Scalar::F32)),
+                    "vec4f" => Ok(Type::Vec(4, Scalar::F32)),
+                    "vec2u" => Ok(Type::Vec(2, Scalar::U32)),
+                    "vec3u" => Ok(Type::Vec(3, Scalar::U32)),
+                    "vec4u" => Ok(Type::Vec(4, Scalar::U32)),
+                    "vec2i" => Ok(Type::Vec(2, Scalar::I32)),
+                    "vec3i" => Ok(Type::Vec(3, Scalar::I32)),
+                    "vec4i" => Ok(Type::Vec(4, Scalar::I32)),
+                    "vec2h" => Ok(Type::Vec(2, Scalar::F16)),
+                    "vec3h" => Ok(Type::Vec(3, Scalar::F16)),
+                    "vec4h" => Ok(Type::Vec(4, Scalar::F16)),
+                    "sampler" => Ok(Type::Sampler),
+                    "sampler_comparison" => Ok(Type::SamplerComparison),
+                    "texture_depth_2d" | "texture_depth_2d_array" | "texture_depth_cube" => {
+                        Ok(Type::TextureDepth2d)
+                    }
+                    "texture_external" => Ok(Type::TextureExternal),
+                    other => {
+                        if let Some((c, r, s)) = parse_mat_alias(other) {
+                            Ok(Type::Mat(c, r, s))
+                        } else {
+                            Err(WgslError::at(span, format!("unknown WGSL type '{other}'")))
+                        }
+                    }
+                }
+            }
+            TypeExpr::Template { name, args } => match name.as_str() {
+                "vec2" | "vec3" | "vec4" => {
+                    let n = name.as_bytes()[3] - b'0';
+                    let s = self.resolve_scalar_arg(args.first(), span)?;
+                    Ok(Type::Vec(n, s))
+                }
+                _ if parse_mat_dims(name).is_some() => {
+                    let (c, r) = parse_mat_dims(name).unwrap();
+                    let s = self.resolve_scalar_arg(args.first(), span)?;
+                    if !matches!(s, Scalar::F32 | Scalar::F16) {
+                        return Err(WgslError::at(
+                            span,
+                            format!("matrix element type must be floating-point, got {s:?}"),
+                        ));
+                    }
+                    Ok(Type::Mat(c, r, s))
+                }
+                "atomic" => Ok(Type::Atomic(self.resolve_scalar_arg(args.first(), span)?)),
+                "array" => {
+                    let Some(TemplateArg::Type(elem_expr)) = args.first() else {
+                        return Err(WgslError::at(span, "array<> requires element type"));
+                    };
+                    let elem = self.resolve_type_with_uniform(elem_expr, span, in_uniform)?;
+                    let (esize, ealign) = self.size_and_align_for(&elem, in_uniform)?;
+                    let raw_stride = checked_round_up(esize, ealign)?;
+                    let stride = if in_uniform { checked_round_up(raw_stride, 16)? } else { raw_stride };
+                    let len = match args.get(1) {
+                        Some(TemplateArg::Expr(e)) => Some(
+                            self.eval_const(e, None)?.as_u32().ok_or_else(|| {
+                                WgslError::at(span, "array length must be a positive integer")
+                            })?,
+                        ),
+                        Some(TemplateArg::Type(TypeExpr::Named(c))) => Some(
+                            self.consts
+                                .get(c)
+                                .and_then(|v| v.as_u32())
+                                .ok_or_else(|| {
+                                    WgslError::at(span, format!("unknown array length const '{c}'"))
+                                })?,
+                        ),
+                        _ => None,
+                    };
+                    Ok(Type::Array { elem: Box::new(elem), len, stride })
+                }
+                "texture_2d" | "texture_multisampled_2d" => {
+                    Ok(Type::Texture2d(self.resolve_scalar_arg(args.first(), span)?))
+                }
+                "texture_3d" => {
+                    Ok(Type::Texture3d(self.resolve_scalar_arg(args.first(), span)?))
+                }
+                "texture_2d_array" => {
+                    Ok(Type::Texture2dArray(self.resolve_scalar_arg(args.first(), span)?))
+                }
+                "texture_cube" | "texture_cube_array" => {
+                    Ok(Type::TextureCube(self.resolve_scalar_arg(args.first(), span)?))
+                }
+                "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => {
+                    let format = match args.first() {
+                        Some(TemplateArg::Type(TypeExpr::Named(f))) => f.clone(),
+                        _ => "rgba8unorm".to_owned(),
+                    };
+                    let access = match args.get(1) {
+                        Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read" => {
+                            AccessMode::Read
+                        }
+                        Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read_write" => {
+                            AccessMode::ReadWrite
+                        }
+                        _ => AccessMode::Write,
+                    };
+                    Ok(Type::TextureStorage2d { format, access })
+                }
+                "ptr" => {
+                    let inner = match args.get(1) {
+                        Some(TemplateArg::Type(t)) => self.resolve_type(t, span)?,
+                        _ => Type::Scalar(Scalar::F32),
+                    };
+                    Ok(Type::Ptr(Box::new(inner)))
+                }
+                _ => Err(WgslError::at(span, format!("unknown template type '{name}'"))),
+            },
+        }
+    }
+
+    fn resolve_scalar_arg(&self, arg: Option<&TemplateArg>, span: Span) -> Result<Scalar, WgslError> {
+        let Some(TemplateArg::Type(te)) = arg else {
+            return Err(WgslError::at(span, "expected scalar type argument"));
+        };
+        match self.resolve_type(te, span)? {
+            Type::Scalar(s) => Ok(s),
+            other => Err(WgslError::at(span, format!("expected scalar type, found {other:?}"))),
+        }
+    }
+}
+
+pub(crate) fn parse_mat_dims(name: &str) -> Option<(u8, u8)> {
+    let b = name.as_bytes();
+    if b.len() == 6
+        && &b[..3] == b"mat"
+        && b[4] == b'x'
+        && matches!(b[3], b'2'..=b'4')
+        && matches!(b[5], b'2'..=b'4')
+    {
+        Some((b[3] - b'0', b[5] - b'0'))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_mat_alias(name: &str) -> Option<(u8, u8, Scalar)> {
+    let (base, scalar) = if let Some(s) = name.strip_suffix('f') {
+        (s, Scalar::F32)
+    } else if let Some(s) = name.strip_suffix('h') {
+        (s, Scalar::F16)
+    } else {
+        return None;
+    };
+    let (c, r) = parse_mat_dims(base)?;
+    Some((c, r, scalar))
+}

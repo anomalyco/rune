@@ -8,9 +8,9 @@ impl SurfaceRenderer {
     #[cfg(target_arch = "wasm32")]
     pub fn submit(
         &self,
-        queue: &wgpu::Queue,
-        encoder: wgpu::CommandEncoder,
-    ) -> wgpu::SubmissionIndex {
+        queue: &rune_gpu::Queue,
+        encoder: rune_gpu::CommandEncoder,
+    ) -> rune_gpu::SubmissionIndex {
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }
@@ -51,9 +51,9 @@ impl SurfaceRenderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn submit(
         &self,
-        queue: &wgpu::Queue,
-        encoder: wgpu::CommandEncoder,
-    ) -> wgpu::SubmissionIndex {
+        queue: &rune_gpu::Queue,
+        encoder: rune_gpu::CommandEncoder,
+    ) -> rune_gpu::SubmissionIndex {
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }
@@ -80,11 +80,15 @@ impl SurfaceRenderer {
         if frames.is_empty() {
             self.queries_used
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            return self
+            let index = self
                 .importer
                 .submit_in_flight(queue, encoder, direct, Some(&self.completion));
+            if self.draws.is_empty() && !self.importer.has_pending_submit() {
+                self.completion.retire_when_idle();
+            }
+            return index;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         self.importer.clear_pending_wake();
         #[cfg(target_os = "windows")]
         let direct_decoded: Vec<(Arc<windows::DecodedPlanes>, u64)> = direct
@@ -103,7 +107,7 @@ impl SurfaceRenderer {
         for (surface, _, t) in &frames {
             surface.report(t.clone());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         super::imported::stage_wgpu_waits(
             queue,
             frames.iter().map(|(_, imp, _)| imp).chain(direct.iter()),
@@ -168,7 +172,7 @@ impl SurfaceRenderer {
                 let readback = buffers.readback.clone();
                 timestamps.map_buffer_on_submit(
                     &readback,
-                    wgpu::MapMode::Read,
+                    rune_gpu::MapMode::Read,
                     ..,
                     move |status| {
                         // Nothing in a wgpu callback may panic: a map aborted while a thread unwinds
@@ -241,7 +245,7 @@ impl SurfaceRenderer {
 
     /// Decoded video pictures this submission drew may be written again once it's done.
     #[cfg(not(target_arch = "wasm32"))]
-    fn release_decoded(&self, queue: &wgpu::Queue) {
+    fn release_decoded(&self, queue: &rune_gpu::Queue) {
         #[cfg(target_os = "windows")]
         for p in self
             .draws

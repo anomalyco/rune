@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -119,8 +119,30 @@ pub(crate) fn notify_waker() {
     }
 }
 
+fn read_stamped_highlights_url() -> Option<String> {
+    let window = web_sys::window()?;
+    let map = Reflect::get(&window, &JsValue::from_str("__runeAssetUrls")).ok()?;
+    if !map.is_object() {
+        return None;
+    }
+    Reflect::get(&map, &JsValue::from_str("highlights.wasm"))
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
+fn apply_stamped_if_needed() {
+    if LOADER.with(|cell| cell.borrow().machine.can_apply_stamped_url())
+        && let Some(url) = read_stamped_highlights_url()
+    {
+        LOADER.with(|cell| {
+            cell.borrow_mut().machine.apply_stamped_url(Some(&url));
+        });
+    }
+}
+
 /// Ensures `highlights.wasm` fetch/compilation has been requested and returns its current status.
 pub(crate) fn request_module_status() -> ModuleStatus {
+    apply_stamped_if_needed();
     let (status, effect) = LOADER.with(|cell| {
         let mut loader = cell.borrow_mut();
         if loader.machine.ready_module().is_some() {
@@ -492,6 +514,7 @@ impl Wasm {
     /// `highlights.wasm` is already compiled and validated; otherwise starts streaming compilation
     /// (if unloaded) and returns `None` so callers delegate to [`crate::Lang::AUTO`].
     pub(crate) fn try_new() -> Option<Wasm> {
+        apply_stamped_if_needed();
         let (module, effect) = LOADER.with(|cell| {
             let mut loader = cell.borrow_mut();
             if let Some(module) = loader.machine.ready_module() {

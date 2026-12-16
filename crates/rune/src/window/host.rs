@@ -31,6 +31,7 @@ mod init;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 pub(in crate::window) mod inspect;
 pub(in crate::window) mod lifecycle;
+pub(in crate::window) mod minimized_gpu;
 mod opacity;
 pub(in crate::window) mod present;
 pub(in crate::window) mod render;
@@ -86,6 +87,8 @@ pub(crate) struct Host {
     pub(in crate::window) macos_window: crate::MacWindowOptions,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(in crate::window) windows_window: crate::WindowsWindowOptions,
+    #[cfg_attr(not(x11), allow(dead_code))]
+    pub(in crate::window) linux_window: crate::LinuxWindowOptions,
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub(in crate::window) exclude_from_capture: Option<bool>,
     /// Per-window native color scheme (`App::color_scheme`, `Tx::set_color_scheme`,
@@ -121,7 +124,7 @@ pub(crate) struct Host {
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
     /// Explicit swap-chain presentation mode override (`App::present_mode`, default `None`).
-    pub(in crate::window) present_mode: Option<wgpu::PresentMode>,
+    pub(in crate::window) present_mode: Option<rune_gpu::PresentMode>,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,
@@ -131,6 +134,9 @@ pub(crate) struct Host {
     pub(in crate::window) gpu_telemetry: Option<Box<draw::gpu_telemetry::WindowGpuTelemetry>>,
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
     pub(in crate::window) after_presented: crate::frame::after_presented::AfterPresentedTracker,
+    /// Exclusive revocable off-UI-thread Metal `PoseOnly` lease (dropped strictly before `app`, `win`, `gpu`).
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) metal_pose_lease: Option<present::lease::ActiveMetalPoseLease>,
     pub(in crate::window) wake: Waker,
     #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     pub(in crate::window) pacing_config: PacingConfig,
@@ -170,6 +176,9 @@ pub(crate) struct Host {
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
     pub(in crate::window) _incoming: crate::open_url::incoming::Listeners,
     pub(in crate::window) release_gpu: bool,
+    pub(in crate::window) release_gpu_minimized: Option<std::time::Duration>,
+    pub(in crate::window) minimized_gpu: minimized_gpu::MinimizedGpu,
+    pub(in crate::window) minimized_gpu_seq: crate::machine::Seq,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(in crate::window) cpu_first: crate::CpuFirst,
     pub(in crate::window) keyboard_dispatch: crate::KeyboardDispatch,
@@ -224,12 +233,16 @@ pub(crate) struct Host {
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
     pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
+    /// Before `win`: drops and releases any active shortcut grab, hook, tap, or Wayland inhibitor before `Win` drops.
+    pub(in crate::window) shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit,
     pub(in crate::window) win: Option<Win>,
     pub(in crate::window) gpu: Option<(Arc<Gpu>, Renderer)>,
     /// Parked `(Arc<Gpu>, Renderer)` kept across `release_gpu_when_closed` while a live sibling
     /// still owns the shared `Gpu`, avoiding D3D12 PSO recompilation and handle churn on reopen.
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(in crate::window) parked_gpu: Option<(Arc<Gpu>, Renderer)>,
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    pub(in crate::window) parked_gpu_policy_epoch: u64,
     pub(in crate::window) initial_gpu: Option<Arc<Gpu>>,
     pub(in crate::window) gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     /// A window has shown before: the next one opens settled.
@@ -248,6 +261,8 @@ pub(crate) struct Host {
     pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     pub(in crate::window) rest: Rest,
+    /// Per-window idle-rest delay (`App::rest_after`, defaulting to `rest::REST_AFTER`).
+    pub(in crate::window) rest_after: std::time::Duration,
     /// What the GPU still has in flight after a give-back at rest (`give_back`), retired on later
     /// turns without waiting on the UI thread.
     pub(in crate::window) retire: super::retire::Retire,
@@ -433,14 +448,17 @@ impl Host {
     /// rotated or cleared, or no live sibling still holds the shared `Gpu`.
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(in crate::window) fn evict_stale_parked_gpu(&mut self) {
+        let current_epoch = crate::gpu::selector::policy_epoch();
         let stale = self.parked_gpu.as_ref().is_some_and(|(gpu, _)| {
             gpu.is_lost()
                 || self.gpu_loss_failed()
+                || crate::gpu::selector::is_policy_epoch_stale(self.parked_gpu_policy_epoch, gpu.policy_epoch(), current_epoch)
                 || Arc::strong_count(gpu) <= 1
                 || !self.gpu_pool_matches(gpu)
         });
         if stale {
             self.parked_gpu = None;
+            self.parked_gpu_policy_epoch = 0;
         }
     }
 
@@ -448,6 +466,7 @@ impl Host {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     pub(in crate::window::host) fn take_valid_parked_gpu(&mut self) -> Option<(Arc<Gpu>, Renderer)> {
         self.evict_stale_parked_gpu();
+        self.parked_gpu_policy_epoch = 0;
         self.parked_gpu.take()
     }
 
@@ -531,6 +550,7 @@ impl Host {
                 // While the window still shows its last frames.
                 trace.settle_presents(crate::frame::present_time::SETTLE);
                 self.idle_inhibit.release();
+                self.release_shortcuts_inhibit();
                 self.finish_host();
                 return true;
             }

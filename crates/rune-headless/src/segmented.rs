@@ -48,10 +48,18 @@ pub struct SegmentedItemState<'a> {
     pub selected: bool,
     /// Whether this segment is disabled (individually or via its parent [`Segmented`]).
     pub disabled: bool,
+    /// Whether this segment is `aria-disabled` (focusable, non-interactive).
+    pub aria_disabled: bool,
 }
 
 impl<'a> SegmentedItemState<'a> {
-    fn from_meta(index: usize, item: &'a ChoiceItemMeta, selected: bool, disabled: bool) -> Self {
+    fn from_meta(
+        index: usize,
+        item: &'a ChoiceItemMeta,
+        selected: bool,
+        disabled: bool,
+        aria_disabled: bool,
+    ) -> Self {
         Self {
             index,
             id: &item.id,
@@ -59,6 +67,7 @@ impl<'a> SegmentedItemState<'a> {
             description: item.description.as_deref(),
             selected,
             disabled,
+            aria_disabled,
         }
     }
 }
@@ -171,6 +180,7 @@ impl Segmented {
                     description: st.description,
                     selected: st.checked,
                     disabled: st.disabled,
+                    aria_disabled: st.aria_disabled,
                 })
             });
         }
@@ -199,6 +209,9 @@ impl Segmented {
             .enumerate()
             .map(|(i, mut item)| {
                 let is_disabled = self.group.disabled || item.disabled;
+                let is_aria_disabled =
+                    !is_disabled && (self.group.aria_disabled || item.aria_disabled);
+                let interactive = !is_disabled && !is_aria_disabled;
                 let mut visual = self
                     .render_item
                     .as_ref()
@@ -208,6 +221,7 @@ impl Segmented {
                             &item,
                             selected == Some(i),
                             is_disabled,
+                            is_aria_disabled,
                         ))
                     })
                     .unwrap_or_else(|| item.visual.take().unwrap_or_else(el));
@@ -218,10 +232,11 @@ impl Segmented {
                     visual = visual.description(desc);
                 }
                 visual = ChoiceItemMeta::apply_shortcut(visual, item.shortcut.as_deref());
-                visual = item.acts.apply(visual, !is_disabled);
+                visual = item.acts.apply(visual, interactive);
                 let label = nonblank(item.label).unwrap_or_default();
                 let mut tab = TabItem::new(item.id, label)
                     .disabled(is_disabled)
+                    .aria_disabled(is_aria_disabled)
                     .trigger(visual);
                 if let Some(ctrl) = item.controls {
                     tab = tab.controls(ctrl);
@@ -230,9 +245,14 @@ impl Segmented {
             })
             .collect();
 
+        let activation = if !self.group.focus_follows {
+            TabActivation::Manual
+        } else {
+            self.activation
+        };
         let mut tabs = Tabs::new(self.group.key)
             .orientation(orientation)
-            .activation(self.activation)
+            .activation(activation)
             .selected_opt(selected)
             .wrap(self.group.wrap)
             .tablist(container)
@@ -248,6 +268,8 @@ impl Segmented {
         let mut built = tabs.build_tablist();
         if self.group.disabled {
             built = built.disabled(true);
+        } else if self.group.aria_disabled {
+            built = built.aria_disabled(true);
         }
         built
     }
@@ -263,10 +285,16 @@ impl Segmented {
         let resolved = self.group.resolve_items(
             resolved_sel,
             has_key_handler,
-            |i, item, selected, disabled| {
-                render_item
-                    .as_ref()
-                    .map(|r| r(SegmentedItemState::from_meta(i, item, selected, disabled)))
+            |i, item, selected, disabled, aria_disabled| {
+                render_item.as_ref().map(|r| {
+                    r(SegmentedItemState::from_meta(
+                        i,
+                        item,
+                        selected,
+                        disabled,
+                        aria_disabled,
+                    ))
+                })
             },
         );
 
@@ -291,14 +319,16 @@ impl Segmented {
                     r.visual
                 };
                 let id = std::mem::take(&mut r.meta.id);
+                let interactive = !r.disabled && !r.aria_disabled;
                 let node = Toggle::new(r.selected, visual)
                     .disabled(r.disabled)
+                    .aria_disabled(r.aria_disabled)
                     .press_on_return(self.group.return_activates && r.meta.return_activates)
                     .build()
                     .focus_selected(active_stop == Some(i))
                     .position_in_set(i + 1, count);
-                let node = r.meta.apply_chrome(node, !r.disabled);
-                self.group.chain_select(node, i, id, r.disabled)
+                let node = r.meta.apply_chrome(node, interactive);
+                self.group.chain_select(node, i, id, !interactive)
             })
             .collect();
 

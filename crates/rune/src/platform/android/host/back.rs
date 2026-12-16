@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, JNINativeMethod, jboolean, jfloat, jint, jobject};
+use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, JNIEnv, JNINativeMethod, jboolean, jfloat, jint, jobject};
 
 use crate::platform::android::bridge::{jni_guard, jni_method};
 use crate::platform::android::machine::{Event, RawBackGesture};

@@ -49,6 +49,8 @@ pub(in crate::window) struct Native {
     /// immediate uncover redraw if a pre-order-in drawable was skipped or has not displayed yet.
     pub(in crate::window) launch_display: super::LaunchDisplay,
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
+    /// Time-bounded 1-shot window suppressing CoreAnimation's self-triggered post-demote expose.
+    pub(in crate::window) demote_expose: super::launch_drawables::DemoteExpose,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
@@ -170,6 +172,7 @@ pub(in crate::window) struct Native {
 #[derive(Clone, Copy)]
 pub(in crate::window) struct X11PendingShow {
     pub(in crate::window) open_as: crate::windows::OpenAs,
+    pub(in crate::window) window_level: winit::window::WindowLevel,
     pub(in crate::window) focus: bool,
     pub(in crate::window) deadline: crate::time::Instant,
 }
@@ -209,6 +212,9 @@ pub(in crate::window) struct Native {
     /// Hosted `El::native_view` child `HWND` containers and DirectComposition under-visuals.
     /// Declared before `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
+    /// `Handover::generation()` that still owes a deferred DirectComposition `native_view_under`
+    /// commit when an earlier GPU submission wait suppressed `handover.commit()`.
+    pub(in crate::window) under_dcomp_pending_commit: Option<u64>,
     /// Dynamic `CompositeAlphaMode::PreMultiplied` state for `El::native_view_under` on opaque
     /// DirectComposition windows.
     pub(in crate::window) under_alpha: crate::window::win32::alpha::WinUnderAlpha,

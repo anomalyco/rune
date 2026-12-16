@@ -86,9 +86,9 @@ fn dmabuf_err(args: std::fmt::Arguments<'_>) -> String {
 /// Checks whether `device_features` enables everything required to import `spec`.
 pub(crate) fn check_format_features(
     spec: &DmabufFormatSpec,
-    device_features: wgpu::Features,
+    device_features: rune_gpu::Features,
 ) -> Result<(), String> {
-    if !device_features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
+    if !device_features.contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
         return Err("this GPU device doesn't import dmabufs".into());
     }
     let required = spec.required_features();
@@ -103,10 +103,10 @@ pub(crate) fn check_format_features(
 
 /// Builds the deduplicated `(fourcc, modifier)` list returned by `import_formats()`.
 pub(crate) fn build_import_formats<'a>(
-    device_features: wgpu::Features,
+    device_features: rune_gpu::Features,
     mut mods_for_vk: impl FnMut(VkFormatTag) -> &'a [ModifierProps],
 ) -> Vec<(u32, u64)> {
-    if !device_features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
+    if !device_features.contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -265,11 +265,11 @@ pub(crate) enum BindingPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImportMode {
     /// Sample the imported `VkImage` directly in `SHADER_READ_ONLY_OPTIMAL`
-    /// (`wgpu::TextureUses::RESOURCE`) with zero intermediate GPU copy. Opaque `XRGB`/`XBGR`
+    /// (`rune_gpu::TextureUses::RESOURCE`) with zero intermediate GPU copy. Opaque `XRGB`/`XBGR`
     /// formats force alpha to `1.0` via `VkImageView` component swizzle.
     DirectSample { opaque_alpha: bool },
     /// Fallback: copy from a `TRANSFER_SRC`-only imported `VkImage` into a 3-slot pooled
-    /// `wgpu::Texture` (used for `NV12`/`P010`, `AR30`/`XR30` R<->B swizzle, or modifiers lacking
+    /// `rune_gpu::Texture` (used for `NV12`/`P010`, `AR30`/`XR30` R<->B swizzle, or modifiers lacking
     /// linear-filterable `SAMPLED_IMAGE` importability).
     Copy,
 }
@@ -309,7 +309,7 @@ pub(crate) fn plan_import(
     plane_count: usize,
     same_backing: bool,
     supported_modifiers: &[ModifierProps],
-    device_features: wgpu::Features,
+    device_features: rune_gpu::Features,
 ) -> Result<ImportPlan, String> {
     check_format_features(spec, device_features)?;
     if !is_explicit_modifier(modifier) {
@@ -375,7 +375,7 @@ pub(crate) fn plan_import_binding(
     plane_count: usize,
     same_backing: bool,
     supported_modifiers: &[ModifierProps],
-    device_features: wgpu::Features,
+    device_features: rune_gpu::Features,
 ) -> Result<BindingPlan, String> {
     plan_import(spec, modifier, plane_count, same_backing, supported_modifiers, device_features)
         .map(|plan| plan.binding)

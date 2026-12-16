@@ -7,6 +7,7 @@ use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
 use super::super::{Control, Kind, MediaSource, MediaStream, Meta};
 use crate::native_surface::ByteFrame;
 use rune_core::time::Instant;
+use std::ffi::CStr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -87,6 +88,28 @@ pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
         Some(extra) => format!("{base} ({extra}; {MISSING_GSTREAMER_HINT})"),
         None => base.to_owned(),
     }
+}
+
+/// `playbin`/`playbin3` `flags` property string for a playback session.
+///
+/// Video-only and headless video pipelines omit `audio` and `soft-volume` so `playbin` never
+/// instantiates or probes a system audio sink (`pulsesink`/`alsasink`).
+pub(super) const fn playbin_flags(kind: Kind, headless: bool, video_only: bool) -> &'static CStr {
+    match (kind, headless, video_only) {
+        (Kind::Video, true, _) | (Kind::Video, false, true) => c"video",
+        (Kind::Video, false, false) => c"video+audio+soft-volume",
+        (Kind::Audio, true, _) => c"audio",
+        (Kind::Audio, false, _) => c"audio+soft-volume",
+    }
+}
+
+/// Whether a direct child element name of `playbin`/`playbin3` identifies its `playsink`
+/// child (which owns the audio sink that may block inside ALSA/PipeWire `prepare()`).
+pub(super) fn is_playsink_element_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("playsink") else {
+        return false;
+    };
+    rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Validated playback target passed to the GStreamer pipeline builder.
@@ -319,9 +342,10 @@ pub(super) trait LinuxMediaHost {
     fn has_worker(&self) -> bool;
     fn start_worker(
         &mut self,
-        source: &ResolvedSource,
+        source: &MediaSource,
         headers: &[(String, String)],
         kind: Kind,
+        video_only: bool,
         muted: bool,
         volume: f32,
     ) -> Result<(), String>;
@@ -384,6 +408,87 @@ pub(super) fn check_first_frame_hold(
         FirstFrameHold::Expired
     } else {
         FirstFrameHold::Hold(FIRST_FRAME_HOLD_MAX - elapsed)
+    }
+}
+
+/// Pure-Rust latch tracking the `pts == 0` first-frame hold lifecycle across initial start,
+/// start/loop seeks, UI frame consumption (`take_frame`), GPU submit (`note_frame_submitted`),
+/// and bounded timeout expiry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FirstFrameLatch {
+    armed: bool,
+    held_since: Option<Instant>,
+    held_frame_id: Option<u64>,
+}
+
+impl FirstFrameLatch {
+    pub(super) const fn new(kind: Kind) -> Self {
+        Self { armed: matches!(kind, Kind::Video), held_since: None, held_frame_id: None }
+    }
+
+    pub(super) fn on_seek(&mut self, at: f64, restart: bool) {
+        self.armed = is_start_seek(at, restart);
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) fn arm(&mut self) {
+        self.armed = true;
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.armed = false;
+        self.held_since = None;
+        self.held_frame_id = None;
+    }
+
+    pub(super) const fn is_holding(&self) -> bool {
+        self.armed && self.held_since.is_some()
+    }
+
+    pub(super) fn on_frame_queued(&mut self, now: Instant) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if self.held_since.is_none() {
+            self.held_since = Some(now);
+        }
+        true
+    }
+
+    pub(super) fn on_frame_taken(&mut self, frame_id: u64, now: Instant) {
+        if self.armed && self.held_since.is_some() {
+            self.held_frame_id = Some(frame_id);
+            self.held_since = Some(now);
+        }
+    }
+
+    pub(super) fn on_frame_submitted(&mut self, frame_id: u64) -> bool {
+        if self.armed && self.held_frame_id.is_some_and(|id| frame_id >= id) {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) const fn is_awaiting_present(&self, has_latest_frame: bool) -> bool {
+        self.is_holding() && (has_latest_frame || self.held_frame_id.is_some())
+    }
+
+    pub(super) fn poll(&mut self, has_latest_frame: bool, now: Instant) -> FirstFrameHold {
+        let hold = check_first_frame_hold(
+            self.armed,
+            self.held_since,
+            has_latest_frame || self.held_frame_id.is_some(),
+            now,
+        );
+        if hold == FirstFrameHold::Expired {
+            self.clear();
+        }
+        hold
     }
 }
 
@@ -518,8 +623,7 @@ fn carry_effects(
 ) {
     for effect in effects {
         match effect {
-            Effect::Placeholder
-            | Effect::AskPoster(..)
+            Effect::AskPoster(..)
             | Effect::ShowPoster
             | Effect::Orient
             | Effect::SetOutputDevice
@@ -566,14 +670,9 @@ pub(super) fn run_linux_turn(
     }
 
     if !c.stage.has_player() || !host.has_worker() {
-        let resolved = match resolve_source_for_open(source, headers) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                c.fail(err);
-                return false;
-            }
-        };
-        if let Err(err) = host.start_worker(&resolved, headers, c.kind, c.muted, c.volume) {
+        if let Err(err) =
+            host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume)
+        {
             c.fail(err);
             return false;
         }

@@ -201,3 +201,194 @@ fn codegen_bcp47_parent_blobs_inherit_rtl_parents_and_isolate_ltr_fallbacks() {
 
     fs::remove_dir_all(&root).expect("cleanup temp dir");
 }
+
+#[test]
+fn sha256_matches_fips_180_4_vectors() {
+    assert_eq!(super::sha256::sha256_16(b""), "e3b0c44298fc1c14");
+    assert_eq!(super::sha256::sha256_16(b"abc"), "ba7816bf8f01cfea");
+    let msg56 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert_eq!(super::sha256::sha256_16(msg56), "248d6a61d20638b8");
+}
+
+#[test]
+fn generate_later_emits_manifest_and_hashed_later_web_paths() {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("rune-i18n-codegen-manifest-{}-{id}", std::process::id()));
+    let src_dir = root.join("src");
+    let layer_dir = src_dir.join("app");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&layer_dir).expect("create layer dir");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    fs::write(
+        src_dir.join("locales.json"),
+        r#"{
+            "layers": ["app"],
+            "locales": [
+                { "id": "en", "tag": "en", "label": "English" },
+                { "id": "fr", "tag": "fr", "label": "Français" }
+            ]
+        }"#,
+    )
+    .expect("write locales.json");
+    fs::write(layer_dir.join("en.json"), r#"{ "hello": "Hello" }"#).expect("write en.json");
+    fs::write(layer_dir.join("fr.json"), r#"{ "hello": "Bonjour" }"#).expect("write fr.json");
+
+    super::generate_later(&src_dir, &out_dir).expect("generate_later");
+
+    let manifest_raw = fs::read_to_string(out_dir.join("i18n/manifest.json")).expect("read manifest.json");
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).expect("parse manifest.json");
+    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["later"], true);
+    let locales = manifest["locales"].as_array().expect("locales array");
+    assert_eq!(locales.len(), 2);
+    assert_eq!(locales[0]["embedded"], true);
+    assert_eq!(locales[1]["embedded"], false);
+
+    let fr_txt_asset = locales[1]["txt"]["asset"].as_str().expect("fr txt asset");
+    let fr_spans_asset = locales[1]["spans"]["asset"].as_str().expect("fr spans asset");
+    let fr_txt_bytes = fs::read(out_dir.join("i18n/fr.txt")).expect("read fr.txt");
+    let fr_spans_bytes = fs::read(out_dir.join("i18n/fr.spans")).expect("read fr.spans");
+    let expected_txt_hash = super::sha256::sha256_16(&fr_txt_bytes);
+    let expected_spans_hash = super::sha256::sha256_16(&fr_spans_bytes);
+    assert_eq!(fr_txt_asset, format!("i18n/fr.{expected_txt_hash}.txt"));
+    assert_eq!(fr_spans_asset, format!("i18n/fr.{expected_spans_hash}.spans"));
+
+    let generated_rs = fs::read_to_string(out_dir.join("i18n.rs")).expect("read i18n.rs");
+    let expected_call = format!("::rune_i18n::Messages::later_web({fr_txt_asset:?}, {fr_spans_asset:?})");
+    assert!(generated_rs.contains(&expected_call), "missing later_web in i18n.rs:\n{generated_rs}");
+
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn generate_with_icu_validation_accepts_valid_and_rejects_missing_other() {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("rune-i18n-codegen-icu-{}-{id}", std::process::id()));
+    let src_dir = root.join("src");
+    let layer_dir = src_dir.join("app");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&layer_dir).expect("create layer dir");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    fs::write(
+        src_dir.join("locales.json"),
+        r#"{ "layers": ["app"], "locales": [{ "id": "en", "tag": "en", "label": "English" }] }"#,
+    )
+    .expect("write locales.json");
+    fs::write(
+        layer_dir.join("en.json"),
+        r#"{
+            "files": "{files, plural, one {# file} other {# files}} in {folders, plural, one {# folder} other {# folders}}",
+            "profile": "{name} updated {gender, select, female {her} male {his} other {their}} profile",
+            "rank": "{n, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}"
+        }"#,
+    )
+    .expect("write valid en.json");
+
+    let opts = super::Options::new().with_icu(true);
+    super::generate_with(&src_dir, &out_dir, opts).expect("valid ICU catalog succeeds");
+
+    fs::write(
+        layer_dir.join("en.json"),
+        r#"{ "broken": "{n, plural, one {# item}}" }"#,
+    )
+    .expect("write invalid en.json");
+    let err = super::generate_with(&src_dir, &out_dir, opts).expect_err("missing other must fail");
+    assert!(err.to_string().contains("other"), "unexpected error: {err}");
+
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn generate_with_pseudo_locales_en_xa_and_ar_xb() {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("rune-i18n-codegen-pseudo-{}-{id}", std::process::id()));
+    let src_dir = root.join("src");
+    let layer_dir = src_dir.join("app");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&layer_dir).expect("create layer dir");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    fs::write(
+        src_dir.join("locales.json"),
+        r#"{ "layers": ["app"], "locales": [{ "id": "en", "tag": "en", "label": "English" }] }"#,
+    )
+    .expect("write locales.json");
+    fs::write(
+        layer_dir.join("en.json"),
+        r#"{
+            "greet": "Hello {{name}}",
+            "icu": "{n, plural, one {# file} other {# files}}",
+            "files.one": "1 file",
+            "files.other": "{{count}} files"
+        }"#,
+    )
+    .expect("write en.json");
+
+    // Default `PseudoMode::DebugOnly` omits pseudo-locales outside debug profiles.
+    if !super::Pseudo::new().is_active() {
+        super::generate_with(&src_dir, &out_dir, super::Options::new().with_pseudo(super::Pseudo::new()))
+            .expect("debug-only generate");
+        let rs = fs::read_to_string(out_dir.join("i18n.rs")).expect("read i18n.rs");
+        assert!(!rs.contains("\"en-XA\""));
+        assert!(!rs.contains("\"ar-XB\""));
+    }
+
+    super::generate_with(
+        &src_dir,
+        &out_dir,
+        super::Options::new()
+            .with_icu(true)
+            .with_pseudo(super::Pseudo::new().always()),
+    )
+    .expect("always pseudo generate");
+
+    let rs = fs::read_to_string(out_dir.join("i18n.rs")).expect("read i18n.rs");
+    assert!(rs.contains(r#"LocaleInfo::new("en-XA", "en-XA", "Pseudo (en-XA)", false)"#));
+    assert!(rs.contains(r#"LocaleInfo::new("ar-XB", "ar-XB", "Pseudo RTL (ar-XB)", true)"#));
+
+    let sample_xa = super::pseudo::transform_en_xa("Hello {{name}}");
+    assert!(sample_xa.starts_with('[') && sample_xa.ends_with(']'));
+    assert!(sample_xa.contains("{{name}}"));
+    assert!(sample_xa.chars().count() > "Hello {{name}}".chars().count());
+
+    let en_xa_txt = fs::read_to_string(out_dir.join("i18n/en-XA.txt")).expect("read en-XA.txt");
+    assert!(en_xa_txt.contains("{{name}}"), "en-XA must preserve {{{{name}}}}: {en_xa_txt}");
+    assert!(en_xa_txt.contains('[') && en_xa_txt.contains(']'), "en-XA must be bracketed: {en_xa_txt}");
+    assert!(
+        en_xa_txt.chars().count() > "Hello {{name}}".chars().count() * 2,
+        "en-XA must expand text: {en_xa_txt}"
+    );
+    assert!(en_xa_txt.contains("{n, plural, one {# "), "en-XA must preserve ICU plural: {en_xa_txt}");
+
+    let ar_xb_txt = fs::read_to_string(out_dir.join("i18n/ar-XB.txt")).expect("read ar-XB.txt");
+    assert!(
+        ar_xb_txt.contains("\u{202E}Hello \u{202C}{{name}}"),
+        "ar-XB must keep {{{{name}}}} outside RLO/PDF: {ar_xb_txt:?}"
+    );
+    assert!(
+        ar_xb_txt.contains("{n, plural, one {#\u{202E} file\u{202C}} other {#\u{202E} files\u{202C}}}"),
+        "ar-XB must keep ICU syntax and `#` outside RLO/PDF: {ar_xb_txt:?}"
+    );
+    // `files.other` is populated in `ar-XB` so Arabic plural categories resolve to RLO/PDF text.
+    assert!(
+        ar_xb_txt.contains("{{count}}\u{202E} files\u{202C}"),
+        "ar-XB must populate files.other: {ar_xb_txt:?}"
+    );
+
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn pseudo_debug_only_profile_gating() {
+    assert!(super::pseudo::is_debug_build(Some("debug"), false));
+    assert!(super::pseudo::is_debug_build(Some("debug"), true));
+    assert!(!super::pseudo::is_debug_build(Some("release"), false));
+    assert!(super::pseudo::is_debug_build(Some("release"), true));
+    assert!(!super::pseudo::is_debug_build(None, false));
+    assert!(super::pseudo::is_debug_build(None, true));
+}

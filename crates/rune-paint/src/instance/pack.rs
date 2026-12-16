@@ -1,6 +1,8 @@
 //! Fade-word, signed clip-radius, and 64-bit payload packing codecs for
 //! [`Instance`](super::Instance).
 
+#![forbid(unsafe_code)]
+
 use crate::f16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::shader_consts;
 

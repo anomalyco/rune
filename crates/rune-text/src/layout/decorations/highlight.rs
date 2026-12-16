@@ -1,19 +1,22 @@
 //! Rounded background fills and rings for text highlights across single, column, paragraph, and
 //! custom text flows.
 
-use parley::{Layout, PositionedLayoutItem};
+use crate::{BoundingBox, BrokenParagraph, LineView, PositionedItem};
 use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
 
-use super::{Deco, Decoration, IntervalIndex, PaintedDeco, Visit, count_visit};
-use crate::{Ink, TextFlow, TextHighlight, TextSystem, is_hidden_size, range_boxes};
+use super::{
+    Deco, Decoration, IntervalIndex, PaintedDeco, Visit, count_visit, custom_fragment_byte_range,
+    line_fragment_byte_range, snap_custom_range, snap_range_to_clusters,
+};
+use crate::{Flow, TextFlow, TextHighlight, TextSystem, is_hidden_size, range_boxes};
 
 impl TextSystem {
     /// Rounded background fills and rings for `highlights` in device px.
     #[cfg(test)]
     pub(crate) fn highlight_decorations(
         &self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         highlights: &[TextHighlight],
         len: usize,
         scale: f32,
@@ -53,8 +56,20 @@ impl TextSystem {
             let ring = h.ring.map(|(c, rw)| (c, rw * scale));
             let byte = (b as u32).saturating_sub(1);
             match flow {
-                TextFlow::Custom(c) => crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, byte, out),
+                TextFlow::Custom(c) => {
+                    let (a, b) = snap_custom_range(c, a, b);
+                    let from = out.len();
+                    crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, byte, out);
+                    for d in &mut out[from..] {
+                        let bx0 = d.rect[0] - origin[0] + pad;
+                        let bx1 = bx0 + (d.rect[2] - 2.0 * pad).max(0.0);
+                        let r = custom_fragment_byte_range(c, d.line_index as usize, a, b, bx0, bx1);
+                        d.start_byte = r.start as u32;
+                        d.end_byte = r.end as u32;
+                    }
+                }
                 TextFlow::Single(l) => {
+                    let (a, b) = snap_range_to_clusters(l, a, b);
                     let boxes = match box_cache.as_mut() {
                         Some(bc) => bc.range_boxes(l, 0, a, b),
                         None => range_boxes(l, a, b, false),
@@ -62,6 +77,7 @@ impl TextSystem {
                     push_highlight_boxes(l, 0, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
                 }
                 TextFlow::Columns(cl) => {
+                    let (a, b) = snap_range_to_clusters(&cl.layout, a, b);
                     let all_boxes = match box_cache.as_mut() {
                         Some(bc) => bc.range_boxes(&cl.layout, 0, a, b),
                         None => range_boxes(&cl.layout, a, b, false),
@@ -85,7 +101,7 @@ impl TextSystem {
                         if p.y + p.height < rows.start || p.y > rows.end {
                             continue;
                         }
-                        let clipped = p.clip(a, b);
+                        let clipped = p.clip(a, b).map(|(sa, sb)| snap_range_to_clusters(p.layout, sa, sb));
                         let mut boxes = clipped.map_or_else(Vec::new, |(sa, sb)| match box_cache.as_mut() {
                             Some(bc) => bc.range_boxes(p.layout, p.index, sa, sb),
                             None => range_boxes(p.layout, sa, sb, false),
@@ -93,7 +109,34 @@ impl TextSystem {
                         flow.push_newline_box(pl, &p, a, b, &mut boxes);
                         let (sa, sb) = clipped.unwrap_or((p.shaped(p.end), p.shaped(p.end)));
                         let base_line = pl.paragraph_line_offset(p.index);
+                        let from = out.len();
                         push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), boxes, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
+                        let next_start = pl.paragraph_start_byte(p.index + 1);
+                        let includes_nl = next_start.is_some() && a <= p.end && p.end < b;
+                        let nl_end = next_start.map_or(p.end, |ns| ns.min(b));
+                        let last_line = base_line + p.layout.len().saturating_sub(1);
+                        let nl_slot = includes_nl.then(|| {
+                            let iter = out[from..].iter().enumerate().filter(|(_, d)| d.line_index as usize == last_line);
+                            if p.flow == Flow::Rtl {
+                                iter.min_by(|(_, x), (_, y)| x.rect[0].total_cmp(&y.rect[0])).map(|(k, _)| from + k)
+                            } else {
+                                iter.max_by(|(_, x), (_, y)| (x.rect[0] + x.rect[2]).total_cmp(&(y.rect[0] + y.rect[2]))).map(|(k, _)| from + k)
+                            }
+                        }).flatten();
+                        for (off, d) in out[from..].iter_mut().enumerate() {
+                            let mut cs = p.content(d.start_byte as usize);
+                            let mut ce = p.content(d.end_byte as usize);
+                            if nl_slot == Some(from + off) {
+                                if cs == ce {
+                                    cs = p.end;
+                                    ce = nl_end;
+                                } else {
+                                    ce = ce.max(nl_end);
+                                }
+                            }
+                            d.start_byte = cs as u32;
+                            d.end_byte = ce.max(cs) as u32;
+                        }
                     }
                 }
             }
@@ -109,7 +152,7 @@ impl TextSystem {
 /// adjacent punctuation, such as a trailing RTL `.` opposite `CodePad`).
 #[doc(hidden)]
 pub fn wrapped_edge_pads(
-    line: &parley::Line<'_, Ink>,
+    line: &LineView<'_>,
     range_start: usize,
     range_end: usize,
     default_rtl: bool,
@@ -130,7 +173,7 @@ pub fn wrapped_edge_pads(
     let (mut frag_x0, mut frag_x1) = (f32::INFINITY, f32::NEG_INFINITY);
     let mut run_rtl: Option<bool> = None;
     for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let PositionedItem::GlyphRun(gr) = item else { continue };
         let r = gr.run().text_range();
         if r.start < range_end && range_start < r.end {
             let gx0 = gr.offset();
@@ -159,7 +202,7 @@ pub fn wrapped_edge_pads(
         let mut best_end = 0usize;
         let mut side_left: Option<bool> = None;
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let r = gr.run().text_range();
             if r.end <= range_start && r.end >= best_end && gr.advance() > 0.0 {
                 let gx0 = gr.offset();
@@ -178,7 +221,7 @@ pub fn wrapped_edge_pads(
         let mut best_start = usize::MAX;
         let mut side_right: Option<bool> = None;
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let r = gr.run().text_range();
             if r.start >= range_end && r.start <= best_start && gr.advance() > 0.0 {
                 let gx0 = gr.offset();
@@ -198,23 +241,23 @@ pub fn wrapped_edge_pads(
 
 #[allow(clippy::too_many_arguments)]
 fn push_highlight_boxes(
-    layout: &Layout<Ink>, para_idx: usize, base_line: usize, mut cache: Option<&mut HighlightLineCache>,
-    boxes: Vec<(parley::BoundingBox, usize)>, range: std::ops::Range<usize>, origin: [f32; 2],
+    layout: &BrokenParagraph, para_idx: usize, base_line: usize, mut cache: Option<&mut HighlightLineCache>,
+    boxes: Vec<(BoundingBox, usize)>, range: std::ops::Range<usize>, origin: [f32; 2],
     pad: f32, vpad: f32, radius: f32, color: Color, ring: Option<(Color, f32)>,
     byte: u32, blank: Option<[f32; 3]>, out: &mut Vec<PaintedDeco>,
 ) {
     let mut last: Option<(usize, usize, f32)> = None;
     let mut last_line_metrics: Option<(usize, Option<(f32, f32)>)> = None;
-    for (bb, line_idx) in boxes {
-        let w = (bb.x1 - bb.x0) as f32;
+    for (bi, &(bb, line_idx)) in boxes.iter().enumerate() {
+        let w = bb.x1 - bb.x0;
         if w <= 0.0 {
             continue;
         }
-        let x0 = origin[0] + bb.x0 as f32;
-        let (mut top, mut bot) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
+        let x0 = origin[0] + bb.x0;
+        let (mut top, mut bot) = ((origin[1] + bb.y0).round(), (origin[1] + bb.y1).round());
         let line = layout.get(line_idx);
         let span_y = line.as_ref().and_then(|l| {
-            let bx = (bb.x0 as f32, bb.x1 as f32);
+            let bx = (bb.x0, bb.x1);
             if let Some((_, m)) = last_line_metrics.filter(|&(li, _)| li == line_idx) {
                 return m;
             }
@@ -239,6 +282,23 @@ fn push_highlight_boxes(
             Some(l) if pad > 0.0 => wrapped_edge_pads(l, range.start, range.end, layout.is_rtl(), pad),
             _ => (pad, pad),
         };
+        let multi_frag = (bi > 0 && boxes[bi - 1].1 == line_idx)
+            || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
+        let (frag_start, frag_end) = match line.as_ref() {
+            Some(l) if multi_frag => {
+                match line_fragment_byte_range(layout, l, range.start, range.end, bb.x0, bb.x1) {
+                    Some(r) => (r.start as u32, r.end as u32),
+                    None => (range.end as u32, range.end as u32),
+                }
+            }
+            Some(l) => {
+                let lr = l.text_range();
+                let s = lr.start.max(range.start).min(range.end);
+                let e = lr.end.min(range.end).max(s);
+                (s as u32, e as u32)
+            }
+            None => (range.start as u32, range.end as u32),
+        };
         let rect = [x0 - pad_l, top, w + pad_l + pad_r, (bot - top).max(0.0)];
         let merge_idx = last
             .filter(|&(li, _, prev_x1)| li == line_idx && (prev_x1 - x0).abs() < 1.0)
@@ -249,21 +309,28 @@ fn push_highlight_boxes(
                 (d.rect[1], d.rect[3]) = (rect[1], rect[3]);
             }
             d.rect[2] = rect[0] + rect[2] - d.rect[0];
+            out[idx].start_byte = out[idx].start_byte.min(frag_start);
+            out[idx].end_byte = out[idx].end_byte.max(frag_end);
             last = Some((line_idx, idx, x0 + w));
         } else {
             last = Some((line_idx, out.len(), x0 + w));
-            out.push(PaintedDeco::new(Deco { rect, color, radius }, ring, byte).with_line((base_line + line_idx) as u32).as_highlight());
+            out.push(
+                PaintedDeco::new(Deco { rect, color, radius }, ring, byte)
+                    .with_text_range(frag_start, frag_end)
+                    .with_line((base_line + line_idx) as u32)
+                    .as_highlight(),
+            );
         }
     }
 }
 
-fn scan_highlight_line(layout: &Layout<Ink>, l: &parley::Line<'_, Ink>, range: std::ops::Range<usize>, bx: (f32, f32)) -> (Option<(f32, f32)>, bool) {
+fn scan_highlight_line(layout: &BrokenParagraph, l: &LineView<'_>, range: std::ops::Range<usize>, bx: (f32, f32)) -> (Option<(f32, f32)>, bool) {
     let line_base = l.metrics().baseline;
     let mut has_shift = false;
     let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
     let (mut xy0, mut xy1) = (f32::INFINITY, f32::NEG_INFINITY);
     for item in l.items() {
-        let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+        let PositionedItem::GlyphRun(gr) = item else { continue };
         count_visit(Visit::HighlightRun);
         let run = gr.run();
         if is_hidden_size(run.font_size()) { continue; }
@@ -294,13 +361,13 @@ struct HighlightRun { start: usize, end: usize, x0: f32, x1: f32, y0: f32, y1: f
 struct HighlightLine { index: IntervalIndex<HighlightRun, usize>, has_shift: bool }
 
 impl HighlightLine {
-    fn new(layout: &Layout<Ink>, l: &parley::Line<'_, Ink>) -> Self {
+    fn new(layout: &BrokenParagraph, l: &LineView<'_>) -> Self {
         let line_base = l.metrics().baseline;
         let mut has_shift = false;
         let mut runs = Vec::new();
         let (mut sorted, mut prev_start) = (true, 0usize);
         for item in l.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             count_visit(Visit::HighlightRun);
             let run = gr.run();
             if is_hidden_size(run.font_size()) { continue; }
@@ -361,7 +428,7 @@ struct HighlightLineCache {
 }
 
 impl HighlightLineCache {
-    fn metrics(&mut self, layout: &Layout<Ink>, l: &parley::Line<'_, Ink>, para_idx: usize, line_idx: usize, range: std::ops::Range<usize>, bx: (f32, f32)) -> (Option<(f32, f32)>, bool) {
+    fn metrics(&mut self, layout: &BrokenParagraph, l: &LineView<'_>, para_idx: usize, line_idx: usize, range: std::ops::Range<usize>, bx: (f32, f32)) -> (Option<(f32, f32)>, bool) {
         self.lines.entry((para_idx, line_idx)).or_insert_with(|| HighlightLine::new(layout, l)).metrics(range, bx)
     }
 }

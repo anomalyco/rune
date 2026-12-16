@@ -1,7 +1,7 @@
 //! Bit-exact parity tests for the plain-ASCII single-line cold-shaping fast path.
 
 use super::ascii::take_plain_ascii_fast_hits;
-use crate::{Color, GlyphQuad, Ink, Layout, Span, TextStyle, TextSystem};
+use crate::{Color, GlyphQuad, BrokenParagraph, Span, TextStyle, TextSystem};
 
 #[derive(Debug, PartialEq, Eq)]
 struct LayoutSig {
@@ -16,7 +16,7 @@ struct LayoutSig {
     glyphs: Vec<(u32, u32, u32, u32)>,
 }
 
-fn layout_sig(layout: &Layout<Ink>) -> LayoutSig {
+fn layout_sig(layout: &BrokenParagraph) -> LayoutSig {
     let mut line_metrics = Vec::new();
     let mut runs = Vec::new();
     let mut clusters = Vec::new();
@@ -38,7 +38,7 @@ fn layout_sig(layout: &Layout<Ink>) -> LayoutSig {
             let f = run.font();
             let rtr = run.text_range();
             runs.push((
-                f.data.id(),
+                f.blob.id(),
                 f.index,
                 run.font_size().to_bits(),
                 rtr.start,
@@ -221,7 +221,7 @@ fn plain_ascii_single_line_fast_path_matches_full_path_bit_for_bit() {
 
 #[test]
 fn plain_ascii_plan_cache_reuses_matches_cold_invalidates_and_tracks_heap_bytes() {
-    use parley::Alignment;
+    use crate::Alignment;
     use rune_core::tok::Family;
 
     let mut ts = TextSystem::with_config(
@@ -532,14 +532,14 @@ fn plain_ascii_plan_cache_invalidates_across_sibling_shared_collection_weight_re
     let before_blob = layout_sig(&before).runs[0].0;
     assert_eq!(ts_b.family_stacks.plain_ascii_plan.builds, 1);
 
-    let families_before = ts_b.font_cx.collection.family_ids().count();
+    let families_before = ts_b.fonts.family_count();
     let epoch_before = ts_b.shaped_epoch;
 
     // Sibling A registers Inter-SemiBold into the EXISTING shared "Inter" family.
     let added = ts_a.add_static_font_bytes(INTER_SEMIBOLD);
     assert!(added.iter().any(|n| n.eq_ignore_ascii_case("Inter")));
     assert_eq!(
-        ts_b.font_cx.collection.family_ids().count(),
+        ts_b.fonts.family_count(),
         families_before,
         "adding a new weight to an existing family must not change family count",
     );
@@ -585,7 +585,7 @@ fn plain_ascii_plan_cache_invalidates_across_sibling_shared_collection_weight_re
 
 #[test]
 fn plain_ascii_plan_cache_accounts_evicted_named_stacks_and_caps_element_features() {
-    use parley::Alignment;
+    use crate::Alignment;
     use rune_core::tok::Family;
 
     let mut ts = TextSystem::with_config(

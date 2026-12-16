@@ -135,5 +135,10 @@ impl Host {
             }
         }
         crate::window::rest::maybe_trim_heap();
+        if self.app.rt().text.has_retired_paragraphs()
+            && let Some(w) = self.shown_win()
+        {
+            w.request_redraw();
+        }
     }
 }

@@ -30,6 +30,22 @@ impl RuntimeCore {
     }
 
     #[inline(never)]
+    pub(crate) fn present_frame(&self, frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        self.paint
+            .present
+            .as_deref()
+            .and_then(|p| p.frame(frame_id))
+    }
+
+    #[inline(never)]
+    pub(crate) fn present_secs_for_instant(&self, at: crate::time::Instant) -> Option<f64> {
+        self.paint
+            .present
+            .as_deref()
+            .map(|p| p.secs_for_instant(at))
+    }
+
+    #[inline(never)]
     pub(crate) fn present_frame_status(&self, frame_id: FrameId) -> Option<FrameStatus> {
         self.paint
             .present
@@ -314,6 +330,19 @@ impl<S: 'static> Runtime<S> {
     #[inline]
     pub fn present_latest_frame(&self) -> Option<Arc<PresentedFrame>> {
         self.core().present_latest_frame()
+    }
+
+    /// Retained [`PresentedFrame`] matching `frame_id`, if still inside the bounded history ring.
+    #[inline]
+    pub fn present_frame(&self, frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        self.core().present_frame(frame_id)
+    }
+
+    /// Converts a monotonic host [`Instant`](crate::time::Instant) to seconds since the active
+    /// presenter's epoch, matching [`FrameTiming::sample_time_s`].
+    #[inline]
+    pub fn present_secs_for_instant(&self, at: crate::time::Instant) -> Option<f64> {
+        self.core().present_secs_for_instant(at)
     }
 
     /// Current lifecycle status (`Submitted` / `Confirmed` / `Discarded`) of `frame_id`.

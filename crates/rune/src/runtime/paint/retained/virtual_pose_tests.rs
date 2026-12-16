@@ -953,7 +953,7 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
     //    ancestor paint stamp: `verify_armed_virtual_window_live` stays `Ok(())`, and after normal
     //    paint (`begin_paint` resets the bridge arm to upload updated sibling pixels), the live
     //    `PresentBridge` cleanly re-arms and admits a subsequent `PoseOnly` scroll!
-    rt.update(|s, _| s.sibling_tick += 1);
+    rt.update(|s, tx| { s.sibling_tick += 1; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert!(rt.core().commit.commit_gen() > cert0.commit_gen);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed, None), Ok(()));
@@ -963,23 +963,23 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
 
     // 2. Equal-sized mounted child row edit (same height & row count) MUST invalidate!
     let armed1 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed1").clone();
-    rt.update(|s, _| s.row0_alt = true);
+    rt.update(|s, tx| { s.row0_alt = true; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed1, None), Err(PoseRejectReason::GenerationMismatch));
 
     // 3. Ancestor opacity/clip change wrapping the scrollport MUST invalidate!
     arm_bridge_direct(&mut rt, [240, 210]);
     let armed2 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed2").clone();
-    rt.update(|s, _| s.wrap_opacity = 0.85);
+    rt.update(|s, tx| { s.wrap_opacity = 0.85; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed2, None), Err(PoseRejectReason::GenerationMismatch));
 
     // 4. Real virtual-list row count mutation MUST invalidate!
-    rt.update(|s, _| s.wrap_opacity = 1.0);
+    rt.update(|s, tx| { s.wrap_opacity = 1.0; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     arm_bridge_direct(&mut rt, [240, 210]);
     let armed3 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed3").clone();
-    rt.update(|s, _| s.rows += 20);
+    rt.update(|s, tx| { s.rows += 20; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed3, None), Err(PoseRejectReason::GenerationMismatch));
 }

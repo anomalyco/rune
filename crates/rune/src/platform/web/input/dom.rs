@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use winit::keyboard::ModifiersState;
-use winit::window::Window;
+use rune_window::keyboard::ModifiersState;
+use rune_window::window::Window;
 
 use super::{hide_menu, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
 use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, Running, file_dialog, hover_none};
@@ -378,6 +378,7 @@ impl Running {
                 self.last_presented = None;
             }
         }
+        self.reset_idle_surface();
         self.in_canvas.give_back_cpu();
         self.in_canvas.give_back_gpu();
     }
@@ -386,7 +387,15 @@ impl Running {
     /// when it moves the band (the browser's compositor scrolls the pixels Rune already drew).
     pub(in crate::platform::web) fn input_event(&mut self, event: &mut serde_json::Value, window: &Arc<Window>) -> bool {
         if matches!(self.draw, Draw::TerminalFailed) { return false; }
-        if let Some(redraw) = self.in_canvas_bridge_event(event, window) { return redraw; }
+        let focus_ev = (event["kind"].as_str() == Some("focus"))
+            .then(|| event["focused"].as_bool().unwrap_or(false));
+        if let Some(focused) = focus_ev {
+            self.on_window_focus_changed(focused, crate::time::Instant::now());
+        }
+        if let Some(redraw) = self.in_canvas_bridge_event(event, window) {
+            if let Some(focused) = focus_ev { let _ = self.frame_cap.set_focused(focused); }
+            return redraw;
+        }
         use web_math::platform_events::{self as pe, InitAction, VisibilityAction};
         if event["kind"].as_str() == Some("mods") {
             let flag = |k: &str| u32::from(event[k].as_bool().unwrap_or(false));
@@ -538,6 +547,7 @@ impl Running {
                 let viewport_changed = self.apply_viewport(event, window);
                 let init = self.app.apply_init(&self.shared, event, viewport_changed, pointer_changed);
                 let _ = self.frame_cap.set_focused(init.focus.focused);
+                self.on_window_focus_changed(init.focus.focused, crate::time::Instant::now());
                 self.finish_focus(init.focus, window);
                 if init.clear_presented { self.last_presented = None; }
                 match init.action {
@@ -562,6 +572,7 @@ impl Running {
             Some("motion") => if !pe::apply_motion(self.app.rt_mut(), event) { return false; },
             Some("transparency") => if !pe::apply_transparency(self.app.rt_mut(), event) { return false; },
             Some("fullscreen") => if !pe::apply_fullscreen(self.app.rt_mut(), event) { return false; },
+            Some("shortcuts_inhibit") => if !pe::apply_shortcuts_inhibit(self.app.rt_mut(), event) { return false; },
             Some("languages") => if !pe::apply_languages(self.app.rt_mut(), event) { return false; },
             Some("clock_change") => if !self.app.apply_clock_change(event) { return false; },
             Some("hour_cycle") => if !pe::apply_hour_cycle(self.app.rt_mut(), event) { return false; },
@@ -579,17 +590,35 @@ impl Running {
                     self.observability.report_focus(event["focused"].as_bool().unwrap_or(false));
                 }
                 self.finish_focus(focus, window);
-                if !focus.changed { return cap_wake; }
+                let covered = web_math::web_surface_covered(
+                    !self.shared.is_visible(),
+                    self.suspended,
+                    self.raf_wake.is_occluded(),
+                );
+                if !focus.changed {
+                    return !covered && cap_wake;
+                }
+                if !focus.focused && covered {
+                    self.commit_dom_frame(window, false);
+                    self.note_covered_dirty();
+                    return false;
+                }
             }
             Some("visibility") => match self.app.apply_visibility(&self.shared, event) {
                 VisibilityAction::NoOp => return false,
-                VisibilityAction::Redraw => return true,
+                VisibilityAction::Redraw => {
+                    let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
+                    self.on_window_focus_changed(focused, crate::time::Instant::now());
+                    return true;
+                }
                 VisibilityAction::Hide => { self.frame_reports.clear_input(); self.last_presented = None; self.commit_hidden(window); return false; }
                 VisibilityAction::Show => {
                     self.last_presented = None;
                     self.frame_cap.reset_timing();
                     self.frame_cap.arm_urgent();
                     self.ensure_webgpu_surface_configured();
+                    let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
+                    self.on_window_focus_changed(focused, crate::time::Instant::now());
                     return true;
                 }
             },

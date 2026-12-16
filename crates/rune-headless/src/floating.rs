@@ -25,6 +25,7 @@ pub struct FloatingPlacement {
     round: bool,
     fit: bool,
     boundary: Option<String>,
+    scope: Option<String>,
 }
 
 /// The resolved position and collision outcome returned by [`FloatingPlacement::compute`].
@@ -66,6 +67,7 @@ impl FloatingPlacement {
             round: false,
             fit: true,
             boundary: None,
+            scope: None,
         }
     }
 
@@ -119,8 +121,17 @@ impl FloatingPlacement {
         self
     }
 
+    /// Associates [`Self::apply_rect`] overlays with the element keyed `scope_key` via
+    /// [`El::anchored_scope`] for modal hit/focus scoping and stacking order without anchoring
+    /// position to that element. Passing an empty string clears any previously configured scope.
+    pub fn scope(mut self, scope_key: impl Into<String>) -> Self {
+        let key = scope_key.into();
+        self.scope = (!key.is_empty()).then_some(key);
+        self
+    }
+
     /// Updates the preferred [`Placement`] while preserving gap, margin, collision flags, fit,
-    /// rounding, and boundary.
+    /// rounding, boundary, and scope.
     pub(crate) fn set_placement(mut self, placement: Placement) -> Self {
         self.placement = placement;
         self
@@ -139,6 +150,11 @@ impl FloatingPlacement {
     /// Returns the configured viewport/boundary margin in points.
     pub const fn margin_points(&self) -> f32 {
         self.margin
+    }
+
+    /// Returns the configured anchor scope key, if any.
+    pub fn scope_key(&self) -> Option<&str> {
+        self.scope.as_deref()
     }
 
     /// Computes the floating rectangle against a window of `(width, height)`.
@@ -262,6 +278,30 @@ impl FloatingPlacement {
         }
         if let Some(boundary) = &self.boundary {
             el = el.anchored_in(boundary.clone());
+        }
+        el
+    }
+
+    /// Attaches Rune's live explicit-rect anchor positioning ([`El::anchored_rect_fit`] or
+    /// [`El::anchored_rect`], [`El::anchored_margin`], optional [`El::anchored_round`],
+    /// optional [`El::anchored_in`], and optional [`El::anchored_scope`]) to `content` against
+    /// window-point rect `anchor_rect = [x, y, w, h]`.
+    pub fn apply_rect(&self, content: El, anchor_rect: [f32; 4]) -> El {
+        let (side, align) = self.placement.split();
+        let mut el = if self.fit {
+            content.anchored_rect_fit(anchor_rect, side, align, self.gap)
+        } else {
+            content.anchored_rect(anchor_rect, side, align, self.gap)
+        };
+        el = el.anchored_margin(self.margin);
+        if self.round {
+            el = el.anchored_round();
+        }
+        if let Some(boundary) = &self.boundary {
+            el = el.anchored_in(boundary.clone());
+        }
+        if let Some(scope) = &self.scope {
+            el = el.anchored_scope(scope.clone());
         }
         el
     }

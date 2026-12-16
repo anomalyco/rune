@@ -301,7 +301,7 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
 fn paragraph_heading_and_image_margins_preserve_defaults_and_apply_overrides() {
     let base = MarkdownStyle::neutral(false);
     assert_eq!(base.paragraph_margin, [0.0, 12.0]);
-    assert_eq!(base.heading_margin, [[28.0, 12.0], [24.0, 10.0], [20.0, 8.0], [20.0, 8.0]]);
+    assert_eq!(base.heading_margin, [[28.0, 12.0], [24.0, 10.0], [20.0, 8.0], [20.0, 8.0], [20.0, 8.0], [20.0, 8.0]]);
     assert_eq!(base.image_margin, [24.0, 24.0]);
 
     // Level clamping and level-3 cascade to level 4+ (matching heading_font).
@@ -311,9 +311,9 @@ fn paragraph_heading_and_image_margins_preserve_defaults_and_apply_overrides() {
     let split = cascaded.clone().heading_margin(4, 8.0, 2.0);
     assert_eq!(split.heading_margin[2], [12.0, 5.0]);
     assert_eq!(split.heading_margin[3], [8.0, 2.0]);
-    let clamped = base.clone().heading_margin(0, 11.0, 3.0).heading_margin(6, 7.0, 1.0);
+    let clamped = base.clone().heading_margin(0, 11.0, 3.0).heading_margin(7, 7.0, 1.0);
     assert_eq!(clamped.heading_margin[0], [11.0, 3.0]);
-    assert_eq!(clamped.heading_margin[3], [7.0, 1.0]);
+    assert_eq!(clamped.heading_margin[5], [7.0, 1.0]);
 
     // Non-finite and negative margins clamp to 0.0 via table::pts.
     let san = base

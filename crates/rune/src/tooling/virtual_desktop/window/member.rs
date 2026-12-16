@@ -27,6 +27,12 @@ impl Member for Window {
     fn visible(&self) -> bool { self.life.shown() }
     fn finished(&self) -> bool { self.life.finished() }
     fn enable_key_warnings(&mut self) { self.app.rt_mut().enable_key_warnings(); }
+    fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        let rt = self.app.rt_mut();
+        if !rt.has_memory_clipboard() {
+            rt.use_clipboard(clipboard);
+        }
+    }
     fn run_on_ready(&mut self) -> bool {
         let Some(mut ready) = self.on_ready.take() else { return false };
         let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));
@@ -41,7 +47,7 @@ impl Member for Window {
     fn srgb_blend(&self) -> bool { self.app.rt().srgb_blend() }
     fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { self.initial_gpu.take() }
     fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { self.frame_sink.take() }
-    fn features(&self) -> wgpu::Features { self.app.compositor_features() }
+    fn features(&self) -> rune_gpu::Features { self.app.compositor_features() }
 
     fn start(&mut self, desktop: &VirtualDesktop) {
         let display = desktop.display_at(self.position);
@@ -108,6 +114,10 @@ impl Member for Window {
                     if let Some(h) = &self.handle { h.set_keep_awake_state(on); }
                     self.app.rt_mut().set_keep_awake(on);
                 }
+                WakeEvent::InhibitShortcuts(_, on) => {
+                    if let Some(h) = &self.handle { h.set_inhibit_shortcuts_state(on); }
+                    self.app.rt_mut().set_inhibit_shortcuts(on);
+                }
                 WakeEvent::SystemChrome(_, chrome) => {
                     if let Some(h) = &self.handle { h.set_system_chrome_state(chrome); }
                     _ = self.app.rt_mut().set_system_chrome(chrome);
@@ -173,18 +183,18 @@ impl Member for Window {
         self.app.take_pending_shared_windows()
     }
     fn has_pending_overlays(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { self.overlay_defaults.is_some() && self.shared_core.has_overlays() }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         false
     }
     fn take_pending_overlays(&mut self) -> Vec<crate::AnyWindowSpec> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let Some(defaults) = self.overlay_defaults.as_ref() else { return Vec::new() };
             self.shared_core.take_overlays().into_iter().filter_map(|b| b(defaults)).map(|p| crate::AnyWindowSpec::overlay(p.into_overlay_host())).collect()
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         Vec::new()
     }
 
@@ -219,6 +229,11 @@ impl Member for Window {
                 && let Some(h) = &self.handle
             {
                 h.set_keep_awake_state(keep_awake);
+            }
+            if let Some(inhibit) = rt.host.window_inhibit_shortcuts.take()
+                && let Some(h) = &self.handle
+            {
+                h.set_inhibit_shortcuts_state(inhibit);
             }
             if let Some(chrome) = rt.host.system_chrome.take_change().copied()
                 && let Some(h) = &self.handle
@@ -304,6 +319,7 @@ impl Member for Window {
     fn file_dialog_open(&self) -> bool { self.app.rt().file_dialog().is_some() }
     fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog(path) }
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog_files(paths) }
+    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog_choice(choice) }
     fn user_presence_open(&self) -> bool { self.app.rt().user_presence().is_some() }
     fn resolve_user_presence(&mut self, result: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError> { self.app.rt_mut().resolve_user_presence(result) }
 
@@ -339,7 +355,7 @@ impl Member for Window {
     fn trace(&mut self, trace: &mut Trace, t_ms: f64, cpu_ms: f64) {
         trace.frame_timed_core(self.app.rt_mut(), t_ms, cpu_ms, FrameTiming::default());
     }
-    fn summary(&mut self, device: &wgpu::Device) -> Option<String> { self.app.compositor_summary(device) }
+    fn summary(&mut self, device: &rune_gpu::Device) -> Option<String> { self.app.compositor_summary(device) }
 }
 
 struct DesktopFrame<'a> {
@@ -356,14 +372,14 @@ struct DesktopFrame<'a> {
 
 impl DesktopFrame<'_> {
     #[inline]
-    fn target_format(&self) -> wgpu::TextureFormat {
+    fn target_format(&self) -> rune_gpu::TextureFormat {
         if self.window.app.rt().srgb_blend() { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR }
     }
 }
 
 impl FrameHost for DesktopFrame<'_> {
     type Drawable = ();
-    type Prepared = (wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>);
+    type Prepared = (rune_gpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>);
 
     #[inline]
     fn gate(&mut self) -> Gate {
@@ -413,14 +429,14 @@ impl FrameHost for DesktopFrame<'_> {
     }
 
     #[inline]
-    fn prepare_render(&mut self, _drawable: (), _info: &mut StepInfo) -> RenderPrep<(wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>)> {
+    fn prepare_render(&mut self, _drawable: (), _info: &mut StepInfo) -> RenderPrep<(rune_gpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>)> {
         let renderer = self.window.renderer.as_mut().expect("renderer ensured by pre-reblend");
         prepare_gpu_resources(renderer, self.gpu, self.window.app.rt_mut(), self.px, false);
         RenderPrep::Ready((self.gpu.device.create_command_encoder(&Default::default()), None))
     }
 
     #[inline]
-    fn render(&mut self, (encoder, capture): &mut (wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>), info: &StepInfo) -> bool {
+    fn render(&mut self, (encoder, capture): &mut (rune_gpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>), info: &StepInfo) -> bool {
         let srgb = self.window.app.rt().srgb_blend();
         let format = self.target_format();
         let view = if srgb { &self.slot.srgb_blend_view } else { &self.slot.view };
@@ -463,7 +479,7 @@ impl FrameHost for DesktopFrame<'_> {
     }
 
     #[inline]
-    fn submit_and_present(&mut self, (encoder, capture): (wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>), _info: &StepInfo) -> Instant {
+    fn submit_and_present(&mut self, (encoder, capture): (rune_gpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>), _info: &StepInfo) -> Instant {
         let renderer = self.window.renderer.as_mut().expect("renderer ensured by pre-reblend");
         renderer.submit(&self.gpu.queue, encoder);
         if let Some(batch) = capture {

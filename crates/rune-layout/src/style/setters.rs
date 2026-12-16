@@ -1,0 +1,562 @@
+//! Hot and cold builder setters for [`LayoutStyle`].
+
+use crate::geom::Size;
+use crate::length::{
+    AutoRepeatMode, CompactLength, Dimension, GridTrack, LengthPercentage, LengthPercentageAuto,
+    TrackDef, TrackSizingFunction,
+};
+use crate::types::{
+    AlignContent, AlignItems, AlignSelf, BoxSizing, Contain, Direction, Display, FlexDirection,
+    FlexWrap, GridAutoFlow, JustifyContent, JustifyItems, JustifySelf, Overflow, TextAlign,
+};
+
+use super::overflow::{
+    OV_GAP, OV_MAX_H, OV_MAX_W, OV_MIN_H, OV_MIN_W, OV_ORDER, OV_PAD, OV_SCROLLBAR, OV_SIZE_H,
+    OV_SIZE_W,
+};
+use super::half::{ONE_F16, pack_f16_bits_exact, pack_f16_exact};
+use super::*;
+
+#[inline]
+fn build_min_share_tracks(tracks: &[(f32, f32)]) -> Option<TrackDef> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let boxed: Box<[GridTrack]> =
+        tracks.iter().map(|&(min, share)| GridTrack::from_min_share(min, share)).collect();
+    Some(TrackDef::Explicit(boxed))
+}
+
+#[inline]
+fn build_auto_repeat(mode: AutoRepeatMode, min_size: f32) -> Option<TrackDef> {
+    if min_size.is_finite() && min_size > 0.0 {
+        Some(TrackDef::AutoRepeat { mode, min_px: min_size, share: 1.0 })
+    } else {
+        Some(TrackDef::Explicit(vec![GridTrack::fr(1.0)].into_boxed_slice()))
+    }
+}
+
+impl LayoutStyle {
+    #[inline(always)]
+    fn set_size_axis(&mut self, idx: usize, d: Dimension) {
+        let raw = d.into_raw();
+        let ov_bit = if idx == 0 { OV_SIZE_W } else { OV_SIZE_H };
+        let shift = idx * 2;
+        if let Some(code) = encode_dim_2bit(raw.tag()) {
+            self.size_vals[idx] = if code >= 2 { 0 } else { raw.value().to_bits() };
+            self.len_tags = (self.len_tags & !(0b11 << shift)) | (code << shift);
+            if self.bm().and_then(|b| b.overflow.as_deref()).is_some_and(|o| (o.present & ov_bit) != 0)
+            {
+                self.modify_bm(|bm| {
+                    if let Some(ov) = bm.overflow.as_deref_mut() {
+                        ov.present &= !ov_bit;
+                        ov.size_vals[idx] = 0;
+                        ov.size_tags[idx] = 0;
+                        bm.prune_ov();
+                    }
+                });
+            }
+        } else {
+            self.size_vals[idx] = 0;
+            self.len_tags = (self.len_tags & !(0b11 << shift)) | (2 << shift);
+            self.modify_bm(|bm| {
+                let ov = bm.ov_mut();
+                ov.present |= ov_bit;
+                ov.size_vals[idx] = raw.value().to_bits();
+                ov.size_tags[idx] = raw.tag();
+            });
+        }
+    }
+
+    #[inline(always)]
+    fn set_minmax_axis(&mut self, is_max: bool, axis: usize, d: LengthPercentageAuto) {
+        let raw = d.into_raw();
+        let f16_idx = if is_max { F16_MAX_W + axis } else { F16_MIN_W + axis };
+        let ov_bit = match (is_max, axis) {
+            (false, 0) => OV_MIN_W,
+            (false, _) => OV_MIN_H,
+            (true, 0) => OV_MAX_W,
+            (true, _) => OV_MAX_H,
+        };
+        let shift = (f16_idx + 2) * 2;
+        let inline_code = match raw.tag() {
+            CompactLength::LENGTH_TAG => pack_f16_bits_exact(raw.value().to_bits()).map(|h| (0u16, h)),
+            CompactLength::PERCENT_TAG => pack_f16_bits_exact(raw.value().to_bits()).map(|h| (1u16, h)),
+            CompactLength::AUTO_TAG => Some((2u16, 0u16)),
+            _ => None,
+        };
+        if let Some((code, h)) = inline_code {
+            self.f16_vals[f16_idx] = h;
+            self.len_tags = (self.len_tags & !(0b11 << shift)) | (code << shift);
+            if self.bm().and_then(|b| b.overflow.as_deref()).is_some_and(|o| (o.present & ov_bit) != 0)
+            {
+                self.modify_bm(|bm| {
+                    if let Some(ov) = bm.overflow.as_deref_mut() {
+                        ov.present &= !ov_bit;
+                        if is_max {
+                            ov.max_vals[axis] = 0;
+                            ov.max_tags[axis] = 0;
+                        } else {
+                            ov.min_vals[axis] = 0;
+                            ov.min_tags[axis] = 0;
+                        }
+                        bm.prune_ov();
+                    }
+                });
+            }
+        } else {
+            self.f16_vals[f16_idx] = 0;
+            self.len_tags = (self.len_tags & !(0b11 << shift)) | (2 << shift);
+            self.modify_bm(|bm| {
+                let ov = bm.ov_mut();
+                ov.present |= ov_bit;
+                if is_max {
+                    ov.max_vals[axis] = raw.value().to_bits();
+                    ov.max_tags[axis] = raw.tag();
+                } else {
+                    ov.min_vals[axis] = raw.value().to_bits();
+                    ov.min_tags[axis] = raw.tag();
+                }
+            });
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn set_pad_side_lp(&mut self, side_idx: usize, lp: LengthPercentage) {
+        let f16_idx = F16_PAD_L + side_idx;
+        let bit = 12 + side_idx;
+        let is_pct = lp.into_raw().is_percent();
+        let bits = lp.value().to_bits();
+        let has_cold = self.bm().is_some_and(BoxModelStyle::has_cold_padding);
+        if !has_cold && let Some(h) = pack_f16_bits_exact(bits) {
+            self.f16_vals[f16_idx] = h;
+            if is_pct {
+                self.len_tags |= 1 << bit;
+            } else {
+                self.len_tags &= !(1 << bit);
+            }
+            return;
+        }
+        let cur = self.inline_pad_raw();
+        let mut packed_inline: Option<([u16; 4], u8)> = None;
+        self.modify_bm(|bm| {
+            bm.ensure_padding(cur);
+            let ov = bm.ov_mut();
+            ov.pad[side_idx] = bits;
+            if is_pct {
+                ov.pad_pct |= 1 << side_idx;
+            } else {
+                ov.pad_pct &= !(1 << side_idx);
+            }
+            if let (Some(l), Some(r), Some(t), Some(b)) = (
+                pack_f16_bits_exact(ov.pad[0]),
+                pack_f16_bits_exact(ov.pad[1]),
+                pack_f16_bits_exact(ov.pad[2]),
+                pack_f16_bits_exact(ov.pad[3]),
+            ) {
+                packed_inline = Some(([l, r, t, b], ov.pad_pct));
+                ov.present &= !OV_PAD;
+                ov.pad = [0; 4];
+                ov.pad_pct = 0;
+                bm.prune_ov();
+            }
+        });
+        if let Some((vals, pct)) = packed_inline {
+            self.f16_vals[F16_PAD_L..=F16_PAD_B].copy_from_slice(&vals);
+            self.len_tags = (self.len_tags & 0x0FFF) | ((pct as u16) << 12);
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_width(&mut self, d: Dimension) { self.set_size_axis(0, d); }
+    #[inline(always)]
+    pub fn set_height(&mut self, d: Dimension) { self.set_size_axis(1, d); }
+    #[inline(always)]
+    pub fn set_size(&mut self, size: Size<Dimension>) {
+        self.set_width(size.width);
+        self.set_height(size.height);
+    }
+    #[inline(always)]
+    pub fn set_min_width(&mut self, d: LengthPercentageAuto) { self.set_minmax_axis(false, 0, d); }
+    #[inline(always)]
+    pub fn set_min_height(&mut self, d: LengthPercentageAuto) { self.set_minmax_axis(false, 1, d); }
+    #[inline(always)]
+    pub fn set_max_width(&mut self, d: LengthPercentageAuto) { self.set_minmax_axis(true, 0, d); }
+    #[inline(always)]
+    pub fn set_max_height(&mut self, d: LengthPercentageAuto) { self.set_minmax_axis(true, 1, d); }
+
+    #[inline(always)]
+    pub fn set_pad_left(&mut self, p: f32) { self.set_pad_side_lp(0, LengthPercentage::length(p)); }
+    #[inline(always)]
+    pub fn set_pad_right(&mut self, p: f32) { self.set_pad_side_lp(1, LengthPercentage::length(p)); }
+    #[inline(always)]
+    pub fn set_pad_top(&mut self, p: f32) { self.set_pad_side_lp(2, LengthPercentage::length(p)); }
+    #[inline(always)]
+    pub fn set_pad_bottom(&mut self, p: f32) { self.set_pad_side_lp(3, LengthPercentage::length(p)); }
+    #[inline(always)]
+    pub fn set_padding_all(&mut self, p: f32) {
+        let has_cold = self.bm().is_some_and(BoxModelStyle::has_cold_padding);
+        if !has_cold && let Some(h) = pack_f16_exact(p) {
+            self.f16_vals[F16_PAD_L..=F16_PAD_B].fill(h);
+            self.len_tags &= !0xF000;
+            return;
+        }
+        let lp = LengthPercentage::length(p);
+        self.set_pad_side_lp(0, lp);
+        self.set_pad_side_lp(1, lp);
+        self.set_pad_side_lp(2, lp);
+        self.set_pad_side_lp(3, lp);
+    }
+
+    #[inline(always)]
+    pub fn set_gap_size(&mut self, gap: Size<LengthPercentage>) {
+        let w_bits = gap.width.value().to_bits();
+        let h_bits = gap.height.value().to_bits();
+        let w_pct = gap.width.into_raw().is_percent();
+        let h_pct = gap.height.into_raw().is_percent();
+        if let (Some(cw), Some(rh)) = (pack_f16_bits_exact(w_bits), pack_f16_bits_exact(h_bits)) {
+            self.gap_w_f16 = cw;
+            self.gap_h_f16 = rh;
+            self.mode_flags = (self.mode_flags & !(MODE_GAP_W_PCT | MODE_GAP_H_PCT))
+                | if w_pct { MODE_GAP_W_PCT } else { 0 }
+                | if h_pct { MODE_GAP_H_PCT } else { 0 };
+            if self.bm().is_some_and(BoxModelStyle::has_cold_gap) {
+                self.modify_bm(|bm| {
+                    if let Some(ov) = bm.overflow.as_deref_mut() {
+                        ov.present &= !OV_GAP;
+                        ov.gap = [0; 2];
+                        ov.gap_pct = 0;
+                        bm.prune_ov();
+                    }
+                });
+            }
+        } else {
+            let snap = self.copy_hot();
+            self.modify_bm(|bm| {
+                bm.ensure_gap(&snap);
+                let ov = bm.ov_mut();
+                ov.gap = [w_bits, h_bits];
+                ov.gap_pct = (w_pct as u8) | ((h_pct as u8) << 1);
+            });
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_gap(&mut self, column: f32, row: f32) {
+        self.set_gap_size(Size {
+            width: LengthPercentage::length(column),
+            height: LengthPercentage::length(row),
+        });
+    }
+
+    #[inline(always)]
+    pub fn set_grow(&mut self, g: f32) {
+        if self.extra.is_none() && let Some(gb) = pack_f16_exact(g) {
+            self.flex_grow_f16 = gb;
+            self.flex_shrink_f16 = ONE_F16;
+            self.mode_flags |= MODE_BASIS_ZERO;
+            return;
+        }
+        self.modify_bm(|bm| {
+            bm.flex_grow = g;
+            bm.flex_shrink = 1.0;
+            bm.set_flex_basis(Dimension::ZERO);
+        });
+    }
+
+    #[inline(always)]
+    pub fn set_flex_grow(&mut self, v: f32) {
+        if self.extra.is_none() && let Some(h) = pack_f16_exact(v) {
+            self.flex_grow_f16 = h;
+            return;
+        }
+        self.modify_bm(|bm| bm.flex_grow = v);
+    }
+
+    #[inline(always)]
+    pub fn set_flex_shrink(&mut self, v: f32) {
+        if self.extra.is_none() && let Some(h) = pack_f16_exact(v) {
+            self.flex_shrink_f16 = h;
+            return;
+        }
+        self.modify_bm(|bm| bm.flex_shrink = v);
+    }
+
+    #[inline(always)]
+    pub fn set_flex_basis(&mut self, basis: Dimension) {
+        if self.extra.is_none() {
+            let raw = basis.into_raw();
+            if raw.is_auto() {
+                self.mode_flags &= !MODE_BASIS_ZERO;
+                return;
+            }
+            if raw.is_length() && raw.value().to_bits() == 0 {
+                self.mode_flags |= MODE_BASIS_ZERO;
+                return;
+            }
+        }
+        self.modify_bm(|bm| bm.set_flex_basis(basis));
+    }
+
+    #[inline(always)]
+    pub fn set_display(&mut self, display: Display) {
+        match display {
+            Display::Grid => crate::register_css_grid_layout(),
+            Display::Block | Display::FlowRoot => crate::register_block_layout(),
+            Display::Flex | Display::None => {}
+        }
+        let code = match display {
+            Display::None => {
+                if self.extra.as_deref().is_some_and(ColdStyle::has_grid_fields)
+                    || self.display() == Display::Grid
+                {
+                    DISP_NONE_WAS_GRID
+                } else {
+                    match self.display() {
+                        Display::Block => DISP_NONE_WAS_BLOCK,
+                        Display::FlowRoot => DISP_NONE_WAS_FLOW_ROOT,
+                        _ => DISP_NONE_WAS_FLEX,
+                    }
+                }
+            }
+            other => encode_display(other),
+        };
+        self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | code;
+    }
+
+    #[inline(always)]
+    pub fn set_flex_direction(&mut self, d: FlexDirection) {
+        self.box_flags = (self.box_flags & !0b11) | encode_dir(d);
+    }
+    #[inline(always)]
+    pub fn set_flex_wrap(&mut self, w: FlexWrap) {
+        self.box_flags = (self.box_flags & !(0b11 << 2)) | (encode_wrap(w) << 2);
+    }
+    #[inline(always)]
+    pub fn set_overflow(&mut self, x: Overflow, y: Overflow) {
+        self.box_flags =
+            (self.box_flags & 0x0F) | (encode_overflow(x) << 4) | (encode_overflow(y) << 6);
+    }
+    #[inline(always)]
+    pub fn set_align_items(&mut self, v: AlignItems) { self.align_items_u8 = pack_align_items(v); }
+    #[inline(always)]
+    pub fn set_align_self(&mut self, v: Option<AlignSelf>) { self.align_self_u8 = pack_align_self(v); }
+    #[inline(always)]
+    pub fn set_justify_content(&mut self, v: JustifyContent) {
+        self.justify_content_u8 =
+            (self.justify_content_u8 & JUSTIFY_WHOLE_ROWS) | pack_align_content(v);
+    }
+    #[inline(always)]
+    pub fn set_align_content(&mut self, v: AlignContent) {
+        self.align_content_u8 = pack_align_content(v);
+    }
+    #[inline(always)]
+    pub fn set_whole_rows(&mut self) { self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS; }
+
+    #[inline(always)]
+    pub fn set_justify_items(&mut self, j: JustifyItems) {
+        if self.extra.is_none() && j == AlignItems::NORMAL { return; }
+        self.modify_bm(|bm| bm.justify_items_u8 = pack_align_items(j));
+    }
+    #[inline(always)]
+    pub fn set_justify_self(&mut self, j: Option<JustifySelf>) {
+        if self.extra.is_none() && j.is_none() { return; }
+        self.modify_bm(|bm| bm.justify_self_u8 = pack_align_self(j));
+    }
+    #[inline(always)]
+    pub fn set_grid_auto_flow(&mut self, flow: GridAutoFlow) {
+        if self.extra.is_none() && flow == GridAutoFlow::Row { return; }
+        self.modify_bm(|bm| bm.set_grid_auto_flow(flow));
+    }
+    #[inline(always)]
+    pub fn set_aspect_ratio(&mut self, ratio: Option<f32>) {
+        if self.extra.is_none() && ratio.is_none() { return; }
+        self.modify_bm(|bm| bm.set_aspect_ratio(ratio));
+    }
+    #[inline(always)]
+    pub fn set_contain(&mut self, contain: Contain) {
+        if self.extra.is_none() && contain == Contain::NONE { return; }
+        self.modify_bm(|bm| bm.contain = contain.bits());
+    }
+    #[inline(always)]
+    pub fn set_box_sizing(&mut self, bs: BoxSizing) {
+        if self.extra.is_none() && bs == BoxSizing::BorderBox { return; }
+        self.modify_bm(|bm| bm.set_box_sizing(bs));
+    }
+    #[inline(always)]
+    pub fn set_direction(&mut self, d: Direction) {
+        if self.extra.is_none() && d == Direction::Ltr { return; }
+        self.modify_bm(|bm| bm.set_direction(d));
+    }
+    #[inline(always)]
+    pub fn set_text_align(&mut self, ta: TextAlign) {
+        if self.extra.is_none() && ta == TextAlign::Auto { return; }
+        self.modify_bm(|bm| bm.set_text_align(ta));
+    }
+    #[inline(always)]
+    pub fn set_order(&mut self, order: i32) {
+        if self.extra.is_none() && order == 0 { return; }
+        self.modify_bm(|bm| {
+            if order == 0 {
+                if let Some(ov) = bm.overflow.as_deref_mut() {
+                    ov.present &= !OV_ORDER;
+                    ov.order = 0;
+                    bm.prune_ov();
+                }
+            } else {
+                let ov = bm.ov_mut();
+                ov.present |= OV_ORDER;
+                ov.order = order;
+            }
+        });
+    }
+    #[inline(always)]
+    pub fn set_scrollbar_width(&mut self, w: f32) {
+        if self.extra.is_none() && w.to_bits() == 0 { return; }
+        self.modify_bm(|bm| {
+            if w.to_bits() == 0 {
+                if let Some(ov) = bm.overflow.as_deref_mut() {
+                    ov.present &= !OV_SCROLLBAR;
+                    ov.scrollbar_bits = 0;
+                    bm.prune_ov();
+                }
+            } else {
+                let ov = bm.ov_mut();
+                ov.present |= OV_SCROLLBAR;
+                ov.scrollbar_bits = w.to_bits();
+            }
+        });
+    }
+
+    /// Border widths in points, `[top, right, bottom, left]`.
+    #[inline(always)]
+    pub fn set_border(&mut self, [top, right, bottom, left]: [f32; 4]) {
+        if self.extra.is_none() && top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 {
+            return;
+        }
+        let vals = [left.to_bits(), right.to_bits(), top.to_bits(), bottom.to_bits()];
+        self.modify_bm(|bm| bm.set_border_raw(vals, 0));
+    }
+
+    #[inline(always)]
+    pub fn set_margin_left(&mut self, m: f32) {
+        if self.extra.is_none() && m == 0.0 { return; }
+        self.modify_bm(|bm| bm.set_margin_side(0, m));
+    }
+    #[inline(always)]
+    pub fn set_margin_right(&mut self, m: f32) {
+        if self.extra.is_none() && m == 0.0 { return; }
+        self.modify_bm(|bm| bm.set_margin_side(1, m));
+    }
+    #[inline(always)]
+    pub fn set_margin_top(&mut self, m: f32) {
+        if self.extra.is_none() && m == 0.0 { return; }
+        self.modify_bm(|bm| bm.set_margin_side(2, m));
+    }
+    #[inline(always)]
+    pub fn set_margin_bottom(&mut self, m: f32) {
+        if self.extra.is_none() && m == 0.0 { return; }
+        self.modify_bm(|bm| bm.set_margin_side(3, m));
+    }
+    #[inline(always)]
+    pub fn set_margin_x(&mut self, m: f32) {
+        if self.extra.is_none() && m == 0.0 { return; }
+        self.modify_bm(|bm| { bm.set_margin_side(0, m); bm.set_margin_side(1, m); });
+    }
+    #[inline(always)]
+    pub fn set_margin_y(&mut self, m: f32) {
+        if self.extra.is_none() && m == 0.0 { return; }
+        self.modify_bm(|bm| { bm.set_margin_side(2, m); bm.set_margin_side(3, m); });
+    }
+
+    #[inline(always)]
+    fn activate_grid_display(&mut self, preserve_hidden: bool) {
+        crate::register_css_grid_layout();
+        if self.is_hidden() {
+            if preserve_hidden {
+                self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | DISP_NONE_WAS_GRID;
+            } else {
+                self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | DISP_GRID;
+            }
+        } else {
+            self.mode_flags = (self.mode_flags & !MODE_DISPLAY_MASK) | DISP_GRID;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_equal_columns(&mut self, n: usize) {
+        self.activate_grid_display(true);
+        let tracks = vec![GridTrack::fr(1.0); n.max(1)].into_boxed_slice();
+        self.modify_grid(|g| g.cols = Some(TrackDef::Explicit(tracks)));
+    }
+    #[inline(always)]
+    pub fn set_grid_columns(&mut self, tracks: &[(f32, f32)]) {
+        self.activate_grid_display(true);
+        let def = build_min_share_tracks(tracks);
+        self.modify_grid(|g| g.cols = def);
+    }
+    #[inline(always)]
+    pub fn set_grid_column_tracks(&mut self, tracks: &[TrackSizingFunction]) {
+        self.activate_grid_display(true);
+        let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(tracks.to_vec().into_boxed_slice()));
+        self.modify_grid(|g| g.cols = def);
+    }
+    #[inline(always)]
+    pub fn set_auto_fit_columns(&mut self, min_size: f32) {
+        self.activate_grid_display(true);
+        let def = build_auto_repeat(AutoRepeatMode::AutoFit, min_size);
+        self.modify_grid(|g| g.cols = def);
+    }
+    #[inline(always)]
+    pub fn set_auto_fill_columns(&mut self, min_size: f32) {
+        self.activate_grid_display(true);
+        let def = build_auto_repeat(AutoRepeatMode::AutoFill, min_size);
+        self.modify_grid(|g| g.cols = def);
+    }
+
+    #[inline(always)]
+    pub fn set_equal_rows(&mut self, n: usize) {
+        self.activate_grid_display(true);
+        let tracks = vec![GridTrack::fr(1.0); n.max(1)].into_boxed_slice();
+        self.modify_grid(|g| g.rows = Some(TrackDef::Explicit(tracks)));
+    }
+    #[inline(always)]
+    pub fn set_grid_rows(&mut self, tracks: &[(f32, f32)]) {
+        self.activate_grid_display(true);
+        let def = build_min_share_tracks(tracks);
+        self.modify_grid(|g| g.rows = def);
+    }
+    #[inline(always)]
+    pub fn set_grid_row_tracks(&mut self, tracks: &[TrackSizingFunction]) {
+        self.activate_grid_display(true);
+        let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(tracks.to_vec().into_boxed_slice()));
+        self.modify_grid(|g| g.rows = def);
+    }
+    #[inline(always)]
+    pub fn set_auto_fit_rows(&mut self, min_size: f32) {
+        self.activate_grid_display(true);
+        let def = build_auto_repeat(AutoRepeatMode::AutoFit, min_size);
+        self.modify_grid(|g| g.rows = def);
+    }
+    #[inline(always)]
+    pub fn set_auto_fill_rows(&mut self, min_size: f32) {
+        self.activate_grid_display(true);
+        let def = build_auto_repeat(AutoRepeatMode::AutoFill, min_size);
+        self.modify_grid(|g| g.rows = def);
+    }
+
+    #[inline(always)]
+    pub fn set_grid_auto_columns(&mut self, tracks: &[GridTrack]) {
+        self.modify_grid(|g| {
+            let rows = g.auto_rows().to_vec();
+            ColdStyle::set_auto_tracks(g, tracks.to_vec(), rows);
+        });
+    }
+    #[inline(always)]
+    pub fn set_grid_auto_rows(&mut self, tracks: &[GridTrack]) {
+        self.modify_grid(|g| {
+            let cols = g.auto_cols().to_vec();
+            ColdStyle::set_auto_tracks(g, cols, tracks.to_vec());
+        });
+    }
+}

@@ -25,7 +25,7 @@ pub(super) type OverlayRenderArgs<'a> = crate::frame::compositor::CompositorArgs
 /// at the display's rate instead of the link stopping after each frame. Unpaced, the timer
 /// waits a frame in `wake_deadline` and never keeps the loop turning.
 pub(super) fn idle_after(rt: &RuntimeCore, animating: bool, next_tick: Option<Instant>) -> bool {
-    !(animating || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.has_pending_subtree_captures() || rt.has_pending_after_presented() || crate::window::timer_wants_frame_core(rt, next_tick))
+    !(animating || rt.tooltip_fading() || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.has_pending_subtree_captures() || rt.has_pending_after_presented() || crate::window::timer_wants_frame_core(rt, next_tick))
 }
 
 /// Host conditions that allow an overlay frame woken only by its own loops to run
@@ -121,7 +121,7 @@ pub(super) fn step_runtime_core(
 /// had it run), else the step's `(animating, dt)` to draw with.
 #[cfg(test)]
 pub(super) fn quiet_step(app: &mut dyn OverlayApp, clock: &mut FrameClock, presented: &Presented,
-    config: &wgpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
+    config: &rune_gpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
     let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
         app,
         OverlayApp::rt_mut,
@@ -182,6 +182,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
+        f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.set_frame_wake(rt.live_wake());
     }
     if app.has_compositor() {
@@ -195,6 +196,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         f.ui.set_layer_drop_shadows(rt.layer_drop_shadows());
         f.ui.set_backdrop_filters(rt.backdrop_filters());
+        f.ui.set_effect_backdrops(rt.effect_backdrops());
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
         f.ui.draw(f.encoder, f.target, [0.0; 4]);
         false
@@ -217,12 +219,12 @@ pub(super) fn try_submit_on_macos_worker(
     renderer: &Renderer,
     gpu: &Gpu,
     rt: &RuntimeCore,
-    encoder: wgpu::CommandEncoder,
-    frame: wgpu::SurfaceTexture,
+    encoder: rune_gpu::CommandEncoder,
+    frame: rune_gpu::SurfaceTexture,
     prewarm: bool,
     terminal: bool,
     on_materials: &mut Option<crate::system_material::OnMaterials>,
-) -> Result<(), (wgpu::CommandEncoder, wgpu::SurfaceTexture)> {
+) -> Result<(), (rune_gpu::CommandEncoder, rune_gpu::SurfaceTexture)> {
     #[cfg(target_os = "macos")]
     if !terminal && !prewarm && live.materials.presents_plainly() && live.native_views.presents_plainly() && renderer.submits_plainly() && !crate::gpu::native(&gpu.queue) {
         crate::system_material::announce(on_materials, rt);
@@ -266,7 +268,7 @@ pub(super) fn present_submitted(
     gpu: &Gpu,
     rt: &RuntimeCore,
     window_backdrop: crate::WindowBackdrop,
-    frame: wgpu::SurfaceTexture,
+    frame: rune_gpu::SurfaceTexture,
     prewarm: bool,
     want_present_feedback: bool,
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]

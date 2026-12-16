@@ -10,8 +10,6 @@
 //! are reported, along with explicit truncation markers when more draws touch `(x, y)` than the
 //! configured cap.
 
-use serde::Serialize;
-
 use crate::Scene;
 
 mod scan;
@@ -26,8 +24,7 @@ pub const MAX_UNSUPPORTED_HITS: usize = 64;
 
 /// Reason a primitive covering the queried pixel cannot be attributed by the flat single-point
 /// scalar scan without extra buffers or unimplemented shader paths.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedReason {
     /// Image draw (`kind == 7`), not implemented in `rune-ref`.
     Image,
@@ -56,7 +53,7 @@ pub enum UnsupportedReason {
 }
 
 /// One unsupported primitive whose scope or bounds intersected the queried pixel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsupportedHit {
     pub index: usize,
     pub node: u32,
@@ -66,7 +63,7 @@ pub struct UnsupportedHit {
 }
 
 /// One nonzero-alpha flat primitive contribution at `(x, y)`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PixelContribution {
     /// Index into [`Scene::primitives`].
     pub index: usize,
@@ -82,7 +79,7 @@ pub struct PixelContribution {
 }
 
 /// Result of a single-point scoped pixel attribution query ([`Scene::blame_pixel`]).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PixelAttribution {
     pub x: u32,
     pub y: u32,

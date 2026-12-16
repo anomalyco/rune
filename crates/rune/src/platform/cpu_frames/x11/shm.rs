@@ -14,9 +14,7 @@
 
 use std::ptr::NonNull;
 
-use x11rb::connection::{Connection, RequestConnection};
-use x11rb::protocol::shm;
-use x11rb::rust_connection::RustConnection;
+use rune_core::linux_x11::{XcbConn, shm};
 
 /// One page used to verify that the live X server can actually map a local SysV SHM segment.
 const PROBE_BYTES: usize = 4096;
@@ -405,7 +403,7 @@ unsafe impl Send for ShmSegment {}
 impl ShmSegment {
     /// Allocates a private SysV shared memory segment of `len` bytes, maps it locally, attaches
     /// it to `conn` with a synchronous X11 error check, and immediately marks it `IPC_RMID`.
-    pub(super) fn create(conn: &RustConnection, len: usize) -> Result<Self, ShmCreateError> {
+    pub(super) fn create(conn: &XcbConn, len: usize) -> Result<Self, ShmCreateError> {
         if len == 0 || len > super::MAX_FRAME_BYTES {
             return Err(ShmCreateError::LocalAllocFailed);
         }
@@ -488,7 +486,7 @@ impl ShmSegment {
 
     /// Detaches the X11 server's SHM resource ID. Callers must ensure no `ShmPutImage` is in
     /// flight before calling `detach`.
-    pub(super) fn detach(&mut self, conn: &RustConnection) {
+    pub(super) fn detach(&mut self, conn: &XcbConn) {
         if self.attached {
             self.attached = false;
             if let Ok(cookie) = shm::detach(conn, self.seg) {
@@ -512,7 +510,7 @@ impl Drop for ShmSegment {
 ///
 /// Verifies format compatibility, `MIT-SHM` extension presence, `ShmQueryVersion >= 1.0`, and a
 /// synchronous 1-page `ShmAttach` + `ShmDetach` round-trip.
-pub(super) fn probe(conn: &RustConnection, format_ok: bool) -> ShmStatus {
+pub(super) fn probe(conn: &XcbConn, format_ok: bool) -> ShmStatus {
     if !format_ok {
         return ShmStatus::Disabled(DisableReason::UnsupportedFormat);
     }

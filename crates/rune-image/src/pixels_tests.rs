@@ -731,9 +731,9 @@ fn pixels_place_lock_hold_time_1080x2400() {
         unchanged_lock.push(atlas.last_lock_hold.as_secs_f64() * 1e6);
         atlas.end_frame();
     }
-    steady_total.sort_by(f64::total_cmp);
-    steady_lock.sort_by(f64::total_cmp);
-    unchanged_lock.sort_by(f64::total_cmp);
+    steady_total.sort_unstable_by(f64::total_cmp);
+    steady_lock.sort_unstable_by(f64::total_cmp);
+    unchanged_lock.sort_unstable_by(f64::total_cmp);
     eprintln!(
         "1080x2400 place: first total={first_total_us:.1} us lock={first_lock_us:.1} us; steady median total={:.1} us lock={:.1} us; unchanged median lock={:.1} us",
         steady_total[10], steady_lock[10], unchanged_lock[10]

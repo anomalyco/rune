@@ -15,16 +15,8 @@ fn f32_slice_bits_eq(a: &[f32], b: &[f32]) -> bool {
 }
 
 #[inline]
-fn inh_scalars(h: &Inh) -> [f32; 7] {
-    [
-        h.opacity,
-        h.paint_opacity,
-        h.hit_opacity,
-        h.scale,
-        h.dx,
-        h.dy,
-        h.group,
-    ]
+fn inh_scalars(h: &Inh) -> [f32; 3] {
+    [h.opacity, h.dx, h.dy]
 }
 
 #[inline]
@@ -48,12 +40,12 @@ pub(super) fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> boo
     let (Some(cur), Some(prev)) = (rt.paint.inh_scratch.get(i), k.inh.get(o)) else {
         return false;
     };
-    if cur.mark != prev.mark
-        || cur.turn != prev.turn
-        || cur.scale_motion != prev.scale_motion
+    if cur.scale_motion != prev.scale_motion
         || cur.flags != prev.flags
         || !f32_slice_bits_eq(&inh_scalars(cur), &inh_scalars(prev))
         || !f32_slice_bits_eq(&cur.rigid, &prev.rigid)
+        || ((cur.mod_id != 0 || prev.mod_id != 0)
+            && !rt.paint.inh_mod_of(cur).eq_bits(k.prev_inh_mod_of(prev)))
     {
         return false;
     }
@@ -220,7 +212,7 @@ impl RuntimeCore {
         let interior_cap = if k.has_lifted {
             k.recs
                 .first()
-                .map_or(0, |r| r.inst[1] as usize)
+                .map_or(0, |r| r.inst_end(&k.rec_extras) as usize)
                 .min(shared_len)
         } else {
             shared_len
@@ -340,11 +332,12 @@ impl RuntimeCore {
                 }
                 sib_steps += 1;
                 let now = k.recs[c];
+                let now_inst = now.inst(&k.rec_extras);
                 let end = now.end as usize;
                 let next_child = self.next_paint_sibling(tree_order, c, end, parent_end);
-                let bounds_ok = (now.inst[0] as usize) >= suffix_floor
-                    && (now.inst[1] as usize) <= suffix_frontier
-                    && tail_ok_start.is_none_or(|_| (now.inst[0] as usize) == tail_ok_end)
+                let bounds_ok = (now_inst[0] as usize) >= suffix_floor
+                    && (now_inst[1] as usize) <= suffix_frontier
+                    && tail_ok_start.is_none_or(|_| (now_inst[0] as usize) == tail_ok_end)
                     && !(self.tree.has_above && self.tree.nodes[c].above.is_some())
                     && end > c
                     && end <= n
@@ -363,9 +356,9 @@ impl RuntimeCore {
                         ));
                 if clean {
                     if tail_ok_start.is_none() {
-                        tail_ok_start = Some(now.inst[0] as usize);
+                        tail_ok_start = Some(now_inst[0] as usize);
                     }
-                    tail_ok_end = now.inst[1] as usize;
+                    tail_ok_end = now_inst[1] as usize;
                     tail_has_layers |= child_has_layers;
                 } else {
                     (last_dirty, tail_ok_start, tail_ok_end, tail_has_layers) =
@@ -401,10 +394,10 @@ impl RuntimeCore {
             else {
                 break;
             };
-            if k.recs[d].capture_slot != 0
-                || was_d.capture_slot != 0
-                || (k.recs[d].inst[1] as usize) != suffix_frontier
-                || (was_d.inst[1] as usize) != suffix_frontier
+            if k.recs[d].capture_slot() != 0
+                || was_d.capture_slot() != 0
+                || (k.recs[d].inst_end(&k.rec_extras) as usize) != suffix_frontier
+                || (was_d.inst_end(&k.prev_rec_extras) as usize) != suffix_frontier
                 || (k.shift[d].flags & shift::SELF_LAYER) != 0
                 || (was_d_shift.flags & shift::SELF_LAYER) != 0
                 || !exported_inh_exact_eq(self, d, do_idx)
@@ -434,11 +427,12 @@ impl RuntimeCore {
             return false;
         };
         let now = k.recs[c];
-        if now.capture_slot != 0
-            || was.capture_slot != 0
+        let now_inst = now.inst(&k.rec_extras);
+        if now.capture_slot() != 0
+            || was.capture_slot() != 0
             || (k.shift[c].flags & shift::SELF_LAYER) == 0
             || (was_shift.flags & shift::SELF_LAYER) == 0
-            || now.inst != was.inst
+            || now_inst != was.inst(&k.prev_rec_extras)
             || !exported_inh_exact_eq(self, c, co)
         {
             return false;
@@ -450,9 +444,9 @@ impl RuntimeCore {
         else {
             return false;
         };
-        let now_end = now.inst[1] as usize;
+        let now_end = now_inst[1] as usize;
         let child_limit = now_end.saturating_sub(opened_layers);
-        let mut pos = k.recs[fc].inst[0] as usize;
+        let mut pos = k.recs[fc].inst_start as usize;
         let parent_end = now.end as usize;
         let mut ch = Some(fc);
         let mut steps = 0usize;
@@ -462,15 +456,16 @@ impl RuntimeCore {
             }
             steps += 1;
             let rec = k.recs[u];
+            let rec_inst = rec.inst(&k.rec_extras);
             let u_end = rec.end as usize;
-            if (rec.inst[0] as usize) != pos
+            if (rec_inst[0] as usize) != pos
                 || (self.tree.has_above && self.tree.nodes[u].above.is_some())
                 || k.old[u] == NONE
                 || !self.subtree_is_unshifted_keep_copy(u, k.old[u], child_limit)
             {
                 return false;
             }
-            pos = rec.inst[1] as usize;
+            pos = rec_inst[1] as usize;
             ch = self.next_paint_sibling(tree_order, u, u_end, parent_end);
         }
         if pos != child_limit {
@@ -511,9 +506,10 @@ impl RuntimeCore {
             .filter(|b| b.has_base_stream())
             .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
         let (now, was) = (k.recs[i], k.prev[o]);
-        let (open_start, was_open_start) = (now.inst[0] as usize, was.inst[0] as usize);
-        let (now_end, was_end) = (now.inst[1] as usize, was.inst[1] as usize);
-        let child_inst0 = k.recs[first_child].inst[0] as usize;
+        let (now_inst, was_inst) = (now.inst(&k.rec_extras), was.inst(&k.prev_rec_extras));
+        let (open_start, was_open_start) = (now_inst[0] as usize, was_inst[0] as usize);
+        let (now_end, was_end) = (now_inst[1] as usize, was_inst[1] as usize);
+        let child_inst0 = k.recs[first_child].inst_start as usize;
         if open_start != was_open_start
             || child_inst0 <= open_start
             || child_inst0 > now_end
@@ -531,12 +527,12 @@ impl RuntimeCore {
                 wfc.up != 0
                     && co >= wfc.up as usize
                     && co - wfc.up as usize == o
-                    && wfc.inst[0] as usize == child_inst0
+                    && wfc.inst_start as usize == child_inst0
             })
         } else if !tree_order {
             k.prev
                 .get(o + 1)
-                .is_some_and(|wfc| wfc.up == 1 && wfc.inst[0] as usize == child_inst0)
+                .is_some_and(|wfc| wfc.up == 1 && wfc.inst_start as usize == child_inst0)
         } else {
             false
         };
@@ -613,7 +609,7 @@ impl RuntimeCore {
         };
         #[cfg(not(debug_assertions))]
         let copied_ok = now.kept_copy();
-        if !copied_ok || !now.keep || now.capture_slot != 0 {
+        if !copied_ok || !now.keep() || now.capture_slot() != 0 {
             return false;
         }
 
@@ -622,6 +618,7 @@ impl RuntimeCore {
             return false;
         };
         let now_shift = k.shift[i];
+        let (now_inst, was_inst) = (now.inst(&k.rec_extras), was.inst(&k.prev_rec_extras));
         let (end, was_end) = (now.end as usize, was.end as usize);
         if end <= i
             || end > self.tree.nodes.len()
@@ -630,20 +627,20 @@ impl RuntimeCore {
             || end - i != was_end - o
             || !k.scan_flag(i, SCAN_CLEAN)
             || (k.has_lifted && k.scan_flag(i, SCAN_LIFTED_EXCL))
-            || !was.keep
-            || was.capture_slot != 0
+            || !was.keep()
+            || was.capture_slot() != 0
             || now.id != was.id
             || now.epoch != was.epoch
             || now.own != was.own
             || now.inh != was.inh
-            || now.inst != was.inst
-            || now.inst[1] < now.inst[0]
-            || (now.inst[1] as usize) > max_inst
+            || now_inst != was_inst
+            || now_inst[1] < now_inst[0]
+            || (now_inst[1] as usize) > max_inst
             || (now_shift.flags & shift::HAS_LAYER) != (was_shift.flags & shift::HAS_LAYER)
             || (now_shift.flags & shift::HAS_OUTLINE_GLYPH)
                 != (was_shift.flags & shift::HAS_OUTLINE_GLYPH)
             || now_shift.inh_base != was_shift.inh_base
-            || !f32_slice_bits_eq(&now_shift.origin, &was_shift.origin)
+            || !f32_slice_bits_eq(&k.origin_of(now_shift), &k.prev_origin_of(was_shift))
         {
             return false;
         }

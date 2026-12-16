@@ -70,13 +70,13 @@ use abi::{build_base, build_pipeline};
 
 #[cfg(target_arch = "wasm32")]
 pub struct CheckingState {
-    pub pipeline: wgpu::RenderPipeline,
+    pub pipeline: rune_gpu::RenderPipeline,
     pub answer: super::shader_check::Answer,
     pub device_cache: Option<super::pipelines::cache::WeakCache>,
 }
 
 pub enum CompileState {
-    Working(wgpu::RenderPipeline),
+    Working(rune_gpu::RenderPipeline),
     Broken,
     #[cfg(target_arch = "wasm32")]
     Checking(Box<CheckingState>),
@@ -92,24 +92,24 @@ pub struct CacheEntry {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<CompileState>() <= std::mem::size_of::<wgpu::RenderPipeline>() + 8);
+    assert!(std::mem::size_of::<CompileState>() <= std::mem::size_of::<rune_gpu::RenderPipeline>() + 8);
     assert!(std::mem::size_of::<CacheEntry>() <= 40);
 };
 
 /// Bounded LRU pipeline cache for custom per-element WGSL fragment shaders.
 pub struct Cache {
-    pub format: wgpu::TextureFormat,
-    pub bind_layout: wgpu::BindGroupLayout,
-    pub pipeline_layout: wgpu::PipelineLayout,
-    pub sampler: wgpu::Sampler,
+    pub format: rune_gpu::TextureFormat,
+    pub bind_layout: rune_gpu::BindGroupLayout,
+    pub pipeline_layout: rune_gpu::PipelineLayout,
+    pub sampler: rune_gpu::Sampler,
     pub _empty_texture: std::sync::Arc<rune_staging::OwnedTexture>,
-    pub empty_view: wgpu::TextureView,
+    pub empty_view: rune_gpu::TextureView,
     pub entries: Vec<CacheEntry>,
     pub stamp: u64,
 }
 
 impl Cache {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         hooks::register_element_shader_render();
         let device_cache = super::pipelines::cache::for_device(device);
         let base = device_cache
@@ -159,7 +159,7 @@ impl Cache {
     #[cfg(not(target_arch = "wasm32"))]
     fn compile_sync_and_store(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         spec: &ShaderSpec,
         device_cache: Option<&super::pipelines::cache::DevicePipelineCache>,
         key: super::pipelines::cache::ElementShaderPipelineKey,
@@ -190,7 +190,7 @@ impl Cache {
     #[cfg_attr(all(not(target_arch = "wasm32"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
     pub fn prepare_pipeline_status(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         spec: &ShaderSpec,
         #[cfg(target_arch = "wasm32")] wake: &super::shader_check::WakeSlot,
     ) -> PipelineStatus {
@@ -250,7 +250,7 @@ impl Cache {
     #[cfg_attr(all(not(target_arch = "wasm32"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
     pub fn prepare_pipeline(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         spec: &ShaderSpec,
         #[cfg(target_arch = "wasm32")] wake: &super::shader_check::WakeSlot,
     ) -> Option<u64> {
@@ -271,7 +271,7 @@ impl Cache {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prepare_pipeline_async(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         spec: &ShaderSpec,
         worker: &mut CompileWorker,
         wake: &std::sync::Arc<rune_core::live::Wake>,
@@ -331,7 +331,7 @@ impl Cache {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prepare_pipeline_sync_with_worker(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         spec: &ShaderSpec,
         worker: &mut CompileWorker,
     ) -> PipelineStatus {
@@ -403,7 +403,7 @@ impl Cache {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prewarm_pipeline(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         spec: &ShaderSpec,
         worker: &mut CompileWorker,
         wake: Option<&std::sync::Arc<rune_core::live::Wake>>,
@@ -557,7 +557,7 @@ impl Cache {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn pipeline(&self, hash: u64) -> Option<&wgpu::RenderPipeline> {
+    pub fn pipeline(&self, hash: u64) -> Option<&rune_gpu::RenderPipeline> {
         self.entries.iter().find_map(|e| match &e.state {
             CompileState::Working(p) if e.hash == hash => Some(p),
             _ => None,
@@ -618,9 +618,9 @@ impl super::Renderer {
     /// a low-priority off-thread compile; on `wasm32` this starts browser WebGPU async validation
     /// (waking `uber_check_wake` on settlement) or compiles synchronously on WebGL2. No-op when
     /// already cached, broken, in-flight, or lost.
-    pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &ShaderSpec) {
+    pub fn prewarm_shader(&mut self, device: &rune_gpu::Device, spec: &ShaderSpec) {
         hooks::register_element_shader_render();
-        rune_gpu::register_metal_wgsl_compiler();
+        rune_gpu::register_wgsl_compiler();
         if self.is_element_shader_host_lost() {
             return;
         }
@@ -654,13 +654,13 @@ impl super::Renderer {
     /// Post-first-frame hook called by `warm_effects` (and overlay / web startup prewarming):
     /// dispatches registered custom `ShaderSpec`s once per active `layer_format()`.
     #[inline]
-    pub fn warm_element_shaders(&mut self, device: &wgpu::Device) {
+    pub fn warm_element_shaders(&mut self, device: &rune_gpu::Device) {
         if let Some(h) = hooks::get() {
             (h.warm_element_shaders)(self, device);
         }
     }
 
-    pub(crate) fn warm_element_shaders_impl(&mut self, device: &wgpu::Device) {
+    pub(crate) fn warm_element_shaders_impl(&mut self, device: &rune_gpu::Device) {
         if self.is_element_shader_host_lost() {
             return;
         }
@@ -712,11 +712,11 @@ impl super::Renderer {
 }
 
 pub fn compile_pipeline_checked(
-    device: &wgpu::Device,
-    pipeline_layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    pipeline_layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     spec: &ShaderSpec,
-) -> Result<wgpu::RenderPipeline, String> {
+) -> Result<rune_gpu::RenderPipeline, String> {
     let (pipeline, errors) = rune_gpu::health::with_error_scopes(device, || {
         build_pipeline(device, pipeline_layout, format, spec)
     });
@@ -728,9 +728,9 @@ pub fn compile_pipeline_checked(
 }
 
 fn compile_pipeline_sync(
-    device: &wgpu::Device,
-    pipeline_layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    pipeline_layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     spec: &ShaderSpec,
 ) -> CompileState {
     match compile_pipeline_checked(device, pipeline_layout, format, spec) {
@@ -744,9 +744,9 @@ fn compile_pipeline_sync(
 
 #[cfg(target_arch = "wasm32")]
 fn compile_pipeline_web(
-    device: &wgpu::Device,
-    pipeline_layout: &wgpu::PipelineLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    pipeline_layout: &rune_gpu::PipelineLayout,
+    format: rune_gpu::TextureFormat,
     spec: &ShaderSpec,
     wake: &super::shader_check::WakeSlot,
     device_cache: Option<super::pipelines::cache::WeakCache>,
@@ -768,13 +768,8 @@ fn report_compile_error(why: &str) {
     web_sys::console::error_1(&["rune: ", &msg].concat().into());
     #[cfg(not(target_arch = "wasm32"))]
     eprintln!("rune: {msg}");
-    rune_core::diagnostic::emit(
-        rune_core::diagnostic::DiagnosticSubsystem::Shader,
-        rune_core::diagnostic::DiagnosticSeverity::Error,
-        rune_core::diagnostic::DiagnosticCode::ShaderElementFailed,
-        None,
-        &msg,
-    );
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, emit};
+    emit(DiagnosticSubsystem::Shader, DiagnosticSeverity::Error, DiagnosticCode::ShaderElementFailed, None, &msg);
 }
 
 #[cfg(test)]
@@ -797,11 +792,7 @@ mod diagnostic_tests {
         report_compile_error("invalid wgsl syntax");
 
         let list = rune_core::sync::lock_unpoisoned(&seen);
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Shader);
-        assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
-        assert_eq!(list[0].code(), DiagnosticCode::ShaderElementFailed);
-        assert_eq!(list[0].window(), None);
+        assert_eq!((list.len(), list[0].subsystem(), list[0].severity(), list[0].code(), list[0].window()), (1, DiagnosticSubsystem::Shader, DiagnosticSeverity::Error, DiagnosticCode::ShaderElementFailed, None));
         assert!(list[0].message().contains("invalid wgsl syntax"));
     }
 }

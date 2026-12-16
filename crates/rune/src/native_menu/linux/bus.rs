@@ -2,24 +2,23 @@
 //! objects at `/MenuBar/<window_menu_id>`, tracking `com.canonical.AppMenu.Registrar` ownership,
 //! and registering/unregistering X11 windows with the registrar.
 //!
-//! All D-Bus connection setup, object registration, and teardown run asynchronously on the worker
-//! thread so the UI thread never blocks on session D-Bus I/O. Window state changes (served,
+//! All D-Bus connection setup, object registration, and teardown run on the dedicated synchronous
+//! worker thread so the UI thread never blocks on session D-Bus I/O. Window state changes (served,
 //! registrar ownership, and bus disconnect) update lock-free atomics in [`WindowBusStatus`] and
 //! wake the window via its [`Waker`].
 
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use async_channel::{Receiver, Sender, bounded, unbounded};
-use futures_lite::{FutureExt, StreamExt};
-use rustc_hash::FxHashMap;
-use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{ObjectPath, OwnedValue, Str, Value};
-use zbus::{Connection, Proxy};
+use rune_core::fx::FxHashMap;
+use rune_dbus::{
+    CallContext, Connection, DbusDecode, Decoder, EncodedBody, Interface, MatchRule, MethodError,
+    ObjectPath, PollSource, Signature, SubscriptionId, TryRecv, Value, VarDict, WakeReceiver,
+    WakeSender, Wakeup, dbus_properties, poll_until, wake_channel,
+};
 
 use super::dbusmenu::{
     DbusMenu, DbusMenuValue, PropUpdates, WindowMenuModel, dispatch_event, dispatch_event_group,
@@ -27,34 +26,46 @@ use super::dbusmenu::{
 use super::{
     MAX_SUBMENU_DEPTH, REGISTRAR_BUS_NAME, WindowBusStatus, classify_registrar_owner_change,
 };
-use crate::platform::portal;
 use crate::runtime::Waker;
 
+const DBUSMENU_INTERFACE: &str = "com.canonical.dbusmenu";
+const DBUS_NAME: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const REGISTRAR_PATH: &str = "/com/canonical/AppMenu/Registrar";
 const REGISTRAR_INTERFACE: &str = "com.canonical.AppMenu.Registrar";
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const UNREGISTER_TIMEOUT: Duration = Duration::from_millis(500);
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// One dbusmenu node `(ia{sv}av)`; children are variants holding the same shape.
-type Layout = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+type Layout = (i32, VarDict, Vec<Value>);
 
-fn convert_value(v: DbusMenuValue) -> Option<OwnedValue> {
+fn convert_value(v: DbusMenuValue) -> Value {
     match v {
-        DbusMenuValue::StaticStr(s) => Some(OwnedValue::from(Str::from_static(s))),
-        DbusMenuValue::Str(s) => Some(OwnedValue::from(Str::from(s))),
-        DbusMenuValue::Bool(b) => Some(OwnedValue::from(b)),
-        DbusMenuValue::Int(i) => Some(OwnedValue::from(i)),
-        DbusMenuValue::Shortcut(s) => OwnedValue::try_from(Value::from(s)).ok(),
+        DbusMenuValue::StaticStr(s) => Value::from(s),
+        DbusMenuValue::Str(s) => Value::from(s),
+        DbusMenuValue::Bool(b) => Value::from(b),
+        DbusMenuValue::Int(i) => Value::from(i),
+        DbusMenuValue::Shortcut(s) => Value::Array(
+            Signature::from_static("as"),
+            s.into_iter().map(Value::from).collect(),
+        ),
     }
 }
 
-fn convert_properties(props: Vec<(&'static str, DbusMenuValue)>) -> HashMap<String, OwnedValue> {
+fn convert_properties(props: Vec<(&'static str, DbusMenuValue)>) -> VarDict {
     props
         .into_iter()
-        .filter_map(|(k, v)| Some((k.to_owned(), convert_value(v)?)))
+        .map(|(k, v)| (k.to_owned(), convert_value(v)))
         .collect()
+}
+
+fn layout_to_value((id, props, children): Layout) -> Value {
+    Value::Struct(vec![
+        Value::I32(id),
+        Value::from(props),
+        Value::Array(Signature::from_static("v"), children),
+    ])
 }
 
 fn layout_node(
@@ -70,7 +81,7 @@ fn layout_node(
         let out = menu
             .children_of(id)
             .iter()
-            .filter_map(|&child| {
+            .map(|&child| {
                 let node = layout_node(
                     menu,
                     child,
@@ -79,7 +90,7 @@ fn layout_node(
                     property_names,
                     visited,
                 );
-                OwnedValue::try_from(Value::from(node)).ok()
+                layout_to_value(node)
             })
             .collect();
         visited.remove(&id);
@@ -105,94 +116,116 @@ struct MenuIface {
     model: Arc<Mutex<WindowMenuModel>>,
 }
 
-#[zbus::interface(name = "com.canonical.dbusmenu")]
-impl MenuIface {
-    fn get_layout(
+impl Interface for MenuIface {
+    fn name(&self) -> &'static str {
+        DBUSMENU_INTERFACE
+    }
+
+    dbus_properties!(
+        self,
+        get: {
+            "Version": "u" => Ok::<_, MethodError>(3u32),
+            "TextDirection": "s" => Ok::<_, MethodError>("ltr"),
+            "Status": "s" => Ok::<_, MethodError>("normal"),
+            "IconThemePath": "as" => Ok::<_, MethodError>(Vec::<String>::new()),
+        }
+    );
+
+    fn introspect_methods(&self, out: &mut String) {
+        out.push_str(
+            "    <method name=\"GetLayout\"><arg name=\"parentId\" type=\"i\" direction=\"in\"/><arg name=\"recursionDepth\" type=\"i\" direction=\"in\"/><arg name=\"propertyNames\" type=\"as\" direction=\"in\"/><arg name=\"revision\" type=\"u\" direction=\"out\"/><arg name=\"layout\" type=\"(ia{sv}av)\" direction=\"out\"/></method>\n\
+             \x20   <method name=\"GetGroupProperties\"><arg name=\"ids\" type=\"ai\" direction=\"in\"/><arg name=\"propertyNames\" type=\"as\" direction=\"in\"/><arg name=\"properties\" type=\"a(ia{sv})\" direction=\"out\"/></method>\n\
+             \x20   <method name=\"GetProperty\"><arg name=\"id\" type=\"i\" direction=\"in\"/><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" direction=\"out\"/></method>\n\
+             \x20   <method name=\"Event\"><arg name=\"id\" type=\"i\" direction=\"in\"/><arg name=\"eventId\" type=\"s\" direction=\"in\"/><arg name=\"data\" type=\"v\" direction=\"in\"/><arg name=\"timestamp\" type=\"u\" direction=\"in\"/></method>\n\
+             \x20   <method name=\"EventGroup\"><arg name=\"events\" type=\"a(isvu)\" direction=\"in\"/><arg name=\"idErrors\" type=\"ai\" direction=\"out\"/></method>\n\
+             \x20   <method name=\"AboutToShow\"><arg name=\"id\" type=\"i\" direction=\"in\"/><arg name=\"needUpdate\" type=\"b\" direction=\"out\"/></method>\n\
+             \x20   <method name=\"AboutToShowGroup\"><arg name=\"ids\" type=\"ai\" direction=\"in\"/><arg name=\"updatesNeeded\" type=\"ai\" direction=\"out\"/><arg name=\"idErrors\" type=\"ai\" direction=\"out\"/></method>\n\
+             \x20   <signal name=\"LayoutUpdated\"><arg name=\"revision\" type=\"u\"/><arg name=\"parent\" type=\"i\"/></signal>\n\
+             \x20   <signal name=\"ItemsPropertiesUpdated\"><arg name=\"updatedProps\" type=\"a(ia{sv})\"/><arg name=\"removedProps\" type=\"a(ias)\"/></signal>\n",
+        );
+    }
+
+    fn expected_method_signature(&self, member: &str) -> Option<&'static str> {
+        match member {
+            "GetLayout" => Some("iias"),
+            "GetGroupProperties" => Some("aias"),
+            "GetProperty" => Some("is"),
+            "Event" => Some("isvu"),
+            "EventGroup" => Some("a(isvu)"),
+            "AboutToShow" => Some("i"),
+            "AboutToShowGroup" => Some("ai"),
+            _ => None,
+        }
+    }
+
+    fn call(
         &self,
-        parent_id: i32,
-        recursion_depth: i32,
-        property_names: Vec<String>,
-    ) -> (u32, Layout) {
-        let model = crate::sync::lock_unpoisoned(&self.model);
-        (
-            model.menu().revision(),
-            layout_with_depth(model.menu(), parent_id, recursion_depth, &property_names),
-        )
+        _ctx: &CallContext<'_>,
+        member: &str,
+        args: &mut Decoder<'_>,
+    ) -> Result<EncodedBody, MethodError> {
+        match member {
+            "GetLayout" => {
+                let parent_id = i32::decode(args)?;
+                let recursion_depth = i32::decode(args)?;
+                let property_names = Vec::<String>::decode(args)?;
+                let model = crate::sync::lock_unpoisoned(&self.model);
+                let rev = model.menu().revision();
+                let layout = layout_with_depth(model.menu(), parent_id, recursion_depth, &property_names);
+                Ok(EncodedBody::encode(&(rev, layout))?)
+            }
+            "GetGroupProperties" => {
+                let ids = Vec::<i32>::decode(args)?;
+                let property_names = Vec::<String>::decode(args)?;
+                let model = crate::sync::lock_unpoisoned(&self.model);
+                let menu = model.menu();
+                let ids: Vec<i32> = if ids.is_empty() { menu.ids().collect() } else { ids };
+                let out: Vec<(i32, VarDict)> = ids
+                    .into_iter()
+                    .filter(|&id| menu.contains_id(id))
+                    .map(|id| (id, convert_properties(menu.properties(id, &property_names))))
+                    .collect();
+                Ok(EncodedBody::encode(&(out,))?)
+            }
+            "GetProperty" => {
+                let id = i32::decode(args)?;
+                let name = String::decode(args)?;
+                let model = crate::sync::lock_unpoisoned(&self.model);
+                let filter = [name];
+                let val = convert_properties(model.menu().properties(id, &filter))
+                    .remove(&filter[0])
+                    .ok_or_else(|| MethodError::invalid_args("no such menu property"))?;
+                Ok(EncodedBody::encode(&(val,))?)
+            }
+            "Event" => {
+                let id = i32::decode(args)?;
+                let event_id = String::decode(args)?;
+                let _data = Value::decode(args)?;
+                let _timestamp = u32::decode(args)?;
+                dispatch_event(&self.model, id, &event_id);
+                Ok(EncodedBody::empty())
+            }
+            "EventGroup" => {
+                let events = Vec::<(i32, String, Value, u32)>::decode(args)?;
+                let pairs: Vec<(i32, &str)> =
+                    events.iter().map(|(id, ev, _, _)| (*id, ev.as_str())).collect();
+                let missing = dispatch_event_group(&self.model, &pairs);
+                Ok(EncodedBody::encode(&(missing,))?)
+            }
+            "AboutToShow" => {
+                let id = i32::decode(args)?;
+                let changed = crate::sync::lock_unpoisoned(&self.model).about_to_show(id);
+                Ok(EncodedBody::encode(&(changed,))?)
+            }
+            "AboutToShowGroup" => {
+                let ids = Vec::<i32>::decode(args)?;
+                let (updates, errors) =
+                    crate::sync::lock_unpoisoned(&self.model).about_to_show_group(&ids);
+                Ok(EncodedBody::encode(&(updates, errors))?)
+            }
+            _ => Err(MethodError::unknown_method(member)),
+        }
     }
-
-    fn get_group_properties(
-        &self,
-        ids: Vec<i32>,
-        property_names: Vec<String>,
-    ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
-        let model = crate::sync::lock_unpoisoned(&self.model);
-        let menu = model.menu();
-        let ids: Vec<i32> = if ids.is_empty() { menu.ids().collect() } else { ids };
-        ids.into_iter()
-            .filter(|&id| menu.contains_id(id))
-            .map(|id| (id, convert_properties(menu.properties(id, &property_names))))
-            .collect()
-    }
-
-    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
-        let model = crate::sync::lock_unpoisoned(&self.model);
-        let filter = [name];
-        convert_properties(model.menu().properties(id, &filter))
-            .remove(&filter[0])
-            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("no such menu property".into()))
-    }
-
-    fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
-        dispatch_event(&self.model, id, &event_id);
-    }
-
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
-        let pairs: Vec<(i32, &str)> =
-            events.iter().map(|(id, ev, _, _)| (*id, ev.as_str())).collect();
-        dispatch_event_group(&self.model, &pairs)
-    }
-
-    fn about_to_show(&self, id: i32) -> bool {
-        crate::sync::lock_unpoisoned(&self.model).about_to_show(id)
-    }
-
-    fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
-        crate::sync::lock_unpoisoned(&self.model).about_to_show_group(&ids)
-    }
-
-    #[zbus(property)]
-    fn version(&self) -> u32 {
-        3
-    }
-
-    #[zbus(property)]
-    fn text_direction(&self) -> &str {
-        "ltr"
-    }
-
-    #[zbus(property)]
-    fn status(&self) -> &str {
-        "normal"
-    }
-
-    #[zbus(property)]
-    fn icon_theme_path(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    #[zbus(signal)]
-    async fn layout_updated(
-        emitter: &SignalEmitter<'_>,
-        revision: u32,
-        parent: i32,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn items_properties_updated(
-        emitter: &SignalEmitter<'_>,
-        updated_props: Vec<(i32, HashMap<String, OwnedValue>)>,
-        removed_props: Vec<(i32, Vec<String>)>,
-    ) -> zbus::Result<()>;
 }
 
 enum BusCommand {
@@ -226,13 +259,33 @@ struct RegisteredWindow {
     wake: Waker,
 }
 
+struct CancelSignal {
+    cancelled: AtomicBool,
+    wakeup: Wakeup,
+}
+
+impl CancelSignal {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self { cancelled: AtomicBool::new(false), wakeup: Wakeup::new()? })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.wakeup.wake();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
 struct SharedBus {
     bus_id: u64,
     refs: usize,
     bus_name: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
-    commands: Sender<BusCommand>,
-    cancel: Sender<()>,
+    commands: WakeSender<BusCommand>,
+    cancel: Arc<CancelSignal>,
     done: Option<mpsc::Receiver<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -240,7 +293,7 @@ struct SharedBus {
 struct AcquiredBus {
     bus_id: u64,
     bus_name: Arc<Mutex<Option<String>>>,
-    commands: Sender<BusCommand>,
+    commands: WakeSender<BusCommand>,
 }
 
 static BUS: Mutex<Option<SharedBus>> = Mutex::new(None);
@@ -253,53 +306,50 @@ fn wake_safely(wake: &Waker) {
     }
 }
 
-async fn or_cancel<T>(
-    cancel: &Receiver<()>,
-    limit: Duration,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    async {
-        cancel.recv().await.ok();
-        None
-    }
-    .or(portal::timeout(limit, future))
-    .await
-}
-
-async fn registrar_register_window(
+fn registrar_register_window(
     conn: &Connection,
-    cancel: &Receiver<()>,
+    cancel: &CancelSignal,
     xwindow: u32,
     path: &str,
 ) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let Ok(obj_path) = ObjectPath::try_from(path) else {
         return;
     };
-    let args = (xwindow, obj_path);
-    let call = conn.call_method(
+    conn.call_with_options::<_, ()>(
         Some(REGISTRAR_BUS_NAME),
         REGISTRAR_PATH,
         Some(REGISTRAR_INTERFACE),
         "RegisterWindow",
-        &args,
-    );
-    drop(or_cancel(cancel, RPC_TIMEOUT, call).await);
+        &(xwindow, obj_path),
+        RPC_TIMEOUT,
+        Some(cancel.wakeup.as_fd()),
+        false,
+    )
+    .ok();
 }
 
-async fn registrar_unregister_window(conn: &Connection, cancel: &Receiver<()>, xwindow: u32) {
-    let args = (xwindow,);
-    let call = conn.call_method(
+fn registrar_unregister_window(conn: &Connection, cancel: &CancelSignal, xwindow: u32) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    conn.call_with_options::<_, ()>(
         Some(REGISTRAR_BUS_NAME),
         REGISTRAR_PATH,
         Some(REGISTRAR_INTERFACE),
         "UnregisterWindow",
-        &args,
-    );
-    drop(or_cancel(cancel, UNREGISTER_TIMEOUT, call).await);
+        &(xwindow,),
+        UNREGISTER_TIMEOUT,
+        Some(cancel.wakeup.as_fd()),
+        false,
+    )
+    .ok();
 }
 
-fn fail_pending_registrations(receiver: &Receiver<BusCommand>) {
-    while let Ok(cmd) = receiver.try_recv() {
+fn fail_pending_registrations(receiver: &WakeReceiver<BusCommand>) {
+    while let TryRecv::Item(cmd) = receiver.try_recv() {
         if let BusCommand::Register { status, wake, .. } = cmd {
             status.mark_disconnected();
             wake_safely(&wake);
@@ -307,199 +357,213 @@ fn fail_pending_registrations(receiver: &Receiver<BusCommand>) {
     }
 }
 
+fn setup_bus(cancel: &CancelSignal) -> Option<(Connection, String, SubscriptionId, bool)> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let conn = Connection::session_timeout(RPC_TIMEOUT).ok()?;
+    if cancel.is_cancelled() {
+        conn.close();
+        return None;
+    }
+    let Some(unique_name) = conn.unique_name().map(str::to_owned) else {
+        conn.close();
+        return None;
+    };
+    // Subscribe before querying `NameHasOwner` so a concurrent registrar start or stop cannot slip
+    // between the probe and the signal stream.
+    let rule = MatchRule::signal()
+        .sender(DBUS_NAME)
+        .path(DBUS_PATH)
+        .interface(DBUS_NAME)
+        .member("NameOwnerChanged")
+        .arg(0, REGISTRAR_BUS_NAME);
+    let owners = match conn.subscribe(rule, RPC_TIMEOUT) {
+        Ok(sub) => sub,
+        Err(_) => {
+            conn.close();
+            return None;
+        }
+    };
+    let has_owner = conn
+        .call_with_options::<_, bool>(
+            Some(DBUS_NAME),
+            DBUS_PATH,
+            Some(DBUS_NAME),
+            "NameHasOwner",
+            &(REGISTRAR_BUS_NAME,),
+            RPC_TIMEOUT,
+            Some(cancel.wakeup.as_fd()),
+            false,
+        )
+        .unwrap_or(false);
+    if cancel.is_cancelled() {
+        conn.close();
+        return None;
+    }
+    Some((conn, unique_name, owners, has_owner))
+}
+
+fn handle_command(
+    conn: &Connection,
+    cancel: &CancelSignal,
+    windows: &mut FxHashMap<u64, RegisteredWindow>,
+    registrar_owned: bool,
+    cmd: BusCommand,
+) {
+    match cmd {
+        BusCommand::Register { id, path, model, x11_window_id, status, wake } => {
+            conn.serve_at(path.as_str(), MenuIface { model });
+            status.set_served(true);
+            status.set_registrar_owned(registrar_owned);
+            windows.insert(
+                id,
+                RegisteredWindow { path: path.clone(), x11_window_id, status, wake: wake.clone() },
+            );
+            wake_safely(&wake);
+            if registrar_owned && let Some(xwindow) = x11_window_id {
+                registrar_register_window(conn, cancel, xwindow, &path);
+            }
+        }
+        BusCommand::Unregister { id, path } => {
+            let removed = windows.remove(&id);
+            if let Some(entry) = &removed {
+                entry.status.set_served(false);
+                entry.status.set_registrar_owned(false);
+            }
+            conn.remove_interface(path.as_str(), DBUSMENU_INTERFACE);
+            if registrar_owned && let Some(xwindow) = removed.and_then(|w| w.x11_window_id) {
+                registrar_unregister_window(conn, cancel, xwindow);
+            }
+        }
+        BusCommand::LayoutUpdated { id, revision, parent } => {
+            if let Some(entry) = windows.get(&id) {
+                conn.emit_signal(
+                    None,
+                    entry.path.as_str(),
+                    DBUSMENU_INTERFACE,
+                    "LayoutUpdated",
+                    &(revision, parent),
+                )
+                .ok();
+            }
+        }
+        BusCommand::PropertiesUpdated { id, props } => {
+            if let Some(entry) = windows.get(&id) {
+                let updated_props: Vec<(i32, VarDict)> = props
+                    .updated
+                    .into_iter()
+                    .map(|(item_id, p)| (item_id, convert_properties(p)))
+                    .collect();
+                let removed_props: Vec<(i32, Vec<String>)> = props
+                    .removed
+                    .into_iter()
+                    .map(|(item_id, keys)| {
+                        (item_id, keys.into_iter().map(str::to_owned).collect())
+                    })
+                    .collect();
+                conn.emit_signal(
+                    None,
+                    entry.path.as_str(),
+                    DBUSMENU_INTERFACE,
+                    "ItemsPropertiesUpdated",
+                    &(updated_props, removed_props),
+                )
+                .ok();
+            }
+        }
+    }
+}
+
 fn spawn_worker(
     bus_name: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
-) -> Result<(Sender<BusCommand>, Sender<()>, mpsc::Receiver<()>, JoinHandle<()>), String> {
-    let (commands, receiver) = unbounded::<BusCommand>();
-    let (cancel, cancel_rx) = bounded::<()>(1);
+) -> Result<(WakeSender<BusCommand>, Arc<CancelSignal>, mpsc::Receiver<()>, JoinHandle<()>), String> {
+    let (commands, receiver) = wake_channel::<BusCommand>().map_err(|e| e.to_string())?;
+    let cancel = Arc::new(CancelSignal::new().map_err(|e| e.to_string())?);
+    let worker_cancel = Arc::clone(&cancel);
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
     let worker = std::thread::Builder::new()
         .name("rune-appmenu".into())
         .spawn(move || {
-            async_io::block_on(async move {
-                let setup = async {
-                    let conn = zbus::connection::Builder::session()?.build().await?;
-                    let unique_name = conn
-                        .unique_name()
-                        .ok_or_else(|| {
-                            zbus::Error::Failure("session bus connection has no unique name".into())
-                        })?
-                        .to_string();
-                    let dbus = Proxy::new(
-                        &conn,
-                        "org.freedesktop.DBus",
-                        "/org/freedesktop/DBus",
-                        "org.freedesktop.DBus",
-                    )
-                    .await?;
-                    // Subscribe before querying `NameHasOwner` so a concurrent registrar start or
-                    // stop cannot slip between the probe and the signal stream.
-                    let owners = dbus
-                        .receive_signal_with_args("NameOwnerChanged", &[(0, REGISTRAR_BUS_NAME)])
-                        .await?;
-                    let owner_args = (REGISTRAR_BUS_NAME,);
-                    let has_owner: bool =
-                        dbus.call("NameHasOwner", &owner_args).await.unwrap_or(false);
-                    Ok::<_, zbus::Error>((conn, unique_name, owners, has_owner))
-                };
-                let (conn, mut owners, mut registrar_owned) =
-                    match or_cancel(&cancel_rx, RPC_TIMEOUT, setup).await {
-                        Some(Ok((conn, unique_name, owners, has_owner))) => {
-                            *crate::sync::lock_unpoisoned(&bus_name) = Some(unique_name);
-                            (conn, owners, has_owner)
-                        }
-                        Some(Err(_)) | None => {
-                            exited.store(true, Ordering::Release);
-                            fail_pending_registrations(&receiver);
-                            done_tx.send(()).ok();
-                            return;
-                        }
-                    };
+            let Some((conn, unique_name, owners, mut registrar_owned)) = setup_bus(&worker_cancel)
+            else {
+                exited.store(true, Ordering::Release);
+                fail_pending_registrations(&receiver);
+                done_tx.send(()).ok();
+                return;
+            };
+            *crate::sync::lock_unpoisoned(&bus_name) = Some(unique_name);
 
-                let mut windows: FxHashMap<u64, RegisteredWindow> = FxHashMap::default();
-                enum Wake {
-                    Command(Option<BusCommand>),
-                    Owner(Option<zbus::Message>),
-                    Cancelled,
-                }
+            let mut windows: FxHashMap<u64, RegisteredWindow> = FxHashMap::default();
+            'worker: while !worker_cancel.is_cancelled() {
+                receiver.clear_wakeup();
                 loop {
-                    let next = async { Wake::Command(receiver.recv().await.ok()) }
-                        .or(async { Wake::Owner(owners.next().await) })
-                        .or(async {
-                            cancel_rx.recv().await.ok();
-                            Wake::Cancelled
-                        })
-                        .await;
-                    match next {
-                        Wake::Command(Some(BusCommand::Register {
-                            id,
-                            path,
-                            model,
-                            x11_window_id,
-                            status,
-                            wake,
-                        })) => {
-                            let ok = conn
-                                .object_server()
-                                .at(path.as_str(), MenuIface { model })
-                                .await
-                                .is_ok();
-                            if ok {
-                                status.set_served(true);
-                                status.set_registrar_owned(registrar_owned);
-                                windows.insert(
-                                    id,
-                                    RegisteredWindow {
-                                        path: path.clone(),
-                                        x11_window_id,
-                                        status,
-                                        wake: wake.clone(),
-                                    },
-                                );
-                                wake_safely(&wake);
-                                if registrar_owned && let Some(xwindow) = x11_window_id {
-                                    registrar_register_window(&conn, &cancel_rx, xwindow, &path)
-                                        .await;
+                    match receiver.try_recv() {
+                        TryRecv::Item(cmd) => {
+                            handle_command(&conn, &worker_cancel, &mut windows, registrar_owned, cmd);
+                        }
+                        TryRecv::Empty => break,
+                        TryRecv::Closed => break 'worker,
+                    }
+                }
+
+                let mut did_owner_rpc = false;
+                while let Some(changed) = conn.try_next_signal(owners) {
+                    if let Ok((name, _, new_owner)) =
+                        changed.decode_body::<(String, String, String)>()
+                        && let Some(owned) = classify_registrar_owner_change(&name, &new_owner)
+                    {
+                        let prev = registrar_owned;
+                        registrar_owned = owned;
+                        if owned {
+                            for entry in windows.values() {
+                                if let Some(xwindow) = entry.x11_window_id {
+                                    did_owner_rpc = true;
+                                    registrar_register_window(
+                                        &conn,
+                                        &worker_cancel,
+                                        xwindow,
+                                        &entry.path,
+                                    );
                                 }
-                            } else {
-                                status.mark_disconnected();
-                                wake_safely(&wake);
                             }
                         }
-                        Wake::Command(Some(BusCommand::Unregister { id, path })) => {
-                            let removed = windows.remove(&id);
-                            if let Some(entry) = &removed {
-                                entry.status.set_served(false);
-                                entry.status.set_registrar_owned(false);
-                            }
-                            conn.object_server().remove::<MenuIface, _>(path.as_str()).await.ok();
-                            if registrar_owned
-                                && let Some(xwindow) = removed.and_then(|w| w.x11_window_id)
-                            {
-                                registrar_unregister_window(&conn, &cancel_rx, xwindow).await;
-                            }
-                        }
-                        Wake::Command(Some(BusCommand::LayoutUpdated {
-                            id,
-                            revision,
-                            parent,
-                        })) => {
-                            if let Some(entry) = windows.get(&id)
-                                && let Ok(emitter) = SignalEmitter::new(&conn, entry.path.as_str())
-                            {
-                                MenuIface::layout_updated(&emitter, revision, parent).await.ok();
-                            }
-                        }
-                        Wake::Command(Some(BusCommand::PropertiesUpdated { id, props })) => {
-                            if let Some(entry) = windows.get(&id)
-                                && let Ok(emitter) = SignalEmitter::new(&conn, entry.path.as_str())
-                            {
-                                let updated_props: Vec<(i32, HashMap<String, OwnedValue>)> = props
-                                    .updated
-                                    .into_iter()
-                                    .map(|(item_id, p)| (item_id, convert_properties(p)))
-                                    .collect();
-                                let removed_props: Vec<(i32, Vec<String>)> = props
-                                    .removed
-                                    .into_iter()
-                                    .map(|(item_id, keys)| {
-                                        (item_id, keys.into_iter().map(str::to_owned).collect())
-                                    })
-                                    .collect();
-                                MenuIface::items_properties_updated(
-                                    &emitter,
-                                    updated_props,
-                                    removed_props,
-                                )
-                                .await
-                                .ok();
-                            }
-                        }
-                        Wake::Command(None) | Wake::Owner(None) | Wake::Cancelled => break,
-                        Wake::Owner(Some(changed)) => {
-                            if let Ok((name, _, new_owner)) =
-                                changed.body().deserialize::<(String, String, String)>()
-                                && let Some(owned) =
-                                    classify_registrar_owner_change(&name, &new_owner)
-                            {
-                                let prev = registrar_owned;
-                                registrar_owned = owned;
-                                if owned {
-                                    for entry in windows.values() {
-                                        if let Some(xwindow) = entry.x11_window_id {
-                                            registrar_register_window(
-                                                &conn,
-                                                &cancel_rx,
-                                                xwindow,
-                                                &entry.path,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                }
-                                if prev != owned {
-                                    for entry in windows.values() {
-                                        entry.status.set_registrar_owned(owned);
-                                        wake_safely(&entry.wake);
-                                    }
-                                }
+                        if prev != owned {
+                            for entry in windows.values() {
+                                entry.status.set_registrar_owned(owned);
+                                wake_safely(&entry.wake);
                             }
                         }
                     }
                 }
-
-                // Clear export status and wake every surviving window on disconnect or shutdown
-                // so `Cx::has_native_menubar()` immediately falls back to `false`.
-                exited.store(true, Ordering::Release);
-                for entry in windows.values() {
-                    entry.status.mark_disconnected();
-                    wake_safely(&entry.wake);
+                if did_owner_rpc {
+                    continue;
                 }
-                fail_pending_registrations(&receiver);
-                drop(portal::timeout(CLOSE_TIMEOUT, conn.close()).await);
-                done_tx.send(()).ok();
-            });
+
+                let mut sources = [
+                    PollSource::read(conn.as_fd()),
+                    PollSource::read(receiver.as_fd()),
+                    PollSource::read(worker_cancel.wakeup.as_fd()),
+                ];
+                if poll_until(&mut sources, None).is_err() || worker_cancel.is_cancelled() {
+                    break;
+                }
+                if sources[0].is_readable() && conn.pump_incoming().is_err() {
+                    break;
+                }
+            }
+
+            // Clear export status and wake every surviving window on disconnect or shutdown
+            // so `Cx::has_native_menubar()` immediately falls back to `false`.
+            exited.store(true, Ordering::Release);
+            for entry in windows.values() {
+                entry.status.mark_disconnected();
+                wake_safely(&entry.wake);
+            }
+            fail_pending_registrations(&receiver);
+            conn.close();
+            done_tx.send(()).ok();
         })
         .map_err(|e| e.to_string())?;
 
@@ -519,10 +583,8 @@ fn acquire_bus() -> Result<AcquiredBus, String> {
         });
     }
     // Discard any exited prior worker before spawning a fresh session connection.
-    let stale = slot.take();
-    if let Some(stale) = stale {
-        stale.commands.close();
-        stale.cancel.close();
+    if let Some(stale) = slot.take() {
+        stale.cancel.cancel();
     }
     let bus_name = Arc::new(Mutex::new(None));
     let exited = Arc::new(AtomicBool::new(false));
@@ -553,8 +615,7 @@ fn release_bus(bus_id: u64) {
         }
     };
     if let Some(mut bus) = finished {
-        bus.commands.close();
-        bus.cancel.close();
+        bus.cancel.cancel();
         // Join cleanly when the worker exits promptly; detach if the session bus is wedged so
         // UI teardown never stalls indefinitely.
         let exited_promptly = bus
@@ -572,8 +633,7 @@ fn release_bus(bus_id: u64) {
 pub(super) fn shutdown() {
     let taken = crate::sync::lock_unpoisoned(&BUS).take();
     if let Some(bus) = taken {
-        bus.commands.close();
-        bus.cancel.close();
+        bus.cancel.cancel();
     }
 }
 
@@ -586,7 +646,7 @@ pub(super) struct BusRegistration {
     bus_name: Arc<Mutex<Option<String>>>,
     object_path: String,
     status: Arc<WindowBusStatus>,
-    commands: Sender<BusCommand>,
+    commands: WakeSender<BusCommand>,
 }
 
 impl BusRegistration {

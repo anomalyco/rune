@@ -52,14 +52,15 @@ fn accessors_convert_numbers_and_refuse_other_types() {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn decodes_portal_values_through_read_s_double_wrap() {
-    use zbus::zvariant::Value;
+    use rune_dbus::{Signature, Value};
     let decode = super::dbus::decode;
     assert_eq!(decode(&Value::F64(1.5)), Some(DesktopSetting::Double(1.5)));
     assert_eq!(decode(&Value::I32(400)), Some(DesktopSetting::Int(400)));
     assert_eq!(decode(&Value::U32(1)), Some(DesktopSetting::Uint(1)));
     assert_eq!(decode(&Value::Bool(false)), Some(DesktopSetting::Bool(false)));
     assert_eq!(decode(&Value::from("Cantarell 11")), Some(DesktopSetting::Str("Cantarell 11".into())));
-    let twice = Value::Value(Box::new(Value::Value(Box::new(Value::Bool(true)))));
+    let twice = Value::Variant(Box::new(Value::Variant(Box::new(Value::Bool(true)))));
     assert_eq!(decode(&twice), Some(DesktopSetting::Bool(true)));
-    assert_eq!(decode(&Value::from(vec![1_u32, 2])), None);
+    let arr = Value::Array(Signature::from_static("u"), vec![Value::U32(1), Value::U32(2)]);
+    assert_eq!(decode(&arr), None);
 }

@@ -5,7 +5,6 @@
 //! painter order. Each record composites at its own place inside its rounded rect and clip. The
 //! pyramid covers only the active packed batch, grows to fit, shrinks past 4× area hysteresis,
 //! and releases after idle frames. Built on the first record; frames without one never touch it.
-use bytemuck::{Pod, Zeroable};
 
 use super::*;
 
@@ -81,7 +80,7 @@ pub const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
 pub fn composite_wgsl() -> String { [CLIP_WGSL, "\n", super::uber_wgsl::BACKDROP_COMPOSITE].concat() }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 pub struct Level {
     /// x: share of the coarser level in an up pass.
     pub w: [f32; 4],
@@ -101,6 +100,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Level, map) == 32);
     assert!(std::mem::offset_of!(Level, place) == 48);
 };
+crate::pod::impl_pod_zeroable!(Level { w: [f32; 4], region: [f32; 4], map: [f32; 4], place: [f32; 4] });
 
 static NEXT_PYRAMID_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_PYRAMID_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -175,7 +175,7 @@ pub struct Batch {
 
 pub struct EncodedBatch {
     pub epoch: u64,
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     pub in_layer: bool,
     pub clear_bits: Option<[u64; 4]>,
     pub prefix_sig: Option<BackdropPrefixSig>,
@@ -193,17 +193,17 @@ pub struct Pyramid {
     pub _down_texture: rune_staging::OwnedTexture,
     pub _up_texture: rune_staging::OwnedTexture,
     /// Frozen at build: `MIPS` down views and `(MIPS - 1).max(1)` up views.
-    pub down: Box<[wgpu::TextureView]>,
-    pub up: Box<[wgpu::TextureView]>,
+    pub down: Box<[rune_gpu::TextureView]>,
+    pub up: Box<[rune_gpu::TextureView]>,
     /// The down pass into level m + 1 reads level m.
-    pub down_binds: Box<[wgpu::BindGroup]>,
+    pub down_binds: Box<[rune_gpu::BindGroup]>,
     /// The up pass into level m reads down level m + 1 (where the chain starts) or up level m + 1.
-    pub up_binds: Box<[(wgpu::BindGroup, Option<wgpu::BindGroup>)]>,
+    pub up_binds: Box<[(rune_gpu::BindGroup, Option<rune_gpu::BindGroup>)]>,
     /// Up level 0, what the composite samples.
-    pub result: wgpu::BindGroup,
+    pub result: rune_gpu::BindGroup,
     /// 1x1 opaque white texture bound with `result_layout` so the composite shader emits
     /// `vec4(cov)` when attenuating translucent destinations before adding the blurred sample.
-    pub mask: wgpu::BindGroup,
+    pub mask: rune_gpu::BindGroup,
     /// Lock-free encode/submission synchronization confirming `up[0]` residency on the GPU.
     pub encode_sync: std::sync::Arc<crate::layers::encode::TargetEncodeSync>,
     /// Exact single-batch contents currently resident in `up[0]` (`None` until encoded).
@@ -213,9 +213,9 @@ pub struct Pyramid {
 pub struct BackdropBlur {
     pub warmed: WarmedBackdropBlur,
     pub _dummy_texture: rune_staging::OwnedTexture,
-    pub dummy: wgpu::TextureView,
+    pub dummy: rune_gpu::TextureView,
     pub white: rune_staging::OwnedTexture,
-    pub white_view: wgpu::TextureView,
+    pub white_view: rune_gpu::TextureView,
     pub white_uploaded: bool,
     pub uniforms: rune_staging::OwnedBuffer,
     pub capacity: usize,
@@ -223,7 +223,7 @@ pub struct BackdropBlur {
     /// Releases `pyramid` after `BACKDROP_IDLE_FRAMES` consecutive prepared frames with no blur.
     pub pyramid_retention: pass::BackdropRetention,
     /// The down pass into level 0, reading the pooled backdrop of each format.
-    pub first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
+    pub first: Vec<(rune_gpu::TextureFormat, rune_gpu::BindGroup)>,
     pub records: Vec<Record>,
     pub batches: Vec<Batch>,
     /// Indices into `records`, grouped contiguously by batch in ascending `at` order.
@@ -247,35 +247,35 @@ pub struct BackdropBlur {
 }
 
 impl BackdropBlur {
-    pub fn from_warmed(device: &wgpu::Device, warmed: WarmedBackdropBlur) -> Self {
+    pub fn from_warmed(device: &rune_gpu::Device, warmed: WarmedBackdropBlur) -> Self {
         hooks::register_backdrop_blur();
-        let _dummy_texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+        let _dummy_texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("backdrop blur stand-in"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: warmed.format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }));
         let dummy = _dummy_texture.create_view(&Default::default());
-        let white = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+        let white = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("backdrop blur mask white"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba8Unorm,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         }));
         let white_view = white.create_view(&Default::default());
         let capacity = MAX_BACKDROP_BLURS;
-        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("backdrop blur levels"),
             size: (capacity * SLOTS) as u64 * SLOT,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
         let mut out = BackdropBlur {
@@ -292,27 +292,27 @@ impl BackdropBlur {
         out
     }
 
-    pub fn new(device: &wgpu::Device, uber: &wgpu::BindGroupLayout, uber_key: super::pipelines::cache::UberKey, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, uber: &rune_gpu::BindGroupLayout, uber_key: super::pipelines::cache::UberKey, format: rune_gpu::TextureFormat) -> Self {
         Self::from_warmed(device, WarmedBackdropBlur::new(device, uber, uber_key, format))
     }
 
-    fn levels_binding(&self) -> wgpu::BindingResource<'_> {
-        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+    fn levels_binding(&self) -> rune_gpu::BindingResource<'_> {
+        rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
             buffer: &self.uniforms,
             offset: 0,
-            size: wgpu::BufferSize::new(std::mem::size_of::<Level>() as u64),
+            size: rune_gpu::BufferSize::new(std::mem::size_of::<Level>() as u64),
         })
     }
 
-    fn level_bind(&self, device: &wgpu::Device, src: &wgpu::TextureView, fine: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+    fn level_bind(&self, device: &rune_gpu::Device, src: &rune_gpu::TextureView, fine: &rune_gpu::TextureView) -> rune_gpu::BindGroup {
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("backdrop blur level"),
             layout: &self.warmed.level_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(fine) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.warmed.sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.levels_binding() },
+                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(src) },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::TextureView(fine) },
+                rune_gpu::BindGroupEntry { binding: 2, resource: rune_gpu::BindingResource::Sampler(&self.warmed.sampler) },
+                rune_gpu::BindGroupEntry { binding: 3, resource: self.levels_binding() },
             ],
         })
     }
@@ -338,12 +338,12 @@ impl BackdropBlur {
 
     /// Drops the cached source bind group for `format` when its pooled backdrop texture is freed,
     /// so `wgpu` does not keep the dropped texture alive through `first`.
-    pub fn unbind_backdrop(&mut self, format: wgpu::TextureFormat) {
+    pub fn unbind_backdrop(&mut self, format: rune_gpu::TextureFormat) {
         self.first.retain(|(f, _)| *f != format);
     }
 
     #[inline]
-    pub fn has_backdrop_binding(&self, format: wgpu::TextureFormat) -> bool {
+    pub fn has_backdrop_binding(&self, format: rune_gpu::TextureFormat) -> bool {
         self.first.iter().any(|(f, _)| *f == format)
     }
 
@@ -392,12 +392,12 @@ impl BackdropBlur {
     pub fn cpu_heap_bytes(&self) -> usize {
         let filter_bytes = self.filter.as_ref().map_or(0, |f| {
             f.composites.capacity()
-                * std::mem::size_of::<(wgpu::TextureFormat, filter::FilterPipelines)>()
+                * std::mem::size_of::<(rune_gpu::TextureFormat, filter::FilterPipelines)>()
                 + f.scratch.capacity()
         });
         self.warmed.composites.capacity()
-            * std::mem::size_of::<(wgpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)>()
-            + self.first.capacity() * std::mem::size_of::<(wgpu::TextureFormat, wgpu::BindGroup)>()
+            * std::mem::size_of::<(rune_gpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)>()
+            + self.first.capacity() * std::mem::size_of::<(rune_gpu::TextureFormat, rune_gpu::BindGroup)>()
             + self.records.capacity() * std::mem::size_of::<Record>()
             + self.batches.capacity() * std::mem::size_of::<Batch>()
             + self.batch_members.capacity() * std::mem::size_of::<u32>()
@@ -448,7 +448,7 @@ impl BackdropBlur {
     }
 
     /// Points the first down pass at the pooled backdrop of `format` (new or resized).
-    pub fn bind_backdrop(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, view: &wgpu::TextureView) {
+    pub fn bind_backdrop(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, view: &rune_gpu::TextureView) {
         let bind = self.level_bind(device, view, &self.dummy);
         match self.first.iter_mut().find(|(f, _)| *f == format) {
             Some(slot) => slot.1 = bind,
@@ -456,7 +456,7 @@ impl BackdropBlur {
         }
     }
 
-    pub fn ensure_composite(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_composite(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         let before = self.warmed.composites.capacity() + self.filter.as_ref().map_or(0, |f| f.composites.capacity());
         self.warmed.ensure_composite(device, format);
         if let Some(f) = &mut self.filter { f.ensure_composite(device, format); }
@@ -467,7 +467,7 @@ impl BackdropBlur {
     /// Grows the level uniform buffer when a frame holds more than `self.capacity` blur records,
     /// rebuilding the bind groups that reference it. Returns the usable slot capacity.
     #[inline]
-    fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
+    fn ensure_capacity(&mut self, device: &rune_gpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
         if count <= self.capacity {
             return self.capacity;
         }
@@ -476,16 +476,16 @@ impl BackdropBlur {
 
     #[cold]
     #[inline(never)]
-    fn grow_capacity_cold(&mut self, device: &wgpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
+    fn grow_capacity_cold(&mut self, device: &rune_gpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
         let target = plan::target_capacity(self.capacity, count, device.limits().max_buffer_size);
         if target <= self.capacity {
             return self.capacity;
         }
         let stride = SLOTS as u64 * SLOT;
-        self.uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        self.uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("backdrop blur levels"),
             size: target as u64 * stride,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }).into();
         self.capacity = target;
@@ -502,7 +502,7 @@ impl BackdropBlur {
     /// Makes the pyramid's level 0 fit `need` texels (in `STEP`s), shrinking back to `need` when
     /// `have` exceeds four times `need`'s area (matching `Renderer::backdrop_frame`).
     #[inline]
-    fn ensure_pyramid(&mut self, device: &wgpu::Device, need: [u32; 2], cap: [u32; 2]) {
+    fn ensure_pyramid(&mut self, device: &rune_gpu::Device, need: [u32; 2], cap: [u32; 2]) {
         let have = self.pyramid.as_ref().map(|p| p.size);
         let size = plan::pyramid_target_size(have, need, cap);
         if have == Some(size) {
@@ -513,20 +513,20 @@ impl BackdropBlur {
 
     #[cold]
     #[inline(never)]
-    fn rebuild_pyramid_cold(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+    fn rebuild_pyramid_cold(&mut self, device: &rune_gpu::Device, size: [u32; 2]) {
         let chain = |label, mips: u32| {
-            let t = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+            let t = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
                 mip_level_count: mips,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: self.warmed.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }));
             let views = (0..mips)
-                .map(|m| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
+                .map(|m| t.create_view(&rune_gpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
                 .collect::<Box<[_]>>();
             (t, views)
         };
@@ -539,13 +539,13 @@ impl BackdropBlur {
         let up_binds = (0..m.saturating_sub(1))
             .map(|k| (self.level_bind(device, &down[k + 1], &down[k]), (k + 2 < m).then(|| self.level_bind(device, &up[k + 1], &down[k]))))
             .collect();
-        let result_bind = |label, view| device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let result_bind = |label, view| device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.warmed.result_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.warmed.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: self.levels_binding() },
+                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(view) },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&self.warmed.sampler) },
+                rune_gpu::BindGroupEntry { binding: 2, resource: self.levels_binding() },
             ],
         });
         let result = result_bind("backdrop blur result", &up[0]);
@@ -571,7 +571,7 @@ impl BackdropBlur {
     fn record_matches_pyramid(
         &self,
         record: &Record,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         expected_epoch: u64,
         (lost_gen, error_gen, device_lost): (u64, u64, bool),
     ) -> bool {
@@ -606,9 +606,9 @@ impl BackdropBlur {
     #[allow(clippy::too_many_arguments)]
     fn encode_batch(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         encode_tracker: &crate::layers::encode::EncodeTracker,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         in_layer: bool,
         members: &[u32],
         clear_bits: Option<[u64; 4]>,
@@ -633,15 +633,15 @@ impl BackdropBlur {
             }
             return false;
         };
-        fn open_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        fn open_pass<'e>(encoder: &'e mut rune_gpu::CommandEncoder, dst: &rune_gpu::TextureView) -> rune_gpu::RenderPass<'e> {
+            encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("backdrop blur"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: dst,
                     depth_slice: None,
                     resolve_target: None,
                     // Taps never read past each tile's scissor, so nothing outside needs loading.
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -728,13 +728,13 @@ impl BackdropBlur {
 #[inline(never)]
 fn log_encode_batch_fallback(
     reason: &'static str,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     in_layer: bool,
-    first: &[(wgpu::TextureFormat, wgpu::BindGroup)],
+    first: &[(rune_gpu::TextureFormat, rune_gpu::BindGroup)],
     members: usize,
 ) {
     crate::gpu_log_fallback_once(("backdrop_blur::encode_batch", reason, format, in_layer), || {
-        let bound: Vec<wgpu::TextureFormat> = first.iter().map(|(f, _)| *f).collect();
+        let bound: Vec<rune_gpu::TextureFormat> = first.iter().map(|(f, _)| *f).collect();
         format!(
             "rune: backdrop_blur encode_batch skipped ({reason}: format={format:?}, in_layer={in_layer}, members={members}, bound_formats={bound:?})"
         )

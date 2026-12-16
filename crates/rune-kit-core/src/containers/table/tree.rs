@@ -21,6 +21,8 @@ const CHEVRON_SIZE: f32 = 16.0;
 const CHEVRON_ICON: f32 = 14.0;
 /// Space between the disclosure chevron lane and the tree column's cell content.
 const TREE_GAP: f32 = 4.0;
+/// Fixed horizontal width added to the tree column for the disclosure chevron lane plus gap.
+pub(super) const TREE_CHROME_BASE: f32 = CHEVRON_SIZE + TREE_GAP;
 
 pub(super) type NestingFn<S> = Rc<dyn Fn(&S, usize) -> TableRowNesting>;
 pub(super) type ToggleFn<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
@@ -47,6 +49,16 @@ pub(super) struct RowTreeBind<'a> {
     pub(super) bind_toggle: &'a dyn Fn(El) -> El,
 }
 
+/// Resolves the visible column index that hosts tree indentation and the disclosure chevron.
+pub(super) fn resolve_tree_column_index(
+    cols: &[TableColumn],
+    tree_column: Option<&str>,
+) -> usize {
+    tree_column
+        .and_then(|id| cols.iter().position(|c| c.id == id))
+        .unwrap_or(0)
+}
+
 /// Resolves theme tokens and the visible column index holding the tree disclosure chrome.
 pub(super) fn resolve_tree_visuals(
     k: &Kit,
@@ -54,9 +66,7 @@ pub(super) fn resolve_tree_visuals(
     tree_column: Option<&str>,
     indent: f32,
 ) -> TreeVisuals {
-    let column_index = tree_column
-        .and_then(|id| cols.iter().position(|c| c.id == id))
-        .unwrap_or(0);
+    let column_index = resolve_tree_column_index(cols, tree_column);
     TreeVisuals {
         column_index,
         indent,
@@ -120,12 +130,16 @@ pub(super) fn prepend_tree_chrome(
 pub(super) fn bind_chevron_toggle<S: 'static>(
     chevron: El,
     i: usize,
+    get_mut: Option<GetMutFn<S>>,
     len: LenFn<S>,
     row_id: RowIdFn<S>,
     nesting: NestingFn<S>,
     on_toggle: Option<ToggleFn<S>>,
 ) -> El {
     chevron.on_press(move |s: &mut S, tx: &mut Tx| {
+        if get_mut.as_ref().is_some_and(|gm| gm(s).is_none()) {
+            return;
+        }
         if i >= len(s) {
             tx.live_only();
             return;
@@ -149,6 +163,7 @@ pub(super) struct TreeKeyCtx<S> {
     pub(super) get_mut: GetMutFn<S>,
     pub(super) len: LenFn<S>,
     pub(super) row_id: RowIdFn<S>,
+    pub(super) table_key: String,
     pub(super) nesting: NestingFn<S>,
     pub(super) on_select: Option<RowActFn<S>>,
     pub(super) on_toggle: Option<ToggleFn<S>>,
@@ -162,11 +177,15 @@ pub(super) fn handle_tree_key<S: 'static>(
     h: &TreeKeyCtx<S>,
     tx: &mut Tx,
 ) -> bool {
+    if (h.get_mut)(s).is_none() || (h.get)(s).is_none() {
+        return false;
+    }
     let n = (h.len)(s);
     if n == 0 {
         return false;
     }
-    let Some(cursor) = (h.get)(s).cursor_row(n, &|j| (h.row_id)(s, j)) else {
+    let s_ref: &S = &*s;
+    let Some(cursor) = (h.get)(s_ref).and_then(|st| st.cursor_row(n, &|j| (h.row_id)(s_ref, j))) else {
         return false;
     };
     match decide_treegrid_key(ev, tx.key_direction(), tx.key_repeat(), cursor, n, |j| (h.nesting)(s, j)) {
@@ -176,6 +195,9 @@ pub(super) fn handle_tree_key<S: 'static>(
             true
         }
         TreeGridKeyAction::Toggle { row, open } => {
+            if (h.get_mut)(s).is_none() || (h.get)(s).is_none() {
+                return false;
+            }
             if let Some(f) = &h.on_toggle {
                 let id = (h.row_id)(s, row).into_owned();
                 f(s, &id, open, tx);
@@ -185,8 +207,14 @@ pub(super) fn handle_tree_key<S: 'static>(
             true
         }
         TreeGridKeyAction::Move { target } => {
+            if (h.get_mut)(s).is_none() {
+                return false;
+            }
             let id = (h.row_id)(s, target).into_owned();
-            (h.get_mut)(s).move_cursor_to(target, id.clone(), tx);
+            let Some(st) = (h.get_mut)(s) else {
+                return false;
+            };
+            st.move_cursor_to(target, id.clone(), &h.table_key, tx);
             if let Some(f) = &h.on_select {
                 f(s, &id, tx);
             }

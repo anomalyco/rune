@@ -10,43 +10,45 @@ use super::{
 };
 
 /// Lazily compiled pipelines for batched blur passes and atlas compositing.
+#[derive(Clone)]
 pub struct BlurAtlasPipelines {
-    blur_bind_layout: wgpu::BindGroupLayout,
-    blur_pipeline_layout: wgpu::PipelineLayout,
-    blur_sampler: wgpu::Sampler,
+    blur_bind_layout: rune_gpu::BindGroupLayout,
+    blur_pipeline_layout: rune_gpu::PipelineLayout,
+    blur_sampler: rune_gpu::Sampler,
     blur_shader: Option<crate::dxbc::Shaders>,
-    blur_entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    composite_layout: wgpu::PipelineLayout,
+    blur_entries: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+    composite_layout: rune_gpu::PipelineLayout,
     composite_shader: Option<crate::dxbc::Shaders>,
-    composite_entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    composite_entries: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
 
 impl BlurAtlasPipelines {
-    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
-        let blur_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    pub fn new(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout) -> Self {
+        rune_gpu::register_effects_metallib();
+        let blur_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("blur atlas inputs"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                    visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Texture {
+                        sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: rune_gpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    visibility: rune_gpu::ShaderStages::FRAGMENT,
+                    ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
+                rune_gpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                    visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: rune_gpu::BindingType::Buffer {
+                        ty: rune_gpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: std::num::NonZeroU64::new(size_of::<BlurPassUniform>() as u64),
                     },
@@ -54,18 +56,18 @@ impl BlurAtlasPipelines {
                 },
             ],
         });
-        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let blur_pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("blur atlas"),
             bind_group_layouts: &[Some(&blur_bind_layout)],
             immediate_size: 0,
         });
-        let blur_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let blur_sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("blur atlas linear"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
-        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let composite_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("blur atlas composite"),
             bind_group_layouts: &[Some(bind_layout)],
             immediate_size: 0,
@@ -89,31 +91,31 @@ impl BlurAtlasPipelines {
 
     pub fn bind_blur_input(
         &self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         label: &'static str,
-        view: &wgpu::TextureView,
-        uniform: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        view: &rune_gpu::TextureView,
+        uniform: &rune_gpu::Buffer,
+    ) -> rune_gpu::BindGroup {
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.blur_bind_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.blur_sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(view) },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&self.blur_sampler) },
+                rune_gpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
             ],
         })
     }
 
-    pub fn ensure_blur(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_blur(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.blur_entries.iter().any(|(f, _)| *f == format) {
             return;
         }
         let pipeline_cache = super::super::super::pipelines::cache::borrow_pipeline_cache(device);
         let make = |shaders: &crate::dxbc::Shaders| {
-            let vbuf = wgpu::VertexBufferLayout {
+            let vbuf = rune_gpu::VertexBufferLayout {
                 array_stride: size_of::<BlurAtlasQuad>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
+                step_mode: rune_gpu::VertexStepMode::Instance,
                 attributes: &BLUR_QUAD_ATTRS,
             };
             shaders.create_render_pipeline(
@@ -126,10 +128,10 @@ impl BlurAtlasPipelines {
                     primitive: super::super::super::metallib::uber_primitive(),
                     fragment_entry: Some("fs_blur_atlas"),
                     fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format,
                         blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                     cache: pipeline_cache.as_deref(),
                 },
@@ -139,13 +141,13 @@ impl BlurAtlasPipelines {
             make(s)
         } else {
             #[cfg(target_os = "windows")]
-            let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm {
+            let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm {
                 super::super::super::dxbc::blur_atlas(device, wgsl::BLUR_WGSL, &make)
             } else {
                 None
             };
             #[cfg(not(target_os = "windows"))]
-            let precompiled: Option<(crate::dxbc::Shaders, wgpu::RenderPipeline)> = None;
+            let precompiled: Option<(crate::dxbc::Shaders, rune_gpu::RenderPipeline)> = None;
             if let Some((s, p)) = precompiled {
                 self.blur_shader = Some(s);
                 p
@@ -160,7 +162,7 @@ impl BlurAtlasPipelines {
         self.blur_entries.push((format, pipeline));
     }
 
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.composite_entries.iter().any(|(f, _)| *f == format) {
             return;
         }
@@ -176,10 +178,10 @@ impl BlurAtlasPipelines {
                     primitive: super::super::super::metallib::uber_primitive(),
                     fragment_entry: Some("fs_blur_atlas_composite"),
                     fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format,
                         blend: Some(super::super::super::blend_mode_state(BlendMode::Normal)),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                     cache: pipeline_cache.as_deref(),
                 },
@@ -190,13 +192,13 @@ impl BlurAtlasPipelines {
         } else {
             let src = wgsl::composite_source();
             #[cfg(target_os = "windows")]
-            let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm {
+            let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm {
                 super::super::super::dxbc::blur_atlas_composite(device, src, &make)
             } else {
                 None
             };
             #[cfg(not(target_os = "windows"))]
-            let precompiled: Option<(crate::dxbc::Shaders, wgpu::RenderPipeline)> = None;
+            let precompiled: Option<(crate::dxbc::Shaders, rune_gpu::RenderPipeline)> = None;
             if let Some((s, p)) = precompiled {
                 self.composite_shader = Some(s);
                 p
@@ -212,21 +214,26 @@ impl BlurAtlasPipelines {
     }
 
     #[inline]
-    pub fn get_blur(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+    pub fn get_blur(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::RenderPipeline> {
         self.blur_entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
     }
 
     #[inline]
-    pub fn get_composite(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+    pub fn get_composite(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::RenderPipeline> {
         self.composite_entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
     }
+
+    #[inline]
+    pub(crate) fn pipeline_count(&self) -> usize {
+        self.blur_entries.len() + self.composite_entries.len()
+    }
 }
-pub(super) const BLUR_QUAD_ATTRS: [wgpu::VertexAttribute; 5] = [
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 1 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 2 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 3 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 64, shader_location: 4 },
+pub(super) const BLUR_QUAD_ATTRS: [rune_gpu::VertexAttribute; 5] = [
+    rune_gpu::VertexAttribute { format: rune_gpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 },
+    rune_gpu::VertexAttribute { format: rune_gpu::VertexFormat::Float32x4, offset: 16, shader_location: 1 },
+    rune_gpu::VertexAttribute { format: rune_gpu::VertexFormat::Float32x4, offset: 32, shader_location: 2 },
+    rune_gpu::VertexAttribute { format: rune_gpu::VertexFormat::Float32x4, offset: 48, shader_location: 3 },
+    rune_gpu::VertexAttribute { format: rune_gpu::VertexFormat::Float32x4, offset: 64, shader_location: 4 },
 ];
 
 /// Deterministic ABI hash of `blur_atlas.wgsl`'s bind-group layout and `BlurAtlasQuad` vertex layout

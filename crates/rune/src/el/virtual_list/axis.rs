@@ -65,110 +65,6 @@ pub(crate) fn resolve_horizontal(el: &El, scroll_axes: Option<crate::el::ScrollA
     }
 }
 
-/// The most an element can be wide before layout (mirror of `height_bound`).
-pub(crate) fn width_bound(style: &CompactStyle, avail: f32) -> f32 {
-    let w = style.size().width.into_option().unwrap_or(avail);
-    let w = length_auto(style.max_size().width).map_or(w, |m| w.min(m));
-    length_auto(style.min_size().width).map_or(w, |m| w.max(m))
-}
-
-/// A row flex container's horizontal gap in points; zero for non-row or wrapping containers.
-pub(crate) fn gap_x(style: &CompactStyle) -> f32 {
-    let row = style.display() == Display::Flex
-        && style.flex_wrap() == FlexWrap::NoWrap
-        && matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    if !row {
-        return 0.0;
-    }
-    length_pct(style.gap().width)
-}
-
-/// Column and row gaps in points for a 2D wrapped virtual grid.
-pub(crate) fn grid_gaps(style: &CompactStyle) -> (f32, f32) {
-    let g = style.gap();
-    (length_pct(g.width), length_pct(g.height))
-}
-
-/// The most each child of an element whose width bound is `bound` can be wide.
-pub(crate) fn child_bounds_x(style: &CompactStyle, scrolls_x: bool, bound: f32, children: &[El]) -> ChildBoundsX {
-    if scrolls_x {
-        return ChildBoundsX { outer: f32::INFINITY, inner: f32::INFINITY, fixed: 0.0, row: false };
-    }
-    let pad = style.padding();
-    let inner = bound - length_pct(pad.left) - length_pct(pad.right);
-    let row = style.display() == Display::Flex
-        && style.flex_wrap() == FlexWrap::NoWrap
-        && matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    if !row || children.len() < 2 {
-        return ChildBoundsX { outer: bound, inner, fixed: 0.0, row: false };
-    }
-    let gaps = length_pct(style.gap().width)
-        * children.iter().filter(|c| in_flow(&c.style)).count().saturating_sub(1) as f32;
-    ChildBoundsX {
-        outer: bound,
-        inner: inner - gaps,
-        fixed: children.iter().map(|c| fixed_width(&c.style)).sum(),
-        row,
-    }
-}
-
-pub(crate) struct ChildBoundsX {
-    outer: f32,
-    inner: f32,
-    fixed: f32,
-    row: bool,
-}
-
-/// Style-only sibling of [`child_bounds_x`] for reconstructing pre-layout width bounds along a
-/// committed `Node` spine without `El`s.
-pub(crate) fn child_bounds_x_styles(
-    style: &CompactStyle,
-    scrolls_x: bool,
-    bound: f32,
-    children: &[&CompactStyle],
-) -> ChildBoundsX {
-    if scrolls_x {
-        return ChildBoundsX { outer: f32::INFINITY, inner: f32::INFINITY, fixed: 0.0, row: false };
-    }
-    let pad = style.padding();
-    let inner = bound - length_pct(pad.left) - length_pct(pad.right);
-    let row = style.display() == Display::Flex
-        && style.flex_wrap() == FlexWrap::NoWrap
-        && matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    if !row || children.len() < 2 {
-        return ChildBoundsX { outer: bound, inner, fixed: 0.0, row: false };
-    }
-    let gaps = length_pct(style.gap().width)
-        * children.iter().filter(|c| in_flow(c)).count().saturating_sub(1) as f32;
-    ChildBoundsX {
-        outer: bound,
-        inner: inner - gaps,
-        fixed: children.iter().map(|c| fixed_width(c)).sum(),
-        row,
-    }
-}
-
-impl ChildBoundsX {
-    pub fn of(&self, child: &El) -> f32 {
-        self.of_style(&child.style)
-    }
-
-    pub(crate) fn of_style(&self, style: &CompactStyle) -> f32 {
-        let bound = if style.position() == Position::Absolute {
-            let inset = style.inset();
-            match (length_auto(inset.left), length_auto(inset.right)) {
-                (Some(left), Some(right)) => self.outer - left - right,
-                _ => f32::INFINITY,
-            }
-        } else if self.row && in_flow(style) {
-            self.inner - (self.fixed - fixed_width(style))
-        } else {
-            self.inner
-        };
-        bound.max(0.0)
-    }
-}
-
 #[inline]
 fn length_pct(p: LengthPercentage) -> f32 {
     match p.expand() {
@@ -190,125 +86,276 @@ fn in_flow(style: &CompactStyle) -> bool {
     style.display() != Display::None && style.position() != Position::Absolute
 }
 
-fn fixed_width(style: &CompactStyle) -> f32 {
-    if !in_flow(style) {
-        return 0.0;
+impl VirtualAxis {
+    #[inline]
+    fn is_main_flex(self, style: &CompactStyle) -> bool {
+        style.display() == Display::Flex
+            && style.flex_wrap() == FlexWrap::NoWrap
+            && match self {
+                Self::Horizontal => matches!(
+                    style.flex_direction(),
+                    FlexDirection::Row | FlexDirection::RowReverse
+                ),
+                Self::Vertical => matches!(
+                    style.flex_direction(),
+                    FlexDirection::Column | FlexDirection::ColumnReverse
+                ),
+            }
     }
-    let min = length_auto(style.min_size().width).unwrap_or(0.0);
-    if style.flex_shrink() > 0.0 {
-        return min;
+
+    #[inline]
+    fn size_opt(self, style: &CompactStyle) -> Option<f32> {
+        let s = style.size();
+        match self {
+            Self::Horizontal => s.width.into_option(),
+            Self::Vertical => s.height.into_option(),
+        }
     }
-    let w = style.size().width.into_option().unwrap_or(0.0);
-    length_auto(style.max_size().width).map_or(w, |m| w.min(m)).max(min)
+
+    #[inline]
+    fn min_auto(self, style: &CompactStyle) -> Option<f32> {
+        let s = style.min_size();
+        length_auto(match self {
+            Self::Horizontal => s.width,
+            Self::Vertical => s.height,
+        })
+    }
+
+    #[inline]
+    fn max_auto(self, style: &CompactStyle) -> Option<f32> {
+        let s = style.max_size();
+        length_auto(match self {
+            Self::Horizontal => s.width,
+            Self::Vertical => s.height,
+        })
+    }
+
+    #[inline]
+    fn gap_len(self, style: &CompactStyle) -> f32 {
+        let g = style.gap();
+        length_pct(match self {
+            Self::Horizontal => g.width,
+            Self::Vertical => g.height,
+        })
+    }
+
+    #[inline]
+    fn padding_sum(self, style: &CompactStyle) -> f32 {
+        let pad = style.padding();
+        match self {
+            Self::Horizontal => length_pct(pad.left) + length_pct(pad.right),
+            Self::Vertical => length_pct(pad.top) + length_pct(pad.bottom),
+        }
+    }
+
+    #[inline]
+    fn inset_pair(self, style: &CompactStyle) -> (Option<f32>, Option<f32>) {
+        let inset = style.inset();
+        match self {
+            Self::Horizontal => (length_auto(inset.left), length_auto(inset.right)),
+            Self::Vertical => (length_auto(inset.top), length_auto(inset.bottom)),
+        }
+    }
+
+    #[inline]
+    fn extent_bound(self, style: &CompactStyle, avail: f32) -> f32 {
+        let v = self.size_opt(style).unwrap_or(avail);
+        let v = self.max_auto(style).map_or(v, |m| v.min(m));
+        self.min_auto(style).map_or(v, |m| v.max(m))
+    }
+
+    #[inline]
+    fn flex_gap(self, style: &CompactStyle) -> f32 {
+        if self.is_main_flex(style) {
+            self.gap_len(style)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn fixed_extent(self, style: &CompactStyle) -> f32 {
+        if !in_flow(style) {
+            return 0.0;
+        }
+        let min = self.min_auto(style).unwrap_or(0.0);
+        if style.flex_shrink() > 0.0 {
+            return min;
+        }
+        let v = self.size_opt(style).unwrap_or(0.0);
+        self.max_auto(style).map_or(v, |m| v.min(m)).max(min)
+    }
+
+    fn child_bounds<'a>(
+        self,
+        style: &CompactStyle,
+        scrolls: bool,
+        bound: f32,
+        len: usize,
+        styles: impl Iterator<Item = &'a CompactStyle>,
+    ) -> ChildBounds {
+        if scrolls {
+            return ChildBounds {
+                outer: f32::INFINITY,
+                inner: f32::INFINITY,
+                fixed: 0.0,
+                along: false,
+                axis: self,
+            };
+        }
+        let inner = bound - self.padding_sum(style);
+        let along = self.is_main_flex(style);
+        if !along || len < 2 {
+            return ChildBounds { outer: bound, inner, fixed: 0.0, along: false, axis: self };
+        }
+        let mut in_flow_count = 0usize;
+        let mut fixed = 0.0f32;
+        for s in styles {
+            if in_flow(s) {
+                in_flow_count += 1;
+                fixed += self.fixed_extent(s);
+            }
+        }
+        let gaps = self.gap_len(style) * in_flow_count.saturating_sub(1) as f32;
+        ChildBounds { outer: bound, inner: inner - gaps, fixed, along, axis: self }
+    }
+}
+
+/// The most an element can be wide before layout (mirror of `height_bound`).
+#[inline]
+pub(crate) fn width_bound(style: &CompactStyle, avail: f32) -> f32 {
+    VirtualAxis::Horizontal.extent_bound(style, avail)
 }
 
 /// The most an element can be tall before layout, so a list's first showing, which has no
 /// measured viewport yet, mounts what its viewport can show rather than the window's height.
-/// Its own height in points wins; otherwise `avail`, what its parent leaves it. An estimate
-/// short of the laid-out height only costs a retry pass, which never presents a blank.
+#[inline]
 pub(crate) fn height_bound(style: &CompactStyle, avail: f32) -> f32 {
-    let h = style.size().height.into_option().unwrap_or(avail);
-    let h = length_auto(style.max_size().height).map_or(h, |m| h.min(m));
-    length_auto(style.min_size().height).map_or(h, |m| h.max(m))
+    VirtualAxis::Vertical.extent_bound(style, avail)
+}
+
+/// A row flex container's horizontal gap in points; zero for non-row or wrapping containers.
+#[inline]
+pub(crate) fn gap_x(style: &CompactStyle) -> f32 {
+    VirtualAxis::Horizontal.flex_gap(style)
 }
 
 /// A column flex container's vertical gap in points; zero for non-column containers.
+#[inline]
 pub(crate) fn gap_y(style: &CompactStyle) -> f32 {
-    let column = style.display() == Display::Flex && style.flex_wrap() == FlexWrap::NoWrap
-        && matches!(style.flex_direction(), FlexDirection::Column | FlexDirection::ColumnReverse);
-    if !column { return 0.0; }
-    match style.gap().height.expand() {
-        taffy::style::ExpandedLengthPercentage::Length(x) => x,
-        _ => 0.0,
-    }
+    VirtualAxis::Vertical.flex_gap(style)
 }
 
-/// The most each child of an element whose bound is `bound` can be tall: what padding leaves
-/// and, in a column, what siblings of fixed height and gaps don't take. A scroll viewport's
-/// content is unbounded, as is an out-of-flow child not pinned to both its parent's top and
-/// bottom.
-pub(crate) fn child_bounds(style: &CompactStyle, scrolls: bool, bound: f32, children: &[El]) -> ChildBounds {
-    if scrolls { return ChildBounds { outer: f32::INFINITY, inner: f32::INFINITY, fixed: 0.0, column: false } }
-    let points = |p: LengthPercentage| match p.expand() {
-        taffy::style::ExpandedLengthPercentage::Length(x) => x,
-        _ => 0.0,
-    };
-    let pad = style.padding();
-    let inner = bound - points(pad.top) - points(pad.bottom);
-    let column = style.display() == Display::Flex && style.flex_wrap() == FlexWrap::NoWrap
-        && matches!(style.flex_direction(), FlexDirection::Column | FlexDirection::ColumnReverse);
-    if !column || children.len() < 2 { return ChildBounds { outer: bound, inner, fixed: 0.0, column: false } }
-    let gaps = points(style.gap().height) * children.iter().filter(|c| in_flow(&c.style)).count().saturating_sub(1) as f32;
-    ChildBounds { outer: bound, inner: inner - gaps, fixed: children.iter().map(|c| fixed_height(&c.style)).sum(), column }
+/// Column and row gaps in points for a 2D wrapped virtual grid.
+#[inline]
+pub(crate) fn grid_gaps(style: &CompactStyle) -> (f32, f32) {
+    let g = style.gap();
+    (length_pct(g.width), length_pct(g.height))
 }
 
+/// Pre-layout child extent bounds along a single axis (shared by vertical and horizontal walks).
 pub(crate) struct ChildBounds {
     /// The parent's bound: an absolute child's insets are from its padding box.
     outer: f32,
     inner: f32,
     fixed: f32,
-    column: bool,
+    along: bool,
+    axis: VirtualAxis,
+}
+
+pub(crate) type ChildBoundsX = ChildBounds;
+
+/// The most each child of an element whose width bound is `bound` can be wide.
+#[inline]
+pub(crate) fn child_bounds_x(
+    style: &CompactStyle,
+    scrolls_x: bool,
+    bound: f32,
+    children: &[El],
+) -> ChildBoundsX {
+    VirtualAxis::Horizontal.child_bounds(
+        style,
+        scrolls_x,
+        bound,
+        children.len(),
+        children.iter().map(|c| &c.style),
+    )
+}
+
+/// Style-only sibling of [`child_bounds_x`] for reconstructing pre-layout width bounds along a
+/// committed `Node` spine without `El`s.
+#[inline]
+pub(crate) fn child_bounds_x_styles(
+    style: &CompactStyle,
+    scrolls_x: bool,
+    bound: f32,
+    children: &[&CompactStyle],
+) -> ChildBoundsX {
+    VirtualAxis::Horizontal.child_bounds(
+        style,
+        scrolls_x,
+        bound,
+        children.len(),
+        children.iter().copied(),
+    )
+}
+
+/// The most each child of an element whose bound is `bound` can be tall: what padding leaves
+/// and, in a column, what siblings of fixed height and gaps don't take.
+#[inline]
+pub(crate) fn child_bounds(
+    style: &CompactStyle,
+    scrolls: bool,
+    bound: f32,
+    children: &[El],
+) -> ChildBounds {
+    VirtualAxis::Vertical.child_bounds(
+        style,
+        scrolls,
+        bound,
+        children.len(),
+        children.iter().map(|c| &c.style),
+    )
 }
 
 /// Style-only sibling of [`child_bounds`] for reconstructing pre-layout height bounds along a
 /// committed `Node` spine without `El`s.
+#[inline]
 pub(crate) fn child_bounds_styles(
     style: &CompactStyle,
     scrolls: bool,
     bound: f32,
     children: &[&CompactStyle],
 ) -> ChildBounds {
-    if scrolls {
-        return ChildBounds { outer: f32::INFINITY, inner: f32::INFINITY, fixed: 0.0, column: false };
-    }
-    let pad = style.padding();
-    let inner = bound - length_pct(pad.top) - length_pct(pad.bottom);
-    let column = style.display() == Display::Flex
-        && style.flex_wrap() == FlexWrap::NoWrap
-        && matches!(style.flex_direction(), FlexDirection::Column | FlexDirection::ColumnReverse);
-    if !column || children.len() < 2 {
-        return ChildBounds { outer: bound, inner, fixed: 0.0, column: false };
-    }
-    let gaps = length_pct(style.gap().height)
-        * children.iter().filter(|c| in_flow(c)).count().saturating_sub(1) as f32;
-    ChildBounds {
-        outer: bound,
-        inner: inner - gaps,
-        fixed: children.iter().map(|c| fixed_height(c)).sum(),
-        column,
-    }
+    VirtualAxis::Vertical.child_bounds(
+        style,
+        scrolls,
+        bound,
+        children.len(),
+        children.iter().copied(),
+    )
 }
 
 impl ChildBounds {
+    #[inline]
     pub fn of(&self, child: &El) -> f32 {
         self.of_style(&child.style)
     }
 
+    #[inline]
     pub(crate) fn of_style(&self, style: &CompactStyle) -> f32 {
         let bound = if style.position() == Position::Absolute {
-            let inset = style.inset();
-            match (length_auto(inset.top), length_auto(inset.bottom)) {
-                (Some(top), Some(bottom)) => self.outer - top - bottom,
+            match self.axis.inset_pair(style) {
+                (Some(start), Some(end)) => self.outer - start - end,
                 _ => f32::INFINITY,
             }
-        } else if self.column && in_flow(style) {
-            self.inner - (self.fixed - fixed_height(style))
+        } else if self.along && in_flow(style) {
+            self.inner - (self.fixed - self.axis.fixed_extent(style))
         } else {
             self.inner
         };
         bound.max(0.0)
     }
-}
-
-
-/// The height a column's child takes whatever the others need: its own height when it can't
-/// shrink, and its minimum.
-fn fixed_height(style: &CompactStyle) -> f32 {
-    if !in_flow(style) { return 0.0 }
-    let min = length_auto(style.min_size().height).unwrap_or(0.0);
-    if style.flex_shrink() > 0.0 { return min }
-    let h = style.size().height.into_option().unwrap_or(0.0);
-    length_auto(style.max_size().height).map_or(h, |m| h.min(m)).max(min)
 }
 
 
@@ -463,10 +510,14 @@ impl super::VirtualList {
         if !cols_changed && !full_rows_changed {
             return false;
         }
+        let was_grid = self.grid_cols > 0;
         self.grid_cols = cols;
         self.grid_full_rows = full_rows;
         self.grid_row_map =
             super::GridRowMap::build(self.keys.len(), self.grid_cols, self.grid_full_rows.as_deref());
+        if self.sticky_headers.is_some() && (full_rows_changed || was_grid != (self.grid_cols > 0)) {
+            self.rebuild_sticky_index();
+        }
         let rows = self.row_count();
         self.measured = std::collections::VecDeque::from(vec![super::OptExtent::NONE; rows]);
         self.known.clear();
@@ -503,5 +554,40 @@ impl super::VirtualList {
             self.sync_row_extent(row);
         }
         self.finish_reconcile_if_clean();
+    }
+
+    /// Highest `born` commit among currently mounted items, or `None` when no items are mounted.
+    #[inline]
+    pub(crate) fn max_mounted_born(&self) -> Option<u64> {
+        self.mounted_indices()
+            .filter_map(|i| self.born.get(i).copied())
+            .max()
+    }
+
+    /// Whether every currently mounted item is guaranteed to mount quietly at `commit`
+    /// (born strictly before `commit` and not in a view-replacing filter commit).
+    #[inline]
+    pub(crate) fn has_quiet_mounts_at(&self, commit: u64) -> bool {
+        !self.replaced_view() && self.max_mounted_born().is_none_or(|b| b < commit)
+    }
+
+    /// Updates `self.anchor` to the first anchor-eligible visible row at `offset` using an O(1)
+    /// `RowKey` clone (inline copy or `Rc<str>` bump) with zero heap allocations.
+    pub(crate) fn update_first_visible_anchor(&mut self, offset: f64) {
+        if !self.anchors_at(offset) {
+            self.anchor = None;
+            return;
+        }
+        let pad = self.pad_start_f64();
+        let rows = self.row_count();
+        let first_row = self.extents.first_ending_after_with_pad(pad, offset);
+        for r in first_row..rows {
+            if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i)) {
+                let row_start = pad + self.prefix(r);
+                self.anchor = Some((self.keys[i].clone(), row_start));
+                return;
+            }
+        }
+        self.anchor = None;
     }
 }

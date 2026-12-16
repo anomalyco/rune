@@ -1,24 +1,40 @@
 //! Headless table, grid, and treegrid primitives: sort-direction cycling, row and cell selection
 //! helpers, column resize/reorder math, treegrid horizontal expand/collapse key decoding, and
-//! WAI-ARIA `table` / `grid` / `treegrid` / `row` / `columnheader` / `gridcell` / `cell` wiring.
+//! WAI-ARIA `table` / `grid` / `treegrid` / `row` / `columnheader` / `rowheader` / `gridcell` /
+//! `cell` wiring.
 
 mod builder;
+mod edit;
+mod machine;
 mod state;
 mod treegrid;
+mod tsv;
 
 #[cfg(test)]
 #[path = "table/tests.rs"]
 mod builder_tests;
+#[cfg(test)]
+#[path = "table/edit_tests.rs"]
+mod edit_tests;
+#[cfg(test)]
+#[path = "table/selection_tests.rs"]
+mod selection_tests;
 
 pub use builder::{
     Table, TableCellSelectHandler, TableHeaderRender, TableHeaderRenderState, TableRowIdFn,
     TableRowNestingFn, TableRowRender, TableRowRenderState, TableSortHandler, TableStateRef,
     table_cell_key, table_row_key,
 };
+pub use edit::{GridEditKeyAction, GridEditState, GridEditorKeyOutcome};
+pub use machine::{
+    GridCellEdit, GridCommitKind, GridCommitOutcome, GridEditEffect, GridEditEvent, GridEditPhase,
+    GridMove, step_cell_coord, step_grid_edit,
+};
 pub use state::{TableColumnSpec, TableState};
 pub use treegrid::{
     TableRowNesting, TreeGridKeyAction, decide_treegrid_key, first_child_row, parent_row_of,
 };
+pub use tsv::{format_tsv, format_tsv_range, parse_tsv, plan_tsv_paste, plan_tsv_paste_in_range};
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -467,6 +483,24 @@ pub fn aria_column_header(
         .role("columnheader")
         .label(label)
         .sorted(sort.map(SortDir::is_ascending));
+    if let Some(ci) = col_index {
+        e = e.column_index(ci);
+    }
+    e
+}
+
+/// Decorates `el` as a WAI-ARIA `rowheader` with an optional non-blank accessible `label` (blank
+/// labels are omitted so assistive tech derives the name from descendant text) and optional
+/// 1-based `aria-colindex`.
+pub fn aria_row_header(el: El, label: impl Into<String>, col_index: Option<usize>) -> El {
+    aria_row_header_inner(el, label.into(), col_index)
+}
+
+fn aria_row_header_inner(el: El, label: String, col_index: Option<usize>) -> El {
+    let mut e = el.role("rowheader");
+    if let Some(lbl) = nonblank(label) {
+        e = e.label(lbl);
+    }
     if let Some(ci) = col_index {
         e = e.column_index(ci);
     }

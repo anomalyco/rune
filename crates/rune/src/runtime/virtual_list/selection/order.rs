@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use super::EndRef;
 use crate::el::virtual_list::VirtualList;
-use crate::runtime::RuntimeCore;
+use crate::runtime::{Node, RuntimeCore};
 
 const INLINE_STEPS: usize = 4;
 
@@ -183,8 +183,9 @@ impl RuntimeCore {
         steps
     }
 
-    fn build_tree_order(
+    pub(crate) fn build_tree_order_in(
         &self,
+        nodes: &[Node],
         start_node: usize,
         leaf_a: OrderStep,
         leaf_b: Option<OrderStep>,
@@ -209,11 +210,11 @@ impl RuntimeCore {
             push(b);
         }
         push(leaf_a);
-        if start_node < self.tree.nodes.len() {
+        if start_node < nodes.len() {
             let mut cur = start_node;
-            while let Some(p) = self.tree.nodes[cur].parent() {
-                if let Some(v) = self.commit.virtuals.get(self.tree.nodes[p].path.as_str()) {
-                    let row_index = self.tree.nodes[cur]
+            while let Some(p) = nodes[cur].parent() {
+                if let Some(v) = self.commit.virtuals.get(nodes[p].path.as_str()) {
+                    let row_index = nodes[cur]
                         .key
                         .as_deref()
                         .and_then(|k| v.index_of(k))
@@ -243,14 +244,17 @@ impl RuntimeCore {
     /// selectable text across arbitrarily nested and sibling virtual lists.
     pub(crate) fn tree_order(&self, end: EndRef) -> TreeOrder {
         match end {
-            EndRef::Mounted(i) => self.build_tree_order(i, OrderStep::node(i), None),
+            EndRef::Mounted(i) => {
+                self.build_tree_order_in(&self.tree.nodes, i, OrderStep::node(i), None)
+            }
             EndRef::Offscreen(vi, ti) => {
                 let t = self.offscreen_text(vi, ti);
                 let list_node = self.selection_live(&t.list_path).unwrap_or(0);
                 let row_index = self.commit.virtuals.get(&t.list_path)
                     .and_then(|v| v.index_of(&t.row_key))
                     .unwrap_or(t.row_index);
-                self.build_tree_order(
+                self.build_tree_order_in(
+                    &self.tree.nodes,
                     list_node,
                     OrderStep::virtual_row(list_node, row_index),
                     Some(OrderStep::offscreen_leaf(t.order_in_row)),
@@ -340,7 +344,7 @@ impl RuntimeCore {
     /// Hashes all selectable group content strictly between `h` and `f`, handling mounted siblings
     /// and any number of crossed sibling or nested virtual lists.
     pub(crate) fn between_hash_ends(&self, h: EndRef, f: EndRef) -> u64 {
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = rune_core::fx::FxHasher::default();
         let Some(g_path) = self.end_group_path(h).filter(|_| h != f) else {
             return hasher.finish();
         };

@@ -30,6 +30,7 @@ fn enter_cache(cache: MemoCache) -> Guard {
         [0; 6],
         (200.0, 200.0),
         crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+        false,
         None,
         LayoutRects::default(),
     )
@@ -46,7 +47,7 @@ fn commit_at(cache: MemoCache, now_s: f64, view: impl FnOnce()) -> MemoCache {
 }
 
 fn stamp(cache: &MemoCache, id: &str) -> f64 {
-    cache.entries[id].cold_at_s
+    cache.entries[id].cold.cold_at_s
 }
 
 /// Gauge leases match a full recount when gauges are on, and stay zero when they're off.
@@ -187,7 +188,7 @@ fn multi_level_revival_clears_stamps_and_restamps_on_the_next_transition() {
     );
     for id in ids {
         assert!(stamp(&cache, id).is_nan(), "{id} stamp cleared on revival");
-        assert_eq!(cache.entries[id].cold_since, 0);
+        assert_eq!(cache.entries[id].cold.cold_since, 0);
     }
 
     // Going cold again restamps from the new transition, not the old one.
@@ -231,13 +232,13 @@ fn aged_child_cascades_through_younger_cold_parents_but_never_a_live_root() {
     let child_weak = std::rc::Rc::downgrade(&cache.entries["g/p/c"].built.0);
 
     // A rebuilt cold parent can be younger than its dependency: only the child is aged.
-    cache.entries.get_mut("g").unwrap().cold_at_s = 12.0;
-    cache.entries.get_mut("g/p").unwrap().cold_at_s = 10.0;
+    cache.entries.get_mut("g").unwrap().cold.cold_at_s = 12.0;
+    cache.entries.get_mut("g/p").unwrap().cold.cold_at_s = 10.0;
     // Defensive: a live root's nested memo that somehow reads as cold and aged stays.
     let kid = cache.entries.get_mut("live/kid").unwrap();
-    kid.cold_since = 1;
+    kid.cold.cold_since = 1;
     kid.pass = 0;
-    kid.cold_at_s = 0.0;
+    kid.cold.cold_at_s = 0.0;
 
     let live_before = cache.gauges.live_bytes();
     let dropped = cache.expire_aged_cold(COLD_MAX_AGE_SECS + 1.0, COLD_MAX_AGE_SECS);
@@ -263,11 +264,13 @@ fn aged_child_cascades_through_younger_cold_parents_but_never_a_live_root() {
         "no orphaned flattened span"
     );
     if procwatch::gauges_enabled() {
-        // The recount moves the forced `live/kid` from live to cold; nothing else survives cold.
+        // The recount moves the forced `live/kid` (which allocated EntryCold when forced cold)
+        // from live to cold; nothing else survives cold.
+        let entry_cold_alloc = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<EntryCold>();
         assert_eq!(cache.gauges.cold_bytes(), cache.cold_bytes() as usize);
         assert_eq!(
             cache.gauges.live_bytes() + cache.gauges.cold_bytes(),
-            live_before
+            live_before + entry_cold_alloc
         );
     } else {
         assert_eq!(cache.gauges.live_bytes(), 0);

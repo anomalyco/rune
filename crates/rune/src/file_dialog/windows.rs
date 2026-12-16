@@ -9,39 +9,51 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::ffi::{OsString, c_void};
+#[cfg(feature = "native-file-dialog")]
+use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoTaskMemFree, CoUninitialize,
-};
-use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{
+use std::ptr;
+
+use rune_core::com::{ComPtr, HResult, co_create};
+use rune_core::text::encode_wide_nul;
+use windows_sys::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM};
+use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use windows_sys::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows_sys::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM,
-    FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog,
-    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
-use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
+use windows_sys::core::BOOL;
+
+use crate::platform::win32::win_com::shell::{
+    CLSID_FILE_OPEN_DIALOG, CLSID_FILE_SAVE_DIALOG, IFileDialog, IFileDialogCustomize,
+    IFileOpenDialog, IFileSaveDialog, IShellItem, IShellItemArray, create_shell_item_from_path,
+};
+use crate::platform::win32::win_com::{CoTaskMemWide, ComGuard, take_out_ptr};
 
 use super::filter::{FilterPattern, parse_filter_pattern};
+use super::choice::usable_checkboxes;
 use super::{
-    DialogAnswer, DialogOutcome, FileDialogError, FileDialogKind, FileDialogOptions,
-    SaveFileChoice,
+    DialogAnswer, DialogOutcome, FileDialogChoice, FileDialogError, FileDialogKind,
+    FileDialogOptions,
 };
 #[cfg(feature = "native-file-dialog")]
-use super::{FileDialogFilesResult, FileDialogResult, SaveFileDialogResult};
+use super::{
+    FileDialogChoiceResult, FileDialogFilesResult, FileDialogResult, SaveFileDialogResult,
+    default_checked_ids,
+};
+#[cfg(test)]
+use super::SaveFileChoice;
 
 #[cfg(test)]
 #[path = "windows_tests.rs"]
@@ -163,9 +175,26 @@ pub(super) fn format_directory(path: &Path) -> Option<String> {
 /// default label.
 pub(super) fn encode_wide_label(label: Option<&str>) -> Option<Vec<u16>> {
     let text = label.filter(|s| !s.trim().is_empty() && !s.contains('\0'))?;
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    wide.push(0);
-    Some(wide)
+    Some(rune_core::text::encode_wide_nul(text))
+}
+
+/// First Win32 `IFileDialogCustomize` control ID allocated for [`FileDialogOptions::checkboxes`].
+const CHECKBOX_CONTROL_BASE: u32 = 1000;
+
+/// Formats usable [`FileDialogOptions::checkboxes`] into `(control_id, id, wide_label, checked)`
+/// tuples for `IFileDialogCustomize::AddCheckButton`.
+pub(super) fn format_checkboxes(
+    options: &FileDialogOptions,
+) -> Vec<(u32, String, Vec<u16>, bool)> {
+    usable_checkboxes(&options.checkboxes)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, cb)| {
+            let control_id = CHECKBOX_CONTROL_BASE.checked_add(u32::try_from(idx).ok()?)?;
+            let wide_label = encode_wide_label(Some(cb.label.as_str()))?;
+            Some((control_id, cb.id.clone(), wide_label, cb.checked))
+        })
+        .collect()
 }
 
 struct Slot {
@@ -199,11 +228,12 @@ unsafe extern "system" fn close_thread_window_proc(hwnd: HWND, _lparam: LPARAM) 
     // SAFETY: `hwnd` is a top-level window enumerated on the dedicated STA dialog worker thread.
     // Filtering with `IsWindowVisible` skips COM's hidden `OleMainThreadWndClass` message window
     // and targets only the visible `IFileDialog` window(s).
-    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    if unsafe { IsWindowVisible(hwnd) } != 0 {
+        // SAFETY: `hwnd` is a live visible dialog window owned by this worker thread.
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         POSTED_CLOSE.with(|posted| posted.set(true));
     }
-    BOOL(1)
+    1
 }
 
 /// Posts `WM_CLOSE` to every visible top-level window on Win32 thread `tid`. Returns `true` when
@@ -213,9 +243,9 @@ fn close_visible_thread_dialogs(tid: u32) -> bool {
         return false;
     }
     POSTED_CLOSE.with(|posted| posted.set(false));
-    // SAFETY: `close_thread_window_proc` does not dereference `lparam` and returns `BOOL(1)` to
+    // SAFETY: `close_thread_window_proc` does not dereference `lparam` and returns `1` to
     // visit all top-level windows on thread `tid`.
-    let _ = unsafe { EnumThreadWindows(tid, Some(close_thread_window_proc), LPARAM(0)) };
+    let _ = unsafe { EnumThreadWindows(tid, Some(close_thread_window_proc), 0) };
     POSTED_CLOSE.with(Cell::get)
 }
 
@@ -240,23 +270,25 @@ fn cancel_dialog_slot(slot: &Arc<Mutex<Slot>>) {
     // Worker is either still starting up or creating the COM dialog window; retry off the UI
     // thread without blocking the event loop.
     let slot = Arc::clone(slot);
-    let _ = std::thread::Builder::new()
-        .name("rune-file-dialog-cancel".into())
-        .spawn(move || {
-            for _ in 0..200 {
-                let (pending, alive, tid) = {
-                    let guard = crate::sync::lock_unpoisoned(&slot);
-                    (guard.result.is_none(), guard.worker_alive, guard.thread_id)
-                };
-                if !pending || !alive {
-                    return;
+    drop(
+        std::thread::Builder::new()
+            .name("rune-file-dialog-cancel".into())
+            .spawn(move || {
+                for _ in 0..200 {
+                    let (pending, alive, tid) = {
+                        let guard = crate::sync::lock_unpoisoned(&slot);
+                        (guard.result.is_none(), guard.worker_alive, guard.thread_id)
+                    };
+                    if !pending || !alive {
+                        return;
+                    }
+                    if tid != 0 && close_visible_thread_dialogs(tid) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                if tid != 0 && close_visible_thread_dialogs(tid) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
+            }),
+    );
 }
 
 /// Future resolved when the background STA dialog thread completes. Dropping the future while
@@ -348,6 +380,19 @@ pub(super) async fn show_save(options: FileDialogOptions) -> SaveFileDialogResul
 }
 
 #[cfg(feature = "native-file-dialog")]
+pub(super) async fn show_choice(
+    kind: FileDialogKind,
+    multiple: bool,
+    options: FileDialogOptions,
+) -> FileDialogChoiceResult {
+    let defaults = default_checked_ids(&options.checkboxes);
+    let multiple = multiple && kind != FileDialogKind::Save;
+    show_outcome(kind, multiple, options, None)
+        .await
+        .map(|ans| ans.into_choice(multiple, &defaults))
+}
+
+#[cfg(feature = "native-file-dialog")]
 pub(super) fn show_outcome(
     kind: FileDialogKind,
     multiple: bool,
@@ -375,34 +420,22 @@ pub(super) fn show_outcome(
 
 /// Balances `CoInitializeEx` on the dialog's STA thread after all COM objects drop.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
-struct ComApartment(bool);
+struct ComApartment {
+    _guard: ComGuard,
+}
 
 impl ComApartment {
     fn init() -> Result<Self, FileDialogError> {
-        // SAFETY: initializes COM on this dedicated dialog worker thread.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        if hr.is_ok() {
-            Ok(Self(true))
-        } else {
-            Err(FileDialogError(format!("COM initialization failed: {}", windows::core::Error::from(hr))))
-        }
-    }
-}
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: balances the matching successful `CoInitializeEx` on this thread after all
-            // COM interface pointers created inside `run_dialog` have been dropped.
-            unsafe { CoUninitialize() };
-        }
+        ComGuard::enter_sta_no_dde()
+            .map(|_guard| Self { _guard })
+            .map_err(|hr| FileDialogError(format!("COM initialization failed: {hr}")))
     }
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 #[cold]
 #[inline(never)]
-fn com_error(err: windows::core::Error) -> FileDialogError {
+fn com_error(err: HResult) -> FileDialogError {
     FileDialogError(err.to_string())
 }
 
@@ -442,112 +475,167 @@ fn run_dialog(
     }
     // Declare apartment guard first so it drops last (after all COM objects).
     let _com = ComApartment::init()?;
-    let owner = HWND(owner_addr as *mut c_void);
+    let owner = owner_addr as HWND;
+    let cancelled_hr = HResult::from_win32(ERROR_CANCELLED);
 
     match kind {
         FileDialogKind::Open | FileDialogKind::Folder => {
             // SAFETY: STA COM is initialized on this thread.
-            let open_dialog: IFileOpenDialog = unsafe {
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(com_error)?
+            let open_dialog: ComPtr<IFileOpenDialog> = unsafe {
+                co_create(&CLSID_FILE_OPEN_DIALOG, CLSCTX_INPROC_SERVER).map_err(com_error)?
             };
-            let dialog: IFileDialog = open_dialog.cast().map_err(com_error)?;
+            let dialog: ComPtr<IFileDialog> = open_dialog.cast().map_err(com_error)?;
             // SAFETY: `dialog` is a live COM object created on this STA thread.
-            let _indices = unsafe { configure_dialog(&dialog, kind, multiple, options)? };
+            let (_, checkboxes) = unsafe { configure_dialog(&dialog, kind, multiple, options)? };
             let Some(_tid_guard) = register_dialog_thread(slot) else {
                 return Ok(cancelled_answer(kind, multiple));
             };
             // SAFETY: `owner` is either null or the parent window's HWND.
-            match unsafe { dialog.Show(Some(owner)) } {
-                Ok(()) => {}
-                Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => {
-                    return Ok(cancelled_answer(kind, multiple));
-                }
-                Err(err) => return Err(com_error(err)),
+            let show_hr = unsafe { (dialog.vtbl().base.Show)(dialog.as_raw(), owner) };
+            if show_hr == cancelled_hr {
+                return Ok(cancelled_answer(kind, multiple));
             }
-            if multiple {
+            show_hr.ok().map_err(com_error)?;
+            // SAFETY: `dialog` completed with `S_OK` on this STA thread.
+            let checked = unsafe { read_checkbox_states(&dialog, &checkboxes) };
+            let paths = if multiple {
+                let mut items_raw = ptr::null_mut();
                 // SAFETY: `open_dialog` completed with `S_OK`.
-                let items = unsafe { open_dialog.GetResults().map_err(com_error)? };
+                let items: ComPtr<IShellItemArray> = unsafe {
+                    take_out_ptr((open_dialog.vtbl().GetResults)(open_dialog.as_raw(), &mut items_raw), items_raw)
+                        .map_err(com_error)?
+                };
+                let mut count = 0u32;
                 // SAFETY: `items` is a live `IShellItemArray` on this STA thread.
-                let count = unsafe { items.GetCount().map_err(com_error)? };
+                unsafe { (items.vtbl().GetCount)(items.as_raw(), &mut count) }.ok().map_err(com_error)?;
                 let mut paths = Vec::with_capacity(count as usize);
                 for index in 0..count {
+                    let mut item_raw = ptr::null_mut();
                     // SAFETY: `index < count` on the live `IShellItemArray`.
-                    let item = unsafe { items.GetItemAt(index).map_err(com_error)? };
+                    let item: ComPtr<IShellItem> = unsafe {
+                        take_out_ptr((items.vtbl().GetItemAt)(items.as_raw(), index, &mut item_raw), item_raw)
+                            .map_err(com_error)?
+                    };
                     // SAFETY: `item` is a live `IShellItem` on this STA thread.
                     paths.push(unsafe { shell_item_path(&item)? });
                 }
-                Ok(DialogAnswer::Many(Some(paths)))
+                paths
             } else {
+                let mut item_raw = ptr::null_mut();
                 // SAFETY: `dialog` completed with `S_OK`.
-                let item = unsafe { dialog.GetResult().map_err(com_error)? };
+                let item: ComPtr<IShellItem> = unsafe {
+                    take_out_ptr((dialog.vtbl().GetResult)(dialog.as_raw(), &mut item_raw), item_raw)
+                        .map_err(com_error)?
+                };
                 // SAFETY: `item` is a live `IShellItem` on this STA thread.
-                let path = unsafe { shell_item_path(&item)? };
-                Ok(DialogAnswer::Single(Some(path)))
-            }
+                vec![unsafe { shell_item_path(&item)? }]
+            };
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice { paths, filter_index: None, checked })))
         }
         FileDialogKind::Save => {
             // SAFETY: STA COM is initialized on this thread.
-            let save_dialog: IFileSaveDialog = unsafe {
-                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(com_error)?
+            let save_dialog: ComPtr<IFileSaveDialog> = unsafe {
+                co_create(&CLSID_FILE_SAVE_DIALOG, CLSCTX_INPROC_SERVER).map_err(com_error)?
             };
-            let dialog: IFileDialog = save_dialog.cast().map_err(com_error)?;
+            let dialog: ComPtr<IFileDialog> = save_dialog.cast().map_err(com_error)?;
             // SAFETY: `dialog` is a live COM object created on this STA thread.
-            let original_indices = unsafe { configure_dialog(&dialog, kind, false, options)? };
+            let (original_indices, checkboxes) =
+                unsafe { configure_dialog(&dialog, kind, false, options)? };
             let Some(_tid_guard) = register_dialog_thread(slot) else {
                 return Ok(cancelled_answer(kind, false));
             };
             // SAFETY: `owner` is either null or the parent window's HWND.
-            match unsafe { dialog.Show(Some(owner)) } {
-                Ok(()) => {}
-                Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => {
-                    return Ok(DialogAnswer::Saved(None));
-                }
-                Err(err) => return Err(com_error(err)),
+            let show_hr = unsafe { (dialog.vtbl().base.Show)(dialog.as_raw(), owner) };
+            if show_hr == cancelled_hr {
+                return Ok(DialogAnswer::Saved(None));
             }
+            show_hr.ok().map_err(com_error)?;
+            let mut item_raw = ptr::null_mut();
             // SAFETY: `dialog` completed with `S_OK`.
-            let item = unsafe { dialog.GetResult().map_err(com_error)? };
+            let item: ComPtr<IShellItem> = unsafe {
+                take_out_ptr((dialog.vtbl().GetResult)(dialog.as_raw(), &mut item_raw), item_raw)
+                    .map_err(com_error)?
+            };
             // SAFETY: `item` is a live `IShellItem` on this STA thread.
             let path = unsafe { shell_item_path(&item)? };
             let filter_index = if original_indices.is_empty() {
                 None
             } else {
+                let mut idx = 0u32;
                 // SAFETY: `dialog` completed with `S_OK` after `SetFileTypes` succeeded.
-                unsafe { dialog.GetFileTypeIndex().ok() }
-                    .and_then(|idx| resolve_filter_index(idx, &original_indices))
+                unsafe { (dialog.vtbl().GetFileTypeIndex)(dialog.as_raw(), &mut idx) }
+                    .ok()
+                    .ok()
+                    .and_then(|()| resolve_filter_index(idx, &original_indices))
             };
-            Ok(DialogAnswer::Saved(Some(SaveFileChoice { path, filter_index })))
+            // SAFETY: `dialog` completed with `S_OK` on this STA thread.
+            let checked = unsafe { read_checkbox_states(&dialog, &checkboxes) };
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice { paths: vec![path], filter_index, checked })))
         }
     }
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
+unsafe fn read_checkbox_states(
+    dialog: &ComPtr<IFileDialog>,
+    checkboxes: &[(u32, String, bool)],
+) -> Vec<String> {
+    if checkboxes.is_empty() {
+        return Vec::new();
+    }
+    let customize = dialog.cast::<IFileDialogCustomize>().ok();
+    let mut checked = Vec::new();
+    for (control_id, id, default_checked) in checkboxes {
+        let is_on = customize
+            .as_ref()
+            .and_then(|c| {
+                let mut state: BOOL = 0;
+                // SAFETY: `c` is a live STA `IFileDialogCustomize` on which `control_id` was added.
+                unsafe { (c.vtbl().GetCheckButtonState)(c.as_raw(), *control_id, &mut state) }
+                    .ok()
+                    .ok()
+                    .map(|()| state != 0)
+            })
+            .unwrap_or(*default_checked);
+        if is_on {
+            checked.push(id.clone());
+        }
+    }
+    checked
+}
+
+#[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 unsafe fn configure_dialog(
-    dialog: &IFileDialog,
+    dialog: &ComPtr<IFileDialog>,
     kind: FileDialogKind,
     multiple: bool,
     options: &FileDialogOptions,
-) -> Result<Vec<usize>, FileDialogError> {
+) -> Result<(Vec<usize>, Vec<(u32, String, bool)>), FileDialogError> {
     let mut original_indices = Vec::new();
+    let formatted_checkboxes = format_checkboxes(options);
+    let mut configured_checkboxes = Vec::with_capacity(formatted_checkboxes.len());
     // SAFETY: caller guarantees STA COM and a live `IFileDialog`.
     unsafe {
-        let base = dialog.GetOptions().map_err(com_error)?;
+        let mut base: FILEOPENDIALOGOPTIONS = 0;
+        (dialog.vtbl().GetOptions)(dialog.as_raw(), &mut base).ok().map_err(com_error)?;
         let flags = dialog_options(base, kind, multiple, options);
-        dialog.SetOptions(flags).map_err(com_error)?;
+        (dialog.vtbl().SetOptions)(dialog.as_raw(), flags).ok().map_err(com_error)?;
 
         if !options.title.is_empty() && !options.title.contains('\0') {
-            dialog.SetTitle(&HSTRING::from(&options.title)).map_err(com_error)?;
+            let w = encode_wide_nul(&options.title);
+            (dialog.vtbl().SetTitle)(dialog.as_raw(), w.as_ptr()).ok().map_err(com_error)?;
         }
         if let Some(ok_label) = encode_wide_label(options.confirm_label.as_deref()) {
-            dialog.SetOkButtonLabel(PCWSTR(ok_label.as_ptr())).map_err(com_error)?;
+            (dialog.vtbl().SetOkButtonLabel)(dialog.as_raw(), ok_label.as_ptr()).ok().map_err(com_error)?;
         }
         if let Some(name_label) = encode_wide_label(options.name_field_label.as_deref()) {
-            dialog.SetFileNameLabel(PCWSTR(name_label.as_ptr())).map_err(com_error)?;
+            (dialog.vtbl().SetFileNameLabel)(dialog.as_raw(), name_label.as_ptr()).ok().map_err(com_error)?;
         }
 
         if let Some(dir) = options.directory.as_deref().and_then(format_directory)
-            && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&dir), None)
+            && let Ok(folder) = create_shell_item_from_path(&encode_wide_nul(&dir))
         {
-            dialog.SetFolder(&folder).map_err(com_error)?;
+            (dialog.vtbl().SetFolder)(dialog.as_raw(), folder.as_raw()).ok().map_err(com_error)?;
         }
 
         if kind != FileDialogKind::Folder {
@@ -556,53 +644,74 @@ unsafe fn configure_dialog(
                 .as_deref()
                 .filter(|s| !s.is_empty() && !s.contains('\0'))
             {
-                dialog.SetFileName(&HSTRING::from(name)).map_err(com_error)?;
+                let w = encode_wide_nul(name);
+                (dialog.vtbl().SetFileName)(dialog.as_raw(), w.as_ptr()).ok().map_err(com_error)?;
             }
 
             let formatted = format_filters_indexed(options);
             if !formatted.is_empty() {
                 original_indices.reserve(formatted.len());
-                let wide: Vec<(HSTRING, HSTRING)> = formatted
+                let wide: Vec<(Vec<u16>, Vec<u16>)> = formatted
                     .iter()
                     .map(|(idx, label, spec)| {
                         original_indices.push(*idx);
-                        (HSTRING::from(label), HSTRING::from(spec))
+                        (encode_wide_nul(label), encode_wide_nul(spec))
                     })
                     .collect();
                 let specs: Vec<COMDLG_FILTERSPEC> = wide
                     .iter()
                     .map(|(label, spec)| COMDLG_FILTERSPEC {
-                        pszName: PCWSTR(label.as_ptr()),
-                        pszSpec: PCWSTR(spec.as_ptr()),
+                        pszName: label.as_ptr(),
+                        pszSpec: spec.as_ptr(),
                     })
                     .collect();
-                dialog.SetFileTypes(&specs).map_err(com_error)?;
-                dialog.SetFileTypeIndex(1).map_err(com_error)?;
+                (dialog.vtbl().SetFileTypes)(dialog.as_raw(), specs.len() as u32, specs.as_ptr())
+                    .ok()
+                    .map_err(com_error)?;
+                (dialog.vtbl().SetFileTypeIndex)(dialog.as_raw(), 1).ok().map_err(com_error)?;
             }
 
             if kind == FileDialogKind::Save
                 && let Some(ext) = default_save_extension(options)
             {
-                dialog.SetDefaultExtension(&HSTRING::from(&ext)).map_err(com_error)?;
+                let w = encode_wide_nul(&ext);
+                (dialog.vtbl().SetDefaultExtension)(dialog.as_raw(), w.as_ptr())
+                    .ok()
+                    .map_err(com_error)?;
+            }
+        }
+
+        if !formatted_checkboxes.is_empty() {
+            let customize = dialog.cast::<IFileDialogCustomize>().ok();
+            for (control_id, id, wide_label, initial) in formatted_checkboxes {
+                if let Some(ref c) = customize {
+                    (c.vtbl().AddCheckButton)(
+                        c.as_raw(),
+                        control_id,
+                        wide_label.as_ptr(),
+                        BOOL::from(initial),
+                    )
+                    .ok()
+                    .map_err(com_error)?;
+                }
+                configured_checkboxes.push((control_id, id, initial));
             }
         }
     }
-    Ok(original_indices)
+    Ok((original_indices, configured_checkboxes))
 }
 
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
-unsafe fn shell_item_path(item: &IShellItem) -> Result<PathBuf, FileDialogError> {
-    struct CoTaskMemGuard(PWSTR);
-    impl Drop for CoTaskMemGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` was allocated by `IShellItem::GetDisplayName`.
-            unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
-        }
-    }
+unsafe fn shell_item_path(item: &ComPtr<IShellItem>) -> Result<PathBuf, FileDialogError> {
+    let mut raw = ptr::null_mut();
     // SAFETY: caller guarantees STA COM and a live `IShellItem`.
-    let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).map_err(com_error)? };
-    let _guard = CoTaskMemGuard(raw);
-    // SAFETY: `raw` is a NUL-terminated UTF-16 string valid until `_guard` drops.
-    let wide = unsafe { raw.as_wide() };
-    Ok(PathBuf::from(OsString::from_wide(wide)))
+    unsafe { (item.vtbl().GetDisplayName)(item.as_raw(), SIGDN_FILESYSPATH, &mut raw) }
+        .ok()
+        .map_err(com_error)?;
+    if raw.is_null() {
+        return Err(FileDialogError("shell item returned null display name".into()));
+    }
+    // SAFETY: `raw` is a non-null `CoTaskMemAlloc` UTF-16 string owned until `guard` drops.
+    let guard = unsafe { CoTaskMemWide::from_raw(raw) };
+    Ok(PathBuf::from(guard.to_os_string()))
 }

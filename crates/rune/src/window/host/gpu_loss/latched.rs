@@ -90,7 +90,7 @@ impl Host {
         }
         let Some(l) = self.win.as_ref() else { return };
         let logical = map_key_event(event, self.mods);
-        let unhandled = crate::native_menu::take_unhandled(logical.as_ref())
+        let unhandled = crate::native_menu::hooks::take_unhandled(logical.as_ref())
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
             .filter(|u| u.fires_on(event.repeat));
         match unhandled {
@@ -153,6 +153,7 @@ pub(in crate::window) fn classify_latched_wake_event(event: &crate::window::Wake
         | WakeEvent::SizeLimits(_, _)
         | WakeEvent::AspectRatio(_, _)
         | WakeEvent::KeepAwake(_, _)
+        | WakeEvent::InhibitShortcuts(_, _)
         | WakeEvent::SystemChrome(_, _)
         | WakeEvent::Opacity(_, _) => LatchedWakeAction::NonGpuShell,
         _ => LatchedWakeAction::Drop,

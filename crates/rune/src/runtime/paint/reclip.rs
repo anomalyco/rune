@@ -37,7 +37,7 @@ pub(super) fn changed_edges(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], 
 pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
     rt.tree.has_sticky
         && (rt.tree.nodes[i].sticky.is_some()
-            || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent()))
+            || rt.tree.nodes[i].parent().is_some_and(|p| crate::runtime::scroll::edge::sticky_band_for(&rt.scroll.sticky_bands, p).is_some()))
 }
 
 /// Bitmask of inherited hit or paint fade-origin edges that changed: bit `e` = edge `e` (0=L, 1=T, 2=R, 3=B).
@@ -193,6 +193,74 @@ pub(super) fn near_rect(a: [f32; 4], b: [f32; 4], ref_r: [f32; 4], pow2: bool) -
 
 impl super::PaintRec {
     #[inline(always)]
+    pub(super) const fn pack_extra_base_and_slot(extra_base: u32, capture_slot: u8) -> u32 {
+        (extra_base & super::EXTRA_BASE_MASK) | ((capture_slot as u32) << super::CAPTURE_SLOT_SHIFT)
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn extra_base(self) -> u32 {
+        self.extra_base_and_slot & super::EXTRA_BASE_MASK
+    }
+
+    #[inline(always)]
+    fn set_extra_base(&mut self, base: u32) {
+        debug_assert!(base <= super::EXTRA_NONE);
+        self.extra_base_and_slot =
+            (self.extra_base_and_slot & !super::EXTRA_BASE_MASK) | (base & super::EXTRA_BASE_MASK);
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn capture_slot(self) -> u8 {
+        (self.extra_base_and_slot >> super::CAPTURE_SLOT_SHIFT) as u8
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn set_capture_slot(&mut self, slot: u8) {
+        self.extra_base_and_slot =
+            (self.extra_base_and_slot & super::EXTRA_BASE_MASK) | (u32::from(slot) << super::CAPTURE_SLOT_SHIFT);
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn keep(self) -> bool {
+        (self.flags & super::REC_FLAG_KEEP) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn set_keep(&mut self, keep: bool) {
+        if keep { self.flags |= super::REC_FLAG_KEEP; } else { self.flags &= !super::REC_FLAG_KEEP; }
+    }
+
+    #[inline(always)]
+    pub(super) fn text_elided(self) -> bool {
+        (self.flags & super::REC_FLAG_TEXT_ELIDED) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_text_elided(&mut self, elided: bool) {
+        if elided { self.flags |= super::REC_FLAG_TEXT_ELIDED; } else { self.flags &= !super::REC_FLAG_TEXT_ELIDED; }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn has_marker(self) -> bool {
+        (self.flags & super::REC_FLAG_HAS_MARKER) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_has_marker(&mut self, has_marker: bool) {
+        if has_marker { self.flags |= super::REC_FLAG_HAS_MARKER; } else { self.flags &= !super::REC_FLAG_HAS_MARKER; }
+    }
+
+    #[inline(always)]
+    pub(super) fn sub_err(self) -> bool {
+        (self.flags & super::REC_FLAG_SUB_ERR) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_sub_err(&mut self, sub_err: bool) {
+        if sub_err { self.flags |= super::REC_FLAG_SUB_ERR; } else { self.flags &= !super::REC_FLAG_SUB_ERR; }
+    }
+
+    #[inline(always)]
     pub(super) fn fits(self) -> bool {
         (self.flags & super::REC_FLAG_FITS) != 0
     }
@@ -229,18 +297,135 @@ impl super::PaintRec {
             [0, 0]
         } else {
             let off = (self.range_mask & (bit - 1)).count_ones() as usize;
-            extras[self.extra_base as usize + off]
+            extras[self.extra_base() as usize + off]
         }
     }
 
-    #[cfg(all(test, debug_assertions))]
     #[inline(always)]
     pub(in crate::runtime::paint) fn range_mut<'a>(&self, extras: &'a mut [[u32; 2]], bit: u8) -> Option<&'a mut [u32; 2]> {
         if (self.range_mask & bit) == 0 {
             None
         } else {
             let off = (self.range_mask & (bit - 1)).count_ones() as usize;
-            extras.get_mut(self.extra_base as usize + off)
+            extras.get_mut(self.extra_base() as usize + off)
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn inst_end(self, extras: &[[u32; 2]]) -> u32 {
+        if self.inst_len == super::INST_LEN_OVERFLOW {
+            self.range(extras, super::RANGE_GLYPHS)[1]
+        } else {
+            self.inst_start + u32::from(self.inst_len)
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn inst_empty(self) -> bool { self.inst_len == 0 }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn inst(self, extras: &[[u32; 2]]) -> [u32; 2] {
+        [self.inst_start, self.inst_end(extras)]
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn glyphs(self, extras: &[[u32; 2]]) -> u32 {
+        if (self.range_mask & super::RANGE_GLYPHS) == 0 {
+            0
+        } else {
+            self.range(extras, super::RANGE_GLYPHS)[0]
+        }
+    }
+
+    /// Updates `inst_end` in place, spilling into `RANGE_GLYPHS` if `new_end - inst_start >= u16::MAX`.
+    #[inline]
+    pub(in crate::runtime::paint) fn set_inst_end(&mut self, extras: &mut Vec<[u32; 2]>, new_end: u32) {
+        let len = new_end.saturating_sub(self.inst_start);
+        if len < u32::from(super::INST_LEN_OVERFLOW) {
+            self.inst_len = len as u16;
+            if let Some(slot) = self.range_mut(extras, super::RANGE_GLYPHS) {
+                slot[1] = new_end;
+            }
+            return;
+        }
+        self.inst_len = super::INST_LEN_OVERFLOW;
+        if let Some(slot) = self.range_mut(extras, super::RANGE_GLYPHS) {
+            slot[1] = new_end;
+            return;
+        }
+        if extras.len() >= super::EXTRA_NONE as usize {
+            self.set_keep(false);
+            self.inst_len = 0;
+            return;
+        }
+        let new_base = extras.len() as u32;
+        if self.range_mask != 0 {
+            let count = self.range_mask.count_ones() as usize;
+            let src = self.extra_base() as usize;
+            extras.extend_from_within(src..src + count);
+        }
+        extras.push([0, new_end]);
+        self.set_extra_base(new_base);
+        self.range_mask |= super::RANGE_GLYPHS;
+    }
+
+    /// Shifts both `inst_start` and `inst_end` by `delta` without changing span length.
+    #[inline]
+    pub(in crate::runtime::paint) fn shift_inst(&mut self, extras: &mut [[u32; 2]], delta: isize) {
+        self.inst_start = (self.inst_start as isize + delta) as u32;
+        if self.inst_len == super::INST_LEN_OVERFLOW
+            && let Some(slot) = self.range_mut(extras, super::RANGE_GLYPHS)
+        {
+            slot[1] = (slot[1] as isize + delta) as u32;
+        }
+    }
+
+    /// Subtracts retained-capture instance base `base` from `[inst_start, inst_end]`.
+    #[inline]
+    pub(in crate::runtime::paint) fn sub_inst_base(&mut self, extras: &mut [[u32; 2]], base: u32) {
+        let old_end = self.inst_end(extras);
+        self.inst_start = self.inst_start.saturating_sub(base);
+        let new_end = old_end.saturating_sub(base);
+        let len = new_end.saturating_sub(self.inst_start);
+        if len < u32::from(super::INST_LEN_OVERFLOW) {
+            self.inst_len = len as u16;
+        }
+        if let Some(slot) = self.range_mut(extras, super::RANGE_GLYPHS) {
+            slot[1] = new_end;
+        }
+    }
+
+    /// Clamps `inst_end` to `max_end` on a closing retained capture root (shrinking never spills).
+    #[inline]
+    pub(in crate::runtime::paint) fn clamp_inst_end(&mut self, extras: &mut [[u32; 2]], max_end: u32) {
+        let cur_end = self.inst_end(extras);
+        let new_end = cur_end.min(max_end);
+        let len = new_end.saturating_sub(self.inst_start);
+        if len < u32::from(super::INST_LEN_OVERFLOW) {
+            self.inst_len = len as u16;
+        }
+        if let Some(slot) = self.range_mut(extras, super::RANGE_GLYPHS) {
+            slot[1] = new_end;
+        }
+    }
+
+    /// Adjusts recorded instance indices after a folded layer removed its marker at `start`.
+    #[inline]
+    pub(super) fn unmark_inst_after(&mut self, extras: &mut [[u32; 2]], start: usize) {
+        let mut s = self.inst_start;
+        let mut e = self.inst_end(extras);
+        if s as usize > start { s -= 1; }
+        if e as usize > start { e -= 1; }
+        self.inst_start = s;
+        let len = e.saturating_sub(s);
+        if len < u32::from(super::INST_LEN_OVERFLOW) {
+            self.inst_len = len as u16;
+        }
+        if let Some(slot) = self.range_mut(extras, super::RANGE_GLYPHS) {
+            slot[1] = e;
+        }
+        if s < e && (e as usize) > start {
+            self.set_keep(false);
         }
     }
 
@@ -273,14 +458,23 @@ impl super::PaintRec {
         ]
     }
 
-    /// Packs non-empty secondary ranges into `extras`, always preserving `hits` whenever `help`
-    /// or `drop` is non-empty so hit-sequence rebasing has the exact `hits[0]` base.
+    /// Packs non-empty secondary ranges, non-zero `glyphs`, and overflowing `inst_end` into
+    /// `extras`, always preserving `hits` whenever `help` or `drop` is non-empty.
     #[inline]
-    pub(super) fn store_ranges(&mut self, extras: &mut Vec<[u32; 2]>, ranges: [[u32; 2]; 7]) {
+    pub(super) fn store_ranges(
+        &mut self,
+        extras: &mut Vec<[u32; 2]>,
+        ranges: [[u32; 2]; 7],
+        glyphs: u32,
+        inst_end: u32,
+    ) {
         const BITS: [u8; 7] = [
             super::RANGE_HITS, super::RANGE_WHEEL, super::RANGE_OVERLAY,
             super::RANGE_HELP, super::RANGE_DROP, super::RANGE_PAGES, super::RANGE_IMAGES,
         ];
+        let span = inst_end.saturating_sub(self.inst_start);
+        let overflow = span >= u32::from(super::INST_LEN_OVERFLOW);
+        self.inst_len = if overflow { super::INST_LEN_OVERFLOW } else { span as u16 };
         let mut mask = 0u8;
         for (bit, r) in BITS.into_iter().zip(ranges) {
             if r[1] > r[0] { mask |= bit; }
@@ -288,21 +482,33 @@ impl super::PaintRec {
         if (mask & (super::RANGE_HELP | super::RANGE_DROP)) != 0 {
             mask |= super::RANGE_HITS;
         }
+        if glyphs > 0 || overflow {
+            mask |= super::RANGE_GLYPHS;
+        }
         if mask == 0 {
-            self.extra_base = super::NONE;
+            self.set_extra_base(super::EXTRA_NONE);
             self.range_mask = 0;
             return;
         }
-        self.extra_base = extras.len() as u32;
+        if extras.len() >= super::EXTRA_NONE as usize {
+            self.set_keep(false);
+            self.set_extra_base(super::EXTRA_NONE);
+            self.range_mask = 0;
+            if overflow { self.inst_len = 0; }
+            return;
+        }
+        self.set_extra_base(extras.len() as u32);
         self.range_mask = mask;
         for (bit, r) in BITS.into_iter().zip(ranges) {
             if (mask & bit) != 0 { extras.push(r); }
         }
+        if (mask & super::RANGE_GLYPHS) != 0 {
+            extras.push([glyphs, inst_end]);
+        }
     }
 
-    /// Rebases this record using precomputed subtree [`RebaseDeltas`], slicing `prev_extras` once
-    /// per node and copying secondary ranges directly without a bit-loop when every secondary base
-    /// delta is zero.
+    /// Rebases this record using precomputed subtree [`RebaseDeltas`], preserving `RANGE_GLYPHS`
+    /// glyph counts verbatim and rebasing spilled `inst_end` when `inst_len == INST_LEN_OVERFLOW`.
     #[inline(always)]
     pub(super) fn rebase_with_deltas(
         self,
@@ -313,44 +519,59 @@ impl super::PaintRec {
         inh: u64,
         kept_copy: bool,
     ) -> Self {
-        let extra_base = if self.range_mask == 0 {
-            super::NONE
+        let overflow = self.inst_len == super::INST_LEN_OVERFLOW;
+        let mut range_mask = self.range_mask;
+        let mut inst_len = self.inst_len;
+        let mut flags = if kept_copy {
+            self.flags | super::REC_FLAG_KEPT_COPY
+        } else {
+            self.flags & !super::REC_FLAG_KEPT_COPY
+        };
+        let extra_base = if range_mask == 0 {
+            super::EXTRA_NONE
+        } else if cur_extras.len() >= super::EXTRA_NONE as usize {
+            flags &= !super::REC_FLAG_KEEP;
+            range_mask = 0;
+            if overflow { inst_len = 0; }
+            super::EXTRA_NONE
         } else {
             let new_base = cur_extras.len() as u32;
-            let count = self.range_mask.count_ones() as usize;
-            let src = self.extra_base as usize;
+            let count = range_mask.count_ones() as usize;
+            let src = self.extra_base() as usize;
             let src_slice = &prev_extras[src..src + count];
-            if deltas.extras_zero {
+            if deltas.extras_zero && (!overflow || deltas.inst == 0) {
                 cur_extras.extend_from_slice(src_slice);
             } else {
-                let mut tmp = [[0u32; 2]; 7];
-                let mut rem = self.range_mask;
-                for (slot, &pair) in tmp[..count].iter_mut().zip(src_slice) {
+                let mut tmp = [[0u32; 2]; 8];
+                let mut rem = range_mask & super::RANGE_STD_MASK;
+                let mut out_i = 0usize;
+                while rem != 0 {
                     let idx = rem.trailing_zeros() as usize;
                     let delta = deltas.extras[idx];
-                    *slot = [pair[0].wrapping_add(delta), pair[1].wrapping_add(delta)];
+                    let pair = src_slice[out_i];
+                    tmp[out_i] = [pair[0].wrapping_add(delta), pair[1].wrapping_add(delta)];
+                    out_i += 1;
                     rem &= rem - 1;
+                }
+                if (range_mask & super::RANGE_GLYPHS) != 0 {
+                    let pair = src_slice[out_i];
+                    let new_end = if overflow { pair[1].wrapping_add(deltas.inst) } else { pair[1] };
+                    tmp[out_i] = [pair[0], new_end];
                 }
                 cur_extras.extend_from_slice(&tmp[..count]);
             }
             new_base
         };
-        let flags = if kept_copy {
-            self.flags | super::REC_FLAG_KEPT_COPY
-        } else {
-            self.flags & !super::REC_FLAG_KEPT_COPY
-        };
+        let new_slot = if self.capture_slot() == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT };
         super::PaintRec {
             up,
             inh,
             end: self.end.wrapping_add(deltas.node),
-            inst: [
-                self.inst[0].wrapping_add(deltas.inst),
-                self.inst[1].wrapping_add(deltas.inst),
-            ],
-            extra_base,
+            inst_start: self.inst_start.wrapping_add(deltas.inst),
+            extra_base_and_slot: Self::pack_extra_base_and_slot(extra_base, new_slot),
+            inst_len,
+            range_mask,
             flags,
-            capture_slot: if self.capture_slot == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT },
             ..self
         }
     }
@@ -375,12 +596,12 @@ impl super::PaintRec {
     }
 
     /// Subtracts retained-capture start offsets `[hits, wheel, overlay, help, drop]` from every
-    /// present hit-list range in `extras` (leaving `pages` and `images` untouched).
+    /// present hit-list range in `extras` (leaving `pages`, `images`, and `glyphs` untouched).
     #[inline]
     pub(in crate::runtime::paint) fn rebase_retained_hit_ranges(&self, extras: &mut [[u32; 2]], bases: [u32; 5]) {
         let mut rem = self.range_mask & super::RANGE_HIT_ANY;
         if rem == 0 { return; }
-        let mut slot = self.extra_base as usize;
+        let mut slot = self.extra_base() as usize;
         while rem != 0 {
             let idx = rem.trailing_zeros() as usize;
             let b = bases[idx];
@@ -398,7 +619,7 @@ impl super::PaintRec {
     pub(in crate::runtime::paint) fn clamp_retained_hit_ends(&self, extras: &mut [[u32; 2]], ends: [u32; 5]) {
         let mut rem = self.range_mask & super::RANGE_HIT_ANY;
         if rem == 0 { return; }
-        let mut slot = self.extra_base as usize;
+        let mut slot = self.extra_base() as usize;
         while rem != 0 {
             let idx = rem.trailing_zeros() as usize;
             let r = &mut extras[slot];
@@ -439,6 +660,30 @@ impl RebaseDeltas {
 }
 
 impl super::PaintKeep {
+    /// Remaps `ShiftRec::origin_id` across `self.shift[i..i + len]` from `prev_shift_origins`
+    /// into `shift_origins` using `origin_remap` (O(1) skip when `prev_shift_origins` is empty).
+    #[inline]
+    pub(super) fn remap_shift_origins_range(&mut self, i: usize, len: usize) {
+        if self.prev_shift_origins.is_empty() { return; }
+        let mut last = (0u32, 0u32);
+        for ps in &mut self.shift[i..i + len] {
+            let old = ps.origin_id;
+            if old == 0 { continue; }
+            let mapped = if old == last.0 {
+                last.1
+            } else if let Some(&cached) = self.origin_remap.get(old as usize - 1) && cached != 0 {
+                last = (old, cached);
+                cached
+            } else {
+                let m = super::shift::intern_shift_origin(&mut self.shift_origins, self.prev_shift_origins[old as usize - 1]);
+                if let Some(slot) = self.origin_remap.get_mut(old as usize - 1) { *slot = m; }
+                last = (old, m);
+                m
+            };
+            ps.origin_id = mapped;
+        }
+    }
+
     /// Invalidates cached keep records so the next paint repaints fresh rather than copying
     /// against discarded side buffers (such as cleared `marks`).
     #[inline]

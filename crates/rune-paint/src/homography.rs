@@ -5,6 +5,8 @@
 //! pixels: `(x, y, 1)^T -> (h00*x + h01*y + h02, h10*x + h11*y + h12, h20*x + h21*y + h22)^T`,
 //! projecting to `(x_h / w, y_h / w)` for `w > 0`.
 
+#![forbid(unsafe_code)]
+
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying a 3×3 projective
 /// homography (distinct from `0.0` plain layers, `1.0` `El::cache`, `2.0` `El::shader`,
 /// `3.0` `El::affine`, and `4.0` `El::mask_linear`).

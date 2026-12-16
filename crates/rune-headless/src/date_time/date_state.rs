@@ -7,7 +7,8 @@ use super::machine::{
 };
 use super::picker_state::{DatePickerState, DatePopoverPhase};
 use super::slots::DateSlots;
-use super::value::DateValue;
+use super::value::{DateFieldFormat, DateValue};
+use super::wiring::PasteSlot;
 
 /// State for an editable [`DateField`](super::DateField): holds the validated [`DateValue`]
 /// (`None` when empty or incomplete), partial segment drafts, the active segment / digit-entry
@@ -19,6 +20,7 @@ pub struct DateFieldState {
     slots: DateSlots,
     pub(crate) phase: SegmentEditPhase<DateSegment>,
     pub(crate) popover: DatePopoverPhase,
+    pub(crate) paste: PasteSlot,
     out_of_range: bool,
 }
 
@@ -37,6 +39,7 @@ impl DateFieldState {
             slots: DateSlots::default(),
             phase: SegmentEditPhase::Idle,
             popover: DatePopoverPhase::Closed,
+            paste: PasteSlot::default(),
             out_of_range: false,
         };
         s.set_value(value);
@@ -56,6 +59,33 @@ impl DateFieldState {
     /// The last accepted valid [`DateValue`] (`None` when empty or incomplete).
     pub fn value(&self) -> Option<DateValue> {
         self.value
+    }
+
+    /// Current draft value stored in `segment`, or `None` if that segment is still empty
+    /// (including while a leading `'0'` is buffered before a valid digit is applied).
+    pub fn draft(&self, segment: DateSegment) -> Option<u32> {
+        self.slots.draft(segment)
+    }
+
+    /// Current draft year slot, if entered.
+    pub fn year(&self) -> Option<i32> {
+        self.slots.year
+    }
+
+    /// Current draft month slot (`1..=12`), if entered.
+    pub fn month(&self) -> Option<u8> {
+        self.slots.month
+    }
+
+    /// Current draft day slot (`1..=31`), if entered.
+    pub fn day(&self) -> Option<u8> {
+        self.slots.day
+    }
+
+    /// Whether any segment currently holds a draft value or an active in-progress digit buffer
+    /// (such as a leading `'0'` typed into an empty month, day, or year segment).
+    pub fn has_draft(&self) -> bool {
+        self.slots.has_any() || matches!(self.phase, SegmentEditPhase::Typing { .. })
     }
 
     /// Whether the accepted value is empty (`None`).
@@ -262,11 +292,27 @@ impl DateFieldState {
         Some((changed, self.value))
     }
 
+    pub(crate) fn apply_paste(
+        &mut self,
+        parsed: DateValue,
+        spec: &DateSpec,
+    ) -> Option<(Change<DateValue>, Option<DateValue>)> {
+        let clamped = spec.constraints.clamp(parsed);
+        if spec.constraints.is_disabled(clamped) {
+            return None;
+        }
+        let previous = self.value;
+        self.set_value(Some(clamped));
+        Some((Change::between(previous, Some(clamped)), Some(clamped)))
+    }
+
     pub(crate) fn format_segment(
         &self,
         seg: DateSegment,
+        format: &DateFieldFormat,
         labels: Option<&DateLabels>,
     ) -> FormattedSegment {
-        self.slots.format_segment(seg, self.phase.typing_for(seg), labels)
+        self.slots
+            .format_segment(seg, self.phase.typing_for(seg), format, labels)
     }
 }

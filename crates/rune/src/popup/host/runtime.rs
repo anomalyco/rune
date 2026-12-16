@@ -67,7 +67,7 @@ pub(super) fn configure_child_runtime<S: 'static>(
     let mut text = crate::text::TextSystem::for_child_surface();
     #[cfg(test)]
     text.set_respect_user_font_smoothing(false);
-    let mut rt = Runtime::with_text(state, view, size, Env::new(system_dark, scale), text);
+    let mut rt = Runtime::with_text_hosted(state, view, size, Env::new(system_dark, scale), text);
     rt.set_srgb_blend(srgb_blend);
     rt.set_renderer_kind(crate::RendererKind::Gpu);
     // Apply discrete wheel notches immediately during `poll_events()` without an idle timer.
@@ -91,7 +91,9 @@ pub(super) trait PopupRuntimeOps {
     fn sync_context_rect_scale(&mut self, rect: PopupAnchorRect, scale: f32);
     fn should_invalidate_on_redraw(&self) -> bool;
     fn set_context_source(&mut self, source: ContentSource) -> bool;
-    fn frame(&mut self, dt: f64) -> bool;
+    fn frame_after_gap(&mut self, gap: f64) -> bool;
+    fn animating(&self) -> bool;
+    fn next_wake(&self) -> Option<std::time::Duration>;
     fn paint_count(&self) -> u64;
     fn window_focus(&mut self, focused: bool);
     fn focus_autofocus(&mut self) -> bool;
@@ -181,8 +183,16 @@ impl<S: 'static> PopupRuntimeOps for TypedPopupRuntime<S> {
         true
     }
 
-    fn frame(&mut self, dt: f64) -> bool {
-        self.rt.frame(dt)
+    fn frame_after_gap(&mut self, gap: f64) -> bool {
+        self.rt.frame_after_gap(gap)
+    }
+
+    fn animating(&self) -> bool {
+        self.rt.animating()
+    }
+
+    fn next_wake(&self) -> Option<std::time::Duration> {
+        self.rt.next_wake()
     }
 
     fn paint_count(&self) -> u64 {

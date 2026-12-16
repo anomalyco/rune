@@ -8,7 +8,7 @@ use std::time::Duration;
 use rune::time::Instant;
 use rune::{
     CompletedGpuTime, FrameCacheCounts, FrameGate, FrameGpuStats, FrameObservation, FrameOutcome,
-    FrameSkip, FrameStage, GpuMeta, StageBoundary,
+    FrameSkip, FrameStage, GpuMeta, LayerTargetAllocEvent, PipelineBuildEvent, StageBoundary,
 };
 use rune_present::timing::encoded::FrameReports;
 use rune_present::timing::stage::{
@@ -534,4 +534,291 @@ fn unmatched_gpu_time_is_dropped_and_counted_never_fabricated() {
             .any(|e| e.get("tid").as_f64() == 2.0),
         "no GPU track metadata should be emitted when zero GPU bars exist"
     );
+}
+
+#[test]
+fn pipeline_build_events_export_on_ui_and_effect_warm_tracks() {
+    let base = rune::time::now();
+    let mut rec = ChromeTraceRecorder::new(64);
+    rec.set_recording(true);
+
+    // Anchor timeline at t = 0 with a Redraw stage.
+    rec.record_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(0));
+    rec.observe(FrameObservation::PipelineBuilt(&PipelineBuildEvent {
+        key: "uber",
+        completed_at: t(base, 5_000_000),
+        duration: Duration::from_millis(2),
+        warm_thread: false,
+        precompiled: true,
+        seq: Some(0),
+    }));
+    rec.observe(FrameObservation::PipelineBuilt(&PipelineBuildEvent {
+        key: "layer gaussian",
+        completed_at: t(base, 8_000_000),
+        duration: Duration::from_micros(1_500),
+        warm_thread: true,
+        precompiled: false,
+        seq: None,
+    }));
+    rec.record_stage_parts(t(base, 10_000_000), FrameStage::Redraw, StageBoundary::End, Some(0));
+
+    let root = JsonParser::parse(&rec.snapshot().to_json_string()).expect("valid JSON");
+    let events = root.get("traceEvents").as_arr();
+
+    // EffectWarm track metadata (tid 3) must be emitted when warm_thread builds exist.
+    let warm_meta = events
+        .iter()
+        .find(|e| e.get("ph").as_str() == "M" && e.get("name").as_str() == "thread_name" && e.get("tid").as_f64() == 3.0)
+        .expect("EffectWarm thread_name metadata");
+    assert_eq!(warm_meta.get("args").get("name").as_str(), "EffectWarm");
+
+    let pipes: Vec<&Json> = events
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "X" && e.get("cat").as_str() == "gpu.pipeline")
+        .collect();
+    assert_eq!(pipes.len(), 2);
+
+    let ui_pipe = pipes.iter().find(|e| e.get("name").as_str() == "uber").expect("uber span");
+    assert_eq!(ui_pipe.get("ph").as_str(), "X");
+    assert_eq!(ui_pipe.get("tid").as_f64(), 1.0);
+    assert_eq!(ui_pipe.get("ts").as_f64(), 3_000.0);
+    assert_eq!(ui_pipe.get("dur").as_f64(), 2_000.0);
+    assert_eq!(ui_pipe.get("args").get("key").as_str(), "uber");
+    assert!(!ui_pipe.get("args").get("warm_thread").as_bool());
+    assert!(ui_pipe.get("args").get("precompiled").as_bool());
+    assert_eq!(ui_pipe.get("args").get("seq").as_f64(), 0.0);
+
+    let warm_pipe = pipes
+        .iter()
+        .find(|e| e.get("name").as_str() == "layer gaussian")
+        .expect("warm span");
+    assert_eq!(warm_pipe.get("ph").as_str(), "X");
+    assert_eq!(warm_pipe.get("tid").as_f64(), 3.0);
+    assert_eq!(warm_pipe.get("ts").as_f64(), 6_500.0);
+    assert_eq!(warm_pipe.get("dur").as_f64(), 1_500.0);
+    assert!(warm_pipe.get("args").get("warm_thread").as_bool());
+    assert!(!warm_pipe.get("args").get("precompiled").as_bool());
+    assert!(!warm_pipe.get("args").as_obj().contains_key("seq"));
+
+    // UI-only pipeline builds must NOT emit an empty EffectWarm track (tid 3).
+    let mut ui_only = ChromeTraceRecorder::new(16);
+    ui_only.set_recording(true);
+    ui_only.observe(FrameObservation::PipelineBuilt(&PipelineBuildEvent {
+        key: "element shader",
+        completed_at: t(base, 1_000_000),
+        duration: Duration::from_micros(500),
+        warm_thread: false,
+        precompiled: false,
+        seq: Some(1),
+    }));
+    let ui_root = JsonParser::parse(&ui_only.snapshot().to_json_string()).expect("valid JSON");
+    assert!(
+        !ui_root
+            .get("traceEvents")
+            .as_arr()
+            .iter()
+            .any(|e| e.get("tid").as_f64() == 3.0),
+        "no EffectWarm track metadata should be emitted without warm_thread builds"
+    );
+}
+
+#[test]
+fn delayed_warm_thread_delivery_preserves_original_completion_timestamp() {
+    let base = rune::time::now();
+    let mut rec = ChromeTraceRecorder::new(64);
+    rec.set_recording(true);
+
+    // Frame 0 anchors the trace epoch at t = 0..16 ms, followed by Frame 3 at t = 50..66 ms.
+    rec.record_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(0));
+    rec.record_stage_parts(t(base, 16_000_000), FrameStage::Redraw, StageBoundary::End, Some(0));
+    rec.record_stage_parts(t(base, 50_000_000), FrameStage::Redraw, StageBoundary::Begin, Some(3));
+    rec.record_stage_parts(t(base, 66_000_000), FrameStage::Redraw, StageBoundary::End, Some(3));
+
+    // Warm build actually finished at t = 9 ms (taking 3 ms => [6 ms, 9 ms]), delivered late
+    // after Frame 3 via `observe` — must NOT shift to t = 66 ms or current wall clock.
+    rec.observe(FrameObservation::PipelineBuilt(&PipelineBuildEvent {
+        key: "backdrop blur",
+        completed_at: t(base, 9_000_000),
+        duration: Duration::from_millis(3),
+        warm_thread: true,
+        precompiled: false,
+        seq: None,
+    }));
+
+    let root = JsonParser::parse(&rec.snapshot().to_json_string()).expect("valid JSON");
+    let spans: Vec<&Json> = root
+        .get("traceEvents")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "X")
+        .collect();
+    assert_eq!(spans.len(), 3);
+    // Chronological order: Frame 0 (ts=0), EffectWarm backdrop blur (ts=6_000), Frame 3 (ts=50_000).
+    assert_eq!(spans[0].get("name").as_str(), "Redraw");
+    assert_eq!(spans[0].get("ts").as_f64(), 0.0);
+    assert_eq!(spans[1].get("name").as_str(), "backdrop blur");
+    assert_eq!(spans[1].get("cat").as_str(), "gpu.pipeline");
+    assert_eq!(spans[1].get("tid").as_f64(), 3.0);
+    assert_eq!(spans[1].get("ts").as_f64(), 6_000.0);
+    assert_eq!(spans[1].get("dur").as_f64(), 3_000.0);
+    assert_eq!(spans[2].get("name").as_str(), "Redraw");
+    assert_eq!(spans[2].get("ts").as_f64(), 50_000.0);
+}
+
+#[test]
+fn layer_target_alloc_events_export_pool_miss_and_reuse_metadata() {
+    let base = rune::time::now();
+    let mut rec = ChromeTraceRecorder::new(32);
+    rec.set_recording(true);
+
+    rec.record_layer_target_alloc_at(
+        t(base, 2_000_000),
+        &LayerTargetAllocEvent {
+            size: (512, 256),
+            format: "Bgra8UnormSrgb",
+            bytes: 512 * 256 * 4,
+            reused_pool: false,
+            seq: Some(1),
+        },
+    );
+    rec.record_layer_target_alloc_at(
+        t(base, 4_500_000),
+        &LayerTargetAllocEvent {
+            size: (256, 128),
+            format: "Rgba16Float",
+            bytes: 256 * 128 * 8,
+            reused_pool: true,
+            seq: Some(2),
+        },
+    );
+
+    let root = JsonParser::parse(&rec.snapshot().to_json_string()).expect("valid JSON");
+    let layer_evs: Vec<&Json> = root
+        .get("traceEvents")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "i" && e.get("cat").as_str() == "gpu.layer")
+        .collect();
+    assert_eq!(layer_evs.len(), 2);
+
+    assert_eq!(layer_evs[0].get("name").as_str(), "layer_target_alloc");
+    assert_eq!(layer_evs[0].get("ph").as_str(), "i");
+    assert_eq!(layer_evs[0].get("s").as_str(), "t");
+    assert_eq!(layer_evs[0].get("tid").as_f64(), 1.0);
+    assert_eq!(layer_evs[0].get("ts").as_f64(), 0.0);
+    assert_eq!(layer_evs[0].get("args").get("width").as_f64(), 512.0);
+    assert_eq!(layer_evs[0].get("args").get("height").as_f64(), 256.0);
+    assert_eq!(layer_evs[0].get("args").get("format").as_str(), "Bgra8UnormSrgb");
+    assert_eq!(layer_evs[0].get("args").get("bytes").as_f64(), 524_288.0);
+    assert!(!layer_evs[0].get("args").get("reused_pool").as_bool());
+    assert_eq!(layer_evs[0].get("args").get("seq").as_f64(), 1.0);
+
+    assert_eq!(layer_evs[1].get("name").as_str(), "layer_target_reuse");
+    assert_eq!(layer_evs[1].get("ts").as_f64(), 2_500.0);
+    assert_eq!(layer_evs[1].get("args").get("format").as_str(), "Rgba16Float");
+    assert_eq!(layer_evs[1].get("args").get("bytes").as_f64(), 262_144.0);
+    assert!(layer_evs[1].get("args").get("reused_pool").as_bool());
+    assert_eq!(layer_evs[1].get("args").get("seq").as_f64(), 2.0);
+}
+
+#[test]
+fn disabled_recorder_skips_pipeline_and_layer_build_events_without_allocating() {
+    let mut rec = ChromeTraceRecorder::with_default_capacity();
+    let pipe = PipelineBuildEvent {
+        key: "uber",
+        completed_at: rune::time::now(),
+        duration: Duration::from_millis(1),
+        warm_thread: false,
+        precompiled: true,
+        seq: Some(0),
+    };
+    let layer = LayerTargetAllocEvent {
+        size: (128, 128),
+        format: "Bgra8UnormSrgb",
+        bytes: 65_536,
+        reused_pool: false,
+        seq: Some(0),
+    };
+    rec.observe(FrameObservation::PipelineBuilt(&pipe));
+    rec.observe(FrameObservation::LayerTargetAllocated(&layer));
+    assert!(!rec.is_allocated());
+    assert!(rec.is_empty());
+    assert_eq!(rec.retained_bytes(), 0);
+}
+
+#[test]
+fn window_monitor_records_pipeline_and_layer_events_into_chrome_trace() {
+    let mon = Rc::new(RefCell::new(
+        WindowMonitor::new(MonitorConfig::default()).unwrap(),
+    ));
+    let gate: FrameGate = mon.borrow().gate();
+    let mon_obs = Rc::clone(&mon);
+    let obs = HostObservability::new(
+        WindowObservability {
+            on_frame_observation: Some(ObservationRegistration {
+                gate,
+                hook: Box::new(move |ev| mon_obs.borrow_mut().observe(ev)),
+            }),
+            ..Default::default()
+        },
+        Some("main"),
+    );
+    let mut reports = FrameReports::with_observability(
+        None,
+        obs.wants_stages(),
+        obs.observation_slot(),
+        Some("main"),
+    );
+
+    mon.borrow_mut().set_trace_recording_with_capacity(true, 64);
+
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        let saved = scope.saved_attempt();
+        rune_present::timing::stage::emit_pipeline_built(PipelineBuildEvent {
+            key: "element shader",
+            completed_at: rune::time::now(),
+            duration: Duration::from_micros(450),
+            warm_thread: false,
+            precompiled: false,
+            seq: None,
+        });
+        rune_present::timing::stage::emit_layer_target_allocated(LayerTargetAllocEvent {
+            size: (320, 180),
+            format: "Bgra8UnormSrgb",
+            bytes: 320 * 180 * 4,
+            reused_pool: false,
+            seq: None,
+        });
+        scope.end();
+        obs.observation_slot()
+            .expect("observation slot")
+            .deliver_pipeline_built(&PipelineBuildEvent {
+                key: "backdrop blur",
+                completed_at: rune::time::now(),
+                duration: Duration::from_micros(900),
+                warm_thread: true,
+                precompiled: true,
+                seq: None,
+            });
+        let now = rune::time::now();
+        reports.drawn(Some(now), None, now, 0.4);
+        reports.end_attempt(saved);
+    }
+
+    let root = JsonParser::parse(&mon.borrow().capture_chrome_trace().to_json_string())
+        .expect("valid JSON");
+    let evs = root.get("traceEvents").as_arr();
+    assert!(evs.iter().any(|e| e.get("ph").as_str() == "X"
+        && e.get("cat").as_str() == "gpu.pipeline"
+        && e.get("name").as_str() == "element shader"
+        && e.get("tid").as_f64() == 1.0));
+    assert!(evs.iter().any(|e| e.get("ph").as_str() == "X"
+        && e.get("cat").as_str() == "gpu.pipeline"
+        && e.get("name").as_str() == "backdrop blur"
+        && e.get("tid").as_f64() == 3.0));
+    assert!(evs.iter().any(|e| e.get("ph").as_str() == "i"
+        && e.get("cat").as_str() == "gpu.layer"
+        && e.get("name").as_str() == "layer_target_alloc"
+        && e.get("args").get("bytes").as_f64() == (320 * 180 * 4) as f64));
 }

@@ -1,7 +1,7 @@
 //! Disclosures and outlines: accordion, collapsible, tree and file tree read expanded or
 //! collapsed, their level and selection, and open by assistive action, pointer and key.
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::{Cx, El, Key, col, text};
 use rune_kit::*;
 

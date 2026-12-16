@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::product::ProductSpec;
 use super::scheme::same_path;
-use super::{default_root, folders, installed_root, process, registry};
+use super::{default_root, folders, process, registry};
 
 /// Validated per-user installation root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,15 +20,25 @@ pub struct InstallLocation {
 impl InstallLocation {
     /// Resolves and validates the target install directory for `spec`.
     pub fn resolve(spec: &ProductSpec, dir: Option<&Path>) -> Result<Self, String> {
+        Self::resolve_under(registry::UNINSTALL_KEY, spec, dir)
+    }
+
+    /// Resolves and validates the target install directory for `spec` using an explicit `HKCU`
+    /// uninstall base key (used by isolated tests).
+    pub(crate) fn resolve_under(
+        uninstall_base: &str,
+        spec: &ProductSpec,
+        dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let default = default_root(spec);
-        let registered = installed_root(spec)
+        let registered = registry::entry_root_under(uninstall_base, &spec.app_id)
             .filter(|root| root.is_absolute() && root.join(&spec.exe).is_file());
         let target = dir
             .or(registered.as_deref())
             .or(default.as_deref())
             .ok_or_else(|| "no folder to install in".to_owned())?;
         let root = checked_path_for(spec, target)?;
-        if owned_by_other_channel(spec, &root) {
+        if owned_by_other_channel_under(uninstall_base, spec, &root) {
             return Err(format!(
                 "{} belongs to another {} install.",
                 root.display(),
@@ -41,8 +51,17 @@ impl InstallLocation {
 
     /// Re-validates path safety and channel ownership immediately before closing/swapping.
     pub fn revalidate(&self, spec: &ProductSpec) -> Result<(), String> {
+        self.revalidate_under(registry::UNINSTALL_KEY, spec)
+    }
+
+    /// Re-validates path safety and channel ownership under an explicit `HKCU` uninstall base key.
+    pub(crate) fn revalidate_under(
+        &self,
+        uninstall_base: &str,
+        spec: &ProductSpec,
+    ) -> Result<(), String> {
         let root = checked_path_for(spec, &self.root)?;
-        if owned_by_other_channel(spec, &root) {
+        if owned_by_other_channel_under(uninstall_base, spec, &root) {
             return Err(format!(
                 "{} belongs to another {} install.",
                 root.display(),
@@ -99,11 +118,13 @@ pub(crate) fn check_install_contents(spec: &ProductSpec, root: &Path) -> Result<
     Ok(())
 }
 
-fn owned_by_other_channel(spec: &ProductSpec, root: &Path) -> bool {
-    registry::other_entries(spec).into_iter().any(|id| {
-        let Some(loc) = registry::entry_root(&id) else {
-            return false;
-        };
+fn owned_by_other_channel_under(uninstall_base: &str, spec: &ProductSpec, root: &Path) -> bool {
+    registry::other_entries_under(uninstall_base, spec)
+        .into_iter()
+        .any(|id| {
+            let Some(loc) = registry::entry_root_under(uninstall_base, &id) else {
+                return false;
+            };
         let actual = physical(&loc).ok();
         let live = loc.join(&spec.exe).is_file()
             || actual
@@ -177,7 +198,7 @@ pub fn checked_path(raw: &Path) -> Result<PathBuf, String> {
         return Err(bad());
     }
     if std::fs::symlink_metadata(&path).is_ok_and(|m| {
-        m.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+        m.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
             != 0
     }) {
         return Err(bad());

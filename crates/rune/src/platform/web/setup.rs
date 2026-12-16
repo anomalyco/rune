@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use winit::{
+use rune_window::{
     event_loop::ActiveEventLoop,
     platform::web::WindowExtWebSys,
 };
@@ -189,9 +189,12 @@ impl Browser {
         let dev_state_key = pending.dev_state_key.take();
         let fit_height = pending.fit_height;
         let keep_awake = pending.keep_awake;
+        let inhibit_shortcuts = pending.inhibit_shortcuts;
         let confirm_leave = pending.confirm_leave;
         let ambient_period = pending.ambient_period;
         let unfocused_period = pending.unfocused_period;
+        let rest_after = pending.rest_after;
+        let idle_surface_after = pending.web_idle_surface_reconfigure;
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
@@ -225,12 +228,12 @@ impl Browser {
         // (Chromium's emulated device scale) would otherwise leave the height at the CSS
         // height, which its style stretches back over the screen: a 2× vertical stretch.
         let inner = window.inner_size();
-        let css = window.canvas().map_or((0.0, 0.0), |c| {
+        let css = window.html_canvas().map_or((0.0, 0.0), |c| {
             (c.client_width().max(0) as f32, c.client_height().max(0) as f32)
         });
         let fixed =
             web_math::fix_canvas_size(css, (inner.width, inner.height), spec_size, scale, fit_height);
-        let mut size = winit::dpi::PhysicalSize::new(fixed.0, fixed.1);
+        let mut size = rune_window::dpi::PhysicalSize::new(fixed.0, fixed.1);
         let dark = web_sys::window()
             .and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten())
             .is_some_and(|q| q.matches());
@@ -295,7 +298,7 @@ impl Browser {
             };
             app.rt_mut().set_viewport((w, h), scale);
             size.height = (h * scale).round().max(1.0) as u32;
-            if let Some(canvas) = window.canvas() {
+            if let Some(canvas) = window.html_canvas() {
                 canvas.style().set_property("height", &format!("{h}px")).ok();
             }
         }
@@ -327,20 +330,20 @@ impl Browser {
         let mut started_webgl = false;
         let mut owns_gpu_device = true;
         let mut shares_gpu_device = false;
-        let initial_suspended = window.canvas().as_ref().is_some_and(|c| {
+        let initial_suspended = window.html_canvas().as_ref().is_some_and(|c| {
             web_math::initial_web_suspended(health::canvas_hidden_or_detached(c), css, fit_height)
         });
+        let start_covered = web_math::web_surface_covered(
+            !doc_visible,
+            initial_suspended,
+            self.occluded,
+        );
         let draw = match gpu {
             Some(ready) => match gpu::gpu_side(
                 ready,
                 gpu::GpuSideConfig {
-                    canvas: window.canvas(),
                     size: physical,
-                    start_covered: web_math::web_surface_covered(
-                        !doc_visible,
-                        initial_suspended,
-                        self.occluded,
-                    ),
+                    start_covered,
                     transparent: self.transparent,
                     policy: self.gpu_loss_policy,
                 },
@@ -350,11 +353,11 @@ impl Browser {
             ) {
                 Ok(side) => {
                     if !gpu_first
-                        && let Some(c) = window.canvas()
+                        && let Some(c) = window.html_canvas()
                     {
                         c.style().remove_property("opacity").ok();
                     }
-                    started_webgl = side.backend == wgpu::Backend::Gl;
+                    started_webgl = side.backend == rune_gpu::Backend::Gl;
                     if let Some(shared) = islands::clone_shared_webgpu(&side.gpu) {
                         if self.shared_webgpu.is_none() {
                             self.shared_webgpu = Some(shared);
@@ -365,7 +368,10 @@ impl Browser {
                             .is_some_and(|s| side.gpu.device == s.device);
                         owns_gpu_device = !shares_gpu_device;
                     }
+                    let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
+                    self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                     app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+                    app.rt_mut().set_gpu_adapter_info(Some(adapter_info));
                     Draw::Gpu(side)
                 }
                 Err(e) if !gpu_first => {
@@ -373,7 +379,7 @@ impl Browser {
                         &format!("rune: the page draws on the CPU ({e})").into(),
                     );
                     crate::marks::mark("web.gpu.failed");
-                    let Some(canvas) = window.canvas() else {
+                    let Some(canvas) = window.html_canvas() else {
                         return;
                     };
                     let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
@@ -387,7 +393,9 @@ impl Browser {
                         return;
                     };
                     crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                    self.shared.set_gpu_adapter_info(None);
                     app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+                    app.rt_mut().set_gpu_adapter_info(None);
                     early_gpu_fallback = Some(e);
                     Draw::Cpu {
                         cpu,
@@ -406,7 +414,7 @@ impl Browser {
             },
             None if terminal_init_error.is_some() => Draw::TerminalFailed,
             None => {
-                let Some(canvas) = window.canvas() else {
+                let Some(canvas) = window.html_canvas() else {
                     return;
                 };
                 let cpu = if web_math::cpu_canvas::cpu_canvas_in_place(self.start, self.embedded) {
@@ -425,9 +433,11 @@ impl Browser {
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                self.shared.set_gpu_adapter_info(None);
                 app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+                app.rt_mut().set_gpu_adapter_info(None);
                 let reason = web_math::draw_mode::CpuReason::for_start(self.start);
-                let cpu = cpu.with_boot_cap(web_math::cpu_canvas::cpu_reason_caps_boot_dpr(reason));
+                let cpu = cpu.with_cap(web_math::cpu_canvas::CpuBackingCap::for_reason(reason));
                 Draw::Cpu { cpu, reason }
             }
         };
@@ -437,7 +447,7 @@ impl Browser {
         let cursor = crate::cursor::os::OsCursor::new();
         input::configure_runtime_policies(app.rt_mut());
         let input = input::Bridge::new(
-            &window.canvas().unwrap(),
+            &window.html_canvas().unwrap(),
             std::rc::Rc::downgrade(&self.running),
             window.clone(),
             input::Mode {
@@ -457,6 +467,9 @@ impl Browser {
         }));
         if keep_awake {
             input::sync_keep_awake(&input.handle, true);
+        }
+        if inhibit_shortcuts {
+            input::sync_inhibit_shortcuts(&input.handle, true);
         }
         _ = app.set_network_status(network::current_status());
         let lifecycle =
@@ -513,6 +526,10 @@ impl Browser {
                 doc_focused,
             ),
             rest: crate::window::Rest::default(),
+            rest_after,
+            idle_surface_after,
+            idle_surface_config: Default::default(),
+            idle_surface: Default::default(),
             suspended: initial_suspended,
             frame_touch: web_math::present::WebFrameTouch::Full,
             raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible),
@@ -529,6 +546,9 @@ impl Browser {
             band: None,
             size: physical,
             on_ready,
+            first_ready: web_math::ready::WebFirstReady::default(),
+            ready_alive: std::rc::Rc::new(std::cell::Cell::new(true)),
+            initial_covered_polled: false,
             frame_reports,
             observability,
             late_fonts,
@@ -552,6 +572,13 @@ impl Browser {
         if run.pinch_zoom_eligible() && run.input.pinch_scale > 1.0 {
             let _ = run.sync_surface_scale(&window);
         }
+        let is_quitting = self.shared.quitting.load(std::sync::atomic::Ordering::Acquire);
+        let should_end = if terminal_init_error.is_some() || is_quitting {
+            run.disarm_first_ready();
+            false
+        } else {
+            run.init_first_ready(now, start_covered, &window)
+        };
         *self.running.borrow_mut() = Some(run);
         if !queued_shared.is_empty() {
             for island in queued_shared {
@@ -575,7 +602,9 @@ impl Browser {
         if let Some(reason) = terminal_init_error {
             self.enter_terminal_gpu_loss(reason.clone());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
-        } else {
+        } else if should_end || is_quitting {
+            self.retire_primary_or_end(event_loop);
+        } else if !start_covered {
             self.request_primary_redraw();
         }
     }

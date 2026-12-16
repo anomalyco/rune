@@ -16,23 +16,22 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_ulong, c_void};
-use std::future::ready;
-use std::pin::Pin;
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSError, NSString};
+#[cfg(feature = "metal-wgsl-compiler")]
+use objc2_metal::{MTLCompileOptions, MTLDevice};
 use objc2_metal::{MTLFunction, MTLLibrary};
-use wgpu::custom::*;
 
 use super::layout::LayoutRaw;
 use super::{Obj, Shared, builtin, send_sync};
 
-/// Compact `fmt::Debug` stub for `wgpu::custom` Metal wrappers so `Dyn*` vtables do not pull
-/// derived `Debug` formatting code (such as `naga::Module` / `ModuleInfo` or `wgpu::Limits`)
+/// Compact `fmt::Debug` stub for `crate::types::custom` Metal wrappers so `Dyn*` vtables do not pull
+/// derived `Debug` formatting code (such as `naga::Module` / `ModuleInfo` or `crate::types::Limits`)
 /// into Apple binaries.
 macro_rules! debug_stub {
     ($($t:ident),+ $(,)?) => {
@@ -127,27 +126,20 @@ pub(super) struct WgslCompilerHooks {
     ) -> Result<Compiled, CompileError>,
     pub(super) translate_raw: fn(
         parsed: &ParsedIr,
-        checks: &wgpu::ShaderRuntimeChecks,
+        checks: &crate::types::ShaderRuntimeChecks,
         point: &Point<'_>,
         resources: &EntryPointResources,
-        binding_array_lengths: &BTreeMap<ResourceBinding, u32>,
         points: bool,
         lang: (u8, u8),
     ) -> Result<Msl, String>,
-    pub(super) derive_layout: fn(
-        uses: &[super::derive::Use<'_>],
-        device_features: wgpu::Features,
-        device_limits: crate::binding_array::BindingArrayLimits,
-        ray_query_limits: crate::ray_query::RayQueryLimits,
-    ) -> Result<Arc<LayoutRaw>, String>,
 }
 
 static WGSL_COMPILER_HOOK: OnceLock<WgslCompilerHooks> = OnceLock::new();
 
 /// Registers the runtime WGSL->MSL compiler hook table once; concurrent or duplicate calls are
 /// no-ops.
-#[cfg(feature = "metal-wgsl-compiler")]
 #[inline]
+#[cfg_attr(not(feature = "metal-wgsl-compiler"), allow(dead_code))]
 pub(super) fn register_wgsl_compiler_hooks(hooks: WgslCompilerHooks) {
     WGSL_COMPILER_HOOK.set(hooks).ok();
 }
@@ -191,7 +183,7 @@ pub(crate) struct Ir {
     source: String,
     pub(super) hash: rune_core::blake3::Hash,
     parsed: OnceLock<Result<ParsedIr, String>>,
-    pub(super) checks: wgpu::ShaderRuntimeChecks,
+    pub(super) checks: crate::types::ShaderRuntimeChecks,
 }
 debug_stub!(ShaderModule, Ir);
 
@@ -239,14 +231,6 @@ pub(super) struct Compiled {
     pub(super) workgroup_memory: Vec<u32>,
     /// True when loaded from `builtin_native.metallib` so pipeline creation can retry from WGSL if rejected.
     pub(super) from_builtin: bool,
-}
-
-/// One stage of a pipeline, as `compile` needs it.
-pub(super) struct Stage<'a> {
-    pub(super) module: &'a wgpu::ShaderModule,
-    pub(super) entry: Option<&'a str>,
-    pub(super) constants: &'a [(&'a str, f64)],
-    pub(super) kind: ShaderStage,
 }
 
 /// The entry point a stage runs, named or the module's only one of its kind.
@@ -321,7 +305,7 @@ static NOOP_DISPATCH_DESTRUCTOR: StaticNoopBlock = StaticNoopBlock {
 impl Ir {
     /// Parses and validates `source` now, unless it is a built-in shader, which parses only if a
     /// pipeline needs a function the precompiled library lacks.
-    pub(super) fn new(shared: &Shared, label: &str, source: &str, checks: wgpu::ShaderRuntimeChecks) -> Self {
+    pub(super) fn new(shared: &Shared, label: &str, source: &str, checks: crate::types::ShaderRuntimeChecks) -> Self {
         Self::new_with_hooks(shared, label, source, checks, wgsl_compiler_hooks())
     }
 
@@ -329,20 +313,20 @@ impl Ir {
         shared: &Shared,
         label: &str,
         source: &str,
-        checks: wgpu::ShaderRuntimeChecks,
+        checks: crate::types::ShaderRuntimeChecks,
         hooks: Option<&WgslCompilerHooks>,
     ) -> Self {
         let hash = source_hash(source);
         let ir = Ir { label: label.into(), source: source.into(), hash, parsed: OnceLock::new(), checks };
         if !builtin::known(&hash) && let Err(error) = ir.try_parsed_with(hooks) {
-            shared.report(wgpu::ErrorFilter::Validation, error.clone());
+            shared.report(crate::types::ErrorFilter::Validation, error.clone());
         }
         ir
     }
 
     #[cfg(feature = "metal-wgsl-compiler")]
-    pub(super) fn parse(label: &str, source: &str, checks: wgpu::ShaderRuntimeChecks) -> Self {
-        super::wgsl_compiler::register();
+    pub(super) fn parse(label: &str, source: &str, checks: crate::types::ShaderRuntimeChecks) -> Self {
+        register_builtin_wgsl_compiler();
         let ir = Ir { label: label.into(), source: source.into(), hash: source_hash(source), parsed: OnceLock::new(), checks };
         ir.parsed();
         ir
@@ -380,15 +364,47 @@ impl Ir {
         self.parsed.get().is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn for_key_test(source: &str, checks: crate::types::ShaderRuntimeChecks) -> Self {
+        Self { label: "test".into(), source: source.into(), hash: source_hash(source), parsed: OnceLock::new(), checks }
+    }
+
     pub(super) fn ready(&self) -> bool {
         self.parsed.get().is_none_or(Result::is_ok)
     }
 }
 
+/// Parses a pre-hashed `"b3:<64 hex>"` sentinel emitted by WGSL-compiler-free Apple builds
+/// directly into its 32-byte BLAKE3 digest so built-in `.metallib` lookups match identically
+/// without embedding raw `.wgsl` text in `__TEXT,__const`.
+fn parse_prebuilt_blake3(source: &str) -> Option<rune_core::blake3::Hash> {
+    let hex = source.strip_prefix("b3:")?.as_bytes();
+    if hex.len() != 64 {
+        return None;
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
+        *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(rune_core::blake3::Hash::from_bytes(out))
+}
+
 /// BLAKE3 of `source` with each `\r\n` read as `\n`: a built-in shader's WGSL from a checkout
 /// with CRLF line endings (one made before `.gitattributes`, or an archive) keys the same
 /// precompiled function as an LF one. LF text, the usual case, costs one scan for `\r`.
+/// Pre-hashed `"b3:<64 hex>"` sentinels decode straight into their 32-byte digest.
 pub(super) fn source_hash(source: &str) -> rune_core::blake3::Hash {
+    if let Some(prehashed) = parse_prebuilt_blake3(source) {
+        return prehashed;
+    }
     if !source.as_bytes().contains(&b'\r') {
         return rune_core::blake3::hash(source.as_bytes());
     }
@@ -401,14 +417,13 @@ pub(super) fn source_hash(source: &str) -> rune_core::blake3::Hash {
 }
 
 impl ShaderModule {
-    pub(crate) fn new(shared: &Shared, desc: wgpu::ShaderModuleDescriptor<'_>, checks: wgpu::ShaderRuntimeChecks) -> Self {
-        let wgpu::ShaderSource::Wgsl(source) = desc.source else { super::unsupported!("shaders other than WGSL") };
+    pub(crate) fn new(shared: &Shared, desc: crate::types::ShaderModuleDescriptor<'_>, checks: crate::types::ShaderRuntimeChecks) -> Self {
+        let crate::types::ShaderSource::Wgsl(source) = desc.source else { super::unsupported!("shaders other than WGSL") };
         ShaderModule::Naga(Box::new(Ir::new(shared, desc.label.unwrap_or("shader"), &source, checks)))
     }
 
-    pub(crate) fn passthrough(shared: &Shared, desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>) -> Self {
-        let bytes = desc.metallib.as_deref().unwrap_or_else(|| super::unsupported!("passthrough shaders other than a metallib"));
-        let entries = desc.entry_points.iter().map(|e| (e.name.to_string(), [e.workgroup_size.0, e.workgroup_size.1, e.workgroup_size.2])).collect();
+    pub(crate) fn from_metallib(shared: &Shared, bytes: &[u8], entry_points: &[(&str, [u32; 3])]) -> Self {
+        let entries = entry_points.iter().map(|&(name, wg)| (name.to_string(), wg)).collect();
         ShaderModule::Library { library: library(shared, bytes), entries }
     }
 
@@ -426,38 +441,30 @@ impl ShaderModule {
     }
 }
 
-impl ShaderModuleInterface for ShaderModule {
-    fn get_compilation_info(&self) -> Pin<Box<dyn ShaderCompilationInfoFuture>> {
-        Box::pin(ready(wgpu::CompilationInfo { messages: Vec::new() }))
-    }
-}
-
-pub(super) fn compile(
+pub(super) fn compile_direct(
     shared: &Shared,
-    stage: &Stage<'_>,
+    shader: &ShaderModule,
+    point: Point<'_>,
     layout: &LayoutRaw,
     stage_index: usize,
     points: bool,
 ) -> Result<Compiled, CompileError> {
-    compile_with_hooks(shared, stage, layout, stage_index, points, wgsl_compiler_hooks())
+    compile_shader_with_hooks(shared, shader, point, layout, stage_index, points, wgsl_compiler_hooks())
 }
 
-pub(super) fn compile_with_hooks(
+fn compile_shader_with_hooks(
     shared: &Shared,
-    stage: &Stage<'_>,
+    shader: &ShaderModule,
+    point: Point<'_>,
     layout: &LayoutRaw,
     stage_index: usize,
     points: bool,
     hooks: Option<&WgslCompilerHooks>,
 ) -> Result<Compiled, CompileError> {
     let resources = &layout.stages[stage_index];
-    let Some(shader) = stage.module.as_custom::<ShaderModule>() else {
-        return Err(CompileError::validation("shader module does not belong to Rune's Metal backend"));
-    };
     match shader {
         ShaderModule::Naga(ir) => {
-            let point = Point { kind: stage.kind, entry: stage.entry, constants: stage.constants };
-            if !layout.has_binding_arrays() {
+            {
                 let key = builtin::key(ir, &point, resources, points);
                 if let Some(compiled) = builtin::find(shared, &key) {
                     return Ok(compiled);
@@ -475,11 +482,11 @@ pub(super) fn compile_with_hooks(
             if resources.sizes_buffer.is_some() {
                 return Err(CompileError::internal("a precompiled library can't read storage buffers' sizes"));
             }
-            let (name, workgroup) = match stage.entry {
+            let (name, workgroup) = match point.entry {
                 Some(name) => entries.iter().find(|(n, _)| n == name).ok_or_else(|| CompileError::internal(format!("no entry point {name}")))?,
                 None => match entries.as_slice() {
                     [entry] => entry,
-                    _ => return Err(CompileError::internal(format!("no single {:?} entry point", stage.kind))),
+                    _ => return Err(CompileError::internal(format!("no single {:?} entry point", point.kind))),
                 },
             };
             let function = function(library, name).map_err(CompileError::internal)?;
@@ -538,26 +545,13 @@ pub(super) fn translate(
     points: bool,
     lang: (u8, u8),
 ) -> Result<Msl, String> {
-    translate_with_lengths(ir, point, resources, &BTreeMap::new(), points, lang)
-}
-
-/// Translates `point` to MSL `lang`, binding `resources` and storage `binding_array_lengths`.
-pub(super) fn translate_with_lengths(
-    ir: &Ir,
-    point: &Point<'_>,
-    resources: &EntryPointResources,
-    binding_array_lengths: &BTreeMap<ResourceBinding, u32>,
-    points: bool,
-    lang: (u8, u8),
-) -> Result<Msl, String> {
-    translate_with_hooks(ir, point, resources, binding_array_lengths, points, lang, wgsl_compiler_hooks())
+    translate_with_hooks(ir, point, resources, points, lang, wgsl_compiler_hooks())
 }
 
 pub(super) fn translate_with_hooks(
     ir: &Ir,
     point: &Point<'_>,
     resources: &EntryPointResources,
-    binding_array_lengths: &BTreeMap<ResourceBinding, u32>,
     points: bool,
     lang: (u8, u8),
     hooks: Option<&WgslCompilerHooks>,
@@ -566,5 +560,228 @@ pub(super) fn translate_with_hooks(
     let Some(hooks) = hooks else {
         return Err(missing_wgsl_compiler_error(&ir.label));
     };
-    (hooks.translate_raw)(parsed, &ir.checks, point, resources, binding_array_lengths, points, lang)
+    (hooks.translate_raw)(parsed, &ir.checks, point, resources, points, lang)
+}
+
+#[inline]
+pub(super) fn register_builtin_wgsl_compiler() {
+    #[cfg(feature = "metal-wgsl-compiler")]
+    {
+        if wgsl_compiler_hooks().is_some() {
+            return;
+        }
+        register_wgsl_compiler_hooks(WgslCompilerHooks {
+            parse: parse_wgsl_builtin,
+            compile_stage: compile_stage_builtin,
+            translate_raw: translate_raw_builtin,
+        });
+    }
+}
+
+#[cfg(feature = "metal-wgsl-compiler")]
+fn parse_wgsl_builtin(label: &str, source: &str) -> Result<ParsedIr, String> {
+    let module = crate::wgsl::parse_and_validate_with_caps(source, crate::wgsl::WgslCapabilities::all())
+        .map_err(|e| format!("{label}: {e}"))?;
+    Ok(Box::new(module))
+}
+
+#[cfg(feature = "metal-wgsl-compiler")]
+fn build_msl_options(
+    point: &Point<'_>,
+    resources: &EntryPointResources,
+    entry_name: Option<String>,
+) -> crate::wgsl::MslOptions {
+    let mut opts = crate::wgsl::MslOptions {
+        immediates_buffer: resources.immediates_buffer,
+        entry_point: entry_name,
+        ..Default::default()
+    };
+    for (&k, v) in &resources.resources {
+        opts.binding_map.insert(
+            (k.group, k.binding),
+            crate::wgsl::MslBindTarget {
+                buffer: v.buffer,
+                texture: v.texture,
+                sampler: v.sampler.map(|BindSamplerTarget::Resource(s)| s),
+                mutable: v.mutable,
+            },
+        );
+    }
+    for &(k, v) in point.constants {
+        opts.overrides.insert(k.to_owned(), v);
+    }
+    opts
+}
+
+#[cfg(feature = "metal-wgsl-compiler")]
+fn resolve_entry_name(module: &crate::wgsl::ValidatedModule, point: &Point<'_>) -> Result<String, String> {
+    let stage = match point.kind {
+        ShaderStage::Vertex => crate::wgsl::WgslStage::Vertex,
+        ShaderStage::Fragment => crate::wgsl::WgslStage::Fragment,
+        ShaderStage::Compute => crate::wgsl::WgslStage::Compute,
+    };
+    match point.entry {
+        Some(name) => Ok(name.to_owned()),
+        None => {
+            let mut eps = module.entry_points().iter().filter(|e| e.stage == stage);
+            match (eps.next(), eps.next()) {
+                (Some(ep), None) => Ok(ep.name.clone()),
+                _ => Err(format!("no single {:?} entry point", point.kind)),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "metal-wgsl-compiler")]
+fn translate_raw_builtin(
+    parsed: &ParsedIr,
+    _checks: &crate::types::ShaderRuntimeChecks,
+    point: &Point<'_>,
+    resources: &EntryPointResources,
+    _points: bool,
+    _lang: (u8, u8),
+) -> Result<Msl, String> {
+    let module = parsed
+        .downcast_ref::<crate::wgsl::ValidatedModule>()
+        .ok_or_else(|| "unexpected Metal shader IR representation".to_owned())?;
+    let name = resolve_entry_name(module, point)?;
+    let opts = build_msl_options(point, resources, Some(name.clone()));
+    let out = crate::wgsl::msl::emit_msl(module, &opts).map_err(|e| format!("{name}: {e}"))?;
+    let (fn_name, workgroup) = out
+        .entry_points
+        .first()
+        .map(|(n, _, wg)| (n.clone(), *wg))
+        .unwrap_or((name, [0; 3]));
+    Ok(Msl {
+        source: out.source,
+        function: fn_name,
+        sized: Vec::new(),
+        workgroup,
+        workgroup_memory: Vec::new(),
+    })
+}
+
+#[cfg(feature = "metal-wgsl-compiler")]
+fn compile_stage_builtin(
+    shared: &Shared,
+    ir: &Ir,
+    parsed: &ParsedIr,
+    point: &Point<'_>,
+    layout: &LayoutRaw,
+    stage_index: usize,
+    points: bool,
+) -> Result<Compiled, CompileError> {
+    let resources = &layout.stages[stage_index];
+    let start = shared.msl_lang();
+    let ((library, msl), used) = crate::msl_version::compile_with_fallback(start, |lang| {
+        let msl = translate_raw_builtin(parsed, &ir.checks, point, resources, points, lang)
+            .map_err(crate::msl_version::AttemptError::translate)?;
+        let compile = MTLCompileOptions::new();
+        compile.setLanguageVersion(super::device::metal_language_version(lang));
+        compile.setPreserveInvariance(true);
+        let library = shared
+            .device
+            .newLibraryWithSource_options_error(&NSString::from_str(&msl.source), Some(&compile))
+            .map_err(|e| {
+                let raw = e.localizedDescription().to_string();
+                let formatted = format!("{}: Metal: {raw}", msl.function);
+                crate::msl_version::AttemptError::compile(raw, formatted)
+            })?;
+        Ok((library, msl))
+    })
+    .map_err(CompileError::internal)?;
+    if used < start {
+        shared.lower_msl_lang(used);
+    }
+    let function = function(&library, &msl.function).map_err(CompileError::internal)?;
+    Ok(Compiled {
+        function,
+        sized: msl.sized,
+        workgroup: msl.workgroup,
+        workgroup_memory: msl.workgroup_memory,
+        from_builtin: false,
+    })
+}
+
+/// Translates `wgsl` with `entries` layout into `(vertex_msl, fragment_msl)` via `rune_gpu::wgsl`.
+#[cfg(feature = "metal-wgsl-compiler")]
+pub fn render_msl(
+    wgsl: &str,
+    entries: &[&[crate::types::BindGroupLayoutEntry]],
+    lang: (u8, u8),
+) -> Result<(String, String), String> {
+    register_builtin_wgsl_compiler();
+    let layouts: Vec<super::layout::BindGroupLayout> = entries
+        .iter()
+        .map(|e| super::layout::BindGroupLayout::from_entries_unchecked(e))
+        .collect();
+    let refs: Vec<Option<&super::layout::BindGroupLayout>> = layouts.iter().map(Some).collect();
+    let pl = super::layout::PipelineLayout::try_from_groups(&refs, 0)?;
+    let parsed = parse_wgsl_builtin("render_msl", wgsl)?;
+    let checks = crate::types::ShaderRuntimeChecks::checked();
+    let vs = translate_raw_builtin(
+        &parsed,
+        &checks,
+        &Point { kind: ShaderStage::Vertex, entry: None, constants: &[] },
+        &pl.raw.stages[0],
+        false,
+        lang,
+    )?;
+    let fs = translate_raw_builtin(
+        &parsed,
+        &checks,
+        &Point { kind: ShaderStage::Fragment, entry: None, constants: &[] },
+        &pl.raw.stages[1],
+        false,
+        lang,
+    )?;
+    Ok((vs.source, fs.source))
+}
+
+/// Stub returning an actionable error when `metal-wgsl-compiler` is disabled.
+#[cfg(not(feature = "metal-wgsl-compiler"))]
+pub fn render_msl(
+    _wgsl: &str,
+    _entries: &[&[crate::types::BindGroupLayoutEntry]],
+    _lang: (u8, u8),
+) -> Result<(String, String), String> {
+    Err("runtime WGSL->MSL translation requires rune-gpu's `metal-wgsl-compiler` feature".to_owned())
+}
+
+#[cfg(test)]
+mod prebuilt_hash_tests {
+    use super::{parse_prebuilt_blake3, source_hash};
+
+    #[test]
+    fn prebuilt_b3_prefix_matches_blake3_hash_byte_for_byte() {
+        let src = crate::mipmap::DOWNSAMPLE_WGSL;
+        let expected = rune_core::blake3::hash(src.replace("\r\n", "\n").as_bytes());
+        let sentinel = format!("b3:{}", expected.to_hex());
+        assert_eq!(source_hash(&sentinel), expected);
+        assert_eq!(source_hash(&sentinel).as_bytes(), expected.as_bytes());
+        assert_eq!(source_hash(src), expected);
+
+        let upper = format!("b3:{}", expected.to_hex().to_ascii_uppercase());
+        assert_eq!(source_hash(&upper), expected);
+
+        let crlf = "struct Foo {\r\n    x: f32,\r\n}\r\n";
+        let lf_hash = rune_core::blake3::hash(b"struct Foo {\n    x: f32,\n}\n");
+        assert_eq!(source_hash(crlf), lf_hash);
+        assert_eq!(source_hash(&format!("b3:{}", lf_hash.to_hex())), lf_hash);
+    }
+
+    #[test]
+    fn malformed_b3_strings_fall_back_to_raw_hashing() {
+        let short = "b3:0123456789abcdef";
+        assert!(parse_prebuilt_blake3(short).is_none());
+        assert_eq!(source_hash(short), rune_core::blake3::hash(short.as_bytes()));
+
+        let bad_hex = format!("b3:{}z", "0".repeat(63));
+        assert!(parse_prebuilt_blake3(&bad_hex).is_none());
+        assert_eq!(source_hash(&bad_hex), rune_core::blake3::hash(bad_hex.as_bytes()));
+
+        let too_long = format!("b3:{}", "a".repeat(65));
+        assert!(parse_prebuilt_blake3(&too_long).is_none());
+        assert_eq!(source_hash(&too_long), rune_core::blake3::hash(too_long.as_bytes()));
+    }
 }

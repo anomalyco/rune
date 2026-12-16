@@ -24,13 +24,20 @@ impl VirtualList {
         if let Some(i) = self.index_of(key) { self.set_row_no_anchor(i, excluded); }
     }
 
+    /// Whether automatic scroll anchoring is active at list-local scroll offset `offset`.
+    #[inline]
+    pub(crate) fn anchors_at(&self, offset: f64) -> bool {
+        !self.no_anchor && (!self.anchor_off_top || offset > 0.5)
+    }
+
     /// Re-picks `anchor` against pre-layout heights if the row chosen by `select`/`hold`
     /// turned out to carry `El::no_scroll_anchor` once built.
     pub fn reanchor_if_excluded(&mut self) {
         let Some((key, _)) = &self.anchor else { return };
-        let excluded = self.no_anchor || self.index_of(key).is_some_and(|i| self.is_row_no_anchor(i));
+        let disabled = self.no_anchor || self.anchor_offset.is_some_and(|o| !self.anchors_at(o));
+        let excluded = disabled || self.index_of(key).is_some_and(|i| self.is_row_no_anchor(i));
         if excluded {
-            self.anchor = if self.no_anchor { None } else { self.anchor_offset.and_then(|o| self.anchor_at(o)) };
+            self.anchor = if disabled { None } else { self.anchor_offset.and_then(|o| self.anchor_at(o)) };
         }
     }
 
@@ -44,22 +51,22 @@ impl VirtualList {
     }
 
     /// The first anchor-eligible item still visible at `offset`, among those `keep` accepts, and its row start.
-    pub fn first_visible(&self, offset: f64, keep: impl Fn(&str) -> bool) -> Option<(String, f64)> {
-        if self.no_anchor { return None; }
+    pub fn first_visible(&self, offset: f64, keep: impl Fn(&str) -> bool) -> Option<(RowKey, f64)> {
+        if !self.anchors_at(offset) { return None; }
         let pad = self.pad_start_f64();
         let rows = self.row_count();
         let first_row = self.extents.first_ending_after_with_pad(pad, offset);
         for r in first_row..rows {
             if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
-                return Some((self.keys[i].as_str().to_owned(), pad + self.prefix(r)));
+                return Some((self.keys[i].clone(), pad + self.prefix(r)));
             }
         }
         None
     }
 
     /// Like `first_visible`, stopping once rows start at or past `offset + self.viewport`.
-    pub(in crate::el) fn first_visible_in_viewport(&self, offset: f64, keep: impl Fn(&str) -> bool) -> Option<(String, f64)> {
-        if self.no_anchor { return None; }
+    pub(in crate::el) fn first_visible_in_viewport(&self, offset: f64, keep: impl Fn(&str) -> bool) -> Option<(RowKey, f64)> {
+        if !self.anchors_at(offset) { return None; }
         let pad = self.pad_start_f64();
         let rows = self.row_count();
         let first_row = self.extents.first_ending_after_with_pad(pad, offset);
@@ -68,7 +75,7 @@ impl VirtualList {
             let row_start = pad + self.prefix(r);
             if row_start.partial_cmp(&limit) != Some(std::cmp::Ordering::Less) { break; }
             if let Some(i) = self.row_item_range(r).find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i])) {
-                return Some((self.keys[i].as_str().to_owned(), row_start));
+                return Some((self.keys[i].clone(), row_start));
             }
         }
         None

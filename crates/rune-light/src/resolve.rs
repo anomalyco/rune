@@ -11,6 +11,8 @@
 //! ([`ResolveMode::Headroom`]), unclamped scene-linear output ([`ResolveMode::Linear`]), or
 //! premultiplied coverage preservation ([`OutputAlpha::Premultiplied`]) for downstream compositing.
 
+#![forbid(unsafe_code)]
+
 use crate::LightRenderer;
 
 /// Knee of the soft shoulder as a fraction of the target headroom (`0.8` at SDR headroom `1.0`).
@@ -76,7 +78,7 @@ impl ResolveMode {
     /// [`Self::Headroom`] and [`Self::Linear`] fall back to [`Self::Sdr`].
     #[inline]
     #[must_use]
-    pub fn effective_for(self, format: wgpu::TextureFormat) -> Self {
+    pub fn effective_for(self, format: rune_gpu::TextureFormat) -> Self {
         let mode = self.sanitized();
         if is_float_format(format) { mode } else { Self::Sdr }
     }
@@ -123,10 +125,10 @@ pub enum OutputAlpha {
 /// assert_eq!(hdr.mode, ResolveMode::Headroom(3.5));
 /// assert_eq!(hdr.alpha, OutputAlpha::Premultiplied);
 /// assert_eq!(
-///     hdr.effective_for(wgpu::TextureFormat::Rgba8Unorm),
+///     hdr.effective_for(rune_gpu::TextureFormat::Rgba8Unorm),
 ///     OutputResolve { mode: ResolveMode::Sdr, alpha: OutputAlpha::Premultiplied },
 /// );
-/// assert_eq!(hdr.effective_for(wgpu::TextureFormat::Rgba16Float), hdr);
+/// assert_eq!(hdr.effective_for(rune_gpu::TextureFormat::Rgba16Float), hdr);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OutputResolve {
@@ -188,7 +190,7 @@ impl OutputResolve {
     /// [`ResolveMode::Sdr`] on non-floating-point targets.
     #[inline]
     #[must_use]
-    pub fn effective_for(self, format: wgpu::TextureFormat) -> Self {
+    pub fn effective_for(self, format: rune_gpu::TextureFormat) -> Self {
         Self { mode: self.mode.effective_for(format), alpha: self.alpha }
     }
 }
@@ -202,8 +204,8 @@ impl Default for OutputResolve {
 
 /// Whether `format` is a floating-point RGBA target able to store linear extended-range values.
 #[inline]
-pub(crate) fn is_float_format(format: wgpu::TextureFormat) -> bool {
-    matches!(format, wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float)
+pub(crate) fn is_float_format(format: rune_gpu::TextureFormat) -> bool {
+    matches!(format, rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float)
 }
 
 /// Packed uniform fields consumed by `shaders/composite.wgsl`.
@@ -215,7 +217,7 @@ pub(crate) struct PackedResolve {
 
 /// Encode `output_format` and `resolve` into `Frame.counts.w` flag bits and `Frame.ext.z` headroom.
 #[inline]
-pub(crate) fn pack_frame_resolve(format: wgpu::TextureFormat, resolve: OutputResolve) -> PackedResolve {
+pub(crate) fn pack_frame_resolve(format: rune_gpu::TextureFormat, resolve: OutputResolve) -> PackedResolve {
     let float_target = is_float_format(format);
     let encode_srgb = !format.is_srgb() && !float_target;
     let effective = resolve.effective_for(format);

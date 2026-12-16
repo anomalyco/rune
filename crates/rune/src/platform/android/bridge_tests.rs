@@ -98,7 +98,7 @@ mod jni_attach_tests {
 
     const JNI_ERR: i32 = -1;
 
-    /// C-ABI mirror of `jni_sys::JNIInvokeInterface_` so vtable attachment, daemon fallback,
+    /// C-ABI mirror of `rune_core::android_ffi::JNIInvokeInterface_` so vtable attachment, daemon fallback,
     /// thread-exit detachment, and shared teardown guards run on every desktop test target.
     #[repr(C)]
     #[allow(dead_code, non_snake_case)]

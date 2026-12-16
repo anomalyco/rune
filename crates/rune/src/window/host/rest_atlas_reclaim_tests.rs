@@ -117,18 +117,18 @@ fn mid_prepare_gpu_mask_eviction_invalidates_keep_cycles_and_recovers_next_frame
     };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let size = (480, 180);
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("mid-prepare-eviction-test"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -166,7 +166,10 @@ fn mid_prepare_gpu_mask_eviction_invalidates_keep_cycles_and_recovers_next_frame
     renderer.submit(&gpu.queue, encoder);
     assert!(!rt.core().needs_commit());
 
-    if cfg!(target_vendor = "apple") || renderer.core.is_software_adapter() {
+    if cfg!(target_vendor = "apple")
+        || renderer.core.uses_cpu_atlas_fills()
+        || !renderer.core.allows_atlas_t2t_copy()
+    {
         // Apple Silicon keeps CPU outline backing and software adapters fill Windfoil masks on CPU
         // instead of promoting `GpuMask`; still verify
         // `invalidate_rendered_text` advances `paint_count` and recovers on the next frame.
@@ -321,7 +324,7 @@ fn retire_trim_unused_syncs_atlas_used_rows_and_clears_empty_page_epoch() {
             .core
             .atlas
             .usage()
-            .contains(wgpu::TextureUsages::COPY_SRC)
+            .contains(rune_gpu::TextureUsages::COPY_SRC)
     {
         assert_eq!(
             renderer.core.atlas.height(),
@@ -347,18 +350,18 @@ fn delegating_empty_effect_registry_hash_only_wake_runs_prepare_ui_once() {
         return;
     };
     let size = (240u32, 120u32);
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("empty-effect-registry-hash-only-test"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());

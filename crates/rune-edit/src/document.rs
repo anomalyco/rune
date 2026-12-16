@@ -37,7 +37,7 @@ impl TextEdit {
             edited_tag: EditedTag::default(),
             content_rev: EditRevision::default(),
             column: Column::Free,
-            affinity: parley::Affinity::Downstream,
+            affinity: Affinity::Downstream,
             dir: FieldDir::Natural,
             concealed: Vec::new(),
             replacements: Vec::new(),
@@ -239,6 +239,21 @@ impl TextEdit {
     /// Serialize the current selection (`self.range()`) to HTML, or `""` when the selection is empty.
     pub fn selected_html(&self) -> String {
         self.selected_html_inner(None)
+    }
+
+    /// Serialize model byte range `range` of `self` to HTML, or `""` when `range` is empty or the
+    /// field is secure.
+    pub fn selected_html_range(&self, range: std::ops::Range<usize>) -> String {
+        if self.secure {
+            return String::new();
+        }
+        let len = self.text.len();
+        let a = Self::clamp_char_boundary(&self.text, range.start.min(len));
+        let b = Self::clamp_char_boundary(&self.text, range.end.min(len));
+        if a >= b {
+            return String::new();
+        }
+        html::serialize_html_with(&self.synced(), a..b, None)
     }
 
     /// Like [`selected_html`](Self::selected_html), mapping each wholly selected [`Mark::Pill`] to

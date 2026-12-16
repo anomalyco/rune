@@ -1,4 +1,4 @@
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::color::Color;
 
 use super::*;
@@ -104,9 +104,8 @@ fn assert_flows_identical(
         "paragraph count"
     );
     for (i, (gp, wp)) in got_pl
-        .paragraphs
-        .iter()
-        .zip(want_pl.paragraphs.iter())
+        .resolved_paragraphs()
+        .zip(want_pl.resolved_paragraphs())
         .enumerate()
     {
         assert_eq!(

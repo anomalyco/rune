@@ -4,7 +4,7 @@
 use rune::{El, Tx};
 use rune_headless::{DateSegment, DateTimeSegment, TimeSegment};
 
-use super::picker::{BindPopover, style_picker_button};
+use super::picker::{BindPopover, PickerButtonTokens, style_picker_button};
 use super::segment_ui::{leading_icon, section_divider, separator_el, time_separator_el};
 use super::{DateTimeFieldState, DateTimeValue, SegmentedFieldChrome, impl_segmented_field_builders, segments_row};
 #[cfg(test)]
@@ -35,7 +35,6 @@ use crate::{Kit, glyphs};
 /// ```
 pub struct DateTimeField {
     inner: rune_headless::DateTimeField,
-    hour_cycle_set: bool,
     bind_popover: Option<BindPopover>,
     leading_icon: Option<bool>,
     chrome: SegmentedFieldChrome,
@@ -48,7 +47,6 @@ impl DateTimeField {
     pub fn new(state: &DateTimeFieldState) -> DateTimeField {
         DateTimeField {
             inner: rune_headless::DateTimeField::new(state),
-            hour_cycle_set: false,
             bind_popover: None,
             leading_icon: None,
             chrome: SegmentedFieldChrome::new(260.0),
@@ -98,11 +96,10 @@ impl DateTimeField {
         let shell = prep.shell;
         let look = prep.look;
         let style = prep.style;
-        let height = prep.height;
         let sep_color = prep.sep_color;
-        let kit_btn = k.clone();
+        let btn_tokens = PickerButtonTokens::from_kit(k, prep.height);
 
-        let base = if self.hour_cycle_set {
+        let base = if self.inner.has_hour_cycle_override() {
             self.inner
         } else {
             self.inner.hour_cycle(k.hour_cycle())
@@ -122,9 +119,9 @@ impl DateTimeField {
                 };
                 look.render(seg, min_width)
             })
-            .render_date_separator(move |glyph| separator_el(glyph, style, sep_color))
+            .render_date_separator_str(move |glyph| separator_el(glyph, style, sep_color))
             .render_time_separator(move |kind| time_separator_el(kind, style, sep_color))
-            .render_picker_button(move |btn| style_picker_button(&kit_btn, height, btn.disabled));
+            .render_picker_button(move |btn| style_picker_button(btn_tokens, btn.disabled));
 
         if let Some(label) = prep.label {
             inner = inner.label(label);

@@ -411,9 +411,14 @@ fn cold_rare_tails_stay_unallocated_for_hot_builders_and_guard_clearers() {
         "non-modal modifiers must not CoW-clone shared Handlers"
     );
     let h = non_modal.handlers.get().expect("on_press allocates Handlers");
+    assert!(h.mid.is_empty(), "hot press/cursor/press_scale must not allocate HandlersMid");
     assert!(h.rare.is_empty(), "hot press/cursor/press_scale must not allocate HandlersRare");
     let dbl = non_modal.on_double_press(|_: &mut ()| {});
-    assert!(!dbl.handlers.get().unwrap().rare.is_empty(), "rare handler allocates HandlersRare");
+    let dbl_h = dbl.handlers.get().unwrap();
+    assert!(!dbl_h.mid.is_empty(), "mid handler allocates HandlersMid");
+    assert!(dbl_h.rare.is_empty(), "on_double_press must not allocate HandlersRare");
+    let dragged = dbl.on_drag(|_: &mut (), _, _| {});
+    assert!(!dragged.handlers.get().unwrap().rare.is_empty(), "rare handler allocates HandlersRare");
 
     // 2. VisualCold: clip_rounded/group_opacity/hover_fill/press_fill stay in VisualCold without
     // allocating VisualRare, and clearers / no-op default setters keep VisualRare unallocated.

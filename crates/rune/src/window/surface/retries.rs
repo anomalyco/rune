@@ -133,7 +133,6 @@ impl SurfaceRetries {
         self.state.effective_losses(now)
     }
 
-    #[cfg(test)]
     pub(in crate::window) fn mode(&self) -> Option<crate::gpu::fallback::GpuMode> {
         self.state.mode()
     }

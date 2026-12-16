@@ -13,17 +13,17 @@ impl GradeRunner {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_input_pass(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         input: &GradeInput<'_>,
         space: GradingSpace,
-        dst_view: &wgpu::TextureView,
-        dst_format: wgpu::TextureFormat,
+        dst_view: &rune_gpu::TextureView,
+        dst_format: rune_gpu::TextureFormat,
         uniform_idx: usize,
     ) -> Result<(), GradeError> {
         match input {
-            GradeInput::Texture2d { view, .. } => self.encode_single_pass(
+            GradeInput::Texture2d { view, size } => self.encode_single_pass(
                 device,
                 queue,
                 encoder,
@@ -33,23 +33,27 @@ impl GradeRunner {
                 view,
                 dst_view,
                 dst_format,
+                *size,
                 uniform_idx,
             ),
             GradeInput::Imported(imported) => {
-                let ubuf = self.write_uniform(
+                self.write_uniform(
                     device,
                     queue,
                     uniform_idx,
                     &ingest_uniforms(imported, space),
                 );
-                let plane0 = imported.texture().create_view(&wgpu::TextureViewDescriptor::default());
-                let plane1 = imported
-                    .chroma()
-                    .map(|c| c.create_view(&wgpu::TextureViewDescriptor::default()));
-                let plane1_ref = plane1.as_ref().unwrap_or(&plane0);
-                let bind = self.make_dual_bg(device, &ubuf, &plane0, plane1_ref);
                 let pipeline =
                     self.pipelines.get_builtin(device, BuiltInPass::Ingest, dst_format)?;
+                let ubuf = &self.uniform_buffers[uniform_idx];
+                let bind = self.bind_cache.ingest_bind_group(
+                    device,
+                    &self.pipelines.dual_bgl,
+                    &self.sampler_linear,
+                    uniform_idx,
+                    ubuf,
+                    imported,
+                );
                 record_fullscreen_pass(encoder, "grade ingest", dst_view, &pipeline, &bind);
                 Ok(())
             }
@@ -66,7 +70,7 @@ impl GradeRunner {
                 device,
                 queue,
                 encoder,
-                wgpu::BindingResource::ExternalTexture(texture),
+                rune_gpu::BindingResource::ExternalTexture(texture),
                 dst_view,
                 dst_format,
                 uniform_idx,
@@ -77,25 +81,27 @@ impl GradeRunner {
     #[allow(clippy::too_many_arguments)]
     fn encode_external_resource(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        resource: wgpu::BindingResource<'_>,
-        dst_view: &wgpu::TextureView,
-        dst_format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        resource: rune_gpu::BindingResource<'_>,
+        dst_view: &rune_gpu::TextureView,
+        dst_format: rune_gpu::TextureFormat,
         uniform_idx: usize,
     ) -> Result<(), GradeError> {
         let (bgl, pipeline) = self.pipelines.get_external(device, dst_format)?;
-        let ubuf = self.write_uniform(device, queue, uniform_idx, &PassUniforms::default());
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.write_uniform(device, queue, uniform_idx, &PassUniforms::default());
+        let ubuf = &self.uniform_buffers[uniform_idx];
+        // WebGPU external textures are valid only for the synchronous frame turn; never cache.
+        let bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("grade external bg"),
             layout: &bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                rune_gpu::BindGroupEntry { binding: 1, resource },
+                rune_gpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
+                    resource: rune_gpu::BindingResource::Sampler(&self.sampler_linear),
                 },
             ],
         });
@@ -106,35 +112,45 @@ impl GradeRunner {
     #[allow(clippy::too_many_arguments)]
     fn encode_single_pass(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         pass: BuiltInPass,
         label: &str,
         uniforms: &PassUniforms,
-        src_view: &wgpu::TextureView,
-        dst_view: &wgpu::TextureView,
-        dst_format: wgpu::TextureFormat,
+        src_view: &rune_gpu::TextureView,
+        dst_view: &rune_gpu::TextureView,
+        dst_format: rune_gpu::TextureFormat,
+        size: [u32; 2],
         uniform_idx: usize,
     ) -> Result<(), GradeError> {
-        let ubuf = self.write_uniform(device, queue, uniform_idx, uniforms);
-        let bind = self.make_single_bg(device, &ubuf, src_view);
+        self.write_uniform(device, queue, uniform_idx, uniforms);
         let pipe = self.pipelines.get_builtin(device, pass, dst_format)?;
-        record_fullscreen_pass(encoder, label, dst_view, &pipe, &bind);
+        let ubuf = &self.uniform_buffers[uniform_idx];
+        let bind = self.bind_cache.single_bind_group(
+            device,
+            &self.pipelines.single_bgl,
+            &self.sampler_linear,
+            uniform_idx,
+            ubuf,
+            src_view,
+            size,
+        );
+        record_fullscreen_pass(encoder, label, dst_view, &pipe, bind);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_stage_step(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         step: &ScheduledStep,
-        src_view: &wgpu::TextureView,
-        secondary_view: Option<&wgpu::TextureView>,
-        dst_view: &wgpu::TextureView,
-        dst_format: wgpu::TextureFormat,
+        src_view: &rune_gpu::TextureView,
+        secondary_view: Option<&rune_gpu::TextureView>,
+        dst_view: &rune_gpu::TextureView,
+        dst_format: rune_gpu::TextureFormat,
         size: [u32; 2],
         uniform_idx: usize,
     ) -> Result<(), GradeError> {
@@ -150,6 +166,7 @@ impl GradeRunner {
                 src_view,
                 dst_view,
                 dst_format,
+                size,
                 uniform_idx,
             ),
             ScheduledStep::Cdl(c) => self.encode_single_pass(
@@ -162,6 +179,7 @@ impl GradeRunner {
                 src_view,
                 dst_view,
                 dst_format,
+                size,
                 uniform_idx,
             ),
             ScheduledStep::Grain(g) => self.encode_single_pass(
@@ -174,6 +192,7 @@ impl GradeRunner {
                 src_view,
                 dst_view,
                 dst_format,
+                size,
                 uniform_idx,
             ),
             ScheduledStep::BlurH(b) => self.encode_single_pass(
@@ -186,6 +205,7 @@ impl GradeRunner {
                 src_view,
                 dst_view,
                 dst_format,
+                size,
                 uniform_idx,
             ),
             ScheduledStep::BlurV(b) => self.encode_single_pass(
@@ -198,49 +218,55 @@ impl GradeRunner {
                 src_view,
                 dst_view,
                 dst_format,
+                size,
                 uniform_idx,
             ),
             ScheduledStep::Lut3d(stage) => {
-                let ubuf = self.write_uniform(device, queue, uniform_idx, &lut_uniforms(stage));
+                self.write_uniform(device, queue, uniform_idx, &lut_uniforms(stage));
                 let lut_view =
                     self.lut_cache.get_or_upload(device, queue, &stage.lut, self.config.lut_format);
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("grade lut bg"),
-                    layout: &self.pipelines.lut_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(src_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&lut_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler_lut),
-                        },
-                    ],
-                });
+                if self.bind_cache.note_lut_evictions(self.lut_cache.evictions()) {
+                    let lut_cache = &self.lut_cache;
+                    self.bind_cache.retain_luts(|hash, fmt| lut_cache.contains(hash, fmt));
+                }
                 let pass = match stage.interpolation {
                     LutInterpolation::Trilinear => BuiltInPass::LutTrilinear,
                     LutInterpolation::Tetrahedral => BuiltInPass::LutTetrahedral,
                 };
                 let pipe = self.pipelines.get_builtin(device, pass, dst_format)?;
-                record_fullscreen_pass(encoder, "grade lut3d", dst_view, &pipe, &bind);
+                let ubuf = &self.uniform_buffers[uniform_idx];
+                let bind = self.bind_cache.lut_bind_group(
+                    device,
+                    &self.pipelines.lut_bgl,
+                    &self.sampler_linear,
+                    &self.sampler_lut,
+                    uniform_idx,
+                    ubuf,
+                    src_view,
+                    &lut_view,
+                    stage.lut.content_hash(),
+                    self.config.lut_format,
+                    size,
+                );
+                record_fullscreen_pass(encoder, "grade lut3d", dst_view, &pipe, bind);
                 Ok(())
             }
             ScheduledStep::Wipe(w) => {
                 let sec = secondary_view.ok_or(GradeError::MissingSecondaryInput)?;
-                let ubuf = self.write_uniform(device, queue, uniform_idx, &wipe_uniforms(w));
-                let bind = self.make_dual_bg(device, &ubuf, src_view, sec);
+                self.write_uniform(device, queue, uniform_idx, &wipe_uniforms(w));
                 let pipe = self.pipelines.get_builtin(device, BuiltInPass::Wipe, dst_format)?;
-                record_fullscreen_pass(encoder, "grade wipe", dst_view, &pipe, &bind);
+                let ubuf = &self.uniform_buffers[uniform_idx];
+                let bind = self.bind_cache.dual_bind_group(
+                    device,
+                    &self.pipelines.dual_bgl,
+                    &self.sampler_linear,
+                    uniform_idx,
+                    ubuf,
+                    src_view,
+                    sec,
+                    size,
+                );
+                record_fullscreen_pass(encoder, "grade wipe", dst_view, &pipe, bind);
                 Ok(())
             }
             ScheduledStep::Custom(custom) => {
@@ -252,10 +278,20 @@ impl GradeRunner {
                     v3: custom.params[3],
                     u0: [size[0], size[1], uniform_idx as u32, 0],
                 };
-                let ubuf = self.write_uniform(device, queue, uniform_idx, &u);
-                let bind = self.make_dual_bg(device, &ubuf, src_view, sec);
+                self.write_uniform(device, queue, uniform_idx, &u);
                 let pipe = self.pipelines.get_custom(device, custom, dst_format)?;
-                record_fullscreen_pass(encoder, "grade custom", dst_view, &pipe, &bind);
+                let ubuf = &self.uniform_buffers[uniform_idx];
+                let bind = self.bind_cache.dual_bind_group(
+                    device,
+                    &self.pipelines.dual_bgl,
+                    &self.sampler_linear,
+                    uniform_idx,
+                    ubuf,
+                    src_view,
+                    sec,
+                    size,
+                );
+                record_fullscreen_pass(encoder, "grade custom", dst_view, &pipe, bind);
                 Ok(())
             }
         }
@@ -263,92 +299,39 @@ impl GradeRunner {
 
     fn write_uniform(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         slot: usize,
         uniforms: &PassUniforms,
-    ) -> wgpu::Buffer {
+    ) {
         while self.uniform_buffers.len() <= slot {
-            self.uniform_buffers.push(device.create_buffer(&wgpu::BufferDescriptor {
+            self.uniform_buffers.push(device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("grade pass uniform"),
                 size: UNIFORM_SIZE_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }).into());
         }
-        let buf = &self.uniform_buffers[slot];
-        queue.write_buffer(buf, 0, bytemuck::bytes_of(uniforms));
-        buf.clone_handle()
-    }
-
-    fn make_single_bg(
-        &self,
-        device: &wgpu::Device,
-        ubuf: &wgpu::Buffer,
-        src_view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("grade single bg"),
-            layout: &self.pipelines.single_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
-                },
-            ],
-        })
-    }
-
-    fn make_dual_bg(
-        &self,
-        device: &wgpu::Device,
-        ubuf: &wgpu::Buffer,
-        a_view: &wgpu::TextureView,
-        b_view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("grade dual bg"),
-            layout: &self.pipelines.dual_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(a_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(b_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_linear),
-                },
-            ],
-        })
+        queue.write_buffer(&self.uniform_buffers[slot], 0, bytemuck::bytes_of(&uniforms.to_words()));
     }
 }
 
 fn record_fullscreen_pass(
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut rune_gpu::CommandEncoder,
     label: &str,
-    dst_view: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
+    dst_view: &rune_gpu::TextureView,
+    pipeline: &rune_gpu::RenderPipeline,
+    bind_group: &rune_gpu::BindGroup,
 ) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view: dst_view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                store: wgpu::StoreOp::Store,
+            ops: rune_gpu::Operations {
+                load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                store: rune_gpu::StoreOp::Store,
             },
         })],
         depth_stencil_attachment: None,

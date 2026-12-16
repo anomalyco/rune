@@ -2,13 +2,11 @@
 
 use super::*;
 use crate::native_surface::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw, render};
-use ::windows::Win32::Graphics::Direct3D12::{
+use rune_gpu::win_com::{
     D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-};
-use ::windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,7 +29,7 @@ struct ProducerTexture {
 impl Drop for ProducerTexture {
     fn drop(&mut self) {
         // SAFETY: `handle` was created by `CreateSharedHandle` and is owned uniquely here.
-        unsafe { CloseHandle(self.handle) }.ok();
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -44,19 +42,17 @@ struct TestSharedFence {
 impl Drop for TestSharedFence {
     fn drop(&mut self) {
         // SAFETY: `handle` was created by `CreateSharedHandle` and is owned uniquely here.
-        unsafe { CloseHandle(self.handle) }.ok();
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
 fn make_shared_texture(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     prefix: &str,
     width: u32,
     height: u32,
 ) -> ProducerTexture {
-    // SAFETY: borrows the raw DX12 device to create a shared BGRA8 texture for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
-    let raw = hal.raw_device();
+    let raw = device.try_raw_d3d12_device().expect("DX12 backend");
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -93,7 +89,7 @@ fn make_shared_texture(
     let name = unique_name(prefix);
     // SAFETY: creates a named shared NT handle for the live resource.
     let handle =
-        unsafe { raw.CreateSharedHandle(&resource, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
+        unsafe { raw.CreateSharedHandle(&resource, None, GENERIC_ALL, Some(wide_nul(&name).as_ptr())) }
             .expect("CreateSharedHandle texture");
     ProducerTexture {
         name,
@@ -103,17 +99,15 @@ fn make_shared_texture(
     }
 }
 
-fn make_shared_fence(device: &wgpu::Device, prefix: &str) -> TestSharedFence {
-    // SAFETY: borrows the raw DX12 device to create a shared fence for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
-    let raw = hal.raw_device();
+fn make_shared_fence(device: &rune_gpu::Device, prefix: &str) -> TestSharedFence {
+    let raw = device.try_raw_d3d12_device().expect("DX12 backend");
     // SAFETY: creates a shared fence starting at 0 on a live D3D12 device.
     let fence: ID3D12Fence =
         unsafe { raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }.expect("CreateFence shared");
     let name = unique_name(prefix);
     // SAFETY: creates a named shared NT handle for the live fence.
     let handle =
-        unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
+        unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL, Some(wide_nul(&name).as_ptr())) }
             .expect("CreateSharedHandle fence");
     TestSharedFence {
         name,
@@ -314,14 +308,14 @@ fn shared_fence_zero_and_renderer_drop_retire_safely() {
             .in_flight_fences_counter();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
@@ -350,7 +344,7 @@ fn shared_fence_zero_and_renderer_drop_retire_safely() {
 
     // Once the device polls, the barrier submission completes and drops the retained fence.
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     gpu.assert_alive();
     assert_eq!(
@@ -408,7 +402,7 @@ fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submi
     );
 
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     for i in 0..3 {
         // SAFETY: plain read of completed fence value after poll.
@@ -446,17 +440,15 @@ fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submi
 }
 
 fn try_make_shared_d3d12_array(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     width: u32,
     height: u32,
     array_size: u16,
     dxgi_format: DXGI_FORMAT,
 ) -> Option<ID3D12Resource> {
-    use ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
+    use rune_gpu::win_com::D3D12_RESOURCE_FLAG_NONE;
 
-    // SAFETY: borrows the raw DX12 device to create a shared texture array for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }?;
-    let raw = hal.raw_device();
+    let raw = device.try_raw_d3d12_device()?;
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -507,7 +499,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
     else {
         return;
     };
-    let mut renderer = SurfaceRenderer::new(&device, wgpu::TextureFormat::Rgba16Float);
+    let mut renderer = SurfaceRenderer::new(&device, rune_gpu::TextureFormat::Rgba16Float);
     let surface = NativeSurface::new();
 
     // BGRA8 2-slice array works on every D3D12 adapter (including WARP).
@@ -526,7 +518,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
             (16, 16),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
 
     // NV12 2-slice texture array via safe SharedTexture::from_d3d12_resource(.., slice = 1).
@@ -557,7 +549,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
             (16, 16),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
 
     // P010 HDR BT.2020 PQ 2-slice array via GpuFrame::from_d3d12_resource.
@@ -584,13 +576,13 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
             (16, 16),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
 }
 
 #[test]
 fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
-    use ::windows::Win32::Graphics::Direct3D11::{
+    use rune_gpu::win_com::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
         D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
@@ -639,6 +631,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     );
 
     let mut bridge = D3d11FrameBridge::new(&d3d11.device).expect("D3d11FrameBridge");
+    let d3d11_ctx: ID3D11DeviceContext = d3d11.context.cast().expect("ID3D11DeviceContext");
     let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut renderer = SurfaceRenderer::new(&device, OFFSCREEN_FORMAT);
     let surface = NativeSurface::new();
@@ -647,7 +640,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
         let r = released.clone();
         let frame = bridge
             .import_slice_rect(
-                &d3d11.context,
+                &d3d11_ctx,
                 &non_shared,
                 (seq % 4) as u32,
                 [0, 0, 12, 12],
@@ -672,7 +665,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
             (12, 12),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
     assert!(
         bridge.slot_count() <= 2,
@@ -729,7 +722,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
             (16, 16),
         );
         assert_eq!(surface.last_error(), None);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
 }
 
@@ -761,7 +754,7 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
     assert_eq!(
         renderer.windows_importer().unwrap().source_wrap_count(),
         2,
-        "CachedTexture must reuse its wgpu::Texture HAL wrapper across frames"
+        "CachedTexture must reuse its rune_gpu::Texture HAL wrapper across frames"
     );
 
     // 2. Opening 8 distinct shared textures caps cached shared handles at OPENED == 6.
@@ -786,7 +779,7 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
         }
     }
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     let imp = renderer.windows_importer().unwrap();
     assert_eq!(
@@ -805,7 +798,7 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
     let drain_enc = gpu.device.create_command_encoder(&Default::default());
     renderer.submit(&gpu.queue, drain_enc);
     gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     renderer.trim_unused();
     assert_eq!(

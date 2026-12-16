@@ -318,7 +318,7 @@ impl ResizeProportions {
             && !scroll_spec.stick_bottom
             && scroll.scroll_axes.y()
             && scroll.scroll_edges.resize_proportion
-            && !scroll.scroll_edges.anchor;
+            && !scroll.scroll_edges.viewport_anchor();
         if !eligible {
             if entry.phase == Phase::Predicted {
                 if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -382,7 +382,7 @@ impl RuntimeCore {
             if sp.stick_bottom
                 || !n.scroll_axes.y()
                 || !n.scroll_edges.resize_proportion
-                || n.scroll_edges.anchor
+                || n.scroll_edges.viewport_anchor()
             {
                 continue;
             }

@@ -363,12 +363,12 @@ fn full_corpus() {
     let mut cg = vec![0u8; TILE.0 * TILE.1];
     let mut off = cg.clone();
     let undilated_no_hint = ApplePipeline { hint: false, ..ApplePipeline::UNSMOOTHED };
-    let undilated_zeno = ApplePipeline { flatten: false, ..ApplePipeline::UNSMOOTHED };
+    let undilated_analytic = ApplePipeline { flatten: false, ..ApplePipeline::UNSMOOTHED };
     let runs = [
         ("on", ApplePipeline::SMOOTHED, true),
         ("off", ApplePipeline::UNSMOOTHED, false),
         ("off, no hinter", undilated_no_hint, false),
-        ("off, zeno flattening", undilated_zeno, false),
+        ("off, analytic flattening", undilated_analytic, false),
     ];
     for c in lines("cases.jsonl") {
         masks.read_exact(&mut cg).unwrap();
@@ -403,7 +403,7 @@ fn full_corpus() {
         println!("{g:<20} {}", s.line());
     }
     assert!(worst < 1e-11 && structure == paths.len());
-    // zeno's f32 coverage at a different integer offset than the spec's tiles adds the odd level.
+    // f32 coverage at a different integer offset than the spec's tiles adds the odd level.
     assert!(groups["on: all"].max <= 4 && groups["off: all"].max <= 3);
 }
 
@@ -555,3 +555,252 @@ fn rasterize_cost() {
     }
 }
 
+/// Reference `Vec`-allocating derivative root solver kept for 0-ULP differential testing.
+fn reference_roots(p: [Point; 4], axis: usize) -> Vec<f64> {
+    let [p0, p1, p2, p3] = p.map(|v| v[axis]);
+    let a = (p1 - p2).mul_add(3.0, p3 - p0);
+    let b = p1.mul_add(-2.0, p0 + p2);
+    let disc = (p0 - p1).mul_add(p3, p2.mul_add(p2 - p0, (p1 - p2) * p1));
+    if disc < 0.0 {
+        return vec![];
+    }
+    let mut ts = if a == 0.0 {
+        if b == 0.0 { vec![] } else { vec![(p0 - p1) * 0.5 / b] }
+    } else if b == 0.0 && disc == 0.0 {
+        vec![]
+    } else {
+        let q = -(if b < 0.0 { -1.0f64 } else { 1.0f64 }).mul_add(disc.sqrt(), b);
+        vec![q / a, (p[1][1] - p[0][1]) / q]
+    };
+    ts.retain(|t| t.is_finite() && *t >= 1e-10 && *t <= 0.9999999999);
+    ts.sort_unstable_by(f64::total_cmp);
+    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    ts
+}
+
+/// Reference `Vec`-allocating monotonic cubic splitter kept for 0-ULP differential testing.
+fn reference_monotonic_parts(p: [Point; 4], axis: usize) -> Vec<[Point; 4]> {
+    let mut prev = 0.0;
+    let mut rem = p;
+    let rs = reference_roots(p, axis);
+    let mut out = Vec::with_capacity(rs.len() + 1);
+    for t in rs {
+        let (a, b) = split(rem, (t - prev) / (1.0 - prev));
+        out.push(a);
+        rem = b;
+        prev = t;
+    }
+    out.push(rem);
+    out
+}
+
+/// Reference `dilate()` using `reference_monotonic_parts` for end-to-end 0-ULP parity.
+fn reference_dilate(path: &[Cmd], dx: f64, dy: f64) -> Path {
+    let mut d = Dilator { out: vec![], cur: [0.0; 2], first: [0.0; 2], started: false, dx: dx as f32, dy: dy as f32 };
+    let cubic = |d: &mut Dilator, p: [Point; 4]| {
+        for xpart in reference_monotonic_parts(p, 0) {
+            for part in reference_monotonic_parts(xpart, 1) {
+                d.emit(part[3], Some((part[1], part[2])));
+            }
+        }
+    };
+    for c in normalize(path) {
+        match c {
+            Cmd::Move(p) => {
+                d.close();
+                d.cur = f32p(p);
+                d.first = d.cur;
+            }
+            Cmd::Line(p) => d.emit(p, None),
+            Cmd::Quad(q, p) => {
+                let cur = d.cur;
+                let qc = q.map(|x| (2.0 * x / 3.0) as f32);
+                let a = [(cur[0] as f32 / 3.0 + qc[0]) as f64, (cur[1] as f32 / 3.0 + qc[1]) as f64];
+                let b = [p[0] / 3.0 + qc[0] as f64, p[1] / 3.0 + qc[1] as f64];
+                cubic(&mut d, [cur, a, b, p]);
+            }
+            Cmd::Cubic(a, b, p) => {
+                let cur = d.cur;
+                cubic(&mut d, [cur, a, b, p]);
+            }
+            Cmd::Close => d.close(),
+        }
+    }
+    d.close();
+    d.out
+}
+
+fn assert_roots_bit_exact(got: (Option<f64>, Option<f64>), want: &[f64], ctx: &str) {
+    assert!(got.0.is_some() || got.1.is_none(), "{ctx}: sparse root tuple {got:?}");
+    let got_vec: Vec<f64> = got.0.into_iter().chain(got.1).collect();
+    assert_eq!(got_vec.len(), want.len(), "{ctx}: root count mismatch: got {got_vec:?}, want {want:?}");
+    for (i, (a, b)) in got_vec.iter().zip(want).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "{ctx}: root {i} mismatch: got {a:?}, want {b:?}");
+    }
+}
+
+fn assert_parts_bit_exact(got: &[[Point; 4]], want: &[[Point; 4]], ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: part count mismatch");
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        for j in 0..4 {
+            for k in 0..2 {
+                assert_eq!(
+                    a[j][k].to_bits(),
+                    b[j][k].to_bits(),
+                    "{ctx}: part {i} point {j} coord {k} mismatch: got {:?}, want {:?}",
+                    a[j][k],
+                    b[j][k],
+                );
+            }
+        }
+    }
+}
+
+fn assert_paths_bit_exact(got: &[Cmd], want: &[Cmd], ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: command count mismatch");
+    let eq_pt = |p: Point, q: Point| p[0].to_bits() == q[0].to_bits() && p[1].to_bits() == q[1].to_bits();
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        let same = match (*a, *b) {
+            (Cmd::Move(p), Cmd::Move(q)) | (Cmd::Line(p), Cmd::Line(q)) => eq_pt(p, q),
+            (Cmd::Quad(a0, a1), Cmd::Quad(b0, b1)) => eq_pt(a0, b0) && eq_pt(a1, b1),
+            (Cmd::Cubic(a0, a1, a2), Cmd::Cubic(b0, b1, b2)) => eq_pt(a0, b0) && eq_pt(a1, b1) && eq_pt(a2, b2),
+            (Cmd::Close, Cmd::Close) => true,
+            _ => false,
+        };
+        assert!(same, "{ctx}: cmd {i} mismatch: got {a:?}, want {b:?}");
+    }
+}
+
+#[test]
+fn cubic_monotonic_split_matches_reference_exhaustively() {
+    const VALS: [f64; 3] = [-1.0, 0.0, 1.0];
+    let mut tested = 0usize;
+    for code in 0..6_561usize {
+        let mut rem = code;
+        let mut p = [[0.0; 2]; 4];
+        for pt in &mut p {
+            for coord in pt.iter_mut() {
+                *coord = VALS[rem % 3];
+                rem /= 3;
+            }
+        }
+        tested += 1;
+        for axis in [0, 1] {
+            let want_roots = reference_roots(p, axis);
+            assert_roots_bit_exact(roots(p, axis), &want_roots, "exhaustive");
+            let mut got_parts = Vec::new();
+            for_each_monotonic_part(p, axis, |part| got_parts.push(part));
+            let want_parts = reference_monotonic_parts(p, axis);
+            assert_parts_bit_exact(&got_parts, &want_parts, "exhaustive");
+        }
+    }
+    assert_eq!(tested, 6_561);
+}
+
+#[test]
+fn cubic_roots_boundary_and_near_duplicate_cases() {
+    let collinear = [[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]];
+    assert_eq!(roots(collinear, 0), (None, None));
+    assert_eq!(roots(collinear, 1), (None, None));
+
+    // a == 0.0, b != 0.0 -> single root (p0 - p1) * 0.5 / b = 0.25.
+    let a_zero = [[0.0, 0.0], [-0.5, 0.0], [0.0, 0.0], [1.5, 0.0]];
+    assert_eq!(roots(a_zero, 0), (Some(0.25), None));
+
+    // a != 0.0, b == 0.0 && disc == 0.0 -> early return (None, None).
+    let b_disc_zero = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.0]];
+    assert_eq!(roots(b_disc_zero, 0), (None, None));
+
+    // disc < 0.0 -> no real derivative roots.
+    let disc_neg = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [4.0, 0.0]];
+    assert_eq!(roots(disc_neg, 0), (None, None));
+
+    // Exact x = [0.0, 0.5, 1.0, -0.5] yields a = -2.0, b = 0.0, disc = 1.0, q = -1.0, so
+    // q / a = 0.5 and the second root is -(p[1][1] - p[0][1]) with zero rounding error.
+    let with_second = |t1: f64| [[0.0, 0.0], [0.5, -t1], [1.0, 0.0], [-0.5, 0.0]];
+
+    // Inclusive filter bounds 1e-10 and 0.9999999999, plus 1 ULP outside each bound.
+    let lo_in = 1e-10_f64;
+    let lo_out = f64::from_bits(lo_in.to_bits() - 1);
+    let hi_in = 0.9999999999_f64;
+    let hi_out = f64::from_bits(hi_in.to_bits() + 1);
+    assert_eq!(roots(with_second(lo_in), 0), (Some(lo_in), Some(0.5)));
+    assert_eq!(roots(with_second(lo_out), 0), (Some(0.5), None));
+    assert_eq!(roots(with_second(hi_in), 0), (Some(0.5), Some(hi_in)));
+    assert_eq!(roots(with_second(hi_out), 0), (Some(0.5), None));
+
+    // Twin roots separated by 5e-13 (< 1e-12) deduplicate retaining `lo` regardless of order.
+    let twin_below = 0.5 - 5e-13;
+    let twin_above = 0.5 + 5e-13;
+    assert_eq!(roots(with_second(twin_below), 0), (Some(twin_below), None));
+    assert_eq!(roots(with_second(twin_above), 0), (Some(0.5), None));
+
+    // Twin roots separated by 2e-12 (>= 1e-12) both survive, sorted ascending.
+    let sep_below = 0.5 - 2e-12;
+    let sep_above = 0.5 + 2e-12;
+    assert_eq!(roots(with_second(sep_below), 0), (Some(sep_below), Some(0.5)));
+    assert_eq!(roots(with_second(sep_above), 0), (Some(0.5), Some(sep_above)));
+
+    // Differential check on all boundary, twin, and non-finite (NaN / ±Inf) inputs.
+    let torture = [
+        collinear,
+        a_zero,
+        b_disc_zero,
+        disc_neg,
+        with_second(lo_in),
+        with_second(lo_out),
+        with_second(hi_in),
+        with_second(hi_out),
+        with_second(twin_below),
+        with_second(twin_above),
+        with_second(sep_below),
+        with_second(sep_above),
+        with_second(f64::NAN),
+        with_second(f64::INFINITY),
+        with_second(f64::NEG_INFINITY),
+        [[f64::NAN, 0.0], [0.5, -0.5], [1.0, 0.0], [-0.5, 0.0]],
+        [[f64::INFINITY, 0.0], [0.5, -0.5], [1.0, 0.0], [-0.5, 0.0]],
+        [[f64::NEG_INFINITY, 0.0], [0.5, -0.5], [1.0, 0.0], [-0.5, 0.0]],
+        [[0.0, 0.0], [0.0, 1.0], [0.0, -1.0], [0.0, 1.0]],
+    ];
+    for (idx, p) in torture.into_iter().enumerate() {
+        for axis in [0, 1] {
+            let ctx = format!("torture[{idx}] axis={axis}");
+            assert_roots_bit_exact(roots(p, axis), &reference_roots(p, axis), &ctx);
+            let mut got = Vec::new();
+            for_each_monotonic_part(p, axis, |part| got.push(part));
+            assert_parts_bit_exact(&got, &reference_monotonic_parts(p, axis), &ctx);
+        }
+    }
+}
+
+#[test]
+fn dilate_full_inter_charset_matches_reference_bit_for_bit() {
+    let font = FontRef::from_index(INTER, 0).unwrap();
+    let mut glyphs: Vec<u16> = font
+        .charmap()
+        .mappings()
+        .filter_map(|(_, gid)| u16::try_from(gid.to_u32()).ok())
+        .collect();
+    glyphs.sort_unstable();
+    glyphs.dedup();
+    assert!(glyphs.len() > 500, "expected full Inter charset, got {} glyphs", glyphs.len());
+
+    let mut tested_outlines = 0usize;
+    for (ppem, bucket) in [(13.0_f64, 0u8), (16.0, 4)] {
+        let d = radius_for_bucket(ppem, bucket);
+        for &g in &glyphs {
+            let Some(outline) = design_outline(&font, &[], g, ppem) else {
+                continue;
+            };
+            if outline.is_empty() {
+                continue;
+            }
+            tested_outlines += 1;
+            let got = dilate(&outline, d, d);
+            let want = reference_dilate(&outline, d, d);
+            assert_paths_bit_exact(&got, &want, &format!("glyph {g} ppem={ppem} bucket={bucket}"));
+        }
+    }
+    assert!(tested_outlines > 500, "expected non-empty outlines, got {tested_outlines}");
+}

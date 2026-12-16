@@ -116,7 +116,8 @@ pub(in crate::runtime) fn caret_radius_px(
 }
 
 /// Pixel caret and logical-point IME area use the same shaped cursor geometry.
-pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], scale: f32, s: f32, gliding: bool, scrolls: &mut HashMap<String, f32>) -> Option<([f32; 4], [f32; 4])> {
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], scale: f32, s: f32, gliding: bool, redacted: bool, text: &TextSystem, edit: &mut selection::caret::TextInputState) -> Option<([f32; 4], [f32; 4])> {
     let (spec, laid, input) = (n.text()?, n.text_layout()?, n.input.as_ref()?);
     let layout = laid.view();
     let e = &input.edit;
@@ -125,6 +126,7 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     if let Some(g) = input.geometry.as_deref() {
         return geometry_caret(g, content, e, r, scale, s, style);
     }
+    let redacted = redacted || spec.redacted;
     let ins = inset.map(|v| v * scale * s);
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
@@ -132,12 +134,12 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let mut x = text_x_flow(spec, x0, x1, text_width(layout.full_width() * scale), layout, scale);
     let y = text_y(spec, y0, y1, text_height(spec, layout, s) * scale);
     if input.single_line && (laid.single().is_some() || laid.custom().is_some()) {
-        x -= single_line_scroll(scrolls, &n.path, input, content, layout, s, (x1 - x0) / scale.max(1e-4)) * scale;
+        x -= single_line_scroll(edit, text, &n.path, input, content, laid, redacted, false, s, (x1 - x0) / scale.max(1e-4)) * scale;
     }
     let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-    let bb = layout.caret(caret_index(e, content), e.affinity, width_pt * s);
-    let (cx, cy) = (x + bb.x0 as f32 * scale, y + bb.y0 as f32 * scale);
-    let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+    let bb = edit.single_line_caret_box(text, laid, input, redacted, caret_index(e, content), e.affinity, width_pt * s);
+    let (cx, cy) = (x + bb.x0 * scale, y + bb.y0 * scale);
+    let line_h = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
     let h = line_h * scale;
     let glide_x = gliding.then(|| pixel_snap::text_glide(r[0]));
     let caret_rect = caret_pixel_rect(x, y, bb.x0 as f32, bb.y0 as f32, line_h, scale, s, glide_x, style);
@@ -146,9 +148,10 @@ pub(in crate::runtime) fn input_caret(n: &Node, inset: [f32; 4], r: [f32; 4], sc
     let area = if let Some((ta, tb)) = e.preedit_target() {
         let len = content.len();
         let start = e.display_preedit_start();
+        let aff = e.affinity;
         let (a, b) = (
-            layout.caret(start.saturating_add(ta).min(len), e.affinity, 0.0),
-            layout.caret(start.saturating_add(tb).min(len), e.affinity, 0.0),
+            layout.caret(start.saturating_add(ta).min(len), aff, 0.0),
+            layout.caret(start.saturating_add(tb).min(len), aff, 0.0),
         );
         let (ax, ay) = (x + a.x0 as f32 * scale, y + a.y0 as f32 * scale);
         let w = if (b.y0 - a.y0).abs() < 0.5 && b.x0 > a.x0 { (b.x0 - a.x0) as f32 * scale } else { 2.0 * scale * s };

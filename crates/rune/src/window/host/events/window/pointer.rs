@@ -7,6 +7,16 @@ use super::*;
 use super::cursor_moved_physical_core;
 use drag::begin_host_drag_out;
 
+#[inline]
+fn drain_wayland_serial(wayland: bool, window: &Window) {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if wayland && crate::platform::wayland::serial::wire::has_listeners() {
+        crate::platform::wayland::serial::wire::drain_window(window);
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let _ = (wayland, window);
+}
+
 impl Host {
     pub(super) fn drops_promoted_touch(&mut self, event: &WindowEvent) -> bool {
         if self.win.is_none() { return true; }
@@ -77,16 +87,18 @@ impl Host {
     }
 
     fn on_cursor_moved_inner(&mut self, position: winit::dpi::PhysicalPosition<f64>, verified_mouse: bool) {
+        #[cfg(target_os = "macos")]
+        if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
+            self.drain_frame_presented();
+        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
             crate::platform::wayland::pointer::note_window_motion(&l.window, position.x, position.y);
-            if crate::platform::wayland::serial::wire::has_listeners() {
-                crate::platform::wayland::serial::wire::drain_window(&l.window);
-            }
         }
+        drain_wayland_serial(self.wayland, &l.window);
         #[cfg(target_os = "windows")]
         let prev_telemetry = app.rt_mut().replace_pointer_telemetry(if verified_mouse {
             None
@@ -127,10 +139,7 @@ impl Host {
     pub(super) fn on_cursor_left(&mut self) {
         super::super::clear_suppressed_scroll_hover(self.app.rt().residency_window_id());
         let Some(l) = self.win.as_mut() else { return };
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
-        }
+        drain_wayland_serial(self.wayland, &l.window);
         let app = &mut *self.app;
         app.rt_mut().pointer_leave();
         l.request_redraw();
@@ -138,18 +147,20 @@ impl Host {
     }
 
     pub(super) fn on_touch(&mut self, touch: winit::event::Touch, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
+            self.drain_frame_presented();
+        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland {
-            if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved) {
-                crate::platform::wayland::pointer::note_window_motion(&l.window, touch.location.x, touch.location.y);
-            }
-            if crate::platform::wayland::serial::wire::has_listeners() {
-                crate::platform::wayland::serial::wire::drain_window(&l.window);
-            }
+        if self.wayland
+            && matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved)
+        {
+            crate::platform::wayland::pointer::note_window_motion(&l.window, touch.location.x, touch.location.y);
         }
+        drain_wayland_serial(self.wayland, &l.window);
         #[cfg(target_os = "macos")]
         if touch.phase == winit::event::TouchPhase::Started {
             app.rt_mut().set_native_titlebar_band(mac::native_titlebar_band(&l.window));
@@ -178,12 +189,8 @@ impl Host {
 
     pub(super) fn on_mouse_diverted(&mut self, state: ElementState, button: MouseButton) {
         let Some(l) = self.win.as_mut() else { return };
-        let _ = &l;
+        drain_wayland_serial(self.wayland, &l.window);
         let app = &mut *self.app;
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
-        }
         if state == ElementState::Pressed {
             crate::marks::input_arrived(false);
         }
@@ -198,132 +205,32 @@ impl Host {
     }
 
     pub(super) fn on_mouse_left(&mut self, state: ElementState, event_loop: &ActiveEventLoop) {
-        let Some(l) = self.win.as_mut() else { return };
-        let app = &mut *self.app;
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
-        }
-        if state == ElementState::Pressed {
-            crate::marks::input_arrived(false);
-            self.control_click = false;
-        }
-        let _activation = (state == ElementState::Pressed)
-            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
-        #[cfg(target_os = "windows")]
-        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
-            crate::platform::win32::touch_input::current_promoted_telemetry(),
-        );
-        let pressed = state == ElementState::Pressed;
-        let mut dispatched = false;
-        match button_at(app, &l.window, pressed) {
-            ButtonTarget::At(x, y) => {
-                if pressed {
-                    self.control_click = host_events::is_control_click(
-                        app.rt(),
-                        Some((x, y)),
-                        self.mods.control_key(),
-                        cfg!(target_os = "macos"),
-                    );
-                }
-                dispatched = true;
-                match (state, self.control_click) {
-                    (ElementState::Pressed, true) => app.rt_mut().secondary_down(x, y),
-                    (ElementState::Released, true) => app.secondary_up(x, y),
-                    (ElementState::Pressed, false) => {
-                        #[cfg(target_os = "macos")]
-                        app.rt_mut().set_native_titlebar_band(mac::native_titlebar_band(&l.window));
-                        app.pointer_down(x, y);
-                        crate::marks::input_handled(false);
-                        app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(map_mods(self.mods)));
-                        // AppKit needs the drag started inside this mouse-down.
-                        if let Some(action) = app.rt_mut().take_titlebar_action() {
-                            l.run_titlebar_action(app.rt_mut(), action);
-                        }
-                        if let Some(edge) = app.rt_mut().take_resize_action() {
-                            let _ = l.drag_resize_window(edge);
-                        }
-                    }
-                    (ElementState::Released, false) => app.pointer_up(x, y),
-                }
-            }
-            ButtonTarget::ReleaseOffPlane => {
-                let btn = if self.control_click { crate::PointerButton::Secondary } else { crate::PointerButton::Primary };
-                dispatched = app.release_off_plane(btn);
-                if !dispatched && app.rt().pointer_mode().is_taken() {
-                    let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Primary, false);
-                }
-            }
-            ButtonTarget::OffPlane if app.rt().pointer_mode().is_taken() => {
-                let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Primary, pressed);
-            }
-            ButtonTarget::OffPlane => {}
-        }
-        #[cfg(target_os = "windows")]
-        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
-        if state == ElementState::Released { self.control_click = false; }
-        if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
-            self.reset_frame_hold();
-            if let Some(l) = &self.win { l.request_redraw(); }
-        }
+        self.dispatch_mouse_button(state, MouseButton::Left, event_loop);
     }
 
     pub(super) fn on_mouse_right(&mut self, state: ElementState, event_loop: &ActiveEventLoop) {
-        let Some(l) = self.win.as_mut() else { return };
-        let app = &mut *self.app;
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
-        }
-        let _activation = (state == ElementState::Pressed)
-            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
-        #[cfg(target_os = "windows")]
-        let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
-            crate::platform::win32::touch_input::current_promoted_telemetry(),
-        );
-        let pressed = state == ElementState::Pressed;
-        let mut dispatched = false;
-        match button_at(app, &l.window, pressed) {
-            ButtonTarget::At(x, y) => {
-                dispatched = true;
-                match state {
-                    ElementState::Pressed => app.rt_mut().secondary_down(x, y),
-                    ElementState::Released => app.secondary_up(x, y),
-                }
-                // At the pointer, while it's still where the click was (on press for Wayland's
-                // button-press serial, on release for Windows and X11).
-                let rt = app.rt_mut();
-                if let Some(menu) = rt.take_window_menu() { chrome::window_menu(&l.window, menu, Some((x * rt.zoom(), y * rt.zoom()))); }
-            }
-            ButtonTarget::ReleaseOffPlane => {
-                dispatched = app.release_off_plane(crate::PointerButton::Secondary);
-                if !dispatched && app.rt().pointer_mode().is_taken() {
-                    let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Secondary, false);
-                }
-            }
-            ButtonTarget::OffPlane if app.rt().pointer_mode().is_taken() => {
-                let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Secondary, pressed);
-            }
-            ButtonTarget::OffPlane => {}
-        }
-        #[cfg(target_os = "windows")]
-        let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
-        if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
-            self.reset_frame_hold();
-            if let Some(l) = &self.win { l.request_redraw(); }
-        }
+        self.dispatch_mouse_button(state, MouseButton::Right, event_loop);
     }
 
     pub(super) fn on_mouse_other(&mut self, state: ElementState, button: MouseButton, event_loop: &ActiveEventLoop) {
+        self.dispatch_mouse_button(state, button, event_loop);
+    }
+
+    fn dispatch_mouse_button(&mut self, state: ElementState, button: MouseButton, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        if self.has_metal_pose_lease_or_undrained() || self.app.rt().has_pending_present_confirmations() {
+            self.drain_frame_presented();
+        }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
-        }
-        let _activation = (state == ElementState::Pressed)
-            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
+        drain_wayland_serial(self.wayland, &l.window);
         let pressed = state == ElementState::Pressed;
+        if button == MouseButton::Left && pressed {
+            crate::marks::input_arrived(false);
+            self.control_click = false;
+        }
+        let _activation = pressed
+            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         #[cfg(target_os = "windows")]
         let prev_telemetry = app.rt_mut().replace_pointer_telemetry(
             crate::platform::win32::touch_input::current_promoted_telemetry(),
@@ -333,13 +240,61 @@ impl Host {
         match button_at(app, &l.window, pressed) {
             ButtonTarget::At(x, y) => {
                 dispatched = true;
-                match state {
-                    ElementState::Pressed => app.button_down(x, y, mapped_button),
-                    ElementState::Released => app.button_up(x, y, mapped_button),
+                match button {
+                    MouseButton::Left => {
+                        if pressed {
+                            self.control_click = host_events::is_control_click(
+                                app.rt(),
+                                Some((x, y)),
+                                self.mods.control_key(),
+                                cfg!(target_os = "macos"),
+                            );
+                        }
+                        match (state, self.control_click) {
+                            (ElementState::Pressed, true) => app.rt_mut().secondary_down(x, y),
+                            (ElementState::Released, true) => app.secondary_up(x, y),
+                            (ElementState::Pressed, false) => {
+                                #[cfg(target_os = "macos")]
+                                app.rt_mut().set_native_titlebar_band(mac::native_titlebar_band(&l.window));
+                                app.pointer_down(x, y);
+                                crate::marks::input_handled(false);
+                                app.rt_mut().physical_input(crate::PhysicalInput::Modifiers(map_mods(self.mods)));
+                                // AppKit needs the drag started inside this mouse-down.
+                                if let Some(action) = app.rt_mut().take_titlebar_action() {
+                                    l.run_titlebar_action(app.rt_mut(), action);
+                                }
+                                if let Some(edge) = app.rt_mut().take_resize_action() {
+                                    let _ = l.drag_resize_window(edge);
+                                }
+                            }
+                            (ElementState::Released, false) => app.pointer_up(x, y),
+                        }
+                    }
+                    MouseButton::Right => {
+                        match state {
+                            ElementState::Pressed => app.rt_mut().secondary_down(x, y),
+                            ElementState::Released => app.secondary_up(x, y),
+                        }
+                        // At the pointer, while it's still where the click was (on press for Wayland's
+                        // button-press serial, on release for Windows and X11).
+                        let rt = app.rt_mut();
+                        if let Some(menu) = rt.take_window_menu() {
+                            chrome::window_menu(&l.window, menu, Some((x * rt.zoom(), y * rt.zoom())));
+                        }
+                    }
+                    _ => match state {
+                        ElementState::Pressed => app.button_down(x, y, mapped_button),
+                        ElementState::Released => app.button_up(x, y, mapped_button),
+                    },
                 }
             }
             ButtonTarget::ReleaseOffPlane => {
-                dispatched = app.release_off_plane(mapped_button);
+                let release_btn = if button == MouseButton::Left && self.control_click {
+                    crate::PointerButton::Secondary
+                } else {
+                    mapped_button
+                };
+                dispatched = app.release_off_plane(release_btn);
                 if !dispatched && app.rt().pointer_mode().is_taken() {
                     let _ = app.rt_mut().record_raw_pointer_button(mapped_button, false);
                 }
@@ -351,6 +306,9 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         let _ = app.rt_mut().replace_pointer_telemetry(prev_telemetry);
+        if button == MouseButton::Left && !pressed {
+            self.control_click = false;
+        }
         if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }

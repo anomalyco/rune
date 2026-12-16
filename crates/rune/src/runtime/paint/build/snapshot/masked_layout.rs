@@ -36,7 +36,7 @@ pub(super) fn is_unmasked_secure_text(nodes: &[Node], i: usize) -> bool {
 /// unmasked `.secure()` leaf or a focused / drop-caret hidden single-line secure input whose
 /// auto-sized bounds (e.g. inside `items_center()` or `items_end()`) would otherwise shift `x0`.
 #[inline]
-fn is_masked_snapshot_node(nodes: &[Node], i: usize, drop_path: Option<&str>) -> bool {
+fn is_masked_snapshot_node(nodes: &[Node], i: usize, drop_path: Option<&str>, menu_held: Option<usize>) -> bool {
     if is_unmasked_secure_text(nodes, i) {
         return true;
     }
@@ -44,7 +44,7 @@ fn is_masked_snapshot_node(nodes: &[Node], i: usize, drop_path: Option<&str>) ->
     let Some(inp) = n.input.as_ref() else { return false };
     inp.single_line
         && (types::TreeState::node_is_secure_in(nodes, i) || inp.edit.is_secure())
-        && (inp.edit.focused || drop_path == Some(n.path.as_str()))
+        && (inp.edit.focused || menu_held == Some(i) || drop_path == Some(n.path.as_str()))
         && n.text()
             .is_some_and(|t| t.positioned().is_none() && !t.display_str(Some(inp)).is_empty())
 }
@@ -108,6 +108,8 @@ struct MaskedSnapshotGuard<'a> {
     saved_inh: Vec<Inh>,
     saved_inh_clips: Vec<([f32; 4], [f32; 4])>,
     saved_inh_cold: Vec<InhCold>,
+    saved_inh_mods: Vec<inh::InhMod>,
+    saved_inh_mods_anim_base: Option<usize>,
     saved_turn_scratch: Vec<Turn>,
     saved_self_origin_delta: Vec<([f32; 2], [f32; 2])>,
     saved_offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
@@ -130,7 +132,7 @@ struct MaskedSnapshotGuard<'a> {
     saved_text_rows: HashMap<NodeId, (f32, f32)>,
     saved_stuck: Vec<[f32; 2]>,
     saved_sticky_frame: inh::StickyFrameTable,
-    saved_sticky_bands: Vec<(usize, f32)>,
+    saved_sticky_bands: Vec<crate::runtime::scroll::edge::StickyBand>,
     saved_ime: (Option<[f32; 4]>, crate::OptionAsAlt, crate::ImePurpose),
     saved_input_scroll: HashMap<String, f32>,
 }
@@ -159,6 +161,8 @@ impl Drop for MaskedSnapshotGuard<'_> {
         self.core.paint.inh_scratch = std::mem::take(&mut self.saved_inh);
         self.core.paint.inh_clips = std::mem::take(&mut self.saved_inh_clips);
         self.core.paint.inh_cold = std::mem::take(&mut self.saved_inh_cold);
+        self.core.paint.inh_mods = std::mem::take(&mut self.saved_inh_mods);
+        self.core.paint.inh_mods_anim_base = self.saved_inh_mods_anim_base;
         self.core.paint.turn_scratch = std::mem::take(&mut self.saved_turn_scratch);
         self.core.paint.self_origin_delta = std::mem::take(&mut self.saved_self_origin_delta);
         self.core.paint.offset_snap_now = std::mem::take(&mut self.saved_offset_snap_now);
@@ -192,7 +196,8 @@ impl RuntimeCore {
     pub(super) fn has_unmasked_secure_text(&self) -> bool {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let drop_path = self.edit.text_drag.drop_caret().map(|c| c.path.as_str());
-        (0..present_len).any(|i| is_masked_snapshot_node(&self.tree.nodes, i, drop_path))
+        let menu_held = self.menu_held_input();
+        (0..present_len).any(|i| is_masked_snapshot_node(&self.tree.nodes, i, drop_path, menu_held))
     }
 
     /// Recomputes layout on a cloned Taffy engine with every non-empty unmasked `.secure()` leaf
@@ -236,9 +241,10 @@ impl RuntimeCore {
             }
         }
         let drop_path = self.edit.text_drag.drop_caret().map(|c| c.path.clone());
+        let menu_held = self.menu_held_input();
         let mut any_marked = false;
         for i in 0..present_len {
-            if is_masked_snapshot_node(&self.tree.nodes, i, drop_path.as_deref())
+            if is_masked_snapshot_node(&self.tree.nodes, i, drop_path.as_deref(), menu_held)
                 && taffy.mounted_node_index(self.tree.nodes[i].id.0) == Some(i)
             {
                 let n = &self.tree.nodes[i];
@@ -357,6 +363,8 @@ impl RuntimeCore {
         let saved_inh = std::mem::take(&mut self.paint.inh_scratch);
         let saved_inh_clips = std::mem::take(&mut self.paint.inh_clips);
         let saved_inh_cold = std::mem::take(&mut self.paint.inh_cold);
+        let saved_inh_mods = std::mem::take(&mut self.paint.inh_mods);
+        let saved_inh_mods_anim_base = self.paint.inh_mods_anim_base.take();
         let saved_turn_scratch = std::mem::take(&mut self.paint.turn_scratch);
         let saved_self_origin_delta = std::mem::take(&mut self.paint.self_origin_delta);
         let saved_offset_snap_now = std::mem::take(&mut self.paint.offset_snap_now);
@@ -393,6 +401,8 @@ impl RuntimeCore {
             saved_inh,
             saved_inh_clips,
             saved_inh_cold,
+            saved_inh_mods,
+            saved_inh_mods_anim_base,
             saved_turn_scratch,
             saved_self_origin_delta,
             saved_offset_snap_now,
@@ -455,7 +465,7 @@ impl RuntimeCore {
         // shifted under the masked layout (e.g. a flex-grow sibling next to an auto-sized
         // revealed `.secure()` field), and re-place inline children.
         for i in 0..present_len {
-            if is_masked_snapshot_node(&guard.core.tree.nodes, i, drop_path.as_deref()) {
+            if is_masked_snapshot_node(&guard.core.tree.nodes, i, drop_path.as_deref(), menu_held) {
                 continue;
             }
             let Some((width_sensitive, has_inline)) = guard.core.tree.nodes[i]

@@ -1,25 +1,24 @@
 //! D3D12 copy-ring allocation, cached HAL source wrappers, and single-plane / biplanar (`NV12` /
-//! `P010`) copy encoding from opened shared `ID3D12Resource`s into Rune-owned `wgpu::Texture` slots.
+//! `P010`) copy encoding from opened shared `ID3D12Resource`s into Rune-owned `rune_gpu::Texture` slots.
 
 #![allow(unsafe_code)]
 
 use super::{COPY_SLOTS, format};
 use crate::native_surface::{Format, pipeline};
-use ::windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use rune_gpu::win_com::ID3D12Resource;
 use std::sync::{Arc, Weak};
-use wgpu::hal::api::Dx12;
 
-/// Cached `wgpu::Texture` HAL wrapper(s) over an opened shared `ID3D12Resource`, created once per
-/// handle open and reused across frames instead of creating and dropping ephemeral `wgpu::Texture`
+/// Cached `rune_gpu::Texture` HAL wrapper(s) over an opened shared `ID3D12Resource`, created once per
+/// handle open and reused across frames instead of creating and dropping ephemeral `rune_gpu::Texture`
 /// wrappers on every shared-texture copy.
 #[derive(Clone)]
 pub(super) enum CachedSourceTextures {
-    Single(wgpu::Texture),
-    Biplanar([wgpu::Texture; 2]),
+    Single(rune_gpu::Texture),
+    Biplanar([rune_gpu::Texture; 2]),
 }
 
 pub(super) struct CopySlot {
-    pub(super) textures: [wgpu::Texture; 2],
+    pub(super) textures: [rune_gpu::Texture; 2],
     /// Weak handle to the `Imported` frame currently using this slot; `strong_count() == 0`
     /// means no live cache entry, prepared draw, or in-flight submission still uses it.
     pub(super) in_use: Weak<()>,
@@ -28,20 +27,20 @@ pub(super) struct CopySlot {
 pub(super) struct CopyRing {
     pub(super) surface: usize,
     pub(super) size: [u32; 2],
-    pub(super) formats: [wgpu::TextureFormat; 2],
+    pub(super) formats: [rune_gpu::TextureFormat; 2],
     pub(super) slots: Vec<CopySlot>,
     pub(super) last_import_frame_gen: u64,
 }
 
 pub(super) fn acquire_copy_slot(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     copies: &mut Vec<CopyRing>,
     needs_poll: &mut bool,
     surface: usize,
     size: [u32; 2],
     fmt: Format,
     frame_gen: u64,
-) -> ([wgpu::Texture; 2], Option<Arc<()>>) {
+) -> ([rune_gpu::Texture; 2], Option<Arc<()>>) {
     let (formats, biplanar) = format::copy_plane_formats(fmt);
     let i = match copies.iter().position(|r| r.surface == surface) {
         Some(i) => i,
@@ -76,11 +75,11 @@ pub(super) fn acquire_copy_slot(
         return (slot.textures.clone(), Some(lease));
     }
     let mut d0 = pipeline::descriptor(size[0], size[1], formats[0]);
-    d0.usage |= wgpu::TextureUsages::COPY_DST;
+    d0.usage |= rune_gpu::TextureUsages::COPY_DST;
     let t0 = device.create_texture(&d0);
     let textures = if biplanar {
         let mut d1 = pipeline::descriptor(size[0] / 2, size[1] / 2, formats[1]);
-        d1.usage |= wgpu::TextureUsages::COPY_DST;
+        d1.usage |= rune_gpu::TextureUsages::COPY_DST;
         [t0, device.create_texture(&d1)]
     } else {
         [t0.clone(), t0]
@@ -106,7 +105,7 @@ pub(super) fn trim_idle_copy_rings(
     copies: &mut [CopyRing],
     current_frame_gen: u64,
     is_shown: impl Fn(usize) -> bool,
-    evicted_out: &mut Vec<wgpu::Texture>,
+    evicted_out: &mut Vec<rune_gpu::Texture>,
 ) -> bool {
     let mut dropped = false;
     for ring in copies {
@@ -142,9 +141,9 @@ pub(super) fn trim_idle_copy_rings(
     dropped
 }
 
-/// Wraps an opened and validated shared `ID3D12Resource` in reusable `wgpu::Texture` handle(s).
+/// Wraps an opened and validated shared `ID3D12Resource` in reusable `rune_gpu::Texture` handle(s).
 pub(super) fn wrap_shared_resource(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     resource: &ID3D12Resource,
     size: [u32; 2],
     fmt: Format,
@@ -155,53 +154,26 @@ pub(super) fn wrap_shared_resource(
     if !biplanar {
         let mut desc = pipeline::descriptor(width, height, plane_formats[0]);
         desc.size.depth_or_array_layers = array_size;
-        desc.usage = wgpu::TextureUsages::COPY_SRC;
-        // SAFETY: `resource` was opened on `device` and validated against `desc`.
-        let hal = unsafe {
-            wgpu::hal::dx12::Device::texture_from_raw(
-                resource.clone(),
-                desc.format,
-                desc.dimension,
-                desc.size,
-                desc.mip_level_count,
-                desc.sample_count,
-            )
-        };
+        desc.usage = rune_gpu::TextureUsages::COPY_SRC;
         let initial_state = if array_size == 1 {
-            // Single-slice shared resource enters and leaves each submission in COMMON (`PRESENT`).
-            wgpu::TextureUses::PRESENT
+            rune_gpu::win_com::D3D12_RESOURCE_STATE_COMMON
         } else {
-            // Multi-slice shared array relies on D3D12 implicit COMMON -> COPY_SOURCE promotion
-            // and post-submission decay back to COMMON.
-            wgpu::TextureUses::COPY_SRC
+            rune_gpu::win_com::D3D12_RESOURCE_STATE_COPY_SOURCE
         };
-        // SAFETY: `hal` matches `desc` and belongs to `device`.
-        let source = unsafe { device.create_texture_from_hal::<Dx12>(hal, &desc, initial_state) };
+        let source = device.texture_from_d3d12(resource.clone(), &desc, initial_state);
         return CachedSourceTextures::Single(source);
     }
     let (cw, ch) = (width / 2, height / 2);
     let wrap_plane = |res: ID3D12Resource, w: u32, h: u32, tex_fmt, plane_idx: u32| {
         let mut desc = pipeline::descriptor(w, h, tex_fmt);
         desc.size.depth_or_array_layers = array_size;
-        desc.usage = wgpu::TextureUsages::COPY_SRC;
-        // SAFETY: `res` is a validated 2D single-mip NV12/P010 texture of `width`x`height` with
-        // `array_size` slices on `device`; `plane_idx` selects luma (0) or chroma (1).
-        let hal = unsafe {
-            wgpu::hal::dx12::Device::texture_from_raw(
-                res,
-                desc.format,
-                desc.dimension,
-                desc.size,
-                desc.mip_level_count,
-                desc.sample_count,
-            )
-        }
-        .with_plane_slice(plane_idx);
-        // Register as `COPY_SRC` so wgpu emits no redundant aliased transition barriers: D3D12
-        // implicitly promotes shared resources from COMMON to COPY_SOURCE on read and decays them
-        // back to COMMON after `ExecuteCommandLists`.
-        // SAFETY: `hal` matches `desc` and is only read via `CopyTextureRegion`.
-        unsafe { device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::COPY_SRC) }
+        desc.usage = rune_gpu::TextureUsages::COPY_SRC;
+        device.texture_from_d3d12_plane(
+            res,
+            &desc,
+            rune_gpu::win_com::D3D12_RESOURCE_STATE_COPY_SOURCE,
+            plane_idx,
+        )
     };
     let src_y = wrap_plane(resource.clone(), width, height, plane_formats[0], 0);
     let src_uv = wrap_plane(resource.clone(), cw, ch, plane_formats[1], 1);
@@ -211,15 +183,15 @@ pub(super) fn wrap_shared_resource(
 /// Encodes copy command(s) from cached `source` (`array_slice` of `array_size`) into `owned` on
 /// `encoder`, supporting single-plane (`BGRA8`/`RGBA16F`) and biplanar (`NV12`/`P010`) textures.
 pub(super) fn encode_resource_copy(
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut rune_gpu::CommandEncoder,
     source: &CachedSourceTextures,
     size: [u32; 2],
     array_size: u32,
     array_slice: u32,
-    owned: &[wgpu::Texture; 2],
+    owned: &[rune_gpu::Texture; 2],
 ) {
     let [width, height] = size;
-    let copy_extent = |w, h| wgpu::Extent3d {
+    let copy_extent = |w, h| rune_gpu::Extent3d {
         width: w,
         height: h,
         depth_or_array_layers: 1,
@@ -234,23 +206,23 @@ pub(super) fn encode_resource_copy(
                 );
                 encoder.transition_resources(
                     std::iter::empty(),
-                    std::iter::once(wgpu::TextureTransition {
+                    std::iter::once(rune_gpu::TextureTransition {
                         texture: src,
                         selector: None,
-                        state: wgpu::TextureUses::PRESENT,
+                        state: rune_gpu::TextureUses::PRESENT,
                     }),
                 );
             } else {
                 encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
+                    rune_gpu::TexelCopyTextureInfo {
                         texture: src,
                         mip_level: 0,
-                        origin: wgpu::Origin3d {
+                        origin: rune_gpu::Origin3d {
                             x: 0,
                             y: 0,
                             z: array_slice,
                         },
-                        aspect: wgpu::TextureAspect::All,
+                        aspect: rune_gpu::TextureAspect::All,
                     },
                     owned[0].as_image_copy(),
                     copy_extent(width, height),
@@ -260,29 +232,29 @@ pub(super) fn encode_resource_copy(
         CachedSourceTextures::Biplanar([src_y, src_uv]) => {
             let (cw, ch) = (width / 2, height / 2);
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture: src_y,
                     mip_level: 0,
-                    origin: wgpu::Origin3d {
+                    origin: rune_gpu::Origin3d {
                         x: 0,
                         y: 0,
                         z: array_slice,
                     },
-                    aspect: wgpu::TextureAspect::All,
+                    aspect: rune_gpu::TextureAspect::All,
                 },
                 owned[0].as_image_copy(),
                 copy_extent(width, height),
             );
             encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
+                rune_gpu::TexelCopyTextureInfo {
                     texture: src_uv,
                     mip_level: 0,
-                    origin: wgpu::Origin3d {
+                    origin: rune_gpu::Origin3d {
                         x: 0,
                         y: 0,
                         z: array_slice,
                     },
-                    aspect: wgpu::TextureAspect::All,
+                    aspect: rune_gpu::TextureAspect::All,
                 },
                 owned[1].as_image_copy(),
                 copy_extent(cw, ch),

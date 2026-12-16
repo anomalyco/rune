@@ -44,7 +44,7 @@ fn bucket_r8(extent: [f32; 2], max_dim: u32) -> [u32; 2] {
 }
 
 #[inline]
-fn r8_fits(tex: &wgpu::Texture, want: [u32; 2]) -> bool {
+fn r8_fits(tex: &rune_gpu::Texture, want: [u32; 2]) -> bool {
     let (w, h) = (tex.width(), tex.height());
     w >= want[0]
         && h >= want[1]
@@ -68,7 +68,7 @@ struct DropShadowBlurKey {
 
 pub(super) struct CachedAlphaBlur {
     texture: rune_staging::OwnedTexture,
-    pub(super) view: wgpu::TextureView,
+    pub(super) view: rune_gpu::TextureView,
     key: Option<DropShadowBlurKey>,
     /// Submission/drop guard: cache hit requires `encode_sync.is_confirmed()` (submitted via `before_submit`).
     pub(super) encode_sync: Arc<TargetEncodeSync>,
@@ -76,9 +76,9 @@ pub(super) struct CachedAlphaBlur {
     lost_gen: u64,
     error_gen: u64,
     /// Cached pass-1 input bind group reading `self.view` against `blur_uniforms`.
-    pub(super) out_bind: Option<(u64, wgpu::BindGroup)>,
+    pub(super) out_bind: Option<(u64, rune_gpu::BindGroup)>,
     /// Cached single-blur composite `@group(1)` (`blur0 = self.view`, `blur1..3 = dummy`).
-    pub(super) single_composite_bind: Option<(u64, wgpu::BindGroup)>,
+    pub(super) single_composite_bind: Option<(u64, rune_gpu::BindGroup)>,
 }
 
 impl CachedAlphaBlur {
@@ -89,8 +89,8 @@ impl CachedAlphaBlur {
 
 pub(super) struct WorkR8 {
     texture: rune_staging::OwnedTexture,
-    pub(super) view: wgpu::TextureView,
-    pub(super) bind: Option<(u64, wgpu::BindGroup)>,
+    pub(super) view: rune_gpu::TextureView,
+    pub(super) bind: Option<(u64, rune_gpu::BindGroup)>,
 }
 
 impl WorkR8 {
@@ -105,7 +105,7 @@ pub(super) struct PendingBlurJob {
     pub(super) direct: bool,
     pub(super) used: [f32; 2],
     pub(super) pass_uniforms: [usize; 3],
-    pub(super) src_bind: wgpu::BindGroup,
+    pub(super) src_bind: rune_gpu::BindGroup,
 }
 
 pub(super) enum CompositeBindRef {
@@ -114,19 +114,19 @@ pub(super) enum CompositeBindRef {
     /// Exactly 1 blurred slot: reuses `cache[cache_idx].single_composite_bind`.
     Single(usize),
     /// 2..=4 blurred slots: owned bind group for this frame.
-    Multi(wgpu::BindGroup),
+    Multi(rune_gpu::BindGroup),
 }
 
 /// One painter-order accumulation batch (up to 4 distinct sigmas) for layers with >4 distinct sigmas.
 pub(super) struct AccumBatch {
     pub(super) comp_uniform_idx: usize,
-    pub(super) comp_bind: wgpu::BindGroup,
+    pub(super) comp_bind: rune_gpu::BindGroup,
 }
 
 /// Scratch RGBA shadow-accumulation target used only when a layer has >4 distinct non-zero sigmas.
 pub(super) struct DropShadowAccum {
     pub(super) texture: rune_staging::OwnedTexture,
-    pub(super) view: wgpu::TextureView,
+    pub(super) view: rune_gpu::TextureView,
     pub(super) used: [f32; 2],
     pub(super) batches: Vec<AccumBatch>,
 }
@@ -144,8 +144,8 @@ pub struct ActiveDropShadow {
 pub struct DropShadowState {
     pub pipelines: Option<DropShadowPipelines>,
     pub(super) cache: Vec<CachedAlphaBlur>,
-    spare_r8: Vec<(rune_staging::OwnedTexture, wgpu::TextureView)>,
-    spare_accum: Vec<(rune_staging::OwnedTexture, wgpu::TextureView)>,
+    spare_r8: Vec<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
+    spare_accum: Vec<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     pub(super) work_r8: Option<WorkR8>,
     pub active: Vec<ActiveDropShadow>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -240,30 +240,30 @@ impl DropShadowState {
         }
     }
 
-    fn alloc_r8(&mut self, device: &wgpu::Device, want: [u32; 2]) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
+    fn alloc_r8(&mut self, device: &rune_gpu::Device, want: [u32; 2]) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
         if let Some(pos) = self.spare_r8.iter().position(|(t, _)| r8_fits(t, want)) {
             return self.spare_r8.swap_remove(pos);
         }
         make_r8_texture(device, "drop shadow alpha blur", want)
     }
 
-    fn park_r8(&mut self, tex: rune_staging::OwnedTexture, view: wgpu::TextureView) {
+    fn park_r8(&mut self, tex: rune_staging::OwnedTexture, view: rune_gpu::TextureView) {
         if self.spare_r8.len() < MAX_SPARE_R8 { self.spare_r8.push((tex, view)); }
     }
 
     fn alloc_accum(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         want: [u32; 2],
-    ) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
+    ) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
         if let Some(pos) = self.spare_accum.iter().position(|(t, _)| t.format() == format && r8_fits(t, want)) {
             return self.spare_accum.swap_remove(pos);
         }
         make_accum_texture(device, format, want)
     }
 
-    fn park_accum(&mut self, tex: rune_staging::OwnedTexture, view: wgpu::TextureView) {
+    fn park_accum(&mut self, tex: rune_staging::OwnedTexture, view: rune_gpu::TextureView) {
         if self.spare_accum.len() < 8 { self.spare_accum.push((tex, view)); }
     }
 
@@ -406,7 +406,7 @@ struct StagedActive {
 impl Renderer {
     /// Ensures lazy drop-shadow pipelines exist for every active target format when the frame
     /// contains at least one visible drop-shadow layer.
-    pub fn ensure_drop_shadow_layer_pipelines(&mut self, device: &wgpu::Device, plus_lighter: bool) {
+    pub fn ensure_drop_shadow_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
         let mut len = 0;
         let mut has_ds = false;
@@ -457,7 +457,7 @@ impl Renderer {
     /// visible `LAYER_DROP_SHADOW_PARAM` layers in the current frame.
     pub fn prepare_drop_shadows(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         instances: &[Instance],
     ) {

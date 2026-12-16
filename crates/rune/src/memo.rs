@@ -28,7 +28,7 @@
 //!   must be part of `version`. For a text field that's the
 //!   `TextEdit` itself, which hashes its text, selection, composition and focus.
 //! - **`Cx` reads.** `Cx::window_size`, `Cx::layout`, `Cx::layout_with`, `Cx::layout_size`, `Cx::window_layout`,
-//!   `Cx::window_layout_with`, their subtree-scoped `*_in` forms, `Cx::anchor_placement`, `Cx::caret`, `Cx::selection_rects` and `Cx::field_selection_rects` called inside the closure are recorded with
+//!   `Cx::window_layout_with`, their subtree-scoped `*_in` forms, `Cx::anchor_placement`, `Cx::caret`, `Cx::selection_rects`, `Cx::field_selection_rects` and `Cx::touch_selection_snapshot` called inside the closure are recorded with
 //!   what they returned. A reuse counts them as read
 //!   again, so the view still re-runs when they move, and builds again when one returns
 //!   something else. They needn't be in `version`.
@@ -70,6 +70,9 @@ mod deferred_tests;
 mod regression_tests;
 #[cfg(test)]
 mod derived_tests;
+#[cfg(test)]
+mod diet_tests;
+mod entry;
 mod key;
 #[cfg(test)]
 mod key_digest_tests;
@@ -98,13 +101,14 @@ pub(crate) use built::{Built, BuiltRc, RetainedSiblingPlan, el_flatten_reusable,
 pub(crate) use reads::{
     Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
-    read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
-    read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_height,
+    read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome,
+    read_touch_selection, read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
+    reads_heap_bytes,
     recording,
-    recording_with,
 };
 use cached::{PrepStep, ScopeFrame, StepKey, finish_build, prepare_step};
+use entry::{ColdEvictItem, Entry, EntryCold};
 use key::{DigestKey, EntryKey, MemoKeySlot};
 use reads::Seen;
 #[cfg(test)]
@@ -128,11 +132,20 @@ pub(crate) fn is_verifying() -> bool {
 pub(crate) use region::{Verification, print_el};
 
 #[doc(hidden)]
-pub use cached::{PairHasher, build_scope, build_scope_pass, cached, digest};
+pub use cached::{PairHasher, build_scope, build_scope_pass, cached, current_memo_site_id, digest};
+
+/// Records a read of an external generation cell inside the active `memo` or `region` build so
+/// advancing the cell invalidates cached subtrees that depended on it.
+#[doc(hidden)]
+#[inline]
+pub fn track_generation(cell: &Rc<std::cell::Cell<u64>>) {
+    reads::read_external_generation(cell, cell.get());
+}
 pub use key::IntoMemoKey;
 pub use reads::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
-    window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_height, window_layout, window_layout_in, window_layout_in_with, window_layout_with,
+    window_size, window_width,
 };
 pub use region::{region, region_warnings, region_with};
 pub use retained::{
@@ -145,47 +158,7 @@ pub use verify::{
     verify_mode,
 };
 
-struct Entry {
-    id: EntryKey,
-    /// Nearest enclosing named memo/region full path for `EntryKey::Digest` entries (`None` for
-    /// top-level `cached()` and for `EntryKey::Named`), so `evict_prefix` drops nested `cached()`
-    /// entries without allocating any string.
-    owner_path: Option<Rc<str>>,
-    version: u64,
-    /// Exact chain of active `Provided::id`s when built (no strong refs to values).
-    provided: Option<Rc<provided::IdNode>>,
-    built: BuiltRc,
-    key: Option<Rc<str>>,
-    /// The `Cx` and `Tracked` reads its build made, its nested memos' included.
-    reads: Reads,
-    /// Memos built inside this one's closure, kept while this one is reused.
-    nested: Vec<EntryKey>,
-    /// The view build that last used it.
-    pass: u64,
-    /// `0` while live; otherwise the `keep_epoch` when this entry first went unmounted.
-    cold_since: u64,
-    /// `NaN` while live; otherwise the clock seconds (`RuntimeCore::now_clock`) when this entry
-    /// first went unmounted, for native age expiry on `TrimUnused` (see `cold_age`).
-    cold_at_s: f64,
-    /// `0` when built in `view`, else [`virtual_row_tag`] of the `virtual_rows` row that built it.
-    virtual_row: u64,
-    /// `0` outside a [`RetainedRegion`], else the owning region's monotonic id.
-    retained_region: u64,
-    /// Nesting depth when built, used to evict enclosing parents before nested children on ties.
-    depth: u16,
-    /// `true` once reused in a later commit or re-inserted from the recently-evicted ghost ring.
-    promoted: bool,
-    /// Low 32 bits of `keep_epoch` when built/promoted (ignores same-commit retry passes).
-    commit: u32,
-}
 
-struct ColdEvictItem {
-    cold_since: u64,
-    pass: u64,
-    depth: u16,
-    sort_len: usize,
-    id: EntryKey,
-}
 
 /// Runtime-owned record of the scrollport whose interior subtree passed
 /// `validate_interior_subtree` on an accepted committing bounded remount.
@@ -375,7 +348,7 @@ impl MemoCache {
                 self.digest_entries.clear();
             } else {
                 self.digest_entries.retain(|_, e| {
-                    !e.owner_path.as_deref().is_some_and(|id| owner_matches_prefix(id, prefix))
+                    !e.cold.owner_path.as_deref().is_some_and(|id| owner_matches_prefix(id, prefix))
                 });
             }
         }
@@ -396,7 +369,7 @@ struct Scope {
     env: u64,
     provided: Option<Rc<provided::IdNode>>,
     scale: f32,
-    virtual_row: u64,
+    prev_virtual_row: cached::VirtualRowScope,
     retained_region: u64,
     /// The frames of the memos whose closures are running, innermost last.
     path: Vec<ScopeFrame>,
@@ -426,7 +399,7 @@ pub(crate) fn enter(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -444,6 +417,7 @@ pub(crate) fn enter(
         chrome,
         crate::platform::scroll_bars::scoped(),
     );
+    let mut vrow_reset = cached::VirtualRowResetGuard::enter();
     let scope = Scope {
         verifying: false,
         cache,
@@ -451,15 +425,16 @@ pub(crate) fn enter(
         env,
         provided: None,
         scale,
-        virtual_row: 0,
+        prev_virtual_row: vrow_reset.prev(),
         retained_region: 0,
         path: Vec::new(),
         nested: Vec::new(),
         reads: Vec::new(),
-        seen: Seen { caret, layout, window_size, viewport_metrics },
+        seen: Seen { caret, layout, window_size, viewport_metrics, window_focused },
         replayed: Replayed::default(),
     };
     SCOPES.with_borrow_mut(|s| s.push(scope));
+    vrow_reset.disarm();
     Guard(true)
 }
 
@@ -542,8 +517,10 @@ pub(crate) fn in_retained_region<R>(region_id: u64, f: impl FnOnce() -> R) -> R 
 
 pub(crate) fn virtual_row_tag(list_path: &str, row_key: &str) -> u64 { hash_of(&(list_path, row_key)).max(1) }
 
+pub(crate) use cached::{in_virtual_row_lazy, virtual_list_seed};
+
 #[inline]
-pub(crate) fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { with_scope_field(tag, |s| &mut s.virtual_row, f) }
+pub(crate) fn in_virtual_row<R>(tag: u64, f: impl FnOnce() -> R) -> R { cached::in_virtual_row_eager(tag, f) }
 
 fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bool) {
     let mut nested = std::mem::take(&mut cache.nested_scratch);
@@ -553,7 +530,11 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
         if e.pass >= live_since && keep(e) {
             e.pass = pass;
             retention::revive_entry(&mut cache.gauges, e);
-            nested.extend(e.nested.iter().map(|id| (id.clone(), e.virtual_row)));
+            if let Some(c) = e.cold.get()
+                && !c.nested.is_empty()
+            {
+                nested.extend(c.nested.iter().map(|id| (id.clone(), e.virtual_row)));
+            }
         }
     }
     if !nested.is_empty() {
@@ -577,13 +558,13 @@ pub(crate) fn enter_partial(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
     let next = cache.pass + 1;
     revive_matching(&mut cache, next, |e| e.virtual_row == 0 || kept_rows.contains(&e.virtual_row));
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
 }
 
 /// [`enter`] for an isolated [`RetainedRegion`] splice that skips running root `view()` and
@@ -602,15 +583,15 @@ pub(crate) fn enter_retained(
     srgb_blend: bool,
     chrome: [u32; 6],
     window_size: (f32, f32),
-    viewport_metrics: crate::runtime::ViewportMetrics,
+    viewport_metrics: crate::runtime::ViewportMetrics, window_focused: bool,
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
     let next = cache.pass + 1;
     revive_matching(&mut cache, next, |e| {
-        e.retained_region == 0 || !dirty_regions.contains(&e.retained_region)
+        e.cold.retained_region == 0 || !dirty_regions.contains(&e.cold.retained_region)
     });
-    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),
@@ -623,21 +604,22 @@ impl Guard {
     #[track_caller]
     pub(crate) fn finish(mut self) -> (MemoCache, Replayed) {
         self.0 = false;
-        let Scope { cache, replayed, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
+        let Scope { cache, replayed, prev_virtual_row, .. } = SCOPES.with_borrow_mut(|s| s.pop()).expect("memo scope");
+        cached::restore_active_virtual_row(prev_virtual_row);
         (cache, replayed)
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if self.0 {
-            SCOPES.with_borrow_mut(|s| s.pop());
+        if self.0 && let Some(scope) = SCOPES.with_borrow_mut(|s| s.pop()) {
+            cached::restore_active_virtual_row(scope.prev_virtual_row);
         }
     }
 }
 
 pub(crate) fn hash_of(v: &impl Hash) -> u64 {
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     v.hash(&mut h);
     h.finish()
 }
@@ -772,7 +754,11 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
             }
             retention::revive_entry(&mut cache.gauges, e);
             e.virtual_row = virtual_row;
-            ids.extend(e.nested.iter().map(|nested| (nested.clone(), virtual_row)));
+            if let Some(c) = e.cold.get()
+                && !c.nested.is_empty()
+            {
+                ids.extend(c.nested.iter().map(|nested| (nested.clone(), virtual_row)));
+            }
         }
     }
 }
@@ -788,23 +774,6 @@ pub(crate) fn flattened_list(id: u64) -> bool {
 
 pub(crate) fn parked_virtuals(key: crate::runtime::memo_reuse::ParkedKey) -> Option<std::sync::Arc<[crate::runtime::memo_reuse::ParkedVirtualMeta]>> {
     SCOPES.with_borrow(|scopes| scopes.last().and_then(|s| s.cache.parked.virtuals_for(key)))
-}
-
-pub(crate) fn reads_heap_bytes(r: &Reads) -> usize {
-    use reads::Read;
-    let mut b = r.cx.capacity().saturating_mul(std::mem::size_of::<Read>())
-        .saturating_add(r.states.capacity().saturating_mul(std::mem::size_of::<(u64, u64)>()))
-        .saturating_add(r.deps.capacity().saturating_mul(std::mem::size_of::<crate::tracked::RecordedDep>()))
-        .saturating_add(r.deferred.capacity().saturating_mul(std::mem::size_of::<deferred::Deferred>()));
-    for read in &r.cx {
-        b = b.saturating_add(match read {
-            Read::Caret(k, _) | Read::Layout(k, _) | Read::LayoutWith(k, _, _) | Read::AnchorPlacement(k, _) => k.capacity(),
-            Read::FieldSelection(k, s) => k.capacity().saturating_add(s.len().saturating_mul(std::mem::size_of::<[f32; 4]>())),
-            Read::Selection(s) => s.len().saturating_mul(std::mem::size_of::<[f32; 4]>()),
-            _ => 0,
-        });
-    }
-    b
 }
 
 /// Marks the memos `virtual_rows` rows tagged `tags` built as used this pass, with the memos

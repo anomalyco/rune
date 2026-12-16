@@ -137,13 +137,7 @@ fn machine_tracks_large_content_viewer_enabled_and_replays_on_reattach() {
     assert!(!s.prefs.large_content_viewer_enabled);
 
     // Idle the display link so a preference flip wakes a redraw.
-    drop(machine::step(
-        &mut s,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: None,
-        },
-    ));
+    drop(machine::step(&mut s, Event::frame_done(false, None)));
     assert_eq!(s.link, LinkState::Stopped);
 
     let on_fx: Vec<_> = machine::step(&mut s, Event::LargeContentViewerEnabledChanged(true))

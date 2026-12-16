@@ -17,7 +17,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
 use objc2_quartz_core::CAMetalDrawable;
 use rune_core::sync::MutexGuard;
-use wgpu::custom::*;
+pub(in crate::metal) type BufferMapCallback = Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + 'static>;
+pub(in crate::metal) type BoxSubmittedWorkDoneCallback = Box<dyn FnOnce() + Send + 'static>;
+pub(in crate::metal) type BoxDeviceLostCallback = Box<dyn FnOnce(crate::types::DeviceLostReason, String) + Send + 'static>;
 
 use self::pace::PaceWaiter;
 use super::pool::{SubmitPool, SubmitSlots};
@@ -457,10 +459,8 @@ impl Drop for Keep {
 pub(super) enum Callback {
     Map(BufferMapCallback),
     Done(BoxSubmittedWorkDoneCallback),
-    #[cfg(feature = "metal-ray-query")]
-    BlasCompact(Arc<super::ray_query::BlasRaw>, u64, BlasCompactCallback),
     /// The device's loss, heard before the callbacks of what failed.
-    Lost(BoxDeviceLostCallback, wgpu::DeviceLostReason, String),
+    Lost(BoxDeviceLostCallback, crate::types::DeviceLostReason, String),
 }
 
 /// A committed command buffer and the resources it references without retaining.
@@ -645,7 +645,7 @@ impl Shared {
     /// Records an unknown device loss while holding `st`, releases the lock, and dispatches
     /// loss/pending callbacks when this call transitioned the device into lost state.
     fn fail_locked(&self, mut st: MutexGuard<'_, State>, message: &str) {
-        let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned());
+        let lost = self.record_lost(&mut st, crate::types::DeviceLostReason::Unknown, message.to_owned());
         drop(st);
         if lost {
             self.dispatch();

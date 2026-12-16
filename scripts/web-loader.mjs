@@ -7,6 +7,7 @@ export const FALLBACK_STORAGE_KEY = 'rune:gpu-fallback-webgl';
 export const FALLBACK_ATTEMPTED_KEY = 'rune:gpu-fallback-webgl-attempted';
 export const FORCE_WEBGL_GLOBAL = '__runeForceWebGL';
 export const WEBGPU_READY_GLOBAL = '__runeWebGpuReady';
+export const SPLIT_FALLBACK_STAGES = Object.freeze(['init', 'shader', 'handover_timeout', 'device_lost']);
 
 const BUILD_VERSIONS = null;
 
@@ -135,35 +136,48 @@ export async function selectGpuVariant(options = {}) {
     }
 }
 
+function versionSuffix(version) {
+    return version !== undefined && version !== null && version !== ''
+        ? `?v=${encodeURIComponent(String(version))}`
+        : '';
+}
+
 /**
- * Returns the JS module and wasm binary paths for a chosen variant.
+ * Returns the JS module and wasm binary paths (plus split manifest and chunk loader paths for
+ * split builds) for a chosen variant.
  */
-export function variantPaths(variant, { baseUrl = '.', cacheBust, versions = BUILD_VERSIONS } = {}) {
+export function variantPaths(variant, { baseUrl = '.', cacheBust, versions = BUILD_VERSIONS, split = false } = {}) {
     const base = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
     const key = variant === 'webgl' ? 'webgl' : 'webgpu';
     const stem = key === 'webgl' ? 'app-webgl' : 'app';
     const hasCacheBust = cacheBust !== undefined && cacheBust !== null && cacheBust !== '';
-    const entry = !hasCacheBust && versions && typeof versions === 'object' ? versions[key] : null;
+    const versionEntry = versions && typeof versions === 'object' ? versions[key] : null;
+    const entry = !hasCacheBust ? versionEntry : null;
+    const isSplit = Boolean(split || versionEntry?.manifest);
     const jsVersion = hasCacheBust ? cacheBust : entry?.js;
     const wasmVersion = hasCacheBust ? cacheBust : entry?.wasm;
-    const jsSuffix = jsVersion !== undefined && jsVersion !== null && jsVersion !== ''
-        ? `?v=${encodeURIComponent(String(jsVersion))}`
-        : '';
-    const wasmSuffix = wasmVersion !== undefined && wasmVersion !== null && wasmVersion !== ''
-        ? `?v=${encodeURIComponent(String(wasmVersion))}`
-        : '';
-    return {
+    const out = {
         variant: key,
-        js: `${base}/${stem}.js${jsSuffix}`,
-        wasm: `${base}/${stem}_bg.wasm${wasmSuffix}`,
+        js: `${base}/${stem}.js${versionSuffix(jsVersion)}`,
+        wasm: `${base}/${stem}_bg.wasm${versionSuffix(wasmVersion)}`,
     };
+    if (isSplit) {
+        const manifestFile = key === 'webgl' ? 'split-manifest-webgl.json' : 'split-manifest.json';
+        const manifestVersion = hasCacheBust ? cacheBust : entry?.manifest;
+        const chunkLoaderVersion = hasCacheBust
+            ? cacheBust
+            : (entry?.chunkLoader ?? (!hasCacheBust && versions && typeof versions === 'object' ? versions.chunkLoader : null));
+        out.manifest = `${base}/${manifestFile}${versionSuffix(manifestVersion)}`;
+        out.chunkLoader = `${base}/chunk-loader.js${versionSuffix(chunkLoaderVersion)}`;
+    }
+    return out;
 }
 
 /**
- * Listens for a bubbling `runegpufallback` event at the `init` stage and performs a one-shot
- * reload into the WebGL2 variant so a page whose WebGPU adapter was rejected at startup
- * (for example a software adapter or device-creation failure) can recover onto hardware WebGL2
- * without risking a reload loop.
+ * Listens for a bubbling `runegpufallback` event at configured stage(s) (default `['init']`, or
+ * `SPLIT_FALLBACK_STAGES` for split builds) and performs a one-shot reload into the WebGL2
+ * variant so a page whose WebGPU adapter/device fails can recover onto hardware WebGL2 without
+ * risking a reload loop.
  */
 export function attachInitFallbackReload(options = {}) {
     const target = options.eventTarget !== undefined
@@ -171,12 +185,13 @@ export function attachInitFallbackReload(options = {}) {
         : (typeof globalThis.window !== 'undefined' ? globalThis.window : null);
     const loc = options.location !== undefined ? options.location : globalThis.location;
     const storage = safeSessionStorage(options.storage);
+    const stages = Array.isArray(options.stages) && options.stages.length > 0 ? options.stages : ['init'];
     if (!target || typeof target.addEventListener !== 'function') {
         return () => {};
     }
 
     const onFallback = (event) => {
-        if (event?.detail?.stage !== 'init') return;
+        if (!stages.includes(event?.detail?.stage)) return;
         if (!storage || typeof loc?.reload !== 'function') return;
         try {
             if (storage.getItem(FALLBACK_ATTEMPTED_KEY) === '1') return;
@@ -205,23 +220,70 @@ async function loadVariant(variant, options) {
     applyRendererHint(variant, options);
     const paths = variantPaths(variant, options);
     const importModule = options.importModule ?? ((specifier) => import(specifier));
+
+    if (paths.manifest && paths.chunkLoader) {
+        const chunkLoaderMod = await importModule(paths.chunkLoader);
+        const createSplitLoader = chunkLoaderMod?.createSplitLoader;
+        if (typeof createSplitLoader !== 'function') {
+            throw new Error(`Rune split loader ${paths.chunkLoader} did not export createSplitLoader`);
+        }
+        const splitOpts = {
+            ...(options.splitLoaderOptions ?? {}),
+            ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+            ...(options.crypto !== undefined ? { crypto: options.crypto } : {}),
+            ...(options.global !== undefined ? { global: options.global } : {}),
+            ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+            ...(options.cacheBust !== undefined ? { cacheBust: options.cacheBust } : {}),
+            ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+            ...(options.extraMainImports !== undefined ? { extraMainImports: options.extraMainImports } : {}),
+            ...(options.extraImports !== undefined ? { extraImports: options.extraImports } : {}),
+            ...(options.verifyChunk !== undefined ? { verifyChunk: options.verifyChunk } : {}),
+            manifestUrl: resolveWasmUrl(paths.manifest),
+        };
+        const splitLoader = createSplitLoader(splitOpts);
+        try {
+            const [mod, mainModule] = await Promise.all([
+                importModule(paths.js),
+                splitLoader.compileMain(resolveWasmUrl(paths.wasm)),
+                splitLoader.getManifest(),
+            ]);
+            const init = mod?.default;
+            if (typeof init !== 'function') {
+                throw new Error(`Rune variant ${paths.js} did not export a default init function`);
+            }
+            const mainExports = await init({ module_or_path: mainModule });
+            splitLoader.bindMain(mainExports, { mainModule });
+            return { paths, splitLoader };
+        } catch (error) {
+            try {
+                splitLoader.destroy?.();
+            } catch {
+                // Preserve the primary boot error.
+            }
+            throw error;
+        }
+    }
+
     const mod = await importModule(paths.js);
     const init = mod?.default;
     if (typeof init !== 'function') {
         throw new Error(`Rune variant ${paths.js} did not export a default init function`);
     }
     await (paths.wasm.includes('?v=') ? init({ module_or_path: resolveWasmUrl(paths.wasm) }) : init());
-    return paths;
+    return { paths, splitLoader: null };
 }
 
 /**
  * Selects and boots either the slim WebGPU build (`app.js`) or the WebGL2 fallback build
- * (`app-webgl.js`). In the WebGPU happy path, the WebGL2 bundle is never fetched. If loading
- * or initializing the auto-selected WebGPU build throws, gracefully falls back to WebGL2.
+ * (`app-webgl.js`), composing with `chunk-loader.js` on split builds. In the WebGPU happy path,
+ * the WebGL2 bundle is never fetched. On non-split builds, WebGPU init errors fall back to WebGL2
+ * in-page; on split builds, fallback always goes through a one-shot `sessionStorage` reload so
+ * page globals and wasm tables never mix across variants.
  */
 export async function bootRune(options = {}) {
     const selection = await selectGpuVariant(options);
     const storage = safeSessionStorage(options.storage);
+    const isSplit = Boolean(variantPaths(selection.variant, options).manifest);
     const allowFallback = selection.variant === 'webgpu'
         && selection.reason !== 'query-override'
         && options.fallbackOnError !== false;
@@ -229,12 +291,15 @@ export async function bootRune(options = {}) {
     let detachFallback = null;
     let detachReadyHook = null;
     let fallbackTriggered = false;
+    let activeSplitLoader = null;
     if (allowFallback) {
         detachFallback = attachInitFallbackReload({
             ...options,
+            stages: isSplit ? SPLIT_FALLBACK_STAGES : ['init'],
             onFallback: (event) => {
                 fallbackTriggered = true;
                 detachReadyHook?.();
+                activeSplitLoader?.destroy?.();
                 options.onFallback?.(event);
             },
         });
@@ -242,7 +307,8 @@ export async function bootRune(options = {}) {
 
     // Clear fallback markers only once Rune confirms a live WebGPU device is ready (via
     // health.js's watchGpu hook), never on bare Wasm module init, so an async WebGPU device
-    // failure after init() resolves cannot re-arm a reload loop.
+    // failure after init() resolves cannot re-arm a reload loop. Keep `detachFallback` active
+    // after ready so split post-chunk `device_lost` events can still trigger a one-shot reload.
     if (selection.variant === 'webgpu' && selection.reason !== 'query-override') {
         const onReady = () => {
             if (fallbackTriggered) return;
@@ -256,15 +322,57 @@ export async function bootRune(options = {}) {
     }
 
     try {
-        const paths = await loadVariant(selection.variant, options);
-        return { ...selection, paths };
+        const loaded = await loadVariant(selection.variant, options);
+        activeSplitLoader = loaded.splitLoader;
+        return loaded.splitLoader
+            ? { ...selection, paths: loaded.paths, splitLoader: loaded.splitLoader }
+            : { ...selection, paths: loaded.paths };
     } catch (primaryError) {
         detachFallback?.();
         detachReadyHook?.();
         if (!allowFallback) {
             throw primaryError;
         }
-        const paths = await loadVariant('webgl', options);
-        return { variant: 'webgl', reason: 'webgpu-init-error', error: primaryError, paths };
+        if (isSplit) {
+            if (fallbackTriggered) {
+                return {
+                    variant: 'webgl',
+                    reason: 'webgpu-init-reload',
+                    error: primaryError,
+                    reloaded: true,
+                    paths: variantPaths('webgl', options),
+                };
+            }
+            const loc = options.location !== undefined ? options.location : globalThis.location;
+            if (storage && typeof loc?.reload === 'function') {
+                let canReload = false;
+                try {
+                    if (storage.getItem(FALLBACK_ATTEMPTED_KEY) !== '1') {
+                        storage.setItem(FALLBACK_STORAGE_KEY, '1');
+                        storage.setItem(FALLBACK_ATTEMPTED_KEY, '1');
+                        canReload = true;
+                    }
+                } catch {
+                    canReload = false;
+                }
+                if (canReload) {
+                    options.onFallback?.({
+                        type: 'runegpufallback',
+                        detail: { stage: 'init', reason: String(primaryError?.message ?? primaryError) },
+                    });
+                    loc.reload();
+                    return {
+                        variant: 'webgl',
+                        reason: 'webgpu-init-reload',
+                        error: primaryError,
+                        reloaded: true,
+                        paths: variantPaths('webgl', options),
+                    };
+                }
+            }
+            throw primaryError;
+        }
+        const loaded = await loadVariant('webgl', options);
+        return { variant: 'webgl', reason: 'webgpu-init-error', error: primaryError, paths: loaded.paths };
     }
 }

@@ -1,0 +1,330 @@
+//! Measured printable-ASCII line metrics and GPOS pair-kerning lookup for deferred waiting runs.
+
+#![forbid(unsafe_code)]
+
+use std::cell::{Cell, OnceCell};
+
+use super::super::*;
+
+/// Minimum cumulative scanned byte length across `key_paragraphs` calls sharing an
+/// [`AsciiPairCache`] before materializing the dense `95 x 95` ASCII pair-advance table.
+pub(in crate::paragraphs) const PAIR_TABLE_MIN_BYTES: usize = 32 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static PAIR_TABLE_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::paragraphs) fn take_pair_table_builds() -> usize {
+    PAIR_TABLE_BUILDS.with(|c| c.replace(0))
+}
+
+/// Dense `95 x 95` table of `char_advance(0x20 + s1, Some(0x20 + s2))` values in device pixels,
+/// allocated directly on the heap to avoid a 36 KiB stack temporary on Windows.
+struct AsciiPairTable {
+    entries: Box<[[f32; 95]; 95]>,
+}
+
+impl AsciiPairTable {
+    fn new(ascii: &AsciiLine) -> Option<Self> {
+        let k = ascii.kern.as_ref()?;
+        let mut entries: Box<[[f32; 95]; 95]> =
+            vec![[0.0_f32; 95]; 95].into_boxed_slice().try_into().ok()?;
+        let zero_kern = 0.0_f32 * k.px_scale;
+        for (s1, row) in entries.iter_mut().enumerate() {
+            let base = ascii.advance[s1];
+            row.fill(base + zero_kern);
+            let (rights, deltas) = k.table.kern_row(s1);
+            for (&r, &d) in rights.iter().zip(deltas) {
+                let s2 = r.wrapping_sub(0x20) as usize;
+                if s2 < 95 {
+                    row[s2] = base + (d as f32) * k.px_scale;
+                }
+            }
+        }
+        #[cfg(test)]
+        PAIR_TABLE_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
+        Some(Self { entries })
+    }
+}
+
+/// Pass-scoped lazy cache for an [`AsciiPairTable`], materialized once cumulative non-min-content
+/// scanned bytes reach [`PAIR_TABLE_MIN_BYTES`] and dropped when the layout pass returns.
+#[derive(Default)]
+pub(in crate::paragraphs) struct AsciiPairCache {
+    scanned_bytes: Cell<usize>,
+    cell: OnceCell<Option<AsciiPairTable>>,
+}
+
+impl AsciiPairCache {
+    /// Adds `len` scanned bytes to this pass's byte budget.
+    #[inline]
+    pub(in crate::paragraphs) fn add_scan_bytes(&self, len: usize) {
+        self.scanned_bytes.set(self.scanned_bytes.get().saturating_add(len));
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_pair(&self, b1: u8, b2: u8) -> Option<f32> {
+        let table = self.cell.get()?.as_ref()?;
+        Some(table.entries[(b1 - 0x20) as usize][(b2 - 0x20) as usize])
+    }
+}
+
+/// Exact GPOS/kern lookup table and device-pixel scale (`font_size / upem`) for an [`AsciiLine`].
+pub(crate) struct AsciiKern {
+    pub(crate) table: std::sync::Arc<crate::engine::ascii_table::AsciiShapeTable>,
+    pub(crate) px_scale: f32,
+}
+
+/// Advances vertical cursor `y` across `lines` waiting lines of height `line_h`, matching
+/// repeated `f64` addition bit-for-bit while short-circuiting to O(1) multiplication on exact
+/// integer heights below `2^52`.
+#[inline]
+pub(in crate::paragraphs) fn advance_waiting_y(mut y: f64, lines: u32, line_h: f32) -> f64 {
+    let h = f64::from(line_h);
+    if h.fract() == 0.0
+        && y.fract() == 0.0
+        && y + f64::from(lines) * h < 4_503_599_627_370_496.0
+    {
+        return y + f64::from(lines) * h;
+    }
+    for _ in 0..lines {
+        y += h;
+    }
+    y
+}
+
+/// One line of printable ASCII in a style: each character's advance and the line's height
+/// (device px), read from one shaped line, and an empty layout to stand in for a paragraph not
+/// shaped yet.
+#[doc(hidden)]
+pub struct AsciiLine {
+    pub advance: [f32; 95],
+    /// The widest character's advance: a line this many times its length that fits needs no sum.
+    pub(crate) widest: f32,
+    pub height: f32,
+    /// Line-box `[block_min_coord, block_max_coord]` of one shaped line (device px).
+    pub(crate) box_bounds: [f32; 2],
+    /// Caret/selection vertical bounds `[min, max]` of one shaped line (device px).
+    pub(crate) caret_bounds: [f32; 2],
+    /// Exact GPOS/kern lookup for ASCII pairs when the face defines kerning.
+    pub(crate) kern: Option<AsciiKern>,
+    /// True when every printable ASCII character has the same advance (a fixed-pitch face).
+    pub fixed_pitch: bool,
+    pub(in crate::paragraphs) empty: Rc<BrokenParagraph>,
+}
+
+/// Whether every byte of `s` is printable ASCII (`0x20..0x7f`), eight at a time.
+pub(in crate::paragraphs) fn printable(s: &[u8]) -> bool {
+    let (chunks, rem) = s.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
+        // A byte under 0x20 borrows when 0x20 is taken from it; one at or over 0x7f has its top
+        // bit set once 1 is added to it.
+        let low = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
+        let high = w.wrapping_add(0x0101_0101_0101_0101) | w;
+        if (low | high) & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|b| (0x20..0x7f).contains(b))
+}
+
+/// Whether every byte of `s` is printable ASCII (`0x20..0x7f`) or `b'\t'`.
+#[inline]
+pub(in crate::paragraphs) fn printable_or_tab(s: &[u8]) -> bool {
+    s.iter().all(|&b| (0x20..0x7f).contains(&b) || b == b'\t')
+}
+
+/// Device-px advance of a single monospace `\t` widened to `fill` columns, matching
+/// `mono_tab_widening_for_keep` and `Prop::WordSpacing`.
+#[inline]
+pub(in crate::paragraphs) fn tab_advance(cell: f32, scale: f32, fill: u32) -> f32 {
+    if fill <= 1 || cell <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        cell
+    } else {
+        cell + ((fill - 1) as f32 * (cell / scale)) * scale
+    }
+}
+
+impl AsciiLine {
+    /// Device-px advance of printable ASCII byte `b` followed by `next` in LTR order.
+    #[inline]
+    pub(crate) fn char_advance(&self, b: u8, next: Option<u8>) -> f32 {
+        if !(0x20..0x7f).contains(&b) {
+            return 0.0;
+        }
+        let base = self.advance[(b - 0x20) as usize];
+        if let Some(next) = next
+            && (0x20..0x7f).contains(&next)
+            && let Some(k) = self.kern.as_ref()
+        {
+            base + (k.table.pair_delta(b, next) as f32) * k.px_scale
+        } else {
+            base
+        }
+    }
+
+    /// Whether an ASCII line of summed or bounded advance `width` still fits on one line at
+    /// `max_width` with headroom for kerning and ligatures.
+    #[inline]
+    pub(in crate::paragraphs) fn fits_one_line(width: f32, max_width: Option<f32>) -> bool {
+        width.is_finite() && width >= 0.0 && max_width.is_none_or(|m| width * 1.03 + 2.0 <= m)
+    }
+
+    /// `words`' height and width when they're printable ASCII that fits on one line at
+    /// `max_width`, with room to spare for what kerning and ligatures do to the sum. A line no
+    /// wider than `floor` however wide its characters (a wider line beside it, whose width only
+    /// a maximum reads) reports `floor`, summing none of them. With `printable_known`, `words`
+    /// are known to be printable ASCII already (a line keying read once).
+    pub(in crate::paragraphs) fn one_line(
+        &self,
+        words: &str,
+        max_width: Option<f32>,
+        floor: f32,
+        printable_known: bool,
+    ) -> Option<(f32, f32)> {
+        self.one_line_with_pairs(words, max_width, floor, printable_known, None)
+    }
+
+    /// Like [`Self::one_line`], reusing a pass-scoped `95 x 95` ASCII pair-advance table from
+    /// `pairs` once cumulative scanned bytes reach [`PAIR_TABLE_MIN_BYTES`].
+    pub(in crate::paragraphs) fn one_line_with_pairs(
+        &self,
+        words: &str,
+        max_width: Option<f32>,
+        floor: f32,
+        printable_known: bool,
+        pairs: Option<&AsciiPairCache>,
+    ) -> Option<(f32, f32)> {
+        let bytes = words.as_bytes();
+        let bound = words.len() as f32 * self.widest;
+        if bound <= floor
+            && Self::fits_one_line(bound, max_width)
+            && (printable_known || printable(bytes))
+        {
+            return Some((self.height, floor));
+        }
+        let Some((&first, rest)) = bytes.split_first() else {
+            return Self::fits_one_line(0.0, max_width).then_some((self.height, 0.0));
+        };
+        let mut left = first.wrapping_sub(0x20) as usize;
+        if left >= 95 {
+            return None;
+        }
+        let mut w = 0.0f32;
+        if !rest.is_empty()
+            && let Some(k) = self.kern.as_ref()
+        {
+            let table = if let Some(cache) = pairs
+                && cache.scanned_bytes.get() >= PAIR_TABLE_MIN_BYTES
+            {
+                if let Some(entry) = cache.cell.get() {
+                    entry.as_ref()
+                } else {
+                    if !printable_known && !printable(bytes) {
+                        return None;
+                    }
+                    cache.cell.get_or_init(|| AsciiPairTable::new(self)).as_ref()
+                }
+            } else {
+                None
+            };
+            if let Some(t) = table {
+                for &b in rest {
+                    let right = b.wrapping_sub(0x20) as usize;
+                    if right >= 95 {
+                        return None;
+                    }
+                    w += t.entries[left][right];
+                    left = right;
+                }
+            } else {
+                let mut prev = first;
+                for &b in rest {
+                    let right = b.wrapping_sub(0x20) as usize;
+                    if right >= 95 {
+                        return None;
+                    }
+                    w += self.advance[left] + (k.table.pair_delta(prev, b) as f32) * k.px_scale;
+                    left = right;
+                    prev = b;
+                }
+            }
+            w += self.advance[left];
+        } else {
+            w += self.advance[left];
+            for &b in rest {
+                let s = b.wrapping_sub(0x20) as usize;
+                if s >= 95 {
+                    return None;
+                }
+                w += self.advance[s];
+            }
+        }
+        Self::fits_one_line(w, max_width).then_some((self.height, w))
+    }
+
+    /// Whether `max_width` is a genuine min-content probe (`Some(0.0)`): no line it breaks there
+    /// is shown. Positive definite widths that cannot prove a single-line fit must break eagerly.
+    pub(in crate::paragraphs) fn narrow(&self, max_width: Option<f32>) -> bool {
+        max_width == Some(0.0)
+    }
+
+    /// `words` broken at their narrowest, estimated: a line per space-separated word, as wide as
+    /// the widest. Only a min-content measure asks, for the width. A word no wider than `floor`
+    /// however wide its characters isn't summed, as `one_line` doesn't.
+    pub(in crate::paragraphs) fn narrowest(&self, words: &str, floor: f32) -> Option<(f32, f32)> {
+        let b = words.as_bytes();
+        let (mut lines, mut widest, mut start) = (0usize, floor, 0usize);
+        let mut word = |s: usize, e: usize| {
+            if e == s {
+                return;
+            }
+            lines += 1;
+            if (e - s) as f32 * self.widest > widest {
+                widest = widest.max(
+                    b[s..e].iter().map(|&c| self.advance[(c - 0x20) as usize]).sum(),
+                );
+            }
+        };
+        // Eight bytes at a time: whether all are printable, and where the spaces are.
+        let (chunks, rem) = b.as_chunks::<8>();
+        let mut at = 0;
+        for &c in chunks {
+            let w = u64::from_le_bytes(c);
+            let (low, high) = (
+                w.wrapping_sub(0x2020_2020_2020_2020) & !w,
+                w.wrapping_add(0x0101_0101_0101_0101) | w,
+            );
+            if (low | high) & 0x8080_8080_8080_8080 != 0 {
+                return None;
+            }
+            // A space is a zero byte of `w ^ 0x20..`, flagged exactly (no borrow between bytes).
+            let x = w ^ 0x2020_2020_2020_2020;
+            let mut spaces = !((x & 0x7f7f_7f7f_7f7f_7f7f)
+                .wrapping_add(0x7f7f_7f7f_7f7f_7f7f)
+                | x
+                | 0x7f7f_7f7f_7f7f_7f7f);
+            while spaces != 0 {
+                let j = at + (spaces.trailing_zeros() / 8) as usize;
+                word(start, j);
+                start = j + 1;
+                spaces &= spaces - 1;
+            }
+            at += 8;
+        }
+        for (k, &c) in rem.iter().enumerate() {
+            if !(0x20..0x7f).contains(&c) {
+                return None;
+            }
+            if c == b' ' {
+                word(start, at + k);
+                start = at + k + 1;
+            }
+        }
+        word(start, b.len());
+        Some((self.height * lines.max(1) as f32, widest))
+    }
+}

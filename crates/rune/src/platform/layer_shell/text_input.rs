@@ -1,8 +1,8 @@
 //! Wayland `zwp_text_input_v3` protocol dispatch and wire request execution for layer-shell
 //! overlays. The protocol state machine lives in `layer_shell_machine::text_input`.
 
-use wayland_client::{Connection, Dispatch, QueueHandle};
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+use rune_core::linux_wayland::{Connection, Dispatch, QueueHandle};
+use rune_core::linux_wayland::wp::text_input::zv3::client::zwp_text_input_v3::{
     self, ContentHint, ContentPurpose, ZwpTextInputV3,
 };
 

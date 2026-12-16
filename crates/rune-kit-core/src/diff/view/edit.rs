@@ -1,17 +1,21 @@
-//! Editing in place ([`DiffState::start_edit`]): the line the caret is on drawn as a single-line
-//! text field over its text with syntax colours and word-change highlights, its keys and pastes,
-//! and presses on other new-side lines that move the caret there.
+//! Editing in place ([`DiffState::start_edit`]): the line the caret is on drawn as a text field
+//! (wrapping when [`DiffState::wrap`] is on) over its text with syntax colours and word-change
+//! highlights, its keys and pastes, and presses on other new-side lines that move the caret there.
 
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{ClipboardContent, Color, Drag, El, KeyEvent, Phase, TextHighlight, Tx, col, edit_access_opt, text_input};
+use rune::{
+    ClipboardContent, Color, Drag, El, Key, KeyEvent, Phase, TextHighlight, TextStyle, Tx, col,
+    edit_access_opt, text_input,
+};
 
-use super::spans::{LineSurface, layer};
+use super::rows::{MAX_SHAPED_LINE_BYTES, truncate_shaped_line};
+use super::spans::{LineSurface, layer, raw_byte_from_tabbed, tabbed};
 use super::{CODE_PAD, Cell, DiffHandlers, DiffView, View};
 use crate::diff::edit::Keyed;
 use crate::diff::state::DiffState;
-use crate::diff::{DiffMode, LineKind, Side};
+use crate::diff::{DiffMode, LineKind, LineRef, Side};
 
 /// What happened to the file being edited in place (see [`DiffView::on_edit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,13 +91,14 @@ impl View {
             return self.edit_code(st, f, c, highlights, row_fill);
         }
         match new_line.filter(|_| st.edit_places(f)) {
-            Some(n) => self.bind.bind_place(self.code(st, f, c, false, side, row_key, highlights, row_fill), f, n, self.look.adv),
+            Some(n) => self.bind.bind_place(self.code(st, f, c, false, side, row_key, highlights, row_fill), f, n, self.look.font),
             None => self.code(st, f, c, copy, side, row_key, highlights, row_fill),
         }
     }
 
-    /// The code of the line the caret is on: a single-line `text_input` styled with the line's
-    /// syntax colours, word-change highlights, and default 4-column monospace tab stops.
+    /// The code of the line the caret is on: a `text_input` (single-line when unwrapped,
+    /// soft-wrapping when `st.wraps()`) styled with the line's syntax colours, word-change
+    /// highlights, and default 4-column monospace tab stops.
     fn edit_code(&self, st: &DiffState, f: usize, c: &Cell<'_>, highlights: Vec<TextHighlight>, row_fill: Color) -> El {
         let l = &self.look;
         let Some(edit) = st.edit_field_ref() else { return col() };
@@ -112,8 +117,13 @@ impl View {
         };
         let (line_ink, spans) = layer(edit.text.len(), &syntax, word.map_or(&[][..], |_| changes), surface);
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
-        let mut field = text_input(edit, l.font)
-            .single_line()
+        let mut field = text_input(edit, l.font);
+        if st.wraps() {
+            field = field.wrap_anywhere();
+        } else {
+            field = field.single_line();
+        }
+        field = field
             .key("field")
             .color(line_ink)
             .caret(line_ink, l.selection)
@@ -152,8 +162,21 @@ pub(super) fn bind_field<S: 'static>(h: &DiffHandlers<S>, el: El) -> El {
     };
     let (get, on_edit) = (h.get_mut.clone(), h.on_edit.clone());
     let key = move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+        let m = ev.mods;
+        if matches!(ev.key, Key::Up | Key::Down) && !m.shift && !m.ctrl && !m.alt && !m.cmd {
+            let st = get(s);
+            if st.wraps()
+                && st.edit_field_ref().is_some_and(|e| !e.is_composing())
+                && tx.input_at_visual_edge("field", matches!(ev.key, Key::Up)) == Some(false)
+            {
+                return false;
+            }
+        }
         let file = get(s).editing();
         let keyed = get(s).edit_typed(ev, tx);
+        if matches!(keyed, Keyed::Changed | Keyed::Moved | Keyed::Done) {
+            tx.instant();
+        }
         match (keyed, file) {
             (Keyed::Pass, _) => false,
             (Keyed::Changed, Some(f)) => {
@@ -176,6 +199,7 @@ pub(super) fn bind_field<S: 'static>(h: &DiffHandlers<S>, el: El) -> El {
         if !get(s).edit_paste(content.text(), tx) {
             return false;
         }
+        tx.instant();
         if let Some(f) = get(s).editing() {
             notify(&on_edit, s, f, DiffEdit::Changed, tx);
         }
@@ -185,22 +209,139 @@ pub(super) fn bind_field<S: 'static>(h: &DiffHandlers<S>, el: El) -> El {
 }
 
 /// A press on the code of file `f`'s new line `line` puts the caret where it lands.
-pub(super) fn bind_place<S: 'static>(h: &DiffHandlers<S>, el: El, f: usize, line: u32, adv: f32) -> El {
+pub(super) fn bind_place<S: 'static>(
+    h: &DiffHandlers<S>,
+    el: El,
+    f: usize,
+    line: u32,
+    font: TextStyle,
+) -> El {
     let (get, on_edit) = (h.get_mut.clone(), h.on_edit.clone());
     el.cursor(rune::Cursor::Text).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
         if d.phase != Phase::Down || !get(s).edit_places(f) {
             return;
         }
+        tx.instant();
         let was = get(s).editing().filter(|&was| was != f);
         if let Some(was) = was {
             notify(&on_edit, s, was, DiffEdit::Left, tx);
         }
         let st = get(s);
-        let shift_x = if !st.wraps() && st.mode() == DiffMode::Split { st.split_scroll_x().get()[0] } else { 0.0 };
-        let column = if adv > 0.0 { (d.x - CODE_PAD.0 - shift_x) / adv } else { 0.0 };
-        st.edit_place(f, line, column);
+        let wrap = st.wraps();
+        let shift_x = if !wrap && st.mode() == DiffMode::Split { st.split_scroll_x().get()[0] } else { 0.0 };
+        let lx = d.x - CODE_PAD.0 - shift_x;
+        let ly = d.y;
+        let avail_w = (d.w - CODE_PAD.0 - CODE_PAD.1).max(0.0);
+        let byte = st
+            .line_text(f, LineRef::new(Side::New, line))
+            .map_or(0, |raw| hit_test_line_byte(raw, font, wrap, avail_w, lx, ly));
+        st.edit_place_byte(f, line, byte);
         if was.is_some() && get(s).editing() == Some(f) {
             notify(&on_edit, s, f, DiffEdit::Started, tx);
         }
     })
+}
+
+/// Returns true when `s` contains right-to-left or bidi-control codepoints where visual `x`
+/// positions across UTF-8 byte offsets are not guaranteed monotonic.
+fn has_bidi(s: &str) -> bool {
+    !s.is_ascii()
+        && s.chars().any(|c| {
+            matches!(
+                c,
+                '\u{0590}'..='\u{08FF}'
+                    | '\u{200E}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FB1D}'..='\u{FDFF}'
+                    | '\u{FE70}'..='\u{FEFF}'
+                    | '\u{10800}'..='\u{10FFF}'
+                    | '\u{1E800}'..='\u{1EFFF}'
+            )
+        })
+}
+
+/// Hit-tests local text coordinates `(lx, ly)` against the shaped layout of raw line `raw`
+/// (laid out with the same forced `Direction::Ltr` as diff display rows, wrapped at `avail_w`
+/// when `wrap`), returning the nearest raw UTF-8 character boundary.
+fn hit_test_line_byte(raw: &str, font: TextStyle, wrap: bool, avail_w: f32, lx: f32, ly: f32) -> usize {
+    if raw.is_empty() || !lx.is_finite() || !ly.is_finite() {
+        return 0;
+    }
+    let (display_raw, _) = truncate_shaped_line(raw);
+    let (shown, _, _, _) = tabbed(display_raw, Vec::new(), Vec::new(), wrap);
+    let shown: &str = if shown.len() > MAX_SHAPED_LINE_BYTES {
+        &shown[..shown.floor_char_boundary(MAX_SHAPED_LINE_BYTES)]
+    } else {
+        &shown
+    };
+    if shown.is_empty() {
+        return 0;
+    }
+    let opts = rune::text::RichLayoutOptions::new().direction(rune::Direction::Ltr);
+    let max_w = (wrap && avail_w.is_finite() && avail_w > 0.0).then_some(avail_w);
+    let metrics = rune::text::measure_line_metrics_with(shown, font, max_w, opts);
+    let Some(first) = metrics.first() else { return 0 };
+    let line = if ly <= first.block_min {
+        first
+    } else {
+        metrics.iter().find(|m| ly < m.block_max).unwrap_or_else(|| metrics.last().unwrap_or(first))
+    };
+    let start = line.range.start.min(shown.len());
+    let end = line.range.end.clamp(start, shown.len());
+    let vis_text = &shown[start..end];
+    let rel_byte = if vis_text.is_empty() {
+        0
+    } else {
+        nearest_byte_in_visual_line(vis_text, font, opts, lx)
+    };
+    raw_byte_from_tabbed(display_raw, start + rel_byte, wrap)
+}
+
+fn nearest_byte_in_visual_line(
+    vis_text: &str,
+    font: TextStyle,
+    opts: rune::text::RichLayoutOptions,
+    lx: f32,
+) -> usize {
+    let mut bounds: Vec<usize> = vis_text.char_indices().map(|(i, _)| i).collect();
+    bounds.push(vis_text.len());
+    if bounds.len() <= 1 {
+        return 0;
+    }
+    if has_bidi(vis_text) {
+        let mut best_byte = bounds[0];
+        let mut best_dist = f32::INFINITY;
+        for &b in &bounds {
+            let x = rune::text::measure_byte_x_with(vis_text, b, font, opts);
+            let d = (x - lx).abs();
+            if d < best_dist {
+                best_dist = d;
+                best_byte = b;
+            }
+        }
+        return best_byte;
+    }
+    if lx <= 0.0 {
+        return 0;
+    }
+    let last = bounds.len() - 1;
+    let mut x_lo = 0.0f32;
+    let mut x_hi = rune::text::measure_byte_x_with(vis_text, bounds[last], font, opts);
+    if lx >= x_hi {
+        return bounds[last];
+    }
+    let (mut lo, mut hi) = (0usize, last);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        let x_mid = rune::text::measure_byte_x_with(vis_text, bounds[mid], font, opts);
+        if x_mid <= lx {
+            lo = mid;
+            x_lo = x_mid;
+        } else {
+            hi = mid;
+            x_hi = x_mid;
+        }
+    }
+    if lx - x_lo < x_hi - lx { bounds[lo] } else { bounds[hi] }
 }

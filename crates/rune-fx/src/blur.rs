@@ -6,60 +6,88 @@ use super::*;
 /// Backdrop blur pyramid: half-resolution mip chains for the dual-filter down and up passes.
 pub(super) struct BlurPyramid {
     pub(super) size: [u32; 2],
-    down: Vec<wgpu::TextureView>,
-    up: Vec<wgpu::TextureView>,
+    down: Vec<rune_gpu::TextureView>,
+    up: Vec<rune_gpu::TextureView>,
     /// Up chain level 0 (half resolution): what a frosted lens samples.
-    pub(super) result: wgpu::TextureView,
+    pub(super) result: rune_gpu::TextureView,
     /// Down pass into mip m + 1 (from mip m); the pass into mip 0 reads the backdrop.
-    down_binds: Vec<wgpu::BindGroup>,
+    down_binds: Vec<rune_gpu::BindGroup>,
     /// Up pass into mip m from down mip m + 1 (the coarsest level used) or from up mip m + 1.
-    up_binds: Vec<(wgpu::BindGroup, Option<wgpu::BindGroup>)>,
+    up_binds: Vec<(rune_gpu::BindGroup, Option<rune_gpu::BindGroup>)>,
 }
 
 const BLUR_MIPS: u32 = 6;
 
 /// A blur pass's inputs; the uniform slot is a dynamic offset.
-fn blur_bind(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, src: &wgpu::TextureView, fine: &wgpu::TextureView, sampler: &wgpu::Sampler, uniforms: &wgpu::Buffer) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
+fn blur_bind(device: &rune_gpu::Device, bgl: &rune_gpu::BindGroupLayout, src: &rune_gpu::TextureView, fine: &rune_gpu::TextureView, sampler: &rune_gpu::Sampler, uniforms: &rune_gpu::Buffer) -> rune_gpu::BindGroup {
+    device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("fx blur"),
         layout: bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(fine) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: uniforms, offset: 0, size: wgpu::BufferSize::new(16) }) },
+            rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(src) },
+            rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::TextureView(fine) },
+            rune_gpu::BindGroupEntry { binding: 2, resource: rune_gpu::BindingResource::Sampler(sampler) },
+            rune_gpu::BindGroupEntry { binding: 3, resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding { buffer: uniforms, offset: 0, size: rune_gpu::BufferSize::new(16) }) },
         ],
     })
 }
 
 impl BlurPyramid {
-    pub(super) fn new(device: &wgpu::Device, viewport: [u32; 2], bgl: &wgpu::BindGroupLayout, dummy: &wgpu::TextureView, sampler: &wgpu::Sampler, uniforms: &wgpu::Buffer) -> BlurPyramid {
+    pub(super) fn new(device: &rune_gpu::Device, viewport: [u32; 2], bgl: &rune_gpu::BindGroupLayout, dummy: &rune_gpu::TextureView, sampler: &rune_gpu::Sampler, uniforms: &rune_gpu::Buffer) -> BlurPyramid {
         let size = [viewport[0].div_ceil(2).max(1), viewport[1].div_ceil(2).max(1)];
         let mips = BLUR_MIPS.min(32 - size[0].max(size[1]).leading_zeros());
         let make = |label| {
-            let t = device.create_texture(&wgpu::TextureDescriptor {
+            let t = device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
                 mip_level_count: mips,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                dimension: rune_gpu::TextureDimension::D2,
+                format: rune_gpu::TextureFormat::Rgba16Float,
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             (0..mips)
-                .map(|m| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
+                .map(|m| t.create_view(&rune_gpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
                 .collect::<Vec<_>>()
         };
         let down = make("fx blur down");
         let up = make("fx blur up");
         let result = up[0].clone();
-        let bind = |src, fine| blur_bind(device, bgl, src, fine, sampler, uniforms);
-        let m = down.len();
-        let down_binds = (1..m).map(|k| bind(&down[k - 1], dummy)).collect();
-        let up_binds = (0..m - 1).map(|k| (bind(&down[k + 1], &down[k]), (k + 2 < m).then(|| bind(&up[k + 1], &down[k])))).collect();
+        let (down_binds, up_binds) = make_pyramid_binds(device, bgl, &down, &up, dummy, sampler, uniforms);
         BlurPyramid { size: viewport, down, up, result, down_binds, up_binds }
     }
+
+    pub(super) fn rebind_uniforms(
+        &mut self,
+        device: &rune_gpu::Device,
+        bgl: &rune_gpu::BindGroupLayout,
+        dummy: &rune_gpu::TextureView,
+        sampler: &rune_gpu::Sampler,
+        uniforms: &rune_gpu::Buffer,
+    ) {
+        let (down_binds, up_binds) = make_pyramid_binds(device, bgl, &self.down, &self.up, dummy, sampler, uniforms);
+        self.down_binds = down_binds;
+        self.up_binds = up_binds;
+    }
+}
+
+type UpBinds = Vec<(rune_gpu::BindGroup, Option<rune_gpu::BindGroup>)>;
+
+fn make_pyramid_binds(
+    device: &rune_gpu::Device,
+    bgl: &rune_gpu::BindGroupLayout,
+    down: &[rune_gpu::TextureView],
+    up: &[rune_gpu::TextureView],
+    dummy: &rune_gpu::TextureView,
+    sampler: &rune_gpu::Sampler,
+    uniforms: &rune_gpu::Buffer,
+) -> (Vec<rune_gpu::BindGroup>, UpBinds) {
+    let bind = |src, fine| blur_bind(device, bgl, src, fine, sampler, uniforms);
+    let m = down.len();
+    let down_binds = (1..m).map(|k| bind(&down[k - 1], dummy)).collect();
+    let up_binds = (0..m - 1).map(|k| (bind(&down[k + 1], &down[k]), (k + 2 < m).then(|| bind(&up[k + 1], &down[k])))).collect();
+    (down_binds, up_binds)
 }
 
 impl FxRenderer {
@@ -73,24 +101,32 @@ impl FxRenderer {
     /// viewports too small to form a pyramid, or once a frame exceeds 255 distinct fractional blur
     /// weights (same-weight and exact-mip layers share slots); a frosted lens drawn without it
     /// falls back to a small in-shader blur.
-    pub fn blur_backdrop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, backdrop: &wgpu::TextureView, layer: usize) -> bool {
+    pub fn blur_backdrop(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, encoder: &mut rune_gpu::CommandEncoder, backdrop: &rune_gpu::TextureView, layer: usize) -> bool {
         let staging = self.staging(device, queue);
         self.set_layer_backdrop(device, backdrop, layer);
-        let Some(Some(p)) = self.prepared.get(layer) else { return false };
-        let (Some(pyr), true) = (self.blur.as_ref(), p.blur_px > 0.0) else { return false };
-        let mips = pyr.down.len();
-        if mips < 2 {
+        let Some(Some(p)) = self.prepared.get(layer).copied() else { return false };
+        let Some(mips) = self.blur.as_ref().map(|pyr| pyr.down.len()) else { return false };
+        if p.blur_px <= 0.0 || mips < 2 {
             return false;
         }
         // Pyramid level (half-res mip) whose blur matches the sigma; the fraction crossfades levels.
         let level = (p.blur_px / 2.0).max(1.0).log2().clamp(0.0, (mips - 1) as f32);
         let n = (level.ceil() as usize).clamp(1, mips - 1);
         let frac = (level - (n - 1) as f32).clamp(0.0, 1.0);
-        let Some((frac_slot, upload)) = alloc_blur_weight(&mut self.blur_weights, frac) else {
+        let Some(plan) = plan_blur_weight(self.blur_uniforms.is_pool(), &mut self.blur_weights, frac) else {
             return false;
         };
-        if upload {
-            staging.write_buffer(&self.blur_uniforms, (frac_slot * 256) as u64, bytemuck::cast_slice(&[frac, 0.0f32, 0.0, 0.0]));
+        if plan.promote_pool && self.blur_uniforms.ensure_pool(device) {
+            let buf = self.blur_uniforms.buffer().expect("blur uniform pool");
+            if let Some(pyr) = self.blur.as_mut() {
+                pyr.rebind_uniforms(device, &self.blur_bgl, &self.dummy, &self.sampler, buf);
+            }
+            self.blur_binds.clear();
+        }
+        let blur_buf = self.blur_uniforms.ensure_static(device);
+        let frac_slot = plan.slot;
+        if plan.upload {
+            staging.write_buffer(blur_buf, (frac_slot * 256) as u64, bytemuck::cast_slice(&[frac, 0.0f32, 0.0, 0.0]));
         }
         let margin = p.blur_px * 3.0 + 8.0;
         let [vw, vh] = self.viewport;
@@ -112,19 +148,20 @@ impl FxRenderer {
             (x0, y0, x1.max(x0 + 1) - x0, y1.max(y0 + 1) - y0)
         };
         let first = self.blur_binds.find(|k| k == backdrop, || {
-            (backdrop.clone(), blur_bind(device, &self.blur_bgl, backdrop, &self.dummy, &self.sampler, &self.blur_uniforms))
+            (backdrop.clone(), blur_bind(device, &self.blur_bgl, backdrop, &self.dummy, &self.sampler, blur_buf))
         });
+        let pyr = self.blur.as_ref().expect("blur pyramid");
         let first = self.blur_binds.get(first);
         let cleared = &mut self.blur_cleared;
-        let mut run = |pipe: &wgpu::RenderPipeline, dst: &wgpu::TextureView, bg: &wgpu::BindGroup, slot: usize, m: usize, attachment: u32| {
+        let mut run = |pipe: &rune_gpu::RenderPipeline, dst: &rune_gpu::TextureView, bg: &rune_gpu::BindGroup, slot: usize, m: usize, attachment: u32| {
             let load = blur_load(cleared, attachment);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("fx blur"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: dst,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,

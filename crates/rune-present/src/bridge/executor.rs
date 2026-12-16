@@ -10,6 +10,8 @@ use std::time::Duration;
 use rune_core::time::Instant;
 use rune_motion::Vec2;
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::BridgeFrameHook;
 use super::{Executor, PresentBridge};
 use crate::frame::PresenterConfig;
 use crate::geom::PresentRect;
@@ -19,8 +21,14 @@ use crate::pose::PoseRejectReason;
 use crate::threaded::{ThreadedPacing, ThreadedPresenter};
 
 impl PresentBridge {
-    pub(super) fn build_config(refresh_hz: f64, virtual_clock: bool) -> PresenterConfig {
-        let cfg = PresenterConfig::default().with_refresh_hz(refresh_hz);
+    pub(super) fn build_config(
+        refresh_hz: f64,
+        virtual_clock: bool,
+        history_capacity: usize,
+    ) -> PresenterConfig {
+        let cfg = PresenterConfig::default()
+            .with_refresh_hz(refresh_hz)
+            .with_history_capacity(history_capacity);
         if virtual_clock {
             cfg.with_present_lead_s(0.0)
         } else {
@@ -28,6 +36,7 @@ impl PresentBridge {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn_executor(
         cfg: PresenterConfig,
         viewport: PresentRect,
@@ -35,11 +44,18 @@ impl PresentBridge {
         prefer_threaded: bool,
         epoch: Instant,
         #[cfg(not(target_arch = "wasm32"))] host_waker: Arc<Mutex<Option<rune_core::Waker>>>,
+        #[cfg(not(target_arch = "wasm32"))] frame_hook: Arc<Mutex<Option<BridgeFrameHook>>>,
         #[cfg(not(target_arch = "wasm32"))] wake_pending: Arc<AtomicBool>,
     ) -> Executor {
         #[cfg(not(target_arch = "wasm32"))]
         if prefer_threaded {
-            let observer: crate::threaded::FrameObserver = Box::new(move |_frame| {
+            let observer: crate::threaded::FrameObserver = Box::new(move |frame| {
+                let hook = frame_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(hook) = hook
+                    && hook(frame)
+                {
+                    return;
+                }
                 if wake_pending.load(Ordering::Acquire) {
                     return;
                 }
@@ -149,6 +165,25 @@ impl PresentBridge {
         }
     }
 
+    /// Clears the coalesced worker-wake flag after the host drains pending lease reports without
+    /// pulling a new frame through `sample_or_latest`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn clear_wake_pending(&self) {
+        self.wake_pending.store(false, Ordering::Release);
+    }
+
+    /// Installs or clears the native worker-thread per-frame observer hook without respawning
+    /// `ThreadedPresenter`, dropping any previously installed hook strictly outside the lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_frame_hook(&mut self, hook: Option<BridgeFrameHook>) {
+        let prev = {
+            let mut slot = self.frame_hook.lock().unwrap_or_else(|e| e.into_inner());
+            core::mem::replace(&mut *slot, hook)
+        };
+        drop(prev);
+    }
+
     /// Updates observed display refresh rate (`hz`) for future snapshots/rebuilds.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn set_refresh_hz(&mut self, hz: f64) {
@@ -176,6 +211,7 @@ impl PresentBridge {
         self.needs_snapshot = true;
         self.pending_present.clear();
         self.last_target_stamped_frame_id = None;
+        self.has_confirmed_frame = false;
         if self.pose_state.armed_or_pending().is_some() {
             let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
         }
@@ -195,6 +231,7 @@ impl PresentBridge {
         self.needs_snapshot = true;
         self.pending_present.clear();
         self.last_target_stamped_frame_id = None;
+        self.has_confirmed_frame = false;
         if self.pose_state.armed_or_pending().is_some() {
             let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
         }
@@ -207,15 +244,40 @@ impl PresentBridge {
         }
     }
 
+    /// Updates the hit-test history ring capacity in place without respawning `ThreadedPresenter`.
+    pub(crate) fn ensure_history_capacity(&mut self, capacity: usize) {
+        let cap = capacity.clamp(1, crate::types::MAX_HISTORY_CAPACITY);
+        if cap == self.history_capacity {
+            return;
+        }
+        self.history_capacity = cap;
+        match &mut self.executor {
+            Executor::Inline(p) => p.set_history_capacity(cap),
+            #[cfg(not(target_arch = "wasm32"))]
+            Executor::Threaded(t) => {
+                t.set_history_capacity(cap).ok();
+            }
+        }
+    }
+
     /// Switches executor cleanly between `Inline` and native `Threaded` when `prefer_threaded`
-    /// changes across committed layers.
-    pub(crate) fn ensure_executor_mode(&mut self, want_threaded: bool) {
+    /// changes across committed layers, and updates the history capacity to `MAX_HISTORY_CAPACITY`
+    /// while `independent_present` is active.
+    pub(crate) fn ensure_executor_mode(&mut self, want_threaded: bool, want_independent: bool) {
+        let want_cap = if want_independent {
+            crate::types::MAX_HISTORY_CAPACITY
+        } else {
+            crate::types::DEFAULT_HISTORY_CAPACITY
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if want_threaded != self.is_threaded() {
+            self.history_capacity = want_cap;
             self.rebuild_executor(want_threaded);
+            return;
         }
         #[cfg(target_arch = "wasm32")]
         let _ = want_threaded;
+        self.ensure_history_capacity(want_cap);
     }
 
     /// Degrades a dead/disconnected `ThreadedPresenter` worker back onto a fresh `InlinePresenter`
@@ -227,8 +289,9 @@ impl PresentBridge {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn rebuild_executor(&mut self, prefer_threaded: bool) {
+        self.set_frame_hook(None);
         self.shutdown_executor_only();
-        let cfg = Self::build_config(self.refresh_hz, self.virtual_clock);
+        let cfg = Self::build_config(self.refresh_hz, self.virtual_clock, self.history_capacity);
         self.executor = Self::spawn_executor(
             cfg,
             self.viewport,
@@ -236,6 +299,7 @@ impl PresentBridge {
             prefer_threaded,
             self.epoch,
             Arc::clone(&self.host_waker),
+            Arc::clone(&self.frame_hook),
             Arc::clone(&self.wake_pending),
         );
         if matches!(self.executor, Executor::Threaded(_)) {
@@ -244,6 +308,7 @@ impl PresentBridge {
         self.needs_snapshot = true;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;
+        self.has_confirmed_frame = false;
         self.pending_present.clear();
     }
 }

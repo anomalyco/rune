@@ -207,6 +207,7 @@ impl State {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn is_uninit(&self, sub: Subresource) -> bool {
         match self {
             Self::Initialized => false,
@@ -333,14 +334,6 @@ impl LazyInit {
 
     pub(crate) fn has_uninit(&self) -> bool {
         self.any_uninit.load(Ordering::Acquire)
-    }
-
-    #[cfg(all(test, target_os = "macos", feature = "metal-backend"))]
-    pub(crate) fn is_uninit(&self, sub: Subresource) -> bool {
-        if !self.has_uninit() {
-            return false;
-        }
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).is_uninit(sub)
     }
 
     /// Returns every `(mip, layer)` subresource in `range` that is currently uninitialized,

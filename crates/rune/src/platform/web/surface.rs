@@ -3,7 +3,7 @@
 
 use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::JsCast;
-use winit::{event_loop::EventLoopProxy, platform::web::WindowExtWebSys, window::Window};
+use rune_window::{event_loop::EventLoopProxy, platform::web::WindowExtWebSys, window::Window};
 use super::{Running, Wake, gpu, large_viewport, web_math};
 
 /// The overscan a page's canvas carries above and below the window, in CSS points: the distance
@@ -218,11 +218,11 @@ impl Running {
         })
     }
 
-    pub(super) fn resize_surface(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) {
+    pub(super) fn resize_surface(&mut self, window: &Window, size: rune_window::dpi::PhysicalSize<u32>, scale: f32) {
         let _ = self.resize_surface_changed(window, size, scale);
     }
 
-    pub(super) fn resize_surface_changed(&mut self, window: &Window, size: winit::dpi::PhysicalSize<u32>, scale: f32) -> bool {
+    pub(super) fn resize_surface_changed(&mut self, window: &Window, size: rune_window::dpi::PhysicalSize<u32>, scale: f32) -> bool {
         let base_scale = web_math::viewport_keyboard::sanitize_device_scale(scale);
         self.input.device_scale = base_scale;
         let max_dim = self.max_dim();
@@ -232,7 +232,7 @@ impl Running {
             set_band_height(window, band);
             self.app.rt_mut().set_band(band, view);
         }
-        let css_rect = window.canvas().map(|c| {
+        let css_rect = window.html_canvas().map(|c| {
             let r = c.get_bounding_client_rect();
             (r.width() as f32, r.height() as f32)
         });
@@ -253,6 +253,7 @@ impl Running {
                 side.renderer.disarm_pose();
                 let _ = gpu::unconfigure_surface(side);
             }
+            self.reset_idle_surface();
             if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
             return !was_suspended;
         };
@@ -298,6 +299,7 @@ impl Running {
                 web_math::WebResizeSurfaceAction::Keep => {}
             }
             self.size = (side.config.width, side.config.height);
+            if reconfigured { self.reset_idle_surface(); }
         } else {
             if self.size != next { self.last_presented = None; }
             if let Some(cpu) = self.draw.cpu_mut() { cpu.on_host_resized(); }
@@ -327,6 +329,7 @@ impl Running {
         {
             self.frame_touch.mark_full();
             self.last_presented = None;
+            self.reset_idle_surface();
             return true;
         }
         false
@@ -342,7 +345,263 @@ impl Running {
             gpu::configure_surface(side);
             self.frame_touch.mark_full();
             self.last_presented = None;
+            self.reset_idle_surface();
         }
+    }
+
+    /// Resets the idle WebGPU swap-buffer reclaim state machine back to `Cold`.
+    #[inline]
+    pub(in crate::platform::web) fn reset_idle_surface(&mut self) {
+        let _ = web_math::idle_surface::step_idle_surface(
+            &mut self.idle_surface,
+            web_math::idle_surface::IdleSurfaceEvent::Reset,
+            self.idle_surface_config,
+        );
+    }
+
+    /// Recomputes `idle_surface_config` for the active draw backend and resets `idle_surface`
+    /// whenever the surface/device changes or leaves WebGPU.
+    pub(in crate::platform::web) fn sync_idle_surface_config(&mut self) {
+        let is_webgpu = !self.gpu_device_lost
+            && self.draw.gpu().is_some_and(|s| {
+                s.backend == rune_gpu::Backend::BrowserWebGpu && !s.gpu.is_lost()
+            });
+        self.idle_surface_config = web_math::idle_surface::resolve_web_idle_surface_reconfigure(
+            self.idle_surface_after,
+            None,
+            is_webgpu,
+            super::health::is_chromium_browser(),
+            super::app::read_idle_surface_reconfigure_override(),
+        );
+        self.reset_idle_surface();
+    }
+
+    #[inline]
+    fn live_webgpu_draw(&self) -> bool {
+        !self.gpu_device_lost
+            && matches!(
+                &self.draw,
+                gpu::Draw::Gpu(side)
+                    if side.backend == rune_gpu::Backend::BrowserWebGpu && !side.gpu.is_lost()
+            )
+    }
+
+    #[inline]
+    fn step_idle_surface(&mut self, event: web_math::idle_surface::IdleSurfaceEvent) -> bool {
+        web_math::idle_surface::step_idle_surface(
+            &mut self.idle_surface,
+            event,
+            self.idle_surface_config,
+        )
+        .into_iter()
+        .any(|e| e == web_math::idle_surface::IdleSurfaceEffect::RequestRedraw)
+    }
+
+    /// Whether the host browser document currently reports focus (`true` if unavailable).
+    #[inline]
+    pub(in crate::platform::web) fn document_has_focus() -> bool {
+        web_sys::window()
+            .and_then(|w| w.document())
+            .is_none_or(|d| d.has_focus().unwrap_or(true))
+    }
+
+    /// Records a clean WebGPU frame presentation at `now` on `configure_gen`.
+    #[inline]
+    pub(in crate::platform::web) fn note_idle_surface_presented(
+        &mut self,
+        now: crate::time::Instant,
+        configure_gen: u64,
+    ) {
+        let _ = self.step_idle_surface(web_math::idle_surface::IdleSurfaceEvent::Presented {
+            now,
+            configure_gen,
+            window_focused: Self::document_has_focus(),
+        });
+    }
+
+    /// Advances the idle surface timer at `now` on a live visible WebGPU canvas, returning `true`
+    /// when reclaim transitioned to `PendingReclaim` and needs an uncapped `rAF` redraw.
+    #[inline]
+    pub(in crate::platform::web) fn step_idle_surface_tick(
+        &mut self,
+        now: crate::time::Instant,
+    ) -> bool {
+        if !self.live_webgpu_draw() {
+            return false;
+        }
+        self.step_idle_surface(web_math::idle_surface::IdleSurfaceEvent::Tick { now })
+    }
+
+    /// Wake deadline for automatic idle WebGPU swap-buffer reconfiguration (`None` unless live
+    /// `Draw::Gpu(BrowserWebGpu)` and armed).
+    #[inline]
+    pub(in crate::platform::web) fn idle_surface_wake_deadline(
+        &self,
+        paced: bool,
+        idle: bool,
+        now: crate::time::Instant,
+    ) -> Option<crate::time::Instant> {
+        if !self.live_webgpu_draw() {
+            return None;
+        }
+        self.idle_surface.wake_deadline(paced, idle, now)
+    }
+
+    /// Handles browser window focus/blur on a WebGPU canvas: unconfigures directly when blurring
+    /// an already-covered surface, or pauses/re-arms automatic idle reclaim when visible without
+    /// requesting an immediate redraw.
+    pub(in crate::platform::web) fn on_window_focus_changed(
+        &mut self,
+        focused: bool,
+        now: crate::time::Instant,
+    ) {
+        if !self.idle_surface_config.allow_release || !self.live_webgpu_draw() {
+            return;
+        }
+        let covered = web_math::web_surface_covered(
+            !self.shared.is_visible(),
+            self.suspended,
+            self.raf_wake.is_occluded(),
+        );
+        if covered {
+            if !focused {
+                if self.unconfigure_webgpu_surface() {
+                    self.note_covered_dirty();
+                }
+                self.reset_idle_surface();
+            }
+            return;
+        }
+        let event = if focused {
+            web_math::idle_surface::IdleSurfaceEvent::WindowFocused { now }
+        } else {
+            web_math::idle_surface::IdleSurfaceEvent::WindowBlurred
+        };
+        let _ = self.step_idle_surface(event);
+    }
+
+    /// Handles explicit `AppHandle::release_surface_buffers` /
+    /// `IslandHandle::release_surface_buffers`: unconfigures directly if already covered, or
+    /// queues `PendingReclaim` + uncapped `rAF` on a visible multi-buffer WebGPU surface.
+    pub(in crate::platform::web) fn request_release_surface_buffers(&mut self, window: &Window) {
+        if !self.idle_surface_config.allow_release || !self.live_webgpu_draw() {
+            return;
+        }
+        let covered = web_math::web_surface_covered(
+            !self.shared.is_visible(),
+            self.suspended,
+            self.raf_wake.is_occluded(),
+        );
+        if covered {
+            if self.unconfigure_webgpu_surface() {
+                self.note_covered_dirty();
+            }
+            self.reset_idle_surface();
+            return;
+        }
+        if self.step_idle_surface(web_math::idle_surface::IdleSurfaceEvent::ReleaseRequested) {
+            self.request_redraw_uncapped(window);
+        }
+    }
+
+    /// Runs at the top of browser `rAF` (`RedrawRequested`): if `PendingReclaim` is active for a
+    /// live, visible, non-zero, drawable WebGPU surface whose `configure_gen` still matches,
+    /// resets damage/pose, synchronously reconfigures it in place (without a preceding
+    /// `unconfigure()`), and forces a whole-frame repaint in this exact `rAF`. Returns
+    /// `(reclaimed, touch_was_untouched)`.
+    pub(in crate::platform::web) fn prepare_idle_surface_reclaim_in_raf(&mut self) -> (bool, bool) {
+        let touch_was_untouched = self.frame_touch.is_untouched();
+        if !self.idle_surface.is_pending_reclaim() {
+            return (false, false);
+        }
+        let covered = web_math::web_surface_covered(
+            !self.shared.is_visible(),
+            self.suspended,
+            self.raf_wake.is_occluded(),
+        );
+        if covered {
+            if self.unconfigure_webgpu_surface() {
+                self.note_covered_dirty();
+            }
+            self.reset_idle_surface();
+            return (false, false);
+        }
+        let current_gen = match &self.draw {
+            gpu::Draw::Gpu(side)
+                if !self.gpu_device_lost
+                    && side.backend == rune_gpu::Backend::BrowserWebGpu
+                    && !side.gpu.is_lost()
+                    && side.config.width > 0
+                    && side.config.height > 0
+                    && gpu::surface_health(side).can_draw() =>
+            {
+                side.surface_generation()
+            }
+            _ => {
+                self.reset_idle_surface();
+                return (false, false);
+            }
+        };
+        let reconfigure = web_math::idle_surface::step_idle_surface(
+            &mut self.idle_surface,
+            web_math::idle_surface::IdleSurfaceEvent::BeginRafReclaim {
+                current_gen,
+                window_focused: Self::document_has_focus(),
+            },
+            self.idle_surface_config,
+        )
+        .into_iter()
+        .any(|e| e == web_math::idle_surface::IdleSurfaceEffect::ReconfigureNow);
+        if !reconfigure {
+            return (false, false);
+        }
+        if let gpu::Draw::Gpu(side) = &mut self.draw {
+            side.damage.reset();
+            side.renderer.disarm_pose();
+            gpu::configure_surface(side);
+        }
+        self.frame_touch.mark_full();
+        self.last_presented = None;
+        self.clear_retained_present_pending();
+        (true, touch_was_untouched)
+    }
+
+    /// Whether a `rAF` frame that just performed an idle WebGPU surface reclaim has zero pending
+    /// app work (no input, due timers, animation, dirty/stale state, captures, pending fonts, or
+    /// compositor / in-canvas work) so `WebFrameHost::step_runtime` can hold the clock and repaint
+    /// the retained frame directly without invoking `AppSpec::poll`.
+    pub(in crate::platform::web) fn can_skip_poll_on_pure_reclaim(
+        &self,
+        now: crate::time::Instant,
+        had_input: bool,
+    ) -> bool {
+        let rt = self.app.rt();
+        let timer_due = rt.wall_start.is_some_and(|start| {
+            let elapsed = now.saturating_duration_since(start).as_secs_f64();
+            self.merged_wake_deadline()
+                .is_some_and(|d| d <= elapsed + 1e-4)
+        });
+        !had_input
+            && !timer_due
+            && rt.stats.commits > 0
+            && !rt.animating
+            && !rt.stale()
+            && !rt.needs_commit()
+            && !rt.patch_pending()
+            && !rt.live_pending()
+            && !rt.host.urgent_frame
+            && !rt.keys_queued()
+            && !rt.drag_ends_pending()
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
+            && !rt.has_pending_after_presented()
+            && !rt.text.families_behind()
+            && !rt.text.full_faces_behind()
+            && !rt.text.async_fallbacks_ready()
+            && !rt.has_busy_retained_layers()
+            && !self.app.compositor_animating()
+            && !self.in_canvas.wants_redraw()
+            && !self.native_views.has_pending_focus_events()
     }
 
     /// Reconfigures an unconfigured WebGPU surface once the canvas is visible and non-zero.
@@ -365,7 +624,7 @@ impl Running {
         let top = self.app.rt().page_offset();
         if self.band == Some(top) { return; }
         self.band = Some(top);
-        if let Some(canvas) = window.canvas() {
+        if let Some(canvas) = window.html_canvas() {
             canvas.style().set_property("transform", super::page::fmt_translate_y(top).as_str()).ok();
         }
     }
@@ -388,7 +647,7 @@ pub(super) fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) 
 
 /// The canvas's CSS height is its band, in points.
 pub(super) fn set_band_height(window: &Window, band: f32) {
-    if let Some(canvas) = window.canvas() {
+    if let Some(canvas) = window.html_canvas() {
         let height = super::page::fmt_px(band);
         if canvas.style().get_property_value("height").unwrap_or_default() != height.as_str() {
             canvas.style().set_property("height", height.as_str()).ok();

@@ -3,36 +3,37 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
-use wayland_client::globals::GlobalListContents;
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_client::protocol::wl_pointer::{self, WlPointer};
-use wayland_client::protocol::wl_region::WlRegion;
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+use rune_core::fx::FxHashMap;
+use rune_core::linux_wayland::globals::GlobalListContents;
+use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
+use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+use rune_core::linux_wayland::protocol::wl_keyboard::{self, WlKeyboard};
+use rune_core::linux_wayland::protocol::wl_pointer::{self, WlPointer};
+use rune_core::linux_wayland::protocol::wl_region::WlRegion;
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::{self, Capability, WlSeat};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
-use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
-use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
-use wayland_protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_core::linux_wayland::xdg::shell::client::xdg_popup::{self, XdgPopup};
+use rune_core::linux_wayland::xdg::shell::client::xdg_positioner::XdgPositioner;
+use rune_core::linux_wayland::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
 use super::super::positioner::FRACTIONAL_SCALE_DENOMINATOR;
 use super::input::{
-    KeyboardFocusEvent, PointerFocusEvent, SeatInputState, apply_keyboard_focus_event,
-    apply_pointer_focus_event, handle_keyboard_event, handle_pointer_event,
+    KeyboardFocusEvent, ParentKeySuppressor, PointerFocusEvent, SeatInputState, SeatKeyboardFocus,
+    apply_keyboard_focus_event, apply_pointer_focus_event, handle_keyboard_event,
+    handle_pointer_event,
 };
 use super::types::{
-    EvictionTier, FractionalSource, MAX_PENDING_EVENTS_PER_HOST, SeatEntry, StagedConfigure,
-    StagedGeometry, WirePopupEvent, WirePopupKey, WirePopupPhase, WireScaleState,
+    EvictionTier, FractionalSource, GrabEntry, MAX_PENDING_EVENTS_PER_HOST, SeatEntry,
+    StagedConfigure, StagedGeometry, WirePopupEvent, WirePopupKey, WirePopupPhase, WireScaleState,
 };
 use crate::platform::layer_shell_machine::frame_callback;
 
@@ -41,6 +42,10 @@ pub(super) struct QueueState {
     pub(super) viewporter: Option<(u32, WpViewporter)>,
     pub(super) fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
     pub(super) staged: FxHashMap<WirePopupKey, StagedConfigure>,
+    /// Single display-wide stack of grabbing popups (bottom-to-top) shared across all hosts on
+    /// this `wl_display` to uphold Wayland's topmost-popup invariant.
+    pub(super) grab_stack: Vec<GrabEntry>,
+    pub(super) key_suppressor: ParentKeySuppressor,
     pub(super) frame_callbacks: FxHashMap<WirePopupKey, (u64, WlCallback)>,
     pub(super) surface_to_popup: FxHashMap<u32, WirePopupKey>,
     pub(super) events_by_host: FxHashMap<u64, VecDeque<WirePopupEvent>>,
@@ -120,6 +125,8 @@ impl QueueState {
             viewporter: None,
             fractional_scale_manager: None,
             staged: FxHashMap::default(),
+            grab_stack: Vec::new(),
+            key_suppressor: ParentKeySuppressor::default(),
             frame_callbacks: FxHashMap::default(),
             surface_to_popup: FxHashMap::default(),
             events_by_host: FxHashMap::default(),
@@ -293,6 +300,7 @@ impl QueueState {
         if !self.seats.contains_key(&name) {
             return;
         }
+        self.grab_stack.retain(|e| e.seat != name);
         apply_pointer_focus_event(self, name, PointerFocusEvent::Reset { emit_leave: true });
         apply_keyboard_focus_event(self, name, KeyboardFocusEvent::Reset { emit_leave: true });
         let Some(entry) = self.seats.remove(&name) else {
@@ -320,6 +328,71 @@ impl QueueState {
             apply_pointer_focus_event(self, seat_name, PointerFocusEvent::PopupDestroyed { key });
             apply_keyboard_focus_event(self, seat_name, KeyboardFocusEvent::PopupDestroyed(key));
         }
+    }
+
+    /// Topmost grabbing popup on `seat` rooted at non-popup `surface`, if still live.
+    pub(super) fn routed_grab_for(&self, seat: u32, surface: u32) -> Option<WirePopupKey> {
+        let top = self.grab_stack.last().copied()?;
+        (top.seat == seat
+            && top.root_surface_id == Some(surface)
+            && self
+                .staged
+                .get(&top.key)
+                .is_some_and(|s| s.phase != WirePopupPhase::Done))
+        .then_some(top.key)
+    }
+
+    /// Removes `key` from `grab_stack`, returning its grabbing seat name if present.
+    pub(super) fn remove_grab_entry(&mut self, key: WirePopupKey) -> Option<u32> {
+        let pos = self.grab_stack.iter().position(|e| e.key == key)?;
+        Some(self.grab_stack.remove(pos).seat)
+    }
+
+    /// Reconciles Hyprland-style parent-surface grab keyboard routing for `seat`.
+    pub(super) fn reconcile_seat_grab_routing(&mut self, seat: u32) {
+        let surface = match self.seats.get(&seat).map(|e| e.input.keyboard_focus) {
+            Some(SeatKeyboardFocus::OnNonPopup { surface, .. })
+            | Some(SeatKeyboardFocus::PendingNonPopupLeave { surface, .. }) => surface,
+            _ => return,
+        };
+        let routed = self.routed_grab_for(seat, surface);
+        apply_keyboard_focus_event(self, seat, KeyboardFocusEvent::ReconcileGrab { routed });
+    }
+
+    /// Flushes any held `PendingNonPopupLeave` transitions to `Outside` + `Focus(false)`.
+    pub(super) fn flush_pending_keyboard_leaves(&mut self) {
+        let seats: Vec<u32> = self
+            .seats
+            .iter()
+            .filter_map(|(&seat, entry)| {
+                matches!(
+                    entry.input.keyboard_focus,
+                    SeatKeyboardFocus::PendingNonPopupLeave { .. }
+                )
+                .then_some(seat)
+            })
+            .collect();
+        for seat in seats {
+            apply_keyboard_focus_event(self, seat, KeyboardFocusEvent::FlushPendingLeave);
+        }
+    }
+
+    /// True when at least one seat is grab-routing keyboard input from `surface_id` AND no
+    /// ungrabbed seat is simultaneously focused on `surface_id`.
+    pub(super) fn all_focused_seats_routed(&self, surface_id: u32) -> bool {
+        let mut any_routed = false;
+        for entry in self.seats.values() {
+            if let SeatKeyboardFocus::OnNonPopup { surface, routed } = entry.input.keyboard_focus
+                && surface == surface_id
+            {
+                if routed.is_some() {
+                    any_routed = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        any_routed
     }
 }
 
@@ -621,6 +694,9 @@ impl Dispatch<XdgPopup, WirePopupKey> for QueueState {
             xdg_popup::Event::PopupDone => {
                 if let Some(staged) = state.staged.get_mut(key) {
                     staged.phase = WirePopupPhase::Done;
+                }
+                if let Some(seat) = state.remove_grab_entry(*key) {
+                    state.reconcile_seat_grab_routing(seat);
                 }
                 state.push_event(key.host_id, WirePopupEvent::PopupDone { id: key.popup_id });
             }

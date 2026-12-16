@@ -390,14 +390,14 @@ fn noop_occluded_false_preserves_presented_and_damage_while_genuine_uncover_clea
 
     let mut rt = Runtime::new((), |_, _| el().size(800.0, 500.0), (800.0, 500.0), Env::new(false, 2.0));
     rt.frame(0.0);
-    let cfg = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 1600,
         height: 1000,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+        alpha_mode: rune_gpu::CompositeAlphaMode::PreMultiplied,
         view_formats: vec![],
         color_space: Default::default(),
     };

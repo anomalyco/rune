@@ -72,7 +72,7 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let out = Offscreen::with_format(&gpu.device, W, H, fmt);
     let mut renderer = Renderer::new(&gpu.device, fmt);
     let mut rt = Runtime::new((), view, (W as f32, H as f32), Env::new(true, 1.0));
@@ -224,7 +224,7 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = rune_gpu::TextureFormat::Bgra8Unorm;
     let out = Offscreen::with_format(&gpu.device, W, H, fmt);
     let mut renderer = Renderer::new(&gpu.device, fmt);
     let mut rt = Runtime::new((), view, (W as f32, H as f32), Env::new(true, 1.0));
@@ -287,7 +287,8 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
         crate::text::AtlasBacking::Gpu
     );
     if !cfg!(target_vendor = "apple")
-        && !renderer.core.is_software_adapter()
+        && !renderer.core.uses_cpu_atlas_fills()
+        && renderer.core.allows_atlas_t2t_copy()
         && rt.core().text.atlas.outlines.has_records()
     {
         assert_eq!(
@@ -435,7 +436,7 @@ fn rect_only_isolated_layer_after_overflow_glyph_renders_without_missing_page_pa
     out.copy(&mut encoder);
     renderer.submit(&gpu.queue, encoder);
 
-    if gpu.backend() != wgpu::Backend::Noop {
+    if gpu.backend() != rune_gpu::Backend::Noop {
         let px = out.read(&gpu.device);
         let center = ((32 * size.0 + 32) * 4) as usize;
         // OFFSCREEN_FORMAT is Rgba8Unorm: [R, G, B, A]; red rect at 0.8 opacity over black has R > 150.

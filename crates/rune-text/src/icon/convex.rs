@@ -1,7 +1,7 @@
 //! The paths Chromium's GPU raster (Skia's Ganesh) draws with its own geometry rather than by
 //! scan converting a mask, ported step for step: closed convex strokes (`tess`, the convex
 //! tessellator), convex fills (`fill`) and hairlines (`hair`), each a mesh of triangles the GPU
-//! shades (`raster`). Skia's paths keep conics, so these take Skia's path elements, not zeno's.
+//! shades (`raster`). Skia's paths keep conics, so these take Skia's path elements, not `Command`.
 
 mod fill;
 mod geom;
@@ -15,7 +15,7 @@ use geom::nearly_zero;
 pub(super) use hair::render as hairline;
 pub(super) use raster::{fill_quad_edges, fill_triangles};
 pub(super) use tess::stroke;
-use zeno::Transform;
+use rune_svg::Transform;
 
 /// A path element as Skia keeps it, conics and all, in user units.
 #[derive(Clone, Copy, PartialEq)]
@@ -56,14 +56,14 @@ pub(super) fn oval(center: V, radii: V) -> Vec<El> {
 }
 
 pub(super) fn map(ctm: Transform, p: V) -> V {
-    let q = ctm.transform_point(zeno::Point::new(p.x, p.y));
+    let q = ctm.transform_point(rune_svg::Point::new(p.x, p.y));
     V::new(q.x, q.y)
 }
 
 /// `SkAutoConicToQuads` at a quarter pixel: each quad's control and end, in pairs.
 pub(super) fn conic_quads(p: [V; 3], w: f32) -> Vec<V> {
-    let pt = |v: V| tiny_skia_path::Point::from_xy(v.x, v.y);
-    let Some(q) = tiny_skia_path::path_geometry::AutoConicToQuads::compute(pt(p[0]), pt(p[1]), pt(p[2]), w, 0.25) else { return vec![p[1], p[2]] };
+    let pt = |v: V| rune_svg::Point::new(v.x, v.y);
+    let Some(q) = crate::path_stroke::geom::AutoConicToQuads::compute(pt(p[0]), pt(p[1]), pt(p[2]), w, 0.25) else { return vec![p[1], p[2]] };
     q.points[1..1 + 2 * q.len as usize].iter().map(|a| V::new(a.x, a.y)).collect()
 }
 

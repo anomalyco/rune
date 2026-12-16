@@ -19,6 +19,7 @@ fn enter_cache(cache: MemoCache) -> Guard {
         [0; 6],
         (200.0, 200.0),
         crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+        false,
         None,
         LayoutRects::default(),
     )
@@ -417,7 +418,9 @@ fn cached_digest_entries_follow_keep_since_evict_prefix_rest_and_gauges() {
     cache.evict_prefix("tab-b");
     assert_eq!(cache.digest_entries.len(), 1, "orphaned d3 dropped, top-level d4 kept");
 
-    // Unmount d4 while building a new live cached() entry: d4 transitions live -> cold.
+    // Unmount d4 while building a new live cached() entry: d4 transitions live -> cold,
+    // allocating EntryCold for cold grace metadata.
+    let entry_cold_alloc = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<EntryCold>();
     let live_d4 = cache.gauges.live_bytes();
     let d5 = digest("d5");
     let since = cache.next_pass();
@@ -429,17 +432,21 @@ fn cached_digest_entries_follow_keep_since_evict_prefix_rest_and_gauges() {
     assert_eq!(cache.live_len(), 1);
     if procwatch::gauges_enabled() {
         assert!(cache.gauges.live_bytes() > 0);
-        assert_eq!(cache.gauges.cold_bytes(), live_d4);
+        assert_eq!(cache.gauges.cold_bytes(), live_d4 + entry_cold_alloc);
         assert_eq!(cache.cold_bytes() as usize, cache.gauges.cold_bytes());
         assert!(MEMO_LIVE_GAUGE.get() >= cache.gauges.live_bytes() as i64);
-        assert!(MEMO_COLD_GAUGE.get() >= live_d4 as i64);
+        assert!(MEMO_COLD_GAUGE.get() >= (live_d4 + entry_cold_alloc) as i64);
     }
 
-    // Warm hit revives cold d4 immediately (cold -> live).
+    // Warm hit revives cold d4 immediately (cold -> live) and collapses EntryCold back to Cold::NONE.
     let live_d5 = cache.gauges.live_bytes();
     let g = enter_cache(cache);
     drop(cached(d4, || text("top-level")));
     cache = g.finish().0;
+    assert!(
+        cache.digest_entries.values().all(|e| e.cold.is_empty()),
+        "reviving a plain digest leaf collapses EntryCold back to Cold::NONE",
+    );
     if procwatch::gauges_enabled() {
         assert_eq!(cache.gauges.cold_bytes(), 0);
         assert_eq!(cache.gauges.live_bytes(), live_d5 + live_d4);

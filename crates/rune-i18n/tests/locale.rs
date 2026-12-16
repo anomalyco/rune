@@ -186,3 +186,15 @@ fn negotiate_preserves_script_tie_break_and_extension_parity() {
     assert_eq!(negotiate(["en-a-foo-a-bar", "fr"], &["en", "fr"]), Some(1));
     assert_eq!(negotiate(["en-u-123456789", "fr"], &["en", "fr"]), Some(1));
 }
+
+#[test]
+fn negotiate_never_selects_pseudo_locales_xa_or_xb() {
+    assert_eq!(negotiate(["en"], &["en-XA", "en"]), Some(1));
+    assert_eq!(negotiate(["en-XA"], &["en-XA", "en"]), Some(1));
+    assert_eq!(negotiate(["en-xa"], &["en-XA"]), None);
+    assert_eq!(negotiate(["en-Latn-XA"], &["en-Latn-XA"]), None);
+    assert_eq!(negotiate(["ar"], &["ar-XB", "ar"]), Some(1));
+    assert_eq!(negotiate(["ar-XB"], &["ar-XB", "ar"]), Some(1));
+    assert_eq!(negotiate(["ar-xb"], &["ar-XB"]), None);
+    assert_eq!(negotiate(["en-US", "ar-EG"], &["en-XA", "ar-XB"]), None);
+}

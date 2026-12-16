@@ -91,7 +91,7 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
             PaintCommand::PushClip(b) => serde_json::json!({ "op": "PushClip", "rect": b.rect, "radii": b.radii }),
             PaintCommand::PushOpacityGroup(a) => serde_json::json!({ "op": "PushOpacityGroup", "alpha": a }),
             PaintCommand::Pop => serde_json::json!({ "op": "Pop" }),
-            PaintCommand::Fill { element_index, key, role, shape, color, text_line_index, decoration_style } => {
+            PaintCommand::Fill { element_index, key, role, shape, color, text_line_index, text_bytes, decoration_style, composition_target } => {
                 serde_json::json!({
                     "op": "Fill",
                     "element_index": element_index,
@@ -101,7 +101,9 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                     "radii": shape.radii,
                     "color": color_json(*color),
                     "text_line_index": text_line_index,
+                    "text_bytes": text_bytes.as_ref().map(|r| [r.start, r.end]),
                     "decoration_style": decoration_style.map(|d| format!("{d:?}")),
+                    "composition_target": composition_target,
                 })
             }
             PaintCommand::Border { element_index, shape, widths, color, dash } => serde_json::json!({
@@ -554,7 +556,7 @@ fn revealed_secure_labels_bullet_secrets_and_secure_containers_never_leak() {
 }
 
 #[test]
-fn inherited_secure_container_children_bypass_shared_parley_cache() {
+fn inherited_secure_container_children_bypass_shared_text_cache() {
     const BOXED_LABEL: &str = "inherited-secure-label-secret";
     const BOXED_INPUT: &str = "inherited-secure-input-secret";
 
@@ -701,7 +703,7 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
     // advances and caret x positions across 3-char, 6-char wide, and 19-char secrets.
     let raw_caret_x = |rt: &Runtime<SingleState>, byte: usize| -> f32 {
         let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pw")).unwrap();
-        node.text_layout().unwrap().view().caret(byte, parley::Affinity::Downstream, 1.5).x0 as f32
+        node.text_layout().unwrap().view().caret(byte, crate::text::Affinity::Downstream, 1.5).x0 as f32
     };
     assert!(raw_caret_x(&rt_wide, 3) - raw_caret_x(&rt_short, 1) > 10.0);
     assert!(raw_caret_x(&rt_long, 12) - raw_caret_x(&rt_wide, 3) > 10.0);
@@ -748,6 +750,18 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
     let s_short = selection_rect(&sel_snap_short);
     assert!(approx_rect(selection_rect(&sel_snap_wide), s_short, 1e-3));
     assert!(approx_rect(selection_rect(&sel_snap_long), s_short, 1e-3));
+    let sel_bytes = |snap: &FrameSnapshot| {
+        snap.commands.iter().find_map(|c| match c {
+            PaintCommand::Fill { key: Some(k), role: "selection", text_bytes, composition_target, .. } if k.as_ref() == "pw" => {
+                assert!(!*composition_target);
+                text_bytes.clone()
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(sel_bytes(&sel_snap_short), Some(0..MULTILINE_SECURE_MASK.len()));
+    assert_eq!(sel_bytes(&sel_snap_wide), Some(0..MULTILINE_SECURE_MASK.len()));
+    assert_eq!(sel_bytes(&sel_snap_long), Some(0..MULTILINE_SECURE_MASK.len()));
     assert_eq!(snapshot_to_json(&sel_snap_short), snapshot_to_json(&sel_snap_long));
     assert!(!sel_snap_short.commands.iter().any(|c| matches!(c, PaintCommand::Caret { .. })));
     assert!(!sel_snap_long.commands.iter().any(|c| matches!(c, PaintCommand::Caret { .. })));
@@ -878,6 +892,13 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
     assert_eq!(hid_meta.1, Some(MULTILINE_SECURE_MASK.len()));
     assert!(hid_meta.2.is_some());
     assert_eq!(caret_meta(&hid_long), hid_meta);
+    // Hidden single-line secure selections also report constant `0..mask_len` (zero offset leak).
+    rt_hid_short.update(|s, _| s.field.set_selection(0, 1));
+    rt_hid_long.update(|s, _| s.field.set_selection(2, 17));
+    let hid_sel_short = rt_hid_short.frame_snapshot(1.0 / 60.0).snapshot;
+    let hid_sel_long = rt_hid_long.frame_snapshot(1.0 / 60.0).snapshot;
+    assert_eq!(sel_bytes(&hid_sel_short), Some(0..MULTILINE_SECURE_MASK.len()));
+    assert_eq!(sel_bytes(&hid_sel_long), Some(0..MULTILINE_SECURE_MASK.len()));
     assert_eq!(rt_hid_short.core().text.cached_layout_count(), 0);
     assert_eq!(rt_hid_long.core().text.cached_layout_count(), 0);
 

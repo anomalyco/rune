@@ -9,8 +9,7 @@ use super::content::clip::trim_round_mask;
 use super::state::PaintState;
 use crate::present::{
     CapturedLayer, LayerTraits, OpenRetainedCapture, PresentBridge, PresentRect,
-    RetainedLayerContent, RetainedTargetBinding, TargetId, glyph_pages_mask, hash_retained_content,
-    instances_bytes_eq,
+    RetainedLayerContent, RetainedTargetBinding, TargetId, instances_bytes_eq,
 };
 use crate::runtime::RuntimeCore;
 use crate::runtime::rect::intersect;
@@ -633,14 +632,13 @@ impl RuntimeCore {
         if cap.cycles_active {
             self.paint.keep.cycles.end_retained_capture(true);
         }
-        let content_hash = hash_retained_content(
+        let (content_hash, pages_mask) = rune_present::content::hash_and_scan_retained_content(
             cap.dpi_scale,
             cap.base_bounds,
             cap.base_clip,
             base_scroll_offset,
             &self.instances[inst_start..],
         );
-        let pages_mask = glyph_pages_mask(&self.instances[inst_start..]);
 
         let to_local_rect = |rect: [f32; 4]| {
             PresentRect::from_edges(

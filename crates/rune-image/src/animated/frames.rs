@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
-//! Direct animated frame iterators over `gif`, `image-webp`, and `png` (APNG) without pulling
-//! `dep:image`. Each iterator composites frames onto an RGBA8 canvas according to the format's
-//! disposal/blending semantics and yields [`RawAnimFrame`] values (`width`, `height`, `rgba`,
-//! `delay_ms`).
+//! Direct animated frame iterators over `rune-codecs` (GIF and APNG) and `image-webp` without
+//! pulling `dep:image`. Each iterator composites frames onto an RGBA8 canvas according to the
+//! format's disposal/blending semantics and yields [`RawAnimFrame`] values (`width`, `height`,
+//! `rgba`, `delay_ms`).
 
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -21,6 +22,27 @@ pub(crate) struct RawAnimFrame {
 #[inline(never)]
 fn over_budget() -> ImageError {
     ImageError("animation is too large".into())
+}
+
+/// Fixed scratch floor allowing `rune_codecs::gif`'s reusable 24 KiB LZW dictionary even when a
+/// caller sets a tight frame-buffer `ImageLimits::max_alloc` (for example `1024` bytes for a tiny
+/// GIF). Canvas, frame buffer, and ICC profile sizes stay strictly capped at `max_alloc`.
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
+const GIF_LZW_SCRATCH_BYTES: u64 = 32 * 1024;
+
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif")
+))]
+#[inline]
+fn map_codec_err(err: rune_codecs::CodecError) -> ImageError {
+    match err {
+        rune_codecs::CodecError::DimensionsExceeded { .. }
+        | rune_codecs::CodecError::PixelsExceeded { .. }
+        | rune_codecs::CodecError::MemoryLimitExceeded { .. }
+        | rune_codecs::CodecError::OutOfMemory => over_budget(),
+        other => ImageError(other.to_string()),
+    }
 }
 
 /// Format-specific animated frame iterator holding no `image` crate types.
@@ -50,7 +72,7 @@ impl Iterator for CodecFrames {
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 pub(crate) struct GifFrames {
-    reader: gif::Decoder<Cursor<Arc<[u8]>>>,
+    reader: rune_codecs::gif::OwnedGifDecoder<Arc<[u8]>>,
     width: u32,
     height: u32,
     canvas: Option<Vec<u8>>,
@@ -66,17 +88,15 @@ impl GifFrames {
         scaled: bool,
     ) -> Result<(Self, (u32, u32), Option<Vec<u8>>, Option<u32>), ImageError> {
         let max_side = if scaled { limits.max_source_side() } else { limits.max_side() };
+        let max_pixels = if scaled { limits.max_source_pixels() } else { limits.max_pixels() };
         let max_alloc = if scaled { limits.max_source_alloc() } else { limits.max_alloc() };
 
-        let mut opts = gif::DecodeOptions::new();
-        opts.set_color_output(gif::ColorOutput::RGBA);
-        let Some(mem_limit) = std::num::NonZeroU64::new(max_alloc) else {
+        if max_alloc == 0 {
             return Err(over_budget());
-        };
-        opts.set_memory_limit(gif::MemoryLimit::Bytes(mem_limit));
-        let reader = opts
-            .read_info(Cursor::new(bytes))
-            .map_err(|e| ImageError(e.to_string()))?;
+        }
+        let max_bytes = usize::try_from(max_alloc.max(GIF_LZW_SCRATCH_BYTES)).unwrap_or(usize::MAX);
+        let decode_limits = rune_codecs::DecodeLimits::new(max_side, max_side, max_pixels, max_bytes);
+        let reader = rune_codecs::gif::OwnedGifDecoder::new(bytes, decode_limits).map_err(map_codec_err)?;
 
         let w = u32::from(reader.width());
         let h = u32::from(reader.height());
@@ -84,9 +104,12 @@ impl GifFrames {
             return Err(over_budget());
         }
         let icc = reader.icc_profile().map(<[u8]>::to_vec);
+        if icc.as_ref().is_some_and(|p| (p.len() as u64) > max_alloc) {
+            return Err(over_budget());
+        }
         let plays = match reader.repeat() {
-            gif::Repeat::Finite(n @ 1..) => Some(u32::from(n).saturating_add(1)),
-            gif::Repeat::Finite(0) | gif::Repeat::Infinite => None,
+            rune_codecs::gif::Repeat::Finite(n @ 1..) => Some(u32::from(n).saturating_add(1)),
+            rune_codecs::gif::Repeat::Finite(0) | rune_codecs::gif::Repeat::Infinite => None,
         };
         Ok((
             Self { reader, width: w, height: h, canvas: None, max_alloc, ended: false },
@@ -97,6 +120,8 @@ impl GifFrames {
     }
 
     fn next(&mut self) -> Option<Result<RawAnimFrame, ImageError>> {
+        use rune_codecs::gif::DisposalMethod;
+
         if self.ended {
             return None;
         }
@@ -116,48 +141,40 @@ impl GifFrames {
         }
         let non_disposed = self.canvas.as_mut().unwrap();
 
-        let (left, top, fw, fh, dispose, delay_ms) = match self.reader.next_frame_info() {
+        let mut frame_buf = Vec::new();
+        let (left, top, fw, fh, dispose, delay_ms) = match self.reader.next_frame_into(&mut frame_buf) {
             Ok(Some(f)) => (
                 u32::from(f.left) as usize,
                 u32::from(f.top) as usize,
                 u32::from(f.width) as usize,
                 u32::from(f.height) as usize,
                 f.dispose,
-                f64::from(u32::from(f.delay) * 10),
+                f64::from(f.delay_ms()),
             ),
             Ok(None) => return None,
             Err(e) => {
-                if matches!(e, gif::DecodingError::Io(ref io) if io.kind() == std::io::ErrorKind::UnexpectedEof) {
+                if matches!(e, rune_codecs::CodecError::UnexpectedEof) {
                     self.ended = true;
                 }
-                return Some(Err(ImageError(e.to_string())));
+                return Some(Err(map_codec_err(e)));
             }
         };
 
-        let frame_bytes = self.reader.buffer_size();
-        if (frame_bytes as u64) > self.max_alloc {
+        if (frame_buf.len() as u64) > self.max_alloc {
             return Some(Err(over_budget()));
-        }
-        let mut frame_buf = Vec::new();
-        if frame_buf.try_reserve_exact(frame_bytes).is_err() {
-            return Some(Err(over_budget()));
-        }
-        frame_buf.resize(frame_bytes, 0);
-        if let Err(e) = self.reader.read_into_buffer(&mut frame_buf) {
-            return Some(Err(ImageError(e.to_string())));
         }
         if fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) != Some(frame_buf.len()) {
             return Some(Err(ImageError("GIF frame buffer size mismatch".into())));
         }
 
-        let blend_and_dispose = |dispose: gif::DisposalMethod, prev: &mut [u8; 4], cur: &mut [u8; 4]| {
+        let blend_and_dispose = |dispose: DisposalMethod, prev: &mut [u8; 4], cur: &mut [u8; 4]| {
             if cur[3] == 0 {
                 *cur = *prev;
             }
             match dispose {
-                gif::DisposalMethod::Any | gif::DisposalMethod::Keep => *prev = *cur,
-                gif::DisposalMethod::Background => *prev = [0, 0, 0, 0],
-                gif::DisposalMethod::Previous => {}
+                DisposalMethod::None | DisposalMethod::Keep => *prev = *cur,
+                DisposalMethod::Background => *prev = [0, 0, 0, 0],
+                DisposalMethod::Previous => {}
             }
         };
 
@@ -308,18 +325,20 @@ impl WebPFrames {
     }
 }
 
+/// APNG frame iterator yielding straight-alpha RGBA8 canvases.
+///
+/// 16-bit PNG samples are rounded to 8 bits via `(v + 128) / 257` (nearest-integer PNG spec
+/// scaling, matching still PNG decode) rather than truncated to the high byte.
 #[cfg(feature = "png")]
 pub(crate) struct ApngFrames {
-    reader: png::Reader<Cursor<Arc<[u8]>>>,
+    reader: rune_codecs::png::OwnedApngDecoder<Arc<[u8]>>,
     width: u32,
     height: u32,
-    color_type: png::ColorType,
     current: Option<Vec<u8>>,
     previous: Option<Vec<u8>>,
-    dispose: png::DisposeOp,
+    dispose: rune_codecs::png::DisposeOp,
     dispose_region: Option<(u32, u32, u32, u32)>,
     remaining: u32,
-    has_thumbnail: bool,
     max_alloc: u64,
 }
 
@@ -331,30 +350,28 @@ impl ApngFrames {
         scaled: bool,
     ) -> Result<Option<(Self, (u32, u32), Option<Vec<u8>>, crate::decode::orient::Orientation, Option<u32>)>, ImageError> {
         let max_side = if scaled { limits.max_source_side() } else { limits.max_side() };
+        let max_pixels = if scaled { limits.max_source_pixels() } else { limits.max_pixels() };
         let max_alloc = if scaled { limits.max_source_alloc() } else { limits.max_alloc() };
 
-        let png_limit = usize::try_from(max_alloc).unwrap_or(usize::MAX);
-        let mut decoder = png::Decoder::new_with_limits(Cursor::new(Arc::clone(&bytes)), png::Limits { bytes: png_limit });
-        decoder.set_ignore_text_chunk(true);
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-
-        let header = decoder.read_header_info().map_err(|e| ImageError(e.to_string()))?;
+        let header = rune_codecs::png::read_header(&bytes).map_err(map_codec_err)?;
         let (w, h) = (header.width, header.height);
         if w == 0 || h == 0 || w > max_side || h > max_side {
             return Err(over_budget());
         }
-        let reader = decoder.read_info().map_err(|e| ImageError(e.to_string()))?;
-        let Some(actl) = reader.info().animation_control() else {
-            return Ok(None);
+        let overhead = crate::decode::png_filter_overhead(h, header.interlace);
+        let max_bytes = usize::try_from(max_alloc.saturating_add(overhead)).unwrap_or(usize::MAX);
+        let decode_limits = rune_codecs::DecodeLimits::new(max_side, max_side, max_pixels, max_bytes);
+
+        let reader = match rune_codecs::png::OwnedApngDecoder::new(Arc::clone(&bytes), decode_limits) {
+            Ok(r) => r,
+            Err(rune_codecs::CodecError::MissingData) => return Ok(None),
+            Err(e) => return Err(map_codec_err(e)),
         };
-        let (color_type, bit_depth) = reader.output_color_type();
-        if bit_depth != png::BitDepth::Eight {
-            return Err(ImageError("unsupported APNG bit depth".into()));
-        }
-        let icc = reader.info().icc_profile.as_deref().map(<[u8]>::to_vec);
+        let actl = reader.animation_control();
+        let icc = reader.info().icc_profile().map(<[u8]>::to_vec);
         let mut orientation = reader
             .info()
-            .exif_metadata
+            .exif
             .as_deref()
             .and_then(crate::decode::orient::Orientation::from_exif_chunk)
             .unwrap_or(crate::decode::orient::Orientation::NoTransforms);
@@ -363,20 +380,17 @@ impl ApngFrames {
         }
         let plays = if actl.num_plays == 0 { None } else { Some(actl.num_plays) };
         let remaining = actl.num_frames;
-        let has_thumbnail = reader.info().frame_control().is_none();
 
         Ok(Some((
             Self {
                 reader,
                 width: w,
                 height: h,
-                color_type,
                 current: None,
                 previous: None,
-                dispose: png::DisposeOp::Background,
+                dispose: rune_codecs::png::DisposeOp::Background,
                 dispose_region: None,
                 remaining,
-                has_thumbnail,
                 max_alloc,
             },
             (w, h),
@@ -387,6 +401,8 @@ impl ApngFrames {
     }
 
     fn next(&mut self) -> Option<Result<RawAnimFrame, ImageError>> {
+        use rune_codecs::png::{BlendOp, DisposeOp};
+
         let remaining = self.remaining.checked_sub(1)?;
         self.remaining = 0;
 
@@ -413,29 +429,11 @@ impl ApngFrames {
             self.current = Some(cur);
         }
 
-        if self.has_thumbnail {
-            let Some(thumb_len) = self.reader.output_buffer_size() else {
-                return Some(Err(over_budget()));
-            };
-            if (thumb_len as u64) > self.max_alloc {
-                return Some(Err(over_budget()));
-            }
-            let mut thumb = Vec::new();
-            if thumb.try_reserve_exact(thumb_len).is_err() {
-                return Some(Err(over_budget()));
-            }
-            thumb.resize(thumb_len, 0);
-            if let Err(e) = self.reader.next_frame(&mut thumb) {
-                return Some(Err(ImageError(e.to_string())));
-            }
-            self.has_thumbnail = false;
-        }
-
         let previous = self.previous.as_mut().unwrap();
         let current = self.current.as_mut().unwrap();
         match self.dispose {
-            png::DisposeOp::None => previous.copy_from_slice(current),
-            png::DisposeOp::Background => {
+            DisposeOp::None => previous.copy_from_slice(current),
+            DisposeOp::Background => {
                 previous.copy_from_slice(current);
                 if let Some((px, py, rw, rh)) = self.dispose_region {
                     let (px, py, rw, rh) = (px as usize, py as usize, rw as usize, rh as usize);
@@ -448,7 +446,7 @@ impl ApngFrames {
                     current.fill(0);
                 }
             }
-            png::DisposeOp::Previous => {
+            DisposeOp::Previous => {
                 if let Some((px, py, rw, rh)) = self.dispose_region {
                     let (px, py, rw, rh) = (px as usize, py as usize, rw as usize, rh as usize);
                     for y in py..py.saturating_add(rh).min(h) {
@@ -460,40 +458,18 @@ impl ApngFrames {
             }
         }
 
-        let Some(raw_len) = self.reader.output_buffer_size() else {
-            return Some(Err(over_budget()));
+        let frame = match self.reader.next_frame(rune_codecs::AlphaMode::Straight) {
+            Ok(Some(f)) => f,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(map_codec_err(e))),
         };
-        if (raw_len as u64) > self.max_alloc {
-            return Some(Err(over_budget()));
-        }
-        let mut raw = Vec::new();
-        if raw.try_reserve_exact(raw_len).is_err() {
-            return Some(Err(over_budget()));
-        }
-        raw.resize(raw_len, 0);
-        let out_info = match self.reader.next_frame(&mut raw) {
-            Ok(i) => i,
-            Err(e) => return Some(Err(ImageError(e.to_string()))),
-        };
-        raw.truncate(out_info.buffer_size());
-
-        let info = self.reader.info();
-        let (fw, fh, px, py, blend, delay_ms) = match info.frame_control() {
-            None => (info.width, info.height, 0, 0, png::BlendOp::Source, 0.0),
-            Some(fc) => {
-                self.dispose = fc.dispose_op;
-                let den = if fc.delay_den == 0 { 100.0 } else { f64::from(fc.delay_den) };
-                let ms = f64::from(fc.delay_num) * 1_000.0 / den;
-                (fc.width, fc.height, fc.x_offset, fc.y_offset, fc.blend_op, ms)
-            }
-        };
+        let fc = frame.control;
+        self.dispose = fc.dispose_op;
+        let delay_ms = fc.delay_ms();
+        let (fw, fh, px, py, blend) = (fc.width, fc.height, fc.x_offset, fc.y_offset, fc.blend_op);
         self.dispose_region = Some((px, py, fw, fh));
 
-        let src_rgba = match crate::decode::png_buffer_to_rgba8(fw, fh, self.color_type, raw) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-
+        let src_rgba = frame.pixels;
         let (fwu, fhu, pxu, pyu) = (fw as usize, fh as usize, px as usize, py as usize);
         if pxu.checked_add(fwu).is_none_or(|e| e > w) || pyu.checked_add(fhu).is_none_or(|e| e > h) {
             return Some(Err(ImageError("APNG frame rectangle exceeds canvas bounds".into())));
@@ -501,14 +477,14 @@ impl ApngFrames {
         let src_px = src_rgba.as_chunks::<4>().0;
         let dst_px = current.as_chunks_mut::<4>().0;
         match blend {
-            png::BlendOp::Source => {
+            BlendOp::Source => {
                 for fy in 0..fhu {
                     let s = fy * fwu;
                     let d = (pyu + fy) * w + pxu;
                     dst_px[d..d + fwu].copy_from_slice(&src_px[s..s + fwu]);
                 }
             }
-            png::BlendOp::Over => {
+            BlendOp::Over => {
                 for fy in 0..fhu {
                     let s = fy * fwu;
                     let d = (pyu + fy) * w + pxu;

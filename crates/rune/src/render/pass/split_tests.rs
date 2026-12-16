@@ -16,7 +16,7 @@ fn force_copy_texture_mode(renderer: &mut Renderer) {
     }
 }
 
-fn last_copy_for(renderer: &Renderer, format: wgpu::TextureFormat) -> Option<BackdropCopyPath> {
+fn last_copy_for(renderer: &Renderer, format: rune_gpu::TextureFormat) -> Option<BackdropCopyPath> {
     renderer.backdrops.iter().find(|b| b.format == format)?.last_copy.get()
 }
 
@@ -38,14 +38,14 @@ fn split_checked_reports_every_failure_variant_and_diagnostic_description() {
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer.set_prefer_backdrop_blit(false);
 
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("split diag target (no COPY_SRC)"),
-        size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -53,13 +53,13 @@ fn split_checked_reports_every_failure_variant_and_diagnostic_description() {
     // 1. Missing pooled backdrop for format.
     let mut enc = device.create_command_encoder(&Default::default());
     let pass = enc
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
+        .begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("split missing pool"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -82,13 +82,13 @@ fn split_checked_reports_every_failure_variant_and_diagnostic_description() {
     force_copy_texture_mode(&mut renderer);
     let mut enc = device.create_command_encoder(&Default::default());
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("split borrowed"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -117,13 +117,13 @@ fn split_checked_reports_every_failure_variant_and_diagnostic_description() {
     // 4. Owned pass on a RENDER_ATTACHMENT-only target without COPY_SRC fails with exact usage.
     let mut enc = device.create_command_encoder(&Default::default());
     let pass = enc
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
+        .begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("split no copy_src"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -140,7 +140,7 @@ fn split_checked_reports_every_failure_variant_and_diagnostic_description() {
         err,
         SplitFailure::UnsupportedCopyPath {
             src_format: OFFSCREEN_FORMAT,
-            src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            src_usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             prefer_blit: false,
         }
     );
@@ -246,14 +246,14 @@ fn gpu_transparent_backdrop_blur_recovers_white_mask_after_resend_uploads() {
     // Frame 2 re-prepares and draws into a transparent target (`clear = [0; 4]`).
     renderer.prepare_ui(device, queue, &mut core.text.atlas, &core.instances, size);
     assert!(renderer.backdrop_blur.as_ref().unwrap().white_uploaded);
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("transparent resend target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());
@@ -282,36 +282,36 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
     let size = (256u32, 160u32);
 
     // Mirrors Linux/Wayland/Vulkan capabilities on a PreMultiplied transparent window.
-    let caps_direct = wgpu::SurfaceCapabilities {
+    let caps_direct = rune_gpu::SurfaceCapabilities {
         formats: vec![
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
-            wgpu::TextureFormat::Bgra8Unorm,
+            rune_gpu::TextureFormat::Rgba8UnormSrgb,
+            rune_gpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Bgra8UnormSrgb,
+            rune_gpu::TextureFormat::Bgra8Unorm,
         ],
         format_capabilities: vec![
-            wgpu::SurfaceFormatCapabilities {
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            rune_gpu::SurfaceFormatCapabilities {
+                format: rune_gpu::TextureFormat::Rgba8UnormSrgb,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
-            wgpu::SurfaceFormatCapabilities {
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+            rune_gpu::SurfaceFormatCapabilities {
+                format: rune_gpu::TextureFormat::Rgba8Unorm,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
         ],
-        present_modes: vec![wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo],
+        present_modes: vec![rune_gpu::PresentMode::Mailbox, rune_gpu::PresentMode::Fifo],
         alpha_modes: vec![
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::PreMultiplied,
+            rune_gpu::CompositeAlphaMode::Opaque,
+            rune_gpu::CompositeAlphaMode::PreMultiplied,
         ],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::TEXTURE_BINDING,
     };
     let cfg_direct = crate::window::surface_config_from_caps(
         &caps_direct,
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
         size,
         true,
         true,
@@ -321,31 +321,31 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
         2,
     )
     .expect("direct Vulkan Wayland surface config");
-    assert_eq!(cfg_direct.format, wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(cfg_direct.format, rune_gpu::TextureFormat::Rgba8Unorm);
     assert!(cfg_direct.view_formats.is_empty());
-    assert!(cfg_direct.usage.contains(wgpu::TextureUsages::COPY_SRC));
-    assert!(cfg_direct.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
+    assert!(cfg_direct.usage.contains(rune_gpu::TextureUsages::COPY_SRC));
+    assert!(cfg_direct.usage.contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT));
 
     // Also test an sRGB-only swapchain format viewed as non-sRGB via `view_formats`.
-    let caps_srgb_view = wgpu::SurfaceCapabilities {
-        formats: vec![wgpu::TextureFormat::Rgba8UnormSrgb],
-        format_capabilities: vec![wgpu::SurfaceFormatCapabilities {
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+    let caps_srgb_view = rune_gpu::SurfaceCapabilities {
+        formats: vec![rune_gpu::TextureFormat::Rgba8UnormSrgb],
+        format_capabilities: vec![rune_gpu::SurfaceFormatCapabilities {
+            format: rune_gpu::TextureFormat::Rgba8UnormSrgb,
+            color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
         }],
-        present_modes: vec![wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo],
+        present_modes: vec![rune_gpu::PresentMode::Mailbox, rune_gpu::PresentMode::Fifo],
         alpha_modes: vec![
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::PreMultiplied,
+            rune_gpu::CompositeAlphaMode::Opaque,
+            rune_gpu::CompositeAlphaMode::PreMultiplied,
         ],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::TEXTURE_BINDING,
     };
     let cfg_srgb_view = crate::window::surface_config_from_caps(
         &caps_srgb_view,
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
         size,
         true,
         true,
@@ -355,8 +355,8 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
         2,
     )
     .expect("view_formats Vulkan surface config");
-    assert_eq!(cfg_srgb_view.format, wgpu::TextureFormat::Rgba8UnormSrgb);
-    assert_eq!(cfg_srgb_view.view_formats, vec![wgpu::TextureFormat::Rgba8Unorm]);
+    assert_eq!(cfg_srgb_view.format, rune_gpu::TextureFormat::Rgba8UnormSrgb);
+    assert_eq!(cfg_srgb_view.view_formats, vec![rune_gpu::TextureFormat::Rgba8Unorm]);
 
     fn view(with_blur: &bool, _: &mut crate::Cx<bool>) -> El {
         let stripes = row().size(256.0, 160.0).absolute(0.0, 0.0).children((0..64).map(|i| {
@@ -379,7 +379,7 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
         el().size(256.0, 160.0).child(stripes).child(plain_cap).child(vib_cap)
     }
 
-    let render_case = |cfg: &wgpu::SurfaceConfiguration, with_blur: bool| -> (Vec<u8>, Option<BackdropCopyPath>) {
+    let render_case = |cfg: &rune_gpu::SurfaceConfiguration, with_blur: bool| -> (Vec<u8>, Option<BackdropCopyPath>) {
         let target_format = crate::window::blend_target(cfg.format, true);
         let mut rt = Runtime::new(with_blur, view, (size.0 as f32, size.1 as f32), Env::new(false, 1.0));
         rt.set_srgb_blend(true);
@@ -394,22 +394,22 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
         renderer.prepare_ui(device, queue, &mut core.text.atlas, &core.instances, size);
         force_copy_texture_mode(&mut renderer);
 
-        let swapchain_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let swapchain_tex = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("swapchain-configured transparent target"),
-            size: wgpu::Extent3d { width: cfg.width, height: cfg.height, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: cfg.width, height: cfg.height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: cfg.format,
             usage: cfg.usage,
             view_formats: &cfg.view_formats,
         });
-        let swapchain_view = swapchain_tex.create_view(&wgpu::TextureViewDescriptor {
+        let swapchain_view = swapchain_tex.create_view(&rune_gpu::TextureViewDescriptor {
             format: (target_format != cfg.format).then_some(target_format),
             ..Default::default()
         });
         let readback = rune_staging::Readback::new(device, "swapchain blur readback", size.0, size.1, 4);
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &swapchain_view, core.clear_color());
         readback.copy_from(&mut encoder, &swapchain_tex);
@@ -419,12 +419,8 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
         (readback.read(device), last_copy_for(&renderer, target_format))
     };
 
-    let supports_view_formats = gpu
-        .adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
-    let mut cases: Vec<(&str, &wgpu::SurfaceConfiguration)> = vec![("direct Rgba8Unorm", &cfg_direct)];
+    let supports_view_formats = true;
+    let mut cases: Vec<(&str, &rune_gpu::SurfaceConfiguration)> = vec![("direct Rgba8Unorm", &cfg_direct)];
     if supports_view_formats {
         cases.push(("sRGB view_formats", &cfg_srgb_view));
     }
@@ -480,14 +476,14 @@ fn gpu_draw_backdrop_blur_skips_composite_when_encode_batch_misses_first_bind() 
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert!(renderer.is_backdrop_blur_single_batch());
 
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("encode_batch failure target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let target_view = target.create_view(&Default::default());
@@ -539,14 +535,14 @@ fn missing_copy_src_on_effect_backdrop_and_backdrop_blur_emits_single_surface_fa
 
     // Target lacks both COPY_SRC and TEXTURE_BINDING, so both CopyTexture and Metal PreferBlit
     // paths hit `SplitFailure::UnsupportedCopyPath`.
-    let no_copy_target = device.create_texture(&wgpu::TextureDescriptor {
+    let no_copy_target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("missing COPY_SRC diagnostic target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let no_copy_view = no_copy_target.create_view(&Default::default());
@@ -648,13 +644,13 @@ fn missing_copy_src_on_effect_backdrop_and_backdrop_blur_emits_single_surface_fa
     let mut borrowed_calls = 0usize;
     let mut enc = device.create_command_encoder(&Default::default());
     {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("caller-owned draw_range_with"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &no_copy_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,

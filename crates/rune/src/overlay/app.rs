@@ -69,28 +69,28 @@ pub(super) trait OverlayApp {
     /// [`CommittedOutcome::NotCommitted`], bounded against re-entrant re-queueing.
     fn cancel_all_after_committed(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool;
     fn release_compositor_gpu(&mut self);
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn scene_names(&self) -> Vec<&'static str>;
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn apply_scene(&mut self, name: &str) -> Result<(), String>;
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn has_updates(&self) -> bool;
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn has_pending_callbacks(&self) -> bool;
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
+    #[cfg(any(feature = "devtools", test))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler;
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg(any(feature = "devtools", test))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg(any(feature = "devtools", test))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
 }
 
@@ -436,10 +436,10 @@ macro_rules! impl_overlay_app {
                 self.compositor.is_some()
             }
 
-            fn compositor_features(&self) -> wgpu::Features {
+            fn compositor_features(&self) -> rune_gpu::Features {
                 self.compositor
                     .as_ref()
-                    .map_or(wgpu::Features::empty(), |c| c.features())
+                    .map_or(rune_gpu::Features::empty(), |c| c.features())
             }
 
             fn compositor_animating(&self) -> bool {
@@ -461,12 +461,12 @@ macro_rules! impl_overlay_app {
                 }
             }
 
-            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn scene_names(&self) -> Vec<&'static str> {
                 self.scenes.iter().map(|(name, _)| *name).collect()
             }
 
-            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn apply_scene(&mut self, name: &str) -> Result<(), String> {
                 let f = self
                     .scenes
@@ -493,37 +493,37 @@ macro_rules! impl_overlay_app {
                 Ok(())
             }
 
-            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn has_updates(&self) -> bool {
                 !crate::sync::lock_unpoisoned(&self.shared.updates).is_empty()
             }
 
-            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn has_pending_callbacks(&self) -> bool {
                 !crate::sync::lock_unpoisoned(&self.shared.after_hidden).is_empty()
                     || !crate::sync::lock_unpoisoned(&self.shared.after_presented).is_empty()
                     || !crate::sync::lock_unpoisoned(&self.shared.after_committed).is_empty()
             }
 
-            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
-            fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
+            fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
                 self.compositor.as_mut().and_then(|c| c.summary(device))
             }
 
-            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+            #[cfg(any(feature = "devtools", test))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
                 crate::motion_gate::Sampler::new(&mut $($deref)? self.rt, hz)
             }
 
-            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+            #[cfg(any(feature = "devtools", test))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
                 gate.before(&mut $($deref)? self.rt);
             }
 
-            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+            #[cfg(any(feature = "devtools", test))]
+            #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
             fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
                 gate.frame(&mut $($deref)? self.rt, awake);
             }
@@ -542,7 +542,7 @@ pub(super) struct TypedOverlayApp<T: 'static> {
     pub(super) after_hidden_slot: AfterHiddenSlot<T>,
     pub(super) after_presented_slot: AfterPresentedSlot<T>,
     pub(super) after_committed_slot: AfterCommittedSlot<T>,
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     pub(super) scenes: &'static [(&'static str, fn(&mut T))],
 }
 

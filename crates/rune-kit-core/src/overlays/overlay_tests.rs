@@ -332,3 +332,237 @@ fn hover_card_boundary_confines_placement_and_defaults_to_unbounded() {
     let missing = find(&rt, "hc-card").target;
     assert_eq!(missing, unbounded, "missing boundary key must fall back to window placement");
 }
+#[test]
+fn tooltip_style_from_kit_follows_radius_sm_menu_metrics_and_popup_backdrop() {
+    use crate::{MenuMetrics, PopupBackdrop, Radius};
+
+    // Default neutral kit keeps 4.0 radius and exact Compact / Large / Standard fills and borders.
+    for dark in [false, true] {
+        let k = Kit::neutral(dark);
+        let compact = TooltipStyle::from_kit(&k, TooltipAppearance::Compact);
+        let large = TooltipStyle::from_kit(&k, TooltipAppearance::Large);
+        let standard = TooltipStyle::from_kit(&k, TooltipAppearance::Standard);
+        assert_eq!(compact.radius, 4.0);
+        assert_eq!(large.radius, 4.0);
+        assert_eq!(standard.radius, 4.0);
+        assert_eq!(compact.fill, k.c.layer_01);
+        assert_eq!(compact.border, None);
+        assert_eq!(large.fill, k.c.layer_01);
+        assert_eq!(large.border, None);
+        assert_eq!(standard.fill, k.c.surface_float);
+        assert_eq!(standard.border, Some((1.0, k.c.border_weak)));
+    }
+
+    // Square radius gives 0.0 across every appearance, and bad floats clamp >= 0.0.
+    let mut sq = Kit::neutral(true);
+    sq.radius = Radius::square();
+    for app in [TooltipAppearance::Compact, TooltipAppearance::Large, TooltipAppearance::Standard] {
+        assert_eq!(TooltipStyle::from_kit(&sq, app).radius, 0.0);
+    }
+    for bad in [-8.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut k = Kit::neutral(true);
+        k.radius = Radius { xs: bad, sm: bad, md: bad, lg: bad, xl: bad };
+        for app in [TooltipAppearance::Compact, TooltipAppearance::Large, TooltipAppearance::Standard] {
+            let r = TooltipStyle::from_kit(&k, app).radius;
+            assert_eq!(r, 0.0, "bad radius {bad} must clamp to 0.0 for {app:?}");
+        }
+    }
+
+    // MenuMetrics fill and border overrides inherit cleanly on Compact, Large, and Standard.
+    let custom_fill = Color::srgb(0x1f2938);
+    let custom_border = Color::srgb(0x738ca6);
+    let mut k_menu = Kit::neutral(true);
+    k_menu.metrics.menu = Some(MenuMetrics {
+        fill: Some(custom_fill),
+        border_width: 1.5,
+        standard_inner_border: 2.0,
+        border_color: Some(custom_border),
+        ..MenuMetrics::kit(&k_menu)
+    });
+    let c_style = TooltipStyle::from_kit(&k_menu, TooltipAppearance::Compact);
+    let l_style = TooltipStyle::from_kit(&k_menu, TooltipAppearance::Large);
+    let s_style = TooltipStyle::from_kit(&k_menu, TooltipAppearance::Standard);
+    assert_eq!(c_style.fill, custom_fill);
+    assert_eq!(c_style.border, Some((1.5, custom_border)));
+    assert_eq!(l_style.fill, custom_fill);
+    assert_eq!(l_style.border, Some((1.5, custom_border)));
+    assert_eq!(s_style.fill, custom_fill);
+    assert_eq!(s_style.border, Some((2.0, custom_border)));
+
+    // standard_inner_border == 0.0 removes the Standard tooltip border.
+    let mut k_noborder = Kit::neutral(true);
+    k_noborder.metrics.menu = Some(MenuMetrics {
+        standard_inner_border: 0.0,
+        ..MenuMetrics::kit(&k_noborder)
+    });
+    assert_eq!(TooltipStyle::from_kit(&k_noborder, TooltipAppearance::Standard).border, None);
+
+    // PopupBackdrop frosted alpha and explicit tint flow into TooltipStyle::from_kit fill.
+    let mut k_frosted = Kit::neutral(true);
+    k_frosted.metrics.popup_backdrop = Some(PopupBackdrop::frosted(20.0, 0.75));
+    let expected_compact = k_frosted.alpha(k_frosted.c.layer_01, k_frosted.c.layer_01.a * 0.75);
+    let expected_std = k_frosted.alpha(k_frosted.c.surface_float, k_frosted.c.surface_float.a * 0.75);
+    assert_eq!(TooltipStyle::from_kit(&k_frosted, TooltipAppearance::Compact).fill, expected_compact);
+    assert_eq!(TooltipStyle::from_kit(&k_frosted, TooltipAppearance::Standard).fill, expected_std);
+
+    let tint = Color::srgb(0x1a334c).alpha(0.85);
+    let mut k_tinted = Kit::neutral(true);
+    k_tinted.metrics.popup_backdrop = Some(PopupBackdrop::tinted(16.0, tint));
+    assert_eq!(TooltipStyle::from_kit(&k_tinted, TooltipAppearance::Compact).fill, tint);
+    assert_eq!(TooltipStyle::from_kit(&k_tinted, TooltipAppearance::Standard).fill, tint);
+}
+
+#[test]
+fn tooltip_closed_overlay_pushes_zero_elements() {
+    let k = Kit::neutral(true);
+    let style = TooltipStyle::neutral(true);
+    let mut layer = Vec::new();
+    Tooltip::new("closed-kit")
+        .anchor_key("target")
+        .label("Hidden")
+        .open(false)
+        .build_overlay(&k, &mut layer);
+    Tooltip::new("closed-style")
+        .anchor_rect([10.0, 10.0, 40.0, 20.0])
+        .label("Hidden")
+        .open(false)
+        .render_overlay(&style, &mut layer);
+    assert!(layer.is_empty(), "closed build_overlay / render_overlay must push 0 elements");
+}
+
+#[test]
+fn tooltip_anchor_key_anchor_rect_gutter_and_overlay_builders() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Key { gutter: f32 },
+        Rect,
+        KeyThenRect,
+        RectThenKey,
+    }
+    struct State {
+        mode: Mode,
+        use_render_overlay: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let style = TooltipStyle::from_kit(&k, TooltipAppearance::Compact);
+        let mut layer = Vec::new();
+        let mut tip = Tooltip::new("tip")
+            .label("Save")
+            .placement(Placement::BottomStart)
+            .open(true);
+        tip = match s.mode {
+            Mode::Key { gutter } => tip.anchor_key("ext-anchor").gutter(gutter),
+            Mode::Rect => tip.anchor_rect([120.0, 220.0, 20.0, 20.0]),
+            Mode::KeyThenRect => tip.anchor_key("ext-anchor").anchor_rect([120.0, 220.0, 20.0, 20.0]),
+            Mode::RectThenKey => tip.anchor_rect([120.0, 220.0, 20.0, 20.0]).anchor_key("ext-anchor"),
+        };
+        if s.use_render_overlay {
+            tip.render_overlay(&style, &mut layer);
+        } else {
+            tip.build_overlay(&k, &mut layer);
+        }
+        root(
+            el().size(400.0, 260.0)
+                .child(el().key("ext-anchor").absolute(40.0, 50.0).size(60.0, 20.0)),
+            layer,
+        )
+    }
+
+    // Default gutter 4.0 below ext-anchor (y = 50 + 20 + 4 = 74).
+    let mut rt = Runtime::new(
+        State { mode: Mode::Key { gutter: 4.0 }, use_render_overlay: false },
+        view,
+        (400.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("tip-trigger")),
+        "build_overlay must not mount a trigger wrapper"
+    );
+    let t4 = find(&rt, "tip-tooltip").target;
+    assert!((t4[0] - 40.0).abs() < 0.5 && (t4[1] - 74.0).abs() < 0.5, "4 pt gutter: {t4:?}");
+
+    // Custom gutter 14.0 shifts tooltip 10 pt further down (y = 84).
+    rt.update(|s, _| s.mode = Mode::Key { gutter: 14.0 });
+    settle(&mut rt);
+    let t14 = find(&rt, "tip-tooltip").target;
+    assert!((t14[1] - 84.0).abs() < 0.5, "14 pt gutter: {t14:?}");
+
+    // anchor_rect near bottom edge (y = 220 + 20 + 4 = 244, window height 260 with 8 pt margin -> flips above).
+    rt.update(|s, _| {
+        s.mode = Mode::Rect;
+        s.use_render_overlay = true;
+    });
+    settle(&mut rt);
+    let trect = find(&rt, "tip-tooltip").target;
+    assert!((trect[0] - 120.0).abs() < 0.5, "rect x aligned: {trect:?}");
+    assert!(trect[1] + trect[3] + 4.0 <= 220.5, "rect flipped above anchor: {trect:?}");
+
+    // Last anchor setter wins: anchor_key then anchor_rect uses rect; anchor_rect then anchor_key uses key.
+    rt.update(|s, _| s.mode = Mode::KeyThenRect);
+    settle(&mut rt);
+    assert_eq!(find(&rt, "tip-tooltip").target, trect);
+
+    rt.update(|s, _| s.mode = Mode::RectThenKey);
+    settle(&mut rt);
+    assert_eq!(find(&rt, "tip-tooltip").target, t4);
+}
+
+#[test]
+fn tooltip_boundary_confines_placement_and_empty_restores_window() {
+    struct State {
+        boundary: Option<&'static str>,
+        clear_after: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut tip = Tooltip::new("btip")
+            .anchor_key("pane-anchor")
+            .placement(Placement::RightStart)
+            .gutter(8.0)
+            .label("Long tooltip label for boundary flip")
+            .open(true);
+        if let Some(b) = s.boundary {
+            tip = tip.boundary(b);
+        }
+        if s.clear_after {
+            tip = tip.boundary("");
+        }
+        tip.build_overlay(&k, &mut layer);
+        let pane = el()
+            .key("pane")
+            .absolute(100.0, 0.0)
+            .size(360.0, 400.0)
+            .child(el().key("pane-anchor").absolute(300.0, 100.0).size(40.0, 24.0));
+        root(el().size(800.0, 400.0).child(pane), layer)
+    }
+
+    let mut rt = Runtime::new(
+        State { boundary: None, clear_after: false },
+        view,
+        (800.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    let unbounded = find(&rt, "btip-tooltip").target;
+    assert!(unbounded[0] >= 440.0, "unbounded tooltip sits right of anchor: {unbounded:?}");
+
+    // With boundary("pane"), tooltip flips left to stay inside pane [108, 452].
+    rt.update(|s, _| s.boundary = Some("pane"));
+    settle(&mut rt);
+    let bounded = find(&rt, "btip-tooltip").target;
+    assert!(
+        bounded[0] >= 108.0 - 0.5 && bounded[0] + bounded[2] <= 400.0,
+        "bounded tooltip must flip left inside pane: {bounded:?}"
+    );
+
+    // Passing empty boundary("") restores full-window placement.
+    rt.update(|s, _| s.clear_after = true);
+    settle(&mut rt);
+    assert_eq!(find(&rt, "btip-tooltip").target, unbounded);
+}

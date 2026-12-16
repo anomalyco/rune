@@ -6,7 +6,7 @@
 //! protocol is marked. A show and a publisher can both wake the same work, as on dev, so a
 //! stretch may get two.
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A wake and a count of the callbacks it made, with the visibility each callback saw. A callback
 /// while hidden is a bug the count alone would hide, so it is counted on its own.

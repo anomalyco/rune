@@ -11,7 +11,7 @@ use crate::native_surface::fence;
 use std::sync::Arc;
 
 impl Importer {
-    pub(crate) fn flush_batch(&mut self, queue: &wgpu::Queue) {
+    pub(crate) fn flush_batch(&mut self, queue: &rune_gpu::Queue) {
         let wait_sems = std::mem::take(&mut self.pending_wait_sems);
         let copy_encoder = self.pending_copy.take();
         let blit_cbs = std::mem::take(&mut self.pending_blit_cbs);
@@ -83,14 +83,14 @@ impl Importer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enqueue_ycbcr_blit(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         surface: usize,
         frame: &HardwareBuffer,
         batch: bool,
         source: Arc<CachedBlitSource>,
         src_lease: Option<Arc<()>>,
-        wait_sem: Option<ash::vk::Semaphore>,
-    ) -> Result<fence::ImportStep<([wgpu::Texture; 2], Option<Arc<()>>)>, String> {
+        wait_sem: Option<rune_gpu::vk::Semaphore>,
+    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
         let (target_tex, framebuffer, lease) =
             match self.acquire_blit_target(surface, frame.validated.size, source.key.target_format)
             {

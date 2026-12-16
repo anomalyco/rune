@@ -6,22 +6,32 @@
 
 #![allow(unsafe_code)]
 
+use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::AtomicU32;
 
-use windows::Win32::Graphics::DirectWrite::*;
-use windows::core::{BOOL, HSTRING, Interface, PCWSTR, implement};
+use rune_core::com::{
+    ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, ffi_guard_or,
+    iunknown_vtbl_for_slot,
+};
+use windows_sys::core::BOOL;
+
+use crate::dwrite_com::*;
+
+const IID_IAGILE_OBJECT: Guid = Guid::from_u128(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
 
 /// The factory's system collections and fallback, made the first time a text needs a system font.
 struct DirectWrite {
     /// Typographic family collection (`IDWriteFactory6`, Windows 10 1803+), unifying multi-axis
     /// variable and optical-size families such as `"Segoe UI Variable"` and `"Sitka"`.
-    typographic: Option<IDWriteFontCollection1>,
+    typographic: Option<ComPtr<IDWriteFontCollection1>>,
     /// Legacy Weight-Stretch-Style (WSS) collection (`IDWriteFactory3`), kept as fallback for
     /// pre-1803 Windows 10 and legacy WSS optical-size sub-family names such as
     /// `"Segoe UI Variable Display"` and `"Sitka Banner"`.
-    wss: IDWriteFontCollection1,
-    fallback: IDWriteFontFallback,
+    wss: ComPtr<IDWriteFontCollection1>,
+    fallback: ComPtr<IDWriteFontFallback>,
 }
 
 thread_local! {
@@ -29,26 +39,37 @@ thread_local! {
 }
 
 fn make() -> Option<DirectWrite> {
-    // SAFETY: the shared factory and what it hands out, used on this thread only.
-    unsafe {
-        let factory: IDWriteFactory3 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-        let mut wss = None;
-        factory.GetSystemFontCollection(false, &mut wss, false).ok()?;
-        let typographic = factory
-            .cast::<IDWriteFactory6>()
-            .ok()
-            .and_then(|f6| {
-                // `f6` is a live `IDWriteFactory6` queried from the shared factory on this thread;
-                // the returned typographic collection stays on this thread only.
-                f6.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC).ok()
-            })
-            .and_then(|c2| c2.cast::<IDWriteFontCollection1>().ok());
-        Some(DirectWrite {
-            typographic,
-            wss: wss?,
-            fallback: factory.GetSystemFontFallback().ok()?,
+    let factory = create_factory::<IDWriteFactory3>(DWRITE_FACTORY_TYPE_SHARED)?;
+    let mut raw_wss = ptr::null_mut();
+    // SAFETY: `factory` is a live shared `IDWriteFactory3` used on this thread only.
+    let hr_wss = unsafe { (factory.vtbl().GetSystemFontCollection)(factory.as_raw(), 0, &mut raw_wss, 0) };
+    // SAFETY: `GetSystemFontCollection` succeeded and transferred one owned reference.
+    let wss = hr_wss.is_ok().then(|| unsafe { ComPtr::<IDWriteFontCollection1>::from_raw(raw_wss) }).flatten()?;
+    let typographic = factory
+        .query_interface::<IDWriteFactory6>()
+        .ok()
+        .and_then(|f6| {
+            let mut raw_c2 = ptr::null_mut();
+            // SAFETY: `f6` is a live `IDWriteFactory6` queried from the shared factory on this
+            // thread; the returned typographic collection stays on this thread only.
+            let hr = unsafe {
+                (f6.vtbl().GetSystemFontCollection)(
+                    f6.as_raw(),
+                    0,
+                    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
+                    &mut raw_c2,
+                )
+            };
+            // SAFETY: `GetSystemFontCollection` succeeded and transferred one owned reference.
+            hr.is_ok().then(|| unsafe { ComPtr::<IDWriteFontCollection2>::from_raw(raw_c2) }).flatten()
         })
-    }
+        .and_then(|c2| c2.query_interface::<IDWriteFontCollection1>().ok());
+    let mut raw_fb = ptr::null_mut();
+    // SAFETY: `factory` inherits `IDWriteFactory2` and stays live on this thread.
+    let hr_fb = unsafe { (factory.vtbl().base.GetSystemFontFallback)(factory.as_raw(), &mut raw_fb) };
+    // SAFETY: `GetSystemFontFallback` succeeded and transferred one owned reference.
+    let fallback = hr_fb.is_ok().then(|| unsafe { ComPtr::<IDWriteFontFallback>::from_raw(raw_fb) }).flatten()?;
+    Some(DirectWrite { typographic, wss, fallback })
 }
 
 /// DirectWrite reads from Windows' system font cache service and needs no eager build.
@@ -79,15 +100,62 @@ pub(super) fn primary_mono_file(names: &[&str]) -> Option<PathBuf> {
 /// as `"Segoe UI Variable"` and `"Sitka"`), falling back to the legacy WSS collection when absent
 /// so WSS sub-family names (such as `"Segoe UI Variable Display"` or `"Sitka Banner"`) continue
 /// resolving.
-unsafe fn find_family(dw: &DirectWrite, name: &HSTRING) -> Option<IDWriteFontFamily1> {
+unsafe fn get_font_family(
+    collection: &ComPtr<IDWriteFontCollection1>,
+    index: u32,
+) -> Option<ComPtr<IDWriteFontFamily1>> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: caller guarantees `collection` is a live `IDWriteFontCollection1`.
+    let hr = unsafe { (collection.vtbl().GetFontFamily)(collection.as_raw(), index, &mut raw) };
+    // SAFETY: `GetFontFamily` succeeded and transferred one owned reference.
+    hr.is_ok().then(|| unsafe { ComPtr::<IDWriteFontFamily1>::from_raw(raw) }).flatten()
+}
+
+unsafe fn get_family_font(
+    family: &ComPtr<IDWriteFontFamily1>,
+    index: u32,
+) -> Option<ComPtr<IDWriteFont3>> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: caller guarantees `family` is a live `IDWriteFontFamily1`.
+    let hr = unsafe { (family.vtbl().GetFont)(family.as_raw(), index, &mut raw) };
+    // SAFETY: `GetFont` succeeded and transferred one owned reference.
+    hr.is_ok().then(|| unsafe { ComPtr::<IDWriteFont3>::from_raw(raw) }).flatten()
+}
+
+unsafe fn get_family_face_ref(
+    family: &ComPtr<IDWriteFontFamily1>,
+    index: u32,
+) -> Option<ComPtr<IDWriteFontFaceReference>> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: caller guarantees `family` is a live `IDWriteFontFamily1`.
+    let hr = unsafe { (family.vtbl().GetFontFaceReference)(family.as_raw(), index, &mut raw) };
+    // SAFETY: `GetFontFaceReference` succeeded and transferred one owned reference.
+    hr.is_ok().then(|| unsafe { ComPtr::<IDWriteFontFaceReference>::from_raw(raw) }).flatten()
+}
+
+unsafe fn get_font_face_ref(font: &ComPtr<IDWriteFont3>) -> Option<ComPtr<IDWriteFontFaceReference>> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: caller guarantees `font` is a live `IDWriteFont3`.
+    let hr = unsafe { (font.vtbl().GetFontFaceReference)(font.as_raw(), &mut raw) };
+    // SAFETY: `GetFontFaceReference` succeeded and transferred one owned reference.
+    hr.is_ok().then(|| unsafe { ComPtr::<IDWriteFontFaceReference>::from_raw(raw) }).flatten()
+}
+
+unsafe fn find_family(dw: &DirectWrite, name: &[u16]) -> Option<ComPtr<IDWriteFontFamily1>> {
     for collection in [dw.typographic.as_ref(), Some(&dw.wss)].into_iter().flatten() {
-        let (mut index, mut exists) = (0u32, BOOL(0));
-        // SAFETY: `collection` is a live thread-local `IDWriteFontCollection1`; `FindFamilyName`
-        // and `GetFontFamily` read immutable system font metadata without retaining raw pointers.
+        let (mut index, mut exists) = (0u32, 0 as BOOL);
+        // SAFETY: `collection` is a live thread-local `IDWriteFontCollection1`; `name` is
+        // NUL-terminated UTF-16 and `FindFamilyName` reads immutable metadata only.
         unsafe {
-            if collection.FindFamilyName(name, &mut index, &mut exists).is_ok()
-                && exists.as_bool()
-                && let Ok(family) = collection.GetFontFamily(index)
+            if (collection.vtbl().base.FindFamilyName)(
+                collection.as_raw(),
+                name.as_ptr(),
+                &mut index,
+                &mut exists,
+            )
+            .is_ok()
+                && exists != 0
+                && let Some(family) = get_font_family(collection, index)
             {
                 return Some(family);
             }
@@ -103,12 +171,13 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
         let Some(dw) = dw else { return Vec::new() };
         let mut out: Vec<PathBuf> = Vec::new();
         for name in names {
-            let query = HSTRING::from(*name);
+            let query = to_wide(name);
             // SAFETY: `dw`'s collections are live on this thread; family face references are read only.
             unsafe {
                 let Some(family) = find_family(dw, &query) else { continue };
-                for i in 0..family.GetFontCount() {
-                    if let Some(path) = family.GetFontFaceReference(i).ok().and_then(|r| path_of(&r))
+                let count = (family.vtbl().base.base.GetFontCount)(family.as_raw());
+                for i in 0..count {
+                    if let Some(path) = get_family_face_ref(&family, i).and_then(|r| path_of(&r))
                         && !out.contains(&path)
                     {
                         out.push(path);
@@ -123,15 +192,15 @@ pub(super) fn family_files(names: &[&str]) -> Vec<PathBuf> {
 fn default_face_path_and_index(name: &str) -> Option<(PathBuf, u32)> {
     DW.with(|dw| {
         let dw = dw.as_ref()?;
-        let query = HSTRING::from(name);
+        let query = to_wide(name);
         // SAFETY: `dw`'s collections are live thread-local `IDWriteFontCollection1`s; all calls
         // read immutable system font metadata without retaining raw pointers beyond the call.
         unsafe {
             let family = find_family(dw, &query)?;
             let font = pick_default_font(&family)?;
-            let face_ref = font.GetFontFaceReference().ok()?;
+            let face_ref = get_font_face_ref(&font)?;
             let path = path_of(&face_ref)?;
-            Some((path, face_ref.GetFontFaceIndex()))
+            Some((path, (face_ref.vtbl().GetFontFaceIndex)(face_ref.as_raw())))
         }
     })
 }
@@ -145,36 +214,42 @@ pub(super) fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
 
 /// Picks the family's regular upright normal-stretch face, preferring non-simulated faces over
 /// DirectWrite-synthesized bold/oblique faces, and falling back to the matched or first face.
-unsafe fn pick_default_font(family: &IDWriteFontFamily1) -> Option<IDWriteFont3> {
+unsafe fn pick_default_font(family: &ComPtr<IDWriteFontFamily1>) -> Option<ComPtr<IDWriteFont3>> {
     // SAFETY: `family` is a live `IDWriteFontFamily1`; queried strictly within `GetFontCount()`.
     unsafe {
-        let matched = family
-            .GetFirstMatchingFont(
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-            )
-            .ok()
-            .and_then(|f| f.cast::<IDWriteFont3>().ok());
+        let mut raw_matched = ptr::null_mut();
+        let hr = (family.vtbl().base.GetFirstMatchingFont)(
+            family.as_raw(),
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            &mut raw_matched,
+        );
+        let matched = hr
+            .is_ok()
+            .then(|| ComPtr::<IDWriteFont>::from_raw(raw_matched))
+            .flatten()
+            .and_then(|f| f.query_interface::<IDWriteFont3>().ok());
         if let Some(ref font) = matched
-            && font.GetSimulations() == DWRITE_FONT_SIMULATIONS_NONE
+            && (font.vtbl().base.base.base.GetSimulations)(font.as_raw()) == DWRITE_FONT_SIMULATIONS_NONE
         {
             return matched;
         }
-        let count = family.GetFontCount();
-        let mut best: Option<((u8, u32, u32), IDWriteFont3)> = None;
+        let count = (family.vtbl().base.base.GetFontCount)(family.as_raw());
+        let mut best: Option<((u8, u32, u32), ComPtr<IDWriteFont3>)> = None;
         for i in 0..count {
-            let Ok(font) = family.GetFont(i) else { continue };
-            if font.GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE {
+            let Some(font) = get_family_font(family, i) else { continue };
+            let f_vtbl = &font.vtbl().base.base.base;
+            if (f_vtbl.GetSimulations)(font.as_raw()) != DWRITE_FONT_SIMULATIONS_NONE {
                 continue;
             }
-            let style_rank = match font.GetStyle() {
+            let style_rank = match (f_vtbl.GetStyle)(font.as_raw()) {
                 DWRITE_FONT_STYLE_NORMAL => 0u8,
                 DWRITE_FONT_STYLE_OBLIQUE => 1,
                 _ => 2,
             };
-            let stretch_dist = font.GetStretch().0.abs_diff(DWRITE_FONT_STRETCH_NORMAL.0);
-            let weight_dist = font.GetWeight().0.abs_diff(DWRITE_FONT_WEIGHT_NORMAL.0);
+            let stretch_dist = (f_vtbl.GetStretch)(font.as_raw()).abs_diff(DWRITE_FONT_STRETCH_NORMAL);
+            let weight_dist = (f_vtbl.GetWeight)(font.as_raw()).abs_diff(DWRITE_FONT_WEIGHT_NORMAL);
             let rank = (style_rank, stretch_dist, weight_dist);
             if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
                 best = Some((rank, font));
@@ -182,7 +257,7 @@ unsafe fn pick_default_font(family: &IDWriteFontFamily1) -> Option<IDWriteFont3>
         }
         best.map(|(_, font)| font)
             .or(matched)
-            .or_else(|| (count > 0).then(|| family.GetFont(0).ok()).flatten())
+            .or_else(|| (count > 0).then(|| get_family_font(family, 0)).flatten())
     }
 }
 
@@ -195,29 +270,36 @@ pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
         let mut out = Vec::new();
         // SAFETY: `collection` is a live `IDWriteFontCollection1` queried for read-only metadata.
         unsafe {
-            let count = collection.GetFontFamilyCount();
+            let count = (collection.vtbl().base.GetFontFamilyCount)(collection.as_raw());
             for i in 0..count {
-                let Ok(family) = collection.GetFontFamily(i) else { continue };
+                let Some(family) = get_font_family(collection, i) else { continue };
                 let Some(name) = localized_family_name(&family) else { continue };
                 if name.is_empty() || name.starts_with('.') {
                     continue;
                 }
                 let mut monospace = false;
                 let mut weights = Vec::new();
-                for j in 0..family.GetFontCount() {
-                    let Ok(font) = family.GetFont(j) else { continue };
-                    if font.GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE {
+                let font_count = (family.vtbl().base.base.GetFontCount)(family.as_raw());
+                for j in 0..font_count {
+                    let Some(font) = get_family_font(&family, j) else { continue };
+                    let f1_vtbl = &font.vtbl().base.base;
+                    if (f1_vtbl.base.GetSimulations)(font.as_raw()) != DWRITE_FONT_SIMULATIONS_NONE {
                         continue;
                     }
-                    monospace |= font.IsMonospacedFont().as_bool();
-                    weights.push(super::installed::clamp_weight(font.GetWeight().0 as f32));
+                    monospace |= (f1_vtbl.IsMonospacedFont)(font.as_raw()) != 0;
+                    weights.push(super::installed::clamp_weight(
+                        (f1_vtbl.base.GetWeight)(font.as_raw()) as f32,
+                    ));
                 }
                 // Variable fonts: collect each face's `wght` axis range from the family's font set
                 // (Windows 10 1703+) without opening font files.
-                if let Ok(family2) = family.cast::<IDWriteFontFamily2>()
-                    && let Ok(set) = family2.GetFontSet()
-                {
-                    collect_weight_axes(&set, &mut weights);
+                if let Ok(family2) = family.query_interface::<IDWriteFontFamily2>() {
+                    let mut raw_set = ptr::null_mut();
+                    if (family2.vtbl().GetFontSet)(family2.as_raw(), &mut raw_set).is_ok()
+                        && let Some(set) = ComPtr::<IDWriteFontSet1>::from_raw(raw_set)
+                    {
+                        collect_weight_axes(&set, &mut weights);
+                    }
                 }
                 if !weights.is_empty() {
                     out.push(super::installed::RawFamily { name, monospace, weights });
@@ -229,40 +311,68 @@ pub(super) fn installed_families() -> Vec<super::installed::RawFamily> {
 }
 
 /// Reads the preferred family name (`en-US` when present, else index 0) from `family`.
-unsafe fn localized_family_name(family: &IDWriteFontFamily1) -> Option<String> {
+unsafe fn localized_family_name(family: &ComPtr<IDWriteFontFamily1>) -> Option<String> {
     // SAFETY: `family` is a live `IDWriteFontFamily1`; the returned strings are read only.
     unsafe {
-        let names = family.GetFamilyNames().ok()?;
-        if names.GetCount() == 0 {
+        let mut raw_names = ptr::null_mut();
+        if (family.vtbl().base.GetFamilyNames)(family.as_raw(), &mut raw_names).is_err() {
             return None;
         }
-        let (mut index, mut exists) = (0u32, BOOL(0));
-        let index = if names.FindLocaleName(&HSTRING::from("en-US"), &mut index, &mut exists).is_ok() && exists.as_bool() {
+        let names = ComPtr::<IDWriteLocalizedStrings>::from_raw(raw_names)?;
+        if (names.vtbl().GetCount)(names.as_raw()) == 0 {
+            return None;
+        }
+        const EN_US: [u16; 6] = [b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16, 0];
+        let (mut index, mut exists) = (0u32, 0 as BOOL);
+        let index = if (names.vtbl().FindLocaleName)(
+            names.as_raw(),
+            EN_US.as_ptr(),
+            &mut index,
+            &mut exists,
+        )
+        .is_ok()
+            && exists != 0
+        {
             index
         } else {
             0
         };
-        let len = names.GetStringLength(index).ok()? as usize;
+        let mut len = 0u32;
+        if (names.vtbl().GetStringLength)(names.as_raw(), index, &mut len).is_err() {
+            return None;
+        }
+        let len = len as usize;
         let mut buf = vec![0u16; len + 1];
-        names.GetString(index, &mut buf).ok()?;
+        if (names.vtbl().GetString)(names.as_raw(), index, buf.as_mut_ptr(), buf.len() as u32).is_err() {
+            return None;
+        }
         Some(String::from_utf16_lossy(&buf[..len]))
     }
 }
 
 /// Appends hundred-step weights for any variable `wght` axis in `set`, querying each face
 /// individually so static weights in the same family are never merged into a fake range.
-unsafe fn collect_weight_axes(set: &IDWriteFontSet1, weights: &mut Vec<u16>) {
+unsafe fn collect_weight_axes(set: &ComPtr<IDWriteFontSet1>, weights: &mut Vec<u16>) {
     // SAFETY: `set` is a live `IDWriteFontSet1`; axis buffers are sized from DirectWrite's count.
     unsafe {
         let mut ranges = Vec::new();
-        for index in 0..set.GetFontCount() {
+        let count = (set.vtbl().base.GetFontCount)(set.as_raw());
+        for index in 0..count {
             let mut actual = 0u32;
-            set.GetFontAxisRanges(index, &mut [], &mut actual).ok();
+            let _hr = (set.vtbl().GetFontAxisRanges)(set.as_raw(), index, ranges.as_mut_ptr(), 0, &mut actual);
             if actual == 0 || actual > 64 {
                 continue;
             }
             ranges.resize(actual as usize, DWRITE_FONT_AXIS_RANGE::default());
-            if set.GetFontAxisRanges(index, &mut ranges, &mut actual).is_err() {
+            if (set.vtbl().GetFontAxisRanges)(
+                set.as_raw(),
+                index,
+                ranges.as_mut_ptr(),
+                ranges.len() as u32,
+                &mut actual,
+            )
+            .is_err()
+            {
                 continue;
             }
             for range in &ranges[..actual.min(ranges.len() as u32) as usize] {
@@ -324,26 +434,27 @@ fn mapped_files_for_locale(
     whole_family: bool,
 ) -> (Vec<PathBuf>, bool) {
     let len = text.len() as u32;
-    let source: IDWriteTextAnalysisSource = Source { text: text.to_vec(), len, locale }.into();
+    let source = SourceCom::create(text.to_vec(), len, locale);
     let mut out: Vec<PathBuf> = Vec::new();
     let mut had_unmapped = false;
     let mut at = 0;
     while at < len {
-        let (mut mapped, mut font, mut scale) = (0u32, None, 0f32);
+        let (mut mapped, mut raw_font, mut scale) = (0u32, ptr::null_mut(), 0f32);
         // SAFETY: `source` lives across the call; the mapped font is read for its file only.
         // A regular face: the file is what's loaded, and its family brings its own weights.
         let ok = unsafe {
-            dw.fallback.MapCharacters(
-                &source,
+            (dw.fallback.vtbl().MapCharacters)(
+                dw.fallback.as_raw(),
+                source.as_raw(),
                 at,
                 len - at,
-                None::<&IDWriteFontCollection>,
-                PCWSTR::null(),
+                ptr::null_mut(),
+                ptr::null(),
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 &mut mapped,
-                &mut font,
+                &mut raw_font,
                 &mut scale,
             )
         };
@@ -351,11 +462,13 @@ fn mapped_files_for_locale(
             had_unmapped = true;
             break;
         }
+        // SAFETY: `MapCharacters` succeeded and transferred an optional owned `IDWriteFont`.
+        let font = unsafe { ComPtr::<IDWriteFont>::from_raw(raw_font) };
         // SAFETY: as above.
         let path = font
             .as_ref()
-            .and_then(|f| f.cast::<IDWriteFont3>().ok())
-            .and_then(|f| unsafe { f.GetFontFaceReference() }.ok())
+            .and_then(|f| f.query_interface::<IDWriteFont3>().ok())
+            .and_then(|f| unsafe { get_font_face_ref(&f) })
             .and_then(|r| unsafe { path_of(&r) });
         if let Some(path) = path {
             if !out.contains(&path) {
@@ -366,8 +479,14 @@ fn mapped_files_for_locale(
         }
         // SAFETY: the mapped font's family and its localized name / face references, read only.
         let family = font
-            .and_then(|f| unsafe { f.GetFontFamily() }.ok())
-            .and_then(|f| f.cast::<IDWriteFontFamily1>().ok());
+            .and_then(|f| {
+                let mut raw_fam = ptr::null_mut();
+                // SAFETY: `f` is a live `IDWriteFont` returned by `MapCharacters`.
+                let hr = unsafe { (f.vtbl().GetFontFamily)(f.as_raw(), &mut raw_fam) };
+                // SAFETY: `GetFontFamily` succeeded and transferred one owned reference.
+                hr.is_ok().then(|| unsafe { ComPtr::<IDWriteFontFamily>::from_raw(raw_fam) }).flatten()
+            })
+            .and_then(|f| f.query_interface::<IDWriteFontFamily1>().ok());
         // Preserve DirectWrite's `scale` out-parameter for undersized system fallback fonts
         // (e.g. `Microsoft Himalaya` for Tibetan) so shaping renders them at full optical size.
         if let Some(effective_scale) = crate::fonts::optical_scale::sanitize_scale(scale)
@@ -379,10 +498,11 @@ fn mapped_files_for_locale(
         }
         if whole_family && let Some(family) = family {
             // SAFETY: `family` is a valid `IDWriteFontFamily1` returned by DirectWrite.
-            for i in 0..unsafe { family.GetFontCount() } {
-                // SAFETY: `i` is below `family.GetFontCount()`, and `path_of` reads only the
-                // reference key owned by `r`'s font file.
-                if let Some(path) = unsafe { family.GetFontFaceReference(i) }.ok().and_then(|r| unsafe { path_of(&r) })
+            let count = unsafe { (family.vtbl().base.base.GetFontCount)(family.as_raw()) };
+            for i in 0..count {
+                // SAFETY: `i` is below `GetFontCount()`, and `path_of` reads only the reference
+                // key owned by `r`'s font file.
+                if let Some(path) = unsafe { get_family_face_ref(&family, i) }.and_then(|r| unsafe { path_of(&r) })
                     && !out.contains(&path)
                 {
                     out.push(path);
@@ -395,16 +515,42 @@ fn mapped_files_for_locale(
 }
 
 /// The local file behind a face; None for a font that isn't a file on this machine.
-unsafe fn path_of(face: &IDWriteFontFaceReference) -> Option<PathBuf> {
+unsafe fn path_of(face: &ComPtr<IDWriteFontFaceReference>) -> Option<PathBuf> {
     // SAFETY: the reference key belongs to `file` and is read while it lives.
     unsafe {
-        let file = face.GetFontFile().ok()?;
-        let (mut key, mut size) = (std::ptr::null_mut(), 0u32);
-        file.GetReferenceKey(&mut key, &mut size).ok()?;
-        let loader: IDWriteLocalFontFileLoader = file.GetLoader().ok()?.cast().ok()?;
-        let len = loader.GetFilePathLengthFromKey(key, size).ok()? as usize;
+        let mut raw_file = ptr::null_mut();
+        if (face.vtbl().GetFontFile)(face.as_raw(), &mut raw_file).is_err() {
+            return None;
+        }
+        let file = ComPtr::<IDWriteFontFile>::from_raw(raw_file)?;
+        let (mut key, mut size) = (ptr::null_mut(), 0u32);
+        if (file.vtbl().GetReferenceKey)(file.as_raw(), &mut key, &mut size).is_err() {
+            return None;
+        }
+        let mut raw_loader = ptr::null_mut();
+        if (file.vtbl().GetLoader)(file.as_raw(), &mut raw_loader).is_err() {
+            return None;
+        }
+        let loader = ComPtr::<IDWriteFontFileLoader>::from_raw(raw_loader)?
+            .query_interface::<IDWriteLocalFontFileLoader>()
+            .ok()?;
+        let mut len = 0u32;
+        if (loader.vtbl().GetFilePathLengthFromKey)(loader.as_raw(), key, size, &mut len).is_err() {
+            return None;
+        }
+        let len = len as usize;
         let mut path = vec![0u16; len + 1];
-        loader.GetFilePathFromKey(key, size, &mut path).ok()?;
+        if (loader.vtbl().GetFilePathFromKey)(
+            loader.as_raw(),
+            key,
+            size,
+            path.as_mut_ptr(),
+            path.len() as u32,
+        )
+        .is_err()
+        {
+            return None;
+        }
         Some(std::ffi::OsString::from_wide(&path[..len]).into())
     }
 }
@@ -418,79 +564,177 @@ fn locale_name(locale: Option<&str>) -> Vec<u16> {
             return vec![0];
         }
         let tag = if tag.eq_ignore_ascii_case("zh") { "zh-CN" } else { tag };
-        return tag.encode_utf16().chain([0]).collect();
+        return to_wide(tag);
     }
     let mut buf = [0u16; 85];
     // SAFETY: a buffer of LOCALE_NAME_MAX_LENGTH characters.
-    let n = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut buf) };
+    let n = unsafe {
+        windows_sys::Win32::Globalization::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32)
+    };
     if n <= 0 {
-        return "en-US".encode_utf16().chain([0]).collect();
+        return to_wide("en-US");
     }
     buf[..n as usize].to_vec()
 }
 
 /// The text `MapCharacters` reads: one left-to-right run in one locale.
-#[implement(IDWriteTextAnalysisSource)]
-struct Source {
+#[repr(C)]
+struct SourceCom {
+    vtbl: *const IDWriteTextAnalysisSourceVtbl,
+    refs: AtomicU32,
     text: Vec<u16>,
     len: u32,
     locale: Vec<u16>,
 }
 
-impl IDWriteTextAnalysisSource_Impl for Source_Impl {
-    fn GetTextAtPosition(&self, at: u32, text: *mut *mut u16, len: *mut u32) -> windows::core::Result<()> {
-        // SAFETY: DirectWrite's out parameters; the text lives as long as the source.
-        unsafe {
-            if at >= self.len {
-                *text = std::ptr::null_mut();
-                *len = 0;
-            } else {
-                *text = self.text.as_ptr().add(at as usize).cast_mut();
-                *len = self.len - at;
-            }
-        }
-        Ok(())
+// SAFETY: `SourceCom` is `#[repr(C)]` with its single vtable pointer at slot 0, heap-allocated via
+// `Box::into_raw` with initial refcount 1, and holds only immutable `Send + Sync` UTF-16 buffers.
+unsafe impl ComServer for SourceCom {
+    fn ref_count(&self) -> &AtomicU32 {
+        &self.refs
     }
 
-    fn GetTextBeforePosition(&self, at: u32, text: *mut *mut u16, len: *mut u32) -> windows::core::Result<()> {
-        // SAFETY: as above.
-        unsafe {
-            if at == 0 || at > self.len {
-                *text = std::ptr::null_mut();
-                *len = 0;
-            } else {
-                *text = self.text.as_ptr().cast_mut();
-                *len = at;
-            }
+    unsafe fn query_interface(this: *mut Self, iid: &Guid) -> Option<*mut c_void> {
+        if *iid == IDWriteTextAnalysisSource::IID || *iid == IID_IAGILE_OBJECT {
+            Some(this.cast::<c_void>())
+        } else {
+            None
         }
-        Ok(())
+    }
+}
+
+impl SourceCom {
+    const VTBL: IDWriteTextAnalysisSourceVtbl = IDWriteTextAnalysisSourceVtbl {
+        base: iunknown_vtbl_for_slot::<Self, 0>(),
+        GetTextAtPosition: Self::get_text_at_position,
+        GetTextBeforePosition: Self::get_text_before_position,
+        GetParagraphReadingDirection: Self::get_paragraph_reading_direction,
+        GetLocaleName: Self::get_locale_name,
+        GetNumberSubstitution: Self::get_number_substitution,
+    };
+
+    fn create(text: Vec<u16>, len: u32, locale: Vec<u16>) -> ComPtr<IDWriteTextAnalysisSource> {
+        let raw = Box::into_raw(Box::new(Self {
+            vtbl: &Self::VTBL,
+            refs: AtomicU32::new(1),
+            text,
+            len,
+            locale,
+        }))
+        .cast::<c_void>();
+        // SAFETY: `raw` is a non-null `SourceCom` starting with `IDWriteTextAnalysisSourceVtbl`.
+        unsafe { ComPtr::from_raw(raw).unwrap_unchecked() }
     }
 
-    fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
+    unsafe extern "system" fn get_text_at_position(
+        this: *mut c_void,
+        at: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> HResult {
+        if this.is_null() || text.is_null() || len.is_null() {
+            return HResult::E_POINTER;
+        }
+        ffi_guard_or(HResult::E_FAIL, || {
+            // SAFETY: `this` is a live `SourceCom` and `text`/`len` are verified non-null out ptrs.
+            let base = unsafe { &*base_from_slot::<Self, 0>(this) };
+            let avail = base.len.min(base.text.len() as u32);
+            // SAFETY: out pointers are non-null; `base.text` lives as long as `SourceCom`.
+            unsafe {
+                if at >= avail {
+                    *text = ptr::null_mut();
+                    *len = 0;
+                } else {
+                    *text = base.text.as_ptr().add(at as usize).cast_mut();
+                    *len = avail - at;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    unsafe extern "system" fn get_text_before_position(
+        this: *mut c_void,
+        at: u32,
+        text: *mut *mut u16,
+        len: *mut u32,
+    ) -> HResult {
+        if this.is_null() || text.is_null() || len.is_null() {
+            return HResult::E_POINTER;
+        }
+        ffi_guard_or(HResult::E_FAIL, || {
+            // SAFETY: `this` is a live `SourceCom` and `text`/`len` are verified non-null out ptrs.
+            let base = unsafe { &*base_from_slot::<Self, 0>(this) };
+            let avail = base.len.min(base.text.len() as u32);
+            // SAFETY: out pointers are non-null; `base.text` lives as long as `SourceCom`.
+            unsafe {
+                if at == 0 || at > avail {
+                    *text = ptr::null_mut();
+                    *len = 0;
+                } else {
+                    *text = base.text.as_ptr().cast_mut();
+                    *len = at;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    unsafe extern "system" fn get_paragraph_reading_direction(
+        _this: *mut c_void,
+    ) -> DWRITE_READING_DIRECTION {
         DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
     }
 
-    fn GetLocaleName(&self, at: u32, len: *mut u32, locale: *mut *mut u16) -> windows::core::Result<()> {
-        // SAFETY: as above; the locale lives as long as the source.
-        unsafe {
-            *len = self.len.saturating_sub(at);
-            *locale = self.locale.as_ptr().cast_mut();
+    unsafe extern "system" fn get_locale_name(
+        this: *mut c_void,
+        at: u32,
+        len: *mut u32,
+        locale: *mut *mut u16,
+    ) -> HResult {
+        if this.is_null() || len.is_null() || locale.is_null() {
+            return HResult::E_POINTER;
         }
-        Ok(())
+        ffi_guard_or(HResult::E_FAIL, || {
+            // SAFETY: `this` is a live `SourceCom` and `len`/`locale` are verified non-null.
+            let base = unsafe { &*base_from_slot::<Self, 0>(this) };
+            // SAFETY: out pointers are non-null; `base.locale` is NUL-terminated and owned by `base`.
+            unsafe {
+                *len = base.len.saturating_sub(at);
+                *locale = base.locale.as_ptr().cast_mut();
+            }
+            Ok(())
+        })
     }
 
-    fn GetNumberSubstitution(&self, at: u32, len: *mut u32, substitution: windows::core::OutRef<IDWriteNumberSubstitution>) -> windows::core::Result<()> {
-        // SAFETY: as above.
-        unsafe { *len = self.len.saturating_sub(at) };
-        substitution.write(None)
+    unsafe extern "system" fn get_number_substitution(
+        this: *mut c_void,
+        at: u32,
+        len: *mut u32,
+        substitution: *mut *mut c_void,
+    ) -> HResult {
+        if this.is_null() || len.is_null() || substitution.is_null() {
+            return HResult::E_POINTER;
+        }
+        ffi_guard_or(HResult::E_FAIL, || {
+            // SAFETY: `this` is a live `SourceCom` and `len`/`substitution` are verified non-null.
+            let base = unsafe { &*base_from_slot::<Self, 0>(this) };
+            // SAFETY: out pointers are non-null; no number substitution is provided.
+            unsafe {
+                *len = base.len.saturating_sub(at);
+                *substitution = ptr::null_mut();
+            }
+            Ok(())
+        })
     }
 }
 #[cfg(test)]
 mod tests {
-    use parley::PositionedLayoutItem;
-    use parley::fontique::Language;
+    use crate::PositionedItem;
+    use crate::fonts::locale::Language;
     use rune_core::tok::{Family, TextStyle};
-    use windows::core::{BOOL, HSTRING};
+    use crate::dwrite_com::to_wide;
+    use windows_sys::core::BOOL;
 
     use super::{
         DW, default_face, default_face_path_and_index, fallback_family_files, family_files,
@@ -515,7 +759,7 @@ mod tests {
         let mut count = 0usize;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 for g in gr.glyphs() {
                     assert_ne!(g.id, 0, "unexpected .notdef (tofu) in Shahmukhi Punjabi {sample:?}");
                     count += 1;
@@ -549,7 +793,7 @@ mod tests {
         let mut saw_tibetan = false;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run();
                 if sample[run.text_range()].contains('\u{0F40}') {
                     saw_tibetan = true;
@@ -571,7 +815,7 @@ mod tests {
         let mut saw_explicit = false;
         for line in explicit_layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let run = gr.run();
                 if tibetan[run.text_range()].contains('\u{0F40}') {
                     saw_explicit = true;
@@ -634,9 +878,9 @@ mod tests {
         let mut shaped_glyphs = 0usize;
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+                let PositionedItem::GlyphRun(gr) = item else { continue };
                 let font = gr.run().font();
-                let resolved_family = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+                let resolved_family = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
                     .ok()
                     .and_then(|f| {
                         use skrifa::MetadataProvider;
@@ -684,14 +928,20 @@ mod tests {
         DW.with(|dw| {
             let dw = dw.as_ref().expect("DirectWrite must initialize on Windows");
             if let Some(ref typographic) = dw.typographic {
-                let (mut index, mut exists) = (0u32, BOOL(0));
+                let wide = to_wide(wss_name);
+                let (mut index, mut exists) = (0u32, 0 as BOOL);
                 // SAFETY: `typographic` is a live thread-local `IDWriteFontCollection1`;
                 // `FindFamilyName` reads immutable system font metadata only.
                 let ok = unsafe {
-                    typographic.FindFamilyName(&HSTRING::from(wss_name), &mut index, &mut exists)
+                    (typographic.vtbl().base.FindFamilyName)(
+                        typographic.as_raw(),
+                        wide.as_ptr(),
+                        &mut index,
+                        &mut exists,
+                    )
                 };
                 assert!(
-                    ok.is_err() || !exists.as_bool(),
+                    ok.is_err() || exists == 0,
                     "expected {wss_name:?} to be absent from the typographic collection"
                 );
             }

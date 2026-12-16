@@ -7,8 +7,13 @@ use super::{
     AudioBackend, AudioOutputError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE,
     SampleFormat,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use super::worker::Inner;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, Mutex, Weak};
 use std::time::Duration;
 
 /// Configuration builder for opening an [`AudioOutput`](super::AudioOutput).
@@ -314,11 +319,80 @@ pub(crate) enum SinkError {
     Lost(String),
 }
 
+/// Lock-free / condvar wake handle installed on a [`SinkDevice`] via [`SinkDevice::set_waker`]
+/// so asynchronous OS callbacks (such as iOS `AVAudioSession` interruption notifications or macOS
+/// CoreAudio HAL route listeners) can wake a parked audio worker with zero idle polling.
+#[derive(Clone)]
+pub(crate) struct SinkWaker {
+    pending: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    inner: Weak<Mutex<Inner>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    condvar: Weak<Condvar>,
+}
+
+impl SinkWaker {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn new(
+        pending: Arc<AtomicBool>,
+        inner: Weak<Mutex<Inner>>,
+        condvar: Weak<Condvar>,
+    ) -> Self {
+        Self {
+            pending,
+            inner,
+            condvar,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn new(pending: Arc<AtomicBool>) -> Self {
+        Self { pending }
+    }
+
+    /// Marks an asynchronous backend wake pending and notifies the parked worker condvar,
+    /// fencing on the worker mutex so a wake raised concurrently with parking is never lost.
+    #[allow(dead_code)] // Invoked by Apple/iOS observers and deterministic unit tests.
+    pub(crate) fn wake(&self) {
+        self.pending.store(true, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(condvar) = self.condvar.upgrade() {
+            if let Some(inner) = self.inner.upgrade() {
+                drop(crate::lock::lock(&inner));
+            }
+            condvar.notify_all();
+        }
+    }
+
+    /// Clears and returns whether an asynchronous backend wake was pending.
+    pub(crate) fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+}
+
 /// Internal platform audio sink seam implemented by `silent`, OS backends (Linux PulseAudio/ALSA,
-/// Windows WASAPI, macOS Core Audio), and deterministic test fakes.
+/// Windows WASAPI, macOS/iOS Core Audio), and deterministic test fakes.
 pub(crate) trait SinkDevice: Send {
     /// Which backend drives this sink.
     fn backend(&self) -> AudioBackend;
+
+    /// Installs a [`SinkWaker`] so asynchronous OS callbacks (such as iOS `AVAudioSession`
+    /// interruptions or route changes) wake a parked worker with zero idle polling.
+    fn set_waker(&mut self, _waker: SinkWaker) {}
+
+    /// Returns `true` while the sink is suspended by an OS audio-session interruption (for
+    /// example an incoming iOS call or another app reclaiming `AVAudioSession`).
+    fn is_interrupted(&self) -> bool {
+        false
+    }
+
+    /// Polls an interrupted sink once after waking. Returns `Ok(true)` while the interruption or
+    /// post-interruption hold remains active (worker parks with zero idle wakeups), `Ok(false)`
+    /// when the sink resumed in place, `Err(SinkError::Rebind(..))` when the sink must be
+    /// reopened, or `Err(SinkError::Lost(..))` on terminal failure.
+    fn poll_interrupted(&mut self) -> Result<bool, SinkError> {
+        Ok(self.is_interrupted())
+    }
 
     /// Optional pre-query of free device frames for pull mode so callbacks only run when the OS
     /// ring can accept frames. Returns `Ok(None)` when the backend paces inside
@@ -342,6 +416,14 @@ pub(crate) trait SinkDevice: Send {
 
     /// Discards all buffered unheard audio inside the device immediately.
     fn flush(&mut self) -> Result<(), SinkError>;
+
+    /// Notifies the sink that the caller explicitly called
+    /// [`AudioOutput::play`](super::AudioOutput::play), allowing backends held after an OS audio
+    /// interruption (such as iOS `AVAudioSession` ending without `ShouldResume`) to clear their
+    /// hold and rebind cleanly.
+    fn resume(&mut self) -> Result<(), SinkError> {
+        Ok(())
+    }
 
     /// Optional sleep duration when the sink does not pace writes by blocking on its own.
     fn pace(&self) -> Duration {

@@ -10,7 +10,7 @@
 
 use std::sync::{Arc, Mutex};
 use rune_core::machine::{Attempt, Effects, Seq};
-use super::{Blend, Renderer, layer_blur};
+use super::{Blend, Renderer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
@@ -183,7 +183,7 @@ impl Renderer {
     /// Advances any lazy feature breakers whose async browser error-scope check has answered,
     /// without encoding a GPU frame. Returns `true` when at least one breaker settled.
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-hooks"))), allow(dead_code))]
-    pub fn poll_breaker_checks(&mut self, device: &wgpu::Device) -> bool {
+    pub fn poll_breaker_checks(&mut self, device: &rune_gpu::Device) -> bool {
         let mut settled = false;
         for feature in FEATURES {
             if let Some(answer) = self.breakers.health(feature).answered() {
@@ -205,10 +205,13 @@ impl Renderer {
     }
 
     /// Takes the answers that came since the last frame, then builds what `wanted` needs.
-    pub fn check_features(&mut self, device: &wgpu::Device, wanted: impl Fn(Feature) -> bool) {
+    pub fn check_features(&mut self, device: &rune_gpu::Device, wanted: impl Fn(Feature) -> bool) {
         for feature in FEATURES {
             if let Some(answer) = self.breakers.health(feature).answered() { self.run_breaker(device, feature, answer); }
-            if wanted(feature) { self.run_breaker(device, feature, Event::Wanted); }
+            if wanted(feature) {
+                super::layers::register_layer_effects();
+                self.run_breaker(device, feature, Event::Wanted);
+            }
         }
         if let Some(answer) = self.breakers.blur_atlas.answered() {
             self.run_blur_atlas_breaker(device, answer);
@@ -220,7 +223,8 @@ impl Renderer {
 
     /// Validates `BlurAtlasPipelines` in its own error scope so refusal falls back to own-target
     /// `layer_blur::Pipeline` without poisoning `Feature::LayerBlur`.
-    pub(crate) fn run_blur_atlas_breaker(&mut self, device: &wgpu::Device, event: Event) {
+    pub(crate) fn run_blur_atlas_breaker(&mut self, device: &rune_gpu::Device, event: Event) {
+        let was_working = self.breakers.blur_atlas.working();
         let mut queue: std::collections::VecDeque<Effect> = self.breakers.step_blur_atlas(event).into_iter().collect();
         while let Some(effect) = queue.pop_front() {
             match effect {
@@ -238,21 +242,61 @@ impl Renderer {
                     let v = checked(device, || self.build_blur_atlas_pipelines(device));
                     queue.extend(self.breakers.step_blur_atlas(Event::Built(v)));
                 }
-                Effect::Drop => self.layers.blur_atlas.clear_all(),
+                Effect::Drop => {
+                    if let Some(h) = super::layers::hooks::get() {
+                        (h.clear_blur_atlas_all)(&mut self.layers);
+                    }
+                }
                 Effect::Report(why) => report_blur_atlas(device, &why),
             }
         }
+        if !was_working && self.breakers.blur_atlas.working() {
+            self.cache_validated_blur_atlas_pipelines(device);
+        }
     }
 
-    fn build_blur_atlas_pipelines(&mut self, device: &wgpu::Device) {
+    /// Publishes validated `BlurAtlasPipelines` into `DevicePipelineCache` only after the GPU
+    /// error scope confirms zero errors (`Verdict::Now(None)` / `Event::Answered { error: None }`).
+    fn cache_validated_blur_atlas_pipelines(&self, device: &rune_gpu::Device) {
+        let Some(ba) = self.layers.blur_atlas.pipelines.as_ref() else { return };
+        let layer_fmt = self.layer_format();
+        let main_fmt = self.format;
+        if let Some(c) = super::pipelines::cache::for_device(device)
+            && c.get_blur_atlas(self.uber_key, layer_fmt, main_fmt).is_none()
+        {
+            let mut to_cache = ba.clone();
+            to_cache.drop_shader_modules();
+            c.put_blur_atlas(self.uber_key, layer_fmt, main_fmt, to_cache);
+        }
+    }
+
+    fn build_blur_atlas_pipelines(&mut self, device: &rune_gpu::Device) {
+        if let Some(h) = super::layers::hooks::get() {
+            (h.build_blur_atlas_pipelines)(self, device);
+        } else {
+            debug_assert!(
+                false,
+                "BlurAtlasPipelines built without LAYER_EFFECTS_HOOK registered"
+            );
+        }
+    }
+
+    pub(crate) fn build_blur_atlas_pipelines_impl(&mut self, device: &rune_gpu::Device) {
         #[cfg(any(test, feature = "test-hooks"))]
         let refused = self.breakers.refuse_blur_atlas;
         #[cfg(not(any(test, feature = "test-hooks")))]
         let refused = false;
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
-        let blur_fmt = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
-        let comp_main = if refused { wgpu::TextureFormat::Rgba8Snorm } else { main_fmt };
+        let blur_fmt = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
+        let comp_main = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { main_fmt };
+        if !refused
+            && self.layers.blur_atlas.pipelines.is_none()
+            && let Some(cached) = super::pipelines::cache::for_device(device)
+                .and_then(|c| c.get_blur_atlas(self.uber_key, layer_fmt, main_fmt))
+        {
+            self.layers.blur_atlas.pipelines = Some(cached);
+        }
         let cache = self
             .layers
             .blur_atlas
@@ -278,8 +322,8 @@ impl Renderer {
     /// error scopes; on refusal, drops `BlurAtlasPipelines` and falls back to own-target blur.
     pub(crate) fn ensure_blur_atlas_format_checked(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) {
         if !self.breakers.blur_atlas.working() || self.layers.blur_atlas.pipelines.is_none() {
             return;
@@ -301,14 +345,20 @@ impl Renderer {
 
     /// The uber shader changed: the features built from it are built again, and checked again,
     /// when a frame next needs them.
-    pub fn shader_changed(&mut self, device: &wgpu::Device) {
+    pub fn shader_changed(&mut self, device: &rune_gpu::Device) {
         self.effect_warm.shader_changed();
-        for feature in [Feature::Isolation, Feature::PlusLighter] { self.run_breaker(device, feature, Event::ShaderChanged); }
+        // When `LAYER_EFFECTS_HOOK` is unset, no layer breaker can have left `Health::Untried`,
+        // so `Event::ShaderChanged` emits zero effects. Gating here lets Thin LTO dead-strip
+        // `run_breaker` and `run_blur_atlas_breaker` from flat apps that never build layers.
+        if super::layers::hooks::get().is_none() {
+            return;
+        }
+        for feature in FEATURES { self.run_breaker(device, feature, Event::ShaderChanged); }
         self.run_blur_atlas_breaker(device, Event::ShaderChanged);
     }
 
     /// Steps `feature`'s breaker on `event` and carries out what it asks, until nothing is left.
-    fn run_breaker(&mut self, device: &wgpu::Device, feature: Feature, event: Event) {
+    fn run_breaker(&mut self, device: &rune_gpu::Device, feature: Feature, event: Event) {
         let mut queue: std::collections::VecDeque<Effect> = self.breakers.step(feature, event).into_iter().collect();
         while let Some(effect) = queue.pop_front() {
             match effect {
@@ -334,7 +384,7 @@ impl Renderer {
         }
     }
 
-    fn build_feature(&mut self, device: &wgpu::Device, feature: Feature) {
+    fn build_feature(&mut self, device: &rune_gpu::Device, feature: Feature) {
         use super::pipelines::cache;
         // `Rgba8Snorm` never allows `RENDER_ATTACHMENT`, so every pipeline fails validation
         // regardless of blend state or passthrough bytecode.
@@ -343,7 +393,7 @@ impl Renderer {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let refused = false;
         let layer_fmt = self.layer_format();
-        let format = if refused { wgpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
+        let format = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
         let device_cache = (!refused).then(|| cache::for_device(device)).flatten();
         match feature {
             Feature::Isolation => {
@@ -405,8 +455,17 @@ impl Renderer {
                 let blur = device_cache
                     .as_ref()
                     .and_then(|c| c.get_layer_blur(format, precompiled))
-                    .unwrap_or_else(|| layer_blur::Pipeline::new_uncached(device, format));
-                self.layers.blur = Some(blur);
+                    .or_else(|| {
+                        let h = super::layers::hooks::get()?;
+                        Some((h.new_layer_blur_uncached)(device, format))
+                    });
+                debug_assert!(
+                    blur.is_some(),
+                    "Feature::LayerBlur built without LAYER_EFFECTS_HOOK registered"
+                );
+                if let Some(blur) = blur {
+                    self.layers.blur = Some(blur);
+                }
                 if !refused {
                     self.run_blur_atlas_breaker(device, Event::Wanted);
                 }
@@ -416,7 +475,7 @@ impl Renderer {
 
     /// Commits validated pipelines built by `build_feature` into the per-device cache once error
     /// scopes confirm zero GPU errors. Refused builds never reach this path.
-    fn cache_feature_pipelines(&self, device: &wgpu::Device, feature: Feature) {
+    fn cache_feature_pipelines(&self, device: &rune_gpu::Device, feature: Feature) {
         use super::pipelines::cache;
         #[cfg(any(test, feature = "test-hooks"))]
         if self.breakers.refuse == Some(feature) {
@@ -493,7 +552,7 @@ impl Renderer {
 
 /// Runs `build` inside synchronous error scopes (`wgpu-core`, shared by native and WebGL2),
 /// unconditionally popping all three scopes in reverse order.
-fn checked_sync_scopes(device: &wgpu::Device, build: impl FnOnce()) -> Verdict {
+fn checked_sync_scopes(device: &rune_gpu::Device, build: impl FnOnce()) -> Verdict {
     let ((), errors) = rune_gpu::health::with_error_scopes(device, build);
     let error = errors.internal.or(errors.memory).or(errors.validation);
     Verdict::Now(error.map(|e| e.to_string()))
@@ -501,7 +560,7 @@ fn checked_sync_scopes(device: &wgpu::Device, build: impl FnOnce()) -> Verdict {
 
 /// Runs `build` inside error scopes for validation, out-of-memory and internal errors.
 #[cfg(not(target_arch = "wasm32"))]
-fn checked(device: &wgpu::Device, build: impl FnOnce()) -> Verdict {
+fn checked(device: &rune_gpu::Device, build: impl FnOnce()) -> Verdict {
     checked_sync_scopes(device, build)
 }
 
@@ -510,7 +569,7 @@ fn checked(device: &wgpu::Device, build: impl FnOnce()) -> Verdict {
 /// `GPUDevice`), wgpu's thread-local scopes resolve synchronously so refused optional pipelines
 /// (such as `Rgba16Float` layers where half-float render targets are absent) still fall back.
 #[cfg(target_arch = "wasm32")]
-fn checked(device: &wgpu::Device, wake: &super::shader_check::WakeSlot, build: impl FnOnce()) -> Verdict {
+fn checked(device: &rune_gpu::Device, wake: &super::shader_check::WakeSlot, build: impl FnOnce()) -> Verdict {
     let Some(scopes) = crate::host::push_web_scopes(device) else {
         return checked_sync_scopes(device, build);
     };
@@ -520,7 +579,7 @@ fn checked(device: &wgpu::Device, wake: &super::shader_check::WakeSlot, build: i
 
 #[cold]
 #[inline(never)]
-fn report(device: &wgpu::Device, feature: Feature, why: &str) {
+fn report(device: &rune_gpu::Device, feature: Feature, why: &str) {
     let fallback = match feature {
         Feature::Isolation => "isolated layers draw straight into their parent, without their opacity, blur, clip or turn",
         Feature::PlusLighter => "plus-lighter layers draw source-over",
@@ -550,7 +609,7 @@ fn report(device: &wgpu::Device, feature: Feature, why: &str) {
 
 #[cold]
 #[inline(never)]
-fn report_blur_atlas(device: &wgpu::Device, why: &str) {
+fn report_blur_atlas(device: &rune_gpu::Device, why: &str) {
     let fallback = "batched blur atlas disabled; falling back to per-layer Gaussian blur";
     #[cfg(target_arch = "wasm32")]
     let msg = {

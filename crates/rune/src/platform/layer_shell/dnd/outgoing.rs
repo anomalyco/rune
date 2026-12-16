@@ -2,10 +2,10 @@
 
 use std::sync::atomic::Ordering;
 
-use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::protocol::wl_data_device_manager::DndAction;
+use rune_core::linux_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::{DndState, Done, DragIconSurfaceTag, LAYER_SEAT_ID, LiveSource};
 use crate::drag_out::{DragImage, DragOutStart, DragOutcome};
@@ -203,9 +203,12 @@ impl LayerSurface {
                         && let Some(prep) = prepared_icon.take()
                         && let Some(shm) = self.globals.shm()
                     {
-                        let vp = prep.viewport_size.and_then(|_| self.globals.viewporter());
+                        let comp = self.globals.compositor();
+                        let vp = prep
+                            .viewport_destination(comp.version())
+                            .and_then(|_| self.globals.viewporter());
                         build_icon_surface_with_viewport(
-                            self.globals.compositor(),
+                            comp,
                             &shm,
                             vp.as_ref(),
                             &qh,

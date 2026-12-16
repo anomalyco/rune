@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{Attempt, LazyError, LazyOptions, LazySlot, LazyState, next_attempt};
+use super::{Attempt, LazyCompleter, LazyError, LazyOptions, LazySlot, LazyState, next_attempt};
 use crate::Waker;
 
 fn counting_waker() -> (Waker, Arc<AtomicUsize>) {
@@ -549,4 +549,176 @@ fn backoff_reaches_max_past_shift_30_without_stalling_or_overflow() {
     let clamped = LazyOptions::default()
         .with_backoff(Duration::from_secs(5), Duration::from_secs(1));
     assert_eq!(clamped.backoff_for(1), Duration::from_secs(1));
+}
+
+#[test]
+fn lazy_slot_with_retry_if_stays_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<LazySlot<String, &'static str>>();
+    assert_send_sync::<LazyCompleter<String, &'static str>>();
+}
+
+#[test]
+fn retry_if_false_skips_backoff_for_sync_fail_and_wakes_once() {
+    fn is_retryable(err: &&'static str) -> bool {
+        *err != "stale"
+    }
+
+    let (waker, wakes) = counting_waker();
+    let opts = LazyOptions::default()
+        .with_deadline(Some(Duration::from_secs(10)))
+        .with_max_retries(3)
+        .with_backoff(Duration::from_millis(250), Duration::from_secs(2));
+    let mut slot: LazySlot<u32, &'static str> =
+        LazySlot::with_waker(opts, waker).with_retry_if(is_retryable);
+
+    let a1 = slot.load(1.0).started_attempt().expect("attempt 1");
+    assert_eq!(slot.next_wake_at(), Some(11.0));
+
+    // Non-retryable error skips backoff, cancels deadline timer, and wakes once.
+    let step = slot.fail(a1, "stale", 1.5);
+    assert!(step.changed);
+    assert!(step.cancels_wake());
+    assert_eq!(step.wake_at(), None);
+    assert_eq!(step.started_attempt(), None);
+    assert!(!slot.is_waiting_retry());
+    assert_eq!(slot.retries_used(), 0);
+    assert_eq!(slot.error(), Some(&LazyError::Load("stale")));
+    assert_eq!(slot.next_wake_at(), None);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Retryable error still enters exponential backoff while retries remain.
+    let a2 = slot.retry(2.0).started_attempt().expect("attempt 2");
+    let step2 = slot.fail(a2, "503", 2.5);
+    assert!(!step2.changed);
+    assert!(slot.is_loading());
+    assert!(slot.is_waiting_retry());
+    assert_eq!(slot.retries_used(), 1);
+    assert_eq!(step2.wake_at(), Some(2.75));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Clearing retry_if restores default retry behavior for previously rejected errors.
+    slot.set_retry_if(None);
+    let a3 = slot.poll(2.75).started_attempt().expect("attempt 3");
+    let step3 = slot.fail(a3, "stale", 3.0);
+    assert!(!step3.changed);
+    assert!(slot.is_waiting_retry());
+    assert_eq!(slot.retries_used(), 2);
+    assert_eq!(step3.wake_at(), Some(3.5));
+}
+
+#[test]
+fn retry_if_false_skips_backoff_for_off_thread_completer_reject_and_keeps_timeout_retryable() {
+    fn is_retryable(err: &&'static str) -> bool {
+        *err != "stale"
+    }
+
+    let (waker, wakes) = counting_waker();
+    let opts = LazyOptions::default()
+        .with_deadline(Some(Duration::from_secs(2)))
+        .with_max_retries(2)
+        .with_backoff(Duration::from_millis(500), Duration::from_secs(2));
+    let mut slot: LazySlot<u32, &'static str> =
+        LazySlot::with_waker(opts, waker).with_retry_if(is_retryable);
+
+    // 1) Off-thread completer reject with predicate == false wakes once on deposit and settles
+    //    immediately on poll without waking a second time or entering backoff.
+    let a1 = slot.load(0.0).started_attempt().expect("attempt 1");
+    let c1 = slot.completer(a1);
+    assert!(c1.reject("stale"));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    let poll1 = slot.poll(0.5);
+    assert!(poll1.changed);
+    assert!(poll1.cancels_wake());
+    assert!(!slot.is_waiting_retry());
+    assert_eq!(slot.error(), Some(&LazyError::Load("stale")));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // 2) Off-thread completer reject with predicate == true enters backoff instead of failing.
+    let a2 = slot.retry(1.0).started_attempt().expect("attempt 2");
+    let c2 = slot.completer(a2);
+    assert!(c2.reject("network"));
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+    let poll2 = slot.poll(1.2);
+    assert!(!poll2.changed);
+    assert!(slot.is_loading());
+    assert!(slot.is_waiting_retry());
+    assert_eq!(slot.retries_used(), 1);
+    assert_eq!(poll2.wake_at(), Some(1.7));
+
+    // 3) Deadline timeout on the retried attempt remains retryable even with retry_if installed.
+    let a3 = slot.poll(1.7).started_attempt().expect("attempt 3");
+    assert_eq!(slot.active_attempt(), Some(a3));
+    assert_eq!(slot.next_wake_at(), Some(3.7));
+    let poll3 = slot.poll(3.7);
+    assert!(!poll3.changed);
+    assert!(slot.is_loading());
+    assert!(slot.is_waiting_retry());
+    assert_eq!(slot.retries_used(), 2);
+    assert_eq!(poll3.wake_at(), Some(4.7));
+}
+
+#[test]
+fn settled_attempt_tracks_terminal_settlement_across_backoff_retry_timeout_and_reset() {
+    let opts = LazyOptions::default()
+        .with_deadline(Some(Duration::from_secs(1)))
+        .with_max_retries(1)
+        .with_backoff(Duration::from_millis(250), Duration::from_secs(1));
+    let mut slot: LazySlot<u32, &'static str> = LazySlot::new(opts);
+
+    // Idle -> None.
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Loading -> None.
+    let a1 = slot.load(0.0).started_attempt().expect("attempt 1");
+    assert_eq!(a1, Attempt(1));
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Non-terminal failure entering backoff -> None.
+    let backoff = slot.fail(a1, "transient", 0.2);
+    assert!(!backoff.changed);
+    assert!(slot.is_waiting_retry());
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Automatic retry launches Attempt(2) -> still None while loading.
+    let a2 = slot.poll(0.45).started_attempt().expect("attempt 2");
+    assert_eq!(a2, Attempt(2));
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Exhausted retries via deadline timeout -> terminal Failed records Some(Attempt(2)).
+    let timed_out = slot.poll(1.45);
+    assert!(timed_out.changed);
+    assert_eq!(slot.error(), Some(&LazyError::TimedOut));
+    assert_eq!(slot.settled_attempt(), Some(a2));
+
+    // Manual retry clears settled_attempt back to None while Attempt(3) is in flight.
+    let a3 = slot.retry(2.0).started_attempt().expect("attempt 3");
+    assert_eq!(a3, Attempt(3));
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Resolving Attempt(3) records Some(Attempt(3)).
+    let resolved = slot.resolve(a3, 42);
+    assert!(resolved.changed);
+    assert_eq!(slot.value(), Some(&42));
+    assert_eq!(slot.settled_attempt(), Some(a3));
+
+    // Resetting clears settled_attempt back to None.
+    let reset = slot.reset();
+    assert!(reset.changed);
+    assert!(slot.is_idle());
+    assert_eq!(slot.settled_attempt(), None);
+
+    // Direct 0-retry lifecycle: None -> Some(Attempt(4)) (Failed) -> None (retry) -> Some(Attempt(5)) (Ready).
+    slot.set_options(LazyOptions::default().with_deadline(None).with_max_retries(0));
+    let a4 = slot.load(3.0).started_attempt().expect("attempt 4");
+    assert_eq!(slot.settled_attempt(), None);
+    assert!(slot.fail(a4, "offline", 3.1).changed);
+    assert_eq!(slot.settled_attempt(), Some(a4));
+
+    let a5 = slot.retry(3.2).started_attempt().expect("attempt 5");
+    assert_eq!(slot.settled_attempt(), None);
+    assert!(slot.resolve(a5, 99).changed);
+    assert_eq!(slot.settled_attempt(), Some(a5));
 }

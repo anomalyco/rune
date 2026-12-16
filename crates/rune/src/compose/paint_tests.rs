@@ -12,14 +12,14 @@ fn draw_default_ui_brackets_prepare_ui_under_upload_stage() {
         return;
     };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("paint-upload-stage-test"),
-        size: wgpu::Extent3d { width: 64, height: 32, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 64, height: 32, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -82,15 +82,15 @@ fn draw_default_ui_brackets_prepare_ui_under_upload_stage() {
     assert_eq!(upload_inside_encode, 1, "draw_default_ui must bracket prepare_ui in Upload: {recorded:?}");
 }
 
-fn test_target(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+fn test_target(device: &rune_gpu::Device, size: (u32, u32)) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("paint-handover-test"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
@@ -202,10 +202,12 @@ fn handover_compositor_draw_ui_retains_cpu_outlines_and_releases_after_commit() 
     renderer.submit(&gpu.queue, encoder);
     assert_eq!(rt.core().text.atlas.outlines.support(), Support::Drawn);
     assert_eq!(rt.core().text.atlas.backing(), AtlasBacking::Gpu);
-    if !cfg!(target_vendor = "apple") && !renderer.core.is_software_adapter() {
+    let retains_cpu_outlines =
+        renderer.core.uses_cpu_atlas_fills() || !renderer.core.allows_atlas_t2t_copy();
+    if !cfg!(target_vendor = "apple") && !retains_cpu_outlines {
         assert_eq!(rt.core().text.atlas.outlines.backing(), OutlineBacking::Gpu);
         assert_eq!(rt.core().text.atlas.outlines.cpu_texel_bytes(), 0);
-    } else if renderer.core.is_software_adapter() {
+    } else if retains_cpu_outlines {
         assert_eq!(rt.core().text.atlas.outlines.backing(), OutlineBacking::Cpu);
     }
 }

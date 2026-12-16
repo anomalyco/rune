@@ -131,9 +131,9 @@ pub(super) struct NestedSnapshot {
     after_f64: f64,
     layout_origin: f64,
     tail_omitted: f64,
-    pinned_header: Option<usize>,
+    pinned_headers: crate::el::virtual_list::PinnedHeaders,
     overscan_fill: crate::el::virtual_list::OverscanFill,
-    anchor: Option<(String, f64)>,
+    anchor: Option<(crate::el::virtual_list::RowKey, f64)>,
     anchor_offset: Option<f64>,
 }
 
@@ -147,7 +147,7 @@ impl NestedSnapshot {
         v.after_f64 = self.after_f64;
         v.layout_origin = self.layout_origin;
         v.tail_omitted = self.tail_omitted;
-        v.pinned_header = self.pinned_header;
+        v.pinned_headers = self.pinned_headers;
         v.set_overscan_fill(self.overscan_fill);
         v.anchor = self.anchor;
         v.anchor_offset = self.anchor_offset;
@@ -289,7 +289,7 @@ pub(super) fn verify_nested_lists(
             after_f64: v.after_f64,
             layout_origin: v.layout_origin,
             tail_omitted: v.tail_omitted,
-            pinned_header: v.pinned_header,
+            pinned_headers: v.pinned_headers.clone(),
             overscan_fill: v.overscan_fill(),
             anchor: v.anchor.take(),
             anchor_offset: v.anchor_offset,
@@ -525,6 +525,7 @@ fn ancestor_chain_valid(
                 || osc.sticky != scroll_spec.stick_bottom
                 || osc.axes != scroll_node.scroll_axes
                 || osc.no_anchor != scroll_node.scroll_edges.no_anchor
+                || osc.anchor_off_top != scroll_node.scroll_edges.anchor_off_top()
                 || osc.resize_proportion != scroll_node.scroll_edges.resize_proportion
             {
                 return None;
@@ -667,7 +668,7 @@ fn probe_parked_list(
     let snap = NestedSnapshot {
         path: list_path.to_owned(), indices: None, raw_offset, held: pinned, passed: v.passed(), range: v.range.clone(),
         before: v.before, after: v.after, before_f64: v.before_f64, after_f64: v.after_f64,
-        layout_origin: v.layout_origin, tail_omitted: v.tail_omitted, pinned_header: v.pinned_header,
+        layout_origin: v.layout_origin, tail_omitted: v.tail_omitted, pinned_headers: v.pinned_headers.clone(),
         overscan_fill: v.overscan_fill(), anchor: v.anchor.clone(), anchor_offset: v.anchor_offset,
     };
     let enclosing = scroll.y.map_or(eg::EnclosingGrowth::Empty, |s| s.enclosing_growth);

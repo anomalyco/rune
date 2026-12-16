@@ -414,8 +414,8 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     #[cfg(feature = "win-install")]
     {
         rune_update::win_install::registry::remove_entry_under(&test_reg_base, &spec.app_id);
-        if let Err(e) = windows_registry::CURRENT_USER.remove_tree(&test_reg_base) {
-            assert_eq!(e.code().0, 0x8007_0002_u32 as i32, "remove_tree: {e:?}");
+        if let Err(e) = rune_core::win_reg::CURRENT_USER.remove_tree(&test_reg_base) {
+            assert_eq!(e.code(), 0x8007_0002_u32 as i32, "remove_tree: {e:?}");
         }
     }
     std::fs::remove_dir_all(&sandbox).ok();

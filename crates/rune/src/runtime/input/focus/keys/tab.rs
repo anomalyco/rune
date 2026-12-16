@@ -184,14 +184,26 @@ impl RuntimeCore {
             .focused_index()
             .is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], shift))
         {
-            if let Some((dirty, cb_shared, cb_tx)) = self.notify_link_focus_change(app, None) {
+            let mut cb_dirty = false;
+            let space_cb = self
+                .kbd
+                .armed_space
+                .is_held()
+                .then(|| self.disarm_space_collecting(app))
+                .flatten();
+            let link_cb = self.notify_link_focus_change(app, None);
+            for (dirty, cb_shared, cb_tx) in [space_cb, link_cb].into_iter().flatten() {
                 if dirty {
                     self.commit.dirty = true;
+                    cb_dirty = true;
                 }
                 if cb_shared {
                     app.notify_state_changed();
                 }
                 merge(tx, cb_tx);
+            }
+            if cb_dirty {
+                return FocusKeyOutcome::Handled;
             }
             tx.local_only = true;
             return FocusKeyOutcome::Local;
@@ -309,25 +321,58 @@ impl RuntimeCore {
         } else {
             order[next]
         };
-        let local_target = if let Some(host) = self
+        let (prev_is_input, prev_is_shared_input) = match self.focused_index() {
+            Some(fi) if self.tree.nodes[fi].input.is_some() => (true, !self.is_node_local_only(fi)),
+            _ => match self
+                .kbd
+                .focus
+                .path()
+                .and_then(|p| self.commit.virtual_inputs.get(p))
+            {
+                Some(inp) => (true, !inp.local_only),
+                None => (false, false),
+            },
+        };
+        let target_is_input = self.tree.nodes[target].input.is_some();
+        let target_is_shared_input = target_is_input && !self.is_node_local_only(target);
+        let (input_focus_changed, shared_input_focus_changed) = if let Some(host) = self
             .caret_row_stops_host_of(target)
             .filter(|&h| layer_scope.is_none_or(|l| path_inside(&self.tree.nodes, h, l)))
         {
             self.enter_caret_row_stops_host(app, host, shift, &tab_ctx, tx);
-            true
+            let (after_is_input, after_is_shared_input) = match self.focused_index() {
+                Some(ni) if self.tree.nodes[ni].input.is_some() => {
+                    (true, !self.is_node_local_only(ni))
+                }
+                _ => (false, false),
+            };
+            (
+                prev_is_input || after_is_input,
+                prev_is_shared_input || after_is_shared_input,
+            )
         } else {
-            let target_local = self.is_node_local_only(target);
             self.kbd
                 .native_view_focus
                 .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(shift));
-            self.focus_and_reveal_links(app, target, shift, tx);
-            target_local
+            let (changed, _) = self.focus_and_reveal_inner(
+                app,
+                target,
+                true,
+                link_focus::LinkFocusEntry::Enter { backward: shift },
+                tx,
+            );
+            (
+                changed && (prev_is_input || target_is_input),
+                changed && (prev_is_shared_input || target_is_shared_input),
+            )
         };
-        tx.local_only = true;
-        if local_target {
-            FocusKeyOutcome::Local
-        } else {
+        if !shared_input_focus_changed {
+            tx.local_only = true;
+        }
+        if input_focus_changed {
             FocusKeyOutcome::Handled
+        } else {
+            FocusKeyOutcome::Local
         }
     }
 

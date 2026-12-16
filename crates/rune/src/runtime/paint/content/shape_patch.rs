@@ -127,6 +127,16 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) upload_prefix: paint_keep::UploadPrefixTracker,
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
+    /// Geometry-only step active inside `Runtime::step_headless` (no GPU instances or snapshot commands).
+    pub(in crate::runtime) headless_step: bool,
+    /// Set when the last `build()` omitted GPU `Instance`s (`step_headless` or `frame_snapshot`).
+    pub(in crate::runtime) headless_geom_only: bool,
+    /// Set by `try_skip_idle_build` when a zero-patch `idle_quiet` skip bypassed `build()`.
+    pub(in crate::runtime) last_idle_quiet_skip: bool,
+    /// Shown `(node_idx, pixels_id, generation)` triples tracked during geometry-only passes.
+    pub(in crate::runtime) headless_pixels: Vec<(usize, u64, u64)>,
+    /// Versioned-shape `(NodeId, node_epoch, rev)` triples observed during geometry-only passes.
+    pub(in crate::runtime) headless_shape_revs: Vec<(NodeId, u32, u64)>,
     /// Scale ratio (`target_scale / env.scale`) during isolated `paint_*_at_scale` passes.
     pub(in crate::runtime) isolated_scale_ratio: Option<f32>,
     #[cfg(test)]
@@ -158,6 +168,14 @@ impl PaintFastState {
         self.last_build_tree_order = tree_order;
         self.last_build_interaction = false;
         self.last_build_landed_entrance = false;
+        self.headless_geom_only = self.headless_step || self.snapshot.is_some();
+        self.headless_pixels.clear();
+        self.headless_shape_revs.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn has_snapshot_recorder(&self) -> bool {
+        self.snapshot.is_some()
     }
 
     /// Whether a follow-up `build()` in the same frame may advance `PaintKeep::frame` and reuse
@@ -200,6 +218,8 @@ impl PaintFastState {
         self.shape_slots.retain(|id, _| tree.node_index.contains_key(id));
         self.painted_revs.retain(|id, _| tree.node_index.contains_key(id));
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
+        crate::runtime::rest::shrink_clear(&mut self.headless_pixels, 16);
+        crate::runtime::rest::shrink_clear(&mut self.headless_shape_revs, 16);
     }
 
     pub(in crate::runtime) fn release_hidden(&mut self) {
@@ -209,6 +229,8 @@ impl PaintFastState {
         self.shape_slots = HashMap::default();
         self.painted_revs = HashMap::default();
         self.splice_scratch = Vec::new();
+        self.headless_pixels = Vec::new();
+        self.headless_shape_revs = Vec::new();
     }
 
     #[inline]
@@ -482,9 +504,12 @@ impl RuntimeCore {
     /// end of paint in O(N) time.
     #[inline]
     pub(in crate::runtime::paint) fn prune_versioned_shape_slots(&mut self) {
-        if self.paint.fast.shape_slots.is_empty() && self.paint.fast.painted_revs.is_empty() {
-            return;
-        }
+        if self.paint.fast.shape_slots.is_empty() && self.paint.fast.painted_revs.is_empty() { return; }
+        self.prune_versioned_shape_slots_cold();
+    }
+    #[cold]
+    #[inline(never)]
+    fn prune_versioned_shape_slots_cold(&mut self) {
         if !self.tree.has_versioned_shapes() {
             self.paint.fast.shape_slots.clear();
             self.paint.fast.painted_revs.clear();
@@ -611,7 +636,7 @@ impl RuntimeCore {
                 || slot.srgb != srgb || slot.in_open_cycle
                 || slot.in_retained_capture || slot.isolate_sensitive
                 || slot.emit.direct_turn.is_some() || !slot.emit.cover_is_none
-                || inh.turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
+                || self.paint.inh_mod_of(&inh).turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
                 || self.paint.inh_cold_of(&inh).blur != 0.0 || in_cached_subtree
                 || !self.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
                 || self.scene.get(n.id, P_TRIM) != slot.emit.trim

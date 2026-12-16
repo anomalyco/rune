@@ -119,7 +119,7 @@ fn rune_width(ts: &mut TextSystem, text: &str, style: TextStyle, scale: f32) -> 
 fn system_font_advances_match_core_text_at_every_scale() {
     let mut ts = TextSystem::default();
     let family = Family::Named("System Font");
-    if ts.font_cx.collection.family_id("System Font").is_none() {
+    if ts.fonts.family_id("System Font").is_none() {
         eprintln!("skipping: no macOS system font");
         return;
     }
@@ -211,7 +211,7 @@ fn assert_scale_free(widths: [f32; 3], what: &str) {
 #[test]
 fn trak_opts_out_per_style_and_tracking_adds_to_it() {
     let mut ts = TextSystem::default();
-    if ts.font_cx.collection.family_id("System Font").is_none() {
+    if ts.fonts.family_id("System Font").is_none() {
         eprintln!("skipping: no macOS system font");
         return;
     }
@@ -236,7 +236,7 @@ fn trak_opts_out_per_style_and_tracking_adds_to_it() {
 fn spans_and_fallback_runs_track_at_their_own_point_size() {
     const PLEX: &[u8] = include_bytes!("../../../themes/opencode/assets/fonts/IBMPlexMono-Regular.ttf");
     let mut ts = TextSystem::new_local(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
-    if ts.font_cx.collection.family_id("System Font").is_none() {
+    if ts.fonts.family_id("System Font").is_none() {
         eprintln!("skipping: no macOS system font");
         return;
     }
@@ -255,7 +255,7 @@ fn spans_and_fallback_runs_track_at_their_own_point_size() {
 #[test]
 fn carets_follow_corrected_glyph_positions() {
     let mut ts = TextSystem::default();
-    if ts.font_cx.collection.family_id("System Font").is_none() {
+    if ts.fonts.family_id("System Font").is_none() {
         eprintln!("skipping: no macOS system font");
         return;
     }
@@ -264,7 +264,7 @@ fn carets_follow_corrected_glyph_positions() {
     let mut pens = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            let PositionedItem::GlyphRun(run) = item else { continue };
             let mut x = run.offset();
             for g in run.glyphs() {
                 pens.push(x + g.x);
@@ -274,7 +274,7 @@ fn carets_follow_corrected_glyph_positions() {
     }
     assert_eq!(pens.len(), text.len());
     for (i, pen) in pens.iter().enumerate() {
-        let caret = parley::editing::Cursor::from_byte_index(&layout, i, parley::layout::Affinity::Downstream).geometry(&layout, 1.0);
+        let caret = crate::Cursor::from_byte_index(&layout, i, crate::Affinity::Downstream).geometry(&layout, 1.0);
         assert!((caret.x0 as f32 - pen).abs() < 1e-3, "byte {i}: caret {} vs pen {pen}", caret.x0);
     }
 }
@@ -294,7 +294,7 @@ fn trak_points(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle
 fn explicit_optical_size_picks_the_trak_entry() {
     let mut ts = TextSystem::default();
     let family = Family::Named("System Font");
-    if ts.font_cx.collection.family_id("System Font").is_none() {
+    if ts.fonts.family_id("System Font").is_none() {
         eprintln!("skipping: no macOS system font");
         return;
     }

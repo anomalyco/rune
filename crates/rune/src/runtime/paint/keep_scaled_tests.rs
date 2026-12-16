@@ -113,7 +113,7 @@ fn settled_scaled_layer_records_and_copies_unchanged_children_matching_fresh() {
                 let bar_motion = rt.core().paint.inh_scratch[scaled_bar].scale_motion;
                 if f >= 3 && bar_layer != 0 && (!rt.core().paint.pixel_snap.layer_settled(bar_layer) || bar_motion != ScaleMotion::Still) {
                     assert!(
-                        !rt.core().paint.keep.recs[tab0].keep,
+                        !rt.core().paint.keep.recs[tab0].keep(),
                         "target={target} f={f}: scaled layer child must not be recorded while scaling/easing",
                     );
                     saw_unkept_while_moving = true;
@@ -121,7 +121,7 @@ fn settled_scaled_layer_records_and_copies_unchanged_children_matching_fresh() {
                 if f == 135 {
                     assert!(rt.core().paint.pixel_snap.layer_settled(bar_layer), "target={target}: scaled layer should be settled");
                     assert!(bar_motion == ScaleMotion::Still, "target={target}: scaled bar should be Still");
-                    assert!(rt.core().paint.keep.recs[tab0].keep, "target={target}: settled scaled child must be kept");
+                    assert!(rt.core().paint.keep.recs[tab0].keep(), "target={target}: settled scaled child must be kept");
                     // Unscaled bar (16 nodes + wrap) + 15 nodes inside settled scaled bar = 32 copied.
                     assert!(
                         rt.paint_keep_last_kept() >= 30,
@@ -224,8 +224,8 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("initial settled f={f}"));
     }
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep);
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep());
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep());
     assert!(rt.paint_keep_last_kept() >= 4, "expected both settled scaled subtrees copied");
 
     // Step 2: instant scale change invalidates `static-child` immediately (no stale copy).
@@ -240,7 +240,7 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
     fresh.core_mut().paint.keep.off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep, "moving scaled layer must not keep");
+    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep(), "moving scaled layer must not keep");
     assert_parity(&rt, &fresh, "after scale change");
 
     // Settle past SETTLE (0.1s) so `static-child` resumes copying.
@@ -252,7 +252,7 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("re-settle scale f={f}"));
     }
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep);
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep());
 
     // Step 3: origin change alone invalidates cleanly.
     rt.update(|s, _| {
@@ -266,7 +266,7 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
     fresh.core_mut().paint.keep.off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep, "origin move must invalidate keep");
+    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep(), "origin move must invalidate keep");
     assert_parity(&rt, &fresh, "after origin change");
 
     // Step 4: active `live_scale` gesture enters `ScaleMotion::Live` -> must NOT keep while moving/settling.
@@ -279,7 +279,7 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
         fresh.core_mut().paint.keep.off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
-        assert!(!rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep, "live_scale moving step {step} must not keep");
+        assert!(!rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep(), "live_scale moving step {step} must not keep");
         assert_parity(&rt, &fresh, &format!("live_scale step {step}"));
     }
     // Hold steady past SETTLE / STATIC_SCALE_SETTLE: `live-child` settles and resumes copying.
@@ -291,7 +291,7 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("live_scale settle f={f}"));
     }
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep);
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep());
     assert!(rt.paint_keep_last_kept() >= 4);
 }
 
@@ -390,13 +390,13 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("settled all f={f}"));
     }
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-lbl")].keep);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "unit-scale")].keep);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "unit-child")].keep);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "turned-in-scaled")].keep, "El::rotate must stay excluded");
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "turned-child")].keep, "child of El::rotate must stay excluded");
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep());
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-lbl")].keep());
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep());
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "unit-scale")].keep());
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "unit-child")].keep());
+    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "turned-in-scaled")].keep(), "El::rotate must stay excluded");
+    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "turned-child")].keep(), "child of El::rotate must stay excluded");
     let settled_kept = rt.paint_keep_last_kept();
     assert!(settled_kept >= 22, "expected nested + scroll + unit-scale nodes copied, got {settled_kept}");
 
@@ -412,9 +412,9 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
     fresh.core_mut().paint.keep.off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "sibling-child")].keep);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep);
+    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "sibling-child")].keep());
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep());
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep());
     assert!(rt.paint_keep_last_kept() >= 20, "settled scaled layers must still copy while sibling layer animates");
     assert_parity(&rt, &fresh, "sibling animating");
 
@@ -438,7 +438,7 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
     fresh.core_mut().paint.keep.off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep);
+    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep());
     assert_parity(&rt, &fresh, "scroll inside scaled layer settled");
 
     // Changing outer scaled layer invalidates nested inner layer's children cleanly.
@@ -453,7 +453,7 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
     fresh.core_mut().paint.keep.off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep, "outer scale change must invalidate nested children");
+    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep(), "outer scale change must invalidate nested children");
     assert_parity(&rt, &fresh, "outer scale changed");
 }
 
@@ -463,13 +463,13 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
     // (both `full` and `inh_base`) so a moving growth clamp never reuses stale border paint.
     let inh = Inh::default();
     let no_clips = (crate::render::NO_CLIP, crate::render::NO_CLIP);
-    let k_none = inh_keys(&inh, &InhCold::DEFAULT, true, no_clips);
+    let k_none = inh_keys(&inh, &inh::InhMod::DEFAULT, &InhCold::DEFAULT, true, no_clips);
     let mut a = InhCold::DEFAULT;
     a.growth_bottom = Some(128.0);
     let mut b = InhCold::DEFAULT;
     b.growth_bottom = Some(160.0);
-    let ka = inh_keys(&inh, &a, false, no_clips);
-    let kb = inh_keys(&inh, &b, false, no_clips);
+    let ka = inh_keys(&inh, &inh::InhMod::DEFAULT, &a, false, no_clips);
+    let kb = inh_keys(&inh, &inh::InhMod::DEFAULT, &b, false, no_clips);
     assert_ne!(k_none.0, ka.0);
     assert_ne!(k_none.1, ka.1);
     assert_ne!(ka.0, kb.0);
@@ -557,7 +557,7 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
     }
     let card_idx = idx_of(&rt, "growth-card");
     let full_h = rt.core().paint.drawn[card_idx][3];
-    assert!(rt.core().paint.keep.recs[card_idx].keep);
+    assert!(rt.core().paint.keep.recs[card_idx].keep());
 
     // Grow the streaming row below `clip-box`'s bottom so `clip` and `fade` stay constant
     // while `growth_bottom` moves upward across frames and updates the clamped card border.
@@ -593,7 +593,7 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
             max_clamped_h = max_clamped_h.max(h);
             clamped_steps += 1;
         }
-        assert!(rt.core().paint.keep.recs[idx_of(&rt, "steady-sibling")].keep);
+        assert!(rt.core().paint.keep.recs[idx_of(&rt, "steady-sibling")].keep());
     }
     assert!(
         clamped_steps >= 4 && max_clamped_h - min_clamped_h > 10.0,
@@ -623,7 +623,7 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
     }
     let card_idx = idx_of(&rt, "growth-card");
     assert!((rt.core().paint.drawn[card_idx][3] - full_h).abs() < 0.5);
-    assert!(rt.core().paint.keep.recs[card_idx].keep);
+    assert!(rt.core().paint.keep.recs[card_idx].keep());
 }
 
 #[test]
@@ -686,9 +686,9 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     let btn_idx = idx_of(&rt, "press-btn");
     let child_idx = idx_of(&rt, "press-child");
     let peer_idx = idx_of(&rt, "steady-peer");
-    assert!(rt.core().paint.keep.recs[btn_idx].keep);
-    assert!(rt.core().paint.keep.recs[child_idx].keep);
-    assert!(rt.core().paint.keep.recs[peer_idx].keep);
+    assert!(rt.core().paint.keep.recs[btn_idx].keep());
+    assert!(rt.core().paint.keep.recs[child_idx].keep());
+    assert!(rt.core().paint.keep.recs[peer_idx].keep());
 
     let btn_rect = rt.core().paint.drawn[btn_idx];
     let (px, py) = (btn_rect[0] + btn_rect[2] * 0.5, btn_rect[1] + btn_rect[3] * 0.5);
@@ -717,9 +717,9 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
         let peer_idx = idx_of(&rt, "steady-peer");
         let child_id = rt.core().tree.nodes[child_idx].id;
         if rt.core().paint.pixel_snap.node_gliding(child_id) {
-            assert!(!rt.core().paint.keep.recs[btn_idx].keep, "press-down step={step}: gliding button must not keep");
-            assert!(!rt.core().paint.keep.recs[child_idx].keep, "press-down step={step}: gliding child must not keep");
-            assert!(rt.core().paint.keep.recs[peer_idx].keep, "press-down step={step}: steady sibling must keep");
+            assert!(!rt.core().paint.keep.recs[btn_idx].keep(), "press-down step={step}: gliding button must not keep");
+            assert!(!rt.core().paint.keep.recs[child_idx].keep(), "press-down step={step}: gliding child must not keep");
+            assert!(rt.core().paint.keep.recs[peer_idx].keep(), "press-down step={step}: steady sibling must keep");
             saw_down_glide = true;
         }
     }
@@ -728,8 +728,8 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     let child_idx = idx_of(&rt, "press-child");
     let child_id = rt.core().tree.nodes[child_idx].id;
     assert!(!rt.core().paint.pixel_snap.node_gliding(child_id));
-    assert!(rt.core().paint.keep.recs[btn_idx].keep);
-    assert!(rt.core().paint.keep.recs[child_idx].keep);
+    assert!(rt.core().paint.keep.recs[btn_idx].keep());
+    assert!(rt.core().paint.keep.recs[child_idx].keep());
 
     // Release and verify the return glide also stays unkept while gliding and resumes keeping at rest.
     rt.pointer_up(px, py);
@@ -749,8 +749,8 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
         let child_idx = idx_of(&rt, "press-child");
         let child_id = rt.core().tree.nodes[child_idx].id;
         if rt.core().paint.pixel_snap.node_gliding(child_id) {
-            assert!(!rt.core().paint.keep.recs[btn_idx].keep, "press-up step={step}: gliding button must not keep");
-            assert!(!rt.core().paint.keep.recs[child_idx].keep, "press-up step={step}: gliding child must not keep");
+            assert!(!rt.core().paint.keep.recs[btn_idx].keep(), "press-up step={step}: gliding button must not keep");
+            assert!(!rt.core().paint.keep.recs[child_idx].keep(), "press-up step={step}: gliding child must not keep");
             saw_up_glide = true;
         }
     }
@@ -759,6 +759,237 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     let btn_idx = idx_of(&rt, "press-btn");
     let child_idx = idx_of(&rt, "press-child");
     assert!(!rt.core().paint.pixel_snap.node_gliding(rt.core().tree.nodes[child_idx].id));
-    assert!(rt.core().paint.keep.recs[btn_idx].keep);
-    assert!(rt.core().paint.keep.recs[child_idx].keep);
+    assert!(rt.core().paint.keep.recs[btn_idx].keep());
+    assert!(rt.core().paint.keep.recs[child_idx].keep());
+}
+#[test]
+fn growth_bottom_advancing_reuses_settled_cards_and_repaints_straddling_card_across_scales() {
+    // Verify `mix_growth_bottom` XOR invariance across `None` vs distinct finite `growth_bottom`.
+    let inh = Inh::default();
+    let no_clips = (crate::render::NO_CLIP, crate::render::NO_CLIP);
+    let (_, base_none) = inh_keys(&inh, &inh::InhMod::DEFAULT, &InhCold::DEFAULT, true, no_clips);
+    let mut ca = InhCold::DEFAULT;
+    ca.growth_bottom = Some(128.0);
+    let mut cb = InhCold::DEFAULT;
+    cb.growth_bottom = Some(160.0);
+    let (_, base_a) = inh_keys(&inh, &inh::InhMod::DEFAULT, &ca, false, no_clips);
+    let (_, base_b) = inh_keys(&inh, &inh::InhMod::DEFAULT, &cb, false, no_clips);
+    assert_eq!(shift::contain::mix_growth_bottom(None), 0);
+    assert_ne!(base_none, base_a);
+    assert_ne!(base_a, base_b);
+    assert_eq!(base_none, base_a ^ shift::contain::mix_growth_bottom(Some(128.0)));
+    assert_eq!(base_none, base_b ^ shift::contain::mix_growth_bottom(Some(160.0)));
+
+    struct State {
+        trailing_h: f32,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spec = GrowthSpec {
+            spring: GROWTH,
+            edge: StreamEdge { mask_max: 0.0, floor: 0.0, ..edge::FEATHER },
+        };
+        col()
+            .w_full()
+            .h_full()
+            .child(el().key("ticker").size(16.0, 8.0).fill(oklch(0.6, 0.1, (s.tick * 17 % 360) as f32)))
+            .child(
+                col()
+                    .key("vp")
+                    .size(260.0, 260.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(
+                        col()
+                            .key("growth-stack")
+                            .w_full()
+                            .growth(spec)
+                            .child(
+                                col()
+                                    .key("grow-row")
+                                    .w_full()
+                                    .gap(8.0)
+                                    .streaming(true)
+                                    .child(
+                                        el().key("settled-card-0")
+                                            .w_full()
+                                            .h(56.0)
+                                            .radius(8.0)
+                                            .border(1.0, Color::WHITE)
+                                            .fill(oklch(0.28, 0.02, 240.0))
+                                            .growth_card(8.0, 20.0),
+                                    )
+                                    .child(
+                                        el().key("settled-card-1")
+                                            .w_full()
+                                            .h(56.0)
+                                            .radius(8.0)
+                                            .border(1.0, Color::WHITE)
+                                            .fill(oklch(0.30, 0.02, 220.0))
+                                            .growth_card(8.0, 20.0),
+                                    )
+                                    .child(
+                                        el().key("trailing-card")
+                                            .w_full()
+                                            .h(s.trailing_h)
+                                            .radius(8.0)
+                                            .border(1.0, Color::WHITE)
+                                            .fill(oklch(0.32, 0.02, 200.0))
+                                            .growth_card(8.0, 20.0),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    let dt = 1.0 / 60.0;
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        let make = |copies: bool| {
+            let mut rt = Runtime::new(
+                State { trailing_h: 40.0, tick: 0 },
+                view,
+                (300.0, 300.0),
+                Env::new(false, scale),
+            );
+            rt.set_paint_keep_strict(true);
+            rt.set_paint_keep_copies(copies);
+            rt
+        };
+        let mut strict = make(false);
+        let mut copy = make(true);
+        let mut fresh = make(true);
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(dt);
+        }
+
+        // Grow the trailing card so `growth_bottom` climbs per frame beneath the two settled cards
+        // while clamping the straddling trailing card.
+        #[cfg(debug_assertions)]
+        let mut prev_gb: Option<f32> = None;
+        #[cfg(debug_assertions)]
+        let mut settled_reused_steps = 0u32;
+        let mut trailing_clamped_steps = 0u32;
+        for f in 0..32usize {
+            let grow = f == 0;
+            for rt in [&mut strict, &mut copy, &mut fresh] {
+                rt.update(move |s, _| {
+                    s.tick += 1;
+                    if grow {
+                        s.trailing_h = 180.0;
+                    }
+                });
+            }
+            fresh.core_mut().paint.keep.off_once = true;
+            strict.frame(dt);
+            copy.frame(dt);
+            fresh.frame(dt);
+
+            assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} f={f}: strict mismatch");
+            assert_parity(&copy, &fresh, &format!("growth_bottom scale={scale} f={f}"));
+
+            let row_idx = idx_of(&strict, "grow-row");
+            let tail_idx = idx_of(&strict, "trailing-card");
+            let gb = strict.core().paint.inh_cold_of(&strict.core().paint.inh_scratch[row_idx]).growth_bottom;
+            #[cfg(debug_assertions)]
+            {
+                let c0_idx = idx_of(&strict, "settled-card-0");
+                let c1_idx = idx_of(&strict, "settled-card-1");
+                let gb_moved = prev_gb.is_some()
+                    && gb.is_some()
+                    && gb.unwrap().to_bits() != prev_gb.unwrap().to_bits();
+                if gb_moved
+                    && strict.core().paint.keep.verify_shift[c0_idx].is_some()
+                    && strict.core().paint.keep.verify_shift[c1_idx].is_some()
+                {
+                    settled_reused_steps += 1;
+                }
+                prev_gb = gb;
+            }
+            let tail_h = strict.core().paint.drawn[tail_idx][3];
+            if gb.is_some() && tail_h < 178.0 {
+                trailing_clamped_steps += 1;
+                #[cfg(debug_assertions)]
+                assert!(
+                    strict.core().paint.keep.verify_shift[tail_idx].is_none(),
+                    "scale={scale} f={f}: straddling trailing growth_card must repaint (h={tail_h})"
+                );
+            }
+        }
+        #[cfg(debug_assertions)]
+        assert!(
+            settled_reused_steps >= 4,
+            "scale={scale}: settled cards above advancing growth_bottom must shift-reuse (steps={settled_reused_steps})"
+        );
+        assert!(
+            trailing_clamped_steps >= 4,
+            "scale={scale}: straddling trailing card must clamp while growing (steps={trailing_clamped_steps})"
+        );
+    }
+}
+#[test]
+fn vertical_shift_under_stationary_growth_bottom_repaints_newly_clamped_card() {
+    struct State { tail_h: f32 }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let gspec = GrowthSpec { spring: GROWTH, edge: StreamEdge { mask_max: 0.0, floor: 0.0, ..edge::FEATHER } };
+        col().key("outer").size(260.0, 260.0).growth(gspec).child(
+            col().key("grow-row").w_full().streaming(true)
+                .child(
+                    col().key("inner-vp").w_full().h(190.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                        col().key("inner-list").w_full()
+                            .child(el().key("lead").w_full().h(120.0))
+                            .child(
+                                el().key("shift-card").w_full().h(70.0).radius(8.0)
+                                    .border(1.0, Color::WHITE).fill(oklch(0.32, 0.02, 210.0)).growth_card(30.0, 20.0),
+                            )
+                            .child(el().key("pad").w_full().h(120.0)),
+                    ),
+                )
+                .child(el().key("tail").w_full().h(s.tail_h)),
+        )
+    }
+
+    let dt = 1.0 / 60.0;
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let make = |copies: bool| {
+            let mut rt = Runtime::new(State { tail_h: 0.0 }, view, (280.0, 260.0), Env::new(false, scale));
+            rt.set_wheel_glide(false);
+            rt.set_paint_keep_strict(true);
+            rt.set_paint_keep_copies(copies);
+            rt
+        };
+        let (mut strict, mut copy, mut fresh) = (make(false), make(true), make(true));
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.frame(0.0);
+            // Scroll inner-vp down so shift-card sits high (y=10..80, well above growth_bottom ~190).
+            rt.wheel(120.0, 80.0, -110.0);
+            rt.frame(0.0);
+            // Start outer row growth so growth_bottom is active at ~190 px.
+            rt.update(|s, _| s.tail_h = 60.0);
+            rt.frame(dt);
+        }
+        let row_idx = idx_of(&strict, "grow-row");
+        let card_idx = idx_of(&strict, "shift-card");
+        let gb_before = strict.core().paint.inh_cold_of(&strict.core().paint.inh_scratch[row_idx]).growth_bottom;
+        let h_before = strict.core().paint.drawn[card_idx][3];
+        assert!(gb_before.is_some(), "scale={scale}: growth_bottom must be active");
+
+        // Scroll inner-vp back up with dt = 0.0: growth_bottom stays bit-identical (stationary) while
+        // shift-card translates downward across growth_bottom and must newly clamp and repaint.
+        for rt in [&mut strict, &mut copy, &mut fresh] { rt.wheel(120.0, 80.0, 110.0); }
+        fresh.core_mut().paint.keep.off_once = true;
+        strict.frame(0.0);
+        copy.frame(0.0);
+        fresh.frame(0.0);
+
+        let gb_after = strict.core().paint.inh_cold_of(&strict.core().paint.inh_scratch[row_idx]).growth_bottom;
+        let h_after = strict.core().paint.drawn[card_idx][3];
+        assert_eq!(gb_before.map(f32::to_bits), gb_after.map(f32::to_bits), "scale={scale}: growth_bottom must stay stationary");
+        assert!(h_after < h_before - 1.0, "scale={scale}: shift-card must newly clamp ({h_before} -> {h_after})");
+        #[cfg(debug_assertions)]
+        assert!(strict.core().paint.keep.verify_shift[card_idx].is_none(), "scale={scale}: newly clamped card must not shift-reuse");
+        assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: stationary gb strict mismatch");
+        assert_parity(&copy, &fresh, &format!("stationary_gb scale={scale}"));
+    }
 }

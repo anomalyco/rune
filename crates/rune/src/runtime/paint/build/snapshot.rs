@@ -4,6 +4,7 @@
 //! buffers or rasterizing into the glyph / image atlases. Normal [`Runtime::frame`] calls leave
 //! `PaintFastState::snapshot` as `None` and pay zero snapshot allocation or dispatch cost.
 
+mod headless_step;
 mod layers;
 mod masked_layout;
 mod node;
@@ -15,6 +16,10 @@ mod crop_and_run_tests;
 mod custom_text_tests;
 #[cfg(test)]
 mod dot_cycle_tests;
+#[cfg(test)]
+mod fill_text_bytes_tests;
+#[cfg(test)]
+mod headless_step_tests;
 #[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]
@@ -177,7 +182,7 @@ pub enum PaintCommand {
     ///
     /// `role` identifies semantic intent: `"surface"`, `"dot_cycle"`, `"selection"`, `"highlight"`,
     /// `"span_background"`, `"underline"`, `"strikethrough"`, `"overline"`, `"composition"`,
-    /// `"spelling"`, `"block_background"`, `"line_fill"`, or `"tooltip"`.
+    /// `"spelling"`, `"block_background"`, `"line_fill"`, `"tooltip"`, or `"tooltip_keycap"`.
     #[non_exhaustive]
     Fill {
         /// Owning element's index in [`Runtime::elements`](crate::Runtime::elements), or `None`
@@ -191,9 +196,16 @@ pub enum PaintCommand {
         /// (`"underline"`, `"strikethrough"`, `"overline"`, `"highlight"`, `"selection"`,
         /// `"span_background"`, `"spelling"`, `"composition"`), or `None` otherwise.
         text_line_index: Option<usize>,
+        /// UTF-8 byte range within the owning text element's drawn display string covered by this
+        /// text-bound fill (empty `byte..byte` for collapsed caret highlights; `0..mask_len` for
+        /// masked secure selections), or `None` for non-text fills.
+        text_bytes: Option<std::ops::Range<usize>>,
         /// Stroke pattern for line-decoration fills (`"underline"`, `"strikethrough"`,
         /// `"overline"`, `"spelling"`, `"composition"`), or `None` for area fills.
         decoration_style: Option<crate::DecorationStyle>,
+        /// Whether an IME `"composition"` underline marks the active target clause (`true` when
+        /// `clause.is_target()` on `"composition"` fills, `false` elsewhere).
+        composition_target: bool,
     },
     /// Draws a border ring with per-side widths `[top, right, bottom, left]` in logical view
     /// points and a single resolved straight-alpha colour.
@@ -481,10 +493,11 @@ pub(super) fn pixels_to_rgba_arc(pixels: &crate::pixels::Pixels) -> Option<([u32
 }
 
 impl paint_state::PaintState {
-    /// Whether this runtime is currently executing inside [`Runtime::frame_snapshot`].
+    /// Whether this runtime is currently executing inside [`Runtime::frame_snapshot`] or
+    /// [`Runtime::step_headless`].
     #[inline(always)]
     pub(in crate::runtime) fn is_snapshot(&self) -> bool {
-        self.fast.snapshot.is_some()
+        self.fast.snapshot.is_some() || self.fast.headless_step
     }
 
     /// Whether `build()` is currently running the scratch masked-layout snapshot rebuild.
@@ -571,21 +584,28 @@ impl RuntimeCore {
     pub(crate) fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame {
         struct Guard<'a> {
             core: &'a mut RuntimeCore,
+            completed: bool,
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 self.core.paint.fast.snapshot = None;
                 self.core.paint.keep.off_once = true;
                 self.core.paint.keep.cycles.begin(0);
-                self.core.paint.fast.invalidate_idle();
+                self.core.paint.fast.headless_geom_only = true;
+                if self.completed {
+                    self.core.paint.fast.invalidate_upload_prefix();
+                } else {
+                    self.core.paint.fast.invalidate_idle();
+                }
             }
         }
         self.paint.fast.snapshot = Some(Box::default());
-        let guard = Guard { core: self };
+        let mut guard = Guard { core: self, completed: false };
         let animating = guard.core.frame(app, dt);
         if guard.core.has_unmasked_secure_text() {
             guard.core.rebuild_masked_snapshot();
         }
+        guard.completed = true;
         let mut rec = guard.core.paint.fast.snapshot.take().unwrap_or_default();
         while let Some(scope) = rec.scopes.pop() {
             rec.pop_scope(scope);
@@ -638,12 +658,14 @@ impl RuntimeCore {
         SnapshotFrame { animating, snapshot }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn paint_or_snapshot_node_box(
         &mut self,
         node: primitives::NodePaint<'_>,
     ) -> (Option<usize>, Option<usize>, [f32; 4]) {
-        if self.paint.is_snapshot() {
+        if self.paint.fast.headless_step {
+            (None, None, self.headless_step_node_box(node))
+        } else if self.paint.is_snapshot() {
             (None, None, self.snapshot_node_box(node))
         } else {
             self.paint_node_box(node)
@@ -653,6 +675,8 @@ impl RuntimeCore {
 
 
     /// Snapshot stand-in for `paint_app_drag_preview` (emits no GPU instances).
+    #[cold]
+    #[inline(never)]
     pub(super) fn snapshot_drag_preview(&mut self) {
         self.pointer.app_drag.preview.clear_drawn();
         if crate::app_drag::peek_global().is_some() && self.app_drag_window_pointer().is_some() {
@@ -662,6 +686,8 @@ impl RuntimeCore {
 
     /// Snapshot stand-in for `help::draw_tooltip` (emits card fill/border and a diagnostic for
     /// tooltip text/arrow/shadows without rasterizing into the glyph atlas).
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn snapshot_tooltip(
         &mut self,
@@ -691,7 +717,9 @@ impl RuntimeCore {
                     shape,
                     color: fc,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
             if let Some((rw, rc)) = ring {

@@ -203,10 +203,11 @@ tx_cold_fields! {
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
+            open_with_paths: Vec<crate::open_path::OpenWithRequest>,
             /// `Tx::look_up`, in call order.
             look_ups: Vec<crate::look_up::PendingLookUp>,
-            /// `AppHandle::register_url_scheme`: schemes to claim with the system.
-            url_schemes: Vec<crate::open_url::scheme::Claim>,
+            /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
+            url_schemes: Vec<crate::open_url::scheme::Request>,
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
             /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
             shared_windows: Vec<SharedWindowRequest>,
@@ -218,6 +219,8 @@ tx_cold_fields! {
             /// Unkeyed wall-clock wake deadlines (nanoseconds since `UNIX_EPOCH`) queued via
             /// `Tx::wake_at_wall_time` or `Tx::wake_at_unix`.
             wall_wakes: Vec<i128>,
+            /// In-tree touch selection handle grab/drag/release operations, in call order.
+            touch_handle_ops: Vec<crate::runtime::selection::touch_ui::TouchHandleOp>,
         }
 
         or {
@@ -287,6 +290,8 @@ tx_cold_fields! {
             window_aspect_ratio: Option<Option<(f32, f32)>>,
             /// `Tx::set_keep_awake`: requests keeping the display awake while this window is shown.
             keep_awake: Option<bool>,
+            /// `Tx::set_inhibit_shortcuts`: requests routing system shortcuts to this focused window.
+            inhibit_shortcuts: Option<bool>,
             /// `Tx::set_system_chrome`: updates mobile system chrome (orientations, status bar, home indicator).
             system_chrome: Option<crate::SystemChrome>,
             /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
@@ -387,6 +392,8 @@ tx_cold_fields! {
             keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
             /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
             retained_only: bool,
+            /// Number of clipboard writes queued on this `Tx` via `Tx::set_copy`.
+            copy_writes: u32,
         }
     }
 
@@ -529,6 +536,7 @@ impl TxCold {
             || !self.frame_captures.is_empty()
             || !self.after_presented.is_empty()
             || self.select.is_some()
+            || !self.touch_handle_ops.is_empty()
             || self.field_menu_resolution.is_some()
             || self.popup_menu_resolution.is_some()
             || !self.drop_finishes.is_empty()

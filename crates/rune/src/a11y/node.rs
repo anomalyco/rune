@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use accesskit::{
+use rune_a11y::{
     Action as Ak, Affine, AriaCurrent as AkCurrent, AutoComplete as AkAuto, HasPopup as AkPopup,
     Live, Node as AkNode, Orientation as AkOrient, Role, Toggled,
 };
@@ -68,7 +68,7 @@ pub(crate) fn accessible_name(
     let spoken = text_spec.map(text::spoken_text);
     let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
     let named_from_children = resolved_role
-        .is_some_and(|r| roles::named_from_content(r) || roles::named_by_accesskit(r));
+        .is_some_and(|r| roles::named_from_content(r) || roles::named_by_bridge(r));
     let cname = (!has_author && text_spec.is_none() && named_from_children)
         .then(|| content_name(view, i))
         .filter(|s| !s.is_empty());
@@ -184,7 +184,7 @@ fn role_with_text(
     roles::map(n.role(), &cx).or_else(|| {
         let more = n.a11y.more.as_deref();
         let explicit_group_rd = n.role() == "group"
-            && n.a11y.explicit_group
+            && n.explicit_group()
             && more.and_then(|m| m.role_description.as_deref()).is_some_and(|s| !s.trim().is_empty());
         let viewport = n.role() == "group" && more.is_some_and(|m| m.proxy.clip || m.proxy.scroll_y.is_some());
         let can_focus = can_focus_override.unwrap_or_else(|| view.can_focus(i));
@@ -206,7 +206,7 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
         return None;
     }
     let has_role = if n.role() == "group" {
-        n.a11y.explicit_group || !matches!(resolved, Role::Group | Role::ScrollView)
+        n.explicit_group() || !matches!(resolved, Role::Group | Role::ScrollView)
     } else {
         n.input.is_some() || roles::spec(n.role()).is_some()
     };
@@ -214,7 +214,7 @@ pub(crate) fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&
 }
 
 /// Hashes a terminal grid's row pointers and caret cell for accessibility node change tracking.
-pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rustc_hash::FxHasher) {
+pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rune_core::fx::FxHasher) {
     g.rows.iter().for_each(|row| (std::rc::Rc::as_ptr(row) as usize).hash(h));
     g.caret.hash(h);
 }
@@ -225,12 +225,12 @@ pub(crate) fn hash_grid_node(g: &crate::el::grid::Grid, h: &mut rustc_hash::FxHa
 pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> (u64, u64) {
     let nodes = view.nodes();
     let n = &nodes[i];
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
-    (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.has_image_menu(i),
-        n.a11y.live, n.a11y.explicit_group).hash(&mut h);
+    (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.node_press_disabled(i),
+        view.has_image_menu(i), n.a11y.live, n.explicit_group()).hash(&mut h);
     if let Some(m) = n.a11y.more.as_deref() {
-        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.read_only, m.sorted, m.busy,
+        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.sorted,
             m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
         (m.row_span, m.column_span).hash(&mut h);
         (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
@@ -267,7 +267,7 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
                 match long_key {
                     Some(k) => (k, t.display_str(n.input.as_deref()).len()).hash(&mut h),
                     None => {
-                        let mut ch = rustc_hash::FxHasher::default();
+                        let mut ch = rune_core::fx::FxHasher::default();
                         t.display_str(n.input.as_deref()).hash(&mut ch);
                         if t.cold.source.is_some() { t.source_text_for(n.input.as_deref()).hash(&mut ch); }
                         text_content_hash = ch.finish();
@@ -307,42 +307,16 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
         n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
     }
     if let Some(input) = n.input.as_deref() {
-        let e = &input.edit;
-        if !secure {
-            if long_key.is_none() || e.preedit().is_some() {
-                if long_field {
-                    // During IME composition on a long field, `t.display_str` owns the spliced text and
-                    // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
-                    e.text.len().hash(&mut h);
-                } else {
-                    let mut eh = rustc_hash::FxHasher::default();
-                    e.text.hash(&mut eh);
-                    let e_hash = eh.finish();
-                    e_hash.hash(&mut h);
-                    text_content_hash = mix(text_content_hash, e_hash);
-                }
-            }
-            (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
-            if e.has_concealed() { e.concealed().hash(&mut h); }
-            if e.has_replacements() { e.replacements().hash(&mut h); }
-            if !long_field {
-                view.input_scroll(&n.path).map(f32::to_bits).hash(&mut h);
-            }
-            input.spellcheck.hash(&mut h);
-            if input.spellcheck && !long_field {
-                input.spellcheck_skip.hash(&mut h);
-                crate::runtime::hooks::spell_revision().hash(&mut h);
-                if e.focused {
-                    view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
-                }
-                if !e.is_plain() {
-                    for (r, _) in e.pills() {
-                        (r.start, r.end).hash(&mut h);
-                    }
-                }
-            }
-        }
-        (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(&mut h);
+        crate::runtime::hooks::a11y_hash_input_node_print(
+            view,
+            i,
+            input,
+            secure,
+            long_field,
+            long_key.is_some(),
+            &mut h,
+            &mut text_content_hash,
+        );
     }
     let handlers = n.handlers.get();
     (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
@@ -398,13 +372,67 @@ pub(super) fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Ro
     (h.finish(), sub_print)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hash_input_node_print_impl(
+    view: SemanticView<'_>,
+    i: usize,
+    input: &crate::el::InputSpec,
+    secure: bool,
+    long_field: bool,
+    has_long_key: bool,
+    h: &mut rune_core::fx::FxHasher,
+    text_content_hash: &mut u64,
+) {
+    let n = &view.nodes()[i];
+    let e = &input.edit;
+    if !secure {
+        if !has_long_key || e.preedit().is_some() {
+            if long_field {
+                // During IME composition on a long field, `t.display_str` owns the spliced text and
+                // `long_key` already hashed it; only hash `e.text.len()` + preedit metadata.
+                e.text.len().hash(h);
+            } else {
+                let mut eh = rune_core::fx::FxHasher::default();
+                e.text.hash(&mut eh);
+                let e_hash = eh.finish();
+                e_hash.hash(h);
+                *text_content_hash = mix(*text_content_hash, e_hash);
+            }
+        }
+        (e.anchor, e.focus, e.preedit().map(|p| (p.0.len(), p.1))).hash(h);
+        if e.has_concealed() { e.concealed().hash(h); }
+        if e.has_replacements() { e.replacements().hash(h); }
+        if !long_field {
+            view.input_scroll(&n.path).map(f32::to_bits).hash(h);
+        }
+        input.spellcheck.hash(h);
+        if input.spellcheck && !long_field {
+            input.spellcheck_skip.hash(h);
+            crate::runtime::hooks::spell_revision().hash(h);
+            if e.focused {
+                view.spell_pause_caret(&n.path, e.range()).hash(h);
+            }
+            if !e.is_plain() {
+                for (r, _) in e.pills() {
+                    (r.start, r.end).hash(h);
+                }
+            }
+        }
+    }
+    (e.focused, &input.placeholder, input.single_line, input.access.is_some(), view.is_node_read_only(i)).hash(h);
+}
+
+pub(crate) fn hash_input_text_impl(input: &crate::el::InputSpec, h: &mut rune_core::fx::FxHasher) {
+    input.edit.text.hash(h);
+}
+
 /// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),
 /// independent of layout geometry. `None` when the element is not an active live root.
 pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rels: &Relations<'_>) -> Option<u64> {
     let n = &view.nodes()[i];
     let live = n.a11y.live.or_else(|| roles::default_live(n.role()))?;
     if live == crate::LiveRegion::Off { return None; }
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     live.hash(&mut h);
     let secure = n.is_secure();
     secure.hash(&mut h);
@@ -416,7 +444,7 @@ pub(super) fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rel
     }
     if !secure {
         if let Some(input) = n.input.as_deref() {
-            input.edit.text.hash(&mut h);
+            crate::runtime::hooks::a11y_hash_input_text(input, &mut h);
         } else if let Some(t) = n.text_spec() {
             text::spoken_text(t).hash(&mut h);
         }
@@ -477,7 +505,7 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     }
     let cname = (author.is_none()
         && text_spec.is_none()
-        && (roles::named_from_content(resolved_role) || roles::named_by_accesskit(resolved_role)))
+        && (roles::named_from_content(resolved_role) || roles::named_by_bridge(resolved_role)))
         .then(|| content_name(view, i))
         .filter(|s| !s.is_empty());
     // A list item nothing lands on (a document's list) is read through its children, as ARIA
@@ -496,12 +524,12 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
     }
     if let Some(rd) = role_description(view, i) { node.set_role_description(rd); }
     if let Some(m) = more {
-        if m.invalid() { node.set_invalid(accesskit::Invalid::True); }
-        if m.read_only { node.set_read_only(); }
+        if m.invalid() { node.set_invalid(rune_a11y::Invalid::True); }
+        if m.read_only() { node.set_read_only(); }
         if let Some(asc) = m.sorted {
-            node.set_sort_direction(if asc { accesskit::SortDirection::Ascending } else { accesskit::SortDirection::Descending });
+            node.set_sort_direction(if asc { rune_a11y::SortDirection::Ascending } else { rune_a11y::SortDirection::Descending });
         }
-        if m.busy { node.set_busy(); }
+        if m.busy() { node.set_busy(); }
         if m.multiselectable() { node.set_multiselectable(); }
         if m.required() { node.set_required(); }
         set_ak_enum!(node, m.has_popup, set_has_popup, HasPopup => AkPopup { Menu, Listbox, Tree, Grid, Dialog });
@@ -673,6 +701,12 @@ pub(super) fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, 
                 node.add_action(Ak::ScrollRight);
             }
         }
+    } else if !n.inert()
+        && view.allowed(i)
+        && !view.node_press_disabled(i)
+        && handlers.is_some_and(|h| h.on_press.is_some())
+    {
+        node.add_action(Ak::Click);
     }
     if w.scrolled && view.allowed(i) { node.add_action(Ak::ScrollIntoView); }
     node

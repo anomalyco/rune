@@ -4,6 +4,8 @@
 //! dependencies, and identical behavior on every target (avoiding `half`'s `F16C` CPUID dispatch
 //! trap on Android `x86_64` emulators and eliminating `half` + `zerocopy-derive` from `rune-paint`).
 
+#![forbid(unsafe_code)]
+
 /// Converts an `f32` to IEEE-754 binary16 bits using round-to-nearest, ties-to-even.
 ///
 /// Preserves signed zeros (`±0.0`), converts subnormals with proper rounding (including carry from

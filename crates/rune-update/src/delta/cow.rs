@@ -59,7 +59,7 @@ impl PageCache {
         self.lens.fill(0);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "diff"))]
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.data.len()
     }

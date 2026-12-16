@@ -7,9 +7,10 @@
 //! worker after [`LINGER`]; `> 0` keeps up to `keep` workers alive indefinitely). Every retiring
 //! worker runs [`super::on_idle`] on its way out when it ran work since its last tidy. Delayed
 //! tasks ([`super::spawn_after`]) share a single lazy timer thread (`rune-timer`) that forwards
-//! due jobs to the pool and exits [`LINGER`] after its last dispatch instead of parking an
-//! `8 MiB`-stack worker thread inside `std::thread::sleep`.
+//! due jobs to the pool and exits [`LINGER`] after its last dispatch instead of parking a
+//! pool worker thread inside `std::thread::sleep`.
 
+use std::borrow::Cow;
 use std::collections::{BinaryHeap, VecDeque};
 use std::ops::Deref;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -28,12 +29,63 @@ const LINGER: Duration = Duration::from_secs(10);
 /// How long default-policy kept workers wait with zero tasks before hibernating back to zero
 /// threads, returning committed stack pages and thread-local scratch to the OS.
 const KEEP_IDLE_EXIT: Duration = Duration::from_secs(60);
-/// Each thread's stack reservation: image decoding runs here, and an SVG at `rune-image`'s
-/// 512-level nesting bound needs ~2.3 MiB in `usvg` + `resvg` on an LTO build. Address space
-/// only; pages are committed as a thread touches them.
-const STACK: usize = 8 * 1024 * 1024;
+/// Each thread's stack reservation: pure-Rust `rune-svg` is strictly iterative across SVG
+/// nesting (512+ levels), so 2 MiB cuts per-worker stack address space 4× from 8 MiB while
+/// keeping comfortable headroom for bounded curve-subdivision stroking and image/font decoding.
+const STACK: usize = 2 * 1024 * 1024;
 
-type Job = (String, Box<dyn FnOnce() + Send>);
+/// Compact owned task name: stores names up to 30 UTF-8 bytes inline with zero heap
+/// allocation (covering `&'static str` and non-static `&'a str` equally), falling back to a
+/// boxed slice for longer names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TaskName {
+    Inline { len: u8, buf: [u8; 30] },
+    Heap(Box<str>),
+}
+
+impl TaskName {
+    pub(super) fn from_cow(name: Cow<'_, str>) -> Self {
+        let bytes = name.as_bytes();
+        if bytes.len() <= 30 {
+            let mut buf = [0u8; 30];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            match name {
+                Cow::Owned(s) => Self::Heap(s.into_boxed_str()),
+                Cow::Borrowed(s) => Self::Heap(s.into()),
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => {
+                // Invariant: `buf[..*len]` was copied verbatim from a valid `&str`.
+                std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or("")
+            }
+            Self::Heap(s) => s,
+        }
+    }
+}
+
+impl From<&str> for TaskName {
+    fn from(s: &str) -> Self {
+        Self::from_cow(Cow::Borrowed(s))
+    }
+}
+
+impl From<String> for TaskName {
+    fn from(s: String) -> Self {
+        Self::from_cow(Cow::Owned(s))
+    }
+}
+
+type Job = (TaskName, Box<dyn FnOnce() + Send>);
 
 /// Idle-retention policy for the pool's baseline worker slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,7 +338,7 @@ impl PoolHandle {
     /// or drop the user closure without holding a mutex.
     fn try_run(
         &self,
-        name: String,
+        name: TaskName,
         work: Box<dyn FnOnce() + Send>,
     ) -> Result<(), (std::io::Error, Job)> {
         let mut s = self.lock();
@@ -320,7 +372,7 @@ impl PoolHandle {
 
     /// Queues `work`, and starts a thread for it when every thread is busy. Fails only when no
     /// thread is running and the system gives no new one.
-    fn run(&self, name: String, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    fn run(&self, name: TaskName, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
         match self.try_run(name, work) {
             Ok(()) => Ok(()),
             Err((error, rejected)) => {
@@ -347,7 +399,7 @@ impl PoolHandle {
         loop {
             if let Some((name, work)) = s.jobs.pop_front() {
                 drop(s);
-                describe(&name);
+                describe(name.as_str());
                 // A task that panics ends itself, not the thread (the panic hook has reported it).
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();
                 describe("idle");
@@ -425,13 +477,13 @@ static POOL: Pool = Pool::new(
 
 /// Queues `work`, and starts a thread for it when every thread is busy. Fails only when no
 /// thread is running and the system gives no new one.
-pub(super) fn run(name: String, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+pub(super) fn run(name: TaskName, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
     PoolHandle::Static(&POOL).run(name, work)
 }
 
 /// Schedules `work` onto the shared pool after `delay` using the single lazy timer thread.
 pub(super) fn run_after(
-    name: String,
+    name: TaskName,
     delay: Duration,
     work: Box<dyn FnOnce() + Send>,
 ) -> std::io::Result<()> {
@@ -453,15 +505,23 @@ pub(super) fn keep() -> usize {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn describe(name: &str) {
+    use std::cell::RefCell;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
     const PREFIX: &str = "rune-task: ";
-    // UTF-16 never has more units than UTF-8 has bytes: one exact-bound buffer, no temporary String.
-    let mut wide: Vec<u16> = Vec::with_capacity(PREFIX.len() + name.len() + 1);
-    wide.extend(PREFIX.encode_utf16());
-    wide.extend(name.encode_utf16());
-    wide.push(0);
-    // SAFETY: the pseudo-handle names this thread; the string is NUL-terminated and outlives the call.
-    unsafe { SetThreadDescription(GetCurrentThread(), wide.as_ptr()) };
+    const MAX_RETAINED_CAP: usize = 512;
+    thread_local! {
+        static WIDE_NAME: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    }
+    WIDE_NAME.with(|cell| {
+        let mut wide = cell.borrow_mut();
+        crate::text::encode_wide_nul_into(&mut wide, &[PREFIX, name]);
+        // SAFETY: the pseudo-handle names this thread; the string is NUL-terminated and outlives the call.
+        unsafe { SetThreadDescription(GetCurrentThread(), wide.as_ptr()) };
+        if wide.capacity() > MAX_RETAINED_CAP {
+            wide.clear();
+            wide.shrink_to(MAX_RETAINED_CAP);
+        }
+    });
 }
 
 #[cfg(not(target_os = "windows"))]

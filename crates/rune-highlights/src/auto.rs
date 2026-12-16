@@ -512,7 +512,7 @@ pub(crate) fn lex_line_slice(
                 if b >= 0x80 {
                     let ch = line[i..].chars().next().unwrap_or('\u{FFFD}');
                     let ch_len = ch.len_utf8();
-                    if unicode_ident::is_xid_start(ch) {
+                    if rune_unicode::is_xid_start(ch) {
                         let end = scan_ident_from(line, i + ch_len);
                         let tok = if ctx.after_fn_kw || is_call_suffix(bytes, end) {
                             TOK_FUNCTION

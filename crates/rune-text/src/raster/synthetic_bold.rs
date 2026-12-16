@@ -5,46 +5,21 @@
 //! widens each advance by a pixel ([`ADVANCE`]). Which runs take it is
 //! `system_weight::synthetic_bold`; their brush carries [`SYNTHETIC_BOLD`] to the rasteriser.
 
-use std::ops::Range;
+use std::cell::{RefCell, RefMut};
 
+use rune_svg::aaa::{Mask, Scratch, Style};
+use rune_svg::path_stroke::Stroke;
+use rune_svg::{Command, Format, Join, Origin, Placement, Point};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use zeno::{Command, Format, Join, Mask, Origin, Placement, Point, Stroke};
-
-use crate::Span;
 
 /// What Blink adds to each advance in synthetic bold, in points (`SimpleFontData`'s
 /// `SyntheticBoldOffset`, a CSS pixel).
 pub(crate) const ADVANCE: f32 = 1.0;
 
-/// The brush bit of a glyph run in synthetic bold; the rest is its `Ink`.
-pub(crate) const SYNTHETIC_BOLD: u32 = 0x8000_0000;
-
-/// The brushes `ranges` take: each piece's layout-span ordinal (the last layout-affecting span
-/// over it) with [`SYNTHETIC_BOLD`], split where those spans change.
-pub(crate) fn inks(ranges: &[Range<usize>], spans: &[Span]) -> Vec<(Range<usize>, u32)> {
-    if ranges.is_empty() {
-        return Vec::new();
-    }
-    let map = crate::layout::span_map::SpanMap::new(
-        crate::layout::span::layout_spans(spans).enumerate().map(|(i, s)| {
-            let ink = i
-                .checked_add(1)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n <= crate::layout::mono_cells::INK_SPAN_MASK)
-                .unwrap_or(0);
-            (s.start as usize..s.end as usize, ink)
-        }),
-    );
-    let mut out = Vec::with_capacity(ranges.len());
-    for r in ranges {
-        map.for_each_in(r.clone(), |piece, ink| {
-            out.push((piece, ink.unwrap_or(0) | SYNTHETIC_BOLD));
-        });
-    }
-    out
-}
+/// Upper bound on retained thread-local synthetic-bold scratch bytes before releasing back to `0`.
+const MAX_SCRATCH_BYTES: usize = 512 << 10;
 
 /// The stroke Skia adds round a glyph `ppem` device px tall (`SkScalarInterpFunc` over
 /// 9 → 1/24 and 36 → 1/32, held past either end).
@@ -53,20 +28,80 @@ pub(crate) fn stroke(ppem: f32) -> f32 {
     ppem * (1.0 / 24.0 + t * (1.0 / 32.0 - 1.0 / 24.0))
 }
 
-struct BoldPen {
+#[derive(Default)]
+struct BoldScratch {
+    location: Vec<NormalizedCoord>,
+    path: Vec<Command>,
+    raster: Scratch,
+    mask: Vec<u8>,
+}
+
+impl BoldScratch {
+    fn heap_bytes(&self) -> usize {
+        self.location
+            .capacity()
+            .saturating_mul(std::mem::size_of::<NormalizedCoord>())
+            .saturating_add(self.path.capacity().saturating_mul(std::mem::size_of::<Command>()))
+            .saturating_add(self.raster.heap_bytes())
+            .saturating_add(self.mask.capacity())
+    }
+
+    fn finish_call(&mut self) {
+        self.location.clear();
+        self.path.clear();
+        self.raster.clear();
+        self.mask.clear();
+        if self.heap_bytes() > MAX_SCRATCH_BYTES {
+            *self = Self::default();
+        }
+    }
+}
+
+struct BoldScratchGuard<'a>(RefMut<'a, BoldScratch>);
+
+impl Drop for BoldScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_call();
+    }
+}
+
+thread_local! {
+    static BOLD_SCRATCH: RefCell<BoldScratch> = RefCell::new(BoldScratch::default());
+}
+
+/// Releases this thread's synthetic-bold rasterizer scratch buffers on idle rest.
+pub(crate) fn shrink_idle_scratch() {
+    BOLD_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                *s = BoldScratch::default();
+            }
+        })
+        .ok();
+}
+
+struct BoldPen<'a> {
     lean: f32,
     phase_x: f32,
     shift_y: f32,
-    path: Vec<Command>,
+    path: &'a mut Vec<Command>,
 }
 
-impl BoldPen {
-    fn p(&self, x: f32, y: f32) -> Point { Point::new(x + y * self.lean + self.phase_x, y - self.shift_y) }
+impl BoldPen<'_> {
+    fn p(&self, x: f32, y: f32) -> Point {
+        Point::new(x + y * self.lean + self.phase_x, y - self.shift_y)
+    }
 }
 
-impl OutlinePen for BoldPen {
-    fn move_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Command::MoveTo(a)); }
-    fn line_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Command::LineTo(a)); }
+impl OutlinePen for BoldPen<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let a = self.p(x, y);
+        self.path.push(Command::MoveTo(a));
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let a = self.p(x, y);
+        self.path.push(Command::LineTo(a));
+    }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
         let (a, b) = (self.p(cx0, cy0), self.p(x, y));
         self.path.push(Command::QuadTo(a, b));
@@ -75,41 +110,81 @@ impl OutlinePen for BoldPen {
         let (a, b, c) = (self.p(c0x, c0y), self.p(c1x, c1y), self.p(x, y));
         self.path.push(Command::CurveTo(a, b, c));
     }
-    fn close(&mut self) { self.path.push(Command::Close); }
+    fn close(&mut self) {
+        self.path.push(Command::Close);
+    }
 }
 
-/// `glyph`'s coverage at `ppem` emboldened, its pen `phase_x` right and `shift_y` down of the
-/// whole pixel, leaning `skew` degrees (`top` is rows above the baseline).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn mask(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f32, phase_x: f32, shift_y: f32, skew: u8) -> Option<(Vec<u8>, Placement)> {
+fn rasterize_into(
+    scratch: &mut BoldScratch,
+    font: &FontRef<'_>,
+    coords: &[i16],
+    glyph: u16,
+    ppem: f32,
+    phase_x: f32,
+    shift_y: f32,
+    skew: u8,
+) -> Option<Placement> {
     let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
-    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
-    let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
-    let mut pen = BoldPen { lean, phase_x, shift_y, path: Vec::new() };
-    g.draw(DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&location)), &mut pen).ok()?;
-    let path = pen.path;
-    if path.is_empty() {
+    scratch.location.clear();
+    scratch
+        .location
+        .extend(coords.iter().map(|&c| NormalizedCoord::from_bits(c)));
+    let lean = if skew == 0 {
+        0.0
+    } else {
+        (skew as f32).to_radians().tan()
+    };
+    scratch.path.clear();
+    let mut pen = BoldPen {
+        lean,
+        phase_x,
+        shift_y,
+        path: &mut scratch.path,
+    };
+    g.draw(
+        DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&scratch.location)),
+        &mut pen,
+    )
+    .ok()?;
+    if scratch.path.is_empty() {
         return None;
     }
     let mut style = Stroke::new(stroke(ppem));
     style.join(Join::Miter).miter_limit(4.0);
-    let (mut out, at) = Mask::new(&path[..]).style(style).format(Format::Alpha).origin(Origin::BottomLeft).inspect(|_, _, _| {}).render();
-    // Stroke and fill: the fill's coverage joins the stroke's, inside its bounds.
-    let (fill, f) = Mask::new(&path[..]).format(Format::Alpha).origin(Origin::BottomLeft).inspect(|_, _, _| {}).render();
-    let (dx, dy) = (f.left - at.left, at.top - f.top);
-    for row in 0..f.height as i32 {
-        for col in 0..f.width as i32 {
-            let (x, y) = (col + dx, row + dy);
-            if x < 0 || y < 0 || x >= at.width as i32 || y >= at.height as i32 {
-                continue;
-            }
-            let o = &mut out[(y * at.width as i32 + x) as usize];
-            *o = (*o).max(fill[(row * f.width as i32 + col) as usize]);
-        }
-    }
-    Some((out, at))
+    let at = Mask::with_scratch(&scratch.path[..], &mut scratch.raster)
+        .style(Style::Embolden(style))
+        .format(Format::Alpha)
+        .origin(Origin::BottomLeft)
+        .render_into_vec(&mut scratch.mask);
+    Some(at)
 }
 
-#[cfg(test)]
-#[path = "synthetic_bold_tests.rs"]
-mod tests;
+/// Rasterizes `glyph`'s emboldened coverage into thread-local reusable scratch buffers and passes
+/// the mutable coverage slice and [`Placement`] to `f` without per-glyph heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_mask<R>(
+    font: &FontRef<'_>,
+    coords: &[i16],
+    glyph: u16,
+    ppem: f32,
+    phase_x: f32,
+    shift_y: f32,
+    skew: u8,
+    f: impl FnOnce(Option<(&mut [u8], Placement)>) -> R,
+) -> R {
+    BOLD_SCRATCH.with(|cell| {
+        if let Ok(scratch) = cell.try_borrow_mut() {
+            let mut guard = BoldScratchGuard(scratch);
+            let at = rasterize_into(&mut guard.0, font, coords, glyph, ppem, phase_x, shift_y, skew);
+            let arg = at.map(|p| (&mut guard.0.mask[..], p));
+            f(arg)
+        } else {
+            let mut local = BoldScratch::default();
+            let at = rasterize_into(&mut local, font, coords, glyph, ppem, phase_x, shift_y, skew);
+            let arg = at.map(|p| (&mut local.mask[..], p));
+            f(arg)
+        }
+    })
+}

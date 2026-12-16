@@ -460,7 +460,7 @@ fn decode_region_for_kind(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     compact_xr: bool,
     srgb_blend: bool,
     scale: f32,
@@ -511,7 +511,7 @@ pub(crate) fn capture_cpu_buffer(
 ) {
     for req in requests {
         let res = crop_rect(req.rect, scale, size).and_then(|region| {
-            decode_region_for_kind(bgra, stride, region, wgpu::TextureFormat::Bgra8Unorm, false, true, scale, req.kind)
+            decode_region_for_kind(bgra, stride, region, rune_gpu::TextureFormat::Bgra8Unorm, false, true, scale, req.kind)
         });
         emit(req.id, res);
     }
@@ -528,7 +528,7 @@ pub(crate) struct CaptureItem {
 /// A single staged GPU texture-to-buffer copy answering one or more capture requests for one frame.
 pub(crate) struct GpuCaptureBatch {
     pub(crate) readback: rune_staging::Readback,
-    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) compact_xr: bool,
     pub(crate) srgb_blend: bool,
     pub(crate) scale: f32,
@@ -540,11 +540,11 @@ pub(crate) struct GpuCaptureBatch {
 /// are answered immediately via `emit`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gpu_captures(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
-    texture: &wgpu::Texture,
+    device: &rune_gpu::Device,
+    encoder: &mut rune_gpu::CommandEncoder,
+    texture: &rune_gpu::Texture,
     can_copy: bool,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
     size: (u32, u32),
     scale: f32,
@@ -592,7 +592,7 @@ pub(crate) fn encode_gpu_captures(
     let bw = bx1 - bx0;
     let bh = by1 - by0;
     let readback = rune_staging::Readback::new(device, "frame capture readback", bw, bh, bpp);
-    readback.copy_from_origin(encoder, texture, wgpu::Origin3d { x: bx0, y: by0, z: 0 });
+    readback.copy_from_origin(encoder, texture, rune_gpu::Origin3d { x: bx0, y: by0, z: 0 });
     let items = valid
         .into_iter()
         .map(|(id, kind, [x, y, w, h])| CaptureItem { id, rel_rect: [x - bx0, y - by0, w, h], kind })
@@ -657,7 +657,7 @@ impl GpuCaptureBatch {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish_blocking(
         self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
     ) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
         self.map_and_decode(device, || false)
     }
@@ -667,16 +667,16 @@ impl GpuCaptureBatch {
     #[cfg(not(target_arch = "wasm32"))]
     fn map_and_decode(
         &self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         is_lost: impl Fn() -> bool,
     ) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
         let map_status = Arc::new(std::sync::Mutex::new(None));
         let map_slot = Arc::clone(&map_status);
         let slice = self.readback.buffer().slice(..);
-        slice.map_async(wgpu::MapMode::Read, move |res| {
+        slice.map_async(rune_gpu::MapMode::Read, move |res| {
             *crate::sync::lock_unpoisoned(&map_slot) = Some(res);
         });
-        let poll = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely());
+        let poll = rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely());
         let mapped = crate::sync::lock_unpoisoned(&map_status).take();
         let err = if is_lost() {
             CaptureError::DeviceLost
@@ -704,7 +704,7 @@ impl GpuCaptureBatch {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn finish_blocking(
         self,
-        _device: &wgpu::Device,
+        _device: &rune_gpu::Device,
     ) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
         self.items
             .into_iter()

@@ -5,7 +5,7 @@
 //! complex-script dictionaries (about 3.8 MB: 2.0 MB CJK word data plus 1.8 MB
 //! Thai/Lao/Khmer/Burmese word and line data). Parley takes these boundaries for both word breaks
 //! inside those runs and line-break opportunities in Thai, Lao, Khmer and Burmese
-//! (`parley_engine::dictionary`), and selection / word motion take them from [`words`].
+//! (`engine::analyze`), and selection / word motion take them from [`words`].
 //!
 //! Using `libicucore`'s `UBRK_WORD` directly (rather than `CFStringTokenizer`, whose Japanese
 //! tokenizer runs Apple's MeCab morpheme splitter and splits compounds such as `日本語` into
@@ -32,17 +32,16 @@ const MAX_SCRATCH_UNITS: usize = 1024;
 
 /// Gives Parley Apple's system ICU word boundaries (macOS and iOS), once per process.
 pub(crate) fn install() {
-    parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
 }
 
 /// Appends the word boundaries strictly inside `text` (ascending UTF-8 byte offsets) for one
 /// dictionary language (`th`, `lo`, `km`, `my`, or `ja`).
-pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) -> bool {
     if text.is_empty() {
-        return;
+        return true;
     }
     let Some(bounds) = word_bounds(text, language) else {
-        return;
+        return false;
     };
     // ICU's word iterator can end a token where UAX #14 forbids a line break: after standalone
     // marks with no base letter (U+0E31 U+0308; LineBreakTest 17.0.0, case 14571), and before a
@@ -53,6 +52,7 @@ pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
             .into_iter()
             .filter(|&b| super::is_valid_dictionary_boundary(text, b)),
     );
+    true
 }
 
 /// `text`'s word boundaries as strictly ascending UTF-8 byte offsets past `0`, ending with

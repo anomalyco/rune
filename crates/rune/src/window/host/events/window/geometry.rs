@@ -212,10 +212,17 @@ impl Host {
         }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    pub(super) fn on_moved(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn on_moved(
+        &mut self,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] event_loop: &ActiveEventLoop,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] display_changed: bool,
+    ) {
         #[cfg(target_os = "macos")]
         let pending_latency = self.stage_display_frame_latency();
+        #[cfg(target_os = "macos")]
+        if self.win.as_ref().is_some_and(|l| (l.window.scale_factor() as f32 - self.app.rt().window_scale()).abs() > f32::EPSILON) {
+            self.revoke_metal_pose_lease();
+        }
         #[cfg(target_os = "macos")]
         let mut resized = false;
         let Some(l) = self.win.as_mut() else { return };
@@ -287,7 +294,9 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         {
-            self.sync_subpixel_order();
+            if display_changed || scale_changed {
+                self.sync_subpixel_order();
+            }
             if self.sync_windows_input_pane_inset()
                 && let Some(l) = self.win.as_ref()
             {
@@ -297,8 +306,15 @@ impl Host {
         self.note_edr_screen_change();
     }
 
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
-    pub(super) fn on_resized(&mut self, event_loop: &ActiveEventLoop, size: winit::dpi::PhysicalSize<u32>) {
+    pub(super) fn on_resized(
+        &mut self,
+        #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
+        event_loop: &ActiveEventLoop,
+        size: winit::dpi::PhysicalSize<u32>,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] display_changed: bool,
+    ) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         let Some(l) = self.win.as_mut() else { return };
                 let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
@@ -355,12 +371,16 @@ impl Host {
             app.rt_mut().cancel_timer_frame();
             self.idle = true;
             self.reset_frame_hold();
+            self.on_shortcuts_inhibit_minimized(true);
             #[cfg(target_os = "windows")]
             self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
             #[cfg(target_os = "windows")]
             {
                 self.cancel_direct_manipulation();
                 self.reset_windows_input_pane_inset();
+            }
+            if self.release_gpu_minimized.is_some() {
+                self.note_window_minimized(crate::time::now());
             }
             return;
         }
@@ -369,13 +389,28 @@ impl Host {
             dm.resize(size.width, size.height);
         }
         let origin_moved = sync_screen_origin_core(app.rt_mut(), &l.window);
+        self.on_shortcuts_inhibit_minimized(minimized);
         #[cfg(target_os = "windows")]
         let kb_inset_changed = self.sync_windows_input_pane_inset();
         #[cfg(not(target_os = "windows"))]
         let kb_inset_changed = false;
+        if self.release_gpu_minimized.is_some() {
+            if minimized {
+                self.note_window_minimized(crate::time::now());
+            } else {
+                self.note_window_restored();
+            }
+        }
         #[cfg(target_os = "windows")]
         if maximize_changed {
             self.sync_window_backdrop(true);
+        }
+        // Right/bottom edge drags across monitors emit `Resized` with `SWP_NOMOVE` (no `Moved`),
+        // so refresh subpixel order and EDR before drawing once the monitor transition is observed.
+        #[cfg(target_os = "windows")]
+        if display_changed {
+            self.sync_subpixel_order();
+            self.note_edr_screen_change();
         }
         #[cfg(target_os = "windows")]
         if self.try_handle_drag_resize(size, scale, event_loop) {
@@ -445,6 +480,8 @@ impl Host {
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_scale_factor_changed(&mut self, event_loop: &ActiveEventLoop, scale_factor: f64) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         #[cfg(target_os = "linux")]
         if !self.wayland {
             crate::platform::text_scale::refresh_x11_dpi();

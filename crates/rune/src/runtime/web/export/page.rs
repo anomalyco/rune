@@ -4,7 +4,7 @@
 //! breakpoint differs. Identical rules share a class.
 
 use std::borrow::Cow;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 use std::fmt::Write;
 
 use super::ExportNode;

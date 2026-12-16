@@ -76,11 +76,11 @@ fn relayout(
     pl
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -94,7 +94,7 @@ fn assert_prefill_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, label: &
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: pre-fill width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: pre-fill full_width");
     assert_eq!(inc.total_visual_lines(), cold.total_visual_lines(), "{label}: pre-fill visual lines");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: pre-fill para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: pre-fill para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: pre-fill para {i} y_frac");
@@ -114,7 +114,7 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     assert_eq!(inc.height.to_bits(), cold.height.to_bits(), "{label}: height");
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -128,15 +128,15 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     }
     let (fi, fc) = (TextFlow::Paragraphs(inc), TextFlow::Paragraphs(cold));
     for &at in sample_bytes {
-        let ci = fi.caret(at, parley::layout::Affinity::Downstream, 2.0);
-        let cc = fc.caret(at, parley::layout::Affinity::Downstream, 2.0);
+        let ci = fi.caret(at, crate::Affinity::Downstream, 2.0);
+        let cc = fc.caret(at, crate::Affinity::Downstream, 2.0);
         assert_eq!(
             (ci.x0.to_bits(), ci.y0.to_bits(), ci.x1.to_bits(), ci.y1.to_bits()),
             (cc.x0.to_bits(), cc.y0.to_bits(), cc.x1.to_bits(), cc.y1.to_bits()),
             "{label}: caret at {at}"
         );
-        let mid_x = ((ci.x0 + ci.x1) * 0.5) as f32;
-        let mid_y = ((ci.y0 + ci.y1) * 0.5) as f32;
+        let mid_x = (ci.x0 + ci.x1) * 0.5;
+        let mid_y = (ci.y0 + ci.y1) * 0.5;
         let hi = fi.hit(mid_x, mid_y);
         let hc = fc.hit(mid_x, mid_y);
         assert_eq!((hi.index, hi.side, hi.before), (hc.index, hc.side, hc.before), "{label}: hit at {at}");
@@ -260,8 +260,7 @@ fn multi_run_mixed_widths_skip_fitting_runs_and_split_only_overflowing_run() {
     let after_runs = pl1.paragraphs.iter().filter(|p| !p.is_shaped() && p.is_run()).count();
     assert_eq!(after_runs, 4, "overflowing Run 1 must split into two subruns around shaped line 700");
     let wide_p = pl1
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == ranges[700].0 && p.end_byte() == ranges[700].1)
         .expect("line 700 must be its own shaped paragraph after Run 1 splits");
     assert!(wide_p.is_shaped() && wide_p.layout.len() >= 2, "line 700 must shape and wrap at 220 px");
@@ -288,8 +287,7 @@ fn partially_filled_alignment_change_and_edit_plus_resize_preserve_metrics_and_s
     assert!(pl0.waiting(), "partial fill of lines 25..=30 must leave waiting paragraphs");
     let single_waiting = pl0.paragraphs.iter().filter(|p| !p.is_shaped() && !p.is_run()).count();
     let packed_subruns: Vec<_> = pl0
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .filter(|p| !p.is_shaped() && p.is_run())
         .map(|p| (p.start, p.end, p.lines, p.key))
         .collect();
@@ -305,7 +303,7 @@ fn partially_filled_alignment_change_and_edit_plus_resize_preserve_metrics_and_s
     );
     for &(s, e, lines, key) in &packed_subruns {
         assert!(
-            pl1.paragraphs.iter().any(|p| !p.is_shaped() && p.is_run() && p.start == s && p.end == e && p.lines == lines && p.key == key),
+            pl1.resolved_paragraphs().any(|p| !p.is_shaped() && p.is_run() && p.start == s && p.end == e && p.lines == lines && p.key == key),
             "packed subrun {s}..{e} must stay intact across alignment + width rebreak"
         );
     }
@@ -459,7 +457,7 @@ fn blank_separated_and_trailing_newline_fills_avoid_full_scans() {
             panic!("double-newline: expected ParagraphLayout");
         };
         assert!(pl.waiting(), "double-newline: expected deferred waiting paragraphs");
-        assert!(pl.paragraphs.iter().any(|p| p.is_shaped() && p.start == p.end), "double-newline: expected shaped blank separators");
+        assert!(pl.paragraphs.iter().any(|p| p.is_shaped() && p.is_blank()), "double-newline: expected shaped blank separators");
         assert_zero_scan_fills(&mut ts, &mut pl, 128, "double-newline");
         let _ = ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
         assert!(!pl.waiting(), "double-newline: drain must complete");
@@ -483,7 +481,7 @@ fn blank_separated_and_trailing_newline_fills_avoid_full_scans() {
             panic!("trailing-newline: expected ParagraphLayout");
         };
         assert!(pl.waiting(), "trailing-newline: expected deferred waiting paragraphs");
-        assert!(pl.paragraphs.last().is_some_and(|p| p.is_shaped() && p.start == p.end), "trailing-newline: expected trailing shaped blank");
+        assert!(pl.paragraphs.last().is_some_and(|p| p.is_shaped() && p.is_blank()), "trailing-newline: expected trailing shaped blank");
         assert_zero_scan_fills(&mut ts, &mut pl, 128, "trailing-newline");
         let _ = ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
         assert!(!pl.waiting(), "trailing-newline: drain must complete");
@@ -524,7 +522,7 @@ fn post_splice_blank_separator_edits_and_unseeded_self_heal_avoid_fill_scans() {
             assert!(pl0.waiting());
             let mut pl1 = relayout(&mut ts, &spec1, true, scale, max_w, Alignment::Start, pl0, use_owned, "splice-insert");
             assert!(pl1.waiting(), "{mode}/splice-insert: must stay waiting after splice");
-            assert!(pl1.paragraphs.get(3).is_some_and(|p| p.is_shaped() && p.start == p.end), "{mode}/splice-insert: expected inserted blank");
+            assert!(pl1.paragraphs.get(3).is_some_and(|p| p.is_shaped() && p.is_blank()), "{mode}/splice-insert: expected inserted blank");
             assert_zero_scan_fills(&mut ts, &mut pl1, 128, &format!("{mode}/splice-insert"));
             let _ = ts.fill_paragraphs_in_place(&mut pl1, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
             assert!(!pl1.waiting());
@@ -574,7 +572,11 @@ fn post_splice_blank_separator_edits_and_unseeded_self_heal_avoid_fill_scans() {
         let TextLayout::Paragraphs(pl0) = ts.layout_text(&spec_dn, true, scale, max_w, Alignment::Start, None) else {
             panic!("{mode}: expected ParagraphLayout");
         };
-        let mut pl = Rc::new(pl0.with_span_proof(pl0.disjoint_spans, pl0.span_proof));
+        let mut pl = pl0.with_span_proof(pl0.disjoint_spans, pl0.span_proof);
+        if let Some(lz) = pl.lazy.as_mut() {
+            Rc::make_mut(lz).cost_stats.0 = types::ParagraphLayoutId::next();
+        }
+        let mut pl = Rc::new(pl);
         assert!(pl.waiting(), "{mode}: expected waiting paragraphs");
         let _ = types::take_cache_cost_scans();
         let _ = types::take_top2_scans();

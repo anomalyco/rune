@@ -122,32 +122,36 @@ impl RuntimeCore {
                 }
             }
             crate::text::TextLayout::Paragraphs(p) => {
-                let from = p
-                    .paragraphs
-                    .partition_point(|q| q.y + q.height < leaf.rows.start);
-                let to = p.paragraphs.partition_point(|q| q.y <= leaf.rows.end);
-                if let Some(last_q) = p.paragraphs[..from]
+                let from = p.partition_point_bottom_lt(leaf.rows.start);
+                let to = p.partition_point_y_le(leaf.rows.end);
+                if let Some(last_idx) = p.paragraphs[..from]
                     .iter()
-                    .rev()
-                    .find(|q| !q.is_shaped() || q.start < q.end)
+                    .rposition(|q| !q.is_shaped() || !q.is_blank())
                 {
-                    let first_y = p.paragraphs.first().map_or(last_q.y, |q| q.y);
+                    let last_q = p.paragraph(last_idx).expect("last_idx < len");
+                    let first_y = p.paragraph(0).map_or(last_q.y, |q| q.y);
                     let y0 = leaf.rest_origin[1] + first_y * tk - ink_pad_px;
                     let y1 = (leaf.rest_origin[1] + (last_q.y + last_q.height) * tk + ink_pad_px)
                         .max(y0 + 1.0);
                     note([box_x0, y0, box_x1, y1], !last_q.is_shaped());
                 }
-                if let Some(first_q) = p.paragraphs[to..]
+                if let Some(rel) = p.paragraphs[to..]
                     .iter()
-                    .find(|q| !q.is_shaped() || q.start < q.end)
+                    .position(|q| !q.is_shaped() || !q.is_blank())
                 {
-                    let last_q = p.paragraphs.last().unwrap_or(first_q);
+                    let first_q = p.paragraph(to + rel).expect("to + rel < len");
+                    let last_q = p
+                        .paragraphs
+                        .len()
+                        .checked_sub(1)
+                        .and_then(|i| p.paragraph(i))
+                        .unwrap_or(first_q);
                     let y0 = leaf.rest_origin[1] + first_q.y * tk - ink_pad_px;
                     let y1 = (leaf.rest_origin[1] + (last_q.y + last_q.height) * tk + ink_pad_px)
                         .max(y0 + 1.0);
                     note([box_x0, y0, box_x1, y1], !first_q.is_shaped());
                 }
-                for q in &p.paragraphs[from..to.max(from)] {
+                for q in p.resolved_paragraphs_range(from..to.max(from)) {
                     if !q.is_shaped() {
                         let y0 = leaf.rest_origin[1] + q.y * tk - ink_pad_px;
                         let y1 =
@@ -190,21 +194,21 @@ impl RuntimeCore {
 }
 
 #[inline]
-fn line_has_ink(layout: &parley::Layout<crate::text::Ink>, li: usize) -> bool {
+fn line_has_ink(layout: &crate::text::BrokenParagraph, li: usize) -> bool {
     let Some(line) = layout.get(li) else {
         return false;
     };
     line.items().any(|item| match item {
-        parley::PositionedLayoutItem::GlyphRun(gr) => {
+        crate::text::PositionedItem::GlyphRun(gr) => {
             !crate::text::is_hidden_size(gr.run().font_size()) && gr.glyphs().next().is_some()
         }
-        parley::PositionedLayoutItem::InlineBox(_) => true,
+        crate::text::PositionedItem::InlineBox(_) => true,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn note_omitted_layout_lines(
-    layout: &parley::Layout<crate::text::Ink>,
+    layout: &crate::text::BrokenParagraph,
     line_range: Range<usize>,
     piece_origin_y: f32,
     shown: [f32; 2],

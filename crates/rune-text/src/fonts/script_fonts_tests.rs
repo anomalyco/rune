@@ -1,5 +1,4 @@
-use icu_properties::CodePointMapData;
-use icu_properties::props::Script as UScript;
+use rune_unicode::{Script as UScript, script};
 
 use super::{build_script_map, char_script_tag, script_iso_tag, script_runs};
 
@@ -48,7 +47,7 @@ fn const_iso15924_table_maps_major_and_recent_scripts() {
         (UScript::MathematicalNotation, *b"Zmth"),
         (UScript::Symbols, *b"Zsym"),
         (UScript::SymbolsEmoji, *b"Zsye"),
-        (UScript::Blis, *b"Blis"),
+        (UScript::BlisSymbols, *b"Blis"),
         (UScript::Adlam, *b"Adlm"),
         (UScript::Garay, *b"Gara"),
         (UScript::Sunuwar, *b"Sunu"),
@@ -69,7 +68,6 @@ fn const_iso15924_table_maps_major_and_recent_scripts() {
 
 #[test]
 fn unicode_codepoints_map_to_expected_iso15924_tags() {
-    let map = CodePointMapData::<UScript>::new();
     let samples = [
         ('A', *b"Latn"),
         ('ش', *b"Arab"),
@@ -89,7 +87,7 @@ fn unicode_codepoints_map_to_expected_iso15924_tags() {
         ('ሀ', *b"Ethi"),
     ];
     for (ch, expected) in samples {
-        let script = map.get(ch);
+        let script = script(ch);
         assert_eq!(
             script_iso_tag(script),
             Some(expected),

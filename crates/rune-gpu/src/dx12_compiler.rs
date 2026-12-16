@@ -22,7 +22,7 @@ pub const DXC_DLL: &str = "dxcompiler.dll";
 
 /// The compiler [`pick`] chose, once.
 #[cfg(target_os = "windows")]
-static COMPILER: std::sync::OnceLock<wgpu::Dx12Compiler> = std::sync::OnceLock::new();
+static COMPILER: std::sync::OnceLock<crate::Dx12Compiler> = std::sync::OnceLock::new();
 
 /// The `dxcompiler.dll` the app named with [`set_dxc_path`], or none once [`pick`] looked first:
 /// whichever sets it first wins, so a path `set_dxc_path` accepted is the one `pick` uses.
@@ -63,7 +63,7 @@ pub fn set_dxc_path(path: impl Into<std::path::PathBuf>) -> bool {
 /// file I/O.
 ///
 /// Outside Windows, always returns `wgpu::Dx12Compiler::Fxc` with no filesystem access.
-pub fn pick() -> wgpu::Dx12Compiler {
+pub fn pick() -> crate::Dx12Compiler {
     pick_with_latch(&FXC_FALLBACK, || {
         #[cfg(target_os = "windows")]
         {
@@ -76,7 +76,7 @@ pub fn pick() -> wgpu::Dx12Compiler {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            wgpu::Dx12Compiler::Fxc
+            crate::Dx12Compiler::Fxc
         }
     })
 }
@@ -85,10 +85,10 @@ pub fn pick() -> wgpu::Dx12Compiler {
 /// and otherwise invoking `resolve`.
 pub(crate) fn pick_with_latch(
     latch: &AtomicBool,
-    resolve: impl FnOnce() -> wgpu::Dx12Compiler,
-) -> wgpu::Dx12Compiler {
+    resolve: impl FnOnce() -> crate::Dx12Compiler,
+) -> crate::Dx12Compiler {
     if latch.load(Ordering::Acquire) {
-        return wgpu::Dx12Compiler::Fxc;
+        return crate::Dx12Compiler::Fxc;
     }
     resolve()
 }
@@ -100,13 +100,13 @@ pub(crate) fn pick_with_latch(
 /// (`is_ready(&fallback)` is true), so an unrelated DX12 initialization failure that also fails
 /// under FXC neither latches FXC process-wide nor queues a misleading fallback diagnostic.
 pub fn create_with_fxc_fallback<I>(
-    compiler: wgpu::Dx12Compiler,
-    mut build: impl FnMut(wgpu::Dx12Compiler) -> I,
+    compiler: crate::Dx12Compiler,
+    mut build: impl FnMut(crate::Dx12Compiler) -> I,
     is_ready: impl Fn(&I) -> bool,
     on_fallback: impl FnOnce(&str),
 ) -> I {
     let dxc_path = match &compiler {
-        wgpu::Dx12Compiler::DynamicDxc { dxc_path } => Some(dxc_path.clone()),
+        crate::Dx12Compiler::DynamicDxc { dxc_path } => Some(dxc_path.clone()),
         _ => None,
     };
     let first = build(compiler);
@@ -116,7 +116,7 @@ pub fn create_with_fxc_fallback<I>(
     let Some(dxc_path) = dxc_path else {
         return first;
     };
-    let fallback = build(wgpu::Dx12Compiler::Fxc);
+    let fallback = build(crate::Dx12Compiler::Fxc);
     if is_ready(&fallback) {
         on_fallback(&dxc_path);
     }
@@ -185,12 +185,10 @@ pub(crate) fn flush_fallback_notice_in(
     true
 }
 
-/// Whether `instance` successfully initialized a DX12 HAL backend on Windows.
+/// Whether `instance` successfully initialized a DX12 backend on Windows.
 #[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-pub fn instance_has_dx12(instance: &wgpu::Instance) -> bool {
-    // SAFETY: borrows wgpu's DX12 HAL instance solely to check whether DX12 initialized.
-    unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }.is_some()
+pub fn instance_has_dx12(instance: &crate::Instance) -> bool {
+    instance.raw_factory().is_some()
 }
 
 /// Latches process-wide FXC fallback and queues the diagnostic notice for [`flush_fallback_notice`]
@@ -215,9 +213,9 @@ pub fn flush_fallback_notice() {
 /// other case (missing `exe`, relative path, missing DLL, or directory named `dxcompiler.dll`)
 /// returns `wgpu::Dx12Compiler::Fxc`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn from_exe(exe: Option<&std::path::Path>) -> wgpu::Dx12Compiler {
+pub fn from_exe(exe: Option<&std::path::Path>) -> crate::Dx12Compiler {
     let Some(exe_dir) = exe.and_then(std::path::Path::parent) else {
-        return wgpu::Dx12Compiler::Fxc;
+        return crate::Dx12Compiler::Fxc;
     };
     from_exe_dir(exe_dir)
 }
@@ -227,9 +225,9 @@ pub fn from_exe(exe: Option<&std::path::Path>) -> wgpu::Dx12Compiler {
 /// Rejects any non-absolute directory so `wgpu-hal` is never handed a bare DLL name or relative
 /// path that Windows' loader could satisfy from `PATH` or the current working directory.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn from_exe_dir(exe_dir: &std::path::Path) -> wgpu::Dx12Compiler {
+pub fn from_exe_dir(exe_dir: &std::path::Path) -> crate::Dx12Compiler {
     if !exe_dir.is_absolute() {
-        return wgpu::Dx12Compiler::Fxc;
+        return crate::Dx12Compiler::Fxc;
     }
     from_dll(&exe_dir.join(DXC_DLL))
 }
@@ -237,15 +235,15 @@ pub fn from_exe_dir(exe_dir: &std::path::Path) -> wgpu::Dx12Compiler {
 /// Resolves the DX12 shader compiler for a `dxcompiler.dll` path: `DynamicDxc` only for an
 /// absolute path to a regular file that is valid UTF-8, `Fxc` otherwise.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn from_dll(dll: &std::path::Path) -> wgpu::Dx12Compiler {
+pub fn from_dll(dll: &std::path::Path) -> crate::Dx12Compiler {
     if !dll.is_absolute() || !dll.is_file() {
-        return wgpu::Dx12Compiler::Fxc;
+        return crate::Dx12Compiler::Fxc;
     }
     match dll.to_str() {
-        Some(dxc_path) => wgpu::Dx12Compiler::DynamicDxc {
+        Some(dxc_path) => crate::Dx12Compiler::DynamicDxc {
             dxc_path: dxc_path.to_owned(),
         },
-        None => wgpu::Dx12Compiler::Fxc,
+        None => crate::Dx12Compiler::Fxc,
     }
 }
 

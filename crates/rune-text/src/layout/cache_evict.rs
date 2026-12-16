@@ -1,92 +1,8 @@
 #![forbid(unsafe_code)]
-//! Shaped-layout cache stale SLRU eviction budgets and oversized `parley::LayoutContext` scratch
-//! reset state machine.
+//! Shaped-layout cache stale SLRU eviction budgets and ghost ring.
 
 use super::{Cache, CacheValue, Entry};
 
-/// Text byte length above which shaping in the shared `parley::LayoutContext` can leave
-/// multi-MiB scratch vectors behind.
-pub(crate) const LAYOUT_CX_RESET_TEXT_BYTES: usize = 16 << 10;
-
-/// Consecutive quiet commits without an oversized shape before resetting `parley::LayoutContext`,
-/// so consecutive streaming deltas on a >16 KiB paragraph keep Parley's shaper LRU warm.
-const LAYOUT_CX_QUIET_COMMITS: u8 = 4;
-
-/// Explicit state machine tracking whether `TextSystem::layout_cx` grew for an oversized shape
-/// and has stayed quiet long enough to drop its scratch vectors.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum LayoutCxScratch {
-    #[default]
-    Normal,
-    Oversized {
-        touched_this_commit: bool,
-        quiet_commits: u8,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LayoutCxScratchEvent {
-    OversizedShape,
-    EndCommit,
-    Cleared,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LayoutCxScratchEffect {
-    None,
-    ResetLayoutCx,
-}
-
-impl LayoutCxScratch {
-    pub(crate) fn step(&mut self, event: LayoutCxScratchEvent) -> LayoutCxScratchEffect {
-        match (*self, event) {
-            (_, LayoutCxScratchEvent::Cleared) => {
-                *self = Self::Normal;
-                LayoutCxScratchEffect::None
-            }
-            (_, LayoutCxScratchEvent::OversizedShape) => {
-                *self = Self::Oversized {
-                    touched_this_commit: true,
-                    quiet_commits: 0,
-                };
-                LayoutCxScratchEffect::None
-            }
-            (Self::Normal, LayoutCxScratchEvent::EndCommit) => LayoutCxScratchEffect::None,
-            (
-                Self::Oversized {
-                    touched_this_commit: true,
-                    ..
-                },
-                LayoutCxScratchEvent::EndCommit,
-            ) => {
-                *self = Self::Oversized {
-                    touched_this_commit: false,
-                    quiet_commits: 0,
-                };
-                LayoutCxScratchEffect::None
-            }
-            (
-                Self::Oversized {
-                    touched_this_commit: false,
-                    quiet_commits,
-                },
-                LayoutCxScratchEvent::EndCommit,
-            ) => {
-                let next = quiet_commits.saturating_add(1);
-                if next >= LAYOUT_CX_QUIET_COMMITS {
-                    *self = Self::Normal;
-                    LayoutCxScratchEffect::ResetLayoutCx
-                } else {
-                    *self = Self::Oversized {
-                        touched_this_commit: false,
-                        quiet_commits: next,
-                    };
-                    LayoutCxScratchEffect::None
-                }
-            }
-        }
-    }
-}
 
 /// Shared heap byte budget across `layouts` + `paragraphs` (entry payloads plus hashbrown
 /// `map_bytes()`) kept after the commit that used them, evicted via 2-segment scan-resistant SLRU
@@ -102,10 +18,10 @@ pub(crate) const STALE_BYTES: usize = 384 << 10;
 
 /// Maximum commit-generation age (commits elapsed without re-use) for unreferenced single-hit
 /// probationary entries (`!is_promoted()`, `Rc::strong_count == 1`) in `layouts` + `paragraphs`.
-/// Entries strictly older than `PROB_MAX_AGE_COMMITS` (`age >= 3`) age out immediately on
+/// Entries strictly older than `PROB_MAX_AGE_COMMITS` (`age >= 2`) age out immediately on
 /// `end_commit()` / `trim_unused()` and recycle into `LayoutPool`, recording their `shape_key`
 /// in `ShapeGhostRing` so cyclic tab revisits promote directly into the protected SLRU.
-pub(crate) const PROB_MAX_AGE_COMMITS: u32 = 2;
+pub(crate) const PROB_MAX_AGE_COMMITS: u32 = 1;
 
 /// Shared entry-byte cap for unreferenced single-hit probationary entries (`!is_promoted()`)
 /// within the `PROB_MAX_AGE_COMMITS` window across `layouts` + `paragraphs` (applied against
@@ -135,7 +51,7 @@ pub(super) struct ShapeGhostRing {
 }
 
 impl ShapeGhostRing {
-    fn sync_gauge(&mut self) {
+    pub(super) fn sync_gauge(&mut self) {
         let ring_bytes = self.ring.capacity().saturating_mul(std::mem::size_of::<u64>());
         let set_bytes = super::hashbrown_map_bytes(self.set.capacity(), std::mem::size_of::<u64>());
         self.lease.set(
@@ -146,7 +62,7 @@ impl ShapeGhostRing {
     }
 
     #[inline]
-    pub(super) fn push(&mut self, shape: u64) {
+    pub(super) fn push_unsynced(&mut self, shape: u64) {
         if shape == 0 || !self.set.insert(shape) {
             return;
         }
@@ -157,6 +73,12 @@ impl ShapeGhostRing {
             self.cursor = (self.cursor + 1) & (SHAPE_GHOST_CAP - 1);
             self.set.remove(&evicted);
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn push(&mut self, shape: u64) {
+        self.push_unsynced(shape);
         self.sync_gauge();
     }
 
@@ -179,17 +101,6 @@ impl ShapeGhostRing {
 }
 
 impl<T> Cache<T> {
-    #[inline]
-    pub(super) fn record_ghost_shapes(&mut self, shapes: &[u64]) {
-        if shapes.is_empty() {
-            return;
-        }
-        let ghost = self.ghost.get_or_insert_with(Box::default);
-        for &shape in shapes {
-            ghost.push(shape);
-        }
-    }
-
     #[inline]
     pub(super) fn clear_ghost(&mut self) {
         self.ghost = None;
@@ -265,7 +176,7 @@ fn shrink_oversized_map<T>(cache: &mut Cache<T>, budget: usize) {
 
 #[inline]
 fn shrink_oversized_shared(
-    layouts: &mut Cache<std::rc::Rc<crate::Layout<crate::Ink>>>,
+    layouts: &mut Cache<std::rc::Rc<crate::BrokenParagraph>>,
     paragraphs: &mut Cache<std::rc::Rc<crate::ParagraphLayout>>,
     budget: usize,
 ) {
@@ -287,6 +198,13 @@ impl<T: ?Sized> CachePinned for std::rc::Rc<T> {
     #[inline]
     fn is_pinned(&self) -> bool {
         std::rc::Rc::strong_count(self) > 1
+    }
+}
+
+impl<T: ?Sized> CachePinned for std::sync::Arc<T> {
+    #[inline]
+    fn is_pinned(&self) -> bool {
+        std::sync::Arc::strong_count(self) > 1
     }
 }
 
@@ -582,16 +500,14 @@ fn collect_slru_items<T: CachePinned>(
 /// Jointly evicts unpinned stale entries across `layouts` and `paragraphs` under one shared
 /// `budget` using 2-segment scan-resistant SLRU, capping unreferenced single-hit probationary
 /// entries to `PROB_STALE_BYTES` and aging them out strictly past `PROB_MAX_AGE_COMMITS`,
-/// recycling evicted single-owner `Layout<Ink>` buffers (including inner `ParagraphLayout`
+/// recycling evicted single-owner `BrokenParagraph` buffers (including inner `ParagraphLayout`
 /// layouts) into `layouts`'s `LayoutPool` when `recycle` is true and updating `shapes` in
 /// `O(evicted)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evict_shared_slru(
-    layouts: &mut Cache<std::rc::Rc<crate::Layout<crate::Ink>>>,
+    layouts: &mut Cache<std::rc::Rc<crate::BrokenParagraph>>,
     paragraphs: &mut Cache<std::rc::Rc<crate::ParagraphLayout>>,
     shapes: &mut super::ShapeIndex,
-    layout_ids: &mut crate::layout::id::LayoutIds,
-    glyph_cache: &mut crate::atlas::glyph_cache::GlyphCache,
     g: u32,
     budget: usize,
     max_age: Option<u32>,
@@ -660,9 +576,8 @@ pub(super) fn evict_shared_slru(
         collect_slru_items(paragraphs, g, max_age, &mut prot, &mut prob);
         Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, Some(prob_cap)))
     };
-    let mut evicted_shapes: Vec<u64> = Vec::new();
     let mut l_prob = ProbTracker::default();
-    layouts.retain_evicting(shapes, layout_ids, glyph_cache, recycle, |_, e| {
+    layouts.retain_evicting_with_ghost(shapes, recycle, recycle, |_, e| {
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {
@@ -671,18 +586,12 @@ pub(super) fn evict_shared_slru(
         };
         if keep {
             l_prob.record(e, g);
-        } else if recycle && e.shape != 0 {
-            evicted_shapes.push(e.shape);
         }
         keep
     });
-    if recycle {
-        layouts.record_ghost_shapes(&evicted_shapes);
-    }
     l_prob.sync(layouts);
-    let mut evicted_para_shapes: Vec<u64> = Vec::new();
     let mut p_prob = ProbTracker::default();
-    paragraphs.retain_evicting(layouts, layout_ids, glyph_cache, recycle, |_, e| {
+    paragraphs.retain_evicting_with_ghost(layouts, recycle, recycle, |_, e| {
         let keep = if e.used == g || e.value.is_pinned() {
             true
         } else {
@@ -691,14 +600,9 @@ pub(super) fn evict_shared_slru(
         };
         if keep {
             p_prob.record(e, g);
-        } else if recycle && e.shape != 0 {
-            evicted_para_shapes.push(e.shape);
         }
         keep
     });
-    if recycle {
-        paragraphs.record_ghost_shapes(&evicted_para_shapes);
-    }
     p_prob.sync(paragraphs);
     shrink_oversized_shared(layouts, paragraphs, budget);
 }
@@ -771,6 +675,20 @@ pub(super) fn evict_stale_to<T: CacheValue>(
     });
     pt.sync(cache);
     shrink_oversized_map(cache, budget);
+}
+
+impl Cache<std::rc::Rc<crate::ParagraphLayout>> {
+    /// Whether `e` exceeds the stale SLRU budget for its segment (`PROB_STALE_BYTES` while
+    /// probationary, `STALE_BYTES` once promoted) after subtracting `self.map_bytes()`.
+    #[inline]
+    pub(crate) fn exceeds_rebreak_cache_budget(
+        &self,
+        e: &Entry<std::rc::Rc<crate::ParagraphLayout>>,
+    ) -> bool {
+        let entry_budget = STALE_BYTES.saturating_sub(self.map_bytes());
+        let cap = if e.is_promoted() { entry_budget } else { PROB_STALE_BYTES.min(entry_budget) };
+        (e.cost as usize) > cap
+    }
 }
 
 #[cfg(test)]

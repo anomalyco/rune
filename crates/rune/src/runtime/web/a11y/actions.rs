@@ -7,16 +7,13 @@ use crate::runtime::Action;
 
 impl RuntimeCore {
     /// Appends hidden custom-action mirror buttons for node `i` under `host` when enabled and allowed.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_web_custom_actions(
         &self,
         i: usize,
         rect: [f32; 4],
         host: Option<usize>,
-        node_flow: crate::el::Flow,
         dir: Option<&'static str>,
-        out: &mut Vec<A11yItem>,
-        flows: &mut Vec<crate::el::Flow>,
+        mut push: impl FnMut(A11yItem),
     ) {
         if self.node_disabled(i) || !self.allowed(i) {
             return;
@@ -31,8 +28,7 @@ impl RuntimeCore {
             item.custom_action = Some(a.id.clone());
             item.parent = host;
             item.dir = dir;
-            out.push(item);
-            flows.push(node_flow);
+            push(item);
         }
     }
 
@@ -43,15 +39,18 @@ impl RuntimeCore {
         match event["kind"].as_str() {
             Some("a11y_press") => {
                 let Some(i) = self.live(path) else { return false };
-                if self.node_disabled(i) || !self.allowed(i) { return false; }
+                if !self.allowed(i) { return false; }
                 if self.tree.nodes[i].handlers.on_press.is_some() {
+                    if self.node_press_disabled(i) { return false; }
                     self.frame.queue.push(Action::Press(path.to_owned(), crate::PointerButton::Primary, false, None, 0));
                     true
+                } else if self.node_disabled(i) {
+                    false
                 } else if self.tree.nodes[i].input.is_some() {
                     self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::Focus(None));
                     true
                 } else {
-                    self.queue_a11y_delegate(i, accesskit::Action::Click)
+                    self.queue_a11y_delegate(i, rune_a11y::Action::Click)
                 }
             }
             Some("a11y_link") => {

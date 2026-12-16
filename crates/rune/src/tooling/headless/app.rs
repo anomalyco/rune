@@ -40,13 +40,23 @@ pub(super) trait HeadlessApp {
     fn settle_ready_timeout(&self) -> Option<std::time::Duration>;
     fn is_settle_ready(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
+    fn compositor_supports_cpu(&self) -> bool { false }
     #[cfg(not(target_arch = "wasm32"))]
     fn compositor_animating(&self) -> bool { false }
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool;
+    fn render_cpu_compositor(
+        &mut self,
+        _args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        crate::frame::compositor::CpuCompositorOutcome {
+            painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+            animating: false,
+        }
+    }
     fn release_compositor_gpu(&mut self) {}
     fn drop_compositor(&mut self) {}
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String>;
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
     #[cfg(not(target_arch = "wasm32"))]
     fn text_idle_owed(&self) -> bool { false }
     #[cfg(not(target_arch = "wasm32"))]
@@ -57,26 +67,26 @@ pub(super) trait HeadlessApp {
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler);
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn overlay_ref(&self) -> Option<&crate::overlay::headless::HeadlessOverlay> { None }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn overlay_mut(&mut self) -> Option<&mut crate::overlay::headless::HeadlessOverlay> { None }
     fn tick_overlay(&mut self, t: f64) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         if let Some(ov) = self.overlay_mut() { ov.tick_presence(t); }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let _ = t;
     }
     fn overlay_opacity(&self) -> f32 {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { self.overlay_ref().map_or(1.0, crate::overlay::headless::HeadlessOverlay::opacity) }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         1.0
     }
     fn overlay_fading(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         { self.overlay_ref().is_some_and(crate::overlay::headless::HeadlessOverlay::fading) }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         false
     }
 }
@@ -276,6 +286,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
                 menus.drain();
             }
         }
+        menus.sync_app_menu_title(self.rt.core_mut());
         self.rt.sync_shared_revision();
     }
     fn has_updates(&self) -> bool { self.shared.has_updates() || self.rt.is_shared_stale() }
@@ -297,17 +308,33 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         }
     }
     fn has_compositor(&self) -> bool { self.comp.is_some() }
+    fn compositor_supports_cpu(&self) -> bool {
+        self.comp.as_ref().is_some_and(|c| c.supports_cpu())
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn compositor_animating(&self) -> bool {
         self.comp.as_ref().is_some_and(|c| c.animating())
             || self.rt.core().frame.compositor_redraw_requested()
     }
-    fn compositor_features(&self) -> wgpu::Features {
-        self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
+    fn compositor_features(&self) -> rune_gpu::Features {
+        self.comp.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
         self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
+    }
+    fn render_cpu_compositor(
+        &mut self,
+        args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        let Some(comp) = self.comp.as_deref_mut() else {
+            return crate::frame::compositor::CpuCompositorOutcome {
+                painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+                animating: false,
+            };
+        };
+        self.rt
+            .with_runtime_mut(|rt| crate::frame::compositor::render_cpu(Some(comp), rt, args))
     }
     fn release_compositor_gpu(&mut self) {
         if let Some(c) = self.comp.as_mut() {
@@ -319,7 +346,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
             c.release_gpu();
         }
     }
-    fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
     }
     #[cfg(not(target_arch = "wasm32"))]

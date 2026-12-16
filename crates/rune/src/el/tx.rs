@@ -38,8 +38,13 @@ pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use elements::GpuResourcesRead;
 pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
+pub(crate) use pick::{
+    ElementsReadFn, FrameDamageReadFn, LayoutReadFn,
+    PickRead, PresentedReadFn,
+};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keymap::{KeymapSnapshot, KeymapTxOp};
+pub use keys::InputCause;
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
 pub use scroll::{ScrollFling, ScrollGlide};
@@ -59,6 +64,9 @@ mod test_support_tests;
 #[cfg(test)]
 #[path = "tx/wake_tests.rs"]
 mod wake_tests;
+
+#[cfg(test)]
+mod read_anchors_tests;
 
 #[cfg(test)]
 mod tests;
@@ -83,6 +91,8 @@ pub struct Tx {
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
     pub(crate) input_waiting: bool,
+    /// `Tx::input_cause`.
+    pub(crate) input_cause: Option<InputCause>,
     pub(crate) physical_key: Option<crate::PhysicalKeyCode>,
     pub(crate) key_base: Option<char>,
     pub(crate) focused: Option<Box<str>>,
@@ -178,6 +188,8 @@ pub struct Tx {
     /// `Tx::local_only`: this handler's changes only affect the active window, not peer shared
     /// windows or sibling web islands.
     pub(crate) local_only: bool,
+    /// `Tx::frame_id`.
+    pub(crate) frame_id: u64,
     /// `Tx::clock`.
     pub(crate) clock: f64,
     /// Current wall-clock timestamp in nanoseconds since `UNIX_EPOCH` when constructed by a
@@ -247,7 +259,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             cold.scrolls()
                 || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
+                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic || !cold.retained_invalidations.is_empty()
         })
     }
 
@@ -280,6 +292,7 @@ impl Tx {
             && cold.frame_captures.is_empty()
             && cold.after_presented.is_empty()
             && cold.select.is_none()
+            && cold.touch_handle_ops.is_empty()
             && cold.field_menu_resolution.is_none()
             && cold.popup_menu_resolution.is_none()
             && cold.drop_finishes.is_empty()
@@ -424,6 +437,18 @@ impl Tx {
         }
     }
 
+    /// Monotonic per-window frame identifier for the [`Runtime::frame`](crate::Runtime::frame)
+    /// currently executing (`1` on the first frame, advancing by `1` on each subsequent frame;
+    /// `0` for a `Tx` constructed outside a frame or before the first frame).
+    ///
+    /// Every handler, `poll`, observer, and coalesced drag callback running inside the same
+    /// `Runtime::frame` observes the same `frame_id()`, matching
+    /// [`Drag::frame_id`](crate::Drag::frame_id).
+    #[inline]
+    pub fn frame_id(&self) -> u64 {
+        self.frame_id
+    }
+
     /// The window's logical clock in seconds as this handler or poll runs: the `clock` `poll`
     /// gets, and the frame's for a handler. Headless runs step it virtually, so a state
     /// machine that stamps its timers with it (`rune::machine`) runs the same in a script.
@@ -552,12 +577,27 @@ impl Tx {
     /// A handler that declines its event (returns `false`) takes back its `local_only`, and an
     /// event or frame with multiple handlers stays local only if every handler that ran asked for
     /// `local_only` (or `live_only`). Works across input handlers, `poll`, `update` / `update_if`,
-    /// `on_mount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
+    /// `on_mount`, `on_unmount`, `on_focus`, `on_visibility`, popup callbacks, and pick reads.
     ///
     /// For `Tx`-less handlers such as [`El::on_edit`], [`El::on_press`], and [`El::on_hover`],
     /// mark the element (or its enclosing subtree) with [`El::local_only`]`(true)`.
     pub fn local_only(&mut self) {
         self.local_only = true;
+    }
+
+    /// Runs `f` as a chained handler step and meets its [`Self::live_only`] / [`Self::local_only`]
+    /// flags with this transaction's current flags (matching
+    /// [`El::chain_on_press`](crate::El::chain_on_press)).
+    ///
+    /// When the caller has already mutated view-visible state (so `live_only` is `false`), calling
+    /// [`Self::live_only`] inside `f` cannot suppress the view commit; when both steps stay
+    /// live-only (or local-only), the combined transaction preserves that flag.
+    #[inline]
+    pub fn chain_step<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let flags = crate::el::handlers::take_chain_flags(self);
+        let out = f(self);
+        crate::el::handlers::merge_chain_flags(self, flags);
+        out
     }
 
     /// Whether this transaction's changes stay local to the active window (either `live_only` or

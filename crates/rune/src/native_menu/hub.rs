@@ -1,5 +1,6 @@
 //! Shared menu-snapshot storage, validation, lookup, and typed action dispatch.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::app::Shared;
@@ -30,6 +31,9 @@ impl Presence {
 
 pub(super) struct CoreState {
     pub(super) descriptions: Vec<Description>,
+    /// Opt-in leftmost app-menu title for non-macOS/iOS menu bars (`App::app_menu_title` /
+    /// `AppHandle::set_app_menu_title`), normalized so empty/whitespace is stored as `None`.
+    pub(super) app_menu_title: Option<String>,
     /// Incremented whenever `descriptions` is cleared without holding the typed actions lock, so
     /// the typed table discards stale actions before its next read or write.
     clear_gen: u64,
@@ -38,6 +42,7 @@ pub(super) struct CoreState {
     pub(super) revision: Seq,
     pub(super) presence: Presence,
     pub(super) errors: Vec<MenuError>,
+    dispatch: Option<Dispatch>,
 }
 
 impl CoreState {
@@ -59,6 +64,7 @@ impl CoreState {
 
 pub(super) struct HubCore {
     pub(super) state: Mutex<CoreState>,
+    pub(super) app_menu_title_gen: AtomicU64,
 }
 
 impl Default for HubCore {
@@ -66,11 +72,14 @@ impl Default for HubCore {
         Self {
             state: Mutex::new(CoreState {
                 descriptions: Vec::new(),
+                app_menu_title: None,
                 clear_gen: 0,
                 revision: Seq::default(),
                 presence: Presence::Absent,
                 errors: Vec::new(),
+                dispatch: None,
             }),
+            app_menu_title_gen: AtomicU64::new(0),
         }
     }
 }
@@ -78,6 +87,30 @@ impl Default for HubCore {
 impl HubCore {
     pub(super) fn take_errors(&self) -> Vec<MenuError> {
         std::mem::take(&mut crate::sync::lock_unpoisoned(&self.state).errors)
+    }
+
+    pub(crate) fn set_app_menu_title(&self, title: Option<String>) -> bool {
+        let next = super::normalize_app_menu_title(title.as_deref()).map(str::to_owned);
+        let mut state = crate::sync::lock_unpoisoned(&self.state);
+        if state.app_menu_title == next {
+            return false;
+        }
+        state.app_menu_title = next;
+        state.revision.next();
+        self.app_menu_title_gen.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn sync_app_menu_title(&self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool {
+        if self.app_menu_title_gen.load(Ordering::Acquire) == 0
+            && runtime_core.app_menu_title().is_none()
+        {
+            return false;
+        }
+        let title = crate::sync::lock_unpoisoned(&self.state).app_menu_title.clone();
+        let before = runtime_core.needs_commit();
+        runtime_core.set_app_menu_title(title.as_deref());
+        !before && runtime_core.needs_commit()
     }
 }
 
@@ -92,12 +125,28 @@ impl<S> Default for Hub<S> {
     }
 }
 
-impl<S> Hub<S> {
-    pub(super) fn push(&self, item: MenuItem<S>) {
+impl<S: 'static> Hub<S> {
+    pub(crate) fn sync_app_menu_title(&self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool {
+        self.core.sync_app_menu_title(runtime_core)
+    }
+
+    fn make_dispatch(shared: &Arc<Shared<S>>) -> Dispatch {
+        let weak = Arc::downgrade(shared);
+        Arc::new(move |revision, id| {
+            if let Some(shared) = weak.upgrade() {
+                dispatch_typed(&shared, revision, id);
+            }
+        })
+    }
+
+    pub(super) fn push(&self, shared: &Arc<Shared<S>>, item: MenuItem<S>) {
         let mut new_actions = Vec::new();
         let description = item.split(&mut new_actions);
         let dropped_actions = {
             let mut state = crate::sync::lock_unpoisoned(&self.core.state);
+            if state.dispatch.is_none() {
+                state.dispatch = Some(Self::make_dispatch(shared));
+            }
             let mut actions = crate::sync::lock_unpoisoned(&self.actions);
             let cleared = if actions.0 != state.clear_gen {
                 actions.0 = state.clear_gen;
@@ -115,12 +164,16 @@ impl<S> Hub<S> {
 
     pub(super) fn set(
         &self,
+        shared: &Arc<Shared<S>>,
         descriptions: Vec<Description>,
         new_actions: Vec<MenuAction<S>>,
     ) -> Result<(), MenuError> {
         let (old_descriptions, old_actions) = {
             let mut state = crate::sync::lock_unpoisoned(&self.core.state);
             state.check_set(&descriptions)?;
+            if state.dispatch.is_none() {
+                state.dispatch = Some(Self::make_dispatch(shared));
+            }
             let mut actions = crate::sync::lock_unpoisoned(&self.actions);
             let old_descriptions = std::mem::replace(&mut state.descriptions, descriptions);
             let old_actions = std::mem::replace(&mut *actions, (state.clear_gen, new_actions)).1;
@@ -130,7 +183,9 @@ impl<S> Hub<S> {
         drop((old_descriptions, old_actions));
         Ok(())
     }
+}
 
+impl<S> Hub<S> {
     fn resolve_action(&self, revision: Attempt, id: &str) -> Option<MenuAction<S>> {
         let state = crate::sync::lock_unpoisoned(&self.core.state);
         if !state.presence.running() || state.revision.current() != revision {
@@ -145,7 +200,7 @@ impl<S> Hub<S> {
 pub(super) fn validate(descriptions: &[Description]) -> Result<(), MenuError> {
     // App-defined menu item ids (trusted internal keys): Fx hashing, membership only.
     let mut ids =
-        rustc_hash::FxHashSet::with_capacity_and_hasher(descriptions.len(), Default::default());
+        rune_core::fx::FxHashSet::with_capacity_and_hasher(descriptions.len(), Default::default());
     let mut has_about = false;
     validate_entries(descriptions, false, &mut ids, &mut has_about)
 }
@@ -153,7 +208,7 @@ pub(super) fn validate(descriptions: &[Description]) -> Result<(), MenuError> {
 fn validate_entries<'a>(
     descriptions: &'a [Description],
     nested: bool,
-    ids: &mut rustc_hash::FxHashSet<&'a str>,
+    ids: &mut rune_core::fx::FxHashSet<&'a str>,
     has_about: &mut bool,
 ) -> Result<(), MenuError> {
     for d in descriptions {
@@ -265,11 +320,10 @@ fn lookup(state: &CoreState, selector: &str) -> Result<(usize, String), MenuErro
     Ok((found.index, found.id.to_owned()))
 }
 
-pub(super) type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
+type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
 
 pub(super) fn enqueue_core(
     core: &HubCore,
-    dispatch: &dyn Fn(Attempt, String),
     selector: &str,
     expected: Option<Attempt>,
 ) -> Result<(), MenuError> {
@@ -279,12 +333,15 @@ pub(super) fn enqueue_core(
         return Ok(());
     }
     let (_, id) = lookup(&state, selector)?;
+    let dispatch = state.dispatch.clone();
     drop(state);
-    dispatch(revision, id);
+    if let Some(dispatch) = dispatch {
+        dispatch(revision, id);
+    }
     Ok(())
 }
 
-pub(super) fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: String) {
+fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Attempt, id: String) {
     let weak = Arc::downgrade(shared);
     AppHandle { shared: shared.clone() }.update(move |s, tx| {
         let Some(shared) = weak.upgrade() else { return };
@@ -300,10 +357,5 @@ pub(super) fn dispatch_typed<S: 'static>(shared: &Arc<Shared<S>>, revision: Atte
 
 #[cfg(test)]
 pub(crate) fn fire<S: 'static>(shared: &Arc<Shared<S>>, selector: &str) -> Result<(), MenuError> {
-    enqueue_core(
-        &shared.menus.core,
-        &|revision, id| dispatch_typed(shared, revision, id),
-        selector,
-        None,
-    )
+    enqueue_core(&shared.menus.core, selector, None)
 }

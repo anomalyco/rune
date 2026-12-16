@@ -166,10 +166,17 @@ impl RuntimeCore {
 
     /// On headless runtimes (no live host attached), fulfills any pending [`Tx::capture_subtree`]
     /// requests on the CPU right after the frame builds so their callbacks fire on the next frame.
+    #[inline]
     pub(in crate::runtime) fn fulfill_headless_subtree_captures(&mut self) {
         if self.host.subtree_captures.hosted || self.host.subtree_captures.pending.is_empty() {
             return;
         }
+        self.fulfill_headless_subtree_captures_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fulfill_headless_subtree_captures_cold(&mut self) {
         let requests = self.take_subtree_captures();
         for (id, key) in requests {
             let result = self.capture_subtree_pixels_core(&key);
@@ -237,8 +244,8 @@ impl crate::render::Renderer {
     /// blocking the UI thread.
     pub fn capture_subtree_pixels<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         rt: &mut crate::Runtime<S>,
         key: &str,
     ) -> Result<crate::Pixels, String> {

@@ -7,12 +7,13 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Color, Drag, El, Icon, Phase, Spring, Tx};
+use rune::{Color, Direction, Drag, El, Icon, Key, KeyEvent, Phase, Spring, Tx};
 
 use crate::overlays::combobox::builder_setters;
 use crate::{IconButton, Kit};
 
 mod auto_scroll;
+mod band;
 mod drag;
 #[cfg(test)]
 mod drag_out_scroll_tests;
@@ -23,9 +24,13 @@ mod group;
 mod group_tests;
 #[cfg(test)]
 mod help_tests;
+#[cfg(test)]
+mod keyboard_and_metrics_tests;
 mod layout;
 #[cfg(test)]
 mod overflow_tests;
+#[cfg(test)]
+mod rtl_drag_tests;
 #[cfg(test)]
 mod saved_intrinsic_slop_tests;
 mod tab;
@@ -405,6 +410,41 @@ impl<S: 'static> TabBind for TabHandlers<S> {
             },
         })
     }
+
+    fn bind_list_key(&self, list: El, ctx: layout::ListKeyCtx) -> El {
+        let Some(reorder) = self.reorder.clone() else { return list };
+        list.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if !ev.mods.alt || ev.mods.cmd || ev.mods.ctrl || ev.mods.logo {
+                return false;
+            }
+            let delta: isize = match (ctx.vertical, &ev.key) {
+                (true, Key::Up) => -1,
+                (true, Key::Down) => 1,
+                (false, Key::Left) => if tx.key_direction() == Direction::Rtl { 1 } else { -1 },
+                (false, Key::Right) => if tx.key_direction() == Direction::Rtl { -1 } else { 1 },
+                _ => return false,
+            };
+            let Some(focused) = tx.focused().and_then(|k| k.strip_prefix("t-")) else {
+                return false;
+            };
+            let Some(idx) = ctx.ids.iter().position(|id| id == focused) else {
+                return false;
+            };
+            let (lo, hi) = ctx.partitions[idx];
+            if hi <= lo {
+                return false;
+            }
+            let dst = (idx as isize + delta).clamp(lo as isize, (hi - 1) as isize) as usize;
+            if dst != idx {
+                let id = ctx.ids[idx].clone();
+                let tab_key = ["t-", id.as_str()].concat();
+                reorder(s, TabReorder { id, from: idx, to: dst }, tx);
+                tx.focus(tab_key.clone(), true);
+                tx.scroll_into_view_in(ctx.scroll_key.clone(), tab_key);
+            }
+            true
+        })
+    }
 }
 
 /// A keyed strip of tabs: `TabStrip::new("tabs", TabOrientation::Horizontal).tabs(..)
@@ -480,6 +520,13 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     }
     /// A tab's height (default 28).
     pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = Some(points.max(1.0)); self }
+    /// Overrides the corner radius of tab pills in points (defaults to
+    /// `Kit::metrics.tab_strip.radius` / `k.radius.md`).
+    pub fn tab_radius(mut self, radius: f32) -> Self {
+        self.core.tab_radius = Some(crate::tokens::metrics::non_neg(radius));
+        self
+    }
+    crate::containers::table::scroll_bar_setters!(core.scroll_bar);
     /// Pointer travel (points) before a tab or group drag starts (default `4.0`), also forwarded
     /// as [`El::click_slop`] on tabs and group headers and [`El::drag_threshold`] for orthogonal
     /// child-chip drag handoff. Negative and non-finite values clamp to `0.0`.
@@ -522,6 +569,9 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// plain vertical wheels pass through to enclosing vertical scrollers (see
         /// [`El::scroll_x_wheel`]).
         [set] scroll_x_wheel(enabled: bool) => core.scroll_x_wheel;
+        /// Enables `Alt+Arrow` and `Alt+Shift+Arrow` keyboard tab reordering within each tab's
+        /// pin/break/group partition (default `true`). Requires [`Self::on_reorder`].
+        [set] keyboard_reorder(enabled: bool) => core.keyboard_reorder;
         /// Minimum width (points) for unpinned horizontal tabs under [`TabOverflow::Scroll`] (default
         /// `28.0`, matching [`TabOverflow::HORIZONTAL_DEFAULT`]). Ignored for vertical strips and
         /// [`TabOverflow::ShrinkThenScroll`], whose variant carries its own bounds. When greater than

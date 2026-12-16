@@ -302,16 +302,16 @@ fn render_armed_scene(
     clear: [f32; 4],
     size: (u32, u32),
 ) -> (Vec<u8>, super::super::Drawn) {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("hazard-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -738,14 +738,14 @@ fn gpu_partial_damage_rejects_root_backdrop_blur_when_dst_lacks_copy_src() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
     // Simulates a WebGL2 / Android GL swapchain texture exposing RENDER_ATTACHMENT without COPY_SRC.
-    let no_copy_src = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let no_copy_src = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("hazard-no-copy-src"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = no_copy_src.create_view(&Default::default());

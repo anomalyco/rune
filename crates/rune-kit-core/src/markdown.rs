@@ -109,7 +109,7 @@ pub use renderers::{
     uninstall_diagram_renderer, uninstall_fence, uninstall_fence_placeholder, uninstall_inline_math_renderer,
     uninstall_math_renderer,
 };
-pub use style::{DiagramPaint, MarkdownStyle};
+pub use style::{DEFAULT_DIAGRAM_MAX_ITEMS, DiagramPaint, MAX_DIAGRAM_ITEMS, MarkdownStyle};
 pub use table::{Table, TablePlan, TableShrink};
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
@@ -489,6 +489,8 @@ mod renderers_tests;
 mod streaming_chunk_tests;
 #[cfg(test)]
 mod streaming_motion_tests;
+#[cfg(test)]
+mod streaming_table_perf_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]

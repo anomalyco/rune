@@ -1,5 +1,5 @@
-use wayland_client::protocol::wl_pointer::{self, WlPointer};
-use wayland_client::{Proxy, WEnum};
+use rune_core::linux_wayland::protocol::wl_pointer::{self, WlPointer};
+use rune_core::linux_wayland::{Proxy, WEnum};
 
 use super::super::dispatch::QueueState;
 use super::super::types::WirePopupEvent;

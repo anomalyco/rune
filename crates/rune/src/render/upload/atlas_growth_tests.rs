@@ -19,7 +19,7 @@ fn staged_rect_bytes(w: u64, h: u64, direct: bool) -> u64 {
     let row = if direct {
         w
     } else {
-        w.next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+        w.next_multiple_of(u64::from(rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT))
     };
     row * h
 }
@@ -63,40 +63,40 @@ fn full_resend_bordered_bytes(sizes: &[u32], direct: bool) -> u64 {
     total
 }
 
-fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+fn read_page(device: &rune_gpu::Device, queue: &rune_gpu::Queue, texture: &rune_gpu::Texture) -> Vec<u8> {
     let rows = texture.height();
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("atlas growth readback"),
         size: u64::from(ATLAS_SIZE) * u64::from(rows),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
+            layout: rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(ATLAS_SIZE),
                 rows_per_image: Some(rows),
             },
         },
-        wgpu::Extent3d { width: ATLAS_SIZE, height: rows, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: ATLAS_SIZE, height: rows, depth_or_array_layers: 1 },
     );
     queue.submit([encoder.finish()]);
     let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     let out = slice.get_mapped_range().expect("mapped").to_vec();
     buffer.unmap();
     out
 }
 
 fn assert_page_matches(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    texture: &rune_gpu::Texture,
     atlas: &crate::text::Atlas,
     page: usize,
     what: &str,
@@ -142,14 +142,16 @@ fn sparse_atlas_page_zero_growth_copies_gpu_rows_without_resending_prior_masks()
     let direct = now.direct > before.direct;
     let new_only = staged_rect_bytes(u64::from(grow_icon) + 4, u64::from(grow_icon) + 4, direct);
     let full_resend = full_resend_bordered_bytes(&[96, 84, grow_icon], direct);
-    if renderer.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+    if renderer.core.allows_atlas_t2t_copy()
+        && renderer.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+    {
         assert_eq!(
             now.bytes - before.bytes,
             new_only,
             "COPY_SRC page-0 growth must preserve prior sparse masks GPU-to-GPU without re-uploading them",
         );
         renderer.submit_uploads();
-        if gpu.backend() != wgpu::Backend::Noop {
+        if gpu.backend() != rune_gpu::Backend::Noop {
             assert_page_matches(
                 device,
                 queue,
@@ -212,8 +214,8 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
         "unsynced second renderer must full-resend all live sparse masks on page growth",
     );
     renderer_b.submit_uploads();
-    if gpu.backend() != wgpu::Backend::Noop
-        && renderer_b.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC)
+    if gpu.backend() != rune_gpu::Backend::Noop
+        && renderer_b.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
     {
         assert_page_matches(
             device,
@@ -242,7 +244,9 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
         renderer_b.prepare(device, queue, &mut text.atlas, &[], SIZE);
         let after_b2 = renderer_b.uploads.stats();
         assert_eq!(renderer_b.atlas_pages[0].0.height(), ATLAS_START_ROWS * 2);
-        if renderer_b.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        if renderer_b.core.allows_atlas_t2t_copy()
+            && renderer_b.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+        {
             let direct2 = after_b2.direct > before_b2.direct;
             assert_eq!(
                 after_b2.bytes - before_b2.bytes,
@@ -258,7 +262,9 @@ fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_the
         renderer_b.prepare(device, queue, &mut text.atlas, &[], SIZE);
         let after_b2 = renderer_b.uploads.stats();
         assert_eq!(renderer_b.atlas.height(), ATLAS_START_ROWS * 4);
-        if renderer_b.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        if renderer_b.core.allows_atlas_t2t_copy()
+            && renderer_b.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+        {
             let direct2 = after_b2.direct > before_b2.direct;
             assert_eq!(
                 after_b2.bytes - before_b2.bytes,
@@ -281,8 +287,8 @@ fn second_renderer_does_not_copy_blank_rows_for_first_renderers_promoted_gpu_mas
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer_a = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");
     renderer_a.attach_gpu(&gpu);
-    if renderer_a.core.is_software_adapter() {
-        // Software adapters fill Windfoil masks on CPU and never create GPU-only GpuMasks.
+    if renderer_a.core.uses_cpu_atlas_fills() || !renderer_a.core.allows_atlas_t2t_copy() {
+        // CPU-filled and non-T2T-copy adapters retain CPU outlines and never create GPU-only GpuMasks.
         return;
     }
     let mut renderer_b = Renderer::try_create(device, OFFSCREEN_FORMAT, false).expect("windfoil renderer");

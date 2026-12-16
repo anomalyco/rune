@@ -1,4 +1,3 @@
-use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
@@ -71,11 +70,7 @@ fn make_box_json(name: &str, size: u32) -> String {
 }
 
 fn make_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut buf = Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
-        .write_to(&mut buf, image::ImageFormat::Png)
-        .expect("encode png");
-    buf.into_inner()
+    crate::test_fixtures::encode_png_solid(w, h, rgba)
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -393,7 +388,7 @@ fn dropped_pending_handle_cancels_without_waking() {
     let pending = cache.load_gated([77u8; 32], MOVING_RECT_JSON.as_bytes(), gate_rx);
     assert!(pending.is_pending());
     drop(pending);
-    drop(gate_tx.send(()));
+    gate_tx.send(()).ok();
 
     // Queue a second load to flush the worker pool cleanly, then check wakes == 1 (only second).
     let live = cache.load(MOVING_RECT_JSON.as_bytes());

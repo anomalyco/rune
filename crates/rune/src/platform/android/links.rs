@@ -101,8 +101,8 @@ pub(crate) fn dispatch_view_intent(
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 pub(super) unsafe fn from_jstring_url(
-    env: *mut jni_sys::JNIEnv,
-    jstr: jni_sys::jstring,
+    env: *mut rune_core::android_ffi::JNIEnv,
+    jstr: rune_core::android_ffi::jstring,
 ) -> Option<String> {
     if env.is_null() || jstr.is_null() {
         return None;

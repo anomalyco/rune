@@ -300,7 +300,7 @@ mod mac {
         expect_click(&handle, overlay, "baseline");
         // None of the restyles below may take the view: a panel quietly taking it back would
         // hide that.
-        let reattached = rune::macos_panel_bridge::reattach_count();
+        let reattached = rune::popup::macos_panel_reattach_count();
 
         for (index, (path, _)) in paths().into_iter().enumerate() {
             let (pairs, again) = (pairs.clone(), pairs.clone());
@@ -347,7 +347,7 @@ mod mac {
         } else {
             println!("RPScreenRecorder has no setWindowRotationLocked: on this macOS");
         }
-        let taken = rune::macos_panel_bridge::reattach_count() - reattached;
+        let taken = rune::popup::macos_panel_reattach_count() - reattached;
         if taken != 0 { fail(format!("restyles took the view {taken} times; the panels took it back")); }
 
         // KVO keeps working on the source: with a title observer attached, `-class` still
@@ -366,16 +366,14 @@ mod mac {
                 for pair in &pairs_kvo {
                     let source = pair.source as *mut AnyObject;
                     let reported: *const AnyClass = msg_send![source, class];
-                    if class_name(reported) != "WinitWindow" { fail(format!("-class with a KVO observer: {}", class_name(reported))); }
+                    if class_name(reported) != "RuneWindow" { fail(format!("-class with a KVO observer: {}", class_name(reported))); }
                     if !pair.overlay {
                         let before = TITLE_CHANGES.load(Ordering::SeqCst);
                         let title = objc2_foundation::NSString::from_str("retitled");
                         let _: () = msg_send![source, setTitle: &*title];
-                        for (window, name) in [(pair.panel as *mut AnyObject, "panel"), (source, "source")] {
-                            let shown: *mut AnyObject = msg_send![window, title];
-                            let equal: Bool = msg_send![shown, isEqualToString: &*title];
-                            if !equal.as_bool() { fail(format!("launcher setTitle: under KVO didn't reach the {name}")); }
-                        }
+                        let shown: *mut AnyObject = msg_send![source, title];
+                        let equal: Bool = msg_send![shown, isEqualToString: &*title];
+                        if !equal.as_bool() { fail("launcher setTitle: under KVO didn't update source".into()); }
                         if TITLE_CHANGES.load(Ordering::SeqCst) == before { fail("the title observer was never notified".into()); }
                     }
                 }

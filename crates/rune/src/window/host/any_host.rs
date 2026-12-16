@@ -1,5 +1,7 @@
 //! The event loop's view of a host, whatever its state type.
 
+use std::sync::OnceLock;
+
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
@@ -11,6 +13,54 @@ use crate::window::DriverBridge;
 use crate::window::file_drop::DROP_SAMPLE;
 use crate::window::surface::Win;
 use crate::window::{AnyHost, WakeEvent};
+
+/// Lazy `OnceLock` dispatch table for `AnyHost`'s cross-window in-app drag vtable methods so
+/// binaries that never construct a [`crate::DragPayload`] dead-strip `Host::host_app_drag_*` and
+/// OS z-order hit-testing (`NSWindow windowNumberAtPoint` / `WindowFromPoint`) from `AnyHost`.
+#[allow(clippy::type_complexity)]
+struct AppDragHostHooks {
+    app_drag_screen: fn(&Host, winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint>,
+    app_drag_last_screen: fn(&Host) -> Option<crate::window::app_drag::AppDragScreenPoint>,
+    app_drag_target_candidate: fn(&Host, usize, i32, i32) -> Option<crate::window::app_drag::DragTargetCandidate>,
+    deliver_cross_window_app_drag: fn(&mut Host, i32, i32, bool) -> bool,
+    clear_cross_window_app_drag_hover: fn(&mut Host),
+    track_covered_app_drag_move: fn(&mut Host, winit::dpi::PhysicalPosition<f64>),
+    handoff_app_drag_to_os: fn(&mut Host, winit::dpi::PhysicalPosition<f64>) -> bool,
+    note_app_drag_in_app: fn(&mut Host),
+    finish_covered_app_drag_release: fn(&mut Host, bool, Option<(i32, i32)>) -> bool,
+    wake_if_app_drag_pending: fn(&mut Host),
+}
+
+static APP_DRAG_HOST_HOOK: OnceLock<AppDragHostHooks> = OnceLock::new();
+
+#[inline]
+pub(in crate::window) fn register_app_drag_host_hooks() {
+    if APP_DRAG_HOST_HOOK.get().is_some() {
+        return;
+    }
+    register_app_drag_host_hooks_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_app_drag_host_hooks_cold() {
+    APP_DRAG_HOST_HOOK
+        .set(AppDragHostHooks {
+            app_drag_screen: Host::host_app_drag_screen,
+            app_drag_last_screen: Host::host_app_drag_last_screen,
+            app_drag_target_candidate: Host::host_app_drag_target_candidate,
+            deliver_cross_window_app_drag: |h, sx, sy, release| {
+                h.in_turn(|h| h.host_deliver_cross_window_app_drag(sx, sy, release))
+            },
+            clear_cross_window_app_drag_hover: Host::host_clear_cross_window_app_drag_hover,
+            track_covered_app_drag_move: Host::host_track_covered_app_drag_move,
+            handoff_app_drag_to_os: |h, pos| h.in_turn(|h| h.host_handoff_app_drag_to_os(pos)),
+            note_app_drag_in_app: Host::host_note_app_drag_in_app,
+            finish_covered_app_drag_release: Host::host_finish_covered_app_drag_release,
+            wake_if_app_drag_pending: Host::host_wake_if_app_drag_pending,
+        })
+        .ok();
+}
 
 mod turn;
 
@@ -168,6 +218,7 @@ impl AnyHost for Host {
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.wake_deadline(paced, settled_idle, now))
+            .chain(self.minimized_gpu.deadline())
             .chain(self.retire.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
@@ -191,7 +242,7 @@ impl AnyHost for Host {
     fn keep_visible_during_quit_cleanup(&self) -> bool { self.app.keep_visible_during_quit_cleanup() }
     fn quit_cleanup_hook(&mut self, event_loop: &ActiveEventLoop, cleanup: crate::QuitCleanup) { self.in_turn(|h| h.quit_cleanup_hook_in_turn(event_loop, cleanup)) }
     fn vanish(&mut self) {
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         if let Some(w) = self.shown_win() { w.hide(); }
     }
     fn release_window_hook(&mut self) { self.notify_window_released(); }
@@ -201,7 +252,7 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.flush_wayland_external_links(None);
             self.frame_reports.clear_input();
             self.notify_window_released();
@@ -253,26 +304,53 @@ impl AnyHost for Host {
         if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
-    fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_screen(pos) }
-    fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_last_screen() }
-    fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> { self.host_app_drag_target_candidate(slot, sx, sy) }
-    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.in_turn(|h| h.host_deliver_cross_window_app_drag(sx, sy, release)) }
-    fn clear_cross_window_app_drag_hover(&mut self) { self.host_clear_cross_window_app_drag_hover() }
-    fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) { self.host_track_covered_app_drag_move(pos) }
-    fn handoff_app_drag_to_os(&mut self, pos: winit::dpi::PhysicalPosition<f64>) -> bool { self.in_turn(|h| h.host_handoff_app_drag_to_os(pos)) }
-    fn note_app_drag_in_app(&mut self) { self.host_note_app_drag_in_app() }
-    fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool { self.host_finish_covered_app_drag_release(outside, screen) }
-    fn wake_if_app_drag_pending(&mut self) { self.host_wake_if_app_drag_pending() }
+    fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> {
+        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_screen)(self, pos))
+    }
+    fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> {
+        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_last_screen)(self))
+    }
+    fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> {
+        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_target_candidate)(self, slot, sx, sy))
+    }
+    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool {
+        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.deliver_cross_window_app_drag)(self, sx, sy, release))
+    }
+    fn clear_cross_window_app_drag_hover(&mut self) {
+        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.clear_cross_window_app_drag_hover)(self); }
+    }
+    fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) {
+        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.track_covered_app_drag_move)(self, pos); }
+    }
+    fn handoff_app_drag_to_os(&mut self, pos: winit::dpi::PhysicalPosition<f64>) -> bool {
+        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.handoff_app_drag_to_os)(self, pos))
+    }
+    fn note_app_drag_in_app(&mut self) {
+        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.note_app_drag_in_app)(self); }
+    }
+    fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool {
+        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.finish_covered_app_drag_release)(self, outside, screen))
+    }
+    fn wake_if_app_drag_pending(&mut self) {
+        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.wake_if_app_drag_pending)(self); }
+    }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn parked_gpu_info(&self) -> Option<crate::window::ParkedGpuInfo> {
         self.parked_gpu.as_ref().map(|(gpu, _)| crate::window::ParkedGpuInfo {
             gpu_id: std::sync::Arc::as_ptr(gpu) as usize,
             strong_count: std::sync::Arc::strong_count(gpu),
-            invalid: gpu.is_lost() || self.gpu_loss_failed(),
+            invalid: gpu.is_lost()
+                || self.gpu_loss_failed()
+                || crate::gpu::selector::is_policy_epoch_stale(
+                    self.parked_gpu_policy_epoch,
+                    gpu.policy_epoch(),
+                    crate::gpu::selector::policy_epoch(),
+                ),
         })
     }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn drop_parked_gpu(&mut self) {
+        self.parked_gpu_policy_epoch = 0;
         if let Some((gpu, renderer)) = self.parked_gpu.take() {
             drop(renderer);
             if !gpu.is_lost() && std::sync::Arc::strong_count(&gpu) > 1 {

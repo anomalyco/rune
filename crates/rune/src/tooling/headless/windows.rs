@@ -69,7 +69,7 @@ pub(crate) struct HostedWindow {
     pub(super) app_options: crate::WindowOptions,
     pub(super) keep_running: bool,
     pub(super) on_top: bool,
-    #[cfg(not(target_arch = "wasm32"))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     pub(super) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
@@ -168,7 +168,7 @@ impl HostedWindow {
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
         let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
-        #[cfg(not(target_arch = "wasm32"))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
         let (spec, mut rt, shared, shortcuts, menus) = {
@@ -180,8 +180,9 @@ impl HostedWindow {
             if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
             shared.core.connect(wake.waker());
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
-            let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-            let rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
+            let mut menus = crate::native_menu::MenuGuard::attach(&shared, true);
+            let mut rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
+            menus.sync_app_menu_title(rt.core_mut());
             (spec, rt, shared, shortcuts, menus)
         };
         rt.core_mut().set_window_key(Some(&key));
@@ -247,7 +248,7 @@ impl HostedWindow {
             app_options: options,
             keep_running,
             on_top,
-            #[cfg(not(target_arch = "wasm32"))] overlay_defaults,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults,
             initial_gpu,
             frame_sink,
             gpu_frame_sink,
@@ -271,7 +272,7 @@ impl HostedWindow {
     }
 
     pub(super) fn start_on_desktop(&mut self, desktop: &VirtualDesktop) {
-        #[cfg(not(target_arch = "wasm32"))] if self.start_overlay_on_desktop(desktop) { return; }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] if self.start_overlay_on_desktop(desktop) { return; }
         let opened = desktop.open_at(self.app_options.position, self.size);
         self.app.rt_mut().set_window_origin((opened[0], opened[1]));
     }
@@ -354,7 +355,7 @@ impl HostedWindow {
     }
 
     pub(super) fn drain_requests(&mut self, desktop: &VirtualDesktop, t: f64, is_capture: bool, quitting: bool) -> WindowChanges {
-        #[cfg(not(target_arch = "wasm32"))] if let Some(ov) = self.drain_overlay_requests(desktop, t) { return ov; }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] if let Some(ov) = self.drain_overlay_requests(desktop, t) { return ov; }
         let mut changes = WindowChanges::default();
         self.shortcuts.drain();
         let requests = self.shared_core.take_window();
@@ -501,7 +502,7 @@ impl HostedWindow {
             || self.shared_core.has_quit_or_consent()
             || self.app.has_updates()
             || self.app.has_pending_shared_windows()
-            || { #[cfg(not(target_arch = "wasm32"))] { self.has_pending_overlays() } #[cfg(target_arch = "wasm32")] { false } }
+            || { #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] { self.has_pending_overlays() } #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))] { false } }
             || self.app.rt().shell_request.is_some()
             || self.app.rt().has_quit_consent()
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
@@ -554,6 +555,7 @@ pub(super) struct WindowPool {
     pub(super) scale: f32,
     pub(super) dark: bool,
     pub(super) wake: HeadlessWake,
+    pub(super) clipboard: crate::clipboard::MemoryClipboard,
     pub(super) script_prefs: crate::tooling::LivePrefs,
     quit: quit::PoolQuit,
     consent: quit::PoolConsent,

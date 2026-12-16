@@ -66,81 +66,108 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
 /// What the worker builds: pipelines, buffers and the texture, all on one device.
 pub struct Engine {
     key: DeviceKey,
-    size: wgpu::ComputePipeline,
-    draw: wgpu::ComputePipeline,
-    params: wgpu::Buffer,
-    counts: wgpu::Buffer,
-    size_group: wgpu::BindGroup,
-    draw_group: wgpu::BindGroup,
-    paint_module: wgpu::ShaderModule,
-    paint_group: wgpu::BindGroup,
+    size: rune_gpu::ComputePipeline,
+    draw: rune_gpu::ComputePipeline,
+    params: rune_gpu::Buffer,
+    counts: rune_gpu::Buffer,
+    size_group: rune_gpu::BindGroup,
+    draw_group: rune_gpu::BindGroup,
+    paint_module: rune_gpu::ShaderModule,
+    paint_group: rune_gpu::BindGroup,
     /// Paint pipelines by the pass's format: a layer's differs from the window's.
-    paint: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    paint: HashMap<rune_gpu::TextureFormat, rune_gpu::RenderPipeline>,
 }
 
 impl Engine {
-    fn new(device: &wgpu::Device, key: DeviceKey, cache: Option<&wgpu::PipelineCache>) -> Engine {
-        use wgpu::{BufferUsages as B, TextureUsages as T};
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("pattern"), source: wgpu::ShaderSource::Wgsl(COMPUTE.into()) });
-        let pipeline = |entry| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry), layout: None, module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache,
+    fn new(device: &rune_gpu::Device, key: DeviceKey, cache: Option<&rune_gpu::PipelineCache>) -> Engine {
+        use rune_gpu::{BufferUsages as B, TextureUsages as T};
+        rune_gpu::register_wgsl_compiler();
+        let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("pattern"), source: rune_gpu::ShaderSource::Wgsl(COMPUTE.into()) });
+        let cs = rune_gpu::ShaderStages::COMPUTE;
+        let uniform_entry = rune_gpu::BindGroupLayoutEntry {
+            binding: 0, visibility: cs, count: None,
+            ty: rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+        };
+        let size_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+            label: Some("size"), entries: &[
+                uniform_entry,
+                rune_gpu::BindGroupLayoutEntry {
+                    binding: 1, visibility: cs, count: None,
+                    ty: rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                },
+            ],
         });
-        let (size, draw) = (pipeline("size"), pipeline("draw"));
-        let buffer = |size, usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
+        let draw_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+            label: Some("draw"), entries: &[
+                uniform_entry,
+                rune_gpu::BindGroupLayoutEntry {
+                    binding: 2, visibility: cs, count: None,
+                    ty: rune_gpu::BindingType::StorageTexture { access: rune_gpu::StorageTextureAccess::WriteOnly, format: rune_gpu::TextureFormat::Rgba8Unorm, view_dimension: rune_gpu::TextureViewDimension::D2 },
+                },
+            ],
+        });
+        let pipeline = |entry, bgl: &rune_gpu::BindGroupLayout| {
+            let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: Some(entry), bind_group_layouts: &[Some(bgl)], immediate_size: 0 });
+            device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
+                label: Some(entry), layout: Some(&layout), module: &module, entry_point: Some(entry), compilation_options: Default::default(), cache,
+            })
+        };
+        let (size, draw) = (pipeline("size", &size_bgl), pipeline("draw", &draw_bgl));
+        let buffer = |size, usage| device.create_buffer(&rune_gpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
         let (params, counts) = (buffer(16, B::UNIFORM | B::COPY_DST), buffer(12, B::STORAGE | B::INDIRECT));
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pattern"), size: wgpu::Extent3d { width: SIZE[0], height: SIZE[1], depth_or_array_layers: 1 }, mip_level_count: 1,
-            sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
+        let texture = device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("pattern"), size: rune_gpu::Extent3d { width: SIZE[0], height: SIZE[1], depth_or_array_layers: 1 }, mip_level_count: 1,
+            sample_count: 1, dimension: rune_gpu::TextureDimension::D2, format: rune_gpu::TextureFormat::Rgba8Unorm,
             usage: T::STORAGE_BINDING | T::TEXTURE_BINDING, view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let group = |pipeline: &wgpu::ComputePipeline, last: wgpu::BindingResource<'_>| device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None, layout: &pipeline.get_bind_group_layout(0), entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: if matches!(last, wgpu::BindingResource::TextureView(_)) { 2 } else { 1 }, resource: last },
+        let group = |bgl: &rune_gpu::BindGroupLayout, last: rune_gpu::BindingResource<'_>| device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+            label: None, layout: bgl, entries: &[
+                rune_gpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                rune_gpu::BindGroupEntry { binding: if matches!(last, rune_gpu::BindingResource::TextureView(_)) { 2 } else { 1 }, resource: last },
             ],
         });
-        let (size_group, draw_group) = (group(&size, counts.as_entire_binding()), group(&draw, wgpu::BindingResource::TextureView(&view)));
-        let paint_module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("paint"), source: wgpu::ShaderSource::Wgsl(PAINT.into()) });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let (size_group, draw_group) = (group(&size_bgl, counts.as_entire_binding()), group(&draw_bgl, rune_gpu::BindingResource::TextureView(&view)));
+        let paint_module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("paint"), source: rune_gpu::ShaderSource::Wgsl(PAINT.into()) });
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor { mag_filter: rune_gpu::FilterMode::Linear, min_filter: rune_gpu::FilterMode::Linear, ..Default::default() });
         let mut engine = Engine {
             key, size, draw, params, counts, size_group, draw_group,
-            paint_group: device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &paint_layout(device), entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            paint_group: device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout: &paint_layout(device), entries: &[
+                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&view) },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&sampler) },
             ] }),
             paint_module, paint: HashMap::new(),
         };
         // The window's formats, ahead of the first frame; a layer's makes its own.
-        for format in [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Rgba8UnormSrgb] {
+        for format in [rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8UnormSrgb, rune_gpu::TextureFormat::Rgba8UnormSrgb] {
             engine.paint_for(device, format, cache);
         }
         engine
     }
 
-    fn paint_for(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, cache: Option<&wgpu::PipelineCache>) -> &wgpu::RenderPipeline {
+    fn paint_for(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, cache: Option<&rune_gpu::PipelineCache>) -> &rune_gpu::RenderPipeline {
         let module = &self.paint_module;
         self.paint.entry(format).or_insert_with(|| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                 label: None, bind_group_layouts: &[Some(&paint_layout(device))], immediate_size: 32,
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
                 label: Some("paint"), layout: Some(&layout),
-                vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                fragment: Some(wgpu::FragmentState { module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(format.into())] }),
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                vertex: rune_gpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(rune_gpu::FragmentState { module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(format.into())] }),
+                primitive: rune_gpu::PrimitiveState { topology: rune_gpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
                 depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache,
             })
         })
     }
 }
 
-fn paint_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[
-        entry(0, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
-        entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+fn paint_layout(device: &rune_gpu::Device) -> rune_gpu::BindGroupLayout {
+    let entry = |binding, ty| rune_gpu::BindGroupLayoutEntry { binding, visibility: rune_gpu::ShaderStages::FRAGMENT, ty, count: None };
+    device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor { label: None, entries: &[
+        entry(0, rune_gpu::BindingType::Texture { sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+            view_dimension: rune_gpu::TextureViewDimension::D2, multisampled: false }),
+        entry(1, rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering)),
     ] })
 }
 
@@ -156,14 +183,14 @@ fn build_on(gpu: &GpuHandle, file: Option<PathBuf>) -> Option<Engine> {
 
 /// Builds the engine on `device` with the pipeline cache saved in `file`, and saves it again if
 /// building added to it.
-fn build(device: &wgpu::Device, key: DeviceKey, file: Option<PathBuf>) -> Engine {
+fn build(device: &rune_gpu::Device, key: DeviceKey, file: Option<PathBuf>) -> Engine {
     {
         let saved = file.as_ref().and_then(|file| std::fs::read(file).ok());
         // SAFETY: the data is what `get_data` saved; Rune checks it and recompiles for anything
         // stale, foreign or damaged.
         #[allow(unsafe_code)]
-        let cache = device.features().contains(wgpu::Features::PIPELINE_CACHE).then(|| unsafe {
-            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("gpu-compute"), data: saved.as_deref(), fallback: true })
+        let cache = device.features().contains(rune_gpu::Features::PIPELINE_CACHE).then(|| unsafe {
+            device.create_pipeline_cache(&rune_gpu::PipelineCacheDescriptor { label: Some("gpu-compute"), data: saved.as_deref(), fallback: true })
         });
         let engine = Engine::new(device, key, cache.as_ref());
         if let (Some(data), Some(file)) = (cache.and_then(|cache| cache.get_data()), file)
@@ -195,8 +222,8 @@ impl Pattern {
 }
 
 impl Compositor<crate::State> for Pattern {
-    fn features(&self) -> wgpu::Features {
-        wgpu::Features::IMMEDIATES
+    fn features(&self) -> rune_gpu::Features {
+        rune_gpu::Features::IMMEDIATES
     }
 
     fn render(&mut self, f: &mut Frame<'_, crate::State>) {

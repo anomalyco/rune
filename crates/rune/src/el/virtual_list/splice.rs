@@ -225,7 +225,7 @@ impl VirtualList {
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
         on_dropped: impl FnMut(&str),
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         self.try_splice_rekey_with_buf(
             old_range,
             &mut new_keys,
@@ -247,7 +247,7 @@ impl VirtualList {
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
         mut on_dropped: impl FnMut(&str),
-    ) -> Option<Option<(String, f64)>> {
+    ) -> Option<Option<(RowKey, f64)>> {
         let old_len = self.keys.len();
         if self.grid_cols > 0
             || old_len == 0
@@ -416,11 +416,9 @@ impl VirtualList {
             let effective_offset = (!(skip_anchor_on_reorder && all_existed))
                 .then_some(offset)
                 .flatten();
-            let anchor = if !self.no_anchor {
-                effective_offset.and_then(|o| self.first_visible_in_viewport(o, &survives))
-            } else {
-                None
-            };
+            let anchor = effective_offset
+                .filter(|&o| self.anchors_at(o))
+                .and_then(|o| self.first_visible_in_viewport(o, &survives));
             let held = if !same_order {
                 if let Some(o) = effective_offset {
                     anchor.is_some() || self.any_visible_in_viewport(o, &survives)

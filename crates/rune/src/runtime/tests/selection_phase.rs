@@ -22,8 +22,10 @@ use crate::runtime::selectable::phase::Phase;
 use crate::runtime::selectable::Unit;
 use crate::{Key, KeyEvent, Mods, PhysicalInput, TextStyle, text};
 
-/// Sequences of up to this many letters.
-const LENGTH: usize = 5;
+/// Default walk depth: keeps `-O0` unit runs fast while covering multi-step sequences.
+const LENGTH: usize = 4;
+/// Exhaustive walk depth: run with `cargo test -p rune --lib -- --ignored`.
+const DEEP: usize = 5;
 /// The double-click interval both sides run with.
 const INTERVAL: f64 = 0.3;
 /// `CLICK_SLOP`, as the reference transcribes it.
@@ -666,18 +668,30 @@ impl Walker for Walk {
     fn step(&mut self, letter: Letter) -> Result<(), String> { self.play(letter) }
 }
 
-fn walk_all(alphabet: &[Letter]) {
-    walk_support::walk_all(Walk::new, &[()], alphabet, LENGTH, Prefixes::Covered);
+fn walk_all(alphabet: &[Letter], depth: usize) {
+    walk_support::walk_all(Walk::new, &[()], alphabet, depth, Prefixes::Covered);
 }
 
 #[test]
 fn every_short_sequence_of_presses_drags_and_releases_leaves_what_dev_left() {
-    walk_all(&POINTER);
+    walk_all(&POINTER, LENGTH);
 }
 
 #[test]
 fn every_short_sequence_of_edits_under_a_selection_leaves_what_dev_left() {
-    walk_all(&HELD);
+    walk_all(&HELD, LENGTH);
+}
+
+#[ignore = "exhaustive walk; run with --ignored"]
+#[test]
+fn every_deeper_sequence_of_presses_drags_and_releases_leaves_what_dev_left() {
+    walk_all(&POINTER, DEEP);
+}
+
+#[ignore = "exhaustive walk; run with --ignored"]
+#[test]
+fn every_deeper_sequence_of_edits_under_a_selection_leaves_what_dev_left() {
+    walk_all(&HELD, DEEP);
 }
 
 /// The facts the reference takes as constants: where a press on each spot lands, and what a

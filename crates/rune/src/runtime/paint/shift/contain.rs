@@ -17,6 +17,83 @@ pub(in crate::runtime::paint::keep) const CONTAIN_NESTED_MIX: u8 = 1 << 2;
 /// Subtree contains a paint-containment root that cannot shift rigidly bit-for-bit.
 pub(in crate::runtime::paint::keep) const CONTAIN_UNSHIFTABLE: u8 = 1 << 3;
 
+/// Order-independent XOR mask for `InhCold::growth_bottom` in `inh_keys`'s `inh_base`.
+/// `None` maps to `0`; `Some(gb)` hashes a finiteness tag and `gb.to_bits()` through `Fx`
+/// (clamped non-zero so `Some(_)` never collides with `None`).
+#[inline(always)]
+pub(in crate::runtime::paint) fn mix_growth_bottom(gb: Option<f32>) -> u64 {
+    use std::hash::Hasher;
+    let Some(gb) = gb else { return 0 };
+    let mut h = rune_motion::Fx::default();
+    h.write_u8(if gb.is_finite() { 1 } else { 2 });
+    h.write_u32(gb.to_bits());
+    let m = h.finish();
+    if m == 0 { 1 } else { m }
+}
+
+/// Bit-exact equality for `Option<f32>` (distinguishes `-0.0` / `+0.0` and `NaN` payloads).
+#[inline(always)]
+pub(super) fn opt_f32_bits_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Verifies `sr_base` matches `new_base` up to an XOR transition of `growth_bottom`,
+/// returning `(growth_bottom_changed, growth_bottom_base_xor)`.
+#[inline(always)]
+pub(super) fn match_growth_bottom_base(
+    sr_base: u64,
+    new_base: u64,
+    old_gb: Option<f32>,
+    new_gb: Option<f32>,
+) -> Option<(bool, u64)> {
+    if opt_f32_bits_eq(old_gb, new_gb) {
+        return (sr_base == new_base).then_some((false, 0));
+    }
+    let gb_xor = mix_growth_bottom(old_gb) ^ mix_growth_bottom(new_gb);
+    ((sr_base ^ gb_xor) == new_base).then_some((true, gb_xor))
+}
+
+/// True when both `old_gb` and `new_gb` sit strictly below `sr.bounds[3]` (old and shifted)
+/// with a `2.0 px` safety margin, so no `growth_card` inside `sr` clamps on either frame.
+#[inline(always)]
+pub(super) fn growth_bottom_bounds_ok(
+    sr: ShiftRec,
+    old_gb: Option<f32>,
+    new_gb: Option<f32>,
+    ddy_px: f32,
+    shift_y: f32,
+) -> bool {
+    let new_b3 = sr.bounds[3] + ddy_px.max(shift_y);
+    old_gb.is_none_or(|gb| gb.is_finite() && gb > sr.bounds[3] + 2.0)
+        && new_gb.is_none_or(|gb| gb.is_finite() && gb > new_b3 + 2.0)
+}
+
+/// Full safety check for reusing a subtree across a changing inherited `growth_bottom`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn growth_bottom_shift_ok(
+    sr: ShiftRec,
+    old_gb: Option<f32>,
+    old_node_gb: Option<f32>,
+    new_gb: Option<f32>,
+    old_pfo_b: f32,
+    new_pfo_b: f32,
+    row_mask_inactive: bool,
+    ddy_px: f32,
+    shift_y: f32,
+) -> bool {
+    if !row_mask_inactive || !opt_f32_bits_eq(old_gb, old_node_gb) {
+        return false;
+    }
+    let old_at_gb = old_gb.is_some_and(|gb| (old_pfo_b - gb).abs() < 0.5);
+    let new_at_gb = new_gb.is_some_and(|gb| (new_pfo_b - gb).abs() < 0.5);
+    old_at_gb == new_at_gb && growth_bottom_bounds_ok(sr, old_gb, new_gb, ddy_px, shift_y)
+}
+
 /// Verified containment and snap-layer metadata carried by `ShiftPlan`.
 #[derive(Clone, Copy)]
 pub(super) struct ContainPlan {
@@ -70,7 +147,7 @@ pub(super) fn classify_node(rt: &RuntimeCore, i: usize, info: ShiftNode, c: &Inh
             let active_self = info.can_snap
                 && !info.gliding
                 && n.above.is_none()
-                && (rt.paint.inh_scratch[i].scale - 1.0).abs() <= 1e-5
+                && (rt.paint.inh_mod_of(&rt.paint.inh_scratch[i]).scale - 1.0).abs() <= 1e-5
                 && c.snap_layer == 0
                 && live_delta == [0.0; 2]
                 && rest_o[0].is_finite()
@@ -129,6 +206,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
 pub(super) fn verify_shift(
     rt: &RuntimeCore,
     sr: ShiftRec,
+    sr_origin: [f32; 4],
     pinh: &Inh,
     pcold: &InhCold,
     old_entering_cold: &InhCold,
@@ -154,7 +232,7 @@ pub(super) fn verify_shift(
             && (!ddx_px.is_finite()
                 || ddx_px != ddx_px.trunc()
                 || shift_x != ddx_px
-                || !rigid_quant_x_shift_ok(sr.origin[2], pinh.rigid[0], ddx_px, s))
+                || !rigid_quant_x_shift_ok(sr_origin[2], pinh.rigid[0], ddx_px, s))
         {
             return None;
         }
@@ -179,7 +257,7 @@ pub(super) fn verify_shift(
         || old_entering_cold.rigid_gliding[0]
         || pcold.rigid_corr[0] != 0.0
         || old_entering_cold.rigid_corr[0] != 0.0
-        || !rigid_quant_x_shift_ok(sr.origin[2], pinh.rigid[0], ddx_px, s)
+        || !rigid_quant_x_shift_ok(sr_origin[2], pinh.rigid[0], ddx_px, s)
         || !rigid_quant_x_shift_ok(old_out_rigid_x, shift_offset(old_out_rigid_x, ddx, s, pow2), ddx_px, s)
     {
         return None;

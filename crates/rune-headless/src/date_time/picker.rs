@@ -12,9 +12,10 @@ use rune::{
 };
 
 use super::bind::{SelectFn, erase_notify, erase_opt_lens, erase_tx};
-use super::calendar::{
-    CalendarDay, CalendarMonth, DateConstraints, DisabledDateFn, MonthGrid, day_key,
+pub use super::calendar::{
+    CalendarDayState, CalendarNavAction, CalendarNavState, CalendarWeekdayState,
 };
+use super::calendar::{CalendarMonth, DateConstraints, DisabledDateFn, MonthGrid, day_key};
 use super::keys::picker_key_event;
 use super::labels::DateLabels;
 use super::picker_state::{DatePickerEffect, DatePickerEvent, DatePickerState};
@@ -33,135 +34,6 @@ type RenderDay = Box<dyn Fn(CalendarDayState) -> El>;
 type RenderEmptyCell = Box<dyn Fn() -> El>;
 type RenderWeekRow = Box<dyn Fn(usize) -> El>;
 
-/// Which header navigation button is being rendered by [`DatePicker::render_nav`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CalendarNavAction {
-    PrevYear,
-    PrevMonth,
-    NextMonth,
-    NextYear,
-}
-
-impl CalendarNavAction {
-    /// Key suffix appended after the calendar prefix (`"prev-year"`, `"prev-month"`, etc.).
-    pub const fn key_suffix(self) -> &'static str {
-        match self {
-            CalendarNavAction::PrevYear => "prev-year",
-            CalendarNavAction::PrevMonth => "prev-month",
-            CalendarNavAction::NextMonth => "next-month",
-            CalendarNavAction::NextYear => "next-year",
-        }
-    }
-
-    /// Accessible label (`"Previous year"`, `"Previous month"`, `"Next month"`, `"Next year"`).
-    pub const fn label(self) -> &'static str {
-        match self {
-            CalendarNavAction::PrevYear => "Previous year",
-            CalendarNavAction::PrevMonth => "Previous month",
-            CalendarNavAction::NextMonth => "Next month",
-            CalendarNavAction::NextYear => "Next year",
-        }
-    }
-
-    /// Plain fallback text label used when no custom [`DatePicker::render_nav`] slot is set.
-    pub const fn default_text(self) -> &'static str {
-        match self {
-            CalendarNavAction::PrevYear => "<<",
-            CalendarNavAction::PrevMonth => "<",
-            CalendarNavAction::NextMonth => ">",
-            CalendarNavAction::NextYear => ">>",
-        }
-    }
-
-    const fn event(self) -> DatePickerEvent {
-        match self {
-            CalendarNavAction::PrevYear => {
-                DatePickerEvent::MoveYears { delta: -1, focus_cell: false }
-            }
-            CalendarNavAction::PrevMonth => {
-                DatePickerEvent::MoveMonths { delta: -1, focus_cell: false }
-            }
-            CalendarNavAction::NextMonth => {
-                DatePickerEvent::MoveMonths { delta: 1, focus_cell: false }
-            }
-            CalendarNavAction::NextYear => {
-                DatePickerEvent::MoveYears { delta: 1, focus_cell: false }
-            }
-        }
-    }
-}
-
-/// Snapshot passed to [`DatePicker::render_nav`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CalendarNavState<'a> {
-    /// Navigation action (`PrevYear`, `PrevMonth`, `NextMonth`, or `NextYear`).
-    pub action: CalendarNavAction,
-    /// Accessible button label.
-    pub label: &'a str,
-    /// Whether the target month/year lies within configured `min`/`max` bounds.
-    pub enabled: bool,
-    /// Whether the whole calendar widget is disabled.
-    pub widget_disabled: bool,
-    /// Effective interactivity (`enabled && !widget_disabled`).
-    pub active: bool,
-}
-
-/// Snapshot passed to [`DatePicker::render_weekday`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CalendarWeekdayState {
-    /// Weekday represented by this column.
-    pub weekday: Weekday,
-    /// Zero-based column index (`0..7`).
-    pub col_index: usize,
-    /// One-based ARIA column index (`1..=7`).
-    pub aria_col_index: usize,
-}
-
-/// Snapshot passed to [`DatePicker::render_day`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CalendarDayState {
-    /// Civil date and `in_month` flag for this cell.
-    pub day: CalendarDay,
-    /// One-based ARIA row index (`2..=7`, row `1` is the weekday header row).
-    pub row_index: usize,
-    /// One-based ARIA column index (`1..=7`).
-    pub column_index: usize,
-    /// Whether `day.date` is selected (single selected date, committed range member, or pending
-    /// range anchor).
-    pub selected: bool,
-    /// Position of `day.date` within the committed or previewed [`DateRange`] (`RangeRole::None`
-    /// in single-date mode or outside any active range).
-    pub range_role: RangeRole,
-    /// `true` when `range_role` represents a live hover/focus preview before the second pick
-    /// commits the range.
-    pub range_preview: bool,
-    /// Whether `day.date` equals the configured `today` date (`aria-current="date"`).
-    pub today: bool,
-    /// Whether this individual day is out of bounds or rejected by `is_disabled`.
-    pub day_disabled: bool,
-    /// Whether the entire calendar widget is disabled.
-    pub widget_disabled: bool,
-    /// Whether this day is the roving `tabindex="0"` stop inside the grid.
-    pub roving: bool,
-}
-
-impl CalendarDayState {
-    /// Whether this day falls inside the committed or previewed range (`range_role != None`).
-    pub const fn in_range(self) -> bool {
-        self.range_role.is_in_range()
-    }
-
-    /// Whether this day starts the active range (`Start` or `Single`).
-    pub const fn is_range_start(self) -> bool {
-        self.range_role.is_start()
-    }
-
-    /// Whether this day ends the active range (`End` or `Single`).
-    pub const fn is_range_end(self) -> bool {
-        self.range_role.is_end()
-    }
-}
-
 /// Headless month-grid calendar builder (`role="grid"` with `role="columnheader"` weekdays and
 /// `role="gridcell"` days) with zero default visual chrome.
 pub struct DatePicker {
@@ -172,8 +44,10 @@ pub struct DatePicker {
     today: Option<DateValue>,
     min: Option<DateValue>,
     max: Option<DateValue>,
-    first_day_of_week: Weekday,
+    explicit_first_day: Option<Weekday>,
+    locale_first_day: Option<Weekday>,
     is_disabled: Option<DisabledDateFn>,
+    year_navigation: bool,
     disabled: bool,
     lens: Option<OptionalLens<DatePickerState>>,
     on_select: Option<SelectFn<DateValue>>,
@@ -203,8 +77,10 @@ impl DatePicker {
             today: None,
             min: None,
             max: None,
-            first_day_of_week: Weekday::Sunday,
+            explicit_first_day: None,
+            locale_first_day: None,
             is_disabled: None,
+            year_navigation: true,
             disabled: false,
             lens: None,
             on_select: None,
@@ -232,8 +108,9 @@ impl DatePicker {
         p.today = embed.today;
         p.min = embed.min;
         p.max = embed.max;
-        p.first_day_of_week = embed.first_day_of_week;
+        p.explicit_first_day = Some(embed.first_day_of_week);
         p.is_disabled = embed.is_disabled;
+        p.year_navigation = embed.year_navigation;
         p.lens = embed.lens;
         p.on_select = embed.on_select;
         p.on_escape = embed.on_escape;
@@ -290,15 +167,31 @@ impl DatePicker {
         self
     }
 
-    /// Sets the first column weekday (default [`Weekday::Sunday`]).
+    /// Sets the first column weekday (overrides any [`Self::locale`]).
     pub fn first_day_of_week(mut self, day: Weekday) -> Self {
-        self.first_day_of_week = day;
+        self.explicit_first_day = Some(day);
+        self
+    }
+
+    /// Derives the first column weekday from a BCP 47 or POSIX locale tag. Explicit
+    /// [`Self::first_day_of_week`] calls take precedence regardless of call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.locale_first_day = Weekday::try_first_day_from_locale(locale);
         self
     }
 
     /// Marks dates matching `f` as disabled (`aria-disabled="true"`, non-selectable).
     pub fn is_disabled(mut self, f: impl Fn(DateValue) -> bool + 'static) -> Self {
         self.is_disabled = Some(Rc::new(f));
+        self
+    }
+
+    /// Shows or hides the previous/next year header buttons (default `true`).
+    ///
+    /// When `false`, only month navigation buttons are rendered; `Shift+PageUp` /
+    /// `Shift+PageDown` keyboard year paging on day cells remains active.
+    pub fn year_navigation(mut self, show: bool) -> Self {
+        self.year_navigation = show;
         self
     }
 
@@ -411,8 +304,12 @@ impl DatePicker {
         let range_mode = self.state.is_range_mode();
         let constraints = DateConstraints::normalized(self.min, self.max, self.is_disabled);
         let prefix = self.key.unwrap_or_else(|| format!("date-picker-{}", self.state.id));
+        let first_day_of_week = self
+            .explicit_first_day
+            .or(self.locale_first_day)
+            .unwrap_or(Weekday::Sunday);
         let month = self.state.view_month();
-        let grid = MonthGrid::build(month, self.first_day_of_week);
+        let grid = MonthGrid::build(month, first_day_of_week);
         let roving = if grid.contains(self.state.focused()) {
             self.state.focused()
         } else {
@@ -428,7 +325,7 @@ impl DatePicker {
                     on_select_range: self.on_select_range.clone(),
                     on_range_anchor: self.on_range_anchor.clone(),
                     on_escape: self.on_escape.clone(),
-                    first_day_of_week: self.first_day_of_week,
+                    first_day_of_week,
                     constraints: constraints.clone(),
                     labels: self.labels.clone(),
                     prefix: Rc::from(prefix.as_str()),
@@ -478,15 +375,26 @@ impl DatePicker {
             .key([prefix.as_str(), "-heading"].concat())
             .live_region(LiveRegion::Polite);
 
-        let header = self
+        let mut header = self
             .header_container
             .unwrap_or_else(row)
-            .key([prefix.as_str(), "-header"].concat())
-            .child(make_nav(CalendarNavAction::PrevYear, constraints.can_go_prev_year(month)))
+            .key([prefix.as_str(), "-header"].concat());
+        if self.year_navigation {
+            header = header.child(make_nav(
+                CalendarNavAction::PrevYear,
+                constraints.can_go_prev_year(month),
+            ));
+        }
+        header = header
             .child(make_nav(CalendarNavAction::PrevMonth, constraints.can_go_prev_month(month)))
             .child(heading)
-            .child(make_nav(CalendarNavAction::NextMonth, constraints.can_go_next_month(month)))
-            .child(make_nav(CalendarNavAction::NextYear, constraints.can_go_next_year(month)));
+            .child(make_nav(CalendarNavAction::NextMonth, constraints.can_go_next_month(month)));
+        if self.year_navigation {
+            header = header.child(make_nav(
+                CalendarNavAction::NextYear,
+                constraints.can_go_next_year(month),
+            ));
+        }
 
         let has_explicit_label = self.label.is_some();
         let grid_label = self.label.unwrap_or_else(|| {

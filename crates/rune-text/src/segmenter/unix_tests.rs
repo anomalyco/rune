@@ -29,20 +29,16 @@ fn manifest_omits_ios_and_linux_baked_complex_scripts_by_default() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-text/Cargo.toml");
     assert!(
-        manifest.contains(r#"not(target_vendor = "apple")"#),
-        "default Apple (macOS + iOS) builds must delegate to libicucore.A.dylib instead of linking parley/complex-scripts",
-    );
-    assert!(
-        manifest.contains(r#"not(target_os = "linux")"#),
-        "default Linux builds must delegate to libicuuc.so instead of linking parley/complex-scripts",
-    );
-    assert!(
-        manifest.contains(r#"segmenter-dictionaries = ["parley/complex-scripts"]"#),
+        manifest.contains("segmenter-dictionaries = []"),
         "segmenter-dictionaries opt-in feature must remain available for minimal/air-gapped containers",
+    );
+    assert!(
+        !manifest.contains("parley"),
+        "rune-text manifest must not depend on parley or parley_engine",
     );
 }
 
-#[cfg(all(target_os = "linux", not(feature = "segmenter-dictionaries")))]
+#[cfg(target_os = "linux")]
 mod linux_live {
     use super::super::{word_ends, words};
     use super::slices;
@@ -233,24 +229,31 @@ mod linux_live {
                     dict_out.contains(&genitive_start) && dict_out.contains(&genitive_end),
                     "Burmese dictionary_words must preserve word boundaries around U+104F ({genitive_start}, {genitive_end}): {dict_out:?}",
                 );
-                let mut analyzer = parley_engine::Analyzer::new();
-                let mut analysis = parley_engine::Analysis::new();
-                analyzer.analyze(text, &parley_engine::AnalysisOptions::default(), &mut analysis);
-                let parley_words: Vec<usize> = text
+                let mut analyzer = crate::engine::Analyzer::default();
+                let mut analysis = crate::engine::Analysis::default();
+                analyzer.analyze(
+                    text,
+                    crate::engine::BaseDirection::Auto,
+                    crate::engine::AnalysisMode::default(),
+                    crate::engine::LineBreakConfig::default(),
+                    &[],
+                    &mut analysis,
+                );
+                let engine_words: Vec<usize> = text
                     .char_indices()
-                    .zip(analysis.char_info())
+                    .zip(analysis.info.iter())
                     .filter_map(|((byte, _), info)| info.is_word_boundary().then_some(byte))
                     .collect();
                 assert!(
-                    parley_words.contains(&genitive_start) && parley_words.contains(&genitive_end),
-                    "Parley word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {parley_words:?}",
+                    engine_words.contains(&genitive_start) && engine_words.contains(&genitive_end),
+                    "Engine word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {engine_words:?}",
                 );
             }
         }
     }
 
     #[test]
-    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
         if !super::super::unix::icu_available_for_test() {
             return;
         }
@@ -273,7 +276,7 @@ mod linux_live {
                 style,
                 1.0,
                 Some(60.0),
-                parley::Alignment::Start,
+                crate::Alignment::Start,
                 false,
                 true,
             );

@@ -93,14 +93,14 @@ fn ready_async_fallbacks_block_resting_settle_and_notify_replaced_waker() {
     let _ = rt.core_mut().take_live_wake();
     assert!(!rt.core().rests(), "runtime must not rest while async_fallbacks_ready is true");
 
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8Unorm,
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8Unorm,
         width: 320,
         height: 120,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     };
@@ -134,7 +134,7 @@ fn ready_async_fallbacks_block_resting_settle_and_notify_replaced_waker() {
 fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
     use std::rc::Rc;
 
-    use crate::text::{FontConfig, TextLayout, TextSystem, system_fonts_enabled};
+    use crate::text::{FontConfig, TextSystem, system_fonts_enabled};
     use crate::{Cx, El, TextEdit, TextStyle, text_input};
 
     if !system_fonts_enabled() {
@@ -156,20 +156,6 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
                     .key("editor")
                     .w(240.0),
             )
-    }
-
-    fn editor_layout(rt: &Runtime<State>) -> Rc<crate::text::ParagraphLayout> {
-        let node = rt
-            .core()
-            .tree
-            .nodes
-            .iter()
-            .find(|n| n.key.as_deref() == Some("editor"))
-            .expect("editor node");
-        match node.text_layout() {
-            Some(TextLayout::Paragraphs(p)) => p.clone(),
-            _ => panic!("expected TextLayout::Paragraphs on multiline text_input"),
-        }
     }
 
     // 600 wrapping ASCII lines settle completely on Frame 0 with 0 waiting lines.
@@ -203,7 +189,7 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
     rt.core_mut().enable_async_system_fallbacks();
 
     rt.frame(0.0);
-    let pl0 = editor_layout(&rt);
+    let pl0 = paragraph_layout_of(&rt, "editor");
     assert_eq!(pl0.paragraphs.len(), 600);
     assert!(!pl0.waiting(), "600-line wrapping editor must start settled with 0 waiting lines");
     let ptrs0: Vec<usize> = pl0
@@ -227,8 +213,18 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
             "arrived CJK fallback must be ready in the inbox before Frame 2"
         );
         let shaped_before_arrival = rt.text.shaped;
+        let (rebuilds_before, relayouts_before) = (rt.stats.rebuilds, rt.stats.relayouts);
         rt.frame(2.0 / 60.0);
         assert!(!rt.text.async_fallbacks_ready());
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds_before,
+            "async fallback arrival must not run a full view rebuild"
+        );
+        assert_eq!(
+            rt.stats.relayouts,
+            relayouts_before + 1,
+            "async fallback arrival must commit via Relayout"
+        );
         assert!(
             rt.text.text_epoch() > epoch0,
             "CJK fallback arrival must advance text_epoch"
@@ -253,7 +249,7 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
         "fallback arrival must have advanced text_epoch (no vacuous pass)"
     );
 
-    let pl1 = editor_layout(&rt);
+    let pl1 = paragraph_layout_of(&rt, "editor");
     assert_eq!(pl1.paragraphs.len(), 600);
     assert!(!pl1.waiting(), "editor must remain settled with 0 waiting lines after arrival");
     let ptrs1: Vec<usize> = pl1
@@ -265,4 +261,551 @@ fn fallback_font_arrival_for_label_preserves_settled_multiline_text_input() {
         ptrs1, ptrs0,
         "every paragraph in the unchanged multiline editor must keep identical Rc<Layout> pointer"
     );
+}
+
+fn paragraph_layout_of<S>(rt: &Runtime<S>, key: &str) -> std::rc::Rc<crate::text::ParagraphLayout> {
+    let node = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing node `{key}`"));
+    match node.text_layout() {
+        Some(crate::text::TextLayout::Paragraphs(p)) => p.clone(),
+        _ => panic!("expected TextLayout::Paragraphs on `{key}`"),
+    }
+}
+
+#[test]
+fn async_fallback_arrival_during_ime_preedit_relayouts_without_rebuilding_view() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::text::{FontConfig, TextSystem, system_fonts_enabled};
+    use crate::{Cx, El, Ime, TextEdit, TextStyle, text_input};
+
+    if !system_fonts_enabled() {
+        return;
+    }
+
+    struct State {
+        edit: TextEdit,
+        views: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        col()
+            .size(320.0, 420.0)
+            .gap(8.0)
+            // Seed PUA U+E000 so Frame 0 shapes a `.notdef` glyph (without triggering an OS
+            // lookup) and deterministically arms `has_unresolved_fallback` even when a sibling
+            // test already warmed the process-wide CJK cache.
+            .child(text("A\u{E000}").key("arm").font(TextStyle::new(14.0, 400.0)))
+            .child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                    .key("editor")
+                    .w(240.0)
+                    .on_edit(|s: &mut State| &mut s.edit),
+            )
+    }
+
+    let doc: String = (0..32)
+        .map(|i| {
+            format!("Paragraph {i:02}: unaffected wrapping prose in a composing multiline editor")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut edit = TextEdit::new(&doc);
+    edit.focused = true;
+    edit.set_caret(0);
+    let ts = TextSystem::with_config(
+        FontConfig::new()
+            .families("Inter", "ui-monospace")
+            .system_fonts(true),
+    );
+    let mut rt = Runtime::with_text(
+        State { edit, views: Cell::new(0) },
+        view,
+        (320.0, 420.0),
+        Env::new(true, 1.0),
+        ts,
+    );
+    let (tx, rx) = mpsc::channel();
+    rt.set_live_waker(Arc::new(move || {
+        tx.send(()).ok();
+    }));
+    rt.core_mut().enable_async_system_fallbacks();
+
+    // Frame 0: settle the document, then open ASCII preedit so composition is active.
+    rt.frame(0.0);
+    rt.ime(Ime::Preedit("n".into(), Some((0, 1)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.edit.preedit().map(|(p, _)| p), Some("n"));
+
+    let pl_ascii = paragraph_layout_of(&rt, "editor");
+    assert_eq!(pl_ascii.paragraphs.len(), 32);
+    assert!(!pl_ascii.waiting(), "32-paragraph editor must stay settled");
+    let p0_ascii = pl_ascii.paragraphs[0].layout.clone();
+    let unaffected_before: Vec<usize> = pl_ascii.paragraphs[1..]
+        .iter()
+        .map(|p| Rc::as_ptr(&p.layout).addr())
+        .collect();
+    let epoch_before = rt.text.text_epoch();
+    drop(pl_ascii);
+
+    // Transition preedit to CJK ("に") to trigger CJK fallback during active composition.
+    rt.ime(Ime::Preedit("に".into(), Some((0, "に".len())), Vec::new()));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.edit.preedit().map(|(p, _)| p), Some("に"));
+
+    if rt.text.text_epoch() == epoch_before {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("async CJK fallback worker must wake the runtime");
+        assert!(
+            rt.text.async_fallbacks_ready(),
+            "arrived CJK fallback must be ready in the inbox before the arrival frame"
+        );
+        let pl_pending = paragraph_layout_of(&rt, "editor");
+        let p0_pending = pl_pending.paragraphs[0].layout.clone();
+        let unaffected_pending: Vec<usize> = pl_pending.paragraphs[1..]
+            .iter()
+            .map(|p| Rc::as_ptr(&p.layout).addr())
+            .collect();
+        assert_eq!(
+            unaffected_pending, unaffected_before,
+            "entering CJK preedit must preserve unaffected paragraph Rc<Layout> pointers"
+        );
+        drop(pl_pending);
+
+        let views_before = rt.state.views.get();
+        let (rebuilds_before, relayouts_before) = (rt.stats.rebuilds, rt.stats.relayouts);
+        rt.frame(3.0 / 60.0);
+        assert!(!rt.text.async_fallbacks_ready());
+        assert_eq!(
+            rt.state.views.get(),
+            views_before,
+            "async fallback arrival during IME preedit must call view() 0 times"
+        );
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds_before,
+            "async fallback arrival during IME preedit must not rebuild"
+        );
+        assert_eq!(
+            rt.stats.relayouts,
+            relayouts_before + 1,
+            "async fallback arrival during IME preedit must commit via Relayout"
+        );
+        assert!(
+            rt.text.text_epoch() > epoch_before,
+            "async fallback arrival must advance text_epoch"
+        );
+        let pl_after = paragraph_layout_of(&rt, "editor");
+        assert_ne!(
+            Rc::as_ptr(&pl_after.paragraphs[0].layout).addr(),
+            Rc::as_ptr(&p0_pending).addr(),
+            "composing paragraph must re-shape once the CJK fallback arrives"
+        );
+        let unaffected_after: Vec<usize> = pl_after.paragraphs[1..]
+            .iter()
+            .map(|p| Rc::as_ptr(&p.layout).addr())
+            .collect();
+        assert_eq!(
+            unaffected_after, unaffected_pending,
+            "unaffected paragraphs must keep identical Rc<Layout> pointers on arrival"
+        );
+        drop(p0_pending);
+    } else {
+        // Prewarmed synchronous cache hit: draining a follow-up frame with no input must not
+        // re-run view(), while paragraph 0 updates and unaffected paragraphs keep their Rcs.
+        let views_before = rt.state.views.get();
+        let rebuilds_before = rt.stats.rebuilds;
+        rt.frame(3.0 / 60.0);
+        assert_eq!(
+            rt.state.views.get(),
+            views_before,
+            "follow-up frame with no input must call view() 0 times"
+        );
+        assert_eq!(rt.stats.rebuilds, rebuilds_before);
+        let pl_after = paragraph_layout_of(&rt, "editor");
+        assert_ne!(
+            Rc::as_ptr(&pl_after.paragraphs[0].layout).addr(),
+            Rc::as_ptr(&p0_ascii).addr(),
+            "composing paragraph layout must update for CJK preedit"
+        );
+        let unaffected_after: Vec<usize> = pl_after.paragraphs[1..]
+            .iter()
+            .map(|p| Rc::as_ptr(&p.layout).addr())
+            .collect();
+        assert_eq!(
+            unaffected_after, unaffected_before,
+            "unaffected paragraphs must keep identical Rc<Layout> pointers"
+        );
+    }
+    assert!(
+        rt.text.text_epoch() > epoch_before,
+        "CJK fallback arrival must advance text_epoch"
+    );
+    assert_eq!(rt.state.edit.preedit().map(|(p, _)| p), Some("に"));
+    drop(p0_ascii);
+}
+
+#[test]
+fn update_before_async_fallback_arrival_still_rebuilds_view() {
+    use std::cell::Cell;
+
+    use crate::text::{FontConfig, TextSystem, system_fonts_enabled};
+    use crate::{Cx, El, TextStyle};
+
+    if !system_fonts_enabled() {
+        return;
+    }
+
+    struct State {
+        label: String,
+        tick: usize,
+        views: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        col()
+            .size(320.0, 120.0)
+            .child(text(format!("{} #{}", s.label, s.tick)).font(TextStyle::new(14.0, 400.0)))
+    }
+
+    let ts = TextSystem::with_config(
+        FontConfig::new()
+            .families("Inter", "ui-monospace")
+            .system_fonts(true),
+    );
+    let mut rt = Runtime::with_text(
+        State { label: "A\u{E000}".to_owned(), tick: 0, views: Cell::new(0) },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+        ts,
+    );
+    let (tx, rx) = mpsc::channel();
+    rt.set_live_waker(Arc::new(move || {
+        tx.send(()).ok();
+    }));
+    rt.core_mut().enable_async_system_fallbacks();
+
+    rt.frame(0.0);
+    let epoch0 = rt.text.text_epoch();
+    rt.update(|s, _| s.label = "に".to_owned());
+    rt.frame(1.0 / 60.0);
+
+    if rt.text.text_epoch() == epoch0 {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("async CJK fallback worker must wake the runtime");
+        assert!(rt.text.async_fallbacks_ready());
+    }
+
+    // State update right before the arrival frame must preserve `commit.dirty` and run `view()`.
+    let views_before = rt.state.views.get();
+    let rebuilds_before = rt.stats.rebuilds;
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(2.0 / 60.0);
+    assert!(!rt.text.async_fallbacks_ready());
+    assert!(rt.text.text_epoch() > epoch0);
+    assert_eq!(
+        rt.state.views.get(),
+        views_before + 1,
+        "rt.update before fallback arrival must still run view()"
+    );
+    assert_eq!(
+        rt.stats.rebuilds,
+        rebuilds_before + 1,
+        "rt.update before fallback arrival must increment rebuilds by 1"
+    );
+}
+
+#[test]
+fn explicit_set_font_families_still_rebuilds_view() {
+    use std::cell::Cell;
+
+    use crate::{Cx, El, TextStyle};
+
+    struct State {
+        views: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        col()
+            .size(320.0, 120.0)
+            .child(text("Explicit font family update").font(TextStyle::new(14.0, 400.0)))
+    }
+
+    let mut rt = Runtime::new(
+        State { views: Cell::new(0) },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.stats.rebuilds, 1);
+
+    // Explicit `set_font_families` (`chosen == true`) must set `commit.dirty` and run `view()`.
+    let (orig_sans, orig_mono) = {
+        let (s, m) = rt.font_families();
+        (s.to_owned(), m.to_owned())
+    };
+    let next_sans = if orig_sans == "monospace" { "sans-serif" } else { "monospace" };
+    let views0 = rt.state.views.get();
+    let rebuilds0 = rt.stats.rebuilds;
+    rt.set_font_families(next_sans, &orig_mono);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.views.get(),
+        views0 + 1,
+        "set_font_families must run view()"
+    );
+    assert_eq!(
+        rt.stats.rebuilds,
+        rebuilds0 + 1,
+        "set_font_families must count as a Rebuild"
+    );
+
+    // Restore original thread-local families so subsequent tests on this thread stay clean.
+    rt.set_font_families(&orig_sans, &orig_mono);
+    rt.frame(2.0 / 60.0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "invoked in a fresh child process by explicit_add_font_still_rebuilds_view"]
+fn explicit_add_font_still_rebuilds_view_child() {
+    use std::cell::Cell;
+
+    use crate::{Cx, El, TextStyle};
+
+    struct State {
+        views: Cell<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        col()
+            .size(320.0, 120.0)
+            .child(text("Explicit add_font update").font(TextStyle::new(14.0, 400.0)))
+    }
+
+    let mut rt = Runtime::new(
+        State { views: Cell::new(0) },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.views.get(), 1);
+    assert_eq!(rt.stats.rebuilds, 1);
+
+    // Explicit `add_font` (`faces == true`) mutates the process-wide font registry, so this runs
+    // in a dedicated child process to avoid causing unexpected rebuilds in parallel tests.
+    const INTER_MEDIUM: &[u8] = include_bytes!("../../assets/Inter-Medium.ttf");
+    let views0 = rt.state.views.get();
+    let rebuilds0 = rt.stats.rebuilds;
+    let added = rt.add_font(INTER_MEDIUM.to_vec());
+    assert!(!added.is_empty(), "Inter-Medium.ttf must register at least one family");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.views.get(),
+        views0 + 1,
+        "add_font must run view()"
+    );
+    assert_eq!(
+        rt.stats.rebuilds,
+        rebuilds0 + 1,
+        "add_font must count as a Rebuild"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn explicit_add_font_still_rebuilds_view() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "runtime::font_families::tests::explicit_add_font_still_rebuilds_view_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn isolated add_font guard");
+    assert!(
+        out.status.success(),
+        "isolated add_font guard failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn async_fallback_arrival_reruns_view_in_pass_two_when_layout_size_changes() {
+    use std::cell::Cell;
+
+    use crate::text::{FontConfig, TextSystem, system_fonts_enabled};
+    use crate::{Cx, El, TextStyle, row};
+
+    struct State {
+        label: String,
+        views: Cell<usize>,
+        seen_size: Cell<Option<[f32; 2]>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        s.seen_size.set(cx.layout_size("target"));
+        row()
+            .size(480.0, 120.0)
+            .child(text(&s.label).key("target").font(TextStyle::new(14.0, 400.0)))
+    }
+
+    fn target_size(rt: &Runtime<State>) -> [f32; 2] {
+        let node = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("target"))
+            .expect("target node");
+        [node.target[2], node.target[3]]
+    }
+
+    // 1. Deterministic bundled-font Pass 2 guard (zero host-font dependency, runs on every OS):
+    //    switch from bundled `Inter` to bundled `IBM Plex Mono` on 32 `'i'` glyphs (guaranteed
+    //    large width expansion) while leaving `commit.dirty == false` so `follow_font_families`
+    //    schedules a relayout-only commit (`text_epoch_behind`). Pass 1 runs `Relayout`, sees the
+    //    widened `target` box, and `settle_layout_reads` re-runs `view()` in Pass 2.
+    const INTER: &[u8] = include_bytes!("../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
+    let deterministic_ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER, PLEX])
+            .families("Inter", "IBM Plex Mono")
+            .system_fonts(false),
+    );
+    let mut det = Runtime::with_text(
+        State {
+            label: "i".repeat(32),
+            views: Cell::new(0),
+            seen_size: Cell::new(None),
+        },
+        view,
+        (480.0, 120.0),
+        Env::new(true, 1.0),
+        deterministic_ts,
+    );
+    det.frame(0.0);
+    let det_before = det
+        .state
+        .seen_size
+        .get()
+        .expect("layout_size must settle on Frame 0");
+    assert!(det.core_mut().text.set_families("IBM Plex Mono", "Inter"));
+    det.core_mut().commit.clear_memo();
+    det.core_mut().commit.layout.mark_all_dirty();
+    assert!(
+        !det.core().commit.dirty,
+        "relayout-only epoch advance must leave commit.dirty false"
+    );
+    let det_views_before = det.state.views.get();
+    let det_rebuilds_before = det.stats.rebuilds;
+
+    det.frame(1.0 / 60.0);
+    let det_after = target_size(&det);
+    assert!(
+        (det_after[0] - det_before[0]).abs() > 10.0,
+        "bundled Inter -> IBM Plex Mono on 32 'i' glyphs must widen label box: {det_before:?} -> {det_after:?}"
+    );
+    assert_eq!(
+        det.state.views.get(),
+        det_views_before + 1,
+        "changed Cx::layout_size during relayout-only font epoch commit must re-run view() in Pass 2"
+    );
+    assert_eq!(
+        det.stats.rebuilds,
+        det_rebuilds_before + 1,
+        "Pass 2 layout-read settle must commit as Rebuild"
+    );
+    assert_eq!(det.state.seen_size.get(), Some(det_after));
+
+    // 2. Live async system-fallback arrival path: when host system fonts are enabled and an
+    //    async fallback arrives for `"に".repeat(20)`, verify `follow_font_families` drains the
+    //    inbox cleanly and re-runs `view()` in Pass 2 whenever the host fallback alters the box
+    //    (or stays cleanly on Relayout / no-op if the host lacks CJK or has identical metrics).
+    if !system_fonts_enabled() {
+        return;
+    }
+    let async_ts = TextSystem::with_config(
+        FontConfig::new()
+            .families("Inter", "ui-monospace")
+            .system_fonts(true),
+    );
+    let mut rt = Runtime::with_text(
+        State {
+            label: "A\u{E000}".to_owned(),
+            views: Cell::new(0),
+            seen_size: Cell::new(None),
+        },
+        view,
+        (480.0, 120.0),
+        Env::new(true, 1.0),
+        async_ts,
+    );
+    let (tx, rx) = mpsc::channel();
+    rt.set_live_waker(Arc::new(move || {
+        tx.send(()).ok();
+    }));
+    rt.core_mut().enable_async_system_fallbacks();
+
+    rt.frame(0.0);
+    let epoch0 = rt.text.text_epoch();
+    rt.update(|s, _| s.label = "に".repeat(20));
+    rt.frame(1.0 / 60.0);
+
+    if rt.text.text_epoch() == epoch0 {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("async CJK fallback worker must wake the runtime");
+        assert!(rt.text.async_fallbacks_ready());
+        let size_before = rt
+            .state
+            .seen_size
+            .get()
+            .expect("layout_size must settle on Frame 1");
+        let views_before = rt.state.views.get();
+        let rebuilds_before = rt.stats.rebuilds;
+
+        rt.frame(2.0 / 60.0);
+        assert!(!rt.text.async_fallbacks_ready());
+        let size_after = target_size(&rt);
+        let box_moved = (size_after[0] - size_before[0]).abs() > 0.5
+            || (size_after[1] - size_before[1]).abs() > 0.5;
+        if box_moved {
+            assert_eq!(
+                rt.state.views.get(),
+                views_before + 1,
+                "changed Cx::layout_size during async fallback Relayout must re-run view() in Pass 2"
+            );
+            assert_eq!(
+                rt.stats.rebuilds,
+                rebuilds_before + 1,
+                "Pass 2 layout-read settle must commit as Rebuild"
+            );
+            assert_eq!(rt.state.seen_size.get(), Some(size_after));
+        } else {
+            assert_eq!(
+                rt.state.views.get(),
+                views_before,
+                "unchanged Cx::layout_size during async fallback arrival must not rebuild view()"
+            );
+            assert_eq!(rt.stats.rebuilds, rebuilds_before);
+        }
+    }
 }

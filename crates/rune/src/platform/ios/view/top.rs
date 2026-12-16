@@ -279,7 +279,7 @@ mod tests {
     use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
     use crate::file_dialog::DialogOutcome;
-    use crate::platform::embed::EmbedFrame;
+    use crate::platform::embed_frame::FrameSummary;
     use crate::platform::ios::drag_drop::DropSessionKind;
     use crate::platform::ios::driver::IosApp;
     use crate::platform::ios::edit_actions::EditAction;
@@ -372,6 +372,7 @@ mod tests {
             false
         }
         fn pointer_leave(&mut self) -> bool { false }
+        fn trackpad(&mut self, _output: crate::platform::ios::trackpad::TrackpadOutput, _mods: Mods) {}
         fn pointer_target_at(&self, _x: f32, _y: f32) -> PointerTarget { PointerTarget::default() }
         fn current_pointer_target(&self) -> PointerTarget { PointerTarget::default() }
         fn system_context_menu_at(
@@ -443,7 +444,7 @@ mod tests {
         fn sample_text_session(&mut self) -> Option<SessionSnapshot> { None }
         fn queue_keyboard_edit(&mut self, _target: KeyboardTarget, _edit: KeyboardEdit) {}
         fn queue_keyboard_closed(&mut self, _target: KeyboardTarget) {}
-        fn frame_at(&mut self, _at: Instant) -> Option<EmbedFrame> { None }
+        fn frame_at(&mut self, _at: Instant) -> Option<FrameSummary> { None }
         fn drain_background_remote_notifications(&mut self) {}
         fn take_haptics(&mut self) -> Vec<Haptic> { Vec::new() }
         fn native_view_draws(&self) -> (&[crate::NativeViewDraw], f32) { (&[], 1.0) }
@@ -463,7 +464,7 @@ mod tests {
         #[cfg(feature = "accessibility")]
         fn send_escape(&mut self) -> bool { false }
         #[cfg(feature = "accessibility")]
-        fn perform_magic_tap(&mut self, _target: Option<accesskit::NodeId>) -> bool { false }
+        fn perform_magic_tap(&mut self, _target: Option<rune_a11y::NodeId>) -> bool { false }
         fn take_file_dialog(&mut self) -> Option<IosModalPick> { None }
         fn answer_file_dialog(&mut self, _id: u64, _outcome: DialogOutcome) {}
         fn cancel_file_dialogs(&mut self) {}

@@ -511,7 +511,7 @@ fn kit_number_field_forwards_decimal_separator_and_preserves_exact_value() {
 
 #[test]
 fn kit_number_field_on_edit_opt_edits_some_and_drops_same_turn_none() {
-    use rune::accesskit::{Action, ActionData};
+    use rune::a11y::{Action, ActionData};
     use rune::{Key, KeyEvent, Mods, TextEdit, TextStyle, text_input};
 
     use super::ScrubPhase;
@@ -705,7 +705,7 @@ fn kit_number_field_on_edit_opt_edits_some_and_drops_same_turn_none() {
 
 #[test]
 fn kit_number_field_on_edit_opt_codec_drops_same_turn_none() {
-    use rune::accesskit::{Action, ActionData};
+    use rune::a11y::{Action, ActionData};
     use rune::{Key, KeyEvent, Mods, TextEdit, TextStyle, text_input};
 
     use super::{Int64Codec, ScrubPhase};

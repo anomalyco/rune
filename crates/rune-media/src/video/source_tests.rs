@@ -93,3 +93,43 @@ fn media_stream_identity_is_shared_by_clones_only() {
     assert!(format!("{one:?}").contains("mp4"));
     assert!(MediaSource::from(one) != MediaSource::from(other));
 }
+
+#[test]
+fn video_only_player_and_media_request_stay_muted_with_no_sound() {
+    let clip = Player::video_only("https://example.com/clip.mp4");
+    assert!(clip.is_video_only());
+    assert!(!clip.is_audio());
+    assert!(clip.muted());
+    assert_eq!(clip.has_sound(), Some(false));
+    clip.set_muted(false);
+    assert!(clip.muted(), "set_muted(false) must be a no-op for Player::video_only");
+    assert_eq!(clip.has_sound(), Some(false));
+
+    let req = Player::request("https://example.com/auth.mp4")
+        .header("Authorization", "Bearer token")
+        .video_only();
+    assert!(req.is_video_only());
+    assert!(!req.is_audio());
+    assert!(req.muted());
+    assert_eq!(req.has_sound(), Some(false));
+    req.set_muted(false);
+    assert!(req.muted(), "set_muted(false) must be a no-op for MediaRequest::video_only");
+    assert_eq!(req.shared.headers, vec![("Authorization".to_owned(), "Bearer token".to_owned())]);
+
+    let normal = Player::url("https://example.com/clip.mp4");
+    assert!(!normal.is_video_only());
+    assert!(normal.muted());
+    normal.set_muted(false);
+    assert!(!normal.muted());
+    assert!(!Player::request("https://example.com/clip.mp4").video().is_video_only());
+    assert!(!Player::audio("https://example.com/clip.m4a").is_video_only());
+
+    let mut ctl = Control { kind: Kind::Video, video_only: true, ..Control::default() };
+    ctl.open(Ok(Meta {
+        duration: 5.0,
+        size: Some((640, 360)),
+        frame: Some(1.0 / 30.0),
+        sound: true,
+    }));
+    assert_eq!(ctl.meta.map(|m| m.sound), Some(false));
+}

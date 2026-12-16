@@ -74,7 +74,7 @@ mod visual;
 mod visuals;
 
 pub use a11y::{AutoComplete, Current, HasPopup, LargeContentSpec, LiveRegion, Orientation};
-pub(crate) use a11y::{A11y, Checked};
+pub(crate) use a11y::{A11y, A11yMore, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 pub(crate) use crate::clipboard::tx::{
     CopyImageCallback, CopyImageFn, FormatReadFn, FormatsFn, PendingClipboardRead, PrimaryReadFn,
@@ -86,25 +86,27 @@ pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
+pub use focus::{FocusGroupAxis, FocusGroupMove};
 pub(crate) use focus::{FocusFollows, FocusSpec, ModalSpec, PressFocus};
-pub(crate) use handlers::ActionFn;
-pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, HandlersRare, IntersectionObserver, ModifiedPress};
+pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, HandlersMid, HandlersRare, IntersectionObserver, ModifiedPress};
 pub use grid::{GridRow, grid};
 pub use handlers::{
-    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler, BoolHandler,
-    ButtonHandler, Drag, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
-    DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler,
-    FieldMenuPickHandler, GestureArenaHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler, KeyHandler,
-    LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
-    PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
-    PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
-    PointerEvent, PointerHandler, PointerKind, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
-    SelectionChangeHandler, SelectionMenuBuildHandler, SelectionMenuPickHandler, SmartMagnifyHandler,
-    SpellcheckLanguagesHandler, StepHandler, SwipeEdge, SystemContextMenuActionHandler,
-    SystemContextMenuBuildHandler, TouchHandler, TxHandler, ValueHandler, VisibleRowsDetailHandler,
-    VisibleRowsHandler, WheelHandler,
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler,
+    BackGestureHandler, BoolHandler, ButtonHandler, Drag, DragEndHandler, DragHandler,
+    DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler,
+    DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, GestureArenaHandler,
+    HoverOffsetHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler,
+    KeyHandler, LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler,
+    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
+    PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase,
+    PhysicalInputHandler, PillPressHandler, PointerEvent, PointerHandler, PointerKind,
+    PointerLockHandler, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler,
+    ScrollSnapHandler, SecretEditLens, SelectionChangeHandler, SelectionMenuBuildHandler,
+    SelectionMenuPickHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler,
+    SwipeEdge, SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TouchHandler,
+    TxHandler, ValueHandler, VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
 };
-pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
+pub(crate) use handlers::{A11yActionFn, ActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SelectionMenuBuildFn, SelectionMenuPickFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) use handlers::altitude_azimuth_to_tilt;
 #[cfg(any(test, target_os = "android"))]
@@ -112,7 +114,7 @@ pub(crate) use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, auto_grow, edit_access, text_input};
-pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_static};
+pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_fmt, text_static};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 pub use layout::{AlignContent, GridAutoFlow, GridTrack, JustifyItems, JustifySelf, col_reverse, row_reverse};
@@ -129,12 +131,12 @@ pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms};
 pub(crate) use sticky::{Sticky, StickyEdge};
-pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
+pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use tx::PreparedRequest;
-pub(crate) use tx::{Commit, FocusAsk, GpuResourcesRead, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
+pub(crate) use tx::{Commit, ElementsReadFn, FocusAsk, FrameDamageReadFn, GpuResourcesRead, LayoutReadFn, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, KeymapSnapshot, KeymapTxOp, MotionSource, PickRead, PresentedReadFn, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
+pub use tx::{InputCause, PressActivation, ScrollFling, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::{ScrollAnchor, VirtualFill};
@@ -221,6 +223,8 @@ link_fn_newtype! {
     LinkHoverFn(LinkHoverHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
     /// [`El::on_link_focus`]'s handler.
     LinkFocusFn(LinkFocusHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
+    /// [`El::on_hover_offset`]'s handler.
+    HoverOffsetFn(HoverOffsetHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<usize>, &mut Tx)>;
 }
 
 /// Default `truncate_fade` edge, in ems.
@@ -367,79 +371,6 @@ pub(crate) type InputPasteFn = Rc<dyn Fn(crate::states::States<'_>, &crate::Clip
 pub(crate) type InputCopyFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx) -> Option<crate::ClipboardContent>>;
 pub(crate) type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu>;
 pub(crate) type FieldMenuPickFn = Rc<dyn Fn(crate::states::States<'_>, &str, &crate::FieldMenuContext, &mut Tx)>;
-pub(crate) type PickFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::Picked>, &mut Tx)>;
-pub(crate) type PickStackFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::Picked>, &mut Tx)>;
-pub(crate) type TextOffsetFn = Box<dyn FnOnce(crate::states::States<'_>, Option<usize>, &mut Tx)>;
-pub(crate) type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextLine>, &mut Tx)>;
-pub(crate) type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
-pub(crate) type FrameDamageReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::FrameDamage, &mut Tx)>;
-pub(crate) type LayoutReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<[f32; 4]>, &mut Tx)>;
-pub(crate) type PresentedReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<([f32; 4], f32)>, &mut Tx)>;
-pub(crate) type AnchorReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<(String, f32)>, &mut Tx)>;
-
-#[derive(Clone)]
-pub(crate) enum PickRead {
-    Element {
-        within: Option<String>,
-        x: f32,
-        y: f32,
-        pick: crate::Pick,
-        f: Rc<std::cell::Cell<Option<PickFn>>>,
-    },
-    Stack {
-        within: Option<String>,
-        x: f32,
-        y: f32,
-        pick: crate::Pick,
-        f: Rc<std::cell::Cell<Option<PickStackFn>>>,
-    },
-    TextOffset {
-        key: String,
-        x: f32,
-        y: f32,
-        f: Rc<std::cell::Cell<Option<TextOffsetFn>>>,
-    },
-    TextLine {
-        key: String,
-        byte: usize,
-        f: Rc<std::cell::Cell<Option<TextLineFn>>>,
-    },
-    Elements {
-        f: Rc<std::cell::Cell<Option<ElementsReadFn>>>,
-    },
-    FrameDamage {
-        f: Rc<std::cell::Cell<Option<FrameDamageReadFn>>>,
-    },
-    Layout {
-        key: String,
-        f: Rc<std::cell::Cell<Option<LayoutReadFn>>>,
-    },
-    Presented {
-        key: String,
-        f: Rc<std::cell::Cell<Option<PresentedReadFn>>>,
-    },
-    RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
-    Anchor { key: String, f: Rc<std::cell::Cell<Option<AnchorReadFn>>> },
-    StaticHtml { opts: crate::StaticHtmlOptions, f: Rc<std::cell::Cell<Option<crate::runtime::web_export::StaticHtmlReadFn>>> },
-}
-impl std::fmt::Debug for PickRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Element { .. } => f.write_str("PickRead::Element"),
-            Self::Stack { .. } => f.write_str("PickRead::Stack"),
-            Self::TextOffset { .. } => f.write_str("PickRead::TextOffset"),
-            Self::TextLine { .. } => f.write_str("PickRead::TextLine"),
-            Self::Elements { .. } => f.write_str("PickRead::Elements"),
-            Self::FrameDamage { .. } => f.write_str("PickRead::FrameDamage"),
-            Self::Layout { .. } => f.write_str("PickRead::Layout"),
-            Self::Presented { .. } => f.write_str("PickRead::Presented"),
-            Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
-            Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
-            Self::StaticHtml { .. } => f.write_str("PickRead::StaticHtml"),
-        }
-    }
-}
-
 /// What an `El::selection_copy` element copies for a selection inside it.
 pub(crate) type SelectionCopy = Rc<dyn Fn(&crate::TextSelection) -> Option<String>>;
 /// What an `El::virtual_document_copy` element copies from logical virtual-row endpoints.

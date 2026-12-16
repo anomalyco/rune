@@ -71,6 +71,29 @@ fn place_inline_image(
     }
 }
 
+pub(super) fn instance(leaf: &TextLeaf, d: &PaintedDeco, rect: [f32; 4], alpha: f32) -> Instance {
+    let opacity = leaf.o * alpha;
+    let c = premul(d.color, opacity, leaf.srgb);
+    if let Some(pat) = d.pattern {
+        return deco_line_inst(rect, c, pat, leaf.clip, leaf.fade);
+    }
+    let mut inst = rect_inst(rect, c, d.radius, leaf.clip, leaf.fade);
+    if let Some(corners) = d.corners {
+        let half = rect[2].min(rect[3]) * 0.5;
+        inst.radii = corners.map(|r| r.min(half));
+    }
+    if let Some((rc, rw)) = d.ring {
+        inst.border = premul(rc, opacity, leaf.srgb);
+        inst.params[0] = rw;
+        // The ring hides the chip's fill by its own alpha.
+        inst.params[3] = opacity;
+        if let Some(sides) = d.ring_sides {
+            inst.uv = sides;
+        }
+    }
+    inst
+}
+
 impl RuntimeCore {
     #[inline]
     pub(in crate::runtime::paint) fn deco_needs_sort(spec: &crate::el::TextSpec) -> bool {
@@ -160,6 +183,8 @@ impl RuntimeCore {
                     let base_line = flow.piece_line_offset(&piece) as u32;
                     for d in &mut self.paint.deco_scratch[from..] {
                         d.byte = piece.content(d.byte as usize) as u32;
+                        d.start_byte = piece.content(d.start_byte as usize) as u32;
+                        d.end_byte = piece.content(d.end_byte as usize) as u32;
                         d.line_index += base_line;
                     }
                     for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
@@ -363,6 +388,8 @@ impl RuntimeCore {
                         let base_line = flow.piece_line_offset(&piece) as u32;
                         for d in &mut self.paint.deco_scratch[from..] {
                             d.byte = piece.content(d.byte as usize) as u32;
+                            d.start_byte = piece.content(d.start_byte as usize) as u32;
+                            d.end_byte = piece.content(d.end_byte as usize) as u32;
                             d.line_index += base_line;
                         }
                     }
@@ -395,10 +422,8 @@ impl RuntimeCore {
         }
     }
 
-    pub(super) fn paint_text_decorations(&mut self, leaf: &mut TextLeaf, link_fx: &links::LinkFx) {
-        let TextLeaf {
-            i, s, srgb, now, o, color, tk, raster, scale_motion, resting_image, rest_origin: base_rest, glide, clip, fade, shown, shown_x, ..
-        } = *leaf;
+    pub(super) fn prepare_text_decorations(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, opening: bool) -> Option<[f32; 2]> {
+        let TextLeaf { i, s, color, tk, raster, scale_motion, rest_origin: base_rest, glide, .. } = *leaf;
         // Decorations at `raster != 1.0` (inside a still zoomed ancestor) scale from `[0, 0]`
         // as before; at `raster == 1.0`, `still_origin` matches `Still && tk == 1.0` on landing.
         let base_d_origin = if scale_motion == ScaleMotion::Still && tk == 1.0 {
@@ -409,20 +434,19 @@ impl RuntimeCore {
             [0.0, 0.0]
         };
         if !self.collect_text_decorations(i, s, color, base_d_origin, &leaf.rows, link_fx, None) {
-            return;
+            return None;
         }
         if self.paint.deco_scratch.is_empty()
             && self.paint.pill_icons_scratch.is_empty()
             && self.paint.pill_images_scratch.is_empty()
             && self.paint.bare_all_scratch.is_empty()
         {
-            leaf.inline_image_wake = None;
-            return;
+            return None;
         }
-        let n = &self.tree.nodes[i];
-        let Some(spec) = n.text() else { return };
-        let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
-        if Self::deco_needs_sort(spec) {
+        let spec = self.tree.nodes[i].text()?;
+        if opening {
+            self.paint.deco_scratch.sort_by_key(|d| (d.line_index, Self::deco_sort_key(d)));
+        } else if Self::deco_needs_sort(spec) {
             // Adjacent backgrounds overlap by bg_pad. Paint ringed chips after
             // plain fills so a neighboring fill cannot erase an inset edge;
             // keep underlines/strikes/overlines above both. No sorting on the ringless path.
@@ -449,30 +473,34 @@ impl RuntimeCore {
                 d.rect[1] += glide[1];
             }
         }
+        Some(base_d_origin)
+    }
+
+    pub(super) fn paint_text_decorations(&mut self, leaf: &mut TextLeaf, base_d_origin: [f32; 2], opening: Option<&Opening>) {
+        let TextLeaf {
+            i, s, srgb, now, o, color, tk, raster, resting_image, rest_origin: base_rest, glide, clip, fade, shown, shown_x, ..
+        } = *leaf;
+        let n = &self.tree.nodes[i];
+        let (Some(spec), Some(laid)) = (n.text(), n.text_layout()) else { return };
+        let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let deco_time = self.scene.store().node_time(n.id);
+        let alpha = |byte| reveal.map_or(1.0, |f| f.alpha(byte, deco_time));
         for d in &self.paint.deco_scratch {
-            let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, deco_time));
-            let c = premul(d.color, o * alpha, srgb);
-            if let Some(pat) = d.pattern {
-                self.instances.push(deco_line_inst(d.rect, c, pat, clip, fade));
-                continue;
+            if let Some(open) = opening {
+                open.decoration(leaf, d, alpha, &mut self.instances);
+            } else {
+                self.instances.push(instance(leaf, d, d.rect, alpha(d.byte)));
             }
-            let mut inst = rect_inst(d.rect, c, d.radius, clip, fade);
-            if let Some(corners) = d.corners {
-                let half = d.rect[2].min(d.rect[3]) * 0.5;
-                inst.radii = corners.map(|r| r.min(half));
-            }
-            if let Some((rc, rw)) = d.ring {
-                inst.border = premul(rc, o * alpha, srgb);
-                inst.params[0] = rw;
-                // The opacity the colours carry, so the ring hides the chip's fill by its own alpha.
-                inst.params[3] = o * alpha;
-                if let Some(sides) = d.ring_sides {
-                    inst.uv = sides;
-                }
-            }
-            self.instances.push(inst);
         }
+        let inline = |byte, rect: &mut [f32; 4]| {
+            let mut opacity = o * alpha(byte);
+            if let Some(open) = opening {
+                let (dx, clearance) = open.inline(leaf, laid.view(), byte, *rect);
+                rect[0] += dx;
+                opacity *= clearance;
+            }
+            opacity
+        };
         let pill_fg_default = spec.cold.pill_colors.and_then(|(_, fg)| fg).unwrap_or(color);
         let el_icon_anim_rate = n.vis.icon_anim_rate;
         let node_id = n.id;
@@ -493,14 +521,15 @@ impl RuntimeCore {
             ];
             let drawn = pi.px as f32 * tk;
             let px_r = (pi.px as f32 * raster).round().max(1.0) as u32;
-            let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pi.start, deco_time));
+            let mut rect = [at[0], at[1], drawn, drawn];
+            let icon_o = inline(pi.start, &mut rect);
             crate::runtime::hooks::paint_inline_icon(
                 IconPaint {
                     text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                     reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
                     t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
                 },
-                pi.icon, px_r, drawn, at, pill_fg, rate, playback, scope_id,
+                pi.icon, px_r, drawn, [rect[0], rect[1]], pill_fg, rate, playback, scope_id,
             );
         }
         self.paint.pill_icons_scratch.clear();
@@ -519,8 +548,8 @@ impl RuntimeCore {
                 self.paint.fast.had_unkeepable_image = true;
                 continue;
             }
-            let rect = inline_image_rect(at, glide, [drawn, drawn], [w as f32, h as f32], resting_image);
-            let img_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(img_byte, deco_time));
+            let mut rect = inline_image_rect(at, glide, [drawn, drawn], [w as f32, h as f32], resting_image);
+            let img_o = inline(img_byte, &mut rect);
             place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, &pixels, rect, [0.0; 4], img_o, now, clip, fade, shown, shown_x, &mut inline_image_wake, invert_inline);
         }
         self.paint.pill_images_scratch = pill_images;
@@ -542,9 +571,9 @@ impl RuntimeCore {
             if let Some(pixels) = &b.image {
                 let (w, h) = pixels.size();
                 if w > 0 && h > 0 {
-                    let rect = inline_image_rect(at, glide, drawn, [w as f32, h as f32], resting_image);
+                    let mut rect = inline_image_rect(at, glide, drawn, [w as f32, h as f32], resting_image);
                     let radii = [(b.radius * s * tk).min(rect[2].min(rect[3]) * 0.5); 4];
-                    let bare_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, deco_time));
+                    let bare_o = inline(pill.start, &mut rect);
                     place_inline_image(&mut self.images, &mut self.paint, &mut self.instances, pixels, rect, radii, bare_o, now, clip, fade, shown, shown_x, &mut inline_image_wake, invert_inline);
                     continue;
                 }
@@ -556,15 +585,15 @@ impl RuntimeCore {
             let playback = pill.icon_playback.unwrap_or(el_icon_playback);
             let scope_id = super::icon::pill_icon_scope(node_id, pill.start);
             let px_r = (px[0] * raster).round().max(1.0) as u32;
-            let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, deco_time));
-            let icon_at = [at[0] + glide[0], at[1] + glide[1]];
+            let mut rect = [at[0] + glide[0], at[1] + glide[1], drawn[0], drawn[1]];
+            let icon_o = inline(pill.start, &mut rect);
             crate::runtime::hooks::paint_inline_icon(
                 IconPaint {
                     text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                     reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
                     t: self.t, time_scale: self.time_scale, node_id, o: icon_o, srgb, clip, fade,
                 },
-                icon, px_r, drawn[0], icon_at, pill_fg, rate, playback, scope_id,
+                icon, px_r, drawn[0], [rect[0], rect[1]], pill_fg, rate, playback, scope_id,
             );
         }
         self.paint.bare_all_scratch.clear();

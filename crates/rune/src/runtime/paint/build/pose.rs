@@ -20,40 +20,7 @@ pub(super) fn step_static_scale(
     moving
 }
 
-#[inline(always)]
-pub(super) fn update_sticky_frame(
-    sticky_frame: &mut inh::StickyFrameTable,
-    i: usize,
-    n: &Node,
-    inset: [f32; 4],
-    raw_edges: [f32; 4],
-) {
-    let sc_y = n.scroll.is_some() && n.scroll_axes.y();
-    let sc_x = n.scroll.is_some() && n.scroll_axes.x();
-    let is_anc = sticky_frame.is_ancestor(i);
-    if !sc_y && !sc_x && !is_anc {
-        sticky_frame.set_from_parent_band(i, n.parent());
-        return;
-    }
-    let up = n.parent().map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
-    // Content scrolls without end on a viewport's scrolling axes; non-scrolling axes
-    // bound sticky children to this node's content box (needed only on sticky ancestors).
-    let v = if sc_y {
-        [raw_edges[1], raw_edges[3], f32::NEG_INFINITY, f32::INFINITY]
-    } else if is_anc {
-        [up[0], up[1], raw_edges[1] + inset[1], raw_edges[3] - inset[3]]
-    } else {
-        [up[0], up[1], f32::NEG_INFINITY, f32::INFINITY]
-    };
-    let x = if sc_x {
-        [raw_edges[0], raw_edges[2], f32::NEG_INFINITY, f32::INFINITY]
-    } else if is_anc {
-        [up[4], up[5], raw_edges[0] + inset[0], raw_edges[2] - inset[2]]
-    } else {
-        [up[4], up[5], f32::NEG_INFINITY, f32::INFINITY]
-    };
-    sticky_frame.set(i, [v[0], v[1], v[2], v[3], x[0], x[1], x[2], x[3]]);
-}
+pub(super) use super::cold::{rebase_screen_box, update_sticky_frame};
 
 /// Presented `[w_frac, h_frac]` from `El::live_w_frac` / `El::live_h_frac`, clamped `>= 0.0`.
 /// Returns `[None, None]` in O(1) without touching the animation store when `n` has neither live
@@ -357,7 +324,7 @@ impl crate::runtime::tracks::MotionState {
         &self,
         node_id: NodeId,
         node_parent: Option<usize>,
-        paint: &paint_state::PaintState,
+        paint: &mut paint_state::PaintState,
         pinh: &mut Inh,
         pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold: &mut InhCold,
@@ -370,22 +337,19 @@ impl crate::runtime::tracks::MotionState {
             [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
         } else {
             pcold.outer.unwrap_or_else(|| {
-                let clip = if pinh.turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
+                let clip = if paint.inh_mod_of(pinh).turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
                 [clip, pcold.fade, pcold.fade_origin]
             })
         };
         pinh.opacity = 1.0;
-        pinh.paint_opacity = 1.0;
-        pinh.hit_opacity = 1.0;
         *pinh_clips = (clip, clip);
-        pinh.scale = scale;
+        paint.update_inh_mod(pinh, |m| { m.paint_opacity = 1.0; m.hit_opacity = 1.0; m.scale = scale; m.turn = 0; });
         pinh.dx = dxy[0];
         pinh.dy = dxy[1];
         pinh.scale_motion = ScaleMotion::Still;
         pinh.set_scale_tracked(false);
         pinh.set_in_cache(false);
         pinh.set_skip_paint(false);
-        pinh.turn = 0;
         pcold.fade = fade;
         pcold.fade_origin = fade_origin;
         pcold.paint_fade = fade;
@@ -410,7 +374,7 @@ impl crate::runtime::tracks::MotionState {
     pub(super) fn flight_inh(
         &mut self,
         nodes: &[Node],
-        paint: &paint_state::PaintState,
+        paint: &mut paint_state::PaintState,
         scene: &Scene,
         commit_gen: u64,
         node_id: NodeId,
@@ -429,8 +393,8 @@ impl crate::runtime::tracks::MotionState {
     ) -> Option<FlightDest> {
         let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
         if lifted && self.launches().launched(node_id) {
-            let orig_clip_top = if pinh.turn != 0 {
-                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)[1]
+            let orig_clip_top = if paint.inh_mod_of(pinh).turn != 0 {
+                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)[1]
             } else {
                 pinh_clips.0[1]
             };
@@ -524,7 +488,7 @@ impl crate::runtime::tracks::MotionState {
             self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
             self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh_clips, pcold);
         } else {
-            pinh.scale = scale;
+            paint.update_inh_mod(pinh, |m| m.scale = scale);
             pinh.dx = dxy[0];
             pinh.dy = dxy[1];
             pinh.scale_motion = ScaleMotion::Still;
@@ -599,7 +563,7 @@ impl crate::runtime::tracks::MotionState {
 /// `El::group_scale`). Returns `1.0` with zero store lookups when none are set.
 #[inline]
 pub(in crate::runtime) fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
-    let has_press = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
+    let has_press = has_uniform_press_scale(scene, n);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });
@@ -616,7 +580,7 @@ pub(in crate::runtime) fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
 /// (`press_scale` × `hover_scale` × `group_scale`), skipping all store lookups when none are set.
 #[inline]
 pub(super) fn interaction_scales(scene: &Scene, n: &Node) -> (f32, f32, bool) {
-    let has_press = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
+    let has_press = has_uniform_press_scale(scene, n);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });
@@ -714,34 +678,6 @@ pub(super) fn resolve_screen_scale_at(
     } else {
         (ScreenFit::Scaled, own_sc, sc, scale_motion)
     }
-}
-
-/// Rebases a [`ScreenFit::Box`] node's cancelled ancestor scale into a pure translation so it and
-/// its subtree snap and paint in screen units without inheriting an ancestor's settling snap layer.
-#[inline]
-pub(super) fn rebase_screen_box(
-    pinh: &mut Inh,
-    pcold: &mut InhCold,
-    centre: [f32; 2],
-    centre_to: [f32; 2],
-    sc: f32,
-    target_ratio: f32,
-) -> ([f32; 2], [f32; 2]) {
-    let shift = [centre_to[0] - centre[0], centre_to[1] - centre[1]];
-    if shift != [0.0; 2] {
-        pinh.dx += shift[0];
-        pinh.dy += shift[1];
-        pcold.snap_parent = None;
-    }
-    pinh.scale = target_ratio;
-    pinh.set_held_moving(false);
-    pcold.snap_layer = 0;
-    pcold.has_exact_anchor = false;
-    let anchor = if (sc - 1.0).abs() > 1e-5 { centre_to } else { [0.0; 2] };
-    (pcold.anchor, pcold.anchor_to) = (anchor, anchor);
-    pcold.still = (target_ratio, anchor, anchor);
-    pcold.held = (target_ratio, anchor, anchor);
-    (anchor, anchor)
 }
 
 /// Whether a looping node's resting box is visible under its clip and viewport (`loop_vis`).

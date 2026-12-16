@@ -239,12 +239,52 @@ pub fn commit_codec(
     state: &mut NumberFieldState,
     force: bool,
 ) -> CodecCommitOutcome {
+    commit_codec_with_options(codec, state, force, false)
+}
+
+/// Commits the current draft in codec mode, optionally preserving invalid, disallowed-empty,
+/// out-of-bounds, excess-decimals, or non-committable intermediate drafts untouched with
+/// [`DraftState::Invalid`].
+pub(super) fn commit_codec_with_options(
+    codec: &dyn NumberFieldCodec,
+    state: &mut NumberFieldState,
+    force: bool,
+    preserve_invalid: bool,
+) -> CodecCommitOutcome {
     if draft::step(&mut state.draft, DraftEvent::CommitAsked { force }).is_empty() {
         return CodecCommitOutcome {
             changed_text: None,
             committed_text: None,
             approx_value: state.value,
         };
+    }
+    if preserve_invalid {
+        let invalid_on_commit = match codec.parse_draft(&state.edit.text) {
+            CodecDraft::Empty => !codec.allow_empty(),
+            CodecDraft::Valid(_) => false,
+            CodecDraft::Invalid => true,
+            CodecDraft::Intermediate => match codec.commit(&state.edit.text, None) {
+                None => true,
+                Some(_) => {
+                    let trimmed = state.edit.text.trim();
+                    let mut chars = trimmed.chars();
+                    match chars.next_back() {
+                        Some(c) if !c.is_ascii_digit() && !chars.as_str().is_empty() => {
+                            matches!(codec.parse_draft(chars.as_str()), CodecDraft::Invalid)
+                        }
+                        _ => false,
+                    }
+                }
+            },
+        };
+        if invalid_on_commit {
+            draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+            return CodecCommitOutcome {
+                changed_text: None,
+                committed_text: None,
+                approx_value: state.value,
+            };
+        }
     }
     let next = codec.commit(&state.edit.text, state.committed_text.as_deref());
     let display = next.as_deref().unwrap_or("");

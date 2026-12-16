@@ -4,7 +4,7 @@
 use rune::El;
 use rune_headless::DateSegment;
 
-use crate::controls::time_field::picker::{BindPopover, style_picker_button};
+use crate::controls::time_field::picker::{BindPopover, PickerButtonTokens, style_picker_button};
 use crate::controls::time_field::segment_ui::{leading_icon, separator_el};
 use crate::controls::time_field::{SegmentedFieldChrome, impl_segmented_field_builders, segments_row};
 use crate::{DateFieldState, DateValue, Kit, glyphs};
@@ -68,9 +68,8 @@ impl DateField {
         let shell = prep.shell;
         let look = prep.look;
         let style = prep.style;
-        let height = prep.height;
         let sep_color = prep.sep_color;
-        let kit_btn = k.clone();
+        let btn_tokens = PickerButtonTokens::from_kit(k, prep.height);
 
         let mut inner = self
             .inner
@@ -83,8 +82,8 @@ impl DateField {
                 let min_width = if seg.segment == DateSegment::Year { 36.0 } else { 22.0 };
                 look.render(seg, min_width)
             })
-            .render_separator(move |glyph| separator_el(glyph, style, sep_color))
-            .render_picker_button(move |btn| style_picker_button(&kit_btn, height, btn.disabled));
+            .render_separator_str(move |glyph| separator_el(glyph, style, sep_color))
+            .render_picker_button(move |btn| style_picker_button(btn_tokens, btn.disabled));
 
         if let Some(label) = prep.label {
             inner = inner.label(label);

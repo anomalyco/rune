@@ -121,13 +121,13 @@ pub(super) fn seen_of(
     scale: f32,
 ) -> Seen {
     let clip = clip_px_to_pt(
-        screen_clip_of(parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch),
+        screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch),
         scale,
     );
     let Some(h) = parent.and_then(|pi| paint.inh_scratch.get(pi)) else {
         return Seen { clip, fade: [0.0; 4], fade_origin: NO_CLIP };
     };
-    if h.turn != 0 {
+    if paint.inh_mod_of(h).turn != 0 {
         return Seen { clip, fade: [0.0; 4], fade_origin: NO_CLIP };
     }
     let cold = paint.inh_cold_of(h);

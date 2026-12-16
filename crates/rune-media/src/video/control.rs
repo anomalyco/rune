@@ -1,12 +1,12 @@
 //! A clip's shared state: the control a `step` machine drives, the facts read once when it
 //! opens, and what one pull tells the runtime.
 
-use super::phases::{Effect, Event, Run, Stage, step};
+use super::phases::{Event, Run, Stage, step};
 use super::player::{Clock, Kind, PlayerState};
 use super::source::MediaSource;
 use super::{Backend, DEFAULT_FRAME, VirtualFrameRequest, WakerSlot, backend, playback_enabled};
 use crate::lock::lock;
-use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
+use crate::native_surface::NativeSurface;
 use rune_core::machine::Seq;
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +79,7 @@ pub struct Shared {
     /// HTTP request headers for a URL source. Never logged.
     pub(super) headers: Vec<(String, String)>,
     pub(super) kind: Kind,
+    pub(super) video_only: bool,
     pub(super) ctl: Mutex<Control>,
     pub(super) wakes: Mutex<Vec<Weak<rune_core::live::Wake>>>,
     pub(super) waker: WakerSlot,
@@ -190,15 +191,15 @@ impl Shared {
             }
             Clock::Display(target) => ((self.backend.pull)(self, surface, target), (self.backend.due)(self), Duration::ZERO),
         };
-        let pulled = {
+        let (pulled, clear_surface) = {
             let mut c = lock(&self.ctl);
-            for effect in step(&mut c, Event::Drawn) {
-                if effect == Effect::Placeholder {
-                    push_placeholder(surface);
-                }
-            }
-            Pulled { active: active && !c.failed(), generation: c.generation, due, decode }
+            let clear_surface = matches!(c.run, Run::Failed { drawn: false, .. });
+            let _ = step(&mut c, Event::Drawn);
+            (Pulled { active: active && !c.failed(), generation: c.generation, due, decode }, clear_surface)
         };
+        if clear_surface && surface.latest().is_some() {
+            surface.clear();
+        }
         self.settle(false);
         pulled
     }
@@ -321,6 +322,7 @@ pub(crate) enum Pending {
 #[derive(Clone, Debug)]
 pub(crate) struct Control {
     pub(super) kind: Kind,
+    pub(super) video_only: bool,
     // Intent, from the handle.
     pub rate: f32,
     pub looping: bool,
@@ -328,6 +330,9 @@ pub(crate) struct Control {
     pub volume: f32,
     pub output_device: Option<String>,
     pub(super) output_generation: u64,
+    /// Preload was requested on a video clip before live playback was enabled.
+    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test)), allow(dead_code))]
+    pub(crate) preloaded: bool,
     /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
     /// clock.
     pub(super) pending: Option<Pending>,
@@ -361,12 +366,14 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             kind: Kind::Video,
+            video_only: false,
             rate: 1.0,
             looping: false,
             muted: true,
             volume: 1.0,
             output_device: None,
             output_generation: 0,
+            preloaded: false,
             pending: None,
             time: 0.0,
             presented: None,
@@ -384,19 +391,4 @@ impl Default for Control {
             shown: None,
         }
     }
-}
-
-/// A 16:9 mid-grey frame for videos that can't play.
-fn push_placeholder(surface: &NativeSurface) {
-    let (w, h) = (32, 18);
-    let grey = [0x46u8, 0x46, 0x46, 0xff];
-    let rgba: Vec<u8> = grey.repeat(w * h);
-    let frame = ByteFrame {
-        width: w as u32,
-        height: h as u32,
-        format: Format::Bgra,
-        color: ColorInfo::default(),
-        planes: [rgba, Vec::new()],
-    };
-    surface.push_bytes(frame, u64::MAX).ok();
 }

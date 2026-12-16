@@ -1,6 +1,6 @@
-//! Live `x11rb` XDND v5 drag-source wire driver.
+//! Live `libxcb` XDND v5 drag-source wire driver.
 //!
-//! Runs the XDND event loop on a dedicated private `RustConnection` worker thread woken via
+//! Runs the XDND event loop on a dedicated private `XcbConn` worker thread woken via
 //! `poll(2)` over the X11 socket and a `StopSignal` (zero idle polling and zero blocking of
 //! winit's UI thread, so animations and `DragItem::within_app` drops keep running without
 //! deadlock). Outcomes are delivered back on the UI thread through `pump()`.
@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use rustc_hash::{FxHashMap, FxHashSet};
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode,
-    Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
+use rune_core::fx::{FxHashMap, FxHashSet};
+use rune_core::linux_x11::{
+    self as x11, Event as XEvent,
+    xproto::{
+        ChangeWindowAttributesAux, ClientMessageEvent, EventMask, PropMode, Property,
+        SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
+    },
 };
-use x11rb::wrapper::ConnectionExt as _;
 
 use super::icon::window::DragIconWindow;
 use super::machine::{self, DragId, Effect, Event};
@@ -187,7 +187,7 @@ pub(crate) fn shutdown() {
 ///
 /// Acquires `XdndSelection`, releases winit's implicit button-press pointer grab, and grabs the
 /// pointer synchronously on the UI thread to eliminate release races, then hands the session to
-/// a private `RustConnection` worker thread so Rune's UI loop keeps drawing smoothly.
+/// a private `XcbConn` worker thread so Rune's UI loop keeps drawing smoothly.
 pub(crate) fn begin_drag(
     window: &winit::window::Window,
     start: DragOutStart,
@@ -353,7 +353,7 @@ fn run_worker(
         execute_effects(&mut setup, fx, &mut deadline, &mut outcome);
     }
 
-    let conn_fd = setup.conn.stream().as_raw_fd();
+    let conn_fd = setup.conn.as_raw_fd();
     let stop_fd = stop.poll_fd();
 
     while outcome.is_none() && !state.is_idle() {
@@ -424,7 +424,7 @@ fn run_worker(
             break;
         }
         if pfds[0].revents & libc::POLLIN != 0 {
-            // Pull one event from the socket into x11rb's queue (remaining events drain at loop top).
+            // Pull one event from the socket into libxcb's queue (remaining events drain at loop top).
             match setup.conn.wait_for_event() {
                 Ok(ev) => {
                     let fx = handle_xevent(&mut state, &setup, ev);
@@ -654,8 +654,8 @@ fn execute_effects(
                 }
             }
             Effect::UngrabAndHideIcon => {
-                conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-                conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+                conn.ungrab_pointer(x11::CURRENT_TIME).ok();
+                conn.ungrab_keyboard(x11::CURRENT_TIME).ok();
                 conn.unmap_window(setup.source_window).ok();
                 if let Some(icon) = setup.icon_window.take() {
                     icon.destroy(conn);
@@ -690,7 +690,7 @@ fn execute_effects(
                     requestor,
                     selection,
                     target: target_atom,
-                    property: if write_ok { property } else { x11rb::NONE },
+                    property: if write_ok { property } else { x11::NONE },
                 };
                 conn.send_event(false, requestor, EventMask::NO_EVENT, notify).ok();
             }
@@ -716,7 +716,7 @@ fn execute_effects(
                     requestor,
                     selection,
                     target: target_atom,
-                    property: if write_ok { property } else { x11rb::NONE },
+                    property: if write_ok { property } else { x11::NONE },
                 };
                 conn.send_event(false, requestor, EventMask::NO_EVENT, notify).ok();
             }
@@ -731,7 +731,7 @@ fn execute_effects(
                     requestor,
                     selection,
                     target: target_atom,
-                    property: x11rb::NONE,
+                    property: x11::NONE,
                 };
                 conn.send_event(false, requestor, EventMask::NO_EVENT, notify).ok();
             }

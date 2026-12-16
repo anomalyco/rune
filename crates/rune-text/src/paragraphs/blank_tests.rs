@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use parley::layout::Affinity;
+use crate::Affinity;
 
 use super::*;
 
@@ -34,7 +34,7 @@ fn assert_geometry_equal(actual: &ParagraphLayout, expected: &ParagraphLayout) {
     assert_eq!(actual.height.to_bits(), expected.height.to_bits());
     assert_eq!(actual.width.to_bits(), expected.width.to_bits());
     assert_eq!(actual.full_width.to_bits(), expected.full_width.to_bits());
-    for (i, (a, b)) in actual.paragraphs.iter().zip(expected.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in actual.resolved_paragraphs().zip(expected.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "para {i} byte range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "para {i} y_frac");
@@ -67,14 +67,14 @@ fn blank_separators_share_rc_per_width_and_isolate_retained_snapshots() {
         Alignment::Start,
         None,
     ));
-    let wide_blanks: Vec<&Paragraph> = pl_wide.paragraphs.iter().filter(|p| p.start == p.end).collect();
+    let wide_blanks: Vec<&Paragraph> = pl_wide.paragraphs.iter().filter(|p| p.is_blank()).collect();
     assert_eq!(wide_blanks.len(), 16);
     let wide_rc = Rc::clone(&wide_blanks[0].layout);
     for p in &wide_blanks {
         assert!(p.is_shaped(), "by_line non-mono blanks must be shaped");
         assert!(Rc::ptr_eq(&wide_rc, &p.layout), "all plain LTR blanks at one width must share one Rc");
     }
-    for p in pl_wide.paragraphs.iter().filter(|p| p.start < p.end) {
+    for p in pl_wide.paragraphs.iter().filter(|p| !p.is_blank()) {
         assert!(!Rc::ptr_eq(&wide_rc, &p.layout), "non-blank paragraphs must not alias blank Rc");
     }
 
@@ -87,7 +87,7 @@ fn blank_separators_share_rc_per_width_and_isolate_retained_snapshots() {
         Alignment::Start,
         Some(&TextLayout::Paragraphs(Rc::clone(&pl_wide))),
     ));
-    let narrow_blanks: Vec<&Paragraph> = pl_narrow.paragraphs.iter().filter(|p| p.start == p.end).collect();
+    let narrow_blanks: Vec<&Paragraph> = pl_narrow.paragraphs.iter().filter(|p| p.is_blank()).collect();
     assert_eq!(narrow_blanks.len(), 16);
     let narrow_rc = Rc::clone(&narrow_blanks[0].layout);
     for p in &narrow_blanks {
@@ -98,7 +98,7 @@ fn blank_separators_share_rc_per_width_and_isolate_retained_snapshots() {
         "rebroken width must not alias or mutate retained snapshot's blank Rc",
     );
     assert_eq!(pl_wide.max_width, Some(360.0));
-    assert!(pl_wide.paragraphs.iter().filter(|p| p.start == p.end).all(|p| Rc::ptr_eq(&wide_rc, &p.layout)));
+    assert!(pl_wide.paragraphs.iter().filter(|p| p.is_blank()).all(|p| Rc::ptr_eq(&wide_rc, &p.layout)));
 
     // Incremental splice (`try_splice_paragraphs`) seeds from adjacent blank and shares on insert.
     let base = "alpha\n\nbeta\n\ngamma\n";
@@ -121,7 +121,7 @@ fn blank_separators_share_rc_per_width_and_isolate_retained_snapshots() {
         Alignment::Start,
         Some(&TextLayout::Paragraphs(Rc::clone(&pl_base))),
     ));
-    let spliced_blanks: Vec<&Paragraph> = pl_spliced.paragraphs.iter().filter(|p| p.start == p.end).collect();
+    let spliced_blanks: Vec<&Paragraph> = pl_spliced.paragraphs.iter().filter(|p| p.is_blank()).collect();
     assert_eq!(spliced_blanks.len(), 4);
     for p in spliced_blanks {
         assert!(Rc::ptr_eq(&base_blank, &p.layout), "spliced blank should reuse adjacent shared blank Rc");
@@ -161,10 +161,10 @@ fn blank_alignment_parity_against_independent_single_blank_layouts() {
                 let ref_blank_start = ref_flow.blank_start(&ref_piece, caret_w);
 
                 let flow = TextFlow::Paragraphs(&pl);
-                let blanks: Vec<&Paragraph> = pl.paragraphs.iter().filter(|p| p.start == p.end).collect();
+                let blanks: Vec<ResolvedParagraph<'_>> = pl.resolved_paragraphs().filter(|p| p.is_blank()).collect();
                 assert_eq!(blanks.len(), 4);
                 let first_rc = &blanks[0].layout;
-                for p in blanks {
+                for p in &blanks {
                     assert!(Rc::ptr_eq(first_rc, &p.layout));
                     assert_eq!(p.height.to_bits(), ref_blank.height.to_bits());
                     assert_eq!(p.widths[0].to_bits(), ref_blank.widths[0].to_bits());
@@ -208,7 +208,7 @@ fn blank_exclusions_preserve_rtl_indented_block_span_and_line_layout_parity() {
         Alignment::Start,
         None,
     ));
-    let rtl_caret = TextFlow::Paragraphs(&pl_rtl).caret(pl_rtl.paragraphs[3].start_byte(), Affinity::Downstream, caret_w);
+    let rtl_caret = TextFlow::Paragraphs(&pl_rtl).caret(pl_rtl.paragraph_start_byte(3).unwrap(), Affinity::Downstream, caret_w);
     let ref_rtl_caret = TextFlow::Paragraphs(&ref_rtl).caret(0, Affinity::Downstream, caret_w);
     assert_eq!(rtl_caret.x0.to_bits(), ref_rtl_caret.x0.to_bits());
 
@@ -237,7 +237,7 @@ fn blank_exclusions_preserve_rtl_indented_block_span_and_line_layout_parity() {
     ));
     assert!(!Rc::ptr_eq(&pl_blk.paragraphs[1].layout, &pl_blk.paragraphs[3].layout));
     assert!(Rc::ptr_eq(&pl_blk.paragraphs[3].layout, &pl_blk.paragraphs[5].layout));
-    let bullet_x = TextFlow::Paragraphs(&pl_blk).caret(2, Affinity::Downstream, caret_w).x0 as f32;
+    let bullet_x = TextFlow::Paragraphs(&pl_blk).caret(2, Affinity::Downstream, caret_w).x0;
     assert_eq!(bullet_x, (Block::Bullet(0).indent_pt(style.size) * scale).round());
 
     // 4. Crossing layout Span and SpanStyle exclude the crossed blank while uncrossed blanks share.
@@ -277,7 +277,7 @@ fn blank_exclusions_preserve_rtl_indented_block_span_and_line_layout_parity() {
     ));
     assert!(!Rc::ptr_eq(&pl_ll.paragraphs[1].layout, &pl_ll.paragraphs[3].layout));
     assert!(Rc::ptr_eq(&pl_ll.paragraphs[3].layout, &pl_ll.paragraphs[4].layout));
-    assert_eq!(TextFlow::Paragraphs(&pl_ll).caret(2, Affinity::Downstream, caret_w).x0 as f32, (18.0 * scale).round());
+    assert_eq!(TextFlow::Paragraphs(&pl_ll).caret(2, Affinity::Downstream, caret_w).x0, (18.0 * scale).round());
 
     let widgets = [LineWidgetRun { at: 2, height: 16.0, child: 0, auto: false }];
     let pl_w = expect_paragraphs(ts.layout_text(
@@ -329,7 +329,7 @@ fn resize_with_controlled_fill_budget_matches_fresh_layout_geometry() {
     let partial_blank_rc = pl
         .paragraphs
         .iter()
-        .find(|p| p.is_shaped() && p.start == p.end)
+        .find(|p| p.is_shaped() && p.is_blank())
         .map(|p| Rc::clone(&p.layout))
         .expect("at least one eager shaped blank");
 
@@ -345,7 +345,7 @@ fn resize_with_controlled_fill_budget_matches_fresh_layout_geometry() {
     let resized_blanks: Vec<&Paragraph> = resized
         .paragraphs
         .iter()
-        .filter(|p| p.is_shaped() && p.start == p.end)
+        .filter(|p| p.is_shaped() && p.is_blank())
         .collect();
     assert!(!resized_blanks.is_empty());
     let resized_blank_rc = Rc::clone(&resized_blanks[0].layout);
@@ -429,7 +429,7 @@ fn multi_blank_splice_cache_cost_deduplicates_all_distinct_blank_pointers() {
     }
 
     // `cache_cost` must charge 6 nonblank paragraphs + 2 distinct blank pointers (8 total, not 15).
-    let bytes: usize = pl2.paragraphs.iter().map(|p| p.end_byte() - p.start_byte()).sum();
+    let bytes: usize = pl2.paragraphs.iter().map(Paragraph::byte_len).sum();
     let meta_bytes = pl2.paragraphs.len() * std::mem::size_of::<Paragraph>();
     let expected_cost = bytes + (8usize - 1) * 32 + meta_bytes.div_ceil(64);
     assert_eq!(
@@ -474,7 +474,7 @@ fn deleting_first_paragraph_under_text_indent_reindents_promoted_blank() {
     assert!(!Rc::ptr_eq(&pl2.paragraphs[0].layout, &pl2.paragraphs[2].layout));
     assert!(Rc::ptr_eq(&pl2.paragraphs[2].layout, &pl2.paragraphs[3].layout));
     assert_eq!(
-        TextFlow::Paragraphs(&pl2).caret(0, Affinity::Downstream, caret_w).x0 as f32,
+        TextFlow::Paragraphs(&pl2).caret(0, Affinity::Downstream, caret_w).x0,
         (indent_pt * scale).round(),
     );
 
@@ -502,8 +502,8 @@ fn deleting_first_paragraph_under_text_indent_reindents_promoted_blank() {
     assert!(Rc::ptr_eq(&pl3.paragraphs[3].layout, &pl3.paragraphs[4].layout));
     assert_eq!(
         TextFlow::Paragraphs(&pl3)
-            .caret(pl3.paragraphs[1].start_byte(), Affinity::Downstream, caret_w)
-            .x0 as f32,
+            .caret(pl3.paragraph_start_byte(1).unwrap(), Affinity::Downstream, caret_w)
+            .x0,
         0.0,
     );
     let fresh3 = expect_paragraphs(fresh_ts.layout_text(

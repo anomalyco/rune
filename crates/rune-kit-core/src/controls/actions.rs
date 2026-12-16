@@ -7,6 +7,7 @@ use crate::{Acts, ControlSize, Kit, RollingText, State, headless};
 
 mod skin;
 
+pub(crate) use skin::BorrowedButtonSkin;
 pub use skin::{ButtonSkin, ButtonVariant};
 
 /// The older button sizes. A `Button` is 24, 28 or 32 points tall and an `IconButton` 20, 24
@@ -94,6 +95,7 @@ struct ActionCommon {
     size: Size,
     state: State,
     aria_disabled: bool,
+    aria_disabled_pressable: bool,
     press_on_return: bool,
     expanded: Option<bool>,
     pressed: Option<bool>,
@@ -109,6 +111,7 @@ impl Default for ActionCommon {
             size: Size::Control(ControlSize::Regular),
             state: State::Rest,
             aria_disabled: false,
+            aria_disabled_pressable: false,
             press_on_return: false,
             expanded: None,
             pressed: None,
@@ -137,7 +140,7 @@ impl ActionCommon {
         disabled_alpha: f32,
         formatted_shortcut: Option<String>,
     ) -> El {
-        let Self { state, aria_disabled, press_on_return, expanded, pressed, help, shortcut, acts, .. } = self;
+        let Self { state, aria_disabled, aria_disabled_pressable, press_on_return, expanded, pressed, help, shortcut, acts, .. } = self;
         if let Some(t) = compose_help_with_shortcut(help.as_deref(), label.as_deref(), formatted_shortcut) {
             e = e.help(t);
         }
@@ -164,6 +167,7 @@ impl ActionCommon {
             .description(description.unwrap_or_default())
             .disabled(!enabled)
             .aria_disabled(aria_disabled)
+            .aria_disabled_pressable(aria_disabled_pressable)
             .press_on_return(press_on_return)
             .with_acts(acts);
         if let Some(label) = a11y_label { btn = btn.label(label); }
@@ -186,8 +190,15 @@ macro_rules! action_button_setters {
         pub fn disabled(mut self, d: bool) -> Self { if d { self.common.state = State::Disabled; } self }
         /// Marks the button `aria-disabled` while keeping it keyboard-focusable and preserving
         /// tooltip discovery (WAI-ARIA focusable disabled pattern). Applies disabled visual
-        /// styling and drops press handlers.
+        /// styling and drops press handlers unless [`Self::aria_disabled_pressable`] opts them in.
         pub fn aria_disabled(mut self, d: bool) -> Self { self.common.aria_disabled = d; self }
+        /// Opts an [`Self::aria_disabled`] button into delivering [`Self::on_press`] events while
+        /// keeping disabled dimming, `aria-disabled="true"` semantics, and suppressed hover/press
+        /// paint tracks. Has no effect when hard-disabled via [`Self::disabled`].
+        pub fn aria_disabled_pressable(mut self, pressable: bool) -> Self {
+            self.common.aria_disabled_pressable = pressable;
+            self
+        }
         /// Whether `Enter` activates this button while focused in addition to `Space` (default
         /// `false`, so `Return` stays routed to `El::default_button` unless the window opts into
         /// `Cx::press_on_return` or this is set to `true`).
@@ -239,6 +250,7 @@ pub struct Button {
     look: Label,
     variant: ButtonVariant,
     icon: Option<&'static Icon>,
+    mirror_icon_in_rtl: bool,
     leading: Option<Slot>,
     trailing: Option<Slot>,
     show_shortcut: bool,
@@ -249,7 +261,7 @@ impl Button {
     pub fn new(label: impl Into<String>) -> Button {
         Button {
             label: label.into(), look: Label::Text, variant: ButtonVariant::Neutral,
-            icon: None, leading: None, trailing: None, show_shortcut: false, common: ActionCommon::default(),
+            icon: None, mirror_icon_in_rtl: false, leading: None, trailing: None, show_shortcut: false, common: ActionCommon::default(),
         }
     }
     action_button_setters!(
@@ -259,6 +271,10 @@ impl Button {
     builder_setters! {
         [set] variant(v: ButtonVariant) => variant;
         [some] icon(i: &'static Icon) => icon;
+        /// Horizontally mirrors the [`Self::icon`] glyph in right-to-left (`Direction::Rtl`)
+        /// layouts via [`El::mirror_in_rtl`](rune::El::mirror_in_rtl) (default `false`), for
+        /// directional glyphs such as back/forward arrows or chevrons.
+        [set] mirror_icon_in_rtl(on: bool) => mirror_icon_in_rtl;
         /// Render the shortcut set with [`Button::shortcut`] inline beside a plain text label,
         /// formatted like [`MenuItem::shortcut`](crate::MenuItem::shortcut) in the label's font at
         /// 60% of the label ink's alpha. Off by default. Applies only to plain text labels (not
@@ -331,9 +347,9 @@ impl Button {
     pub fn build(mut self, k: &Kit) -> El {
         #[allow(deprecated)]
         let (h, px, radius, icon_size, gap, control) = match self.common.size {
-            Size::Legacy(ButtonSize::Small) => (k.text_size(24.0), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
-            Size::Legacy(ButtonSize::Normal) => (k.text_size(28.0), 11.0, k.radius.md, k.text_size(16.0), 6.0, None),
-            Size::Legacy(ButtonSize::Large) => (k.text_size(32.0), 15.0, k.radius.md, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Small) => (k.touch_floor(k.text_size(24.0)), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Normal) => (k.touch_floor(k.text_size(28.0)), 11.0, k.radius.md, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Large) => (k.touch_floor(k.text_size(32.0)), 15.0, k.radius.md, k.text_size(16.0), 6.0, None),
             Size::Control(c) => {
                 let m = k.button_metrics(c);
                 (m.height, m.padding_x, m.radius, m.icon, if c == ControlSize::Mini { 4.0 } else { 6.0 }, Some(c))
@@ -347,27 +363,6 @@ impl Button {
             && ghostly
             && self.common.state != State::Disabled
             && !self.common.aria_disabled;
-        let s = match self.common.skin.take() {
-            Some(SkinOverride::Fixed(mut custom)) => {
-                if ghost_active {
-                    custom.fill = custom.pressed;
-                }
-                custom
-            }
-            other => {
-                let mut s = ButtonSkin::for_variant(k, self.variant);
-                if ghost_active {
-                    s.fill = s.pressed;
-                    if self.variant == ButtonVariant::GhostMuted {
-                        (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
-                    }
-                }
-                match other {
-                    Some(SkinOverride::With(f)) => f(s),
-                    _ => s,
-                }
-            }
-        };
         let mut font = if self.variant == ButtonVariant::GhostMuted { k.ty.ui } else { k.ty.ui_medium };
         // AppKit sets small buttons in 11 points and mini ones in 9.
         let small = if self.variant == ButtonVariant::GhostMuted { k.ty.small } else { k.ty.small_medium };
@@ -376,11 +371,45 @@ impl Button {
             Some(ControlSize::Mini) => font = TextStyle { size: k.text_size(9.0), ..small },
             _ => {}
         }
-        let (ink, icon_c, disabled_alpha) = (s.ink, s.icon, s.disabled_opacity);
         let interactive = self.variant != ButtonVariant::Loading;
         let enabled = self.common.state != State::Disabled && interactive;
         let paint_interactive = interactive && (!self.common.aria_disabled || self.common.state == State::Focus);
-        let mut e = s.paint(k, row().h(h).px(px).gap(gap).center().radius(radius), self.common.state, paint_interactive);
+        let mut base = row().h(h).px(px).gap(gap).center().radius(radius);
+        if k.touch_controls() {
+            base = base.min_w(crate::tokens::metrics::TOUCH_TARGET_MIN);
+        }
+        let (mut e, ink, icon_c, disabled_alpha) = match self.common.skin.take() {
+            None => {
+                let mut s = BorrowedButtonSkin::for_variant(k, self.variant);
+                if ghost_active {
+                    s.fill = s.pressed;
+                    if self.variant == ButtonVariant::GhostMuted {
+                        (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
+                    }
+                }
+                let el = s.paint(k, base, self.common.state, paint_interactive);
+                (el, s.ink, s.icon, s.disabled_opacity)
+            }
+            Some(SkinOverride::Fixed(mut custom)) => {
+                if ghost_active {
+                    custom.fill = custom.pressed;
+                }
+                let el = custom.paint(k, base, self.common.state, paint_interactive);
+                (el, custom.ink, custom.icon, custom.disabled_opacity)
+            }
+            Some(SkinOverride::With(f)) => {
+                let mut s = BorrowedButtonSkin::for_variant(k, self.variant);
+                if ghost_active {
+                    s.fill = s.pressed;
+                    if self.variant == ButtonVariant::GhostMuted {
+                        (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
+                    }
+                }
+                let s = f(s.into_owned());
+                let el = s.paint(k, base, self.common.state, paint_interactive);
+                (el, s.ink, s.icon, s.disabled_opacity)
+            }
+        };
         // The label says what the icon and text inside show: they stay out of the tree.
         let rolling = matches!(self.look, Label::Rolling(_));
         if let Some(lead) = self.leading {
@@ -388,20 +417,20 @@ impl Button {
         }
         if let Some(i) = self.icon {
             let mut ic = icon(i, icon_size).key("icon").color(icon_c).a11y_hidden();
+            if self.mirror_icon_in_rtl { ic = ic.mirror_in_rtl(); }
             if rolling { ic = ic.width_leads(); }
             e = e.child(ic);
         }
         let formatted_shortcut = self.common.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty());
         let (mut e, a11y_label) = match self.look {
             Label::Text => {
-                let a11y_label = self.label.clone();
-                let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
+                let mut e = e.child(text(self.label.as_str()).key("label").font(font).color(ink).a11y_hidden());
                 if self.show_shortcut
                     && let Some(sc) = &formatted_shortcut
                 {
-                    e = e.child(text(sc.clone()).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
+                    e = e.child(text(sc.as_str()).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
                 }
-                (e, a11y_label)
+                (e, self.label)
             }
             // The button's edges spring on the label's own curve, so the padding holds while
             // the label grows or shrinks.

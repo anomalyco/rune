@@ -42,15 +42,11 @@ fn scroll_fade_blur_size_invariants_preserved() {
 #[test]
 fn scroll_fade_blur_wgsl_validates_with_naga() {
     for (label, wgsl) in [("pass1", pass1_source()), ("composite", composite_source())] {
-        let module = naga::front::wgsl::parse_str(&wgsl)
-            .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL parse failed:\n{}", e.emit_to_string(&wgsl)));
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        );
-        validator
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL validation failed: {e:?}"));
+        rune_gpu::wgsl::parse_and_validate_with_caps(
+            &wgsl,
+            rune_gpu::wgsl::WgslCapabilities::empty(),
+        )
+        .unwrap_or_else(|e| panic!("scroll_fade_blur {label} WGSL validation failed: {e}"));
     }
 }
 
@@ -674,7 +670,10 @@ fn scroll_fade_blur_gpu_child_drop_shadow_and_reach_only_halo_visible_in_strip()
     );
 
     // Updating the child drop shadow must invalidate strip reuse rather than keeping a stale strip.
-    rt.update(|a, _| *a = 0.0);
+    rt.update(|a, tx| {
+        tx.instant();
+        *a = 0.0;
+    });
     rt.frame(2.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     let img2 = target.read(&gpu.device);

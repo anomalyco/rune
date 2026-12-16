@@ -2,9 +2,6 @@
 
 use std::borrow::Cow;
 
-use icu_properties::CodePointMapData;
-use icu_properties::props::GeneralCategory;
-
 #[cfg(test)]
 #[path = "whitespace_tests.rs"]
 mod tests;
@@ -51,13 +48,7 @@ fn is_space_base(c: char) -> bool {
 /// Returns `true` when `c` is a Unicode combining mark (`Mn`, `Mc`, or `Me`).
 #[inline]
 fn is_combining_mark(c: char) -> bool {
-    !c.is_ascii()
-        && matches!(
-            CodePointMapData::<GeneralCategory>::new().get(c),
-            GeneralCategory::NonspacingMark
-                | GeneralCategory::SpacingMark
-                | GeneralCategory::EnclosingMark
-        )
+    !c.is_ascii() && rune_unicode::general_category(c).is_mark()
 }
 
 /// Returns `true` when `s` is already in the exact canonical form produced by

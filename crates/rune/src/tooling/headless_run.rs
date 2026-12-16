@@ -123,8 +123,10 @@ pub enum ScriptEvent {
     /// `{"type": "ime", "preedit": ., "cursor": [a, b]}` or `{"type": "ime", "commit": .}`: what an input
     /// method composes or commits, as the platform's IME hands it over.
     Ime(crate::Ime),
-    /// A paste with HTML or RTF beside the text (`{"paste": {"text": …, "html": …}}`).
+    /// A paste with HTML, RTF, image, or custom MIME formats beside the text (`{"paste": {"text": …, "html": …, "formats": …}}`).
     PasteContent(crate::ClipboardContent),
+    /// `{"clipboard": ...}` or `{"type": "clipboard", ...}`: seeds the in-memory clipboard for subsequent app-driven clipboard reads.
+    Clipboard(crate::ClipboardContent),
     /// A registered global shortcut chord. Only its handler runs; it never reaches `on_key`.
     Shortcut(crate::Shortcut),
     /// A hardware key or modifier change (`{"physical": …}`).
@@ -233,6 +235,9 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     FileDialogFiles(Vec<std::path::PathBuf>),
+    /// `{"type": "file-dialog", "path" | "paths": …, "checked": […]}`: chosen path(s) and checked
+    /// dialog checkbox IDs.
+    FileDialogChoice(crate::FileDialogChoice),
     /// `{"type": "user-presence", "status": …}` (or `"user-presence-cancel"`): answers the open user-presence prompt.
     UserPresence(crate::UserPresenceResult),
     /// `{"drag_files": …}`: a file drag from another app moved over the window.
@@ -309,13 +314,13 @@ thread_local! {
 
 /// Scopes [`headless_run`] updates to the current thread and restores the previous slot on drop
 /// (including during unwind).
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct ScopedRunGuard {
     prev: Option<Option<&'static HeadlessRun>>,
 }
 
-#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 impl ScopedRunGuard {
     pub(crate) fn enter() -> Self {
         let prev = SCOPED_RUN.with(|slot| slot.replace(Some(None)));
@@ -337,7 +342,7 @@ impl Drop for ScopedRunGuard {
 /// Whether the current thread is inside a scoped fallible `try_run*` headless call rather than a
 /// process-level headless invocation.
 #[cfg_attr(
-    any(target_arch = "wasm32", test, not(any(feature = "tooling", all(debug_assertions, feature = "json")))),
+    any(target_arch = "wasm32", test, not(any(feature = "tooling", all(debug_assertions, feature = "devtools")))),
     allow(dead_code)
 )]
 pub(crate) fn is_scoped() -> bool {
@@ -355,13 +360,17 @@ pub fn headless_run() -> Option<&'static HeadlessRun> {
     if let Some(scoped) = SCOPED_RUN.with(std::cell::Cell::get) {
         return scoped;
     }
+    #[cfg(test)]
+    if let Some(turn_run) = TEST_TURN_RUN.with(std::cell::Cell::get) {
+        return turn_run;
+    }
     *RUN.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Makes `run` the current headless run (thread-local inside a scoped `try_run*`, process-wide
-/// otherwise). Each run leaks its small description so earlier references stay valid; a process
-/// renders one run, or a few in tests.
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+/// Makes `run` the current headless run (thread-local inside a scoped `try_run*` or unit-test
+/// `test_turn()`, process-wide otherwise). Each run leaks its small description so earlier
+/// references stay valid; a process renders one run, or a few in tests.
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) fn publish(run: HeadlessRun) {
     let leaked: &'static HeadlessRun = Box::leak(Box::new(run));
     let scoped = SCOPED_RUN.with(|slot| {
@@ -376,43 +385,49 @@ pub(crate) fn publish(run: HeadlessRun) {
         return;
     }
     #[cfg(test)]
-    assert!(
-        TEST_TURN_HELD.with(std::cell::Cell::get),
-        "headless runs share the process-wide tooling::headless_run(); take tooling::headless_run::test_turn() before starting one in a test",
-    );
-    *RUN.write().unwrap_or_else(|e| e.into_inner()) = Some(leaked);
+    {
+        assert!(
+            TEST_TURN_HELD.with(std::cell::Cell::get),
+            "headless runs share the process-wide tooling::headless_run(); take tooling::headless_run::test_turn() before starting one in a test",
+        );
+        TEST_TURN_RUN.with(|slot| slot.set(Some(Some(leaked))));
+    }
+    #[cfg(not(test))]
+    {
+        *RUN.write().unwrap_or_else(|e| e.into_inner()) = Some(leaked);
+    }
 }
-
-#[cfg(test)]
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 thread_local! {
     static TEST_TURN_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_TURN_RUN: std::cell::Cell<Option<Option<&'static HeadlessRun>>> =
+        const { std::cell::Cell::new(None) };
 }
 
-/// Holds the process-wide headless-run turn for a unit test and restores `RUN` on drop.
+/// Scopes [`headless_run`] to the current test thread and restores the previous slot on drop so
+/// headless unit tests run in parallel without contending on a process-wide mutex.
 #[cfg(test)]
 #[must_use = "hold the returned TestTurn for the duration of the headless test"]
 pub(crate) struct TestTurn {
-    prev: Option<&'static HeadlessRun>,
-    _guard: std::sync::MutexGuard<'static, ()>,
+    prev_held: bool,
+    prev_run: Option<Option<&'static HeadlessRun>>,
 }
 
 #[cfg(test)]
 impl Drop for TestTurn {
     fn drop(&mut self) {
-        *RUN.write().unwrap_or_else(|e| e.into_inner()) = self.prev;
-        TEST_TURN_HELD.with(|held| held.set(false));
+        TEST_TURN_RUN.with(|slot| slot.set(self.prev_run));
+        TEST_TURN_HELD.with(|held| held.set(self.prev_held));
     }
 }
 
-/// Serializes unit tests that start a headless run or replace [`headless_run`].
+/// Isolates unit tests that start a headless run or replace [`headless_run`] on the current thread.
 #[cfg(test)]
 pub(crate) fn test_turn() -> TestTurn {
-    let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    TEST_TURN_HELD.with(|held| held.set(true));
-    TestTurn { prev: headless_run(), _guard: guard }
+    let prev_held = TEST_TURN_HELD.with(|held| held.replace(true));
+    let prev_run = TEST_TURN_RUN.with(|slot| slot.replace(Some(None)));
+    TestTurn { prev_held, prev_run }
 }
 
 #[cfg(test)]

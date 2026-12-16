@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use super::grid::conservative_turned_bbox;
 use super::packed::{
     HIT_CHECK_CURSOR, HIT_EXPLICIT_CURSOR, HIT_HAS_SLANT, HIT_HAS_TURN, HIT_HOVER_BELOW,
-    HIT_LIVE_ALLOWED, HIT_MAY_BE_SELECTABLE, HIT_PRIMARY_TARGET, HitEntry,
+    HIT_LINK_ONLY_PRIMARY, HIT_LIVE_ALLOWED, HIT_MAY_BE_SELECTABLE, HIT_PRIMARY_TARGET, HitEntry,
 };
 use super::*;
 
@@ -44,7 +44,8 @@ impl RuntimeCore {
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         if self.paint.turn_scratch.is_empty() || self.turn_of(i).is_none() {
-            let [ox, oy] = self.presented_origin_for(i, d[0], d[1]); return [(x - ox) / k, (y - oy) / k];
+            let [ox, oy] = self.presented_origin_for(i, d[0], d[1]);
+            return if k == 1.0 { [x - ox, y - oy] } else { [(x - ox) / k, (y - oy) / k] };
         }
         let (b, ux, uy) = self.unturned_box_and_point(i, x, y);
         [(ux - b[0]) / k, (uy - b[1]) / k]
@@ -52,7 +53,7 @@ impl RuntimeCore {
 
     /// The turn node `i` draws inside (`Inh::turn` is 1-based, 0 for none).
     pub(in crate::runtime) fn turn_of(&self, i: usize) -> Option<Turn> {
-        self.paint.inh_scratch.get(i).and_then(|h| h.turn.checked_sub(1)).and_then(|k| self.paint.turn_scratch.get(k as usize)).copied()
+        self.paint.inh_scratch.get(i).and_then(|h| self.paint.inh_mod_of(h).turn.checked_sub(1)).and_then(|k| self.paint.turn_scratch.get(k as usize)).copied()
     }
 
     /// Node `i`'s unturned border box (points, x0 y0 x1 y1) and window point (x, y) unturned into
@@ -176,7 +177,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn node_contains(&self, i: usize, x: f32, y: f32) -> bool {
         if !self.paint.turn_scratch.is_empty()
-            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| h.turn).filter(|&k| k != 0)
+            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| self.paint.inh_mod_of(h).turn).filter(|&k| k != 0)
             && let Some(&t) = self.paint.turn_scratch.get(turn_k as usize - 1)
             && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
@@ -185,13 +186,14 @@ impl RuntimeCore {
                 return false;
             }
             let lc = self.tree.nodes[i].parent()
-                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| h.turn == turn_k))
+                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| self.paint.inh_mod_of(h).turn == turn_k))
                 .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
             let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
                 self.unscale_hover_rect_from(Some(i), b, turn_k)
             } else { b };
+            let b = self.unscale_press_xy_rect(i, b);
             let shown = intersect(b, lc);
             let Some([ux, uy]) = t.unturn([x * s, y * s]).map(|p| p.map(|v| v / s)) else { return false };
             return contains(shown, ux, uy) && slant_contains(b, self.tree.nodes[i].vis.slant, ux, uy);
@@ -212,18 +214,19 @@ impl RuntimeCore {
     pub(in crate::runtime) fn node_conservative_screen_rect(&self, i: usize) -> Option<([f32; 4], bool)> {
         let s = self.env.scale;
         if !self.paint.turn_scratch.is_empty()
-            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| h.turn).filter(|&k| k != 0)
+            && let Some(turn_k) = self.paint.inh_scratch.get(i).map(|h| self.paint.inh_mod_of(h).turn).filter(|&k| k != 0)
             && let Some(&t) = self.paint.turn_scratch.get(turn_k as usize - 1)
             && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
         {
             let lc = self.tree.nodes[i].parent()
-                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| h.turn == turn_k))
+                .filter(|&p| self.paint.inh_scratch.get(p).is_some_and(|h| self.paint.inh_mod_of(h).turn == turn_k))
                 .and_then(|p| self.paint.unturned_drawn.get(p))
                 .map_or(NO_CLIP, |u| u.1)
                 .map(|v| v / s);
             let b = if self.tree.has_hover_scale || self.tree.has_group_scale {
                 self.unscale_hover_rect_from(Some(i), b, turn_k)
             } else { b };
+            let b = self.unscale_press_xy_rect(i, b);
             let shown = intersect(b, lc);
             let r = conservative_turned_bbox(t, shown, s);
             return (r[0] < r[2] && r[1] < r[3]).then_some((r, false));
@@ -243,7 +246,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn screen_clip_of_parent(&self, parent: Option<usize>) -> [f32; 4] {
-        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.inh_clips, &self.paint.inh_cold, &self.paint.turn_scratch)
+        screen_clip_of(parent, &self.paint.inh_scratch, &self.paint.inh_mods, &self.paint.inh_clips, &self.paint.inh_cold, &self.paint.turn_scratch)
     }
 
     /// Unmounted in this commit (an instant removal), though still listed until the next.
@@ -402,40 +405,42 @@ impl RuntimeCore {
             || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i))
     }
 
-    /// Whether node `i` is a live, allowed primary input target (selectable text included).
+    /// Whether node `i` is a live, allowed primary input target at `(x, y)`.
     #[inline]
-    fn is_primary_target(&self, i: usize) -> bool {
-        !self.subtree_exiting(i)
-            && self.allowed(i)
-            && (self.is_primary_target_without_selectable(i) || self.is_selectable(i))
+    fn is_primary_target_at(&self, i: usize, x: f32, y: f32) -> bool {
+        if self.subtree_exiting(i) || !self.allowed(i) { return false; }
+        if self.is_link_only_primary_text(i) {
+            return !self.node_disabled(i) && self.link_at(i, x, y).is_some();
+        }
+        self.is_primary_target_without_selectable(i) || self.is_selectable(i)
     }
 
-    /// Fast packed primary-target query: skips `is_selectable` completely on non-selectable nodes
-    /// and rechecks dynamic `is_selectable(i)` live whenever only [`HIT_MAY_BE_SELECTABLE`] is set.
+    /// Fast packed primary-target query: skips `is_selectable` and `link_at` on regular primary
+    /// nodes and rechecks them live only for `HIT_MAY_BE_SELECTABLE` / `HIT_LINK_ONLY_PRIMARY`.
     #[inline]
     fn find_packed_primary_hit_at(&self, x: f32, y: f32, reject_hover_below: bool) -> Option<usize> {
         let check_exit = !self.scene.exiting().is_empty();
         let check_modal = self.kbd.modal_scope.is_some();
         let forbid = if reject_hover_below { HIT_HOVER_BELOW } else { 0 };
-        const PRIMARY_OR_SEL: u16 = HIT_PRIMARY_TARGET | HIT_MAY_BE_SELECTABLE;
+        const PRIMARY_MASK: u16 = HIT_PRIMARY_TARGET | HIT_MAY_BE_SELECTABLE | HIT_LINK_ONLY_PRIMARY;
         self.find_packed_hit_at(x, y, |e| {
             if (e.flags & HIT_LIVE_ALLOWED) == 0
                 || (e.flags & forbid) != 0
-                || (e.flags & PRIMARY_OR_SEL) == 0
+                || (e.flags & PRIMARY_MASK) == 0
                 || e.node_idx == u32::MAX
                 || !self.hit_entry_contains(e, x, y)
             {
                 return None;
             }
             let i = e.node_idx as usize;
-            if check_exit && self.subtree_exiting(i) {
-                return None;
-            }
-            if check_modal && !self.kbd.modal_member(i) {
-                return None;
-            }
-            if (e.flags & HIT_PRIMARY_TARGET) == 0 && !self.is_selectable(i) {
-                return None;
+            if check_exit && self.subtree_exiting(i) { return None; }
+            if check_modal && !self.kbd.modal_member(i) { return None; }
+            if (e.flags & HIT_PRIMARY_TARGET) == 0 {
+                if (e.flags & HIT_LINK_ONLY_PRIMARY) != 0 {
+                    self.link_at(i, x, y)?;
+                } else if !self.is_selectable(i) {
+                    return None;
+                }
             }
             Some(i)
         })
@@ -449,7 +454,7 @@ impl RuntimeCore {
         self.find_hit_at(x, y, |id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
-            self.is_primary_target(i).then_some(i)
+            self.is_primary_target_at(i, x, y).then_some(i)
         })
     }
 
@@ -630,7 +635,7 @@ impl RuntimeCore {
             return false;
         }
         if h.opacity <= 0.001 {
-            if h.hit_opacity <= 0.001 {
+            if self.paint.inh_mod_of(h).hit_opacity <= 0.001 {
                 return false;
             }
             let c = self.paint.inh_cold_of(h);
@@ -729,7 +734,7 @@ impl RuntimeCore {
     /// `top` is the `top_hover_hit` at `(x, y)`.
     pub(in crate::runtime) fn hover_target(&self, top: Option<usize>, x: f32, y: f32) -> Option<usize> {
         let top = top?;
-        let i = if !self.tree.nodes[top].focus.hover_below && self.is_primary_target(top) {
+        let i = if !self.tree.nodes[top].focus.hover_below && self.is_primary_target_at(top, x, y) {
             top
         } else if !self.paint.has_active_retained_layers() {
             self.find_packed_primary_hit_at(x, y, true)?
@@ -737,7 +742,7 @@ impl RuntimeCore {
             self.find_hit_at(x, y, |id, r| {
                 if !self.hit_contains(id, r, x, y) { return None; }
                 let i = *self.tree.node_index.get(&id)?;
-                (!self.tree.nodes[i].focus.hover_below && self.is_primary_target(i)).then_some(i)
+                (!self.tree.nodes[i].focus.hover_below && self.is_primary_target_at(i, x, y)).then_some(i)
             })?
         };
         let h = self.resolve_selectable_target(i, x, y);

@@ -371,6 +371,11 @@ pub fn resolve_pointer_target(
     resolve_pointer_target_with_policy(layout, from_group, from_index, pointer_y, SortableHitPolicy::Midpoint)
 }
 
+#[inline]
+fn group_allowed(allowed_groups: Option<&[bool]>, group_idx: usize) -> bool {
+    allowed_groups.is_none_or(|mask| mask.get(group_idx).copied().unwrap_or(false))
+}
+
 /// Resolves the active drop target from measured mixed-height item/header/body rects at `pointer_y`
 /// under `policy`.
 pub fn resolve_pointer_target_with_policy(
@@ -380,7 +385,7 @@ pub fn resolve_pointer_target_with_policy(
     pointer_y: f32,
     policy: SortableHitPolicy,
 ) -> Option<SortableTarget> {
-    resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, None)
+    resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, None, None)
 }
 
 fn resolve_pointer_target_inner(
@@ -390,33 +395,26 @@ fn resolve_pointer_target_inner(
     pointer_y: f32,
     policy: SortableHitPolicy,
     drop_onto: Option<&DropOntoContext<'_>>,
+    allowed_groups: Option<&[bool]>,
 ) -> Option<SortableTarget> {
     if layout.groups.is_empty() || !pointer_y.is_finite() {
         return None;
     }
 
-    // 1. Direct hit on a group header.
-    for g in &layout.groups {
-        if let Some(hr) = g.header_rect
-            && rect_contains_y(hr, pointer_y)
-        {
+    // 1. Direct hit on an allowed group header.
+    for (group_idx, g) in layout.groups.iter().enumerate() {
+        if !group_allowed(allowed_groups, group_idx) { continue; }
+        if let Some(hr) = g.header_rect && rect_contains_y(hr, pointer_y) {
             if g.id.as_deref() != from_group || g.collapsed {
-                return Some(SortableTarget {
-                    group: g.id.clone(),
-                    index: g.items.len(),
-                    gap: g.items.len(),
-                    on_header: true,
-                });
+                return Some(SortableTarget { group: g.id.clone(), index: g.items.len(), gap: g.items.len(), on_header: true });
             }
             return Some(SortableTarget { group: g.id.clone(), index: 0, gap: 0, on_header: false });
         }
     }
 
-    // 2. Direct hit inside a non-collapsed group's body or item bounds.
+    // 2. Direct hit inside an allowed, non-collapsed group's body or item bounds.
     for (group_idx, g) in layout.groups.iter().enumerate() {
-        if g.collapsed {
-            continue;
-        }
+        if g.collapsed || !group_allowed(allowed_groups, group_idx) { continue; }
         let in_body = g.body_rect.is_some_and(|r| rect_contains_y(r, pointer_y));
         let in_items = g.items.iter().any(|it| rect_contains_y(it.rect, pointer_y));
         if in_body || in_items {
@@ -424,52 +422,43 @@ fn resolve_pointer_target_inner(
         }
     }
 
-    // 3. Pointer is in the margin between groups or past the top/bottom of the list: pick the
-    //    nearest group by vertical distance to its span.
+    // 3. Pointer is in a disallowed group, a margin, or past the list edge: clamp to the nearest
+    //    allowed group by vertical distance to its span.
     let mut best: Option<(f32, usize)> = None;
     for (idx, g) in layout.groups.iter().enumerate() {
+        if !group_allowed(allowed_groups, idx) { continue; }
         let Some((top, bottom)) = group_vertical_span(g) else { continue };
-        let dist = if pointer_y < top {
-            top - pointer_y
-        } else if pointer_y > bottom {
-            pointer_y - bottom
-        } else {
-            0.0
-        };
+        let dist = if pointer_y < top { top - pointer_y } else if pointer_y > bottom { pointer_y - bottom } else { 0.0 };
         if best.is_none_or(|(best_dist, _)| dist < best_dist) {
             best = Some((dist, idx));
         }
     }
 
-    let group_idx = best.map(|(_, i)| i).unwrap_or(0);
+    let group_idx = best
+        .map(|(_, i)| i)
+        .or_else(|| (0..layout.groups.len()).find(|&i| group_allowed(allowed_groups, i)))?;
     Some(target_in_group(layout, group_idx, from_group, from_index, pointer_y, policy, drop_onto))
 }
 
-/// Builds the ordered sequence of every valid keyboard destination slot across all groups
-/// (including empty groups and collapsed group headers) for an item dragged from
-/// `(from_group, from_index)`.
+/// Builds the ordered sequence of valid keyboard destination slots across allowed groups
+/// (including empty groups and collapsed group headers) for `(from_group, from_index)`.
 pub(crate) fn valid_keyboard_targets(
     layout: &SortableLayout,
     from_group: Option<&str>,
     from_index: usize,
+    allowed_groups: Option<&[bool]>,
 ) -> Vec<SortableTarget> {
     let cap: usize = layout.groups.iter().map(|g| if g.collapsed { 1 } else { g.items.len() + 1 }).sum();
     let mut slots = Vec::with_capacity(cap);
-    for g in &layout.groups {
+    for (group_idx, g) in layout.groups.iter().enumerate() {
+        if !group_allowed(allowed_groups, group_idx) { continue; }
         let is_source = g.id.as_deref() == from_group;
         if g.collapsed && !is_source {
-            slots.push(SortableTarget {
-                group: g.id.clone(),
-                index: g.items.len(),
-                gap: g.items.len(),
-                on_header: true,
-            });
+            slots.push(SortableTarget { group: g.id.clone(), index: g.items.len(), gap: g.items.len(), on_header: true });
             continue;
         }
         let max_index = if is_source { g.items.len().saturating_sub(1) } else { g.items.len() };
-        if is_source && g.items.is_empty() {
-            continue;
-        }
+        if is_source && g.items.is_empty() { continue; }
         for index in 0..=max_index {
             let gap = destination_index_to_gap(from_group, from_index, g.id.as_deref(), index, g.items.len());
             slots.push(SortableTarget { group: g.id.clone(), index, gap, on_header: false });
@@ -487,23 +476,48 @@ pub fn step_keyboard_target(
     current: &SortableTarget,
     step: KeyboardStep,
 ) -> Option<SortableTarget> {
-    let slots = valid_keyboard_targets(layout, from_group, from_index);
-    if slots.is_empty() {
-        return None;
+    step_keyboard_target_allowed(layout, from_group, from_index, current, step, None)
+}
+
+#[inline]
+fn target_order_key(layout: &SortableLayout, target: &SortableTarget) -> Option<(usize, usize, bool)> {
+    let group_idx = layout.groups.iter().position(|g| g.id == target.group)?;
+    Some((group_idx, target.index, target.on_header))
+}
+
+pub(crate) fn step_keyboard_target_allowed(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    current: &SortableTarget,
+    step: KeyboardStep,
+    allowed_groups: Option<&[bool]>,
+) -> Option<SortableTarget> {
+    let slots = valid_keyboard_targets(layout, from_group, from_index, allowed_groups);
+    if slots.is_empty() { return None; }
+    match step {
+        KeyboardStep::Start => return slots.into_iter().next(),
+        KeyboardStep::End => return slots.into_iter().next_back(),
+        KeyboardStep::Up | KeyboardStep::Down => {}
     }
-    let pos = slots
+    if let Some(pos) = slots
         .iter()
         .position(|s| s.group == current.group && s.index == current.index && s.on_header == current.on_header)
         .or_else(|| slots.iter().position(|s| s.group == current.group && s.index == current.index))
-        .unwrap_or(0);
-
-    let next = match step {
-        KeyboardStep::Up => pos.saturating_sub(1),
-        KeyboardStep::Down => (pos + 1).min(slots.len() - 1),
-        KeyboardStep::Start => 0,
-        KeyboardStep::End => slots.len() - 1,
-    };
-    slots.into_iter().nth(next)
+    {
+        let next = match step {
+            KeyboardStep::Up => pos.saturating_sub(1),
+            KeyboardStep::Down => (pos + 1).min(slots.len() - 1),
+            KeyboardStep::Start | KeyboardStep::End => unreachable!(),
+        };
+        return slots.into_iter().nth(next);
+    }
+    let cur_key = target_order_key(layout, current)?;
+    match step {
+        KeyboardStep::Down => slots.into_iter().find(|s| target_order_key(layout, s).is_some_and(|k| k > cur_key)),
+        KeyboardStep::Up => slots.into_iter().rfind(|s| target_order_key(layout, s).is_some_and(|k| k < cur_key)),
+        KeyboardStep::Start | KeyboardStep::End => unreachable!(),
+    }
 }
 
 /// Returns whether an item at `(from_group, from_index)` has a valid move in `step`'s direction.
@@ -512,14 +526,10 @@ pub(crate) fn can_step_from(
     from_group: Option<&str>,
     from_index: usize,
     step: KeyboardStep,
+    allowed_groups: Option<&[bool]>,
 ) -> bool {
-    let current = SortableTarget {
-        group: from_group.map(str::to_owned),
-        index: from_index,
-        gap: from_index,
-        on_header: false,
-    };
-    step_keyboard_target(layout, from_group, from_index, &current, step)
+    let current = SortableTarget { group: from_group.map(str::to_owned), index: from_index, gap: from_index, on_header: false };
+    step_keyboard_target_allowed(layout, from_group, from_index, &current, step, allowed_groups)
         .is_some_and(|next| next.group.as_deref() != from_group || next.index != from_index)
 }
 
@@ -635,45 +645,30 @@ fn resolve_drop_onto_item(
     dragged_ids: &[String],
     primary_id: &str,
     pointer_y: f32,
+    allowed_groups: Option<&[bool]>,
 ) -> Option<(String, Option<String>)> {
     if layout.groups.is_empty() || drop_onto.is_empty() || !pointer_y.is_finite() {
         return None;
     }
     // Avoid targeting off-screen clipped rows while dragging above or below a scroll viewport.
-    if let Some(vr) = layout.viewport_rect
-        && rect_has_height(vr)
-        && !rect_contains_y(vr, pointer_y)
-    {
+    if let Some(vr) = layout.viewport_rect && rect_has_height(vr) && !rect_contains_y(vr, pointer_y) {
         return None;
     }
-    // Group headers keep precedence over items (matching `resolve_pointer_target`).
-    for g in &layout.groups {
-        if let Some(hr) = g.header_rect
-            && rect_contains_y(hr, pointer_y)
-        {
-            return None;
-        }
+    // Allowed group headers keep precedence over items (matching `resolve_pointer_target`).
+    for (g_idx, g) in layout.groups.iter().enumerate() {
+        if !group_allowed(allowed_groups, g_idx) { continue; }
+        if let Some(hr) = g.header_rect && rect_contains_y(hr, pointer_y) { return None; }
     }
     let drag_set = DragIdSet::new(dragged_ids);
     for (g_idx, g) in layout.groups.iter().enumerate() {
-        if g.collapsed {
-            continue;
-        }
-        let Some(flags) = drop_onto.get(g_idx) else {
-            continue;
-        };
+        if g.collapsed || !group_allowed(allowed_groups, g_idx) { continue; }
+        let Some(flags) = drop_onto.get(g_idx) else { continue };
         for (i_idx, it) in g.items.iter().enumerate() {
-            if !flags.get(i_idx).copied().unwrap_or(false) || !rect_has_height(it.rect) {
-                continue;
-            }
-            let top = it.rect[1];
-            let h = it.rect[3];
-            let mid_start = top + h * DROP_ONTO_EDGE_FRACTION;
-            let mid_end = top + h * (1.0 - DROP_ONTO_EDGE_FRACTION);
+            if !flags.get(i_idx).copied().unwrap_or(false) || !rect_has_height(it.rect) { continue; }
+            let (top, h) = (it.rect[1], it.rect[3]);
+            let (mid_start, mid_end) = (top + h * DROP_ONTO_EDGE_FRACTION, top + h * (1.0 - DROP_ONTO_EDGE_FRACTION));
             if pointer_y >= mid_start && pointer_y < mid_end {
-                if it.id == primary_id || drag_set.contains(&it.id) {
-                    return None;
-                }
+                if it.id == primary_id || drag_set.contains(&it.id) { return None; }
                 return Some((it.id.clone(), g.id.clone()));
             }
         }
@@ -682,8 +677,9 @@ fn resolve_drop_onto_item(
 }
 
 /// Resolves whether a pointer drag targets the middle band of an enabled item or falls back to
-/// gap / group-header reordering under `policy` (preserving full 25% / 50% / 25% bands on items
-/// where `allow_drop_onto` applies).
+/// gap / group-header reordering under `policy`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_drag_target_with_drop_onto(
     layout: &SortableLayout,
     from_group: Option<&str>,
@@ -694,45 +690,52 @@ pub(crate) fn resolve_drag_target_with_drop_onto(
     pointer_y: f32,
     policy: SortableHitPolicy,
 ) -> ResolvedDragTarget {
+    resolve_drag_target_with_drop_onto_allowed(
+        layout, from_group, from_index, primary_id, dragged_ids, drop_onto, pointer_y, policy, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_drag_target_with_drop_onto_allowed(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    primary_id: &str,
+    dragged_ids: &[String],
+    drop_onto: &[Vec<bool>],
+    pointer_y: f32,
+    policy: SortableHitPolicy,
+    allowed_groups: Option<&[bool]>,
+) -> ResolvedDragTarget {
     if let Some((target_id, target_group)) =
-        resolve_drop_onto_item(layout, drop_onto, dragged_ids, primary_id, pointer_y)
+        resolve_drop_onto_item(layout, drop_onto, dragged_ids, primary_id, pointer_y, allowed_groups)
     {
         return ResolvedDragTarget::OntoItem { target_id, target_group };
     }
-    let in_viewport = layout
-        .viewport_rect
-        .filter(|&vr| rect_has_height(vr))
-        .is_none_or(|vr| rect_contains_y(vr, pointer_y));
-    let drop_onto_ctx = (in_viewport && !drop_onto.is_empty()).then(|| DropOntoContext {
-        flags: drop_onto,
-        primary_id,
-        drag_set: DragIdSet::new(dragged_ids),
-    });
+    let in_viewport = layout.viewport_rect.filter(|&vr| rect_has_height(vr)).is_none_or(|vr| rect_contains_y(vr, pointer_y));
+    let drop_onto_ctx = (in_viewport && !drop_onto.is_empty())
+        .then(|| DropOntoContext { flags: drop_onto, primary_id, drag_set: DragIdSet::new(dragged_ids) });
     let (target, noop) = resolve_drag_target_inner(
-        layout,
-        from_group,
-        from_index,
-        dragged_ids,
-        pointer_y,
-        policy,
-        drop_onto_ctx.as_ref(),
+        layout, from_group, from_index, dragged_ids, pointer_y, policy, drop_onto_ctx.as_ref(), allowed_groups,
     );
     ResolvedDragTarget::Gap { target, noop }
 }
 
 /// Resolves the pointer target and whether dropping there is a no-op for single- or multi-item
-/// pointer drags under `policy`.
-pub(crate) fn resolve_drag_target(
+/// pointer drags under `policy` and optional `allowed_groups`.
+pub(crate) fn resolve_drag_target_allowed(
     layout: &SortableLayout,
     from_group: Option<&str>,
     from_index: usize,
     dragged_ids: &[String],
     pointer_y: f32,
     policy: SortableHitPolicy,
+    allowed_groups: Option<&[bool]>,
 ) -> (Option<SortableTarget>, bool) {
-    resolve_drag_target_inner(layout, from_group, from_index, dragged_ids, pointer_y, policy, None)
+    resolve_drag_target_inner(layout, from_group, from_index, dragged_ids, pointer_y, policy, None, allowed_groups)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_drag_target_inner(
     layout: &SortableLayout,
     from_group: Option<&str>,
@@ -741,20 +744,18 @@ fn resolve_drag_target_inner(
     pointer_y: f32,
     policy: SortableHitPolicy,
     drop_onto: Option<&DropOntoContext<'_>>,
+    allowed_groups: Option<&[bool]>,
 ) -> (Option<SortableTarget>, bool) {
-    if dragged_ids.len() <= 1 {
-        let target = resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, drop_onto);
-        let noop = target
-            .as_ref()
-            .is_none_or(|t| t.group.as_deref() == from_group && t.index == from_index);
-        return (target, noop);
-    }
-    let Some(mut target) = resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, drop_onto)
+    let Some(mut target) =
+        resolve_pointer_target_inner(layout, from_group, from_index, pointer_y, policy, drop_onto, allowed_groups)
     else {
         return (None, true);
     };
-    target.index =
-        multi_gap_to_destination_index(layout, target.group.as_deref(), target.gap, dragged_ids);
+    if dragged_ids.len() <= 1 {
+        let noop = target.group.as_deref() == from_group && target.index == from_index;
+        return (Some(target), noop);
+    }
+    target.index = multi_gap_to_destination_index(layout, target.group.as_deref(), target.gap, dragged_ids);
     let noop = is_multi_move_noop(layout, target.group.as_deref(), target.index, dragged_ids);
     (Some(target), noop)
 }

@@ -11,7 +11,7 @@ mod transient;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
-pub use options::{MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
+pub use options::{LinuxWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
 pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
@@ -207,6 +207,8 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         keep_awake(keep_awake: bool);
+        /// Deliver system keyboard shortcuts to this window while focused, like [`App::inhibit_shortcuts`].
+        inhibit_shortcuts(inhibit: bool);
         /// Initial mobile system chrome preferences, like [`App::system_chrome`].
         system_chrome(chrome: crate::SystemChrome);
         /// Preferred native light or dark chrome for this window, like [`App::color_scheme`].
@@ -252,6 +254,9 @@ impl<S: 'static> WindowSpec<S> {
         tab_visits_controls(on: bool);
         /// Release this window's GPU device and renderer when it closes, like `App::release_gpu_when_closed`.
         release_gpu_when_closed();
+        /// Release this window's GPU device, renderer, and surface after it stays minimized for
+        /// `after`, like [`App::release_gpu_when_minimized`].
+        release_gpu_when_minimized(after: std::time::Duration);
         /// Sets how this window responds to GPU device loss or uncaptured errors, like
         /// [`App::gpu_loss_policy`].
         ///
@@ -625,7 +630,7 @@ impl<S: 'static> WindowSpec<S> {
         vsync(enabled: bool);
         /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`), like
         /// [`App::present_mode`].
-        present_mode(mode: wgpu::PresentMode);
+        present_mode(mode: rune_gpu::PresentMode);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
         /// Render this window on an app-owned `Gpu`, like [`App::with_gpu`].
@@ -640,12 +645,22 @@ impl<S: 'static> WindowSpec<S> {
     }
     #[inline]
     fn flush_pending_options(&mut self) {
-        self.options.apply_pending_extra(
+        if let Some(after) = self.options.apply_pending_extra(
             &mut self.app.macos_window,
             &mut self.app.windows_window,
+            &mut self.app.linux_window,
             &mut self.app.resize_edges,
             &mut self.app.transient,
-        );
+        ) {
+            self.app.rest_after = after;
+        }
+    }
+    /// How long this window stays idle after presenting before giving back unused caches (default `2 s`), like [`App::rest_after`].
+    #[inline]
+    pub fn rest_after(mut self, after: std::time::Duration) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.rest_after(after);
+        self
     }
     /// AppKit native window policy, like [`App::macos_window`]. Ignored on other platforms.
     ///
@@ -675,6 +690,21 @@ impl<S: 'static> WindowSpec<S> {
     pub fn windows_window(mut self, options: crate::WindowsWindowOptions) -> Self {
         self.flush_pending_options();
         self.app = self.app.windows_window(options);
+        self
+    }
+    /// Linux/BSD native window policy, like [`App::linux_window`]. Ignored on other platforms.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, LinuxWindowOptions, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("panel", AppSpec::new("Panel", (300.0, 200.0), || (), |_, _| el()))
+    ///     .linux_window(LinuxWindowOptions::default().skip_taskbar(true));
+    /// let _ = spec;
+    /// ```
+    #[inline]
+    pub fn linux_window(mut self, options: crate::LinuxWindowOptions) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.linux_window(options);
         self
     }
     /// Configure interior resize bands for Wayland `DecorationMode::Server` windows, like
@@ -720,13 +750,16 @@ impl<S: 'static> WindowSpec<S> {
     /// `modal` settings unless `options` sets them explicitly.
     #[inline]
     pub fn options(mut self, options: WindowOptions) -> Self {
-        options.apply_to(
+        if let Some(after) = options.apply_to(
             &mut self.options,
             &mut self.app.macos_window,
             &mut self.app.windows_window,
+            &mut self.app.linux_window,
             &mut self.app.resize_edges,
             &mut self.app.transient,
-        );
+        ) {
+            self.app.rest_after = after;
+        }
         self.app.placement.override_from_options(&self.options);
         self
     }

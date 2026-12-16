@@ -4,7 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-use wayland_client::{Connection, Proxy};
+use rune_core::linux_wayland::{Connection, Proxy};
 use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
 use super::SurfaceBlur;
@@ -520,7 +520,7 @@ impl OverlaySession {
         let outcome = blur.sync_backdrop(
             WindowBackdrop::None,
             true,
-            Some(wgpu::CompositeAlphaMode::PreMultiplied),
+            Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
             false,
             RegionSpec::from_surface(SURFACE_SIZE, 1.0, 0.0),
             rt.core().paint.wayland_material_blurs(),
@@ -543,7 +543,7 @@ impl OverlaySession {
         self.blur.sync_frame_materials(
             WindowBackdrop::None,
             true,
-            Some(wgpu::CompositeAlphaMode::PreMultiplied),
+            Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
             false,
             SURFACE_SIZE,
             1.0,

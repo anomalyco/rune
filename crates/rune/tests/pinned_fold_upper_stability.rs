@@ -599,6 +599,7 @@ fn two_fold_middle_cohort_and_mid_fold_wheel_detach_handoff() {
 struct FracVpFoldState {
     open: bool,
     vp_h: f32,
+    wrapped: bool,
 }
 
 fn frac_vp_fold_view(s: &FracVpFoldState, _: &mut Cx<FracVpFoldState>) -> El {
@@ -633,11 +634,16 @@ fn frac_vp_fold_view(s: &FracVpFoldState, _: &mut Cx<FracVpFoldState>) -> El {
         );
     }
     stack = stack.child(fold);
-    col()
+    let vp = col()
         .key("vp")
         .size(400.0, s.vp_h)
         .scroll(ScrollSpec::stick_bottom())
-        .child(stack)
+        .child(stack);
+    if s.wrapped {
+        el().w_full().h_full().child(vp)
+    } else {
+        vp
+    }
 }
 
 #[test]
@@ -649,44 +655,180 @@ fn fractional_viewport_heights_tail_fold_stay_jump_free_at_dt0() {
         (1.8125_f32, 420.0_f32, 60.0_f64),
         (1.8125_f32, 380.40625_f32, 60.0_f64),
     ];
-    for (scale, vp_h, hz) in cases {
-        let dt = 1.0 / hz;
-        let mut rt = make_runtime(
-            FracVpFoldState { open: false, vp_h },
-            frac_vp_fold_view,
-            (400.0, vp_h.ceil() + 20.0),
-            scale,
-            FontSmoothing::WindfoilChromium,
-        );
-        assert_eq!(rt.scroll_pinned("vp"), Some(true));
-        let rest_closed = glyph_ys(&rt, is_upper);
-        assert!(!rest_closed.is_empty());
+    for wrapped in [false, true] {
+        for (scale, vp_h, hz) in cases {
+            let dt = 1.0 / hz;
+            let mut rt = make_runtime(
+                FracVpFoldState { open: false, vp_h, wrapped },
+                frac_vp_fold_view,
+                (400.0, vp_h.ceil() + 20.0),
+                scale,
+                FontSmoothing::WindfoilChromium,
+            );
+            assert_eq!(rt.scroll_pinned("vp"), Some(true));
+            let rest_closed = glyph_ys(&rt, is_upper);
+            assert!(!rest_closed.is_empty());
 
-        for (cycle, target_open) in [true, false, true, false].into_iter().enumerate() {
-            let before = glyph_ys(&rt, is_upper);
-            let dir = if target_open { -1.0_f32 } else { 1.0_f32 };
-            rt.update(move |s, tx| {
-                s.open = target_open;
-                tx.animated();
-            });
-            let mut prev = before.clone();
-            for f in 0..90 {
-                rt.frame(if f == 0 { 0.0 } else { dt });
-                let tag = format!("scale={scale} vp_h={vp_h} cycle={cycle} f={f}");
-                assert_eq!(rt.paint_keep_mismatches(), 0, "{tag}: PaintKeep mismatch");
-                assert_eq!(rt.scroll_pinned("vp"), Some(true), "{tag}: lost pin");
-                let ys = glyph_ys(&rt, is_upper);
-                if f == 0 {
-                    assert_exact_eq(&ys, &before, 1e-4, &format!("{tag} dt=0 jump"));
-                }
-                assert_spacing_invariant(&ys, &before, &tag);
-                assert_monotone_step(&ys, &prev, dir, &tag);
-                prev = ys;
-                if !rt.animating && f > 4 {
-                    break;
+            for (cycle, target_open) in [true, false, true, false].into_iter().enumerate() {
+                let before = glyph_ys(&rt, is_upper);
+                let dir = if target_open { -1.0_f32 } else { 1.0_f32 };
+                rt.update(move |s, tx| {
+                    s.open = target_open;
+                    tx.animated();
+                });
+                let mut prev = before.clone();
+                for f in 0..90 {
+                    rt.frame(if f == 0 { 0.0 } else { dt });
+                    let tag = format!("scale={scale} vp_h={vp_h} wrapped={wrapped} cycle={cycle} f={f}");
+                    assert_eq!(rt.paint_keep_mismatches(), 0, "{tag}: PaintKeep mismatch");
+                    assert_eq!(rt.scroll_pinned("vp"), Some(true), "{tag}: lost pin");
+                    let ys = glyph_ys(&rt, is_upper);
+                    if f == 0 {
+                        assert_exact_eq(&ys, &before, 1e-4, &format!("{tag} dt=0 jump"));
+                    }
+                    assert_spacing_invariant(&ys, &before, &tag);
+                    assert_monotone_step(&ys, &prev, dir, &tag);
+                    prev = ys;
+                    if !rt.animating && f > 4 {
+                        break;
+                    }
                 }
             }
+            assert_exact_eq(
+                &glyph_ys(&rt, is_upper),
+                &rest_closed,
+                1e-4,
+                &format!("scale={scale} vp_h={vp_h} wrapped={wrapped} closed rest matches baseline"),
+            );
         }
-        assert_exact_eq(&glyph_ys(&rt, is_upper), &rest_closed, 1e-4, "closed rest matches baseline");
     }
+}
+
+fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing element {key:?}")).rect
+}
+
+fn crossover_view(open: bool, height: f32, wrapped: bool, nested: Option<f32>) -> El {
+    let mut fold = col().key("fold").w_full().fold_glide(Spring::new(0.20, 0.0))
+        .child(el().key("heading").w_full().h(39.0).fill(UPPER_COLOR));
+    if open {
+        fold = fold.child(el().key("details").w_full().h(288.0));
+    }
+    if let Some(h) = nested {
+        fold = fold.child(col().key("inner").w_full().growth(GrowthSpec::default())
+            .child(el().key("inner-row").w_full().h(h)));
+    }
+    let stack = col().key("stack").w_full().growth(GrowthSpec::default())
+        .child(el().key("before").w_full().h(230.0))
+        .child(fold)
+        .child(el().key("between").w_full().h(75.0))
+        .child(el().key("reply").w_full().h(54.375).fill(FOOTER_COLOR))
+        .child(el().key("end").w_full().h(99.0));
+    let content = if wrapped { col().key("wrapper").w_full().child(stack) } else { stack };
+    col().size(400.0, 700.0).pt(24.0).child(col().key("vp").size(400.0, height)
+        .scroll(ScrollSpec::stick_bottom()).child(content))
+}
+
+fn crossing_fold() -> Runtime<bool> {
+    let mut rt = make_runtime(true, |open, _| crossover_view(*open, 651.0, false, None), (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
+    let header = rect_of(&rt, "heading");
+    let reply = rect_of(&rt, "reply");
+    assert_eq!(rt.scroll_offset_f64("vp"), Some((0.0, 134.375)));
+    rt.update(|open, tx| { *open = false; tx.animated(); });
+    rt.frame(0.0);
+    assert_exact_eq(&rect_of(&rt, "heading"), &header, 1e-4, "initial heading");
+    assert_exact_eq(&rect_of(&rt, "reply"), &reply, 1e-4, "initial reply");
+    rt
+}
+
+#[test]
+fn pinned_fold_crosses_zero_overflow_in_one_move() {
+    // Collapse 288 pt, from 134.375 pt of overflow to 153.625 pt of spare room.
+    // The heading and reply should cover the same fraction of their trips every frame.
+    for hz in [60.0, 120.0] {
+        let mut rt = crossing_fold();
+        let mut previous = 0.0;
+        for frame in 0..120 {
+            let header = rect_of(&rt, "heading")[1];
+            let reply = rect_of(&rt, "reply")[1];
+            let down = (header - 119.625) / 134.375;
+            let up = (521.625 - reply) / 153.625;
+            assert!(down >= previous - 0.001 && down <= 1.001);
+            previous = down;
+            assert!((down - up).abs() < 0.001, "{hz}Hz frame {frame}: {header}, {reply}");
+            for (key, y) in [("heading", header), ("reply", reply)] {
+                assert_eq!(rt.element_at(200.0, y + 10.0).unwrap().key(), Some(key));
+            }
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+            assert_eq!(rt.scroll_pinned("vp"), Some(true));
+            if !rt.animating { break; }
+            rt.frame(1.0 / hz);
+        }
+        assert!(!rt.animating);
+        assert_eq!(rt.scroll_max_f64("vp"), Some((0.0, 0.0)));
+        assert_eq!(rect_of(&rt, "reply")[1], 368.0);
+    }
+}
+
+#[test]
+fn pinned_fold_crossover_hands_off_at_the_presented_position() {
+    for frame in [3, 8] {
+        let mut rt = crossing_fold();
+        for _ in 0..frame { rt.frame(1.0 / 120.0); }
+        let header = rect_of(&rt, "heading");
+        let reply = rect_of(&rt, "reply");
+        for open in [true, false] {
+            rt.update(move |s, tx| { *s = open; tx.animated(); });
+            rt.frame(0.0);
+            assert_exact_eq(&rect_of(&rt, "heading"), &header, 0.01, "reverse heading");
+            assert_exact_eq(&rect_of(&rt, "reply"), &reply, 0.01, "reverse reply");
+        }
+        rt.wheel(200.0, 240.0, 12.0);
+        rt.frame(0.0);
+        assert_eq!(rt.scroll_pinned("vp"), Some(false));
+        assert!((rect_of(&rt, "heading")[1] - header[1] - 12.0).abs() < 0.05);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+    }
+
+    let mut rt = crossing_fold();
+    rt.frame(1.0 / 30.0);
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    assert_eq!(rt.scroll_max_f64("vp"), Some((0.0, 0.0)));
+    assert_eq!(rect_of(&rt, "reply")[1], 368.0);
+}
+
+#[test]
+fn pinned_wrapped_fold_keeps_its_place_when_the_composer_grows() {
+    let view = |s: &(bool, f32), _: &mut Cx<(bool, f32)>| crossover_view(s.0, s.1, true, None);
+    let mut rt = make_runtime((true, 651.0), view, (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
+    let start = rect_of(&rt, "reply");
+    rt.update(|s, tx| { s.0 = false; tx.animated(); });
+    for _ in 0..8 { rt.frame(1.0 / 120.0); }
+    let header = rect_of(&rt, "heading");
+    let reply = rect_of(&rt, "reply");
+    assert!(header[1] < 254.0 && reply[1] < start[1]);
+    rt.update(|s, tx| { s.1 -= 20.0; tx.animated(); });
+    rt.frame(0.0);
+    assert_exact_eq(&rect_of(&rt, "heading"), &header, 0.01, "resize heading");
+    assert_exact_eq(&rect_of(&rt, "reply"), &reply, 0.01, "resize reply");
+}
+
+#[test]
+fn pinned_fold_keeps_its_progress_when_a_nested_stack_grows() {
+    let view = |s: &(bool, f32), _: &mut Cx<(bool, f32)>| crossover_view(s.0, 651.0, false, Some(s.1));
+    let mut rt = make_runtime((true, 50.0), view, (400.0, 700.0), 2.0, FontSmoothing::WindfoilChromium);
+    assert_eq!(rt.scroll_offset_f64("vp"), Some((0.0, 184.375)));
+    rt.update(|s, tx| { s.0 = false; tx.animated(); });
+    for _ in 0..6 { rt.frame(1.0 / 120.0); }
+    let offset = rt.scroll_offset_f64("vp").unwrap().1;
+    assert!(offset > 0.0 && offset < 184.375);
+    let heading = rect_of(&rt, "heading");
+    let reply = rect_of(&rt, "reply");
+    rt.update(|s, tx| { s.1 += 100.0; tx.animated(); });
+    rt.frame(0.0);
+    assert_exact_eq(&rect_of(&rt, "heading"), &heading, 0.01, "nested growth heading");
+    assert_exact_eq(&rect_of(&rt, "reply"), &reply, 0.01, "nested growth reply");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
 }

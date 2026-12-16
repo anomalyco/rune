@@ -353,7 +353,7 @@ fn assert_64rgbahalf_metal_import_roundtrip(gpu: super::super::gpu_tests::Gpu) {
     assert_eq!(imported.frame_id(), 42);
     assert_eq!(imported.planes().len(), 1);
     assert!(imported.chroma().is_none());
-    assert_eq!(imported.texture().format(), wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(imported.texture().format(), rune_gpu::TextureFormat::Rgba16Float);
     assert_eq!(importer.live_planes(), 1);
 
     let sampled = super::super::importer_tests::sample_rgba16f(&gpu, imported.texture());
@@ -383,7 +383,7 @@ fn assert_64rgbahalf_metal_import_roundtrip(gpu: super::super::gpu_tests::Gpu) {
     drop(imported2);
     surface.clear();
     assert!(importer.import(&gpu.queue, &surface).unwrap().is_none());
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
     assert_eq!(importer.live_planes(), 0, "CVMetalTexture ownership leaked");
 
     // Extended-range linear 64RGBAHalf [4.0, -0.5, 0.75, 1.0] renders unclamped through
@@ -393,9 +393,9 @@ fn assert_64rgbahalf_metal_import_roundtrip(gpu: super::super::gpu_tests::Gpu) {
     // SAFETY: `raw_render` writes are finished and immutable while drawn.
     let render_pb = unsafe { PixelBuffer::from_raw(CFRetained::as_ptr(&raw_render).as_ptr().cast()) }.unwrap();
     surface.push(render_pb, 44).unwrap();
-    let mut renderer = SurfaceRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba16Float);
+    let mut renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba16Float);
     let draw = super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0]);
-    let bytes = super::super::transfer_tests::render_into(&gpu, &mut renderer, &[draw], (8, 8), wgpu::TextureFormat::Rgba16Float);
+    let bytes = super::super::transfer_tests::render_into(&gpu, &mut renderer, &[draw], (8, 8), rune_gpu::TextureFormat::Rgba16Float);
     let rendered = super::super::transfer_tests::pixel_f16(&bytes, 8, 4, 4);
     let want_lin = [4.0f32, -0.5, 0.75, 1.0];
     for c in 0..4 {
@@ -550,7 +550,7 @@ fn p010_x420_xf20_info_and_bt2020_metadata_roundtrip() {
     assert_eq!(nv12_pb.info().unwrap(), ([8, 8], Format::Nv12Video, nv12.color));
 }
 
-fn assert_p010_metal_import_roundtrip(device: &wgpu::Device, queue: &wgpu::Queue) {
+fn assert_p010_metal_import_roundtrip(device: &rune_gpu::Device, queue: &rune_gpu::Queue) {
     let mut importer = SurfaceImporter::new(device);
     let surface = NativeSurface::new();
     let bt2020 = ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Bt709, gamut: ColorGamut::Bt2020 };
@@ -588,10 +588,10 @@ fn assert_p010_metal_import_roundtrip(device: &wgpu::Device, queue: &wgpu::Queue
         assert_eq!(imported.size(), [8, 8]);
         assert_eq!(imported.frame_id(), id);
         assert_eq!(imported.planes().len(), 2);
-        assert_eq!(imported.texture().format(), wgpu::TextureFormat::R16Unorm);
+        assert_eq!(imported.texture().format(), rune_gpu::TextureFormat::R16Unorm);
         assert_eq!((imported.texture().width(), imported.texture().height()), (8, 8));
         let chroma = imported.chroma().expect("P010 chroma plane");
-        assert_eq!(chroma.format(), wgpu::TextureFormat::Rg16Unorm);
+        assert_eq!(chroma.format(), rune_gpu::TextureFormat::Rg16Unorm);
         assert_eq!((chroma.width(), chroma.height()), (4, 4));
         assert_eq!(importer.live_planes(), 2);
 
@@ -607,7 +607,7 @@ fn assert_p010_metal_import_roundtrip(device: &wgpu::Device, queue: &wgpu::Queue
         drop(imported);
         surface.clear();
         assert!(importer.import(queue, &surface).unwrap().is_none());
-        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
         assert_eq!(importer.live_planes(), 0, "{expected_fmt:?} CVMetalTexture ownership leaked");
     }
 }
@@ -616,7 +616,8 @@ fn assert_p010_metal_import_roundtrip(device: &wgpu::Device, queue: &wgpu::Queue
 fn p010_x420_xf20_metal_import_roundtrip_wgpu() {
     // A default wgpu Metal device without TEXTURE_FORMAT_16BIT_NORM returns a clear Err (no panic).
     if let Some(plain) = super::super::gpu_tests::Gpu::headless_wgpu()
-        && !plain.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        && !rune_gpu::backend::native(&plain.device)
+        && !plain.device.features().contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM)
     {
         let raw = create_raw_p010_pixel_buffer(4, 4, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, 64, 512, 512);
         // SAFETY: `raw` writes are finished and the buffer stays immutable.
@@ -696,8 +697,8 @@ fn pq_hlg_and_hdr10_metadata_roundtrip_on_cvpixelbuffer() {
     assert_eq!(latest.hdr_peak_nits, Some(2500.0));
 }
 
-fn assert_macos_p010_pq_hlg_render_roundtrip(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let mut f16 = SurfaceRenderer::new(device, wgpu::TextureFormat::Rgba16Float);
+fn assert_macos_p010_pq_hlg_render_roundtrip(device: &rune_gpu::Device, queue: &rune_gpu::Queue) {
+    let mut f16 = SurfaceRenderer::new(device, rune_gpu::TextureFormat::Rgba16Float);
     let surface = NativeSurface::new();
     let mut id = 200u64;
 
@@ -738,7 +739,7 @@ fn assert_macos_p010_pq_hlg_render_roundtrip(device: &wgpu::Device, queue: &wgpu
             &mut f16,
             &[super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0])],
             (8, 8),
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
         );
         vals16.push(super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0]);
     }
@@ -759,7 +760,7 @@ fn assert_macos_p010_pq_hlg_render_roundtrip(device: &wgpu::Device, queue: &wgpu
             &mut f16,
             &[super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0])],
             (8, 8),
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
         );
         let v = super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0];
         assert!(v <= 1.01, "{nits} nit @ 1x exceeded 1.0: {v}");
@@ -786,7 +787,7 @@ fn assert_macos_p010_pq_hlg_render_roundtrip(device: &wgpu::Device, queue: &wgpu
             &mut f16,
             &[super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0])],
             (8, 8),
-            wgpu::TextureFormat::Rgba16Float,
+            rune_gpu::TextureFormat::Rgba16Float,
         );
         let got = super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0];
         assert!((got - want).abs() < 0.04, "HLG code={code10}: got {got}, want {want}");
@@ -932,7 +933,7 @@ fn safe_pixel_buffer_new_p010_pq_renders_zero_copy_on_metal() {
     let surface = NativeSurface::new();
     surface.push_gpu_frame(GpuFrame::from(pb), 1).unwrap();
 
-    let mut f16 = SurfaceRenderer::new(&device, wgpu::TextureFormat::Rgba16Float);
+    let mut f16 = SurfaceRenderer::new(&device, rune_gpu::TextureFormat::Rgba16Float);
     f16.set_edr_headroom(16.0);
     let px = super::super::transfer_tests::render_into_on(
         &device,
@@ -940,7 +941,7 @@ fn safe_pixel_buffer_new_p010_pq_renders_zero_copy_on_metal() {
         &mut f16,
         &[super::super::gpu_tests::draw(&surface, [0.0, 0.0, 8.0, 8.0])],
         (8, 8),
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba16Float,
     );
     let got = super::super::transfer_tests::pixel_f16(&px, 8, 4, 4)[0];
     assert!((got - 1.0).abs() < 0.03, "safe P010 PQ 203-nit white: got {got}");

@@ -25,7 +25,7 @@ fn desktop_platforms_allow_no_vsync_opt_out() {
     // so `vsync = false` selects `AutoNoVsync` regardless of surface capabilities or Wayland
     // frame-callback pacing (`wgpu` resolves `AutoNoVsync` via Immediate -> Mailbox -> Fifo).
     if expected_desktop {
-        use wgpu::PresentMode::{AutoNoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+        use rune_gpu::PresentMode::{AutoNoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
         for modes in [
             &[Fifo, Immediate][..],
             &[Mailbox, Fifo][..],
@@ -49,9 +49,9 @@ fn desktop_platforms_allow_no_vsync_opt_out() {
 
 #[test]
 fn vsync_opt_out_selects_auto_no_vsync_only_when_allowed() {
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
-    let mode_sets: &[&[wgpu::PresentMode]] = &[
+    let mode_sets: &[&[rune_gpu::PresentMode]] = &[
         &[Fifo, Immediate],
         &[Mailbox, Fifo],
         &[Immediate, Mailbox, Fifo, FifoRelaxed],
@@ -95,7 +95,7 @@ fn vsync_opt_out_selects_auto_no_vsync_only_when_allowed() {
 #[test]
 fn pacing_for_present_mode_reports_idle_when_still_and_unpaced_for_no_vsync() {
     use crate::Pacing;
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     for mode in [AutoNoVsync, Immediate, AutoVsync, Mailbox, Fifo, FifoRelaxed] {
         assert_eq!(
@@ -115,7 +115,7 @@ fn pacing_for_present_mode_reports_idle_when_still_and_unpaced_for_no_vsync() {
 
 #[test]
 fn frame_callback_paced_wayland_prefers_mailbox_when_offered() {
-    use wgpu::PresentMode::{AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     assert_eq!(present_mode(&[Mailbox, Fifo], true), Mailbox);
     assert_eq!(present_mode(&[Fifo, Mailbox], true), Mailbox);
@@ -130,7 +130,7 @@ fn frame_callback_paced_wayland_prefers_mailbox_when_offered() {
 
 #[test]
 fn unpaced_surfaces_keep_auto_vsync_even_when_mailbox_is_offered() {
-    use wgpu::PresentMode::{AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     // X11, Windows, macOS, window/XWayland overlays, and embedded views rely on AutoVsync.
     assert_eq!(present_mode(&[Mailbox, Fifo], false), AutoVsync);
@@ -141,7 +141,7 @@ fn unpaced_surfaces_keep_auto_vsync_even_when_mailbox_is_offered() {
 
 #[test]
 fn frame_callback_paced_wayland_frame_latency_one_prefers_fifo_over_mailbox() {
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     // Default unset latency (2) keeps Mailbox on Wayland frame-callback-paced surfaces.
     for modes in [
@@ -170,29 +170,29 @@ fn frame_callback_paced_wayland_frame_latency_one_prefers_fifo_over_mailbox() {
 
 #[test]
 fn wayland_vulkan_surface_config_honours_explicit_frame_latency_one_and_preserves_default() {
-    use wgpu::PresentMode::{AutoVsync, Fifo, Mailbox};
-    use wgpu::TextureFormat as F;
+    use rune_gpu::PresentMode::{AutoVsync, Fifo, Mailbox};
+    use rune_gpu::TextureFormat as F;
 
-    let caps = wgpu::SurfaceCapabilities {
+    let caps = rune_gpu::SurfaceCapabilities {
         formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
         format_capabilities: vec![
-            wgpu::SurfaceFormatCapabilities {
+            rune_gpu::SurfaceFormatCapabilities {
                 format: F::Bgra8UnormSrgb,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
-            wgpu::SurfaceFormatCapabilities {
+            rune_gpu::SurfaceFormatCapabilities {
                 format: F::Bgra8Unorm,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
         ],
         present_modes: vec![Mailbox, Fifo],
         alpha_modes: vec![
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::PreMultiplied,
+            rune_gpu::CompositeAlphaMode::Opaque,
+            rune_gpu::CompositeAlphaMode::PreMultiplied,
         ],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
     };
 
     // Unset (default) on Linux/Wayland Vulkan: keeps desired_maximum_frame_latency = 2 and Mailbox.
@@ -200,7 +200,7 @@ fn wayland_vulkan_surface_config_honours_explicit_frame_latency_one_and_preserve
     assert_eq!(default_latency, 2);
     let default_cfg = surface_config_from_caps(
         &caps,
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
         (1920, 1080),
         true,
         true,
@@ -218,7 +218,7 @@ fn wayland_vulkan_surface_config_honours_explicit_frame_latency_one_and_preserve
     assert_eq!(low_latency, 1);
     let low_cfg = surface_config_from_caps(
         &caps,
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
         (1920, 1080),
         true,
         true,
@@ -235,7 +235,7 @@ fn wayland_vulkan_surface_config_honours_explicit_frame_latency_one_and_preserve
     let explicit_two = effective_frame_latency(Some(2), true, 2, None);
     let two_cfg = surface_config_from_caps(
         &caps,
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
         (1920, 1080),
         true,
         true,
@@ -252,7 +252,7 @@ fn wayland_vulkan_surface_config_honours_explicit_frame_latency_one_and_preserve
     // AutoVsync with desired_maximum_frame_latency = 1.
     let x11_cfg = surface_config_from_caps(
         &caps,
-        wgpu::Backend::Vulkan,
+        rune_gpu::Backend::Vulkan,
         (1920, 1080),
         true,
         false,
@@ -268,29 +268,29 @@ fn wayland_vulkan_surface_config_honours_explicit_frame_latency_one_and_preserve
 
 #[test]
 fn windows_dx12_surface_config_defaults_to_latency_two_and_honours_opt_in_one() {
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, Immediate};
-    use wgpu::TextureFormat as F;
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, Immediate};
+    use rune_gpu::TextureFormat as F;
 
-    let caps = wgpu::SurfaceCapabilities {
+    let caps = rune_gpu::SurfaceCapabilities {
         formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
         format_capabilities: vec![
-            wgpu::SurfaceFormatCapabilities {
+            rune_gpu::SurfaceFormatCapabilities {
                 format: F::Bgra8UnormSrgb,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
-            wgpu::SurfaceFormatCapabilities {
+            rune_gpu::SurfaceFormatCapabilities {
                 format: F::Bgra8Unorm,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
         ],
         present_modes: vec![Fifo, Immediate],
         alpha_modes: vec![
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::PreMultiplied,
+            rune_gpu::CompositeAlphaMode::Opaque,
+            rune_gpu::CompositeAlphaMode::PreMultiplied,
         ],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST,
     };
 
     // Unset (default) on Windows DX12: latency 2 (BufferCount = 3 in wgpu-hal) and AutoVsync.
@@ -298,7 +298,7 @@ fn windows_dx12_surface_config_defaults_to_latency_two_and_honours_opt_in_one() 
     assert_eq!(default_latency, 2);
     let default_cfg = surface_config_from_caps(
         &caps,
-        wgpu::Backend::Dx12,
+        rune_gpu::Backend::Dx12,
         (1920, 1080),
         true,
         false,
@@ -316,7 +316,7 @@ fn windows_dx12_surface_config_defaults_to_latency_two_and_honours_opt_in_one() 
     assert_eq!(opt_in_one, 1);
     let one_cfg = surface_config_from_caps(
         &caps,
-        wgpu::Backend::Dx12,
+        rune_gpu::Backend::Dx12,
         (1920, 1080),
         true,
         false,
@@ -332,7 +332,7 @@ fn windows_dx12_surface_config_defaults_to_latency_two_and_honours_opt_in_one() 
     // Explicit `vsync(false)` keeps AutoNoVsync alongside the requested latency on desktop hosts.
     let no_vsync_cfg = surface_config_from_caps(
         &caps,
-        wgpu::Backend::Dx12,
+        rune_gpu::Backend::Dx12,
         (1920, 1080),
         true,
         false,
@@ -398,7 +398,7 @@ fn wayland_animation_redraw_loop_rearms_each_frame_without_dropping() {
 
 #[test]
 fn present_mode_tracks_fifo_drain_accepts_fifo_and_auto_vsync_only() {
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     let all_modes = [Fifo, AutoVsync, Immediate, Mailbox, AutoNoVsync, FifoRelaxed];
     for mode in all_modes {
@@ -433,14 +433,14 @@ fn present_mode_tracks_fifo_drain_accepts_fifo_and_auto_vsync_only() {
 #[test]
 fn present_drain_arms_and_drains_for_auto_vsync_and_fifo_only() {
     use crate::platform::display_link_machine::{DisplayLinkCore, Opportunity};
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     const PERIOD_60: Duration = Duration::from_nanos(1_000_000_000 / 60);
     const JITTER: Duration = Duration::from_micros(100);
     const LEAD: u64 = 2;
     const FRAME_LATENCY: u64 = 2;
 
-    let run = |mode: wgpu::PresentMode| -> (u64, Duration) {
+    let run = |mode: rune_gpu::PresentMode| -> (u64, Duration) {
         let t0 = crate::time::now();
         let vsync_at = |idx: u64| t0 + Duration::from_nanos(PERIOD_60.as_nanos() as u64 * idx);
         let mut core = DisplayLinkCore::new(PERIOD_60);
@@ -514,7 +514,7 @@ fn present_drain_arms_and_drains_for_auto_vsync_and_fifo_only() {
 #[test]
 fn env_present_mode_parser_recognizes_spellings_and_warns_on_invalid() {
     use super::policy::{parse_present_mode_env, parse_present_mode_env_with_warn, parse_vsync_env};
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     let cases = [
         ("auto_vsync", AutoVsync),
@@ -581,7 +581,7 @@ fn env_present_mode_parser_recognizes_spellings_and_warns_on_invalid() {
 #[test]
 fn resolve_present_mode_enforces_precedence_and_mobile_suppression() {
     use super::policy::resolve_present_mode;
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     let vulkan_all = &[Fifo, Mailbox, FifoRelaxed, Immediate][..];
 
@@ -653,18 +653,18 @@ fn resolve_present_mode_enforces_precedence_and_mobile_suppression() {
 fn capability_fallback_matrix_never_selects_unsupported_mode_across_backends() {
     use super::policy::resolve_explicit_present_mode;
     use super::surface_config_from_caps_with_policy;
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
-    use wgpu::TextureFormat as F;
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::TextureFormat as F;
 
-    let backends: &[(&str, wgpu::Backend, &[wgpu::PresentMode])] = &[
-        ("DX12", wgpu::Backend::Dx12, &[Mailbox, Fifo, Immediate]),
-        ("DX12-no-mailbox", wgpu::Backend::Dx12, &[Fifo, Immediate]),
-        ("Metal-desktop", wgpu::Backend::Metal, &[Fifo, Immediate]),
-        ("Metal-iOS", wgpu::Backend::Metal, &[Fifo]),
-        ("Vulkan-full", wgpu::Backend::Vulkan, &[Fifo, Mailbox, FifoRelaxed, Immediate]),
-        ("Vulkan-mailbox", wgpu::Backend::Vulkan, &[Fifo, Mailbox]),
-        ("Vulkan-relaxed", wgpu::Backend::Vulkan, &[Fifo, FifoRelaxed]),
-        ("Empty", wgpu::Backend::Vulkan, &[]),
+    let backends: &[(&str, rune_gpu::Backend, &[rune_gpu::PresentMode])] = &[
+        ("DX12", rune_gpu::Backend::Dx12, &[Mailbox, Fifo, Immediate]),
+        ("DX12-no-mailbox", rune_gpu::Backend::Dx12, &[Fifo, Immediate]),
+        ("Metal-desktop", rune_gpu::Backend::Metal, &[Fifo, Immediate]),
+        ("Metal-iOS", rune_gpu::Backend::Metal, &[Fifo]),
+        ("Vulkan-full", rune_gpu::Backend::Vulkan, &[Fifo, Mailbox, FifoRelaxed, Immediate]),
+        ("Vulkan-mailbox", rune_gpu::Backend::Vulkan, &[Fifo, Mailbox]),
+        ("Vulkan-relaxed", rune_gpu::Backend::Vulkan, &[Fifo, FifoRelaxed]),
+        ("Empty", rune_gpu::Backend::Vulkan, &[]),
     ];
 
     for &(label, backend, modes) in backends {
@@ -691,23 +691,23 @@ fn capability_fallback_matrix_never_selects_unsupported_mode_across_backends() {
             "{label}: Fifo fallback"
         );
 
-        let caps = wgpu::SurfaceCapabilities {
+        let caps = rune_gpu::SurfaceCapabilities {
             formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
             format_capabilities: vec![
-                wgpu::SurfaceFormatCapabilities {
+                rune_gpu::SurfaceFormatCapabilities {
                     format: F::Bgra8UnormSrgb,
-                    color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                    color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
                 },
-                wgpu::SurfaceFormatCapabilities {
+                rune_gpu::SurfaceFormatCapabilities {
                     format: F::Bgra8Unorm,
-                    color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                    color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
                 },
             ],
             present_modes: modes.to_vec(),
-            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
-            usages: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
+            alpha_modes: vec![rune_gpu::CompositeAlphaMode::Opaque],
+            usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | rune_gpu::TextureUsages::COPY_DST,
         };
         // Default (unset) unpaced DX12/Metal/Vulkan keeps AutoVsync even when Mailbox is offered.
         let default_cfg = surface_config_from_caps_with_policy(
@@ -740,44 +740,44 @@ fn capability_fallback_matrix_never_selects_unsupported_mode_across_backends() {
 #[test]
 fn reblend_format_update_preserves_present_mode_and_frame_latency() {
     use super::apply_sdr_reblend_format;
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
-    use wgpu::TextureFormat as F;
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::TextureFormat as F;
 
-    let caps = wgpu::SurfaceCapabilities {
+    let caps = rune_gpu::SurfaceCapabilities {
         formats: vec![F::Bgra8UnormSrgb, F::Bgra8Unorm],
         format_capabilities: vec![
-            wgpu::SurfaceFormatCapabilities {
+            rune_gpu::SurfaceFormatCapabilities {
                 format: F::Bgra8UnormSrgb,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
-            wgpu::SurfaceFormatCapabilities {
+            rune_gpu::SurfaceFormatCapabilities {
                 format: F::Bgra8Unorm,
-                color_spaces: wgpu::SurfaceColorSpaces::SRGB,
+                color_spaces: rune_gpu::SurfaceColorSpaces::SRGB,
             },
         ],
         present_modes: vec![Fifo, Mailbox, FifoRelaxed, Immediate],
-        alpha_modes: vec![wgpu::CompositeAlphaMode::PreMultiplied],
-        usages: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        alpha_modes: vec![rune_gpu::CompositeAlphaMode::PreMultiplied],
+        usages: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
     };
 
     for mode in [AutoVsync, AutoNoVsync, Fifo, FifoRelaxed, Mailbox, Immediate] {
         for latency in [1u32, 2] {
-            let mut config = wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            let mut config = rune_gpu::SurfaceConfiguration {
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
                 format: F::Bgra8UnormSrgb,
                 width: 640,
                 height: 480,
                 present_mode: mode,
                 desired_maximum_frame_latency: latency,
-                alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+                alpha_mode: rune_gpu::CompositeAlphaMode::PreMultiplied,
                 view_formats: Vec::new(),
-                color_space: wgpu::SurfaceColorSpace::Auto,
+                color_space: rune_gpu::SurfaceColorSpace::Auto,
             };
             assert_eq!(apply_sdr_reblend_format(&mut config, &caps, true), Some(true));
             assert_eq!(config.format, F::Bgra8Unorm);
             assert_eq!(config.present_mode, mode, "sRGB reblend must never clobber present_mode");
             assert_eq!(config.desired_maximum_frame_latency, latency, "sRGB reblend must preserve frame latency");
-            assert_eq!(config.alpha_mode, wgpu::CompositeAlphaMode::PreMultiplied);
+            assert_eq!(config.alpha_mode, rune_gpu::CompositeAlphaMode::PreMultiplied);
 
             assert_eq!(apply_sdr_reblend_format(&mut config, &caps, false), Some(true));
             assert_eq!(config.format, F::Bgra8UnormSrgb);
@@ -791,7 +791,7 @@ fn reblend_format_update_preserves_present_mode_and_frame_latency() {
 fn dx12_copy_ring_target_fails_closed_for_non_fifo_present_modes() {
     use super::damage::{copy_ring_present_mode_eligible, copy_ring_target_with_count};
     use crate::render::CopyRingTarget;
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     for mode in [AutoVsync, Fifo] {
         assert!(copy_ring_present_mode_eligible(mode), "{mode:?} preserves FIFO flip ring");
@@ -831,11 +831,13 @@ fn dx12_copy_ring_target_fails_closed_for_non_fifo_present_modes() {
 fn win32_compositor_clock_precedence_latency_and_copy_ring_matrix() {
     use super::damage::copy_ring_target_with_count_and_pacing;
     use super::policy::{
+        Win32ClockKind::{self, DcompCompositorClock, DxgiVblankFallback},
         parse_compositor_clock_env, resolve_present_mode_with_compositor_clock,
-        should_use_win32_compositor_pacer, win32_compositor_clock_default_mailbox,
+        resolve_win32_pacer_clock, select_win32_clock_kind, should_use_win32_compositor_pacer,
+        win32_compositor_clock_default_mailbox,
     };
     use crate::render::CopyRingTarget;
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     for truthy in ["1", "true", "TRUE", "on", "yes"] {
         assert_eq!(parse_compositor_clock_env(truthy), Some(true));
@@ -846,73 +848,51 @@ fn win32_compositor_clock_precedence_latency_and_copy_ring_matrix() {
     assert_eq!(parse_compositor_clock_env(""), None);
     assert_eq!(parse_compositor_clock_env("maybe"), None);
 
-    // Default (None) stays off on Win10 & Win11; Win10 stays off even with =1.
-    assert!(!win32_compositor_clock_default_mailbox(None, true, wgpu::Backend::Dx12));
-    assert!(!win32_compositor_clock_default_mailbox(Some(false), true, wgpu::Backend::Dx12));
-    assert!(!win32_compositor_clock_default_mailbox(Some(true), false, wgpu::Backend::Dx12));
-    assert!(!win32_compositor_clock_default_mailbox(Some(true), true, wgpu::Backend::Vulkan));
-    assert!(win32_compositor_clock_default_mailbox(Some(true), true, wgpu::Backend::Dx12));
+    // Backend selection: Win11 DComp > Win10 DXGI WaitForVBlank fallback > None.
+    assert_eq!(select_win32_clock_kind(true, true), DcompCompositorClock);
+    assert_eq!(select_win32_clock_kind(true, false), DcompCompositorClock);
+    assert_eq!(select_win32_clock_kind(false, true), DxgiVblankFallback);
+    assert_eq!(select_win32_clock_kind(false, false), Win32ClockKind::None);
+
+    // Default (None) keeps AutoVsync on both Win10 and Win11; =1 promotes DX12 on Win10 & Win11.
+    for kind in [DcompCompositorClock, DxgiVblankFallback] {
+        assert!(!win32_compositor_clock_default_mailbox(None, kind, rune_gpu::Backend::Dx12));
+        assert!(!win32_compositor_clock_default_mailbox(Some(false), kind, rune_gpu::Backend::Dx12));
+        assert!(!win32_compositor_clock_default_mailbox(Some(true), kind, rune_gpu::Backend::Vulkan));
+        assert!(win32_compositor_clock_default_mailbox(Some(true), kind, rune_gpu::Backend::Dx12));
+    }
+    assert!(!win32_compositor_clock_default_mailbox(Some(true), Win32ClockKind::None, rune_gpu::Backend::Dx12));
 
     let dx12 = &[Mailbox, Fifo, Immediate][..];
     let dx12_no_mailbox = &[Fifo, Immediate][..];
 
     // Precedence: RUNE_PRESENT_MODE > RUNE_VSYNC > builder present_mode > RUNE_WIN32_COMPOSITOR_CLOCK=1 > AutoVsync.
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, false),
-        AutoVsync,
-        "default unset must keep AutoVsync"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, true),
-        Mailbox,
-        "RUNE_WIN32_COMPOSITOR_CLOCK=1 promotes Win11 DX12 with frame_latency>=2 to Mailbox"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 1, true),
-        AutoVsync,
-        "frame_latency <= 1 must stay AutoVsync/Fifo even with RUNE_WIN32_COMPOSITOR_CLOCK=1"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12_no_mailbox, false, true, None, None, None, true, 2, true),
-        AutoVsync,
-        "falls back to AutoVsync when Mailbox is not advertised"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, Some(Fifo), None, None, true, 2, true),
-        Fifo,
-        "builder .present_mode(Fifo) beats RUNE_WIN32_COMPOSITOR_CLOCK=1"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(false), true, 2, true),
-        AutoNoVsync,
-        "RUNE_VSYNC=0 beats RUNE_WIN32_COMPOSITOR_CLOCK=1"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(true), true, 2, true),
-        AutoVsync,
-        "RUNE_VSYNC=1 beats RUNE_WIN32_COMPOSITOR_CLOCK=1 and must not promote to Mailbox"
-    );
-    assert_eq!(
-        resolve_present_mode_with_compositor_clock(dx12, false, true, None, Some(Fifo), Some(false), true, 2, true),
-        Fifo,
-        "RUNE_PRESENT_MODE beats RUNE_VSYNC and RUNE_WIN32_COMPOSITOR_CLOCK=1"
-    );
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, false), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 2, true), Mailbox);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, None, true, 1, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12_no_mailbox, false, true, None, None, None, true, 2, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, Some(Fifo), None, None, true, 2, true), Fifo);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(false), true, 2, true), AutoNoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, None, Some(true), true, 2, true), AutoVsync);
+    assert_eq!(resolve_present_mode_with_compositor_clock(dx12, false, true, None, Some(Fifo), Some(false), true, 2, true), Fifo);
 
-    // Pacer engagement: engages on Win11 DX12 Mailbox unless RUNE_WIN32_COMPOSITOR_CLOCK=0.
-    assert!(should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, true, None));
-    assert!(should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, true, Some(true)));
-    assert!(!should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, true, Some(false)));
-    assert!(!should_use_win32_compositor_pacer(Mailbox, wgpu::Backend::Dx12, false, Some(true)));
-    assert!(!should_use_win32_compositor_pacer(AutoVsync, wgpu::Backend::Dx12, true, None));
-    assert!(!should_use_win32_compositor_pacer(Fifo, wgpu::Backend::Dx12, true, Some(true)));
+    // Pacer backend resolution: Win11 DComp & Win10 DXGI vblank engage on DX12 Mailbox unless =0.
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, rune_gpu::Backend::Dx12, DcompCompositorClock, None), DcompCompositorClock);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, rune_gpu::Backend::Dx12, DxgiVblankFallback, None), DxgiVblankFallback);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, rune_gpu::Backend::Dx12, DxgiVblankFallback, Some(true)), DxgiVblankFallback);
+    assert_eq!(resolve_win32_pacer_clock(Mailbox, rune_gpu::Backend::Dx12, DxgiVblankFallback, Some(false)), Win32ClockKind::None);
+    assert!(!should_use_win32_compositor_pacer(Mailbox, rune_gpu::Backend::Dx12, DcompCompositorClock, Some(false)));
+    assert!(!should_use_win32_compositor_pacer(Mailbox, rune_gpu::Backend::Dx12, Win32ClockKind::None, Some(true)));
+    assert!(!should_use_win32_compositor_pacer(AutoVsync, rune_gpu::Backend::Dx12, DxgiVblankFallback, None));
+    assert!(!should_use_win32_compositor_pacer(Fifo, rune_gpu::Backend::Dx12, DcompCompositorClock, Some(true)));
 
-    // CopyRingTarget: compositor-paced 1-per-tick Mailbox gets Preserving; unpaced/urgent fails closed.
+    // CopyRingTarget: Win11 DComp allows Preserving; Win10 scanout WaitForVBlank forces NonPreserving.
     assert_eq!(
-        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, true),
+        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, DcompCompositorClock.allows_preserving_copy_ring()),
         CopyRingTarget::Preserving { generation: 9, buffer_count: 3 }
     );
     assert_eq!(
-        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, false),
+        copy_ring_target_with_count_and_pacing(Some(3), 9, Mailbox, true, DxgiVblankFallback.allows_preserving_copy_ring()),
         CopyRingTarget::NonPreserving
     );
     for mode in [Immediate, AutoNoVsync, FifoRelaxed] {

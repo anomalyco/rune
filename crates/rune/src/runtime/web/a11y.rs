@@ -73,13 +73,21 @@ pub(crate) struct A11yMirror {
     built_at: f64,
     built: bool,
     root_dir: Option<&'static str>,
-    root_lang: Option<parley::fontique::Language>,
+    root_lang: Option<crate::text::Language>,
+    labels_epoch: u64,
     focused_path: String,
     json: String,
+    /// `tree_cache` build id last observed by `web_a11y`, kept independent of `patch.synced_build_id`.
+    snapshot_build_id: Option<u64>,
+    /// Content revision of `tree_cache` last serialized into `json`.
+    json_content_id: Option<u64>,
+    tree_cache: tree::MirrorTreeCache,
     patch: patch::PatchState,
     patch_json: String,
-    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, focus and caret selection digest it was read at.
-    focus_at: (u64, u64, String, Option<usize>, u64),
+    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, label
+    /// epoch, focus path, inline-link index, caret selection digest, and quantized CSS-pixel
+    /// bounds bits it was read at.
+    focus_at: (u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
     focus_json: String,
 }
 
@@ -128,8 +136,10 @@ pub(crate) struct A11yItem {
     pub range: Option<[f64; 3]>,
     /// Human-readable value (`El::a11y_value` -> `aria-valuetext`).
     pub value_text: String,
-    /// Disabled state (`El::disabled` -> `aria-disabled="true"`).
+    /// Disabled state (`El::disabled` / `El::aria_disabled` -> `aria-disabled="true"`).
     pub disabled: bool,
+    /// Opt-in press delivery while `aria-disabled="true"` (`El::aria_disabled_pressable`).
+    pub disabled_pressable: bool,
     /// Busy state (`El::busy` -> `aria-busy="true"`).
     pub busy: bool,
     /// App-mode scroll viewport offset `[tx, ty]` in CSS pixels (`translate3d(-tx, -ty, 0)`).
@@ -311,7 +321,7 @@ impl A11yItem {
     fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
             runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
-            live: None, range: None, value_text: String::new(), disabled: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
+            live: None, range: None, value_text: String::new(), disabled: false, disabled_pressable: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
     }
 
     fn to_json(&self) -> Value {
@@ -427,3 +437,9 @@ mod positioned_tests;
 #[cfg(test)]
 #[path = "a11y/focus_tests.rs"]
 mod focus_tests;
+#[cfg(test)]
+#[path = "a11y/field_labels_tests.rs"]
+mod field_labels_tests;
+#[cfg(test)]
+#[path = "a11y/dpr_scroll_tests.rs"]
+mod dpr_scroll_tests;

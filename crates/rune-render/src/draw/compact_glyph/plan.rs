@@ -211,6 +211,24 @@ impl CompactGlyphPlan {
         self.runs.is_empty()
     }
 
+    /// Total number of compact glyph vertices represented by `self.runs`, even after
+    /// [`Self::release_cpu_payload`] drops the CPU `glyphs`/`styles`/`cand_keys` buffers on idle.
+    #[inline]
+    pub fn uploaded_glyph_count(&self) -> usize {
+        self.runs
+            .last()
+            .map_or(0, |r| (r.compact_start as usize) + (r.len() as usize))
+    }
+
+    /// Releases the CPU vertex, style, and candidate-key scratch arrays while keeping `runs` and
+    /// `style_blocks` intact for GPU drawing and residency accounting. Subsequent incremental
+    /// [`Self::pack_from_with_lcd`] calls fall back cleanly to [`Self::pack_with_lcd`].
+    pub fn release_cpu_payload(&mut self) {
+        self.glyphs = Vec::new();
+        self.styles = Vec::new();
+        self.cand_keys = Vec::new();
+    }
+
     #[inline]
     pub const fn packed_allow_lcd(&self) -> bool {
         self.packed_allow_lcd

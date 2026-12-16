@@ -52,37 +52,107 @@ pub struct ButtonSkin {
     pub disabled_opacity: f32,
 }
 
-impl ButtonSkin {
-    /// Resolves the kit's surface tokens for `variant`.
-    pub fn for_variant(k: &Kit, variant: ButtonVariant) -> ButtonSkin {
+/// Zero-allocation borrowed form of [`ButtonSkin`] used internally when painting built-in
+/// button, icon-button, and number-pad variants directly from [`Kit::elevation`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BorrowedButtonSkin<'a> {
+    pub(crate) fill: Color,
+    pub(crate) sheen: Option<[Color; 2]>,
+    pub(crate) shadows: &'a [rune::Shadow],
+    pub(crate) ring: Option<(f32, Color)>,
+    pub(crate) hover: Color,
+    pub(crate) pressed: Color,
+    pub(crate) ink: Color,
+    pub(crate) icon: Color,
+    pub(crate) disabled_opacity: f32,
+}
+
+impl<'a> BorrowedButtonSkin<'a> {
+    /// Resolves the kit's surface tokens for `variant` without cloning elevation shadow `Vec`s.
+    pub(crate) fn for_variant(k: &'a Kit, variant: ButtonVariant) -> BorrowedButtonSkin<'a> {
         let (c, e) = (&k.c, &k.elevation);
-        let neutral = |ink: Color| ButtonSkin {
-            fill: c.bg_button_neutral, sheen: None, shadows: e.button_neutral.clone(), ring: None,
+        let neutral = |ink: Color| BorrowedButtonSkin {
+            fill: c.bg_button_neutral, sheen: None, shadows: &e.button_neutral, ring: None,
             hover: c.hover, pressed: c.pressed, ink, icon: ink, disabled_opacity: 0.5,
         };
-        let ghost = |ink: Color, icon: Color| ButtonSkin {
-            fill: Color::TRANSPARENT, sheen: None, shadows: Vec::new(), ring: None,
+        let ghost = |ink: Color, icon: Color| BorrowedButtonSkin {
+            fill: Color::TRANSPARENT, sheen: None, shadows: &[], ring: None,
             hover: c.hover, pressed: c.pressed, ink, icon, disabled_opacity: 0.5,
         };
-        let solid = |fill: Color, sheen_top: Color, hover: Color, ink: Color| ButtonSkin {
-            fill, sheen: Some([sheen_top, k.light(0.0)]), shadows: e.button_contrast.clone(), ring: None,
+        let solid = |fill: Color, sheen_top: Color, hover: Color, ink: Color| BorrowedButtonSkin {
+            fill, sheen: Some([sheen_top, k.light(0.0)]), shadows: &e.button_contrast, ring: None,
             hover, pressed: k.on(c.contrast_pressed, fill), ink, icon: ink, disabled_opacity: 0.4,
         };
         match variant {
             ButtonVariant::Neutral => neutral(c.text_base),
             ButtonVariant::Danger => neutral(c.danger.fg),
             ButtonVariant::Warning => neutral(c.warning.fg),
-            ButtonVariant::Outline => ButtonSkin { ring: Some((1.0, c.border_muted)), ..ghost(c.text_base, c.text_base) },
+            ButtonVariant::Outline => BorrowedButtonSkin { ring: Some((1.0, c.border_muted)), ..ghost(c.text_base, c.text_base) },
             ButtonVariant::Contrast => solid(c.bg_contrast, k.light_on(0.2, c.bg_contrast), k.on(c.contrast_hover, c.bg_contrast), c.text_contrast),
             ButtonVariant::Submit => solid(c.bg_icon_button_contrast, k.on(c.submit_highlight, c.bg_icon_button_contrast), k.on(c.submit_hover, c.bg_icon_button_contrast), c.submit_fg),
             ButtonVariant::Ghost => ghost(c.text_base, c.text_base),
             ButtonVariant::GhostMuted => ghost(c.text_muted, c.icon_muted),
             ButtonVariant::GhostFaint => ghost(c.text_faint, c.icon_faint),
-            ButtonVariant::Loading => ButtonSkin {
+            ButtonVariant::Loading => BorrowedButtonSkin {
                 fill: c.layer_02, ring: Some((0.5, c.border_muted)), hover: Color::TRANSPARENT,
                 pressed: Color::TRANSPARENT, disabled_opacity: 1.0, ..ghost(c.text_base, c.text_base)
             },
         }
+    }
+
+    pub(crate) fn into_owned(self) -> ButtonSkin {
+        ButtonSkin {
+            fill: self.fill,
+            sheen: self.sheen,
+            shadows: self.shadows.to_vec(),
+            ring: self.ring,
+            hover: self.hover,
+            pressed: self.pressed,
+            ink: self.ink,
+            icon: self.icon,
+            disabled_opacity: self.disabled_opacity,
+        }
+    }
+
+    pub(crate) fn paint(&self, k: &Kit, e: El, state: State, interactive: bool) -> El {
+        paint_skin(k, e, state, interactive, self.fill, self.sheen, self.shadows, self.ring, self.hover, self.pressed)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_skin(
+    k: &Kit,
+    e: El,
+    state: State,
+    interactive: bool,
+    fill: Color,
+    sheen: Option<[Color; 2]>,
+    shadows: &[rune::Shadow],
+    ring: Option<(f32, Color)>,
+    hover: Color,
+    pressed: Color,
+) -> El {
+    let fr = k.focus_ring_metrics();
+    let e = k.focus_ring_state(
+        e.focusable(interactive && state != State::Disabled),
+        fr.width,
+        fr.offset,
+        state == State::Focus && interactive,
+    );
+    let mut e = k.elevate(k.surface_state(e, state, fill, hover, pressed, interactive), shadows);
+    if let Some([top, bottom]) = sheen {
+        e = e.gradient(top, bottom);
+    }
+    if let Some((w, c)) = ring {
+        e = e.box_shadow(rune::Shadow { spread: w, color: c, inset: true, ..rune::Shadow::default() });
+    }
+    e
+}
+
+impl ButtonSkin {
+    /// Resolves the kit's surface tokens for `variant`.
+    pub fn for_variant(k: &Kit, variant: ButtonVariant) -> ButtonSkin {
+        BorrowedButtonSkin::for_variant(k, variant).into_owned()
     }
 
     /// Sets the resting surface fill colour.
@@ -110,20 +180,6 @@ impl ButtonSkin {
     /// Paints this button skin onto `e` for `state`. `State::Rest` leaves live hover/press
     /// overlays to the runtime when `interactive` is true.
     pub fn paint(&self, k: &Kit, e: El, state: State, interactive: bool) -> El {
-        let fr = k.focus_ring_metrics();
-        let e = k.focus_ring_state(
-            e.focusable(interactive && state != State::Disabled),
-            fr.width,
-            fr.offset,
-            state == State::Focus && interactive,
-        );
-        let mut e = k.elevate(k.surface_state(e, state, self.fill, self.hover, self.pressed, interactive), &self.shadows);
-        if let Some([top, bottom]) = self.sheen {
-            e = e.gradient(top, bottom);
-        }
-        if let Some((w, c)) = self.ring {
-            e = e.box_shadow(rune::Shadow { spread: w, color: c, inset: true, ..rune::Shadow::default() });
-        }
-        e
+        paint_skin(k, e, state, interactive, self.fill, self.sheen, &self.shadows, self.ring, self.hover, self.pressed)
     }
 }

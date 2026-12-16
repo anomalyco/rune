@@ -218,6 +218,7 @@ mod live {
                 prime,
                 launch_display: crate::window::surface::LaunchDisplay::Settled,
                 launch_drawables: LaunchDrawables::Steady,
+                demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
                 hidden_drawable: HiddenDrawable::Full,
                 copy_src: crate::window::MetalCopySrc::FramebufferOnly,
                 metal_alpha: crate::window::MetalAlpha::Opaque,
@@ -229,14 +230,14 @@ mod live {
                 _miniaturize: miniaturize_observer,
             };
             let init = CpuWinInit {
-                size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                size, scale, usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
                 has_alpha, visible, settle_reveal: (self.shown || launcher) && !built, launcher,
                 render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, false),
             };
             install_cpu_win(self, window, a11y, native, init);
             self.sync_window_backdrop(false);
             self.sync_macos_window_background();
-            self.sync_keep_awake();
+            self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
             self.sync_window_opacity_on_create();
             self.apply_placement(event_loop);
             if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
@@ -347,24 +348,22 @@ mod live {
         }
 
         fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<PreparedFrame> {
-            let has_comp = host.app.has_compositor();
             let Some(l) = host.win.as_mut() else { return RenderPrep::Abort };
             let size = (l.config.width, l.config.height);
             let scale = l.window.scale_factor();
             let first_frame = !l.first_frame.ready();
-            let rt = host.app.rt_mut();
             let Some(cpu) = l.native.mode.cpu() else { return RenderPrep::Abort };
             cpu.frames.set_scale(scale);
             let want_alpha = host.options.transparent
-                || crate::window::surface::draws_need_under_alpha(rt.native_views());
+                || crate::window::surface::draws_need_under_alpha(host.app.rt().native_views());
             let Frames::MacOs(ref mut mac_frames) = cpu.frames;
             if mac_frames.set_alpha(want_alpha) {
                 state.owed = true;
             }
             let Cpu { frames, painter } = cpu;
-            let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
+            let opts = CpuPaintOpts { size, dt: state.dt, update_ms: state.update_ms, sync_resident_caches: true, report_degraded_blocker: true };
             match paint_cpu_frames(
-                frames, painter, rt, &host.frame_capture, opts, CpuFirst::macos_degraded_paint, |_, _, _| {},
+                frames, painter, &mut *host.app, &host.frame_capture, opts, CpuFirst::macos_degraded_paint, |_, _, _| {},
             ) {
                 Ok((plan, kept, degraded)) => {
                     if degraded.is_some() {
@@ -380,7 +379,7 @@ mod live {
                 }
                 Err(Some((why, cause_idx))) => {
                     if !NEEDS_GPU.swap(true, Ordering::Relaxed) {
-                        log_needs_gpu(rt, why, cause_idx, first_frame, false);
+                        log_needs_gpu(host.app.rt(), why, cause_idx, first_frame, false);
                     }
                     l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME));
                     RenderPrep::Abort

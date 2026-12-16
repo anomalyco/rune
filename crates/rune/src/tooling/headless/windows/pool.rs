@@ -12,7 +12,12 @@ impl WindowPool {
         dark: bool,
         wake: HeadlessWake,
     ) -> Result<Self, crate::tooling::StartError> {
+        let clipboard = rune_transfer::clipboard::memory();
         for w in &mut windows {
+            let rt = w.app.rt_mut();
+            if !rt.has_memory_clipboard() {
+                rt.use_clipboard(&clipboard);
+            }
             w.start_on_desktop(desktop);
         }
         let target_key = args.window.clone();
@@ -22,7 +27,7 @@ impl WindowPool {
             None => None,
         };
         let mut z: Vec<usize> = (0..windows.len()).collect();
-        z.sort_unstable_by_key(|&i| ({ #[cfg(not(target_arch = "wasm32"))] { windows[i].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[i].on_top) } }, i));
+        z.sort_unstable_by_key(|&i| ({ #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] { windows[i].z_rank() } #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))] { u8::from(windows[i].on_top) } }, i));
         let active = capture
             .filter(|&i| windows[i].can_key() || target_key.is_some())
             .or_else(|| z.iter().rev().copied().find(|&i| windows[i].can_key()));
@@ -35,7 +40,7 @@ impl WindowPool {
             target_key,
             scale,
             dark,
-            wake, script_prefs: Default::default(), quit: quit::PoolQuit::default(), consent: quit::PoolConsent::default(),
+            wake, clipboard, script_prefs: Default::default(), quit: quit::PoolQuit::default(), consent: quit::PoolConsent::default(),
         };
         // Drain any windows opened during initial state creation (`init`, `--scene`, `setup`).
         pool.drain_opened(args, desktop, None, true)?;
@@ -103,7 +108,7 @@ impl WindowPool {
     fn has_pending_opens(&self) -> bool {
         !self.quitting()
             && (crate::windows::has_opened()
-                || self.windows.iter().any(|w| !w.finished() && (w.app.has_pending_shared_windows() || { #[cfg(not(target_arch = "wasm32"))] { w.has_pending_overlays() } #[cfg(target_arch = "wasm32")] { false } })))
+                || self.windows.iter().any(|w| !w.finished() && (w.app.has_pending_shared_windows() || { #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] { w.has_pending_overlays() } #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))] { false } })))
     }
 
     pub(in crate::tooling::headless) fn drain_opened(
@@ -120,7 +125,7 @@ impl WindowPool {
             let mut raw = crate::windows::take_opened();
             for w in &mut self.windows {
                 if !w.finished() && w.app.has_pending_shared_windows() { raw.extend(w.app.take_pending_shared_windows()); }
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 if !w.finished() && w.has_pending_overlays() { raw.extend(w.take_pending_overlays()); }
             }
             let specs = crate::windows::flatten_with_overlays(raw);
@@ -140,6 +145,9 @@ impl WindowPool {
                 let is_target = self.target_key.as_deref() == Some(spec.key());
                 let mut win = spec.into_headless(args, is_target, false, self.scale, self.dark, self.wake.clone())?;
                 self.script_prefs.apply_to(win.app.rt_mut());
+                if !win.app.rt().has_memory_clipboard() {
+                    win.app.rt_mut().use_clipboard(&self.clipboard);
+                }
                 win.start_on_desktop(desktop);
                 win.opened_on_frame = current_frame;
                 let idx = self.windows.len();
@@ -260,8 +268,8 @@ impl WindowPool {
         ran
     }
 
-    pub(in crate::tooling::headless) fn compositor_features(&self) -> wgpu::Features {
-        self.windows.iter().fold(wgpu::Features::empty(), |f, w| f | w.app.compositor_features())
+    pub(in crate::tooling::headless) fn compositor_features(&self) -> rune_gpu::Features {
+        self.windows.iter().fold(rune_gpu::Features::empty(), |f, w| f | w.app.compositor_features())
     }
 
     #[cold]
@@ -275,6 +283,6 @@ impl WindowPool {
 }
 
 fn sort_z(z: &mut [usize], windows: &[HostedWindow]) {
-    let rank = |i: usize| { #[cfg(not(target_arch = "wasm32"))] { windows[i].z_rank() } #[cfg(target_arch = "wasm32")] { u8::from(windows[i].on_top) } };
+    let rank = |i: usize| { #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] { windows[i].z_rank() } #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))] { u8::from(windows[i].on_top) } };
     for i in 1..z.len() { let mut j = i; while j > 0 && rank(z[j - 1]) > rank(z[j]) { z.swap(j - 1, j); j -= 1; } }
 }

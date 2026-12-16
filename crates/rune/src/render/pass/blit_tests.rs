@@ -7,13 +7,10 @@ use super::super::{ActivePass, CopyRect, clamp_copy_rect};
 use super::super::super::*;
 
 fn supports_first_instance(gpu: &Gpu) -> bool {
-    gpu.adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(wgpu::DownlevelFlags::BASE_VERTEX)
+    true
 }
 
-fn force_backdrop_mode(renderer: &mut Renderer, device: &wgpu::Device, prefer_blit: bool) {
+fn force_backdrop_mode(renderer: &mut Renderer, device: &rune_gpu::Device, prefer_blit: bool) {
     for bd in &mut renderer.backdrops {
         bd.last_copy.clear();
         bd.copy = if prefer_blit {
@@ -24,13 +21,13 @@ fn force_backdrop_mode(renderer: &mut Renderer, device: &wgpu::Device, prefer_bl
     }
 }
 
-fn last_copy_for(renderer: &Renderer, format: wgpu::TextureFormat) -> Option<BackdropCopyPath> {
+fn last_copy_for(renderer: &Renderer, format: rune_gpu::TextureFormat) -> Option<BackdropCopyPath> {
     renderer.backdrops.iter().find(|b| b.format == format)?.last_copy.get()
 }
 
 #[test]
 fn backdrop_copy_path_prefers_render_pass_blit_on_metal_when_sampleable() {
-    use wgpu::{Backend, TextureUsages as U};
+    use rune_gpu::{Backend, TextureUsages as U};
 
     let ra = U::RENDER_ATTACHMENT;
     let copy_only = ra | U::COPY_SRC;
@@ -66,20 +63,20 @@ fn backdrop_copy_path_prefers_render_pass_blit_on_metal_when_sampleable() {
 #[test]
 fn supports_render_pass_blit_accepts_float_and_rejects_integer_and_depth_formats() {
     for fmt in [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::Rgba16Float,
-        wgpu::TextureFormat::Rgb10a2Unorm,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgb10a2Unorm,
     ] {
         assert!(supports_render_pass_blit(fmt), "{fmt:?} should support float textureLoad");
     }
     for fmt in [
-        wgpu::TextureFormat::Rgba8Uint,
-        wgpu::TextureFormat::Rgba8Sint,
-        wgpu::TextureFormat::Depth32Float,
-        wgpu::TextureFormat::Stencil8,
+        rune_gpu::TextureFormat::Rgba8Uint,
+        rune_gpu::TextureFormat::Rgba8Sint,
+        rune_gpu::TextureFormat::Depth32Float,
+        rune_gpu::TextureFormat::Stencil8,
     ] {
         assert!(!supports_render_pass_blit(fmt), "{fmt:?} must not use float textureLoad");
     }
@@ -142,10 +139,10 @@ fn texel_offset_and_pack_round_trip_and_reject_overflow() {
 
 #[test]
 fn blit_load_op_and_plan_copy_semantics() {
-    assert!(matches!(blit_load_op(true, false), wgpu::LoadOp::Clear(_)));
-    assert!(matches!(blit_load_op(true, true), wgpu::LoadOp::Clear(_)));
-    assert!(matches!(blit_load_op(false, true), wgpu::LoadOp::Clear(_)));
-    assert!(matches!(blit_load_op(false, false), wgpu::LoadOp::Load));
+    assert!(matches!(blit_load_op(true, false), rune_gpu::LoadOp::Clear(_)));
+    assert!(matches!(blit_load_op(true, true), rune_gpu::LoadOp::Clear(_)));
+    assert!(matches!(blit_load_op(false, true), rune_gpu::LoadOp::Clear(_)));
+    assert!(matches!(blit_load_op(false, false), rune_gpu::LoadOp::Load));
 
     // Full copy with negative origin clips source top-left.
     assert_eq!(
@@ -177,42 +174,42 @@ fn blit_load_op_and_plan_copy_semantics() {
 #[allow(clippy::too_many_arguments)]
 fn run_split_case(
     gpu: &Gpu,
-    tex_format: wgpu::TextureFormat,
-    view_format: wgpu::TextureFormat,
+    tex_format: rune_gpu::TextureFormat,
+    view_format: rune_gpu::TextureFormat,
     src_size: [u32; 2],
     bd_origin: [u32; 2],
     bd_size: [u32; 2],
     origin: [f32; 2],
     in_layer: bool,
     copy: Option<&[[f32; 4]]>,
-    seed_sentinel: wgpu::Color,
+    seed_sentinel: rune_gpu::Color,
     prefer_blit: bool,
     src_data: &[u8],
 ) -> (Vec<u8>, Option<BackdropCopyPath>) {
     let device = &gpu.device;
     let queue = &gpu.queue;
     let view_formats = if view_format != tex_format { &[view_format][..] } else { &[] };
-    let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let src_tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("backdrop blit test src"),
-        size: wgpu::Extent3d { width: src_size[0], height: src_size[1], depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: src_size[0], height: src_size[1], depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: tex_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats,
     });
     let bpp = tex_format.block_copy_size(None).expect("bpp");
     queue.write_texture(
         src_tex.as_image_copy(),
         src_data,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(src_size[0] * bpp), rows_per_image: None },
-        wgpu::Extent3d { width: src_size[0], height: src_size[1], depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(src_size[0] * bpp), rows_per_image: None },
+        rune_gpu::Extent3d { width: src_size[0], height: src_size[1], depth_or_array_layers: 1 },
     );
-    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor {
+    let src_view = src_tex.create_view(&rune_gpu::TextureViewDescriptor {
         format: (view_format != tex_format).then_some(view_format),
         ..Default::default()
     });
@@ -222,19 +219,19 @@ fn run_split_case(
     force_backdrop_mode(&mut renderer, device, prefer_blit);
 
     let readback = rune_staging::Readback::new(device, "backdrop blit readback", bd_size[0], bd_size[1], bpp);
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
     // Seed the backdrop texture with a sentinel color so partial LoadOp::Load and in_layer Clear
     // behavior are both verified byte-for-byte against copy_texture_to_texture.
     {
         let bd_view = &renderer.backdrops.iter().find(|b| b.format == view_format).unwrap().view;
-        let _seed = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let _seed = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("seed sentinel"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: bd_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(seed_sentinel), store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(seed_sentinel), store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -243,13 +240,13 @@ fn run_split_case(
         });
     }
     let pass = encoder
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
+        .begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("active"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &src_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -270,13 +267,13 @@ fn run_split_case(
     (readback.read(device), path)
 }
 
-fn pattern_bytes(format: wgpu::TextureFormat, w: u32, h: u32) -> Vec<u8> {
+fn pattern_bytes(format: rune_gpu::TextureFormat, w: u32, h: u32) -> Vec<u8> {
     let mut out = Vec::new();
     match format {
-        wgpu::TextureFormat::Rgba8Unorm
-        | wgpu::TextureFormat::Bgra8Unorm
-        | wgpu::TextureFormat::Rgba8UnormSrgb
-        | wgpu::TextureFormat::Bgra8UnormSrgb => {
+        rune_gpu::TextureFormat::Rgba8Unorm
+        | rune_gpu::TextureFormat::Bgra8Unorm
+        | rune_gpu::TextureFormat::Rgba8UnormSrgb
+        | rune_gpu::TextureFormat::Bgra8UnormSrgb => {
             out.reserve((w * h * 4) as usize);
             for y in 0..h {
                 for x in 0..w {
@@ -288,7 +285,7 @@ fn pattern_bytes(format: wgpu::TextureFormat, w: u32, h: u32) -> Vec<u8> {
                 }
             }
         }
-        wgpu::TextureFormat::Rgba16Float => {
+        rune_gpu::TextureFormat::Rgba16Float => {
             out.reserve((w * h * 8) as usize);
             for y in 0..h {
                 for x in 0..w {
@@ -326,16 +323,16 @@ fn half_bits(v: f32) -> u16 {
 fn gpu_backdrop_blit_matches_copy_texture_byte_for_byte_across_formats() {
     let Some(gpu) = Gpu::test_headless() else { return };
     if !supports_first_instance(&gpu) { return; }
-    let sentinel = wgpu::Color { r: 0.2, g: 0.4, b: 0.6, a: 0.8 };
+    let sentinel = rune_gpu::Color { r: 0.2, g: 0.4, b: 0.6, a: 0.8 };
     let disjoint = [[4.0, 6.0, 14.0, 16.0], [50.0, 44.0, 62.0, 58.0]];
     let shifted_pair = [[70.0, 60.0, 96.0, 82.0], [100.0, 62.0, 118.0, 86.0]];
 
     for format in [
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureFormat::Rgba8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::Rgba16Float,
     ] {
         let src_data = pattern_bytes(format, 64, 64);
         let cases: &[(&str, [u32; 2], [u32; 2], [f32; 2], bool, Option<&[[f32; 4]]>)] = &[
@@ -367,7 +364,7 @@ fn gpu_backdrop_blit_mixed_srgb_texture_and_unorm_view_matches_copy() {
     let Some(gpu) = Gpu::test_headless() else { return };
     if !supports_first_instance(&gpu) { return; }
     let src_data = pattern_bytes(OFFSCREEN_FORMAT, 64, 48);
-    let sentinel = wgpu::Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 };
+    let sentinel = rune_gpu::Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 };
     let (blit_px, blit_path) = run_split_case(
         &gpu,
         OFFSCREEN_FORMAT_LINEAR,
@@ -419,43 +416,43 @@ fn gpu_backdrop_blit_shares_cached_pipeline_and_handles_restricted_view_usage() 
 
     // Caller supplies a TextureView restricted to RENDER_ATTACHMENT on a sampleable texture.
     let src_data = pattern_bytes(OFFSCREEN_FORMAT, 32, 32);
-    let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+    let src_tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("restricted view src"),
-        size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     queue.write_texture(
         src_tex.as_image_copy(),
         &src_data,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: None },
-        wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+        rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: None },
+        rune_gpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
     );
-    let restricted_view = src_tex.create_view(&wgpu::TextureViewDescriptor {
-        usage: Some(wgpu::TextureUsages::RENDER_ATTACHMENT),
+    let restricted_view = src_tex.create_view(&rune_gpu::TextureViewDescriptor {
+        usage: Some(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
         ..Default::default()
     });
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer.ensure_backdrop(device, OFFSCREEN_FORMAT, [0, 0], [32, 32]);
     force_backdrop_mode(&mut renderer, device, true);
     let readback = rune_staging::Readback::new(device, "restricted view readback", 32, 32, 4);
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let mut encoder = device.create_command_encoder(&Default::default());
     let pass = encoder
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
+        .begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("active"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &restricted_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -520,26 +517,26 @@ fn gpu_backdrop_blur_render_pass_blit_matches_copy_and_falls_back_without_textur
             )
     };
 
-    let render = |usage: wgpu::TextureUsages, prefer_blit: bool, can_readback: bool| -> (Option<Vec<u8>>, Option<BackdropCopyPath>) {
+    let render = |usage: rune_gpu::TextureUsages, prefer_blit: bool, can_readback: bool| -> (Option<Vec<u8>>, Option<BackdropCopyPath>) {
         let mut rt = crate::Runtime::new((), view, (size.0 as f32, size.1 as f32), crate::Env::new(true, 1.0));
         rt.frame(0.0);
         let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
         renderer.prepare_ui(device, queue, &mut rt.text.atlas, &rt.instances, size);
         force_backdrop_mode(&mut renderer, device, prefer_blit);
 
-        let target = device.create_texture(&wgpu::TextureDescriptor {
+        let target = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("blur blit target"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
             usage,
             view_formats: &[],
         });
         let target_view = target.create_view(&Default::default());
         let readback = can_readback.then(|| rune_staging::Readback::new(device, "blur blit readback", size.0, size.1, 4));
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target_view, rt.clear_color());
         if let Some(rb) = &readback {
@@ -552,7 +549,7 @@ fn gpu_backdrop_blur_render_pass_blit_matches_copy_and_falls_back_without_textur
         (px, last_copy_for(&renderer, OFFSCREEN_FORMAT))
     };
 
-    use wgpu::TextureUsages as U;
+    use rune_gpu::TextureUsages as U;
     let (copy_px, copy_path) = render(U::RENDER_ATTACHMENT | U::COPY_SRC | U::TEXTURE_BINDING, false, true);
     let (blit_px, blit_path) = render(U::RENDER_ATTACHMENT | U::COPY_SRC | U::TEXTURE_BINDING, true, true);
     assert_eq!(copy_path, Some(BackdropCopyPath::CopyTexture));

@@ -10,7 +10,7 @@ fn dist_axis(lo: f32, hi: f32, v: f32) -> f32 { (lo - v).max(v - hi).max(0.0) }
 
 /// Groups top-sorted `(node, [x0, y0, x1, y1])` boxes into horizontal bands `(top, bottom, from, to)`.
 /// Hairline overlaps (`<= BAND_OVERLAP_EPS`) stay in separate bands so stacked texts don't merge.
-pub(super) fn group_bands(boxes: &[(usize, [f32; 4])]) -> Vec<(f32, f32, usize, usize)> {
+pub(in crate::runtime) fn group_bands(boxes: &[(usize, [f32; 4])]) -> Vec<(f32, f32, usize, usize)> {
     let mut bands: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (k, &(_, r)) in boxes.iter().enumerate() {
         match bands.last_mut() {
@@ -24,7 +24,7 @@ pub(super) fn group_bands(boxes: &[(usize, [f32; 4])]) -> Vec<(f32, f32, usize, 
 /// Picks the best candidate across bands covering `y`: prefers a box containing `(x, y)`, then
 /// nearest in `x` (keeping table-row drags below a short cell in that cell), then nearest in `y`,
 /// then `anchor` on exact overlap ties.
-pub(super) fn pick_band_text(
+pub(in crate::runtime) fn pick_band_text(
     boxes: &[(usize, [f32; 4])],
     bands: &[(f32, f32, usize, usize)],
     anchor: Option<usize>,

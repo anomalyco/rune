@@ -238,13 +238,13 @@ fn released_resource_fences_are_lossless_past_4096_with_backpressure_and_batch_d
     );
 
     let all_fences: Vec<ResourceFence> = (1..=(total as u64)).map(ResourceFence).collect();
-    let mut layer = RetainedLayerDesc::new(
+    let layer = RetainedLayerDesc::new(
         RetainedLayerId(1),
         TargetGeneration(1),
         PresentRect::new(0.0, 0.0, 100.0, 100.0),
         vp,
-    );
-    layer.resource_fences = all_fences.clone();
+    )
+    .with_resource_fences(all_fences.clone());
     let snap = SceneSnapshot::new(
         SceneGeneration(1),
         SurfaceGeneration(1),
@@ -290,13 +290,13 @@ fn released_resource_fences_are_lossless_past_4096_with_backpressure_and_batch_d
     assert_eq!(drained, all_fences);
 
     // Re-insert + release 5,200 again, then re-pin fence 5,200 (in overflow!) before drain_all.
-    let mut layer2 = RetainedLayerDesc::new(
+    let layer2 = RetainedLayerDesc::new(
         RetainedLayerId(2),
         TargetGeneration(1),
         PresentRect::new(0.0, 0.0, 100.0, 100.0),
         vp,
-    );
-    layer2.resource_fences = all_fences.clone();
+    )
+    .with_resource_fences(all_fences.clone());
     let p_ins = ScenePatch::new(
         2,
         SceneGeneration(3),
@@ -363,13 +363,13 @@ fn threaded_presenter_released_fences_are_lossless_past_4096() {
     )
     .unwrap();
     let expected: Vec<ResourceFence> = (1..=(total as u64)).map(ResourceFence).collect();
-    let mut desc = RetainedLayerDesc::new(
+    let desc = RetainedLayerDesc::new(
         RetainedLayerId(1),
         TargetGeneration(1),
         PresentRect::new(0.0, 0.0, 100.0, 100.0),
         vp,
-    );
-    desc.resource_fences = expected.clone();
+    )
+    .with_resource_fences(expected.clone());
     presenter
         .submit_snapshot(
             SceneSnapshot::new(

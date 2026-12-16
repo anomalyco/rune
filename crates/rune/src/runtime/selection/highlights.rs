@@ -297,7 +297,7 @@ impl RuntimeCore {
     /// Reports each text highlight as its own `"mark"` element after its text.
     pub(in crate::runtime) fn highlight_elements(&self, elements: &mut Vec<ElementInfo>) {
         if !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
-        let text_elements: rustc_hash::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
+        let text_elements: rune_core::fx::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
             if self.tree.node_is_secure(i) { continue; }
             let n = &self.tree.nodes[i];
@@ -399,7 +399,7 @@ pub(super) fn push_replaced_inline_boxes(
         for li in piece.line_range() {
             let Some(line) = piece.layout.get(li) else { continue };
             for item in line.items() {
-                let parley::PositionedLayoutItem::InlineBox(ib) = item else { continue };
+                let crate::text::PositionedItem::InlineBox(ib) = item else { continue };
                 if ib.id & crate::text::INLINE_BOX == 0 || ib.width <= 0.0 {
                     continue;
                 }

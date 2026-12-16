@@ -322,22 +322,26 @@ pub fn render_cargo_toml_with_options(
                     "# Tip: pin a specific `dev` commit with `rev = \"<sha>\"` so builds stay reproducible.\n",
                 );
             }
-            out.push_str(
-                "# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.\n[patch.crates-io]\n",
-            );
-            for patch in patches {
-                writeln!(out, "{patch} = {spec}").ok();
+            if !patches.is_empty() {
+                out.push_str(
+                    "# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.\n[patch.crates-io]\n",
+                );
+                for patch in patches {
+                    writeln!(out, "{patch} = {spec}").ok();
+                }
             }
         }
         RuneSource::LocalPath(root) => {
             let rune_crate = root.join("crates/rune");
             writeln!(out, "rune = {{ path = \"{}\" }}\n", TomlPath(&rune_crate)).ok();
-            out.push_str(
-                "# Cargo does not inherit [patch.crates-io] from dependencies; match Rune's root Cargo.toml.\n[patch.crates-io]\n",
-            );
-            for patch in patches {
-                let vendor = root.join("vendor").join(patch);
-                writeln!(out, "{patch} = {{ path = \"{}\" }}", TomlPath(&vendor)).ok();
+            if !patches.is_empty() {
+                out.push_str(
+                    "# Cargo does not inherit [patch.crates-io] from dependencies; match Rune's root Cargo.toml.\n[patch.crates-io]\n",
+                );
+                for patch in patches {
+                    let vendor = root.join("vendor").join(patch);
+                    writeln!(out, "{patch} = {{ path = \"{}\" }}", TomlPath(&vendor)).ok();
+                }
             }
         }
     }

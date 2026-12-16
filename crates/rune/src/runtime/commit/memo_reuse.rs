@@ -354,18 +354,21 @@ fn reuse_flattened_slice(
     // Clone only `old.input.is_some()` (or rare table-overflow) slots in a `same_path`
     // committing slice so `sync_requested_focus`, `apply`, and `restore_moved_nodes` keep
     // complete prior state while moving all other siblings via zero-alloc `Node::take_moved`.
-    let moved = can_move && !has_input && !has_overflow;
+    let mut moved = can_move && !has_input && !has_overflow;
     let root_taffy = old_slice[0].taffy;
 
     if can_move {
+        taffy.reuse_slots_iter(
+            ctx.old_nodes[flat.start..end].iter().map(|n| n.taffy),
+            new_start as u32,
+        );
         for k in 0..flat.len {
-            let new_idx = new_start + k;
             let slot = &mut ctx.old_nodes[flat.start + k];
-            taffy.reuse_slot(slot.taffy, new_idx as u32);
             let n = if has_input && slot.input.is_some() {
                 clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
             } else {
                 let mut n = if has_overflow && slot.has_table_overflow() {
+                    moved = false;
                     Node::clone_moved(slot)
                 } else {
                     Node::take_moved(slot)
@@ -382,9 +385,8 @@ fn reuse_flattened_slice(
             nodes.push(n);
         }
     } else if same_path {
+        taffy.reuse_slots_iter(old_slice.iter().map(|n| n.taffy), new_start as u32);
         for (k, old) in old_slice.iter().enumerate() {
-            let new_idx = new_start + k;
-            taffy.reuse_slot(old.taffy, new_idx as u32);
             nodes.push(clone_reused_node(old, k, new_start, flat.start, parent, el, old.id, None));
         }
     } else {
@@ -541,6 +543,7 @@ pub(in crate::runtime) fn restore_moved_nodes(
     old_nodes: &mut [Node],
     nodes: &mut [Node],
     reused: &[ReusedSpan],
+    departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
 ) {
     for span in reused.iter().filter(|s| s.moved || s.same_path) {
         for k in 0..span.len {
@@ -555,12 +558,19 @@ pub(in crate::runtime) fn restore_moved_nodes(
             n.copy_inset_from(stub);
             n.set_scale_track(stub.scale_track());
             n.set_group_fade(stub.group_fade());
-            if n.is_secure() || !same_box { n.set_text_layout(None); n.set_elided(None); }
+            if let Some((layout, _, _)) = departing_glides.remove(&n.id) {
+                n.set_text_layout(Some(crate::text::TextLayout::Single(layout)));
+                n.set_elided(None);
+            } else if n.is_secure() || !same_box {
+                n.set_text_layout(None);
+                n.set_elided(None);
+            }
             n.clear_run_layout();
             if !n.text().is_some_and(|t| t.cold.live.is_some()) { n.clear_tabular_layout(); }
             std::mem::swap(&mut old_nodes[span.old_start + k], n);
         }
     }
+    departing_glides.clear();
 }
 
 #[cfg(test)]
@@ -572,3 +582,6 @@ mod live_text_tests;
 #[cfg(test)]
 #[path = "../memo_reuse_scaling_tests.rs"]
 mod scaling_tests;
+#[cfg(test)]
+#[path = "wrap_glide_reuse_tests.rs"]
+mod wrap_glide_reuse_tests;

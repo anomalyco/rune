@@ -20,27 +20,30 @@ TEST_VERSION = "0.0.0-dev.99"
 EXPECTED_CRATES = [
     ("crates/rune-motion", "rune-motion", "rune-ui-motion", "rune_ui_motion", "MIT"),
     ("crates/rune-justify", "rune-justify", "rune-ui-justify", "rune_ui_justify", "MIT"),
-    ("crates/rune-staging", "rune-staging", "rune-ui-staging", "rune_ui_staging", "MIT"),
     ("crates/procwatch", "procwatch", "rune-ui-procwatch", "rune_ui_procwatch", "MIT"),
     ("crates/rune-taffy", "rune-taffy", "rune-ui-taffy", "rune_ui_taffy", "MIT"),
-    ("vendor/tiny-skia-path", "rune-tiny-skia-path", "rune-ui-tiny-skia-path", "rune_ui_tiny_skia_path", "BSD-3-Clause"),
-    ("vendor/accesskit_atspi_common", "rune-accesskit-atspi-common", "rune-ui-accesskit-atspi-common", "accesskit_atspi_common", "MIT OR Apache-2.0"),
-    ("vendor/accesskit_macos", "rune-accesskit-macos", "rune-ui-accesskit-macos", "accesskit_macos", "MIT OR Apache-2.0"),
-    ("vendor/accesskit_windows", "rune-accesskit-windows", "rune-ui-accesskit-windows", "accesskit_windows", "MIT OR Apache-2.0"),
-    ("vendor/accesskit_unix", "rune-accesskit-unix", "rune-ui-accesskit-unix", "accesskit_unix", "MIT OR Apache-2.0"),
+    ("crates/rune-deflate", "rune-deflate", "rune-ui-deflate", "rune_ui_deflate", "MIT"),
+    ("crates/rune-codecs", "rune-codecs", "rune-ui-codecs", "rune_ui_codecs", "MIT"),
+    ("crates/rune-unicode", "rune-unicode", "rune-ui-unicode", "rune_ui_unicode", "MIT AND Unicode-3.0"),
     ("crates/rune-core", "rune-core", "rune-ui-core", "rune_ui_core", "MIT"),
+    ("crates/rune-dbus", "rune-dbus", "rune-ui-dbus", "rune_ui_dbus", "MIT"),
+    ("crates/rune-svg", "rune-svg", "rune-ui-svg", "rune_ui_svg", "MIT AND BSD-3-Clause"),
+    ("crates/rune-window", "rune-window", "rune-ui-window", "rune_ui_window", "MIT"),
+    ("crates/rune-a11y", "rune-a11y", "rune-ui-a11y", "rune_ui_a11y", "MIT"),
     ("crates/rune-paint", "rune-paint", "rune-ui-paint", "rune_ui_paint", "MIT"),
     ("crates/rune-present", "rune-present", "rune-ui-present", "rune_ui_present", "MIT"),
     ("crates/rune-gpu", "rune-gpu", "rune-ui-gpu", "rune_ui_gpu", "MIT"),
+    ("crates/rune-staging", "rune-staging", "rune-ui-staging", "rune_ui_staging", "MIT"),
     ("crates/rune-image", "rune-image", "rune-ui-image", "rune_ui_image", "MIT"),
     ("crates/rune-spell", "rune-spell", "rune-ui-spell", "rune_ui_spell", "MIT"),
     ("crates/rune-speech", "rune-speech", "rune-ui-speech", "rune_ui_speech", "MIT"),
-    ("crates/rune-text", "rune-text", "rune-ui-text", "rune_ui_text", "MIT AND OFL-1.1"),
+    ("crates/rune-text", "rune-text", "rune-ui-text", "rune_ui_text", "MIT AND BSD-3-Clause AND OFL-1.1"),
     ("crates/rune-edit", "rune-edit", "rune-ui-edit", "rune_ui_edit", "MIT"),
     ("crates/rune-transfer", "rune-transfer", "rune-ui-transfer", "rune_ui_transfer", "MIT"),
     ("crates/rune-media", "rune-media", "rune-ui-media", "rune_ui_media", "MIT"),
     ("crates/rune-render", "rune-render", "rune-ui-render", "rune_ui_render", "MIT"),
     ("crates/rune-preview", "rune-preview", "rune-ui-preview", "rune_ui_preview", "MIT"),
+    ("crates/rune-split-macro", "rune-split-macro", "rune-ui-split-macro", "rune_split_macro", "MIT"),
     ("crates/rune", "rune", "rune-ui", "rune", "MIT"),
     ("crates/rune-register", "rune-register", "rune-ui-register", "rune_register", "MIT"),
     ("crates/rune-highlights", "rune-highlights", "rune-ui-highlights", "rune_highlights", "MIT AND Apache-2.0"),
@@ -56,7 +59,7 @@ EXPECTED_CRATES = [
     ("crates/rune-kit", "rune-kit", "rune-ui-kit", "rune_kit", "MIT"),
 ]
 
-COMPANIONS = EXPECTED_CRATES[24:]
+COMPANIONS = EXPECTED_CRATES[27:]
 
 FAKE_CARGO_PY = """\
 import io
@@ -178,10 +181,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_30_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_33_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 30)
+        self.assertEqual(len(expected_dirs), 33)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 
@@ -221,6 +224,13 @@ class PublishCratesTests(unittest.TestCase):
             )
             self.assertEqual(pkg["exclude"], expected_exclude)
 
+        split_macro = tomllib.loads(
+            (self.stage_dir / "src" / "crates" / "rune-split-macro" / "Cargo.toml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(split_macro["package"]["name"], "rune-ui-split-macro")
+        self.assertEqual(split_macro["lib"]["name"], "rune_split_macro")
+        self.assertIs(split_macro["lib"]["proc-macro"], True)
+
         rune_ui = tomllib.loads((self.stage_dir / "src" / "crates" / "rune" / "Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(rune_ui["package"]["readme"], "README.crates-io.md")
         self.assertEqual(rune_ui["lib"]["name"], "rune")
@@ -232,9 +242,9 @@ class PublishCratesTests(unittest.TestCase):
         self.assertEqual(core["package"]["license"], "MIT")
 
         text_pkg = tomllib.loads((self.stage_dir / "src" / "crates" / "rune-text" / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(text_pkg["package"]["license"], "MIT AND OFL-1.1")
+        self.assertEqual(text_pkg["package"]["license"], "MIT AND BSD-3-Clause AND OFL-1.1")
         orig_text_pkg = tomllib.loads((REPO_ROOT / "crates" / "rune-text" / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(orig_text_pkg["package"]["license"], "MIT AND OFL-1.1")
+        self.assertEqual(orig_text_pkg["package"]["license"], "MIT AND BSD-3-Clause AND OFL-1.1")
 
     def test_staged_rune_text_has_crate_local_font_assets_and_paths(self) -> None:
         expected_font_files = (
@@ -264,7 +274,7 @@ class PublishCratesTests(unittest.TestCase):
         default_fonts_rs = (
             self.stage_dir / "src" / "crates" / "rune-text" / "src" / "fonts" / "default_fonts.rs"
         ).read_text(encoding="utf-8")
-        self.assertEqual(default_fonts_rs.count('include_bytes!("../../assets/'), 7)
+        self.assertEqual(default_fonts_rs.count('include_bytes!("../../assets/'), 10)
         self.assertEqual(default_fonts_rs.count("../../../rune/assets/"), 0)
 
     def test_consumer_smoke_manifest_and_source(self) -> None:
@@ -283,7 +293,7 @@ class PublishCratesTests(unittest.TestCase):
         for _folder, _repo_pkg, pub_name, _lib_name, _lic in EXPECTED_CRATES:
             self.assertEqual(patches[pub_name]["path"], f"../unpacked/{pub_name}-{TEST_VERSION}")
 
-        root_patches = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))["patch"]["crates-io"]
+        root_patches = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")).get("patch", {}).get("crates-io", {})
         for crate_name, spec in root_patches.items():
             self.assertEqual(patches[crate_name]["path"], f"../../src/{spec['path']}")
 

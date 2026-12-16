@@ -1,24 +1,25 @@
 //! Public type-erased, single-`Rc` handler handles.
 //!
 //! Component libraries can accept concrete handle types (`TxHandler`, `BoolHandler`, `KeyHandler`,
-//! `DragHandler`, `LayoutHandler`, `StepHandler`, `ValueHandler`, `EditLens`, `PointerHandler`,
-//! `PhysicalInputHandler`, `WheelHandler`, `MagnifyHandler`, `A11yActionHandler`) instead of
-//! monomorphizing widget builders over an application state type `S` or double-wrapping closures
-//! in a second `Rc`. Each handle stores the exact `Rc<dyn Fn(...)>` representation that `El`
-//! already keeps internally, so installing a handle moves or clones that single `Rc` directly into
-//! the element's handler slot with zero extra allocation or dynamic dispatch.
+//! `DragHandler`, `LayoutHandler`, `StepHandler`, `ValueHandler`, `EditLens`, `SecretEditLens`,
+//! `PointerHandler`, `PointerLockHandler`, `PhysicalInputHandler`, `WheelHandler`,
+//! `MagnifyHandler`, `A11yActionHandler`, `BackGestureHandler`) instead of monomorphizing
+//! widget builders over an application state type `S` or double-wrapping closures in a second
+//! `Rc`. Each handle stores the exact `Rc<dyn Fn(...)>` representation that `El` already keeps
+//! internally, so installing a handle moves or clones that single `Rc` directly into the element's
+//! handler slot with zero extra allocation or dynamic dispatch.
 
 use std::rc::Rc;
 
-use crate::edit::TextEdit;
+use crate::edit::{SecretInput, TextEdit};
 use crate::el::{
-    A11yActionFn, Drag, DragFn, EditFn, InputKeyFn, LayoutTxFn, PointerEvent, PointerFn, PressFn,
-    SetValueFn, StepFn, Tx, WindowFocusFn,
+    A11yActionFn, BackGestureFn, Drag, DragFn, EditFn, InputKeyFn, LayoutTxFn, PointerEvent,
+    PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, Tx, WindowFocusFn,
 };
 use crate::input::canvas_input::{MagnifyFn, WheelFn};
 use crate::input::physical_input::Handler as PhysicalInputFn;
 use crate::states::{StateAccess, downcast, edit_fn};
-use crate::{KeyEvent, MagnifyEvent, PhysicalInput, WheelEvent};
+use crate::{BackGestureEvent, KeyEvent, MagnifyEvent, PhysicalInput, WheelEvent};
 
 macro_rules! impl_erased_handler_debug {
     ($Name:ident) => {
@@ -31,16 +32,22 @@ macro_rules! impl_erased_handler_debug {
 }
 
 macro_rules! impl_erased_handler_tail {
-    (@ $State:ident $ro:literal $article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
+    (@reg mutable) => {
+        rune_render::layers::register_layer_effects();
+    };
+    (@reg readonly) => {};
+    (@ $mode:ident $State:ident $ro:literal $article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
         #[doc = concat!("Creates a state-independent `", stringify!($Name), "` that works in any app.")]
         #[inline]
         pub fn any(f: impl Fn($($ArgTy),*) $(-> $Ret)? + 'static) -> Self {
+            crate::el::handlers::handles::impl_erased_handler_tail! { @reg $mode }
             Self(std::rc::Rc::new(move |_ $(, $arg)*| f($($arg),*)))
         }
 
         #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` operating directly on ", $ro, "[`", stringify!($State), "`](crate::", stringify!($State), ").")]
         #[inline]
         pub fn from_erased(f: impl Fn(crate::states::$State<'_> $(, $ArgTy)*) $(-> $Ret)? + 'static) -> Self {
+            crate::el::handlers::handles::impl_erased_handler_tail! { @reg $mode }
             Self(std::rc::Rc::new(move |s $(, $arg)*| f(crate::states::$State::new(s) $(, $arg)*)))
         }
 
@@ -57,13 +64,13 @@ macro_rules! impl_erased_handler_tail {
         }
     };
     ($article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
-        crate::el::handlers::handles::impl_erased_handler_tail!(@ StateAccess "" $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
+        crate::el::handlers::handles::impl_erased_handler_tail!(@ mutable StateAccess "" $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
     };
 }
 
 // Shared body of `define_erased_handler` (`&mut S`) and `define_erased_ref_handler` (`&S`).
 macro_rules! define_erased {
-    (($Ref:ty) $cast:ident $ref_doc:literal $State:ident $ro:literal $(
+    (($Ref:ty) $mode:ident $cast:ident $ref_doc:literal $State:ident $ro:literal $(
         $(#[$meta:meta])*
         $article:literal $Name:ident ($Inner:ty) : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?;
     )*) => {
@@ -76,10 +83,11 @@ macro_rules! define_erased {
                 #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` that downcasts the active state to `", $ref_doc, "`.")]
                 #[inline]
                 pub fn new<S: 'static>(f: impl Fn($Ref $(, $ArgTy)*) $(-> $Ret)? + 'static) -> Self {
+                    crate::el::handlers::handles::impl_erased_handler_tail! { @reg $mode }
                     Self(std::rc::Rc::new(move |s $(, $arg)*| f(crate::states::$cast::<S>(s) $(, $arg)*)))
                 }
 
-                crate::el::handlers::handles::impl_erased_handler_tail!(@ $State $ro $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
+                crate::el::handlers::handles::impl_erased_handler_tail!(@ $mode $State $ro $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
             }
 
             crate::el::handlers::handles::impl_erased_handler_debug!($Name);
@@ -89,13 +97,13 @@ macro_rules! define_erased {
 
 macro_rules! define_erased_handler {
     ($($body:tt)*) => {
-        crate::el::handlers::handles::define_erased!((&mut S) downcast "&mut S" StateAccess "" $($body)*);
+        crate::el::handlers::handles::define_erased!((&mut S) mutable downcast "&mut S" StateAccess "" $($body)*);
     };
 }
 
 macro_rules! define_erased_ref_handler {
     ($($body:tt)*) => {
-        crate::el::handlers::handles::define_erased!((&S) downcast_ref "&S" StateRef "read-only " $($body)*);
+        crate::el::handlers::handles::define_erased!((&S) readonly downcast_ref "&S" StateRef "read-only " $($body)*);
     };
 }
 
@@ -108,7 +116,7 @@ pub(super) use {
 ///
 /// Fits every `El` slot backed by that signature (`on_press`, `set_on_press`, `chain_on_press`,
 /// `on_background_press`, `on_double_press`, `on_middle_press`, `on_hover_handler`,
-/// `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`,
+/// `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`, `on_unmount_handler`,
 /// `on_growth_settled_handler`, `on_focus_lost_handler`, `on_submit_handler`,
 /// `chain_on_submit_handler`, `on_input_change_handler`, `chain_on_input_change_handler`,
 /// `on_input_selection_handler`, `chain_on_input_selection_handler`, `chain_on_escape_handler`,
@@ -132,6 +140,7 @@ impl TxHandler {
     /// type mismatch. Use [`Self::try_new`] to silently skip instead.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
     }
 
@@ -140,6 +149,7 @@ impl TxHandler {
     /// [`El::on_focus_lost`](crate::El::on_focus_lost)).
     #[inline]
     pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(move |s, tx| {
             if let Some(s) = s.cast::<S>() {
                 f(s, tx);
@@ -177,6 +187,7 @@ impl EditLens {
     /// the returned borrow lifetime to `&mut S`.
     #[inline]
     pub fn new<S: 'static>(f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))))
     }
 
@@ -189,6 +200,7 @@ impl EditLens {
     pub fn new_opt<S: 'static>(
         f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static,
     ) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(edit_fn(move |s| f(downcast::<S>(s)))))
     }
 
@@ -196,6 +208,7 @@ impl EditLens {
     /// borrow to `StateAccess<'a>`.
     #[inline]
     pub fn from_erased(f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut TextEdit + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s))))))
     }
 
@@ -205,6 +218,7 @@ impl EditLens {
     pub fn from_erased_opt(
         f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut TextEdit> + 'static,
     ) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(edit_fn(move |s| f(StateAccess::new(s)))))
     }
 
@@ -218,7 +232,7 @@ impl EditLens {
     #[inline]
     pub fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut TextEdit {
         let Some(edit) = self.try_call(state) else {
-            panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
+            edit_lens_none_panic();
         };
         edit
     }
@@ -237,7 +251,99 @@ impl EditLens {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn edit_lens_none_panic() -> ! {
+    panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
+}
+
 impl_erased_handler_debug!(EditLens);
+
+/// Opaque, cheaply cloneable single-`Rc` mutable projection to a
+/// [`SecretInput`](crate::SecretInput) in app state.
+///
+/// Fits [`El::on_secret_edit_handler`](crate::El::on_secret_edit_handler). Lenses built with
+/// [`Self::new_opt`] or [`Self::from_erased_opt`] may return `None` when the target
+/// [`SecretInput`](crate::SecretInput) has gone away (for example a closed lock-screen dialog);
+/// the runtime then drops the event for that field without mutating state.
+///
+/// Unlike [`EditLens`], `SecretEditLens` intentionally does not expose direct `call` / `try_call`
+/// methods returning `&mut TextEdit`, keeping [`SecretInput`](crate::SecretInput) redaction
+/// sealed to the text-input runtime.
+///
+/// ```
+/// use rune::{SecretEditLens, SecretInput};
+///
+/// struct App { password: SecretInput, pin: Option<SecretInput> }
+/// let _typed = SecretEditLens::new(|s: &mut App| &mut s.password);
+/// let _fallible = SecretEditLens::new_opt(|s: &mut App| s.pin.as_mut());
+/// let _erased = SecretEditLens::from_erased(|s| &mut s.downcast::<App>().password);
+/// ```
+#[derive(Clone)]
+pub struct SecretEditLens(pub(crate) EditFn);
+
+impl SecretEditLens {
+    /// Creates a `SecretEditLens` for state type `S`.
+    ///
+    /// Wrap a capturing closure in [`secret_edit_access`](crate::secret_edit_access) if Rust
+    /// needs help tying the returned borrow lifetime to `&mut S`.
+    #[inline]
+    pub fn new<S: 'static>(
+        f: impl for<'a> Fn(&'a mut S) -> &'a mut SecretInput + 'static,
+    ) -> Self {
+        crate::runtime::hooks::register_edit();
+        rune_render::layers::register_layer_effects();
+        Self(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s)).as_secure_edit_mut()))))
+    }
+
+    /// Creates a fallible `SecretEditLens` for state type `S`. Returning `None` declines the
+    /// event or focus sync when the [`SecretInput`](crate::SecretInput) no longer exists in `S`,
+    /// as if the field were disabled.
+    ///
+    /// Wrap a capturing closure in [`secret_edit_access_opt`](crate::secret_edit_access_opt) if
+    /// Rust needs help tying the returned borrow lifetime to `&mut S`.
+    #[inline]
+    pub fn new_opt<S: 'static>(
+        f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut SecretInput> + 'static,
+    ) -> Self {
+        crate::runtime::hooks::register_edit();
+        rune_render::layers::register_layer_effects();
+        Self(Rc::new(edit_fn(move |s| f(downcast::<S>(s)).map(SecretInput::as_secure_edit_mut))))
+    }
+
+    /// Creates a `SecretEditLens` directly over [`StateAccess`], tying the returned
+    /// `&'a mut SecretInput` borrow to `StateAccess<'a>`.
+    #[inline]
+    pub fn from_erased(
+        f: impl for<'a> Fn(StateAccess<'a>) -> &'a mut SecretInput + 'static,
+    ) -> Self {
+        crate::runtime::hooks::register_edit();
+        rune_render::layers::register_layer_effects();
+        Self(Rc::new(edit_fn(move |s| Some(f(StateAccess::new(s)).as_secure_edit_mut()))))
+    }
+
+    /// Creates a fallible `SecretEditLens` directly over [`StateAccess`], tying the returned
+    /// `Option<&'a mut SecretInput>` borrow to `StateAccess<'a>`.
+    #[inline]
+    pub fn from_erased_opt(
+        f: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut SecretInput> + 'static,
+    ) -> Self {
+        crate::runtime::hooks::register_edit();
+        rune_render::layers::register_layer_effects();
+        Self(Rc::new(edit_fn(move |s| {
+            f(StateAccess::new(s)).map(SecretInput::as_secure_edit_mut)
+        })))
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl_erased_handler_debug!(SecretEditLens);
 
 /// Opaque, cheaply cloneable single-`Rc` handler with signature
 /// `(&mut S, &PhysicalInput, &mut Tx) -> bool`.
@@ -253,6 +359,7 @@ impl PhysicalInputHandler {
     /// state type mismatch (matching [`El::on_physical_input`](crate::El::on_physical_input)).
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &PhysicalInput, &mut Tx) -> bool + 'static) -> Self {
+        rune_render::layers::register_layer_effects();
         Self(Rc::new(move |s, event, tx| {
             s.cast::<S>().is_some_and(|s| f(s, event, tx))
         }))
@@ -322,8 +429,20 @@ define_erased_handler! {
     "a" MagnifyHandler(MagnifyFn): fn(event: MagnifyEvent, tx: &mut Tx) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
-    /// `(&mut S, &str, accesskit::Action, &mut Tx) -> bool`.
+    /// `(&mut S, &str, rune_a11y::Action, &mut Tx) -> bool`.
     ///
     /// Fits `on_a11y_action_handler`.
-    "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: accesskit::Action, tx: &mut Tx) -> bool;
+    "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: rune_a11y::Action, tx: &mut Tx) -> bool;
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature
+    /// `(&mut S, BackGestureEvent, &mut Tx) -> bool`.
+    ///
+    /// Fits `on_back_gesture_handler`.
+    "a" BackGestureHandler(BackGestureFn): fn(event: BackGestureEvent, tx: &mut Tx) -> bool;
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature
+    /// `(&mut S, [f32; 2], &mut Tx)`.
+    ///
+    /// Fits `pointer_lock_handler`.
+    "a" PointerLockHandler(PointerMotionFn): fn(delta: [f32; 2], tx: &mut Tx);
 }

@@ -60,8 +60,8 @@ fn report_device_lost_delivers_identical_repeats_and_resets_after_recovery() {
         }
     });
 
-    super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
-    super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
+    super::report_device_lost(false, rune_gpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
+    super::report_device_lost(false, rune_gpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
     {
         let list = seen.lock().unwrap();
         assert_eq!(list.len(), 2, "two device losses with identical driver text must reach the hook twice");
@@ -71,7 +71,7 @@ fn report_device_lost_delivers_identical_repeats_and_resets_after_recovery() {
     }
 
     for _ in 2..=rune_core::diagnostic::MAX_DISTINCT_PER_CODE {
-        super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
+        super::report_device_lost(false, rune_gpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
     }
     assert_eq!(
         seen.lock().unwrap().last().expect("mute notice").code(),
@@ -79,7 +79,7 @@ fn report_device_lost_delivers_identical_repeats_and_resets_after_recovery() {
     );
 
     rune_core::diagnostic::reset_code(crate::DiagnosticCode::GpuDeviceLost);
-    super::report_device_lost(false, wgpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
+    super::report_device_lost(false, rune_gpu::DeviceLostReason::Unknown, "DXGI_ERROR_DEVICE_REMOVED");
     let list = seen.lock().unwrap();
     assert_eq!(list.len(), rune_core::diagnostic::MAX_DISTINCT_PER_CODE + 2);
     assert_eq!(list.last().expect("post-recovery loss").code(), crate::DiagnosticCode::GpuDeviceLost);

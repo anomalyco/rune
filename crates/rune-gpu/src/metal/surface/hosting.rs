@@ -3,6 +3,9 @@
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::{msg_send, rc::{Retained, autoreleasepool}, runtime::{NSObject, NSObjectProtocol}, sel};
 #[cfg(target_os = "macos")]
+use std::sync::atomic::Ordering;
+
+#[cfg(target_os = "macos")]
 use objc2::{rc::Weak, runtime::ProtocolObject};
 use objc2_quartz_core::CALayer;
 #[cfg(target_os = "macos")]
@@ -40,6 +43,9 @@ impl MetalSurface {
     /// stops its display link while the app is in the background, so there is nothing to check.
     #[cfg(target_os = "macos")]
     pub(super) fn is_occluded(&self) -> bool {
+        if self.off_main_lease.load(Ordering::Acquire) {
+            return self.host_occluded.load(Ordering::Acquire);
+        }
         let Some(_mtm) = occlusion_main_thread() else {
             return false;
         };
@@ -149,7 +155,7 @@ fn hosting_window_on_main(
 /// Reads EDR headroom selectors from a macOS `NSScreen` (or test double). Caller must ensure
 /// AppKit main-thread access when passing a real `NSScreen`.
 #[cfg(target_os = "macos")]
-pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgpu::DisplayHdrInfo> {
+pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<crate::types::DisplayHdrInfo> {
     use objc2_core_foundation::CGFloat;
     if !screen.respondsToSelector(sel!(maximumExtendedDynamicRangeColorComponentValue)) {
         return None;
@@ -169,7 +175,7 @@ pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgp
                 let v: CGFloat = unsafe {
                     msg_send![screen, maximumPotentialExtendedDynamicRangeColorComponentValue]
                 };
-                f64::from(v)
+                v
             });
         let reference = screen
             .respondsToSelector(sel!(maximumReferenceExtendedDynamicRangeColorComponentValue))
@@ -178,7 +184,7 @@ pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgp
                 let v: CGFloat = unsafe {
                     msg_send![screen, maximumReferenceExtendedDynamicRangeColorComponentValue]
                 };
-                f64::from(v)
+                v
             });
         (potential, reference)
     } else {
@@ -186,14 +192,14 @@ pub(in crate::metal) fn read_ns_screen_hdr_info(screen: &NSObject) -> Option<wgp
     };
 
     Some(crate::surface_hdr::display_hdr_info_from_headroom(
-        f64::from(current),
+        current,
         potential,
         reference,
     ))
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<crate::types::DisplayHdrInfo> {
     // `NSWindow` and `NSScreen` are main-thread-only; off-thread access is UB.
     static WARN_ONCE: std::sync::Once = std::sync::Once::new();
     let mtm = require_main_thread(
@@ -214,7 +220,7 @@ pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::Displa
 }
 
 #[cfg(target_os = "ios")]
-pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<crate::types::DisplayHdrInfo> {
     use objc2_core_foundation::CGFloat;
     // `UIView`, `UIWindow`, `UIWindowScene`, and `UIScreen` are main-thread-only.
     static WARN_ONCE: std::sync::Once = std::sync::Once::new();
@@ -267,7 +273,7 @@ pub(super) fn display_hdr_info_for_layer(layer: &CALayer) -> Option<wgpu::Displa
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-pub(super) fn display_hdr_info_for_layer(_: &CALayer) -> Option<wgpu::DisplayHdrInfo> {
+pub(super) fn display_hdr_info_for_layer(_: &CALayer) -> Option<crate::types::DisplayHdrInfo> {
     None
 }
 

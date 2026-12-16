@@ -18,17 +18,15 @@ use crate::time::Instant;
 use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
-use crate::window::state::{Cover, RestEvent, rest};
+use crate::window::state::{RestEvent, rest};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::acquire;
-use crate::window::surface::{
-    Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries, Win, reblend_core,
-};
+use crate::window::surface::{BackoffEvent, Missed, Presented, Win, reblend_core};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::window::surface::RedrawEvent;
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    TIMEOUT_RETRY, TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
+    TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
     frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]
@@ -36,6 +34,7 @@ use crate::window::win32::{covered_draw::CoveredDrawEvent, slot};
 
 mod frame;
 pub(super) mod gpu_telemetry;
+mod missed;
 mod quiet;
 mod quiet_app;
 mod reacquire;
@@ -46,6 +45,9 @@ pub(in crate::window) use quiet::loop_step;
 #[cfg(test)]
 pub(in crate::window) use frame::macos_live_resize_transaction;
 use quiet::QuietTick;
+use missed::{LostPresent, apply_lost_present_core};
+#[cfg(test)]
+use missed::{MissState, apply_missed_core};
 #[cfg(test)]
 use quiet::{UnchangedPacing, quiet_tick_eligible, settle_unchanged_core};
 #[cfg(test)]
@@ -64,226 +66,7 @@ pub(in crate::window) use settle::{poll_subtree_captures, submit_gpu_subtree_cap
 
 /// The first frame's marks (`crate::marks`), for the first window to draw.
 static FIRST_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The first frame the swap chain called occluded (a window DXGI won't present, as on a desktop
-/// no one sees): the window then waits `OCCLUDED_RETRY` before it tries again.
-static FIRST_OCCLUDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Window-neutral miss state passed to [`apply_missed_core`] by [`Host::missed_frame`] and
-/// unit tests.
-struct MissState<'a> {
-    app: &'a mut dyn super::WindowApp,
-    clipboard: &'a crate::clipboard::Client,
-    reports: &'a mut crate::frame::encoded::FrameReports,
-    presented: &'a mut Option<Presented>,
-    backoff: &'a mut Backoff,
-    surface_ok: &'a mut bool,
-}
-
-/// Window-neutral miss accounting shared by [`Host::missed_frame`] and unit tests: clears the
-/// cached presented frame, marks the surface unconfigured when needed, advances backoff, steps
-/// `covered_wake` iff this frame has not already stepped, flushes the clipboard, and reports a
-/// skipped frame.
-fn apply_missed_core(
-    state: MissState<'_>,
-    missed: Missed,
-    paced: bool,
-    stepped: bool,
-    now: Instant,
-) -> crate::machine::Effects<BackoffEffect> {
-    if missed == Missed::Unconfigured {
-        *state.surface_ok = false;
-    }
-    *state.presented = None;
-    let effects = state
-        .backoff
-        .step(BackoffEvent::Missed { missed, paced, now });
-    // What this frame would have run still runs, without drawing (`covered_step`). Misses
-    // come at the retry's pace, not the display's.
-    if !stepped {
-        state.app.covered_wake();
-    }
-    state.clipboard.flush_core(state.app.rt_mut());
-    crate::haptics::flush_live(state.app.rt_mut(), false);
-    state
-        .reports
-        .skipped(crate::frame::encoded::skip_from_missed(missed));
-    effects
-}
-
-/// Outcome of settling a frame whose GPU device was lost during submission or presentation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LostPresent {
-    Retry,
-    GiveUp,
-}
-
-/// Window-neutral accounting when `gpu.is_lost()` is already true after `submit_and_present`:
-/// invalidates the surface and cached presentation, marks the host idle, reports a skipped frame,
-/// and either arms a bounded backoff retry or reports `GiveUp` once `SurfaceRetries` is exhausted.
-#[allow(clippy::too_many_arguments)]
-fn apply_lost_present_core(
-    surface_retries: &mut SurfaceRetries,
-    policy: crate::gpu::fallback::Policy,
-    software_available: bool,
-    surface_ok: &mut bool,
-    presented: &mut Option<Presented>,
-    backoff: &mut Backoff,
-    reports: &mut crate::frame::encoded::FrameReports,
-    idle: &mut bool,
-    now: Instant,
-) -> LostPresent {
-    surface_retries.note_lost();
-    *surface_ok = false;
-    *presented = None;
-    *idle = true;
-    reports.skipped(crate::FrameSkip::Surface);
-    match surface_retries.loss_retry(now, policy, software_available) {
-        Some(at) => {
-            let _ = backoff.step(BackoffEvent::At(at));
-            LostPresent::Retry
-        }
-        None => LostPresent::GiveUp,
-    }
-}
-
 impl Host {
-    /// A shown frame with no drawable. Asking for a redraw here would turn the loop at once, for
-    /// as long as the window is occluded or its displays sleep, so it waits out a backoff
-    /// (`Backoff`), with its display link stopped so no tick redraws sooner. `stepped` when this
-    /// frame already ran the runtime.
-    pub(in crate::window) fn missed_frame(&mut self, missed: Missed, stepped: bool) {
-        self.missed_frame_with_log(missed, stepped, true);
-    }
-
-    #[cfg_attr(not(feature = "frame-profile"), allow(unused_variables))]
-    pub(super) fn missed_frame_with_log(
-        &mut self,
-        missed: Missed,
-        stepped: bool,
-        log_missed: bool,
-    ) {
-        if self.poll_device_for_terminal_loss() {
-            return;
-        }
-        #[cfg(feature = "frame-profile")]
-        if log_missed {
-            crate::frame::live_log::missed(match missed {
-                Missed::Occluded => 0,
-                Missed::Timeout => 1,
-                Missed::Outdated => 2,
-                Missed::Unconfigured => 3,
-            });
-        }
-        let Some(l) = self.win.as_mut() else { return };
-        l.timer_frame.no_longer_quiet();
-        l.timer_frame.drawn();
-        let now = crate::time::now();
-        let occluded = missed == Missed::Occluded;
-        if occluded {
-            crate::marks::mark_once(&FIRST_OCCLUDED, "frame.occluded");
-            // Covered or asleep with no notification yet: rest as if one came, and look
-            // again when the backoff is up.
-            self.life.cover(Cover::Surface, true);
-            l.first_frame.skipped(now);
-            #[cfg(target_os = "macos")]
-            l.set_live_resize(false);
-            self.secure_input.set(false);
-            self.idle = true;
-        }
-        let paced = l.paced();
-        let effects = apply_missed_core(
-            MissState {
-                app: &mut *self.app,
-                clipboard: &self.clipboard,
-                reports: &mut self.frame_reports,
-                presented: &mut l.presented,
-                backoff: &mut l.backoff,
-                surface_ok: &mut l.surface_ok,
-            },
-            missed,
-            paced,
-            stepped,
-            now,
-        );
-        for effect in effects {
-            match effect {
-                BackoffEffect::StopPacing => l.stop_pacing(),
-            }
-        }
-        self.meter.set_pacing(l.pacing_state(!occluded));
-        if occluded {
-            self.app.set_live_visible(false);
-            #[cfg(target_os = "macos")]
-            self.shrink_macos_unseen_drawable();
-        }
-    }
-
-    /// Handles expected native Metal GPU-slot backpressure (`TimeoutCause::SlotBusy`) without
-    /// counting it as a generic missed-frame timeout or stepping `Backoff` into `StopPacing`:
-    /// leaves any active or coasting display link running, arms only a fallback `TIMEOUT_RETRY`
-    /// deadline (`BackoffEvent::At`) when unpaced, and records the generation-scoped slot-wake
-    /// retry so the frame draws as soon as the in-flight GPU slot retires.
-    #[cfg(target_os = "macos")]
-    pub(super) fn handle_macos_slot_pressure(
-        &mut self,
-        target: Option<Instant>,
-        urgent: bool,
-        stepped: bool,
-    ) {
-        if self.poll_device_for_terminal_loss() {
-            return;
-        }
-        let Some(l) = self.win.as_mut() else { return };
-        l.timer_frame.no_longer_quiet();
-        l.timer_frame.drawn();
-        l.presented = None;
-        if !l.paced() {
-            let now = crate::time::now();
-            drop(l.backoff.step(BackoffEvent::At(now + TIMEOUT_RETRY)));
-        }
-        l.native.slot_wake.note_slot_busy(target, urgent);
-        if stepped {
-            self.clipboard.flush_core(self.app.rt_mut());
-            crate::haptics::flush_live(self.app.rt_mut(), false);
-        }
-        self.frame_reports.skipped(crate::FrameSkip::Timeout);
-        self.meter.set_pacing(l.pacing_state(true));
-    }
-
-    /// A frame for a window that's hidden, covered, asleep or minimised: while shown, what it
-    /// would have run runs without drawing (`covered_step`). It isn't live: a minimize X11
-    /// reports with no event lands here first, and the frame that next draws settles.
-    pub(in crate::window) fn covered_frame(&mut self) {
-        self.reset_frame_hold();
-        let Some(l) = self.win.as_mut() else { return };
-        l.timer_frame.no_longer_quiet();
-        l.timer_frame.drawn();
-        l.presented = None;
-        l.stop_pacing();
-        let shown = self.life.shown();
-        l.first_frame.skipped(crate::time::now());
-        // Covered by other windows, it still draws what changed, later (`CoveredDraw`).
-        #[cfg(target_os = "windows")]
-        if shown && self.life.covered() && !l.minimized() {
-            l.covered_draw = l
-                .covered_draw
-                .step(CoveredDrawEvent::Asked(crate::time::now()));
-        }
-        self.land_frame();
-        self.land_opacity_if_occluded();
-        if shown {
-            self.app.set_live_visible(false);
-            self.app.covered_wake();
-            let _ = self.app.rt_mut().take_hold_frame();
-            self.clipboard.flush_core(self.app.rt_mut());
-            self.frame_reports.skipped(crate::FrameSkip::Covered);
-        }
-        crate::haptics::flush_live(self.app.rt_mut(), false);
-        #[cfg(target_os = "macos")]
-        self.shrink_macos_unseen_drawable();
-        self.apply_post_frame_cold_trim();
-    }
-
     pub(in crate::window) fn redraw(&mut self) {
         self.draw(false)
     }
@@ -302,6 +85,8 @@ impl Host {
 
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
         let Some(guard) = frame::DrawGuard::enter(self) else { return };
+        #[cfg(target_os = "macos")]
+        guard.host.revoke_metal_pose_lease();
         #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
@@ -671,7 +456,7 @@ impl WindowFrame<'_> {
         self.host
             .gpu
             .as_ref()
-            .is_some_and(|(gpu, _)| gpu.backend() == wgpu::Backend::Metal)
+            .is_some_and(|(gpu, _)| gpu.backend() == rune_gpu::Backend::Metal)
             && self
                 .host
                 .win

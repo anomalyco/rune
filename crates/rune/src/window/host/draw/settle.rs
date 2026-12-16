@@ -228,6 +228,8 @@ impl WindowFrame<'_> {
                 .map(gpu_telemetry::WindowGpuTelemetry::damage_snapshot),
             pacing_snap,
         );
+        let present_tx = self.host.retained_present_translation(self.state.encoded_present_frame_id);
+        self.host.frame_reports.set_present_meta(self.state.encoded_present_frame_id, self.state.drawable, present_tx);
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(
             self.state.encoded,
@@ -274,9 +276,9 @@ impl WindowFrame<'_> {
             self.host.after_presented.rearm_drawable(seq);
         }
         let after_ids = if self.state.hidden {
-            Vec::new()
+            crate::frame::after_presented::InlineU64s::new()
         } else {
-            self.host.app.rt_mut().take_after_presented()
+            self.host.app.rt_mut().take_after_presented_inline()
         };
         if !after_ids.is_empty() {
             let wait = {
@@ -315,12 +317,12 @@ impl WindowFrame<'_> {
                     crate::frame::after_presented::WaitKind::NextTurn { ready: false }
                 }
             };
-            self.host.record_window_presented(after_ids, Some(wait));
+            self.host.record_window_presented_inline(after_ids, Some(wait));
         }
         if let (Some(frame_seq), Some(drawable_seq)) = (frame_seq, drawable) {
             #[cfg(target_os = "macos")]
             {
-                let mut comps = Vec::new();
+                let mut comps = self.host.after_presented.take_outcomes_scratch();
                 self.host.frame_presented.push_and_drain_with(
                     drawable_seq,
                     frame_seq,
@@ -329,6 +331,7 @@ impl WindowFrame<'_> {
                     },
                 );
                 self.host.apply_drawable_after_presented(&comps);
+                self.host.after_presented.recycle_outcomes_scratch(comps);
             }
             #[cfg(target_os = "windows")]
             self.host
@@ -426,7 +429,7 @@ impl WindowFrame<'_> {
         if !self.state.hidden {
             #[cfg(target_os = "macos")]
             rest::note_active_frame_at(now);
-            let _ = rest::step(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() });
+            let _ = rest::step_with_delay(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() }, self.host.rest_after);
         }
         #[cfg(target_os = "macos")]
         let gesture_active = self.host.app.rt().wheel_gesture_active();
@@ -469,6 +472,8 @@ impl WindowFrame<'_> {
             self.host.latch_post_frame_requests(frame_time);
         }
         self.host.apply_post_frame_cold_trim();
+        #[cfg(target_os = "macos")]
+        self.host.maybe_grant_metal_pose_lease(self.state.corners, self.state.transactional, self.state.live_resize);
     }
 
     #[cfg(target_os = "macos")]
@@ -577,6 +582,7 @@ impl Host {
     /// Applies `latency` (`1` = 2 drawables, `2` = 3 drawables): fast-path native Metal update
     /// (~2 µs, zero `Surface::configure` or swap-gen bump), falling back to `configure` on wgpu.
     fn try_apply_frame_latency(&mut self, latency: u32) -> bool {
+        self.revoke_metal_pose_lease();
         let latency = latency.clamp(1, 2);
         let Some(l) = self.win.as_mut() else { return true };
         if !l.surface_ok || l.config.width == 0 || l.config.height == 0 {
@@ -636,7 +642,15 @@ impl Host {
     fn finish_macos_demote(&mut self, demote_to: Option<u32>, needs_retire: bool, can_demote: bool) {
         let Some(mut policy) = self.win.as_ref().map(|l| l.native.launch_drawables) else { return };
         finish_demote_step(&mut policy, demote_to, needs_retire, can_demote, |op| match op {
-            DemoteOp::ApplyLatency(latency) => self.try_apply_frame_latency(latency),
+            DemoteOp::ApplyLatency(latency) => {
+                let applied = self.try_apply_frame_latency(latency);
+                if applied && latency == 1 && self.rest == crate::window::Rest::Idle
+                    && let Some(l) = self.win.as_mut()
+                {
+                    l.native.demote_expose.arm(crate::time::now());
+                }
+                applied
+            }
             DemoteOp::RetireNowIsIdle => {
                 if let Some((gpu, _)) = self.gpu.as_ref() {
                     self.retire.retire_now(gpu, crate::time::now());
@@ -658,8 +672,8 @@ impl Host {
             let gpu_drained = wants_demote && can_demote && self.retire.deadline().is_none()
                 && self.gpu.as_ref().is_some_and(|(gpu, _)| {
                     matches!(
-                        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll),
-                        Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded)
+                        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll),
+                        Ok(rune_gpu::PollStatus::QueueEmpty | rune_gpu::PollStatus::WaitSucceeded)
                     )
                 });
             let (demote_to, pending) = {
@@ -687,6 +701,7 @@ impl Host {
     /// Shrinks `CAMetalLayer.drawableSize` to `1×1` when a shown macOS window is minimized or
     /// fully occluded, releasing back-buffer IOSurfaces until `restore_hidden_drawable()` runs.
     pub(in crate::window) fn shrink_macos_unseen_drawable(&mut self) {
+        self.revoke_metal_pose_lease();
         if !self.life.shown() { return; }
         let (launcher, covered) = (self.launcher(), self.life.covered());
         let Some(l) = self.win.as_mut() else { return };
@@ -747,30 +762,10 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
     }
 }
 
-/// Per-frame memo of a synchronous `PollType::wait_indefinitely()` drain after submit/present so
-/// sequential post-present gates poll the device at most once in the same frame.
-#[derive(Default)]
-pub(in crate::window::host) struct FrameIdleWait {
-    polled_ok: Option<bool>,
-}
-
-impl FrameIdleWait {
-    pub(in crate::window::host) fn wait_live(
-        &mut self,
-        poll: impl FnOnce() -> Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
-        is_lost: impl FnOnce() -> bool,
-    ) -> bool {
-        let ok = *self
-            .polled_ok
-            .get_or_insert_with(|| should_commit_rebind(&poll(), false));
-        ok && !is_lost()
-    }
-}
-
 /// Whether a rebinding DirectComposition swap chain's first frame finished on a live device and
 /// may be committed over the window's previous content.
 pub(in crate::window::host) fn should_commit_rebind(
-    polled: &Result<wgpu::PollStatus, rune_gpu::health::PollFailed>,
+    polled: &Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>,
     lost: bool,
 ) -> bool {
     polled.is_ok() && !lost

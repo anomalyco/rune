@@ -1,6 +1,6 @@
-//! Localized and alternate family-name aliases for `fontique::Collection`.
+//! Localized and alternate family-name aliases for `FontCollection`.
 //!
-//! `fontique::Collection::register_fonts` registers each face under its English-or-first family
+//! `FontCollection::register_fonts` registers each face under its English-or-first family
 //! name only (`TypographicFamily` ID 16, else `Family` ID 1). Platform font resolvers
 //! (DirectWrite, CoreText, fontconfig, Android `fonts.xml`) resolve a family by any of its
 //! localized or aliased names and return its font files, so registering those blobs alone leaves
@@ -16,8 +16,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use parley::FontFamilyName;
-use parley::fontique::{Collection, FamilyId, FontInfo};
+use crate::fonts::css::FontFamilyName;
+
+use super::collection::{FaceInfo as FontInfo, FamilyId, FontCollection as Collection};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
@@ -79,7 +80,7 @@ struct SharedAliases {
 }
 
 /// Maps lowercase localized or alternate family names to the canonical family name registered in
-/// `fontique::Collection`.
+/// `FontCollection`.
 #[derive(Clone)]
 pub(crate) struct FamilyAliases {
     inner: FamilyAliasesInner,
@@ -100,7 +101,7 @@ impl Default for FamilyAliases {
 impl FamilyAliases {
     /// A shared alias map backed by an `Arc<RwLock<...>>` so aliases recorded when one window
     /// loads a system or runtime font are immediately visible to every sibling `TextSystem`
-    /// sharing the same `fontique::Collection`.
+    /// sharing the same `FontCollection`.
     pub(crate) fn new_shared() -> Self {
         Self {
             inner: FamilyAliasesInner::Shared(Arc::new(SharedAliases {
@@ -161,7 +162,7 @@ impl FamilyAliases {
     /// in `collection`.
     pub(crate) fn record_faces(
         &mut self,
-        collection: &mut Collection,
+        collection: &Collection,
         data: &[u8],
         registered: &[(FamilyId, Vec<FontInfo>)],
     ) {
@@ -170,9 +171,9 @@ impl FamilyAliases {
             let Some(canonical) = collection.family_name(*id) else {
                 continue;
             };
-            with_lowercase(canonical, |canonical_lower| {
+            with_lowercase(&canonical, |canonical_lower| {
                 for font in fonts {
-                    self.record_face_names(data, font.index(), canonical, canonical_lower, &mut scratch);
+                    self.record_face_names(data, font.index(), &canonical, canonical_lower, &mut scratch);
                 }
             });
         }
@@ -205,7 +206,7 @@ impl FamilyAliases {
                 self.insert(scratch, canonical, canonical_lower);
             }
         }
-        // Legacy ID 1: always read when ID 16 is absent (matching `fontique`'s family selection),
+        // Legacy ID 1: always read when ID 16 is absent (matching `FontCollection`'s family selection),
         // and also on base faces whose ID 1 carries the canonical family name without a subfamily
         // suffix (for fonts that set ID 16 only in English and put localized names in ID 1).
         let include_id1 = !has_typographic
@@ -232,7 +233,7 @@ impl FamilyAliases {
     /// `name` table). Returns `true` when a new alias was added.
     pub(crate) fn record_requested(
         &mut self,
-        collection: &mut Collection,
+        collection: &Collection,
         requested: &str,
         added: &[FamilyId],
     ) -> bool {
@@ -245,8 +246,8 @@ impl FamilyAliases {
         let Some(canonical) = collection.family_name(*id) else {
             return false;
         };
-        with_lowercase(canonical, |canonical_lower| {
-            self.insert(requested, canonical, canonical_lower)
+        with_lowercase(&canonical, |canonical_lower| {
+            self.insert(requested, &canonical, canonical_lower)
         })
     }
 
@@ -282,7 +283,7 @@ impl FamilyAliases {
 
     /// Resolves `name` to a `FamilyId` in `collection`, checking direct canonical names first and
     /// falling back to registered localized/alternate aliases.
-    pub(crate) fn resolve_id(&self, collection: &mut Collection, name: &str) -> Option<FamilyId> {
+    pub(crate) fn resolve_id(&self, collection: &Collection, name: &str) -> Option<FamilyId> {
         collection.family_id(name).or_else(|| {
             if self.is_empty() {
                 return None;
@@ -309,7 +310,7 @@ impl FamilyAliases {
 
     /// Returns the canonical name registered in `collection` for `name` when `name` is an alias
     /// not directly registered in `collection`, or `name` itself otherwise.
-    pub(crate) fn resolve_name<'a>(&'a self, collection: &mut Collection, name: &'a str) -> Cow<'a, str> {
+    pub(crate) fn resolve_name<'a>(&'a self, collection: &Collection, name: &'a str) -> Cow<'a, str> {
         if self.is_empty() || collection.family_id(name).is_some() {
             return Cow::Borrowed(name);
         }
@@ -331,10 +332,10 @@ impl FamilyAliases {
     }
 
     /// Rewrites any aliased `FontFamilyName::Named` entries in `families` to their canonical name
-    /// in `collection` so Parley resolves them directly.
+    /// in `collection` so shaping resolves them directly.
     pub(crate) fn resolve_family_names<'a>(
         &'a self,
-        collection: &mut Collection,
+        collection: &Collection,
         mut families: Vec<FontFamilyName<'a>>,
     ) -> Vec<FontFamilyName<'a>> {
         if self.is_empty() {

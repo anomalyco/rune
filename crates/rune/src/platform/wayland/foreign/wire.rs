@@ -9,17 +9,16 @@ use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
-    WaylandWindowHandle,
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
-use rustc_hash::FxHashMap;
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
-use wayland_protocols::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
+use rune_core::fx::FxHashMap;
+use rune_core::linux_wayland::backend::{Backend, ObjectId};
+use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_registry::WlRegistry;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_core::linux_wayland::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
+use rune_core::linux_wayland::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
 use winit::window::Window;
 
 use super::{Effect, Event, State, step};
@@ -270,15 +269,25 @@ fn window_hidden_raw(window: RawWindowHandle) {
 /// A Wayland window gained or lost focus: a focused one exports, once, and names the parent.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 pub(crate) fn window_focus(window: &Window, focused: bool) {
-    let (Ok(display), Ok(handle)) = (window.display_handle(), window.window_handle()) else { return };
-    window_focus_raw(display.as_raw(), handle.as_raw(), focused);
+    use winit::platform::wayland::WindowExtWayland;
+    let (Some(display), Some(surface)) =
+        (window.wayland_display_ptr(), window.wayland_surface_ptr())
+    else {
+        return;
+    };
+    window_focus_raw(
+        RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display)),
+        RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)),
+        focused,
+    );
 }
 
 /// A Wayland window is hiding or closing: its export goes with it.
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 pub(crate) fn window_hidden(window: &Window) {
-    let Ok(handle) = window.window_handle() else { return };
-    window_hidden_raw(handle.as_raw());
+    use winit::platform::wayland::WindowExtWayland;
+    let Some(surface) = window.wayland_surface_ptr() else { return };
+    window_hidden_raw(RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)));
 }
 
 /// The focused window's handle, for a portal dialog's `parent_window`.

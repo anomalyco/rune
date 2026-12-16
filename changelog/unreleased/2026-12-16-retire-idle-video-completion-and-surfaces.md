@@ -1,0 +1,1 @@
+- Retired idle native-surface completion threads (`rune-video-completion`), deferred producer-fence waiters (`rune-fence-wait`), idle Linux dmabuf read threads (`rune-dmabuf-read`), and unshown `ByteRing` texture pools once video surfaces stop drawing, and wired surface trimming into `Renderer::give_back`, `Renderer::trim_unused`, and quiet unchanged-frame idle settling.

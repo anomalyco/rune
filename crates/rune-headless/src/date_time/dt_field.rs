@@ -5,8 +5,8 @@ use rune::{El, StateAccess, Tx, TxHandler, el};
 
 use super::bind::erase_tx;
 use super::date_field::{
-    DatePickerConfig, PickerState, RenderDateSepFn, date_digit_bounds, impl_date_picker_builders,
-    render_date_sep,
+    DatePickerConfig, PickerState, RenderDateSep, date_digit_bounds, impl_date_picker_builders,
+    matches_date_separator, render_date_sep,
 };
 use super::dt_state::DateTimeFieldState;
 use super::labels::DateLabels;
@@ -20,9 +20,9 @@ use super::time_field::{
     RenderTimeSepFn, TimeFieldConfig, impl_time_config_builders, parse_period_key, render_time_sep,
     time_digit_bounds,
 };
-use super::value::{DateTimeValue, DateValue};
+use super::value::{DateTimeValue, DateValue, TimeValue};
 use super::wiring::{
-    FieldBackend, FieldCommon, SegmentFieldWiring, impl_common_backend_ops,
+    FieldBackend, FieldCommon, Outcome, SegmentFieldWiring, impl_common_backend_ops,
     impl_segmented_field_builders, segments_row,
 };
 use crate::{Lens, content_key};
@@ -37,7 +37,7 @@ pub struct DateTimeField {
     date_picker_controls: Option<String>,
     on_date_picker_toggle: Option<TxHandler>,
     section_divider: Option<El>,
-    render_date_separator: Option<RenderDateSepFn>,
+    render_date_separator: Option<RenderDateSep>,
     render_time_separator: Option<RenderTimeSepFn>,
 }
 
@@ -60,6 +60,16 @@ impl DateTimeField {
     impl_segmented_field_builders!(DateTimeFieldState, DateTimeValue, DateTimeSegment);
     impl_date_picker_builders!(DateTimeFieldState);
     impl_time_config_builders!(time_cfg);
+
+    /// Derives the date format, calendar `first_day_of_week`, and 12/24-hour clock cycle from a
+    /// BCP 47 or POSIX locale tag. Explicit [`Self::format`], [`Self::date_order`],
+    /// [`Self::first_day_of_week`], and [`Self::hour_cycle`] calls take precedence regardless of
+    /// call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.picker.apply_locale(locale);
+        self.time_cfg.apply_locale(locale);
+        self
+    }
 
     /// Whether a custom `on_date_picker_toggle` callback was attached.
     pub fn has_custom_picker_toggle(&self) -> bool {
@@ -95,9 +105,18 @@ impl DateTimeField {
         self
     }
 
-    /// Render-prop slot invoked for separators between date segments (`"-"` or `"/"`).
+    /// Render-prop slot invoked for standard static separator literals between (and optionally
+    /// after) date segments. Use [`Self::render_date_separator_str`] to handle arbitrary custom
+    /// separator strings.
     pub fn render_date_separator(mut self, render: impl Fn(&'static str) -> El + 'static) -> Self {
-        self.render_date_separator = Some(Box::new(render));
+        self.render_date_separator = Some(RenderDateSep::Static(Box::new(render)));
+        self
+    }
+
+    /// Render-prop slot invoked for every separator literal (including arbitrary custom strings)
+    /// between and optionally after date segments.
+    pub fn render_date_separator_str(mut self, render: impl Fn(&str) -> El + 'static) -> Self {
+        self.render_date_separator = Some(RenderDateSep::Dynamic(Box::new(render)));
         self
     }
 
@@ -126,7 +145,7 @@ impl DateTimeField {
     /// [`Self::on_date_picker_toggle`] is set) returns its pre-wired [`DatePickerPopover`].
     pub fn build_parts(mut self, with_picker: bool) -> (El, Option<DatePickerPopover>) {
         let time_spec = TimeSpec::normalized(
-            self.time_cfg.cycle,
+            self.time_cfg.resolved_cycle(),
             self.time_cfg.show_seconds,
             self.time_cfg.minute_step,
             self.time_cfg.second_step,
@@ -135,7 +154,7 @@ impl DateTimeField {
             self.common.allow_empty,
         );
         let spec = DateTimeSpec::normalized(
-            self.picker.order,
+            self.picker.resolved_format(),
             time_spec,
             self.common.min,
             self.common.max,
@@ -167,14 +186,23 @@ impl DateTimeField {
             self.common
                 .build_segment(wire.as_ref(), seg, fmt, &prefix, active_seg, show_invalid)
         };
-        for (idx, dseg) in date_segments(spec.order).into_iter().enumerate() {
+        for (idx, dseg) in date_segments(spec.format.order()).into_iter().enumerate() {
             if idx > 0 {
-                seg_row = seg_row.child(render_date_sep(
-                    self.render_date_separator.as_ref(),
-                    spec.order.separator(),
-                ));
+                let sep = spec.format.separator(idx - 1);
+                if !sep.is_empty() {
+                    seg_row = seg_row.child(render_date_sep(
+                        self.render_date_separator.as_ref(),
+                        sep,
+                    ));
+                }
             }
             seg_row = seg_row.child(make_seg(DateTimeSegment::Date(dseg)));
+        }
+        if !spec.format.trailing().is_empty() {
+            seg_row = seg_row.child(render_date_sep(
+                self.render_date_separator.as_ref(),
+                spec.format.trailing(),
+            ));
         }
         seg_row = seg_row.child(
             self.section_divider
@@ -219,7 +247,7 @@ impl DateTimeField {
 
         let box_el = self
             .common
-            .finish_container(show_invalid, seg_row, picker_btn, wire.as_ref());
+            .finish_container(&prefix, show_invalid, seg_row, picker_btn, wire.as_ref());
 
         if !built_in_picker {
             return (box_el, None);
@@ -270,11 +298,11 @@ impl FieldBackend for DateTimeBackend {
     impl_common_backend_ops!(DateTimeFieldState, DateTimeValue, DateTimeSegment);
 
     fn first_segment(&self) -> DateTimeSegment {
-        DateTimeSegment::Date(date_segments(self.spec.order)[0])
+        DateTimeSegment::Date(date_segments(self.spec.format.order())[0])
     }
     fn segments(&self) -> Vec<DateTimeSegment> {
         date_time_segments(
-            self.spec.order,
+            self.spec.format.order(),
             self.spec.time.cycle,
             self.spec.time.show_seconds,
         )
@@ -300,10 +328,14 @@ impl FieldBackend for DateTimeBackend {
         state.sync_after_edit(&self.spec)
     }
     fn is_separator(&self, seg: DateTimeSegment, text: &str) -> bool {
-        matches!(
-            (seg, text),
-            (DateTimeSegment::Date(_), "-" | "/" | " ") | (DateTimeSegment::Time(_), ":")
-        )
+        match seg {
+            DateTimeSegment::Date(_) => matches_date_separator(&self.spec.format, text) || text == " ",
+            DateTimeSegment::Time(_) => text == ":",
+        }
+    }
+    fn is_auto_advanced_separator(&self, seg: DateTimeSegment, text: &str) -> bool {
+        self.is_separator(seg, text)
+            || (seg == DateTimeSegment::Time(TimeSegment::Hour) && text == " ")
     }
     fn digit_bounds(
         &self,
@@ -336,5 +368,46 @@ impl FieldBackend for DateTimeBackend {
             st.sync_slots_from(clamped);
         }
         Some(st.sync_after_edit(&self.spec))
+    }
+    fn apply_paste(&self, state: &mut DateTimeFieldState, text: &str) -> Outcome<DateTimeValue> {
+        let normalize_time = |t: TimeValue| {
+            if self.spec.time.show_seconds {
+                t
+            } else {
+                TimeValue::new(t.hour(), t.minute(), 0).unwrap_or(t)
+            }
+        };
+        if let Some(parsed) = DateTimeValue::parse_with(text, &self.spec.format) {
+            let dt = DateTimeValue::new(parsed.date(), normalize_time(parsed.time()));
+            let clamped = self.spec.clamp(dt);
+            let prev = state.value();
+            state.set_value(Some(clamped));
+            return Some((Change::between(prev, Some(clamped)), Some(clamped)));
+        }
+        if let Some(d) = DateValue::parse_with(text, &self.spec.format) {
+            let prev = state.value();
+            state.set_date(Some(d));
+            if self.spec.is_bounded()
+                && let Some(dt) = state.assembled(&self.spec)
+            {
+                let clamped = self.spec.clamp(dt);
+                state.set_value(Some(clamped));
+            }
+            let next = state.value();
+            return Some((Change::between(prev, next), next));
+        }
+        if let Some(t) = TimeValue::parse_flexible(text) {
+            let prev = state.value();
+            state.set_time(Some(normalize_time(t)));
+            if self.spec.is_bounded()
+                && let Some(dt) = state.assembled(&self.spec)
+            {
+                let clamped = self.spec.clamp(dt);
+                state.set_value(Some(clamped));
+            }
+            let next = state.value();
+            return Some((Change::between(prev, next), next));
+        }
+        None
     }
 }

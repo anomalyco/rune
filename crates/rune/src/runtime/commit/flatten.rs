@@ -3,6 +3,7 @@ use crate::el::ElFlags;
 use super::*;
 
 mod cold;
+pub(in crate::runtime) mod demote_input;
 mod node_prep;
 mod plain_reuse;
 mod source;
@@ -10,7 +11,9 @@ mod text_prep;
 
 use cold::{pack_cold_owned, pack_cold_ref};
 use node_prep::{inherit_hover_within, resolve_path_and_id, take_foreground};
-use plain_reuse::try_reuse_plain_same_slot;
+use plain_reuse::{
+    try_flatten_plain_container_owned, try_flatten_plain_container_ref, try_reuse_plain_same_slot,
+};
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     merge_path_handlers, picture_key, picture_side,
@@ -21,7 +24,9 @@ use text_prep::{prepare_text, text_measure_key};
 
 pub(crate) use super::path::in_scope;
 pub(in crate::runtime) use super::path::node_path;
-use super::path::{push_segment, segment_matches_key};
+use super::path::push_segment;
+#[cfg(any(debug_assertions, test))]
+use super::path::segment_matches_key;
 #[cfg(test)]
 use super::path::push_usize;
 
@@ -39,14 +44,90 @@ pub(in crate::runtime) fn flatten_with_buf(
 // Keep both monomorphizations in this module's codegen unit alongside its private helpers
 // (`push_segment`, `prepare_text`, `take_foreground`, `inherit_hover_within`, `pack_cold_*`)
 // so LLVM retains intra-CGU attributes and layout under `codegen-units = 16, lto = false`.
-#[inline(never)]
+#[inline(always)]
 fn flatten_owned(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
-    rune_taffy::maybe_grow(|| flatten_node(el, at, t))
+    flatten_owned_inner(el, at, t, true)
+}
+
+#[inline(always)]
+fn flatten_owned_after_plain_miss(
+    el: El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (SlotId, bool) {
+    flatten_owned_inner(el, at, t, false)
 }
 
 #[inline(never)]
+fn flatten_owned_inner(
+    el: El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+    try_plain: bool,
+) -> (SlotId, bool) {
+    rune_taffy::maybe_grow(|| {
+        if try_plain
+            && at.parent.is_some()
+            && at.parent_sx.is_none()
+            && t.memo_ctx.committing
+            && el.cold.is_empty()
+            && !el.cold.has_memo()
+        {
+            if el.text.is_none() && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN {
+                match try_flatten_plain_container_owned(el, at, t) {
+                    Ok(reused) => return reused,
+                    Err(el) => return flatten_node(el, at, t),
+                }
+            }
+            if let Some(reused) = try_reuse_plain_same_slot(&el, at, t) {
+                return reused;
+            }
+        }
+        flatten_node(el, at, t)
+    })
+}
+
+#[inline(always)]
 fn flatten_ref(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
-    rune_taffy::maybe_grow(|| flatten_node(el, at, t))
+    flatten_ref_inner(el, at, t, true)
+}
+
+#[inline(always)]
+fn flatten_ref_after_plain_miss(
+    el: &El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (SlotId, bool) {
+    flatten_ref_inner(el, at, t, false)
+}
+
+#[inline(never)]
+fn flatten_ref_inner(
+    el: &El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+    try_plain: bool,
+) -> (SlotId, bool) {
+    rune_taffy::maybe_grow(|| {
+        if try_plain
+            && at.parent.is_some()
+            && at.parent_sx.is_none()
+            && t.memo_ctx.committing
+            && el.cold.is_empty()
+            && !el.cold.has_memo()
+        {
+            if el.text.is_none()
+                && el.children.len() > plain_reuse::MAX_PLAIN_REUSE_CHILDREN
+                && let Some(reused) = try_flatten_plain_container_ref(el, at, t)
+            {
+                return reused;
+            }
+            if let Some(reused) = try_reuse_plain_same_slot(el, at, t) {
+                return reused;
+            }
+        }
+        flatten_node(el, at, t)
+    })
 }
 
 #[inline(always)]
@@ -65,16 +146,6 @@ fn flatten_node<E: FlattenEl>(
     } = at;
     let scale = t.scale;
     let el_ref = el.as_el();
-    if parent.is_some()
-        && parent_sx.is_none()
-        && t.memo_ctx.committing
-        && el_ref.cold.is_empty()
-        && !el_ref.cold.has_memo()
-        && el_ref.key.as_deref().is_some()
-        && let Some(reused) = try_reuse_plain_same_slot(el_ref, at, t)
-    {
-        return reused;
-    }
     let sx_eligible = el_ref.cold.list_disc.is_none()
         && el_ref.vis.pixels.is_none()
         && el_ref.cold.live.is_empty();
@@ -287,6 +358,7 @@ fn flatten_node<E: FlattenEl>(
             el.style_mut(&mut s).set_whole_rows();
         }
     }
+    let demoted = input.is_some() && { let nc = el.as_el().handlers.cursor.is_none(); demote_input::try_demote(&mut input, el.text_mut(&mut s), nc, in_secure) };
     let (measure, secure_measure) = {
         let text = el.text_mut(&mut s);
         if text.is_some() {
@@ -294,6 +366,9 @@ fn flatten_node<E: FlattenEl>(
                 .map(|oi| &t.memo_ctx.old_nodes[oi])
                 .filter(|old| old.input.is_none())
                 .and_then(Node::text_spec);
+            let defer_shape = t.memo_ctx.committing
+                && old_idx.is_some_and(|oi| t.memo_ctx.old_nodes[oi].deferred_offscreen())
+                && t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
             let mut m = prepare_text(
                 text,
                 input.as_deref(),
@@ -301,6 +376,7 @@ fn flatten_node<E: FlattenEl>(
                 scale,
                 directed.then_some(flow),
                 in_secure,
+                defer_shape,
             );
             if let Some(frozen_map) = t.memo_ctx.frozen_texts
                 && let Some(live_state) =
@@ -413,7 +489,7 @@ fn flatten_node<E: FlattenEl>(
         }
     };
     let el_r = el.as_el();
-    let role_tag = el_r.role;
+    let (role_tag, clear_ro) = demote_input::demoted_role(el_r.role, demoted);
     let custom_role = (role_tag == crate::el::RoleTag::CUSTOM).then(|| el_r.role_name());
     let vis_flags = el_r.vis_flags;
     let static_scale = el_r.scale;
@@ -518,7 +594,7 @@ fn flatten_node<E: FlattenEl>(
     let in_whole_rows = inherited_whole_rows || style.as_ref().whole_rows_column();
     let layout_flags = types::NodeLayoutFlags::from_style(style.as_ref());
     let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
-    let cold = if E::cold_is_empty(&cold)
+    let mut cold = if E::cold_is_empty(&cold)
         && custom_role.is_none()
         && trace_namespace.is_none()
         && memo.is_none()
@@ -558,6 +634,7 @@ fn flatten_node<E: FlattenEl>(
             },
         )
     };
+    if clear_ro { demote_input::clear_cold_read_only(&mut cold); }
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
     node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);

@@ -219,6 +219,10 @@ impl EdgeScroll {
         }
     }
 
+    /// Whether no viewport is being edge-scrolled or held at an edge.
+    #[inline]
+    pub(in crate::runtime) fn is_idle(&self) -> bool { matches!(self.state, State::Idle) }
+
     /// Stepping, or about to: not idle, nor resting at an end.
     pub(in crate::runtime) fn running(&self) -> bool { matches!(self.state, State::Running { .. } | State::Laying { .. }) }
 
@@ -255,7 +259,9 @@ impl caret::TextInputState {
     /// The drag ended.
     #[inline]
     pub(in crate::runtime) fn stop_edge_scroll(&mut self) {
-        let _ = self.selectable.edge.step(Event::Stop);
+        if !self.selectable.edge.is_idle() {
+            let _ = self.selectable.edge.step(Event::Stop);
+        }
     }
 
     /// Clears input-click state and stops any edge scroll a field drag was driving.

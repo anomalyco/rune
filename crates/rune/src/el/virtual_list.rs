@@ -36,6 +36,8 @@ use opt_extent::OptExtent;
 use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
 pub(crate) use row_key::{RowKey, RowKeySet};
+pub use sticky::PinnedHeaders;
+pub(crate) use sticky::{PinnedSlot, StickyIndex};
 pub(crate) use undo::VirtualListUndo;
 
 /// How an index-built virtual list ([`El::virtual_rows`](crate::El::virtual_rows),
@@ -68,6 +70,18 @@ pub(crate) const VIRTUAL_REBASE_THRESHOLD: f64 = 131_072.0;
 /// `paint::shift::plan`'s `8,192` pt non-power-of-two magnitude limit even with default
 /// overscan above the viewport.
 pub(crate) const SCENE_ORIGIN_SPAN: f64 = 4_096.0;
+
+/// Unhydrated tail metadata kept while a Frame-0 prefix-bootstrapped uniform virtual list or
+/// grid holds `0..keys.len()` out of `total_items` pending full hydration.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PrefixBootstrap {
+    pub(crate) total_items: usize,
+    pub(crate) tail_extent: f64,
+    /// Snapshot of `(total_items / 2, total_items - 1)` keys taken when Frame-0 prefix bootstrap
+    /// activates on an `append_only` list, so broken-promise mutations past `keys.len()` are
+    /// detected with their original key even before full hydration runs.
+    pub(crate) append_probes: Option<Box<[(usize, RowKey); 2]>>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VirtualList {
@@ -157,13 +171,13 @@ pub(crate) struct VirtualList {
     /// The rows drawn inside the viewport on the last frame (`Runtime::note_drawn_rows`).
     pub drawn: Vec<RowKey>,
     /// The row holding the focused element, kept while that row is scrolled out.
-    pub focused_row: Option<String>,
+    pub focused_row: Option<RowKey>,
     /// Offscreen row state for text selection: the rows its anchor and focus pin, their texts
     /// and their row source, plus the kept rows a stored list builds from.
     pub selection: crate::runtime::selectable::virtual_selection::PinnedSelection,
     /// The selected row on the last commit of an `El::reveal_selected(true)` stack.
-    pub selected_row: Option<String>,
-    pub reveal_selected: Option<String>,
+    pub selected_row: Option<RowKey>,
+    pub reveal_selected: Option<RowKey>,
     pub scroll_path: String,
     pub viewport: f32,
     /// Last committed non-zero scroll viewport main-axis extent (points), preserved across
@@ -190,15 +204,21 @@ pub(crate) struct VirtualList {
     pub pad_bottom: f32,
     pub pad_left: f32,
     pub pad_right: f32,
-    /// Sorted, deduplicated row indices of sticky section headers (`El::virtual_sticky_headers`).
-    pub sticky_headers: Option<Rc<[usize]>>,
-    /// The out-of-window sticky header row mounted alongside `range` (always `< range.start`),
-    /// if any.
-    pub pinned_header: Option<usize>,
+    /// Sorted, row-deduplicated `(row_index, depth)` entries of sticky section headers
+    /// (`El::virtual_sticky_headers` / `El::virtual_sticky_header_levels`, depth `0` = outermost).
+    pub sticky_headers: Option<Rc<[(usize, u8)]>>,
+    /// Precomputed `O(1)` parent/section-end metadata and non-sticky grid breaks.
+    pub(crate) sticky_index: Option<Rc<StickyIndex>>,
+    /// Active out-of-window sticky ancestor headers mounted alongside `range` (strictly ascending,
+    /// all `< range.start`), stored inline for `0–2` entries with zero heap allocation.
+    pub pinned_headers: PinnedHeaders,
     gap: f32,
     /// `El::no_scroll_anchor` on the virtual list or its scroll viewport: disables anchoring.
     pub no_anchor: bool,
-    pub anchor: Option<(String, f64)>,
+    /// `El::scroll_anchor_off_top` on the virtual list or its scroll viewport: anchors only when
+    /// scrolled past the start edge (`offset > 0.5`).
+    pub anchor_off_top: bool,
+    pub anchor: Option<(RowKey, f64)>,
     pub(crate) anchor_offset: Option<f64>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
@@ -216,12 +236,14 @@ pub(crate) struct VirtualList {
     pub mounted: Option<Mounted>,
     /// Incremental fill phase for deferred offscreen overscan rows (pinned and unpinned).
     overscan_fill: OverscanFill,
+    /// Unhydrated Frame-0 prefix tail metadata (`None` once all `rows.count` keys are hydrated).
+    pub(crate) prefix_bootstrap: Option<PrefixBootstrap>,
     /// Per-list one-shot hint set by `scroll_to_offsets` on the jumped viewport's virtual list(s)
     /// so `remount` can fill small indexed overscans without overriding unrelated sibling lists.
     instant_pose_fill: bool,
     keys_gen: u64,
     layout_gen: u64,
-    last_committed_geom: Option<(u32, u64, u32, u32)>,
+    last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
     /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full
@@ -237,8 +259,8 @@ pub(crate) struct VirtualList {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Mounted {
     range: Range<usize>,
-    pinned_header: Option<usize>,
-    pinned_top: Option<f64>,
+    pinned_headers: PinnedHeaders,
+    pinned_tops: PinnedSlot<f64>,
     before: f64,
     after: f64,
     layout_origin: f64,
@@ -254,8 +276,8 @@ impl Mounted {
     pub(crate) fn of(v: &VirtualList) -> Self {
         Mounted {
             range: v.range.clone(),
-            pinned_header: v.pinned_header,
-            pinned_top: v.pinned_header.map(|h| f64::from(v.pad_top) + v.item_offset(h)),
+            pinned_headers: v.pinned_headers.clone(),
+            pinned_tops: v.pinned_headers.map(|&h| f64::from(v.pad_top) + v.item_offset(h)),
             before: v.before_f64,
             after: v.after_f64,
             layout_origin: v.layout_origin,
@@ -367,9 +389,22 @@ impl VirtualList {
         keys.len() == self.keys.len() && keys.zip(&self.keys).all(|(a, b)| a == Some(b.as_str()))
     }
 
-    /// The rows' extent, their padding included.
+    /// Whether this list still holds a Frame-0 prefix subset of keys awaiting full hydration.
+    #[inline]
+    pub(crate) fn has_unhydrated_prefix(&self) -> bool {
+        self.prefix_bootstrap.is_some()
+    }
+
+    /// Full logical item count, preserving the true `rows.count` during Frame-0 prefix bootstrap.
+    #[inline]
+    pub(crate) fn logical_item_count(&self) -> usize {
+        self.prefix_bootstrap.as_ref().map_or(self.keys.len(), |p| p.total_items)
+    }
+
+    /// The rows' extent, their padding (and any unhydrated Frame-0 uniform tail) included.
     pub(crate) fn extent(&self) -> f64 {
-        f64::from(self.pad_start()) + self.prefix(self.row_count()) + f64::from(self.pad_end())
+        let tail = self.prefix_bootstrap.as_ref().map_or(0.0, |p| p.tail_extent);
+        f64::from(self.pad_start()) + self.prefix(self.row_count()) + tail + f64::from(self.pad_end())
     }
 
     pub fn set_estimate(&mut self, estimate: f32) {
@@ -424,14 +459,14 @@ impl VirtualList {
 
     #[inline]
     pub(crate) fn is_mounted(&self, index: usize) -> bool {
-        self.range.contains(&index) || self.pinned_header == Some(index)
+        self.range.contains(&index) || self.pinned_headers.contains(index)
     }
 
-    /// Every mounted row index in strictly ascending order (`pinned_header` first if present,
+    /// Every mounted row index in strictly ascending order (`pinned_headers` first if present,
     /// followed by `range`).
     #[inline]
     pub(crate) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_header.into_iter().chain(self.range.clone())
+        self.pinned_headers.into_iter_owned().chain(self.range.clone())
     }
 
     #[inline]
@@ -484,10 +519,12 @@ impl VirtualList {
         Some(self.first_item_of_row(idx).min(self.keys.len() - 1))
     }
 
-    /// Releases pooled splice scratch buffers and the cached grid style while idle or parked.
+    /// Releases pooled splice scratch buffers, the cached grid style, and `row_reads` slack
+    /// while idle or parked.
     pub(crate) fn rest(&mut self) {
         self.splice_scratch.rest();
         self.grid_style_cache.0 = None;
+        self.row_reads.shrink_to_fit();
     }
 
     /// Applies `Display::Grid` column tracks and vertical window padding to `style`, reusing the
@@ -556,7 +593,7 @@ impl VirtualList {
     #[inline]
     pub(crate) fn hash_keys_range(&self, range: std::ops::RangeInclusive<usize>) -> u64 {
         use std::hash::Hasher as _;
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = rune_core::fx::FxHasher::default();
         self.hash_key_range(range, &mut h);
         h.finish()
     }

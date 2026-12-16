@@ -132,7 +132,7 @@ impl RuntimeCore {
             return self.find_link(key).or_else(|| self.find_highlight(key)).ok_or_else(|| no_element_err(key));
         };
         let Some(r) = self.paint.drawn.get(i).copied().map(|d| self.offset_xywh_for_presented(i, d)) else { return Err(no_element_err(key)) };
-        if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
+        if self.paint.inh_scratch.get(i).is_some_and(|h| self.paint.inh_mod_of(h).turn != 0) {
             return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
@@ -187,7 +187,7 @@ impl RuntimeCore {
         let within = intersect(clip, window);
         let shown = intersect(edges, within);
         if shown[2] > shown[0] && shown[3] > shown[1] {
-            if self.paint.inh_scratch.get(i).is_some_and(|h| h.turn != 0) {
+            if self.paint.inh_scratch.get(i).is_some_and(|h| self.paint.inh_mod_of(h).turn != 0) {
                 return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
             }
             let cx = (shown[0] + shown[2]) * 0.5;
@@ -236,10 +236,15 @@ impl RuntimeCore {
         let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
         let n = &self.tree.nodes[i];
         if let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) {
-            let k = self.edit.link_focus()?;
-            let link = spec.cold.links.get(k)?;
-            return (!self.link_boxes_for(i, k, self.drawn_box(i)).is_empty())
-                .then_some(link.id.as_str());
+            if let Some(k) = self.edit.link_focus()
+                && let Some(link) = spec.cold.links.get(k)
+                && !self.link_boxes_for(i, k, self.drawn_box(i)).is_empty()
+            {
+                return Some(link.id.as_str());
+            }
+            if n.input.is_none() {
+                return None;
+            }
         }
         n.key.as_deref()
     }
@@ -346,9 +351,9 @@ impl RuntimeCore {
             last_visible_any.or(first_any)?
         };
         let affinity = if byte > 0 {
-            parley::Affinity::Upstream
+            crate::text::Affinity::Upstream
         } else {
-            parley::Affinity::Downstream
+            crate::text::Affinity::Downstream
         };
         self.reveal_caret_for_text_node(target, byte, affinity)
     }
@@ -357,7 +362,7 @@ impl RuntimeCore {
         &self,
         i: usize,
         byte: usize,
-        affinity: parley::Affinity,
+        affinity: crate::text::Affinity,
     ) -> Option<[f32; 4]> {
         let n = &self.tree.nodes[i];
         let spec = n.text()?;
@@ -420,9 +425,7 @@ impl RuntimeCore {
         self.layout_of(&self.tree.nodes, None, &crate::runtime::layout_read::window_key(key))
     }
 
-    /// Current scroll anchor `(raw_row_key, viewport_relative_offset)` of the live virtual list
-    /// named `key` (bare key or scoped key path), for [`Tx::read_anchor`](crate::Tx::read_anchor).
-    pub(super) fn virtual_anchor(&self, key: &str) -> Option<(String, f32)> {
+    fn live_virtual_with_scroll_offset(&self, key: &str) -> Option<(&crate::el::virtual_list::VirtualList, f64)> {
         if self.commit.virtuals.is_empty() { return None; }
         let i = self.live_named(None, key)?;
         let n = &self.tree.nodes[i];
@@ -431,7 +434,25 @@ impl RuntimeCore {
         let scroll_offset = self.tree.id_of_path(&v.scroll_path)
             .and_then(|id| self.scroll.scrolls.get(&id))
             .map_or(0.0, |s| if v.horizontal { s.x.offset } else { s.offset });
+        Some((v, scroll_offset))
+    }
+
+    /// Current scroll anchor `(raw_row_key, viewport_relative_offset)` of the live virtual list
+    /// named `key` (bare key or scoped key path), for [`Tx::read_anchor`](crate::Tx::read_anchor).
+    pub(super) fn virtual_anchor(&self, key: &str) -> Option<(String, f32)> {
+        let (v, scroll_offset) = self.live_virtual_with_scroll_offset(key)?;
         v.scroll_anchor(scroll_offset)
+    }
+
+    /// Up to `limit` visible wide scroll anchors of the live virtual list named `key` (bare key
+    /// or scoped key path), ordered from the leading edge forward, for
+    /// [`Tx::read_anchors`](crate::Tx::read_anchors).
+    pub(super) fn virtual_anchors(&self, key: &str, limit: usize) -> Vec<crate::ScrollAnchor> {
+        if limit == 0 { return Vec::new(); }
+        let Some((v, scroll_offset)) = self.live_virtual_with_scroll_offset(key) else {
+            return Vec::new();
+        };
+        v.scroll_anchors_wide(scroll_offset, limit)
     }
 }
 

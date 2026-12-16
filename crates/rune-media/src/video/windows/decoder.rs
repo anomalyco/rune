@@ -25,10 +25,12 @@ use super::super::{Kind, MediaSource, Meta};
 use rune_core::time::Instant;
 use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
-use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_DECODER, ID3D11Texture2D};
-use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::Interface;
+use super::still::ComGuard;
+use crate::win_com::mf::{
+    IMFDXGIBuffer, IMFSample, MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR,
+};
+use rune_gpu::win_com::{ComInterface, D3D11_BIND_DECODER, DxWrapper, ID3D11Texture2D};
 
 /// Pictures decoded ahead of the one on screen.
 const AHEAD: usize = 3;
@@ -86,13 +88,8 @@ pub(super) fn start(job: Job) -> Arc<Pipe> {
     let pipe = Pipe::new(Inbox { looping: job.looping, sound: job.sound, touched: Some(rune_core::time::now()), ..Inbox::default() });
     let thread_pipe = pipe.clone();
     let spawned = std::thread::Builder::new().name("rune-video-decode".into()).spawn(move || {
-        // SAFETY: COM for this thread, matched below.
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let _com = ComGuard::enter();
         run(&thread_pipe, job);
-        if com {
-            // SAFETY: matches the initialisation above; every COM object of this thread is gone.
-            unsafe { CoUninitialize() };
-        }
     });
     if spawned.is_err() {
         pipe.lock().news.push(News::Failed("couldn't start a video decoder thread".into()));
@@ -679,7 +676,7 @@ impl Decoder {
             sample.GetBufferByIndex(0).ok().and_then(|b| b.cast::<IMFDXGIBuffer>().ok()).and_then(|b| {
                 let mut raw = std::ptr::null_mut();
                 b.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
-                Some((ID3D11Texture2D::from_raw(raw), b.GetSubresourceIndex().ok()?))
+                Some((ID3D11Texture2D::from_raw_opt(raw)?, b.GetSubresourceIndex().ok()?))
             })
         };
         // Rune replaced its device (a lost one, a driver update): the ring's textures and fences

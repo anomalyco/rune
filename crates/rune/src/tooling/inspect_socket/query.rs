@@ -11,8 +11,8 @@ use crate::tooling::PreferPrefs;
 
 use super::MAX_CLOCK_ADVANCE_S;
 use super::protocol::{
-    ClockMode, Method, WaitCondition, parse_optional_bool, parse_optional_timeout,
-    parse_optional_window,
+    ClockMode, Method, WaitCondition, parse_optional_allow_keys, parse_optional_bool,
+    parse_optional_timeout, parse_optional_window,
 };
 use super::recording::{
     DEFAULT_RECORD_FPS, DEFAULT_RECORD_MAX_BYTES, DEFAULT_RECORD_MAX_DURATION_S,
@@ -581,4 +581,102 @@ pub(crate) fn parse_clock(mut params: Map<String, Value>) -> Result<Method, Stri
         await_frame,
         timeout,
     })))
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct A11yAuditMethod {
+    pub(crate) window: Option<String>,
+    pub(crate) options: crate::a11y::A11yAuditOptions,
+}
+
+fn parse_audit_rules(params: &Map<String, Value>, field: &str) -> Result<Vec<crate::a11y::A11yAuditRule>, String> {
+    let Some(val) = params.get(field) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("a11y.audit \"{field}\" must be an array of rule names"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("a11y.audit \"{field}\" entries must be rule name strings"));
+        };
+        let rule = crate::a11y::A11yAuditRule::parse(s).ok_or_else(|| {
+            format!("a11y.audit unknown rule {s:?} in \"{field}\"")
+        })?;
+        out.push(rule);
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_a11y_audit(mut params: Map<String, Value>) -> Result<Method, String> {
+    let window = parse_optional_window(&mut params)?;
+    let mut options = crate::a11y::A11yAuditOptions::new();
+    if parse_optional_bool(&params, "contrast", false)? {
+        options = options.with_contrast(true);
+    }
+    if let Some(v) = params.get("minTargetSize")
+        && !v.is_null()
+    {
+        let pt = v
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(MAX_RESIZE_DIMENSION))
+            .ok_or_else(|| {
+                "a11y.audit \"minTargetSize\" must be a finite non-negative number".to_owned()
+            })?;
+        options = options.min_target_size(pt as f32);
+    }
+    for rule in parse_audit_rules(&params, "enable")? {
+        options = options.enable(rule);
+    }
+    for rule in parse_audit_rules(&params, "disable")? {
+        options = options.disable(rule);
+    }
+    for key in parse_optional_allow_keys(&params)? {
+        options = options.allow_key(key);
+    }
+    Ok(Method::A11yAudit(Box::new(A11yAuditMethod { window, options })))
+}
+
+/// Evaluates `a11y.audit` against `rt`, redacting `detail` on secure nodes under
+/// `PrivacyPolicy::Strict`.
+#[cfg_attr(
+    any(
+        target_arch = "wasm32",
+        not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))
+    ),
+    allow(dead_code)
+)]
+pub(crate) fn eval_a11y_audit(
+    rt: &RuntimeCore,
+    options: &crate::a11y::A11yAuditOptions,
+    window: &str,
+    frame: u64,
+    idle: bool,
+) -> Value {
+    let revision = rt.commit_generation();
+    let issues = rt.a11y_audit_redacted(options, true);
+    let items: Vec<Value> = issues
+        .iter()
+        .map(|issue| {
+            json!({
+                "key": issue.key,
+                "role": issue.role,
+                "rule": issue.rule.as_str(),
+                "detail": issue.detail,
+            })
+        })
+        .collect();
+    json!({
+        "frame": frame,
+        "revision": revision,
+        "window": window,
+        "idle": idle,
+        "count": items.len(),
+        "issues": items,
+    })
 }

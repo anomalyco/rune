@@ -16,7 +16,6 @@ use objc2_metal::{
     MTLTextureUsage,
 };
 use rune_core::sync::Mutex;
-use wgpu::custom::DispatchTexture;
 
 use crate::lazy_init::{Event, Subresource, SubresourceRange};
 use crate::mipmap::{MipmapError, validate_metal_blit};
@@ -24,7 +23,7 @@ use crate::texture_clear::{
     ClearAspect, ClearMode, ClearTarget, buffer_copy_layout, mip_extent, plan_clear_texture,
 };
 
-use super::device::{MetalDevice, Shared};
+use super::device::Shared;
 use super::encode::{MetalEncoder, Rec, ZEROS, texture_block_copy_size, zero_page};
 use super::resource::{MetalTexture, TextureRaw};
 
@@ -327,30 +326,19 @@ fn mark_range_initialized(
 
 /// Validates and records `CommandEncoder::clear_texture` on `encoder`.
 ///
-/// Reports out-of-bounds mip/layer ranges, mismatched aspects, cross-device textures, and
-/// unclearable textures via `ErrorFilter::Validation` without panicking when captured by an
-/// error scope or uncaptured-error handler.
-pub(super) fn encode_clear_texture(
+pub(super) fn encode_clear_texture_direct(
     encoder: &MetalEncoder,
-    target: &DispatchTexture,
-    range: &wgpu::ImageSubresourceRange,
+    metal_tex: &MetalTexture,
+    range: &crate::types::ImageSubresourceRange,
 ) {
     let shared = encoder.shared_arc();
-    let Some(metal_tex) = target.as_custom::<MetalTexture>() else {
-        shared.report(
-            wgpu::ErrorFilter::Validation,
-            "CommandEncoder::clear_texture: texture does not belong to Rune's Metal backend"
-                .to_owned(),
-        );
-        return;
-    };
     let tex = metal_tex.raw.clone();
     let Some(raw) = &tex.raw else { return };
     if let Some(tex_shared) = &metal_tex.shared
         && !Arc::ptr_eq(tex_shared, &shared)
     {
         shared.report(
-            wgpu::ErrorFilter::Validation,
+            crate::types::ErrorFilter::Validation,
             "CommandEncoder::clear_texture: texture belongs to a different Metal device".to_owned(),
         );
         return;
@@ -368,7 +356,7 @@ pub(super) fn encode_clear_texture(
         Ok(Some(plan)) => plan,
         Ok(None) => return,
         Err(err) => {
-            shared.report(wgpu::ErrorFilter::Validation, err.to_string());
+            shared.report(crate::types::ErrorFilter::Validation, err.to_string());
             return;
         }
     };
@@ -405,7 +393,7 @@ pub(super) fn encode_clear_texture(
                 let (w, _, _) = mip_extent(tex.size, tex.dimension, mip);
                 if buffer_copy_layout(w, block_bytes, block_width, block_height, ZEROS).is_none() {
                     shared.report(
-                        wgpu::ErrorFilter::Validation,
+                        crate::types::ErrorFilter::Validation,
                         format!(
                             "CommandEncoder::clear_texture: mip {mip} width {w} ({:?}) exceeds the {ZEROS}-byte zero-fill buffer",
                             tex.format,
@@ -417,7 +405,7 @@ pub(super) fn encode_clear_texture(
             let Some(zeros) = shared.zeros() else { return };
             encoder.with_rec(|rec| {
                 let Some(blit) = rec.blit("clear_texture") else { return };
-                let is_3d = tex.dimension == wgpu::TextureDimension::D3;
+                let is_3d = tex.dimension == crate::types::TextureDimension::D3;
                 for mip in plan.mips.clone() {
                     let (w, h, depth) = mip_extent(tex.size, tex.dimension, mip);
                     let Some(layout) =
@@ -476,22 +464,19 @@ pub(super) fn encode_clear_texture(
 /// (`Ok(true)`), all belong to another backend (`Ok(false)`), or mix backends/devices
 /// (`Err(MipmapError::DeviceMismatch)`).
 pub(super) fn check_same_native_device(
-    device: &wgpu::Device,
-    encoder: &wgpu::CommandEncoder,
-    texture: &wgpu::Texture,
+    device: &crate::Device,
+    encoder: &crate::CommandEncoder,
+    texture: &crate::Texture,
 ) -> Result<bool, MipmapError> {
     match (
-        device.as_custom::<MetalDevice>(),
-        encoder.as_custom::<MetalEncoder>(),
-        texture.as_custom::<MetalTexture>(),
+        super::as_metal_device(device),
+        super::as_metal_encoder(encoder),
+        super::as_metal_texture(texture),
     ) {
         (None, None, None) => Ok(false),
         (Some(dev), Some(enc), Some(tex)) => {
-            if !Arc::ptr_eq(&dev.shared, &enc.shared_arc()) {
-                return Err(MipmapError::DeviceMismatch);
-            }
-            if let Some(tex_shared) = &tex.shared
-                && !Arc::ptr_eq(&dev.shared, tex_shared)
+            if !Arc::ptr_eq(&dev.shared, &enc.shared_arc())
+                || tex.shared.as_ref().is_some_and(|s| !Arc::ptr_eq(&dev.shared, s))
             {
                 return Err(MipmapError::DeviceMismatch);
             }
@@ -502,25 +487,19 @@ pub(super) fn check_same_native_device(
 }
 
 /// Whether `texture` is a valid (allocated) native Metal texture.
-pub(super) fn texture_is_valid(texture: &wgpu::Texture) -> bool {
-    texture
-        .as_custom::<MetalTexture>()
-        .is_some_and(|t| t.raw.is_valid())
+pub(super) fn texture_is_valid(texture: &crate::Texture) -> bool {
+    super::as_metal_texture(texture).is_some_and(|t| t.raw.is_valid())
 }
 
 /// Encodes `-[MTLBlitCommandEncoder generateMipmapsForTexture:]` when both `encoder` and
 /// `texture` belong to the same native Metal device.
-///
-/// Materializes any uninitialized mip-0 subresources before running the blit, and marks mips
-/// `1..mip_level_count` initialized across all layers afterwards so lazy zero-init never wipes
-/// freshly generated mipmaps.
 pub(super) fn encode_generate_mipmaps(
-    encoder: &mut wgpu::CommandEncoder,
-    texture: &wgpu::Texture,
+    encoder: &mut crate::CommandEncoder,
+    texture: &crate::Texture,
 ) -> Result<bool, MipmapError> {
     let (enc, metal_tex) = match (
-        encoder.as_custom::<MetalEncoder>(),
-        texture.as_custom::<MetalTexture>(),
+        super::as_metal_encoder(encoder),
+        super::as_metal_texture(texture),
     ) {
         (None, None) => return Ok(false),
         (Some(enc), Some(tex)) => (enc, tex),
@@ -576,8 +555,8 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
     let dst_mtl = dst_raw.pixelFormat();
     if !src.is_shared()
         || !dst.is_shared()
-        || src.dimension != wgpu::TextureDimension::D2
-        || dst.dimension != wgpu::TextureDimension::D2
+        || src.dimension != crate::types::TextureDimension::D2
+        || dst.dimension != crate::types::TextureDimension::D2
         || src.sample_count != 1
         || dst.sample_count != 1
         || src.format != dst.format
@@ -702,13 +681,13 @@ pub(super) fn copy_shared_texture_rect(
     if width == 0 || height == 0 { return true; }
     if !src.is_shared()
         || !dst.is_shared()
-        || src.dimension != wgpu::TextureDimension::D2
-        || dst.dimension != wgpu::TextureDimension::D2
+        || src.dimension != crate::types::TextureDimension::D2
+        || dst.dimension != crate::types::TextureDimension::D2
         || src.sample_count != 1
         || dst.sample_count != 1
         || src.format != dst.format
         || src.format.is_compressed()
-        || src.usage.intersects(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING)
+        || src.usage.intersects(crate::types::TextureUsages::RENDER_ATTACHMENT | crate::types::TextureUsages::STORAGE_BINDING)
     {
         return false;
     }

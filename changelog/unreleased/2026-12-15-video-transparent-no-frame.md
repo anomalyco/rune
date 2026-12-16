@@ -1,0 +1,1 @@
+- Keep `El::video` transparent when no frame is decoded or playback fails instead of painting a synthetic grey placeholder over underlying poster content, and lock Linux `pts == 0` first-frame preservation across initial start and loop restart with unit test coverage.

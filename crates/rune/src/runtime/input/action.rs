@@ -81,6 +81,9 @@ pub(in crate::runtime) enum Action {
     /// `El::on_link_hover`: the text, hovered link id (or `None` on leave), hit line box
     /// `[left, top, width, height]` in window points, and whether any mouse button was held.
     LinkHover(String, Option<String>, Option<[f32; 4]>, bool),
+    /// `El::on_hover_offset`: the text, hovered source byte offset (or `None` on leave), and
+    /// whether any mouse button was held.
+    TextHoverOffset(String, Option<usize>, bool),
     SecondaryPress(String, PointerEvent, u32),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.
@@ -101,10 +104,12 @@ pub(in crate::runtime) enum Action {
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
     AppDrag(Box<app_drag::AppDragAction>),
     /// `stage`: a playground step pressed it, for the stage (`Play::press`).
+    /// `ime_commit`: secure-field IME commit routed as `Key::Text` (keeps `InputCause::ImeCommit`).
     Key {
         ev: KeyEvent,
         repeat: bool,
         stage: bool,
+        ime_commit: bool,
     },
     KeyUp(KeyEvent),
     Keymap(keymap::KeymapAction),
@@ -242,6 +247,7 @@ fn invoke_drag(
     if d.phase == Phase::Move {
         one.commit = one.commit.instant();
     }
+    d.frame_id = one.frame_id;
     (d.data, d.data_xy, d.data_rect) = if d.phase == Phase::Down {
         (0.0, [0.0; 2], [0.0; 4])
     } else {

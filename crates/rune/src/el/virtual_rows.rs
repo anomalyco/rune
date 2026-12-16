@@ -166,9 +166,9 @@ fn eager_row_kind(el: &El) -> EagerRowKind {
     let crate::a11y::roles::AkRole::Fixed(role) = spec.ak else {
         return EagerRowKind::None;
     };
-    if role == accesskit::Role::Row {
+    if role == rune_a11y::Role::Row {
         EagerRowKind::Row
-    } else if crate::a11y::roles::ordered_set_item_in(role, accesskit::Role::Window) {
+    } else if crate::a11y::roles::ordered_set_item_in(role, rune_a11y::Role::Window) {
         EagerRowKind::Item
     } else {
         EagerRowKind::None
@@ -263,9 +263,7 @@ impl RowSource {
 
     pub(crate) fn record_row<R>(&self, index: usize, build: impl FnOnce() -> R) -> R {
         let Some(deps) = &self.deps else { return build() };
-        let (out, reads) = crate::memo::recording_with(self.tracked, build);
-        deps.insert(index, reads);
-        out
+        deps.record(index, self.tracked, build)
     }
 
     pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
@@ -413,6 +411,38 @@ impl crate::el::virtual_list::VirtualList {
     }
 }
 
+/// Minimum row count before Frame-0 prefix bootstrap activates on fresh unpinned
+/// `offset == 0.0` `virtual_rows` / `virtual_grid` lists.
+pub(crate) const FRAME0_PREFIX_THRESHOLD: usize = 256;
+
+/// Conservative Frame-0 prefix item cap for a fresh unpinned `offset == 0.0` virtual list or
+/// grid, covering `viewport * (1.0 + PINNED_FIRST_GUARD)` plus two extra visual rows of margin.
+/// Returns `None` when the list is within [`FRAME0_PREFIX_THRESHOLD`] or the prefix already
+/// covers `total_count`.
+pub(crate) fn frame0_prefix_cap(
+    total_count: usize,
+    viewport_main: f32,
+    overscan_vp: f32,
+    estimate: f32,
+    gap: f32,
+    grid_cols: usize,
+) -> Option<usize> {
+    if total_count <= FRAME0_PREFIX_THRESHOLD
+        || !viewport_main.is_finite()
+        || viewport_main <= 0.0
+        || !estimate.is_finite()
+        || estimate <= 0.0
+    {
+        return None;
+    }
+    let guard_vp = 0.05_f32.min(overscan_vp.max(0.0));
+    let stride = (estimate + gap.max(0.0)).max(1.0);
+    let visible_rows = ((viewport_main * (1.0 + guard_vp)) / stride).ceil().max(1.0) as usize;
+    let cols = grid_cols.max(1);
+    let cap = visible_rows.saturating_add(2).saturating_mul(cols);
+    (cap > 0 && cap < total_count).then_some(cap)
+}
+
 /// Queues a reveal when a `virtual_rows` list with `reveal_selected` names a new selected row
 /// ([`El::virtual_selected_row`]) on a pass that reveals. Without a name, debug builds warn.
 pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el: &El, path: &str, reveals: bool) {
@@ -423,12 +453,8 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
         return;
     };
     if reveals && selected.as_deref() != v.selected_row.as_deref() {
-        // Reuses both rows' existing `String` buffers (`clone_into` / `clone_from`) on reselection.
-        match (selected.as_deref(), &mut v.selected_row) {
-            (Some(key), Some(row)) => key.clone_into(row),
-            (key, row) => *row = key.map(str::to_owned),
-        }
-        v.reveal_selected.clone_from(&v.selected_row);
+        v.selected_row = selected.as_deref().map(crate::el::virtual_list::RowKey::from);
+        v.reveal_selected = v.selected_row.clone();
     }
 }
 
@@ -453,9 +479,9 @@ pub(crate) fn prepare_grid_full_row(row: &mut El, full_row_width: f32) {
     }
 }
 
-pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
+pub(crate) fn prepare_sticky_row(row: &mut El, depth: u8, pinned_out_of_window: Option<(f32, f32, f32)>) {
     let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
-    sticky.ensure_top();
+    sticky.ensure_top_with_depth(depth);
     if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
         row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
         if (pad_left > 0.0 || pad_right > 0.0)

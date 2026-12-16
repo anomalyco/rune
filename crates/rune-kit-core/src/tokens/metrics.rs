@@ -5,18 +5,23 @@
 
 use crate::{ControlSize, Kit};
 
+mod containers;
 mod controls;
 mod inputs;
 mod overlays;
 
+pub use containers::{AccordionMetrics, TabStripMetrics};
 pub use controls::{BadgeMetrics, CalloutMetrics, FocusRingMetrics, IconButtonLook, ImageZoomMetrics, RadioLook};
 pub use inputs::{
-    CheckboxColors, FieldMetrics, KeybindMetrics, ProgressMetrics, SegmentedMetrics, StandardSwitchMetrics, SwitchLook,
-    SwitchMetrics, TextAreaMetrics,
+    CheckboxColors, CheckboxMetrics, FieldMetrics, KeybindMetrics, ProgressMetrics, SegmentedLook, SegmentedMetrics,
+    StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
 };
 pub use overlays::{
     DialogMetrics, MenuCheckPlacement, MenuMetrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, SelectMetrics,
 };
+
+/// Minimum hit-target extent in logical points under [`Kit::touch_controls`] (Apple HIG / WCAG).
+pub(crate) const TOUCH_TARGET_MIN: f32 = 44.0;
 
 pub(crate) fn non_neg(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
@@ -197,6 +202,8 @@ pub struct Metrics {
     pub focus_ring: Option<FocusRingMetrics>,
     /// [`Checkbox`](crate::Checkbox) colours and box geometry; else [`CheckboxColors::kit`].
     pub checkbox: Option<CheckboxColors>,
+    /// [`Checkbox`](crate::Checkbox) spacing and line heights; else [`CheckboxMetrics::kit`].
+    pub checkbox_metrics: Option<CheckboxMetrics>,
     /// [`RadioItem`](crate::RadioItem) / [`RadioGroup`](crate::RadioGroup) look; else [`RadioLook::kit`].
     pub radio_look: Option<RadioLook>,
 
@@ -204,6 +211,9 @@ pub struct Metrics {
     /// [`SegmentedControl`](crate::SegmentedControl) height, side padding and corner radius; else
     /// [`SegmentedMetrics::kit`].
     pub segmented: Option<SegmentedMetrics>,
+    /// [`SegmentedControl`](crate::SegmentedControl) track, indicator, and ink styling; else
+    /// [`SegmentedLook::kit`].
+    pub segmented_look: Option<SegmentedLook>,
     /// [`Collapsible`](crate::Collapsible) and [`Accordion`](crate::Accordion) header row height;
     /// else `32.0`.
     pub disclosure_header_height: Option<f32>,
@@ -228,6 +238,11 @@ pub struct Metrics {
     /// [`Preview`](crate::Preview), [`PreviewFrame`](crate::PreviewFrame), and
     /// [`Stage`](crate::Stage) control-bar and backdrop surfaces; else [`ImageZoomMetrics::kit`].
     pub image_zoom: Option<ImageZoomMetrics>,
+    /// [`Accordion`](crate::Accordion) corners, borders, padding, gap, chevron, and surfaces; else
+    /// [`AccordionMetrics::kit`].
+    pub accordion: Option<AccordionMetrics>,
+    /// [`TabStrip`](crate::TabStrip) tab pill corner radius; else [`TabStripMetrics::kit`].
+    pub tab_strip: Option<TabStripMetrics>,
 
     // Overlays (#2362, #2364).
     /// [`Dialog`](crate::Dialog) radius, header padding, and title style; else [`DialogMetrics::kit`].
@@ -239,6 +254,10 @@ pub struct Metrics {
     pub select: Option<SelectMetrics>,
     /// [`Popover`](crate::Popover) default width limits; else [`PopoverMetrics::kit`].
     pub popover: Option<PopoverMetrics>,
+    /// Minimum distance in points between a [`Popover`](crate::Popover) pointer arrow's base and
+    /// each corner beyond the surface's corner radius; `None` defaults to `0.0`. Overridden per
+    /// instance by [`Popover::arrow_inset`](crate::Popover::arrow_inset).
+    pub popover_arrow_inset: Option<f32>,
     /// [`Menu`](crate::Menu) padding, separator spacing, and standard inner border; else [`MenuMetrics::kit`].
     pub menu: Option<MenuMetrics>,
     /// Backdrop blur and surface tint shared by transient overlay surfaces ([`Menu`](crate::Menu),
@@ -259,21 +278,33 @@ pub struct Metrics {
     /// [`Combobox`](crate::Combobox)) fill their parent container width when no explicit width is
     /// set. Set by [`Kit::with_fill_fields`]; `false` by default.
     pub(crate) fill_fields: bool,
+    /// Whether touch-sized control targets (44 pt minimum) are active. Stored by
+    /// [`Kit::with_touch_controls`] or propagated from
+    /// [`KitEnv::touch_controls`](crate::KitEnv::touch_controls); `None` means `false`.
+    pub(crate) touch_controls: Option<bool>,
 }
 
 impl Kit {
     pub(crate) fn button_metrics(&self, size: ControlSize) -> ButtonMetrics {
         let m = self.metrics.button.unwrap_or_else(|| ButtonMetrics::kit(self)).get(size);
         ButtonMetrics {
-            height: non_neg(m.height),
+            height: self.touch_floor(non_neg(m.height)),
             padding_x: non_neg(m.padding_x),
             radius: non_neg(m.radius),
             icon: non_neg(m.icon),
         }
     }
-    pub(crate) fn icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
+    pub(crate) fn raw_icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
         let m = self.metrics.icon_button.unwrap_or_else(|| IconButtonMetrics::kit(self)).get(size);
-        IconButtonMetrics { size: non_neg(m.size), radius: non_neg(m.radius), icon: non_neg(m.icon) }
+        IconButtonMetrics {
+            size: non_neg(m.size),
+            radius: non_neg(m.radius),
+            icon: non_neg(m.icon),
+        }
+    }
+    pub(crate) fn icon_button_metrics(&self, size: ControlSize) -> IconButtonMetrics {
+        let m = self.raw_icon_button_metrics(size);
+        IconButtonMetrics { size: self.touch_floor(m.size), ..m }
     }
     pub(crate) fn switch_metrics(&self, size: ControlSize) -> SwitchMetrics {
         let m = self.metrics.switch.unwrap_or(SwitchMetrics::NS_SWITCH).get(size);
@@ -289,7 +320,7 @@ impl Kit {
         let look = self.metrics.switch_look.unwrap_or_else(|| SwitchLook::kit(self));
         SwitchLook { track_border: non_neg(look.track_border), ..look }
     }
-    pub(crate) fn field_metrics(&self) -> FieldMetrics {
+    pub(crate) fn raw_field_metrics(&self) -> FieldMetrics {
         let m = self.metrics.field.unwrap_or_else(|| FieldMetrics::kit(self));
         FieldMetrics {
             height: non_neg(m.height),
@@ -298,6 +329,14 @@ impl Kit {
             radius: non_neg(m.radius),
             focus_width: non_neg(m.focus_width),
             focus_offset: if m.focus_offset.is_finite() { m.focus_offset } else { 0.0 },
+        }
+    }
+    pub(crate) fn field_metrics(&self) -> FieldMetrics {
+        let m = self.raw_field_metrics();
+        FieldMetrics {
+            height: self.touch_floor(m.height),
+            large_height: self.touch_floor(m.large_height),
+            ..m
         }
     }
     pub(crate) fn text_area_metrics(&self) -> TextAreaMetrics {
@@ -314,6 +353,18 @@ impl Kit {
         }
     }
 
+    pub(crate) fn checkbox_metrics(&self) -> CheckboxMetrics {
+        let m = self.metrics.checkbox_metrics.unwrap_or_else(|| CheckboxMetrics::kit(self));
+        let def = CheckboxMetrics::kit(self);
+        let pos = |v: f32, fallback: f32| if v.is_finite() && v > 0.0 { v } else { fallback };
+        CheckboxMetrics {
+            gap: non_neg(m.gap),
+            text_gap: non_neg(m.text_gap),
+            label_line_height: pos(m.label_line_height, def.label_line_height),
+            description_line_height: pos(m.description_line_height, def.description_line_height),
+        }
+    }
+
     pub(crate) fn segmented_metrics(&self) -> SegmentedMetrics {
         let m = self.metrics.segmented.unwrap_or_else(|| SegmentedMetrics::kit(self));
         let height = non_neg(m.height);
@@ -323,6 +374,15 @@ impl Kit {
             radius: non_neg(m.radius),
             inset: non_neg(m.inset).min(height / 2.0),
             gap: non_neg(m.gap),
+        }
+    }
+
+    pub(crate) fn segmented_look(&self) -> SegmentedLook {
+        let m = self.metrics.segmented_look.unwrap_or_else(|| SegmentedLook::kit(self));
+        SegmentedLook {
+            track_border_width: non_neg(m.track_border_width),
+            indicator_border_width: non_neg(m.indicator_border_width),
+            ..m
         }
     }
     pub(crate) fn disclosure_header_height(&self) -> f32 {
@@ -355,6 +415,9 @@ impl Kit {
     }
     pub(crate) fn text_area_min_height(&self) -> f32 {
         non_neg(self.metrics.text_area_min_height.unwrap_or(80.0))
+    }
+    pub(crate) fn popover_arrow_inset(&self) -> f32 {
+        non_neg(self.metrics.popover_arrow_inset.unwrap_or(0.0))
     }
     pub(crate) fn standard_switch_metrics(&self) -> StandardSwitchMetrics {
         let m = self.metrics.standard_switch.unwrap_or_else(|| StandardSwitchMetrics::kit(self));

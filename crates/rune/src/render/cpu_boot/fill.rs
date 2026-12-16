@@ -75,6 +75,7 @@ struct GroupBuf {
 pub(super) struct FillScratch {
     fills: Vec<(usize, QueuedFill)>,
     queued: Vec<QueuedFill>,
+    groups: outline::RowGroupsScratch,
     done: Vec<Mutex<GroupBuf>>,
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
@@ -98,6 +99,7 @@ impl FillScratch {
     pub(super) fn clear(&mut self) {
         self.fills.clear();
         self.queued.clear();
+        self.groups.clear();
         for slot in &mut self.done {
             let buf = slot.get_mut().unwrap_or_else(|e| e.into_inner());
             buf.state = GroupState::Pending;
@@ -121,6 +123,7 @@ impl FillScratch {
         self.used_since_trim = false;
         super::shrink_hysteresis(&mut self.fills, self.peak_fills);
         super::shrink_hysteresis(&mut self.queued, self.peak_fills);
+        self.groups.trim_hysteresis(self.peak_fills, self.peak_groups);
         let peak_groups = self.peak_groups;
         self.done.truncate(peak_groups);
         if self.done.capacity() > peak_groups.saturating_mul(2) {
@@ -152,6 +155,7 @@ impl FillScratch {
     pub(super) fn release_all(&mut self) {
         super::clear_and_release(&mut self.fills);
         super::clear_and_release(&mut self.queued);
+        self.groups.release();
         super::clear_and_release(&mut self.done);
         self.used_since_trim = false;
         self.peak_fills = 0;
@@ -168,6 +172,7 @@ impl FillScratch {
         }
         self.fills.capacity() * std::mem::size_of::<(usize, QueuedFill)>()
             + self.queued.capacity() * std::mem::size_of::<QueuedFill>()
+            + self.groups.retained_bytes()
             + self.done.capacity() * std::mem::size_of::<Mutex<GroupBuf>>()
             + done_inner
     }
@@ -203,33 +208,35 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
     scratch.queued.reserve(scratch.fills.len());
     scratch.queued.extend(scratch.fills.iter().map(|f| f.1));
     scratch.peak_fills = scratch.peak_fills.max(scratch.fills.len());
-    // Masks of one glyph at several x phases share their rows (`outline::share_rows`): a group is
-    // one piece of work. The biggest first, so the last ones a thread picks up are small.
-    let mut groups = outline::share_rows(&scratch.queued);
-    let size = |g: &Vec<u32>| {
+    // Masks of one glyph at several x phases share their rows (`outline::share_rows_into`): a group
+    // is one piece of work. The biggest first, so the last ones a thread picks up are small.
+    outline::share_rows_into(&scratch.queued, &mut scratch.groups);
+    let queued: &[QueuedFill] = &scratch.queued;
+    let size = |g: &[u32]| {
         g.iter()
             .map(|&i| {
-                u64::from(scratch.queued[i as usize].rect[2] * scratch.queued[i as usize].rect[3])
+                u64::from(queued[i as usize].rect[2] * queued[i as usize].rect[3])
             })
             .sum::<u64>()
     };
-    groups.sort_unstable_by_key(|g| std::cmp::Reverse(size(g)));
-    let texels: u64 = groups.iter().map(size).sum();
-    scratch.peak_groups = scratch.peak_groups.max(groups.len());
-    if scratch.done.len() < groups.len() {
-        scratch.done.resize_with(groups.len(), || Mutex::new(GroupBuf::default()));
+    scratch.groups.sort_by_key(|g| std::cmp::Reverse(size(g)));
+    let texels: u64 = scratch.groups.iter().map(size).sum();
+    let group_count = scratch.groups.len();
+    scratch.peak_groups = scratch.peak_groups.max(group_count);
+    if scratch.done.len() < group_count {
+        scratch.done.resize_with(group_count, || Mutex::new(GroupBuf::default()));
     }
-    for slot in &mut scratch.done[..groups.len()] {
+    for slot in &mut scratch.done[..group_count] {
         slot.get_mut().unwrap_or_else(|e| e.into_inner()).state = GroupState::Pending;
     }
     let next = AtomicUsize::new(0);
     let store = &atlas.outlines;
-    let queued: &[QueuedFill] = &scratch.queued;
+    let groups = &scratch.groups;
     debug_assert!(
         queued.iter().all(|q| store.has_cpu_record(q.fill.record, q.fill.hint)),
         "take_cpu_fills must not yield fills whose CPU outline records were dropped",
     );
-    let done: &[Mutex<GroupBuf>] = &scratch.done[..groups.len()];
+    let done: &[Mutex<GroupBuf>] = &scratch.done[..group_count];
     let worker = || loop {
         let k = next.fetch_add(1, Ordering::Relaxed);
         let Some(group) = groups.get(k) else { break };
@@ -252,7 +259,7 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
         exec.run(&worker);
     }
     let covered = crate::time::now();
-    for (group, slot) in groups.iter().zip(scratch.done.iter_mut()) {
+    for (group, slot) in scratch.groups.iter().zip(scratch.done.iter_mut()) {
         let buf = slot.get_mut().unwrap_or_else(|e| e.into_inner());
         if buf.state != GroupState::Ready {
             continue;

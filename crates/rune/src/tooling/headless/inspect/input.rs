@@ -45,6 +45,7 @@ pub(super) struct HeadlessInputOutcome {
     pub(super) dispatched: usize,
     pub(super) final_idx: usize,
     pub(super) final_key: String,
+    pub(super) touched_keys: Vec<String>,
 }
 
 /// Enqueues a staged sRGB8 frame capture on `win` whose PNG encoding and disk write run off the
@@ -135,7 +136,7 @@ pub(super) fn dispatch_headless_input(
 ) -> Result<HeadlessInputOutcome, String> {
     let prior_app_drag = crate::app_drag::global_id();
     let mut active_drag_out: Option<SyntheticDragOut> = None;
-    let res = dispatch_headless_input_inner(
+    let mut res = dispatch_headless_input_inner(
         pool,
         target_idx,
         key,
@@ -144,6 +145,13 @@ pub(super) fn dispatch_headless_input(
         now_t,
         &mut active_drag_out,
     );
+    let mark_outcome = |res: &mut Result<HeadlessInputOutcome, String>, win_key: &str| {
+        if let Ok(out) = res.as_mut()
+            && !out.touched_keys.iter().any(|k| k == win_key)
+        {
+            out.touched_keys.push(win_key.to_owned());
+        }
+    };
     if let Some(drag) = active_drag_out.take() {
         let hovered_idx = drag
             .hovered_window()
@@ -154,6 +162,7 @@ pub(super) fn dispatch_headless_input(
                 crate::DragOutcome::Cancelled,
             );
             pool.windows[i].inspect.redraw = true;
+            mark_outcome(&mut res, &pool.windows[i].key);
         } else {
             drag.finish_without_drop(None, crate::DragOutcome::Cancelled);
         }
@@ -164,6 +173,16 @@ pub(super) fn dispatch_headless_input(
     for w in &mut pool.windows {
         if !w.finished() && (w.app.rt().drag_ends_pending() || w.app.rt().has_app_drag_pending()) {
             w.inspect.redraw = true;
+            mark_outcome(&mut res, &w.key);
+        }
+    }
+    if let Ok(out) = res.as_ref() {
+        for key in &out.touched_keys {
+            if let Some(w) = pool.windows.iter_mut().find(|w| !w.finished() && w.key == *key)
+                && !w.visible()
+            {
+                w.inspect.woken = true;
+            }
         }
     }
     res
@@ -181,6 +200,12 @@ fn dispatch_headless_input_inner(
     let mut cur_idx = target_idx;
     let mut cur_key = key.to_owned();
     let mut dispatched = 0usize;
+    let mut touched_keys: Vec<String> = Vec::new();
+    let mark_key = |keys: &mut Vec<String>, k: &str| {
+        if !keys.iter().any(|existing| existing == k) {
+            keys.push(k.to_owned());
+        }
+    };
     for (idx, ev) in events.iter().enumerate() {
         match &ev.kind {
             Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
@@ -204,6 +229,7 @@ fn dispatch_headless_input_inner(
                         )
                     {
                         pool.windows[cur_idx].inspect.redraw = true;
+                        mark_key(&mut touched_keys, &cur_key);
                     }
                     cur_idx = next_idx;
                     cur_key = pool.windows[cur_idx].key.clone();
@@ -216,6 +242,7 @@ fn dispatch_headless_input_inner(
                         if !w.finished() {
                             w.app.run_reopen();
                             w.inspect.redraw = true;
+                            mark_key(&mut touched_keys, &w.key);
                         }
                     }
                 }
@@ -225,6 +252,7 @@ fn dispatch_headless_input_inner(
                     if !w.finished() {
                         w.app.run_power(*event);
                         w.inspect.redraw = true;
+                        mark_key(&mut touched_keys, &w.key);
                     }
                 }
             }
@@ -233,8 +261,17 @@ fn dispatch_headless_input_inner(
                     if !w.finished() {
                         w.app.run_clipboard_change();
                         w.inspect.redraw = true;
+                        mark_key(&mut touched_keys, &w.key);
                     }
                 }
+            }
+            Kind::Clipboard(content) => {
+                crate::tooling::seed_script_clipboard(
+                    pool.windows[cur_idx].app.rt_mut(),
+                    Some(&pool.clipboard),
+                    content,
+                );
+                pool.windows[cur_idx].inspect.redraw = true;
             }
             Kind::CloseRequest => {
                 if !pool.quitting() {
@@ -278,6 +315,7 @@ fn dispatch_headless_input_inner(
                 for w in &mut pool.windows {
                     if !w.finished() {
                         w.inspect.redraw = true;
+                        mark_key(&mut touched_keys, &w.key);
                     }
                 }
             }
@@ -286,6 +324,7 @@ fn dispatch_headless_input_inner(
                 for w in &mut pool.windows {
                     if !w.finished() {
                         w.inspect.redraw = true;
+                        mark_key(&mut touched_keys, &w.key);
                     }
                 }
             }
@@ -310,6 +349,7 @@ fn dispatch_headless_input_inner(
                     .resolve_popup(picked.as_deref())
                     .map_err(|e| inspect_event_err(idx, "pop-up menu", &e))?;
                 pool.windows[i].inspect.redraw = true;
+                mark_key(&mut touched_keys, &pool.windows[i].key);
             }
             Kind::FileDialog(path) => {
                 let i = pool
@@ -323,6 +363,7 @@ fn dispatch_headless_input_inner(
                     .resolve_file_dialog(path.clone())
                     .map_err(|e| inspect_event_err(idx, "file dialog", &e))?;
                 pool.windows[i].inspect.redraw = true;
+                mark_key(&mut touched_keys, &pool.windows[i].key);
             }
             Kind::FileDialogFiles(paths) => {
                 let i = pool
@@ -336,6 +377,21 @@ fn dispatch_headless_input_inner(
                     .resolve_file_dialog_files(Some(paths.clone()))
                     .map_err(|e| inspect_event_err(idx, "file dialog", &e))?;
                 pool.windows[i].inspect.redraw = true;
+                mark_key(&mut touched_keys, &pool.windows[i].key);
+            }
+            Kind::FileDialogChoice(choice) => {
+                let i = pool
+                    .probe_order()
+                    .into_iter()
+                    .find(|&i| pool.windows[i].app.rt().file_dialog().is_some())
+                    .unwrap_or(cur_idx);
+                pool.windows[i]
+                    .app
+                    .rt_mut()
+                    .resolve_file_dialog_choice(Some(choice.clone()))
+                    .map_err(|e| inspect_event_err(idx, "file dialog", &e))?;
+                pool.windows[i].inspect.redraw = true;
+                mark_key(&mut touched_keys, &pool.windows[i].key);
             }
             Kind::UserPresence(res) => {
                 let i = pool
@@ -349,6 +405,7 @@ fn dispatch_headless_input_inner(
                     .resolve_user_presence(res.clone())
                     .map_err(|e| inspect_event_err(idx, "user presence", &e))?;
                 pool.windows[i].inspect.redraw = true;
+                mark_key(&mut touched_keys, &pool.windows[i].key);
             }
             &Kind::Resize(dw, dh) => {
                 let w = &mut pool.windows[cur_idx];
@@ -375,11 +432,13 @@ fn dispatch_headless_input_inner(
                 win.inspect.redraw = true;
             }
         }
+        mark_key(&mut touched_keys, &cur_key);
         dispatched += 1;
     }
     Ok(HeadlessInputOutcome {
         dispatched,
         final_idx: cur_idx,
         final_key: cur_key,
+        touched_keys,
     })
 }

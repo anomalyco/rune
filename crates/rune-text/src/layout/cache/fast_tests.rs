@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use parley::Alignment;
+use crate::Alignment;
 use rune_core::tok::{Family, OpticalSize, TextStyle};
 
 use super::KeyMap;
@@ -13,7 +13,7 @@ use crate::{Span, TextInput, TextSystem};
 #[test]
 fn no_hash_map_matches_fx_hash_map_across_layout_keys() {
     let mut fast: KeyMap<usize> = KeyMap::default();
-    let mut fx: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
+    let mut fx: rune_core::fx::FxHashMap<u64, usize> = rune_core::fx::FxHashMap::default();
     let styles = [
         TextStyle::new(13.0, 400.0),
         TextStyle::new(15.0, 600.0).italic(),
@@ -128,7 +128,7 @@ fn l1_warm_cache_preserves_strong_count_and_invalidates_on_evict_font_and_langua
     drop(after_font);
 
     // Language change invalidates L1 and reshapes.
-    let ja = parley::fontique::Language::parse("ja").ok();
+    let ja = crate::Language::parse("ja").ok();
     assert!(ts.set_language(ja));
     let after_lang = ts.layout_rich(text, &[], style, 1.0, Some(220.0));
     assert_eq!(ts.shaped, 4);
@@ -156,7 +156,7 @@ fn packed_style_hash_avoids_algebraic_float_lane_collisions() {
         "distinct (size, weight) pairs must not collide"
     );
     // Sweep across combinations of (size, weight, lh, tracking) ensuring zero collisions.
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = rune_core::fx::FxHashSet::default();
     for size_i in 0..16 {
         let size = 10.0 + (size_i as f32) * 1.25;
         for weight_i in 0..8 {
@@ -233,8 +233,8 @@ fn direct_superseded_eviction_matches_full_retain_evicting_and_preserves_live_en
     }
     direct.end_commit();
     fallback.end_commit();
-    assert_eq!(direct.shapes.len(), direct.layouts.len());
-    assert!(fallback.shapes.len() < fallback.layouts.len());
+    assert_eq!(direct.shape_index.len(), direct.layouts.len());
+    assert!(fallback.shape_index.len() < fallback.layouts.len());
 
     // Commit 2: touch indices 0..10 (so they are `used == g` and MUST survive even when superseded),
     // leave 10..600 untouched (`used != g`), and supersede 0..100 + a non-existent shape key.
@@ -254,16 +254,16 @@ fn direct_superseded_eviction_matches_full_retain_evicting_and_preserves_live_en
     // Exactly 90 entries (indices 10..100) evicted; 0..10 (used this commit) and 100..600 survive.
     assert_eq!(direct.cached_layout_count(), 510);
     assert_eq!(fallback.cached_layout_count(), 512); // 510 + 2 extra_w1/extra_w2
-    assert_eq!(direct.shapes.len(), direct.layouts.len());
+    assert_eq!(direct.shape_index.len(), direct.layouts.len());
     for (i, &sk) in shapes.iter().enumerate() {
         let should_live = i < 10 || i >= 100;
         assert_eq!(
-            direct.shapes.contains_key(&sk),
+            direct.shape_index.contains_key(&sk),
             should_live,
             "direct shape presence mismatch at index {i}"
         );
         assert_eq!(
-            fallback.shapes.contains_key(&sk),
+            fallback.shape_index.contains_key(&sk),
             should_live,
             "fallback shape presence mismatch at index {i}"
         );
@@ -304,15 +304,15 @@ fn rest_after_repeat_probe_repairs_shapes_even_when_counts_match() {
     // `rest()` drops `def_key` and keeps `probe_key`: both maps now have len 1, yet `shapes[sk]`
     // was dangling until `mark_untracked()` forces `retain_shapes` to repair it.
     ts.rest();
-    assert_eq!((ts.cached_layout_count(), ts.shapes.len()), (1, 1));
-    assert!(ts.shapes.values().all(|k| ts.layouts.contains_key(k)));
-    assert!(ts.shapes.contains_key(&sk));
+    assert_eq!((ts.cached_layout_count(), ts.shape_index.len()), (1, 1));
+    assert!(ts.shape_index.values().all(|k| ts.layouts.contains_key(k)));
+    assert!(ts.shape_index.contains_key(&sk));
 
     // A subsequent supersede + end_commit cleanly evicts the repaired probe entry.
     ts.supersede(sk);
     ts.end_commit();
     assert_eq!(ts.cached_layout_count(), 0);
-    assert_eq!(ts.shapes.len(), 0);
+    assert_eq!(ts.shape_index.len(), 0);
 }
 #[test]
 fn touch_where_skips_entries_already_at_or_newer_than_target_gen() {

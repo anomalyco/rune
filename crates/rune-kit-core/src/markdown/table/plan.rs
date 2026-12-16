@@ -181,7 +181,7 @@ impl TablePlan {
             frame = frame.fill(fill);
         }
         if let Some(ring) = g.ring {
-            let radii = corners(6.0);
+            let radii = corners(p.style.table_radius);
             frame = frame.corners(radii);
             if p.style.table_frame.is_some() {
                 // Extend the inset shadow beyond each open end. The piece's

@@ -1,0 +1,506 @@
+//! Exact analytic winding scan-conversion and 5-tap LCD FIR subpixel filtering
+//! for [`super::Mask`].
+
+use crate::geom::{Fill, Format, Origin, Placement};
+/// Cap on distinct Y-crossing events per pixel row to bound pathological self-intersections.
+const MAX_ROW_Y_EVENTS: usize = 64;
+
+pub(super) struct RenderPlan {
+    pub(super) placement: Placement,
+    pub(super) format: Format,
+    pub(super) origin: Origin,
+    pub(super) fill: Fill,
+    pub(super) shift_x: f32,
+    pub(super) shift_y: f32,
+    pub(super) crisp_edges: bool,
+    pub(super) embolden_aux: bool,
+    pub(super) cell_accumulation: bool,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ClipEdge {
+    ay: f32,
+    by: f32,
+    ax: f32,
+    dx_dy: f32,
+    dir: i8,
+}
+
+impl ClipEdge {
+    #[inline]
+    fn x_at(&self, y: f32) -> f32 {
+        self.ax + (y - self.ay) * self.dx_dy
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct RowEdge {
+    edge_idx: u32,
+    x0: f32,
+    x1: f32,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SlabEdge {
+    x_top: f32,
+    x_bot: f32,
+    x_mid: f32,
+    dir: i8,
+}
+
+/// Reusable scanline buffers kept inside [`super::Scratch`].
+#[derive(Default, Debug)]
+pub(super) struct ScanScratch {
+    edges: Vec<ClipEdge>,
+    bucket_heads: Vec<u32>,
+    edge_next: Vec<u32>,
+    active: Vec<u32>,
+    row_edges: Vec<RowEdge>,
+    slab_ys: Vec<f32>,
+    slab_edges: Vec<SlabEdge>,
+    row_accum: Vec<f32>,
+    row_cov: Vec<f32>,
+}
+
+impl ScanScratch {
+    pub(super) fn clear(&mut self) {
+        self.edges.clear();
+        self.bucket_heads.clear();
+        self.edge_next.clear();
+        self.active.clear();
+        self.row_edges.clear();
+        self.slab_ys.clear();
+        self.slab_edges.clear();
+        self.row_accum.clear();
+        self.row_cov.clear();
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.edges
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ClipEdge>())
+            .saturating_add(
+                self.bucket_heads
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.edge_next
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.active
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                self.row_edges
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RowEdge>()),
+            )
+            .saturating_add(
+                self.slab_ys
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.slab_edges
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<SlabEdge>()),
+            )
+            .saturating_add(
+                self.row_accum
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.row_cov
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+    }
+}
+
+pub(super) fn clear_surface(
+    buffer: &mut [u8],
+    w: u32,
+    h: u32,
+    channels: usize,
+    pitch: Option<usize>,
+) {
+    let Some(row_bytes) = (w as usize).checked_mul(channels) else {
+        return;
+    };
+    let stride = pitch.unwrap_or(row_bytes).max(row_bytes);
+    for row in 0..h as usize {
+        let Some(start) = row.checked_mul(stride) else {
+            break;
+        };
+        let Some(end) = start.checked_add(row_bytes) else {
+            break;
+        };
+        let Some(dst) = buffer.get_mut(start..end) else {
+            break;
+        };
+        dst.fill(0);
+    }
+}
+
+#[inline]
+fn add_edge_to_row(accum: &mut [f32], grid_w: usize, x_top: f32, x_bot: f32, sdy: f32) {
+    let (xa, xb) = if x_top <= x_bot {
+        (x_top, x_bot)
+    } else {
+        (x_bot, x_top)
+    };
+    let grid_w_f = grid_w as f32;
+    if xb <= 0.0 {
+        accum[0] += sdy;
+        return;
+    }
+    if xa >= grid_w_f {
+        return;
+    }
+    if xa >= 0.0 {
+        let ix = xa.floor() as usize;
+        if ix < grid_w && xb <= (ix + 1) as f32 {
+            let area = sdy * ((ix + 1) as f32 - 0.5 * (xa + xb));
+            accum[ix] += area;
+            accum[ix + 1] += sdy - area;
+            return;
+        }
+    }
+    let inv_dx = 1.0 / (xb - xa);
+    let mut emitted_dy = 0.0f32;
+    let mut cur_x = if xa < 0.0 {
+        let y_left = sdy * ((0.0 - xa) * inv_dx);
+        accum[0] += y_left;
+        emitted_dy = y_left;
+        0.0
+    } else {
+        xa
+    };
+    let end_x = xb.min(grid_w_f);
+    let right_clamped = xb > grid_w_f;
+    let mut ix = cur_x.floor() as usize;
+    while cur_x < end_x && ix < grid_w {
+        let next_x = ((ix + 1) as f32).min(end_x);
+        let sub_dy = if !right_clamped && next_x == end_x {
+            sdy - emitted_dy
+        } else {
+            let d = sdy * ((next_x - cur_x) * inv_dx);
+            emitted_dy += d;
+            d
+        };
+        let area = sub_dy * ((ix + 1) as f32 - 0.5 * (cur_x + next_x));
+        accum[ix] += area;
+        accum[ix + 1] += sub_dy - area;
+        cur_x = next_x;
+        ix += 1;
+    }
+}
+
+pub(super) fn rasterize_segments(
+    segments: &[[f32; 4]],
+    plan: &RenderPlan,
+    scan: &mut ScanScratch,
+    buffer: &mut [u8],
+    pitch: Option<usize>,
+) {
+    let w = plan.placement.width as usize;
+    let h = plan.placement.height as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let channels = plan.format.channels();
+    let Some(row_bytes) = w.checked_mul(channels) else {
+        return;
+    };
+    let subpixel = plan.format == Format::Subpixel;
+    let x_pad = if subpixel { 2usize } else { 0usize };
+    let Some(padded_grid_w) = row_bytes.checked_add(x_pad * 2) else {
+        return;
+    };
+    let out_stride = pitch.unwrap_or(row_bytes).max(row_bytes);
+    let x_scale = channels as f32;
+    let x_pad_f = x_pad as f32;
+    let y_flip = plan.origin == Origin::BottomLeft;
+    let h_f = h as f32;
+
+    scan.edges.clear();
+    scan.edge_next.clear();
+    scan.bucket_heads.clear();
+    scan.bucket_heads.resize(h, u32::MAX);
+    scan.active.clear();
+    scan.row_accum.resize(padded_grid_w + 1, 0.0);
+    if subpixel {
+        scan.row_cov.resize(padded_grid_w, 0.0);
+    }
+
+    for &[sx0, sy0, sx1, sy1] in segments {
+        let x0 = (sx0 + plan.shift_x) * x_scale + x_pad_f;
+        let x1 = (sx1 + plan.shift_x) * x_scale + x_pad_f;
+        let (y0, y1) = if y_flip {
+            (plan.shift_y - sy0, plan.shift_y - sy1)
+        } else {
+            (sy0 + plan.shift_y, sy1 + plan.shift_y)
+        };
+        if y0 == y1 {
+            continue;
+        }
+        let (mut ax, mut ay, mut bx, mut by, dir) = if y0 < y1 {
+            (x0, y0, x1, y1, 1i8)
+        } else {
+            (x1, y1, x0, y0, -1i8)
+        };
+        if by <= 0.0 || ay >= h_f {
+            continue;
+        }
+        let dx_dy = (f64::from(bx) - f64::from(ax)) / (f64::from(by) - f64::from(ay));
+        if ay < 0.0 {
+            ax = (f64::from(ax) + (0.0 - f64::from(ay)) * dx_dy) as f32;
+            ay = 0.0;
+        }
+        if by > h_f {
+            bx = (f64::from(ax) + (f64::from(h_f) - f64::from(ay)) * dx_dy) as f32;
+            by = h_f;
+        }
+        if !(ax.is_finite() && bx.is_finite() && dx_dy.is_finite() && by > ay) {
+            continue;
+        }
+        let row_start = (ay.floor() as usize).min(h - 1);
+        let idx = scan.edges.len() as u32;
+        scan.edges.push(ClipEdge {
+            ay,
+            by,
+            ax,
+            dx_dy: dx_dy as f32,
+            dir,
+        });
+        scan.edge_next.push(scan.bucket_heads[row_start]);
+        scan.bucket_heads[row_start] = idx;
+    }
+
+    for row in 0..h {
+        let Some(start) = row.checked_mul(out_stride) else {
+            break;
+        };
+        let Some(end) = start.checked_add(row_bytes) else {
+            break;
+        };
+        let Some(dst) = buffer.get_mut(start..end) else {
+            break;
+        };
+        let row_f = row as f32;
+        let row1_f = (row + 1) as f32;
+
+        scan.active.retain(|&idx| scan.edges[idx as usize].by > row_f);
+        let mut head = scan.bucket_heads[row];
+        while head != u32::MAX {
+            scan.active.push(head);
+            head = scan.edge_next[head as usize];
+        }
+        if scan.active.is_empty() {
+            dst.fill(0);
+            continue;
+        }
+
+        if plan.cell_accumulation && !subpixel {
+            let accum = &mut scan.row_accum[..padded_grid_w + 1];
+            accum.fill(0.0);
+            for &idx in &scan.active {
+                let e = scan.edges[idx as usize];
+                let ry0 = e.ay.max(row_f);
+                let ry1 = e.by.min(row1_f);
+                let dy = ry1 - ry0;
+                if dy > 0.0 {
+                    add_edge_to_row(accum, padded_grid_w, e.x_at(ry0), e.x_at(ry1), f32::from(e.dir) * dy);
+                }
+            }
+            let mut cov = 0.0f32;
+            for (d, &delta) in dst.iter_mut().zip(&accum[..row_bytes]) {
+                cov += delta;
+                let a = cov.abs().min(1.0);
+                *d = if plan.crisp_edges {
+                    if a >= 0.5 { 255 } else { 0 }
+                } else {
+                    (a * 255.0 + 0.5) as u8
+                };
+            }
+            continue;
+        }
+
+        scan.slab_ys.clear();
+        scan.slab_ys.push(row_f);
+        scan.slab_ys.push(row1_f);
+        scan.row_edges.clear();
+        for &idx in &scan.active {
+            let e = scan.edges[idx as usize];
+            if e.ay > row_f && e.ay < row1_f {
+                scan.slab_ys.push(e.ay);
+            }
+            if e.by > row_f && e.by < row1_f {
+                scan.slab_ys.push(e.by);
+            }
+            scan.row_edges.push(RowEdge {
+                edge_idx: idx,
+                x0: e.x_at(row_f),
+                x1: e.x_at(row1_f),
+            });
+        }
+        scan.row_edges
+            .sort_unstable_by(|a, b| a.x0.total_cmp(&b.x0).then_with(|| a.x1.total_cmp(&b.x1)));
+
+        let mut max_x1 = f32::NEG_INFINITY;
+        let mut crossing_events = 0usize;
+        for j in 0..scan.row_edges.len() {
+            let rj = scan.row_edges[j];
+            if rj.x1 < max_x1 && crossing_events < MAX_ROW_Y_EVENTS {
+                let ej = scan.edges[rj.edge_idx as usize];
+                for i in (0..j).rev() {
+                    let ri = scan.row_edges[i];
+                    if ri.x1 <= rj.x1 {
+                        continue;
+                    }
+                    let ei = scan.edges[ri.edge_idx as usize];
+                    let y_lo = ei.ay.max(ej.ay).max(row_f);
+                    let y_hi = ei.by.min(ej.by).min(row1_f);
+                    if y_hi <= y_lo {
+                        continue;
+                    }
+                    let denom = (ri.x1 - ri.x0) - (rj.x1 - rj.x0);
+                    if denom.abs() > 1e-7 {
+                        let t = (rj.x0 - ri.x0) / denom;
+                        let y_x = row_f + t;
+                        if y_x > y_lo && y_x < y_hi {
+                            scan.slab_ys.push(y_x);
+                            crossing_events += 1;
+                            if crossing_events >= MAX_ROW_Y_EVENTS {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                max_x1 = rj.x1;
+            }
+        }
+
+        scan.slab_ys.sort_unstable_by(f32::total_cmp);
+        let mut unique_len = 0usize;
+        for i in 0..scan.slab_ys.len() {
+            let y = scan.slab_ys[i];
+            if unique_len == 0 || y - scan.slab_ys[unique_len - 1] > 1e-5 {
+                scan.slab_ys[unique_len] = y;
+                unique_len += 1;
+            }
+        }
+        scan.slab_ys.truncate(unique_len);
+        if let Some(last) = scan.slab_ys.last_mut() {
+            *last = row1_f;
+        }
+
+        let accum = &mut scan.row_accum[..padded_grid_w + 1];
+        accum.fill(0.0);
+
+        for s in 0..scan.slab_ys.len().saturating_sub(1) {
+            let ya = scan.slab_ys[s];
+            let yb = scan.slab_ys[s + 1];
+            let dy = yb - ya;
+            if dy <= 1e-6 {
+                continue;
+            }
+            let ym = 0.5 * (ya + yb);
+            scan.slab_edges.clear();
+            for &idx in &scan.active {
+                let e = scan.edges[idx as usize];
+                if e.ay <= ym && e.by >= ym {
+                    let x_top = e.x_at(ya);
+                    let x_bot = e.x_at(yb);
+                    scan.slab_edges.push(SlabEdge {
+                        x_top,
+                        x_bot,
+                        x_mid: 0.5 * (x_top + x_bot),
+                        dir: e.dir,
+                    });
+                }
+            }
+            if scan.slab_edges.len() < 2 {
+                continue;
+            }
+            scan.slab_edges.sort_unstable_by(|a, b| {
+                a.x_mid
+                    .total_cmp(&b.x_mid)
+                    .then_with(|| a.x_top.total_cmp(&b.x_top))
+            });
+
+            let mut winding: i32 = 0;
+            let mut inside = false;
+            let mut left_top = 0.0f32;
+            let mut left_bot = 0.0f32;
+            for se in &scan.slab_edges {
+                winding += i32::from(se.dir);
+                let now_inside = match plan.fill {
+                    Fill::NonZero => winding != 0,
+                    Fill::EvenOdd => (winding & 1) != 0,
+                };
+                if !inside && now_inside {
+                    inside = true;
+                    left_top = se.x_top;
+                    left_bot = se.x_bot;
+                } else if inside && !now_inside {
+                    inside = false;
+                    add_edge_to_row(accum, padded_grid_w, left_top, left_bot, dy);
+                    add_edge_to_row(accum, padded_grid_w, se.x_top, se.x_bot, -dy);
+                }
+            }
+        }
+
+        if !subpixel {
+            let mut cov = 0.0f32;
+            if plan.crisp_edges {
+                for (d, &delta) in dst.iter_mut().zip(&accum[..row_bytes]) {
+                    cov += delta;
+                    *d = if cov >= 0.5 { 255 } else { 0 };
+                }
+            } else {
+                for (d, &delta) in dst.iter_mut().zip(&accum[..row_bytes]) {
+                    cov += delta;
+                    *d = (cov.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        } else {
+            let mut cov = 0.0f32;
+            for (c, &delta) in scan.row_cov[..padded_grid_w]
+                .iter_mut()
+                .zip(&accum[..padded_grid_w])
+            {
+                cov += delta;
+                *c = cov.clamp(0.0, 1.0);
+            }
+            let raw = &scan.row_cov[..padded_grid_w];
+            if plan.crisp_edges {
+                for (i, d) in dst.iter_mut().enumerate() {
+                    let v = (raw[i]
+                        + 4.0 * raw[i + 1]
+                        + 6.0 * raw[i + 2]
+                        + 4.0 * raw[i + 3]
+                        + raw[i + 4])
+                        * (1.0 / 16.0);
+                    *d = if v >= 0.5 { 255 } else { 0 };
+                }
+            } else {
+                for (i, d) in dst.iter_mut().enumerate() {
+                    let v = (raw[i]
+                        + 4.0 * raw[i + 1]
+                        + 6.0 * raw[i + 2]
+                        + 4.0 * raw[i + 3]
+                        + raw[i + 4])
+                        * (1.0 / 16.0);
+                    *d = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+    }
+}

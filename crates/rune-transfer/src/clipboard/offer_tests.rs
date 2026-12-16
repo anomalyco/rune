@@ -358,7 +358,7 @@ fn assemble_offered_content_queries_only_advertised_mimes_and_falls_back_when_ta
         (matched == "UTF8_STRING").then(|| b"legacy-xterm".to_vec())
     })
     .expect("legacy fallback text");
-    assert_eq!(fallback_queries, vec![("UTF8_STRING".into(), "UTF8_STRING".into())]);
+    assert_eq!(fallback_queries, vec![(MIME_TEXT_UTF8.into(), "UTF8_STRING".into())]);
     assert_eq!(legacy.text(), "legacy-xterm");
 }
 

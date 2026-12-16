@@ -273,12 +273,16 @@ fn degraded_fallback_paints_live_blurred_scene_without_freezing() {
 }
 
 #[test]
-fn pending_gpu_boot_dpr_and_pixel_cap_bounds_backing_buffer_and_upgrades_on_permanent_cpu() {
+fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     use super::super::draw_mode::CpuReason;
 
     assert_eq!(CPU_BOOT_MAX_DPR, 1.25);
     assert_eq!(CPU_BOOT_MAX_PIXELS, 2_000_000);
-    assert!(cpu_reason_caps_boot_dpr(CpuReason::PendingGpu));
+    assert_eq!(CPU_PERMANENT_MAX_DPR, 2.0);
+    assert_eq!(CPU_PERMANENT_SOFT_MAX_PIXELS, 6_000_000);
+    assert_eq!(CPU_PERMANENT_HARD_MAX_PIXELS, 8_300_000);
+
+    assert_eq!(CpuBackingCap::for_reason(CpuReason::PendingGpu), CpuBackingCap::Boot);
     for permanent in [
         CpuReason::CpuOnly,
         CpuReason::InitFailed,
@@ -288,94 +292,105 @@ fn pending_gpu_boot_dpr_and_pixel_cap_bounds_backing_buffer_and_upgrades_on_perm
         CpuReason::WebGpuRecovering,
         CpuReason::WebGpuExhausted,
     ] {
-        assert!(!cpu_reason_caps_boot_dpr(permanent), "{permanent:?} must render at full native DPR");
+        assert_eq!(CpuBackingCap::for_reason(permanent), CpuBackingCap::Permanent, "{permanent:?}");
+    }
+    for cap in [CpuBackingCap::Boot, CpuBackingCap::Permanent, CpuBackingCap::Native] {
+        assert_eq!(cap.effective(true), cap);
+        assert_eq!(cap.effective(false), CpuBackingCap::Native);
     }
 
-    // High-DPR displays cap at 1.25x only while temporary boot cap is active.
-    assert_eq!(cpu_backing_scale(3.0, true), 1.25);
-    assert_eq!(cpu_backing_scale(2.5, true), 1.25);
-    assert_eq!(cpu_backing_scale(2.0, true), 1.25);
-    assert_eq!(cpu_backing_scale(1.5, true), 1.25);
-    assert_eq!(cpu_backing_scale(1.25, true), 1.25);
-    assert_eq!(cpu_backing_scale(1.0, true), 1.0);
-    assert_eq!(cpu_backing_scale(3.0, false), 3.0);
-    assert_eq!(cpu_backing_scale(2.0, false), 2.0);
-    assert!(cpu_backing_scale(f32::NAN, true).is_nan());
-    assert_eq!(cpu_backing_scale(f32::INFINITY, true), f32::INFINITY);
+    assert_eq!(cpu_backing_scale(3.0, CpuBackingCap::Boot), 1.25);
+    assert_eq!(cpu_backing_scale(2.0, CpuBackingCap::Boot), 1.25);
+    assert_eq!(cpu_backing_scale(1.0, CpuBackingCap::Boot), 1.0);
+    assert_eq!(cpu_backing_scale(3.0, CpuBackingCap::Permanent), 2.0);
+    assert_eq!(cpu_backing_scale(2.0, CpuBackingCap::Permanent), 2.0);
+    assert_eq!(cpu_backing_scale(1.5, CpuBackingCap::Permanent), 1.5);
+    assert_eq!(cpu_backing_scale(1.0, CpuBackingCap::Permanent), 1.0);
+    assert_eq!(cpu_backing_scale(3.0, CpuBackingCap::Native), 3.0);
+    assert!(cpu_backing_scale(f32::NAN, CpuBackingCap::Boot).is_nan());
+    assert_eq!(cpu_backing_scale(f32::INFINITY, CpuBackingCap::Permanent), f32::INFINITY);
 
-    // 3x iPhone Pro Max (440 x 956 CSS pt -> 1320 x 2868 native px): capped at 1.25x -> 550 x 1195
-    // (657,250 px, ~2.5 MiB vs 14.4 MiB native).
-    let native_phone = (1320, 2868);
-    let phone_boot_scale = cpu_backing_scale_for_size(native_phone, 3.0, true);
-    assert_eq!(phone_boot_scale, 1.25);
-    let capped_phone = cpu_backing_size(native_phone, 3.0, phone_boot_scale);
-    assert_eq!(capped_phone, (550, 1195));
-    assert!(u64::from(capped_phone.0) * u64::from(capped_phone.1) <= CPU_BOOT_MAX_PIXELS);
-    assert_eq!(
-        cpu_backing_size(native_phone, 3.0, cpu_backing_scale_for_size(native_phone, 3.0, false)),
-        native_phone,
-    );
+    // 3x iPhone Pro Max (1320 x 2868 @ 3x): Boot 1.25x (550x1195), Permanent 2.0x (880x1912), Native 3.0x.
+    let phone = (1320, 2868);
+    let phone_boot_s = cpu_backing_scale_for_size(phone, 3.0, CpuBackingCap::Boot);
+    let phone_perm_s = cpu_backing_scale_for_size(phone, 3.0, CpuBackingCap::Permanent);
+    assert_eq!(phone_boot_s, 1.25);
+    assert_eq!(phone_perm_s, 2.0);
+    let phone_boot = cpu_backing_size(phone, 3.0, phone_boot_s);
+    let phone_perm = cpu_backing_size(phone, 3.0, phone_perm_s);
+    assert_eq!(phone_boot, (550, 1195));
+    assert_eq!(phone_perm, (880, 1912));
+    assert_eq!(cpu_backing_size(phone, 3.0, cpu_backing_scale_for_size(phone, 3.0, CpuBackingCap::Native)), phone);
 
-    // Standard 1x desktop (1280 x 800 = 1.02M px): stays uncapped at 1.0x (no scaled repaint).
-    assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, true), 1.0);
-    assert_eq!(cpu_backing_size((1280, 800), 1.0, 1.0), (1280, 800));
+    // 2x MBP 14" (3024 x 1964 = 5.94M <= 6M soft): stays full 2.0x in Permanent.
+    assert_eq!(cpu_backing_scale_for_size((3024, 1964), 2.0, CpuBackingCap::Permanent), 2.0);
+    assert_eq!(cpu_backing_size((3024, 1964), 2.0, 2.0), (3024, 1964));
 
-    // High-resolution and wide displays (WUXGA, MacBook 14" 2x, ultrawide, iPad Pro, 4K, 5K, 8K,
-    // and extreme aspect ratios) stay strictly within <= 2.0M physical pixels (for both
-    // `cpu_backing_size` and `paint_at_scale` rounding) while PendingGpu is active, then upgrade
-    // to full native DPR on permanent CPU fallback.
-    for (label, native_size, native_dpr) in [
-        ("1920x1200 1x", (1920, 1200), 1.0f32),
-        ("3024x1964 2x", (3024, 1964), 2.0f32),
-        ("3440x1440 1x", (3440, 1440), 1.0f32),
-        ("iPad Pro 13 2x", (2048, 2732), 2.0f32),
-        ("4K Retina 2x", (3840, 2160), 2.0f32),
-        ("4K 1x", (3840, 2160), 1.0f32),
-        ("5K Retina 2x", (5120, 2880), 2.0f32),
-        ("5K Retina 3x", (5120, 2880), 3.0f32),
-        ("8K 1x", (7680, 4320), 1.0f32),
-        ("8K 2x", (7680, 4320), 2.0f32),
-        ("8K 3x", (7680, 4320), 3.0f32),
-        ("Ultra-wide strip 1x", (10_000_000, 1), 1.0f32),
+    // 4K @ 1x (3840 x 2160 = 8.29M): floored at 1.0x and <= 8.3M hard ceiling -> stays crisp 1.0x.
+    assert_eq!(cpu_backing_scale_for_size((3840, 2160), 1.0, CpuBackingCap::Permanent), 1.0);
+    assert_eq!(cpu_backing_size((3840, 2160), 1.0, 1.0), (3840, 2160));
+
+    // Standard 1x desktop (1280 x 800): uncapped in both Boot and Permanent (no upgrade redraw).
+    assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, CpuBackingCap::Boot), 1.0);
+    assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, CpuBackingCap::Permanent), 1.0);
+    assert!(!cpu_needs_backing_resize((1280, 800), (1280, 800), 1.0, CpuBackingCap::Permanent));
+
+    // Full display matrix across Boot, Permanent, and Native.
+    for (label, native_size, native_dpr, perm_ceiling) in [
+        ("1920x1200 1x", (1920, 1200), 1.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("3024x1964 2x", (3024, 1964), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("3440x1440 1x", (3440, 1440), 1.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("iPad Pro 13 2x", (2048, 2732), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("4K Retina 2x", (3840, 2160), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("4K 1x", (3840, 2160), 1.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
+        ("5K Retina 2x", (5120, 2880), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("5K Retina 3x", (5120, 2880), 3.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("8K 1x", (7680, 4320), 1.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
+        ("8K 2x", (7680, 4320), 2.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
+        ("8K 3x", (7680, 4320), 3.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("Ultra-wide strip 1x", (10_000_000, 1), 1.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
     ] {
-        let boot_scale = cpu_backing_scale_for_size(native_size, native_dpr, true);
-        assert!(boot_scale.is_finite() && boot_scale > 0.0 && boot_scale <= CPU_BOOT_MAX_DPR, "{label}: {boot_scale}");
-        let capped = cpu_backing_size(native_size, native_dpr, boot_scale);
-        assert!(capped.0 >= 1 && capped.1 >= 1, "{label}: {capped:?}");
-        let px = u64::from(capped.0) * u64::from(capped.1);
-        assert!(
-            px <= CPU_BOOT_MAX_PIXELS,
-            "{label}: PendingGpu backing {capped:?} ({px} px) exceeded {CPU_BOOT_MAX_PIXELS}",
-        );
-        let paint_w = ((native_size.0 as f32 / native_dpr) * boot_scale).round().max(1.0) as u32;
-        let paint_h = ((native_size.1 as f32 / native_dpr) * boot_scale).round().max(1.0) as u32;
-        let paint_px = u64::from(paint_w) * u64::from(paint_h);
-        assert!(
-            paint_px <= CPU_BOOT_MAX_PIXELS,
-            "{label}: paint_at_scale target ({paint_w}, {paint_h}) ({paint_px} px) exceeded {CPU_BOOT_MAX_PIXELS}",
-        );
-        assert!(cpu_needs_dpr_upgrade_redraw(capped, native_size), "{label}: must upgrade on permanent fallback");
-        // Permanent CPU fallback restores full native DPR and native pixel dimensions.
-        let full_scale = cpu_backing_scale_for_size(native_size, native_dpr, false);
-        assert_eq!(full_scale, native_dpr, "{label}: permanent CPU fallback must restore full DPR");
-        assert_eq!(cpu_backing_size(native_size, native_dpr, full_scale), native_size);
+        let boot_s = cpu_backing_scale_for_size(native_size, native_dpr, CpuBackingCap::Boot);
+        assert!(boot_s.is_finite() && boot_s > 0.0 && boot_s <= CPU_BOOT_MAX_DPR, "{label}: {boot_s}");
+        let boot_sz = cpu_backing_size(native_size, native_dpr, boot_s);
+        let boot_px = u64::from(boot_sz.0) * u64::from(boot_sz.1);
+        assert!(boot_px <= CPU_BOOT_MAX_PIXELS, "{label}: Boot {boot_sz:?} ({boot_px})");
+        let paint_w = ((native_size.0 as f32 / native_dpr) * boot_s).round().max(1.0) as u32;
+        let paint_h = ((native_size.1 as f32 / native_dpr) * boot_s).round().max(1.0) as u32;
+        assert!(u64::from(paint_w) * u64::from(paint_h) <= CPU_BOOT_MAX_PIXELS, "{label}: Boot paint");
+
+        let perm_s = cpu_backing_scale_for_size(native_size, native_dpr, CpuBackingCap::Permanent);
+        assert!(perm_s.is_finite() && perm_s > 0.0 && perm_s <= CPU_PERMANENT_MAX_DPR, "{label}: {perm_s}");
+        let perm_sz = cpu_backing_size(native_size, native_dpr, perm_s);
+        let perm_px = u64::from(perm_sz.0) * u64::from(perm_sz.1);
+        assert!(perm_px <= perm_ceiling, "{label}: Permanent {perm_sz:?} ({perm_px}) > {perm_ceiling}");
+        let pp_w = ((native_size.0 as f32 / native_dpr) * perm_s).round().max(1.0) as u32;
+        let pp_h = ((native_size.1 as f32 / native_dpr) * perm_s).round().max(1.0) as u32;
+        assert!(u64::from(pp_w) * u64::from(pp_h) <= perm_ceiling, "{label}: Permanent paint");
+        assert!(cpu_needs_backing_resize(boot_sz, native_size, native_dpr, CpuBackingCap::Permanent), "{label}: upgrade");
+        assert!(!cpu_needs_backing_resize(perm_sz, native_size, native_dpr, CpuBackingCap::Permanent), "{label}: steady");
+
+        let nat_s = cpu_backing_scale_for_size(native_size, native_dpr, CpuBackingCap::Native);
+        assert_eq!(nat_s, native_dpr, "{label}: Native");
+        assert_eq!(cpu_backing_size(native_size, native_dpr, nat_s), native_size);
     }
 
-    // Invalid scales pass through safely without panicking.
-    assert!(cpu_backing_scale_for_size((3840, 2160), f32::NAN, true).is_nan());
-    assert_eq!(cpu_backing_scale_for_size((3840, 2160), f32::INFINITY, true), f32::INFINITY);
-    assert_eq!(cpu_backing_scale_for_size((3840, 2160), 0.0, true), 0.0);
+    assert!(cpu_backing_scale_for_size((3840, 2160), f32::NAN, CpuBackingCap::Permanent).is_nan());
+    assert_eq!(cpu_backing_scale_for_size((3840, 2160), f32::INFINITY, CpuBackingCap::Permanent), f32::INFINITY);
+    assert_eq!(cpu_backing_scale_for_size((3840, 2160), 0.0, CpuBackingCap::Permanent), 0.0);
 
-    // Upgrade redraw triggers when permanent fallback leaves a boot-capped size behind.
-    assert!(cpu_needs_dpr_upgrade_redraw(capped_phone, native_phone));
-    assert!(!cpu_needs_dpr_upgrade_redraw(native_phone, native_phone));
-    assert!(!cpu_needs_dpr_upgrade_redraw((0, 0), native_phone));
+    // Upgrade redraw transitions Boot -> Permanent, stays quiet at steady Permanent or hidden (0, 0).
+    assert!(cpu_needs_backing_resize(phone_boot, phone, 3.0, CpuBackingCap::Permanent));
+    assert!(!cpu_needs_backing_resize(phone_perm, phone, 3.0, CpuBackingCap::Permanent));
+    assert!(cpu_needs_backing_resize(phone_perm, phone, 3.0, CpuBackingCap::Native));
+    assert!(!cpu_needs_backing_resize((0, 0), phone, 3.0, CpuBackingCap::Permanent));
 
-    // Handover drift skips mismatched boot-capped CPU vs full-DPR GPU buffer sizes.
-    assert!(should_count_handover_drift_for_size(true, false, native_phone, native_phone));
-    assert!(!should_count_handover_drift_for_size(true, false, capped_phone, native_phone));
-    assert!(!should_count_handover_drift_for_size(true, true, native_phone, native_phone));
-    assert!(!should_count_handover_drift_for_size(false, false, native_phone, native_phone));
+    // Handover drift skips mismatched capped CPU vs full-DPR GPU buffer sizes.
+    assert!(should_count_handover_drift_for_size(true, false, phone, phone));
+    assert!(!should_count_handover_drift_for_size(true, false, phone_boot, phone));
+    assert!(!should_count_handover_drift_for_size(true, false, phone_perm, phone));
+    assert!(!should_count_handover_drift_for_size(true, true, phone, phone));
+    assert!(!should_count_handover_drift_for_size(false, false, phone, phone));
 }
 
 #[test]
@@ -392,7 +407,7 @@ fn paint_at_scale_renders_capped_boot_cpu_frame_while_preserving_3x_runtime_scal
     let boot_scale = cpu_backing_scale_for_size(
         (120, 60),
         rt.core().env.scale,
-        cpu_reason_caps_boot_dpr(super::super::draw_mode::CpuReason::PendingGpu),
+        CpuBackingCap::for_reason(super::super::draw_mode::CpuReason::PendingGpu),
     );
     assert_eq!(boot_scale, 1.25);
     let scaled = rt.core_mut().paint_at_scale(boot_scale).expect("1.25x boot paint");
@@ -518,7 +533,7 @@ fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
     assert_eq!(buffer.capacity(), 0, "BGRA framebuffer freed on tab hide");
     assert_eq!(size, (0, 0), "backing size zeroed so next paint reallocates canvas + buffer");
     assert_eq!(strip_h, 0);
-    assert!(!cpu_needs_dpr_upgrade_redraw(size, NATIVE_SIZE));
+    assert!(!cpu_needs_backing_resize(size, NATIVE_SIZE, 1.0, CpuBackingCap::Permanent));
     assert!(!should_count_handover_drift_for_size(true, false, size, NATIVE_SIZE));
     assert_eq!(rt.core().text.atlas.data.capacity(), 0);
     assert!(rt.core().text.atlas.resets() > resets_before);
@@ -695,4 +710,252 @@ fn cpu_canvas_failed_strip_alloc_rolls_back_and_retry_repaints_all_tiles() {
     assert!(has_strip);
     assert_eq!(retry, initial, "retry must repaint the full cold tile set");
     assert_eq!(buffer, before_hide);
+}
+
+fn scalar_swizzle_oracle(bgra_rows: &[u8], canvas_w: u32, x0: u32, rw: u32, rh: u32, transparent: bool) -> Vec<u8> {
+    let mut expected = Vec::with_capacity((rw * rh * 4) as usize);
+    for row in 0..rh as usize {
+        for col in 0..rw as usize {
+            let p = (row * canvas_w as usize + x0 as usize + col) * 4;
+            let (b, g, r, a) = (bgra_rows[p], bgra_rows[p + 1], bgra_rows[p + 2], bgra_rows[p + 3]);
+            if !transparent {
+                expected.extend_from_slice(&[r, g, b, a]);
+            } else if a == 255 {
+                expected.extend_from_slice(&[r, g, b, 255]);
+            } else if a == 0 {
+                expected.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let a32 = u32::from(a);
+                let half = a32 >> 1;
+                expected.push(((u32::from(r) * 255 + half) / a32).min(255) as u8);
+                expected.push(((u32::from(g) * 255 + half) / a32).min(255) as u8);
+                expected.push(((u32::from(b) * 255 + half) / a32).min(255) as u8);
+                expected.push(a);
+            }
+        }
+    }
+    expected
+}
+
+#[test]
+fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and_all_alphas() {
+    let mut out = Vec::new();
+    // 1. Invalid / empty / out-of-bounds / short inputs fail and clear out_rgba.
+    out.extend_from_slice(&[1, 2, 3, 4]);
+    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 0, 0, 1, 1, false, &mut out));
+    assert!(out.is_empty());
+    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 0, 1, false, &mut out));
+    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 1, 0, false, &mut out));
+    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 3, 2, 1, false, &mut out));
+    assert!(!swizzle_bgra_strip_to_rgba(&[0; 12], 4, 0, 4, 1, false, &mut out));
+    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, u32::MAX, 1, 1, false, &mut out));
+
+    // 2. Prime widths (1, 3, 7, 17, 65) exercise 16B SIMD, 8B SWAR, and 4B tail in full & sub-width modes.
+    for transparent in [false, true] {
+        for &w in &[1u32, 3, 7, 17, 65] {
+            let h = 5u32;
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for (i, px) in buf.chunks_exact_mut(4).enumerate() {
+                let a = match i % 7 {
+                    0 => 0,
+                    1 | 2 => 255,
+                    _ => ((i * 37) & 0xff) as u8,
+                };
+                px[0] = ((i * 13 + 5) & 0xff) as u8;
+                px[1] = ((i * 29 + 11) & 0xff) as u8;
+                px[2] = ((i * 53 + 19) & 0xff) as u8;
+                px[3] = a;
+            }
+            // Full-width swizzle.
+            assert!(swizzle_bgra_strip_to_rgba(&buf, w, 0, w, h, transparent, &mut out));
+            assert_eq!(out, scalar_swizzle_oracle(&buf, w, 0, w, h, transparent), "full w={w} t={transparent}");
+            // Sub-width slices covering odd/even offsets and widths.
+            if w >= 3 {
+                let x0 = 1;
+                let rw = w - 2;
+                assert!(swizzle_bgra_strip_to_rgba(&buf, w, x0, rw, h, transparent, &mut out));
+                assert_eq!(out, scalar_swizzle_oracle(&buf, w, x0, rw, h, transparent), "sub w={w} t={transparent}");
+            }
+        }
+    }
+
+    // 3. Exhaustive a in 0..=255 translucent ramp (white glow, black shadow, coral edge, junk RGB at a=0, over-clamped).
+    let w = 256u32;
+    let h = 4u32;
+    let mut ramp = vec![0u8; (w * h * 4) as usize];
+    for a in 0..256usize {
+        let r0 = a * 4;
+        ramp[r0..r0 + 4].copy_from_slice(&[a as u8, a as u8, a as u8, a as u8]);
+        let r1 = (256 + a) * 4;
+        ramp[r1..r1 + 4].copy_from_slice(&[0, 0, 0, a as u8]);
+        let r2 = (512 + a) * 4;
+        ramp[r2..r2 + 4].copy_from_slice(&[
+            ((64 * a + 127) / 255) as u8,
+            ((128 * a + 127) / 255) as u8,
+            a as u8,
+            a as u8,
+        ]);
+        let r3 = (768 + a) * 4;
+        ramp[r3..r3 + 4].copy_from_slice(&[240, 200, 180, if a % 3 == 0 { 0 } else { a as u8 }]);
+    }
+    assert!(swizzle_bgra_strip_to_rgba(&ramp, w, 0, w, h, true, &mut out));
+    assert_eq!(out, scalar_swizzle_oracle(&ramp, w, 0, w, h, true));
+    // Verify white glow unpremultiplies cleanly to [255, 255, 255, a] and alpha=0 clears junk RGB.
+    assert_eq!(&out[0..4], &[0, 0, 0, 0]);
+    for a in 1..256usize {
+        assert_eq!(&out[a * 4..a * 4 + 4], &[255, 255, 255, a as u8], "white glow a={a}");
+    }
+    assert_eq!(&out[768 * 4..768 * 4 + 4], &[0, 0, 0, 0], "alpha=0 clears non-zero premul junk");
+
+    // 4. Multi-strip (> 256 rows) upload matches full-frame oracle pixel-for-pixel.
+    let (mw, mh) = (19u32, 300u32);
+    let mut tall = vec![0u8; (mw * mh * 4) as usize];
+    for (i, b) in tall.iter_mut().enumerate() {
+        *b = ((i * 17 + 3) & 0xff) as u8;
+    }
+    let mut canvas = vec![0x33u8; (mw * mh * 4) as usize];
+    let strips: Vec<_> = dirty_rect_strip_slices(mw, mh, [3, 10, 16, 290], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    assert_eq!(strips.len(), 2);
+    for s in strips {
+        assert!(swizzle_bgra_strip_to_rgba(&tall[s.byte_start..s.byte_end], mw, s.x0, s.rw, s.rh, false, &mut out));
+        for row in 0..s.rh as usize {
+            let dst = ((s.y0 as usize + row) * mw as usize + s.x0 as usize) * 4;
+            let src = row * s.rw as usize * 4;
+            canvas[dst..dst + s.rw as usize * 4].copy_from_slice(&out[src..src + s.rw as usize * 4]);
+        }
+    }
+    let full_expected = scalar_swizzle_oracle(&tall, mw, 0, mw, mh, false);
+    for y in 0..mh as usize {
+        for x in 0..mw as usize {
+            let p = (y * mw as usize + x) * 4;
+            if (3..16).contains(&x) && (10..290).contains(&y) {
+                assert_eq!(&canvas[p..p + 4], &full_expected[p..p + 4], "strip ({x},{y})");
+            } else {
+                assert_eq!(&canvas[p..p + 4], &[0x33; 4], "untouched ({x},{y})");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cpu-boot")]
+#[test]
+fn scroll_frame_direct_rect_upload_matches_full_framebuffer_without_self_blit() {
+    use crate::pixels::ImageAtlas;
+    use crate::render::{Instance, KIND_RECT, NO_CLIP};
+    use crate::text::Atlas;
+
+    let make_rect = |bounds: [f32; 4], fill: [f32; 4], clip: [f32; 4]| Instance {
+        rect: bounds,
+        radii: [0.0; 4],
+        fill,
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip,
+        fade: [0; 4],
+    };
+
+    let (w, h) = (320u32, 320u32);
+    let clip = [8.0f32, 48.0, 312.0, 272.0];
+    let clear = [0.08, 0.09, 0.12, 1.0];
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let build_scene = |scroll_y: f32| {
+        let mut out = Vec::new();
+        out.push(make_rect([0.0, 0.0, w as f32, h as f32], clear, NO_CLIP));
+        out.push(make_rect([0.0, 0.0, w as f32, clip[1]], [0.12, 0.14, 0.18, 1.0], NO_CLIP));
+        for i in 0..32u32 {
+            let y = clip[1] + 6.0 + i as f32 * 40.0 - scroll_y;
+            let fill = [
+                0.15 + ((i * 29) % 70) as f32 / 100.0,
+                0.15 + ((i * 53) % 70) as f32 / 100.0,
+                0.18 + ((i * 71) % 70) as f32 / 100.0,
+                1.0,
+            ];
+            out.push(make_rect([clip[0] + 8.0, y, clip[2] - clip[0] - 16.0, 32.0], fill, clip));
+        }
+        out.push(make_rect([0.0, clip[3], w as f32, h as f32 - clip[3]], [0.12, 0.14, 0.18, 1.0], NO_CLIP));
+        out
+    };
+
+    let mut painter = CpuPainter::new(1);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let mut virtual_canvas = vec![0u8; (w * h * 4) as usize];
+    let mut strip = Vec::new();
+    let mut saw_scroll = false;
+
+    for offset in [0.0f32, 32.0, 74.0, 130.0, 88.0, 16.0] {
+        let instances = build_scene(offset);
+        let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
+        let painted = painter.paint(&scene, &mut Target::new(&mut bgra, w, h)).expect("scroll paint");
+        if painted.scrolled.is_some() {
+            saw_scroll = true;
+        }
+        // Replay ONLY `&painted.rects` via strip swizzle (ZERO drawImage self-blit!).
+        for &rect in &painted.rects {
+            for u in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
+                assert!(swizzle_bgra_strip_to_rgba(&bgra[u.byte_start..u.byte_end], w, u.x0, u.rw, u.rh, false, &mut strip));
+                for row in 0..u.rh as usize {
+                    let dst = ((u.y0 as usize + row) * w as usize + u.x0 as usize) * 4;
+                    let src = row * u.rw as usize * 4;
+                    virtual_canvas[dst..dst + u.rw as usize * 4].copy_from_slice(&strip[src..src + u.rw as usize * 4]);
+                }
+            }
+        }
+        let expected = scalar_swizzle_oracle(&bgra, w, 0, w, h, false);
+        assert_eq!(virtual_canvas, expected, "virtual canvas must match framebuffer bit-for-bit at offset {offset}");
+    }
+    assert!(saw_scroll, "expected painter to trigger internal scroll shift on at least one step");
+}
+
+#[test]
+fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
+    // 1. Tall 440 x 5000 CSS island at DPR 3 whose host size was clamped to 4096 px tall:
+    // computing scale against clamped `(1320, 4096)` would pick 2.0x and let `paint_at_scale(2.0)`
+    // allocate `880 x 10000 = 8.8M` px (> 8.3M hard cap). Using `cpu_effective_native_size` keeps
+    // the actual painted buffer strictly within soft (6M) and hard (8.3M) limits.
+    let clamped_host = (1320u32, 4096u32);
+    let tall_vp = (440.0f32, 5000.0f32);
+    let paint_native = cpu_effective_native_size(clamped_host, tall_vp, 3.0);
+    assert_eq!(paint_native, (1320, 15_000));
+    let tall_scale = cpu_backing_scale_for_size(paint_native, 3.0, CpuBackingCap::Permanent);
+    assert!(tall_scale < 2.0, "440x5000@3x must scale below 2.0x, got {tall_scale}");
+    let tall_size = cpu_backing_size(paint_native, 3.0, tall_scale);
+    let tall_px = u64::from(tall_size.0) * u64::from(tall_size.1);
+    assert!(tall_px <= CPU_PERMANENT_SOFT_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 6M");
+    assert!(tall_px <= CPU_PERMANENT_HARD_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 8.3M");
+
+    let mut tall_rt = Runtime::new(
+        (),
+        |_, _| el().size(440.0, 5000.0).fill(Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 }),
+        tall_vp,
+        Env::new(true, 3.0),
+    );
+    tall_rt.frame(0.0);
+    let tall_scaled = tall_rt.core_mut().paint_at_scale(tall_scale).expect("tall island paint_at_scale");
+    assert_eq!(tall_scaled.size, tall_size);
+    assert!(u64::from(tall_scaled.size.0) * u64::from(tall_scaled.size.1) <= CPU_PERMANENT_HARD_MAX_PIXELS);
+    assert!(!cpu_needs_backing_resize(tall_scaled.size, paint_native, 3.0, CpuBackingCap::Permanent));
+
+    // 2. Fractional DPR rounding parity: `(927, 1800)` at `native_scale = 2.4` -> Permanent `2.0x`
+    // must compute `(772, 1500)` identically in both `cpu_backing_size` and `paint_at_scale` so
+    // `cpu_needs_backing_resize` never triggers a spurious redraw.
+    let frac_native = (927u32, 1800u32);
+    let frac_scale = cpu_backing_scale_for_size(frac_native, 2.4, CpuBackingCap::Permanent);
+    assert_eq!(frac_scale, 2.0);
+    let frac_size = cpu_backing_size(frac_native, 2.4, frac_scale);
+    assert_eq!(frac_size, (772, 1500));
+
+    const FRAC_VP: (f32, f32) = (927.0 / 2.4, 1800.0 / 2.4);
+    let mut frac_rt = Runtime::new(
+        (),
+        |_, _| el().size(FRAC_VP.0, FRAC_VP.1).fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
+        FRAC_VP,
+        Env::new(true, 2.4),
+    );
+    frac_rt.frame(0.0);
+    let frac_scaled = frac_rt.core_mut().paint_at_scale(frac_scale).expect("fractional 2.4->2.0 paint_at_scale");
+    assert_eq!(frac_scaled.size, (772, 1500));
+    assert_eq!(frac_scaled.size, frac_size);
+    assert!(!cpu_needs_backing_resize(frac_scaled.size, frac_native, 2.4, CpuBackingCap::Permanent));
 }

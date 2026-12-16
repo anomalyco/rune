@@ -56,15 +56,42 @@ impl Deferred {
         for read in self.0.borrow().values() { read.replay_cx(replayed); }
     }
 
-    pub(crate) fn insert(&self, index: usize, reads: Reads) {
-        self.0.borrow_mut().insert(index, reads);
+    /// Records `build` for virtual row `index`, reusing that row's previous `Reads` buffer
+    /// (or a pooled buffer) when present so steady-state row rebuilds avoid vec allocations.
+    pub(crate) fn record<R>(&self, index: usize, tracked: bool, build: impl FnOnce() -> R) -> R {
+        let seed = self.0.borrow_mut().remove(&index);
+        let (out, reads) = super::reads::recording_into(tracked, seed, build);
+        if !reads.is_empty() {
+            self.0.borrow_mut().insert(index, reads);
+        } else {
+            super::reads::recycle_reads(reads);
+        }
+        out
     }
 
     pub(crate) fn retain(&self, mut live: impl FnMut(usize) -> bool) {
         let mut rows = self.0.borrow_mut();
-        rows.retain(|&index, _| live(index));
+        rows.retain(|&index, reads| {
+            if live(index) {
+                true
+            } else {
+                super::reads::recycle_reads(std::mem::take(reads));
+                false
+            }
+        });
         let capacity = (rows.len() * 4).max(64);
         if rows.capacity() > capacity { rows.shrink_to(capacity); }
+    }
+
+    pub(super) fn shrink_to_fit(&self) {
+        let mut rows = self.0.borrow_mut();
+        for reads in rows.values_mut() {
+            reads.shrink_to_fit();
+        }
+        let capacity = rows.len().saturating_add(rows.len() / 4).max(8);
+        if rows.capacity() > crate::runtime::hash_usable_cap(capacity) {
+            rows.shrink_to(capacity);
+        }
     }
 
     pub(crate) fn reads(&self) -> Reads {

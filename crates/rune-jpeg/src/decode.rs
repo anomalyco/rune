@@ -1,0 +1,579 @@
+//! Top-level JPEG decode entrypoints (`decode_info`, `decode_rgba8`, `decode_rgb8`, `decode_raw`,
+//! and caller-buffer `*_into` / `*_with_options` variants), combining a zero-scratch `1×1` stack
+//! fast path, a rolling 2-strip MCU-row streaming baseline path, and a full coefficient-buffer
+//! path for progressive and non-interleaved multi-scan streams.
+
+use alloc::vec::Vec;
+
+use crate::color::{OutputFormat, UpsampleFilter, convert_row};
+use crate::error::{DecodeLimits, JpegError, try_alloc_zeroed, try_alloc_zeroed_i16};
+use crate::huffman::{BitReader, HuffmanTable, lookup_table};
+use crate::idct::{idct_8x8, idct_dc_only};
+use crate::info::{Encoding, FrameHeader, JpegInfo, MAX_COMPONENTS, ScanHeader};
+use crate::markers::{DecoderState, NextSection, consume_soi, parse_until_scan};
+use crate::render::{
+    StripBuffers, idct_mcu_row_from_coeffs, render_coeffs_general, run_rolling_strips,
+};
+use crate::scan::{RestartState, decode_block_sequential, decode_scan_into_coeffs};
+
+/// Decode options combining resource [`DecodeLimits`] and chroma [`UpsampleFilter`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Dimension, pixel, byte, and scan-count limits enforced before allocating.
+    pub limits: DecodeLimits,
+    /// Chroma upsampling filter used when components are subsampled.
+    pub upsample: UpsampleFilter,
+}
+
+impl DecodeOptions {
+    /// Creates [`DecodeOptions`] with `limits` and the default [`UpsampleFilter::Triangle`].
+    #[inline]
+    pub const fn new(limits: DecodeLimits) -> Self {
+        Self { limits, upsample: UpsampleFilter::Triangle }
+    }
+
+    /// Returns a copy of `self` with [`Self::upsample`] set to `upsample`.
+    #[inline]
+    pub const fn with_upsample(mut self, upsample: UpsampleFilter) -> Self {
+        self.upsample = upsample;
+        self
+    }
+}
+
+/// Decoded JPEG metadata paired with tightly packed output pixels (top-to-bottom scanline order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedJpeg {
+    /// Parsed frame metadata and extracted `APPn` payloads.
+    pub info: JpegInfo,
+    /// Tightly packed pixels (`width * height * channels` bytes).
+    pub pixels: Vec<u8>,
+}
+
+/// Parses JPEG headers and `APPn` metadata (JFIF, Exif, reassembled `APP2` ICC profile, and Adobe
+/// transform) without decoding pixels, validating dimensions and metadata budgets against `limits`.
+pub fn decode_info(bytes: &[u8], limits: DecodeLimits) -> Result<JpegInfo, JpegError> {
+    let mut pos = consume_soi(bytes)?;
+    let mut state = DecoderState::new(limits, true);
+    match parse_until_scan(bytes, &mut pos, None, &mut state)? {
+        NextSection::Scan { .. } | NextSection::Eoi => state.build_info(bytes),
+    }
+}
+
+/// Decodes a JPEG stream into opaque packed `RGBA8` (`width * height * 4` bytes, `A = 255`).
+pub fn decode_rgba8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedJpeg, JpegError> {
+    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Rgba8)
+}
+
+/// Decodes a JPEG stream into opaque packed `RGBA8` using explicit [`DecodeOptions`].
+pub fn decode_rgba8_with_options(
+    bytes: &[u8],
+    options: DecodeOptions,
+) -> Result<DecodedJpeg, JpegError> {
+    decode_alloc(bytes, options, OutputFormat::Rgba8)
+}
+
+/// Decodes a JPEG stream directly into a caller-supplied `RGBA8` buffer (`width * height * 4`
+/// bytes). The returned [`JpegInfo`] omits `icc_profile` and `exif` allocations; call
+/// [`decode_info`] first (or [`decode_rgba8`]) when metadata is needed.
+pub fn decode_rgba8_into(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    dst: &mut [u8],
+) -> Result<JpegInfo, JpegError> {
+    decode_into(bytes, DecodeOptions::new(limits), OutputFormat::Rgba8, dst)
+}
+
+/// Decodes a JPEG stream directly into a caller-supplied `RGBA8` buffer using explicit
+/// [`DecodeOptions`].
+pub fn decode_rgba8_into_with_options(
+    bytes: &[u8],
+    options: DecodeOptions,
+    dst: &mut [u8],
+) -> Result<JpegInfo, JpegError> {
+    decode_into(bytes, options, OutputFormat::Rgba8, dst)
+}
+
+/// Decodes a JPEG stream into packed `RGB8` (`width * height * 3` bytes).
+pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedJpeg, JpegError> {
+    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Rgb8)
+}
+
+/// Decodes a JPEG stream into packed `RGB8` using explicit [`DecodeOptions`].
+pub fn decode_rgb8_with_options(
+    bytes: &[u8],
+    options: DecodeOptions,
+) -> Result<DecodedJpeg, JpegError> {
+    decode_alloc(bytes, options, OutputFormat::Rgb8)
+}
+
+/// Decodes a JPEG stream directly into a caller-supplied `RGB8` buffer (`width * height * 3`
+/// bytes). Omits `icc_profile` and `exif` allocations; call [`decode_info`] first for metadata.
+pub fn decode_rgb8_into(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    dst: &mut [u8],
+) -> Result<JpegInfo, JpegError> {
+    decode_into(bytes, DecodeOptions::new(limits), OutputFormat::Rgb8, dst)
+}
+
+/// Decodes a JPEG stream directly into a caller-supplied `RGB8` buffer using explicit
+/// [`DecodeOptions`].
+pub fn decode_rgb8_into_with_options(
+    bytes: &[u8],
+    options: DecodeOptions,
+    dst: &mut [u8],
+) -> Result<JpegInfo, JpegError> {
+    decode_into(bytes, options, OutputFormat::Rgb8, dst)
+}
+
+/// Decodes a JPEG stream into upsampled native samples (`Gray` 1 bpp, `Rgb` 3 bpp, `YCbCr` 3 bpp,
+/// `Cmyk` 4 bpp Adobe inverted, `Ycck` 4 bpp converted to Adobe inverted CMYK).
+pub fn decode_raw(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedJpeg, JpegError> {
+    decode_alloc(bytes, DecodeOptions::new(limits), OutputFormat::Raw)
+}
+
+/// Decodes a JPEG stream into upsampled native/CMYK samples using explicit [`DecodeOptions`].
+pub fn decode_raw_with_options(
+    bytes: &[u8],
+    options: DecodeOptions,
+) -> Result<DecodedJpeg, JpegError> {
+    decode_alloc(bytes, options, OutputFormat::Raw)
+}
+
+/// Decodes a JPEG stream directly into a caller-supplied native/CMYK buffer. Omits `icc_profile`
+/// and `exif` allocations; call [`decode_info`] first for metadata.
+pub fn decode_raw_into(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    dst: &mut [u8],
+) -> Result<JpegInfo, JpegError> {
+    decode_into(bytes, DecodeOptions::new(limits), OutputFormat::Raw, dst)
+}
+
+/// Decodes a JPEG stream directly into a caller-supplied native/CMYK buffer using explicit
+/// [`DecodeOptions`].
+pub fn decode_raw_into_with_options(
+    bytes: &[u8],
+    options: DecodeOptions,
+    dst: &mut [u8],
+) -> Result<JpegInfo, JpegError> {
+    decode_into(bytes, options, OutputFormat::Raw, dst)
+}
+
+fn prepare_decode(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    format: OutputFormat,
+    collect_metadata: bool,
+) -> Result<(DecoderState, JpegInfo, ScanHeader, usize, usize), JpegError> {
+    let mut pos = consume_soi(bytes)?;
+    let mut state = DecoderState::new(limits, collect_metadata);
+    let (first_scan, data_start) = match parse_until_scan(bytes, &mut pos, None, &mut state)? {
+        NextSection::Scan { header, data_start } => (header, data_start),
+        NextSection::Eoi => {
+            if state.frame.is_none() {
+                return Err(JpegError::MissingFrameHeader);
+            }
+            return Err(JpegError::MissingScanData);
+        }
+    };
+    if limits.max_scans == 0 {
+        return Err(JpegError::TooManyScans { max: 0 });
+    }
+    let info = state.build_info(bytes)?;
+    let out_len = limits.check_image_bytes(info.width, info.height, format.channels(info.color_space))?;
+    Ok((state, info, first_scan, data_start, out_len))
+}
+
+fn decode_alloc(
+    bytes: &[u8],
+    options: DecodeOptions,
+    format: OutputFormat,
+) -> Result<DecodedJpeg, JpegError> {
+    let (mut state, info, first_scan, data_start, out_len) =
+        prepare_decode(bytes, options.limits, format, true)?;
+    let mut pixels = try_alloc_zeroed(out_len, options.limits.max_bytes)?;
+    decode_body(bytes, &mut state, first_scan, data_start, &info, format, options, &mut pixels)?;
+    Ok(DecodedJpeg { info, pixels })
+}
+
+fn decode_into(
+    bytes: &[u8],
+    options: DecodeOptions,
+    format: OutputFormat,
+    dst: &mut [u8],
+) -> Result<JpegInfo, JpegError> {
+    let (mut state, info, first_scan, data_start, out_len) =
+        prepare_decode(bytes, options.limits, format, false)?;
+    if dst.len() != out_len {
+        return Err(JpegError::InvalidBufferLength { expected: out_len, actual: dst.len() });
+    }
+    decode_body(bytes, &mut state, first_scan, data_start, &info, format, options, dst)?;
+    Ok(info)
+}
+
+fn decode_body(
+    bytes: &[u8],
+    state: &mut DecoderState,
+    first_scan: ScanHeader,
+    data_start: usize,
+    info: &JpegInfo,
+    format: OutputFormat,
+    options: DecodeOptions,
+    dst: &mut [u8],
+) -> Result<(), JpegError> {
+    let frame = state.frame.ok_or(JpegError::MissingFrameHeader)?;
+    let single_scan_seq = frame.encoding != Encoding::Progressive
+        && first_scan.num_components == frame.num_components
+        && first_scan.ss == 0
+        && first_scan.se == 63
+        && first_scan.ah == 0
+        && first_scan.al == 0;
+
+    // ITU-T T.81 §A.2.2: single-component scans are always non-interleaved (1-block MCUs),
+    // regardless of the component's sampling factors.
+    if single_scan_seq && (frame.num_components == 1 || (frame.max_h == 1 && frame.max_v == 1)) {
+        let quants = collect_quants(&frame, &state.quant)?;
+        let (next_marker, pos) = decode_sequential_1x1(
+            bytes,
+            data_start,
+            &frame,
+            &first_scan,
+            &quants,
+            &state.dc_huff,
+            &state.ac_huff,
+            state.restart_interval,
+            info,
+            format,
+            dst,
+        )?;
+        return expect_eoi(bytes, pos, next_marker, state, options.limits.max_scans);
+    }
+
+    if single_scan_seq && frame.has_uniform_divisors() {
+        let quants = collect_quants(&frame, &state.quant)?;
+        let mut br = BitReader::new(bytes, data_start);
+        let mut dc_preds = [0i32; MAX_COMPONENTS];
+        let mut eob_run = 0u32;
+        let mut restart = RestartState::new(state.restart_interval);
+        let total_mcus = frame.mcus_x * frame.mcus_y;
+        let mut seen = 0usize;
+        run_rolling_strips(
+            &frame,
+            info.color_space,
+            format,
+            options.upsample,
+            options.limits,
+            dst,
+            |_my, strip| {
+                decode_mcu_row_into_strip(
+                    &mut br,
+                    &frame,
+                    &first_scan,
+                    &quants,
+                    &state.dc_huff,
+                    &state.ac_huff,
+                    &mut dc_preds,
+                    &mut eob_run,
+                    &mut restart,
+                    total_mcus,
+                    &mut seen,
+                    strip,
+                )
+            },
+        )?;
+        let (next_marker, pos) = br.finish_scan();
+        return expect_eoi(bytes, pos, next_marker, state, options.limits.max_scans);
+    }
+
+    decode_buffered(bytes, state, first_scan, data_start, &frame, info, format, options, dst)
+}
+
+fn collect_quants(
+    frame: &FrameHeader,
+    tables: &[Option<[u16; 64]>; 4],
+) -> Result<[[u16; 64]; MAX_COMPONENTS], JpegError> {
+    let mut out = [[0u16; 64]; MAX_COMPONENTS];
+    for i in 0..frame.num_components {
+        let qid = frame.components[i].quant_table;
+        out[i] = tables[usize::from(qid)].ok_or(JpegError::MissingQuantTable(qid))?;
+    }
+    Ok(out)
+}
+
+/// Zero-scratch fast path for single-scan interleaved `1×1` (4:4:4 / Gray / RGB / CMYK) baseline
+/// streams: each 8×8 MCU is decoded and inverse-transformed on the stack and written directly to
+/// `dst`.
+fn decode_sequential_1x1(
+    bytes: &[u8],
+    data_start: usize,
+    frame: &FrameHeader,
+    scan: &ScanHeader,
+    quants: &[[u16; 64]; MAX_COMPONENTS],
+    dc_huff: &[Vec<HuffmanTable>; 4],
+    ac_huff: &[Vec<HuffmanTable>; 4],
+    restart_interval: u16,
+    info: &JpegInfo,
+    format: OutputFormat,
+    dst: &mut [u8],
+) -> Result<(Option<u8>, usize), JpegError> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let bpp = format.channels(info.color_space);
+    let row_stride = w * bpp;
+    let blocks_x = w.div_ceil(8);
+    let blocks_y = h.div_ceil(8);
+    let total_mcus = blocks_x * blocks_y;
+
+    let mut br = BitReader::new(bytes, data_start);
+    let mut dc_preds = [0i32; MAX_COMPONENTS];
+    let mut eob_run = 0u32;
+    let mut restart = RestartState::new(restart_interval);
+    let mut coeff = [0i16; 64];
+    let mut tiles = [[0u8; 64]; MAX_COMPONENTS];
+    let mut seen = 0usize;
+
+    for my in 0..blocks_y {
+        let y0 = my * 8;
+        let rows = (h - y0).min(8);
+        for mx in 0..blocks_x {
+            let x0 = mx * 8;
+            let cols = (w - x0).min(8);
+            for si in 0..scan.num_components {
+                let sc = scan.components[si];
+                let dc = lookup_table(dc_huff, sc.dc_table, false)?;
+                let ac = lookup_table(ac_huff, sc.ac_table, true)?;
+                let dc_only = decode_block_sequential(
+                    &mut br,
+                    dc,
+                    ac,
+                    &mut dc_preds[sc.comp_idx],
+                    &mut coeff,
+                )?;
+                let q = &quants[sc.comp_idx];
+                if dc_only {
+                    idct_dc_only(coeff[0], q[0], &mut tiles[sc.comp_idx], 8);
+                } else {
+                    idct_8x8(&coeff, q, &mut tiles[sc.comp_idx], 8);
+                }
+            }
+            for r in 0..rows {
+                let off = r * 8;
+                let planes: [&[u8]; 4] = [
+                    &tiles[0][off..off + cols],
+                    &tiles[1][off..off + cols],
+                    &tiles[2][off..off + cols],
+                    &tiles[3][off..off + cols],
+                ];
+                let dst_off = (y0 + r) * row_stride + x0 * bpp;
+                convert_row(
+                    info.color_space,
+                    format,
+                    &planes,
+                    cols,
+                    &mut dst[dst_off..dst_off + cols * bpp],
+                );
+            }
+            seen += 1;
+            restart.step_if_due(&mut br, &mut dc_preds, &mut eob_run, seen < total_mcus)?;
+        }
+    }
+    Ok(br.finish_scan())
+}
+
+fn decode_mcu_row_into_strip(
+    br: &mut BitReader<'_>,
+    frame: &FrameHeader,
+    scan: &ScanHeader,
+    quants: &[[u16; 64]; MAX_COMPONENTS],
+    dc_huff: &[Vec<HuffmanTable>; 4],
+    ac_huff: &[Vec<HuffmanTable>; 4],
+    dc_preds: &mut [i32; MAX_COMPONENTS],
+    eob_run: &mut u32,
+    restart: &mut RestartState,
+    total_mcus: usize,
+    seen: &mut usize,
+    strip: &mut StripBuffers,
+) -> Result<(), JpegError> {
+    let mut coeff = [0i16; 64];
+    for mx in 0..frame.mcus_x {
+        for si in 0..scan.num_components {
+            let sc = scan.components[si];
+            let comp = frame.components[sc.comp_idx];
+            let h = usize::from(comp.h_samp);
+            let v = usize::from(comp.v_samp);
+            let stride = strip.strides[sc.comp_idx];
+            let dc = lookup_table(dc_huff, sc.dc_table, false)?;
+            let ac = lookup_table(ac_huff, sc.ac_table, true)?;
+            let q = &quants[sc.comp_idx];
+            for vy in 0..v {
+                for hx in 0..h {
+                    let dc_only = decode_block_sequential(
+                        br,
+                        dc,
+                        ac,
+                        &mut dc_preds[sc.comp_idx],
+                        &mut coeff,
+                    )?;
+                    let x = (mx * h + hx) * 8;
+                    let y = vy * 8;
+                    let dst_slice = &mut strip.planes[sc.comp_idx][y * stride + x..];
+                    if dc_only {
+                        idct_dc_only(coeff[0], q[0], dst_slice, stride);
+                    } else {
+                        idct_8x8(&coeff, q, dst_slice, stride);
+                    }
+                }
+            }
+        }
+        *seen += 1;
+        restart.step_if_due(br, dc_preds, eob_run, *seen < total_mcus)?;
+    }
+    Ok(())
+}
+
+/// Full coefficient-buffer path for progressive (`SOF2`), non-interleaved multi-scan sequential,
+/// and non-uniform-divisor sampling factors (e.g. `3:2`).
+fn decode_buffered(
+    bytes: &[u8],
+    state: &mut DecoderState,
+    first_scan: ScanHeader,
+    first_data_start: usize,
+    frame: &FrameHeader,
+    info: &JpegInfo,
+    format: OutputFormat,
+    options: DecodeOptions,
+    dst: &mut [u8],
+) -> Result<(), JpegError> {
+    let oom = || JpegError::MemoryLimitExceeded { needed: None, max: options.limits.max_bytes };
+    let mut total_coeff_bytes = 0u64;
+    let mut comp_lens = [0usize; MAX_COMPONENTS];
+    for i in 0..frame.num_components {
+        let (pbx, pby) = frame.padded_blocks(i);
+        let nbytes = (pbx as u64)
+            .checked_mul(pby as u64)
+            .and_then(|n| n.checked_mul(64 * 2))
+            .ok_or_else(oom)?;
+        total_coeff_bytes = total_coeff_bytes.checked_add(nbytes).ok_or_else(oom)?;
+        comp_lens[i] = options.limits.check_bytes(nbytes)? / 2;
+    }
+    options.limits.check_bytes(total_coeff_bytes)?;
+
+    let mut snapped_quants: [Option<[u16; 64]>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
+    let mut coeff_al: [[Option<u8>; 64]; MAX_COMPONENTS] = [[None; 64]; MAX_COMPONENTS];
+    let mut scanned_mask = 0u8;
+    validate_and_snapshot_scan(
+        frame, &first_scan, &state.quant, &mut snapped_quants, &mut coeff_al, &mut scanned_mask,
+    )?;
+
+    let mut coeffs = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for i in 0..frame.num_components {
+        coeffs[i] = try_alloc_zeroed_i16(comp_lens[i], options.limits.max_bytes)?;
+    }
+
+    let mut scan = first_scan;
+    let mut data_start = first_data_start;
+    let mut scan_count = 1u32;
+    loop {
+        let mut br = BitReader::new(bytes, data_start);
+        decode_scan_into_coeffs(
+            &mut br,
+            frame,
+            &scan,
+            &state.dc_huff,
+            &state.ac_huff,
+            state.restart_interval,
+            &mut coeffs,
+        )?;
+        let (next_marker, mut pos) = br.finish_scan();
+        match parse_until_scan(bytes, &mut pos, next_marker, state)? {
+            NextSection::Scan { header, data_start: next_start } => {
+                scan_count = scan_count.saturating_add(1);
+                if scan_count > options.limits.max_scans {
+                    return Err(JpegError::TooManyScans { max: options.limits.max_scans });
+                }
+                validate_and_snapshot_scan(
+                    frame, &header, &state.quant, &mut snapped_quants, &mut coeff_al, &mut scanned_mask,
+                )?;
+                scan = header;
+                data_start = next_start;
+            }
+            NextSection::Eoi => break,
+        }
+    }
+
+    let expected_mask = (1u8 << frame.num_components) - 1;
+    if scanned_mask != expected_mask {
+        return Err(JpegError::MissingScanData);
+    }
+    let mut quants = [[0u16; 64]; MAX_COMPONENTS];
+    for i in 0..frame.num_components {
+        quants[i] = snapped_quants[i].ok_or(JpegError::MissingScanData)?;
+    }
+    if frame.has_uniform_divisors() {
+        run_rolling_strips(
+            frame,
+            info.color_space,
+            format,
+            options.upsample,
+            options.limits,
+            dst,
+            |my, strip| {
+                idct_mcu_row_from_coeffs(frame, &coeffs, &quants, my, strip);
+                Ok(())
+            },
+        )
+    } else {
+        render_coeffs_general(
+            frame,
+            &coeffs,
+            &quants,
+            info.color_space,
+            format,
+            options.upsample,
+            options.limits,
+            dst,
+        )
+    }
+}
+
+fn expect_eoi(
+    bytes: &[u8],
+    mut pos: usize,
+    next_marker: Option<u8>,
+    state: &mut DecoderState,
+    max_scans: u32,
+) -> Result<(), JpegError> {
+    match parse_until_scan(bytes, &mut pos, next_marker, state)? {
+        NextSection::Eoi => Ok(()),
+        NextSection::Scan { .. } if max_scans <= 1 => Err(JpegError::TooManyScans { max: max_scans }),
+        NextSection::Scan { .. } => Err(JpegError::InvalidScanHeader),
+    }
+}
+
+fn validate_and_snapshot_scan(
+    frame: &FrameHeader,
+    scan: &ScanHeader,
+    quant_tables: &[Option<[u16; 64]>; 4],
+    snapped_quants: &mut [Option<[u16; 64]>; MAX_COMPONENTS],
+    coeff_al: &mut [[Option<u8>; 64]; MAX_COMPONENTS],
+    scanned_mask: &mut u8,
+) -> Result<(), JpegError> {
+    for si in 0..scan.num_components {
+        let ci = scan.components[si].comp_idx;
+        *scanned_mask |= 1 << ci;
+        if snapped_quants[ci].is_none() {
+            let qid = frame.components[ci].quant_table;
+            snapped_quants[ci] =
+                Some(quant_tables[usize::from(qid)].ok_or(JpegError::MissingQuantTable(qid))?);
+        }
+        for slot in &mut coeff_al[ci][usize::from(scan.ss)..=usize::from(scan.se)] {
+            match (*slot, scan.ah) {
+                (None, 0) => *slot = Some(scan.al),
+                (Some(prev_al), ah) if ah > 0 && ah == prev_al => *slot = Some(scan.al),
+                _ => return Err(JpegError::InvalidScanHeader),
+            }
+        }
+    }
+    Ok(())
+}

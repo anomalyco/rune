@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Weak;
 
-use winit::window::Window;
+use rune_window::window::Window;
 
 use crate::app::{IslandMemory, IslandMemorySharing, SurfaceConfigSummary};
 
@@ -331,6 +331,8 @@ impl Running {
     pub(in crate::platform::web) fn mark_gpu_device_lost(&mut self, lost_epoch: Option<u64>) {
         self.gpu_device_lost = true;
         self.shares_gpu_device = false;
+        self.idle_surface_config = super::web_math::idle_surface::WebIdleSurfaceConfig::DISABLED;
+        self.reset_idle_surface();
         self.clear_gpu_residency(lost_epoch);
     }
 

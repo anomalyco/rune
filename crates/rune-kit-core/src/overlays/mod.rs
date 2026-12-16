@@ -12,3 +12,6 @@ mod popup_menu;
 pub(crate) mod select;
 pub(crate) mod sheet;
 pub(crate) mod toast;
+
+#[cfg(test)]
+mod anchor_rect_tests;

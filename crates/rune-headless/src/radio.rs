@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use rune::{El, Key, KeyHandler, Mods, Orientation, TxHandler, col, el, row};
 
+use super::controls::swallow_aria_disabled_activate;
 use super::roving::{RovingAxis, RovingFocus, RovingOutcome};
 use crate::{Acts, ItemHandler, format_shortcut, nonblank};
 
@@ -46,6 +47,7 @@ struct NavMeta {
     key: String,
     label: String,
     disabled: bool,
+    aria_disabled: bool,
 }
 
 pub(crate) struct ChoiceItemMeta {
@@ -56,6 +58,7 @@ pub(crate) struct ChoiceItemMeta {
     pub(crate) shortcut: Option<String>,
     pub(crate) selected: bool,
     pub(crate) disabled: bool,
+    pub(crate) aria_disabled: bool,
     pub(crate) return_activates: bool,
     pub(crate) visual: Option<El>,
     pub(crate) acts: Acts,
@@ -76,6 +79,7 @@ impl ChoiceItemMeta {
             shortcut: None,
             selected: false,
             disabled: false,
+            aria_disabled: false,
             return_activates: true,
             visual: None,
             acts: Acts::default(),
@@ -111,6 +115,7 @@ pub(crate) struct ResolvedChoiceItem {
     pub(crate) assign_key: bool,
     pub(crate) selected: bool,
     pub(crate) disabled: bool,
+    pub(crate) aria_disabled: bool,
 }
 
 pub(crate) struct ChoiceGroupMeta {
@@ -122,6 +127,8 @@ pub(crate) struct ChoiceGroupMeta {
     pub(crate) selection: RadioSelection,
     pub(crate) wrap: bool,
     pub(crate) disabled: bool,
+    pub(crate) aria_disabled: bool,
+    pub(crate) focus_follows: bool,
     pub(crate) return_activates: bool,
     pub(crate) items: Vec<ChoiceItemMeta>,
     pub(crate) container: Option<El>,
@@ -144,6 +151,8 @@ impl ChoiceGroupMeta {
             selection: RadioSelection::FromItems,
             wrap: true,
             disabled: false,
+            aria_disabled: false,
+            focus_follows: true,
             return_activates: true,
             items: Vec::new(),
             container: None,
@@ -175,7 +184,17 @@ impl ChoiceGroupMeta {
         if root.key_ref().is_none() && !self.key.is_empty() {
             root = root.key(self.key.clone());
         }
-        root = root.role(role).focus_group().disabled(self.disabled);
+        root = root.role(role).focus_group();
+        if !self.focus_follows {
+            root = root.no_focus_follows();
+        }
+        root = if self.disabled {
+            root.disabled(true)
+        } else if self.aria_disabled {
+            root.aria_disabled(true)
+        } else {
+            root.disabled(false)
+        };
         if let Some(orientation) = self.orientation {
             root = root.orientation(orientation);
         }
@@ -192,14 +211,15 @@ impl ChoiceGroupMeta {
         &mut self,
         resolved_sel: Option<usize>,
         has_key_handler: bool,
-        mut render: impl FnMut(usize, &ChoiceItemMeta, bool, bool) -> Option<El>,
+        mut render: impl FnMut(usize, &ChoiceItemMeta, bool, bool, bool) -> Option<El>,
     ) -> Vec<ResolvedChoiceItem> {
         let items = std::mem::take(&mut self.items);
         let mut resolved = Vec::with_capacity(items.len());
         for (i, mut meta) in items.into_iter().enumerate() {
             let disabled = self.disabled || meta.disabled;
+            let aria_disabled = !disabled && (self.aria_disabled || meta.aria_disabled);
             let selected = self.selection.is_selected(i, meta.selected, resolved_sel);
-            let visual = render(i, &meta, selected, disabled)
+            let visual = render(i, &meta, selected, disabled, aria_disabled)
                 .unwrap_or_else(|| meta.visual.take().unwrap_or_else(el));
             let (item_key, has_explicit_key) = match visual.key_ref() {
                 Some(k) => (k.to_owned(), true),
@@ -214,6 +234,7 @@ impl ChoiceGroupMeta {
                 assign_key,
                 selected,
                 disabled,
+                aria_disabled,
             });
         }
         resolved
@@ -234,6 +255,7 @@ impl ChoiceGroupMeta {
                 key: r.item_key.clone(),
                 label: r.meta.label.clone(),
                 disabled: r.disabled,
+                aria_disabled: r.aria_disabled,
             })
             .collect();
         let wrap = self.wrap;
@@ -265,13 +287,19 @@ impl ChoiceGroupMeta {
             ) {
                 RovingOutcome::Moved(idx) => {
                     tx.focus(meta[idx].key.clone(), true);
-                    if select_on_move && let Some(cb) = &on_select {
+                    if select_on_move
+                        && !meta[idx].aria_disabled
+                        && let Some(cb) = &on_select
+                    {
                         cb(s, idx, &meta[idx].id, tx);
                     }
                     true
                 }
                 RovingOutcome::Activate(idx) => {
-                    if let Some(cb) = &on_select {
+                    if meta[idx].aria_disabled {
+                        tx.live_only();
+                        true
+                    } else if let Some(cb) = &on_select {
                         cb(s, idx, &meta[idx].id, tx);
                         true
                     } else {
@@ -338,6 +366,12 @@ macro_rules! impl_choice_item_setters {
             #[doc = concat!("Disables the ", $noun, ": removes it from focus/roving order and drops press handlers.")]
             pub fn disabled(mut self, disabled: bool) -> Self {
                 self.meta.disabled = disabled;
+                self
+            }
+
+            #[doc = concat!("Marks this ", $noun, " `aria-disabled` while keeping it focusable and dropping activation handlers.")]
+            pub fn aria_disabled(mut self, disabled: bool) -> Self {
+                self.meta.aria_disabled = disabled;
                 self
             }
 
@@ -464,6 +498,18 @@ macro_rules! impl_choice_group_setters {
                 self
             }
 
+            /// Marks the group `aria-disabled` while keeping items focusable and dropping activation handlers.
+            pub fn aria_disabled(mut self, disabled: bool) -> Self {
+                self.group.aria_disabled = disabled;
+                self
+            }
+
+            /// Disables selection-follows-focus so arrows move focus without activating items.
+            pub fn no_focus_follows(mut self) -> Self {
+                self.group.focus_follows = false;
+                self
+            }
+
             /// Whether `Enter` activates the focused item in addition to `Space` (default `true`).
             pub fn press_on_return(mut self, enabled: bool) -> Self {
                 self.group.return_activates = enabled;
@@ -544,11 +590,14 @@ pub struct RadioItemState<'a> {
     pub checked: bool,
     /// Whether this radio item is disabled (individually or via its parent [`RadioGroup`]).
     pub disabled: bool,
+    /// Whether this radio item is `aria-disabled` (focusable, non-interactive).
+    pub aria_disabled: bool,
 }
 
 struct RadioWire {
     checked: bool,
     disabled: bool,
+    aria_disabled: bool,
     return_activates: bool,
     position: Option<(usize, usize)>,
     assign_key: Option<String>,
@@ -564,24 +613,29 @@ impl_choice_item_setters!(RadioItem, checked, is_checked, "radio item");
 
 impl RadioItem {
     fn apply_to(self, visual: El, wire: RadioWire) -> El {
-        let enabled = !wire.disabled;
+        let interactive = !wire.disabled && !wire.aria_disabled;
         let mut e = match wire.assign_key {
             Some(key) => visual.key(key),
             None => visual,
         };
-        e = e
-            .role("radio")
-            .checked(wire.checked)
-            .focus_selected(wire.checked)
-            .focusable(enabled)
-            .disabled(wire.disabled);
+        e = e.role("radio").checked(wire.checked).focus_selected(wire.checked);
+        e = if wire.disabled {
+            e.focusable(false).disabled(true)
+        } else if wire.aria_disabled {
+            swallow_aria_disabled_activate(
+                e.focusable(true).aria_disabled(true),
+                wire.return_activates,
+            )
+        } else {
+            e.focusable(true).disabled(false)
+        };
         if let Some((pos, size)) = wire.position {
             e = e.position_in_set(pos, size);
         }
-        if enabled && wire.return_activates {
+        if interactive && wire.return_activates {
             e = e.press_on_return();
         }
-        self.meta.apply_chrome(e, enabled)
+        self.meta.apply_chrome(e, interactive)
     }
 
     /// Builds a standalone `role="radio"` [`El`] around [`Self::visual`] (or an empty `el()`).
@@ -590,6 +644,7 @@ impl RadioItem {
         let wire = RadioWire {
             checked: self.meta.selected,
             disabled: self.meta.disabled,
+            aria_disabled: !self.meta.disabled && self.meta.aria_disabled,
             return_activates: self.meta.return_activates,
             position: None,
             assign_key: None,
@@ -650,7 +705,7 @@ impl RadioGroup {
         let resolved = self.group.resolve_items(
             resolved_sel,
             has_key_handler,
-            |i, item, checked, disabled| {
+            |i, item, checked, disabled, aria_disabled| {
                 render_item.as_ref().map(|render| {
                     render(RadioItemState {
                         index: i,
@@ -659,15 +714,20 @@ impl RadioGroup {
                         description: item.description.as_deref(),
                         checked,
                         disabled,
+                        aria_disabled,
                     })
                 })
             },
         );
         if has_key_handler {
             let axis = self.group.axis.unwrap_or(RovingAxis::Both);
-            root = self
-                .group
-                .attach_roving_handler(root, &resolved, axis, true, resolved_sel);
+            root = self.group.attach_roving_handler(
+                root,
+                &resolved,
+                axis,
+                self.group.focus_follows,
+                resolved_sel,
+            );
         }
 
         let count = resolved.len();
@@ -682,12 +742,13 @@ impl RadioGroup {
                     RadioWire {
                         checked: r.selected,
                         disabled: r.disabled,
+                        aria_disabled: r.aria_disabled,
                         return_activates: item_return,
                         position: Some((i + 1, count)),
                         assign_key: r.assign_key.then_some(r.item_key),
                     },
                 );
-                self.group.chain_select(node, i, id, r.disabled)
+                self.group.chain_select(node, i, id, r.disabled || r.aria_disabled)
             })
             .collect();
 

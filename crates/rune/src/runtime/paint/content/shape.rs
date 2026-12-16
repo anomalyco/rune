@@ -138,6 +138,12 @@ impl RuntimeCore {
         if !self.tree.has_versioned_shapes() {
             return;
         }
+        self.begin_versioned_shape_frame_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn begin_versioned_shape_frame_cold(&self) {
         let mode = self.paint.passive_shape_mode;
         for &i in &self.tree.versioned_shape_nodes {
             if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
@@ -152,6 +158,12 @@ impl RuntimeCore {
         if !self.tree.has_versioned_shapes() {
             return;
         }
+        self.clear_versioned_shape_frame_revs_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_versioned_shape_frame_revs_cold(&self) {
         for &i in &self.tree.versioned_shape_nodes {
             if let Some(sb) = self.tree.nodes.get(i).and_then(|n| n.vis.cold.get()).and_then(|vc| vc.shape_builder.as_ref()) {
                 sb.clear_frame_rev();
@@ -170,33 +182,42 @@ impl RuntimeCore {
         if !self.tree.has_versioned_shapes() {
             return;
         }
+        self.finish_versioned_shape_frame_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_versioned_shape_frame_cold(&mut self) {
         let mode = self.paint.passive_shape_mode;
         let record_window = !self.paint.is_snapshot();
-        // Pass 1: record per-window `painted_revs` from non-consuming per-frame snapshots across
-        // every mounted node before any shared `Rc<ShapeBuilder>` snapshot is cleared.
-        if record_window {
-            for &i in &self.tree.versioned_shape_nodes {
-                let Some(n) = self.tree.nodes.get(i) else { continue };
-                let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else { continue };
-                if !sb.is_versioned() {
-                    continue;
-                }
-                let rev = if sb.is_active() {
-                    if matches!(mode, crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold) {
-                        sb.frame_rev().or_else(|| sb.resolved_rev())
-                    } else {
-                        None
-                    }
-                } else if mode == crate::el::PassiveShapeMode::Live {
-                    sb.resolved_rev().or_else(|| sb.frame_rev())
+        // Pass 1: record per-window `painted_revs` (or isolated `headless_shape_revs` during
+        // `step_headless` / `frame_snapshot`) from non-consuming per-frame snapshots across every
+        // mounted node before any shared `Rc<ShapeBuilder>` snapshot is cleared.
+        for &i in &self.tree.versioned_shape_nodes {
+            let Some(n) = self.tree.nodes.get(i) else { continue };
+            let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else { continue };
+            if !sb.is_versioned() {
+                continue;
+            }
+            let rev = if sb.is_active() {
+                if matches!(mode, crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold) {
+                    sb.frame_rev().or_else(|| sb.resolved_rev())
                 } else {
-                    // Never populate a missing or stale local passive entry during `Hold`/`Peek`
-                    // from shared `ShapeBuilder::last_painted_rev`; keep any existing same-epoch
-                    // entry or leave absent so this window stays dirty until it paints in `Live`.
                     None
-                };
-                if let Some(rev) = rev {
+                }
+            } else if mode == crate::el::PassiveShapeMode::Live {
+                sb.resolved_rev().or_else(|| sb.frame_rev())
+            } else {
+                // Never populate a missing or stale local passive entry during `Hold`/`Peek`
+                // from shared `ShapeBuilder::last_painted_rev`; keep any existing same-epoch
+                // entry or leave absent so this window stays dirty until it paints in `Live`.
+                None
+            };
+            if let Some(rev) = rev {
+                if record_window {
                     self.paint.fast.record_painted_rev(n.id, n.epoch, rev);
+                } else {
+                    self.paint.fast.headless_shape_revs.push((n.id, n.epoch, rev));
                 }
             }
         }
@@ -370,7 +391,7 @@ impl RuntimeCore {
                 || slot.isolate_sensitive
                 || slot.emit.direct_turn.is_some()
                 || !slot.emit.cover_is_none
-                || inh.turn != 0
+                || self.paint.inh_mod_of(&inh).turn != 0
                 || inh.in_cache()
                 || inh.skip_paint()
                 || inh.anchor_hidden()
@@ -517,8 +538,18 @@ impl RuntimeCore {
         true
     }
 
+    #[inline]
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
         self.paint.fast.node_unshiftable_shape = false;
+        let n = &self.tree.nodes[i];
+        if !n.vis.has_shape() && n.vis.pixels.is_none() {
+            return;
+        }
+        self.paint_box_shape_and_pixels_cold(i, b);
+    }
+
+    #[inline(never)]
+    fn paint_box_shape_and_pixels_cold(&mut self, i: usize, b: &LeafBox) {
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
         let now = self.t;

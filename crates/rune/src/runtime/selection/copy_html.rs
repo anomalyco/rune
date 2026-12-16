@@ -13,6 +13,8 @@ enum Block {
     Cell { table: usize, row: usize, cell: usize, head: bool },
     Code(usize),
     Paragraph(usize),
+    /// Pre-serialized block-level HTML emitted from a demoted rich `TextEdit` (`copy_edit`).
+    Raw(usize),
 }
 
 impl RuntimeCore {
@@ -50,6 +52,21 @@ impl RuntimeCore {
             {
                 block = Block::Paragraph(i);
             }
+            if matches!(block, Block::Paragraph(_) | Block::Code(_))
+                && let Some((rich, model_range)) = spec.copy_edit_model_range(a, b)
+            {
+                let rich_html = rich.edit.selected_html_range(model_range);
+                if rich_html.is_empty() {
+                    continue;
+                }
+                if let Some((p, _)) = prev.filter(|(p, _)| !matches!(p, Block::Item { .. })) {
+                    close(&mut out, p, None);
+                }
+                close_lists(&mut out, &mut lists, 0);
+                append_rich_html(&mut out, &rich_html);
+                prev = Some((Block::Raw(i), i));
+                continue;
+            }
             let inline = inline_html(spec, a, b);
             if inline.trim().is_empty() { continue; }
             match prev {
@@ -70,7 +87,13 @@ impl RuntimeCore {
                                     top.1 = item;
                                 }
                                 _ => {
-                                    out.push_str(if ordered { "<ol><li>" } else { "<ul><li>" });
+                                    let close_tag = if ordered { "</ol>" } else { "</ul>" };
+                                    if lists.is_empty() && out.ends_with(close_tag) {
+                                        out.truncate(out.len() - close_tag.len());
+                                        out.push_str("<li>");
+                                    } else {
+                                        out.push_str(if ordered { "<ol><li>" } else { "<ul><li>" });
+                                    }
                                     lists.push((list, item, ordered));
                                 }
                             }
@@ -140,6 +163,7 @@ fn open(out: &mut String, prev: Option<Block>, block: Block) {
         }
         Block::Code(_) => out.push_str("<pre><code>"),
         Block::Paragraph(_) => out.push_str("<p>"),
+        Block::Raw(_) => {}
     }
 }
 
@@ -159,7 +183,21 @@ fn close(out: &mut String, block: Block, next: Option<Block>) {
         }
         Block::Code(_) => out.push_str("</code></pre>"),
         Block::Paragraph(_) => out.push_str("</p>"),
+        Block::Raw(_) => {}
     }
+}
+
+/// Appends block-level HTML emitted by a demoted rich `TextEdit`, merging adjacent same-kind
+/// `</ul><ul>` and `</ol><ol>` seams across consecutive list-item blocks.
+fn append_rich_html(out: &mut String, html: &str) {
+    for (close_tag, open_tag) in [("</ul>", "<ul>"), ("</ol>", "<ol>")] {
+        if out.ends_with(close_tag) && let Some(rest) = html.strip_prefix(open_tag) {
+            out.truncate(out.len() - close_tag.len());
+            out.push_str(rest);
+            return;
+        }
+    }
+    out.push_str(html);
 }
 
 use std::cmp::Reverse;
@@ -365,3 +403,7 @@ fn count_span_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
 #[cfg(test)]
 #[path = "copy_html_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "readonly_input_group_tests.rs"]
+mod readonly_input_group_tests;

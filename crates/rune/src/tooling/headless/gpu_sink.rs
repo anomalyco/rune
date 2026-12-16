@@ -10,25 +10,25 @@ use crate::tooling::{CaptureEncode, CapturedGpuFrame, GpuFrameRequest, GpuFrameS
 use super::hdr_encode::HdrEncodePass;
 
 /// Formats accepted by [`GpuFrameSink::format`].
-pub(super) const fn is_supported_format(format: wgpu::TextureFormat) -> bool {
+pub(super) const fn is_supported_format(format: rune_gpu::TextureFormat) -> bool {
     matches!(
         format,
-        wgpu::TextureFormat::Rgba8Unorm
-            | wgpu::TextureFormat::Rgba8UnormSrgb
-            | wgpu::TextureFormat::Bgra8Unorm
-            | wgpu::TextureFormat::Bgra8UnormSrgb
-            | wgpu::TextureFormat::Rgb10a2Unorm
-            | wgpu::TextureFormat::Rgba16Float
+        rune_gpu::TextureFormat::Rgba8Unorm
+            | rune_gpu::TextureFormat::Rgba8UnormSrgb
+            | rune_gpu::TextureFormat::Bgra8Unorm
+            | rune_gpu::TextureFormat::Bgra8UnormSrgb
+            | rune_gpu::TextureFormat::Rgb10a2Unorm
+            | rune_gpu::TextureFormat::Rgba16Float
     )
 }
 
 /// Formats accepted as targets for BT.2020 PQ / HLG [`CaptureEncode`] passes.
-pub(super) const fn is_hdr_encode_format(format: wgpu::TextureFormat) -> bool {
-    matches!(format, wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float)
+pub(super) const fn is_hdr_encode_format(format: rune_gpu::TextureFormat) -> bool {
+    matches!(format, rune_gpu::TextureFormat::Rgb10a2Unorm | rune_gpu::TextureFormat::Rgba16Float)
 }
 
 /// Validates an explicit [`GpuFrameSink::format`] declaration.
-pub(super) fn validate_format(format: wgpu::TextureFormat) -> Result<(), String> {
+pub(super) fn validate_format(format: rune_gpu::TextureFormat) -> Result<(), String> {
     if is_supported_format(format) {
         Ok(())
     } else {
@@ -41,7 +41,7 @@ pub(super) fn validate_format(format: wgpu::TextureFormat) -> Result<(), String>
 
 /// Validates the combination of [`GpuFrameSink::format`] and [`GpuFrameSink::encode`].
 pub(super) fn validate_format_and_encode(
-    requested: Option<wgpu::TextureFormat>,
+    requested: Option<rune_gpu::TextureFormat>,
     encode: CaptureEncode,
 ) -> Result<(), String> {
     if encode.is_hdr() {
@@ -70,9 +70,9 @@ pub(super) fn validate_format_and_encode(
 ///   light (`srgb_blend == false`).
 /// - `Rgba8Unorm` and `Bgra8Unorm` blend in sRGB space (`srgb_blend == true`).
 pub(super) const fn resolve_capture_format(
-    requested: Option<wgpu::TextureFormat>,
+    requested: Option<rune_gpu::TextureFormat>,
     rt_srgb_blend: bool,
-) -> (wgpu::TextureFormat, bool) {
+) -> (rune_gpu::TextureFormat, bool) {
     match requested {
         None => (
             if rt_srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR },
@@ -80,7 +80,7 @@ pub(super) const fn resolve_capture_format(
         ),
         Some(format) => (
             format,
-            matches!(format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm),
+            matches!(format, rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Bgra8Unorm),
         ),
     }
 }
@@ -89,9 +89,9 @@ pub(super) const fn resolve_capture_format(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CapturePlan {
     /// Format `Renderer`, `Offscreen`, `AlphaSurface`, and companion `Readback` render into.
-    pub(super) render_format: wgpu::TextureFormat,
+    pub(super) render_format: rune_gpu::TextureFormat,
     /// Format expected on textures lent by [`GpuFrameSink::acquire`].
-    pub(super) sink_format: wgpu::TextureFormat,
+    pub(super) sink_format: rune_gpu::TextureFormat,
     /// Whether `Renderer` blends in sRGB space (`false` for linear / wide-color / HDR).
     pub(super) srgb_blend: bool,
     /// Whether the BT.2020 PQ/HLG encode pass converts `render_format` (`Rgba16Float`) into
@@ -102,17 +102,17 @@ pub(super) struct CapturePlan {
 /// Resolves the render target format, sink texture format, blend space, and whether the HDR
 /// encode pass is active.
 pub(super) const fn resolve_capture_plan(
-    requested: Option<wgpu::TextureFormat>,
+    requested: Option<rune_gpu::TextureFormat>,
     encode: CaptureEncode,
     rt_srgb_blend: bool,
 ) -> CapturePlan {
     if encode.is_hdr() {
         let sink_format = match requested {
             Some(fmt) => fmt,
-            None => wgpu::TextureFormat::Rgb10a2Unorm,
+            None => rune_gpu::TextureFormat::Rgb10a2Unorm,
         };
         CapturePlan {
-            render_format: wgpu::TextureFormat::Rgba16Float,
+            render_format: rune_gpu::TextureFormat::Rgba16Float,
             sink_format,
             srgb_blend: false,
             needs_hdr_pass: true,
@@ -137,7 +137,7 @@ pub(super) fn resolve_driver_plan(driver: Option<&GpuSinkDriver>, rt_srgb_blend:
 
 /// Allocates the initial headless offscreen target for `plan` and CLI `args`.
 pub(super) fn make_initial_target(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     width: u32,
     height: u32,
     plan: CapturePlan,
@@ -164,10 +164,10 @@ pub(super) fn make_initial_target(
 
 /// Verifies a texture lent by [`GpuFrameSink::acquire`] matches `request`.
 pub(super) fn validate_texture(
-    texture: &wgpu::Texture,
+    texture: &rune_gpu::Texture,
     request: &GpuFrameRequest,
 ) -> Result<(), String> {
-    if texture.dimension() != wgpu::TextureDimension::D2 {
+    if texture.dimension() != rune_gpu::TextureDimension::D2 {
         return Err(texture_dimension_err(texture, request));
     }
     let size = texture.size();
@@ -187,7 +187,7 @@ pub(super) fn validate_texture(
 // The per-frame `validate_texture` mismatch messages, outlined so the check stays small.
 #[cold]
 #[inline(never)]
-fn texture_dimension_err(texture: &wgpu::Texture, request: &GpuFrameRequest) -> String {
+fn texture_dimension_err(texture: &rune_gpu::Texture, request: &GpuFrameRequest) -> String {
     format!(
         "GpuFrameSink::acquire returned a {:?} texture for frame {}; expected 2D",
         texture.dimension(),
@@ -197,7 +197,7 @@ fn texture_dimension_err(texture: &wgpu::Texture, request: &GpuFrameRequest) -> 
 
 #[cold]
 #[inline(never)]
-fn texture_size_err(size: wgpu::Extent3d, request: &GpuFrameRequest) -> String {
+fn texture_size_err(size: rune_gpu::Extent3d, request: &GpuFrameRequest) -> String {
     format!(
         "GpuFrameSink::acquire returned {}x{} texture for frame {}; expected {}x{}",
         size.width, size.height, request.index, request.width, request.height,
@@ -206,7 +206,7 @@ fn texture_size_err(size: wgpu::Extent3d, request: &GpuFrameRequest) -> String {
 
 #[cold]
 #[inline(never)]
-fn texture_format_err(texture: &wgpu::Texture, request: &GpuFrameRequest) -> String {
+fn texture_format_err(texture: &rune_gpu::Texture, request: &GpuFrameRequest) -> String {
     format!(
         "GpuFrameSink::acquire returned format {:?} for frame {}; expected {:?}",
         texture.format(),
@@ -218,9 +218,9 @@ fn texture_format_err(texture: &wgpu::Texture, request: &GpuFrameRequest) -> Str
 #[cold]
 #[inline(never)]
 fn texture_usage_err(
-    texture: &wgpu::Texture,
+    texture: &rune_gpu::Texture,
     request: &GpuFrameRequest,
-    missing: wgpu::TextureUsages,
+    missing: rune_gpu::TextureUsages,
 ) -> String {
     format!(
         "GpuFrameSink::acquire texture for frame {} is missing required usage {:?} \
@@ -236,10 +236,10 @@ fn texture_usage_err(
 /// readback buffer unless `with_readback` is needed (for `--snap` early-stop fallback).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn make_headless_target(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     width: u32,
     height: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     with_copy_dst: bool,
     with_readback: bool,
 ) -> Offscreen {
@@ -249,27 +249,27 @@ pub(super) fn make_headless_target(
 /// Allocates the headless offscreen target, optionally adding `TEXTURE_BINDING` so the BT.2020
 /// PQ/HLG encode pass can read rendered `Rgba16Float` pixels directly without an extra copy.
 pub(super) fn make_headless_target_with_binding(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     width: u32,
     height: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     with_copy_dst: bool,
     with_readback: bool,
     with_texture_binding: bool,
 ) -> Offscreen {
-    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let mut usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
     if with_copy_dst {
-        usage |= wgpu::TextureUsages::COPY_DST;
+        usage |= rune_gpu::TextureUsages::COPY_DST;
     }
     if with_texture_binding {
-        usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        usage |= rune_gpu::TextureUsages::TEXTURE_BINDING;
     }
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("offscreen"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
         usage,
         view_formats: &[],
@@ -285,8 +285,8 @@ pub(super) fn make_headless_target_with_binding(
 /// Texture lent by [`GpuFrameSink::acquire`] for the frame currently being encoded.
 pub(super) struct AcquiredGpuFrame {
     pub(super) request: GpuFrameRequest,
-    pub(super) texture: wgpu::Texture,
-    pub(super) view: wgpu::TextureView,
+    pub(super) texture: rune_gpu::Texture,
+    pub(super) view: rune_gpu::TextureView,
 }
 
 impl AcquiredGpuFrame {
@@ -313,7 +313,7 @@ struct PendingGpuFrame {
 /// strict submission-order `on_complete` delivery.
 pub(super) struct GpuSinkDriver {
     sink: Box<dyn GpuFrameSink>,
-    requested_format: Option<wgpu::TextureFormat>,
+    requested_format: Option<rune_gpu::TextureFormat>,
     encode: CaptureEncode,
     hdr_pass: Option<HdrEncodePass>,
     depth: usize,
@@ -338,7 +338,7 @@ impl GpuSinkDriver {
     }
 
     #[inline]
-    pub(super) fn requested_format(&self) -> Option<wgpu::TextureFormat> {
+    pub(super) fn requested_format(&self) -> Option<rune_gpu::TextureFormat> {
         self.requested_format
     }
 
@@ -352,10 +352,10 @@ impl GpuSinkDriver {
     /// [`CaptureEncode::Native`].
     pub(super) fn encode_hdr_frame(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        source_view: &wgpu::TextureView,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        source_view: &rune_gpu::TextureView,
         acquired: &AcquiredGpuFrame,
     ) {
         if !self.encode.is_hdr() {
@@ -372,7 +372,7 @@ impl GpuSinkDriver {
     /// flight), then borrows and validates a texture for `request`.
     pub(super) fn acquire(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         request: GpuFrameRequest,
     ) -> Result<AcquiredGpuFrame, String> {
         self.try_ready(device)?;
@@ -390,14 +390,14 @@ impl GpuSinkDriver {
 
     pub(super) fn before_submit(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         request: &GpuFrameRequest,
     ) -> Result<(), String> {
         self.sink.before_submit(encoder, request)
     }
 
     /// Registers an `on_submitted_work_done` completion flag for `acquired` after `queue.submit`.
-    pub(super) fn submitted(&mut self, queue: &wgpu::Queue, acquired: AcquiredGpuFrame) {
+    pub(super) fn submitted(&mut self, queue: &rune_gpu::Queue, acquired: AcquiredGpuFrame) {
         let ready = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&ready);
         queue.on_submitted_work_done(move || {
@@ -410,25 +410,25 @@ impl GpuSinkDriver {
     }
 
     /// Delivers every completed frame at the front of the queue without blocking.
-    pub(super) fn try_ready(&mut self, device: &wgpu::Device) -> Result<(), String> {
+    pub(super) fn try_ready(&mut self, device: &rune_gpu::Device) -> Result<(), String> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        drop(rune_gpu::health::poll(device, wgpu::PollType::Poll));
+        drop(rune_gpu::health::poll(device, rune_gpu::PollType::Poll));
         while self.pop_one(device, false)? {}
         Ok(())
     }
 
     /// Waits for and delivers every in-flight frame in strict submission order without calling
     /// [`GpuFrameSink::finish`] (used ahead of resize, rebind, or format change).
-    pub(super) fn finish_in_flight(&mut self, device: &wgpu::Device) -> Result<(), String> {
+    pub(super) fn finish_in_flight(&mut self, device: &rune_gpu::Device) -> Result<(), String> {
         while self.pop_one(device, true)? {}
         Ok(())
     }
 
     /// Waits for all in-flight frames and calls [`GpuFrameSink::finish`] once if at least one
     /// frame was acquired.
-    pub(super) fn finish_all(mut self, device: &wgpu::Device) -> Result<(), String> {
+    pub(super) fn finish_all(mut self, device: &rune_gpu::Device) -> Result<(), String> {
         self.finish_in_flight(device)?;
         if self.used {
             self.sink.finish()?;
@@ -436,7 +436,7 @@ impl GpuSinkDriver {
         Ok(())
     }
 
-    fn pop_one(&mut self, device: &wgpu::Device, wait: bool) -> Result<bool, String> {
+    fn pop_one(&mut self, device: &rune_gpu::Device, wait: bool) -> Result<bool, String> {
         let Some(front) = self.pending.front() else {
             return Ok(false);
         };
@@ -446,11 +446,11 @@ impl GpuSinkDriver {
             }
             let ready = Arc::clone(&front.ready);
             while !ready.load(Ordering::Acquire) {
-                match rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()) {
+                match rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()) {
                     Err(error) => {
                         return Err(format!("{error} while waiting for a GPU sink frame"));
                     }
-                    Ok(wgpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => {
+                    Ok(rune_gpu::PollStatus::QueueEmpty) if !ready.load(Ordering::Acquire) => {
                         return Err("a GPU sink frame failed before signaling completion".into());
                     }
                     Ok(_) => {}
@@ -495,7 +495,7 @@ impl super::frame::HeadlessLoop<'_> {
     }
 
     #[inline]
-    pub(super) fn requested_gpu_format(&self) -> Option<wgpu::TextureFormat> {
+    pub(super) fn requested_gpu_format(&self) -> Option<rune_gpu::TextureFormat> {
         self.gpu.as_ref().and_then(|g| g.gpu_sink.as_ref()).and_then(GpuSinkDriver::requested_format)
     }
 
@@ -510,7 +510,7 @@ impl super::frame::HeadlessLoop<'_> {
     }
 
     #[inline]
-    pub(super) fn sink_gpu_format(&self) -> wgpu::TextureFormat {
+    pub(super) fn sink_gpu_format(&self) -> rune_gpu::TextureFormat {
         let srgb_blend = self.gpu.as_ref().is_none_or(|g| g.renderer.srgb_blend());
         resolve_capture_plan(self.requested_gpu_format(), self.gpu_encode(), srgb_blend).sink_format
     }
@@ -529,9 +529,9 @@ impl super::frame::HeadlessLoop<'_> {
         let format = self.sink_gpu_format();
         let srgb_blend = self.gpu.as_ref().is_none_or(|g| g.renderer.srgb_blend());
         let required_usage = if hdr_encode {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT
         } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
+            rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST
         };
         let request = GpuFrameRequest {
             width: self.wp,
@@ -576,9 +576,9 @@ impl super::frame::HeadlessLoop<'_> {
         if !in_range || self.error.is_some() || !self.has_gpu_sink() {
             return (None, copy_for_implicit_snap);
         }
-        let mut required_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let mut required_usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
         if !hdr_encode && (want_pixels || copy_for_implicit_snap) {
-            required_usage |= wgpu::TextureUsages::COPY_SRC;
+            required_usage |= rune_gpu::TextureUsages::COPY_SRC;
         }
         let encode = self.gpu_encode();
         let format = self.sink_gpu_format();
@@ -645,7 +645,7 @@ impl super::frame::HeadlessLoop<'_> {
 
     pub(super) fn run_gpu_before_submit(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         gpu_frame: Option<&AcquiredGpuFrame>,
     ) {
         let mut sink_err = None;

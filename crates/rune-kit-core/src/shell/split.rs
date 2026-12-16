@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Curve, Direction, Easing, El, LayoutHandler, StateAccess, Transition, col, el, memo, row};
+use rune::{Color, Curve, Direction, Easing, El, LayoutHandler, StateAccess, Transition, Tx, col, el, memo, row};
 use rune_headless::split_drag::DragDirection;
 
 use super::pane::{PaneMotion, PaneState, Peek, SidebarPeek};
@@ -17,8 +17,8 @@ mod slot;
 use narrow::{NarrowToggleCtx, PaneInput, available_main_width, resolve_effective_panes, shell_width_cell};
 pub use page::Page;
 use slot::{
-    Contents, Dock, ErasedPaneAccess, NarrowResizeCfg, bind_peek_hover, bind_shell_clears,
-    bind_sidebar_toggle, dock, erase_access,
+    Contents, Dock, ErasedPaneAccess, ErasedWidthHandler, NarrowResizeCfg, bind_peek_hover,
+    bind_shell_clears, bind_sidebar_toggle, dock, erase_access, erase_width_handler,
 };
 
 #[derive(Clone, Copy)]
@@ -168,9 +168,12 @@ pub struct SplitView {
     sidebar: Option<Pane>,
     inspector: Option<Pane>,
     toolbar: Option<Toolbar>,
+    titlebar: bool,
     inset: f32,
     show_toggle: bool,
+    toggle_configured: bool,
     toggle: SidebarToggle,
+    background: Option<Option<Color>>,
     frame: Option<f32>,
     flat: bool,
     in_panel: bool,
@@ -182,6 +185,16 @@ pub struct SplitView {
     grip_step: [f32; 2],
     sidebar_grip_label: Option<String>,
     inspector_grip_label: Option<String>,
+    sidebar_region_label: Option<String>,
+    inspector_region_label: Option<String>,
+    sidebar_pane_key: Option<String>,
+    main_pane_key: Option<String>,
+    inspector_pane_key: Option<String>,
+    sidebar_grip_key: Option<String>,
+    inspector_grip_key: Option<String>,
+    sidebar_toggle_key: Option<String>,
+    on_sidebar_width_change: Option<ErasedWidthHandler>,
+    on_inspector_width_change: Option<ErasedWidthHandler>,
     main_min_width: Option<f32>,
     key: Option<String>,
 }
@@ -193,9 +206,12 @@ impl SplitView {
             sidebar: None,
             inspector: None,
             toolbar: None,
+            titlebar: true,
             inset: 0.0,
             show_toggle: true,
+            toggle_configured: false,
             toggle: SidebarToggle::new(),
+            background: None,
             frame: None,
             flat: false,
             in_panel: false,
@@ -207,6 +223,16 @@ impl SplitView {
             grip_step: [GRIP_STEP, GRIP_COARSE_STEP],
             sidebar_grip_label: None,
             inspector_grip_label: None,
+            sidebar_region_label: None,
+            inspector_region_label: None,
+            sidebar_pane_key: None,
+            main_pane_key: None,
+            inspector_pane_key: None,
+            sidebar_grip_key: None,
+            inspector_grip_key: None,
+            sidebar_toggle_key: None,
+            on_sidebar_width_change: None,
+            on_inspector_width_change: None,
             main_min_width: None,
             key: None,
         }
@@ -238,9 +264,29 @@ impl SplitView {
         self.show_toggle = false;
         self
     }
+    /// Controls whether the shell emits the default 48-point titlebar band (default `true`).
+    /// When `false`, omits `sidebar-titlebar`, omits the empty toolbar/strip when no `toolbar`
+    /// is supplied, starts `SidebarPeek` edge detection at `top`, and suppresses the default
+    /// floating `sidebar-toggle` unless configured explicitly with [`Self::sidebar_toggle`].
+    pub fn titlebar(mut self, on: bool) -> Self {
+        self.titlebar = on;
+        self
+    }
+    /// Overrides the shell's outer background fill (default `Some(kit.c.bg_deep)`). Pass `None`
+    /// to omit the fill so an enclosing surface shows through.
+    pub fn background(mut self, color: Option<Color>) -> Self {
+        self.background = Some(color);
+        self
+    }
+    /// Omits the shell's outer background fill (shorthand for `.background(None)`).
+    pub fn no_background(mut self) -> Self {
+        self.background = Some(None);
+        self
+    }
     /// Where the sidebar's toggle button sits and how it looks.
     pub fn sidebar_toggle(mut self, t: SidebarToggle) -> Self {
         self.toggle = t;
+        self.toggle_configured = true;
         self
     }
     /// The window background showing around the main pane where no pane borders it (default
@@ -350,6 +396,65 @@ impl SplitView {
         self.main_min_width = (points.is_finite() && points > 0.0).then_some(points);
         self
     }
+    /// Accessible names for the sidebar and inspector `role="region"` landmarks, replacing
+    /// `"Sidebar"` and `"Inspector"`. Blank strings keep the default for that pane.
+    pub fn region_labels(mut self, sidebar: impl Into<String>, inspector: impl Into<String>) -> Self {
+        self.sidebar_region_label = crate::nonblank(sidebar);
+        self.inspector_region_label = crate::nonblank(inspector);
+        self
+    }
+    /// Element keys for the sidebar, main, and inspector pane slots (defaults `"sidebar-pane"`,
+    /// `"main-pane"`, `"inspector-pane"`). Updates `focus_return` targets; blank keeps defaults.
+    pub fn pane_keys(
+        mut self,
+        sidebar: impl Into<String>,
+        main: impl Into<String>,
+        inspector: impl Into<String>,
+    ) -> Self {
+        self.sidebar_pane_key = crate::nonblank(sidebar);
+        self.main_pane_key = crate::nonblank(main);
+        self.inspector_pane_key = crate::nonblank(inspector);
+        self
+    }
+    /// Element keys for the sidebar and inspector resize grips (defaults `"sidebar-grip"` and
+    /// `"inspector-grip"`). Blank strings keep the default for that grip.
+    pub fn grip_keys(mut self, sidebar: impl Into<String>, inspector: impl Into<String>) -> Self {
+        self.sidebar_grip_key = crate::nonblank(sidebar);
+        self.inspector_grip_key = crate::nonblank(inspector);
+        self
+    }
+    /// Element key for the floating sidebar toggle button (default `"sidebar-toggle"`), updating
+    /// pane `focus_return` targets. Blank strings keep the default.
+    pub fn sidebar_toggle_key(mut self, key: impl Into<String>) -> Self {
+        self.sidebar_toggle_key = crate::nonblank(key);
+        self
+    }
+    /// Called with the sidebar's new width after a user resize (drag, double-press reset,
+    /// keyboard step, or assistive range change).
+    pub fn on_sidebar_width_change<S: 'static>(self, f: impl Fn(&mut S, f32) + 'static) -> Self {
+        self.on_sidebar_width_change_tx(move |s: &mut S, w, _| f(s, w))
+    }
+    /// [`Self::on_sidebar_width_change`] with access to the commit transaction [`Tx`].
+    pub fn on_sidebar_width_change_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, f32, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_sidebar_width_change = Some(erase_width_handler(f));
+        self
+    }
+    /// Called with the inspector's new width after a user resize (drag, double-press reset,
+    /// keyboard step, or assistive range change).
+    pub fn on_inspector_width_change<S: 'static>(self, f: impl Fn(&mut S, f32) + 'static) -> Self {
+        self.on_inspector_width_change_tx(move |s: &mut S, w, _| f(s, w))
+    }
+    /// [`Self::on_inspector_width_change`] with access to the commit transaction [`Tx`].
+    pub fn on_inspector_width_change_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, f32, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_inspector_width_change = Some(erase_width_handler(f));
+        self
+    }
     /// Sets the shell root element's key (default `"shell"`). Give each `SplitView` in the same
     /// window its own key when using [`Self::main_min_width`] so layout measurement and cached
     /// container widths scope independently to each instance. Blank strings keep `"shell"`.
@@ -397,9 +502,16 @@ impl SplitView {
         let inspector_open = effective.inspector_open;
         let spring = self.motion.spring_for(k, sidebar_state.or(inspector_state).map_or(0.0, |s| s.width()));
         let lights = if self.inset > 0.0 { self.inset + t.past_lights } else { t.edge };
-        let toggle = self.show_toggle && self.sidebar.is_some();
+        let toggle = self.show_toggle && (self.titlebar || self.toggle_configured) && self.sidebar.is_some();
         let past_toggle = if toggle { lights + side + t.gap } else { lights };
         let peek = self.peek;
+        let bg = self.background.unwrap_or(Some(c.bg_deep));
+        let sidebar_pane_key = self.sidebar_pane_key.as_deref().unwrap_or("sidebar-pane");
+        let main_pane_key = self.main_pane_key.as_deref().unwrap_or("main-pane");
+        let inspector_pane_key = self.inspector_pane_key.as_deref().unwrap_or("inspector-pane");
+        let sidebar_grip_key = self.sidebar_grip_key.as_deref().unwrap_or("sidebar-grip");
+        let inspector_grip_key = self.inspector_grip_key.as_deref().unwrap_or("inspector-grip");
+        let toggle_key = self.sidebar_toggle_key.as_deref().unwrap_or("sidebar-toggle");
         let d = Dock {
             k,
             spring,
@@ -408,6 +520,13 @@ impl SplitView {
             grip: GripStep { tab_stop: self.grip_tab_stop, fine: self.grip_step[0], coarse: self.grip_step[1] },
             sidebar_grip_label: self.sidebar_grip_label.as_deref(),
             inspector_grip_label: self.inspector_grip_label.as_deref(),
+            sidebar_region_label: self.sidebar_region_label.as_deref(),
+            inspector_region_label: self.inspector_region_label.as_deref(),
+            main_pane_key,
+            sidebar_grip_key,
+            inspector_grip_key,
+            sidebar_toggle_key: toggle_key,
+            surface_bg: bg.unwrap_or(c.bg_deep),
         };
 
         let mut overlay = None;
@@ -454,7 +573,7 @@ impl SplitView {
                     sidebar_effective_open: open,
                 };
                 let mut b = bind_sidebar_toggle(button, toggle_ctx)
-                    .key("sidebar-toggle")
+                    .key(toggle_key)
                     .absolute(x, top + (toolbar_height(k) - side) / 2.0)
                     .motion(spring);
                 if let Some(pk) = peek
@@ -488,7 +607,8 @@ impl SplitView {
                         bind_peek_hover(e, pane_acc, Duration::ZERO, pk.grace, PeekHover::Hold(PaneState::PEEK_PANE))
                     }));
                 } else if !open && !s.is_resizing() {
-                    let below = pk.below.unwrap_or(top + toolbar_height(k));
+                    let default_below = if self.titlebar { top + toolbar_height(k) } else { top };
+                    let below = pk.below.unwrap_or(default_below);
                     let edge = el().key("sidebar-peek-edge").pin(Some(0.0), Some(below), None, Some(0.0)).w(frame + pk.edge);
                     zones.push(bind_peek_hover(
                         edge.transition(instant),
@@ -499,31 +619,33 @@ impl SplitView {
                     ));
                 }
             }
-            // The title bar row clears the traffic lights, and the toggle wherever it floats
-            // over the row.
-            let clear = if toggle && (!open || !t.in_header) {
-                past_toggle
-            } else if self.inset > 0.0 {
-                self.inset + t.past_lights
-            } else {
-                0.0
-            };
-            let mut band = row()
-                .key("sidebar-titlebar")
-                .w_full()
-                .h(top + toolbar_height(k))
-                .pt(top)
-                .center_y()
-                .window_drag()
-                .child(el().key("sidebar-titlebar-clear").w((clear - self.padding[0]).max(0.0)).motion(spring).a11y_hidden());
-            if toggle && t.in_header {
-                band = band.child(el().key("sidebar-spacer").grow(1.0).a11y_hidden()).child(el().key("sidebar-toggle-slot").w(side).ml(8.0).a11y_hidden());
-            }
+            let band = self.titlebar.then(|| {
+                // The title bar row clears the traffic lights, and the toggle wherever it floats.
+                let clear = if toggle && (!open || !t.in_header) {
+                    past_toggle
+                } else if self.inset > 0.0 {
+                    self.inset + t.past_lights
+                } else {
+                    0.0
+                };
+                let mut band = row()
+                    .key("sidebar-titlebar")
+                    .w_full()
+                    .h(top + toolbar_height(k))
+                    .pt(top)
+                    .center_y()
+                    .window_drag()
+                    .child(el().key("sidebar-titlebar-clear").w((clear - self.padding[0]).max(0.0)).motion(spring).a11y_hidden());
+                if toggle && t.in_header {
+                    band = band.child(el().key("sidebar-spacer").grow(1.0).a11y_hidden()).child(el().key("sidebar-toggle-slot").w(side).ml(8.0).a11y_hidden());
+                }
+                band
+            });
             let content = Contents {
                 pad: self.padding,
                 slide: peek.is_some(),
                 peek,
-                band: Some(band),
+                band,
                 hold: pane_hold,
                 effective_open: open,
                 narrow: NarrowResizeCfg {
@@ -534,19 +656,24 @@ impl SplitView {
                     main_min,
                     frame,
                 },
+                on_width_change: self.on_sidebar_width_change,
             };
-            dock(&d, "sidebar-pane", p, true, content)
+            dock(&d, sidebar_pane_key, p, true, content)
         });
         let has_toolbar = self.toolbar.is_some();
-        let toolbar = self
-            .toolbar
-            .unwrap_or_default()
-            .padding(if sidebar_open { 12.0 } else if self.in_panel { (past_toggle - frame).max(12.0) } else { past_toggle })
-            .build(k)
-            .motion(spring);
-        let (toolbar, above) = if self.in_panel { (Some(toolbar), None) } else { (None, Some(toolbar)) };
+        let (toolbar, above) = if self.titlebar || has_toolbar {
+            let tb = self
+                .toolbar
+                .unwrap_or_default()
+                .padding(if sidebar_open { 12.0 } else if self.in_panel { (past_toggle - frame).max(12.0) } else { past_toggle })
+                .build(k)
+                .motion(spring);
+            if self.in_panel { (Some(tb), None) } else { (None, Some(tb)) }
+        } else {
+            (None, None)
+        };
         let mut card = col()
-            .key("main-pane")
+            .key(main_pane_key)
             .role("main")
             .grow(1.0)
             .min_w(0.0)
@@ -588,16 +715,21 @@ impl SplitView {
                     main_min,
                     frame,
                 },
+                on_width_change: self.on_inspector_width_change,
             };
-            below = below.child(dock(&d, "inspector-pane", p, false, content));
+            below = below.child(dock(&d, inspector_pane_key, p, false, content));
         }
-        let strip = self.in_panel.then(|| el().key("titlebar-strip").w_full().h(frame).window_drag());
+        let strip = (self.in_panel && (self.titlebar || has_toolbar))
+            .then(|| el().key("titlebar-strip").w_full().h(frame).window_drag());
         let main = col().key("main-column").grow(1.0).min_w(0.0).h_full().motion(spring).children(above).children(strip).child(below);
         let mut split = row().key("split").w_full().h_full().motion(spring);
         if let Some(s) = sidebar {
             split = split.child(s);
         }
-        let mut root = el().key(shell_key).w_full().h_full().fill(c.bg_deep).child(split.child(main)).children(zones);
+        let mut root = el().key(shell_key).w_full().h_full().child(split.child(main)).children(zones);
+        if let Some(bg) = bg {
+            root = root.fill(bg);
+        }
         if let Some(o) = overlay {
             root = root.child(o);
         }

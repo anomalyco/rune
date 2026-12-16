@@ -105,7 +105,7 @@ fn lockstep_grid_measurement_matches_hashmap_reference_for_uniform_ragged_sectio
         None,
         false,
     );
-    sec_actual.pinned_header = Some(0);
+    sec_actual.pinned_headers = crate::el::virtual_list::PinnedHeaders::one(0);
     sec_actual.range = 6..15;
     let mut sec_expected = sec_actual.clone();
     let sec_items: Vec<(Option<String>, f32, bool)> = sec_actual
@@ -320,10 +320,10 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
     assert!(ert.tree.nodes.iter().any(|n| n.key.as_deref() == Some("e-0")));
 
     // 3. Single-list resize updates measured viewport and mounted rows identically to a fresh runtime.
-    ert.set_viewport((800.0, 480.0), 1.0);
+    ert.set_viewport((800.0, 800.0), 1.0);
     ert.frame(2.0 / 60.0);
     ert.frame(3.0 / 60.0);
-    let mut fresh_ert = Runtime::new(S { tick: 1, eager: true }, view, (800.0, 480.0), Env::new(true, 1.0));
+    let mut fresh_ert = Runtime::new(S { tick: 1, eager: true }, view, (800.0, 800.0), Env::new(true, 1.0));
     fresh_ert.frame(0.0);
     fresh_ert.frame(1.0 / 60.0);
     let resized_rows: Vec<_> = ert
@@ -342,4 +342,180 @@ fn populate_virtual_children_reuses_el_pool_and_single_list_measure_matches() {
         .collect();
     assert!(resized_rows.len() > 10, "resized viewport must mount > 10 rows");
     assert_eq!(resized_rows, fresh_rows, "single-list resize must match freshly mounted rows & rects");
+}
+#[test]
+fn unscrolled_virtual_viewport_resize_past_mounted_window_rebuilds() {
+    use std::borrow::Cow;
+    use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, row, text};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("vlist")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                300,
+                28.0,
+                |_: &(), i| Cow::Owned(format!("vr-{i}")),
+                |_: &(), i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+            );
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 280.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
+
+    // Resize from 280 -> 420 pt: mounted rows (0..30 = 840 pt) strictly cover the 420 pt viewport
+    // (`viewport_uncovered == false`), while crossing the overscan threshold (`needs_window == true`),
+    // so only `windows_move_excluding` can force the Relayout -> Rebuild fallback when `scrolls` is empty.
+    rt.core_mut().scroll.scrolls.clear();
+    let before_count = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .count();
+    assert!(
+        (before_count as f32) * 28.0 > 420.0,
+        "420 pt resized viewport must remain strictly covered by mounted rows ({before_count} * 28 pt)"
+    );
+    {
+        let mut probe = rt.core().commit.virtuals.values().next().unwrap().clone();
+        probe.viewport = 420.0;
+        assert!(!probe.viewport_uncovered(0.0, false), "resized viewport must stay covered");
+        assert!(probe.needs_window(0.0, false), "resized viewport must cross overscan edge");
+    }
+    rt.set_viewport((400.0, 420.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    let immediate_rows: Vec<_> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    while rt.frame(1.0 / 60.0) {}
+
+    let mut fresh = Runtime::new((), view, (400.0, 420.0), Env::new(true, 1.0));
+    fresh.frame(0.0);
+    while fresh.frame(1.0 / 60.0) {}
+
+    let resized_rows: Vec<_> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    let fresh_rows: Vec<_> = fresh
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("vr-")))
+        .map(|n| (n.key.as_deref().unwrap().to_owned(), n.local))
+        .collect();
+    assert_eq!(
+        immediate_rows, fresh_rows,
+        "viewport-resize rebuild must mount full visible + overscan window immediately on the resize frame"
+    );
+    assert!(
+        resized_rows.len() > before_count,
+        "resizing unscrolled virtual viewport must expand mounted rows ({before_count} -> {})",
+        resized_rows.len()
+    );
+    assert_eq!(resized_rows, fresh_rows);
+}
+
+#[test]
+fn fixed_uniform_cell_height_accepts_handlers_pixels_and_non_layout_cold_rejects_layout_hazards() {
+    use std::borrow::Cow;
+    use crate::runtime::commit::measure::virtuals::fixed_uniform_cell_height;
+    use crate::{Color, Cursor, Cx, El, Env, Pixels, Runtime, ScrollSpec, SurfaceFit, col, el, text};
+
+    let px = Pixels::from_rgba(4, 4, vec![255; 64]);
+    let card = col()
+        .size(200.0, 248.0)
+        .radius(10.0)
+        .fill(Color::srgb_u8(28, 30, 36))
+        .border(1.0, Color::srgb_u8(60, 64, 72))
+        .hover_border(Color::srgb_u8(120, 140, 220))
+        .cursor(Cursor::Pointer)
+        .label("card")
+        .on_press(|_: &mut ()| {})
+        .child(el().size(200.0, 196.0).pixels_fit(&px, SurfaceFit::Fill));
+    assert_eq!(fixed_uniform_cell_height(&card), Some(248.0));
+
+    let root_px = el().size(120.0, 96.0).pixels_fit(&px, SurfaceFit::Fill);
+    assert_eq!(fixed_uniform_cell_height(&root_px), Some(96.0));
+
+    // Reject layout-affecting fields: border_layout, text, min_h/max_h, aspect_fit, h < padding_y.
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).border(2.0, Color::WHITE).border_layout()), None);
+    assert_eq!(fixed_uniform_cell_height(&text("hi").size(200.0, 40.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 100.0).min_h(50.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 100.0).max_h(150.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 100.0).aspect_fit(1.5)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 20.0).py(16.0)), None);
+    // Reject non-zero or unresolved (Auto / Percent) vertical margins that expand grid track size.
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).my(8.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).mt(4.0)), None);
+    assert_eq!(fixed_uniform_cell_height(&col().size(200.0, 248.0).mb(4.0)), None);
+    let mut auto_margin = col().size(200.0, 248.0);
+    auto_margin.style.modify_cold(|s| s.margin.top = taffy::style::LengthPercentageAuto::auto());
+    assert_eq!(fixed_uniform_cell_height(&auto_margin), None);
+    let mut pct_margin = col().size(200.0, 248.0);
+    pct_margin.style.modify_cold(|s| s.margin.bottom = taffy::style::LengthPercentageAuto::percent(0.05));
+    assert_eq!(fixed_uniform_cell_height(&pct_margin), None);
+
+    // End-to-end virtual_grid remount with handler/pixel cards preserves uniform row heights.
+    fn grid_view(_px: &Pixels, _: &mut Cx<Pixels>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("grid")
+                        .w_full()
+                        .gap(14.0)
+                        .virtual_grid_cols(4)
+                        .virtual_grid(
+                            200,
+                            (180.0, 248.0),
+                            |_, i| Cow::Owned(format!("c-{i}")),
+                            |px: &Pixels, _| {
+                                col()
+                                    .size(180.0, 248.0)
+                                    .border(1.0, Color::srgb_u8(60, 64, 72))
+                                    .hover_border(Color::srgb_u8(120, 140, 220))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(|_: &mut Pixels| {})
+                                    .child(el().size(180.0, 196.0).pixels_fit(px, SurfaceFit::Fill))
+                            },
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(px, grid_view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
+    let remounts0 = rt.stats.remounts;
+    rt.update(|_, tx| tx.scroll_to_y("scroll", 1500.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stats.remounts > remounts0, "virtual_grid scroll must remount");
+    let v = &rt.core().commit.virtuals["#0/scroll/grid"];
+    for r in v.mounted_row_range() {
+        assert_eq!(v.row_end(r + 1) - v.prefix(r), 248.0, "row {r} height must match uniform 248.0");
+    }
 }

@@ -114,11 +114,11 @@ pub(crate) fn decide<'a>(input: &DirectDriverInput<'a>) -> DirectDriverPlan<'a> 
 
 /// Whether `flags` requests any debug or validation feature that requires full loader
 /// discovery and layer support.
-pub(crate) const fn has_debug_or_validation(flags: wgpu::InstanceFlags) -> bool {
+pub(crate) const fn has_debug_or_validation(flags: rune_gpu::InstanceFlags) -> bool {
     flags.intersects(
-        wgpu::InstanceFlags::DEBUG
-            .union(wgpu::InstanceFlags::VALIDATION)
-            .union(wgpu::InstanceFlags::GPU_BASED_VALIDATION),
+        rune_gpu::InstanceFlags::DEBUG
+            .union(rune_gpu::InstanceFlags::VALIDATION)
+            .union(rune_gpu::InstanceFlags::GPU_BASED_VALIDATION),
     )
 }
 
@@ -129,7 +129,7 @@ pub(crate) const fn has_debug_or_validation(flags: wgpu::InstanceFlags) -> bool 
 ///   be present.
 pub(crate) fn direct_adapters_match(
     compositor_pci: Option<&str>,
-    adapters: &[wgpu::AdapterInfo],
+    adapters: &[rune_gpu::AdapterInfo],
 ) -> bool {
     match compositor_pci {
         Some(pci) if !pci.is_empty() => adapters.iter().any(|info| {
@@ -137,7 +137,7 @@ pub(crate) fn direct_adapters_match(
         }),
         _ => adapters
             .iter()
-            .any(|info| info.device_type != wgpu::DeviceType::Cpu),
+            .any(|info| info.device_type != rune_gpu::DeviceType::Cpu),
     }
 }
 
@@ -174,62 +174,29 @@ pub(crate) fn select_direct_or_default_instance<I>(
 /// fallback idiom as Windows `gpu::pick::dxgi` so unpatched downstream workspaces still compile
 /// and fall back directly to today's unlimited instance path.
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 mod direct_vulkan {
-    use std::cell::Cell;
     use std::path::PathBuf;
 
-    // Unused when the vendored wgpu-hal's inherent `with_direct_drivers` takes the call.
-    #[allow(unused_imports)]
-    use without_patch::WithDirectDrivers as _;
-
-    mod without_patch {
-        use super::*;
-
-        thread_local! {
-            pub(super) static UNPATCHED: Cell<bool> = const { Cell::new(false) };
-        }
-
-        #[allow(dead_code)]
-        pub(super) trait WithDirectDrivers {
-            fn with_direct_drivers<R>(_paths: Vec<PathBuf>, f: impl FnOnce() -> R) -> R {
-                UNPATCHED.with(|unpatched| unpatched.set(true));
-                f()
-            }
-        }
-
-        impl WithDirectDrivers for wgpu::hal::vulkan::Instance {}
-    }
-
     pub(super) fn with_direct_drivers<R>(paths: Vec<PathBuf>, f: impl FnOnce() -> R) -> (R, bool) {
-        without_patch::UNPATCHED.with(|unpatched| unpatched.set(false));
-        let out = wgpu::hal::vulkan::Instance::with_direct_drivers(paths, f);
-        let patched = !without_patch::UNPATCHED.with(|unpatched| unpatched.replace(false));
-        (out, patched)
+        (rune_gpu::vulkan::with_direct_drivers(paths, f), true)
     }
 
     pub(super) fn hook_available() -> bool {
-        with_direct_drivers(Vec::new(), || ()).1
+        true
     }
 
-    pub(super) fn has_vulkan_hal(instance: &wgpu::Instance) -> bool {
-        // SAFETY: borrows the Vulkan HAL instance handle for the duration of this check only.
-        unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }.is_some()
+    pub(super) fn has_vulkan_hal(_instance: &rune_gpu::Instance) -> bool {
+        !cfg!(feature = "test-gpu-noop")
     }
 
-    pub(super) fn is_direct_driver_instance(instance: &wgpu::Instance) -> bool {
-        // SAFETY: borrows the Vulkan HAL instance handle to inspect its enabled extension list.
-        unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
-            hal.shared_instance()
-                .extensions()
-                .contains(&c"VK_LUNARG_direct_driver_loading")
-        })
+    pub(super) fn is_direct_driver_instance(instance: &rune_gpu::Instance) -> bool {
+        instance.is_direct_driver_instance()
     }
 }
 
 /// Whether `instance` was created with `VK_LUNARG_direct_driver_loading` on Linux.
 #[cfg(target_os = "linux")]
-pub(crate) fn is_direct_driver_instance(instance: &wgpu::Instance) -> bool {
+pub(crate) fn is_direct_driver_instance(instance: &rune_gpu::Instance) -> bool {
     direct_vulkan::is_direct_driver_instance(instance)
 }
 
@@ -295,22 +262,21 @@ pub(crate) const fn dri3_reply_rdev(
 #[cfg(all(target_os = "linux", x11))]
 mod x11_dri3 {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-    use x11rb::connection::Connection as _;
-    use x11rb::protocol::dri3::ConnectionExt as _;
+    use rune_core::linux_x11 as x11;
 
     /// Queries the X server's DRM render device `st_rdev` via DRI3 `Open` on the default
     /// screen's root window (`provider = None`, as Mesa's `wsi_dri3_open` does) over a
-    /// short-lived `x11rb` connection. Returns `None` if connecting fails, DRI3 is absent or
+    /// short-lived `libxcb` connection. Returns `None` if connecting fails, DRI3 is absent or
     /// below 1.0, `Open` fails or returns `nfd != 1` (Xvfb, remote X11, NVIDIA proprietary
     /// Xorg), or the returned descriptor is not a character device.
     pub(super) fn main_device_rdev() -> Option<u64> {
-        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let (conn, screen_num) = x11::connect(None).ok()?;
         let root = conn.setup().roots.get(screen_num)?.root;
         let version = conn.dri3_query_version(1, 0).ok()?.reply().ok()?;
         if version.major_version < 1 {
             return None;
         }
-        let reply = conn.dri3_open(root, x11rb::NONE).ok()?.reply().ok()?;
+        let reply = conn.dri3_open(root, x11::NONE).ok()?.reply().ok()?;
         if reply.nfd != 1 {
             return None;
         }
@@ -364,17 +330,17 @@ fn display_server_device() -> Option<crate::gpu::pick::CompositorDevice> {
 /// non-CPU adapter on non-PCI SoCs), and otherwise falls back cleanly to `build_unlimited`.
 #[cfg(target_os = "linux")]
 pub(crate) fn create_linux_instance(
-    backends: wgpu::Backends,
+    backends: rune_gpu::Backends,
     previously_failed: bool,
-    make_descriptor: impl Fn(bool) -> wgpu::InstanceDescriptor,
-    build_unlimited: impl FnOnce() -> wgpu::Instance,
-) -> (wgpu::Instance, bool) {
+    make_descriptor: impl Fn(bool) -> rune_gpu::InstanceDescriptor,
+    build_unlimited: impl FnOnce() -> rune_gpu::Instance,
+) -> (rune_gpu::Instance, bool) {
     let base_desc = make_descriptor(false);
     let debug_or_validation = has_debug_or_validation(base_desc.flags);
     let env_override = discovery::has_override_env_process();
-    let app_power_preference = crate::gpu::power::preferred().is_some();
+    let app_power_preference = crate::gpu::power::preferred().is_some() || crate::gpu::selector::is_set();
     let hal_hook_available = direct_vulkan::hook_available();
-    let compositor = if backends.contains(wgpu::Backends::VULKAN)
+    let compositor = if backends.contains(rune_gpu::Backends::VULKAN)
         && !debug_or_validation
         && !previously_failed
         && !env_override
@@ -391,7 +357,7 @@ pub(crate) fn create_linux_instance(
         .and_then(discovery::discover_candidate_libraries)
         .unwrap_or_default();
     let plan = decide(&DirectDriverInput {
-        vulkan_backend: backends.contains(wgpu::Backends::VULKAN),
+        vulkan_backend: backends.contains(rune_gpu::Backends::VULKAN),
         debug_or_validation,
         previously_failed,
         env_override,
@@ -406,15 +372,15 @@ pub(crate) fn create_linux_instance(
         plan,
         |paths| {
             let (instance, _) = direct_vulkan::with_direct_drivers(paths.to_vec(), || {
-                let compliant = wgpu::Instance::new(make_descriptor(false));
+                let compliant = rune_gpu::Instance::new(make_descriptor(false));
                 if !direct_vulkan::has_vulkan_hal(&compliant) {
                     return compliant;
                 }
-                if !rune_core::task::block_on(compliant.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
+                if !rune_core::task::block_on(compliant.enumerate_adapters(rune_gpu::Backends::VULKAN)).is_empty() {
                     return compliant;
                 }
-                let noncompliant = wgpu::Instance::new(make_descriptor(true));
-                if !rune_core::task::block_on(noncompliant.enumerate_adapters(wgpu::Backends::VULKAN)).is_empty() {
+                let noncompliant = rune_gpu::Instance::new(make_descriptor(true));
+                if !rune_core::task::block_on(noncompliant.enumerate_adapters(rune_gpu::Backends::VULKAN)).is_empty() {
                     return noncompliant;
                 }
                 compliant
@@ -425,7 +391,7 @@ pub(crate) fn create_linux_instance(
             if !direct_vulkan::is_direct_driver_instance(instance) {
                 return false;
             }
-            let infos: Vec<_> = rune_core::task::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            let infos: Vec<_> = rune_core::task::block_on(instance.enumerate_adapters(rune_gpu::Backends::VULKAN))
                 .into_iter()
                 .map(|a| a.get_info())
                 .collect();

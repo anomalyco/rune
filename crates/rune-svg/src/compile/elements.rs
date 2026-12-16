@@ -1,0 +1,618 @@
+//! Element dispatch, shape/marker/pattern enqueueing, and sub-SVG scheduling for `CompileEngine`.
+
+use crate::geom::Transform;
+
+use crate::limits::{CompileBudget, SvgError, SvgOptions};
+use crate::path_stroke::PathBuf;
+use crate::xml::{
+    Length, NodeId, NsKind, PreserveAspectRatio, ViewBox, parse_view_box, view_box_transform,
+};
+
+use super::defs::ancestor_chain;
+use super::image::{ResolvedImage, resolve_image_href};
+use super::marker::{MarkerPos, marker_transform, path_marker_placements};
+use super::resources::{
+    PendingPattern, charge_text_subtree_budgets, is_non_rendering_tag, parse_sub_svg_doc,
+    record_bbox, resolve_paint_nonrecursive,
+};
+use super::shapes::{build_shape, concat_tf, parse_transform, transform_rect_aabb};
+use super::style::{InheritedStyle, LocalProps};
+use super::walk::{CmdSink, CompileEngine, PendingLayer, WalkTask};
+use super::{DrawCmd, FillStyle, StrokeStyle};
+
+impl CompileEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enter_element(
+        &mut self,
+        doc_idx: usize,
+        node: NodeId,
+        mut ctm: Transform,
+        mut vp: [f32; 2],
+        mut style: InheritedStyle,
+        parent_local: Option<LocalProps>,
+        xml_depth: usize,
+        sub_depth: usize,
+        use_target: Option<NodeId>,
+        is_use_root: bool,
+        options: &SvgOptions,
+        budget: &mut CompileBudget,
+    ) -> Result<(), SvgError> {
+        let tag: Box<str> = match self.docs[doc_idx].doc.element_tag(node) {
+            Some((NsKind::Svg, t)) => t.into(),
+            _ => return Ok(()),
+        };
+        if is_non_rendering_tag(&tag) && !(is_use_root && tag.as_ref() == "symbol") {
+            return Ok(());
+        }
+        let is_container = matches!(
+            tag.as_ref(),
+            "g" | "a" | "svg" | "symbol" | "switch" | "use"
+        );
+        let max_depth = if sub_depth == 0 {
+            budget.max_xml_depth
+        } else {
+            crate::limits::MAX_SUB_SVG_XML_DEPTH.min(budget.max_xml_depth)
+        };
+        let depth_limit = if is_container { max_depth } else { max_depth + 1 };
+        if xml_depth > depth_limit {
+            return Err(SvgError::new(format!(
+                "SVG exceeds maximum nesting depth of {max_depth}"
+            )));
+        }
+        budget.charge_nodes(1)?;
+
+        self.ancestors.push(node);
+        if let Some(t) = use_target {
+            self.use_cycle.push(t);
+        }
+
+        if let Some(sp) = self.docs[doc_idx].doc.xml_attr(node, "space") {
+            style.xml_space_preserve = sp == "preserve";
+        }
+        let props =
+            self.docs[doc_idx]
+                .sheet
+                .resolve_props(&self.docs[doc_idx].doc, &self.ancestors, budget)?;
+        let local = style.apply_props(&props, parent_local.as_ref(), vp);
+        if local.display_none {
+            self.ancestors.pop();
+            if use_target.is_some() {
+                self.use_cycle.pop();
+            }
+            return Ok(());
+        }
+
+        if let Some(tf_str) = self.docs[doc_idx].doc.attr(node, "transform") {
+            ctm = concat_tf(ctm, parse_transform(tf_str));
+        }
+
+        let mut rect_clip: Option<([f32; 4], Transform)> = None;
+        if tag.as_ref() == "svg" {
+            let doc = &self.docs[doc_idx].doc;
+            let sx = doc
+                .attr(node, "x")
+                .and_then(Length::parse)
+                .map_or(0.0, |l| l.resolve(vp[0], style.font_size));
+            let sy = doc
+                .attr(node, "y")
+                .and_then(Length::parse)
+                .map_or(0.0, |l| l.resolve(vp[1], style.font_size));
+            let sw = doc
+                .attr(node, "width")
+                .and_then(Length::parse)
+                .map_or(vp[0], |l| l.resolve(vp[0], style.font_size));
+            let sh = doc
+                .attr(node, "height")
+                .and_then(Length::parse)
+                .map_or(vp[1], |l| l.resolve(vp[1], style.font_size));
+            if sw <= 0.0 || sh <= 0.0 || !sw.is_finite() || !sh.is_finite() {
+                self.ancestors.pop();
+                if use_target.is_some() {
+                    self.use_cycle.pop();
+                }
+                return Ok(());
+            }
+            ctm = concat_tf(ctm, Transform::new(1.0, 0.0, 0.0, 1.0, sx, sy));
+            let overflow_visible = props.get("overflow").is_some_and(|v| v.trim() == "visible");
+            if !overflow_visible {
+                rect_clip = Some(([0.0, 0.0, sw, sh], ctm));
+            }
+            if let Some(vb) = doc.attr(node, "viewBox").and_then(parse_view_box) {
+                let par = doc
+                    .attr(node, "preserveAspectRatio")
+                    .map(PreserveAspectRatio::parse)
+                    .unwrap_or_default();
+                ctm = concat_tf(ctm, view_box_transform(vb, 0.0, 0.0, sw, sh, par));
+                vp = [vb.w, vb.h];
+            } else {
+                vp = [sw, sh];
+            }
+        }
+
+        let needs_layer = local.opacity < 1.0
+            || local.blend_mode != crate::blit::pixmap::BlendMode::Normal
+            || local.clip_path_id.is_some()
+            || local.mask_id.is_some()
+            || local.filter_raw.is_some()
+            || rect_clip.is_some();
+
+        if needs_layer {
+            let sink = self.sinks.last_mut().expect("active sink");
+            let push_cmd_idx = sink.cmds.len();
+            sink.cmds.push(DrawCmd::PushLayer {
+                opacity: local.opacity,
+                blend_mode: local.blend_mode,
+                rect_clip,
+                clip: None,
+                mask: None,
+                filter: None,
+                layer_bbox_root: None,
+            });
+            sink.layer_stack.push(PendingLayer {
+                push_cmd_idx,
+                doc_idx,
+                owner_ctm: ctm,
+                vp,
+                font_size: style.font_size,
+                current_color: style.color,
+                sub_depth,
+                clip_id: local.clip_path_id.clone(),
+                mask_id: local.mask_id.clone(),
+                filter_raw: local.filter_raw.clone(),
+                bbox_root: None,
+                bbox_local: None,
+            });
+        }
+
+        self.tasks.push(WalkTask::ExitElement {
+            pop_ancestor: true,
+            pop_use_cycle: use_target.is_some(),
+            finish_layer: needs_layer,
+        });
+
+        match tag.as_ref() {
+            "g" | "a" | "svg" | "symbol" => {
+                let children: Vec<NodeId> = self.docs[doc_idx].doc.children(node).collect();
+                for cid in children.into_iter().rev() {
+                    self.tasks.push(WalkTask::Enter {
+                        doc_idx,
+                        node: cid,
+                        ctm,
+                        vp,
+                        style: style.clone(),
+                        parent_local: Some(local.clone()),
+                        xml_depth: xml_depth + 1,
+                        sub_depth,
+                        use_target: None,
+                        is_use_root: false,
+                    });
+                }
+            }
+            "switch" => {
+                if let Some(first) = self.docs[doc_idx]
+                    .doc
+                    .children(node)
+                    .find(|&c| self.docs[doc_idx].doc.is_svg_element(c))
+                {
+                    self.tasks.push(WalkTask::Enter {
+                        doc_idx,
+                        node: first,
+                        ctm,
+                        vp,
+                        style,
+                        parent_local: Some(local),
+                        xml_depth: xml_depth + 1,
+                        sub_depth,
+                        use_target: None,
+                        is_use_root: false,
+                    });
+                }
+            }
+            "use" => {
+                let target_opt = self.docs[doc_idx]
+                    .doc
+                    .href(node)
+                    .and_then(|h| h.trim().strip_prefix('#'))
+                    .and_then(|tid| self.docs[doc_idx].defs.get(tid));
+                if let Some(target) = target_opt
+                    && !self.use_cycle.contains(&target)
+                {
+                    let doc = &self.docs[doc_idx].doc;
+                    let ux = doc
+                        .attr(node, "x")
+                        .and_then(Length::parse)
+                        .map_or(0.0, |l| l.resolve(vp[0], style.font_size));
+                    let uy = doc
+                        .attr(node, "y")
+                        .and_then(Length::parse)
+                        .map_or(0.0, |l| l.resolve(vp[1], style.font_size));
+                    let mut use_ctm = concat_tf(ctm, Transform::new(1.0, 0.0, 0.0, 1.0, ux, uy));
+                    let mut use_vp = vp;
+                    if matches!(doc.element_tag(target), Some((NsKind::Svg, "symbol"))) {
+                        let uw = doc
+                            .attr(node, "width")
+                            .and_then(Length::parse)
+                            .map_or(vp[0], |l| l.resolve(vp[0], style.font_size));
+                        let uh = doc
+                            .attr(node, "height")
+                            .and_then(Length::parse)
+                            .map_or(vp[1], |l| l.resolve(vp[1], style.font_size));
+                        if let Some(vb) = doc.attr(target, "viewBox").and_then(parse_view_box) {
+                            let par = doc
+                                .attr(target, "preserveAspectRatio")
+                                .map(PreserveAspectRatio::parse)
+                                .unwrap_or_default();
+                            use_ctm =
+                                concat_tf(use_ctm, view_box_transform(vb, 0.0, 0.0, uw, uh, par));
+                            use_vp = [vb.w, vb.h];
+                        }
+                    }
+                    self.tasks.push(WalkTask::Enter {
+                        doc_idx,
+                        node: target,
+                        ctm: use_ctm,
+                        vp: use_vp,
+                        style,
+                        parent_local: Some(local),
+                        xml_depth: xml_depth + 1,
+                        sub_depth,
+                        use_target: Some(target),
+                        is_use_root: true,
+                    });
+                }
+            }
+            "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
+                if tag.as_ref() == "path" && style.marker_mid.is_some() {
+                    if let Some(d_str) = self.docs[doc_idx].doc.attr(node, "d") {
+                        // Charge worst-case arc-to-cubic vertex amplification (4 cubics per arc)
+                        // so packed-arc `marker-mid` floods cannot bypass MAX_SVG_RESOURCE_REFS.
+                        let arc_cmds = d_str.bytes().filter(|&b| b == b'a' || b == b'A').count();
+                        if arc_cmds > 0 {
+                            budget.charge_resource_ref(arc_cmds.saturating_mul(3))?;
+                        }
+                    }
+                }
+                if let Some(path) =
+                    build_shape(&self.docs[doc_idx].doc, node, &tag, vp, style.font_size)
+                {
+                    if tag.as_ref() == "line" {
+                        let mut line_style = style.clone();
+                        line_style.fill = crate::css::color::PaintValue::None;
+                        self.emit_shape_nonrecursive(
+                            doc_idx, path, ctm, vp, &line_style, &local, sub_depth, budget,
+                        )?;
+                    } else {
+                        self.emit_shape_nonrecursive(
+                            doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
+                        )?;
+                    }
+                }
+            }
+            "image" => {
+                if style.visible {
+                    let href_owned: Option<Box<str>> =
+                        self.docs[doc_idx].doc.href(node).map(Into::into);
+                    if let Some(href) = href_owned
+                        && let Some(resolved) =
+                            resolve_image_href(&href, sub_depth, options, budget)?
+                    {
+                        let doc = &self.docs[doc_idx].doc;
+                        let ix = doc
+                            .attr(node, "x")
+                            .and_then(Length::parse)
+                            .map_or(0.0, |l| l.resolve(vp[0], style.font_size));
+                        let iy = doc
+                            .attr(node, "y")
+                            .and_then(Length::parse)
+                            .map_or(0.0, |l| l.resolve(vp[1], style.font_size));
+                        let iw_opt = doc
+                            .attr(node, "width")
+                            .and_then(Length::parse)
+                            .map(|l| l.resolve(vp[0], style.font_size));
+                        let ih_opt = doc
+                            .attr(node, "height")
+                            .and_then(Length::parse)
+                            .map(|l| l.resolve(vp[1], style.font_size));
+                        let par = doc
+                            .attr(node, "preserveAspectRatio")
+                            .map(PreserveAspectRatio::parse)
+                            .unwrap_or_default();
+
+                        match resolved {
+                            ResolvedImage::Raster(pm) => {
+                                let iw = iw_opt.unwrap_or(pm.width() as f32);
+                                let ih = ih_opt.unwrap_or(pm.height() as f32);
+                                if iw > 0.0 && ih > 0.0 {
+                                    let sink = self.sinks.last_mut().expect("active sink");
+                                    record_bbox(&mut sink.layer_stack, ctm, [ix, iy, ix + iw, iy + ih]);
+                                    sink.cmds.push(DrawCmd::DrawImage {
+                                        pixmap: pm,
+                                        dst_rect: [ix, iy, iw, ih],
+                                        ctm,
+                                        opacity: 1.0,
+                                        par,
+                                    });
+                                }
+                            }
+                            ResolvedImage::SubSvg(sub_bytes) => {
+                                let (sub_doc, [sw, sh], sub_vb_tf, sub_vp) =
+                                    parse_sub_svg_doc(&sub_bytes, budget)?;
+                                let iw = iw_opt.unwrap_or(sw);
+                                let ih = ih_opt.unwrap_or(sh);
+                                if iw > 0.0 && ih > 0.0 {
+                                    let new_doc_idx = self.docs.len();
+                                    let sub_root = sub_doc.doc.root;
+                                    self.docs.push(sub_doc);
+                                    let vb = ViewBox {
+                                        x: 0.0,
+                                        y: 0.0,
+                                        w: sw,
+                                        h: sh,
+                                    };
+                                    let fit_tf = view_box_transform(vb, ix, iy, iw, ih, par);
+                                    let sub_ctm = concat_tf(concat_tf(ctm, fit_tf), sub_vb_tf);
+                                    let sink = self.sinks.last_mut().expect("active sink");
+                                    record_bbox(&mut sink.layer_stack, ctm, [ix, iy, ix + iw, iy + ih]);
+                                    sink.cmds.push(DrawCmd::PushLayer {
+                                        opacity: 1.0,
+                                        blend_mode: crate::blit::pixmap::BlendMode::Normal,
+                                        rect_clip: Some(([ix, iy, ix + iw, iy + ih], ctm)),
+                                        clip: None,
+                                        mask: None,
+                                        filter: None,
+                                        layer_bbox_root: Some(transform_rect_aabb(
+                                            ctm,
+                                            [ix, iy, ix + iw, iy + ih],
+                                        )),
+                                    });
+                                    let saved_anc =
+                                        std::mem::replace(&mut self.ancestors, vec![sub_root]);
+                                    let saved_use = std::mem::take(&mut self.use_cycle);
+                                    self.tasks.push(WalkTask::RestoreContext {
+                                        ancestors: saved_anc,
+                                        use_cycle: saved_use,
+                                    });
+                                    self.tasks.push(WalkTask::PushCmd(DrawCmd::PopLayer));
+                                    self.enqueue_doc_root_children(
+                                        new_doc_idx,
+                                        sub_ctm,
+                                        sub_vp,
+                                        sub_depth + 1,
+                                        options,
+                                        budget,
+                                    )?;
+                                }
+                            }
+                            ResolvedImage::SkippedRaster => {}
+                        }
+                    }
+                }
+            }
+            "text" | "foreignObject" => {
+                charge_text_subtree_budgets(
+                    &self.docs[doc_idx].doc,
+                    &self.docs[doc_idx].defs,
+                    node,
+                    sub_depth,
+                    budget,
+                )?;
+                #[cfg(feature = "text")]
+                if style.visible
+                    && let Some(ref fonts) = options.fonts
+                {
+                    let glyphs = crate::text::layout::compile_text_element(
+                        &self.docs[doc_idx].doc,
+                        &self.docs[doc_idx].sheet,
+                        &self.docs[doc_idx].defs,
+                        node,
+                        &self.ancestors,
+                        &style,
+                        vp,
+                        fonts,
+                        budget,
+                    )?;
+                    for gp in glyphs {
+                        self.emit_shape_nonrecursive(
+                            doc_idx, gp.path, ctm, vp, &gp.style, &local, sub_depth, budget,
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_shape_nonrecursive(
+        &mut self,
+        doc_idx: usize,
+        path: PathBuf,
+        ctm: Transform,
+        vp: [f32; 2],
+        style: &InheritedStyle,
+        local: &LocalProps,
+        sub_depth: usize,
+        budget: &mut CompileBudget,
+    ) -> Result<(), SvgError> {
+        if !style.visible {
+            return Ok(());
+        }
+        let pb = path.bounds();
+        let bbox = [pb.left(), pb.top(), pb.right(), pb.bottom()];
+        let (fill_paint, fill_pat) = resolve_paint_nonrecursive(
+            &style.fill,
+            doc_idx,
+            &self.docs[doc_idx],
+            bbox,
+            style.color,
+            vp,
+            style.font_size,
+            budget,
+            &mut self.guard,
+        )?;
+        let fill = fill_paint.map(|paint| FillStyle {
+            paint,
+            opacity: style.fill_opacity,
+            rule: style.fill_rule,
+        });
+        let (stroke_paint, stroke_pat) = if style.stroke_width > 0.0 {
+            resolve_paint_nonrecursive(
+                &style.stroke,
+                doc_idx,
+                &self.docs[doc_idx],
+                bbox,
+                style.color,
+                vp,
+                style.font_size,
+                budget,
+                &mut self.guard,
+            )?
+        } else {
+            (None, None)
+        };
+        let stroke = stroke_paint.map(|paint| StrokeStyle {
+            paint,
+            opacity: style.stroke_opacity,
+            width: style.stroke_width,
+            cap: style.stroke_linecap,
+            join: style.stroke_linejoin,
+            miter_limit: style.stroke_miterlimit,
+            dasharray: style.stroke_dasharray.clone(),
+            dashoffset: style.stroke_dashoffset,
+            non_scaling: local.non_scaling_stroke,
+        });
+
+        let has_markers =
+            style.marker_start.is_some() || style.marker_mid.is_some() || style.marker_end.is_some();
+
+        // Schedule markers in reverse order so they execute AFTER the shape draw in document order.
+        if has_markers {
+            let placements = path_marker_placements(&path);
+            let mut scheduled = Vec::new();
+            for pl in placements {
+                let mid = match pl.pos {
+                    MarkerPos::Start => style.marker_start.as_deref(),
+                    MarkerPos::Mid => style.marker_mid.as_deref(),
+                    MarkerPos::End => style.marker_end.as_deref(),
+                };
+                let Some(id) = mid else { continue };
+                let Some(mnode) = self.docs[doc_idx].defs.get(id) else {
+                    continue;
+                };
+                if !matches!(
+                    self.docs[doc_idx].doc.element_tag(mnode),
+                    Some((NsKind::Svg, "marker"))
+                ) {
+                    continue;
+                }
+                budget.charge_resource_ref(1)?;
+                if let Some((mtf, clip, marker_vp)) = marker_transform(
+                    &self.docs[doc_idx].doc,
+                    mnode,
+                    pl,
+                    style.stroke_width,
+                    vp,
+                    style.font_size,
+                ) {
+                    let clip = clip.map(|(rect, vp_tf)| (rect, concat_tf(ctm, vp_tf)));
+                    scheduled.push((mnode, concat_tf(ctm, mtf), clip, marker_vp));
+                }
+            }
+            for (mnode, full_tf, clip, marker_vp) in scheduled.into_iter().rev() {
+                self.tasks.push(WalkTask::StartMarker {
+                    doc_idx,
+                    marker_node: mnode,
+                    ctm: full_tf,
+                    clip,
+                    vp: marker_vp,
+                    color: style.color,
+                    sub_depth,
+                });
+            }
+        }
+
+        let sink_idx = self.sinks.len() - 1;
+        let cmd_idx = self.sinks[sink_idx].cmds.len();
+        if fill.is_some() || stroke.is_some() {
+            let mut draw_bbox = bbox;
+            if let Some(ref st) = stroke {
+                let pad = st.width * st.miter_limit.max(1.0) * 0.5;
+                draw_bbox = [
+                    bbox[0] - pad,
+                    bbox[1] - pad,
+                    bbox[2] + pad,
+                    bbox[3] + pad,
+                ];
+            }
+            record_bbox(&mut self.sinks[sink_idx].layer_stack, ctm, draw_bbox);
+            self.sinks[sink_idx].cmds.push(DrawCmd::DrawPath {
+                path,
+                ctm,
+                fill,
+                stroke,
+                stroke_first: style.paint_order_stroke_first,
+                crisp_edges: style.crisp_edges,
+                object_bbox: bbox,
+            });
+
+            // Enqueue pattern sub-scene compilation iteratively (guard was already entered).
+            for (is_stroke, pat_opt) in [(true, stroke_pat), (false, fill_pat)] {
+                if let Some(pat) = pat_opt {
+                    self.enqueue_pattern(sink_idx, cmd_idx, is_stroke, doc_idx, pat, sub_depth);
+                }
+            }
+        } else {
+            if fill_pat.is_some() {
+                self.guard.exit();
+            }
+            if stroke_pat.is_some() {
+                self.guard.exit();
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_pattern(
+        &mut self,
+        target_sink_idx: usize,
+        cmd_idx: usize,
+        is_stroke: bool,
+        doc_idx: usize,
+        pat: PendingPattern,
+        sub_depth: usize,
+    ) {
+        let _ = pat.pattern_node;
+        self.sinks.push(CmdSink::new());
+        let saved_anc = std::mem::replace(
+            &mut self.ancestors,
+            ancestor_chain(&self.docs[doc_idx].doc, pat.content_node),
+        );
+        let saved_use = std::mem::take(&mut self.use_cycle);
+        self.tasks.push(WalkTask::RestoreContext {
+            ancestors: saved_anc,
+            use_cycle: saved_use,
+        });
+        self.tasks.push(WalkTask::FinishPattern {
+            target_sink_idx,
+            cmd_idx,
+            is_stroke,
+        });
+        let children: Vec<NodeId> = self.docs[doc_idx].doc.children(pat.content_node).collect();
+        let pstyle = InheritedStyle::root(pat.current_color);
+        for cid in children.into_iter().rev() {
+            self.tasks.push(WalkTask::Enter {
+                doc_idx,
+                node: cid,
+                ctm: pat.content_tf,
+                vp: pat.tile_vp,
+                style: pstyle.clone(),
+                parent_local: None,
+                xml_depth: 1,
+                sub_depth,
+                use_target: None,
+                is_use_root: false,
+            });
+        }
+    }
+}

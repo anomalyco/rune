@@ -334,6 +334,7 @@ impl RuntimeCore {
             || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.pose_chrome_effect_rects_clear(target_viewport)
             || !self.paint.backdrop_filters.is_empty()
+            || !self.paint.effect_backdrops.is_empty()
             || !self.paint.materials.is_empty()
             || self.has_post_composite_overlays()
     }
@@ -399,7 +400,8 @@ impl RuntimeCore {
             || self.host.window_frame.is_some()
             || self.host.window_opacity.is_some()
             || steps
-            || self.commit.virtual_fill.resuming(self.clock)
+            || (self.commit.virtual_fill.resuming(self.clock)
+                && !self.armed_scrollport_sole_virtual_fill())
             || self.commit.virtual_items.fill_resuming(self.clock);
         if !needs_full {
             // Schedule pending wakes immediately while arming `TimerWake::Asked` so any late
@@ -575,10 +577,13 @@ impl RuntimeCore {
     /// Synchronizes scroll threshold and visible-row observers ahead of `build()` when scroll
     /// moved in `step_motion`, so `VirtualWindowCertificate` certifies on the very first frame and
     /// `self.frame.queue` stays empty for `maybe_stage_arm_retained_pose`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn sync_scroll_observers_before_build(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
         completions_queued: bool,
+        observer_snaps: bool,
         sources: &mut u16,
         waits: &mut Option<f64>,
         animating: &mut bool,
@@ -615,8 +620,10 @@ impl RuntimeCore {
                 let mut follow_tx = crate::Tx {
                     commit: if self.settled {
                         crate::el::Commit::SettleKeepScroll
-                    } else {
+                    } else if observer_snaps {
                         crate::el::Commit::Instant
+                    } else {
+                        crate::el::Commit::Animate
                     },
                     preserve_scroll_slack: true,
                     ..crate::Tx::default()
@@ -627,6 +634,8 @@ impl RuntimeCore {
                 self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::LAYOUT);
                 self.apply_keeps(app);
                 self.scene.present();
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
                 self.commit.sync_scene_gauge(&self.scene);
                 let running = self.scene.store().running();
                 *waits = running.then(|| self.scene.store().waiting_until()).flatten();
@@ -644,6 +653,8 @@ impl RuntimeCore {
         }
         if self.live_pending() {
             self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
+            self.paint
+                .record_moved(self.scene.paint_changed().iter().copied());
         }
         needs_followup
     }

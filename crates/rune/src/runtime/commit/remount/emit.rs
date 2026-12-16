@@ -10,8 +10,8 @@ pub(super) struct ListPlan {
     pub(super) old_list_idx: usize,
     pub(super) list_subtree_end: usize,
     pub(super) range: Range<usize>,
-    pub(super) pinned_header: Option<usize>,
-    pub(super) pinned_top: f32,
+    pub(super) pinned_headers: crate::el::virtual_list::PinnedHeaders,
+    pub(super) pinned_tops: crate::el::virtual_list::PinnedSlot<f32>,
     pub(super) pad_start: f32,
     pub(super) pad_end: f32,
     pub(super) horizontal: bool,
@@ -51,7 +51,7 @@ pub(super) fn can_reuse_item(
 
 impl ListPlan {
     pub(super) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_header.into_iter().chain(self.range.clone())
+        self.pinned_headers.into_iter_owned().chain(self.range.clone())
     }
 
     pub(super) fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
@@ -59,10 +59,11 @@ impl ListPlan {
         if !subtree_taffy_live(nodes, taffy, rs..re) {
             return false;
         }
-        if self.pinned_header == Some(row_i) {
+        if let Some(ppos) = self.pinned_headers.position(row_i) {
+            let pinned_top = self.pinned_tops.as_slice()[ppos];
             !nodes[rs].in_flow()
                 && taffy.style(nodes[rs].taffy).inset().top
-                    == taffy::style::LengthPercentageAuto::length(self.pinned_top)
+                    == taffy::style::LengthPercentageAuto::length(pinned_top)
         } else {
             nodes[rs].in_flow()
         }
@@ -402,7 +403,7 @@ impl EmitCtx<'_> {
                         }
                         let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
 
-                        let mut row_slots = Vec::with_capacity(plan.range.len() + usize::from(plan.pinned_header.is_some()));
+                        let mut row_slots = Vec::with_capacity(plan.range.len() + plan.pinned_headers.len());
                         let mut any_row_dirty = false;
                         let no_built_rows = plan.built_rows.is_empty();
                         let mounted_iter = plan.mounted_indices();
@@ -482,4 +483,38 @@ impl EmitCtx<'_> {
         }
         any_dirty
     }
+}
+
+/// Verifies every staying uniform `virtual_grid` cell has height `hb`, zero definite vertical
+/// margins, and row-to-row `local.y` track spacing matching `f32::from_bits(hb) + v.gap`.
+pub(super) fn staying_grid_rows_match_uniform(
+    nodes: &[Node],
+    layout: &LayoutEngine,
+    v: &crate::el::virtual_list::VirtualList,
+    plan: &ListPlan,
+    hb: u32,
+) -> bool {
+    use taffy::style::CoreStyle;
+    let stride = f32::from_bits(hb) + v.gap_val();
+    let cols = v.grid_cols.max(1);
+    let zero_len = |raw: taffy::style::CompactLength| {
+        raw.tag() == taffy::style::CompactLength::LENGTH_TAG && raw.value() == 0.0
+    };
+    let mut prev_row_y: Option<(usize, f32)> = None;
+    for row_i in plan.mounted_indices() {
+        let Some(&(rs, _)) = plan.mounted_rows.get(v.keys[row_i].as_str()) else { continue };
+        let m = layout.style(nodes[rs].taffy).margin();
+        if nodes[rs].local.h.to_bits() != hb || !zero_len(m.top.into_raw()) || !zero_len(m.bottom.into_raw()) {
+            return false;
+        }
+        let (gr, y) = (row_i / cols, nodes[rs].local.y);
+        if let Some((pr, py)) = prev_row_y {
+            if (y - (py + gr.saturating_sub(pr) as f32 * stride)).abs() > 0.5 {
+                return false;
+            }
+        } else {
+            prev_row_y = Some((gr, y));
+        }
+    }
+    true
 }

@@ -3,8 +3,8 @@
 /// This frame's bind groups, indexed by `Prepared::bind`, plus last frame's for reuse.
 /// A frame keeps at most its own groups and the previous frame's, so the set stays bounded.
 pub(crate) struct BindSet<K> {
-    now: Vec<(K, wgpu::BindGroup)>,
-    last: Vec<(K, wgpu::BindGroup)>,
+    now: Vec<(K, rune_gpu::BindGroup)>,
+    last: Vec<(K, rune_gpu::BindGroup)>,
 }
 
 impl<K> BindSet<K> {
@@ -18,8 +18,14 @@ impl<K> BindSet<K> {
         std::mem::swap(&mut self.now, &mut self.last);
     }
 
+    /// Drop every cached bind group across both current and previous frames.
+    pub(crate) fn clear(&mut self) {
+        self.now.clear();
+        self.last.clear();
+    }
+
     /// The index of a group whose key passes `is`, reusing this or last frame's before calling `make`.
-    pub(crate) fn find(&mut self, is: impl Fn(&K) -> bool, make: impl FnOnce() -> (K, wgpu::BindGroup)) -> usize {
+    pub(crate) fn find(&mut self, is: impl Fn(&K) -> bool, make: impl FnOnce() -> (K, rune_gpu::BindGroup)) -> usize {
         if let Some(i) = self.now.iter().position(|(k, _)| is(k)) {
             return i;
         }
@@ -31,7 +37,7 @@ impl<K> BindSet<K> {
         self.now.len() - 1
     }
 
-    pub(crate) fn get(&self, i: usize) -> &wgpu::BindGroup {
+    pub(crate) fn get(&self, i: usize) -> &rune_gpu::BindGroup {
         &self.now[i].1
     }
 }

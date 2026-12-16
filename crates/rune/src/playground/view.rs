@@ -31,6 +31,9 @@ impl<S: 'static> Live<S> {
         let stage_size = self.core.stage_size(viewport);
         let content = self.stage_content(app, view, cx, env, stage_size);
         let side_slot = self.side_slot(app, cx);
+        // A page can set its own preference while building the stage. Keep
+        // the preview override authoritative after the nested contexts merge.
+        if self.core.reduce_motion { cx.reduced_motion(true); }
         cx.time_scale(self.core.time.composed_scale());
         let chrome = Chrome {
             accent: cx.accent(),

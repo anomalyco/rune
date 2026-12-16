@@ -8,16 +8,16 @@ fn render_with_damage(
     size: (u32, u32),
     arm: bool,
 ) -> (Vec<u8>, Drawn) {
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("damaged-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -148,14 +148,14 @@ fn surface_to_empty_surface_catchup_requests_whole_present() {
 
     let mut step = |rt: &mut Runtime<NativeSurface>, rect: [u32; 4]| -> Drawn {
         rt.frame(0.0);
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("damaged-surface-test-target"),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -192,19 +192,19 @@ fn render_target_with_usage(
     renderer: &mut Renderer,
     rt: &mut Runtime<u8>,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     rects: Option<&[[u32; 4]]>,
     copy_dst: bool,
 ) -> (Vec<u8>, Drawn) {
-    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-        | wgpu::TextureUsages::COPY_SRC
-        | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+        | rune_gpu::TextureUsages::COPY_SRC
+        | if copy_dst { rune_gpu::TextureUsages::COPY_DST } else { rune_gpu::TextureUsages::empty() };
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("damaged-mode-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
         usage,
         view_formats: &[],
@@ -393,7 +393,7 @@ fn give_back_unseen_drops_retained_damage_texture_and_wakes_cleanly() {
     let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("baseline poll");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("baseline poll");
 
     #[cfg(feature = "test-gpu-counters")]
     let base_textures = gpu.device.get_internal_counters().hal.textures.read();
@@ -420,7 +420,7 @@ fn give_back_unseen_drops_retained_damage_texture_and_wakes_cleanly() {
     for all in [false, true] {
         { let core = rt.core_mut(); renderer.give_back(all, &mut core.text.atlas.resident_caches, &core.images); }
         gpu.queue.submit(std::iter::empty());
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("rest retire poll");
+        gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("rest retire poll");
         assert!(!renderer.has_retained_damage(), "give_back({all}) drops retained damage texture");
         #[cfg(feature = "test-gpu-counters")]
         assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures, "give_back({all}) frees HAL texture");
@@ -519,16 +519,16 @@ fn arm_loop_partial_redraw_presents_full_drawable_across_copy_and_blit_paths() {
         let swap = 1u64;
 
         let draw_once = |renderer: &mut Renderer, damage: &mut Damage, rt: &mut Runtime<u8>, looped: Option<&Vec<u32>>, swap: u64| -> (Vec<u8>, Drawn, bool) {
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
+            let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | if copy_dst { rune_gpu::TextureUsages::COPY_DST } else { rune_gpu::TextureUsages::empty() };
             // Fresh texture each frame models an uninitialized swapchain backbuffer (Metal/Vulkan).
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("arm-loop-drawable"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage,
                 view_formats: &[],
@@ -804,15 +804,15 @@ fn arm_loop_transparent_overlay_rotating_icon_matches_fresh_across_copy_and_blit
         let swap = 1u64;
 
         let draw_once = |renderer: &mut Renderer, damage: &mut Damage, rt: &mut Runtime<u8>, looped: Option<&Vec<u32>>, swap: u64| -> (Vec<u8>, Drawn, bool) {
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::COPY_SRC
+                | if copy_dst { rune_gpu::TextureUsages::COPY_DST } else { rune_gpu::TextureUsages::empty() };
+            let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("overlay-arm-loop-drawable"),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage,
                 view_formats: &[],
@@ -930,14 +930,14 @@ fn arm_damage_culled_culls_unrelated_instances_layers_and_populates_pending_cach
     assert_eq!(rt.clear_color(), [0.0; 4]);
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("culled-damage-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let tex_view = texture.create_view(&Default::default());

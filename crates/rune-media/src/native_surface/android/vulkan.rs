@@ -11,25 +11,24 @@ use super::abi::{
 use super::ycbcr_blit::BlitKey;
 use crate::native_surface::vk_sync_fd;
 use crate::native_surface::{ColorInfo, Matrix, pipeline};
-use ash::vk;
-use wgpu::hal::api::Vulkan;
+use rune_gpu::vk;
 
-pub(super) fn vk_target_format(format: wgpu::TextureFormat) -> Result<vk::Format, String> {
+pub(super) fn vk_target_format(format: rune_gpu::TextureFormat) -> Result<vk::Format, String> {
     match format {
-        wgpu::TextureFormat::Rgba8Unorm => Ok(vk::Format::R8G8B8A8_UNORM),
-        wgpu::TextureFormat::Bgra8Unorm => Ok(vk::Format::B8G8R8A8_UNORM),
-        wgpu::TextureFormat::Rgb10a2Unorm => Ok(vk::Format::A2B10G10R10_UNORM_PACK32),
-        wgpu::TextureFormat::Rgba16Float => Ok(vk::Format::R16G16B16A16_SFLOAT),
+        rune_gpu::TextureFormat::Rgba8Unorm => Ok(vk::Format::R8G8B8A8_UNORM),
+        rune_gpu::TextureFormat::Bgra8Unorm => Ok(vk::Format::B8G8R8A8_UNORM),
+        rune_gpu::TextureFormat::Rgb10a2Unorm => Ok(vk::Format::A2B10G10R10_UNORM_PACK32),
+        rune_gpu::TextureFormat::Rgba16Float => Ok(vk::Format::R16G16B16A16_SFLOAT),
         other => Err(format!("unsupported Android AHB target format {other:?}")),
     }
 }
 
-fn direct_wgpu_format(format: vk::Format) -> Option<wgpu::TextureFormat> {
+fn direct_wgpu_format(format: vk::Format) -> Option<rune_gpu::TextureFormat> {
     match format {
-        vk::Format::R8G8B8A8_UNORM => Some(wgpu::TextureFormat::Rgba8Unorm),
-        vk::Format::B8G8R8A8_UNORM => Some(wgpu::TextureFormat::Bgra8Unorm),
-        vk::Format::A2B10G10R10_UNORM_PACK32 => Some(wgpu::TextureFormat::Rgb10a2Unorm),
-        vk::Format::R16G16B16A16_SFLOAT => Some(wgpu::TextureFormat::Rgba16Float),
+        vk::Format::R8G8B8A8_UNORM => Some(rune_gpu::TextureFormat::Rgba8Unorm),
+        vk::Format::B8G8R8A8_UNORM => Some(rune_gpu::TextureFormat::Bgra8Unorm),
+        vk::Format::A2B10G10R10_UNORM_PACK32 => Some(rune_gpu::TextureFormat::Rgb10a2Unorm),
+        vk::Format::R16G16B16A16_SFLOAT => Some(rune_gpu::TextureFormat::Rgba16Float),
         _ => None,
     }
 }
@@ -55,7 +54,7 @@ fn is_ycbcr_vk_format(format: vk::Format) -> bool {
 
 /// Records `spec` for `images` into `cmd`.
 pub(super) fn encode_barrier_into(
-    raw: &ash::Device,
+    raw: &vk::Device,
     cmd: vk::CommandBuffer,
     spec: AhbBarrierSpec,
     images: &[vk::Image],
@@ -65,15 +64,15 @@ pub(super) fn encode_barrier_into(
 }
 
 /// Records an acquire or release queue-family ownership barrier for `images` into a fresh
-/// `wgpu::CommandBuffer`.
+/// `rune_gpu::CommandBuffer`.
 pub(super) fn encode_barrier_cb(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     phase: TransferPhase,
     target: ReadTarget,
     external: ExternalQueueFamily,
     queue_family_index: u32,
     images: &[vk::Image],
-) -> Option<wgpu::CommandBuffer> {
+) -> Option<rune_gpu::CommandBuffer> {
     if images.is_empty() {
         return None;
     }
@@ -89,61 +88,33 @@ pub(super) fn encode_barrier_cb(
 }
 
 /// Probes Android AHB external-memory Vulkan capabilities on `device`.
-pub(super) fn query_device_capabilities(device: &wgpu::Device) -> ImportCapabilities {
-    // SAFETY: read-only inspection of enabled Vulkan device extensions and physical-device features.
-    let Some(hal) = (unsafe { device.as_hal::<Vulkan>() }) else {
+pub(super) fn query_device_capabilities(device: &rune_gpu::Device) -> ImportCapabilities {
+    if device.try_raw_vk_device().is_none() {
         return ImportCapabilities::default();
-    };
-    let exts = hal.enabled_device_extensions();
-    let external_memory_ahb =
-        exts.contains(&ash::android::external_memory_android_hardware_buffer::NAME);
-    let external_semaphore_fd = exts.contains(&ash::khr::external_semaphore_fd::NAME);
-    let queue_family_foreign = exts.contains(&ash::ext::queue_family_foreign::NAME);
-
-    let shared = hal.shared_instance();
-    let sampler_ycbcr_conversion = if shared.instance_api_version() >= vk::API_VERSION_1_1 {
-        let instance = shared.raw_instance();
-        let physical = hal.raw_physical_device();
-        // SAFETY: read-only physical-device properties query on live handles.
-        let dev_api = unsafe { instance.get_physical_device_properties(physical).api_version };
-        if dev_api >= vk::API_VERSION_1_1
-            || exts.contains(&ash::khr::sampler_ycbcr_conversion::NAME)
-        {
-            let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
-            let mut feats = vk::PhysicalDeviceFeatures2::default().push_next(&mut ycbcr);
-            // SAFETY: Vulkan 1.1+ read-only features query with stack-pinned `ycbcr`.
-            unsafe { instance.get_physical_device_features2(physical, &mut feats) };
-            ycbcr.sampler_ycbcr_conversion == vk::TRUE
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
+    }
     ImportCapabilities {
-        external_memory_ahb,
-        external_semaphore_fd,
-        sampler_ycbcr_conversion,
-        queue_family_foreign,
+        external_memory_ahb: device.has_android_hardware_buffer(),
+        external_semaphore_fd: device.has_external_semaphore_fd(),
+        sampler_ycbcr_conversion: device.has_sampler_ycbcr_conversion(),
+        queue_family_foreign: device.has_queue_family_foreign(),
     }
 }
 
 /// Result of importing an `AHardwareBuffer` into Vulkan memory + `VkImage`.
 pub(super) enum ImportedAhbImage {
     /// Known RGB format supporting linear-filterable `SAMPLED_IMAGE`: wrapped directly as a
-    /// `TEXTURE_BINDING` (`TextureUses::RESOURCE`) `wgpu::Texture` with zero intermediate copy
+    /// `TEXTURE_BINDING` (`TextureUses::RESOURCE`) `rune_gpu::Texture` with zero intermediate copy
     /// or blit. `R8G8B8X8_UNORM` (`opaque_alpha`) uses `VK_COMPONENT_SWIZZLE_ONE` on alpha.
     DirectSample {
-        texture: wgpu::Texture,
+        texture: rune_gpu::Texture,
         raw_image: vk::Image,
     },
     /// Fallback for `TRANSFER_SRC`-only standard RGB formats lacking linear-filterable
     /// `SAMPLED_IMAGE`: wrapped as `COPY_SRC` for `copy_texture_to_texture`.
     DirectCopy {
-        texture: wgpu::Texture,
+        texture: rune_gpu::Texture,
         raw_image: vk::Image,
-        wgpu_format: wgpu::TextureFormat,
+        wgpu_format: rune_gpu::TextureFormat,
         opaque_alpha: bool,
     },
     /// External format (`vkFormat == VK_FORMAT_UNDEFINED`, `externalFormat != 0`), YCbCr format,
@@ -159,31 +130,28 @@ pub(super) enum ImportedAhbImage {
 /// `VK_ANDROID_external_memory_android_hardware_buffer`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn import_ahb_image(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     caps: ImportCapabilities,
     ahb_ptr: *mut std::ffi::c_void,
     validated: ValidatedAhbDesc,
     explicit_color: Option<ColorInfo>,
     explicit_full_range: Option<bool>,
 ) -> Result<ImportedAhbImage, String> {
-    // SAFETY: borrows raw Vulkan handles only to query AHB properties and create/bind the VkImage.
-    let hal = unsafe { device.as_hal::<Vulkan>() }
-        .ok_or_else(|| "AHardwareBuffer import needs wgpu's Vulkan backend".to_string())?;
-    let instance = hal.shared_instance().raw_instance();
-    let physical = hal.raw_physical_device();
-    let raw_device = hal.raw_device();
-    let ext_ahb = ash::android::external_memory_android_hardware_buffer::Device::new(
-        instance, raw_device,
-    );
-
+    let (Some(instance), Some(physical), Some(raw_device)) = (
+        device.try_raw_vk_instance(),
+        device.try_raw_physical_device(),
+        device.try_raw_vk_device(),
+    ) else {
+        return Err("AHardwareBuffer import needs Rune's Vulkan backend".to_string());
+    };
     let mut fmt_props = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
     let (allocation_size, memory_type_bits) = {
-        let mut ahb_props =
-            vk::AndroidHardwareBufferPropertiesANDROID::default().push_next(&mut fmt_props);
+        let mut ahb_props = vk::AndroidHardwareBufferPropertiesANDROID::default();
         // SAFETY: `ahb_ptr` is kept alive by the caller's `OwnedAhb`; `fmt_props` stays pinned on
         // stack for `vkGetAndroidHardwareBufferPropertiesANDROID`.
         unsafe {
-            ext_ahb.get_android_hardware_buffer_properties(
+            vk::push_next(&mut ahb_props, &mut fmt_props);
+            raw_device.get_android_hardware_buffer_properties(
                 ahb_ptr.cast::<vk::AHardwareBuffer>(),
                 &mut ahb_props,
             )
@@ -241,17 +209,6 @@ pub(super) fn import_ahb_image(
                 memory_type_index,
             )?;
             let desc = pipeline::descriptor(width, height, wgpu_format);
-            let hal_desc = wgpu::hal::TextureDescriptor {
-                label: Some("ahb direct sample"),
-                size: desc.size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: desc.dimension,
-                format: desc.format,
-                usage: wgpu::TextureUses::RESOURCE,
-                memory_flags: wgpu::hal::MemoryFlags::empty(),
-                view_formats: Vec::new(),
-            };
             let view_components = if opaque_alpha {
                 vk::ComponentMapping {
                     r: vk::ComponentSwizzle::IDENTITY,
@@ -263,34 +220,24 @@ pub(super) fn import_ahb_image(
                 vk::ComponentMapping::default()
             };
             let drop_device = raw_device.clone();
-            let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
-                // SAFETY: wgpu runs `drop_cb` inside `destroy_texture` only after all GPU commands
-                // referencing `image` complete and while `drop_device` (`VkDevice`) is still alive.
-                // Freeing `memory` releases Vulkan's internal `AHardwareBuffer` reference.
+            let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                // SAFETY: invoked after all GPU commands referencing `image` complete while
+                // `drop_device` (`VkDevice`) is still alive.
                 unsafe {
-                    drop_device.destroy_image(image, None);
-                    drop_device.free_memory(memory, None);
+                    drop_device.destroy_image(image);
+                    drop_device.free_memory(memory);
                 }
             });
-            // SAFETY: `image` and `memory` were created on `hal`, match `hal_desc` (`SAMPLED` /
-            // `TEXTURE_BINDING`-only so non-identity alpha swizzle `ONE` satisfies Vulkan VUIDs),
-            // and stay alive until `drop_cb` runs with `TextureMemory::External`.
-            let raw_tex = unsafe {
-                hal.texture_from_raw_with_components(
-                    image,
-                    &hal_desc,
-                    Some(drop_cb),
-                    wgpu::hal::vulkan::TextureMemory::External,
-                    view_components,
-                )
-            };
-            drop(hal);
-            // Register as `RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) so wgpu emits no `UNDEFINED`
-            // discard barrier: `prepare_direct_submit` brackets sampling submissions with explicit
-            // `GENERAL <-> SHADER_READ_ONLY_OPTIMAL` foreign/external queue-family barriers.
-            // SAFETY: `raw_tex` belongs to `device` and matches `desc`.
+            // SAFETY: `image` and `memory` belong to `device`, match `desc`, and enter in
+            // `SHADER_READ_ONLY_OPTIMAL`.
             let texture = unsafe {
-                device.create_texture_from_hal::<Vulkan>(raw_tex, &desc, wgpu::TextureUses::RESOURCE)
+                device.texture_from_vk_image_with_components(
+                    image,
+                    &desc,
+                    Some(drop_cb),
+                    view_components,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                )
             };
             Ok(ImportedAhbImage::DirectSample { texture, raw_image: image })
         }
@@ -306,45 +253,26 @@ pub(super) fn import_ahb_image(
                 memory_type_index,
             )?;
             let mut desc = pipeline::descriptor(width, height, wgpu_format);
-            desc.usage = wgpu::TextureUsages::COPY_SRC;
-            let hal_desc = wgpu::hal::TextureDescriptor {
-                label: Some("ahb source"),
-                size: desc.size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: desc.dimension,
-                format: desc.format,
-                usage: wgpu::TextureUses::COPY_SRC,
-                memory_flags: wgpu::hal::MemoryFlags::empty(),
-                view_formats: Vec::new(),
-            };
+            desc.usage = rune_gpu::TextureUsages::COPY_SRC;
             let drop_device = raw_device.clone();
-            let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
-                // SAFETY: wgpu runs `drop_cb` inside `destroy_texture` only after all GPU commands
-                // referencing `image` complete and while `drop_device` (`VkDevice`) is still alive.
-                // Freeing `memory` releases Vulkan's internal `AHardwareBuffer` reference.
+            let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                // SAFETY: invoked after all GPU commands referencing `image` complete while
+                // `drop_device` (`VkDevice`) is still alive.
                 unsafe {
-                    drop_device.destroy_image(image, None);
-                    drop_device.free_memory(memory, None);
+                    drop_device.destroy_image(image);
+                    drop_device.free_memory(memory);
                 }
             });
-            // SAFETY: `image` and `memory` were created on `hal`, match `hal_desc`, and stay alive
-            // until `drop_cb` runs (with `TextureMemory::External` so wgpu never double-frees).
-            let raw_tex = unsafe {
-                hal.texture_from_raw(
-                    image,
-                    &hal_desc,
-                    Some(drop_cb),
-                    wgpu::hal::vulkan::TextureMemory::External,
-                )
-            };
-            drop(hal);
-            // Register as `COPY_SRC` (`TRANSFER_SRC_OPTIMAL`) so wgpu emits no `UNDEFINED` discard
-            // barrier: `flush_batch` brackets the copy with explicit `GENERAL <-> TRANSFER_SRC_OPTIMAL`
-            // foreign/external queue-family barriers.
-            // SAFETY: `raw_tex` belongs to `device` and matches `desc`.
+            // SAFETY: `image` and `memory` belong to `device`, match `desc`, and enter in
+            // `TRANSFER_SRC_OPTIMAL`.
             let texture = unsafe {
-                device.create_texture_from_hal::<Vulkan>(raw_tex, &desc, wgpu::TextureUses::COPY_SRC)
+                device.texture_from_vk_image_with_components(
+                    image,
+                    &desc,
+                    Some(drop_cb),
+                    vk::ComponentMapping::default(),
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                )
             };
             Ok(ImportedAhbImage::DirectCopy {
                 texture,
@@ -413,7 +341,7 @@ pub(super) fn import_ahb_image(
 
 #[allow(clippy::too_many_arguments)]
 fn create_and_bind_ahb_image(
-    raw_device: &ash::Device,
+    raw_device: &vk::Device,
     ahb_ptr: *mut std::ffi::c_void,
     size: [u32; 2],
     vk_format: vk::Format,
@@ -422,47 +350,59 @@ fn create_and_bind_ahb_image(
     allocation_size: vk::DeviceSize,
     memory_type_index: u32,
 ) -> Result<(vk::Image, vk::DeviceMemory), String> {
-    let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default()
-        .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
-    let mut ext_fmt = vk::ExternalFormatANDROID::default().external_format(external_format);
-    let mut img_info = vk::ImageCreateInfo::default()
-        .image_type(vk::ImageType::TYPE_2D)
-        .format(vk_format)
-        .extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 })
-        .mip_levels(1)
-        .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(usage)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
-        .push_next(&mut ext_mem);
-    if external_format != 0 {
-        img_info = img_info.push_next(&mut ext_fmt);
-    }
+    let mut ext_mem = vk::ExternalMemoryImageCreateInfo {
+        handle_types: vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID,
+        ..Default::default()
+    };
+    let mut ext_fmt = vk::ExternalFormatANDROID { external_format, ..Default::default() };
+    let mut img_info = vk::ImageCreateInfo {
+        image_type: vk::ImageType::TYPE_2D,
+        format: vk_format,
+        extent: vk::Extent3D { width: size[0], height: size[1], depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage,
+        sharing_mode: vk::SharingMode::EXCLUSIVE,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        ..Default::default()
+    };
     // SAFETY: `ext_mem` and `ext_fmt` remain pinned on the stack across `create_image`.
-    let image = unsafe { raw_device.create_image(&img_info, None) }
-        .map_err(|e| format!("create AHardwareBuffer VkImage: {e}"))?;
+    let image = unsafe {
+        vk::push_next(&mut img_info, &mut ext_mem);
+        if external_format != 0 {
+            vk::push_next(&mut img_info, &mut ext_fmt);
+        }
+        raw_device.create_image(&img_info)
+    }
+    .map_err(|e| format!("create AHardwareBuffer VkImage: {e}"))?;
 
     // Per `VUID-vkGetImageMemoryRequirements-image-04004`, never call `get_image_memory_requirements`
     // on an unbound AHB image; use `allocation_size` and `memory_type_index` from
     // `vkGetAndroidHardwareBufferPropertiesANDROID` directly, with `VkMemoryDedicatedAllocateInfo`
     // referencing `image` (`VUID-VkMemoryAllocateInfo-pNext-02390`).
-    let mut import_info = vk::ImportAndroidHardwareBufferInfoANDROID::default()
-        .buffer(ahb_ptr.cast::<vk::AHardwareBuffer>());
-    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
-    let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(allocation_size)
-        .memory_type_index(memory_type_index)
-        .push_next(&mut import_info)
-        .push_next(&mut dedicated_info);
+    let mut import_info = vk::ImportAndroidHardwareBufferInfoANDROID {
+        buffer: ahb_ptr.cast::<vk::AHardwareBuffer>(),
+        ..Default::default()
+    };
+    let mut dedicated_info = vk::MemoryDedicatedAllocateInfo { image, ..Default::default() };
+    let mut alloc_info = vk::MemoryAllocateInfo {
+        allocation_size,
+        memory_type_index,
+        ..Default::default()
+    };
     // SAFETY: `import_info` and `dedicated_info` stay pinned on the stack while `allocate_memory`
     // runs; Vulkan acquires its own internal reference to `ahb_ptr` on success.
-    let memory = match unsafe { raw_device.allocate_memory(&alloc_info, None) } {
+    let memory = match unsafe {
+        vk::push_next(&mut alloc_info, &mut import_info);
+        vk::push_next(&mut alloc_info, &mut dedicated_info);
+        raw_device.allocate_memory(&alloc_info)
+    } {
         Ok(mem) => mem,
         Err(e) => {
             // SAFETY: destroys the unbound `image` on allocation failure.
-            unsafe { raw_device.destroy_image(image, None) };
+            unsafe { raw_device.destroy_image(image) };
             return Err(format!("import AHardwareBuffer Vulkan memory: {e}"));
         }
     };
@@ -470,8 +410,8 @@ fn create_and_bind_ahb_image(
     if let Err(e) = unsafe { raw_device.bind_image_memory(image, memory, 0) } {
         // SAFETY: frees imported memory and destroys `image` on bind failure.
         unsafe {
-            raw_device.free_memory(memory, None);
-            raw_device.destroy_image(image, None);
+            raw_device.free_memory(memory);
+            raw_device.destroy_image(image);
         }
         return Err(format!("bind AHardwareBuffer memory: {e}"));
     }
@@ -481,26 +421,26 @@ fn create_and_bind_ahb_image(
 /// Lazy inline-WGSL pass forcing alpha to `1.0` for `R8G8B8X8_UNORM` direct copies.
 #[derive(Default)]
 pub(super) struct AlphaFill {
-    pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pipelines: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
 
 impl AlphaFill {
     pub(super) fn fill_alpha_one(
         &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::Texture,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        encoder: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::Texture,
+        format: rune_gpu::TextureFormat,
     ) {
         let idx = self.ensure_pipeline(device, format);
         let view = target.create_view(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("ahb alpha fill"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             ..Default::default()
         });
@@ -508,39 +448,39 @@ impl AlphaFill {
         pass.draw(0..3, 0..1);
     }
 
-    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> usize {
+    fn ensure_pipeline(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> usize {
         if let Some(i) = self.pipelines.iter().position(|(f, _)| *f == format) {
             return i;
         }
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("ahb alpha fill"),
-            source: wgpu::ShaderSource::Wgsl(ALPHA_FILL_WGSL.into()),
+            source: rune_gpu::ShaderSource::Wgsl(ALPHA_FILL_WGSL.into()),
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("ahb alpha fill"),
             bind_group_layouts: &[],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("ahb alpha fill"),
             layout: Some(&layout),
-            vertex: wgpu::VertexState {
+            vertex: rune_gpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_fill"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: rune_gpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
+            fragment: Some(rune_gpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_alpha_one"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
+                targets: &[Some(rune_gpu::ColorTargetState {
                     format,
                     blend: None,
-                    write_mask: wgpu::ColorWrites::ALPHA,
+                    write_mask: rune_gpu::ColorWrites::ALPHA,
                 })],
             }),
             multiview_mask: None,

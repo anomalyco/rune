@@ -1,0 +1,5 @@
+### Performance
+- Restored `O(1)` per-frame cost when streaming Markdown beneath many settled GFM tables (`#8061`):
+  - Folded `InhCold::growth_bottom` into `PaintKeep`'s `inh_base` via an order-independent XOR mask and recorded unclamped `growth_card` reach bounds so settled cards strictly above an advancing `growth_bottom` (including mid-line `ddy == 0` frames) hit `PaintKeep` shift reuse while straddling cards still repaint bit-for-bit.
+  - Replaced eager cloning of `WrapGlide`-eligible nodes across memo, relayout, remount, and retained movers with a transient per-commit `departing_glides` map populated only when measurement or text layout drops/overwrites a layout, restoring `ReusedSpan::moved == true` and `clean_text_spans` fast-path skipping.
+  - Skipped descendant-closed `CleanApplySpan`s whose parent was already seen in `unseen_before_and_after` (with bitword fast checks in `drew_nothing_into` and `O(|visited|)` ancestor marking) while preserving `Mount::Initial` for newly mounted offscreen nodes.

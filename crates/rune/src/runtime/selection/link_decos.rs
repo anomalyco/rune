@@ -10,7 +10,7 @@ use deco_index::{BgIndex, UnderlineIndex, apply_bg_single};
 use line_metrics::{LineMetricsCache, collect_shifted_baselines, dominant_baseline, scan_line_metrics};
 
 /// Line boxes of bytes `start..end` in layout device px, with each box's line index.
-pub(super) fn boxes(layout: &Layout<Ink>, len: usize, start: u32, end: u32) -> Vec<(parley::BoundingBox, usize)> {
+pub(super) fn boxes(layout: &BrokenParagraph, len: usize, start: u32, end: u32) -> Vec<(crate::text::BoundingBox, usize)> {
     let (a, b) = ((start as usize).min(len), (end as usize).min(len));
     crate::text::range_boxes(layout, a, b, false)
 }
@@ -42,11 +42,11 @@ impl LinkFx {
 
     /// Backgrounds and underlines (device px, layout top-left at `origin`).
     #[allow(dead_code)]
-    pub(in crate::runtime) fn decos(&self, layout: &Layout<Ink>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+    pub(in crate::runtime) fn decos(&self, layout: &BrokenParagraph, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         self.decos_in_lines(layout, 0..layout.len(), len, s, origin, out);
     }
 
-    fn decos_in_lines(&self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+    fn decos_in_lines(&self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         if lines.is_empty() {
             return;
         }
@@ -72,11 +72,23 @@ impl LinkFx {
         let mut ul_index = (total_ul > 1).then(|| UnderlineIndex::build(out));
 
         for (a, b, p, bg_pad, has_rings, bs) in link_boxes {
-            for (bb, line) in bs {
+            for (bi, &(bb, line)) in bs.iter().enumerate() {
                 let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
                 let (x0, w) = (origin[0] + bx0, (bb.x1 - bb.x0) as f32);
                 let l = layout.get(line);
                 let byte = l.as_ref().map_or(b, |l| (l.text_range().end as u32).min(b)).saturating_sub(1);
+                let multi_frag = (bi > 0 && bs[bi - 1].1 == line) || (bi + 1 < bs.len() && bs[bi + 1].1 == line);
+                let (fs, fe) = match l.as_ref() {
+                    Some(l) if multi_frag => crate::text::line_fragment_byte_range(layout, l, a as usize, b as usize, bx0, bx1)
+                        .map_or_else(|| { let lr = l.text_range(); let s = (lr.start as u32).max(a).min(b); (s, (lr.end as u32).min(b).max(s)) }, |r| (r.start as u32, r.end as u32)),
+                    Some(l) => {
+                        let lr = l.text_range();
+                        let start = (lr.start as u32).max(a).min(b);
+                        (start, (lr.end as u32).min(b).max(start))
+                    }
+                    None => (a, b.max(a)),
+                };
+                let bytes = (byte, fs, fe);
                 if p.bg.is_some() || p.ring.is_some() {
                     let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
                     if let Some(l) = &l {
@@ -119,9 +131,9 @@ impl LinkFx {
                         let rect = [x0 - pad_l, y0, w + pad_l + pad_r, y1 - y0];
                         if total_bg > 1 {
                             let idx = bg_index.get_or_insert_with(|| BgIndex::build(out, (y1 - y0).max(24.0 * s)));
-                            idx.apply(out, rect, p, ring, has_rings, s, byte, line as u32);
+                            idx.apply(out, rect, p, ring, has_rings, s, bytes, line as u32);
                         } else {
-                            apply_bg_single(out, rect, p, ring, has_rings, s, byte, line as u32);
+                            apply_bg_single(out, rect, p, ring, has_rings, s, bytes, line as u32);
                         }
                     }
                 }
@@ -152,7 +164,7 @@ impl LinkFx {
                         out[idx].color = c;
                     } else {
                         let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
+                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, ring_sides: None, corners: None, pattern: None, byte: bytes.0, start_byte: bytes.1, end_byte: bytes.2, line_index: line as u32, kind: crate::text::PaintedDecoKind::Line });
                         if let Some(index) = ul_index.as_mut() {
                             index.insert(idx, &out[idx]);
                         }
@@ -335,8 +347,8 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn count_link_line_end_visits(line: &parley::Line<'_, Ink>) {
-    let runs = line.items().filter(|it| matches!(it, parley::PositionedLayoutItem::GlyphRun(_))).count();
+fn count_link_line_end_visits(line: &crate::text::LineView<'_>) {
+    let runs = line.items().filter(|it| matches!(it, crate::text::PositionedItem::GlyphRun(_))).count();
     LINK_LINE_END_ITEM_VISITS.with(|c| c.set(c.get() + runs));
 }
 

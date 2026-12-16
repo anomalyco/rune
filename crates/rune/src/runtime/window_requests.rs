@@ -18,6 +18,9 @@ pub(crate) struct HostState {
     pub(in crate::runtime) maximized: bool,
     pub(in crate::runtime) full_screen: bool,
     pub(in crate::runtime) has_native_menubar: bool,
+    /// Opt-in leftmost app-menu title (`App::app_menu_title` / `AppHandle::set_app_menu_title`),
+    /// reported by [`Cx::app_menu_title`].
+    pub(in crate::runtime) app_menu_title: Option<Rc<str>>,
     /// Confirmed OS-active whole-window backdrop reported by [`Cx::window_backdrop`].
     pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
     /// Bitmask of non-`None` `WindowBackdrop` variants currently supported by the active host
@@ -28,6 +31,9 @@ pub(crate) struct HostState {
     /// Settled rendering tier backing this window, or `None` while probing / pending CPU-first
     /// handover or unclassified, reported by [`Cx::render_tier`] and [`Runtime::render_tier`].
     pub(in crate::runtime) render_tier: Option<crate::RenderTier>,
+    /// Live GPU adapter identity backing this window or overlay, reported by
+    /// [`Cx::gpu_adapter_info`]. `None` on `CpuPainter`, headless without GPU, or while released.
+    pub(in crate::runtime) gpu_adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
     /// When `true` on a transparent window, `clear_color()` clears to an opaque theme-matched
     /// fallback so a requested backdrop that could not activate never opens a transparent hole.
     pub(in crate::runtime) backdrop_opaque_fallback: bool,
@@ -88,6 +94,8 @@ pub(crate) struct HostState {
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
     pub(in crate::runtime) window_pixels: Option<(i32, i32)>,
     pub(in crate::runtime) window_focused: Option<bool>,
+    /// Whether the last committed base view (or a reused `memo` / `region`) read `Cx::window_focused`.
+    pub(in crate::runtime) window_focused_read: bool,
     /// Per-window focus/press state for classifying [`Tx::press_activation`].
     pub(in crate::runtime) press_activation: crate::input::press_activation::WindowFocusActivation,
     /// The host's window frame isn't moving or about to: set by the host before each frame.
@@ -137,6 +145,10 @@ pub(crate) struct HostState {
     pub(crate) keep_awake: bool,
     /// Per-window keep-awake update requested via `Tx::set_keep_awake`, taken by the host.
     pub(crate) window_keep_awake: Option<bool>,
+    /// Active system shortcut inhibition request for this window (default `false`).
+    pub(crate) inhibit_shortcuts: bool,
+    /// Per-window shortcut inhibition toggle requested via `Tx::set_inhibit_shortcuts`, taken by the host.
+    pub(crate) window_inhibit_shortcuts: Option<bool>,
     /// Whether an `on_frame_landed` hook is installed (gates zero-cost queueing).
     pub(crate) has_on_frame_landed: bool,
 
@@ -178,10 +190,16 @@ pub(crate) struct HostState {
     history_requests: Vec<crate::open_url::HistoryRequest>,
     /// Local paths handlers asked to open or reveal that this runtime left unopened (`Runtime::take_path_requests`).
     path_requests: Vec<crate::open_path::PathRequest>,
+    /// Local paths handlers asked to open in a chosen application that this runtime left unopened (`Runtime::take_open_with_requests`).
+    open_with_requests: Vec<crate::open_path::OpenWithRequest>,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
-    /// Schemes `AppHandle::register_url_scheme` asked to claim that this runtime left alone (`Runtime::take_url_scheme_requests`).
+    /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
     url_scheme_requests: Vec<String>,
+    /// Schemes `AppHandle::restore_url_scheme` / `unregister_url_scheme` asked to restore in headless runs (`Runtime::take_url_scheme_restore_requests`).
+    url_scheme_restore_requests: Vec<String>,
+    /// In-memory URL scheme handler map used by headless runs and tests without touching the host OS.
+    headless_url_schemes: std::collections::BTreeMap<String, crate::UrlSchemeHandler>,
     /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
     pub(crate) open_urls_natively: bool,
     /// True on a live Wayland window host that defers external link opens so it can attach an
@@ -217,6 +235,10 @@ pub(crate) struct HostState {
     pub(crate) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
     pub(crate) network_status_read: bool,
+    /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
+    pub(crate) shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>,
+    /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::shortcuts_inhibit_status`.
+    pub(crate) shortcuts_inhibit_status_read: bool,
     /// Whether an `App::on_network_change` hook is installed (gates lazy desktop watcher).
     pub(crate) has_on_network_change: bool,
     /// Reactive generation incremented on every system clock / time-zone change (`Cx::clock_generation`).
@@ -335,6 +357,8 @@ pub(crate) struct HostState {
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     pub(crate) pending_focus_window: Option<(std::num::NonZeroU64, String)>,
+    /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
+    pub(crate) foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
 }
 
 impl HostState {
@@ -351,10 +375,12 @@ impl HostState {
             maximized: false,
             full_screen: false,
             has_native_menubar: false,
+            app_menu_title: None,
             window_backdrop: crate::WindowBackdrop::None,
             window_backdrop_supported: 0,
             renderer_kind: crate::RendererKind::Gpu,
             render_tier: None,
+            gpu_adapter_info: None,
             backdrop_opaque_fallback: false,
             system_reduced_motion: false,
             system_caret_blink: Some(crate::platform::caret_blink::CaretBlinkTiming::DEFAULT),
@@ -388,6 +414,7 @@ impl HostState {
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,
+            window_focused_read: false,
             press_activation: crate::input::press_activation::WindowFocusActivation::Unfocused,
             window_resting: false,
             window_frame: None,
@@ -409,6 +436,8 @@ impl HostState {
             window_aspect_ratio: None,
             keep_awake: false,
             window_keep_awake: None,
+            inhibit_shortcuts: false,
+            window_inhibit_shortcuts: None,
             has_on_frame_landed: false,
 
             represented_file: Default::default(),
@@ -427,8 +456,11 @@ impl HostState {
             url_requests: Vec::new(),
             history_requests: Vec::new(),
             path_requests: Vec::new(),
+            open_with_requests: Vec::new(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
+            url_scheme_restore_requests: Vec::new(),
+            headless_url_schemes: std::collections::BTreeMap::new(),
             open_urls_natively: false,
             defer_open_urls: false,
             pending_open_urls: Vec::new(),
@@ -446,6 +478,8 @@ impl HostState {
             shader_status_reads: Vec::new(),
             network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
             network_status_read: false,
+            shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)),
+            shortcuts_inhibit_status_read: false,
             has_on_network_change: false,
             clock_generation: Rc::new(std::cell::Cell::new(0)),
             clock_generation_read: false,
@@ -498,6 +532,7 @@ impl HostState {
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
+            foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
         }
     }
 
@@ -585,6 +620,38 @@ impl HostState {
         self.url_scheme_requests.push(scheme);
     }
 
+    /// Takes the schemes `AppHandle::restore_url_scheme` / `unregister_url_scheme` asked to
+    /// restore in headless runs and tests.
+    #[inline]
+    pub(crate) fn take_url_scheme_restore_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.url_scheme_restore_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_url_scheme_restore_request(&mut self, scheme: String) {
+        self.url_scheme_restore_requests.push(scheme);
+    }
+
+    #[inline]
+    pub(crate) fn headless_url_scheme_handler(
+        &self,
+        scheme: &str,
+    ) -> Option<&crate::UrlSchemeHandler> {
+        self.headless_url_schemes.get(scheme)
+    }
+
+    #[inline]
+    pub(crate) fn set_headless_url_scheme_handler(
+        &mut self,
+        scheme: String,
+        handler: Option<crate::UrlSchemeHandler>,
+    ) {
+        match handler {
+            Some(h) => { self.headless_url_schemes.insert(scheme, h); }
+            None => { self.headless_url_schemes.remove(&scheme); }
+        }
+    }
+
     /// Takes the local path requests handlers asked to open or reveal that this runtime didn't
     /// execute natively: all of them in a headless run or test, none in a window.
     #[inline]
@@ -595,6 +662,18 @@ impl HostState {
     #[inline]
     pub(crate) fn push_path_request(&mut self, request: crate::open_path::PathRequest) {
         self.path_requests.push(request);
+    }
+
+    /// Takes the open-with requests (`Tx::open_paths_with`) that this runtime didn't execute
+    /// natively: all of them in a headless run or test, none in a window.
+    #[inline]
+    pub(crate) fn take_open_with_requests(&mut self) -> Vec<crate::open_path::OpenWithRequest> {
+        std::mem::take(&mut self.open_with_requests)
+    }
+
+    #[inline]
+    pub(crate) fn push_open_with_request(&mut self, request: crate::open_path::OpenWithRequest) {
+        self.open_with_requests.push(request);
     }
 
     /// Takes queued system Look Up requests (`Tx::look_up`).
@@ -662,8 +741,80 @@ impl HostState {
     pub(crate) fn set_app_stats(&mut self, stats: Option<fn() -> String>) {
         self.app_stats = stats;
     }
+
+    #[inline]
+    pub(crate) fn app_menu_title(&self) -> Option<&str> {
+        self.app_menu_title.as_deref()
+    }
+
+    pub(in crate::runtime) fn set_app_menu_title(&mut self, title: Option<&str>) -> bool {
+        let clean = crate::native_menu::normalize_app_menu_title(title);
+        if self.app_menu_title.as_deref() == clean {
+            return false;
+        }
+        self.app_menu_title = clean.map(Rc::from);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+}
+
+impl RuntimeCore {
+    /// The opt-in leftmost app-menu title reported by [`Cx::app_menu_title`], or `None` by
+    /// default.
+    #[inline]
+    pub fn app_menu_title(&self) -> Option<&str> {
+        self.host.app_menu_title()
+    }
+
+    /// Sets what [`Cx::app_menu_title`] reports; empty or whitespace-only strings normalize to
+    /// `None`. A change re-runs the view and its memos.
+    #[inline]
+    pub fn set_app_menu_title(&mut self, title: Option<&str>) {
+        if self.host.set_app_menu_title(title) {
+            self.commit.dirty = true;
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "window_requests_tests.rs"]
 mod tests;
+
+impl HostState {
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_adapter_info(
+        &mut self,
+        info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+    ) -> bool {
+        if self.gpu_adapter_info.as_deref() == info.as_deref() {
+            return false;
+        }
+        self.gpu_adapter_info = info;
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+}
+
+impl RuntimeCore {
+    /// Live GPU adapter identity backing this runtime, or `None` when drawing on `CpuPainter`,
+    /// running headless without a GPU, or while the GPU is released.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn gpu_adapter_info(&self) -> Option<&rune_gpu::AdapterInfo> {
+        self.host.gpu_adapter_info.as_deref()
+    }
+
+    /// Sets the live GPU adapter identity reported by [`Cx::gpu_adapter_info`], marking the view
+    /// dirty and bumping memo inputs once on a real transition.
+    #[inline]
+    pub(crate) fn set_gpu_adapter_info(
+        &mut self,
+        info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+    ) -> bool {
+        let changed = self.host.set_gpu_adapter_info(info);
+        if changed {
+            self.commit.dirty = true;
+        }
+        changed
+    }
+}

@@ -1,8 +1,9 @@
 //! Measure trailing children and decide whether each fits on its text's last visible line.
-use super::{AvailableSpace, Flow, Ink, Layout, LayoutEngine, Node, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
+use crate::text::BrokenParagraph;
+use super::{AvailableSpace, Flow, LayoutEngine, Node, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
 use crate::runtime::commit::text_layout::{self, clamped_height};
 
-fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content: Option<&str>) -> bool {
+fn last_line_is_rtl(layout: &BrokenParagraph, line: &crate::text::LineView<'_>, content: Option<&str>) -> bool {
     if layout.is_rtl() {
         return true;
     }
@@ -26,8 +27,8 @@ fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content:
     saw_run && all_rtl
 }
 
-fn parley_last_line_metrics(
-    layout: &Layout<Ink>,
+fn engine_last_line_metrics(
+    layout: &BrokenParagraph,
     spec: &TextSpec,
     node_flow: Flow,
     content: Option<&str>,
@@ -112,8 +113,8 @@ pub(in crate::runtime) fn trailing_layout(
     scale: f32,
 ) -> TrailingPlacement {
     let (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match flow {
-        TextFlow::Single(layout) => parley_last_line_metrics(layout, spec, node_flow, content, scale),
-        TextFlow::Columns(cols) => parley_last_line_metrics(&cols.layout, spec, node_flow, content, scale),
+        TextFlow::Single(layout) => engine_last_line_metrics(layout, spec, node_flow, content, scale),
+        TextFlow::Columns(cols) => engine_last_line_metrics(&cols.layout, spec, node_flow, content, scale),
         TextFlow::Custom(custom) => custom_last_line_metrics(custom, spec, node_flow, content, scale),
         TextFlow::Paragraphs(_) => {
             let text_h = text_layout::text_height(spec, flow, scale) / scale;
@@ -265,8 +266,9 @@ pub(in crate::runtime) fn measure_trailing_children_mut(
     tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
+    departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) -> Vec<(usize, [f32; 2])> {
-    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, None)
+    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, None, departing_glides)
 }
 
 /// Like [`measure_trailing_children_mut`], recording released leaves for in-place `live_size`.
@@ -278,7 +280,7 @@ pub(in crate::runtime) fn measure_trailing_children_recording(
     scale: f32,
     released: &mut text_layout::ReleasedTextMap,
 ) -> Vec<(usize, [f32; 2])> {
-    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, Some(released))
+    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, Some(released), None)
 }
 
 fn measure_trailing_children_mut_inner(
@@ -288,6 +290,7 @@ fn measure_trailing_children_mut_inner(
     text: &mut TextSystem,
     scale: f32,
     mut released: Option<&mut text_layout::ReleasedTextMap>,
+    mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) -> Vec<(usize, [f32; 2])> {
     let mut sizes = collect_trailing_parents(nodes);
     if sizes.is_empty() {
@@ -302,7 +305,7 @@ fn measure_trailing_children_mut_inner(
             if let Some(released) = released.as_deref_mut() {
                 text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &sizes[k + 1..], released);
             } else {
-                text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, tables, text, scale, &sizes[k + 1..]);
+                text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, tables, text, scale, &sizes[k + 1..], departing_glides.as_deref_mut());
             }
             let l = taffy.box_layout(child_taffy);
             [l.w.max(0.0), l.h.max(0.0)]

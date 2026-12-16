@@ -64,7 +64,13 @@ mod lazy {
             println!("overlay_gpu_lifecycle: skipped (set RUNE_GUI_TESTS=1 in a desktop session)");
             return;
         }
-        std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(120)); eprintln!("timeout"); std::process::exit(2) });
+        let (watchdog_tx, watchdog_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if matches!(watchdog_rx.recv_timeout(Duration::from_secs(120)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                eprintln!("timeout");
+                std::process::exit(2);
+            }
+        });
         on_gpu(|event| if event == GpuEvent::Starting { STARTS.fetch_add(1, Ordering::SeqCst); });
         let mut app = App::new(AppSpec::new("overlay gpu lifecycle", (100.0, 100.0), || (), view)).args(Vec::new()).windowless();
         let created = Arc::new(AtomicUsize::new(0));
@@ -76,19 +82,21 @@ mod lazy {
         let idle_release = Duration::from_millis(800);
         let small = app.overlay(OverlaySpec::new("hud", (200.0, 40.0), hud).options(OverlayOptions { prewarm: true, ..Default::default() }).release_gpu_after(idle_release), ());
         let handle = app.handle();
+        let probe_handle = handle.clone();
         let result = Arc::new(Mutex::new(None));
         let out = result.clone();
         std::thread::spawn(move || {
             let run = std::panic::catch_unwind(move || {
                 let mut r = Vec::new();
                 if cfg!(target_os = "windows") {
-                    std::thread::sleep(Duration::from_millis(1500));
+                    let (started_tx, started_rx) = std::sync::mpsc::channel();
+                    probe_handle.update(move |_, _| { let _sent = started_tx.send(()); });
+                    started_rx.recv_timeout(Duration::from_secs(5)).expect("app event loop started");
+                    std::thread::sleep(Duration::from_millis(250));
                     assert_eq!(created.load(Ordering::SeqCst), 0, "a hidden overlay has no window on Windows");
                 } else {
                     wait(Duration::from_secs(10), || full.availability() == Availability::Available).expect("the prewarmed window");
-                    // Let startup make the prewarmed window.
-                    std::thread::sleep(Duration::from_millis(1500));
-                    assert_eq!(created.load(Ordering::SeqCst), 1, "on_created runs at startup");
+                    assert!(wait(Duration::from_secs(5), || created.load(Ordering::SeqCst) == 1).is_some(), "on_created runs at startup");
                 }
                 assert!(full.surface_description().is_none(), "a hidden prewarmed overlay has no surface");
                 assert_eq!(STARTS.load(Ordering::SeqCst), 0, "nothing shown, no GPU device");
@@ -99,38 +107,37 @@ mod lazy {
                 println!("  {}", full.surface_description().unwrap());
                 let shown = private_mb();
                 hide("full screen", &full, true);
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(20));
                 let released = private_mb();
 
                 show("full screen, on the parked device", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "the next show takes the parked device");
                 hide("full screen", &full, true);
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(20));
 
-                warm_gpu(wgpu::Features::empty());
-                std::thread::sleep(Duration::from_millis(800));
-                show("full screen, warmed 800 ms ahead", &full, &mut r);
+                warm_gpu(rune_gpu::Features::empty());
+                std::thread::sleep(Duration::from_millis(100));
+                show("full screen, warmed ahead", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "warm_gpu makes nothing while a device waits");
                 hide("full screen", &full, true);
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(20));
 
-                warm_gpu(wgpu::Features::empty());
+                warm_gpu(rune_gpu::Features::empty());
                 show("full screen, warmed at the show", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1);
                 hide("full screen", &full, true);
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(20));
 
                 show("hud, no device", &small, &mut r);
                 hide("hud", &small, false);
                 show("hud, shown again within release_gpu_after", &small, &mut r);
                 hide("hud", &small, false);
-                warm_gpu(wgpu::Features::empty());
+                warm_gpu(rune_gpu::Features::empty());
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "warm_gpu makes nothing while the hud holds the device");
                 show("full screen, on the hud's device", &full, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "the full-screen overlay shares the hud's device");
                 hide("full screen", &full, true);
-                std::thread::sleep(idle_release + Duration::from_millis(500));
-                assert!(small.surface_description().is_none(), "the hud gave its surface back after release_gpu_after");
+                assert!(wait(idle_release + Duration::from_secs(2), || small.surface_description().is_none()).is_some(), "the hud gave its surface back after release_gpu_after");
                 show("hud, after release_gpu_after", &small, &mut r);
                 assert_eq!(STARTS.load(Ordering::SeqCst), 1, "the hud takes the device it parked");
                 hide("hud", &small, false);
@@ -144,6 +151,7 @@ mod lazy {
             handle.quit();
         });
         app.run();
+        let _sent = watchdog_tx.send(());
         assert_eq!(*result.lock().unwrap(), Some(true), "overlay_gpu_lifecycle failed");
         println!("overlay_gpu_lifecycle: ok");
     }

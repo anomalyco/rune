@@ -26,12 +26,10 @@
 
 include!("uber/metallib_hash.rs");
 
-#[cfg(any(any(test, feature = "test-hooks"), all(target_os = "macos", feature = "wgpu-metal-fallback")))]
-pub const UBER_METALLIB: &[u8] = super::uber_wgsl::UBER_METALLIB_BYTES;
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
 pub const UBER_NATIVE_METALLIB: &[u8] = super::uber_wgsl::UBER_NATIVE_METALLIB_BYTES;
 
-pub const UBER_VERTEX_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+pub const UBER_VERTEX_ATTRS: [rune_gpu::VertexAttribute; 8] = rune_gpu::vertex_attr_array![
     0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
     4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32x4
 ];
@@ -63,58 +61,58 @@ pub fn uber_wgsl_hash(wgsl: &str) -> rune_core::blake3::Hash {
     rune_core::blake3::hash(wgsl.as_bytes())
 }
 
-pub const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
-    let uniform = wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
+pub const fn uber_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 6] {
+    let uniform = rune_gpu::BindingType::Buffer {
+        ty: rune_gpu::BufferBindingType::Uniform,
         has_dynamic_offset: false,
         min_binding_size: None,
     };
-    let atlas = wgpu::BindingType::Texture {
-        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-        view_dimension: wgpu::TextureViewDimension::D2,
+    let atlas = rune_gpu::BindingType::Texture {
+        sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+        view_dimension: rune_gpu::TextureViewDimension::D2,
         multisampled: false,
     };
-    let images = wgpu::BindingType::Texture {
-        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-        view_dimension: wgpu::TextureViewDimension::D2,
+    let images = rune_gpu::BindingType::Texture {
+        sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+        view_dimension: rune_gpu::TextureViewDimension::D2,
         multisampled: false,
     };
-    let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+    let sampler = rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering);
     [
-        wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
-        wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: atlas, count: None },
-        wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: images, count: None },
-        wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
-        wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: sampler, count: None },
+        rune_gpu::BindGroupLayoutEntry { binding: 0, visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
+        rune_gpu::BindGroupLayoutEntry { binding: 1, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: atlas, count: None },
+        rune_gpu::BindGroupLayoutEntry { binding: 2, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: images, count: None },
+        rune_gpu::BindGroupLayoutEntry { binding: 3, visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
+        rune_gpu::BindGroupLayoutEntry { binding: 4, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: sampler, count: None },
         // The image atlas's plain `Rgba8Unorm` view (`images_plain`).
-        wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: images, count: None },
+        rune_gpu::BindGroupLayoutEntry { binding: 6, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: images, count: None },
     ]
 }
 
-pub fn uber_pipeline_layout<'a>(layouts: &'a [Option<&'a wgpu::BindGroupLayout>; 1]) -> wgpu::PipelineLayoutDescriptor<'a> {
-    wgpu::PipelineLayoutDescriptor {
+pub fn uber_pipeline_layout<'a>(layouts: &'a [Option<&'a rune_gpu::BindGroupLayout>; 1]) -> rune_gpu::PipelineLayoutDescriptor<'a> {
+    rune_gpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: layouts,
         immediate_size: 0,
     }
 }
 
-pub const fn uber_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    wgpu::VertexBufferLayout {
+pub const fn uber_vertex_layout() -> rune_gpu::VertexBufferLayout<'static> {
+    rune_gpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<super::Instance>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
+        step_mode: rune_gpu::VertexStepMode::Instance,
         attributes: &UBER_VERTEX_ATTRS,
     }
 }
 
-pub const fn uber_primitive() -> wgpu::PrimitiveState {
-    wgpu::PrimitiveState {
-        topology: wgpu::PrimitiveTopology::TriangleStrip,
+pub const fn uber_primitive() -> rune_gpu::PrimitiveState {
+    rune_gpu::PrimitiveState {
+        topology: rune_gpu::PrimitiveTopology::TriangleStrip,
         strip_index_format: None,
-        front_face: wgpu::FrontFace::Ccw,
+        front_face: rune_gpu::FrontFace::Ccw,
         cull_mode: None,
         unclipped_depth: false,
-        polygon_mode: wgpu::PolygonMode::Fill,
+        polygon_mode: rune_gpu::PolygonMode::Fill,
         conservative: false,
     }
 }
@@ -128,39 +126,39 @@ pub const fn uber_abi_hash() -> u64 {
 
 /// [`uber_abi_hash`] for another set of uber bindings (the Windfoil variant's).
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub const fn abi_hash_of(entries: &[wgpu::BindGroupLayoutEntry]) -> u64 {
+pub const fn abi_hash_of(entries: &[rune_gpu::BindGroupLayoutEntry]) -> u64 {
     layout_hash(entries, &uber_vertex_layout(), uber_primitive())
 }
 
 #[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
-pub const fn layout_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::VertexBufferLayout<'_>, primitive: wgpu::PrimitiveState) -> u64 {
+pub const fn layout_hash(entries: &[rune_gpu::BindGroupLayoutEntry], vertex: &rune_gpu::VertexBufferLayout<'_>, primitive: rune_gpu::PrimitiveState) -> u64 {
     // The uber pipeline has one bind group and no immediates.
     descriptor_hash(entries, vertex, primitive, 1, 0)
 }
 
 #[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
-const fn hash_bind_entries(mut h: Fnv, entries: &[wgpu::BindGroupLayoutEntry]) -> Fnv {
+const fn hash_bind_entries(mut h: Fnv, entries: &[rune_gpu::BindGroupLayoutEntry]) -> Fnv {
     h = h.word(entries.len() as u64);
     let mut i = 0;
     while i < entries.len() {
-        let wgpu::BindGroupLayoutEntry { binding, visibility, ty, count } = entries[i];
+        let rune_gpu::BindGroupLayoutEntry { binding, visibility, ty, count } = entries[i];
         h = h.word(binding as u64).word(visibility.bits() as u64).word(match count { Some(n) => n.get() as u64, None => 0 });
         h = match ty {
-            wgpu::BindingType::Buffer { ty, has_dynamic_offset, min_binding_size } => h.word(1)
-                .word(match ty { wgpu::BufferBindingType::Uniform => 0, wgpu::BufferBindingType::Storage { read_only } => 1 + read_only as u64 })
+            rune_gpu::BindingType::Buffer { ty, has_dynamic_offset, min_binding_size } => h.word(1)
+                .word(match ty { rune_gpu::BufferBindingType::Uniform => 0, rune_gpu::BufferBindingType::Storage { read_only } => 1 + read_only as u64 })
                 .word(has_dynamic_offset as u64).word(match min_binding_size { Some(n) => n.get(), None => 0 }),
-            wgpu::BindingType::Texture { sample_type, view_dimension, multisampled } => h.word(2)
+            rune_gpu::BindingType::Texture { sample_type, view_dimension, multisampled } => h.word(2)
                 .word(match sample_type {
-                    wgpu::TextureSampleType::Float { filterable } => filterable as u64,
-                    wgpu::TextureSampleType::Depth => 2,
-                    wgpu::TextureSampleType::Sint => 3,
-                    wgpu::TextureSampleType::Uint => 4,
+                    rune_gpu::TextureSampleType::Float { filterable } => filterable as u64,
+                    rune_gpu::TextureSampleType::Depth => 2,
+                    rune_gpu::TextureSampleType::Sint => 3,
+                    rune_gpu::TextureSampleType::Uint => 4,
                 })
                 .word(view_dimension as u64).word(multisampled as u64),
-            wgpu::BindingType::Sampler(ty) => h.word(3).word(match ty {
-                wgpu::SamplerBindingType::Filtering => 0,
-                wgpu::SamplerBindingType::NonFiltering => 1,
-                wgpu::SamplerBindingType::Comparison => 2,
+            rune_gpu::BindingType::Sampler(ty) => h.word(3).word(match ty {
+                rune_gpu::SamplerBindingType::Filtering => 0,
+                rune_gpu::SamplerBindingType::NonFiltering => 1,
+                rune_gpu::SamplerBindingType::Comparison => 2,
             }),
             _ => panic!("audit a new uber binding type before precompiling a shader for it"),
         };
@@ -172,20 +170,20 @@ const fn hash_bind_entries(mut h: Fnv, entries: &[wgpu::BindGroupLayoutEntry]) -
 #[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
 const fn hash_vertex_and_primitive(
     mut h: Fnv,
-    vertex: &wgpu::VertexBufferLayout<'_>,
-    primitive: wgpu::PrimitiveState,
+    vertex: &rune_gpu::VertexBufferLayout<'_>,
+    primitive: rune_gpu::PrimitiveState,
     groups: usize,
     immediate_size: u32,
 ) -> u64 {
-    let wgpu::VertexBufferLayout { array_stride, step_mode, attributes } = *vertex;
+    let rune_gpu::VertexBufferLayout { array_stride, step_mode, attributes } = *vertex;
     h = h.word(array_stride).word(step_mode as u64).word(attributes.len() as u64);
     let mut i = 0;
     while i < attributes.len() {
-        let wgpu::VertexAttribute { format, offset, shader_location } = attributes[i];
+        let rune_gpu::VertexAttribute { format, offset, shader_location } = attributes[i];
         h = h.word(format as u64).word(offset).word(shader_location as u64);
         i += 1;
     }
-    let wgpu::PrimitiveState { topology, strip_index_format, front_face, cull_mode, unclipped_depth, polygon_mode, conservative } = primitive;
+    let rune_gpu::PrimitiveState { topology, strip_index_format, front_face, cull_mode, unclipped_depth, polygon_mode, conservative } = primitive;
     h.word(topology as u64).word(match strip_index_format { Some(f) => 1 + f as u64, None => 0 }).word(front_face as u64)
         .word(match cull_mode { Some(f) => 1 + f as u64, None => 0 }).word(unclipped_depth as u64).word(polygon_mode as u64)
         .word(conservative as u64).word(groups as u64).word(immediate_size as u64).0
@@ -196,7 +194,7 @@ const fn hash_vertex_and_primitive(
 /// knows the layout's hash, so a launch compares nothing. Destructured whole, so a field wgpu
 /// adds doesn't compile until it's hashed too.
 #[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
-pub const fn descriptor_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::VertexBufferLayout<'_>, primitive: wgpu::PrimitiveState, groups: usize, immediate_size: u32) -> u64 {
+pub const fn descriptor_hash(entries: &[rune_gpu::BindGroupLayoutEntry], vertex: &rune_gpu::VertexBufferLayout<'_>, primitive: rune_gpu::PrimitiveState, groups: usize, immediate_size: u32) -> u64 {
     hash_vertex_and_primitive(hash_bind_entries(Fnv(0xcbf29ce484222325), entries), vertex, primitive, groups, immediate_size)
 }
 
@@ -204,9 +202,9 @@ pub const fn descriptor_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wg
 /// primitive state, group count, and immediate size.
 #[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
 pub const fn multi_group_descriptor_hash(
-    group_entries: &[&[wgpu::BindGroupLayoutEntry]],
-    vertex: &wgpu::VertexBufferLayout<'_>,
-    primitive: wgpu::PrimitiveState,
+    group_entries: &[&[rune_gpu::BindGroupLayoutEntry]],
+    vertex: &rune_gpu::VertexBufferLayout<'_>,
+    primitive: rune_gpu::PrimitiveState,
     immediate_size: u32,
 ) -> u64 {
     let mut h = Fnv(0xcbf29ce484222325).word(group_entries.len() as u64);
@@ -245,7 +243,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 
 #[cfg(target_os = "macos")]
 pub fn try_classic_uber<T>(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> T,
 ) -> Option<(super::dxbc::Shaders, T)> {
     if metallib_enabled()
@@ -258,9 +256,9 @@ pub fn try_classic_uber<T>(
 }
 
 pub fn uber_shader_and_pipeline(
-    device: &wgpu::Device,
-    mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> wgpu::RenderPipeline,
-) -> Result<(super::dxbc::Shaders, wgpu::RenderPipeline), super::shader_check::ShaderError> {
+    device: &rune_gpu::Device,
+    mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> rune_gpu::RenderPipeline,
+) -> Result<(super::dxbc::Shaders, rune_gpu::RenderPipeline), super::shader_check::ShaderError> {
     #[cfg(any(test, feature = "test-hooks"))]
     let refuse_classic = super::shader_check::refuse_classic();
     #[cfg(all(not(any(test, feature = "test-hooks")), target_os = "macos"))]
@@ -298,7 +296,7 @@ pub fn thread_loads() -> usize {
 
 /// Whether `device` is Rune's own Metal backend's.
 #[cfg(target_os = "macos")]
-pub fn native(device: &wgpu::Device) -> bool {
+pub fn native(device: &rune_gpu::Device) -> bool {
     #[cfg(feature = "metal-backend")]
     { rune_gpu::metal::raw_device(device).is_some() }
     #[cfg(not(feature = "metal-backend"))]
@@ -307,15 +305,13 @@ pub fn native(device: &wgpu::Device) -> bool {
 
 /// The library built for `device`'s backend.
 #[cfg(target_os = "macos")]
-fn uber_metallib(device: &wgpu::Device) -> &'static [u8] {
+fn uber_metallib(device: &rune_gpu::Device) -> &'static [u8] {
     #[cfg(feature = "metal-backend")]
-    if native(device) { return UBER_NATIVE_METALLIB; }
-    #[cfg(not(feature = "metal-backend"))]
+    if native(device) {
+        return UBER_NATIVE_METALLIB;
+    }
     let _ = device;
-    #[cfg(any(any(test, feature = "test-hooks"), feature = "wgpu-metal-fallback"))]
-    { UBER_METALLIB }
-    #[cfg(not(any(any(test, feature = "test-hooks"), feature = "wgpu-metal-fallback")))]
-    { &[] }
+    &[]
 }
 
 /// Whether the libraries were built for this build's uber layout.
@@ -345,13 +341,12 @@ fn emit_metallib_fallback(message: &str) {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub fn try_uber_metallib<T>(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     metallib: &[u8],
     expected_wgsl_hash: &str,
-    make_pipeline: impl FnOnce(&wgpu::ShaderModule) -> T,
-) -> Option<(wgpu::ShaderModule, T)> {
-    // Rune's backend takes a metallib without the feature, which promises arbitrary passthrough.
-    if !native(device) && !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+    make_pipeline: impl FnOnce(&rune_gpu::ShaderModule) -> T,
+) -> Option<(rune_gpu::ShaderModule, T)> {
+    if !native(device) {
         return None;
     }
     if metallib.is_empty() || metallib != uber_metallib(device) || !ABI_MATCHES {
@@ -363,9 +358,9 @@ pub fn try_uber_metallib<T>(
         emit_metallib_fallback("uber.metallib WGSL hash is stale; compiling uber shader from WGSL");
         return None;
     }
-    let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation_scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
+    let memory_scope = device.push_error_scope(rune_gpu::ErrorFilter::OutOfMemory);
+    let internal_scope = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
     // SAFETY: only our embedded macOS library is accepted, never caller-provided shader code.
     // Its validated Naga MSL retains bounds checks and loop bounding; the ABI fingerprint above
     // covers the renderer's bindings, immediates and vertex/primitive layout. Freshness tests
@@ -374,22 +369,18 @@ pub fn try_uber_metallib<T>(
     // No storage/workgroup arrays or specialization constants are used (HAL cannot reflect those
     // from passthrough). Unsupported OS/GPU libraries and pipeline linkage failures are caught
     // before any draw. Pixel equivalence and regeneration tests check the committed artifact.
-    let shader = unsafe {
-        device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
-            label: Some("uber"),
-            entry_points: std::borrow::Cow::Borrowed(&[
-                wgpu::PassthroughShaderEntryPoint {
-                    name: std::borrow::Cow::Borrowed("vs"),
-                    workgroup_size: (0, 0, 0),
-                },
-                wgpu::PassthroughShaderEntryPoint {
-                    name: std::borrow::Cow::Borrowed("fs"),
-                    workgroup_size: (0, 0, 0),
-                },
-            ]),
-            metallib: Some(std::borrow::Cow::Borrowed(metallib)),
-            ..Default::default()
-        })
+    let Ok(shader) = device.create_shader_metallib(
+        Some("uber"),
+        metallib,
+        &[("vs", [0; 3]), ("fs", [0; 3])],
+    ) else {
+        let _ = (
+            rune_core::task::block_on(internal_scope.pop()),
+            rune_core::task::block_on(memory_scope.pop()),
+            rune_core::task::block_on(validation_scope.pop()),
+        );
+        emit_metallib_fallback("uber_native.metallib didn't load; compiling uber shader from WGSL");
+        return None;
     };
     // Rune's backend keeps passthrough library load status on the module, so check it has both functions.
     #[cfg(feature = "metal-backend")]
@@ -430,158 +421,6 @@ pub fn with_metallib_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Translates `uber_wgsl()` to MSL for the `vs` and `fs` entry points with the exact resource
-/// bindings, vertex-pulling transform (`buffer(30)`), and runtime check policies that `wgpu-hal`
-/// uses on Metal for `Renderer::new`.
-#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
-pub fn uber_msl(wgsl_src: &str, attrs: &[wgpu::VertexAttribute], stride: u32) -> (String, String, u64) {
-    uber_msl_with(wgsl_src, &uber_bind_entries(), attrs, stride)
-}
-
-/// [`uber_msl`] for another uber variant's bindings (render/variant.rs).
-#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
-pub fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry], attrs: &[wgpu::VertexAttribute], stride: u32) -> (String, String, u64) {
-    use wgpu::naga::{
-        self,
-        back::{msl, pipeline_constants::process_overrides},
-        front::wgsl,
-        proc::{BoundsCheckPolicies, BoundsCheckPolicy},
-        valid::{Capabilities, SubgroupOperationSet, ValidationFlags, Validator},
-    };
-
-    let module = wgsl::parse_str(wgsl_src).expect("parse uber WGSL");
-    let info = Validator::new(
-        ValidationFlags::all(),
-        Capabilities::default(),
-    )
-    .subgroup_stages(naga::valid::ShaderStages::all())
-    .subgroup_operations(SubgroupOperationSet::all())
-    .validate(&module)
-    .expect("validate uber WGSL");
-
-    // Follow HAL's per-stage allocation, using the renderer's actual entries. Fail closed if
-    // the shader gains storage/arrays: passthrough cannot provide their sized-binding metadata.
-    let resources = |stage: wgpu::ShaderStages| {
-        let groups = [None];
-        let layout = uber_pipeline_layout(&groups);
-        assert_eq!(layout.immediate_size, 0, "audit Metal immediate-data mapping before precompiling");
-        let mut result = msl::EntryPointResources::default();
-        let (mut buffer, mut texture, mut sampler) = (0, 0, 0);
-        let mut entries = bind_entries.to_vec();
-        entries.sort_unstable_by_key(|entry| entry.binding);
-        for entry in entries {
-            if !entry.visibility.contains(stage) { continue; }
-            assert!(entry.count.is_none(), "passthrough binding arrays need an audit");
-            let mut target = msl::BindTarget::default();
-            match entry.ty {
-                wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, .. } => {
-                    target.buffer = Some(buffer);
-                    buffer += 1;
-                }
-                wgpu::BindingType::Texture { .. } => {
-                    target.texture = Some(texture);
-                    texture += 1;
-                }
-                wgpu::BindingType::Sampler(_) => {
-                    target.sampler = Some(msl::BindSamplerTarget::Resource(sampler));
-                    sampler += 1;
-                }
-                _ => panic!("audit new uber binding type before precompiling"),
-            }
-            result.resources.insert(naga::ResourceBinding { group: 0, binding: entry.binding }, target);
-        }
-        if stage == wgpu::ShaderStages::VERTEX { result.sizes_buffer = Some(buffer); }
-        result
-    };
-    let vs_resources = resources(wgpu::ShaderStages::VERTEX);
-    let fs_resources = resources(wgpu::ShaderStages::FRAGMENT);
-
-    let attributes = attrs
-        .iter()
-        .map(|attr| msl::AttributeMapping {
-            shader_location: attr.shader_location,
-            offset: attr.offset as u32,
-            format: attr.format,
-        })
-        .collect();
-    let vbm = msl::VertexBufferMapping {
-        id: 30,
-        stride,
-        step_mode: match uber_vertex_layout().step_mode {
-            wgpu::VertexStepMode::Instance => msl::VertexBufferStepMode::ByInstance,
-            wgpu::VertexStepMode::Vertex => msl::VertexBufferStepMode::ByVertex,
-        },
-        attributes,
-    };
-
-    let limits = wgpu::Limits::default();
-    let translate = |stage: naga::ShaderStage,
-                     ep: &str,
-                     resources: msl::EntryPointResources,
-                     vertex_buffer_mappings: Vec<msl::VertexBufferMapping>| {
-        let (ep_module, ep_info) =
-            process_overrides(&module, &info, Some((stage, ep)), &Default::default())
-                .expect("process overrides");
-        let options = msl::Options {
-            lang_version: (2, 3),
-            inline_samplers: Default::default(),
-            spirv_cross_compatibility: false,
-            fake_missing_bindings: false,
-            per_entry_point_map: msl::EntryPointResourceMap::from([(ep.to_owned(), resources)]),
-            bounds_check_policies: BoundsCheckPolicies {
-                index: BoundsCheckPolicy::Restrict,
-                buffer: BoundsCheckPolicy::Restrict,
-                image_load: BoundsCheckPolicy::Restrict,
-                binding_array: BoundsCheckPolicy::Unchecked,
-            },
-            zero_initialize_workgroup_memory: true,
-            force_loop_bounding: true,
-            task_dispatch_limits: Some(naga::back::TaskDispatchLimits {
-                max_mesh_workgroups_per_dim: limits.max_mesh_workgroups_per_dimension,
-                max_mesh_workgroups_total: limits.max_mesh_workgroup_total_count,
-            }),
-            mesh_shader_primitive_indices_clamp: true,
-            emit_int_div_checks: true,
-            ray_query_initialization_tracking: true,
-        };
-        let pipeline_options = msl::PipelineOptions {
-            entry_point: Some((stage, ep.to_owned())),
-            allow_and_force_point_size: uber_primitive().topology == wgpu::PrimitiveTopology::PointList,
-            vertex_pulling_transform: true,
-            vertex_buffer_mappings,
-            binding_array_length_map: Default::default(),
-        };
-        let (msl, translation_info) =
-            msl::write_string(&ep_module, &ep_info, &options, &pipeline_options)
-                .expect("translate uber WGSL to MSL");
-        let Some(entry_point) = translation_info.entry_point_names.first() else {
-            panic!("translate uber WGSL to MSL: no entry point named");
-        };
-        assert_eq!(
-            entry_point.as_deref(),
-            Ok(ep),
-            "MSL entry point name must match WGSL entry point"
-        );
-        // Resource maps are ordered; the binding-array map is empty (arrays rejected above).
-        (msl, format!("{options:?}\n{pipeline_options:?}"))
-    };
-
-    let (vs_msl, vs_options) = translate(naga::ShaderStage::Vertex, "vs", vs_resources, vec![vbm]);
-    let (fs_msl, fs_options) = translate(naga::ShaderStage::Fragment, "fs", fs_resources, Vec::new());
-    (vs_msl, fs_msl, fnv1a64(format!("{vs_options}\n{fs_options}").as_bytes()))
-}
-
-#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
-pub fn uber_msl_hash(vs_msl: &str, fs_msl: &str) -> rune_core::blake3::Hash {
-    let mut hasher = rune_core::blake3::Hasher::new();
-    hasher.update(METAL_COMPILE_FLAGS.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(vs_msl.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(fs_msl.as_bytes());
-    hasher.finalize()
-}
-
 /// The MSL Rune's Metal backend compiles the uber shader to, which `uber_native.metallib` holds.
 #[cfg(all(
     any(test, feature = "test-hooks"),
@@ -590,7 +429,8 @@ pub fn uber_msl_hash(vs_msl: &str, fs_msl: &str) -> rune_core::blake3::Hash {
     feature = "metal-wgsl-compiler",
 ))]
 pub fn native_uber_msl(wgsl: &str) -> [String; 2] {
-    rune_gpu::metal::render_msl(wgsl, &uber_bind_entries(), NATIVE_MSL_VERSION)
+    let (vs, fs) = rune_gpu::metal::render_msl(wgsl, &[&uber_bind_entries()], NATIVE_MSL_VERSION).expect("render_msl");
+    [vs, fs]
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "macos", feature = "metal-backend"))]

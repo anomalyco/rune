@@ -72,8 +72,6 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for PropChange<T> 
 
 /// Full declarative property set for an embedded Rune node.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(default))]
 pub struct NodeProps {
     // ── Layout ───────────────────────────────────────────────────────────────
     pub w: Option<f32>,
@@ -171,165 +169,87 @@ pub struct NodeProps {
 /// Only fields set to `PropChange::Set` / `PropChange::Clear` (or `Some(bool)` for boolean flags)
 /// are modified.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "json", serde(default))]
 pub struct PropsPatch {
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub w: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub h: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub w_full: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub h_full: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub w_fit: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub h_fit: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub w_frac: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub h_frac: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub min_w: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub max_w: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub min_h: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub max_h: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub grow: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub shrink: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub aspect_ratio: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub pad: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub px: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub py: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub pt: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub pr: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub pb: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub pl: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub mt: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub mr: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub mb: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub ml: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub gap: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub flex_wrap: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub align_items: PropChange<ItemsAlign>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub justify: PropChange<Justify>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub absolute: PropChange<[f32; 2]>,
 
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub fill: PropChange<ColorSpec>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub radius: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub corners: PropChange<[f32; 4]>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub border_width: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub border_color: PropChange<ColorSpec>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub opacity: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub clip: PropChange<ClipMode>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub cursor: PropChange<CursorKind>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub scroll: PropChange<ScrollMode>,
 
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub text: PropChange<String>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub font_size: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub font_weight: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub line_height: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub tracking: PropChange<f32>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub mono: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub italic: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub color: PropChange<ColorSpec>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub text_align: PropChange<TextAlign>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub wrap_text: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub truncate: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub max_lines: PropChange<usize>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub selectable: Option<bool>,
 
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub value: PropChange<String>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub ack_seq: PropChange<u64>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub placeholder: PropChange<String>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub placeholder_color: PropChange<ColorSpec>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub caret_color: PropChange<ColorSpec>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub selection_color: PropChange<ColorSpec>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub single_line: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub secure: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub read_only: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub max_len: PropChange<usize>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub input_mode: PropChange<InputModeKind>,
 
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub on_press: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub on_double_press: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub on_input: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub on_submit: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub on_focus: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub on_hover: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub want_rect: Option<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub focusable: PropChange<bool>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub disabled: Option<bool>,
 
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub label: PropChange<String>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub role: PropChange<RoleKind>,
-    #[cfg_attr(feature = "json", serde(skip_serializing_if = "PropChange::is_keep"))]
     pub test_id: PropChange<String>,
 }
 

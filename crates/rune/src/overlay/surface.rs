@@ -181,6 +181,15 @@ impl OverlayCore {
         self.assert_no_live_frame_texture();
         let Some(live) = self.surface.live_mut() else { return };
         if (live.scale - scale).abs() < f32::EPSILON {
+            #[cfg(target_os = "windows")]
+            if let Some(w) = live.backing.window() {
+                let hz = w
+                    .current_monitor()
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|mhz| mhz as f64 / 1000.0);
+                let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(w);
+                live.compositor_pace.on_display_changed(hz, monitor);
+            }
             return;
         }
         live.scale = scale;
@@ -234,7 +243,14 @@ impl OverlayCore {
                 .and_then(|w| w.current_monitor())
                 .and_then(|m| m.refresh_rate_millihertz())
                 .map(|mhz| mhz as f64 / 1000.0);
-            live.compositor_pace.on_surface_reconfigured(hz);
+            let monitor = live
+                .backing
+                .window()
+                .map_or(
+                    crate::platform::win32::vblank_clock::MonitorKey::PRIMARY,
+                    |w| crate::platform::win32::vblank_clock::monitor_key_for_window(w),
+                );
+            live.compositor_pace.on_surface_reconfigured(hz, monitor);
         }
         live.reset_damage();
         if let Some(alpha) = &mut live.alpha {
@@ -264,10 +280,11 @@ pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -
 /// Records an overlay's settled GPU `RendererKind` and `RenderTier` from its attached adapter.
 pub(in crate::overlay) fn apply_attached_gpu_renderer(
     rt: &mut RuntimeCore,
-    info: &wgpu::AdapterInfo,
+    info: &rune_gpu::AdapterInfo,
 ) {
     rt.set_renderer_kind(crate::RendererKind::Gpu);
     rt.set_render_tier(Some(crate::render::render_tier_for_adapter(info)));
+    rt.set_gpu_adapter_info(Some(std::sync::Arc::new(info.clone())));
 }
 
 /// Records an overlay's settled Windows CPU layered `RendererKind` and `RenderTier`.
@@ -275,12 +292,14 @@ pub(in crate::overlay) fn apply_attached_gpu_renderer(
 pub(in crate::overlay) fn apply_attached_cpu_renderer(rt: &mut RuntimeCore) {
     rt.set_renderer_kind(crate::RendererKind::Cpu);
     rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
+    rt.set_gpu_adapter_info(None);
 }
 
 /// Clears an overlay's settled `RenderTier` and custom element shader statuses once its native
 /// surface or GPU renderer detaches, parks, fails, or closes.
 pub(in crate::overlay) fn clear_detached_render_tier(rt: &mut RuntimeCore) {
     rt.set_render_tier(None);
+    rt.set_gpu_adapter_info(None);
     rt.reset_shader_statuses();
 }
 
@@ -304,7 +323,7 @@ impl Drop for OverlayCore {
         let shared = self.gpu.take().filter(|gpu| Arc::strong_count(gpu) > 1)
             .or_else(|| self.retire.take_gpu());
         if let Some(gpu) = shared && !gpu.is_lost() {
-            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         }
     }
 }

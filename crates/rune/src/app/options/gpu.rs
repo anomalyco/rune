@@ -65,9 +65,37 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn gpu_limits(
         self,
-        modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static,
+        modify: impl Fn(&rune_gpu::Limits, &mut rune_gpu::Limits) + Send + Sync + 'static,
     ) -> Self {
         crate::render::set_gpu_limits(modify);
+        self
+    }
+
+    /// Chooses the GPU adapter from Rune's candidate [`wgpu::AdapterInfo`] list for devices
+    /// created from now on, process-wide (see [`crate::set_gpu_adapter_selector`] and
+    /// [`crate::gpu_adapters`]).
+    ///
+    /// `select(adapters)` is evaluated after `WGPU_ADAPTER_NAME` (preserving user environment
+    /// overrides) and ahead of `WGPU_POWER_PREF` and [`Self::gpu_power_preference`]. Returning
+    /// `None`, an out-of-bounds index, or an index incompatible with the target surface or Wayland
+    /// compositor falls back cleanly to Rune's automatic selection without failing. Restarts
+    /// (macOS) or discards (Windows/Linux) any prewarmed or parked GPU so windows and overlays
+    /// pick their adapter through the new selector. Ignored on `wasm32`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el, wgpu};
+    ///
+    /// App::new(AppSpec::new("CAD", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_adapter(|adapters| {
+    ///         adapters.iter().position(|info| info.device_type == wgpu::DeviceType::DiscreteGpu)
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn gpu_adapter(
+        self,
+        select: impl Fn(&[rune_gpu::AdapterInfo]) -> Option<usize> + Send + Sync + 'static,
+    ) -> Self {
+        crate::render::set_gpu_adapter_selector(select);
         self
     }
 
@@ -88,7 +116,7 @@ impl<S: 'static> App<S> {
     ///     .gpu_power_preference(wgpu::PowerPreference::HighPerformance)
     ///     .run();
     /// ```
-    pub fn gpu_power_preference(self, preference: wgpu::PowerPreference) -> Self {
+    pub fn gpu_power_preference(self, preference: rune_gpu::PowerPreference) -> Self {
         crate::render::set_gpu_power_preference(preference);
         self
     }
@@ -102,7 +130,7 @@ impl<S: 'static> App<S> {
     /// // SAFETY: Caller accepts wgpu's experimental feature safety contract.
     /// App::new(AppSpec::new("Ray", (640.0, 480.0), || (), |_, _| el())).gpu_experimental_features(unsafe { wgpu::ExperimentalFeatures::enabled() }).run();
     /// ```
-    pub fn gpu_experimental_features(self, features: wgpu::ExperimentalFeatures) -> Self {
+    pub fn gpu_experimental_features(self, features: rune_gpu::ExperimentalFeatures) -> Self {
         crate::render::set_gpu_experimental_features(features);
         self
     }

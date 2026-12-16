@@ -11,7 +11,9 @@ use std::rc::Rc;
 use rune_taffy::MIN_SCROLL_CULL_ROWS;
 
 use super::super::*;
-use super::eligibility::{PinContext, child_row_style_eligible, node_pins_row};
+use super::eligibility::{
+    PinContext, child_row_style_eligible, node_pins_row, row_contains_live_focus_target,
+};
 use super::{EagerCullViewport, subtree_end};
 
 const EMPTY_LAYOUT_READS: layout_read::LayoutReads = Vec::new();
@@ -26,6 +28,7 @@ pub(super) struct RowSpan {
 #[derive(Clone, Debug)]
 pub(super) struct CachedRows {
     pub(super) nodes_len: usize,
+    pub(super) vp_idx: usize,
     pub(super) list_idx: usize,
     pub(super) list_end: usize,
     pub(super) list_parent: Option<usize>,
@@ -33,6 +36,9 @@ pub(super) struct CachedRows {
     pub(super) web_focus: bool,
     pub(super) has_external_targets: bool,
     pub(super) has_nested_virtual: bool,
+    /// `false` once an isolated splice (`Retained`/`Remount`) alters node count or shifts
+    /// `vp_idx`/`list_idx`/`list_parent`, preventing stale `RowSpan` index reuse until rebuilt.
+    pub(super) indices_fresh: bool,
     pub(super) row_ids_hash: u64,
     pub(super) rows: Rc<[RowSpan]>,
     /// Row ordinals (`> 0`) pinned solely by node-intrinsic static properties.
@@ -56,7 +62,8 @@ impl CachedRows {
         list_align: AlignItems,
         web_focus: bool,
     ) -> bool {
-        self.nodes_len == nodes_len
+        self.indices_fresh
+            && self.nodes_len == nodes_len
             && self.list_idx == list_idx
             && self.list_end == list_end
             && self.list_parent == list_parent
@@ -93,7 +100,8 @@ fn node_declares_external_target(n: &Node) -> bool {
 #[inline]
 fn can_skip_external_target_scan(nodes: &[Node], p: &EagerCullViewport) -> bool {
     let c = &p.cache;
-    if c.has_external_targets
+    if !c.indices_fresh
+        || c.has_external_targets
         || c.has_nested_virtual
         || p.list_id == NodeId(0)
         || c.nodes_len != nodes.len()
@@ -115,17 +123,68 @@ fn can_skip_external_target_scan(nodes: &[Node], p: &EagerCullViewport) -> bool 
     last_in_subtree && next_outside
 }
 
+/// Computes `subtree_end(nodes, root)` in `O(spans)` by jumping across `same_path && moved`
+/// [`memo_reuse::ReusedSpan`]s whose root is already inside `root`'s subtree.
+#[inline]
+pub(super) fn subtree_end_reused(
+    nodes: &[Node],
+    root: usize,
+    reused: &[memo_reuse::ReusedSpan],
+) -> usize {
+    if reused.is_empty() {
+        return subtree_end(nodes, root);
+    }
+    let n = nodes.len();
+    let mut end = root + 1;
+    let mut span_idx = reused.partition_point(|s| s.new_start + s.len <= end);
+    while end < n {
+        if !nodes[end].parent().is_some_and(|p| p >= root) {
+            break;
+        }
+        while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= end {
+            span_idx += 1;
+        }
+        if let Some(s) = reused.get(span_idx)
+            && s.same_path
+            && s.moved
+            && s.new_start == end
+            && s.len > 1
+            && end + s.len <= n
+        {
+            // Every node inside a `ReusedSpan` has `parent >= s.new_start > root` or shares
+            // `nodes[s.new_start].parent() >= Some(root)` (coalesced siblings), so the entire
+            // span lies strictly inside `root`'s subtree.
+            end += s.len;
+            span_idx += 1;
+            continue;
+        }
+        end += 1;
+    }
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(end, subtree_end(nodes, root));
+    end
+}
+
 /// Collects all external anchor / span targets across `nodes`, skipping unchanged cached lists
-/// whose identity, parent, and subtree boundary match the previous commit and that had neither
-/// external targets nor nested virtual lists.
+/// and `same_path && moved` `ReusedSpan`s coming from previous culled lists with zero external
+/// targets.
 pub(super) fn collect_external_targets<'a>(
     nodes: &'a [Node],
     prev_eager_culls: &[EagerCullViewport],
+    reused: &[memo_reuse::ReusedSpan],
+    old_nodes_len: usize,
 ) -> Vec<&'a str> {
     let mut external_targets: Vec<&'a str> = Vec::new();
     let has_skippable = prev_eager_culls
         .iter()
         .any(|p| can_skip_external_target_scan(nodes, p));
+    let has_clean_prev = !reused.is_empty()
+        && prev_eager_culls.iter().any(|p| {
+            p.cache.indices_fresh
+                && !p.cache.has_external_targets
+                && p.cache.nodes_len == old_nodes_len
+        });
+    let mut span_idx = 0usize;
     let mut i = 0usize;
     while i < nodes.len() {
         if has_skippable
@@ -137,8 +196,38 @@ pub(super) fn collect_external_targets<'a>(
             i = skip_end;
             continue;
         }
+        if has_clean_prev {
+            while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= i {
+                span_idx += 1;
+            }
+            if let Some(s) = reused.get(span_idx)
+                && s.same_path
+                && s.moved
+                && s.new_start == i
+                && s.len > 1
+                && i + s.len <= nodes.len()
+                && prev_eager_culls.iter().any(|p| {
+                    p.cache.indices_fresh
+                        && !p.cache.has_external_targets
+                        && p.cache.nodes_len == old_nodes_len
+                        && p.cache.list_idx <= s.old_start
+                        && s.old_start + s.len <= p.cache.list_end
+                })
+            {
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    nodes[i..i + s.len]
+                        .iter()
+                        .all(|n| !node_declares_external_target(n)),
+                    "skipped ReusedSpan unexpectedly declared an external target"
+                );
+                i += s.len;
+                span_idx += 1;
+                continue;
+            }
+        }
         if let Some(r) = nodes[i].cold.get().and_then(|c| c.rare.get()) {
-            if let Some(a) = r.above.as_ref() {
+            if let Some(a) = r.above.as_ref() && !a.key.is_empty() {
                 external_targets.push(a.key.as_str());
             }
             if let Some(b) = r.above_boundary.as_deref() {
@@ -161,10 +250,7 @@ fn row_has_static_pin(nodes: &[Node], start: usize, end: usize, web_focus: bool)
         layout_reads: &EMPTY_LAYOUT_READS,
         external_targets: &[],
     };
-    node_pins_row(&nodes[start], true, &static_ctx)
-        || nodes[(start + 1)..end]
-            .iter()
-            .any(|d| node_pins_row(d, false, &static_ctx))
+    (start..end).any(|j| node_pins_row(nodes, start, j, &static_ctx))
 }
 
 #[inline]
@@ -192,7 +278,11 @@ fn merge_dynamic_pins(
         };
         let mut pinned = static_pinned.to_vec();
         for (ord, row) in rows.iter().enumerate().skip(1) {
-            if path_matches_focus(nodes[row.start as usize].path.as_str(), fp) {
+            let start = row.start as usize;
+            let end = row.end as usize;
+            if path_matches_focus(nodes[start].path.as_str(), fp)
+                && row_contains_live_focus_target(nodes, start, end, fp, pin_ctx.web_focus)
+            {
                 let ord_u32 = ord as u32;
                 if let Err(pos) = pinned.binary_search(&ord_u32) {
                     pinned.insert(pos, ord_u32);
@@ -211,10 +301,7 @@ fn merge_dynamic_pins(
         }
         let start = row.start as usize;
         let end = row.end as usize;
-        let dyn_pin = node_pins_row(&nodes[start], true, pin_ctx)
-            || nodes[(start + 1)..end]
-                .iter()
-                .any(|d| node_pins_row(d, false, pin_ctx));
+        let dyn_pin = (start..end).any(|j| node_pins_row(nodes, start, j, pin_ctx));
         if dyn_pin {
             pinned.push(ord_u32);
             added = true;
@@ -245,6 +332,7 @@ enum IncrementalTry {
     FallbackFullScan,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_incremental_rows(
     nodes: &[Node],
     taffy: &LayoutEngine,
@@ -253,6 +341,7 @@ fn try_incremental_rows(
     list_align: AlignItems,
     pin_ctx: &PinContext<'_>,
     prev: &CachedRows,
+    reused: &[memo_reuse::ReusedSpan],
 ) -> IncrementalTry {
     if prev.has_nested_virtual
         || !prev.matches_frame(
@@ -299,6 +388,7 @@ fn try_incremental_rows(
     let mut has_nested_virtual = false;
     let mut pin_cursor = 0usize;
     let mut new_static_pinned: Option<Vec<u32>> = None;
+    let mut reused_idx = reused.partition_point(|s| s.new_start + s.len <= expected_start);
 
     for (ord, span) in prev_rows.iter().enumerate() {
         let start = span.start as usize;
@@ -310,15 +400,46 @@ fn try_incremental_rows(
         {
             return IncrementalTry::FallbackFullScan;
         }
-        let mut row_rebuilt = nodes[start].rebuilt();
-        has_nested_virtual |= nodes[start].virtual_list() || nodes[start].virtual_items();
-        for n in &nodes[(start + 1)..end] {
-            if !n.parent().is_some_and(|p| p >= start) {
-                return IncrementalTry::FallbackFullScan;
-            }
-            row_rebuilt |= n.rebuilt();
-            has_nested_virtual |= n.virtual_list() || n.virtual_items();
+        while reused_idx < reused.len()
+            && reused[reused_idx].new_start + reused[reused_idx].len <= start
+        {
+            reused_idx += 1;
         }
+        // Plain-reused rows carry `NodeFlags::REBUILT = true` from `take_reused_node`, even though
+        // their entire `start..end` subtree was moved verbatim from `old_nodes[start..end]` with
+        // identical styles, children, cold metadata, and handlers. Skip interior scans, style
+        // eligibility, and static-pin checks in O(1) when a `same_path && moved` `ReusedSpan`
+        // covers `start..end` at unchanged indices.
+        let plain_reused_row = reused.get(reused_idx).is_some_and(|s| {
+            s.same_path
+                && s.moved
+                && s.new_start <= start
+                && end <= s.new_start + s.len
+                && s.old_start + (start - s.new_start) == start
+        });
+        let row_rebuilt = if plain_reused_row {
+            #[cfg(debug_assertions)]
+            {
+                debug_assert!(!nodes[start].virtual_list() && !nodes[start].virtual_items());
+                for n in &nodes[(start + 1)..end] {
+                    debug_assert!(n.parent().is_some_and(|p| p >= start));
+                    debug_assert!(!n.virtual_list() && !n.virtual_items());
+                }
+                debug_assert!(child_row_style_eligible(nodes, taffy, start, end, list_align));
+            }
+            false
+        } else {
+            let mut rebuilt = nodes[start].rebuilt();
+            has_nested_virtual |= nodes[start].virtual_list() || nodes[start].virtual_items();
+            for n in &nodes[(start + 1)..end] {
+                if !n.parent().is_some_and(|p| p >= start) {
+                    return IncrementalTry::FallbackFullScan;
+                }
+                rebuilt |= n.rebuilt();
+                has_nested_virtual |= n.virtual_list() || n.virtual_items();
+            }
+            rebuilt
+        };
         expected_start = end;
 
         let id = nodes[start].id;
@@ -333,7 +454,7 @@ fn try_incremental_rows(
         let was_pinned = pin_cursor < prev_pins.len() && prev_pins[pin_cursor] == ord_u32;
 
         if row_rebuilt {
-            if !child_row_style_eligible(taffy.style(nodes[start].taffy), list_align) {
+            if !child_row_style_eligible(nodes, taffy, start, end, list_align) {
                 return IncrementalTry::Ineligible;
             }
             let now_pinned =
@@ -367,7 +488,7 @@ fn try_incremental_rows(
         for (ord, span) in rows.iter().enumerate() {
             let start = span.start as usize;
             let end = span.end as usize;
-            if !child_row_style_eligible(taffy.style(nodes[start].taffy), list_align) {
+            if !child_row_style_eligible(nodes, taffy, start, end, list_align) {
                 return IncrementalTry::Ineligible;
             }
             if ord != 0 && row_has_static_pin(nodes, start, end, pin_ctx.web_focus) {
@@ -410,6 +531,7 @@ pub(super) fn resolve_list_rows(
     list_align: AlignItems,
     pin_ctx: &PinContext<'_>,
     prev: Option<&EagerCullViewport>,
+    reused: &[memo_reuse::ReusedSpan],
 ) -> Option<ResolvedRows> {
     if let Some(prev) = prev {
         match try_incremental_rows(
@@ -420,6 +542,7 @@ pub(super) fn resolve_list_rows(
             list_align,
             pin_ctx,
             &prev.cache,
+            reused,
         ) {
             IncrementalTry::Resolved(res) => return Some(res),
             IncrementalTry::Ineligible => return None,
@@ -437,7 +560,7 @@ pub(super) fn resolve_list_rows(
             return None;
         }
         let row_end = subtree_end(nodes, cur);
-        if !child_row_style_eligible(taffy.style(nodes[cur].taffy), list_align) {
+        if !child_row_style_eligible(nodes, taffy, cur, row_end, list_align) {
             return None;
         }
         cur_hash = mix_row_id(cur_hash, nodes[cur].id.0);
@@ -470,4 +593,22 @@ pub(super) fn resolve_list_rows(
         has_external_targets,
         has_nested_virtual,
     })
+}
+
+/// Ensures every non-redacted, non-positioned text leaf in `nodes[start..end]` has its
+/// `shape_key` populated at `scale` before Taffy measurement, text layout, or un-deferring.
+#[inline]
+pub(super) fn ensure_row_text_shapes(nodes: &mut [Node], start: usize, end: usize, scale: f32) {
+    let scale_bits = scale.to_bits();
+    for n in &mut nodes[start..end] {
+        let needs_key = n.input.is_none()
+            && n.cold.text_ref().is_some_and(|tn| {
+                !tn.spec.redacted
+                    && tn.spec.positioned().is_none()
+                    && tn.spec.shape().is_none_or(|(sb, _)| sb != scale_bits)
+            });
+        if needs_key && let Some(tn) = n.cold.text_mut() {
+            tn.spec.key_shape_with(None, scale);
+        }
+    }
 }

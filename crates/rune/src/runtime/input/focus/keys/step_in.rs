@@ -99,7 +99,7 @@ impl RuntimeCore {
                 keyboard: ring,
                 keep_entry: false,
             });
-            let mut cb_dirty = false;
+            let mut cb_dirty = self.disarm_space_notifying(app);
             if let Some((dirty, cb_shared, mut cb_tx)) = self.notify_link_focus_change(app, None) {
                 if dirty {
                     self.commit.dirty = true;
@@ -202,7 +202,7 @@ impl RuntimeCore {
                 .or_else(|| {
                     lost_from.as_deref().and_then(|p| {
                         self.tree
-                            .find_path(p, |_| true)
+                            .find_path(p, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
                             .filter(|&k| k != scope && node_in_subtree(&self.tree.nodes, k, scope))
                     })
                 })

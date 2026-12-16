@@ -13,10 +13,10 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use parley::Layout;
+use crate::text::BrokenParagraph;
 #[cfg(test)]
-use parley::editing::Cursor;
-use parley::layout::Affinity;
+use crate::text::Cursor;
+use crate::text::Affinity;
 use rune_motion::{
     Anim, Corners, LayoutAnim, Mount, NodeId, NodeSpec, Phase as PresencePhase, Prop, PropClass, Rect as MRect, Scene,
     Spring, Transition, prop, snap::grid,
@@ -32,7 +32,7 @@ use crate::overlay::options::contains;
 use crate::flight::{TextFlight, transformed};
 use crate::render::{Instance, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, NO_CLIP};
 use crate::shape::{LineCap, Op, Shape};
-use crate::text::{Deco, PaintedDeco, GlyphQuad, Ink, TextFlow, TextLayout, TextSystem};
+use crate::text::{Deco, PaintedDeco, GlyphQuad, TextFlow, TextLayout, TextSystem};
 use event_log::log_event;
 
 #[inline(always)]
@@ -93,6 +93,8 @@ pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::PointerTarget;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) use input::{InputWarmupScratch, WarmupStage};
 mod interaction;
 mod key_index;
 pub(crate) mod layout_read;
@@ -116,6 +118,7 @@ mod pick;
 mod playground;
 mod rect;
 mod rest;
+pub(crate) use rest::hash_usable_cap;
 pub use rest::{
     is_live_commit, register_thread_rest_hook, register_thread_trim_hook,
     runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
@@ -213,7 +216,9 @@ pub(crate) use scroll::x::LINE_POINTS;
 pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
 #[cfg(test)]
 pub(crate) use scroll::x::wheel_delta;
-pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta_routed};
+pub(crate) use scroll::x::SHIFT_TURNS_WHEEL;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) use scroll::x::wheel_delta_routed;
 use scroll::{
     bottom as scroll_bottom, edge as scroll_edge, fling as scroll_fling, mode as scroll_mode,
     nudge as scroll_nudge,
@@ -221,6 +226,8 @@ use scroll::{
     trackpad as scroll_trackpad, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,
 };
+#[cfg(target_os = "windows")]
+pub(crate) use scroll_x::invalidate_windows_wheel_spi_cache;
 use scroll::drawn::{PixelHold, SnapEvent, SnapPhase};
 use scroll::mode::ScrollMode;
 
@@ -277,13 +284,13 @@ pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visi
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError};
+pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
-use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, is_3d_culled_or_singular, open_turned_layer, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
+use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
 pub(crate) use types::{AnimSource, Node, NodeKey};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;
@@ -511,6 +518,15 @@ impl<S: 'static> Runtime<S> {
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
     pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
+        rune_render::layers::register_layer_effects();
+        let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
+        rt.core_mut().host.foreground_lease.arm();
+        rt
+    }
+
+    /// Creates a runtime owned by a native window, overlay, popup, or web host without arming
+    /// standalone headless foreground capture.
+    pub(crate) fn with_text_hosted(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
         Self::from_core(RuntimeCore::new(viewport, env, text), state, view)
     }
 

@@ -15,7 +15,7 @@ use super::{
 };
 
 fn caption() -> Caption {
-    Caption { height: 36.0, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: false, layout: None, edges: crate::titlebar::linux::Sides::NONE }
+    Caption { height: 36.0, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: false, layout: None, edges: crate::titlebar::linux::Sides::NONE, system_bar: false, csd_radius: 0.0 }
 }
 
 /// An 800 px wide restored window at 96 dpi with an 8 px top resize edge, the point in client pixels.
@@ -509,97 +509,80 @@ mod live_hwnd_tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use windows_sys::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, LRESULT, RECT};
     use windows_sys::Win32::UI::Accessibility::UiaRootObjectId;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, IsZoomed,
+        DestroyWindow, GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, IsZoomed,
         NCCALCSIZE_PARAMS, OBJID_CLIENT, OBJID_TITLEBAR, SendMessageW, SetWindowLongPtrW,
-        WINDOWPOS, WM_GETOBJECT, WM_NCCALCSIZE, WM_NCDESTROY, WS_CAPTION, WS_MAXIMIZE,
-        WS_OVERLAPPEDWINDOW,
+        WINDOWPOS, WM_GETOBJECT, WM_NCCALCSIZE, WS_CAPTION, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,
+    };
+    use winit::platform::windows::{
+        Win32A11yHook, Win32HookOutcome, Win32Next, Win32ResizeModalHook, create_standalone_hwnd,
+        set_hwnd_a11y_hook, set_hwnd_chrome_hook, set_hwnd_resize_modal_hook,
     };
 
     use super::super::{
-        CaptionDoubleClickGuard, FRAMED, SUBCLASS, State, SubclassRef, borders, frame_thickness,
-        framed, installed, subclass,
+        CaptionDoubleClickGuard, CustomFrameHook, FRAMED, State, borders, frame_thickness, framed,
+        installed,
     };
     use crate::titlebar::CaptionState;
 
-    const PROBE_SUBCLASS: usize = 0x5255_4e54;
-
     #[derive(Default)]
     struct GetObjectProbe {
+        a11y_handled: RefCell<Vec<LPARAM>>,
         forwarded: RefCell<Vec<LPARAM>>,
     }
 
-    unsafe extern "system" fn probe_subclass(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-        id: usize,
-        data: usize,
-    ) -> LRESULT {
-        if message == WM_NCDESTROY {
-            // SAFETY: removes this test subclass before window destruction finishes.
-            unsafe {
-                RemoveWindowSubclass(hwnd, Some(probe_subclass), id);
-                return DefSubclassProc(hwnd, message, wparam, lparam);
+    struct A11yGetObjectProbe(Rc<GetObjectProbe>);
+
+    impl Win32A11yHook for A11yGetObjectProbe {
+        fn on_message(&self, _hwnd: isize, message: u32, _wparam: usize, lparam: isize) -> Win32HookOutcome {
+            if message == WM_GETOBJECT && (lparam as i32 == OBJID_CLIENT || lparam as i32 == UiaRootObjectId) {
+                self.0.a11y_handled.borrow_mut().push(lparam);
+                self.0.forwarded.borrow_mut().push(lparam);
+                return Win32HookOutcome::Handled(0);
             }
+            Win32HookOutcome::Pass
         }
-        if message == WM_GETOBJECT {
-            // SAFETY: `data` points to `LiveCustomFrameHwnd::probe` (`Box<GetObjectProbe>`),
-            // which stays pinned on the heap until after `DestroyWindow` removes this subclass.
-            let probe = unsafe { &*(data as *const GetObjectProbe) };
-            probe.forwarded.borrow_mut().push(lparam);
-            return 0;
+    }
+
+    struct LowerGetObjectProbe(Rc<GetObjectProbe>);
+
+    impl Win32ResizeModalHook for LowerGetObjectProbe {
+        fn around_message(
+            &self,
+            _hwnd: isize,
+            message: u32,
+            _wparam: usize,
+            lparam: isize,
+            next: &mut Win32Next<'_>,
+        ) -> isize {
+            if message == WM_GETOBJECT {
+                self.0.forwarded.borrow_mut().push(lparam);
+                return 0;
+            }
+            next.call()
         }
-        // SAFETY: forwards all other messages unchanged to the default window procedure.
-        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 
     struct LiveCustomFrameHwnd {
         hwnd: HWND,
         _state: Rc<State>,
-        probe: Box<GetObjectProbe>,
+        probe: Rc<GetObjectProbe>,
     }
 
     impl LiveCustomFrameHwnd {
         fn new(style: u32) -> Self {
-            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-            // SAFETY: hidden top-level STATIC window owned and destroyed by this thread.
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    0,
-                    class.as_ptr(),
-                    std::ptr::null(),
-                    style,
-                    100,
-                    60,
-                    820,
-                    620,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                )
-            };
-            assert!(!hwnd.is_null(), "CreateWindowExW failed");
+            let raw = create_standalone_hwnd(style, 0, [100, 60, 820, 620], false)
+                .expect("create_standalone_hwnd failed");
+            let hwnd = raw as HWND;
             // SAFETY: read-only visibility query on the live window just created on this thread.
             assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0, "test window must remain hidden");
 
-            // Install the probe subclass first so `CustomFrame`'s subclass (LIFO) runs before it
-            // and forwarded messages land in `probe_subclass`.
-            let probe = Box::new(GetObjectProbe::default());
-            let probe_data = (&*probe as *const GetObjectProbe) as usize;
-            // SAFETY: `hwnd` is live on this thread; `probe` lives on the heap until `Drop`
-            // destroys `hwnd` (removing `probe_subclass` at `WM_NCDESTROY`).
-            assert_ne!(
-                unsafe { SetWindowSubclass(hwnd, Some(probe_subclass), PROBE_SUBCLASS, probe_data) },
-                0,
-                "SetWindowSubclass(probe) failed",
-            );
+            let probe = Rc::new(GetObjectProbe::default());
+            assert!(set_hwnd_a11y_hook(raw, Some(Rc::new(A11yGetObjectProbe(Rc::clone(&probe))))));
+            assert!(set_hwnd_resize_modal_hook(raw, Some(Rc::new(LowerGetObjectProbe(Rc::clone(&probe))))));
 
             let state = Rc::new(State {
                 height: Cell::new(36.0),
@@ -609,13 +592,7 @@ mod live_hwnd_tests {
                 drag_hits: RefCell::new(Vec::new()),
                 caption_dblclk: CaptionDoubleClickGuard::new(),
             });
-            // SAFETY: `hwnd` is live on this thread and `subclass` reclaims its `Rc<State>` ref
-            // on `WM_NCDESTROY`.
-            assert!(
-                unsafe { SubclassRef::<State>::install(hwnd, Some(subclass), SUBCLASS, &state) }
-                    .is_some(),
-                "SubclassRef::install(CustomFrame) failed",
-            );
+            assert!(set_hwnd_chrome_hook(raw, Some(Rc::new(CustomFrameHook(Rc::clone(&state))))));
             FRAMED.with(|f| f.borrow_mut().push(hwnd as usize));
             Self { hwnd, _state: state, probe }
         }
@@ -623,8 +600,7 @@ mod live_hwnd_tests {
 
     impl Drop for LiveCustomFrameHwnd {
         fn drop(&mut self) {
-            // SAFETY: destroys the test window on this thread; `WM_NCDESTROY` removes both
-            // subclasses and cleans `FRAMED` before `self.probe` is dropped.
+            // SAFETY: destroys the test window on this thread; `WM_NCDESTROY` cleans `FRAMED`.
             unsafe {
                 DestroyWindow(self.hwnd);
             }
@@ -708,7 +684,7 @@ mod live_hwnd_tests {
         let zero_ext = (OBJID_TITLEBAR as u32) as usize as LPARAM;
 
         // 1. Framed custom window: both sign-extended (-2) and zero-extended (0xFFFF_FFFE)
-        //    OBJID_TITLEBAR return E_NOINTERFACE without forwarding to DefSubclassProc.
+        //    OBJID_TITLEBAR pass through Win32A11yHook and return E_NOINTERFACE from CustomFrame.
         // SAFETY: `win.hwnd` is live on this thread; `WM_GETOBJECT` takes scalar object IDs.
         unsafe {
             assert_eq!(
@@ -724,10 +700,10 @@ mod live_hwnd_tests {
         }
         assert!(
             win.probe.forwarded.borrow().is_empty(),
-            "framed OBJID_TITLEBAR must not forward to DefSubclassProc",
+            "framed OBJID_TITLEBAR must not forward past CustomFrame",
         );
 
-        // 2. Framed custom window: OBJID_CLIENT (-4) and UiaRootObjectId (-25) forward cleanly.
+        // 2. Framed custom window: OBJID_CLIENT (-4) and UiaRootObjectId (-25) are handled by Win32A11yHook.
         let client_id = OBJID_CLIENT as LPARAM;
         let uia_root_id = UiaRootObjectId as LPARAM;
         // SAFETY: `win.hwnd` is live on this thread; `WM_GETOBJECT` takes scalar object IDs.
@@ -744,9 +720,9 @@ mod live_hwnd_tests {
             );
         }
         assert_eq!(
-            *win.probe.forwarded.borrow(),
+            *win.probe.a11y_handled.borrow(),
             vec![client_id, uia_root_id],
-            "OBJID_CLIENT and UiaRootObjectId must reach DefSubclassProc",
+            "OBJID_CLIENT and UiaRootObjectId must reach Win32A11yHook",
         );
 
         // 3. Unframed fullscreen mode (WS_CAPTION stripped): WM_GETOBJECT forwards cleanly.
@@ -773,7 +749,7 @@ mod live_hwnd_tests {
         assert_eq!(
             *win.probe.forwarded.borrow(),
             vec![sign_ext, zero_ext],
-            "unframed fullscreen must forward WM_GETOBJECT to DefSubclassProc",
+            "unframed fullscreen must forward WM_GETOBJECT past CustomFrame",
         );
     }
 }

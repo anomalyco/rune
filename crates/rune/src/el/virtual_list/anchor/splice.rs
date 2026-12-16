@@ -30,7 +30,7 @@ fn remap_boundary(pos: usize, start: usize, end: usize, inserted: usize) -> usiz
 impl VirtualList {
     /// Replaces `range` with `new_keys` (and optional per-row explicit `f64` extents) on a
     /// non-grid list, updating [`super::super::RowExtentIndex`] via B-tree split/join, remapping
-    /// `range`, `pinned_header`, and `sticky_headers`, and shrinking sparse vectors on deletion.
+    /// `range`, `pinned_headers`, and `sticky_headers`, and shrinking sparse vectors on deletion.
     pub(crate) fn splice_keys(
         &mut self,
         range: Range<usize>,
@@ -64,15 +64,17 @@ impl VirtualList {
             }
         }
         if range.is_empty() && added == 0 {
-            return Some(offset.and_then(|o| self.capture_anchor_in_viewport(o, |_| true)));
+            return Some(
+                offset
+                    .filter(|&o| self.anchors_at(o))
+                    .and_then(|o| self.capture_anchor_in_viewport(o, |_| true)),
+            );
         }
         self.materialize_pending();
         let survives = |k: &str| self.index_of(k).is_some_and(|i| !range.contains(&i));
-        let anchor = if self.no_anchor {
-            None
-        } else {
-            offset.and_then(|o| self.capture_anchor_in_viewport(o, survives))
-        };
+        let anchor = offset
+            .filter(|&o| self.anchors_at(o))
+            .and_then(|o| self.capture_anchor_in_viewport(o, survives));
         let held = match offset {
             Some(o) => anchor.is_some() || self.any_visible_in_viewport(o, survives),
             None => range.len() < prev_len,
@@ -146,15 +148,16 @@ impl VirtualList {
         let new_end = remap_boundary(self.range.end, range.start, range.end, added).max(new_start);
         self.range = new_start.min(self.keys.len())..new_end.min(self.keys.len());
         self.sticky_headers = self.sticky_headers.take().and_then(|hs| {
-            let remapped: Vec<usize> = hs
+            let remapped: Vec<(usize, u8)> = hs
                 .iter()
                 .copied()
-                .filter(|h| !range.contains(h))
-                .map(|h| remap_boundary(h, range.start, range.end, added))
+                .filter(|(h, _)| !range.contains(h))
+                .map(|(h, d)| (remap_boundary(h, range.start, range.end, added), d))
                 .collect();
             (!remapped.is_empty()).then(|| Rc::from(remapped))
         });
-        self.pinned_header = self.pinned_header.and_then(|h| {
+        self.rebuild_sticky_index();
+        self.pinned_headers = self.pinned_headers.retain_map(|h| {
             if range.contains(&h) {
                 None
             } else {

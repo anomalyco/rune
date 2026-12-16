@@ -15,7 +15,7 @@ fn painted_source(tree: &types::TreeState, paint: &paint_state::PaintState, i: u
     };
     let rect = *paint.drawn.get(built(i)?)?;
     let parent = tree.nodes[i].parent().and_then(built);
-    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
+    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
     Some((rect, clip.map(|v| v / scale)))
 }
 
@@ -59,7 +59,14 @@ impl tracks::MotionState {
     /// Releases `Tx::launch_gated` live gates once their flights are visually settled (within
     /// 1.5 pt of rest), without snapping the flight's own sub-pixel spring tail. Returns whether
     /// any live gate flipped to `1.0` so `step_motion` can re-latch live bindings immediately.
+    #[inline]
     pub(in crate::runtime) fn release_settled_gates(&mut self, scene: &Scene) -> bool {
+        if self.launches.launches.is_empty() { return false; }
+        self.release_settled_gates_cold(scene)
+    }
+    #[cold]
+    #[inline(never)]
+    fn release_settled_gates_cold(&mut self, scene: &Scene) -> bool {
         let mut released = Vec::new();
         for launch in &mut self.launches.launches {
             if let LaunchPhase::Airborne(Airborne::Launched(f)) = &mut launch.phase
@@ -126,6 +133,13 @@ impl tracks::MotionState {
         if reduced_motion {
             for (key, from) in old.into_iter().rev() {
                 if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
+                    if nodes[i]
+                        .transition
+                        .as_deref()
+                        .is_some_and(|t| t.insertion == rune_motion::Effect::IDENTITY && t.springs.enter == rune_motion::Spring::NONE)
+                    {
+                        scene.enter_now(nodes[i].id);
+                    }
                     let token = matched_flight_anim(&nodes[i], tx).token;
                     if token != 0 {
                         scene.bind_reduced_match_completion(nodes[i].id, token);
@@ -224,7 +238,7 @@ impl tracks::MotionState {
                         .and_then(|&k| paint.inh_scratch.get(k))
                         .map_or((1.0, [0.0; 2], [0.0; 2]), |h| {
                             let c = paint.inh_cold_of(h);
-                            (h.scale, c.anchor, c.anchor_to)
+                            (paint.inh_mod_of(h).scale, c.anchor, c.anchor_to)
                         })
                 };
                 let source = from_parent_inh.map_or([0.0; 2], |h| {
@@ -622,10 +636,14 @@ impl RuntimeCore {
         self.tree.node_index.get(&id).is_some_and(|&i| !self.subtree_exiting(i))
     }
 
+    #[inline]
     pub(in crate::runtime) fn step_placeholder_clearance(&mut self) {
-        if !self.motion.launches().has_recent_sources() {
-            return;
-        }
+        if !self.motion.launches().has_recent_sources() { return; }
+        self.step_placeholder_clearance_cold();
+    }
+    #[cold]
+    #[inline(never)]
+    fn step_placeholder_clearance_cold(&mut self) {
         if self.reduced_motion {
             self.motion.launches_mut().clear_recent_sources();
             return;

@@ -1,7 +1,7 @@
 //! Monochrome SMIL SVG icon animation evaluator and double-buffered glyph-atlas tile cache.
 //!
 //! Only monochrome (`currentColor`) icons animate. Multi-colour icons stay static via
-//! [`super::color`] (avoiding per-frame `usvg` parsing/rendering on the UI thread).
+//! [`super::color`] (avoiding per-frame SVG parsing/rendering on the UI thread).
 //!
 //! Each live animated icon uses a pair of `(px + 2) × (px + 2)` slots in the glyph atlas
 //! (`Atlas::put_bordered` / `Atlas::write_bordered`) and flips between them **only** when the
@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
 use rune_motion::{AnimPlayback, AnimRate, PlaybackClock};
-use zeno::Point;
+use rune_svg::Point;
 
 use super::Facing;
 use super::dynamic::{IconCacheKey, IconData};
@@ -171,7 +171,7 @@ impl AnimatedIcons {
     pub(crate) fn trim(&mut self, keep_held: bool) {
         self.cov_bytes = slot::trim_slots(&mut self.slots, keep_held);
         let pcap = self.plans.len().saturating_mul(2).max(16);
-        if self.plans.capacity() > pcap { self.plans.shrink_to(pcap); }
+        if self.plans.capacity() > crate::hash_usable_cap(pcap) { self.plans.shrink_to(pcap); }
         self.clear_scratch();
         self.sync_gauge();
     }

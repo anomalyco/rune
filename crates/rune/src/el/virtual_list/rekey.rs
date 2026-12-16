@@ -8,7 +8,7 @@ impl VirtualList {
     /// at `commit`. Returns the first row visible at `offset` (when given) that stays, with its
     /// top before the change, to anchor the reader to: none when no row in view stays.
     #[cfg(test)]
-    pub fn set_keys(&mut self, keys: Vec<String>, commit: u64, offset: Option<f64>) -> Option<(String, f64)> {
+    pub fn set_keys(&mut self, keys: Vec<String>, commit: u64, offset: Option<f64>) -> Option<(RowKey, f64)> {
         let keys = keys.into_iter().map(RowKey::from).collect();
         let (anchor, renamed) = self.set_keys_deduping(keys, commit, offset, false);
         assert!(renamed.is_empty(), "virtual row keys must be unique");
@@ -26,7 +26,7 @@ impl VirtualList {
         commit: u64,
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
-    ) -> (Option<(String, f64)>, Vec<(usize, String)>) {
+    ) -> (Option<(RowKey, f64)>, Vec<(usize, String)>) {
         self.set_keys_deduping_notifying(keys, commit, offset, skip_anchor_on_reorder, |_| {})
     }
 
@@ -38,7 +38,7 @@ impl VirtualList {
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
         mut on_dropped: impl FnMut(&str),
-    ) -> (Option<(String, f64)>, Vec<(usize, String)>) {
+    ) -> (Option<(RowKey, f64)>, Vec<(usize, String)>) {
         let n = keys.len();
         let grid_cols = self.grid_cols;
         let new_row_map = GridRowMap::build(n, grid_cols, self.grid_full_rows.as_deref());
@@ -86,8 +86,10 @@ impl VirtualList {
         if !row_no_anchor.iter().any(|&v| v) { row_no_anchor = Vec::new(); }
         let effective_offset = (!(skip_anchor_on_reorder && all_existed)).then_some(offset).flatten();
         // A change that keeps none of the rows in view (a filter) leaves nothing to hold.
-        let anchor = if any_stayed && !self.no_anchor {
-            effective_offset.and_then(|o| self.first_visible_in_viewport(o, |k| places.get(&keys, k).is_some()))
+        let anchor = if any_stayed {
+            effective_offset
+                .filter(|&o| self.anchors_at(o))
+                .and_then(|o| self.first_visible_in_viewport(o, |k| places.get(&keys, k).is_some()))
         } else { None };
         if !same_order {
             self.keys_fresh = true;

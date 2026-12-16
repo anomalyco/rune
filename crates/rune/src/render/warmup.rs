@@ -75,7 +75,7 @@ pub(crate) fn park_gpu(gpu: super::Gpu, renderer: super::Renderer) {
     drop((renderer, gpu));
 }
 
-pub fn warm_gpu(features: wgpu::Features) {
+pub fn warm_gpu(features: rune_gpu::Features) {
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::warm(features, None);
     #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
@@ -83,10 +83,10 @@ pub fn warm_gpu(features: wgpu::Features) {
 }
 
 pub fn warm_gpu_with(
-    features: wgpu::Features,
-    prepare: impl FnOnce(&wgpu::Device) + Send + 'static,
+    features: rune_gpu::Features,
+    prepare: impl FnOnce(&rune_gpu::Device) + Send + 'static,
 ) {
-    crate::gpu::register_metal_wgsl_compiler();
+    crate::gpu::register_wgsl_compiler();
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::warm(features, Some(Box::new(prepare)));
     #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
@@ -94,7 +94,7 @@ pub fn warm_gpu_with(
 }
 
 pub fn prewarm_gpu_with(prepare: impl FnOnce(crate::compose::GpuHandle) + Send + 'static) {
-    crate::gpu::register_metal_wgsl_compiler();
+    crate::gpu::register_wgsl_compiler();
     #[cfg(target_os = "macos")]
     super::prewarm::prepare(Box::new(prepare));
     #[cfg(not(target_os = "macos"))]
@@ -104,16 +104,16 @@ pub fn prewarm_gpu_with(prepare: impl FnOnce(crate::compose::GpuHandle) + Send +
 
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(crate) fn warm_gpu_with_owner(
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     owner: Option<std::sync::Arc<super::loss_latch::GpuLossLatch>>,
-    prepare: Box<dyn FnOnce(&wgpu::Device) + Send>,
+    prepare: Box<dyn FnOnce(&rune_gpu::Device) + Send>,
 ) {
     super::prewarm::warm_with_owner(features, owner, Some(prepare));
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn warm_gpu_then(
-    features: wgpu::Features,
+    features: rune_gpu::Features,
     hardware_only: bool,
     frame: impl FnOnce(&super::Gpu, &mut Renderer) + Send + 'static,
     done: impl FnOnce(super::warm_machine::WarmOutcome) + Send + 'static,

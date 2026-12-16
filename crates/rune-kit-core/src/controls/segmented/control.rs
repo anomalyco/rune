@@ -1,13 +1,47 @@
 //! Builds a [`SegmentedControl`]'s segment row, sliding indicator, and accessible items.
 
-use rune::{El, el, icon, row, text};
+use rune::{Color, El, el, icon, row, text};
 
 use super::super::actions::{compose_help_with_shortcut, format_shortcut};
-use super::{ResolvedWidth, SegmentedControl};
-use crate::{Acts, Kit, State, headless};
+use super::{ResolvedWidth, SegmentGlyph, SegmentedControl};
+use crate::{Acts, Kit, SegmentedLook, State, headless};
+
+fn surface_ring(e: El, width: f32, color: Color, flat: bool) -> El {
+    if width > 0.0 && color.a > 0.0 {
+        if flat {
+            e.border(width, color)
+        } else {
+            e.box_shadow(rune::Shadow { spread: width, color, ..Default::default() })
+        }
+    } else {
+        e
+    }
+}
+
+fn resolve_active_surface(
+    look: &SegmentedLook,
+    active_fill: Option<Color>,
+    active_border: Option<Color>,
+) -> (Color, f32, Color) {
+    let fill = active_fill.unwrap_or(look.indicator_fill);
+    let (bw, bc) = match active_border {
+        Some(color) => {
+            let w = if look.indicator_border_width > 0.0 {
+                look.indicator_border_width
+            } else if look.flat {
+                1.0
+            } else {
+                0.5
+            };
+            (w, color)
+        }
+        None => (look.indicator_border_width, look.indicator_border_color),
+    };
+    (fill, bw, bc)
+}
 
 impl SegmentedControl {
-    pub(super) fn control(self, k: &Kit) -> El {
+    pub(super) fn control(self, k: &Kit, look: &SegmentedLook) -> El {
         let r = self.resolve(k);
         let rw = self.resolve_width(k, &r);
         let sized = match rw {
@@ -42,14 +76,24 @@ impl SegmentedControl {
             ResolvedWidth::Fill => root.w_full(),
             ResolvedWidth::Fit => root.equal_columns(n),
         };
-        let indicator = || {
-            el().key("indicator")
-                .h(inner_h)
-                .radius(inner_r)
-                .fill(c.bg_base)
-                .box_shadow(rune::Shadow { spread: 0.5, color: c.border_strong, ..Default::default() })
-                .token_motion(k.motion.control)
-                .a11y_hidden()
+        let indicator = |sel: usize| {
+            let seg_extra = self.segments.get(sel);
+            let (ind_fill, ind_bw, ind_bc) = resolve_active_surface(
+                look,
+                seg_extra.and_then(|s| s.active_fill),
+                seg_extra.and_then(|s| s.active_border),
+            );
+            surface_ring(
+                el().key("indicator")
+                    .h(inner_h)
+                    .radius(inner_r)
+                    .fill(ind_fill)
+                    .token_motion(k.motion.control)
+                    .a11y_hidden(),
+                ind_bw,
+                ind_bc,
+                look.flat,
+            )
         };
         match (self.selected, rw) {
             (Some(sel), ResolvedWidth::Points(w)) if !uses_grid => {
@@ -60,11 +104,11 @@ impl SegmentedControl {
                         (inset + (seg + gap) * sel as f32, seg)
                     }
                 };
-                root = root.child(indicator().w(seg).absolute(x, inset));
+                root = root.child(indicator(sel).w(seg).absolute(x, inset));
             }
             // The indicator shares the selected segment's cell and slides between cells.
             (Some(sel), _) if uses_grid && sel < count => {
-                root = root.child(indicator().grid_cell(sel));
+                root = root.child(indicator(sel).grid_cell(sel));
             }
             _ => {}
         }
@@ -74,15 +118,24 @@ impl SegmentedControl {
             let extra = extras.next().unwrap_or_default();
             let st = self.states.get(i).copied().unwrap_or_default();
             let disabled = st == State::Disabled;
+            let aria_disabled = !disabled && (self.aria_disabled || extra.aria_disabled);
+            let visual_disabled = disabled || aria_disabled;
             let on = self.selected == Some(i);
-            let ink = if on || st == State::Hover { c.text_base } else { c.text_muted };
+            let active_ink = extra.active_ink.unwrap_or(look.active_ink);
+            let ink = if on {
+                active_ink
+            } else if st == State::Hover && !visual_disabled {
+                look.active_ink
+            } else {
+                look.inactive_ink
+            };
             // An unselected segment lights under the pointer on the first frame and fades as it
             // leaves (the runtime's default hover motion); the selected one already reads raised.
-            let hovers = st == State::Rest && !on && self.pick.is_some();
+            let hovers = st == State::Rest && !on && !aria_disabled && self.pick.is_some();
             let has_label = !l.trim().is_empty();
             // Hide text only when the segment actually has an icon, so icon_only(true) never
             // produces blank segments if an icon is missing.
-            let hide_label = self.icon_only && extra.icon.is_some();
+            let hide_label = self.icon_only && extra.glyph.is_some();
             let help_text = extra.help.as_deref().filter(|h| !h.is_empty());
             // In icon-only mode, each item's label doubles as its default hover tooltip unless
             // the caller explicitly set `.help(i, ...)` (including `""` to suppress it).
@@ -130,7 +183,7 @@ impl SegmentedControl {
                 r.padding_x
             };
 
-            let seg_key = format!("segment{i}");
+            let seg_key = extra.key.unwrap_or_else(|| format!("segment{i}"));
             let mut seg = row()
                 .key(seg_key.clone())
                 .shrink()
@@ -148,17 +201,40 @@ impl SegmentedControl {
             if let Some(t) = tip {
                 seg = seg.help(t);
             }
-            if let Some(ic) = extra.icon {
-                let mut glyph = icon(ic, r.icon_size).key("icon").color(ink).a11y_hidden();
-                if hovers {
-                    glyph = glyph.group_color(c.text_base);
+            match extra.glyph {
+                Some(SegmentGlyph::Icon(ic)) => {
+                    let mut glyph = icon(ic, r.icon_size).key("icon").color(ink).a11y_hidden();
+                    if hovers {
+                        glyph = glyph.group_color(look.active_ink);
+                    }
+                    seg = seg.child(glyph);
                 }
-                seg = seg.child(glyph);
+                Some(SegmentGlyph::El(el)) => {
+                    seg = seg.child(
+                        row().key("icon").size(r.icon_size, r.icon_size).center().a11y_hidden().child(el.a11y_hidden()),
+                    );
+                }
+                Some(SegmentGlyph::ElWith(mut f)) => {
+                    let mut slot = row().key("icon").size(r.icon_size, r.icon_size).center().a11y_hidden();
+                    if hovers && ink != look.active_ink {
+                        seg = seg.hover_group_pointer();
+                        let pin_layer = |key, from, to, child: El| {
+                            row().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().group_opacity(from, to).a11y_hidden().child(child.a11y_hidden())
+                        };
+                        slot = slot
+                            .child(pin_layer("glyph-rest", 1.0, 0.0, f(ink)))
+                            .child(pin_layer("glyph-hover", 0.0, 1.0, f(look.active_ink)));
+                    } else {
+                        slot = slot.child(f(ink).a11y_hidden());
+                    }
+                    seg = seg.child(slot);
+                }
+                None => {}
             }
             if !hide_label && !l.is_empty() {
                 let mut label = text(l).key("label").font(font).color(ink).truncate().a11y_hidden();
                 if hovers {
-                    label = label.group_color(c.text_base);
+                    label = label.group_color(look.active_ink);
                 }
                 seg = seg.child(label);
             }
@@ -170,14 +246,11 @@ impl SegmentedControl {
                 seg = seg.grid_cell(i);
             }
             if rw == ResolvedWidth::Fill && on {
-                seg = seg.fill(c.bg_base).box_shadow(rune::Shadow {
-                    spread: 0.5,
-                    color: c.border_strong,
-                    ..Default::default()
-                });
+                let (fill, bw, bc) = resolve_active_surface(look, extra.active_fill, extra.active_border);
+                seg = surface_ring(seg.fill(fill), bw, bc, look.flat);
             }
-            seg = k.disabled_dim_alpha(seg, disabled, 0.45);
-            if st == State::Hover && !on {
+            seg = k.disabled_dim_alpha(seg, visual_disabled, 0.45);
+            if st == State::Hover && !on && !aria_disabled {
                 seg = seg.fill(c.hover);
             }
             if hovers {
@@ -190,6 +263,7 @@ impl SegmentedControl {
             }
             let mut item = headless::SegmentedItem::new(seg_key, a11y_name)
                 .disabled(disabled)
+                .aria_disabled(aria_disabled)
                 .visual(seg)
                 .with_acts(acts);
             if let Some(desc) = desc_value {
@@ -206,10 +280,14 @@ impl SegmentedControl {
 
         let mut segmented = headless::Segmented::new("")
             .selected_opt(self.selected)
+            .aria_disabled(self.aria_disabled)
             .container(root)
             .items(seg_items);
         if self.as_tabs {
             segmented = segmented.as_tabs();
+        }
+        if !self.focus_follows {
+            segmented = segmented.no_focus_follows();
         }
         if let Some(l) = group_label {
             segmented = segmented.label(l);
@@ -218,8 +296,7 @@ impl SegmentedControl {
     }
 }
 
-pub(super) fn groove(e: El, k: &Kit) -> El {
-    e.radius(k.segmented_metrics().radius)
-        .fill(k.c.layer_01)
-        .box_shadow(rune::Shadow { spread: 0.5, color: k.c.border_base, ..Default::default() })
+pub(super) fn groove(e: El, k: &Kit, look: &SegmentedLook) -> El {
+    let e = e.radius(k.segmented_metrics().radius).fill(look.track_fill);
+    surface_ring(e, look.track_border_width, look.track_border_color, look.flat)
 }

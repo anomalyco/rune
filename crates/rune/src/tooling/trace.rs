@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::time::Instant;
 

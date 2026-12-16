@@ -9,9 +9,9 @@ use crate::animated;
 use crate::avif;
 use crate::heif;
 use crate::jxl;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "gif"))]
 mod gif;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "jpeg"))]
 pub(crate) mod jpeg;
 pub(crate) mod orient;
 #[cfg(feature = "png")]
@@ -19,7 +19,7 @@ mod png;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod queue;
 mod raster;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "webp"))]
 mod webp;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use queue::{
@@ -28,7 +28,9 @@ pub(crate) use queue::{
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "ico"))]
 pub(crate) use png::decode_png_rgba;
 #[cfg(feature = "png")]
-pub(crate) use png::png_buffer_to_rgba8;
+pub(crate) use png::png_filter_overhead;
+#[cfg(feature = "svg-raster")]
+pub(crate) use raster::decode_svg_embedded_raster;
 #[cfg(any(
     feature = "png",
     all(
@@ -57,9 +59,8 @@ pub use raster::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::image::Image;
 use crate::mips::{
-    ResizeTarget, downsample_rgba_to_with_max_source_alive, mip_chain_with_options_alive,
+    ResizeTarget, downsample_rgba_to_with_max_source_alive, mip_chain_from_owned_alive,
 };
-use crate::svg::svg_rgba_with_size_and_limits;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::DecodeFailure;
 use crate::{ColorGamut, Decoded, ImageError, ImageLimits, State, MAX_SIDE};
@@ -231,9 +232,7 @@ fn decode_jobs() {
                 };
                 match outcome {
                     crate::image::DecodeOutcome::Decoded(decoded) => {
-                        if Image::new(state).finish_from_worker(decoded) {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
-                        }
+                        Image::new(state).finish_from_worker(decoded, &job.waker);
                     }
                     crate::image::DecodeOutcome::Followed(canonical) => {
                         enum AttachState { Decoding, AwaitingTail, Done }
@@ -256,12 +255,10 @@ fn decode_jobs() {
                         match attach {
                             AttachState::Decoding => {}
                             AttachState::AwaitingTail => {
-                                Image::new(state).populate_decoded_from_canonical(&canonical);
+                                Image::new(state).populate_decoded_from_canonical(&canonical, true);
                             }
                             AttachState::Done => {
-                                if Image::new(state).finish_from_canonical(&canonical) {
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
-                                }
+                                Image::new(state).finish_from_canonical(&canonical, Some(&job.waker));
                             }
                         }
                     }
@@ -434,6 +431,7 @@ pub(crate) fn hash_limits(hash: &mut rune_core::blake3::Hasher, limits: ImageLim
         u8::from(limits.mips()),
         u8::from(limits.gpu_only()),
     ]);
+    hash.update(&limits.max_encoded_bytes().to_le_bytes());
 }
 
 #[cfg(test)]
@@ -498,9 +496,9 @@ fn finish_rgba_decoded_alive(
             Err(e) => return Some(Err(e)),
         };
         let intrinsic = target.preserve_intrinsic.then_some([w as f32, h as f32]);
-        mip_chain_with_options_alive(rw, rh, &rgba, intrinsic, gamut, limits.mips(), alive)
+        mip_chain_from_owned_alive(rw, rh, rgba, intrinsic, gamut, limits.mips(), alive)
     } else {
-        mip_chain_with_options_alive(w, h, &rgba, None, gamut, limits.mips(), alive)
+        mip_chain_from_owned_alive(w, h, rgba, None, gamut, limits.mips(), alive)
     }
 }
 
@@ -531,12 +529,7 @@ fn decode_alive(
         if let Some(target) = resize {
             return crate::scaled::decode_svg_resized_alive(&bytes, target, limits, alive);
         }
-        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, 0, limits) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        if !alive() { return None; }
-        return mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive);
+        return crate::svg::svg_mip_chain_alive(&bytes, 0, limits, alive);
     }
     let src_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
     if avif::is_avif(&bytes) {
@@ -621,10 +614,10 @@ fn decode_alive(
         }
     };
     if !alive() { return None; }
-    mip_chain_with_options_alive(
+    mip_chain_from_owned_alive(
         raster.width,
         raster.height,
-        &raster.rgba,
+        raster.rgba,
         raster.intrinsic,
         raster.gamut,
         limits.mips(),

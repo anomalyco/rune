@@ -1,0 +1,1 @@
+- Fix focused `text_input` elements containing links (`.link(...)` or rich `Mark::Link`) reporting no focus in `ElementInfo::focused` / `ElementInfo::focusable` and `Runtime::presented_focus_key()`, while preserving 1-to-1 focus transfer when an inline link holds AccessKit focus and preventing `ElementInfo::edit_range` from leaking onto synthetic `#link-*` entries (#8101).

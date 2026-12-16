@@ -285,7 +285,7 @@ impl RuntimeCore {
             let eff_op = (cur_opacity * parent_op).clamp(0.0, 1.0);
             if let Some(h) = self.paint.inh_scratch.get_mut(track_idx) {
                 h.opacity = eff_op;
-                h.paint_opacity = eff_op;
+                self.paint.update_inh_mod_at_anim(track_idx, |m| m.paint_opacity = eff_op);
             }
             for nid in [chrome.slot_node, chrome.thumb_node] {
                 if let Some(&idx) = self.tree.node_index.get(&nid)
@@ -303,9 +303,9 @@ impl RuntimeCore {
             .unwrap_or(1.0);
         if press_was_off && press_op > 0.001 {
             if let Some(&pi) = self.tree.node_index.get(&chrome.press_node)
-                && let Some(h) = self.paint.inh_scratch.get_mut(pi)
+                && pi < self.paint.inh_scratch.len()
             {
-                h.hit_opacity = press_op;
+                self.paint.update_inh_mod_at_anim(pi, |m| m.hit_opacity = press_op);
             }
             if let Some(ev) = eval
                 && !self.hit.hits.iter().any(|&(id, _)| id == chrome.press_node)
@@ -337,6 +337,7 @@ impl RuntimeCore {
             && let Some(dst) = bridge.base_instances.get_mut(base_slot as usize)
         {
             *dst = plan.chrome[0].instance;
+            bridge.invalidate_base_fingerprint();
         }
     }
 
@@ -360,13 +361,14 @@ impl RuntimeCore {
             if let Some(pinh) = self.paint.inh_scratch.get(p_idx) {
                 let (clip, pclip) = self.paint.inh_clips_of(pinh);
                 let cold = self.paint.inh_cold_of(pinh);
+                let pmod = self.paint.inh_mod_of(pinh);
                 for v in [
                     pinh.opacity.to_bits(),
-                    pinh.paint_opacity.to_bits(),
-                    pinh.scale.to_bits(),
+                    pmod.paint_opacity.to_bits(),
+                    pmod.scale.to_bits(),
                     pinh.dx.to_bits(),
                     pinh.dy.to_bits(),
-                    pinh.turn,
+                    pmod.turn,
                     pinh.rigid[0].to_bits(),
                     pinh.rigid[1].to_bits(),
                     u32::from(pinh.flags),

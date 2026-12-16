@@ -4,7 +4,6 @@
 use super::lut::{FNV1A_OFFSET_BASIS, fnv1a_update};
 use super::params::CustomPass;
 use super::config::GradeError;
-use bytemuck::{Pod, Zeroable};
 // `PipelineKey` is an internal hash triple: Fx hashing on a trusted key.
 use rune_core::HashMap;
 use std::num::NonZeroU64;
@@ -19,7 +18,7 @@ pub const DEFAULT_MAX_PIPELINES: usize = 128;
 
 /// Shared 80-byte std140/WGSL uniform block used by every built-in and custom grading pass.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PassUniforms {
     pub(crate) v0: [f32; 4],
     pub(crate) v1: [f32; 4],
@@ -37,6 +36,19 @@ const _: () = {
     assert!(std::mem::offset_of!(PassUniforms, u0) == 64);
 };
 
+impl PassUniforms {
+    #[inline]
+    pub(crate) const fn to_words(&self) -> [u32; 20] {
+        [
+            self.v0[0].to_bits(), self.v0[1].to_bits(), self.v0[2].to_bits(), self.v0[3].to_bits(),
+            self.v1[0].to_bits(), self.v1[1].to_bits(), self.v1[2].to_bits(), self.v1[3].to_bits(),
+            self.v2[0].to_bits(), self.v2[1].to_bits(), self.v2[2].to_bits(), self.v2[3].to_bits(),
+            self.v3[0].to_bits(), self.v3[1].to_bits(), self.v3[2].to_bits(), self.v3[3].to_bits(),
+            self.u0[0], self.u0[1], self.u0[2], self.u0[3],
+        ]
+    }
+}
+
 pub(crate) const UNIFORM_SIZE_BYTES: u64 = std::mem::size_of::<PassUniforms>() as u64;
 
 /// Pipeline cache key derived solely from `(shader_hash, variant_hash, format)` — never from
@@ -48,13 +60,13 @@ pub struct PipelineKey {
     /// Hash of the structural pass entry point / compile-time defines.
     pub variant_hash: u64,
     /// Color attachment format of the target pass (`Rgba16Float`, surface format, etc.).
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
 }
 
 impl PipelineKey {
     /// Builds the cache key for a built-in grading pass.
     #[must_use]
-    pub fn for_builtin(pass: BuiltInPass, format: wgpu::TextureFormat) -> Self {
+    pub fn for_builtin(pass: BuiltInPass, format: rune_gpu::TextureFormat) -> Self {
         Self {
             shader_hash: fnv1a_update(FNV1A_OFFSET_BASIS, pass.wgsl().as_bytes()),
             variant_hash: fnv1a_update(FNV1A_OFFSET_BASIS, pass.entry_point().as_bytes()),
@@ -65,7 +77,7 @@ impl PipelineKey {
     /// Builds the cache key for a [`CustomPass`], hashing only WGSL source, canonical sorted
     /// defines, and target format (never [`CustomPass::params`]).
     #[must_use]
-    pub fn for_custom(custom: &CustomPass, format: wgpu::TextureFormat) -> Self {
+    pub fn for_custom(custom: &CustomPass, format: rune_gpu::TextureFormat) -> Self {
         Self {
             shader_hash: custom.shader_hash(),
             variant_hash: custom.variant_hash(),
@@ -146,25 +158,25 @@ impl BuiltInPass {
 }
 
 struct CachedPipeline {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: rune_gpu::RenderPipeline,
     last_used: u64,
 }
 
 /// Device-scoped bind-group layouts, lazy WGSL shader modules, and LRU render-pipeline cache
 /// keyed strictly by [`PipelineKey`].
 pub(crate) struct PipelineCache {
-    pub(crate) single_bgl: wgpu::BindGroupLayout,
-    pub(crate) lut_bgl: wgpu::BindGroupLayout,
-    pub(crate) dual_bgl: wgpu::BindGroupLayout,
-    external_bgl: Option<wgpu::BindGroupLayout>,
-    single_pl: wgpu::PipelineLayout,
-    lut_pl: wgpu::PipelineLayout,
-    dual_pl: wgpu::PipelineLayout,
-    external_pl: Option<wgpu::PipelineLayout>,
-    single_shader: Option<wgpu::ShaderModule>,
-    lut_shader: Option<wgpu::ShaderModule>,
-    dual_shader: Option<wgpu::ShaderModule>,
-    external_shader: Option<wgpu::ShaderModule>,
+    pub(crate) single_bgl: rune_gpu::BindGroupLayout,
+    pub(crate) lut_bgl: rune_gpu::BindGroupLayout,
+    pub(crate) dual_bgl: rune_gpu::BindGroupLayout,
+    external_bgl: Option<rune_gpu::BindGroupLayout>,
+    single_pl: rune_gpu::PipelineLayout,
+    lut_pl: rune_gpu::PipelineLayout,
+    dual_pl: rune_gpu::PipelineLayout,
+    external_pl: Option<rune_gpu::PipelineLayout>,
+    single_shader: Option<rune_gpu::ShaderModule>,
+    lut_shader: Option<rune_gpu::ShaderModule>,
+    dual_shader: Option<rune_gpu::ShaderModule>,
+    external_shader: Option<rune_gpu::ShaderModule>,
     entries: HashMap<PipelineKey, CachedPipeline>,
     max_entries: usize,
     stamp: u64,
@@ -174,60 +186,60 @@ pub(crate) struct PipelineCache {
 }
 
 impl PipelineCache {
-    pub(crate) fn new(device: &wgpu::Device, max_entries: usize) -> Self {
+    pub(crate) fn new(device: &rune_gpu::Device, max_entries: usize) -> Self {
         let min_uniform = NonZeroU64::new(UNIFORM_SIZE_BYTES);
-        let uniform_entry = wgpu::BindGroupLayoutEntry {
+        let uniform_entry = rune_gpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Buffer {
+                ty: rune_gpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: min_uniform,
             },
             count: None,
         };
-        let tex2d = |binding| wgpu::BindGroupLayoutEntry {
+        let tex2d = |binding| rune_gpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Texture {
+                sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                view_dimension: rune_gpu::TextureViewDimension::D2,
                 multisampled: false,
             },
             count: None,
         };
-        let tex3d = |binding| wgpu::BindGroupLayoutEntry {
+        let tex3d = |binding| rune_gpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D3,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Texture {
+                sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                view_dimension: rune_gpu::TextureViewDimension::D3,
                 multisampled: false,
             },
             count: None,
         };
-        let smp = |binding| wgpu::BindGroupLayoutEntry {
+        let smp = |binding| rune_gpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
             count: None,
         };
 
-        let single_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let single_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("grade single bgl"),
             entries: &[uniform_entry, tex2d(1), smp(2)],
         });
-        let lut_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let lut_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("grade lut bgl"),
             entries: &[uniform_entry, tex2d(1), smp(2), tex3d(3), smp(4)],
         });
-        let dual_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let dual_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("grade dual bgl"),
             entries: &[uniform_entry, tex2d(1), tex2d(2), smp(3)],
         });
 
-        let make_pl = |label, bgl: &wgpu::BindGroupLayout| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let make_pl = |label, bgl: &rune_gpu::BindGroupLayout| {
+            device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(bgl)],
                 immediate_size: 0,
@@ -270,10 +282,10 @@ impl PipelineCache {
 
     pub(crate) fn get_builtin(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         pass: BuiltInPass,
-        format: wgpu::TextureFormat,
-    ) -> Result<wgpu::RenderPipeline, GradeError> {
+        format: rune_gpu::TextureFormat,
+    ) -> Result<rune_gpu::RenderPipeline, GradeError> {
         if pass == BuiltInPass::External {
             return self.get_external(device, format).map(|(_, pipe)| pipe);
         }
@@ -316,40 +328,40 @@ impl PipelineCache {
 
     pub(crate) fn get_external(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-    ) -> Result<(wgpu::BindGroupLayout, wgpu::RenderPipeline), GradeError> {
-        if !device.features().contains(wgpu::Features::EXTERNAL_TEXTURE) {
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+    ) -> Result<(rune_gpu::BindGroupLayout, rune_gpu::RenderPipeline), GradeError> {
+        if !device.features().contains(rune_gpu::Features::EXTERNAL_TEXTURE) {
             return Err(GradeError::ExternalTextureFailed(
-                "wgpu::Features::EXTERNAL_TEXTURE is not enabled on this device".into(),
+                "rune_gpu::Features::EXTERNAL_TEXTURE is not enabled on this device".into(),
             ));
         }
         let bgl = self
             .external_bgl
             .get_or_insert_with(|| {
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
                     label: Some("grade external bgl"),
                     entries: &[
-                        wgpu::BindGroupLayoutEntry {
+                        rune_gpu::BindGroupLayoutEntry {
                             binding: 0,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
+                            visibility: rune_gpu::ShaderStages::FRAGMENT,
+                            ty: rune_gpu::BindingType::Buffer {
+                                ty: rune_gpu::BufferBindingType::Uniform,
                                 has_dynamic_offset: false,
                                 min_binding_size: NonZeroU64::new(UNIFORM_SIZE_BYTES),
                             },
                             count: None,
                         },
-                        wgpu::BindGroupLayoutEntry {
+                        rune_gpu::BindGroupLayoutEntry {
                             binding: 1,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::ExternalTexture,
+                            visibility: rune_gpu::ShaderStages::FRAGMENT,
+                            ty: rune_gpu::BindingType::ExternalTexture,
                             count: None,
                         },
-                        wgpu::BindGroupLayoutEntry {
+                        rune_gpu::BindGroupLayoutEntry {
                             binding: 2,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            visibility: rune_gpu::ShaderStages::FRAGMENT,
+                            ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
                             count: None,
                         },
                     ],
@@ -359,7 +371,7 @@ impl PipelineCache {
         let pl = self
             .external_pl
             .get_or_insert_with(|| {
-                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                     label: Some("grade external pl"),
                     bind_group_layouts: &[Some(&bgl)],
                     immediate_size: 0,
@@ -392,10 +404,10 @@ impl PipelineCache {
 
     pub(crate) fn get_custom(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         custom: &CustomPass,
-        format: wgpu::TextureFormat,
-    ) -> Result<wgpu::RenderPipeline, GradeError> {
+        format: rune_gpu::TextureFormat,
+    ) -> Result<rune_gpu::RenderPipeline, GradeError> {
         validate_custom_defines(&custom.defines)?;
         self.stamp = self.stamp.wrapping_add(1);
         let stamp = self.stamp;
@@ -420,7 +432,7 @@ impl PipelineCache {
         Ok(pipeline)
     }
 
-    fn insert(&mut self, key: PipelineKey, pipeline: wgpu::RenderPipeline, stamp: u64) {
+    fn insert(&mut self, key: PipelineKey, pipeline: rune_gpu::RenderPipeline, stamp: u64) {
         if self.entries.len() >= self.max_entries
             && !self.entries.contains_key(&key)
             && let Some(victim) = self
@@ -526,45 +538,46 @@ struct VsOut {
     Ok(out)
 }
 
-fn compile_module(device: &wgpu::Device, label: &str, wgsl: &str) -> wgpu::ShaderModule {
-    rune_gpu::register_metal_wgsl_compiler();
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+fn compile_module(device: &rune_gpu::Device, label: &str, wgsl: &str) -> rune_gpu::ShaderModule {
+    crate::native_surface::register_builtin_libraries();
+    rune_gpu::register_wgsl_compiler();
+    device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
     })
 }
 
 fn build_render_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::PipelineLayout,
+    module: &rune_gpu::ShaderModule,
     fragment_entry: &str,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     label: &str,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+) -> rune_gpu::RenderPipeline {
+    device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
-        vertex: wgpu::VertexState {
+        vertex: rune_gpu::VertexState {
             module,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
             buffers: &[],
         },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
+        primitive: rune_gpu::PrimitiveState {
+            topology: rune_gpu::PrimitiveTopology::TriangleList,
             ..Default::default()
         },
         depth_stencil: None,
         multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
+        fragment: Some(rune_gpu::FragmentState {
             module,
             entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
         }),
         multiview_mask: None,

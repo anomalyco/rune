@@ -9,20 +9,27 @@
 //! - [`handoff`]: pure cross-OS `--apply-update` supervisor state machines parameterized over linear resources.
 //! - [`feed`]: built-in update feed adapters (`StaticJsonFeed`, `GitHubReleasesFeed`, `ElectronYamlFeed`, `AnomalyFeed`).
 //! - [`trust`]: canonical domain-separated Ed25519 signature verification, key rotation, and monotonic `sequence` checks.
-//! - [`transport`]: HTTP transport abstraction, streaming [`transport::VerifiedBodyReader`], and optional `ureq`/`rustls` backend.
+//! - [`transport`]: HTTP transport abstraction, streaming [`transport::VerifiedBodyReader`], and optional `ureq` + OS-native TLS backend.
 //! - [`store`], [`hooks`], [`config`], [`service`]: persistence, host hooks, configuration, and off-UI service runner.
 //! - [`fault`]: zero-cost deterministic fault-injection plan/ledger under `test-hooks`.
 //! - [`tx`]: persistent install locking and transactional bundle swap skeleton.
 //! - [`tar_zst`] (desktop, `feature = "tar-zst"`): safe streaming `.tar.zst` unpacker (and packer under `feature = "packaging"`).
 //! - [`delta`] (desktop, `feature = "delta"`): dual-magic (`rnpatch-v1` + `ocpatch-v1`) binary delta engine.
-//! - [`packaging`] (desktop, `feature = "packaging"`): macOS `Info.plist` XML generator and Ed25519-signed `schema: 1` manifest builder.
+//! - [`packaging`] (desktop, `feature = "manifest-sign"` / `feature = "packaging"`): macOS `Info.plist` XML generator and Ed25519-signed `schema: 1` manifest builder.
 
 #[cfg(feature = "runtime")]
 pub mod config;
+#[cfg(all(
+    feature = "ed25519",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod ed25519;
 #[cfg(feature = "runtime")]
 pub mod fault;
 #[cfg(feature = "runtime")]
 pub mod feed;
+#[cfg(feature = "runtime")]
+pub use feed::ChannelSwitch;
 #[cfg(feature = "runtime")]
 pub mod handoff;
 #[cfg(feature = "runtime")]
@@ -39,6 +46,9 @@ pub mod store;
 pub mod transport;
 #[cfg(feature = "runtime")]
 pub mod trust;
+
+#[cfg(feature = "runtime")]
+pub use crate::trust::{MacCertificate, MacTeamPolicy};
 
 #[cfg(feature = "in-app")]
 pub mod apply;
@@ -73,7 +83,7 @@ pub mod tar_zst;
 pub mod delta;
 
 #[cfg(all(
-    feature = "packaging",
+    feature = "manifest-sign",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 pub mod packaging;

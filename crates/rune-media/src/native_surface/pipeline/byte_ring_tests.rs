@@ -33,14 +33,14 @@ fn render_unobserved(
         s.flush(&mut encoder);
     }
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &target.view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
@@ -475,4 +475,76 @@ fn byte_ring_uploads_distinct_frames_with_duplicate_frame_id_guards_exports_and_
     // `[1, 1, 1, 1]` expands to `[0, 0, 2, 2]` at draw origin `(4, 4)` -> `[4..6, 4..6]`, + 1 px AA
     // pad -> `[3, 3, 7, 7]` (covering pixel `(4, 4)` rather than starting at `4`).
     assert_eq!(renderer.active_damage_rects(), &[[3, 3, 7, 7]]);
+}
+
+#[test]
+fn byte_ring_trim_drops_unshown_to_zero_while_shown_keeps_one() {
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let mut pool = super::byte_ring::ByteRingPool::default();
+    let upload = |pool: &mut super::byte_ring::ByteRingPool,
+                  surface: &NativeSurface,
+                  gen_id: u64,
+                  color: [u8; 4]| {
+        surface
+            .push_bytes(
+                ByteFrame::new(
+                    8,
+                    8,
+                    Format::Bgra,
+                    ColorInfo::default(),
+                    [make_bgra_grid(8, 8, color), Vec::new()],
+                ),
+                gen_id,
+            )
+            .unwrap();
+        let frame = surface.latest().expect("pushed frame");
+        #[allow(irrefutable_let_patterns)]
+        let Source::Bytes(b) = &frame.source else {
+            unreachable!();
+        };
+        pool.upload_frame(
+            &gpu.device,
+            &gpu.queue,
+            None,
+            gen_id,
+            surface.key(),
+            &frame,
+            b,
+            None,
+            false,
+        )
+        .expect("upload_frame")
+    };
+
+    let shown = NativeSurface::new();
+    let unshown_one = NativeSurface::new();
+    let unshown_two = NativeSurface::new();
+
+    // Shown surface with 2 idle slots -> shrinks to 1 warm standby slot.
+    let s1 = upload(&mut pool, &shown, 1, [255, 0, 0, 255]);
+    let s2 = upload(&mut pool, &shown, 2, [0, 255, 0, 255]);
+    drop((s1, s2));
+
+    // Unshown uncached surfaces (1-slot and 2-slot) -> drop to 0 slots and remove rings.
+    let u1 = upload(&mut pool, &unshown_one, 1, [0, 0, 255, 255]);
+    drop(u1);
+    let u2a = upload(&mut pool, &unshown_two, 1, [255, 255, 0, 255]);
+    let u2b = upload(&mut pool, &unshown_two, 2, [0, 255, 255, 255]);
+    drop((u2a, u2b));
+
+    assert_eq!(
+        pool.slot_counts(),
+        vec![(shown.key(), 2), (unshown_one.key(), 1), (unshown_two.key(), 2)]
+    );
+
+    let mut evicted = Vec::new();
+    pool.trim_unused(10, |key| key == shown.key(), |_| false, &mut evicted);
+    assert_eq!(
+        pool.slot_counts(),
+        vec![(shown.key(), 1)],
+        "shown surface keeps 1 warm slot while unshown uncached rings drop to 0"
+    );
+    assert_eq!(evicted.len(), 4);
 }

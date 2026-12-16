@@ -194,9 +194,11 @@ impl IsolatedScaleMode {
     }
 
     #[inline]
-    pub(super) fn base_root_inh(self, mut root: Inh) -> Inh {
+    pub(super) fn base_root_inh(self, inh_mods: &mut Vec<inh::InhMod>, mut root: Inh) -> Inh {
         if let Self::Scaled { ratio, .. } = self {
-            root.scale = ratio;
+            let mut m = *inh::resolve_inh_mod(&root, inh_mods);
+            m.scale = ratio;
+            root.mod_id = inh::store_inh_mod_in(inh_mods, root.mod_id, m);
             root.scale_motion = ScaleMotion::Still;
         }
         root
@@ -209,6 +211,7 @@ impl IsolatedScaleMode {
         inherited: crate::el::ScreenScale,
         is_flight: bool,
         pinh: &Inh,
+        pinh_scale: f32,
         raw_own_sc: f32,
     ) -> (crate::el::ScreenScale, pose::ScreenFit, f32, f32, ScaleMotion) {
         let units = n.vis.resolve_screen_units(inherited);
@@ -217,7 +220,7 @@ impl IsolatedScaleMode {
             Self::Scaled { ratio, .. } => (ScaleMotion::Still, ratio),
         };
         let (fit, own_sc, sc, motion) = pose::resolve_screen_scale_at(
-            n, units, is_flight, pinh.scale, raw_own_sc, motion_in, ScaleMotion::Still, target_ratio,
+            n, units, is_flight, pinh_scale, raw_own_sc, motion_in, ScaleMotion::Still, target_ratio,
         );
         (units, fit, own_sc, sc, motion)
     }
@@ -242,7 +245,7 @@ impl IsolatedScaleMode {
 
 pub(super) enum WalkScope<'a> {
     Window { origin_px: [f32; 2], size: (u32, u32), cull_pad_px: [u32; 4] },
-    Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pcold: InhCold },
+    Subtree { key: &'a str, root_idx: usize, root_pinh: Inh, root_pmod: inh::InhMod, root_pcold: InhCold },
 }
 
 /// Snapshot guard keeping every live-frame paint output, cache, per-node scratch entry, and font
@@ -255,6 +258,9 @@ struct ScaledGuard<'a> {
     surfaces: Vec<crate::render::PaintSurfaceDraw>,
     marks: Vec<u32>,
     text_quads_swapped: bool,
+    inh_scratch_swapped: bool,
+    side_lens: (usize, usize, usize, usize),
+    write_drawn: bool,
     text_rows: HashMap<NodeId, (f32, f32)>,
     pending_shape_slot: Option<super::super::content::shape_patch::PendingShapeSlot>,
     caret_pulse: Option<paint_keep::cycle::CaretPulseSlot>,
@@ -269,7 +275,13 @@ struct ScaledGuard<'a> {
 }
 
 impl<'a> ScaledGuard<'a> {
-    fn enter(core: &'a mut RuntimeCore, order: WalkOrder<'_>, ratio: f32, reserve_cap: usize) -> Self {
+    fn enter(
+        core: &'a mut RuntimeCore,
+        order: WalkOrder<'_>,
+        is_window_scope: bool,
+        ratio: f32,
+        reserve_cap: usize,
+    ) -> Self {
         // Perform allocating snapshots before mutating `core` so any panic leaves `core` untouched.
         let next_instances = Vec::with_capacity(reserve_cap);
         let has_inputs = !core.edit.input_scroll.is_empty()
@@ -285,6 +297,17 @@ impl<'a> ScaledGuard<'a> {
         let prev_req = core.text.font_smoothing();
         let prev_lcd = core.text.atlas.lcd;
         let prev_lcd_wanted = core.text.atlas.lcd_wanted;
+        let side_lens = (
+            core.paint.inh_clips.len(),
+            core.paint.inh_cold.len(),
+            core.paint.inh_mods.len(),
+            core.paint.turn_scratch.len(),
+        );
+        let write_drawn = !is_window_scope
+            || core.tree.has_above
+            || core.tree.has_raise
+            || !core.paint.lifted_anchors.is_empty()
+            || !core.motion.grows.is_empty();
 
         // Construct the RAII guard before swapping caches or mutating per-node scratch / font
         // smoothing so any setup panic still unwinds through `Drop` and restores live state.
@@ -305,6 +328,9 @@ impl<'a> ScaledGuard<'a> {
             surfaces,
             marks,
             text_quads_swapped: false,
+            inh_scratch_swapped: false,
+            side_lens,
+            write_drawn,
             text_rows,
             pending_shape_slot,
             caret_pulse,
@@ -322,9 +348,25 @@ impl<'a> ScaledGuard<'a> {
         std::mem::swap(&mut guard.core.paint.text_quads, &mut guard.core.paint.isolated_text_quads);
         guard.text_quads_swapped = true;
         guard.core.paint.text_quads.begin_frame();
-        // Clear `drawn` for nodes about to be painted so forward anchor lookups fall back to
-        // scaled layout coordinates instead of mixing unscaled live-frame rects.
-        guard.nodes = Some(save_node_scratch(&mut guard.core.paint, order, true));
+        if is_window_scope {
+            // Window-scope walks visit every ancestor before its descendants, so swapping
+            // `inh_scratch` with `isolated_inh_scratch` isolates inheritance in O(1) without
+            // copying per-node entries.
+            let n_nodes = guard.core.tree.nodes.len();
+            if guard.core.paint.isolated_inh_scratch.len() < n_nodes {
+                guard.core.paint.isolated_inh_scratch.resize(n_nodes, Inh::default());
+            }
+            std::mem::swap(&mut guard.core.paint.inh_scratch, &mut guard.core.paint.isolated_inh_scratch);
+            guard.inh_scratch_swapped = true;
+            if write_drawn {
+                // Anchored/raised walks read scaled `drawn[j]`; save & clear `drawn` only.
+                guard.nodes = Some(save_node_scratch(&mut guard.core.paint, order, true, false));
+            }
+        } else {
+            // Subtree-scope walks may read outside-subtree ancestor `inh_scratch` (sticky/anchored),
+            // so snapshot only the subtree's `inh_scratch` and `drawn` slots.
+            guard.nodes = Some(save_node_scratch(&mut guard.core.paint, order, true, true));
+        }
         if let Some(gray) = grayscale_twin(prev_req) {
             guard.switched_smoothing = true;
             guard.core.text.set_font_smoothing(gray);
@@ -358,6 +400,13 @@ impl Drop for ScaledGuard<'_> {
         if let Some(stuck) = self.stuck.take() {
             self.core.scroll.stuck = stuck;
         }
+        self.core.paint.inh_clips.truncate(self.side_lens.0);
+        self.core.paint.inh_cold.truncate(self.side_lens.1);
+        self.core.paint.inh_mods.truncate(self.side_lens.2);
+        self.core.paint.turn_scratch.truncate(self.side_lens.3);
+        if self.inh_scratch_swapped {
+            std::mem::swap(&mut self.core.paint.inh_scratch, &mut self.core.paint.isolated_inh_scratch);
+        }
         if let Some(nodes) = self.nodes.as_mut() {
             restore_node_scratch(&mut self.core.paint, nodes);
         }
@@ -387,6 +436,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs: Vec::new(),
             layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
+            effect_backdrops: Vec::new(),
             backdrop_pad: [0; 4],
         }
     }
@@ -423,6 +473,7 @@ impl RuntimeCore {
                 layer_scroll_fade_blurs: self.paint.layer_scroll_fade_blurs.clone(),
                 layer_drop_shadows: self.paint.layer_drop_shadows.clone(),
                 backdrop_filters: self.paint.backdrop_filters.clone(),
+                effect_backdrops: self.paint.effect_backdrops.clone(),
                 ..self.empty_scaled_paint_parts(size, scale)
             }));
         }
@@ -519,12 +570,12 @@ impl RuntimeCore {
             return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
         }
         let ratio = validate_scale(scale, self.env.scale)?;
-        let (root_idx, order, mut root_pinh, mut root_pcold) = self.resolve_isolated_subtree(key)?;
-        root_pinh.scale *= ratio;
+        let (root_idx, order, mut root_pinh, mut root_pmod, mut root_pcold) = self.resolve_isolated_subtree(key)?;
+        root_pmod.scale *= ratio;
         root_pinh.scale_motion = ScaleMotion::Still;
         (root_pcold.anchor, root_pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
 
-        self.run_scaled_walk(WalkOrder::Subtree(&order), scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pcold })
+        self.run_scaled_walk(WalkOrder::Subtree(&order), scale, ratio, WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold })
     }
 
     fn run_scaled_walk(
@@ -556,8 +607,10 @@ impl RuntimeCore {
         };
         let (srgb_blend, fade_stops) = (self.paint.srgb_blend(), self.fade_stops());
         let mode = IsolatedScaleMode::Scaled { target_scale: scale, ratio };
-        let guard = ScaledGuard::enter(self, order, ratio, reserve_cap);
-        let walk_res = guard.core.run_isolated_paint_walk(order, mode, scope);
+        let is_window_scope = matches!(scope, WalkScope::Window { .. });
+        let guard = ScaledGuard::enter(self, order, is_window_scope, ratio, reserve_cap);
+        let write_drawn = guard.write_drawn;
+        let walk_res = guard.core.run_isolated_paint_walk(order, mode, scope, write_drawn);
         let mut instances = std::mem::take(&mut guard.core.instances);
         let marks = std::mem::take(&mut guard.core.marks);
         let mut surfaces = std::mem::take(&mut guard.core.surfaces);
@@ -585,6 +638,7 @@ impl RuntimeCore {
             layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
             layer_drop_shadows: out.layer_drop_shadows,
             backdrop_filters: out.backdrop_filters,
+            effect_backdrops: out.effect_backdrops,
             backdrop_pad,
         }))
     }
@@ -655,3 +709,7 @@ mod rect_tests;
 #[cfg(test)]
 #[path = "scaled_screen_scale_tests.rs"]
 mod screen_scale_tests;
+
+#[cfg(test)]
+#[path = "scaled_w43_a_tests.rs"]
+mod w43_a_tests;

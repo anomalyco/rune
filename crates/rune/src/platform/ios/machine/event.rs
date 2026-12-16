@@ -5,6 +5,7 @@ use crate::{KeyModifierState, Mods, SystemAccent, TouchPhase};
 use super::super::hover;
 use super::super::keys::{MappedKey, RawUiKey};
 use super::super::touch;
+use super::super::trackpad::{RawTrackpadEvent, TrackpadOutput};
 
 /// Input events delivered by `RuneView`, `CADisplayLink`, `NSNotificationCenter`, timers,
 /// background wakers, and Swift/ObjC host hooks.
@@ -83,12 +84,23 @@ pub(crate) enum Event {
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
     /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
-    DisplayLinkTick { target_timestamp: Option<f64> },
+    DisplayLinkTick {
+        target_timestamp: Option<f64>,
+        refresh_period_secs: Option<f64>,
+    },
     /// Outcome of [`Effect::DrawFrame`].
     FrameDone {
         animating: bool,
         wake_after_secs: Option<f64>,
+        wake_from_clock_secs: Option<f64>,
     },
+    /// Outcome of [`Effect::BackgroundTick`] (non-drawing background `poll` turn).
+    BackgroundTickDone {
+        dirty: bool,
+        wake_after_secs: Option<f64>,
+    },
+    /// UIKit's background-task expiration handler fired before returning to foreground or idling.
+    BackgroundTaskExpired,
     /// Background thread or `AppHandle` woke the runtime.
     Wake,
     /// One-shot delayed timer scheduled by [`Effect::ScheduleWakeAfter`] fired.
@@ -111,6 +123,8 @@ pub(crate) enum Event {
     },
     /// `UIHoverGestureRecognizer` ended or was cancelled (hovering pointer left the view).
     HoverLeave,
+    /// Indirect trackpad scroll, pinch, or rotation event (iPhone Mirroring or iPadOS trackpad).
+    Trackpad(RawTrackpadEvent),
     /// Hardware keyboard press began (`pressesBegan:withEvent:`).
     KeyDown(RawUiKey),
     /// Hardware keyboard press changed (`pressesChanged:withEvent:`).
@@ -121,6 +135,24 @@ pub(crate) enum Event {
     KeyRepeatTimer(Attempt),
     /// View is being torn down (`dealloc` or `rune_ios_view_destroy`).
     Destroy,
+}
+
+#[cfg(test)]
+impl Event {
+    pub(crate) const fn display_link_tick(target_timestamp: Option<f64>) -> Self {
+        Self::DisplayLinkTick {
+            target_timestamp,
+            refresh_period_secs: None,
+        }
+    }
+
+    pub(crate) const fn frame_done(animating: bool, wake_after_secs: Option<f64>) -> Self {
+        Self::FrameDone {
+            animating,
+            wake_after_secs,
+            wake_from_clock_secs: wake_after_secs,
+        }
+    }
 }
 
 /// Declarative side effects the UIKit host executes in response to [`step`](super::step).
@@ -178,12 +210,14 @@ pub(crate) enum Effect {
         telemetry: crate::el::PointerTelemetry,
     },
     PointerLeave,
+    Trackpad(TrackpadOutput),
     StartDisplayLink,
     StopDisplayLink,
     ScheduleWakeAfter {
         attempt: Attempt,
         secs: f64,
     },
+    CancelWakeTimer,
     Key {
         key: MappedKey,
         pressed: bool,
@@ -200,5 +234,7 @@ pub(crate) enum Effect {
     KeysLost,
     ClockChanged(crate::ClockChangeKind),
     DrawFrame { target_timestamp: Option<f64> },
+    BackgroundTick,
+    SetBackgroundTask(bool),
     Shutdown,
 }

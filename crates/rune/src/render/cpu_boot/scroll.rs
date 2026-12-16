@@ -263,7 +263,7 @@ impl ScrollBlit {
 /// afterwards, and the conservative full changed footprint (`present_rects`) for non-scroll
 /// presenters, captures, and after-present damage tracking.
 #[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,7 +306,7 @@ pub(super) fn blit_for(
 
 /// Whether every rectangle in `rects` is well-formed and clamped strictly inside `size`.
 #[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
 pub(super) fn rects_within_bounds(rects: &[[u32; 4]], size: (u32, u32)) -> bool {
@@ -574,8 +574,8 @@ fn same(
     let marker = matches!(kind, Some(Kind::Layer | Kind::LayerEnd));
     // A turned or cached layer's end composites an offscreen buffer whose source coordinates do
     // not live in the `LayerEnd` marker bytes.
-    if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some())
-        || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some())) { return false; }
+    if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some() || bins.layers[p as usize].cpu_effect)
+        || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some() || prev.bins.layers[q as usize].cpu_effect)) { return false; }
     if marker {
         let new_ic = bins.scope.get(&n).and_then(|&p| match bins.layers[p as usize].show {
             Show::InlineCutout(slot) => Some((&bins.layers[p as usize], slot)),

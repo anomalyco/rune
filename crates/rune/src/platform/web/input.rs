@@ -1,8 +1,10 @@
 use super::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
-use winit::keyboard::ModifiersState;
+use rune_window::keyboard::ModifiersState;
 
 mod dom;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod warmup;
 mod window;
 
 #[wasm_bindgen(module = "/src/platform/web/bridge.js")]
@@ -45,6 +47,8 @@ extern "C" {
     fn sync_media_keys(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncKeepAwake)]
     pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
+    #[wasm_bindgen(js_name = syncInhibitShortcuts)]
+    pub(super) fn sync_inhibit_shortcuts(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
     pub(super) fn sync_wheel(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = takeWheelMeta)]
@@ -158,6 +162,8 @@ pub(super) struct Bridge {
     media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
     pub(super) touch_selection: web_math::touch_selection::WebTouchSelectionState,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    warmup_waiter: Option<web_math::input_warmup::WaiterId>,
 }
 
 /// Consumes the raw browser `WheelEvent` metadata queued in `bridge.js` whose logical
@@ -248,11 +254,22 @@ impl Bridge {
             announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
-            touch_selection: Default::default() }
+            touch_selection: Default::default(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            warmup_waiter: None }
     }
 
-    /// The first frame is on screen: a page swaps its static export for the live mirror.
-    pub(super) fn presented(&self) { presented_js(&self.handle); }
+    /// The first frame is on screen: a page swaps its static export for the live mirror, and
+    /// schedules one-shot idle warmup of the touch/press input path while any bridge stays live.
+    pub(super) fn presented(&mut self, shared: &Arc<crate::app::SharedCore>) {
+        presented_js(&self.handle);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if self.warmup_waiter.is_none() {
+            self.warmup_waiter = warmup::register_presented(shared.clone());
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let _ = shared;
+    }
 
     /// Opens `show` as the page's own menu, its top-left at its window point.
     pub(super) fn show_menu(&self, show: &crate::popup_menu::Show, dark: bool) {
@@ -271,8 +288,17 @@ impl Bridge {
         if self.preserve_host_focus && self.rune_focused != focused { self.rune_focused = focused; sync_rune_focus(&self.handle, focused); }
     }
 }
+pub(super) fn shutdown_warmup() {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    warmup::shutdown();
+}
+
 impl Drop for Bridge {
     fn drop(&mut self) {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if let Some(waiter) = self.warmup_waiter.take() {
+            warmup::unregister(waiter);
+        }
         self.dispose_viewport.call0(&JsValue::NULL).ok();
         destroy(&self.handle);
     }
@@ -321,6 +347,16 @@ impl Running {
     fn sync_click_through_state(&mut self) {
         if let Some((capture, rects)) = self.input.click_through.sync(self.app.rt(), &self.in_canvas.manager) {
             sync_click_through(&self.input.handle, capture, rects);
+        }
+    }
+    /// Synchronize the web focus proxy bounds and semantics (O(1) when `focus_at` is unchanged),
+    /// safe to run on `PoseOnly` retained-scroll and `LoopOnly` frames that skip full `sync_input`.
+    pub(super) fn sync_focus_a11y(&mut self) {
+        if self.in_canvas.manager.focused_slot().is_some() {
+            return;
+        }
+        if !self.input.document && let Some(focus) = self.app.rt().web_a11y_focus(&mut self.input.a11y) {
+            focus_a11y(&self.input.handle, focus);
         }
     }
     pub(super) fn sync_input(&mut self, focus: bool) {
@@ -400,9 +436,7 @@ impl Running {
         );
         self.run_a11y_schedule(event);
         // An app's focus, for a reader: the browser's focus stays on the canvas or its text field.
-        if !self.input.document && let Some(focus) = self.app.rt().web_a11y_focus(&mut self.input.a11y) {
-            focus_a11y(&self.input.handle, focus);
-        }
+        self.sync_focus_a11y();
         // `Tx::announce`: the page's own live regions say it, as the native tree's announcer does.
         for (words, how) in self.app.rt_mut().host.announcement.drain_pending_for_cursor(&mut self.input.announced) {
             announce_a11y(&self.input.handle, &words, how == crate::LiveRegion::Assertive);

@@ -4,7 +4,7 @@
 //! `runtime/layout_read.rs` and `runtime/scroll/watch.rs`.
 use std::rc::Rc;
 
-use crate::states::downcast;
+use crate::states::{StateAccess, downcast};
 use crate::{El, Tx};
 
 /// What moved a scroll viewport's offset in the frame reported to [`El::on_scroll_offset`].
@@ -131,8 +131,14 @@ impl IntersectionSpec {
 
     /// Sets the ancestor container selector (key, key path, or full element path) used as the
     /// observation root instead of the outer window viewport.
-    pub fn root(mut self, root: impl Into<String>) -> Self {
-        self.root = Some(root.into());
+    #[inline]
+    pub fn root(self, root: impl Into<String>) -> Self {
+        self.root_inner(root.into())
+    }
+
+    #[inline(never)]
+    fn root_inner(mut self, root: String) -> Self {
+        self.root = Some(root);
         self
     }
 
@@ -229,6 +235,128 @@ pub(crate) fn normalize_thresholds(raw: &[f32]) -> Vec<f32> {
 }
 
 impl El {
+    #[inline(never)]
+    fn set_on_layout_inner(
+        mut self,
+        f: crate::el::LayoutTxFn,
+        exact: bool,
+        #[cfg(debug_assertions)] site: &'static std::panic::Location<'static>,
+    ) -> Self {
+        let h = &mut *self.handlers;
+        h.on_layout = Some(f);
+        h.on_layout_exact = exact;
+        #[cfg(debug_assertions)]
+        { h.sites.layout = Some(site); }
+        self
+    }
+
+    #[inline(never)]
+    fn chain_on_layout_inner(
+        mut self,
+        next: crate::el::LayoutTxFn,
+        #[cfg(debug_assertions)] site: &'static std::panic::Location<'static>,
+    ) -> Self {
+        let h = &mut *self.handlers;
+        h.on_layout = Some(match h.on_layout.take() {
+            Some(prev) => Rc::new(move |mut s, r, tx| {
+                prev(s.reborrow(), r, tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                next(s, r, tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => next,
+        });
+        #[cfg(debug_assertions)]
+        if h.sites.layout.is_none() {
+            h.sites.layout = Some(site);
+        }
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_screen_layout_inner(mut self, f: crate::el::LayoutTxFn) -> Self {
+        self.handlers.on_screen_layout = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_drawn_layout_inner(
+        mut self,
+        f: crate::el::LayoutTxFn,
+        #[cfg(debug_assertions)] site: &'static std::panic::Location<'static>,
+    ) -> Self {
+        self.handlers.on_drawn_layout = Some(f);
+        #[cfg(debug_assertions)]
+        { self.handlers.sites.drawn_layout = Some(site); }
+        self
+    }
+
+    #[inline(never)]
+    fn chain_on_drawn_layout_inner(
+        mut self,
+        next: crate::el::LayoutTxFn,
+        #[cfg(debug_assertions)] site: &'static std::panic::Location<'static>,
+    ) -> Self {
+        let h = &mut *self.handlers;
+        h.on_drawn_layout = Some(match h.on_drawn_layout.take() {
+            Some(prev) => Rc::new(move |mut s, r, tx| {
+                prev(s.reborrow(), r, tx);
+                let flags = super::handlers::take_chain_flags(tx);
+                next(s, r, tx);
+                super::handlers::merge_chain_flags(tx, flags);
+            }),
+            None => next,
+        });
+        #[cfg(debug_assertions)]
+        if h.sites.drawn_layout.is_none() {
+            h.sites.drawn_layout = Some(site);
+        }
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_visible_inner(mut self, f: crate::el::WindowFocusFn) -> Self {
+        self.handlers.on_visible = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_intersection_inner(mut self, spec: IntersectionSpec, handler: IntersectionFn) -> Self {
+        self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_mount_inner(mut self, f: crate::el::PressFn) -> Self {
+        self.handlers.on_mount = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_unmount_inner(mut self, f: crate::el::PressFn) -> Self {
+        self.handlers.on_unmount = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_on_scroll_offset_inner(mut self, f: crate::el::ScrollOffsetFn) -> Self {
+        self.handlers.on_scroll_offset = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn chain_scroll_offset_inner(mut self, next: crate::el::ScrollOffsetFn) -> Self {
+        let h = &mut *self.handlers;
+        h.on_scroll_offset = Some(match h.on_scroll_offset.take() {
+            Some(prev) => Rc::new(move |at| {
+                prev(at);
+                next(at);
+            }),
+            None => next,
+        });
+        self
+    }
+
     /// Called with this element's laid-out rect `[x, y, w, h]` in window points, after scrolling
     /// (as [`Cx::window_layout`](crate::Cx::window_layout) reads it): once after its first
     /// layout, then when it moves or resizes by more than half a point (which inside a scroll
@@ -238,13 +366,13 @@ impl El {
     /// element, not where its spring is on the way there. Each report is a state change, so the
     /// view runs again, unless the handler says [`Tx::live_only`] (see [`El::on_layout_tx`]).
     #[track_caller]
-    pub fn on_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
-        h.on_layout_exact = false;
-        #[cfg(debug_assertions)]
-        { h.sites.layout = Some(std::panic::Location::caller()); }
-        self
+    pub fn on_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
+        self.set_on_layout_inner(
+            Rc::new(move |s, r, _| f(downcast::<S>(s), r)),
+            false,
+            #[cfg(debug_assertions)]
+            std::panic::Location::caller(),
+        )
     }
     /// [`El::on_layout`] with a [`Tx`]. Read [`Tx::scale`] for backing-pixel sizing when the
     /// element resizes or the display scale changes. A handler that only moves live values (a
@@ -262,13 +390,13 @@ impl El {
     /// # ;
     /// ```
     #[track_caller]
-    pub fn on_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_layout = Some(Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)));
-        h.on_layout_exact = false;
-        #[cfg(debug_assertions)]
-        { h.sites.layout = Some(std::panic::Location::caller()); }
-        self
+    pub fn on_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        self.set_on_layout_inner(
+            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            false,
+            #[cfg(debug_assertions)]
+            std::panic::Location::caller(),
+        )
     }
     /// Like [`El::on_layout_tx`], but preserves any previously installed layout handler on this
     /// element instead of overwriting it.
@@ -277,22 +405,12 @@ impl El {
     /// zero extra `Rc` indirection. When a handler is already installed, runs the previously
     /// installed handler first and `f` second, reborrowing state across both layers.
     #[track_caller]
-    pub fn chain_on_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_layout = Some(match h.on_layout.take() {
-            Some(prev) => Rc::new(move |mut s, r, tx| {
-                prev(s.reborrow(), r, tx);
-                let flags = super::handlers::take_chain_flags(tx);
-                f(downcast::<S>(s), r, tx);
-                super::handlers::merge_chain_flags(tx, flags);
-            }),
-            None => Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
-        });
-        #[cfg(debug_assertions)]
-        if h.sites.layout.is_none() {
-            h.sites.layout = Some(std::panic::Location::caller());
-        }
-        self
+    pub fn chain_on_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        self.chain_on_layout_inner(
+            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            #[cfg(debug_assertions)]
+            std::panic::Location::caller(),
+        )
     }
     /// [`El::on_layout_tx`] for a component that doesn't read the app's state, so it works in
     /// any app.
@@ -316,13 +434,13 @@ impl El {
     ///     });
     /// ```
     #[track_caller]
-    pub fn on_layout_any(mut self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_layout = Some(Rc::new(move |_, r, tx| f(r, tx)));
-        h.on_layout_exact = false;
-        #[cfg(debug_assertions)]
-        { h.sites.layout = Some(std::panic::Location::caller()); }
-        self
+    pub fn on_layout_any(self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
+        self.set_on_layout_inner(
+            Rc::new(move |_, r, tx| f(r, tx)),
+            false,
+            #[cfg(debug_assertions)]
+            std::panic::Location::caller(),
+        )
     }
     /// Like [`El::on_layout_any`], but reports any laid-out rect change without the half-point
     /// deadband (matching [`Cx::layout_size`](crate::Cx::layout_size)'s exact checks).
@@ -331,13 +449,13 @@ impl El {
     /// width driving a line-number gutter. Call [`Tx::live_only`] when the observed dimension did
     /// not change so unrelated moves or scrolls trigger no commit.
     #[track_caller]
-    pub fn on_layout_any_exact(mut self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_layout = Some(Rc::new(move |_, r, tx| f(r, tx)));
-        h.on_layout_exact = true;
-        #[cfg(debug_assertions)]
-        { h.sites.layout = Some(std::panic::Location::caller()); }
-        self
+    pub fn on_layout_any_exact(self, f: impl Fn([f32; 4], &mut Tx) + 'static) -> Self {
+        self.set_on_layout_inner(
+            Rc::new(move |_, r, tx| f(r, tx)),
+            true,
+            #[cfg(debug_assertions)]
+            std::panic::Location::caller(),
+        )
     }
     /// [`El::on_layout`] in global screen points: `[x, y, w, h]` from the top-left of the
     /// primary display, y down. That's the space of an overlay's
@@ -350,9 +468,8 @@ impl El {
     /// Headless script runs place windows on the script's virtual desktop; unit tests on
     /// [`Runtime`](crate::Runtime) can move the window with
     /// [`Runtime::set_window_origin`](crate::Runtime::set_window_origin).
-    pub fn on_screen_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        self.handlers.on_screen_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
-        self
+    pub fn on_screen_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
+        self.set_on_screen_layout_inner(Rc::new(move |s, r, _| f(downcast::<S>(s), r)))
     }
     /// [`El::on_layout`] as drawn: `[x, y, w, h]` in window points where this frame put the
     /// element, after scrolling and its ancestors' [`El::live_offset`], [`El::live_scale`],
@@ -368,11 +485,12 @@ impl El {
     /// report is a state change, so the view runs again, unless the handler says
     /// [`Tx::live_only`] (see [`El::on_drawn_layout_tx`]).
     #[track_caller]
-    pub fn on_drawn_layout<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
-        self.handlers.on_drawn_layout = Some(Rc::new(move |s, r, _| f(downcast::<S>(s), r)));
-        #[cfg(debug_assertions)]
-        { self.handlers.sites.drawn_layout = Some(std::panic::Location::caller()); }
-        self
+    pub fn on_drawn_layout<S: 'static>(self, f: impl Fn(&mut S, [f32; 4]) + 'static) -> Self {
+        self.set_on_drawn_layout_inner(
+            Rc::new(move |s, r, _| f(downcast::<S>(s), r)),
+            #[cfg(debug_assertions)]
+            std::panic::Location::caller(),
+        )
     }
     /// [`El::on_drawn_layout`] with a [`Tx`]. A toolbar that floats over a selection by its own
     /// [`El::live_offset`] follows a camera pan with no view re-run at all: the handler sets
@@ -391,11 +509,12 @@ impl El {
     /// # ;
     /// ```
     #[track_caller]
-    pub fn on_drawn_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
-        self.handlers.on_drawn_layout = Some(Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)));
-        #[cfg(debug_assertions)]
-        { self.handlers.sites.drawn_layout = Some(std::panic::Location::caller()); }
-        self
+    pub fn on_drawn_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        self.set_on_drawn_layout_inner(
+            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            #[cfg(debug_assertions)]
+            std::panic::Location::caller(),
+        )
     }
     /// Like [`El::on_drawn_layout_tx`], but preserves any previously installed drawn-layout
     /// handler on this element instead of overwriting it.
@@ -405,22 +524,12 @@ impl El {
     /// installed, runs the previously installed handler first and `f` second, reborrowing state
     /// across both layers.
     #[track_caller]
-    pub fn chain_on_drawn_layout_tx<S: 'static>(mut self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_drawn_layout = Some(match h.on_drawn_layout.take() {
-            Some(prev) => Rc::new(move |mut s, r, tx| {
-                prev(s.reborrow(), r, tx);
-                let flags = super::handlers::take_chain_flags(tx);
-                f(downcast::<S>(s), r, tx);
-                super::handlers::merge_chain_flags(tx, flags);
-            }),
-            None => Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
-        });
-        #[cfg(debug_assertions)]
-        if h.sites.drawn_layout.is_none() {
-            h.sites.drawn_layout = Some(std::panic::Location::caller());
-        }
-        self
+    pub fn chain_on_drawn_layout_tx<S: 'static>(self, f: impl Fn(&mut S, [f32; 4], &mut Tx) + 'static) -> Self {
+        self.chain_on_drawn_layout_inner(
+            Rc::new(move |s, r, tx| f(downcast::<S>(s), r, tx)),
+            #[cfg(debug_assertions)]
+            std::panic::Location::caller(),
+        )
     }
     /// Called with `true` when this element comes on screen and `false` when it leaves, as a
     /// web page's `IntersectionObserver` reports: on screen is half of it showing in the window
@@ -430,9 +539,8 @@ impl El {
     /// ([`App::web_document`](crate::App::web_document)). It starts off
     /// screen, so the first report is the first time it shows. Use it to play a demo when the
     /// reader reaches it, or to stop a loop nobody can see.
-    pub fn on_visible<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.handlers.on_visible = Some(Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx)));
-        self
+    pub fn on_visible<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.set_on_visible_inner(Rc::new(move |s, on, tx| f(downcast::<S>(s), on, tx)))
     }
     /// [`El::on_visible`] for a component that doesn't read the app's state, so it works in any
     /// app.
@@ -453,9 +561,8 @@ impl El {
     ///         tx.live_only();
     ///     });
     /// ```
-    pub fn on_visible_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        self.handlers.on_visible = Some(Rc::new(move |_, on, tx| f(on, tx)));
-        self
+    pub fn on_visible_any(self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
+        self.set_on_visible_inner(Rc::new(move |_, on, tx| f(on, tx)))
     }
     /// Configurable `IntersectionObserver` callback supporting an optional ancestor scroll/clip
     /// container root (key, key path, or full element path), positive or negative per-side
@@ -471,28 +578,35 @@ impl El {
     /// [`Tx::live_only`] when the handler only updates [`Live`](crate::Live) values or schedules
     /// wakes.
     pub fn on_intersection<S: 'static>(
-        mut self,
+        self,
         spec: IntersectionSpec,
         f: impl Fn(&mut S, IntersectionEntry, &mut Tx) + 'static,
     ) -> Self {
-        let handler: IntersectionFn = Rc::new(move |s: crate::states::States<'_>, entry: IntersectionEntry, tx: &mut Tx| {
-            f(downcast::<S>(s), entry, tx)
-        });
-        self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
-        self
+        self.set_on_intersection_inner(spec, Rc::new(move |s, entry, tx| f(downcast::<S>(s), entry, tx)))
+    }
+    /// [`El::on_intersection`] delivering the active state via [`StateAccess`] so non-generic
+    /// component builders can observe intersections without naming the app's state type `S`.
+    ///
+    /// Call [`StateAccess::cast`] inside `f` to skip cleanly if a playground stage was dropped, or
+    /// [`StateAccess::downcast`] when `S` is required.
+    pub fn on_intersection_handler(
+        self,
+        spec: IntersectionSpec,
+        f: impl Fn(StateAccess<'_>, IntersectionEntry, &mut Tx) + 'static,
+    ) -> Self {
+        self.set_on_intersection_inner(
+            spec,
+            Rc::new(move |s, entry, tx| f(StateAccess::new(s), entry, tx)),
+        )
     }
     /// [`El::on_intersection`] for a component that doesn't read the app's state, so it works in
     /// any app.
     pub fn on_intersection_any(
-        mut self,
+        self,
         spec: IntersectionSpec,
         f: impl Fn(IntersectionEntry, &mut Tx) + 'static,
     ) -> Self {
-        let handler: IntersectionFn = Rc::new(move |_: crate::states::States<'_>, entry: IntersectionEntry, tx: &mut Tx| {
-            f(entry, tx)
-        });
-        self.handlers.on_intersection = Some(Box::new(spec.into_observer(handler)));
-        self
+        self.set_on_intersection_inner(spec, Rc::new(move |_, entry, tx| f(entry, tx)))
     }
     /// Called once when this element mounts into the tree, in the same frame before drawing, so
     /// state changes it makes commit and render without a one-frame lag (like SwiftUI's
@@ -516,9 +630,37 @@ impl El {
     ///     }))
     /// }
     /// ```
-    pub fn on_mount<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.on_mount = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
-        self
+    pub fn on_mount<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.set_on_mount_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
+    }
+    /// Called once when this element logically unmounts from the live tree—either removed or
+    /// entering an exit transition—in the same frame before drawing, so state changes it makes
+    /// commit and render without a one-frame lag (symmetric with [`El::on_mount`]).
+    ///
+    /// Rebuilding the view, resizing, moving, or memo-reusing the element does not call it;
+    /// leaving the live tree does, and if the element mounts again later (even mid-exit), the
+    /// next unmount calls it again so mounts and unmounts stay strictly 1:1. When the element's
+    /// closure is rebuilt across commits, the latest `on_unmount` closure installed while it was
+    /// live runs on unmount. Unmounts fire in reverse tree order ahead of newly mounted
+    /// [`El::on_mount`] handlers within the same frame's mount rounds. Call [`Tx::live_only`]
+    /// when the handler only updates [`Live`](crate::Live) values or cleans up external resources
+    /// without changing what the view renders.
+    ///
+    /// ```
+    /// use rune::{El, Tx, col, text};
+    ///
+    /// struct State { show_tip: bool, active: usize }
+    ///
+    /// fn view(s: &State) -> El {
+    ///     col().children(s.show_tip.then(|| {
+    ///         text("Tip")
+    ///             .on_mount(|s: &mut State, _tx: &mut Tx| s.active += 1)
+    ///             .on_unmount(|s: &mut State, _tx: &mut Tx| s.active = s.active.saturating_sub(1))
+    ///     }))
+    /// }
+    /// ```
+    pub fn on_unmount<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.set_on_unmount_inner(Rc::new(move |s, tx| f(downcast::<S>(s), tx)))
     }
     /// Writes where each frame draws this element into `rect`: `[x, y, w, h]` in window points,
     /// the rect [`El::on_drawn_layout`] reports, on every frame it moves, through a scroll, a
@@ -574,9 +716,8 @@ impl El {
     /// col().scroll(ScrollSpec::default()).on_scroll_offset(move |at: ScrollPos| { k.set(1.0 - (at.offset[1] / 80.0).clamp(0.0, 1.0) * 0.4); })
     /// # ;
     /// ```
-    pub fn on_scroll_offset(mut self, f: impl Fn(ScrollPos) + 'static) -> Self {
-        self.handlers.on_scroll_offset = Some(Rc::new(f));
-        self
+    pub fn on_scroll_offset(self, f: impl Fn(ScrollPos) + 'static) -> Self {
+        self.set_on_scroll_offset_inner(Rc::new(f))
     }
 
     /// Like [`El::on_scroll_offset`], but preserves any previously installed scroll-offset
@@ -585,15 +726,7 @@ impl El {
     /// When no observer is installed yet, behaves identically to [`El::on_scroll_offset`] with
     /// zero extra `Rc` indirection. When an observer is already installed, runs the previously
     /// installed observer first and `f` second.
-    pub fn chain_scroll_offset(mut self, f: impl Fn(ScrollPos) + 'static) -> Self {
-        let h = &mut *self.handlers;
-        h.on_scroll_offset = Some(match h.on_scroll_offset.take() {
-            Some(prev) => Rc::new(move |at| {
-                prev(at);
-                f(at);
-            }),
-            None => Rc::new(f),
-        });
-        self
+    pub fn chain_scroll_offset(self, f: impl Fn(ScrollPos) + 'static) -> Self {
+        self.chain_scroll_offset_inner(Rc::new(f))
     }
 }

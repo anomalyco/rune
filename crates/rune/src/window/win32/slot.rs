@@ -330,14 +330,8 @@ fn elapsed_us(started: Instant, now: Instant) -> u64 {
 }
 
 #[cfg(target_os = "windows")]
-fn surface_waitable(surface: &wgpu::Surface) -> Option<HANDLE> {
-    // SAFETY: the object is the live swap chain's; `Slot` waits on its own duplicated copy.
-    unsafe {
-        surface
-            .as_hal::<wgpu::hal::api::Dx12>()
-            .and_then(|h| h.waitable_handle())
-            .map(|h| h.0)
-    }
+fn surface_waitable(surface: &rune_gpu::Surface) -> Option<HANDLE> {
+    surface.waitable_handle()
 }
 
 #[cfg(target_os = "windows")]
@@ -459,13 +453,13 @@ impl Slot {
 
     /// Takes room on `surface`'s swap chain inside `gate()`, consuming any pre-acquired `Ready`
     /// state without re-polling `WaitForSingleObject`, or polling/arming the DX12 waitable object.
-    pub(crate) fn take_surface(&mut self, surface: &wgpu::Surface) -> Take {
+    pub(crate) fn take_surface(&mut self, surface: &rune_gpu::Surface) -> Take {
         self.poll_or_arm(surface_waitable(surface), WAIT_MS, None, false)
     }
 
     /// Polls or arms `surface`'s DX12 waitable object immediately after `presented_surface()`
     /// (inside `settle_window_frame`) before requesting another redraw.
-    pub(crate) fn arm_after_present_surface(&mut self, surface: &wgpu::Surface) -> Take {
+    pub(crate) fn arm_after_present_surface(&mut self, surface: &rune_gpu::Surface) -> Take {
         self.poll_or_arm(surface_waitable(surface), WAIT_MS, None, true)
     }
 
@@ -518,7 +512,7 @@ impl Slot {
     /// A frame was presented on `surface`. Preserves consecutive fallback-probe count when granted
     /// as a timeout probe; balances direct presents (hidden launcher or handover frames that
     /// bypassed `take_surface`) against `surface`'s waitable semaphore without draining `M > 1`.
-    pub(crate) fn presented_surface(&mut self, surface: Option<&wgpu::Surface<'_>>) {
+    pub(crate) fn presented_surface(&mut self, surface: Option<&rune_gpu::Surface<'_>>) {
         self.presented_waitable(surface.and_then(surface_waitable));
     }
 

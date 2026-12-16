@@ -16,6 +16,7 @@ use super::*;
 pub mod block_hash;
 mod compressed;
 mod head_control;
+pub mod hooks;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;
@@ -43,6 +44,9 @@ pub use head_control::PlainSubmitPinGuard;
 pub(crate) use head_control::on_wasm_device_teardown;
 #[doc(hidden)]
 pub use head_control::{clear_current_thread_head_textures, drain_pending_head_drops};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use hooks::{block_image_registered, image_upload_registered};
+pub use hooks::{register_block_image, register_image_upload};
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
@@ -62,16 +66,16 @@ fn pack((w, h): (u32, u32)) -> u64 {
 /// or Mesa `llvmpipe`/`lavapipe`) whose Windfoil atlas masks must fill on CPU instead of GPU
 /// `FillPass`.
 #[inline]
-pub(crate) const fn is_software_device_type(device_type: wgpu::DeviceType) -> bool {
-    matches!(device_type, wgpu::DeviceType::Cpu)
+pub(crate) const fn is_software_device_type(device_type: rune_gpu::DeviceType) -> bool {
+    matches!(device_type, rune_gpu::DeviceType::Cpu)
 }
 
 /// Flushes queued Windfoil masks that must be rasterized on CPU before `sync_glyph_atlas_pages`:
-/// all pending fills on software adapters (`is_software_adapter == true`), or CPU-only BGR fills
-/// on hardware GPUs.
+/// all pending fills when `cpu_atlas_fills` is `true` (software adapters or legacy Intel DX12),
+/// or CPU-only BGR fills on hardware GPUs.
 #[inline]
-pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, is_software_adapter: bool) -> bool {
-    if is_software_adapter {
+pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, cpu_atlas_fills: bool) -> bool {
+    if cpu_atlas_fills {
         let flushed = atlas.flush_all_fills_on_cpu();
         atlas.ensure_cpu_outlines();
         flushed
@@ -171,7 +175,7 @@ impl Renderer {
 
     /// Records pending uploads into `encoder`, ahead of the renderer's commands in it, and the
     /// atlas fills staged after them.
-    pub fn flush_uploads(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn flush_uploads(&self, encoder: &mut rune_gpu::CommandEncoder) {
         rune_staging::track_encoder(encoder);
         self.uploads
             .unsubmitted_flush
@@ -221,7 +225,7 @@ impl Renderer {
     /// Callers must invoke `before_submit` immediately prior to `queue.submit` in exact GPU
     /// submission order (do not reorder finished command buffers across `before_submit` calls),
     /// so layer target reuse confirmation matches the actual GPU write order.
-    pub fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn before_submit(&self, encoder: &mut rune_gpu::CommandEncoder) {
         self.submit_uploads();
         self.layers.encode_tracker.confirm_submit(encoder);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
@@ -235,10 +239,10 @@ impl Renderer {
     /// `before_submit` hands back to the GPU.
     pub fn write_buffer(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        buffer: &wgpu::Buffer,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        buffer: &rune_gpu::Buffer,
         offset: u64,
         data: &[u8],
     ) {
@@ -257,8 +261,8 @@ impl Renderer {
     /// each list's instance range for `draw_range`. A compositor's version of `prepare`.
     pub fn prepare_lists(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         lists: &[&[Instance]],
         viewport: (u32, u32),
@@ -285,11 +289,11 @@ impl Renderer {
         ranges
     }
 
-    pub fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+    pub fn instance_buffer(device: &rune_gpu::Device, capacity: usize) -> rune_gpu::Buffer {
+        device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("instances"),
             size: (capacity * std::mem::size_of::<Instance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -330,8 +334,8 @@ impl Renderer {
 
     pub fn prepare(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -354,8 +358,8 @@ impl Renderer {
     /// have their own projection and keep their source precision in the shader.
     pub fn prepare_ui(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -363,7 +367,7 @@ impl Renderer {
         let bytes = self.srgb_blend
             && matches!(
                 self.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         let _ = self.prepare_inner(
             device, queue, atlas, instances, viewport, bytes, true, false,
@@ -375,8 +379,8 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     pub fn prepare_ui_retaining_cpu(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -384,15 +388,15 @@ impl Renderer {
         let bytes = self.srgb_blend
             && matches!(
                 self.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true);
     }
 
     pub fn prepare_with_precision(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -414,8 +418,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_inner_for_pose_arm(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -438,8 +442,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn prepare_inner(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -464,8 +468,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_inner_impl(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         atlas: &mut Atlas,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -529,11 +533,10 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
-        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`), or all queued Windfoil masks when
-        // running on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP), into their atlas
-        // pages strictly before glyph atlas page uploads so touched pages reach the GPU without
-        // invoking GPU `FillPass`.
-        flush_pre_upload_fills(atlas, self.is_software_adapter);
+        // Flush CPU-only masks (`COVERAGE_LCD_BGR`), or all Windfoil masks when `cpu_atlas_fills`
+        // is `true`, before page uploads; retain CPU outlines whenever T2T growth copy is off.
+        flush_pre_upload_fills(atlas, self.cpu_atlas_fills);
+        if !self.allow_atlas_t2t_copy { atlas.ensure_cpu_outlines(); }
         let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
         let pages::GlyphPageSync {
@@ -562,9 +565,9 @@ impl Renderer {
             self.layers.prune_stale_glyph_bindings();
         }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated = !self.is_software_adapter
+        let fills_mutated = !self.cpu_atlas_fills
             && atlas.has_pending_fills()
-            && self.fill_atlas(device, queue, &staging, atlas);
+            && crate::outlines::fill_atlas_hooked(self, device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
         // Sample `atlas.global_clock()` strictly AFTER uploads/fills complete so real evictions
         // trip `atlas_evicted` while pure overflow-page appends keep existing glyph pages intact.
@@ -584,7 +587,7 @@ impl Renderer {
         } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
-        Self::release_cpu_outlines(atlas, retain_cpu || self.is_software_adapter);
+        Self::release_cpu_outlines(atlas, retain_cpu || self.retains_cpu_outlines());
         glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
@@ -788,6 +791,7 @@ impl Renderer {
             self.prepare_backdrops(device, viewport, cull_root_blurs);
             // Requires `prepare_surfaces` to have run before `prepare` so native-surface draw boundaries are current.
             self.prepare_backdrop_blur(device, queue, instances, viewport, byte_source, unsubmitted_flush, cull_root_blurs);
+            self.prepare_effect_backdrops(instances, viewport);
         }
         self.finalize_shadow_prefix_stamp(write_out.installed_proof, viewport, mode);
         if self.first_frame_submitted.load(Ordering::Acquire) {

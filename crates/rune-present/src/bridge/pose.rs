@@ -84,12 +84,14 @@ pub(super) enum PoseArmYield {
     ArmedUnproven {
         prior_zero_yield_arms: u8,
         transient_wake_exempt_used: bool,
+        large_step_exemptions: u8,
     },
     /// Disarmed after consecutive zero-yield arm cycles without an admitted `PoseOnly` frame
     /// (or after spending the single zero-yield transient-wake grace exemption).
     ZeroYieldStreak {
         consecutive_zero_pose_arms: u8,
         transient_wake_exempt_used: bool,
+        large_step_exemptions: u8,
     },
 }
 
@@ -97,6 +99,9 @@ impl PresentBridge {
     /// Cap on consecutive arm-then-reject cycles with zero admitted `PoseOnly` frames before
     /// suppressing same-gesture re-arming so persistent blockers never thrash `ArmAndDraw -> Disarm`.
     pub const MAX_ZERO_YIELD_REARMS: u8 = 2;
+    /// Cap on consecutive large-step `OutsidePaintedCoverage` exemptions (`|dy| >= half_span` with
+    /// `painted_span > viewport_h`) before zero-yield disarm accounting resumes.
+    pub const MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS: u8 = 3;
     /// Current explicit pose fast-path state (`Full`, `Armed`, `PosePending`, or `Reconcile`).
     #[inline]
     pub fn pose_state(&self) -> &PoseFastPathState {
@@ -204,12 +209,14 @@ impl PresentBridge {
         if let PoseArmYield::ArmedUnproven {
             prior_zero_yield_arms,
             transient_wake_exempt_used,
+            large_step_exemptions,
         } = self.pose_arm_yield
         {
             let next = prior_zero_yield_arms.saturating_add(1);
             self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
                 consecutive_zero_pose_arms: next,
                 transient_wake_exempt_used,
+                large_step_exemptions,
             };
             if next >= Self::MAX_ZERO_YIELD_REARMS {
                 self.clear_lazy_pose_arm();
@@ -222,18 +229,21 @@ impl PresentBridge {
         if let PoseArmYield::ArmedUnproven {
             prior_zero_yield_arms,
             transient_wake_exempt_used,
+            large_step_exemptions,
         } = self.pose_arm_yield
         {
             if !transient_wake_exempt_used {
                 self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
                     consecutive_zero_pose_arms: prior_zero_yield_arms,
                     transient_wake_exempt_used: true,
+                    large_step_exemptions,
                 };
             } else {
                 let next = prior_zero_yield_arms.saturating_add(1);
                 self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
                     consecutive_zero_pose_arms: next,
                     transient_wake_exempt_used: true,
+                    large_step_exemptions,
                 };
                 if next >= Self::MAX_ZERO_YIELD_REARMS {
                     self.clear_lazy_pose_arm();
@@ -243,8 +253,30 @@ impl PresentBridge {
     }
 
     #[inline]
-    fn on_pose_disarmed(&mut self, count_zero_yield: bool) {
-        if count_zero_yield {
+    fn note_large_step_arm_disarmed(&mut self) {
+        if let PoseArmYield::ArmedUnproven {
+            prior_zero_yield_arms,
+            transient_wake_exempt_used,
+            large_step_exemptions,
+        } = self.pose_arm_yield
+        {
+            if large_step_exemptions < Self::MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS {
+                self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
+                    consecutive_zero_pose_arms: prior_zero_yield_arms,
+                    transient_wake_exempt_used,
+                    large_step_exemptions: large_step_exemptions.saturating_add(1),
+                };
+            } else {
+                self.note_zero_yield_arm_disarmed();
+            }
+        }
+    }
+
+    #[inline]
+    fn on_pose_disarmed(&mut self, count_zero_yield: bool, large_coverage_step: bool) {
+        if large_coverage_step {
+            self.note_large_step_arm_disarmed();
+        } else if count_zero_yield {
             self.note_zero_yield_arm_disarmed();
         } else {
             self.note_transient_wake_arm_disarmed();
@@ -412,16 +444,18 @@ impl PresentBridge {
     pub fn commit_armed_pose(&mut self, armed: ArmedPoseLayer) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
         self.lazy_pose_arm = LazyPoseArmRequest::Idle;
-        let (prior, exempt_used) = match self.pose_arm_yield {
-            PoseArmYield::Healthy => (0, false),
+        let (prior, exempt_used, large_step_exemptions) = match self.pose_arm_yield {
+            PoseArmYield::Healthy => (0, false, 0),
             PoseArmYield::ArmedUnproven {
                 prior_zero_yield_arms,
                 transient_wake_exempt_used,
-            } => (prior_zero_yield_arms, transient_wake_exempt_used),
+                large_step_exemptions,
+            } => (prior_zero_yield_arms, transient_wake_exempt_used, large_step_exemptions),
             PoseArmYield::ZeroYieldStreak {
                 consecutive_zero_pose_arms,
                 transient_wake_exempt_used,
-            } => (consecutive_zero_pose_arms, transient_wake_exempt_used),
+                large_step_exemptions,
+            } => (consecutive_zero_pose_arms, transient_wake_exempt_used, large_step_exemptions),
         };
         let effect = step_pose_fast_path(
             &mut self.pose_state,
@@ -433,11 +467,13 @@ impl PresentBridge {
             self.pose_arm_yield = PoseArmYield::ArmedUnproven {
                 prior_zero_yield_arms: prior,
                 transient_wake_exempt_used: exempt_used,
+                large_step_exemptions,
             };
         } else {
             self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
                 consecutive_zero_pose_arms: prior.saturating_add(1),
                 transient_wake_exempt_used: exempt_used,
+                large_step_exemptions,
             };
         }
         effect
@@ -508,16 +544,21 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         ) {
             PoseFastPathEffect::DrawPose(plan) => {
+                // GPU-only pose draws advance on-screen pixels without updating CPU `instances`.
+                self.saved_composited_valid = false;
+                self.saved_composited_lens = None;
                 self.pose_burst_needs_hover_refresh = true;
                 if self.contents[0].scroll_chrome.is_some() {
                     self.chrome_pose_dirty = true;
                 }
                 if !self.contents[0].overlay_local_rects.is_empty() {
-                    crate::composite::splice_presented_overlay_hits(
+                    crate::composite::splice_presented_overlay_hits_with_scratch(
                         &self.base_overlay_hits,
                         &frame,
                         &self.contents,
                         overlay_hits,
+                        &mut self.capture_pool.scratch_composite_plan,
+                        &mut self.capture_pool.scratch_content_index,
                     );
                 }
                 Ok(plan)
@@ -531,7 +572,7 @@ impl PresentBridge {
                     self.pose_telemetry.record_no_armed_subreason(sub);
                 }
                 if was_armed_or_pending {
-                    self.on_pose_disarmed(true);
+                    self.on_pose_disarmed(true, false);
                 }
                 if reason == PoseRejectReason::OutsidePaintedCoverage {
                     self.request_same_gesture_rearm();
@@ -542,7 +583,7 @@ impl PresentBridge {
                 encoded_frame_id, ..
             } => {
                 if was_armed_or_pending {
-                    self.on_pose_disarmed(true);
+                    self.on_pose_disarmed(true, false);
                 }
                 let _ = self.mark_discarded(encoded_frame_id);
                 self.retire_gpu_frame(encoded_frame_id);
@@ -585,6 +626,8 @@ impl PresentBridge {
         match effect {
             PoseFastPathEffect::None => {
                 self.pose_arm_yield = PoseArmYield::Healthy;
+                self.saved_composited_valid = false;
+                self.saved_composited_lens = None;
                 self.last_composited_frame_id = Some(encoded_frame_id);
             }
             PoseFastPathEffect::RetireEncodedPose {
@@ -592,7 +635,7 @@ impl PresentBridge {
                 ..
             } => {
                 if was_armed_or_pending {
-                    self.on_pose_disarmed(true);
+                    self.on_pose_disarmed(true, false);
                 }
                 let _ = self.mark_discarded(stale);
                 self.retire_gpu_frame(stale);
@@ -604,6 +647,8 @@ impl PresentBridge {
     /// Retires `encoded_frame_id` when GPU encoding, acquire, or submission failed so the failed
     /// pose frame is never correlated or settled.
     pub fn note_pose_submit_failed(&mut self, encoded_frame_id: FrameId, reason: PoseRejectReason) {
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
         let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(
             &mut self.pose_state,
@@ -614,7 +659,7 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         );
         if was_armed_or_pending {
-            self.on_pose_disarmed(true);
+            self.on_pose_disarmed(true, false);
         }
         let retire_id = match effect {
             PoseFastPathEffect::RetireEncodedPose {
@@ -657,6 +702,18 @@ impl PresentBridge {
         count_zero_yield: bool,
     ) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
+        let large_coverage_step = reason == PoseRejectReason::OutsidePaintedCoverage
+            && authoritative_offset.is_some_and(|next_off| {
+                self.pose_state.armed().is_some_and(|armed| {
+                    let painted_span = (armed.painted_coverage.painted_interval.max_y
+                        - armed.painted_coverage.painted_interval.min_y)
+                        .max(0.0);
+                    let vp_h = armed.base_bounds.h.max(0.0);
+                    let half_span = (painted_span - vp_h) * 0.5;
+                    let dy = (next_off.y - armed.last_scroll_offset.y).abs();
+                    painted_span > vp_h && half_span > 0.0 && dy >= half_span
+                })
+            });
         let was_armed_or_pending = self.pose_state.armed_or_pending().is_some();
         let effect = step_pose_fast_path(
             &mut self.pose_state,
@@ -668,7 +725,7 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         );
         if was_armed_or_pending {
-            self.on_pose_disarmed(count_zero_yield);
+            self.on_pose_disarmed(count_zero_yield, large_coverage_step);
         }
         if let PoseFastPathEffect::RetireEncodedPose {
             encoded_frame_id, ..

@@ -20,13 +20,15 @@ const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 /// Deterministic DOS timestamp: 1980-01-01 00:00:00.
 const DETERMINISTIC_DOS_TIME: u16 = 0x0000;
 const DETERMINISTIC_DOS_DATE: u16 = 0x0021;
+/// Maximum uncompressed size permitted when extracting a single ZIP/APK entry (512 MiB).
+const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Compression mode for an entry written into a ZIP/APK archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZipCompression {
     /// Uncompressed (`STORED`, method 0) — default for 16 KiB page-aligned `.so` libraries.
     Stored,
-    /// RFC 1951 DEFLATE (method 8) at level 9 (maximum compression) via `miniz_oxide`.
+    /// RFC 1951 DEFLATE (method 8) at level 9 (maximum compression) via `rune_deflate`.
     DeflateLevel9,
 }
 
@@ -55,36 +57,9 @@ pub struct ZipEntrySummary {
     pub uncompressed_size: u32,
 }
 
-const CRC32_TABLE: [u32; 256] = build_crc32_table();
-
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-}
-
 /// Computes standard IEEE 802.3 CRC-32 checksum.
 pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    rune_deflate::crc32(bytes)
 }
 
 /// Normalizes a ZIP entry path to POSIX `/` separators and rejects empty paths, NUL bytes,
@@ -289,11 +264,21 @@ pub fn read_zip_entry_data(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, Cl
         .into_iter()
         .find(|e| e.name == target)
         .ok_or_else(|| error_fmt(format_args!("ZIP entry not found: {target}")))?;
+    let uncompressed_size = u64::from(entry.uncompressed_size);
+    if uncompressed_size > MAX_ZIP_ENTRY_BYTES {
+        return Err(error_fmt(format_args!(
+            "ZIP entry `{target}` exceeds maximum uncompressed size ({uncompressed_size} > {MAX_ZIP_ENTRY_BYTES} bytes)"
+        )));
+    }
     let data = match entry.compression_method {
         METHOD_STORED => entry.payload.to_vec(),
-        METHOD_DEFLATED => miniz_oxide::inflate::decompress_to_vec(entry.payload).map_err(|err| {
+        METHOD_DEFLATED => rune_deflate::decompress_raw_limit(
+            entry.payload,
+            entry.uncompressed_size as usize,
+        )
+        .map_err(|err| {
             error_fmt(format_args!(
-                "failed to inflate ZIP entry `{target}`: {err:?}"
+                "failed to inflate ZIP entry `{target}`: {err}"
             ))
         })?,
         other => {
@@ -384,7 +369,7 @@ fn write_zip_entry(
     let (method, payload) = match compression {
         ZipCompression::Stored => (METHOD_STORED, data),
         ZipCompression::DeflateLevel9 => {
-            deflated_buf = miniz_oxide::deflate::compress_to_vec(data, 9);
+            deflated_buf = rune_deflate::compress_raw(data, 9);
             (METHOD_DEFLATED, deflated_buf.as_slice())
         }
     };

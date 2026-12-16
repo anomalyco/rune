@@ -195,7 +195,7 @@ fn image_shelf_growth_copies_existing_rows_on_non_apple_and_omits_copy_src_on_ap
     let (device, queue) = (&gpu.device, &gpu.queue);
     let sample_tex = Renderer::image_texture(device, 64, 64);
     assert_eq!(
-        sample_tex.usage().contains(wgpu::TextureUsages::COPY_SRC),
+        sample_tex.usage().contains(rune_gpu::TextureUsages::COPY_SRC),
         !rune_gpu::uses_shared_textures(device),
         "image_texture COPY_SRC must match !rune_gpu::uses_shared_textures(device)",
     );
@@ -243,13 +243,13 @@ fn image_shelf_growth_copies_existing_rows_on_non_apple_and_omits_copy_src_on_ap
     assert_near(&out0, target_w, 16, 16, [220, 30, 40, 255], "initial red slot");
     assert_near(&out0, target_w, 80, 16, [30, 210, 60, 255], "initial green slot");
 
-    // Frame 2: placing a 256x256 image grows shelf page 0 from 64 -> 512 rows.
+    // Frame 2: placing a 256x256 image grows shelf page 0 from 64 -> 384 rows (128-row step).
     assert_eq!(images.place(&red, [64.0, 64.0]), Some(p_red));
     assert_eq!(images.place(&green, [64.0, 64.0]), Some(p_green));
     let p_blue = images.place(&blue, [256.0, 256.0]).unwrap();
     images.end_frame();
     assert_eq!(p_blue.page, 0);
-    assert_eq!(images.pages[0].height, 512);
+    assert_eq!(images.pages[0].height, 384);
 
     let before = renderer.uploads.stats();
     renderer.upload_images(device, queue, &mut images);
@@ -331,16 +331,16 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
         target.read(&gpu.device)
     };
 
-    // Frame 1: A alone sits on shelf 0 of a 1024x512 (2 MiB) page.
-    let bytes_512 = 1024u64 * 512 * 4;
-    let bytes_1024 = 1024u64 * 1024 * 4;
+    // Frame 1: A alone sits on shelf 0 of a 1024x384 (1.5 MiB) page.
+    let bytes_384 = 1024u64 * 384 * 4;
+    let bytes_768 = 1024u64 * 768 * 4;
     rt.frame(0.0);
     let out1 = draw_read(&mut rt, &mut renderer);
-    assert_eq!(rt.images.pages[0].height, 512);
-    assert_eq!(renderer.image_texture_bytes(), bytes_512);
+    assert_eq!(rt.images.pages[0].height, 384);
+    assert_eq!(renderer.image_texture_bytes(), bytes_384);
     assert_near(&out1, 128, 32, 32, [220, 30, 40, 255], "initial red A");
 
-    // Frame 2 (crossfade): A and B both draw; B lands on shelf 1 (y = 360), growing to 1024x1024.
+    // Frame 2 (crossfade): A and B both draw; B lands on shelf 1 (y = 360), growing to 1024x768.
     rt.update(|s, tx| {
         s.show_b = true;
         tx.instant();
@@ -349,7 +349,7 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
     let out2 = draw_read(&mut rt, &mut renderer);
     assert_eq!(
         rt.images.pages[0].height,
-        1024,
+        768,
         "pages={} page0={}x{} used_rows={} insts={}",
         rt.images.pages.len(),
         rt.images.pages[0].width,
@@ -357,7 +357,7 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
         rt.images.page_used_rows(0),
         rt.instances.len(),
     );
-    assert_eq!(renderer.image_texture_bytes(), bytes_1024);
+    assert_eq!(renderer.image_texture_bytes(), bytes_768);
     assert_near(&out2, 128, 32, 32, [220, 30, 40, 255], "crossfade red A");
     assert_near(&out2, 128, 96, 32, [30, 210, 60, 255], "crossfade green B");
 
@@ -377,10 +377,10 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
         .uv;
     assert_eq!(uv_before[1], 360.0, "B sits on shelf 1 before rest");
 
-    // Visible idle rest compacts B -> y = 0, shrinks page 0 to 512 rows, remaps instance UVs,
-    // and prunes the oversized 1024x1024 GPU texture.
+    // Visible idle rest compacts B -> y = 0, shrinks page 0 to 384 rows, remaps instance UVs,
+    // and prunes the oversized 1024x768 GPU texture.
     rt.rest();
-    assert_eq!(rt.images.pages[0].height, 512, "page 0 must shrink back to 512 rows at rest");
+    assert_eq!(rt.images.pages[0].height, 384, "page 0 must shrink back to 384 rows at rest");
     let uv_after = rt
         .instances
         .iter()
@@ -389,19 +389,19 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
         .uv;
     assert_eq!(uv_after[1], 0.0, "rest must remap existing image instance UVs to compacted shelf 0");
     renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
-    assert_eq!(renderer.image_texture_count(), 0, "oversized 1024x1024 GPU texture pruned at rest");
+    assert_eq!(renderer.image_texture_count(), 0, "oversized 1024x768 GPU texture pruned at rest");
 
-    // Wake without rt.frame(): recreates a 1024x512 GPU texture and draws exact green pixels.
+    // Wake without rt.frame(): recreates a 1024x384 GPU texture and draws exact green pixels.
     let out_wake = draw_read(&mut rt, &mut renderer);
     assert_eq!(renderer.image_texture_count(), 1);
-    assert_eq!(renderer.image_texture_bytes(), bytes_512, "wake must allocate 1024x512, not 1024x1024");
+    assert_eq!(renderer.image_texture_bytes(), bytes_384, "wake must allocate 1024x384, not 1024x768");
     assert_near(&out_wake, 128, 32, 32, [30, 210, 60, 255], "wake without rt.frame draws exact green B");
 
-    // Subsequent ordinary frame keeps the 1024x512 texture, valid UVs, and exact green pixels.
+    // Subsequent ordinary frame keeps the 1024x384 texture, valid UVs, and exact green pixels.
     rt.frame(0.0);
     let out_next = draw_read(&mut rt, &mut renderer);
-    assert_eq!(rt.images.pages[0].height, 512);
-    assert_eq!(renderer.image_texture_bytes(), bytes_512);
+    assert_eq!(rt.images.pages[0].height, 384);
+    assert_eq!(renderer.image_texture_bytes(), bytes_384);
     assert_near(&out_next, 128, 32, 32, [30, 210, 60, 255], "next frame after rest draws exact green B");
 }
 
@@ -523,7 +523,7 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
     // Frame 1: A occupies shelf 0 (640x360), leaving 384 px width (< 400 px).
     rt.frame(0.0);
     let _ = draw_gpu(&mut gpu_ctx, &mut rt);
-    assert_eq!(rt.images.pages[0].height, 512);
+    assert_eq!(rt.images.pages[0].height, 384);
 
     // Frame 2: B (base stream) and C (inside retained layer) both land on shelf 1 (y = 360).
     rt.update(|s, tx| {
@@ -534,7 +534,7 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
     let _ = draw_gpu(&mut gpu_ctx, &mut rt);
     assert_eq!(
         rt.images.pages[0].height,
-        1024,
+        768,
         "pages={} page0={}x{} used_rows={} insts={}",
         rt.images.pages.len(),
         rt.images.pages[0].width,
@@ -565,9 +565,9 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
         "both base and retained images sit on shelf 1 before rest",
     );
 
-    // Idle rest compacts shelf 1 -> shelf 0 (y = 0) and shrinks page 0 back to 512 rows.
+    // Idle rest compacts shelf 1 -> shelf 0 (y = 0) and shrinks page 0 back to 384 rows.
     rt.rest();
-    assert_eq!(rt.images.pages[0].height, 512);
+    assert_eq!(rt.images.pages[0].height, 384);
     assert!(
         !rt.core().has_busy_retained_layers(),
         "remapping saved retained streams at rest must keep the layer idle",
@@ -639,10 +639,10 @@ fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
         );
     }
 
-    // Subsequent full frame stays consistent at 512 rows with valid compacted UVs.
+    // Subsequent full frame stays consistent at 384 rows with valid compacted UVs.
     rt.invalidate();
     rt.frame(0.0);
-    assert_eq!(rt.images.pages[0].height, 512);
+    assert_eq!(rt.images.pages[0].height, 384);
     let cpu_next = draw_cpu(&rt);
     assert_eq!(cpu_at(&cpu_next, 32, 32), [30, 210, 60, 255]);
     assert_eq!(cpu_at(&cpu_next, 160, 32), [40, 90, 230, 255]);
@@ -684,7 +684,7 @@ fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations
         if in_flight.len() >= 3 {
             let oldest = in_flight.pop_front().unwrap();
             while !oldest.load(std::sync::atomic::Ordering::Acquire) {
-                device.poll(wgpu::PollType::Poll).ok();
+                device.poll(rune_gpu::PollType::Poll).ok();
                 std::thread::yield_now();
             }
         }
@@ -760,7 +760,7 @@ fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations
     }
 
     // Once idle, prune_images drops all spare ring textures down to the 1 active page texture.
-    device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
     renderer.prune_images(&images);
     assert_eq!(
         renderer.image_texture_count(),

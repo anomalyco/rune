@@ -10,7 +10,7 @@ use skrifa::instance::Size;
 use skrifa::raw::TableProvider;
 use skrifa::string::StringId;
 use skrifa::{GlyphId, MetadataProvider};
-use zeno::Placement;
+use rune_svg::Placement;
 
 /// Maximum bitmap glyph dimension (px) returned after scaling.
 const MAX_DIM: u32 = 1024;

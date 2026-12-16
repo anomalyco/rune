@@ -71,7 +71,7 @@ impl Renderer {
     /// [`FillDrift::unavailable`] rather than compared against blank masks; call
     /// [`Self::fill_drift_with_text`] to reconstruct them on demand from font blobs.
     #[doc(hidden)]
-    pub fn fill_drift(&self, device: &wgpu::Device, queue: &wgpu::Queue, atlas: &rune_text::Atlas) -> FillDrift {
+    pub fn fill_drift(&self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, atlas: &rune_text::Atlas) -> FillDrift {
         let (fills, unavailable) = atlas.gpu_fills_with_unavailable();
         self.compare_gpu_fills(device, queue, fills, unavailable)
     }
@@ -82,8 +82,8 @@ impl Renderer {
     #[doc(hidden)]
     pub fn fill_drift_with_text(
         &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         text: &rune_text::TextSystem,
     ) -> FillDrift {
         let (fills, unavailable) = text.gpu_fills_reconstructed();
@@ -92,13 +92,13 @@ impl Renderer {
 
     fn compare_gpu_fills(
         &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         fills: Vec<(u16, [u32; 4], Vec<u8>)>,
         unavailable: usize,
     ) -> FillDrift {
         assert!(
-            self.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC),
+            self.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC),
             "Renderer::fill_drift requires RUNE_FILL_DRIFT=1 (or #[cfg(test)]) so atlas pages include COPY_SRC",
         );
         self.submit_uploads();
@@ -108,30 +108,30 @@ impl Renderer {
                 ..FillDrift::default()
             };
         }
-        let pages: Vec<&wgpu::Texture> = std::iter::once(self.atlas.as_ref())
+        let pages: Vec<&rune_gpu::Texture> = std::iter::once(self.atlas.as_ref())
             .chain(self.atlas_pages.iter().map(|(t, _)| t.as_ref()))
             .collect();
-        let read = |texture: &wgpu::Texture| -> (u32, Vec<u8>) {
+        let read = |texture: &rune_gpu::Texture| -> (u32, Vec<u8>) {
             let rows = texture.height();
             let size = u64::from(ATLAS_SIZE) * u64::from(rows);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("fill drift"),
                 size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.copy_texture_to_buffer(
                 texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
+                rune_gpu::TexelCopyBufferInfo {
                     buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
+                    layout: rune_gpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(ATLAS_SIZE),
                         rows_per_image: Some(rows),
                     },
                 },
-                wgpu::Extent3d {
+                rune_gpu::Extent3d {
                     width: ATLAS_SIZE,
                     height: rows,
                     depth_or_array_layers: 1,
@@ -141,8 +141,8 @@ impl Renderer {
             // A callback never panics: one that did while a failed wait unwinds (wgpu aborts the map
             // then) would abort the process. A failed map shows as `get_mapped_range`'s error.
             let slice = buffer.slice(..);
-            slice.map_async(wgpu::MapMode::Read, |_| {});
-            rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).expect("poll");
+            slice.map_async(rune_gpu::MapMode::Read, |_| {});
+            rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
             let out = slice.get_mapped_range().expect("mapped").to_vec();
             buffer.unmap();
             (rows, out)

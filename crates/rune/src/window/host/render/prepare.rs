@@ -18,7 +18,7 @@ pub(in crate::window::host) fn is_compositor_active(app: &dyn super::super::Wind
 #[allow(clippy::too_many_arguments)]
 pub(in crate::window::host) fn prepare_window_render(
     host: &mut Host,
-    drawable: wgpu::SurfaceTexture,
+    drawable: rune_gpu::SurfaceTexture,
     corners: f32,
     looped: Option<&Vec<u32>>,
     pose_plan: Option<crate::present::PosePlan>,
@@ -39,7 +39,7 @@ pub(in crate::window::host) fn prepare_window_render(
         unreachable!("window and gpu live across frame");
     };
     let target_format = crate::window::blend_target(l.config.format, host.app.rt().srgb_blend());
-    let view = drawable.texture.create_view(&wgpu::TextureViewDescriptor {
+    let view = drawable.texture.create_view(&rune_gpu::TextureViewDescriptor {
         format: (target_format != l.config.format).then_some(target_format),
         ..Default::default()
     });
@@ -73,6 +73,30 @@ pub(in crate::window::host) fn prepare_window_render(
             encoded_present_frame_id,
             pose_only: true,
             ui_prepared: false,
+            unchanged_present_blit: false,
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::can_prepare_unchanged_present_blit(
+        host.app.as_ref(), !host.after_presented.is_empty(), l, gpu, renderer, &drawable.texture, corners, has_alpha, looped, target_format, size,
+    ) {
+        l.damage.synthetic_present = true;
+        profile.mark_uploaded();
+        let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
+        return RenderPrep::Ready(PreparedWindowFrame {
+            frame: drawable,
+            view,
+            encoder,
+            target_format,
+            size,
+            part: Some(damage::RectList::single([0, 0, 1, 1])),
+            whole_why: None,
+            present_rect: None,
+            capture: None,
+            encoded_present_frame_id,
+            pose_only: false,
+            ui_prepared: false,
+            unchanged_present_blit: true,
         });
     }
     // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
@@ -85,7 +109,7 @@ pub(in crate::window::host) fn prepare_window_render(
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
             #[cfg(all(target_os = "windows", feature = "media"))]
             {
-                let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
+                let premultiplied = l.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
                 let native = &mut l.native;
                 let layers = native.video_layers.frame(
@@ -435,6 +459,7 @@ pub(in crate::window::host) fn prepare_window_render(
         encoded_present_frame_id,
         pose_only: false,
         ui_prepared,
+        unchanged_present_blit: false,
     })
 }
 
@@ -542,11 +567,11 @@ pub(super) enum UnfocusedQuietArm {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_unfocused_synthetic_quiet_blit(
     renderer: &crate::render::Renderer,
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     draw: &[[u32; 4]],
     clear: [f32; 4],
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     copy_dst: bool,
     now: crate::time::Instant,
 ) -> UnfocusedQuietArm {
@@ -673,28 +698,28 @@ pub(super) fn prepare_unfocused_synthetic_quiet_blit(
                     } else {
                         &[]
                     };
-                    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC
+                    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                        | rune_gpu::TextureUsages::COPY_SRC
                         | if needs_blit {
-                            wgpu::TextureUsages::TEXTURE_BINDING
+                            rune_gpu::TextureUsages::TEXTURE_BINDING
                         } else {
-                            wgpu::TextureUsages::COPY_DST
+                            rune_gpu::TextureUsages::COPY_DST
                         };
-                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
                         label: Some("last frame"),
-                        size: wgpu::Extent3d {
+                        size: rune_gpu::Extent3d {
                             width: size.0,
                             height: size.1,
                             depth_or_array_layers: 1,
                         },
                         mip_level_count: 1,
                         sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
+                        dimension: rune_gpu::TextureDimension::D2,
                         format,
                         usage,
                         view_formats,
                     });
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    let view = texture.create_view(&rune_gpu::TextureViewDescriptor {
                         format: (view_format != format).then_some(view_format),
                         ..Default::default()
                     });

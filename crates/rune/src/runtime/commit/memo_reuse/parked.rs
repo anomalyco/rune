@@ -4,7 +4,7 @@
 //! `CommitState::layout.live_count() == present_len` (zero parked Taffy nodes retained) holds at
 //! every commit boundary. Before `finish_flatten` clears unvisited slots, eligible unmounted spans
 //! are snapshotted into immutable `Arc<ParkedFlatCore>` records (preserving `NodeId`s and warm
-//! `CompactCache` / `box_rect` / `inset` snapshots without pinning `Rc<Layout<Ink>>`) and spliced
+//! `CompactCache` / `box_rect` / `inset` snapshots without pinning `Rc<BrokenParagraph>`) and spliced
 //! linearly back into `nodes`, `tables`, and `taffy` on a warm switch back to the same tab.
 
 #![forbid(unsafe_code)]
@@ -311,19 +311,19 @@ impl ParkedSubtrees {
             if self.entry_index.capacity() > 0 { self.entry_index.shrink_to_fit(); }
         } else {
             let cap = self.entry_index.len().saturating_mul(2);
-            if self.entry_index.capacity() > cap { self.entry_index.shrink_to(cap); }
+            if self.entry_index.capacity() > crate::runtime::hash_usable_cap(cap) { self.entry_index.shrink_to(cap); }
         }
         if self.parked_ids.is_empty() {
             if self.parked_ids.capacity() > 0 { self.parked_ids.shrink_to_fit(); }
         } else {
             let cap = self.parked_ids.len().saturating_mul(2);
-            if self.parked_ids.capacity() > cap { self.parked_ids.shrink_to(cap); }
+            if self.parked_ids.capacity() > crate::runtime::hash_usable_cap(cap) { self.parked_ids.shrink_to(cap); }
         }
         if self.live_cores.is_empty() {
             if self.live_cores.capacity() > 0 { self.live_cores.shrink_to_fit(); }
         } else {
             let cap = self.live_cores.len().saturating_mul(2);
-            if self.live_cores.capacity() > cap { self.live_cores.shrink_to(cap); }
+            if self.live_cores.capacity() > crate::runtime::hash_usable_cap(cap) { self.live_cores.shrink_to(cap); }
         }
         if self.pending_targets.capacity() > 32 {
             self.pending_targets.shrink_to(32);

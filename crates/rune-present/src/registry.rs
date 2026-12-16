@@ -3,26 +3,23 @@
 //! [`crate::PresentedFrameRing`].
 
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::query::HitRejectReason;
 use super::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
-/// Deduplicates resource fence slices into a compact sorted `Box<[ResourceFence]>`.
-pub(crate) fn dedup_fences(fences: &[ResourceFence]) -> Box<[ResourceFence]> {
-    if fences.is_empty() {
-        return Box::default();
-    }
-    // Most layers pass at most a few fences already in strictly ascending order: copy them
-    // straight into one exact-size allocation without sorting.
-    if fences.windows(2).all(|w| w[0] < w[1]) {
-        return Box::from(fences);
+/// Deduplicates resource fence slices into a sorted `Arc<[ResourceFence]>`, reusing the incoming
+/// allocation with zero copies when already empty or strictly ascending.
+pub(crate) fn dedup_fences(fences: Arc<[ResourceFence]>) -> Arc<[ResourceFence]> {
+    if fences.is_empty() || fences.windows(2).all(|w| w[0] < w[1]) {
+        return fences;
     }
     let mut out = fences.to_vec();
     out.sort_unstable();
     out.dedup();
-    out.into_boxed_slice()
+    Arc::from(out)
 }
 
 /// Reference-counted resource lifetime tracker shared across committed layers and retained

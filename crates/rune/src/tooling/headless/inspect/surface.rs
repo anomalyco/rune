@@ -23,7 +23,7 @@ pub(super) struct WindowSurface {
     renderer: Renderer,
     target: Offscreen,
     alpha: Option<AlphaSurface>,
-    target_format: wgpu::TextureFormat,
+    target_format: rune_gpu::TextureFormat,
     in_flight: InFlight,
     wp: u32,
     hp: u32,
@@ -86,7 +86,7 @@ impl WindowSurface {
 
 fn ensure_surface(
     gpu: &Arc<Gpu>,
-    initial_renderer: &mut Option<(wgpu::TextureFormat, Renderer)>,
+    initial_renderer: &mut Option<(rune_gpu::TextureFormat, Renderer)>,
     slot: &mut Option<WindowSurface>,
     win: &mut HostedWindow,
     scale: f32,
@@ -136,7 +136,7 @@ fn ensure_surface(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_window(
     gpu: &Arc<Gpu>,
-    initial_renderer: &mut Option<(wgpu::TextureFormat, Renderer)>,
+    initial_renderer: &mut Option<(rune_gpu::TextureFormat, Renderer)>,
     win: &mut HostedWindow,
     slot: &mut Option<WindowSurface>,
     clock: &mut FrameClock,
@@ -232,6 +232,7 @@ pub(super) fn render_window(
         let opacity = win.app.overlay_opacity();
         let rt = win.app.rt_mut();
         let clear = rt.clear_color_for([surf.wp as f32, surf.hp as f32]);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if opacity < 1.0 - 1e-4 {
             crate::overlay::headless::draw_ui_faded(
                 &mut surf.renderer,
@@ -254,6 +255,19 @@ pub(super) fn render_window(
                 clear,
             );
         }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = opacity;
+            draw_ui(
+                &mut surf.renderer,
+                gpu,
+                &mut encoder,
+                view,
+                rt,
+                (surf.wp, surf.hp),
+                clear,
+            );
+        }
         false
     };
     win.inspect.compositor_animating = comp_animating;
@@ -265,7 +279,7 @@ pub(super) fn render_window(
             .alpha
             .as_ref()
             .map_or(surf.target.texture(), |a| a.texture());
-        let can_copy = src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
+        let can_copy = src_texture.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
         crate::frame::capture::encode_gpu_captures(
             &gpu.device,
             &mut encoder,
@@ -299,7 +313,7 @@ pub(super) fn render_window(
             queued_post_actions = true;
         }
     } else if win.app.has_compositor() {
-        rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
     }
     if had_capture_batch || win.app.has_compositor() {
         surf.in_flight.clear();

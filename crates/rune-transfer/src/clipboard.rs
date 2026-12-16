@@ -24,7 +24,7 @@ use std::sync::mpsc;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::time::Duration;
 use rune_core::{machine::Seq, time::Instant};
-#[cfg(any(test, all(not(target_arch = "wasm32"), not(wayland_only))))]
+#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android"))]
 use zeroize::Zeroizing;
 
 mod backend;
@@ -58,13 +58,16 @@ mod write;
 pub(crate) mod windows;
 #[cfg(test)]
 mod windows_tests;
-#[cfg(any(x11, test))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test))]
 mod x11;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod native;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod retire;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -248,7 +251,6 @@ impl Core {
             Request::Wake => {},
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
             Request::SupersedeWrite => {
-                cb.note_external_write();
                 self.fire_active_lost();
                 self.apply(cb, HoldEvent::Lost);
                 self.own_pills = None;

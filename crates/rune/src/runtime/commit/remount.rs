@@ -54,9 +54,6 @@ fn list_children_match_mounted(
     old_list_idx: usize,
     v: &crate::el::virtual_list::VirtualList,
 ) -> bool {
-    let pinned_top = v
-        .pinned_header
-        .map_or(0.0, |h| v.pad_top + (v.prefix(h) - v.layout_origin) as f32);
     let mut expected = v.mounted_indices();
     let mut cur = old_list_idx + 1;
     while cur < nodes.len() && nodes[cur].parent().is_some_and(|p| p >= old_list_idx) {
@@ -74,7 +71,8 @@ fn list_children_match_mounted(
         if !emit::subtree_taffy_live(nodes, taffy, cur..row_end) {
             return false;
         }
-        if v.pinned_header == Some(row_i) {
+        if v.pinned_headers.contains(row_i) {
+            let pinned_top = v.pad_top + (v.item_offset(row_i) - v.layout_origin) as f32;
             if nodes[cur].in_flow()
                 || taffy.style(nodes[cur].taffy).inset().top
                     != taffy::style::LengthPercentageAuto::length(pinned_top)
@@ -191,7 +189,7 @@ impl Measurement<'_> {
             );
             let can_anchor = crate::runtime::commit::measure::virtuals::nested_anchor::list_may_own_anchor(self.virtuals, &path, true, raw_offset);
             let v = self.virtuals.get_mut(&path).expect("virtual list");
-            v.anchor = if held || pinned || v.passed() || v.no_anchor || !can_anchor { None } else { v.first_visible(offset, |_| true) };
+            v.anchor = if held || pinned || v.passed() || !v.anchors_at(offset) || !can_anchor { None } else { v.first_visible(offset, |_| true) };
             if held || !can_anchor {
                 v.anchor_offset = None;
             }
@@ -295,14 +293,14 @@ impl Measurement<'_> {
                 .then(|| self.memo.flattened_lists.get(&rows.id.get()))
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within));
-            let pinned_top = v.pinned_header.map_or(0.0, |h| v.pad_top + (v.item_offset(h) - v.layout_origin) as f32);
+            let pinned_tops = v.pinned_headers.map(|&h| v.pad_top + (v.item_offset(h) - v.layout_origin) as f32);
             plans.push(Plan::List(ListPlan {
                 path: path.clone(),
                 old_list_idx,
                 list_subtree_end,
                 range: v.range.clone(),
-                pinned_header: v.pinned_header,
-                pinned_top,
+                pinned_headers: v.pinned_headers.clone(),
+                pinned_tops,
                 pad_start: v.pad_start() + v.taffy_before(),
                 pad_end: v.pad_end() + v.taffy_after(),
                 horizontal,

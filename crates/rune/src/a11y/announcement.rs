@@ -5,6 +5,11 @@
 /// polite traffic can never evict assertive alerts.
 pub(super) const MAX_QUEUED_PER_LANE: usize = 8;
 
+/// Soft ceiling on retained settled-region deduplication entries per window. Currently mounted
+/// settled regions are never evicted; only unmounted historical entries are pruned down to this
+/// bound at the end of a commit pass.
+const MAX_SETTLED_REGIONS: usize = 256;
+
 /// `Tx::announce`'s window-scoped live-region state, which draws nothing.
 ///
 /// Within an undelivered frame/delivery cycle, `LiveRegion::Assertive` preempts an undelivered
@@ -23,6 +28,9 @@ pub(crate) struct Announcement {
     frame_sealed: bool,
     pending_assertive: std::collections::VecDeque<String>,
     pending_polite: std::collections::VecDeque<String>,
+    /// `NodeId -> (settled_attempt, last_seen_commit_gen)`.
+    settled_regions: rune_core::fx::FxHashMap<rune_motion::NodeId, (u64, u64)>,
+    settled_commit_gen: u64,
 }
 
 impl Default for Announcement {
@@ -36,6 +44,8 @@ impl Default for Announcement {
             frame_sealed: false,
             pending_assertive: std::collections::VecDeque::new(),
             pending_polite: std::collections::VecDeque::new(),
+            settled_regions: rune_core::fx::FxHashMap::default(),
+            settled_commit_gen: 0,
         }
     }
 }
@@ -111,6 +121,81 @@ impl Announcement {
 
     pub(crate) fn seal_frame(&mut self) {
         self.frame_sealed = true;
+    }
+
+    /// Advances the commit generation before walking mounted settled regions in a commit pass.
+    pub(crate) fn begin_region_settle_pass(&mut self) {
+        self.settled_commit_gen = self.settled_commit_gen.wrapping_add(1);
+    }
+
+    /// Records a settled async region keyed by `(id, attempt)` and emits a one-shot announcement
+    /// when `!initial_commit`.
+    ///
+    /// Repeated commits for the same `(id, attempt)` refresh `last_seen_gen` without
+    /// re-announcing.
+    /// Refreshes `last_seen_gen` on an existing settled-region entry for a node that is still
+    /// mounted (for example while temporarily hidden or obscured behind an open modal) without
+    /// inserting or announcing, so eviction cannot drop it and trigger a duplicate announcement
+    /// when revealed.
+    pub(crate) fn touch_settled_region(&mut self, id: rune_motion::NodeId) {
+        if let Some(entry) = self.settled_regions.get_mut(&id) {
+            entry.1 = self.settled_commit_gen;
+        }
+    }
+
+    pub(crate) fn note_region_settle(
+        &mut self,
+        id: rune_motion::NodeId,
+        attempt: u64,
+        text: &str,
+        how: crate::LiveRegion,
+        initial_commit: bool,
+        consumer_active: bool,
+    ) {
+        if how == crate::LiveRegion::Off || text.trim().is_empty() {
+            return;
+        }
+        let commit_gen = self.settled_commit_gen;
+        if let Some(entry) = self.settled_regions.get_mut(&id) {
+            entry.1 = commit_gen;
+            if entry.0 == attempt {
+                return;
+            }
+            entry.0 = attempt;
+        } else {
+            self.settled_regions.insert(id, (attempt, commit_gen));
+        }
+        if !initial_commit {
+            self.say(text.to_owned(), how, consumer_active);
+        }
+    }
+
+    /// Evicts only unmounted settled-region entries (`last_seen_gen != settled_commit_gen`,
+    /// oldest `last_seen_gen` first) when total entries exceed [`MAX_SETTLED_REGIONS`].
+    ///
+    /// Currently mounted settled regions are never evicted, so mounting more than
+    /// [`MAX_SETTLED_REGIONS`] settled regions never causes repeat announcements.
+    pub(crate) fn prune_settled_regions(&mut self) {
+        if self.settled_regions.len() <= MAX_SETTLED_REGIONS {
+            return;
+        }
+        let commit_gen = self.settled_commit_gen;
+        let excess = self.settled_regions.len() - MAX_SETTLED_REGIONS;
+        let mut unmounted: Vec<(rune_motion::NodeId, u64)> = self
+            .settled_regions
+            .iter()
+            .filter_map(|(&id, &(_, last_seen))| (last_seen != commit_gen).then_some((id, last_seen)))
+            .collect();
+        if unmounted.is_empty() {
+            return;
+        }
+        if unmounted.len() > excess {
+            unmounted.select_nth_unstable_by_key(excess, |&(_, last_seen)| last_seen);
+            unmounted.truncate(excess);
+        }
+        for (id, _) in unmounted {
+            self.settled_regions.remove(&id);
+        }
     }
 
     /// Promotes the next queued announcement (`Assertive` before `Polite`, FIFO within each lane)

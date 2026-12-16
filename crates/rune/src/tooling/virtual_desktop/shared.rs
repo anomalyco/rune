@@ -68,7 +68,7 @@ impl Window {
             WindowInit {
                 key: spec.key,
                 shared_core,
-                #[cfg(not(target_arch = "wasm32"))] overlay_defaults: None,
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults: None,
                 shortcuts_core,
                 shortcuts,
                 menus,
@@ -83,6 +83,7 @@ impl Window {
                 resize_anchor: spec.resize_anchor,
                 aspect_ratio: spec.aspect_ratio,
                 keep_awake: false,
+                inhibit_shortcuts: spec.inhibit_shortcuts,
                 min_size,
                 initial_gpu: None,
                 frame_sink: None,

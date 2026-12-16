@@ -199,14 +199,14 @@ impl<Id: Clone> NavigationStack<'_, Id> {
     /// The mounted [`NavigationStack`] consumes [`NavigationEffect::FocusTop`] on the same frame
     /// to move focus onto the newly active page and politely announce its title.
     pub fn push(state: &mut NavigationStackState<Id>, id: Id, tx: &mut Tx) {
-        for eff in state.push_at(id, tx.clock()) {
-            if let NavigationEffect::WakeAt { due, .. } = eff { tx.wake_at(due); }
-        }
+        let effects = state.push_at(id, tx.clock());
+        drop(consume_nav_effects(state, effects, tx));
     }
     /// Pops the top page from `state` at `tx.clock()`, schedules any transition wake timer on
     /// `tx`, and returns the removed page identifier when `state.can_pop()` was true.
     pub fn pop(state: &mut NavigationStackState<Id>, tx: &mut Tx) -> Option<Id> {
-        consume_nav_effects(state.pop_at(tx.clock()), None, tx)
+        let effects = state.pop_at(tx.clock());
+        consume_nav_effects(state, effects, tx)
     }
 }
 
@@ -351,11 +351,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
 
         if self.pointer_edge_swipe && let Some(handler) = drag_handler.clone() {
             let strip_w = cfg.edge_width + if rtl { self.safe_area[1] } else { self.safe_area[3] };
-            let strip = if rtl {
-                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
-            } else {
-                el().pin(Some(0.0), None, Some(0.0), Some(0.0))
-            };
+            // Pin to logical start; Rune's RTL layout pass mirrors it to the physical right edge.
+            let strip = el().pin(Some(0.0), Some(0.0), None, Some(0.0));
             layers.push(strip.key([self.key.as_str(), "-edge-strip"].concat()).w(strip_w.max(1.0)).touch_drag_axis(true).on_drag_handler(handler).a11y_hidden());
         }
 
@@ -430,6 +427,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             Some(last) => last != focus_gen,
         };
         if !needs_sync { slot.focus_sync.set(None); return None; }
+        let tx_ring = self.state.tx_nav_focus();
 
         let active_title = nonblank(active_page.title.as_str());
         let active_scope = active_slot_key.to_owned();
@@ -444,12 +442,13 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         let step = sync.map_or(0, |s| s.step);
         if sync.is_none() { slot.focus_sync.set(None); }
         let target = candidates.get(step).cloned();
+        let prev_target = step.checked_sub(1).and_then(|i| candidates.get(i).cloned());
         let has_more = step + 1 < candidates.len();
         let due = self.state.due().map(|(_, due)| due);
         let sync_slot = Rc::clone(slot);
         Some(
             el().key(format!("{}-focus-sync-{focus_gen}-{step}", self.key))
-                .size(0.0, 0.0).pin(Some(0.0), None, None, Some(0.0))
+                .size(0.0, 0.0).pin(Some(0.0), Some(0.0), None, None)
                 .transition(Transition::none()).inert().a11y_hidden()
                 .on_mount_handler(TxHandler::any(move |tx: &mut Tx| {
                     if sync_slot.last_focus_gen.get() == Some(focus_gen) { tx.live_only(); return; }
@@ -458,10 +457,22 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                         if let Some(due) = due { tx.wake_at(due); }
                     }
                     let ring = sync_slot.focus_sync.get().filter(|s| s.generation == focus_gen).map(|s| s.ring)
-                        .unwrap_or_else(|| sync_slot.pending_focus_ring.take().unwrap_or_else(|| tx.by_keys() || tx.focus_visible()));
-                    let within = tx.focus_within(&active_scope);
-                    if !within && let Some(target) = &target { tx.focus(target.clone(), ring); }
-                    if within || !has_more || target.is_none() {
+                        .unwrap_or_else(|| tx_ring.unwrap_or_else(|| tx.by_keys() || tx.focus_visible()));
+                    let landed = if step == 0 {
+                        tx_ring.is_some() && tx.focus_within(&active_scope)
+                    } else {
+                        prev_target.as_deref().is_some_and(|prev| {
+                            tx.focus_within(&active_scope) && tx.focus_within(prev)
+                        })
+                    };
+                    if !landed && let Some(target) = &target {
+                        if target == &active_scope {
+                            tx.focus(target.clone(), ring);
+                        } else {
+                            tx.focus_in(active_scope.clone(), target.clone(), ring);
+                        }
+                    }
+                    if landed || !has_more || target.is_none() {
                         sync_slot.last_focus_gen.set(Some(focus_gen));
                         sync_slot.focus_sync.set(None);
                         *sync_slot.pending_focus_return.borrow_mut() = None;
@@ -591,7 +602,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 let Some(nav) = lens(state.reborrow()) else { return };
                 if !nav.can_pop() { return; }
                 if explicit_reduced && !nav.reduced_motion() { drop(nav.set_reduced_motion(true)); }
-                consume_nav_effects(nav.pop_at(tx.clock()), Some(&slot), tx)
+                let effects = nav.pop_at(tx.clock());
+                consume_nav_effects(nav, effects, tx)
             };
             if popped.is_some() {
                 slot.drag_active.set(false);
@@ -619,7 +631,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                         if !nav.can_pop() { tx.live_only(); return; }
                         if explicit_reduced && !nav.reduced_motion() { drop(nav.set_reduced_motion(true)); }
                         let cfg = nav.swipe_config();
-                        drop(consume_nav_effects(nav.begin_swipe(width, now), Some(&slot), tx));
+                        let effects = nav.begin_swipe(width, now);
+                        drop(consume_nav_effects(nav, effects, tx));
                         slot.drag_active.set(true);
                         slot.last_attempt.set(None);
                         slot.clear_pending_push();
@@ -646,7 +659,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                             let effects = nav.end_swipe(None, d.cancelled(), now);
                             slot.drag_active.set(false);
                             slot.last_attempt.set(nav.due().map(|(a, _)| a));
-                            apply_swipe_end_effects(effects, &slot, width, cfg, rtl, dir_sign, reduced || nav.phase().is_idle(), tx)
+                            let snap_immediately = reduced || nav.phase().is_idle();
+                            apply_swipe_end_effects(nav, effects, &slot, width, cfg, rtl, dir_sign, snap_immediately, tx)
                         };
                         if let (Some(cb), Some(removed)) = (&on_pop, popped.as_ref()) {
                             cb(state, removed, tx);
@@ -737,7 +751,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
 
             let center = row().key([chrome_prefix.as_str(), "-bar-center"].concat()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center().px(TITLE_CLEARANCE_X).child(title_el);
-            let bar_h = self.bar_height.unwrap_or_else(|| NAV_BAR_HEIGHT + k.text_size(28.0) - 28.0);
+            let bar_h = self.bar_height.unwrap_or_else(|| k.touch_floor(NAV_BAR_HEIGHT + k.text_size(28.0) - 28.0));
             let mut band = row().key([chrome_prefix.as_str(), "-bar-row"].concat()).w_full().h(bar_h)
                 .pl(BAR_PAD_X + safe_left).pr(BAR_PAD_X + safe_right).gap(8.0).center_y()
                 .child(center)

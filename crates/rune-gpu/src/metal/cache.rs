@@ -22,7 +22,6 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSError, NSProcessInfo, NSString, NSURL};
 use objc2_metal::{MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice, MTLPipelineOption};
 use rune_core::sync::Mutex;
-use wgpu::custom::PipelineCacheInterface;
 
 use super::{Obj, send_sync};
 
@@ -132,7 +131,8 @@ impl ArchiveInner {
 
 #[derive(Debug)]
 pub(crate) struct PipelineCache {
-    /// `None` if the device lacks `MTLBinaryArchive` / non-nil `architecture` support, if Metal
+    /// `None` if the device lacks physical Apple-family `MTLBinaryArchive` / non-empty
+    /// `architecture.name` support (such as Intel/AMD or paravirtualized macOS GPUs), if Metal
     /// refused even an empty archive, or if this handle is an epoch probe.
     inner: Option<Arc<ArchiveInner>>,
     backing: ArchiveBacking,
@@ -243,10 +243,6 @@ fn parse_epoch_probe(data: &[u8]) -> Option<u64> {
 }
 
 impl PipelineCache {
-    /// The cache a pipeline's descriptor names, when it's this backend's.
-    pub(super) fn of(cache: Option<&wgpu::PipelineCache>) -> Option<&PipelineCache> {
-        cache.and_then(|cache| cache.as_custom::<PipelineCache>())
-    }
 
     /// Weak reference to the underlying `MTLBinaryArchive` for `XrSpecializer`.
     pub(super) fn archive_weak(&self) -> Option<Weak<ArchiveInner>> {
@@ -281,7 +277,7 @@ impl PipelineCache {
 
     /// The cache, and whether `desc.data` was given and couldn't be used (`fallback: false` makes
     /// that a validation error, as wgpu does; the cache then starts empty either way).
-    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, desc: &wgpu::PipelineCacheDescriptor<'_>) -> (Self, bool) {
+    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, desc: &crate::types::PipelineCacheDescriptor<'_>) -> (Self, bool) {
         if let Some(cache_id) = desc.data.and_then(parse_epoch_probe) {
             return (
                 Self {
@@ -367,8 +363,8 @@ impl PipelineCache {
     }
 }
 
-impl PipelineCacheInterface for PipelineCache {
-    fn get_data(&self) -> Option<Vec<u8>> {
+impl PipelineCache {
+    pub(crate) fn get_data(&self) -> Option<Vec<u8>> {
         if let Some(counter) = &self.probe_epoch {
             return Some(counter.load(Ordering::Acquire).to_le_bytes().to_vec());
         }

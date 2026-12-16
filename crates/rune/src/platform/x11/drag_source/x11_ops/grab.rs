@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use x11rb::connection::{Connection, RequestConnection};
-use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, GrabStatus, KeyButMask,
-    PropMode, WindowClass,
+use rune_core::linux_x11::{
+    self as x11, XcbConn,
+    xproto::{
+        AtomEnum, CreateWindowAux, EventMask, GrabMode, GrabStatus, KeyButMask, PropMode,
+        WindowClass,
+    },
 };
-use x11rb::rust_connection::RustConnection;
-use x11rb::wrapper::ConnectionExt as _;
 
 use super::super::icon::PreparedX11Icon;
 use super::super::icon::window::DragIconWindow;
@@ -23,7 +23,7 @@ use super::{
 use crate::Mods;
 
 struct X11GrabOps<'a> {
-    conn: &'a RustConnection,
+    conn: &'a XcbConn,
     window: &'a winit::window::Window,
     root: u32,
     atoms: &'a XdndAtoms,
@@ -134,9 +134,9 @@ impl GrabSessionOps for X11GrabOps<'_> {
                 EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE | EventMask::BUTTON_PRESS,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
-                x11rb::NONE,
-                x11rb::NONE,
-                x11rb::CURRENT_TIME,
+                x11::NONE,
+                x11::NONE,
+                x11::CURRENT_TIME,
             )
             .ok()
             .and_then(|c| c.reply().ok())
@@ -154,7 +154,7 @@ impl GrabSessionOps for X11GrabOps<'_> {
             .grab_keyboard(
                 false,
                 grab_window,
-                x11rb::CURRENT_TIME,
+                x11::CURRENT_TIME,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
             )
@@ -172,8 +172,8 @@ impl GrabSessionOps for X11GrabOps<'_> {
     }
 
     fn ungrab_input(&mut self) {
-        self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-        self.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+        self.conn.ungrab_pointer(x11::CURRENT_TIME).ok();
+        self.conn.ungrab_keyboard(x11::CURRENT_TIME).ok();
     }
 
     fn destroy_source_window(&mut self, source_window: u32) {
@@ -192,7 +192,7 @@ pub(in super::super) fn setup_session(
     single_promise: Option<crate::drag_out::PromisedFile>,
     icon: Option<&PreparedX11Icon>,
 ) -> Option<SessionSetup> {
-    let (conn, default_screen) = x11rb::connect(None).ok()?;
+    let (conn, default_screen) = x11::connect(None).ok()?;
     let screen_index = screen_hint
         .filter(|&s| s < conn.setup().roots.len())
         .unwrap_or(default_screen);

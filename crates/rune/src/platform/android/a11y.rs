@@ -2,7 +2,7 @@
 //!
 //! Every method is registered on `dev.rune.RuneView` whether or not `feature = "accessibility"`
 //! is enabled so the Kotlin host never trips `UnsatisfiedLinkError`. When the feature is enabled,
-//! all `accesskit_android::QueuedEvents::raise` and pane-transition calls happen strictly after
+//! all `rune_a11y::android::QueuedEvents::raise` and pane-transition calls happen strictly after
 //! releasing the thread-local `HOST` borrow so synchronous framework callbacks cannot re-enter
 //! `RefCell`.
 
@@ -11,8 +11,14 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use jni_sys::{JNI_FALSE, JNIEnv, JNINativeMethod, jboolean, jfloat, jint, jlong, jobject, jstring};
+#[cfg(feature = "accessibility")]
+use rune_core::android_ffi::jvalue;
+use rune_core::android_ffi::{JNI_FALSE, JNIEnv, JNINativeMethod, jboolean, jfloat, jint, jlong, jobject, jstring};
 
+#[cfg(feature = "accessibility")]
+use super::bridge::{
+    LocalRef, from_jstring, jni_clear_exception, method_id, to_jstring, to_jstring_ref,
+};
 use super::bridge::{jni_guard, jni_method};
 
 /// Native `RuneView` accessibility methods bound during `JNI_OnLoad`.
@@ -52,30 +58,16 @@ pub(super) fn native_methods() -> [JNINativeMethod; 6] {
 }
 
 #[cfg(feature = "accessibility")]
-fn clear_jni_exception(env: &accesskit_android::jni::Env<'_>) {
-    if env.exception_check() {
-        env.exception_clear();
-    }
-}
-
-#[cfg(feature = "accessibility")]
 pub(super) unsafe fn raise_events(
     env: *mut JNIEnv,
     host: jobject,
-    events: accesskit_android::QueuedEvents,
+    events: rune_a11y::android::QueuedEvents,
 ) {
     if env.is_null() || host.is_null() {
         return;
     }
     // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `host` is a live `RuneView` ref.
-    let mut guard = unsafe { accesskit_android::jni::AttachGuard::from_unowned(env.cast()) };
-    let ak_env = guard.borrow_env_mut();
-    // SAFETY: `JObject::from_raw` does not take ownership or delete `host` on drop.
-    let host_obj =
-        unsafe { accesskit_android::jni::objects::JObject::from_raw(ak_env, host.cast()) };
-    if events.raise(ak_env, &host_obj).is_err() {
-        clear_jni_exception(ak_env);
-    }
+    unsafe { events.raise(env, host) };
 }
 
 #[cfg(feature = "accessibility")]
@@ -84,89 +76,57 @@ pub(super) unsafe fn raise_pane_events(
     host: jobject,
     events: &[crate::a11y::android::semantics::PaneEvent],
 ) {
-    use accesskit_android::jni::signature::{JavaType, MethodSignature, Primitive, ReturnType};
-    use accesskit_android::jni::strings::JNIStr;
-
-    const PANE_EVENT_METHOD: &JNIStr =
-        JNIStr::from_cstr(c"sendA11yPaneEvent").expect("valid ASCII JNI method name");
-    const PANE_EVENT_SIG_STR: &JNIStr =
-        JNIStr::from_cstr(c"(IILjava/lang/String;Ljava/lang/String;)V")
-            .expect("valid ASCII JNI signature");
-    const PANE_EVENT_ARGS: &[JavaType] = &[
-        JavaType::Primitive(Primitive::Int),
-        JavaType::Primitive(Primitive::Int),
-        JavaType::Object,
-        JavaType::Object,
-    ];
-    // SAFETY: `PANE_EVENT_SIG_STR` matches `PANE_EVENT_ARGS` and `Void` return type.
-    const PANE_EVENT_SIG: MethodSignature<'static, 'static> = unsafe {
-        MethodSignature::from_raw_parts(
-            PANE_EVENT_SIG_STR,
-            PANE_EVENT_ARGS,
-            ReturnType::Primitive(Primitive::Void),
-        )
-    };
-
     if env.is_null() || host.is_null() || events.is_empty() {
         return;
     }
     // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `host` is a live `RuneView` ref.
-    let mut guard = unsafe { accesskit_android::jni::AttachGuard::from_unowned(env.cast()) };
-    let ak_env = guard.borrow_env_mut();
-    // SAFETY: `JObject::from_raw` does not take ownership or delete `host` on drop.
-    let host_obj =
-        unsafe { accesskit_android::jni::objects::JObject::from_raw(ak_env, host.cast()) };
-    for ev in events {
-        let title_str = match ak_env.new_string(&ev.title) {
-            Ok(s) => s,
-            Err(_) => {
-                clear_jni_exception(ak_env);
-                continue;
-            }
+    unsafe {
+        let (Some(get_class), Some(call_void)) =
+            ((**env).GetObjectClass, (**env).CallVoidMethodA)
+        else {
+            return;
         };
-        let cls_str = match ak_env.new_string(ev.class_name) {
-            Ok(s) => s,
-            Err(_) => {
-                clear_jni_exception(ak_env);
-                ak_env.delete_local_ref(title_str);
-                continue;
-            }
-        };
-        let res = ak_env.call_method(
-            &host_obj,
-            PANE_EVENT_METHOD,
-            &PANE_EVENT_SIG,
-            &[
-                ev.virtual_view_id.into(),
-                ev.change_type.into(),
-                (&title_str).into(),
-                (&cls_str).into(),
-            ],
-        );
-        if res.is_err() {
-            clear_jni_exception(ak_env);
+        let cls = LocalRef::adopt(env, get_class(env, host));
+        if jni_clear_exception(env) || cls.obj().is_null() {
+            return;
         }
-        ak_env.delete_local_ref(cls_str);
-        ak_env.delete_local_ref(title_str);
+        let mid = method_id(
+            env,
+            cls.obj(),
+            c"sendA11yPaneEvent",
+            c"(IILjava/lang/String;Ljava/lang/String;)V",
+        );
+        if mid.is_null() {
+            return;
+        }
+        for ev in events {
+            let Some(title_ref) = to_jstring_ref(env, &ev.title) else {
+                continue;
+            };
+            let Some(cls_ref) = to_jstring_ref(env, ev.class_name) else {
+                continue;
+            };
+            let args = [
+                jvalue { i: ev.virtual_view_id },
+                jvalue { i: ev.change_type },
+                jvalue { l: title_ref.obj() },
+                jvalue { l: cls_ref.obj() },
+            ];
+            call_void(env, host, mid, args.as_ptr());
+            jni_clear_exception(env);
+        }
     }
 }
 
 #[cfg(feature = "accessibility")]
-unsafe fn jstring_to_option(
-    env: &accesskit_android::jni::Env<'_>,
-    raw: jstring,
-) -> Result<Option<String>, ()> {
+unsafe fn jstring_to_option(env: *mut JNIEnv, raw: jstring) -> Result<Option<String>, ()> {
     if raw.is_null() {
         return Ok(None);
     }
-    // SAFETY: `raw` is a non-null Java `String` local reference valid for this JNI call.
-    let js = unsafe { accesskit_android::jni::objects::JString::from_raw(env, raw.cast()) };
-    match js.try_to_string(env) {
-        Ok(s) => Ok(Some(s)),
-        Err(_) => {
-            clear_jni_exception(env);
-            Err(())
-        }
+    // SAFETY: `env` is valid and `raw` is a non-null Java `String` local reference for this call.
+    match unsafe { from_jstring(env, raw) } {
+        Some(s) => Ok(Some(s)),
+        None => Err(()),
     }
 }
 
@@ -186,18 +146,12 @@ unsafe extern "system" fn native_a11y_create_node_info(
             if env.is_null() || this.is_null() {
                 return ptr::null_mut();
             }
-            // SAFETY: `env` and `this` are valid JNI handles on the Android UI thread.
-            let mut guard =
-                unsafe { accesskit_android::jni::AttachGuard::from_unowned(env.cast()) };
-            let ak_env = guard.borrow_env_mut();
-            // SAFETY: `this` is a valid `RuneView` reference for the duration of this call.
-            let host_obj =
-                unsafe { accesskit_android::jni::objects::JObject::from_raw(ak_env, this.cast()) };
             super::host::with_host_mut(|host| {
-                host.a11y
-                    .create_accessibility_node_info(ak_env, &host_obj, virtual_view_id)
-                    .into_raw()
-                    .cast()
+                // SAFETY: `env` and `this` are valid JNI handles on the Android UI thread.
+                unsafe {
+                    host.a11y
+                        .create_accessibility_node_info(env, this, virtual_view_id)
+                }
             })
             .unwrap_or(ptr::null_mut())
         }
@@ -220,18 +174,9 @@ unsafe extern "system" fn native_a11y_find_focus(
             if env.is_null() || this.is_null() {
                 return ptr::null_mut();
             }
-            // SAFETY: `env` and `this` are valid JNI handles on the Android UI thread.
-            let mut guard =
-                unsafe { accesskit_android::jni::AttachGuard::from_unowned(env.cast()) };
-            let ak_env = guard.borrow_env_mut();
-            // SAFETY: `this` is a valid `RuneView` reference for the duration of this call.
-            let host_obj =
-                unsafe { accesskit_android::jni::objects::JObject::from_raw(ak_env, this.cast()) };
             super::host::with_host_mut(|host| {
-                host.a11y
-                    .find_focus(ak_env, &host_obj, focus_type)
-                    .into_raw()
-                    .cast()
+                // SAFETY: `env` and `this` are valid JNI handles on the Android UI thread.
+                unsafe { host.a11y.find_focus(env, this, focus_type) }
             })
             .unwrap_or(ptr::null_mut())
         }
@@ -256,56 +201,36 @@ unsafe extern "system" fn native_a11y_perform_action(
             if env.is_null() || this.is_null() {
                 return JNI_FALSE;
             }
-            // SAFETY: `env`, `this`, and `arguments` (nullable) are valid JNI handles on the UI thread.
-            let mut guard =
-                unsafe { accesskit_android::jni::AttachGuard::from_unowned(env.cast()) };
-            let ak_env = guard.borrow_env_mut();
             // Custom actions registered via `El::a11y_action` live in Rune's `0x3Fxxxxxx`
-            // namespace and bypass `accesskit_android::Adapter::perform_action`.
+            // namespace and bypass `rune_a11y::android::Adapter::perform_action`.
             if crate::a11y::android::semantics::is_custom_action_id(action) {
                 let handled = super::host::with_host_mut(|host| {
-                    host.a11y
-                        .perform_custom_action(ak_env, virtual_view_id, action)
+                    host.a11y.perform_custom_action(virtual_view_id, action)
                 })
                 .unwrap_or(false);
                 return if handled {
-                    jni_sys::JNI_TRUE
+                    rune_core::android_ffi::JNI_TRUE
                 } else {
                     JNI_FALSE
                 };
             }
-            // SAFETY: `arguments` is a valid JNI `Bundle` reference (or null) for this call; `JObject::from_raw` does not take ownership.
-            let args_obj = unsafe {
-                accesskit_android::jni::objects::JObject::from_raw(ak_env, arguments.cast())
-            };
-            let Some(platform_action) = (match accesskit_android::PlatformAction::from_java(
-                ak_env,
-                action,
-                &args_obj,
-            ) {
-                Ok(action) => action,
-                Err(_) => {
-                    clear_jni_exception(ak_env);
-                    return JNI_FALSE;
-                }
-            }) else {
+            // SAFETY: `env` and `arguments` (nullable) are valid JNI handles on the UI thread.
+            let Some(platform_action) =
+                (unsafe { rune_a11y::android::PlatformAction::from_java(env, action, arguments) })
+            else {
                 return JNI_FALSE;
             };
             let events = super::host::with_host_mut(|host| {
                 host.a11y
-                    .perform_action(ak_env, virtual_view_id, action, &platform_action)
+                    .perform_action(virtual_view_id, action, &platform_action)
             })
             .flatten();
             let Some(events) = events else {
                 return JNI_FALSE;
             };
             // SAFETY: `HOST` borrow has ended; raise queued events on the UI thread.
-            let host_obj =
-                unsafe { accesskit_android::jni::objects::JObject::from_raw(ak_env, this.cast()) };
-            if events.raise(ak_env, &host_obj).is_err() {
-                clear_jni_exception(ak_env);
-            }
-            jni_sys::JNI_TRUE
+            unsafe { raise_events(env, this, events) };
+            rune_core::android_ffi::JNI_TRUE
         }
     })
 }
@@ -335,7 +260,7 @@ unsafe extern "system" fn native_a11y_hover(
             };
             // SAFETY: `HOST` borrow has ended; raise queued hover events on the UI thread.
             unsafe { raise_events(env, this, events) };
-            jni_sys::JNI_TRUE
+            rune_core::android_ffi::JNI_TRUE
         }
     })
 }
@@ -351,7 +276,9 @@ unsafe extern "system" fn native_a11y_wake(env: *mut JNIEnv, this: jobject, atte
             let attempt = crate::machine::Attempt(attempt as u32);
             let outcome = super::host::with_host_mut(|host| {
                 let _received = host.stack.a11y_receive(&mut host.a11y);
-                let sync = host.stack.a11y_wake(&mut host.a11y, attempt, crate::time::now())?;
+                let sync = host
+                    .stack
+                    .a11y_wake(&mut host.a11y, attempt, crate::time::now())?;
                 if let Some((next_attempt, delay)) = sync.wake_after {
                     // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
                     unsafe { super::host::schedule_a11y_wake(env, host, next_attempt, delay) };
@@ -402,22 +329,17 @@ unsafe extern "system" fn native_a11y_node_semantics(
             if env.is_null() || class_name.is_null() {
                 return ptr::null_mut();
             }
-            // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
-            let mut guard =
-                unsafe { accesskit_android::jni::AttachGuard::from_unowned(env.cast()) };
-            let ak_env = guard.borrow_env_mut();
             // SAFETY: JNI string parameters are valid references (or null) for this call.
-            let Ok(Some(class_name)) = (unsafe { jstring_to_option(ak_env, class_name) }) else {
+            let Ok(Some(class_name)) = (unsafe { jstring_to_option(env, class_name) }) else {
                 return ptr::null_mut();
             };
             // SAFETY: `content_description` is a valid JNI `String` reference (or null) for this call.
-            let Ok(content_description) =
-                (unsafe { jstring_to_option(ak_env, content_description) })
+            let Ok(content_description) = (unsafe { jstring_to_option(env, content_description) })
             else {
                 return ptr::null_mut();
             };
             // SAFETY: `text` is a valid JNI `String` reference (or null) for this call.
-            let Ok(text) = (unsafe { jstring_to_option(ak_env, text) }) else {
+            let Ok(text) = (unsafe { jstring_to_option(env, text) }) else {
                 return ptr::null_mut();
             };
             let query = crate::a11y::android::focusable::NodeQuery {
@@ -432,19 +354,14 @@ unsafe extern "system" fn native_a11y_node_semantics(
             let vvid = (virtual_view_id >= crate::a11y::android::semantics::HOST_VIEW_ID)
                 .then_some(virtual_view_id);
             let json = super::host::with_host_mut(|host| {
-                host.a11y.node_semantics_json(ak_env, vvid, focus_type, &query)
+                host.a11y.node_semantics_json(vvid, focus_type, &query)
             })
             .flatten();
             let Some(json) = json else {
                 return ptr::null_mut();
             };
-            match ak_env.new_string(&json) {
-                Ok(js) => js.into_raw().cast(),
-                Err(_) => {
-                    clear_jni_exception(ak_env);
-                    ptr::null_mut()
-                }
-            }
+            // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+            unsafe { to_jstring(env, &json) }.unwrap_or(ptr::null_mut())
         }
     })
 }

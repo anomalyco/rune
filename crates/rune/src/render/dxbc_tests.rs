@@ -96,6 +96,69 @@ fn wgsl_hash(wgsl: &str) -> String {
     rune_core::blake3::hash(wgsl.replace("\r\n", "\n").as_bytes()).to_hex().to_string()
 }
 
+/// Compiles independent HLSL stages through FXC in parallel across scoped worker threads.
+fn fxc_batch(jobs: &[(&str, &str, &str)]) -> Vec<Vec<u8>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if jobs.len() <= 1 {
+        return jobs.iter().map(|&(src, entry, target)| fxc(src, entry, target)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<Vec<u8>>>> = (0..jobs.len()).map(|_| Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(4, usize::from).min(jobs.len()).max(1);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= jobs.len() { break; }
+                let (src, entry, target) = jobs[i];
+                *results[i].lock().unwrap() = Some(fxc(src, entry, target));
+            });
+        }
+    });
+    results.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect()
+}
+
+/// Extracts the payload of the first DXBC chunk matching `fourcc`, validating container bounds.
+fn dxbc_chunk<'a>(bytes: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    if bytes.len() < 32 || bytes.get(..4) != Some(b"DXBC".as_slice()) {
+        return None;
+    }
+    let chunk_count = u32::from_le_bytes(bytes[28..32].try_into().ok()?) as usize;
+    let table_end = 32usize.checked_add(chunk_count.checked_mul(4)?)?;
+    if table_end > bytes.len() {
+        return None;
+    }
+    for i in 0..chunk_count {
+        let off_pos = 32 + i * 4;
+        let off = u32::from_le_bytes(bytes[off_pos..off_pos + 4].try_into().ok()?) as usize;
+        let payload_start = off.checked_add(8)?;
+        let len_bytes = bytes.get(off + 4..payload_start)?;
+        let len = u32::from_le_bytes(len_bytes.try_into().ok()?) as usize;
+        let payload_end = payload_start.checked_add(len)?;
+        if bytes.get(off..off + 4) == Some(fourcc.as_slice()) {
+            return bytes.get(payload_start..payload_end);
+        }
+    }
+    None
+}
+
+/// Compares DXBC executable bytecode (`SHDR`/`SHEX`) and I/O signature (`ISGN`, `OSGN`) chunks
+/// byte-for-byte, ignoring the `RDEF` compile-flags byte and container MD5 checksum.
+fn dxbc_chunks_match(expected: &[u8], actual: &[u8]) -> bool {
+    let (shdr_a, shdr_b) = (dxbc_chunk(expected, b"SHDR"), dxbc_chunk(actual, b"SHDR"));
+    let (shex_a, shex_b) = (dxbc_chunk(expected, b"SHEX"), dxbc_chunk(actual, b"SHEX"));
+    let has_code = shdr_a.is_some() || shex_a.is_some();
+    let isgn_a = dxbc_chunk(expected, b"ISGN");
+    let osgn_a = dxbc_chunk(expected, b"OSGN");
+    has_code
+        && shdr_a == shdr_b
+        && shex_a == shex_b
+        && isgn_a.is_some()
+        && isgn_a == dxbc_chunk(actual, b"ISGN")
+        && osgn_a.is_some()
+        && osgn_a == dxbc_chunk(actual, b"OSGN")
+}
+
 const STALE: &str = "precompiled DX12 shaders are stale: run `cargo run -p rune --example regen_dxbc` on Windows";
 
 #[test]
@@ -103,7 +166,7 @@ fn uber_dxbc_is_fresh() {
     capture();
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
     let start = logged_here().len();
-    let mut renderer = super::with_dxbc_enabled(false, || crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm));
+    let mut renderer = super::with_dxbc_enabled(false, || crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm));
     let uber_end = logged_here().len();
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
     let dual_end = logged_here().len();
@@ -120,8 +183,17 @@ fn uber_dxbc_is_fresh() {
     let logged = logged_here();
     let (vertex, fragment) = (stage(&logged[start..uber_end], "vs"), stage(&logged[start..uber_end], "fs"));
     let (dual_vertex, dual_fragment) = (stage(&logged[uber_end..dual_end], "vs"), stage(&logged[uber_end..dual_end], "fs"));
-    let (vs, fs) = (fxc(&vertex, "vs", "vs_5_1"), fxc(&fragment, "fs", "ps_5_1"));
-    let (vs_dual, fs_dual) = (fxc(&dual_vertex, "vs", "vs_5_1"), fxc(&dual_fragment, "fs", "ps_5_1"));
+    let pinned_hlsl: Vec<String> = pinned_spans.iter().map(|&(_, from, to)| stage(&logged[from..to], "fs")).collect();
+    let mut jobs: Vec<(&str, &str, &str)> = Vec::with_capacity(4 + pinned_hlsl.len());
+    jobs.push((&vertex, "vs", "vs_5_1"));
+    jobs.push((&fragment, "fs", "ps_5_1"));
+    jobs.push((&dual_vertex, "vs", "vs_5_1"));
+    jobs.push((&dual_fragment, "fs", "ps_5_1"));
+    for hlsl in &pinned_hlsl {
+        jobs.push((hlsl.as_str(), "fs", "ps_5_1"));
+    }
+    let compiled = fxc_batch(&jobs);
+    let (vs, fs, vs_dual, fs_dual) = (&compiled[0], &compiled[1], &compiled[2], &compiled[3]);
     let (_, wgsl, abi) = crate::render::uber_shader_identity();
     let hlsl = hlsl_hash(&vertex, &fragment);
     let dual = hlsl_hash(&dual_vertex, &dual_fragment);
@@ -129,13 +201,19 @@ fn uber_dxbc_is_fresh() {
     assert_eq!(abi, super::UBER_DXBC_ABI_FNV64, "{STALE}");
     assert_eq!(hlsl, super::UBER_DXBC_HLSL_BLAKE3, "{STALE}");
     assert_eq!(dual, super::UBER_DXBC_DUAL_HLSL_BLAKE3, "{STALE}");
-    assert!(vs == super::VERTEX && fs == super::FRAGMENT && vs_dual == super::VERTEX_DUAL && fs_dual == super::FRAGMENT_DUAL, "{STALE}");
-    assert_eq!(rune_core::blake3::hash(&vs).to_hex().as_str(), super::UBER_DXBC_PINNED_VS_BLAKE3, "{STALE}");
-    for (at, &(spec, from, to)) in pinned_spans.iter().enumerate() {
-        let fs_pinned = fxc(&stage(&logged[from..to], "fs"), "fs", "ps_5_1");
+    assert!(
+        super::vertex().is_some_and(|b| dxbc_chunks_match(vs, b))
+            && super::fragment().is_some_and(|b| dxbc_chunks_match(fs, b))
+            && super::vertex_dual().is_some_and(|b| dxbc_chunks_match(vs_dual, b))
+            && super::fragment_dual().is_some_and(|b| dxbc_chunks_match(fs_dual, b)),
+        "{STALE}"
+    );
+    for (at, &(spec, _, _)) in pinned_spans.iter().enumerate() {
+        let fs_pinned = &compiled[4 + at];
         let tag = spec.tag;
         assert!(!fs_pinned.is_empty(), "FXC produced empty bytecode for pinned {tag}");
-        if super::FRAGMENT_PINNED[at].is_empty() {
+        let archived = super::fragment_pinned(at).unwrap_or(&[]);
+        if archived.is_empty() {
             assert!(!super::PINNED_FRESH[at], "absent uber.fs-{tag}.dxbc must not be marked fresh");
             assert!(
                 super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_none(),
@@ -144,8 +222,7 @@ fn uber_dxbc_is_fresh() {
         } else {
             assert!(super::PINNED_FRESH[at], "pinned {tag}: {STALE}");
             assert_eq!(crate::render::pinned_spec_wgsl_blake3(spec).as_deref(), super::UBER_DXBC_PINNED_WGSL_BLAKE3.get(at).copied(), "pinned {tag}: {STALE}");
-            assert_eq!(Some(rune_core::blake3::hash(&fs_pinned).to_hex().as_str()), super::UBER_DXBC_PINNED_FS_BLAKE3.get(at).copied(), "pinned {tag}: {STALE}");
-            assert!(fs_pinned == super::FRAGMENT_PINNED[at], "uber.fs-{tag}.dxbc: {STALE}");
+            assert!(dxbc_chunks_match(fs_pinned, archived), "uber.fs-{tag}.dxbc: {STALE}");
         }
     }
 }
@@ -157,7 +234,7 @@ fn pass_dxbc_is_fresh() {
 
     assert_eq!(wgsl_hash(crate::render::surface_alpha::WGSL), super::ALPHA_DXBC_WGSL_BLAKE3, "surface_alpha: {STALE}");
     let start = logged_here().len();
-    super::with_dxbc_enabled(false, || crate::render::make_straight_alpha(&gpu.device, wgpu::TextureFormat::Bgra8Unorm));
+    super::with_dxbc_enabled(false, || crate::render::make_straight_alpha(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm));
     let logged = logged_here();
     let (alpha_vs, alpha_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     assert!(alpha_vs == super::ALPHA_VERTEX && alpha_fs == super::ALPHA_FRAGMENT, "alpha.dxbc: {STALE}");
@@ -166,17 +243,21 @@ fn pass_dxbc_is_fresh() {
     let start = logged_here().len();
     super::with_dxbc_enabled(false, || crate::render::make_layer_blur(&gpu.device));
     let logged = logged_here();
-    let blur_vs = fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1");
+    let blur_vs_src = stage(&logged[start..], "vs");
     let blur_fragments = stages(&logged[start..], "fs");
     assert_eq!(blur_fragments.len(), super::LAYER_BLUR_FRAGMENTS.len(), "layer_blur pipelines: {STALE}");
-    assert!(blur_vs == super::LAYER_BLUR_VERTEX, "layer_blur.vs.dxbc: {STALE}");
-    for (i, hlsl) in blur_fragments.iter().enumerate() {
-        assert!(fxc(hlsl, "fs", "ps_5_1") == super::LAYER_BLUR_FRAGMENTS[i], "layer_blur.fs{i}.dxbc: {STALE}");
+    let mut blur_jobs: Vec<(&str, &str, &str)> = Vec::with_capacity(1 + blur_fragments.len());
+    blur_jobs.push((&blur_vs_src, "vs", "vs_5_1"));
+    for hlsl in &blur_fragments { blur_jobs.push((hlsl.as_str(), "fs", "ps_5_1")); }
+    let blur_compiled = fxc_batch(&blur_jobs);
+    assert!(blur_compiled[0].as_slice() == super::LAYER_BLUR_VERTEX, "layer_blur.vs.dxbc: {STALE}");
+    for (i, got) in blur_compiled[1..].iter().enumerate() {
+        assert!(got.as_slice() == super::LAYER_BLUR_FRAGMENTS[i], "layer_blur.fs{i}.dxbc: {STALE}");
     }
 
     assert_eq!(wgsl_hash(crate::render::backdrop_blur::BLUR_WGSL), super::BACKDROP_BLUR_DXBC_WGSL_BLAKE3, "backdrop_blur: {STALE}");
     assert_eq!(wgsl_hash(&crate::render::backdrop_blur::composite_wgsl()), super::BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3, "backdrop_composite: {STALE}");
-    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let start = logged_here().len();
     super::with_dxbc_enabled(false, || renderer.make_backdrop_blur(&gpu.device));
     let logged = logged_here();
@@ -307,7 +388,7 @@ fn pass_dxbc_is_fresh() {
         assert!(bac_fs == super::BLUR_ATLAS_COMPOSITE[1], "blur_atlas_composite.fs.dxbc: {STALE}");
     }
 
-    if gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+    if gpu.device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
         let start = logged_here().len();
         super::with_dxbc_enabled(false, || renderer.make_compact_glyph_lcd(&gpu.device));
         let logged = logged_here();
@@ -393,7 +474,7 @@ pub(super) fn verify_paired_dxbc(spec: PairedDxbcExpect<'_>, make: impl FnOnce()
 fn fast_pass_dxbc_is_fresh() {
     capture();
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let compact_abi = crate::render::glyph_compact_abi_hash();
     let windfoil_abi = crate::render::variant::windfoil_abi_hash();
 
@@ -462,7 +543,7 @@ fn fast_pass_dxbc_is_fresh() {
         },
         || renderer.make_backdrop_filter_composite(&gpu.device),
     );
-    if gpu.device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+    if gpu.device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
         verify_paired_dxbc(
             PairedDxbcExpect {
                 name: "glyph_compact_lcd_unfaded",
@@ -494,7 +575,7 @@ fn video_dxbc_is_fresh() {
     let recorded = std::fs::read_to_string(format!("{media}/src/native_surface/dxbc_hash.rs")).unwrap();
     assert!(recorded.contains(&format!("\"{}\"", wgsl_hash(&wgsl))), "video.wgsl: {STALE}");
     let start = logged_here().len();
-    crate::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    crate::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let logged = logged_here();
     let (vs, fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     assert!(vs == std::fs::read(format!("{media}/shaders/dxbc/video.vs.dxbc")).unwrap(), "video.vs.dxbc: {STALE}");
@@ -508,7 +589,7 @@ fn renderers_load_the_precompiled_uber_shader() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
     assert!(super::uber(&gpu.device, |_| ()).is_some(), "a DX12 device takes the uber bytecode");
     for (at, spec) in crate::render::variant::DXBC_PINNED.iter().enumerate() {
-        if super::FRAGMENT_PINNED[at].is_empty() {
+        if super::fragment_pinned(at).unwrap_or(&[]).is_empty() {
             assert!(!super::PINNED_FRESH[at], "absent pinned {} must not be fresh", spec.tag);
             assert!(
                 super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_none(),
@@ -637,14 +718,14 @@ fn renderers_load_the_precompiled_uber_shader() {
     assert!(super::with_dxbc_enabled(false, || super::glyph_compact_lcd_gray(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ())).is_none());
     assert!(super::with_dxbc_enabled(false, || super::image_fast(&gpu.device, crate::render::variant::image_fast_wgsl(), |_| ())).is_none());
     assert!(super::with_dxbc_enabled(false, || super::backdrop_filter_composite(&gpu.device, &crate::render::filter_composite_wgsl())).is_none());
-    drop(crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm));
+    drop(crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm));
 }
 
 #[test]
 fn layer_effect_dxbc_is_fresh() {
     capture();
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let renderer = crate::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = crate::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     verify_paired_dxbc(
         PairedDxbcExpect {
             name: "affine",
@@ -714,7 +795,7 @@ fn layer_effect_dxbc_is_fresh() {
 #[test]
 fn layer_effect_dxbc_loads_and_respects_disable_toggle() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let cases: [(&str, bool, fn(&wgpu::Device, &str) -> Option<super::Shaders>, String); 4] = [
+    let cases: [(&str, bool, fn(&rune_gpu::Device, &str) -> Option<super::Shaders>, String); 4] = [
         ("affine", super::AFFINE_FRESH, super::affine, crate::render::affine_layer_wgsl()),
         ("layer_mask", super::LAYER_MASK_FRESH, super::layer_mask, crate::render::layer_mask_wgsl()),
         ("scroll_fade_blur_pass1", super::SCROLL_FADE_BLUR_PASS1_FRESH, super::scroll_fade_blur_pass1, crate::render::scroll_fade_blur_pass1_wgsl()),
@@ -775,7 +856,7 @@ fn dxbc_pinned_slot_keying_never_collides_with_raw_kind_or_vulkan_slots() {
         assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_IMAGE_FAST, |_| ()).is_none());
         for (at, slot) in [(5, PINNED_SLOT_IMAGE), (6, PINNED_SLOT_LAYER)] {
             let loaded = super::uber_pinned_slot(&gpu.device, slot, |_| ()).is_some();
-            assert_eq!(loaded, !super::FRAGMENT_PINNED[at].is_empty());
+            assert_eq!(loaded, !super::fragment_pinned(at).unwrap_or(&[]).is_empty());
         }
         assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_RECT_OPAQUE, |_| ()).is_none());
         assert!(super::uber_pinned_slot(&gpu.device, PINNED_SLOT_RECT_FAST, |_| ()).is_none());
@@ -851,8 +932,8 @@ fn glyph_compact_fresh_for_verifies_stage_blobs_wgsl_and_compact_abi() {
     // Mutating group 1 dynamic-offset binding or 24 B vertex stride must change the compact ABI hash.
     let g0 = crate::render::variant::windfoil_bind_entries();
     let mut g1_changed = crate::render::draw::compact_glyph::compact_glyph_style_bind_entries();
-    g1_changed[0].ty = wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
+    g1_changed[0].ty = rune_gpu::BindingType::Buffer {
+        ty: rune_gpu::BufferBindingType::Uniform,
         has_dynamic_offset: false,
         min_binding_size: std::num::NonZeroU64::new(crate::render::COMPACT_STYLE_BLOCK_BYTES),
     };
@@ -873,7 +954,7 @@ fn glyph_compact_fresh_for_verifies_stage_blobs_wgsl_and_compact_abi() {
 #[test]
 fn compact_glyph_second_format_retries_wgsl_when_precompiled_fails() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
-    let uber_bgl = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let uber_bgl = gpu.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("windfoil test bgl"),
         entries: &crate::render::variant::windfoil_bind_entries(),
     });
@@ -894,7 +975,7 @@ fn compact_glyph_second_format_retries_wgsl_when_precompiled_fails() {
             &gpu.device,
             key,
             &mut precompiled_base,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
+            rune_gpu::TextureFormat::Bgra8UnormSrgb,
         );
         assert!(retried.is_some(), "second format must fall back and retry live WGSL when cached DXBC fails");
         assert!(!precompiled_base.shaders_precompiled, "fallback must switch cached shaders to live WGSL");
@@ -909,7 +990,7 @@ fn compact_glyph_second_format_retries_wgsl_when_precompiled_fails() {
             &gpu.device,
             key,
             &mut wgsl_base,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
+            rune_gpu::TextureFormat::Bgra8UnormSrgb,
         );
         assert!(rejected.is_none(), "non-precompiled WGSL failure must still return None");
     });

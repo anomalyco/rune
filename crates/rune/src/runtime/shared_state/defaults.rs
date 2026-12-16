@@ -11,7 +11,7 @@ pub(crate) struct SharedWindowDefaults {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) present_mode: Option<wgpu::PresentMode>,
+    pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
@@ -24,6 +24,8 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) ambient_period: Option<std::time::Duration>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) unfocused_period: Option<std::time::Duration>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) rest_after: std::time::Duration,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) prewarm_effects: crate::PrewarmEffects,
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -58,6 +60,7 @@ impl Default for SharedWindowDefaults {
             reveal_fps: 0.0,
             ambient_period: None,
             unfocused_period: None,
+            rest_after: crate::window::rest::REST_AFTER,
             prewarm_effects: crate::PrewarmEffects::NONE,
             prewarm_effects_explicit: false,
             prewarm_shaders: Vec::new(),
@@ -90,6 +93,7 @@ impl SharedWindowDefaults {
             reveal_fps: app.runtime.reveal_fps,
             ambient_period: app.ambient_period,
             unfocused_period: app.unfocused_period,
+            rest_after: app.rest_after,
             prewarm_effects: app.prewarm_effects,
             prewarm_effects_explicit: app.prewarm_effects_explicit,
             prewarm_shaders: app.prewarm_shaders.clone(),

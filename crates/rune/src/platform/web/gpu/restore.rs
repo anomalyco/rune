@@ -162,12 +162,12 @@ pub(in crate::platform::web) fn unconfigure_surface(side: &mut GpuSide) -> bool 
     if !should_unconfigure {
         return false;
     }
+    side.configure_gen
+        .set(side.configure_gen.get().wrapping_add(1));
     side.retry_due.set(None);
     side.damage.reset();
     side.renderer.disarm_pose();
-    if let Some(canvas) = side.canvas.as_ref() {
-        super::super::health::unconfigure_webgpu_canvas(canvas);
-    }
+    side.surface.unconfigure();
     true
 }
 
@@ -221,7 +221,7 @@ pub(in crate::platform::web) fn on_covered_resized(side: &mut GpuSide) {
 /// Acquires the next canvas texture, reconfiguring and retrying once on `Outdated`/`Lost`.
 pub(in crate::platform::web) fn acquire_texture(
     side: &mut GpuSide,
-) -> Result<wgpu::SurfaceTexture, crate::window::Missed> {
+) -> Result<rune_gpu::SurfaceTexture, crate::window::Missed> {
     if !can_draw(side) || side.config.width == 0 || side.config.height == 0 {
         return Err(crate::window::Missed::Occluded);
     }
@@ -229,7 +229,7 @@ pub(in crate::platform::web) fn acquire_texture(
     let mut retries = 1u8;
     loop {
         let cur_gen = side.configure_gen.get();
-        let scopes = if side.backend == wgpu::Backend::BrowserWebGpu
+        let scopes = if side.backend == rune_gpu::Backend::BrowserWebGpu
             && side.checked_acquire_gen.get() != cur_gen
         {
             side.checked_acquire_gen.set(cur_gen);
@@ -259,16 +259,16 @@ pub(in crate::platform::web) fn acquire_texture(
             });
         }
         let (frame, status) = match current {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+            rune_gpu::CurrentSurfaceTexture::Success(frame)
+            | rune_gpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 (Some(frame), WebAcquireStatus::Ready)
             }
-            wgpu::CurrentSurfaceTexture::Timeout => (None, WebAcquireStatus::Timeout),
-            wgpu::CurrentSurfaceTexture::Occluded => (None, WebAcquireStatus::Occluded),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            rune_gpu::CurrentSurfaceTexture::Timeout => (None, WebAcquireStatus::Timeout),
+            rune_gpu::CurrentSurfaceTexture::Occluded => (None, WebAcquireStatus::Occluded),
+            rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost => {
                 (None, WebAcquireStatus::OutdatedOrLost)
             }
-            wgpu::CurrentSurfaceTexture::Validation => (None, WebAcquireStatus::Validation),
+            rune_gpu::CurrentSurfaceTexture::Validation => (None, WebAcquireStatus::Validation),
         };
         match web_acquire_action(status, retries) {
             WebAcquireAction::UseTexture => {
@@ -297,7 +297,7 @@ pub(in crate::platform::web) fn adopt_canvas_gpu(
     }
     let surface = gpu
         .instance
-        .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
+        .create_surface(rune_gpu::SurfaceTarget::Canvas(canvas.clone()))
         .map_err(|e| format!("the provided GPU instance could not create a canvas surface: {e}"))?;
     if !gpu.adapter.is_surface_supported(&surface) {
         let info = gpu.adapter.get_info();

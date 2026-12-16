@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;

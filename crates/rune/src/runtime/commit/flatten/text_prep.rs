@@ -95,7 +95,7 @@ fn clear_live_text_conflict_cold(t: &mut crate::cold::SharedBox<TextSpec>, reaso
 fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     // Rich links carry URLs and can expose them through hover, copy and tree children.
     let keep_revealed_deco = input.is_none() && t.cold.secure_revealed;
-    let keep_revealed_input_span_styles = input.is_some_and(|inp| !inp.edit.is_masked());
+    let keep_revealed_input_span_styles = input.is_some_and(|inp| !crate::runtime::hooks::input_prep_flags(inp).is_masked);
     t.selectable = false;
     if let Some(cold) = t.cold.get_mut_if_some() {
         cold.text_indent = 0.0;
@@ -125,6 +125,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
                 rare.advance_in = None;
                 rare.live = None;
                 rare.live_reflow = false;
+                rare.copy_edit = None;
             }
         }
     }
@@ -137,7 +138,29 @@ pub(super) fn prepare_text(
     scale: f32,
     flow: Option<crate::el::Flow>,
     in_secure: bool,
+    defer_shape: bool,
 ) -> (Option<u64>, bool) {
+    // Fast path for plain text leaves inside previously `DEFERRED_OFFSCREEN` rows: canonicalize
+    // direction in O(1), skip `key_shape_with` byte hashing, and force-dirty Taffy measurement
+    // so entering the visible window always keys & measures cleanly while staying offscreen avoids
+    // hashing tens of thousands of unseen rows.
+    if defer_shape
+        && input.is_none()
+        && !in_secure
+        && let Some(t) = text
+        && !t.redacted
+        && t.spans.is_empty()
+        && t.cold.get().is_none()
+        && t.positioned().is_none()
+        && !t.has_display_projection()
+    {
+        let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow));
+        if t.dir() != dir {
+            t.set_dir(dir);
+        }
+        t.defer_shape_at_scale(scale.to_bits());
+        return (Some(0), true);
+    }
     if in_secure && let Some(t) = text && !t.redacted {
         // Inherited `.secure()` container descendants keep their visual text on screen while
         // setting `redacted = true` so layout, elision, shape keys, and raster caches stay
@@ -145,12 +168,7 @@ pub(super) fn prepare_text(
         t.redacted = true;
         t.clear_shape();
         if let Some(inp) = input {
-            crate::text::ParagraphLayout::evict_model_edit_hints(inp.edit.model_id());
-            if t.is_input_plain_content() {
-                t.replace_content(inp.edit.display().0.into());
-            } else {
-                t.content.materialize_owned();
-            }
+            crate::runtime::hooks::prepare_secure_input_text(t, inp);
         } else {
             t.cold.secure_revealed = true;
         }
@@ -161,7 +179,7 @@ pub(super) fn prepare_text(
         && let dir = if dir == crate::el::TextDir::ByteOrder {
             dir
         } else {
-            input.and_then(|i| i.edit.forced_dir()).map_or(dir, crate::el::TextDir::Fixed)
+            input.and_then(|i| crate::runtime::hooks::input_prep_flags(i).forced_dir).map_or(dir, crate::el::TextDir::Fixed)
         }
         && t.dir() != dir
     {
@@ -187,7 +205,7 @@ pub(super) fn prepare_text(
     if let Some(t) = text && t.redacted {
         scrub_redacted_text_cold(t, input);
     }
-    if input.is_some_and(|i| i.edit.is_hidden_multiline()) && let Some(t) = text {
+    if input.is_some_and(|i| crate::runtime::hooks::input_prep_flags(i).is_hidden_multiline) && let Some(t) = text {
         // The fixed mask stays one line even in a field narrower than twelve bullets.
         if t.wrap { t.wrap = false; }
     } else if input.is_none()
@@ -270,7 +288,7 @@ pub(super) fn text_measure_key(
     }
     let measure = text.map(|t| t.shape().map_or(0, |s| s.1) ^ u64::from(t.wrap) ^ (u64::from(t.truncate || t.truncate_fade) << 1)
         ^ ((t.max_lines as u64) << 2)
-        ^ (u64::from(input.is_some_and(|i| i.edit.is_revealed()) || t.cold.secure_revealed) << 3)
+        ^ (u64::from(input.is_some_and(|i| crate::runtime::hooks::input_prep_flags(i).is_revealed) || t.cold.secure_revealed) << 3)
         ^ (u64::from(t.wrap_anywhere()) << 4) ^ (u64::from(t.greedy()) << 5) ^ (u64::from(t.by_line) << 6)
         ^ ((t.elide() as u64) << 7)
         ^ match t.cold.align_y { Align::Start => 0, Align::Center => 1u64 << 9, Align::End => 2u64 << 9 }
@@ -291,7 +309,7 @@ pub(super) fn text_measure_key(
                     ^ 0x7465_7874_636f_6c73
             }
         }
-        ^ super::super::text_layout::placeholder_measure_key(input, t, scale).rotate_left(29));
+        ^ input.map_or(0, |inp| crate::runtime::hooks::placeholder_measure_key(inp, t, scale)).rotate_left(29));
     // Secure leaves remeasure without retaining a content-derived dictionary oracle.
     let secure_measure = text.is_some_and(|t| t.redacted);
     let measure = if secure_measure { Some(0) } else { measure };

@@ -2,8 +2,6 @@
 
 use std::cell::RefCell;
 
-use rustc_hash::FxHashMap;
-
 use super::cover::{hint_y, integrate_x, moved, y_lanes_on};
 use super::lanes::{F8, Lanes, MAX_LANES};
 use super::store::OutlineStore;
@@ -34,20 +32,134 @@ pub(crate) fn fill_mask(store: &OutlineStore, fill: &Fill, at: [u32; 2], w: u32,
     });
 }
 
+type RowKey = [u32; 7];
+
+/// Reusable CSR scratch buffers for [`share_rows_into`], holding contiguous index slices for each
+/// row-sharing group without per-group `Vec` allocations or a hash map.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct RowGroupsScratch {
+    entries: Vec<(RowKey, u32)>,
+    ranges: Vec<(u32, u32)>,
+    indices: Vec<u32>,
+}
+
+impl RowGroupsScratch {
+    /// Clears all groups while preserving backing capacities.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.ranges.clear();
+        self.indices.clear();
+    }
+
+    /// Number of row-sharing groups currently stored.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// Whether zero groups are currently stored.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Returns the index slice for group `index`, if in range.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&[u32]> {
+        let &(start, end) = self.ranges.get(index)?;
+        Some(&self.indices[start as usize..end as usize])
+    }
+
+    /// Iterates over every group's index slice in order.
+    #[inline]
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u32]> {
+        self.ranges.iter().map(|&(start, end)| &self.indices[start as usize..end as usize])
+    }
+
+    /// Reorders stored groups by `key` without reallocating or changing within-group order.
+    pub fn sort_by_key<K: Ord>(&mut self, mut key: impl FnMut(&[u32]) -> K) {
+        let indices = &self.indices;
+        self.ranges.sort_unstable_by_key(|&(start, end)| key(&indices[start as usize..end as usize]));
+    }
+
+    /// Clears groups and shrinks oversized capacities to `peak_*` when exceeding `2×` peak.
+    pub fn trim_hysteresis(&mut self, peak_fills: usize, peak_groups: usize) {
+        self.clear();
+        if self.entries.capacity() > peak_fills.saturating_mul(2) {
+            self.entries.shrink_to(peak_fills);
+        }
+        if self.ranges.capacity() > peak_groups.saturating_mul(2) {
+            self.ranges.shrink_to(peak_groups);
+        }
+        if self.indices.capacity() > peak_fills.saturating_mul(2) {
+            self.indices.shrink_to(peak_fills);
+        }
+    }
+
+    /// Clears groups and shrinks capacities down to the requested element floors.
+    pub fn shrink_to(&mut self, fills_floor: usize, groups_floor: usize) {
+        shrink_clear(&mut self.entries, fills_floor);
+        shrink_clear(&mut self.ranges, groups_floor);
+        shrink_clear(&mut self.indices, fills_floor);
+    }
+
+    /// Clears groups and releases every backing allocation to zero capacity.
+    pub fn release(&mut self) {
+        self.shrink_to(0, 0);
+    }
+
+    /// Total heap capacity retained across scratch vectors, in bytes.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(RowKey, u32)>()
+            + self.ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.indices.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+/// Partitions `fills` into contiguous groups whose masks share their rows (record, hint, scale,
+/// radius, coverage function, height, and pen y), storing slices in `scratch` in first-seen group
+/// order with ascending original indices inside each group.
+#[doc(hidden)]
+pub fn share_rows_into(fills: &[QueuedFill], scratch: &mut RowGroupsScratch) {
+    scratch.clear();
+    if fills.is_empty() {
+        return;
+    }
+    scratch.entries.reserve(fills.len());
+    scratch.indices.reserve(fills.len());
+    for (i, q) in fills.iter().enumerate() {
+        let f = &q.fill;
+        let key = [f.record, f.hint, f.scale.to_bits(), f.radius.to_bits(), f.coverage, q.rect[3], f.pen[1].to_bits()];
+        scratch.entries.push((key, i as u32));
+    }
+    scratch.entries.sort_unstable();
+    let mut start = 0u32;
+    let mut prev = scratch.entries[0].0;
+    for &(key, idx) in &scratch.entries {
+        if key != prev {
+            let end = scratch.indices.len() as u32;
+            scratch.ranges.push((start, end));
+            start = end;
+            prev = key;
+        }
+        scratch.indices.push(idx);
+    }
+    scratch.ranges.push((start, scratch.indices.len() as u32));
+    let indices = &scratch.indices;
+    scratch.ranges.sort_unstable_by_key(|&(s, _)| indices[s as usize]);
+}
+
 /// Groups of `fills` whose masks share their rows, as indices, in first-seen order: one outline
 /// and look (record, hint, scale, radius, coverage function), one height and one pen y. A glyph
 /// drawn at several x phases is one group; only its texels' x differ.
 #[doc(hidden)]
 pub fn share_rows(fills: &[QueuedFill]) -> Vec<Vec<u32>> {
-    let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut index: FxHashMap<[u32; 7], usize> = FxHashMap::with_capacity_and_hasher(fills.len(), Default::default());
-    for (i, q) in fills.iter().enumerate() {
-        let f = &q.fill;
-        let key = [f.record, f.hint, f.scale.to_bits(), f.radius.to_bits(), f.coverage, q.rect[3], f.pen[1].to_bits()];
-        let k = *index.entry(key).or_insert_with(|| { groups.push(Vec::new()); groups.len() - 1 });
-        groups[k].push(i as u32);
-    }
-    groups
+    let mut scratch = RowGroupsScratch::default();
+    share_rows_into(fills, &mut scratch);
+    scratch.iter().map(<[u32]>::to_vec).collect()
 }
 
 /// Fills one group of [`share_rows`] (`group` indexes `fills`), each mask into its `outs` entry
@@ -109,8 +221,9 @@ struct Scratch {
     by_min: Vec<u32>,
     tail: Vec<f32>,
     ly: Vec<f32>,
-    /// Per group of texels and piece, the piece's term in each lane; the integrals to fill in.
+    /// Compact active per-group piece terms indexed by `group_slot_starts`; integrals to fill in.
     slots: Vec<[f32; MAX_LANES]>,
+    group_slot_starts: Vec<u32>,
     started: Vec<[f32; MAX_LANES]>,
     jobs: Vec<Job>,
 }
@@ -275,14 +388,13 @@ fn rows_in<L: Lanes>(s: &mut Scratch, store: &OutlineStore, fill: &Fill, at_y: u
     // starts from the tail of the pieces not yet spanning it, then adds each piece's term in
     // that order.
     s.by_min.clear();
+    s.by_min.reserve(s.rows.len());
     s.tail.clear();
     for row in 0..h as usize {
         let (a, b) = (s.starts[row] as usize, s.starts[row + 1] as usize);
         let rows = &s.rows[a..b];
-        for i in 0..rows.len() as u32 {
-            let at = s.by_min[a..].partition_point(|&j| rows[j as usize].x[0].total_cmp(&rows[i as usize].x[0]).is_le());
-            s.by_min.insert(a + at, i);
-        }
+        s.by_min.extend(0..rows.len() as u32);
+        s.by_min[a..b].sort_by(|&i, &j| rows[i as usize].x[0].total_cmp(&rows[j as usize].x[0]));
         let base = s.tail.len();
         s.tail.resize(base + rows.len() + 1, 0.0);
         for k in (0..rows.len()).rev() { s.tail[base + k] = s.tail[base + k + 1] + rows[s.by_min[a + k] as usize].right; }
@@ -449,24 +561,42 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
         // Each group of `L::N` texels (a short last group repeats its last texel) and each piece
         // spanning any of them: per lane, the constant the piece adds there, then the integrals
         // where a lane's texel meets the piece's stretch, taken `L::N` at a time across the row.
-        let n = rows.len();
         let groups = (w as usize).div_ceil(L::N);
         s.slots.clear();
-        s.slots.resize(groups * n, [0.0; MAX_LANES]);
+        s.group_slot_starts.clear();
+        s.group_slot_starts.push(0);
         s.started.clear();
         s.jobs.clear();
         for g in 0..groups {
             let c0 = (g * L::N) as u32;
             let lanes = (w - c0).min(L::N as u32) as usize;
             let lxs: [f32; MAX_LANES] = std::array::from_fn(|k| lx_of(c0 + k.min(lanes - 1) as u32));
+            let min_lx = lxs[0];
+            let max_lx = lxs[lanes - 1];
+            let lane_mask = if lanes >= 32 { u32::MAX } else { (1u32 << lanes) - 1 };
             let lx = L::load(&lxs);
             // How many pieces, in left-edge order, have started to span each lane's texel.
             let mut started = zero;
-            for (k, &i) in by_min.iter().enumerate() {
+            for &i in by_min {
                 let rp = &rows[i as usize];
+                if rp.x[0] - max_lx >= hw {
+                    break;
+                }
+                if rp.x[1] - min_lx <= -hw {
+                    if rp.x[0] - min_lx < hw {
+                        started = started + one;
+                    } else {
+                        let begun = (L::splat(rp.x[0]) - lx).lt(half);
+                        started = started + L::select(begun, one, zero);
+                    }
+                    continue;
+                }
                 let begun = (L::splat(rp.x[0]) - lx).lt(half);
                 started = started + L::select(begun, one, zero);
                 let spans = L::and(begun, (L::splat(rp.x[1]) - lx).gt(-half));
+                if L::bits(spans) & lane_mask == 0 {
+                    continue;
+                }
                 let (constant, integral) = match rp.stretch {
                     Stretch::Empty => continue,
                     Stretch::Within { lo, hi, right } => {
@@ -476,9 +606,9 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
                     }
                     Stretch::Bent => (zero, spans),
                 };
-                let slot = g * n + k;
-                s.slots[slot] = constant.store();
-                let mut wanted = L::bits(integral) & ((1u32 << lanes) - 1);
+                let slot = s.slots.len();
+                s.slots.push(constant.store());
+                let mut wanted = L::bits(integral) & lane_mask;
                 while wanted != 0 {
                     let lane = wanted.trailing_zeros();
                     wanted &= wanted - 1;
@@ -486,6 +616,7 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
                 }
             }
             s.started.push(started.store());
+            s.group_slot_starts.push(s.slots.len() as u32);
         }
         for chunk in s.jobs.chunks(L::N) {
             let mut v = [[0.0f32; MAX_LANES]; 8];
@@ -509,11 +640,14 @@ fn texels_in_mode<L: Lanes, const SUBPIXEL: bool>(
         for g in 0..groups {
             let c0 = g * L::N;
             let lanes = (w as usize - c0).min(L::N);
+            let g_start = s.group_slot_starts[g] as usize;
+            let g_end = s.group_slot_starts[g + 1] as usize;
             let mut tails = [0.0f32; MAX_LANES];
             for k in 0..L::N {
-                tails[k] = tail[s.started[g][k] as usize];
+                let t = tail[s.started[g][k] as usize];
+                tails[k] = if t == 0.0 { 0.0 } else { t };
             }
-            let acc = s.slots[g * n..(g + 1) * n].iter().fold(L::load(&tails), |acc, v| acc + L::load(v)).store();
+            let acc = s.slots[g_start..g_end].iter().fold(L::load(&tails), |acc, v| acc + L::load(v)).store();
             for (k, &v) in acc[..lanes].iter().enumerate() { out[base + c0 + k] = byte(v, hw); }
         }
         if let Some(c) = census.as_deref_mut() {
@@ -557,9 +691,11 @@ pub(super) fn trim_scratch(idle_rest: bool) {
         shrink_clear(&mut s.tail, f(128));
         shrink_clear(&mut s.ly, f(64));
         shrink_clear(&mut s.slots, f(128));
+        shrink_clear(&mut s.group_slot_starts, f(32));
         shrink_clear(&mut s.started, f(32));
         shrink_clear(&mut s.jobs, f(128));
     }).ok();
+    crate::atlas::fill::trim_cpu_flush_scratch(idle_rest);
 }
 
 #[cfg(test)]
@@ -574,13 +710,14 @@ pub(super) fn inflate_scratch_for_test(cap: usize) {
         s.tail.reserve(cap);
         s.ly.reserve(cap);
         s.slots.reserve(cap);
+        s.group_slot_starts.reserve(cap);
         s.started.reserve(cap);
         s.jobs.reserve(cap);
     });
 }
 
 #[cfg(test)]
-pub(super) fn scratch_capacities_for_test() -> [usize; 11] {
+pub(super) fn scratch_capacities_for_test() -> [usize; 12] {
     SCRATCH.with_borrow(|s| [
         s.pieces.capacity(),
         s.bands.capacity(),
@@ -591,100 +728,12 @@ pub(super) fn scratch_capacities_for_test() -> [usize; 11] {
         s.tail.capacity(),
         s.ly.capacity(),
         s.slots.capacity(),
+        s.group_slot_starts.capacity(),
         s.started.capacity(),
         s.jobs.capacity(),
     ])
 }
 
 #[cfg(test)]
-mod f8_tests {
-    use super::super::lanes::{F8, Lanes};
-    #[cfg(feature = "embedded-fonts")]
-    use super::super::lanes::{F4, Portable};
-    #[cfg(feature = "embedded-fonts")]
-    use super::{QueuedFill, fill_shared, share_rows};
-
-    #[test]
-    fn f8_lane_ops_match_scalar_bit_for_bit() {
-        let a = [-2.5f32, -0.0, 0.0, 0.25, 1.0, 3.5, 9.0, 16.25];
-        let b = [1.5f32, 0.0, -0.5, 0.25, 2.0, -4.0, 3.0, 2.5];
-        let fa = F8::load(&a);
-        let fb = F8::load(&b);
-
-        assert_eq!((fa + fb).store().map(f32::to_bits), std::array::from_fn(|i| (a[i] + b[i]).to_bits()));
-        assert_eq!((fa - fb).store().map(f32::to_bits), std::array::from_fn(|i| (a[i] - b[i]).to_bits()));
-        assert_eq!((fa * fb).store().map(f32::to_bits), std::array::from_fn(|i| (a[i] * b[i]).to_bits()));
-        assert_eq!((fa / F8::splat(2.5)).store().map(f32::to_bits), std::array::from_fn(|i| (a[i] / 2.5).to_bits()));
-        assert_eq!((-fa).store().map(f32::to_bits), std::array::from_fn(|i| (-a[i]).to_bits()));
-        let pos = fa.max(F8::splat(0.0));
-        assert_eq!(
-            pos.sqrt().store().map(f32::to_bits),
-            std::array::from_fn(|i| <f32 as Lanes>::max(a[i], 0.0).sqrt().to_bits()),
-        );
-
-        let lt = fa.lt(fb);
-        let le = fa.le(fb);
-        let ge = fa.ge(fb);
-        let gt = fa.gt(fb);
-        let ne = fa.ne(fb);
-        let expected_bits = |pred: fn(f32, f32) -> bool| -> u32 {
-            (0..8).fold(0u32, |acc, i| acc | (u32::from(pred(a[i], b[i])) << i))
-        };
-        assert_eq!(F8::bits(lt), expected_bits(|x, y| x < y));
-        assert_eq!(F8::bits(le), expected_bits(|x, y| x <= y));
-        assert_eq!(F8::bits(ge), expected_bits(|x, y| x >= y));
-        assert_eq!(F8::bits(gt), expected_bits(|x, y| x > y));
-        assert_eq!(F8::bits(ne), expected_bits(|x, y| x != y));
-        assert_eq!(F8::bits(F8::and(le, ne)), F8::bits(lt));
-        assert_eq!(F8::bits(F8::and_not(ge, gt)), expected_bits(|x, y| x == y));
-        assert_eq!(F8::bits(F8::same(lt, le)), expected_bits(|x, y| (x < y) == (x <= y)));
-        assert_eq!(
-            F8::select(lt, fa, fb).store().map(f32::to_bits),
-            std::array::from_fn(|i| (if a[i] < b[i] { a[i] } else { b[i] }).to_bits()),
-        );
-    }
-
-    #[cfg(feature = "embedded-fonts")]
-    #[test]
-    fn f8_fill_shared_matches_f4_portable_and_scalar_byte_for_byte() {
-        use crate::{FontSmoothing, SubpixelOrder, TextStyle, TextSystem, note_dual_source, outline};
-
-        note_dual_source(true);
-        for (smoothing, order) in [
-            (FontSmoothing::Windfoil, SubpixelOrder::Rgb),
-            (FontSmoothing::WindfoilRgb, SubpixelOrder::Rgb),
-            (FontSmoothing::WindfoilRgb, SubpixelOrder::Bgr),
-        ] {
-            let mut ts = TextSystem::default();
-            let _guard = ts.set_respect_user_font_smoothing(false);
-            ts.atlas.outlines.set_support(outline::Support::MasksOnly);
-            ts.set_font_smoothing(smoothing);
-            let _ = ts.set_subpixel_order(order);
-            let style = TextStyle::new(14.0, 500.0);
-            let layout = ts.layout_rich("il1MWQg08&@#%(){}[]", &[], style, 1.5, None);
-            let mut quads = Vec::new();
-            ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 16.0], 1.5, false, &mut quads);
-            let fills: Vec<QueuedFill> = ts
-                .atlas
-                .take_cpu_fills()
-                .into_iter()
-                .flat_map(|(_, v)| v)
-                .collect();
-            assert!(!fills.is_empty(), "expected queued Windfoil fills for {smoothing:?}/{order:?}");
-
-            for group in share_rows(&fills) {
-                let mut out_f8: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                let mut out_f4: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                let mut out_p4: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                let mut out_s1: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                fill_shared::<F8>(&ts.atlas.outlines, &fills, &group, &mut out_f8, None);
-                fill_shared::<F4>(&ts.atlas.outlines, &fills, &group, &mut out_f4, None);
-                fill_shared::<Portable>(&ts.atlas.outlines, &fills, &group, &mut out_p4, None);
-                fill_shared::<f32>(&ts.atlas.outlines, &fills, &group, &mut out_s1, None);
-                assert_eq!(out_f8, out_f4, "F8 vs F4 mismatch for {smoothing:?}/{order:?}");
-                assert_eq!(out_f8, out_p4, "F8 vs Portable mismatch for {smoothing:?}/{order:?}");
-                assert_eq!(out_f8, out_s1, "F8 vs f32 mismatch for {smoothing:?}/{order:?}");
-            }
-        }
-    }
-}
+#[path = "fill_tests.rs"]
+mod fill_tests;

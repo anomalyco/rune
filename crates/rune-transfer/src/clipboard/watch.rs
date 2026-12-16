@@ -10,7 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::lock;
 
@@ -265,7 +265,7 @@ impl SelectionTracker {
 /// Ignores other selections (such as `PRIMARY`). Non-zero owners always report a change (matching
 /// repeated `SetSelectionOwner` calls by the same client window); owner-cleared events
 /// (`owner == 0`) report a change only when an owner was previously tracked.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 pub(crate) fn step_xfixes_selection(
     had_owner: &mut bool,
     selection: u32,

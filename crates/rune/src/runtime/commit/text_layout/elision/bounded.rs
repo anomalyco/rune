@@ -1,7 +1,8 @@
 //! Bounded prefix and suffix slicing for `El::max_lines` clamping so multi-MB text stays
 //! proportional to the visible lines rather than shaping or grapheme-segmenting the entire string.
 
-use super::super::{FIT_SLACK, Ink, Layout, Rc, TextSpec, TextSystem};
+use crate::text::BrokenParagraph;
+use super::super::{FIT_SLACK, Rc, TextSpec, TextSystem};
 use super::{Elision, cut_bounds, last_line_width, spec_elide_keys, spec_middle_options};
 
 #[cfg(test)]
@@ -308,7 +309,7 @@ pub(in crate::runtime::commit::text_layout) fn is_unbreakable_tail(
 }
 
 /// Content advance (`indent + advance - hanging_advance`) of the widest line in `l`.
-pub(super) fn max_line_content_width(l: &Layout<Ink>) -> f32 {
+pub(super) fn max_line_content_width(l: &BrokenParagraph) -> f32 {
     l.lines()
         .map(|line| {
             let m = line.metrics();
@@ -317,14 +318,14 @@ pub(super) fn max_line_content_width(l: &Layout<Ink>) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
-fn line_width_at(l: &Layout<Ink>, idx: usize) -> f32 {
+fn line_width_at(l: &BrokenParagraph, idx: usize) -> f32 {
     l.get(idx).map_or(0.0, |line| {
         let m = line.metrics();
         m.inline_min_coord + m.indent + m.advance - m.hanging_advance
     })
 }
 
-fn line_overflows_fit(l: &Layout<Ink>, idx: usize, max_w: f32, margin: f32) -> bool {
+fn line_overflows_fit(l: &BrokenParagraph, idx: usize, max_w: f32, margin: f32) -> bool {
     l.get(idx).is_some_and(|line| {
         let m = line.metrics();
         let room = (m.inline_max_coord - m.inline_min_coord).min(max_w);
@@ -334,7 +335,7 @@ fn line_overflows_fit(l: &Layout<Ink>, idx: usize, max_w: f32, margin: f32) -> b
 
 #[allow(clippy::too_many_arguments)]
 fn probe_sufficient(
-    l: &Layout<Ink>,
+    l: &BrokenParagraph,
     content: &str,
     prefix_end: usize,
     lines: usize,
@@ -390,9 +391,9 @@ fn layout_prefix(
     prefix_end: usize,
     scale: f32,
     wrap: Option<f32>,
-    align: parley::Alignment,
+    align: crate::text::Alignment,
     live: bool,
-) -> Rc<Layout<Ink>> {
+) -> Rc<BrokenParagraph> {
     record_clamp_layout_bytes(prefix_end);
     let mut input = spec.as_text_input_with(None, scale);
     input.content = content;
@@ -481,9 +482,9 @@ fn layout_clamped_probe(
     scale: f32,
     max_w: Option<f32>,
     wrap: Option<f32>,
-    align: parley::Alignment,
+    align: crate::text::Alignment,
     live: bool,
-) -> (Rc<Layout<Ink>>, usize) {
+) -> (Rc<BrokenParagraph>, usize) {
     let lines = spec.max_lines as usize;
     if lines == 0 || content.is_empty() {
         return (layout_prefix(text, spec, content, content.len(), scale, wrap, align, live), content.len());
@@ -541,10 +542,10 @@ pub(in crate::runtime) fn layout_clamped_for_measure(
     scale: f32,
     w: Option<f32>,
     live: bool,
-) -> Rc<Layout<Ink>> {
+) -> Rc<BrokenParagraph> {
     let max_w = w.map(|w| w * scale);
     let wrap = max_w.map(|mw| mw + FIT_SLACK);
-    layout_clamped_probe(text, spec, content, scale, max_w, wrap, parley::Alignment::Start, live).0
+    layout_clamped_probe(text, spec, content, scale, max_w, wrap, crate::text::Alignment::Start, live).0
 }
 
 /// Bounded layout for Taffy leaf measurement of a `max_lines > 0` multi-column text leaf.
@@ -567,7 +568,7 @@ pub(in crate::runtime) fn layout_clamped_columns_for_measure(
         scale,
         col_w_unslacked,
         col_w_px,
-        parley::Alignment::Start,
+        crate::text::Alignment::Start,
         false,
     )
     .0;
@@ -591,9 +592,9 @@ pub(in crate::runtime) fn layout_clamped_final(
     scale: f32,
     max_w: f32,
     wrap_w: Option<f32>,
-    align: parley::Alignment,
+    align: crate::text::Alignment,
     live: bool,
-) -> (Rc<Layout<Ink>>, Option<Elision>) {
+) -> (Rc<BrokenParagraph>, Option<Elision>) {
     let lines = spec.max_lines as usize;
     let mt = spec_middle_options(spec);
     let ellipsis_len = mt.map_or(Elision::ELLIPSIS.len(), |m| m.ellipsis_str().len());

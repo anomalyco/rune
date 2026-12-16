@@ -7,7 +7,7 @@
 //! open Core Text faces.
 
 use rune_image::pixels::Pixels;
-use zeno::Placement;
+use rune_svg::Placement;
 
 #[cfg(target_os = "ios")]
 mod core_text;
@@ -59,7 +59,7 @@ pub(super) fn unpremultiply_rgba(data: &mut [u8]) {
 #[cfg(target_os = "ios")]
 pub(crate) fn platform_rgba(
     faces: &mut ColorFaces,
-    font: &parley::FontData,
+    font: &crate::fonts::blob::FontData,
     font_ref: &skrifa::FontRef<'_>,
     glyph: u32,
     size: f32,
@@ -76,7 +76,7 @@ pub(crate) fn platform_rgba(
 #[cfg(not(target_os = "ios"))]
 pub(crate) fn platform_rgba(
     _faces: &mut ColorFaces,
-    _font: &parley::FontData,
+    _font: &crate::fonts::blob::FontData,
     _font_ref: &skrifa::FontRef<'_>,
     _glyph: u32,
     _size: f32,
@@ -87,7 +87,7 @@ pub(crate) fn platform_rgba(
 /// [`platform_rgba`] wrapped in [`Pixels`] for the colour glyph cache.
 pub(crate) fn platform(
     faces: &mut ColorFaces,
-    font: &parley::FontData,
+    font: &crate::fonts::blob::FontData,
     font_ref: &skrifa::FontRef<'_>,
     glyph: u32,
     size: f32,

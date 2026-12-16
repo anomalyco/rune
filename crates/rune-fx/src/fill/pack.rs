@@ -96,7 +96,15 @@ impl FillParams {
 
     /// Per-frame tables: colour stops (linear, then OKLab; mesh points ride in `w`), metaball
     /// paths and the blue-noise tile. `xf` = (stops offset, stop count, extra offset, extra count).
-    pub(crate) fn tables(&self, i: &mut InstRaw, rect: Rect, t: f32, seed: u32, data: &mut Vec<[f32; 4]>) {
+    pub(crate) fn tables(
+        &self,
+        i: &mut InstRaw,
+        rect: Rect,
+        t: f32,
+        seed: u32,
+        data: &mut Vec<[f32; 4]>,
+        blue_noise_offset: &mut Option<u32>,
+    ) {
         let stops = |data: &mut Vec<[f32; 4]>, s: &Stops, pts: Option<&[[f32; 2]]>| -> [f32; 2] {
             let first = data.len() as f32;
             let colors = s.as_slice();
@@ -128,9 +136,13 @@ impl FillParams {
         i.xf = [f, n, 0.0, 0.0];
         match &self.style {
             FillStyle::Dither(p) if p.pattern == DitherPattern::BlueNoise => {
-                i.xf[2] = data.len() as f32;
+                let offset = *blue_noise_offset.get_or_insert_with(|| {
+                    let start = data.len() as u32;
+                    data.extend_from_slice(cpu::blue_noise());
+                    start
+                });
+                i.xf[2] = offset as f32;
                 i.xf[3] = cpu::BLUE_N as f32;
-                data.extend_from_slice(cpu::blue_noise());
             }
             FillStyle::Metaballs(p) => {
                 i.xf[2] = data.len() as f32;

@@ -139,6 +139,7 @@ fn cold_memos_evict_after_grace_window_and_lru_when_over_cap() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -353,6 +354,7 @@ fn cold_memos_evict_oldest_and_oversized_entries_under_byte_budget() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -506,6 +508,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -531,7 +534,8 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     }
     assert_eq!(cache.gauges.cold_bytes(), 0);
 
-    // Switch to tab-b: tab-a moves from live to cold.
+    // Switch to tab-b: tab-a moves from live to cold, allocating EntryCold for cold grace metadata.
+    let entry_cold_alloc = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<EntryCold>();
     let since = cache.next_pass();
     let g = enter_cache(cache);
     drop(memo("tab-b", 0u32, || text("active tab")));
@@ -539,20 +543,22 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     cache.keep_since(since, f64::NAN);
     if procwatch::gauges_enabled() {
         assert!(cache.gauges.live_bytes() > 0);
-        assert_eq!(cache.gauges.cold_bytes(), live_a);
+        assert_eq!(cache.gauges.cold_bytes(), live_a + entry_cold_alloc);
         assert_eq!(cache.cold_bytes() as usize, cache.gauges.cold_bytes());
-        assert!(MEMO_COLD_GAUGE.get() >= live_a as i64);
+        assert!(MEMO_COLD_GAUGE.get() >= (live_a + entry_cold_alloc) as i64);
     }
 
-    // Warm cold-hit revives tab-a immediately (cold -> live), and a subsequent mid-commit
-    // replacement (version bump before keep_since) keeps live exact and cold at 0.
+    // Warm cold-hit revives tab-a immediately (cold -> live) and collapses EntryCold back to
+    // Cold::NONE, releasing the extra allocation; a subsequent mid-commit replacement keeps live
+    // exact and cold at 0.
     let live_b = cache.gauges.live_bytes();
     let g = enter_cache(cache);
     drop(memo("tab-a", 0u32, || text("hello memo gauge")));
     cache = g.finish().0;
+    assert!(cache.entries["tab-a"].cold.is_empty(), "revival must collapse EntryCold back to Cold::NONE");
     if procwatch::gauges_enabled() {
         assert_eq!(cache.gauges.cold_bytes(), 0, "warm hit transfers cold bytes to live immediately");
-        assert_eq!(cache.gauges.live_bytes(), live_b + live_a);
+        assert_eq!(cache.gauges.live_bytes(), live_b + live_a, "revival releases EntryCold allocation from live gauge");
     }
     let since = cache.next_pass();
     let g = enter_cache(cache);
@@ -611,6 +617,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -637,14 +644,21 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             .on_double_press(|_: &mut ()| {})
             .on_hover(|_: &mut ()| {})
     });
+    // In debug builds `on_hover` records its call site in `HandlersRare::sites`; in release
+    // builds only `HandlersMid` is allocated for `on_double_press`.
+    #[cfg(debug_assertions)]
+    let rare_bytes = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<crate::el::HandlersRare>();
+    #[cfg(not(debug_assertions))]
+    let rare_bytes = 0usize;
     let expected_handlers = (std::mem::size_of::<crate::el::Handlers>()
         + 2 * std::mem::size_of::<usize>()
-        + std::mem::size_of::<crate::el::HandlersRare>()
+        + std::mem::size_of::<crate::el::HandlersMid>()
+        + rare_bytes
         + 3 * CLOSURE_BOX_BYTES) as u64;
     assert_eq!(
         with_handlers - plain_el,
         expected_handlers,
-        "Handlers struct + 3 closure boxes must be accounted exactly",
+        "Handlers + HandlersMid + 3 closure boxes must be accounted exactly",
     );
 
     let plain_text = measure_cold(|| text("hello world"));
@@ -678,6 +692,8 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         + std::mem::size_of::<crate::el::ElRare>()
         + std::mem::size_of::<crate::el::virtual_rows::RowSource>()
         + 2 * CLOSURE_BOX_BYTES
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<super::Reads>()
         + std::mem::size_of::<super::deferred::Deferred>()) as u64;
     assert_eq!(
         with_virtual_rows - plain_el,
@@ -763,6 +779,7 @@ fn default_cold_max_bytes_enforces_target_ceiling() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -833,6 +850,7 @@ fn sealed_memo_reads_and_nested_have_zero_slack_and_tight_map_shrink() {
             [0; 6],
             (200.0, 200.0),
             crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
             None,
             LayoutRects::default(),
         )
@@ -860,7 +878,7 @@ fn sealed_memo_reads_and_nested_have_zero_slack_and_tight_map_shrink() {
         }
         c
     }));
-    let (recorded_val, recorded_reads) = super::reads::recording(|| {
+    let (recorded_val, mut recorded_reads) = super::reads::recording(|| {
         let mut acc = 0u32;
         for _ in 0..3 {
             for t in &tracked {
@@ -875,23 +893,26 @@ fn sealed_memo_reads_and_nested_have_zero_slack_and_tight_map_shrink() {
     assert_eq!(recorded_val, 30);
     cache = g.finish().0;
     cache.keep_since(since, f64::NAN);
+    // Hot builds defer `shrink_to_fit` until cold parking, `trim_unused`, or `rest`.
+    cache.trim_unused(f64::NAN);
 
     let entry = &cache.entries["parent"];
     assert_eq!(entry.reads.states.len(), 5);
-    assert_eq!(entry.reads.states.capacity(), entry.reads.states.len(), "sealed states must have zero slack");
-    assert_eq!(entry.reads.deps.capacity(), entry.reads.deps.len(), "sealed deps must have zero slack");
+    assert_eq!(entry.reads.states.capacity(), entry.reads.states.len(), "trimmed states must have zero slack");
+    assert_eq!(entry.reads.deps.capacity(), entry.reads.deps.len(), "trimmed deps must have zero slack");
     assert_eq!(entry.reads.cx.len(), 5);
-    assert_eq!(entry.reads.cx.capacity(), entry.reads.cx.len(), "sealed cx must have zero slack");
-    assert_eq!(entry.reads.deferred.capacity(), entry.reads.deferred.len(), "sealed deferred must have zero slack");
-    assert_eq!(entry.nested.len(), 5);
-    assert_eq!(entry.nested.capacity(), entry.nested.len(), "sealed Entry::nested must have zero slack");
+    assert_eq!(entry.reads.cx.capacity(), entry.reads.cx.len(), "trimmed cx must have zero slack");
+    assert_eq!(entry.reads.deferred.capacity(), entry.reads.deferred.len(), "trimmed deferred must have zero slack");
+    assert_eq!(entry.cold.nested.len(), 5);
+    assert_eq!(entry.cold.nested.capacity(), entry.cold.nested.len(), "trimmed EntryCold::nested must have zero slack");
 
+    recorded_reads.shrink_to_fit();
     assert_eq!(recorded_reads.states.len(), 5);
-    assert_eq!(recorded_reads.states.capacity(), recorded_reads.states.len(), "end_recording states must have zero slack");
-    assert_eq!(recorded_reads.deps.capacity(), recorded_reads.deps.len(), "end_recording deps must have zero slack");
+    assert_eq!(recorded_reads.states.capacity(), recorded_reads.states.len(), "shrunk states must have zero slack");
+    assert_eq!(recorded_reads.deps.capacity(), recorded_reads.deps.len(), "shrunk deps must have zero slack");
     assert_eq!(recorded_reads.cx.len(), 5);
-    assert_eq!(recorded_reads.cx.capacity(), recorded_reads.cx.len(), "end_recording cx must have zero slack");
-    assert_eq!(recorded_reads.deferred.capacity(), recorded_reads.deferred.len(), "end_recording deferred must have zero slack");
+    assert_eq!(recorded_reads.cx.capacity(), recorded_reads.cx.len(), "shrunk cx must have zero slack");
+    assert_eq!(recorded_reads.deferred.capacity(), recorded_reads.deferred.len(), "shrunk deferred must have zero slack");
 
     // Populate 260 live memos (512-bucket table, capacity 448), then drop to 150 and rest():
     // old 2x target (300) stayed at 512 buckets (448), whereas 1.25x (187) shrinks to 256 buckets (<= 224).

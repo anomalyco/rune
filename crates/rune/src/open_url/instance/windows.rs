@@ -375,7 +375,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
+    rune_core::text::encode_wide_nul(s)
 }
 
 /// The pipe's first instance, opened overlapped so `ConnectNamedPipe`, `ReadFile` and

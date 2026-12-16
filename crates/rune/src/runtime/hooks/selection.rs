@@ -78,15 +78,7 @@ pub(in crate::runtime) struct SelectionHooks {
     pub(in crate::runtime) selection_ranges: fn(&RuntimeCore) -> Vec<(usize, usize, usize)>,
     #[cfg(any(target_os = "linux", test))]
     pub(in crate::runtime) note_primary_selection: fn(&mut RuntimeCore, &mut dyn AppDriver),
-    #[cfg(any(
-        test,
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
-    ))]
+    #[cfg(any(target_os = "linux", test))]
     pub(in crate::runtime) serve_primary: fn(&mut RuntimeCore, &mut dyn AppDriver),
     #[cfg(any(target_os = "ios", target_os = "windows", test))]
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
@@ -151,6 +143,7 @@ pub(crate) fn register_selection() {
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
+    rune_render::layers::register_layer_effects();
     crate::clipboard::register_clipboard();
     crate::popup_menu::register_popup_menu();
     SELECTION_HOOK.register(SelectionHooks {
@@ -177,15 +170,7 @@ fn register_selection_cold() {
         selection_ranges: RuntimeCore::selection_ranges_impl,
         #[cfg(any(target_os = "linux", test))]
         note_primary_selection: RuntimeCore::note_primary_selection_impl,
-        #[cfg(any(
-            test,
-            all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
-            )
-        ))]
+        #[cfg(any(target_os = "linux", test))]
         serve_primary: RuntimeCore::serve_primary_impl,
         #[cfg(any(target_os = "ios", target_os = "windows", test))]
         can_perform_selection_edit_action: can_perform_selection_edit_action_impl,
@@ -508,15 +493,7 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(
-        test,
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
-    ))]
+    #[cfg(any(target_os = "linux", test))]
     #[inline]
     pub(crate) fn serve_primary(&mut self, app: &mut dyn AppDriver) {
         if let Some(h) = selection() {
@@ -548,5 +525,30 @@ impl RuntimeCore {
             return false;
         };
         (h.perform_selection_edit_action)(self, app, action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cx, El, Env, Runtime, el};
+
+    #[test]
+    fn primary_selection_hooks_are_noop_without_active_request() {
+        register_selection();
+        assert!(selection().is_some());
+
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            el()
+        }
+
+        let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(false, 1.0));
+        let (core, mut app) = rt.split_mut();
+        core.note_primary_selection(&mut app);
+        core.serve_primary(&mut app);
+
+        assert!(!core.edit.primary.claim);
+        assert!(!core.edit.primary.wanted);
+        assert!(core.edit.primary.served.is_none());
     }
 }

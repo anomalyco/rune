@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustc_hash::FxHashSet;
+use rune_core::fx::FxHashSet;
 
 use crate::bridge::Val;
 use crate::options::{LogLevel, LogLine, Reload, Shadows};

@@ -35,7 +35,7 @@ use crate::window::cpu_first::NeedsGpuLogGate;
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuPaintOutcome, CpuWinInit, PreparedFrame,
     fill_cpu_masks, initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint,
-    note_cpu_frame_rest, paint_cpu_buffer, run_cpu_frame, sync_cpu_win_after_create,
+    note_cpu_frame_rest_with_delay, paint_cpu_buffer, run_cpu_frame, sync_cpu_win_after_create,
 };
 use crate::window::host::Host;
 use crate::window::state::{Life, Rest, rest};
@@ -285,6 +285,7 @@ pub(super) fn win32_cpu_rest_visible(
 
 /// Notifies `rest_state` with `RestEvent::Drew` when a `copy_last` blit succeeded on a visible
 /// window before `Win32CpuFrame::gate` short-circuits with `Gate::Skip`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn note_copy_last_rest(
     rest_state: &mut Rest,
@@ -296,8 +297,34 @@ pub(super) fn note_copy_last_rest(
     now: Instant,
     low: bool,
 ) -> bool {
+    note_copy_last_rest_with_delay(
+        rest_state,
+        life,
+        minimized,
+        concealed,
+        cloak_held,
+        blitted,
+        now,
+        low,
+        rest::REST_AFTER,
+    )
+}
+
+/// Like `note_copy_last_rest`, using the window's configured `rest_after` idle delay.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn note_copy_last_rest_with_delay(
+    rest_state: &mut Rest,
+    life: Life,
+    minimized: bool,
+    concealed: bool,
+    cloak_held: bool,
+    blitted: bool,
+    now: Instant,
+    low: bool,
+    rest_after: std::time::Duration,
+) -> bool {
     let visible = win32_cpu_rest_visible(life, minimized, false, concealed, cloak_held);
-    note_cpu_frame_rest(rest_state, !visible, blitted, now, low)
+    note_cpu_frame_rest_with_delay(rest_state, !visible, blitted, now, low, rest_after)
 }
 
 /// The last frame copied to the window, whole, again (`draw_cpu`). Runs when `owed` is `true` for
@@ -486,7 +513,7 @@ impl Host {
         let dib = Dib::new(capacity.0, capacity.1)?;
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
         Some((
-            Prefault::start(dib, size.1),
+            Prefault::start(dib, size),
             capacity,
             CpuPainter::new(crate::window::cpu_first::painter_threads()),
         ))
@@ -579,8 +606,11 @@ impl Host {
                     handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
                 }))
             };
-            let compositor_pace =
-                super::compositor_pace::CompositorPace::with_wake(self.frame_wake.clone());
+            let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&window);
+            let compositor_pace = super::compositor_pace::CompositorPace::with_wake(
+                self.frame_wake.clone(),
+                monitor,
+            );
             Native {
                 cloak,
                 frame,
@@ -596,7 +626,7 @@ impl Host {
         let init = CpuWinInit {
             size,
             scale,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
             has_alpha: false,
             visible: true,
             settle_reveal: self.shown && !built,
@@ -604,7 +634,7 @@ impl Host {
             render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, true),
         };
         install_cpu_win(self, window, a11y, native, init);
-        self.sync_keep_awake();
+        self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
         if !self.announce_created(false) {

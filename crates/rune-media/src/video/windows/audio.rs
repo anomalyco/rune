@@ -38,7 +38,7 @@ use crate::lock::lock;
 use rune_core::time::Instant;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::Win32::Media::MediaFoundation::IMFSample;
+use crate::win_com::mf::IMFSample;
 
 /// The playback clock the UI sets and the sound leads while playing: none while paused, stalled
 /// or ended.
@@ -619,7 +619,7 @@ fn run_worker(
             Err(err) => {
                 let now = rune_core::time::now();
                 state.handle_fault(
-                    StreamFault::Hresult(err.code().0),
+                    StreamFault::Hresult(err.code()),
                     now,
                     Some(anchor.position(now)),
                 );
@@ -651,7 +651,7 @@ fn run_worker(
             };
             // SAFETY: `s.render` is owned by this thread and `free` is within `s.frames`.
             match unsafe { s.render.GetBuffer(free) } {
-                Err(err) => RenderStep::Fault(StreamFault::Hresult(err.code().0)),
+                Err(err) => RenderStep::Fault(StreamFault::Hresult(err.code())),
                 Ok(data) => {
                     let buf_guard = RenderBufferGuard::new(&s.render);
                     if data.is_null() {
@@ -718,7 +718,7 @@ fn run_worker(
                                     match buf_guard.release(free, 0) {
                                         Ok(()) => RenderStep::Committed { off, write_epoch },
                                         Err(err) => {
-                                            RenderStep::Fault(StreamFault::Hresult(err.code().0))
+                                            RenderStep::Fault(StreamFault::Hresult(err.code()))
                                         }
                                     }
                                 }
@@ -759,7 +759,7 @@ fn run_worker(
                 Err(err) => {
                     let now = rune_core::time::now();
                     state.handle_fault(
-                        StreamFault::Hresult(err.code().0),
+                        StreamFault::Hresult(err.code()),
                         now,
                         Some(anchor.position(now)),
                     );

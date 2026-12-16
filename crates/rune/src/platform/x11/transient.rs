@@ -20,7 +20,7 @@ pub(crate) const fn validate_parent_xid(child_xid: u32, parent_xid: u32) -> Resu
 
 /// Appends `atom` to an existing `_NET_WM_STATE` atom list without duplicating it (preserving
 /// order). Returns `None` if `atom` is `0`.
-#[cfg_attr(not(any(test, x11)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn merge_atom_property(existing: &[u32], atom: u32) -> Option<Vec<u32>> {
     if atom == 0 {
         return None;
@@ -43,110 +43,43 @@ pub(crate) fn merge_atom_property(existing: &[u32], atom: u32) -> Option<Vec<u32
 
 #[cfg(x11)]
 mod native {
-    use x11rb::errors::ReplyError;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
-    use x11rb::wrapper::ConnectionExt as _;
+    use winit::platform::x11::WindowExtX11;
 
-    use super::{merge_atom_property, validate_parent_xid};
-    use crate::platform::x11::query::{QueryOutcome, with_connection};
-    use crate::platform::x11::window_ids;
+    use super::validate_parent_xid;
     use crate::window::spec::{TransientOutcome, TransientParent};
 
-    fn existing_atoms(
-        conn: &x11rb::rust_connection::RustConnection,
-        xwindow: u32,
-        property: u32,
-    ) -> Result<Vec<u32>, ReplyError> {
-        let reply = conn
-            .get_property(false, xwindow, property, AtomEnum::ATOM, 0, 64)?
-            .reply()?;
-        if reply.format != 32 {
-            return Ok(Vec::new());
-        }
-        Ok(reply.value32().map(|iter| iter.collect()).unwrap_or_default())
-    }
-
-    fn apply_xids(child_xid: u32, parent_xid: u32, modal: bool) -> TransientOutcome {
+    fn apply_xids(window: &winit::window::Window, child_xid: u32, parent_xid: u32, modal: bool) -> TransientOutcome {
         let Ok(parent_xid) = validate_parent_xid(child_xid, parent_xid) else {
             return TransientOutcome::ParentGone;
         };
-        with_connection(|q| {
-            let conn = &q.connection;
-            match conn.get_window_attributes(parent_xid) {
-                Ok(cookie) => match cookie.reply() {
-                    Ok(_) => {}
-                    Err(ReplyError::X11Error(_)) => {
-                        return QueryOutcome::Answer(TransientOutcome::ParentGone);
-                    }
-                    Err(ReplyError::ConnectionError(_)) => return QueryOutcome::Disconnected,
-                },
-                Err(_) => return QueryOutcome::Disconnected,
-            }
-
-            let set_res = (|| -> Result<TransientOutcome, ReplyError> {
-                conn.change_property32(
-                    PropMode::REPLACE,
-                    child_xid,
-                    AtomEnum::WM_TRANSIENT_FOR,
-                    AtomEnum::WINDOW,
-                    &[parent_xid],
-                )?
-                .check()?;
-
-                if modal {
-                    let c_state = conn.intern_atom(false, b"_NET_WM_STATE")?;
-                    let c_modal = conn.intern_atom(false, b"_NET_WM_STATE_MODAL")?;
-                    let a_state = c_state.reply()?.atom;
-                    let a_modal = c_modal.reply()?.atom;
-                    if a_state != 0 && a_modal != 0 {
-                        let current = existing_atoms(conn, child_xid, a_state)?;
-                        if let Some(updated) = merge_atom_property(&current, a_modal) {
-                            conn.change_property32(
-                                PropMode::REPLACE,
-                                child_xid,
-                                a_state,
-                                AtomEnum::ATOM,
-                                &updated,
-                            )?
-                            .check()?;
-                        }
-                    }
-                }
-
-                Ok(TransientOutcome::Applied)
-            })();
-
-            match set_res {
-                Ok(outcome) => QueryOutcome::Answer(outcome),
-                Err(ReplyError::X11Error(_)) => QueryOutcome::Answer(TransientOutcome::ParentGone),
-                Err(ReplyError::ConnectionError(_)) => QueryOutcome::Disconnected,
-            }
-        })
-        .unwrap_or(TransientOutcome::Unsupported)
+        match window.set_x11_transient_for(parent_xid, modal) {
+            Ok(()) => TransientOutcome::Applied,
+            Err(true) => TransientOutcome::ParentGone,
+            Err(false) => TransientOutcome::Unsupported,
+        }
     }
 
     /// Sets `WM_TRANSIENT_FOR` (and `_NET_WM_STATE_MODAL` when `modal` is true) on an unmapped
-    /// X11 `window`, syncing with the X server before returning so a subsequent `set_visible(true)`
-    /// maps with the hints already visible to the window manager.
+    /// X11 `window` directly on `rune-window`'s primary X11 connection.
     pub(crate) fn apply(
         window: &winit::window::Window,
         parent: &TransientParent,
         modal: bool,
     ) -> TransientOutcome {
-        let Some((child_xid, _)) = window_ids(window) else {
+        let Some(child_xid) = window.x11_window_id() else {
             return TransientOutcome::Unsupported;
         };
         match parent {
-            TransientParent::X11Window(parent_xid) => apply_xids(child_xid, *parent_xid, modal),
+            TransientParent::X11Window(parent_xid) => apply_xids(window, child_xid, *parent_xid, modal),
             TransientParent::WaylandXdgForeign(_) => TransientOutcome::Unsupported,
             TransientParent::Window(parent_handle) => {
                 let Some(parent_window) = parent_handle.native_window() else {
                     return TransientOutcome::ParentGone;
                 };
-                let Some((parent_xid, _)) = window_ids(&parent_window) else {
+                let Some(parent_xid) = parent_window.x11_window_id() else {
                     return TransientOutcome::Unsupported;
                 };
-                apply_xids(child_xid, parent_xid, modal)
+                apply_xids(window, child_xid, parent_xid, modal)
             }
         }
     }

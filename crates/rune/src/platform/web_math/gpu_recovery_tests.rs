@@ -4,8 +4,8 @@ use super::*;
 use crate::gpu::fallback::FORGIVE_LOSS;
 use crate::{App, AppSpec, GpuFallback, GpuFallbackStage, el};
 
-fn adapter_info(name: &str, device_type: wgpu::DeviceType, backend: wgpu::Backend) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo {
+fn adapter_info(name: &str, device_type: rune_gpu::DeviceType, backend: rune_gpu::Backend) -> rune_gpu::AdapterInfo {
+    rune_gpu::AdapterInfo {
         name: name.into(),
         vendor: 0,
         device: 0,
@@ -17,7 +17,6 @@ fn adapter_info(name: &str, device_type: wgpu::DeviceType, backend: wgpu::Backen
         subgroup_min_size: 0,
         subgroup_max_size: 0,
         transient_saves_memory: None,
-        limit_bucket: None,
     }
 }
 
@@ -37,14 +36,14 @@ fn software_adapter_rejection_applies_only_to_cpu_first_auto() {
 
 #[test]
 fn software_and_fallback_adapters_are_detected_and_rejected_when_enabled() {
-    let fallback_cpu = adapter_info("", wgpu::DeviceType::Cpu, wgpu::Backend::BrowserWebGpu);
-    let swiftshader = adapter_info("Google SwiftShader", wgpu::DeviceType::Other, wgpu::Backend::BrowserWebGpu);
-    let llvmpipe = adapter_info("llvmpipe (LLVM 19.1.0, 256 bits)", wgpu::DeviceType::Other, wgpu::Backend::BrowserWebGpu);
-    let lavapipe = adapter_info("Mesa Lavapipe", wgpu::DeviceType::Other, wgpu::Backend::BrowserWebGpu);
-    let warp = adapter_info("Microsoft Basic Render Driver", wgpu::DeviceType::Other, wgpu::Backend::BrowserWebGpu);
-    let gl_cpu = adapter_info("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))", wgpu::DeviceType::Cpu, wgpu::Backend::Gl);
-    let hardware = adapter_info("Apple M3 Pro", wgpu::DeviceType::Other, wgpu::Backend::BrowserWebGpu);
-    let opaque_hw = adapter_info("", wgpu::DeviceType::Other, wgpu::Backend::BrowserWebGpu);
+    let fallback_cpu = adapter_info("", rune_gpu::DeviceType::Cpu, rune_gpu::Backend::BrowserWebGpu);
+    let swiftshader = adapter_info("Google SwiftShader", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu);
+    let llvmpipe = adapter_info("llvmpipe (LLVM 19.1.0, 256 bits)", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu);
+    let lavapipe = adapter_info("Mesa Lavapipe", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu);
+    let warp = adapter_info("Microsoft Basic Render Driver", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu);
+    let gl_cpu = adapter_info("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))", rune_gpu::DeviceType::Cpu, rune_gpu::Backend::Gl);
+    let hardware = adapter_info("Apple M3 Pro", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu);
+    let opaque_hw = adapter_info("", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu);
 
     for sw in [&fallback_cpu, &swiftshader, &llvmpipe, &lavapipe, &warp, &gl_cpu] {
         assert!(is_software_adapter(sw), "expected software adapter for {sw:?}");

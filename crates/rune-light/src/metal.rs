@@ -3,6 +3,8 @@
 //! Registered lazily on `LightRenderer` / `GlassRenderer` initialization so binaries that never
 //! link or construct `rune-light` dead-strip its `.metallib` bitcode completely under Thin LTO.
 
+#![forbid(unsafe_code)]
+
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 #[path = "metal_table.rs"]
 pub(crate) mod table;

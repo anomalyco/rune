@@ -1,7 +1,7 @@
 //! Tests for iOS VoiceOver Magic Tap (`El::on_magic_tap`, `App::on_magic_tap`,
 //! `Runtime::perform_magic_tap`, and `Runtime::perform_magic_tap_node`).
 
-use accesskit::NodeId;
+use rune_a11y::NodeId;
 
 use crate::a11y::tree::{ANNOUNCER, ROOT, TOOLTIP};
 use crate::{App, AppSpec, Cx, El, Env, LiveRegion, Runtime, Transition, col, el, text};

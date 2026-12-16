@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use parley::PositionedLayoutItem;
-use parley::fontique::{FallbackKey, Language, Script};
+use crate::PositionedItem;
+use crate::fonts::locale::Language;
+use crate::fonts::locale::{FallbackKey, Script};
 use rune_core::tok::TextStyle;
 use skrifa::{FontRef, MetadataProvider, string::StringId};
 
@@ -89,9 +90,9 @@ fn shaped_glyphs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextSty
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let font = gr.run().font();
-            let family = FontRef::from_index(font.data.as_ref(), font.index)
+            let family = FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
                 .and_then(|f| {
                     f.localized_strings(StringId::FAMILY_NAME)
@@ -227,13 +228,11 @@ fn layout_rich_cjk_fast_path_sync_registers_only_yahei_handles_second_locale_and
     assert_eq!(ts.fallbacks.system_cjk.len(), 1);
     assert_eq!(ts.fallbacks.cjk_families.len(), 1);
     let yahei_id = ts.fallbacks.system_cjk[0];
-    assert_eq!(ts.font_cx.collection.family_name(yahei_id), Some("Microsoft YaHei"));
+    assert_eq!(ts.fonts.family_name(yahei_id).as_deref(), Some("Microsoft YaHei"));
     for script in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
         let registered: Vec<FamilyId> = ts
-            .font_cx
-            .collection
-            .fallback_families(FallbackKey::new(Script::from_bytes(*script), None))
-            .collect();
+            .fonts
+            .fallback_families(FallbackKey::new(Script::from_bytes(*script), None));
         assert_eq!(registered, vec![yahei_id]);
     }
     // Face-0 coverage check excludes face-1-only `'隐'`.

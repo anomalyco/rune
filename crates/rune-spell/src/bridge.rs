@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use js_sys::{Uint8Array, WebAssembly};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 
 use crate::wasm_state::{
@@ -688,6 +688,17 @@ pub(crate) fn load_dict_fallback(
         }
     }
     Ok(handle)
+}
+
+pub(crate) fn read_stamped_spell_url() -> Option<String> {
+    let window = web_sys::window()?;
+    let map = js_sys::Reflect::get(&window, &JsValue::from_str("__runeAssetUrls")).ok()?;
+    if !map.is_object() {
+        return None;
+    }
+    js_sys::Reflect::get(&map, &JsValue::from_str("spell.wasm"))
+        .ok()
+        .and_then(|v| v.as_string())
 }
 
 pub(crate) fn browser_preferred_languages() -> Vec<String> {

@@ -3,13 +3,13 @@
 
 use std::rc::Rc;
 
-use super::super::types::Top2Width;
+use super::super::types::{ShiftTable, Top2Width};
 use super::super::{Flow, ParagraphLayout, Span};
 
 /// Fast 64-bit FxHash matching `rune_edit::secure::fx_hash_bytes` to verify document identity
 /// across `LastEdit` and IME preedit splice hints without retaining a duplicate `Rc<str>` copy.
 #[inline]
-pub(in crate::paragraphs) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h = 0u64;
     let (chunks, rem) = bytes.as_chunks::<8>();
@@ -26,46 +26,46 @@ pub(in crate::paragraphs) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
 
 /// Byte-level splice bounds and pre/post content hashes recorded by an upstream `TextEdit` edit.
 #[derive(Clone, Copy)]
-pub(in crate::paragraphs) struct EditSplice {
-    pub(in crate::paragraphs) prev_rev: u64,
-    pub(in crate::paragraphs) new_rev: u64,
-    pub(in crate::paragraphs) prev_hash: u64,
-    pub(in crate::paragraphs) new_hash: u64,
-    pub(in crate::paragraphs) at: u32,
-    pub(in crate::paragraphs) removed: u32,
-    pub(in crate::paragraphs) inserted: u32,
+pub(crate) struct EditSplice {
+    pub(crate) prev_rev: u64,
+    pub(crate) new_rev: u64,
+    pub(crate) prev_hash: u64,
+    pub(crate) new_hash: u64,
+    pub(crate) at: u32,
+    pub(crate) removed: u32,
+    pub(crate) inserted: u32,
 }
 
 /// Active IME preedit splice layered over a `TextEdit`'s committed base text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::paragraphs) struct DisplaySplice {
-    pub(in crate::paragraphs) display_hash: u64,
-    pub(in crate::paragraphs) at: u32,
-    pub(in crate::paragraphs) removed: u32,
-    pub(in crate::paragraphs) inserted: u32,
+pub(crate) struct DisplaySplice {
+    pub(crate) display_hash: u64,
+    pub(crate) at: u32,
+    pub(crate) removed: u32,
+    pub(crate) inserted: u32,
 }
 
 /// Model identity, revision, content hash, optional IME preedit splice, and optional single-range
 /// edit splice hint registered for a `TextEdit` buffer `(ptr, len)` just before layout.
 #[derive(Clone, Copy)]
-pub(in crate::paragraphs) struct EditHint {
+pub(crate) struct EditHint {
     ptr: usize,
     len: usize,
-    pub(in crate::paragraphs) model_id: u64,
-    pub(in crate::paragraphs) rev: u64,
-    pub(in crate::paragraphs) text_hash: u64,
-    pub(in crate::paragraphs) preedit: Option<DisplaySplice>,
+    pub(crate) model_id: u64,
+    pub(crate) rev: u64,
+    pub(crate) text_hash: u64,
+    pub(crate) preedit: Option<DisplaySplice>,
     /// Optional `TextInput::shape_key` bound to this exact certified `(ptr, len, content_hash)`
     /// snapshot in the same commit; when matched, `reuse_bounds` skips re-hashing `content`.
-    pub(in crate::paragraphs) certified_shape_key: Option<u64>,
-    pub(in crate::paragraphs) last_edit: Option<EditSplice>,
+    pub(crate) certified_shape_key: Option<u64>,
+    pub(crate) last_edit: Option<EditSplice>,
 }
 
 impl EditHint {
     /// Expected FxHash of the live layout `content` slice (`display_hash` during IME preedit,
     /// committed `text_hash` otherwise).
     #[inline]
-    pub(in crate::paragraphs) fn content_hash(self) -> u64 {
+    pub(crate) fn content_hash(self) -> u64 {
         self.preedit.map_or(self.text_hash, |p| p.display_hash)
     }
 }
@@ -195,6 +195,7 @@ pub(in crate::paragraphs) fn evict_model_edit_hints(model_id: u64) {
         .ok();
 }
 
+#[cfg(test)]
 pub(in crate::paragraphs) fn clear_edit_hints() {
     EDIT_HINTS
         .try_with(|cell| {
@@ -206,7 +207,7 @@ pub(in crate::paragraphs) fn clear_edit_hints() {
         .ok();
 }
 
-pub(in crate::paragraphs) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
+pub(crate) fn lookup_edit_hint(content: &str) -> Option<EditHint> {
     let ptr = content.as_ptr().addr();
     let len = content.len();
     EDIT_HINTS
@@ -241,10 +242,30 @@ pub(crate) struct Keyed {
     /// True when every paragraph boundary `y` is an exact integer below `2^24`, so
     /// `f64::from(ps[k].y)` matches the cumulative `f64` sum of `ps[..k]` bit-for-bit.
     pub(in crate::paragraphs) exact_int_y: bool,
+    pub(in crate::paragraphs) shifts: ShiftTable,
     pub(in crate::paragraphs) primary_face: Option<super::super::fallback_retain::PrimaryFace>,
     pub(in crate::paragraphs) unclean_shaped: u32,
     pub(in crate::paragraphs) cost_units: std::cell::Cell<u32>,
+    /// Exact `(shaped_bytes, shaped_count)` for O(1) settled/lazy `cache_cost` transitions.
+    pub(in crate::paragraphs) cost_shaped: std::cell::Cell<Option<(usize, usize)>>,
     pub(crate) tracked_bytes: std::cell::Cell<u32>,
+    pub(in crate::paragraphs) cache_key: u64,
+    pub(in crate::paragraphs) lazy_meta: Option<Rc<LazyMeta>>,
+    pub(in crate::paragraphs) evict_state: std::cell::Cell<Option<((u64, u32, u32, u64, u32), usize)>>,
+}
+
+/// Immutable style and wrap configuration retained on `Keyed` for deferrable inputs so
+/// off-screen eviction can re-attach `Rc<Lazy>` after a layout has been fully settled.
+#[derive(Clone)]
+pub(in crate::paragraphs) struct LazyMeta {
+    pub(in crate::paragraphs) style: crate::TextStyle,
+    pub(in crate::paragraphs) forced: Option<Flow>,
+    pub(in crate::paragraphs) element_features: Box<[([u8; 4], u16)]>,
+    pub(in crate::paragraphs) mono_tab_columns: std::num::NonZeroU8,
+    pub(in crate::paragraphs) wrap_anywhere: bool,
+    pub(in crate::paragraphs) byte_order: bool,
+    pub(in crate::paragraphs) by_line: bool,
+    pub(in crate::paragraphs) allow_fixed_wrap: bool,
 }
 
 impl Keyed {
@@ -307,11 +328,53 @@ impl Keyed {
             width_top2,
             full_width_top2,
             exact_int_y,
+            shifts: ShiftTable::Empty,
             primary_face: None,
             unclean_shaped: 0,
             cost_units: std::cell::Cell::new(0),
+            cost_shaped: std::cell::Cell::new(None),
             tracked_bytes: std::cell::Cell::new(0),
+            cache_key: 0,
+            lazy_meta: None,
+            evict_state: std::cell::Cell::new(None),
         }
+    }
+
+    /// Attaches cache key and reusable immutable style metadata so off-screen eviction can
+    /// re-attach `Rc<Lazy>` even after all paragraphs have been shaped.
+    pub(in crate::paragraphs) fn set_evict_meta(
+        &mut self,
+        prev_meta: Option<&Rc<LazyMeta>>,
+        cache_key: u64,
+        spec: &crate::TextInput<'_>,
+        forced: Option<Flow>,
+        allow_fixed_wrap: bool,
+    ) {
+        self.cache_key = cache_key;
+        self.lazy_meta = prev_meta
+            .filter(|m| {
+                m.style == spec.style
+                    && m.forced == forced
+                    && m.by_line == spec.by_line
+                    && m.allow_fixed_wrap == allow_fixed_wrap
+                    && m.wrap_anywhere == spec.wrap_anywhere
+                    && m.mono_tab_columns == spec.mono_tab_columns
+                    && m.byte_order == spec.is_byte_order()
+                    && &*m.element_features == spec.element_features
+            })
+            .cloned()
+            .or_else(|| {
+                Some(Rc::new(LazyMeta {
+                    style: spec.style,
+                    forced,
+                    element_features: Box::from(spec.element_features),
+                    mono_tab_columns: spec.mono_tab_columns,
+                    wrap_anywhere: spec.wrap_anywhere,
+                    byte_order: spec.is_byte_order(),
+                    by_line: spec.by_line,
+                    allow_fixed_wrap,
+                }))
+            });
     }
 
     /// Selects the best unchanged layout snapshot matching `whole` for sharing `Rc<str>` /
@@ -357,6 +420,11 @@ impl Keyed {
         self.width_top2 = width_top2;
         self.full_width_top2 = full_width_top2;
         self.exact_int_y = exact_int_y;
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn set_shifts(&mut self, shifts: ShiftTable) {
+        self.shifts = shifts;
     }
 
     #[inline]

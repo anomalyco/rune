@@ -131,7 +131,29 @@ impl Host {
                     if reveal == Reveal::Open && let Some(w) = &self.win {
                         restore_maximized = crate::platform::win32::is_minimized_from_maximized(&w.window);
                     }
+                    #[cfg(x11)]
+                    if !self.wayland
+                        && self.linux_window.skip_taskbar
+                        && let Some(w) = &self.win
+                    {
+                        let level = if self.options.always_on_top {
+                            winit::window::WindowLevel::AlwaysOnTop
+                        } else {
+                            winit::window::WindowLevel::Normal
+                        };
+                        crate::platform::x11::skip_taskbar::apply_before_remap(&w.window, true, level);
+                    }
                     if let Some(w) = &mut self.win { w.show(focus); }
+                    #[cfg(target_os = "macos")]
+                    self.sync_metal_surface_host_occluded(false);
+                    #[cfg(x11)]
+                    if !self.wayland
+                        && self.linux_window.skip_taskbar
+                        && self.options.always_on_top
+                        && let Some(w) = &self.win
+                    {
+                        w.window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+                    }
                     #[cfg(target_os = "windows")]
                     if let Some(w) = &self.win {
                         crate::platform::win32::apply_window_skip_taskbar(&w.window, &self.windows_window);
@@ -139,11 +161,14 @@ impl Host {
                     #[cfg(target_os = "windows")]
                     self.sync_window_backdrop(true);
                 }
-                RevealEffect::Unminimize => if let Some(w) = &self.win {
-                    unminimize_window(w, true, restore_maximized);
-                    #[cfg(target_os = "macos")]
-                    self.native_handle.refresh_macos_minimized(&w.window);
-                },
+                RevealEffect::Unminimize => {
+                    if let Some(w) = &self.win {
+                        unminimize_window(w, true, restore_maximized);
+                        #[cfg(target_os = "macos")]
+                        self.native_handle.refresh_macos_minimized(&w.window);
+                    }
+                    self.note_window_restored();
+                }
                 RevealEffect::Settle => {
                     if !built { self.app.rt_mut().settle_reveal(); }
                     self.idle = true;
@@ -166,8 +191,11 @@ impl Host {
                     self.sync_recover_wake();
                     self.app.set_live_visible(live);
                     self.placement_watch.mark_dirty();
-                    self.sync_keep_awake();
+                    self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
                     self.sync_window_opacity_on_show();
+                    if self.release_gpu_minimized.is_some() && !self.is_minimized_now() {
+                        self.note_window_restored();
+                    }
                 }
                 RevealEffect::KeepSystemCover => {
                     self.life.show_preserving_system_cover();
@@ -179,7 +207,7 @@ impl Host {
                     self.sync_recover_wake();
                     self.app.set_live_visible(false);
                     self.placement_watch.mark_dirty();
-                    self.sync_keep_awake();
+                    self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
                     self.sync_window_opacity_on_show();
                 }
                 RevealEffect::CancelTimerFrame => self.app.rt_mut().cancel_timer_frame(),
@@ -262,6 +290,7 @@ impl Host {
         }
         let Some(w) = self.shown_win() else { return };
         unminimize_window(w, w.is_minimized_native(), false);
+        self.note_window_restored();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if is_wayland(event_loop) {
             self.wayland_activate(None);

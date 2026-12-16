@@ -29,11 +29,11 @@ use super::{
 };
 
 struct PreparedPageFrame {
-    frame: wgpu::SurfaceTexture,
-    target: wgpu::TextureView,
+    frame: rune_gpu::SurfaceTexture,
+    target: rune_gpu::TextureView,
     encoder: rune_render::draw::TrackedEncoder,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
     #[cfg(feature = "media")]
     pre_surface_revs: Vec<u64>,
@@ -99,7 +99,7 @@ impl AndroidSurface {
         summary.into()
     }
 
-    fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
+    fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
         self.wait_present();
         if self.gpu.is_lost() {
             return Acquire::Missed(Missed::Unconfigured);
@@ -115,10 +115,10 @@ impl AndroidSurface {
             || gpu.is_lost(),
             true,
             || match attached.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {
                     AcquireOutcome::Ready(f)
                 }
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                rune_gpu::CurrentSurfaceTexture::Outdated | rune_gpu::CurrentSurfaceTexture::Lost => {
                     AcquireOutcome::OutdatedOrLost
                 }
                 _ => AcquireOutcome::Other,
@@ -213,7 +213,7 @@ impl AndroidSurface {
         renderer: &mut Renderer,
         damage: &mut EmbedDamage,
         rt: &mut RuntimeCore,
-        frame: wgpu::SurfaceTexture,
+        frame: rune_gpu::SurfaceTexture,
         has_compositor: bool,
         obs_seq: Option<u64>,
         gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
@@ -221,7 +221,7 @@ impl AndroidSurface {
         let (target_format, target, size, dmg_target) = {
             let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
-            let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
                 format: (target_format != attached.config.format).then_some(target_format),
                 ..Default::default()
             });
@@ -241,7 +241,7 @@ impl AndroidSurface {
             && !has_compositor
             && self.alpha.is_none()
             && !self.gpu.is_lost()
-            && self.gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+            && self.gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY);
         if can_time_gpu {
             // Complete any deferred offloaded GPU timestamp slot now that `wait_present()` ran
             // before `acquire()`, harvest ready durations non-blockingly, and arm this frame.
@@ -295,7 +295,7 @@ impl AndroidSurface {
     ) -> (Instant, bool) {
         let offload = prepared.capture.is_none()
             && can_offload_surface_present(
-                if self.is_vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Noop },
+                if self.is_vulkan { rune_gpu::Backend::Vulkan } else { rune_gpu::Backend::Noop },
                 renderer.submits_plainly(),
                 self.gpu.is_lost(),
                 self.surface_presented,
@@ -398,7 +398,7 @@ impl<S: 'static> PageDraw<'_, S> {
 }
 
 impl<S: 'static> FrameHost for PageDraw<'_, S> {
-    type Drawable = wgpu::SurfaceTexture;
+    type Drawable = rune_gpu::SurfaceTexture;
     type Prepared = PreparedPageFrame;
 
     #[inline]
@@ -481,17 +481,13 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
         let rt = self.rt.core();
         let keep_ticking = info.animating
             || comp_animating
+            || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
             || rt.has_pending_frame_captures()
             || rt.live_pending()
             || rt.text.async_fallbacks_ready();
-        self.summary = FrameSummary {
-            drew: false,
-            animating: keep_ticking,
-            wake_after_secs: embed_frame::wake_after_secs(rt),
-            cpu_us: t0.elapsed().as_micros() as u64,
-        };
+        self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
         self.frame_scope.end();
         self.frame_reports.unchanged(self.target);
     }
@@ -511,7 +507,7 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
     }
 
     #[inline]
-    fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
+    fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
         let _acquire = StageGuard::enter(FrameStage::Acquire);
         if self.t0.is_some() {
             let acquire_start = crate::time::now();
@@ -591,7 +587,7 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
     #[inline]
     fn prepare_render(
         &mut self,
-        drawable: wgpu::SurfaceTexture,
+        drawable: rune_gpu::SurfaceTexture,
         _info: &mut StepInfo,
     ) -> RenderPrep<PreparedPageFrame> {
         let _upload = StageGuard::enter(FrameStage::Upload);
@@ -648,7 +644,7 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
                     self.surface
                         .surface
                         .as_ref()
-                        .is_some_and(|a| a.config.usage.contains(wgpu::TextureUsages::COPY_SRC)),
+                        .is_some_and(|a| a.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC)),
                 ),
             };
             let scale = self.rt.core().env.scale;
@@ -790,16 +786,12 @@ impl<S: 'static> FrameHost for PageDraw<'_, S> {
             .as_micros()
             .saturating_sub(self.acquire_dur.as_micros()) as u64;
         let keep_ticking = info.animating
+            || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
             || rt.has_pending_frame_captures()
             || rt.live_pending()
             || rt.text.async_fallbacks_ready();
-        self.summary = FrameSummary {
-            drew: true,
-            animating: keep_ticking,
-            wake_after_secs: embed_frame::wake_after_secs(rt),
-            cpu_us,
-        };
+        self.summary = FrameSummary { drew: true, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us };
     }
 }

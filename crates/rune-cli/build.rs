@@ -10,13 +10,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 
-const FALLBACK_PATCHES: &[&str] = &[
-    "wgpu-hal",
-    "naga",
-    "winit",
-    "sctk-adwaita",
-    "parley_engine",
-];
+const FALLBACK_PATCHES: &[&str] = &[];
 
 fn env(key: &str) -> OsString {
     std::env::var_os(key).unwrap_or_default()

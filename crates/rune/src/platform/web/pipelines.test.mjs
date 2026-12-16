@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
     beginPartialReplay,
+    beginRangeReplay,
     beginReplay,
     canDivert,
     compilesAsync,
@@ -9,12 +10,14 @@ import {
     endReplay,
     entriesCount,
     groupScopeOk,
+    pauseReplay,
     popGroupScope,
     pushGroupScope,
     rangeReady,
     replayMissed,
     settle,
     settleGroupScopes,
+    settleRange,
 } from './pipelines.js';
 
 async function withGlobals(overrides, fn) {
@@ -474,5 +477,209 @@ test('pushGroupScope/popGroupScope isolates optional group validation errors per
         assert.equal(groupScopeOk(settledScopes, -1), true);
         endReplay(diverted);
         assert.equal(diverted.groupScopes.length, 0);
+    });
+});
+
+function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+}
+
+test('two-phase core-first handover: zero effects start before core+compact unhook, device stays unhooked mid-flight, and groups replay independently via settleRange', async () => {
+    const started = [];
+    const syncCalls = [];
+    const gates = new Map();
+
+    class DeferredScopedGpuDevice {
+        constructor() {
+            this.stack = [];
+            this.pendingError = null;
+        }
+        pushErrorScope(filter) {
+            this.stack.push({ filter, error: null });
+        }
+        recordValidationError(message) {
+            for (let i = this.stack.length - 1; i >= 0; i--) {
+                if (this.stack[i].filter === 'validation' && !this.stack[i].error) {
+                    this.stack[i].error = { message };
+                    return;
+                }
+            }
+            this.pendingError = message;
+        }
+        popErrorScope() {
+            const top = this.stack.pop();
+            return Promise.resolve(top ? top.error : null);
+        }
+        createBindGroupLayout(desc) { return { kind: 'bgl', desc }; }
+        createPipelineLayout(desc) { return { kind: 'layout', desc }; }
+        createShaderModule(desc) { return { kind: 'shader', code: desc.code }; }
+        createRenderPipeline(desc) {
+            syncCalls.push(desc.label ?? 'standIn');
+            return { kind: 'realSync', label: desc.label ?? 'standIn' };
+        }
+        createRenderPipelineAsync(desc) {
+            started.push(desc.label);
+            const gate = deferred();
+            gates.set(desc.label, gate);
+            return gate.promise;
+        }
+    }
+
+    await withGlobals({ GPUDevice: DeferredScopedGpuDevice }, async () => {
+        const device = new DeferredScopedGpuDevice();
+        const mod = device.createShaderModule({ label: 'shared', code: 'fn x() {}' });
+        const bgl = device.createBindGroupLayout({ entries: [{ binding: 0 }] });
+        const layout = device.createPipelineLayout({ label: 'uber', bindGroupLayouts: [bgl] });
+        const mkDesc = (label, format = 'bgra8unorm') => ({
+            label,
+            layout,
+            vertex: { module: mod, entryPoint: 'vs' },
+            fragment: { module: mod, entryPoint: 'fs', targets: [{ format }] },
+        });
+
+        // --- Phase 1 (blocks handover): ONLY core + compact ---
+        const phase1 = divert(device);
+        const mod1 = device.createShaderModule({ label: 'uber', code: 'fn uber() {}' });
+        const bgl1 = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: 3 }] });
+        const layout1 = device.createPipelineLayout({ label: 'uber', bindGroupLayouts: [bgl1] });
+        const coreDesc = {
+            label: 'core uber',
+            layout: layout1,
+            vertex: { module: mod1, entryPoint: 'vs' },
+            fragment: { module: mod1, entryPoint: 'fs', targets: [{ format: 'bgra8unorm' }] },
+        };
+        const compactDesc = {
+            label: 'compact glyph',
+            layout: layout1,
+            vertex: { module: mod1, entryPoint: 'vs_g' },
+            fragment: { module: mod1, entryPoint: 'fs_g', targets: [{ format: 'bgra8unorm' }] },
+        };
+
+        device.createRenderPipeline(coreDesc);
+        const coreEnd = entriesCount(phase1);
+        const pushedCompact = pushGroupScope(device);
+        device.createRenderPipeline(compactDesc);
+        const compactScope = popGroupScope(phase1, pushedCompact);
+        const compactEnd = entriesCount(phase1);
+
+        // (a) Zero effect compiles started during Phase 1; settle() unhooks device synchronously before await.
+        assert.deepEqual(started, ['core uber', 'compact glyph']);
+        const phase1Promise = settle(phase1);
+        const phase1ScopesPromise = settleGroupScopes(phase1);
+        assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
+
+        gates.get('core uber').resolve({ kind: 'async', label: 'core uber' });
+        gates.get('compact glyph').resolve({ kind: 'async', label: 'compact glyph' });
+        const [p1Pipes, p1Scopes] = await Promise.all([phase1Promise, phase1ScopesPromise]);
+        assert.equal(groupScopeOk(p1Scopes, compactScope), true);
+        assert.equal(rangeReady(phase1, p1Pipes, coreEnd, compactEnd), true);
+        assert.equal(beginPartialReplay(phase1, p1Pipes, coreEnd), true);
+        assert.equal(device.createRenderPipeline(coreDesc), p1Pipes[0]);
+        assert.equal(device.createRenderPipeline(compactDesc), p1Pipes[1]);
+        assert.equal(replayMissed(phase1), false);
+        endReplay(phase1);
+        assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
+
+        // --- Phase 2 (detached post-handover): optional effect groups ---
+        const phase2 = divert(device);
+        const isoDesc = { ...coreDesc, label: 'isolation rgba16f', fragment: { module: mod1, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] } };
+        const backdropDesc = { ...coreDesc, label: 'backdrop blur down' };
+        const badScopeDesc = { ...coreDesc, label: 'blur atlas broken scope' };
+        const slowLayerBlurDesc = { ...coreDesc, label: 'layer blur slow' };
+
+        const isoStart = entriesCount(phase2);
+        const isoPushed = pushGroupScope(device);
+        device.createRenderPipeline(isoDesc);
+        const isoScope = popGroupScope(phase2, isoPushed);
+        const isoEnd = entriesCount(phase2);
+
+        const bdStart = entriesCount(phase2);
+        const bdPushed = pushGroupScope(device);
+        device.createRenderPipeline(backdropDesc);
+        const bdScope = popGroupScope(phase2, bdPushed);
+        const bdEnd = entriesCount(phase2);
+
+        const badStart = entriesCount(phase2);
+        const badPushed = pushGroupScope(device);
+        device.createRenderPipeline(badScopeDesc);
+        device.recordValidationError('driver rejected blur atlas shader');
+        const badScope = popGroupScope(phase2, badPushed);
+        const badEnd = entriesCount(phase2);
+
+        const lbStart = entriesCount(phase2);
+        const lbPushed = pushGroupScope(device);
+        device.createRenderPipeline(slowLayerBlurDesc);
+        const lbScope = popGroupScope(phase2, lbPushed);
+        const lbEnd = entriesCount(phase2);
+
+        // Unhook device synchronously BEFORE awaiting any group.
+        settle(phase2);
+        assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
+        assert.equal(Object.hasOwn(device, 'createShaderModule'), false);
+        assert.equal(device.pendingError, null);
+
+        const isoRangePromise = settleRange(phase2, isoStart, isoEnd, isoScope);
+        const bdRangePromise = settleRange(phase2, bdStart, bdEnd, bdScope);
+        const badRangePromise = settleRange(phase2, badStart, badEnd, badScope);
+        const lbRangePromise = settleRange(phase2, lbStart, lbEnd, lbScope);
+
+        // (b) While all Phase-2 effect compiles are still pending, a mid-flight Frame-1 draw hits
+        // the real `device.createRenderPipeline` directly (not diverted / not stand-in).
+        const syncBefore = syncCalls.length;
+        const frame1Pipe = device.createRenderPipeline(mkDesc('frame1 ad-hoc'));
+        assert.equal(frame1Pipe.kind, 'realSync');
+        assert.equal(frame1Pipe.label, 'frame1 ad-hoc');
+        assert.equal(syncCalls.length, syncBefore + 1);
+
+        // (c) Resolve BACKDROP_BLUR first while ISOLATION and LAYER_BLUR are still pending!
+        const asyncBackdrop = { kind: 'async', label: 'backdrop blur down' };
+        gates.get('backdrop blur down').resolve(asyncBackdrop);
+        const bdResolved = await bdRangePromise;
+        assert.deepEqual(bdResolved, [asyncBackdrop]);
+        assert.equal(beginRangeReplay(phase2, bdResolved, bdStart, bdEnd), true);
+        assert.equal(device.createRenderPipeline(backdropDesc), asyncBackdrop);
+        assert.equal(replayMissed(phase2), false);
+        pauseReplay(phase2);
+        // Device is unhooked again immediately after pauseReplay while sibling maps stay intact.
+        assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
+        assert.ok(phase2.entries.length > 0);
+
+        // Failed error-scope group resolves to null even when its pipeline promise resolves.
+        gates.get('blur atlas broken scope').resolve({ kind: 'async', label: 'blur atlas broken scope' });
+        assert.equal(await badRangePromise, null);
+
+        // Resolve ISOLATION and LAYER_BLUR independently and replay each cleanly.
+        const asyncIso = { kind: 'async', label: 'isolation rgba16f' };
+        gates.get('isolation rgba16f').resolve(asyncIso);
+        const isoResolved = await isoRangePromise;
+        assert.deepEqual(isoResolved, [asyncIso]);
+        assert.equal(beginRangeReplay(phase2, isoResolved, isoStart, isoEnd), true);
+        assert.equal(device.createRenderPipeline(isoDesc), asyncIso);
+        assert.equal(replayMissed(phase2), false);
+        pauseReplay(phase2);
+        assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
+
+        const asyncLb = { kind: 'async', label: 'layer blur slow' };
+        gates.get('layer blur slow').resolve(asyncLb);
+        const lbResolved = await lbRangePromise;
+        assert.deepEqual(lbResolved, [asyncLb]);
+        assert.equal(beginRangeReplay(phase2, lbResolved, lbStart, lbEnd), true);
+        assert.equal(device.createRenderPipeline(slowLayerBlurDesc), asyncLb);
+        assert.equal(replayMissed(phase2), false);
+        pauseReplay(phase2);
+
+        // Final cleanup clears all transient Pass-1 maps.
+        endReplay(phase2);
+        assert.equal(phase2.entries.length, 0);
+        assert.equal(phase2.started.length, 0);
+        assert.equal(phase2.groupScopes.length, 0);
+        assert.equal(phase2.modules.size, 0);
+        assert.equal(Object.hasOwn(device, 'createRenderPipeline'), false);
     });
 });

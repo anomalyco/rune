@@ -32,6 +32,7 @@ fn hot_requests_and_reads_box_nothing() {
     tx.blur();
     tx.trace_event("ignored");
     tx.trace_channel("ignored", "level", 1.0);
+    assert_eq!(tx.frame_id(), 0);
     assert!(!tx.tracing());
     assert!(!tx.text_focused());
     assert!(!tx.frame_work());
@@ -43,6 +44,7 @@ fn hot_requests_and_reads_box_nothing() {
     assert_eq!(tx.input_visual_line("field"), None);
     assert_eq!(tx.input_at_visual_edge("field", true), None);
     assert_eq!(tx.input_at_visual_edge("field", false), None);
+    assert_eq!(tx.input_caret("field"), None);
     assert_eq!(tx.press_activation(), None);
     assert!(tx.active_app_drag().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
@@ -208,4 +210,42 @@ fn fling_boxes_into_cold_and_merges_in_call_order() {
             ("board".to_owned(), [-450.0, 300.0], kept_decel),
         ]
     );
+}
+
+#[test]
+fn touch_handle_ops_box_merge_in_order_and_drain() {
+    use crate::runtime::selection::touch_ui::TouchHandleOp;
+    use crate::TouchSelectionHandle;
+
+    let mut base = Tx::default();
+    base.touch_handle_grab(TouchSelectionHandle::End, 24.0, 12.0);
+    base.touch_handle_drag(48.0, 12.0);
+    assert!(base.cold.is_some());
+    assert!(base.frame_work());
+    assert!(!base.is_only_instant_vertical_scroll_offsets());
+    assert!(base.cold().unwrap().non_reveal_frame_work());
+
+    let mut scroll_and_handle = Tx::default();
+    scroll_and_handle.scroll_to_y("list", 10.0);
+    assert!(scroll_and_handle.is_only_instant_vertical_scroll_offsets());
+    scroll_and_handle.touch_handle_release();
+    assert!(!scroll_and_handle.is_only_instant_vertical_scroll_offsets());
+
+    let mut later = Tx::default();
+    later.touch_handle_drag(72.0, 12.0);
+    later.touch_handle_release();
+    base.cold_mut().merge(*later.cold.take().expect("later boxed"));
+
+    let ops = base.take_cold(|cold| &mut cold.touch_handle_ops);
+    assert_eq!(
+        ops,
+        [
+            TouchHandleOp::Grab(TouchSelectionHandle::End, 24.0, 12.0),
+            TouchHandleOp::Drag(48.0, 12.0),
+            TouchHandleOp::Drag(72.0, 12.0),
+            TouchHandleOp::Release,
+        ]
+    );
+    assert!(base.take_cold(|cold| &mut cold.touch_handle_ops).is_empty());
+    assert!(!base.frame_work());
 }

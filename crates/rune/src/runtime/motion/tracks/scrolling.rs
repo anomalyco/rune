@@ -275,6 +275,7 @@ impl RuntimeCore {
         let scale = f64::from(self.env.scale);
         // Motion reduced mid-ease: a wheel's ease lands where it was going, at once.
         let land_wheels = !self.wheel_glides();
+        let frame_id = self.frame.last_outer_frame_id();
         let mut moving = false;
         let lists = self.node_lists();
         for &i in &lists.scrolls {
@@ -296,7 +297,12 @@ impl RuntimeCore {
             }
             // A horizontal viewport doesn't move vertically, even with content taller than it.
             let overflow = if axes.y() {
-                self.scroll_overflow(i)
+                let overflow = self.scroll_overflow(i);
+                if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                    st.fold_overflow(overflow, &self.motion.grows)
+                } else {
+                    overflow
+                }
             } else {
                 0.0
             };
@@ -306,6 +312,7 @@ impl RuntimeCore {
                     id: cid,
                     horizontal: false,
                     touch_origin: true,
+                    ..
                 }) if cid == id
             );
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
@@ -313,6 +320,7 @@ impl RuntimeCore {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.frame_scroll_motion = true;
                 }
+                self.scroll.scroll_motion_frame = frame_id;
                 if !active {
                     if was_touch_coast && self.pointer.touch_scroll().is_none() {
                         self.paint.pixel_snap.snap_rigid_y(id);
@@ -354,12 +362,16 @@ impl RuntimeCore {
             };
             let has_stop =
                 sp.stick_bottom && axes.y() && self.tree.nodes[i].stick_bottom_stop.is_some();
+            let mut scrolled_motion = false;
             let Some((was_pinned, was_direct, prev_max, handled_stop)) =
                 self.scroll.scrolls.get_mut(&id).map(|st| {
                     let was_direct = st.mode.hand().direct;
                     let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
                     st.user_scrolling = st.user_direct || st.coast().abs() > 1.0 || st.coast_elastic[1];
-                    st.frame_scroll_motion |= st.user_scrolling || st.coast_elastic[0];
+                    if st.user_scrolling || st.coast_elastic[0] {
+                        st.frame_scroll_motion = true;
+                        scrolled_motion = true;
+                    }
                     st.user_direct = false;
                     let prev_max = st.max;
                     st.max = overflow.max(0.0);
@@ -369,6 +381,9 @@ impl RuntimeCore {
             else {
                 continue;
             };
+            if scrolled_motion {
+                self.scroll.scroll_motion_frame = frame_id;
+            }
             if handled_stop {
                 self.step_pinned_with_stop(i, laid, was_direct);
             }
@@ -379,6 +394,7 @@ impl RuntimeCore {
             };
             let was_rest = matches!(st.mode, ScrollMode::Rest(_));
             let mut hand_frame = false;
+            let mut stepped_motion = false;
             let elastic_y = st.coast_elastic[1]
                 && matches!(st.mode, ScrollMode::Momentum { .. } | ScrollMode::Rest(_));
             if !elastic_y {
@@ -388,6 +404,7 @@ impl RuntimeCore {
             }
             if elastic_y {
                 st.frame_scroll_motion = true;
+                stepped_motion = true;
                 let instant_y = (self.reduced_motion && !st.coast_keep_reduced[1]) || self.settled;
                 let vel = st.coast();
                 let (next_v, elastic_moving, source, moved) =
@@ -437,6 +454,7 @@ impl RuntimeCore {
                     }
                     ScrollMode::Glide { direct, to, .. } => {
                         st.frame_scroll_motion = true;
+                        stepped_motion = true;
                         let snap_hand = !direct && matches!(to, GlideTo::Snap(_)) && st.hand_at(now);
                         let before = st.offset;
                         if self.settled && let GlideTo::Snap(aim) = to {
@@ -470,6 +488,7 @@ impl RuntimeCore {
                     }
                     ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
                         st.frame_scroll_motion = true;
+                        stepped_motion = true;
                         let before = st.offset;
                         // Exact for exponential decay, so a long frame carries the same distance as
                         // the short frames it stands for.
@@ -520,6 +539,7 @@ impl RuntimeCore {
                         curve.applied(st.offset);
                         // The hand moved it: the app hears a wheel's ease as the wheel.
                         st.moved();
+                        stepped_motion = true;
                         note_offset_source(st, before, crate::ScrollSource::Direct);
                         // An ease sent to a following viewport's end pins the frame it gets there, though
                         // the end growing under it restarts its segment every frame a reply grows.
@@ -605,6 +625,9 @@ impl RuntimeCore {
                 self.disarm_stop_if_past(i);
             } else if !now_pinned {
                 self.sync_stop_state(i, sp.stick_bottom);
+            }
+            if stepped_motion {
+                self.scroll.scroll_motion_frame = frame_id;
             }
             if hand_frame {
                 self.note_hand_scroll_frame(id, now);

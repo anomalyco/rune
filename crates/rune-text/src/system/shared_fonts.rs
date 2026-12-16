@@ -1,4 +1,4 @@
-//! Process-wide shared `fontique::Collection`, `SourceCache`, `FamilyAliases`, and `LoadedFiles`
+//! Process-wide shared `FontCollection`, `FamilyAliases`, and `LoadedFiles`
 //! for multi-window and thread-local `TextSystem`s constructed with default (`fonts.is_empty()`)
 //! or repeated custom `&'static [u8]` font slices.
 //!
@@ -7,10 +7,15 @@
 //! `TextSystem::with_config`, overflow custom font sets, and isolated unit-test instances keep
 //! private collections so independent apps and parallel tests never interfere with each other.
 
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    any(test, feature = "embedded-sans"),
+))]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use parley::fontique::{Collection, CollectionOptions, FamilyId, SourceCache};
+use crate::fonts::collection::{FamilyId, FontCollection as Collection};
 
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::default_fonts;
@@ -46,7 +51,7 @@ fn slice_identity(data: &'static [u8]) -> (usize, usize) {
 }
 
 /// Tracks runtime-added faces (`full_faces::ARRIVED`) already swapped into a shared
-/// `fontique::Collection` and the deduplicated `FamilyId`s they registered, so sibling and
+/// `FontCollection` and the deduplicated `FamilyId`s they registered, so sibling and
 /// newly opened `TextSystem`s populate `fallbacks.own_families` identically to boot fonts.
 #[derive(Default)]
 pub(crate) struct SharedRuntimeFaces {
@@ -56,7 +61,7 @@ pub(crate) struct SharedRuntimeFaces {
 }
 
 /// Coordinates collection-wide mutations across every `TextSystem` sharing one
-/// `fontique::Collection` (either the default store or a cached custom `&'static [u8]` font set).
+/// `FontCollection` (either the default store or a cached custom `&'static [u8]` font set).
 pub(crate) struct SharedCollectionState {
     /// Count and registered `FamilyId`s of runtime-added faces (`full_faces::ARRIVED`) already
     /// swapped into the shared collection, so `add_font` / `add_static_font` / `arrive` swaps
@@ -76,21 +81,61 @@ pub(crate) struct SharedCollectionState {
     /// font faces, weights, or aliases into it, so sibling `TextSystem`s invalidate cached
     /// plain-ASCII plans and primary face lookups even when family/file counts are unchanged.
     mutation_epoch: AtomicU64,
+    /// Bitmask of native bundled Inter weights (`BundledInterMask`) currently registered in this
+    /// shared collection (`ALL` for custom-font stores where lazy bundled Inter does not apply).
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    bundled_inter_mask: AtomicU8,
+    /// Serializes lazy inflation/registration of `Medium500` / `SemiBold600` into the shared
+    /// collection so concurrent windows or `warm_fonts` never register duplicate faces.
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    bundled_inter_lock: Mutex<()>,
 }
 
 impl Default for SharedCollectionState {
     fn default() -> Self {
+        Self::with_bundled_inter(
+            #[cfg(all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(test, feature = "embedded-sans"),
+            ))]
+            default_fonts::BundledInterMask::ALL,
+        )
+    }
+}
+
+impl SharedCollectionState {
+    fn with_bundled_inter(
+        #[cfg(all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(test, feature = "embedded-sans"),
+        ))]
+        initial_mask: default_fonts::BundledInterMask,
+    ) -> Self {
         Self {
             faces_applied: Mutex::new(SharedRuntimeFaces::default()),
             cjk_fallbacks: Mutex::new(Vec::new()),
             script_fallbacks: Mutex::new(()),
             collection_gauge: Mutex::new(procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE)),
             mutation_epoch: AtomicU64::new(0),
+            #[cfg(all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(test, feature = "embedded-sans"),
+            ))]
+            bundled_inter_mask: AtomicU8::new(initial_mask.bits()),
+            #[cfg(all(
+                not(all(target_arch = "wasm32", target_os = "unknown")),
+                any(test, feature = "embedded-sans"),
+            ))]
+            bundled_inter_lock: Mutex::new(()),
         }
     }
-}
 
-impl SharedCollectionState {
     pub(crate) fn set_collection_gauge(&self, bytes: usize) {
         if procwatch::gauges_enabled() {
             self.collection_gauge.lock().unwrap_or_else(|e| e.into_inner()).set(bytes);
@@ -106,12 +151,90 @@ impl SharedCollectionState {
     pub(crate) fn bump_mutation_epoch(&self) {
         self.mutation_epoch.fetch_add(1, Ordering::Release);
     }
+
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn bundled_inter_mask(&self) -> default_fonts::BundledInterMask {
+        default_fonts::BundledInterMask::from_bits(self.bundled_inter_mask.load(Ordering::Acquire))
+    }
+
+    /// Ensures every native bundled Inter face in `needed` is inflated and registered in
+    /// `collection`. Fast-paths with a single atomic load once registered.
+    #[cfg(all(
+        test,
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    #[inline]
+    pub(crate) fn ensure_bundled_inter(
+        &self,
+        collection: &mut Collection,
+        needed: default_fonts::BundledInterMask,
+    ) -> bool {
+        self.ensure_bundled_inter_with_faces(collection, needed, face_weights::declared_snapshot)
+    }
+
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    #[inline]
+    pub(crate) fn ensure_bundled_inter_with_faces(
+        &self,
+        collection: &mut Collection,
+        needed: default_fonts::BundledInterMask,
+        faces: impl FnOnce() -> &'static [FaceWeights],
+    ) -> bool {
+        if needed.is_empty() {
+            return false;
+        }
+        let have = default_fonts::BundledInterMask::from_bits(
+            self.bundled_inter_mask.load(Ordering::Acquire),
+        );
+        if have.contains(needed) {
+            return false;
+        }
+        self.ensure_bundled_inter_slow(collection, needed, faces())
+    }
+
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    #[cold]
+    #[inline(never)]
+    fn ensure_bundled_inter_slow(
+        &self,
+        collection: &mut Collection,
+        needed: default_fonts::BundledInterMask,
+        faces: &[FaceWeights],
+    ) -> bool {
+        let missing_before = needed.difference(default_fonts::BundledInterMask::from_bits(
+            self.bundled_inter_mask.load(Ordering::Acquire),
+        ));
+        default_fonts::preinflate_bundled_inter_mask(missing_before);
+        let _guard = self.bundled_inter_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let have = default_fonts::BundledInterMask::from_bits(
+            self.bundled_inter_mask.load(Ordering::Acquire),
+        );
+        let missing = needed.difference(have);
+        if missing.is_empty() {
+            return false;
+        }
+        default_fonts::register_bundled_inter_mask(collection, missing, faces);
+        self.bundled_inter_mask.store(have.union(missing).bits(), Ordering::Release);
+        self.bump_mutation_epoch();
+        true
+    }
 }
 
 /// Cloned per-`TextSystem` handles backed by one [`SharedDefaultFonts`] store.
 pub(crate) struct SharedFontParts {
     pub(crate) collection: Collection,
-    pub(crate) source_cache: SourceCache,
     pub(crate) registered: Vec<FamilyId>,
     pub(crate) family_aliases: FamilyAliases,
     pub(crate) font_files: LoadedFiles,
@@ -120,12 +243,11 @@ pub(crate) struct SharedFontParts {
 }
 
 /// Process-wide template holding default bundled faces (`DEFAULT_FONTS`) or a cached custom
-/// `&'static [u8]` font set in a shared `fontique::Collection` and `SourceCache` alongside shared
+/// `&'static [u8]` font set in a shared `FontCollection` alongside shared
 /// alias and loaded-file tracking. Callers passing custom fonts should prefer `static` slices
 /// over `const` items so `(ptr, len)` cache keys remain address-stable across call sites.
 pub(crate) struct SharedDefaultFonts {
     collection: Collection,
-    source_cache: SourceCache,
     registered: Box<[FamilyId]>,
     family_aliases: FamilyAliases,
     font_files: LoadedFiles,
@@ -149,9 +271,30 @@ impl SharedDefaultFonts {
     /// Builds a fresh shared font store containing `fonts` registered consistently against a
     /// single [`FaceWeights`] declaration snapshot `faces`.
     pub(crate) fn with_fonts_and_weights(fonts: &[&'static [u8]], faces: &[FaceWeights]) -> Self {
-        let mut collection =
-            Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let mut collection = Collection::new();
         let mut family_aliases = FamilyAliases::new_shared();
+        #[cfg(all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(test, feature = "embedded-sans"),
+        ))]
+        let (registered, has_embedded_inter, initial_mask) = if fonts.is_empty() {
+            let mask = default_fonts::BundledInterMask::REGULAR_400;
+            let registered =
+                default_fonts::register_bundled_inter_mask(&mut collection, mask, faces);
+            (registered, false, mask)
+        } else {
+            let (registered, has_embedded_inter) = default_fonts::register_boot_fonts_with(
+                &mut collection,
+                &mut family_aliases,
+                fonts,
+                faces,
+            );
+            (registered, has_embedded_inter, default_fonts::BundledInterMask::ALL)
+        };
+        #[cfg(not(all(
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(test, feature = "embedded-sans"),
+        )))]
         let (registered, has_embedded_inter) = default_fonts::register_boot_fonts_with(
             &mut collection,
             &mut family_aliases,
@@ -160,16 +303,19 @@ impl SharedDefaultFonts {
         );
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
         platform_face::register(&mut collection);
-        // Promote to a shared collection after initial registration so the template's local
-        // `CommonData` starts synchronized with the shared backing store at version 0.
         collection.make_shared();
         Self {
             collection,
-            source_cache: SourceCache::new_shared(),
             registered: registered.into_boxed_slice(),
             family_aliases,
             font_files: LoadedFiles::new_shared(),
-            state: Arc::new(SharedCollectionState::default()),
+            state: Arc::new(SharedCollectionState::with_bundled_inter(
+                #[cfg(all(
+                    not(all(target_arch = "wasm32", target_os = "unknown")),
+                    any(test, feature = "embedded-sans"),
+                ))]
+                initial_mask,
+            )),
             has_embedded_inter,
         }
     }
@@ -191,11 +337,31 @@ impl SharedDefaultFonts {
         CUSTOM.get_or_init(fonts)
     }
 
+    /// Inflates and registers any remaining native bundled Inter weights (`Medium500`,
+    /// `SemiBold600`) into this shared store after `Regular400` has already been published.
+    #[cfg(all(
+        test,
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    pub(crate) fn bundled_inter_mask(&self) -> default_fonts::BundledInterMask {
+        self.state.bundled_inter_mask()
+    }
+
+    #[cfg(all(
+        test,
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(test, feature = "embedded-sans"),
+    ))]
+    pub(crate) fn warm_remaining_bundled_inter(&self) {
+        let mut collection = self.collection.clone();
+        let _ = self.state.ensure_bundled_inter(&mut collection, default_fonts::BundledInterMask::ALL);
+    }
+
     /// Clones cheap shared handles for a new `TextSystem`.
     pub(crate) fn clone_parts(&self) -> SharedFontParts {
         SharedFontParts {
             collection: self.collection.clone(),
-            source_cache: self.source_cache.clone(),
             registered: self.registered.to_vec(),
             family_aliases: self.family_aliases.clone(),
             font_files: self.font_files.clone(),

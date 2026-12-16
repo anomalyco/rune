@@ -7,6 +7,7 @@ use crate::popup::types::{
     PopupAnchorRect, PopupDismissReason, PopupId, PopupInputKind, PopupNotification,
 };
 use crate::runtime::Unhandled;
+use crate::time::Instant;
 use crate::{Key, KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton};
 
 impl PopupHost {
@@ -19,7 +20,13 @@ impl PopupHost {
         Some((rect, entry.effective_scale(self.scale_factor)))
     }
 
-    fn finish_content_input(&mut self, id: PopupId, rect: PopupAnchorRect, scale: f32) {
+    fn finish_content_input(
+        &mut self,
+        id: PopupId,
+        rect: PopupAnchorRect,
+        scale: f32,
+        now: Instant,
+    ) {
         let dark = self.system_dark;
         let srgb = self.srgb_blend;
         let (shell_close, user_close, became_dirty) = {
@@ -29,7 +36,7 @@ impl PopupHost {
             let Some(content) = entry.content.as_deref_mut() else {
                 return;
             };
-            content.flush_input(rect, scale, dark, srgb);
+            content.flush_input(rect, scale, dark, srgb, now);
             let shell = content.take_shell_close();
             let user = content.take_user_close_request();
             let dirty = content.is_dirty();
@@ -48,7 +55,7 @@ impl PopupHost {
         }
     }
 
-    fn apply_host_pointer_effects(&mut self, effects: Effects<HostPointerEffect>) {
+    fn apply_host_pointer_effects(&mut self, effects: Effects<HostPointerEffect>, now: Instant) {
         let dark = self.system_dark;
         let srgb = self.srgb_blend;
         for effect in effects {
@@ -62,10 +69,10 @@ impl PopupHost {
                         .get_mut(&prev_id)
                         .and_then(|e| e.content.as_deref_mut())
                     {
-                        content.ensure_laid_out(rect, scale, dark, srgb);
+                        content.ensure_laid_out(rect, scale, dark, srgb, now);
                         content.pointer_leave();
                     }
-                    self.finish_content_input(prev_id, rect, scale);
+                    self.finish_content_input(prev_id, rect, scale, now);
                 }
                 HostPointerEffect::Move { id, x, y } => {
                     let Some((rect, scale)) = self.mapped_geometry(id) else {
@@ -76,29 +83,29 @@ impl PopupHost {
                         .get_mut(&id)
                         .and_then(|e| e.content.as_deref_mut())
                         .is_some_and(|content| {
-                            content.ensure_laid_out(rect, scale, dark, srgb);
+                            content.ensure_laid_out(rect, scale, dark, srgb, now);
                             content.pointer_move(x, y)
                         });
                     if moved {
-                        self.finish_content_input(id, rect, scale);
+                        self.finish_content_input(id, rect, scale, now);
                     }
                 }
             }
         }
     }
 
-    pub(super) fn route_pointer_move(&mut self, id: PopupId, x: f32, y: f32) {
+    pub(super) fn route_pointer_move(&mut self, id: PopupId, x: f32, y: f32, now: Instant) {
         if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
             return;
         }
         let effects =
             step_host_pointer(&mut self.pointer_focus, HostPointerEvent::Move { id, x, y });
-        self.apply_host_pointer_effects(effects);
+        self.apply_host_pointer_effects(effects, now);
     }
 
-    pub(super) fn route_pointer_leave(&mut self, id: PopupId) {
+    pub(super) fn route_pointer_leave(&mut self, id: PopupId, now: Instant) {
         let effects = step_host_pointer(&mut self.pointer_focus, HostPointerEvent::Leave { id });
-        self.apply_host_pointer_effects(effects);
+        self.apply_host_pointer_effects(effects, now);
     }
 
     fn dismiss_outside_click_descendants(&mut self, ancestor: PopupId) {
@@ -125,6 +132,7 @@ impl PopupHost {
         pressed: bool,
         x: f32,
         y: f32,
+        now: Instant,
     ) {
         if pressed {
             let _ = self.serials.record(seat, serial, PopupInputKind::Pointer);
@@ -159,10 +167,10 @@ impl PopupHost {
                     .get_mut(&prev_id)
                     .and_then(|e| e.content.as_deref_mut())
                 {
-                    content.ensure_laid_out(prect, pscale, dark, srgb);
+                    content.ensure_laid_out(prect, pscale, dark, srgb, now);
                     content.pointer_leave();
                 }
-                self.finish_content_input(prev_id, prect, pscale);
+                self.finish_content_input(prev_id, prect, pscale, now);
             }
         }
         let Some((rect, scale)) = self.mapped_geometry(id) else {
@@ -175,15 +183,22 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
             .is_some_and(|content| {
-                content.ensure_laid_out(rect, scale, dark, srgb);
+                content.ensure_laid_out(rect, scale, dark, srgb, now);
                 content.pointer_button(x, y, button, pressed)
             });
         if delivered {
-            self.finish_content_input(id, rect, scale);
+            self.finish_content_input(id, rect, scale, now);
         }
     }
 
-    pub(super) fn route_pointer_wheel(&mut self, id: PopupId, x: f32, y: f32, wheel: WheelInput) {
+    pub(super) fn route_pointer_wheel(
+        &mut self,
+        id: PopupId,
+        x: f32,
+        y: f32,
+        wheel: WheelInput,
+        now: Instant,
+    ) {
         let Some((rect, scale)) = self.mapped_geometry(id) else {
             return;
         };
@@ -194,19 +209,19 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
             .is_some_and(|content| {
-                content.ensure_laid_out(rect, scale, dark, srgb);
+                content.ensure_laid_out(rect, scale, dark, srgb, now);
                 content.pointer_wheel(x, y, wheel)
             });
         if delivered {
-            self.finish_content_input(id, rect, scale);
+            self.finish_content_input(id, rect, scale, now);
         }
     }
 
-    pub(super) fn route_keyboard_focus(&mut self, id: PopupId, focused: bool) {
+    pub(super) fn route_keyboard_focus(&mut self, id: PopupId, focused: bool, now: Instant) {
         if !self.entries.contains_key(&id) {
             return;
         }
-        self.step_popup(id, PopupEvent::KeyboardFocusChanged { focused });
+        self.step_popup_at(id, PopupEvent::KeyboardFocusChanged { focused }, now);
         self.push_notification(PopupNotification::KeyboardFocusChanged { id, focused });
         if let Some(content) = self
             .entries
@@ -216,7 +231,7 @@ impl PopupHost {
             content.window_focus(focused);
         }
         if let Some((rect, scale)) = self.mapped_geometry(id) {
-            self.finish_content_input(id, rect, scale);
+            self.finish_content_input(id, rect, scale, now);
         }
     }
 
@@ -225,6 +240,7 @@ impl PopupHost {
         id: PopupId,
         mods: Mods,
         modifier_state: KeyModifierState,
+        now: Instant,
     ) {
         let Some((rect, scale)) = self.mapped_geometry(id) else {
             return;
@@ -236,11 +252,11 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
             .is_some_and(|content| {
-                content.ensure_laid_out(rect, scale, dark, srgb);
+                content.ensure_laid_out(rect, scale, dark, srgb, now);
                 content.set_modifiers(mods, modifier_state)
             });
         if queued {
-            self.finish_content_input(id, rect, scale);
+            self.finish_content_input(id, rect, scale, now);
         }
     }
 
@@ -259,6 +275,7 @@ impl PopupHost {
         modifier_state: KeyModifierState,
         pressed: bool,
         repeat: bool,
+        now: Instant,
     ) {
         if pressed && !repeat {
             let _ = self.serials.record(seat, serial, PopupInputKind::Keyboard);
@@ -297,7 +314,7 @@ impl PopupHost {
             .get_mut(&id)
             .and_then(|e| e.content.as_deref_mut())
             .is_some_and(|content| {
-                content.ensure_laid_out(rect, scale, dark, srgb);
+                content.ensure_laid_out(rect, scale, dark, srgb, now);
                 content.keyboard_key(PopupKeyDispatch {
                     physical,
                     logical,
@@ -312,7 +329,7 @@ impl PopupHost {
                 })
             });
         if queued {
-            self.finish_content_input(id, rect, scale);
+            self.finish_content_input(id, rect, scale, now);
         } else if is_plain_escape && dismiss_on_escape {
             self.dismiss(id, PopupDismissReason::Escape);
         }

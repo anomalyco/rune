@@ -95,19 +95,38 @@ impl Glide {
         }
         let shown_scale = self.scale.value as f32;
         let goal_scale = self.scale.target as f32;
-        clamp_spring_axis(&mut self.x, shown_scale, goal_scale, bounds.width, bounds.viewport_width);
-        clamp_spring_axis(&mut self.y, shown_scale, goal_scale, bounds.height, bounds.viewport_height);
+        clamp_spring_axis(&mut self.x, shown_scale, goal_scale, bounds.width, bounds.viewport_width, bounds.fit_bias[0]);
+        clamp_spring_axis(&mut self.y, shown_scale, goal_scale, bounds.height, bounds.viewport_height, bounds.fit_bias[1]);
     }
 }
 
-fn clamp_spring_axis(s: &mut Spring, shown_scale: f32, goal_scale: f32, size: f32, viewport: f32) {
-    let shown_lim = f64::from(((size * shown_scale - viewport) / 2.0).max(0.0));
-    if s.value < -shown_lim || s.value > shown_lim {
-        s.value = s.value.clamp(-shown_lim, shown_lim) + 0.0;
+fn axis_range(size: f32, viewport: f32, bias: f32) -> (f64, f64) {
+    if size > viewport {
+        let lim = f64::from((size - viewport) / 2.0);
+        (-lim, lim)
+    } else {
+        let slack = (viewport - size) / 2.0;
+        let bias = if bias.is_finite() { bias } else { 0.0 };
+        let rest = f64::from(bias.clamp(-slack, slack) + 0.0);
+        (rest, rest)
+    }
+}
+
+fn clamp_spring_axis(
+    s: &mut Spring,
+    shown_scale: f32,
+    goal_scale: f32,
+    size: f32,
+    viewport: f32,
+    bias: f32,
+) {
+    let (shown_lo, shown_hi) = axis_range(size * shown_scale, viewport, bias);
+    if s.value < shown_lo || s.value > shown_hi {
+        s.value = s.value.clamp(shown_lo, shown_hi) + 0.0;
         s.velocity = 0.0;
     }
-    let goal_lim = f64::from(((size * goal_scale - viewport) / 2.0).max(0.0));
-    if s.target < -goal_lim || s.target > goal_lim {
-        s.target = s.target.clamp(-goal_lim, goal_lim) + 0.0;
+    let (goal_lo, goal_hi) = axis_range(size * goal_scale, viewport, bias);
+    if s.target < goal_lo || s.target > goal_hi {
+        s.target = s.target.clamp(goal_lo, goal_hi) + 0.0;
     }
 }

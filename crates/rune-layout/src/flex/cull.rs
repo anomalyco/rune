@@ -1,0 +1,465 @@
+//! Iterative fail-closed offscreen child culling for definite-height vertical flex columns.
+
+use crate::geom::{AvailableSpace, Line, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size};
+use crate::scratch::{
+    compute_scrollable_overflow_contribution, resolve_self_alignment_safety, sum_axis_gaps,
+};
+use crate::solver::LayoutSolver;
+use crate::solver::StepOutcome;
+use crate::solver::aspect::{round_dim, round_lpa};
+use crate::store::SlotId;
+use crate::types::{
+    AlignContentKeyword, AlignItems, AlignItemsKeyword, Baselines, BoxSizing, Direction, Display,
+    FlexWrap, Layout, LayoutInput, LayoutOutput, OofCandidates, OofPositioningArea, Position,
+    RequestedAxis, RunMode, SizingMode,
+};
+
+use super::resolve_normal_alignment;
+
+/// Minimum direct child count before offscreen column culling engages.
+pub const MIN_SCROLL_CULL_ROWS: usize = 64;
+
+/// Armed offscreen culling request for one eligible definite-height vertical scroll list.
+#[derive(Debug, Clone)]
+pub struct ScrollCullTarget {
+    pub list_slot: SlotId,
+    pub vp_slot: SlotId,
+    pub scroll_y: f32,
+    pub overscan_viewports: f32,
+    pub pinned_bottom: bool,
+    pub pinned_children: Vec<u32>,
+    pub(crate) resolved_vp_h: Option<f32>,
+    pub(crate) vp_top_inset: f32,
+    pub result: Option<ScrollCullResult>,
+}
+
+impl ScrollCullTarget {
+    #[must_use]
+    pub fn new(
+        list_slot: SlotId,
+        vp_slot: SlotId,
+        scroll_y: f32,
+        overscan_viewports: f32,
+        pinned_bottom: bool,
+        pinned_children: Vec<u32>,
+    ) -> Self {
+        Self {
+            list_slot,
+            vp_slot,
+            scroll_y,
+            overscan_viewports,
+            pinned_bottom,
+            pinned_children,
+            resolved_vp_h: None,
+            vp_top_inset: 0.0,
+            result: None,
+        }
+    }
+}
+
+/// Summary recorded when the culled `PerformLayout` fast path ran.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollCullResult {
+    pub viewport_h: f32,
+    pub list_top: f32,
+    pub content_h: f32,
+    pub scroll_y: f32,
+    pub mat_y0: f32,
+    pub mat_y1: f32,
+    pub active_start: u32,
+    pub active_end: u32,
+    pub culled_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CullResumeState {
+    pub(super) target_idx: usize,
+    pub(super) child_start: u32,
+    pub(super) count: u32,
+    pub(super) cursor: u32,
+    pub(super) waiting: bool,
+    pub(super) whole_rows: bool,
+    pub(super) outer_w: f32,
+    pub(super) outer_h: f32,
+    pub(super) inner_w: f32,
+    pub(super) inset: Rect<f32>,
+    pub(super) border: Rect<f32>,
+    pub(super) pad: Rect<f32>,
+    pub(super) gap: f32,
+    pub(super) align_items: AlignItems,
+    pub(super) is_scroll: bool,
+    pub(super) viewport_h: f32,
+    pub(super) list_top: f32,
+    pub(super) scroll_y: f32,
+    pub(super) mat_y0: f32,
+    pub(super) mat_y1: f32,
+    pub(super) y: f32,
+    pub(super) active_start: u32,
+    pub(super) active_end: u32,
+    pub(super) culled_count: u32,
+    pub(super) first_baseline: Option<f32>,
+    pub(super) overflow_rect: Rect<f32>,
+    pub(super) oof_candidates: OofCandidates,
+}
+
+#[inline]
+pub(super) fn note_viewport_height(
+    targets: &mut [ScrollCullTarget],
+    node: SlotId,
+    vp_h: f32,
+    top_inset: f32,
+) {
+    for t in targets {
+        if t.vp_slot == node {
+            t.resolved_vp_h = Some(vp_h);
+            t.vp_top_inset = top_inset;
+        }
+    }
+}
+
+#[inline]
+fn fixed_rect_lp(r: Rect<crate::length::LengthPercentage>) -> Option<Rect<f32>> {
+    let one = |lp: crate::length::LengthPercentage| {
+        let raw = lp.into_raw();
+        (raw.is_length() && raw.value().is_finite()).then_some(raw.value())
+    };
+    Some(Rect { left: one(r.left)?, right: one(r.right)?, top: one(r.top)?, bottom: one(r.bottom)? })
+}
+
+#[inline]
+fn fixed_or_auto_lpa(d: crate::length::LengthPercentageAuto) -> Option<Option<f32>> {
+    let raw = d.into_raw();
+    if raw.is_auto() {
+        Some(None)
+    } else if raw.is_length() && raw.value().is_finite() {
+        Some(Some(raw.value()))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn resolve_child_fixed(
+    cs: &crate::style::LayoutStyle,
+    inner_w: f32,
+    align_items: AlignItems,
+    whole_rows: bool,
+) -> Option<(f32, f32, Rect<f32>, Rect<f32>, Rect<f32>, AlignItems)> {
+    let pos = cs.position();
+    let ins = cs.inset();
+    let inset_all_auto = ins.left.is_auto() && ins.right.is_auto() && ins.top.is_auto() && ins.bottom.is_auto();
+    if cs.display() == Display::None
+        || !matches!(pos, Position::Static | Position::Relative)
+        || (pos == Position::Relative && !inset_all_auto)
+        || cs.box_sizing() != BoxSizing::BorderBox
+        || cs.direction() != Direction::Ltr
+        || cs.aspect_ratio().is_some()
+        || cs.order() != 0
+        || cs.flex_grow() != 0.0
+        || cs.flex_shrink() != 0.0
+        || cs.scrollbar_width() != 0.0
+    {
+        return None;
+    }
+    let rm = cs.margin();
+    if rm.left.is_auto() || rm.right.is_auto() || rm.top.is_auto() || rm.bottom.is_auto() {
+        return None;
+    }
+    let margin = rm.resolve_or_zero(Some(inner_w));
+    let pad = fixed_rect_lp(cs.padding())?;
+    let border = fixed_rect_lp(cs.border())?;
+    let pb = (pad + border).sum_axes();
+    let sz = cs.size();
+    let h_dim = if whole_rows { round_dim(sz.height) } else { sz.height };
+    let h_raw = h_dim.into_raw();
+    if !h_raw.is_length() || !h_raw.value().is_finite() || h_raw.value() < 0.0 {
+        return None;
+    }
+    let v = h_raw.value();
+    let fb_raw = if whole_rows { round_dim(cs.flex_basis()) } else { cs.flex_basis() }.into_raw();
+    if !fb_raw.is_auto() && !(fb_raw.is_length() && fb_raw.value() == v) {
+        return None;
+    }
+    let min_h = fixed_or_auto_lpa(if whole_rows { round_lpa(cs.min_size().height) } else { cs.min_size().height })?;
+    let max_h = fixed_or_auto_lpa(if whole_rows { round_lpa(cs.max_size().height) } else { cs.max_size().height })?;
+    if v < pb.height || min_h.is_some_and(|mn| mn > v) || max_h.is_some_and(|mx| mx < v) {
+        return None;
+    }
+    let aself = resolve_normal_alignment(cs.align_self().unwrap_or(align_items))
+        .resolve_self_relative(Direction::Ltr, Direction::Ltr, true);
+    let w = match sz.width.maybe_resolve(Some(inner_w)) {
+        Some(w) if w.is_finite() => w,
+        None if sz.width.is_auto() && aself.keyword == AlignItemsKeyword::Stretch => {
+            (inner_w - margin.horizontal_axis_sum()).max(0.0)
+        }
+        _ => return None,
+    };
+    let cw = w
+        .maybe_clamp(cs.min_size().width.maybe_resolve(Some(inner_w)), cs.max_size().width.maybe_resolve(Some(inner_w)))
+        .max(pb.width);
+    Some((cw, v, pad, border, margin, aself))
+}
+
+pub(super) fn try_enter_culled_column(
+    solver: &mut LayoutSolver<'_, '_>,
+    node: SlotId,
+    inputs: LayoutInput,
+    target_idx: usize,
+    whole_rows: bool,
+) -> Option<(Option<CullResumeState>, StepOutcome)> {
+    let idx = node.0 as usize;
+    let st = &solver.store.styles[idx];
+    if st.flex_direction() != crate::types::FlexDirection::Column
+        || st.flex_wrap() != FlexWrap::NoWrap
+        || st.direction() != Direction::Ltr
+        || st.box_sizing() != BoxSizing::BorderBox
+        || st.aspect_ratio().is_some()
+        || !matches!(
+            st.justify_content().keyword(),
+            AlignContentKeyword::Normal | AlignContentKeyword::Start | AlignContentKeyword::FlexStart | AlignContentKeyword::Stretch
+        )
+    {
+        return None;
+    }
+    if st.scrollbar_width() != 0.0
+        || !matches!(
+            st.align_content().keyword(),
+            AlignContentKeyword::Normal | AlignContentKeyword::Start | AlignContentKeyword::FlexStart | AlignContentKeyword::Stretch
+        )
+    {
+        return None;
+    }
+    let gap_raw = st.gap().height.into_raw();
+    if !gap_raw.is_length() || !gap_raw.value().is_finite() || gap_raw.value() < 0.0 {
+        return None;
+    }
+    let gap = gap_raw.value();
+    let m = solver.store.meta[idx];
+    let c_start = m.child_start;
+    let count = m.child_len() as usize;
+    if count < MIN_SCROLL_CULL_ROWS {
+        return None;
+    }
+    let pad = st.padding().resolve_or_zero(inputs.parent_size.width);
+    let border = st.border().resolve_or_zero(inputs.parent_size.width);
+    let inset = pad + border;
+    let inset_sum = inset.sum_axes();
+    let raw_w = inputs.known_dimensions.width?;
+    if !raw_w.is_finite() {
+        return None;
+    }
+    let outer_w = raw_w
+        .maybe_clamp(st.min_size().width.maybe_resolve(inputs.parent_size.width), st.max_size().width.maybe_resolve(inputs.parent_size.width))
+        .max(inset_sum.width);
+    let inner_w = (outer_w - inset_sum.width).max(0.0);
+    let list_margin_top = st.margin().top.resolve_or_zero(inputs.parent_size.width);
+    let align_items = resolve_normal_alignment(st.align_items());
+    let min_h = st.min_size().height.maybe_resolve(inputs.parent_size.height);
+    let max_h = st.max_size().height.maybe_resolve(inputs.parent_size.height);
+    let ov = st.overflow();
+    let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
+
+    let mut total_h = sum_axis_gaps(gap, count);
+    for k in 0..count {
+        let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
+        let (_, ch, _, _, margin, _) = resolve_child_fixed(cs, inner_w, align_items, whole_rows)?;
+        total_h += ch + margin.vertical_axis_sum();
+    }
+    let content_h = total_h + inset_sum.height;
+    let outer_h = inputs.known_dimensions.height.unwrap_or(content_h).maybe_clamp(min_h, max_h).max(inset_sum.height);
+    if inputs.run_mode == RunMode::ComputeSize {
+        return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
+    }
+
+    let t = &solver.store.scroll_cull_targets[target_idx];
+    let is_direct = t.vp_slot == t.list_slot;
+    let vp_h = if is_direct { outer_h } else { t.resolved_vp_h? };
+    if !vp_h.is_finite() || vp_h <= 0.0 {
+        return None;
+    }
+    let list_top = if is_direct { 0.0 } else { t.vp_top_inset + list_margin_top };
+    let total_content_h = content_h.max(outer_h);
+    let scroll_y = if t.pinned_bottom {
+        (list_top + total_content_h - vp_h).max(0.0)
+    } else {
+        t.scroll_y.max(0.0)
+    };
+    let overscan = (vp_h * t.overscan_viewports.max(0.0)).max(vp_h);
+    let mat_y0 = (scroll_y - overscan - list_top).max(0.0);
+    let mat_y1 = (scroll_y + vp_h + overscan - list_top).max(0.0);
+
+    let mut state = CullResumeState {
+        target_idx,
+        child_start: c_start,
+        count: count as u32,
+        cursor: 0,
+        waiting: false,
+        whole_rows,
+        outer_w,
+        outer_h,
+        inner_w,
+        inset,
+        border,
+        pad,
+        gap,
+        align_items,
+        is_scroll,
+        viewport_h: vp_h,
+        list_top,
+        scroll_y,
+        mat_y0,
+        mat_y1,
+        y: inset.top,
+        active_start: u32::MAX,
+        active_end: 0,
+        culled_count: 0,
+        first_baseline: None,
+        overflow_rect: Rect::ZERO,
+        oof_candidates: OofCandidates::new(),
+    };
+    match step_culled_column(solver, &mut state, None) {
+        done @ StepOutcome::Done(_) => Some((None, done)),
+        push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+    }
+}
+
+pub(super) fn step_culled_column(
+    solver: &mut LayoutSolver<'_, '_>,
+    s: &mut CullResumeState,
+    mut child_out: Option<LayoutOutput>,
+) -> StepOutcome {
+    while s.cursor < s.count {
+        let k = s.cursor;
+        let child = SlotId(solver.store.curr_children[(s.child_start + k) as usize]);
+        let ci = child.0 as usize;
+        let (cw, ch, pad, border, margin, aself, cov, contain) = {
+            let cs = &solver.store.styles[ci];
+            let (cw, ch, pad, border, margin, aself) =
+                resolve_child_fixed(cs, s.inner_w, s.align_items, s.whole_rows).expect("validated");
+            (cw, ch, pad, border, margin, aself, cs.overflow(), cs.contain())
+        };
+        let row_y = s.y + margin.top;
+        let row_end = row_y + ch;
+        let intersects = row_end >= s.mat_y0 && row_y <= s.mat_y1;
+        let pinned = solver.store.scroll_cull_targets[s.target_idx].pinned_children.binary_search(&k).is_ok();
+        let materialize = k == 0 || intersects || pinned;
+        let free_c = s.inner_w - (cw + margin.horizontal_axis_sum());
+        let off_c = match resolve_self_alignment_safety(aself, free_c < 0.0) {
+            AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
+            AlignItemsKeyword::Center => free_c * 0.5,
+            _ => 0.0,
+        };
+        let cx = s.inset.left + margin.left + off_c;
+
+        if materialize {
+            let mut lo = if s.waiting {
+                s.waiting = false;
+                child_out.take().expect("culled child output")
+            } else {
+                let inp = LayoutInput {
+                    run_mode: RunMode::PerformLayout,
+                    sizing_mode: SizingMode::ContentSize,
+                    axis: RequestedAxis::Both,
+                    known_dimensions: Size { width: Some(cw), height: Some(ch) },
+                    known_dimensions_are_definite: Size { width: true, height: true },
+                    parent_size: Size { width: Some(s.inner_w), height: Some((s.outer_h - s.inset.vertical_axis_sum()).max(0.0)) },
+                    available_space: Size {
+                        width: AvailableSpace::Definite((s.outer_w - margin.horizontal_axis_sum()).max(0.0)),
+                        height: AvailableSpace::Definite((s.outer_h - margin.vertical_axis_sum()).max(0.0)),
+                    },
+                    vertical_margins_are_collapsible: Line::FALSE,
+                };
+                if let Some(out) = solver.try_eval_immediate(child, inp, s.whole_rows) {
+                    out
+                } else {
+                    s.waiting = true;
+                    return StepOutcome::PushChild { slot: child, input: inp, round_for_parent: s.whole_rows };
+                }
+            };
+            if k == 0 {
+                s.first_baseline = Some(row_y + lo.baselines.first.unwrap_or(ch));
+            }
+            if intersects {
+                s.active_start = s.active_start.min(k);
+                s.active_end = k + 1;
+            }
+            let mut cands = lo.oof_candidates.take();
+            if !cands.is_empty() {
+                cands.translate(Point { x: cx, y: row_y });
+                s.oof_candidates.append(&mut cands);
+            }
+            solver.store.set_box_layout(
+                ci,
+                &Layout {
+                    order: k,
+                    location: Point { x: cx, y: row_y },
+                    size: Size { width: cw, height: ch },
+                    scrollable_overflow_rect: lo.scrollable_overflow_rect,
+                    scrollbar_size: Size::ZERO,
+                    border,
+                    padding: pad,
+                    margin,
+                },
+            );
+            s.overflow_rect = s.overflow_rect.union(compute_scrollable_overflow_contribution(
+                Point { x: cx - s.border.left, y: row_y - s.border.top },
+                Size { width: cw, height: ch },
+                lo.scrollable_overflow_rect,
+                cov,
+                contain,
+                s.is_scroll,
+            ));
+        } else {
+            s.culled_count += 1;
+            solver.store.set_box_layout(
+                ci,
+                &Layout {
+                    order: k,
+                    location: Point { x: cx, y: row_y },
+                    size: Size { width: cw, height: ch },
+                    scrollable_overflow_rect: Rect { left: 0.0, top: 0.0, right: cw, bottom: ch },
+                    scrollbar_size: Size::ZERO,
+                    border,
+                    padding: pad,
+                    margin,
+                },
+            );
+            solver.store.clear_slot_cache(child);
+            s.overflow_rect = s.overflow_rect.union(Rect {
+                left: cx - s.border.left,
+                top: row_y - s.border.top,
+                right: cx - s.border.left + cw,
+                bottom: row_y - s.border.top + ch,
+            });
+        }
+        s.y = row_end + margin.bottom + s.gap;
+        s.cursor += 1;
+    }
+    if s.is_scroll {
+        s.overflow_rect.right += s.pad.right;
+        s.overflow_rect.bottom += s.pad.bottom;
+    }
+    let content_h = (s.y - s.gap - s.inset.top).max(0.0) + s.inset.vertical_axis_sum();
+    if let Some(t) = solver.store.scroll_cull_targets.get_mut(s.target_idx) {
+        let a_start = if s.active_start == u32::MAX { 0 } else { s.active_start };
+        t.result = Some(ScrollCullResult {
+            viewport_h: s.viewport_h,
+            list_top: s.list_top,
+            content_h,
+            scroll_y: s.scroll_y,
+            mat_y0: s.mat_y0,
+            mat_y1: s.mat_y1,
+            active_start: a_start,
+            active_end: s.active_end,
+            culled_count: s.culled_count,
+        });
+    }
+    let size = Size { width: s.outer_w, height: s.outer_h };
+    let mut out = LayoutOutput::from_sizes_and_baselines(size, s.overflow_rect, Baselines::from_first(s.first_baseline));
+    out.oof_candidates = core::mem::take(&mut s.oof_candidates);
+    out.oof_positioning_area = Some(OofPositioningArea {
+        size: size - s.border.sum_axes(),
+        offset: Point { x: s.border.left, y: s.border.top },
+    });
+    StepOutcome::Done(out)
+}

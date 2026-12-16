@@ -16,7 +16,7 @@ use crate::window::chrome::{self, sync_chrome_core, sync_platform_core};
 #[cfg(target_os = "macos")]
 use crate::window::chrome::mac;
 use crate::window::file_drop::{FileDrop, FileStep};
-use crate::window::keys::{map_key_event, map_mods};
+use crate::window::keys::map_mods;
 use crate::window::state::{Cover, RestEvent, ResumeAction, resume_action};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::RedrawEvent;
@@ -51,6 +51,7 @@ impl Host {
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
         self.apply_tx_keep_awake();
+        self.apply_tx_inhibit_shortcuts();
         self.apply_tx_system_chrome();
 
         if let Some(scheme) = self.shared.take_color_scheme() {

@@ -226,7 +226,6 @@ pub(super) struct ColumnPlan {
     pub(super) total_width: f32,
     pub(super) frozen_active: bool,
     pub(super) windowing_active: bool,
-    pub(super) grid_coords: bool,
     pub(super) band: Option<BandParams>,
 }
 
@@ -278,7 +277,7 @@ pub(super) fn apply_frozen(el: El, pin: FrozenPin, fill: Color, rule: Color) -> 
 /// Visible indices of non-frozen columns that must remain mounted (resizing, reordering, or focused).
 pub(super) fn pinned_indices(state: &TableState, columns: &[TableColumn]) -> Vec<usize> {
     let mut out = Vec::with_capacity(4);
-    for id in state.resizing_columns().into_iter().flatten() {
+    for id in state.resizing_pair().into_iter().flatten() {
         if let Some(idx) = columns.iter().position(|c| c.id == id) {
             out.push(idx);
         }
@@ -296,7 +295,7 @@ pub(super) fn pinned_indices(state: &TableState, columns: &[TableColumn]) -> Vec
 
 impl ColumnPlan {
     /// Standalone header plan (no `scroll_xy` viewport): mounts every visible column in order.
-    pub(super) fn all(columns: &[TableColumn], grid_coords: bool) -> ColumnPlan {
+    pub(super) fn all(columns: &[TableColumn]) -> ColumnPlan {
         let items = (0..columns.len())
             .map(|index| ColumnItem::Col {
                 index,
@@ -309,7 +308,6 @@ impl ColumnPlan {
             total_width: 0.0,
             frozen_active: false,
             windowing_active: false,
-            grid_coords,
             band: None,
         }
     }
@@ -326,9 +324,8 @@ impl ColumnPlan {
         pinned: &[usize],
     ) -> ColumnPlan {
         let n = columns.len();
-        let grid_coords = virtual_columns || frozen_leading > 0 || frozen_trailing > 0;
         if !scroll_wide || n == 0 {
-            return ColumnPlan::all(columns, grid_coords);
+            return ColumnPlan::all(columns);
         }
 
         let mut xs = Vec::with_capacity(n + 1);
@@ -369,7 +366,6 @@ impl ColumnPlan {
                 total_width: total,
                 frozen_active,
                 windowing_active: false,
-                grid_coords,
                 band: None,
             };
         }
@@ -462,7 +458,6 @@ impl ColumnPlan {
             total_width: total,
             frozen_active,
             windowing_active: true,
-            grid_coords,
             band: Some(band),
         }
     }
@@ -495,7 +490,7 @@ mod tests {
         let (cols, sizes) = fixed_cols(200, 100.0);
         let widths = vec![100.0; 200];
         let plan = ColumnPlan::compute(&cols, &sizes, true, true, (2, 0), 1000.0, 5000.0, &[]);
-        assert!(plan.windowing_active && plan.frozen_active && plan.grid_coords);
+        assert!(plan.windowing_active && plan.frozen_active);
         assert_eq!(plan.total_width, 20_000.0);
         assert!((plan_width(&plan, &widths) - 20_000.0).abs() < 0.01);
 
@@ -588,7 +583,7 @@ mod tests {
         let (cols, sizes) = fixed_cols(200, 100.0);
         let widths = vec![100.0; 200];
         let plan = ColumnPlan::compute(&cols, &sizes, true, true, (2, 2), 1000.0, 5000.0, &[5, 198, 199]);
-        assert!(plan.windowing_active && plan.frozen_active && plan.grid_coords);
+        assert!(plan.windowing_active && plan.frozen_active);
         assert_eq!(plan.total_width, 20_000.0);
         assert!((plan_width(&plan, &widths) - 20_000.0).abs() < 0.01);
 

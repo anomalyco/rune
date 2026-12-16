@@ -1,7 +1,7 @@
 //! A decoded image's pixels read back as straight RGBA, for a copy to the clipboard or a save.
 use std::borrow::Cow;
 use super::{ColorGamut, Decoded, DecodedSlot, Image};
-use super::mips::{downsample_rgba_to, straight_rgba_for_gamut, straight_rgba_native};
+use super::mips::{downsample_premul_to_srgb, straight_rgba_for_gamut, straight_rgba_native};
 
 /// Straight-alpha 8-bit RGBA pixels of one decoded frame in its native [`ColorGamut`].
 ///
@@ -26,21 +26,31 @@ pub enum CopyPixels<'a> {
     PremulMip0 { width: u32, height: u32, bytes: &'a [u8] },
 }
 
+#[inline]
+fn intrinsic_downsample_target(intrinsic: Option<[f32; 2]>, full: (u32, u32)) -> Option<(u32, u32)> {
+    let [iw, ih] = intrinsic?;
+    let side = |v: f32| if v.is_finite() { v.round().max(1.0) as u32 } else { u32::MAX };
+    let (nw, nh) = (side(iw), side(ih));
+    (nw <= full.0 && nh <= full.1 && (nw, nh) != full).then_some((nw, nh))
+}
+
 pub(crate) fn with_decoded_copy_pixels<R>(decoded: &Decoded, f: impl FnOnce(CopyPixels<'_>) -> R) -> Option<R> {
     if let Some(blocks) = decoded.blocks.as_deref() {
         let (width, height, rgba) = blocks.decode_level_straight_rgba(0, decoded.gamut, true)?;
         return Some(f(CopyPixels::Straight { width, height, bytes: Cow::Owned(rgba) }));
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+    if decoded.intrinsic.is_none()
+        && let Some(web) = decoded.mips.web_bitmap()
+        && let Some((width, height, rgba)) = web.read_unmaterialized_straight_rgba()
+    {
+        return Some(f(CopyPixels::Straight { width, height, bytes: Cow::Owned(rgba) }));
+    }
     let mip = decoded.mips.first()?;
     let full = (mip.width, mip.height);
-    if let Some([iw, ih]) = decoded.intrinsic {
-        let side = |v: f32| if v.is_finite() { v.round().max(1.0) as u32 } else { u32::MAX };
-        let (nw, nh) = (side(iw), side(ih));
-        if nw <= full.0 && nh <= full.1 && (nw, nh) != full {
-            let straight = straight_rgba_for_gamut(&mip.pixels, decoded.gamut);
-            let (w, h, rgba) = downsample_rgba_to(full.0, full.1, straight, nw, nh).ok()?;
-            return Some(f(CopyPixels::Straight { width: w, height: h, bytes: Cow::Owned(rgba) }));
-        }
+    if let Some((nw, nh)) = intrinsic_downsample_target(decoded.intrinsic, full) {
+        let (w, h, rgba) = downsample_premul_to_srgb(full.0, full.1, &mip.pixels, nw, nh, decoded.gamut).ok()?;
+        return Some(f(CopyPixels::Straight { width: w, height: h, bytes: Cow::Owned(rgba) }));
     }
     if decoded.gamut != ColorGamut::Srgb {
         let rgba = straight_rgba_for_gamut(&mip.pixels, decoded.gamut);
@@ -50,20 +60,25 @@ pub(crate) fn with_decoded_copy_pixels<R>(decoded: &Decoded, f: impl FnOnce(Copy
 }
 
 /// Converts a decoded image's top mip (linear-premultiplied RGBA8) back to straight-alpha sRGB
-/// RGBA8 (clamping wide-gamut Display P3 channels to sRGB), downsampling a 2x-rasterized SVG to
-/// its rounded intrinsic size when smaller.
+/// RGBA8 (clamping wide-gamut Display P3 channels to sRGB), downsampling a 2x-rasterized SVG in
+/// linear-premultiplied space before un-premultiplying when smaller than mip 0.
 pub(crate) fn decoded_to_rgba(decoded: &Decoded) -> Option<(u32, u32, Vec<u8>)> {
     if let Some(blocks) = decoded.blocks.as_deref() {
         return blocks.decode_level_straight_rgba(0, decoded.gamut, true);
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+    if decoded.intrinsic.is_none()
+        && let Some(web) = decoded.mips.web_bitmap()
+        && let Some(rgba) = web.read_unmaterialized_straight_rgba()
+    {
+        return Some(rgba);
+    }
     let mip = decoded.mips.first()?;
-    let rgba = straight_rgba_for_gamut(&mip.pixels, decoded.gamut);
     let full = (mip.width, mip.height);
-    let Some([iw, ih]) = decoded.intrinsic else { return Some((full.0, full.1, rgba)) };
-    let side = |v: f32| if v.is_finite() { v.round().max(1.0) as u32 } else { u32::MAX };
-    let (nw, nh) = (side(iw), side(ih));
-    if nw > full.0 || nh > full.1 { return Some((full.0, full.1, rgba)); }
-    downsample_rgba_to(full.0, full.1, rgba, nw, nh).ok()
+    if let Some((nw, nh)) = intrinsic_downsample_target(decoded.intrinsic, full) {
+        return downsample_premul_to_srgb(full.0, full.1, &mip.pixels, nw, nh, decoded.gamut).ok();
+    }
+    Some((full.0, full.1, straight_rgba_for_gamut(&mip.pixels, decoded.gamut)))
 }
 
 impl Image {
@@ -250,15 +265,23 @@ impl Image {
     /// Like [`Image::to_rgba`], this is synchronous and may decode on demand for streamed
     /// animations; call it off the UI thread.
     pub fn frame_rgba(&self, index: usize) -> Option<FrameRgba> {
+        let frame0 = |decoded: &Decoded| -> Option<(u32, u32, Vec<u8>)> {
+            if let Some(blocks) = decoded.blocks.as_deref() {
+                return blocks.decode_level_straight_rgba(0, decoded.gamut, false);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+            if let Some(web) = decoded.mips.web_bitmap()
+                && let Some(rgba) = web.read_unmaterialized_straight_rgba()
+            {
+                return Some(rgba);
+            }
+            let mip = decoded.mips.first()?;
+            Some((mip.width, mip.height, straight_rgba_native(&mip.pixels)))
+        };
         match self.decoded_slot()?.ok()? {
             DecodedSlot::Retained(decoded) => {
                 let (width, height, rgba) = if index == 0 {
-                    if let Some(blocks) = decoded.blocks.as_deref() {
-                        blocks.decode_level_straight_rgba(0, decoded.gamut, false)?
-                    } else {
-                        let mip = decoded.mips.first()?;
-                        (mip.width, mip.height, straight_rgba_native(&mip.pixels))
-                    }
+                    frame0(decoded)?
                 } else {
                     decoded.motion.as_deref()?.frame_rgba(&decoded.mips, index)?
                 };
@@ -269,12 +292,7 @@ impl Image {
                     return None;
                 }
                 let decoded = handle.snapshot()?;
-                let (width, height, rgba) = if let Some(blocks) = decoded.blocks.as_deref() {
-                    blocks.decode_level_straight_rgba(0, decoded.gamut, false)?
-                } else {
-                    let mip = decoded.mips.first()?;
-                    (mip.width, mip.height, straight_rgba_native(&mip.pixels))
-                };
+                let (width, height, rgba) = frame0(&decoded)?;
                 Some(FrameRgba { width, height, rgba, gamut: decoded.gamut })
             }
         }

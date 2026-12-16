@@ -62,13 +62,13 @@ pub enum BackdropCopyPath {
 /// direct `copy_texture_to_texture` whenever `COPY_SRC` is present.
 #[inline]
 pub const fn backdrop_copy_path(
-    src_usage: wgpu::TextureUsages,
-    backend: wgpu::Backend,
+    src_usage: rune_gpu::TextureUsages,
+    backend: rune_gpu::Backend,
     blit_ready: bool,
 ) -> Option<BackdropCopyPath> {
-    let can_copy = src_usage.contains(wgpu::TextureUsages::COPY_SRC);
-    if matches!(backend, wgpu::Backend::Metal) {
-        if blit_ready && src_usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+    let can_copy = src_usage.contains(rune_gpu::TextureUsages::COPY_SRC);
+    if matches!(backend, rune_gpu::Backend::Metal) {
+        if blit_ready && src_usage.contains(rune_gpu::TextureUsages::TEXTURE_BINDING) {
             return Some(BackdropCopyPath::RenderPassBlit);
         }
         return if can_copy { Some(BackdropCopyPath::CopyTexture) } else { None };
@@ -78,8 +78,8 @@ pub const fn backdrop_copy_path(
 
 /// Whether `format` can be sampled as `texture_2d<f32>` via `textureLoad` (unfilterable float).
 #[inline]
-pub fn supports_render_pass_blit(format: wgpu::TextureFormat) -> bool {
-    matches!(format.sample_type(None, None), Some(wgpu::TextureSampleType::Float { .. }))
+pub fn supports_render_pass_blit(format: rune_gpu::TextureFormat) -> bool {
+    matches!(format.sample_type(None, None), Some(rune_gpu::TextureSampleType::Float { .. }))
 }
 
 /// Whether `src_tex` can be sampled through a single-layer, mip-0 `D2` `TEXTURE_BINDING` view
@@ -90,8 +90,8 @@ pub fn supports_render_pass_blit(format: wgpu::TextureFormat) -> bool {
 /// the caller's render-pass `TextureView` restricts usage to `RENDER_ATTACHMENT` or wraps the
 /// single layer as `D2Array`.
 #[inline]
-pub fn is_sampleable_d2_source(src_tex: &wgpu::Texture, view_format: wgpu::TextureFormat) -> bool {
-    src_tex.dimension() == wgpu::TextureDimension::D2
+pub fn is_sampleable_d2_source(src_tex: &rune_gpu::Texture, view_format: rune_gpu::TextureFormat) -> bool {
+    src_tex.dimension() == rune_gpu::TextureDimension::D2
         && src_tex.sample_count() == 1
         && src_tex.depth_or_array_layers() == 1
         && src_tex.mip_level_count() >= 1
@@ -105,13 +105,9 @@ pub fn is_sampleable_d2_source(src_tex: &wgpu::Texture, view_format: wgpu::Textu
 /// Older Apple GPU families without base-instance drawing reject the biased `first_instance`
 /// range used by [`BACKDROP_BLIT_WGSL`]. Called only when creating a pooled [`super::Backdrop`],
 /// never on the steady-state per-frame reuse fast path.
-pub fn should_prefer_blit(adapter: Option<&wgpu::Adapter>) -> bool {
+pub fn should_prefer_blit(adapter: Option<&rune_gpu::Adapter>) -> bool {
     if let Some(adapter) = adapter {
-        return matches!(adapter.get_info().backend, wgpu::Backend::Metal)
-            && adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::BASE_VERTEX);
+        return matches!(adapter.get_info().backend, rune_gpu::Backend::Metal);
     }
     cfg!(target_vendor = "apple")
 }
@@ -163,11 +159,11 @@ pub const fn unpack_texel_offset(packed: u32) -> [i32; 2] {
 /// Partial updates into a non-layer backdrop use `LoadOp::Load` to preserve untouched texels,
 /// matching `copy_texture_to_texture`.
 #[inline]
-pub const fn blit_load_op(in_layer: bool, covers_full_dst: bool) -> wgpu::LoadOp<wgpu::Color> {
+pub const fn blit_load_op(in_layer: bool, covers_full_dst: bool) -> rune_gpu::LoadOp<rune_gpu::Color> {
     if in_layer || covers_full_dst {
-        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT)
     } else {
-        wgpu::LoadOp::Load
+        rune_gpu::LoadOp::Load
     }
 }
 
@@ -284,27 +280,27 @@ pub fn plan_copy<'a>(
 /// Shader module, layouts, and per-format pipeline are cached in `DevicePipelineCache` (storing
 /// no `wgpu::Device` inside the cache), mirroring `damaged::Blit`.
 pub struct BackdropBlit {
-    pub device: wgpu::Device,
-    pub layout: wgpu::BindGroupLayout,
-    pub pipeline: wgpu::RenderPipeline,
+    pub device: rune_gpu::Device,
+    pub layout: rune_gpu::BindGroupLayout,
+    pub pipeline: rune_gpu::RenderPipeline,
 }
 
 impl BackdropBlit {
-    fn make_base(device: &wgpu::Device) -> super::super::pipelines::cache::BackdropBlitBase {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    fn make_base(device: &rune_gpu::Device) -> super::super::pipelines::cache::BackdropBlitBase {
+        let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("backdrop blit source"),
-            entries: &[wgpu::BindGroupLayoutEntry {
+            entries: &[rune_gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
                 count: None,
             }],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("backdrop blit"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
@@ -312,7 +308,7 @@ impl BackdropBlit {
         super::super::pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module: None }
     }
 
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         let cache = super::super::pipelines::cache::for_device(device);
         let mut base_missing = false;
         let mut base = cache.as_ref().and_then(|c| c.get_backdrop_blit_base()).unwrap_or_else(|| {
@@ -322,7 +318,7 @@ impl BackdropBlit {
         let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
             let module = base.module.get_or_insert_with(|| {
                 base_missing = false;
-                let m = crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL);
+                let m = crate::dxbc::shader_from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL);
                 if let Some(c) = &cache {
                     c.put_backdrop_blit_base(super::super::pipelines::cache::BackdropBlitBase {
                         layout: base.layout.clone(),
@@ -352,26 +348,26 @@ impl BackdropBlit {
         Self { device: device.clone(), layout: base.layout, pipeline }
     }
 
-    fn bind_source(&self, src_tex: &wgpu::Texture, view_format: wgpu::TextureFormat) -> wgpu::BindGroup {
+    fn bind_source(&self, src_tex: &rune_gpu::Texture, view_format: rune_gpu::TextureFormat) -> rune_gpu::BindGroup {
         // Build a transient D2 TEXTURE_BINDING view so caller pass views with restricted
         // RENDER_ATTACHMENT-only usage or a 1-layer D2Array dimension still sample cleanly.
-        let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor {
+        let src_view = src_tex.create_view(&rune_gpu::TextureViewDescriptor {
             label: Some("backdrop blit source view"),
             format: Some(view_format),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
-            aspect: wgpu::TextureAspect::All,
+            dimension: Some(rune_gpu::TextureViewDimension::D2),
+            usage: Some(rune_gpu::TextureUsages::TEXTURE_BINDING),
+            aspect: rune_gpu::TextureAspect::All,
             base_mip_level: 0,
             mip_level_count: Some(1),
             base_array_layer: 0,
             array_layer_count: Some(1),
         });
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("backdrop blit source"),
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
+            entries: &[rune_gpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&src_view),
+                resource: rune_gpu::BindingResource::TextureView(&src_view),
             }],
         })
     }
@@ -383,10 +379,10 @@ impl BackdropBlit {
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        src_tex: &wgpu::Texture,
-        view_format: wgpu::TextureFormat,
-        dst_view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        src_tex: &rune_gpu::Texture,
+        view_format: rune_gpu::TextureFormat,
+        dst_view: &rune_gpu::TextureView,
         dst_size: [u32; 2],
         in_layer: bool,
         plan: CopyPlan<'_>,
@@ -400,13 +396,13 @@ impl BackdropBlit {
         let load = blit_load_op(in_layer, plan.covers_full_dst(dst_size));
         // Transient per-split view + bind group so swapchain drawables are never pinned across frames.
         let bind = (!plan.is_empty()).then(|| self.bind_source(src_tex, view_format));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some(if plan.is_empty() { "backdrop clear" } else { "backdrop blit" }),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: dst_view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -430,7 +426,7 @@ impl BackdropBlit {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct WarmedBackdropBlit {
     base: Option<super::super::pipelines::cache::BackdropBlitBase>,
-    pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    pipelines: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -438,9 +434,9 @@ impl WarmedBackdropBlit {
     /// Builds missing `BackdropBlit` pipelines for `format` (and `layer_format` when distinct)
     /// without mutating `DevicePipelineCache`, dropping the temporary WGSL shader module.
     pub(crate) fn build_uncached(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        layer_format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        layer_format: rune_gpu::TextureFormat,
         cancelled: &dyn Fn() -> bool,
     ) -> Self {
         let cache = super::super::pipelines::cache::for_device(device);
@@ -465,7 +461,7 @@ impl WarmedBackdropBlit {
         let base_missing = cached_base.is_none();
         let mut base = cached_base.unwrap_or_else(|| BackdropBlit::make_base(device));
         let module = base.module.take().unwrap_or_else(|| {
-            crate::dxbc::TrackedShader::from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL)
+            crate::dxbc::shader_from_wgsl(device, Some("backdrop blit"), BACKDROP_BLIT_WGSL)
         });
         let mut pipelines = Vec::with_capacity(formats.len());
         for fmt in formats {
@@ -488,7 +484,7 @@ impl WarmedBackdropBlit {
 
     /// Publishes validated `BackdropBlit` layouts (`module: None`) and pipelines into
     /// `DevicePipelineCache`.
-    pub(crate) fn publish(self, device: &wgpu::Device) {
+    pub(crate) fn publish(self, device: &rune_gpu::Device) {
         let Some(cache) = super::super::pipelines::cache::for_device(device) else {
             return;
         };

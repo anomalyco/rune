@@ -11,6 +11,7 @@ mod locale;
 pub(super) mod network_status;
 pub(super) mod provided;
 pub(crate) mod shader_status;
+pub(super) mod shortcuts_inhibit;
 pub(crate) mod viewport;
 mod window;
 pub(crate) use window::WindowSizeRead;
@@ -29,7 +30,7 @@ impl Default for Env {
 
 /// What a view declares for the elements that don't style themselves (`Cx::foreground`,
 /// `Cx::focus_ring`, `Cx::help_look`, `Cx::press_cursor`, `Cx::disabled_cursor`, `Cx::web_focus`,
-/// `Cx::press_on_return`, `Cx::tab_into_view`, `Cx::focus_into_popovers`, `Cx::option_tab`,
+/// `Cx::press_on_return`, `Cx::press_on_space_release`, `Cx::tab_into_view`, `Cx::focus_into_popovers`, `Cx::option_tab`,
 /// `Cx::no_focus_rescue`, `Cx::keyboard_focus_only`, `Cx::force_focus_rings`, `Cx::mark_texts`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ViewDefaults {
@@ -40,6 +41,7 @@ pub(crate) struct ViewDefaults {
     pub(crate) disabled_cursor: Option<crate::el::Cursor>,
     pub(crate) web_focus: bool,
     pub(crate) press_on_return: bool,
+    pub(crate) press_on_space_release: bool,
     pub(crate) tab_into_view: bool,
     pub(crate) focus_into_popovers: bool,
     pub(crate) option_tab: bool,
@@ -100,12 +102,14 @@ pub(crate) struct CxCore {
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
     pub(super) has_native_menubar: bool,
+    pub(super) app_menu_title: Option<Rc<str>>,
     pub(super) keep_awake: bool,
     pub(super) system_chrome: Rc<std::cell::Cell<crate::SystemChrome>>,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
     pub(super) render_tier: Option<crate::RenderTier>,
+    pub(super) gpu_adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
     /// `Cx::caption_color`, read once the view returns.
     pub(super) caption_color: Option<Color>,
     /// `Cx::foreground` and `Cx::focus_ring`, read once the view returns.
@@ -128,6 +132,7 @@ pub(crate) struct CxCore {
     pub(super) system_reduced_motion: bool,
     pub(super) double_click_interval: f64,
     pub(super) pointer_locked: bool,
+    pub(super) window_focused: bool, pub(super) window_focused_read: std::cell::Cell<bool>,
     pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
     pub(crate) time_scale: f32,
@@ -155,9 +160,9 @@ pub(crate) struct CxCore {
     pub(super) edr_headroom_read: std::cell::Cell<bool>,
     pub(super) shader_statuses: shader_status::ShaderStatusCell,
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
-    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
-    pub(super) network_status_read: std::cell::Cell<bool>,
+    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>, pub(super) network_status_read: std::cell::Cell<bool>,
     pub(super) clock_generation: Rc<std::cell::Cell<u64>>, pub(super) clock_generation_read: std::cell::Cell<bool>,
+    pub(super) shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>, pub(super) shortcuts_inhibit_status_read: std::cell::Cell<bool>,
     pub(super) wall_now_ns: Rc<std::cell::Cell<i128>>,
     pub(super) wall_wake: std::cell::Cell<Option<i128>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
@@ -235,10 +240,10 @@ impl CxCore {
         for (dst, src) in [
             (&self.a11y_read, &other.a11y_read),
             (&self.caret_read, &other.caret_read),
-            (&self.wm_state_read, &other.wm_state_read),
+            (&self.wm_state_read, &other.wm_state_read), (&self.window_focused_read, &other.window_focused_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
-            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read),
+            (&self.network_status_read, &other.network_status_read), (&self.clock_generation_read, &other.clock_generation_read), (&self.shortcuts_inhibit_status_read, &other.shortcuts_inhibit_status_read),
         ] {
             dst.set(dst.get() || src.get());
         }
@@ -265,11 +270,6 @@ impl CxCore {
         self.window_size = size;
         self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size);
     }
-    pub(crate) fn system_chrome(&self) -> crate::SystemChrome {
-        let value = self.system_chrome.get();
-        crate::memo::read_system_chrome(&self.system_chrome, value);
-        value
-    }
     pub(crate) fn clear_chrome(&mut self) {
         self.window_key = None;
         self.wm_state = crate::WindowManagerState::default();
@@ -278,10 +278,12 @@ impl CxCore {
         self.maximized = false;
         self.full_screen = false;
         self.has_native_menubar = false;
+        self.app_menu_title = None;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
         self.render_tier = None;
+        self.gpu_adapter_info = None;
     }
 
     cx_core_methods! { @get
@@ -318,7 +320,7 @@ impl CxCore {
         set_titlebar(crate::Titlebar) => titlebar.titlebar;
     }
     cx_core_methods! { @flag
-        force_focus_rings, web_focus, press_on_return, tab_into_view,
+        force_focus_rings, web_focus, press_on_return, press_on_space_release, tab_into_view,
         focus_into_popovers, option_tab, no_focus_rescue, keyboard_focus_only,
     }
     cx_core_methods! { @wm
@@ -330,12 +332,9 @@ impl CxCore {
 
     pub(crate) fn window_key(&self) -> Option<&str> { self.window_key.as_deref() }
     pub(crate) fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
-    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
-        backdrop.is_supported_in(self.window_backdrop_supported)
-    }
-    pub(crate) fn focus_ring(&mut self, width: f32, offset: f32, color: Color) {
-        self.defaults.focus_ring = Some(crate::el::Outline { width, offset, color });
-    }
+    pub(crate) fn app_menu_title(&self) -> Option<&str> { self.app_menu_title.as_deref() }
+    pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool { backdrop.is_supported_in(self.window_backdrop_supported) }
+    pub(crate) fn focus_ring(&mut self, width: f32, offset: f32, color: Color) { self.defaults.focus_ring = Some(crate::el::Outline { width, offset, color }); }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
     pub(crate) fn focus_color(&self) -> Color { self.system_accent.focus(self.env.system_dark) }
@@ -350,6 +349,11 @@ impl CxCore {
     pub(crate) fn reduced_motion(&mut self, on: bool) { self.reduced_motion = on; }
     pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = if scale.is_nan() { 1.0 } else { scale.clamp(0.0, 8.0) }; }
     pub(crate) fn zoom(&mut self, k: f32) { self.zoom = super::zoom::clamp(k); }
+    pub(crate) fn window_focused(&self) -> bool {
+        self.window_focused_read.set(true);
+        crate::memo::read_window_focused(self.window_focused);
+        self.window_focused
+    }
     pub(crate) fn caret(&self, key: &str) -> Option<[f32; 4]> {
         self.caret_read.set(true);
         let rect = caret_of(&self.caret, key);
@@ -396,7 +400,7 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn absorb<T>(&mut self, other: Cx<T>) { self.core.absorb(other.core); }
 
-    /// Whether the native AccessKit adapter has activated this surface's accessibility tree.
+    /// Whether the native accessibility adapter has activated this surface's accessibility tree.
     /// Check before building accessibility-only proxy elements, and include it in the version
     /// of any memo that depends on it. The view rebuilds when the active state changes.
     #[inline(always)]
@@ -519,6 +523,12 @@ impl<S> Cx<S> {
         /// assert_eq!(rt.state.count, 1);
         /// ```
         pub fn press_on_return();
+        /// Hold press state on Space key-down and activate on Space key-up window-wide (matching
+        /// [`El::press_on_space_release`](crate::El::press_on_space_release)). Individual controls
+        /// can override back to Space-down activation with
+        /// [`El::space_activates_on_release`](crate::El::space_activates_on_release). Set it on
+        /// every run of the view.
+        pub fn press_on_space_release();
         /// Tab into a scrolled view from outside it starts at its first stop in view (Shift+Tab: its
         /// last), not its first stop above the visible rows, which Tab would scroll back up to. Off,
         /// Tab follows the order alone. Set it on every run of the view.
@@ -714,6 +724,14 @@ impl<S> Cx<S> {
         /// assert!(rt.pointer_locked());
         /// ```
         pub fn pointer_locked() -> bool;
+        /// Whether this window currently has OS focus (matching
+        /// [`Runtime::window_focused`](crate::Runtime::window_focused)).
+        ///
+        /// Lazy read-tracked: views, `memo`, `region`, and
+        /// [`RetainedRegion`](crate::RetainedRegion) builders that read this rebuild
+        /// automatically when focus changes, while non-reading views and sibling memos
+        /// incur zero extra commits.
+        pub fn window_focused() -> bool;
         /// The programmatic pointer mode currently applied by this window
         /// ([`PointerMode`](crate::PointerMode), requested via
         /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).

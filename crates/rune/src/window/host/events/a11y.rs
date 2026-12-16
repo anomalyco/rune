@@ -97,6 +97,9 @@ impl Host {
     /// Runs what assistive clients asked; an action or stale first activation builds or draws
     /// the frame that runs it.
     pub(super) fn a11y_receive(&mut self, event_loop: &ActiveEventLoop) {
+        if crate::a11y::env_a11y_disabled() {
+            return;
+        }
         #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             self.a11y_turn.note_wake();
@@ -132,6 +135,10 @@ impl Host {
     /// adapter the window opened without, in the turn after its first frame, so the tree is
     /// ready the moment a client asks for it.
     pub(in crate::window) fn a11y_turn(&mut self) {
+        if crate::a11y::env_a11y_disabled() {
+            self.a11y_turn = A11yTurnState::default();
+            return;
+        }
         #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let turn = std::mem::take(&mut self.a11y_turn);

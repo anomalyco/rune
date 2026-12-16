@@ -7,15 +7,15 @@ fn step(
     policy.step(event).into_iter().collect()
 }
 
-fn sample_config(latency: u32) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+fn sample_config(latency: u32) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 1960,
         height: 1520,
-        present_mode: wgpu::PresentMode::AutoVsync,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: latency,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: vec![],
         color_space: Default::default(),
     }
@@ -382,4 +382,30 @@ fn explicit_frame_latency_one_and_display_targets_behave_consistently() {
     assert_eq!(steady, DrawableCountPolicy::FixedTwo);
     assert_eq!(steady.sync_target(9, 1), None);
     assert_eq!(steady, DrawableCountPolicy::Two);
+}
+
+#[test]
+fn demote_expose_consumes_once_within_window_expires_and_clears_on_events() {
+    use std::time::Duration;
+    use super::{DEMOTE_EXPOSE_WINDOW, DemoteExpose};
+
+    let t0 = crate::time::now();
+    let mut state = DemoteExpose::default();
+    assert!(!state.consume_if_within(t0));
+
+    // Armed at t0: consumes once within DEMOTE_EXPOSE_WINDOW, then returns false on repeat.
+    state.arm(t0);
+    assert!(state.consume_if_within(t0 + Duration::from_millis(16)));
+    assert_eq!(state, DemoteExpose::Idle);
+    assert!(!state.consume_if_within(t0 + Duration::from_millis(20)));
+
+    // Expired after DEMOTE_EXPOSE_WINDOW: genuine later OS expose is preserved.
+    state.arm(t0);
+    assert!(!state.consume_if_within(t0 + DEMOTE_EXPOSE_WINDOW + Duration::from_millis(1)));
+    assert_eq!(state, DemoteExpose::Idle);
+
+    // Cleared on any window/input event so subsequent OS exposes are never swallowed.
+    state.arm(t0);
+    state.clear();
+    assert!(!state.consume_if_within(t0 + Duration::from_millis(5)));
 }

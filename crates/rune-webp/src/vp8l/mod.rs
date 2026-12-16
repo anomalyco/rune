@@ -1,0 +1,355 @@
+//! RFC 9649 Section 3 WebP Lossless (`VP8L`) decoder.
+
+mod bit;
+mod huffman;
+mod transform;
+
+use alloc::vec::Vec;
+use core::mem::size_of;
+
+use crate::error::{ByteBudget, DecodeLimits, WebpError, try_alloc_filled, try_reserve_typed};
+use crate::vp8l::bit::BitReader;
+use crate::vp8l::huffman::HuffmanGroup;
+use crate::vp8l::transform::{Transform, add_pixels, subsample_size};
+
+const VP8L_SIGNATURE: u8 = 0x2f;
+const NUM_LITERAL_CODES: u32 = 256;
+const NUM_LENGTH_CODES: u32 = 24;
+const COLOR_CACHE_HASH_MUL: u32 = 0x1e35_a7bd;
+const MAX_COLOR_CACHE_BITS: u32 = 11;
+
+/// RFC 9649 Section 3.4.1 2D backward-reference distance map (`(dx, dy)` offsets).
+const DISTANCE_MAP: [(i8, i8); 120] = [
+    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
+    (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3),
+    (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0),
+    (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3), (2, 4), (-2, 4),
+    (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
+    (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2),
+    (4, 4), (-4, 4), (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0),
+    (1, 6), (-1, 6), (6, 1), (-6, 1), (2, 6), (-2, 6), (6, 2), (-6, 2),
+    (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6), (6, 3), (-6, 3),
+    (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
+    (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2),
+    (3, 7), (-3, 7), (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5),
+    (8, 0), (4, 7), (-4, 7), (7, 4), (-7, 4), (8, 1), (8, 2), (6, 6),
+    (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5), (8, 4), (6, 7),
+    (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
+];
+
+/// Parsed 5-byte `VP8L` bitstream header.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Vp8lHeader {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) has_alpha: bool,
+}
+
+/// Parses and validates a 5-byte `VP8L` chunk header against `limits`.
+pub(crate) fn parse_header(data: &[u8], limits: DecodeLimits) -> Result<Vp8lHeader, WebpError> {
+    if data.len() < 5 {
+        return Err(WebpError::UnexpectedEof);
+    }
+    if data[0] != VP8L_SIGNATURE {
+        return Err(WebpError::InvalidHeader);
+    }
+    let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+    let width = (bits & 0x3fff) + 1;
+    let height = ((bits >> 14) & 0x3fff) + 1;
+    let has_alpha = ((bits >> 28) & 1) != 0;
+    let version = (bits >> 29) & 0x07;
+    if version != 0 {
+        return Err(WebpError::UnsupportedFormat);
+    }
+    let _ = limits.check_dimensions(width, height)?;
+    Ok(Vp8lHeader { width, height, has_alpha })
+}
+
+/// Decodes a complete `VP8L` chunk (including its 5-byte header) into packed `RGBA8` `dst`.
+pub(crate) fn decode_rgba8(
+    data: &[u8],
+    limits: DecodeLimits,
+    dst: &mut [u8],
+) -> Result<(), WebpError> {
+    let hdr = parse_header(data, limits)?;
+    let expected = limits.check_image_bytes(hdr.width, hdr.height, 4)?;
+    if dst.len() != expected {
+        return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
+    }
+    let argb = decode_payload(&data[5..], hdr.width, hdr.height, limits)?;
+    for (out, &px) in dst.chunks_exact_mut(4).zip(argb.iter()) {
+        out[0] = ((px >> 16) & 0xff) as u8;
+        out[1] = ((px >> 8) & 0xff) as u8;
+        out[2] = (px & 0xff) as u8;
+        out[3] = ((px >> 24) & 0xff) as u8;
+    }
+    Ok(())
+}
+
+/// Decodes a headerless `VP8L` payload (transforms + entropy-coded ARGB stream) into packed
+/// `0xAARRGGBB` words. Shared by `VP8L` chunks and lossless `ALPH` chunks (`method = 1`).
+pub(crate) fn decode_payload(
+    payload: &[u8],
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+) -> Result<Vec<u32>, WebpError> {
+    let out_bytes = limits.check_image_bytes(width, height, size_of::<u32>())?;
+    let mut budget = ByteBudget::new(limits.max_bytes);
+    budget.charge(out_bytes)?;
+
+    let w = width as usize;
+    let h = height as usize;
+    let mut br = BitReader::new(payload);
+    let (transforms, num_transforms, cur_width) =
+        read_transforms(&mut br, width, height, limits, &mut budget)?;
+
+    let mut pixels = try_alloc_filled(w * h, 0u32, limits.max_bytes)?;
+    decode_image_stream(&mut br, cur_width, height, true, &mut pixels[..cur_width as usize * h], limits, &mut budget)?;
+
+    for transform in transforms[..num_transforms].iter().rev().flatten() {
+        transform.apply_inverse(&mut pixels, h)?;
+    }
+    Ok(pixels)
+}
+
+fn read_transforms(
+    br: &mut BitReader<'_>,
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+    budget: &mut ByteBudget,
+) -> Result<([Option<Transform>; 4], usize, u32), WebpError> {
+    // At most 4 unique transforms can appear in a VP8L stream; keep them inline on the stack.
+    let mut transforms: [Option<Transform>; 4] = [None, None, None, None];
+    let mut count = 0usize;
+    let mut seen_mask = 0u8;
+    let mut cur_width = width;
+
+    while br.read_bit()? {
+        let kind = br.read_bits(2)? as u8;
+        let bit = 1u8 << kind;
+        if (seen_mask & bit) != 0 || count >= transforms.len() {
+            return Err(WebpError::InvalidBitstream);
+        }
+        seen_mask |= bit;
+        let transform = match kind {
+            0 | 1 => {
+                let size_bits = br.read_bits(3)? + 2;
+                let bw = subsample_size(cur_width, size_bits);
+                let bh = subsample_size(height, size_bits);
+                let sub_bytes = limits.check_image_bytes(bw, bh, size_of::<u32>())?;
+                budget.charge(sub_bytes)?;
+                let mut data = try_alloc_filled(bw as usize * bh as usize, 0u32, limits.max_bytes)?;
+                decode_image_stream(br, bw, bh, false, &mut data, limits, budget)?;
+                if kind == 0 {
+                    Transform::Predictor {
+                        width: cur_width as usize,
+                        size_bits,
+                        block_w: bw as usize,
+                        data,
+                    }
+                } else {
+                    Transform::CrossColor {
+                        width: cur_width as usize,
+                        size_bits,
+                        block_w: bw as usize,
+                        data,
+                    }
+                }
+            }
+            2 => Transform::SubtractGreen { width: cur_width as usize },
+            3 => {
+                let table_size = br.read_bits(8)? + 1;
+                let pal_bytes = table_size as usize * size_of::<u32>();
+                budget.charge(pal_bytes)?;
+                let mut palette = try_alloc_filled(table_size as usize, 0u32, limits.max_bytes)?;
+                decode_image_stream(br, table_size, 1, false, &mut palette, limits, budget)?;
+                for i in 1..palette.len() {
+                    palette[i] = add_pixels(palette[i], palette[i - 1]);
+                }
+                let width_bits = if table_size <= 2 {
+                    3
+                } else if table_size <= 4 {
+                    2
+                } else if table_size <= 16 {
+                    1
+                } else {
+                    0
+                };
+                let unpacked_width = cur_width as usize;
+                cur_width = subsample_size(cur_width, width_bits);
+                Transform::ColorIndexing {
+                    unpacked_width,
+                    packed_width: cur_width as usize,
+                    width_bits,
+                    palette,
+                }
+            }
+            _ => return Err(WebpError::InvalidBitstream),
+        };
+        transforms[count] = Some(transform);
+        count += 1;
+    }
+    Ok((transforms, count, cur_width))
+}
+
+fn decode_image_stream(
+    br: &mut BitReader<'_>,
+    width: u32,
+    height: u32,
+    read_meta: bool,
+    out: &mut [u32],
+    limits: DecodeLimits,
+    budget: &mut ByteBudget,
+) -> Result<(), WebpError> {
+    let cache_bits = if br.read_bit()? {
+        let cb = br.read_bits(4)?;
+        if cb == 0 || cb > MAX_COLOR_CACHE_BITS {
+            return Err(WebpError::InvalidBitstream);
+        }
+        cb
+    } else {
+        0
+    };
+    let cache_size = if cache_bits > 0 { 1usize << cache_bits } else { 0 };
+    budget.charge(cache_size * size_of::<u32>())?;
+    let mut cache = try_alloc_filled(cache_size, 0u32, limits.max_bytes)?;
+
+    let (huffman_bits, meta_w, meta_img, num_groups) = if read_meta && br.read_bit()? {
+        let hb = br.read_bits(3)? + 2;
+        let mw = subsample_size(width, hb);
+        let mh = subsample_size(height, hb);
+        let meta_bytes = limits.check_image_bytes(mw, mh, size_of::<u32>())?;
+        budget.charge(meta_bytes)?;
+        let mut meta = try_alloc_filled(mw as usize * mh as usize, 0u32, limits.max_bytes)?;
+        decode_image_stream(br, mw, mh, false, &mut meta, limits, budget)?;
+        let mut max_code = 0usize;
+        for &px in &meta {
+            let code = ((px >> 8) & 0xffff) as usize;
+            if code > max_code {
+                max_code = code;
+            }
+        }
+        (hb as usize, mw as usize, meta, max_code + 1)
+    } else {
+        (0usize, 0usize, Vec::new(), 1usize)
+    };
+
+    let groups_bytes = num_groups
+        .checked_mul(size_of::<HuffmanGroup>())
+        .ok_or(WebpError::MemoryLimitExceeded { needed: None, max: budget.max() })?;
+    budget.charge(groups_bytes)?;
+    let mut groups = try_reserve_typed::<HuffmanGroup>(num_groups, limits.max_bytes)?;
+    let green_size = (NUM_LITERAL_CODES + NUM_LENGTH_CODES) as usize + cache_size;
+    for _ in 0..num_groups {
+        groups.push(HuffmanGroup::read(br, green_size, budget)?);
+    }
+
+    let w = width as usize;
+    let num_pixels = out.len();
+    let tile_mask = if huffman_bits > 0 { (1usize << huffman_bits) - 1 } else { 0 };
+    let mut pos = 0usize;
+    let mut x = 0usize;
+    let mut y = 0usize;
+    let mut group_idx = if huffman_bits > 0 { ((meta_img[0] >> 8) & 0xffff) as usize } else { 0 };
+
+    while pos < num_pixels {
+        if huffman_bits > 0 && (x & tile_mask) == 0 {
+            group_idx = ((meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)] >> 8)
+                & 0xffff) as usize;
+        }
+        let g = &groups[group_idx];
+        let code = u32::from(g.green.decode(br)?);
+
+        if code < NUM_LITERAL_CODES {
+            let red = u32::from(g.red.decode(br)?);
+            let blue = u32::from(g.blue.decode(br)?);
+            let alpha = u32::from(g.alpha.decode(br)?);
+            let argb = (alpha << 24) | (red << 16) | (code << 8) | blue;
+            out[pos] = argb;
+            if cache_bits > 0 {
+                cache[hash_argb(argb, cache_bits)] = argb;
+            }
+            pos += 1;
+            x += 1;
+            if x == w {
+                x = 0;
+                y += 1;
+            }
+        } else if code < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
+            let length = read_copy_value(code - NUM_LITERAL_CODES, br)? as usize;
+            let dist_sym = u32::from(g.dist.decode(br)?);
+            let plane_code = read_copy_value(dist_sym, br)?;
+            let dist = plane_code_to_distance(w, plane_code);
+            if dist > pos || length > num_pixels - pos {
+                return Err(WebpError::InvalidBitstream);
+            }
+            if cache_bits > 0 {
+                for _ in 0..length {
+                    let argb = out[pos - dist];
+                    out[pos] = argb;
+                    cache[hash_argb(argb, cache_bits)] = argb;
+                    pos += 1;
+                }
+            } else {
+                for _ in 0..length {
+                    out[pos] = out[pos - dist];
+                    pos += 1;
+                }
+            }
+            if huffman_bits > 0 {
+                x += length;
+                if x >= w {
+                    y += x / w;
+                    x %= w;
+                }
+                if pos < num_pixels {
+                    group_idx = ((meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)] >> 8)
+                        & 0xffff) as usize;
+                }
+            }
+        } else {
+            let key = (code - NUM_LITERAL_CODES - NUM_LENGTH_CODES) as usize;
+            let Some(&argb) = cache.get(key) else {
+                return Err(WebpError::InvalidBitstream);
+            };
+            // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
+            out[pos] = argb;
+            pos += 1;
+            x += 1;
+            if x == w {
+                x = 0;
+                y += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+const fn hash_argb(argb: u32, cache_bits: u32) -> usize {
+    (argb.wrapping_mul(COLOR_CACHE_HASH_MUL) >> (32 - cache_bits)) as usize
+}
+
+#[inline]
+fn read_copy_value(prefix_code: u32, br: &mut BitReader<'_>) -> Result<u32, WebpError> {
+    if prefix_code < 4 {
+        Ok(prefix_code + 1)
+    } else {
+        let extra_bits = (prefix_code - 2) >> 1;
+        let offset = (2 + (prefix_code & 1)) << extra_bits;
+        Ok(offset + br.read_bits(extra_bits)? + 1)
+    }
+}
+
+#[inline]
+fn plane_code_to_distance(width: usize, plane_code: u32) -> usize {
+    if plane_code > 120 {
+        (plane_code - 120) as usize
+    } else {
+        let (dx, dy) = DISTANCE_MAP[(plane_code - 1) as usize];
+        let dist = (isize::from(dy)) * (width as isize) + isize::from(dx);
+        if dist < 1 { 1 } else { dist as usize }
+    }
+}

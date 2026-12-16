@@ -50,7 +50,7 @@ impl DesktopOverlay {
         Ok(Self { overlay, renderer: None, virtual_t: 0.0 })
     }
 
-    fn target_format(&self) -> wgpu::TextureFormat {
+    fn target_format(&self) -> rune_gpu::TextureFormat {
         if self.overlay.rt().srgb_blend() {
             OFFSCREEN_FORMAT
         } else {
@@ -81,6 +81,12 @@ impl Member for DesktopOverlay {
     fn visible(&self) -> bool { self.overlay.drawing() }
     fn finished(&self) -> bool { self.overlay.finished() }
     fn enable_key_warnings(&mut self) { self.overlay.rt_mut().commit.enable_key_warnings(); }
+    fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        let rt = self.overlay.rt_mut();
+        if !rt.has_memory_clipboard() {
+            rt.use_clipboard(clipboard);
+        }
+    }
     fn click_through(&self) -> bool { self.overlay.click_through() }
     fn hit_local(&self, local: (f32, f32)) -> bool { self.overlay.hit_local(local) }
     fn can_key(&self) -> bool { self.overlay.can_key() }
@@ -89,7 +95,7 @@ impl Member for DesktopOverlay {
     fn radius(&self) -> f32 { 0.0 }
     fn shadow(&self) -> bool { false }
     fn srgb_blend(&self) -> bool { self.overlay.rt().srgb_blend() }
-    fn features(&self) -> wgpu::Features { self.overlay.compositor_features() }
+    fn features(&self) -> rune_gpu::Features { self.overlay.compositor_features() }
 
     fn start(&mut self, desktop: &VirtualDesktop) {
         let scale = self.overlay.rt().window_scale();
@@ -210,6 +216,9 @@ impl Member for DesktopOverlay {
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> {
         self.overlay.rt_mut().resolve_file_dialog_files(paths)
     }
+    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError> {
+        self.overlay.rt_mut().resolve_file_dialog_choice(choice)
+    }
 
     fn user_presence_open(&self) -> bool { self.overlay.rt().user_presence().is_some() }
 
@@ -299,7 +308,7 @@ impl Member for DesktopOverlay {
         trace.frame_timed_core(self.overlay.rt_mut(), t_ms, cpu_ms, FrameTiming::default());
     }
 
-    fn summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.overlay.compositor_summary(device)
     }
 }

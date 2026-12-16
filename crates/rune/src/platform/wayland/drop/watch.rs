@@ -3,30 +3,23 @@
 
 use std::sync::{Arc, Mutex};
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use wayland_backend::client::ObjectId;
-use wayland_client::globals::GlobalList;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Proxy};
+use rune_core::linux_wayland::backend::ObjectId;
+use rune_core::linux_wayland::globals::GlobalList;
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::{Connection, Proxy};
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use winit::platform::wayland::WindowExtWayland;
 
 use super::machine::{SurfaceId, WindowToken};
 use crate::runtime::Waker;
 
 /// Extracts `(wl_display_ptr, surface_protocol_id, surface_object_id)` for a Wayland window.
-#[allow(unsafe_code)]
 pub(in crate::platform::wayland) fn wayland_surface_id(
     window: &winit::window::Window,
 ) -> Option<(usize, SurfaceId, ObjectId)> {
-    let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) = (
-        window.display_handle().ok()?.as_raw(),
-        window.window_handle().ok()?.as_raw(),
-    ) else {
-        return None;
-    };
-    // SAFETY: `handle.surface` is the live `wl_surface` proxy winit owns for `window`.
-    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }.ok()?;
-    Some((display.display.as_ptr() as usize, id.protocol_id(), id))
+    let display = window.wayland_display_ptr()?.as_ptr() as usize;
+    let id = window.wayland_surface()?.id();
+    Some((display, id.protocol_id(), id))
 }
 
 /// Extracts `(wl_display_ptr, surface_protocol_id)` for a Wayland window.
@@ -51,6 +44,14 @@ pub(in crate::platform::wayland) fn seat_globals(globals: &GlobalList) -> Vec<(u
             .filter(|g| g.interface == WlSeat::interface().name)
             .map(|g| (g.name, g.version))
             .collect()
+    })
+}
+
+/// True when `globals` currently advertises `wp_viewporter` (version `>= 1`).
+pub(in crate::platform::wayland) fn has_viewporter_global(globals: &GlobalList) -> bool {
+    globals.contents().with_list(|list| {
+        list.iter()
+            .any(|g| g.interface == WpViewporter::interface().name && g.version >= 1)
     })
 }
 

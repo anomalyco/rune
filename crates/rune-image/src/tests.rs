@@ -2,8 +2,6 @@ use super::*;
 
 use std::sync::{Mutex, Weak, mpsc};
 
-// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
-use ::image;
 use crate::freedesktop;
 
 #[test]
@@ -133,16 +131,16 @@ fn drawn_pixels_keep_their_image_cached_after_the_handle_drops() {
 
 #[test]
 fn png_jpeg_and_icns_decode_and_malformed_containers_fail() {
-    let source = image::RgbImage::from_pixel(8, 4, image::Rgb([20, 40, 60]));
-    for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        source.write_to(&mut encoded, format).unwrap();
-        let bytes = encoded.into_inner();
-        assert_eq!(browser_decodes(&bytes), cfg!(feature = "web-browser") && format == image::ImageFormat::Jpeg, "web decodes JPEG in the browser, PNG itself");
+    let rgb = [20u8, 40, 60].repeat(8 * 4);
+    for (is_jpeg, bytes) in [
+        (false, crate::test_fixtures::encode_png_rgb(8, 4, &rgb, None)),
+        (true, crate::test_fixtures::encode_jpeg_rgb(8, 4, &rgb, 90, None)),
+    ] {
+        assert_eq!(browser_decodes(&bytes), cfg!(feature = "web-browser") && is_jpeg, "web decodes JPEG in the browser, PNG itself");
         let d = decode(&bytes).unwrap();
         assert_eq!((d.mips[0].width, d.mips[0].height), (8, 4));
         assert_eq!((d.mips.last().unwrap().width, d.mips.last().unwrap().height), (1, 1));
-        if format == image::ImageFormat::Png {
+        if !is_jpeg {
             let mut icns = b"icns".to_vec();
             icns.extend_from_slice(&((bytes.len() + 16) as u32).to_be_bytes());
             icns.extend_from_slice(b"icp4");
@@ -161,10 +159,13 @@ fn png_jpeg_and_icns_decode_and_malformed_containers_fail() {
 #[test]
 fn a_jpeg_turns_upright_by_its_exif_orientation() {
     // Red on the left, blue on the right, stored as the camera saw it.
-    let source = image::RgbImage::from_fn(16, 8, |x, _| if x < 8 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) });
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    source.write_to(&mut encoded, image::ImageFormat::Jpeg).unwrap();
-    let jpeg = encoded.into_inner();
+    let mut rgb = Vec::with_capacity(16 * 8 * 3);
+    for _y in 0..8 {
+        for x in 0..16 {
+            rgb.extend_from_slice(if x < 8 { &[255, 0, 0] } else { &[0, 0, 255] });
+        }
+    }
+    let jpeg = crate::test_fixtures::encode_jpeg_rgb(16, 8, &rgb, 90, None);
     // An APP1 Exif segment after SOI: a little-endian TIFF header and one IFD entry,
     // Orientation (0x0112) = 6, "rotate 90° clockwise to display".
     let mut tiff = b"II*\0".to_vec();
@@ -490,11 +491,7 @@ fn synthetic_app(dir: &std::path::Path) -> std::path::PathBuf {
             rgba.extend_from_slice(&[x as u8, y as u8, (x + y) as u8 / 2, if inside { 255 } else { 0 }]);
         }
     }
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, 256, 256);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
+    let png = rune_codecs::png::encode_rgba8(256, 256, &rgba).unwrap();
     let mut icns = b"icns".to_vec();
     icns.extend_from_slice(&((png.len() as u32 + 16).to_be_bytes()));
     icns.extend_from_slice(b"ic08");
@@ -571,30 +568,25 @@ fn intrinsic_size_exposes_svg_css_dimensions_independently_of_raster_size() {
     std::fs::remove_dir_all(&dir).ok();
 
     // Raster PNG fallback returns mip 0's decoded dimensions as [f32; 2].
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::from_pixel(12, 6, image::Rgba([10, 20, 30, 255]))
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let raster = cache.load(png.into_inner());
+    let png = crate::test_fixtures::encode_png_solid(12, 6, [10, 20, 30, 255]);
+    let raster = cache.load(png);
     assert_eq!(raster.wait(), Ok([12, 6]));
     assert_eq!(raster.intrinsic_size(), Some([12.0, 6.0]));
 }
 
 #[test]
 fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
-    let encode_png = |img: &image::RgbaImage| {
-        let mut out = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
-        out.into_inner()
-    };
     let cache = ImageCache::new(Arc::new(|| {}));
 
     // 512x256 checkerboard PNG -> load_scaled(32 pt at 2x = 64 px) decodes to 64x32.
-    let board = image::RgbaImage::from_fn(512, 256, |x, y| {
-        let v = if (x + y) % 2 == 0 { 0 } else { 255 };
-        image::Rgba([v, v, v, 255])
-    });
-    let board_png = encode_png(&board);
+    let mut board = Vec::with_capacity(512 * 256 * 4);
+    for y in 0..256u32 {
+        for x in 0..512u32 {
+            let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+            board.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let board_png = crate::test_fixtures::encode_png_rgba(512, 256, &board, None);
     let full = cache.load(board_png.clone());
     let thumb = cache.load_scaled(board_png.clone(), 32.0, 2.0);
     let same_key = cache.load_scaled(board_png.clone(), 64.0, 1.0);
@@ -620,23 +612,26 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     assert_eq!(&top_px[..4], &[188, 188, 188, 255]);
 
     // Transparent edge does not bleed transparent-green fringe when downsampling.
-    let fringe = image::RgbaImage::from_fn(8, 8, |x, _| {
-        if x < 4 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 255, 0, 0]) }
-    });
-    let fringe_thumb = cache.load_scaled(encode_png(&fringe), 1.0, 1.0);
+    let mut fringe = Vec::with_capacity(8 * 8 * 4);
+    for _y in 0..8 {
+        for x in 0..8 {
+            fringe.extend_from_slice(if x < 4 { &[255, 0, 0, 255] } else { &[0, 255, 0, 0] });
+        }
+    }
+    let fringe_thumb = cache.load_scaled(crate::test_fixtures::encode_png_rgba(8, 8, &fringe, None), 1.0, 1.0);
     assert_eq!(fringe_thumb.wait(), Ok([1, 1]));
     let px = &fringe_thumb.decoded().unwrap().unwrap().mips[0].pixels;
     assert_eq!(px[1], 0, "no green fringe from transparent pixels: {px:?}");
     assert!(px[0] > 180 && px[3] == 128, "linear premultiplied red at 50% alpha: {px:?}");
 
     // Portrait 256x512 -> 32x64; extreme 1000x2 -> 32x1 (height clamped to >= 1).
-    let portrait = encode_png(&image::RgbaImage::from_pixel(256, 512, image::Rgba([10, 20, 30, 255])));
+    let portrait = crate::test_fixtures::encode_png_solid(256, 512, [10, 20, 30, 255]);
     assert_eq!(cache.load_scaled(portrait, 32.0, 2.0).wait(), Ok([32, 64]));
-    let strip = encode_png(&image::RgbaImage::from_pixel(1000, 2, image::Rgba([10, 20, 30, 255])));
+    let strip = crate::test_fixtures::encode_png_solid(1000, 2, [10, 20, 30, 255]);
     assert_eq!(cache.load_scaled(strip, 32.0, 1.0).wait(), Ok([32, 1]));
 
     // Never upscales a small raster image.
-    let tiny = encode_png(&image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 80, 120, 255])));
+    let tiny = crate::test_fixtures::encode_png_solid(16, 16, [40, 80, 120, 255]);
     assert_eq!(cache.load_scaled(tiny.clone(), 64.0, 2.0).wait(), Ok([16, 16]));
 
     // Edge target sizes: zero, negative, NaN, infinity clamp to 1 px; huge clamps to MAX_SIDE without upscaling.
@@ -646,10 +641,13 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     assert_eq!(cache.load_scaled(tiny, 100_000.0, 2.0).wait(), Ok([16, 16]));
 
     // EXIF orientation is applied before downsampling.
-    let source = image::RgbImage::from_fn(16, 8, |x, _| if x < 8 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) });
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    source.write_to(&mut encoded, image::ImageFormat::Jpeg).unwrap();
-    let jpeg = encoded.into_inner();
+    let mut rgb = Vec::with_capacity(16 * 8 * 3);
+    for _y in 0..8 {
+        for x in 0..16 {
+            rgb.extend_from_slice(if x < 8 { &[255, 0, 0] } else { &[0, 0, 255] });
+        }
+    }
+    let jpeg = crate::test_fixtures::encode_jpeg_rgb(16, 8, &rgb, 90, None);
     let mut tiff = b"II*\0".to_vec();
     tiff.extend_from_slice(&8u32.to_le_bytes());
     tiff.extend_from_slice(&1u16.to_le_bytes());
@@ -670,7 +668,7 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     assert!(at(2, 6)[2] > 200 && at(2, 6)[0] < 60, "blue half stays on bottom after orientation + scale");
 
     // ICNS containing a 64x64 PNG downsamples cleanly.
-    let icns_png_bytes = encode_png(&image::RgbaImage::from_pixel(64, 64, image::Rgba([20, 40, 60, 255])));
+    let icns_png_bytes = crate::test_fixtures::encode_png_solid(64, 64, [20, 40, 60, 255]);
     let mut icns = b"icns".to_vec();
     icns.extend_from_slice(&((icns_png_bytes.len() + 16) as u32).to_be_bytes());
     icns.extend_from_slice(b"icp4");
@@ -690,14 +688,12 @@ fn load_scaled_decodes_only_first_frame_of_animated_gif_and_apng() {
     let cache = ImageCache::new(Arc::new(|| {}));
 
     // Two-frame 128x64 animated GIF: frame 0 red, frame 1 blue.
-    let mut gif = Vec::new();
-    {
-        let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
-        let delay = image::Delay::from_numer_denom_ms(100, 1);
-        let f0 = image::Frame::from_parts(image::RgbaImage::from_pixel(128, 64, image::Rgba([255, 0, 0, 255])), 0, 0, delay);
-        let f1 = image::Frame::from_parts(image::RgbaImage::from_pixel(128, 64, image::Rgba([0, 0, 255, 255])), 0, 0, delay);
-        enc.encode_frames([f0, f1]).unwrap();
-    }
+    let gif = crate::test_fixtures::encode_gif_solid_frames(
+        128,
+        64,
+        &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 100)],
+        false,
+    );
     let full_gif = cache.load(gif.clone());
     assert_eq!(full_gif.wait(), Ok([128, 64]));
     assert!(full_gif.decoded().unwrap().unwrap().motion.is_some(), "load() keeps GIF animation");
@@ -709,13 +705,7 @@ fn load_scaled_decodes_only_first_frame_of_animated_gif_and_apng() {
     assert_eq!(&d_gif.mips[0].pixels[..4], &[255, 0, 0, 255], "frame 0 is red");
 
     // Two-frame 128x64 APNG: frame 0 green, frame 1 blue.
-    let make_png = |rgba: [u8; 4]| {
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(128, 64, image::Rgba(rgba))
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
-    };
+    let make_png = |rgba: [u8; 4]| crate::test_fixtures::encode_png_solid(128, 64, rgba);
     let png_chunks = |data: &[u8]| -> Vec<([u8; 4], Vec<u8>)> {
         let mut out = Vec::new();
         let mut pos = 8;
@@ -796,18 +786,22 @@ fn load_scaled_decodes_only_first_frame_of_animated_gif_and_apng() {
 #[test]
 fn to_rgba_reads_decoded_pixels_back_straight_and_svg_at_its_intrinsic_size() {
     let cache = ImageCache::new(Arc::new(|| {}));
-    let source = image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([x as u8 * 100, y as u8 * 200, 30, [255, 128, 0][x as usize]]));
-    let mut png = Vec::new();
-    source.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut src = Vec::with_capacity(3 * 2 * 4);
+    for y in 0..2u32 {
+        for x in 0..3u32 {
+            src.extend_from_slice(&[x as u8 * 100, y as u8 * 200, 30, [255, 128, 0][x as usize]]);
+        }
+    }
+    let png = crate::test_fixtures::encode_png_rgba(3, 2, &src, None);
     let image = cache.load(png);
     image.wait().unwrap();
     let (w, h, rgba) = image.to_rgba().unwrap();
     assert_eq!((w, h), (3, 2));
-    for (got, want) in rgba.chunks(4).zip(source.pixels()) {
-        match want.0[3] {
+    for (got, want) in rgba.chunks(4).zip(src.chunks_exact(4)) {
+        match want[3] {
             0 => assert_eq!(got, [0; 4], "fully transparent pixels hold no colour"),
-            255 => assert_eq!(got, want.0, "opaque pixels round-trip exactly"),
-            _ => assert!(got.iter().zip(want.0).all(|(g, w)| g.abs_diff(w) <= 2), "{got:?} vs {:?}", want.0),
+            255 => assert_eq!(got, want, "opaque pixels round-trip exactly"),
+            _ => assert!(got.iter().zip(want).all(|(g, &w)| g.abs_diff(w) <= 2), "{got:?} vs {want:?}"),
         }
     }
 
@@ -900,9 +894,13 @@ fn to_rgba_roundtrips_every_supported_format() {
     let cache = ImageCache::new(Arc::new(|| {}));
 
     // 1. EXIF-rotated JPEG (16x8 rotated 90° CW -> 8x16, red top / blue bottom)
-    let jpg_src = image::RgbImage::from_fn(16, 8, |x, _| if x < 8 { image::Rgb([255, 0, 0]) } else { image::Rgb([0, 0, 255]) });
-    let mut jpg = Vec::new();
-    jpg_src.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+    let mut jpg_rgb = Vec::with_capacity(16 * 8 * 3);
+    for _y in 0..8 {
+        for x in 0..16 {
+            jpg_rgb.extend_from_slice(if x < 8 { &[255, 0, 0] } else { &[0, 0, 255] });
+        }
+    }
+    let jpg = crate::test_fixtures::encode_jpeg_rgb(16, 8, &jpg_rgb, 90, None);
     let mut tiff = b"II*\0".to_vec();
     tiff.extend_from_slice(&8u32.to_le_bytes());
     tiff.extend_from_slice(&1u16.to_le_bytes());
@@ -925,9 +923,13 @@ fn to_rgba_roundtrips_every_supported_format() {
     assert!(bot_px[2] > 200 && bot_px[0] < 60 && bot_px[3] == 255, "EXIF bottom blue: {bot_px:?}");
 
     // 2. WebP (still)
-    let mut webp = Vec::new();
-    let webp_src = image::RgbaImage::from_fn(3, 2, |x, _| if x == 0 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 255, 0, 255]) });
-    webp_src.write_to(&mut std::io::Cursor::new(&mut webp), image::ImageFormat::WebP).unwrap();
+    let mut webp_rgba = Vec::with_capacity(3 * 2 * 4);
+    for _y in 0..2 {
+        for x in 0..3 {
+            webp_rgba.extend_from_slice(if x == 0 { &[255, 0, 0, 255] } else { &[0, 255, 0, 255] });
+        }
+    }
+    let webp = crate::test_fixtures::encode_webp_rgba(3, 2, &webp_rgba, None);
     let webp_img = cache.load(webp);
     assert_eq!(webp_img.wait(), Ok([3, 2]));
     let (ww, wh, wrgba) = webp_img.to_rgba().unwrap();
@@ -936,16 +938,12 @@ fn to_rgba_roundtrips_every_supported_format() {
     assert_eq!(&wrgba[4..8], &[0, 255, 0, 255]);
 
     // 3. GIF (animated 2 frames: red frame 0, blue frame 1 -> to_rgba returns frame 0)
-    let mut gif = Vec::new();
-    {
-        use image::codecs::gif::GifEncoder;
-        use image::{Delay, Frame};
-        let mut enc = GifEncoder::new(&mut gif);
-        let f0 = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
-        let f1 = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255]));
-        enc.encode_frame(Frame::from_parts(f0, 0, 0, Delay::from_numer_denom_ms(100, 1))).unwrap();
-        enc.encode_frame(Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(100, 1))).unwrap();
-    }
+    let gif = crate::test_fixtures::encode_gif_solid_frames(
+        2,
+        2,
+        &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 100)],
+        false,
+    );
     let gif_img = cache.load(gif);
     assert_eq!(gif_img.wait(), Ok([2, 2]));
     let (gw, gh, grgba) = gif_img.to_rgba().unwrap();

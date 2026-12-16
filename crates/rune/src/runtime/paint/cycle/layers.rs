@@ -76,6 +76,7 @@ impl paint_state::PaintState {
         let folded = instances.len() < before;
         if folded {
             self.shift_selection_rect_indices_signed(start + 1, -1);
+            crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.effect_backdrops, start);
             if (is_cycle || is_track) && primitives > 1 {
                 self.keep.cycles.exclude_multi_fold_geometry_slots(start);
             }
@@ -106,7 +107,7 @@ impl paint_state::PaintState {
         }
         if surfaces_len != oc.surface_start
             || self.materials.len() != oc.material_start
-            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.layer_drop_shadows.len() != oc.drop_shadow_start || self.backdrop_filters.len() != oc.backdrop_filter_start
+            || self.element_shaders.len() != oc.shader_start || self.layer_masks.len() != oc.mask_start || self.layer_motion_blurs.len() != oc.motion_blur_start || self.layer_scroll_fade_blurs.len() != oc.scroll_fade_blur_start || self.layer_drop_shadows.len() != oc.drop_shadow_start || self.backdrop_filters.len() != oc.backdrop_filter_start || self.effect_backdrops.len() != oc.effect_backdrop_start
         {
             self.keep.cycles.note_missed("a cycle in a layer");
             return;
@@ -127,12 +128,13 @@ impl paint_state::PaintState {
                 return;
             }
             let inh = self.inh_scratch[j];
-            if node_blocks_cycle(m) || inh.in_cache() || inh.skip_paint() || inh.turn != 0 || self.inh_cold_of(&inh).blur != 0.0 {
+            let im = self.inh_mod_of(&inh);
+            if node_blocks_cycle(m) || inh.in_cache() || inh.skip_paint() || im.turn != 0 || self.inh_cold_of(&inh).blur != 0.0 {
                 self.keep.cycles.note_missed("a cycle in a layer");
                 return;
             }
             let op_scale = inh.opacity / oc.painted_v;
-            let hit_scale = if inh.hit_opacity == inh.opacity { op_scale } else { inh.hit_opacity / oc.painted_v };
+            let hit_scale = if im.hit_opacity == inh.opacity { op_scale } else { im.hit_opacity / oc.painted_v };
             if !op_scale.is_finite() || !hit_scale.is_finite() { return; }
             if !inh.anchor_hidden() {
                 let shown = inh.opacity > 0.001;
@@ -180,7 +182,8 @@ impl paint_state::PaintState {
             SlotKind::Layer { at: start, end: before, rect: oc.rect }
         };
         let root_inh = self.inh_scratch[oc.node];
-        let hit_scale = if root_inh.hit_opacity == root_inh.opacity { oc.opacity_scale } else { root_inh.hit_opacity / oc.painted_v };
+        let root_hit_op = self.inh_mod_of(&root_inh).hit_opacity;
+        let hit_scale = if root_hit_op == root_inh.opacity { oc.opacity_scale } else { root_hit_op / oc.painted_v };
         if !hit_scale.is_finite() { return; }
         let rewind_exact = !has_rewind_target
             || (oc.opacity_scale == 1.0
@@ -227,12 +230,14 @@ impl RuntimeCore {
             icon_start: self.paint.keep.cycles.icons.len(), surface_start: self.surfaces.len(),
             material_start: self.paint.materials.len(), shader_start: self.paint.element_shaders.len(),
             mask_start: self.paint.layer_masks.len(), motion_blur_start: self.paint.layer_motion_blurs.len(),
-            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), drop_shadow_start: self.paint.layer_drop_shadows.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), rect: info.rect, disqualified: None,
+            scroll_fade_blur_start: self.paint.layer_scroll_fade_blurs.len(), drop_shadow_start: self.paint.layer_drop_shadows.len(), backdrop_filter_start: self.paint.backdrop_filters.len(), effect_backdrop_start: self.paint.effect_backdrops.len(), rect: info.rect, disqualified: None,
         });
     }
 
     /// Records an un-isolated `OpacityCycle` leaf node's emitted instances (text, fill + text,
     /// static icon, border, dashed border, pixels, or empty leaf) for `loop_step`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint) fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo) {
         let n = &self.tree.nodes[info.node];
         let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {

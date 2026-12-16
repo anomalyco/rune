@@ -322,11 +322,19 @@ pub(super) fn shifted_inh_cold_differ(
             || cc.snap_steady[1].to_bits() != wc.snap_steady[1].to_bits()
             || cc.snap_contain[0].to_bits() != exp_contain_x.to_bits()
             || cc.snap_contain[1].to_bits() != wc.snap_contain[1].to_bits()
+            || cc.snap_shift_int != wc.snap_shift_int.saturating_sub(plan.snap_shift_int_delta)
         {
             return true;
         }
+        let exp_gb = if plan.growth_bottom_changed { plan.outer_growth_bottom } else { wc.growth_bottom };
+        if !super::contain::opt_f32_bits_eq(cc.growth_bottom, exp_gb) {
+            return true;
+        }
         let (exp_fo, exp_pfo) = if plan.fade_origin_changed {
-            (plan.outer_fade_origin, plan.outer_paint_fade_origin)
+            (
+                std::array::from_fn(|e| if wc.fade[e] != 0.0 { plan.outer_fade_origin[e] } else { wc.fade_origin[e] }),
+                std::array::from_fn(|e| if wc.paint_fade[e] != 0.0 { plan.outer_paint_fade_origin[e] } else { wc.paint_fade_origin[e] }),
+            )
         } else {
             (wc.fade_origin, wc.paint_fade_origin)
         };

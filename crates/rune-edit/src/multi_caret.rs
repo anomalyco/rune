@@ -4,8 +4,8 @@
 //! private `Vec` (zero allocation when single-caret). Overlapping or colliding carets merge
 //! deterministically, keeping the primary caret primary and secondary carets sorted and disjoint.
 
-use parley::Layout;
-use rune_text::{Ink, TextFlow};
+use rune_text::BrokenParagraph;
+use rune_text::{TextFlow};
 
 use super::*;
 
@@ -64,8 +64,8 @@ impl Caret {
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CaretStamp {
-    Single(usize, usize, parley::Affinity),
-    Multi(Vec<Caret>, parley::Affinity),
+    Single(usize, usize, Affinity),
+    Multi(Vec<Caret>, Affinity),
 }
 
 impl CaretStamp {
@@ -80,15 +80,32 @@ impl CaretStamp {
     }
 }
 
-/// Internal snapshot of one caret's full state (`anchor`, `focus`, vertical `column`, and bidi
-/// `affinity`), used to preserve existing carets across an additive pointer drag.
-#[doc(hidden)]
+/// Snapshot of one caret's full state (`anchor`, `focus`, preferred vertical column, and bidi
+/// affinity), produced by [`TextEdit::snapshot_carets`] and restored by
+/// [`TextEdit::restore_carets`] or [`TextEdit::set_primary_with_saved_carets`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SavedCaret {
     anchor: usize,
     focus: usize,
     column: Column,
-    affinity: parley::Affinity,
+    affinity: Affinity,
+}
+
+impl SavedCaret {
+    /// Byte offset of this caret's selection anchor.
+    pub const fn anchor(&self) -> usize {
+        self.anchor
+    }
+
+    /// Byte offset of this caret's active focus (cursor) end.
+    pub const fn focus(&self) -> usize {
+        self.focus
+    }
+
+    /// This snapshot's `(anchor, focus)` offsets as a [`Caret`].
+    pub const fn as_caret(&self) -> Caret {
+        Caret::selection(self.anchor, self.focus)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,12 +113,12 @@ pub(super) struct SecondaryCaret {
     pub(super) anchor: usize,
     pub(super) focus: usize,
     pub(super) column: Column,
-    pub(super) affinity: parley::Affinity,
+    pub(super) affinity: Affinity,
 }
 
 impl SecondaryCaret {
     pub(super) fn new(anchor: usize, focus: usize) -> Self {
-        Self { anchor, focus, column: Column::Free, affinity: parley::Affinity::Downstream }
+        Self { anchor, focus, column: Column::Free, affinity: Affinity::Downstream }
     }
 
     pub(super) fn range(&self) -> (usize, usize) {
@@ -167,7 +184,7 @@ impl TextEdit {
     /// Secondary carets (excluding primary) as `(anchor, focus, affinity)`, for painting and
     /// layout queries. Empty in single-caret mode.
     #[doc(hidden)]
-    pub fn secondary_carets(&self) -> impl Iterator<Item = (usize, usize, parley::Affinity)> + '_ {
+    pub fn secondary_carets(&self) -> impl Iterator<Item = (usize, usize, Affinity)> + '_ {
         self.secondary.iter().map(|c| (
             Self::clamp_char_boundary(&self.text, c.anchor),
             Self::clamp_char_boundary(&self.text, c.focus),
@@ -269,14 +286,14 @@ impl TextEdit {
         }
         self.typing = Typing::Inherited;
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
         self.normalize_carets();
         self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
 
-    /// Snapshots all active carets (primary followed by secondary) including vertical column and
-    /// bidi affinity, for restoring across an additive pointer drag.
-    #[doc(hidden)]
+    /// Snapshots all active carets (primary followed by secondary) including preferred vertical
+    /// column and bidi affinity, for restoring with [`Self::restore_carets`] or
+    /// [`Self::set_primary_with_saved_carets`].
     pub fn snapshot_carets(&self) -> Vec<SavedCaret> {
         let mut out = Vec::with_capacity(1 + self.secondary.len());
         out.push(SavedCaret {
@@ -296,11 +313,36 @@ impl TextEdit {
         out
     }
 
+    /// Restores all carets (primary from `saved[0]`, secondary from `saved[1..]`) from a snapshot
+    /// returned by [`Self::snapshot_carets`], preserving preferred vertical column and bidi
+    /// affinity while clamping out-of-bounds or mid-codepoint offsets, snapping off rules and
+    /// pills, and merging overlaps.
+    ///
+    /// Does nothing when `saved` is empty. On [`secure`](Self::secure) fields, restores only
+    /// `saved[0]` via [`Self::set_selection`].
+    ///
+    /// ```
+    /// use rune_edit::{Caret, TextEdit};
+    ///
+    /// let mut edit = TextEdit::new("one\ntwo");
+    /// edit.set_caret(1);
+    /// assert!(edit.add_caret(5));
+    /// let saved = edit.snapshot_carets();
+    /// edit.set_caret(0);
+    /// edit.restore_carets(&saved);
+    /// assert_eq!(edit.carets(), vec![Caret::caret(1), Caret::caret(5)]);
+    /// ```
+    pub fn restore_carets(&mut self, saved: &[SavedCaret]) {
+        let Some((first, rest)) = saved.split_first() else {
+            return;
+        };
+        self.install_saved_carets(*first, true, rest);
+    }
+
     /// Removes an existing collapsed caret at `byte` when more than one caret is active.
     ///
     /// If the primary caret is removed, the last remaining secondary caret is promoted to primary
     /// so at least one caret always remains. Returns `true` if a collapsed caret was removed.
-    #[doc(hidden)]
     pub fn remove_collapsed_caret_at(&mut self, byte: usize) -> bool {
         if self.secure || self.secondary.is_empty() {
             return false;
@@ -335,37 +377,45 @@ impl TextEdit {
     }
 
     /// Sets `(anchor, focus)` as the primary caret (with `affinity` when collapsed) and installs
-    /// `base` as secondary carets, then clamps, snaps, and merges overlaps via
-    /// [`Self::normalize_carets`].
+    /// `base` as secondary carets, then clamps, snaps, and merges overlaps.
     ///
-    /// Preserves each `SavedCaret`'s `(anchor, focus, column, affinity)` so dragging an additive
+    /// Preserves each [`SavedCaret`]'s `(anchor, focus, column, affinity)` so dragging an additive
     /// caret across and back off an earlier caret restores it losslessly.
-    #[doc(hidden)]
     pub fn set_primary_with_saved_carets(
         &mut self,
         anchor: usize,
         focus: usize,
-        affinity: parley::Affinity,
+        affinity: Affinity,
         base: &[SavedCaret],
     ) {
+        let primary = SavedCaret { anchor, focus, column: Column::Free, affinity };
+        self.install_saved_carets(primary, false, base);
+    }
+
+    fn install_saved_carets(
+        &mut self,
+        primary: SavedCaret,
+        preserve_selection_affinity: bool,
+        secondary: &[SavedCaret],
+    ) {
         if self.secure {
-            self.set_selection(anchor, focus);
+            self.set_selection(primary.anchor, primary.focus);
             return;
         }
         let prev_focus = self.focus;
         self.sync_invariants();
-        self.anchor = Self::clamp_char_boundary(&self.text, anchor);
-        self.focus = Self::clamp_char_boundary(&self.text, focus);
+        self.anchor = Self::clamp_char_boundary(&self.text, primary.anchor);
+        self.focus = Self::clamp_char_boundary(&self.text, primary.focus);
         let forward = self.focus >= prev_focus;
-        self.column = Column::Free;
-        self.affinity = if self.anchor == self.focus {
-            affinity
+        self.column = primary.column;
+        self.affinity = if preserve_selection_affinity || self.anchor == self.focus {
+            primary.affinity
         } else {
-            parley::Affinity::Downstream
+            Affinity::Downstream
         };
         self.secondary.clear();
-        self.secondary.reserve(base.len());
-        for c in base {
+        self.secondary.reserve(secondary.len());
+        for c in secondary {
             let mut a = Self::clamp_char_boundary(&self.text, c.anchor);
             let mut f = Self::clamp_char_boundary(&self.text, c.focus);
             if a == f && self.on_rule(f) {
@@ -402,14 +452,14 @@ impl TextEdit {
     /// Add a caret one line above the topmost active caret, preserving visual column when
     /// `layout` is provided (or character column per `\n` line when `layout` is `None`).
     /// Returns `true` if a new caret was added.
-    pub fn add_caret_above(&mut self, layout: Option<&Layout<Ink>>) -> bool {
+    pub fn add_caret_above(&mut self, layout: Option<&BrokenParagraph>) -> bool {
         self.add_caret_vertical(layout.map(TextFlow::Single), false)
     }
 
     /// Add a caret one line below the bottommost active caret, preserving visual column when
     /// `layout` is provided (or character column per `\n` line when `layout` is `None`).
     /// Returns `true` if a new caret was added.
-    pub fn add_caret_below(&mut self, layout: Option<&Layout<Ink>>) -> bool {
+    pub fn add_caret_below(&mut self, layout: Option<&BrokenParagraph>) -> bool {
         self.add_caret_vertical(layout.map(TextFlow::Single), true)
     }
 

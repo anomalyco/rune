@@ -3,9 +3,9 @@
 //! as a browser's caret moves through mixed Arabic or Hebrew and Latin; a word back and forward
 //! go by the text's order; Up and Down keep the column they started in.
 
-use parley::{Affinity, Layout};
+use rune_core::Affinity;
+use rune_text::BrokenParagraph;
 
-use rune_text::Ink;
 
 use super::{TextEdit, next_char, prev_char};
 
@@ -345,9 +345,12 @@ pub(super) enum CaretMotion {
 }
 
 impl CaretMotion {
-    pub(super) fn of(layout: &Layout<Ink>, hidden: bool) -> CaretMotion {
-        let bidi = layout.is_rtl() || layout.lines().any(|line| line.runs().any(|r| r.is_rtl()));
-        if bidi && !hidden { CaretMotion::Visual } else { CaretMotion::Logical }
+    pub(super) fn of(layout: &BrokenParagraph, hidden: bool) -> CaretMotion {
+        if hidden {
+            return CaretMotion::Logical;
+        }
+        let bidi = layout.is_rtl() || layout.shaped().runs.iter().any(|r| r.bidi_level.is_rtl());
+        if bidi { CaretMotion::Visual } else { CaretMotion::Logical }
     }
 }
 

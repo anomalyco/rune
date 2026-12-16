@@ -1,22 +1,23 @@
 //! Piece geometry and mapping between content bytes and shaped spans.
 
 use super::{
-    Color, Cow, Flow, Hash, Hasher, ISOLATE, Ink, Layout, Paragraph, Piece, PillChip, Span,
-    SpanBoxRun, SpanStyle, TextDecoration,
+    BrokenParagraph, Color, Cow, Cursor, Flow, Hash, Hasher, ISOLATE, Paragraph, Piece, Pieces, PillChip,
+    ShiftDelta, Span, SpanBoxRun, SpanProof, SpanStyle, TextDecoration, TextFlow, cursor, cursor_geometry,
 };
 
 impl<'a> Piece<'a> {
-    pub(crate) fn of_paragraph(k: usize, p: &'a Paragraph, disjoint_spans: bool, nowrap_width: Option<f32>) -> Piece<'a> {
+    pub(in crate::paragraphs::types) fn of_paragraph_shifted(k: usize, p: &'a Paragraph, sh: ShiftDelta, disjoint_spans: bool, nowrap_width: Option<f32>) -> Piece<'a> {
         let flow = p.flow();
-        let x = if let Some(w) = nowrap_width && flow == Flow::Rtl && p.start < p.end { (w - p.widths[0]).max(0.0) } else { 0.0 };
-        Piece { layout: &p.layout, shared: Some(&p.layout), start: p.start_byte(), end: p.end_byte(), x, y: p.y, height: p.height, flow, index: k, shaped: p.is_shaped(), pad: p.pad(), isolates: p.isolates(), disjoint_spans, whole: false, line_start: 0, line_end: p.layout.len() }
+        let (start, end) = p.byte_range_shifted(sh);
+        let x = if let Some(w) = nowrap_width && flow == Flow::Rtl && start < end { (w - p.widths[0]).max(0.0) } else { 0.0 };
+        Piece { layout: &p.layout, shared: Some(&p.layout), start, end, x, y: p.y_shifted(sh), height: p.height, flow, index: k, shaped: p.is_shaped(), pad: p.pad(), isolates: p.isolates(), disjoint_spans, whole: false, line_start: 0, line_end: p.layout.len() }
     }
 
     pub(crate) fn of_column(k: usize, cl: &'a crate::ColumnLayout, col: &'a crate::ColumnSlice) -> Piece<'a> {
         Piece { layout: &cl.layout, shared: Some(&cl.layout), start: col.byte_range.start, end: col.byte_range.end, x: col.x, y: col.y_offset, height: col.height, flow: Flow::of_layout(&cl.layout), index: k, shaped: true, pad: [0.0, 0.0], isolates: &[], disjoint_spans: false, whole: true, line_start: col.lines.start, line_end: col.lines.end }
     }
 
-    pub(in crate::paragraphs) fn whole(layout: &'a Layout<Ink>) -> Piece<'a> {
+    pub(in crate::paragraphs) fn whole(layout: &'a BrokenParagraph) -> Piece<'a> {
         Piece { layout, shared: None, start: 0, end: usize::MAX, x: 0.0, y: 0.0, height: layout.height(), flow: Flow::of_layout(layout), index: 0, shaped: true, pad: [0.0, 0.0], isolates: &[], disjoint_spans: false, whole: true, line_start: 0, line_end: layout.len() }
     }
 
@@ -281,4 +282,95 @@ pub(in crate::paragraphs) fn span_boxes_in<'s>(span_boxes: &'s [SpanBoxRun], a: 
         }
         SpanBoxRun { start, end, style }
     })
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Piece<'a>;
+    fn next(&mut self) -> Option<Piece<'a>> {
+        if let Some(w) = self.whole.take() { return Some(w); }
+        if let Some((cl, ref mut cols)) = self.columns {
+            for (k, col) in cols.by_ref() {
+                if col.height >= self.top && 0.0 <= self.bottom {
+                    return Some(Piece::of_column(k, cl, col));
+                }
+            }
+            return None;
+        }
+        let (k, p) = self.paragraphs.next()?;
+        let sh = self.shift_cursor.delta_at(k);
+        (p.y_shifted(sh) <= self.bottom).then(|| Piece::of_paragraph_shifted(k, p, sh, self.disjoint_spans, self.nowrap_width))
+    }
+}
+
+pub(in crate::paragraphs) fn move_line_columns(
+    cl: &crate::ColumnLayout,
+    at: usize,
+    side: crate::Affinity,
+    down: bool,
+    goal: Option<f32>,
+    strict: bool,
+) -> Option<(usize, crate::Affinity, f32)> {
+    let total = cl.columns.last().map_or(0, |c| c.lines.end);
+    if total == 0 {
+        return None;
+    }
+    let (idx, _) = cursor::line_for_cursor(&cl.layout, at, side)?;
+    let idx = idx.min(total - 1);
+    let src_col = cl.column_for_line(idx)?;
+    let cur = Cursor::from_byte_index(&cl.layout, at, side);
+    let bb = cursor_geometry(&cur, &cl.layout, 0.0);
+    let local_x = goal.map_or(bb.x0, |gx| gx - src_col.x);
+    let next_idx = if down {
+        if idx + 1 >= total {
+            return None;
+        }
+        idx + 1
+    } else if idx == 0 {
+        return (!strict).then_some((0, crate::Affinity::Downstream, src_col.x + local_x));
+    } else {
+        idx - 1
+    };
+    let dst_col = cl.column_for_line(next_idx)?;
+    let m = cl.layout.get(next_idx)?.metrics();
+    let hit = cursor::cursor_from_point_in_lines(
+        &cl.layout,
+        dst_col.lines.clone(),
+        local_x,
+        (m.block_min_coord + m.block_max_coord) * 0.5,
+    );
+    Some((hit.index(), hit.affinity(), dst_col.x + local_x))
+}
+
+impl TextFlow<'_> {
+    /// Proven span classification when backed by a [`ParagraphLayout`].
+    pub fn span_proof(self) -> Option<SpanProof> {
+        match self {
+            TextFlow::Paragraphs(p) => Some(p.span_proof),
+            TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
+        }
+    }
+
+    /// First visual line's alphabetic baseline offset from the layout's top edge in device px
+    /// (`LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
+    #[doc(hidden)]
+    pub fn first_baseline(self) -> Option<f32> {
+        let b = match self {
+            TextFlow::Custom(c) => c.first_baseline(),
+            TextFlow::Single(l) => l.get(0).map(|line| line.metrics().baseline),
+            TextFlow::Columns(c) => match c.columns.first() {
+                Some(col) => c.layout.get(col.lines.start).map(|line| line.metrics().baseline + col.y_offset),
+                None => c.layout.get(0).map(|line| line.metrics().baseline),
+            },
+            TextFlow::Paragraphs(p) => {
+                let first = p.paragraph(0)?;
+                let base = if !first.is_shaped() || first.is_blank() {
+                    p.blank_box[0]
+                } else {
+                    first.layout.get(0).map_or(p.blank_box[0], |line| line.metrics().baseline)
+                };
+                Some(first.y + base)
+            }
+        }?;
+        b.is_finite().then_some(b)
+    }
 }

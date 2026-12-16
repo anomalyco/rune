@@ -480,6 +480,8 @@ impl RuntimeCore {
     /// Paints an element's [`crate::DotCycle`] either as a macOS Core Animation candidate (0 GPU
     /// dot instances, 0 wakes) or directly as GPU `KIND_RECT` dot instances with `CyclePaint` and
     /// `PaintKeep` tracking.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint) fn paint_dot_cycle(&mut self, p: DotCyclePaint<'_>) {
         let Some(spec) = self.tree.nodes[p.i].vis.cold.get().and_then(|c| c.dot_cycle.as_deref()).copied() else { return };
         if !(spec.view.is_finite() && spec.view > 0.0 && p.w > 0.0 && p.h > 0.0 && spec.color.a > 0.0) { return; }
@@ -505,7 +507,7 @@ impl RuntimeCore {
             && !p.in_open_layer && !p.isolate && !in_cached_subtree && !p.skip_paint
             && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && (p.sc - 1.0).abs() <= 1e-5
             && p.effective_opacity >= 1.0 - 1e-4 && p.o >= 1.0 - 1e-4 && p.pinh.opacity >= 1.0 - 1e-4
-            && p.pinh.paint_opacity >= 1.0 - 1e-4 && n.vis.layer_opacity >= 1.0 - 1e-4
+            && self.paint.inh_mod_of(p.pinh).paint_opacity >= 1.0 - 1e-4 && n.vis.layer_opacity >= 1.0 - 1e-4
             && n.vis.paint_alpha >= 1.0 - 1e-4 && p.hairline_alpha >= 1.0 - 1e-4
             && p.pcold.blur == 0.0 && n.vis.blur == 0.0 && n.vis.backdrop_blur == 0.0
             && p.pcold.rounded.is_none() && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none()
@@ -563,7 +565,7 @@ impl RuntimeCore {
                     kind: KeptDotKind::Gpu(KeptGpuDot { slot: s, wakes, node_time_scale, steppable }),
                 });
             } else if wakes {
-                self.paint.keep.recs[p.i].keep = false;
+                self.paint.keep.recs[p.i].set_keep(false);
             }
         }
     }
@@ -619,7 +621,7 @@ impl RuntimeCore {
         k: &mut PaintKeep, start: usize, owner_slot: u8, layer_opacity: f32,
     ) {
         for kd in &mut k.dot_cycles {
-            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot != owner_slot) { continue; }
+            if k.recs.get(kd.node).is_some_and(|r| r.capture_slot() != owner_slot) { continue; }
             match &mut kd.kind {
                 KeptDotKind::Gpu(g) if g.slot.first_inst > start => {
                     g.slot.first_inst -= 1;
@@ -637,7 +639,7 @@ impl RuntimeCore {
     ) {
         for kd in &mut k.dot_cycles {
             if kd.node < start_node || kd.node >= end_node { continue; }
-            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot != slot) { continue; }
+            if k.recs.get(kd.node).is_none_or(|r| r.capture_slot() != slot) { continue; }
             if let KeptDotKind::Gpu(g) = &mut kd.kind {
                 g.slot.first_inst = g.slot.first_inst.saturating_sub(inst_start);
                 g.steppable = false;
@@ -684,11 +686,18 @@ impl RuntimeCore {
 
     /// Resolves pending macOS Core Animation dot-cycle candidates after all normal nodes, modals,
     /// popups, sticky headers, tooltips, and drag previews have emitted their instances.
+    #[inline]
     pub(in crate::runtime::paint) fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
         }
         if self.paint.ca_dot_candidates.is_empty() { return; }
+        self.resolve_ca_dot_cycles_cold(ambient);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_ca_dot_cycles_cold(&mut self, ambient: &mut Option<f64>) {
         let candidates = std::mem::take(&mut self.paint.ca_dot_candidates);
         let retained_active = self.paint.has_active_retained_layers();
         let retained_busy = self.paint.has_busy_retained_layers();
@@ -742,6 +751,7 @@ impl RuntimeCore {
                 for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
                 for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }
                 for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
+                for eb in &mut self.paint.effect_backdrops { if eb.at as usize >= at { eb.at += count as u32; } }
                 self.paint.keep.cycles.shift_after(at, count);
                 self.paint.shift_selection_rect_indices_from(at, count);
                 self.paint.keep.off_once = true;

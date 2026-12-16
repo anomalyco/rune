@@ -3,13 +3,17 @@
 
 use std::os::fd::AsRawFd;
 
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Property};
+use rune_core::linux_x11::{
+    self as x11, Event as XEvent,
+    xproto::{AtomEnum, Property},
+};
 
-use super::super::{IncrReceiveStep, IncrReceiver, x11_filter_advertised_targets, x11_selection_atom};
-use super::{READ_TIMEOUT, X11State};
-use crate::clipboard::offer::{MIME_TEXT_PLAIN, MIME_TEXT_UTF8, SelectionKind, is_plain_text_mime, match_mime};
+use super::super::{
+    IncrReceiveStep, IncrReceiver, X11_TEXT_PROBE_ORDER, x11_filter_advertised_targets,
+    x11_normalize_text_bytes, x11_selection_atom,
+};
+use super::{INCR_TOTAL_TIMEOUT, READ_TIMEOUT, X11State};
+use crate::clipboard::offer::{SelectionKind, is_plain_text_mime, match_mime};
 use crate::pipe::timeout_ms;
 
 impl X11State {
@@ -21,30 +25,37 @@ impl X11State {
                 selection,
                 target,
                 self.atoms.prop_data,
-                x11rb::CURRENT_TIME,
+                x11::CURRENT_TIME,
             )
             .ok()?;
         self.conn.flush().ok();
-        let deadline = rune_core::time::now() + READ_TIMEOUT;
-        let fd = self.conn.stream().as_raw_fd();
+        let start = rune_core::time::now();
+        let mut deadline = start + READ_TIMEOUT;
+        let total_deadline = start + INCR_TOTAL_TIMEOUT;
+        let long_length = u32::try_from(max_bytes.div_ceil(4)).unwrap_or(u32::MAX).saturating_add(1);
+        let fd = self.conn.as_raw_fd();
         let mut incr: Option<(u32, IncrReceiver)> = None;
         loop {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
+                if rune_core::time::now() >= deadline {
+                    return None;
+                }
                 match ev {
                     XEvent::SelectionNotify(sn)
                         if sn.requestor == self.window && sn.selection == selection =>
                     {
-                        if sn.property == x11rb::NONE {
+                        if sn.property == x11::NONE {
                             return None;
                         }
                         let reply = self
                             .conn
-                            .get_property(true, self.window, sn.property, AtomEnum::ANY, 0, (max_bytes / 4) as u32 + 1)
+                            .get_property(true, self.window, sn.property, AtomEnum::ANY, 0, long_length)
                             .ok()?
                             .reply()
                             .ok()?;
                         if reply.type_ == self.atoms.incr {
                             incr = Some((sn.target, IncrReceiver::new(max_bytes)));
+                            deadline = (rune_core::time::now() + READ_TIMEOUT).min(total_deadline);
                             self.conn.flush().ok();
                         } else if reply.bytes_after == 0 && reply.value.len() <= max_bytes {
                             return Some((reply.type_, reply.value));
@@ -60,16 +71,24 @@ impl X11State {
                     {
                         let reply = self
                             .conn
-                            .get_property(true, self.window, self.atoms.prop_data, AtomEnum::ANY, 0, (max_bytes / 4) as u32 + 1)
+                            .get_property(true, self.window, self.atoms.prop_data, AtomEnum::ANY, 0, long_length)
                             .ok()?
                             .reply()
                             .ok()?;
                         self.conn.flush().ok();
-                        let Some((_, rx)) = incr.as_mut() else {
+                        if reply.bytes_after != 0 {
+                            return None;
+                        }
+                        let Some((ty, rx)) = incr.as_mut() else {
                             continue;
                         };
+                        if reply.type_ != x11::NONE && !reply.value.is_empty() {
+                            *ty = reply.type_;
+                        }
                         match rx.push_chunk(&reply.value) {
-                            IncrReceiveStep::NeedMore => {}
+                            IncrReceiveStep::NeedMore => {
+                                deadline = (rune_core::time::now() + READ_TIMEOUT).min(total_deadline);
+                            }
                             IncrReceiveStep::Complete => {
                                 if let Some((ty, rx)) = incr.take() {
                                     return Some((ty, rx.into_bytes()));
@@ -96,7 +115,7 @@ impl X11State {
     }
 
     pub(in crate::clipboard::x11) fn available_formats_for(&mut self, selection: u32) -> Vec<String> {
-        if selection == self.atoms.clipboard
+        if selection == self.owned_selection()
             && let Some(owned) = &self.owned
         {
             return owned.offer.format_names();
@@ -115,21 +134,44 @@ impl X11State {
         x11_filter_advertised_targets(names)
     }
 
-    fn read_selection_target(&mut self, selection: u32, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    fn read_selection_target(
+        &mut self,
+        selection: u32,
+        requested: &str,
+        target: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
         let target_atom = self.intern(target)?;
-        let (_, bytes) = self.convert_and_read(selection, target_atom, max_bytes)?;
-        Some(bytes)
+        let (reply_type, bytes) = self.convert_and_read(selection, target_atom, max_bytes)?;
+        Some(x11_normalize_text_bytes(
+            requested,
+            target,
+            reply_type == self.atoms.string,
+            bytes,
+        ))
     }
 
-    pub(in crate::clipboard::x11) fn read_target_for(&mut self, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        if let Some(owned) = &self.owned {
+    pub(in crate::clipboard::x11) fn read_target_for(
+        &mut self,
+        requested: &str,
+        target: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        if self.owned_kind == SelectionKind::Clipboard
+            && let Some(owned) = &self.owned
+        {
             return owned.offer.resolve(target).filter(|b| b.len() <= max_bytes);
         }
-        self.read_selection_target(self.atoms.clipboard, target, max_bytes)
+        self.read_selection_target(self.atoms.clipboard, requested, target, max_bytes)
     }
 
-    pub(in crate::clipboard::x11) fn read_format_for(&mut self, kind: SelectionKind, mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        if kind == SelectionKind::Clipboard
+    pub(in crate::clipboard::x11) fn read_format_for(
+        &mut self,
+        kind: SelectionKind,
+        mime: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        if kind == self.owned_kind
             && let Some(owned) = &self.owned
         {
             return owned.offer.resolve(mime).filter(|b| b.len() <= max_bytes);
@@ -138,16 +180,16 @@ impl X11State {
         let offered = self.available_formats_for(selection);
         if offered.is_empty() {
             if is_plain_text_mime(mime) {
-                for probe in ["UTF8_STRING", MIME_TEXT_UTF8, MIME_TEXT_PLAIN, "STRING"] {
-                    if let Some(bytes) = self.read_selection_target(selection, probe, max_bytes) {
+                for probe in X11_TEXT_PROBE_ORDER {
+                    if let Some(bytes) = self.read_selection_target(selection, mime, probe, max_bytes) {
                         return Some(bytes);
                     }
                 }
                 return None;
             }
-            return self.read_selection_target(selection, mime, max_bytes);
+            return self.read_selection_target(selection, mime, mime, max_bytes);
         }
         let target_name = match_mime(&offered, mime)?;
-        self.read_selection_target(selection, target_name, max_bytes)
+        self.read_selection_target(selection, mime, target_name, max_bytes)
     }
 }

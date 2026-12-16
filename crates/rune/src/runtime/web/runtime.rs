@@ -296,9 +296,9 @@ impl RuntimeCore {
     pub(crate) fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool> {
         let tx = &self.frame.pending;
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
-            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
+            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
                 || cold.copy.is_some() || cold.paste > 0 || !cold.clipboard_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.gpu_resource_reads.is_empty() || cold.release_damage_copy || cold.cold_trim || !cold.highlight_reads.is_empty()
-                || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
+                || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.open_with_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
@@ -550,7 +550,7 @@ impl RuntimeCore {
         let text = zeroize::Zeroizing::new(text);
         if self.kbd.focus.path() != Some(key) || !self.has_secure_focus() || self.focused_input_read_only() { return; }
         let mut tx = self.transaction(app);
-        let changed = self.with_focused(app, |edit| {
+        let changed = self.with_focused(app, crate::InputCause::Replace, |edit| {
             let len = edit.text.len();
             edit.set_selection(0, len);
             edit.paste(&text)
@@ -607,7 +607,7 @@ impl RuntimeCore {
         }) else { return };
         let mut tx = self.transaction(app);
         if changed {
-            if let Some(cb) = change { cb(app.states(), &mut tx); }
+            if let Some(cb) = change { tx.with_input_cause(crate::InputCause::Replace, |tx| cb(app.states(), tx)); }
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             self.commit.dirty = true;
         }
@@ -629,7 +629,7 @@ impl RuntimeCore {
         let Some(expected) = event["expected"].as_str() else { return };
         let mut tx = self.transaction(app);
         let composing_before = self.composing(app);
-        let changed = self.with_focused(app, |edit| {
+        let changed = self.with_focused(app, crate::InputCause::Other, |edit| {
             // Browser edits belong to the snapshot from which its context was mirrored.
             if !edit.text.get(base..).is_some_and(|s| s.starts_with(expected)) { return EditOutcome::default(); }
             if event["kind"] == "edit" || event["kind"] == "preedit" {

@@ -12,6 +12,41 @@ pub(in crate::runtime) use scroll_ctx::ScrollCtx;
 pub(in crate::runtime) use scroll_ctx::collect_virtual_inputs;
 use scroll_ctx::{AxisScrollCtx, OwnedAxisScrollCtx, WindowedList, windowed_lists};
 
+thread_local! {
+    /// Per-pass uniform definite cell height `(grid_node_id, commits, height_bits)` recorded by
+    /// `populate_virtual_children` and consumed once by `measure_virtuals_matching`.
+    static UNIFORM_GRID_CELL_H: std::cell::Cell<Option<(NodeId, u64, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub(in crate::runtime::commit) fn set_uniform_grid_cell_h(hint: Option<(NodeId, u64, u32)>) { UNIFORM_GRID_CELL_H.set(hint); }
+#[inline]
+fn cold_blocks_fixed_height(c: &crate::el::ElCold) -> bool {
+    c.memo.is_some() || c.input.is_some() || c.rare.get().is_some_and(|r| {
+        r.above.is_some() || r.portal.is_some() || r.span_y_of.is_some() || r.aspect_fit != 0.0
+            || r.ride_bottom.is_some() || r.growth.is_some() || r.sticky.is_some() || !r.live.is_empty()
+            || r.virtual_rows.is_some() || r.virtual_items.is_some() || r.on_path.is_some() || r.matched.is_some()
+    })
+}
+
+#[inline]
+pub(in crate::runtime::commit) fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
+    use taffy::style::{BoxSizing, CompactLength, CoreStyle, Display};
+    let len = |r: CompactLength| (r.tag() == CompactLength::LENGTH_TAG).then(|| r.value()).filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite());
+    if row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout) || row.cold.get().is_some_and(cold_blocks_fixed_height) { return None; }
+    let s = &row.style;
+    if s.display() == Display::None || s.position().is_out_of_flow() || s.box_sizing() != BoxSizing::BorderBox
+        || s.aspect_ratio().is_some() || s.is_replaced() || s.is_compressible_replaced()
+        || !s.min_size().height.is_auto() || !s.max_size().height.is_auto()
+    { return None; }
+    let m = s.margin();
+    if len(m.top.into_raw()) != Some(0.0) || len(m.bottom.into_raw()) != Some(0.0) { return None; }
+    let h = len(s.size().height.into_raw())?;
+    let (p, b) = (s.padding(), s.border());
+    let pb_h = len(p.top.into_raw())? + len(b.top.into_raw())? + len(p.bottom.into_raw())? + len(b.bottom.into_raw())?;
+    (h >= pb_h).then_some(h)
+}
+
 impl Measurement<'_> {
     /// Finishes all row measurements before scene/growth mutation. Newly measured estimates
     /// above the viewport adjust the scroll offset by exactly the same amount.
@@ -19,38 +54,17 @@ impl Measurement<'_> {
         self.measure_virtuals_matching(nodes, pin_bottom, tx, |_| true)
     }
 
-    pub(in crate::runtime) fn measure_virtuals_matching(
-        &mut self,
-        nodes: &[Node],
-        pin_bottom: bool,
-        tx: Option<&Tx>,
-        mut include: impl FnMut(&str) -> bool,
-    ) -> bool {
-        if self.virtuals.is_empty() {
-            return false;
-        }
+    pub(in crate::runtime) fn measure_virtuals_matching(&mut self, nodes: &[Node], pin_bottom: bool, tx: Option<&Tx>, mut include: impl FnMut(&str) -> bool) -> bool {
+        let uniform_grid_hint = UNIFORM_GRID_CELL_H.take();
+        if self.virtuals.is_empty() { return false; }
         let park_env = self.committing.then(|| keeps::park_env(self));
         let virtuals = &mut *self.virtuals;
         let mut ctx = MeasureVirtualCtx {
-            nodes,
-            pin_bottom,
-            tx,
-            park_env,
-            path_ids: self.path_ids,
-            node_index: self.node_index,
-            tables: self.tables,
-            splice_undo: &mut self.splice_undo,
-            scroll_requests: self.scroll_requests,
-            scrolls: self.scrolls,
-            resize_proportions: self.resize_proportions,
-            touch_scroll: self.touch_scroll,
-            pass: self.pass,
-            committing: self.committing,
-            motion: self.motion,
-            commits: self.commits,
-            reduced_motion: self.reduced_motion,
-            viewport: self.viewport,
-            scrollport_ends: HashMap::default(),
+            nodes, pin_bottom, tx, park_env, path_ids: self.path_ids, node_index: self.node_index, tables: self.tables,
+            splice_undo: &mut self.splice_undo, scroll_requests: self.scroll_requests, scrolls: self.scrolls,
+            resize_proportions: self.resize_proportions, touch_scroll: self.touch_scroll, pass: self.pass,
+            committing: self.committing, motion: self.motion, commits: self.commits, reduced_motion: self.reduced_motion,
+            viewport: self.viewport, scrollport_ends: HashMap::default(), uniform_grid_hint,
         };
         if virtuals.len() == 1 {
             let Some(path) = virtuals.keys().next() else { return false };
@@ -63,20 +77,12 @@ impl Measurement<'_> {
         let mut retry = false;
         // Measure outer lists before inner ones in ascending `ci` pre-order so an outer list
         // shifts `scrolls[scroll_id].offset` before nested lists run `v.locate`.
-        let mut ordered: Vec<(usize, String)> = virtuals
-            .keys()
-            .filter(|path| include(path))
-            .filter_map(|path| {
-                let ci = node_at(ctx.path_ids, ctx.node_index, nodes, path, |n| n.virtual_list())?;
-                (!nodes[ci].hidden()).then(|| (ci, path.clone()))
-            })
-            .collect();
-        if ordered.len() > 1 {
-            ordered.sort_unstable_by_key(|(ci, _)| *ci);
-        }
-        for (ci, path) in ordered {
-            retry |= measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci);
-        }
+        let mut ordered: Vec<(usize, String)> = virtuals.keys().filter(|p| include(p)).filter_map(|p| {
+            let ci = node_at(ctx.path_ids, ctx.node_index, nodes, p, |n| n.virtual_list())?;
+            (!nodes[ci].hidden()).then(|| (ci, p.clone()))
+        }).collect();
+        if ordered.len() > 1 { ordered.sort_unstable_by_key(|(ci, _)| *ci); }
+        for (ci, path) in ordered { retry |= measure_one_virtual(&mut ctx, virtuals, path.as_str(), ci); }
         retry
     }
 
@@ -85,6 +91,7 @@ impl Measurement<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn window_tree_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
         self.node_index.clear_same_grid();
+        UNIFORM_GRID_CELL_H.set(None);
         let mut ctx = AxisScrollCtx::from_single(scroll);
         ctx.in_whole_rows = !parent.is_empty() && self.committed_node(parent).is_some_and(|p| self.nodes[p].in_whole_rows());
         self.window_tree_axis(el, parent, index, ctx, tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, crate::el::Flow::Ltr);
@@ -93,6 +100,7 @@ impl Measurement<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn window_tree_inner_impl(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds_xy: (f32, f32), inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool, parent_flow: crate::el::Flow) {
         self.node_index.clear_same_grid();
+        UNIFORM_GRID_CELL_H.set(None);
         let mut ctx = AxisScrollCtx::from_single(scroll);
         ctx.in_whole_rows = !parent.is_empty() && self.committed_node(parent).is_some_and(|p| self.nodes[p].in_whole_rows());
         self.window_tree_axis(el, parent, index, ctx, tx, force_all, bounds_xy, inert, disabled, selection_off, freeze_while_selected, in_secure, group, parent_sx, keep_windows, in_region, parent_flow);
@@ -280,6 +288,7 @@ impl Measurement<'_> {
             return false;
         };
         keeps::commit_kept_memo(self, kept, kept_nested);
+        UNIFORM_GRID_CELL_H.set(None);
         true
     }
 
@@ -306,22 +315,12 @@ impl Measurement<'_> {
         };
         keeps::commit_kept_single(self, path, kept_nested);
         el.cold_mut().virtual_flat = crate::el::VirtualFlat::Reuse(rows_id);
+        UNIFORM_GRID_CELL_H.set(None);
         true
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::runtime) fn populate_virtual_children(
-        &mut self,
-        el: &mut El,
-        path: &str,
-        source: Option<Rc<crate::el::virtual_rows::RowSource>>,
-        inert: bool,
-        disabled: bool,
-        selection_off: bool,
-        freeze_while_selected: bool,
-        in_secure: bool,
-        group: Option<&str>,
-    ) {
+    pub(in crate::runtime) fn populate_virtual_children(&mut self, el: &mut El, path: &str, source: Option<Rc<crate::el::virtual_rows::RowSource>>, inert: bool, disabled: bool, selection_off: bool, freeze_while_selected: bool, in_secure: bool, group: Option<&str>) {
         let state = self.app.states_ref();
         let frozen_texts = self.frozen_texts;
         let enclosing_region = self.retained.enclosing_id(path);
@@ -338,100 +337,106 @@ impl Measurement<'_> {
             if el.cold.focus.reveal_selected {
                 crate::el::virtual_rows::note_selected_row(v, el, path, self.pass.reveals());
             }
+            let same_grid_id = (v.is_grid() && !el.style.is_hidden() && !el.style.whole_rows_column())
+                .then(|| self.path_ids.get(path).copied().filter(|&gid| self.node_index.is_same_grid(gid)))
+                .flatten();
+            let mut uniform_h: Option<u32> = None;
+            let mut uniform_ok = same_grid_id.is_some()
+                && v.pinned_headers.is_empty()
+                && v.sticky_headers.is_none()
+                && v.grid_full_rows.is_none();
             // What the rows read, so a memo holding the list can keep them while it holds.
             let ((), reads) = rows.record(|| {
-                #[cfg(debug_assertions)]
-                if v.append_only_fast {
-                    for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, &rows, state); }
-                }
-                let pinned_geom = pinned_header_geom(v);
-                let sticky_headers = v.sticky_headers.clone();
-                let full_rows = v.grid_full_rows.clone();
-                let full_row_w = v.grid_full_row_width();
-                let key_diagnostics = &mut *self.key_diagnostics;
-                let splice_undo = &mut self.splice_undo;
-                let mut repair_path = String::new();
-                let mut build = |i: usize, key: &str| {
-                    let tag = crate::memo::virtual_row_tag(path, key);
-                    let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
-                    let mut row = match enclosing_region {
-                        Some(region_id) => crate::memo::in_retained_region(region_id, build_row),
-                        None => build_row(),
-                    };
-                    // Memo rows already carry their key. Keep that allocation when it agrees
-                    // with the source; the source still wins over any different builder key.
-                    if row.key.as_deref() != Some(key) { row.set_key(key); }
-                    // The view's key repair ran before these rows existed.
-                    let plain_clean = !row.cold.has_memo()
-                        && match row.children.as_slice() {
+                let mut run_body = || {
+                    #[cfg(debug_assertions)]
+                    if v.append_only_fast {
+                        for i in v.mounted_indices() { v.check_append_row_key(path, i, self.commits, &rows, state); }
+                    }
+                    let pinned_geoms = pinned_headers_geom(v);
+                    let sticky_headers = v.sticky_headers.clone();
+                    let full_rows = v.grid_full_rows.clone();
+                    let full_row_w = v.grid_full_row_width();
+                    let key_diagnostics = &mut *self.key_diagnostics;
+                    let splice_undo = &mut self.splice_undo;
+                    let mut repair_path = String::new();
+                    let list_seed = crate::memo::virtual_list_seed(path);
+                    let mut build = |i: usize, key: &str| {
+                        let mut row = crate::memo::in_virtual_row_lazy(list_seed, key, || rows.build_row(state, i));
+                        // Memo rows already carry their key. Keep that allocation when it agrees
+                        // with the source; the source still wins over any different builder key.
+                        if row.key.as_deref() != Some(key) { row.set_key(key); }
+                        // The view's key repair ran before these rows existed.
+                        let plain_clean = !row.cold.has_memo() && match row.children.as_slice() {
                             [] => true,
                             [only] => only.children.is_empty() && !only.cold.has_memo(),
-                            _ => false,
+                            kids => kids.iter().all(|c| c.key.as_deref().is_none() && c.children.is_empty() && !c.cold.has_memo()),
                         };
-                    if plain_clean || crate::input::key_diagnostics::clean(&row) { return row; }
-                    repair_path.clear();
-                    repair_path.reserve(path.len() + 1 + key.len());
-                    repair_path.push_str(path);
-                    repair_path.push('/');
-                    repair_path.push_str(key);
-                    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &repair_path);
-                    key_diagnostics.record_duplicates(duplicates);
-                    row
-                };
-                // A focused field's row and a selection's pinned end rows are built unmounted.
-                let under = |f: &str| f.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
-                let focused = v.focused_row.as_deref().filter(|_| self.focused.is_some_and(under))
-                    .and_then(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i));
-                let pinned = unmounted_pinned_indices(v);
-                if let Some(i) = focused {
-                    let row = build(i, v.keys[i].as_str());
-                    collect_virtual_inputs(&row, path, i, inert || disabled, self.virtual_inputs);
-                    if pinned.contains(&i) {
+                        if plain_clean || crate::input::key_diagnostics::clean(&row) { return row; }
+                        repair_path.clear();
+                        repair_path.reserve(path.len() + 1 + key.len());
+                        repair_path.push_str(path);
+                        repair_path.push('/');
+                        repair_path.push_str(key);
+                        key_diagnostics.record_duplicates(crate::input::key_diagnostics::repair_at(&mut row, &repair_path));
+                        row
+                    };
+                    // A focused field's row and a selection's pinned end rows are built unmounted.
+                    let under = |f: &str| f.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
+                    let focused = v.focused_row.as_deref().filter(|_| self.focused.is_some_and(under))
+                        .and_then(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i));
+                    let pinned = unmounted_pinned_indices(v);
+                    if let Some(i) = focused {
+                        let row = build(i, v.keys[i].as_str());
+                        collect_virtual_inputs(&row, path, i, inert || disabled, in_secure, self.virtual_inputs);
+                        if pinned.contains(&i) {
+                            collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
+                        }
+                    }
+                    for i in pinned {
+                        if Some(i) == focused { continue; }
+                        let row = build(i, v.keys[i].as_str());
                         collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                     }
-                }
-                for i in pinned {
-                    if Some(i) == focused { continue; }
-                    let row = build(i, v.keys[i].as_str());
-                    collect_offscreen_pin(&mut v.selection.pins, &row, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
-                }
-                let commits = self.commits;
-                let mut row_flags = ElFlags::default();
-                let old_children = std::mem::take(&mut el.children);
-                if old_children.capacity() > 0 {
-                    crate::el::pool::recycle_children(old_children);
-                }
-                let mounted = v.mounted_indices();
-                crate::el::pool::extend_children(
-                    &mut el.children,
-                    mounted.map(|i| {
+                    let commits = self.commits;
+                    let mut row_flags = ElFlags::default();
+                    let old_children = std::mem::take(&mut el.children);
+                    if old_children.capacity() > 0 { crate::el::pool::recycle_children(old_children); }
+                    let has_special_rows = !pinned_geoms.is_empty() || sticky_headers.is_some() || full_rows.is_some();
+                    let mounted = v.mounted_indices();
+                    crate::el::pool::extend_children(&mut el.children, mounted.map(|i| {
                         let quiet = v.mounts_quietly(i, commits);
                         let mut row = build(i, v.keys[i].as_str());
                         row_flags.propagate_from(row.flags);
-                        let is_sticky = sticky_headers
-                            .as_deref()
-                            .is_some_and(|hs| hs.binary_search(&i).is_ok());
-                        let is_full_row = full_rows
-                            .as_deref()
-                            .is_some_and(|fr| fr.binary_search_by_key(&i, |e| e.item).is_ok());
-                        finish_mounted_row(
-                            &mut row,
-                            i,
-                            pinned_geom,
-                            is_sticky,
-                            is_full_row.then_some(full_row_w),
-                            quiet,
-                        );
-                        let no_anchor = row.cold.get().is_some_and(|c| c.scroll_edges.no_anchor);
-                        if let Some(undo) = splice_undo.as_mut() {
-                            undo.record_no_anchor(path, v, i, no_anchor);
+                        if has_special_rows {
+                            let sticky_depth = sticky_headers.as_deref().and_then(|hs| hs.binary_search_by_key(&i, |&(h, _)| h).ok().map(|p| hs[p].1));
+                            let is_full_row = full_rows.as_deref().is_some_and(|fr| fr.binary_search_by_key(&i, |e| e.item).is_ok());
+                            finish_mounted_row(&mut row, i, pinned_geoms.as_slice(), sticky_depth, is_full_row.then_some(full_row_w), quiet);
+                        } else {
+                            row.flags.set(ElFlags::VIRTUAL_MOUNT, quiet);
                         }
+                        if uniform_ok {
+                            match fixed_uniform_cell_height(&row) {
+                                Some(h) if uniform_h.is_none() || uniform_h == Some(h.to_bits()) => uniform_h = Some(h.to_bits()),
+                                _ => uniform_ok = false,
+                            }
+                        }
+                        let no_anchor = row.cold.get().is_some_and(|c| c.scroll_edges.no_anchor);
+                        if let Some(undo) = splice_undo.as_mut() { undo.record_no_anchor(path, v, i, no_anchor); }
                         v.set_row_no_anchor(i, no_anchor);
                         row
-                    }),
-                );
-                el.flags.propagate_from(row_flags);
+                    }));
+                    el.flags.propagate_from(row_flags);
+                };
+                match enclosing_region {
+                    Some(region_id) => crate::memo::in_retained_region(region_id, run_body),
+                    None => run_body(),
+                }
             });
+            if let Some(gid) = same_grid_id {
+                UNIFORM_GRID_CELL_H.set(uniform_ok.then_some(uniform_h).flatten().map(|hb| (gid, self.commits, hb)));
+            } else if v.is_grid() {
+                UNIFORM_GRID_CELL_H.set(None);
+            }
             v.reanchor_if_excluded();
             v.row_reads = reads;
             // Rows a pass that doesn't commit built aren't the nodes a memo would keep.
@@ -439,7 +444,7 @@ impl Measurement<'_> {
             v.selection.pins.set_source(selectable::virtual_selection::Source::Rebuild(rows));
         } else {
             if self.pass.reveals() && el.cold.focus.reveal_selected {
-                let selected = el.children.iter().find(|c| c.cold.focus.selected).and_then(|c| c.key.to_string_opt());
+                let selected = el.children.iter().find(|c| c.cold.focus.selected).and_then(|c| c.key.as_deref().map(crate::el::virtual_list::RowKey::from));
                 if selected != v.selected_row {
                     v.reveal_selected = selected.clone();
                     v.selected_row = selected;
@@ -455,7 +460,7 @@ impl Measurement<'_> {
                 v.set_row_no_anchor(i, child.cold.scroll_edges.no_anchor);
             }
             v.reanchor_if_excluded();
-            let pinned_geom = pinned_header_geom(v);
+            let pinned_geoms = pinned_headers_geom(v);
             let full_row_w = v.grid_full_row_width();
             // Dev installs the stored source before the children loop, releasing the old indexed
             // builder before the kept rows and copied texts it would overlap with.
@@ -463,7 +468,7 @@ impl Measurement<'_> {
             let mut prev_children = std::mem::take(&mut el.children);
             let prev_len = prev_children.len();
             let mounted_count = v.range.end.min(prev_len).saturating_sub(v.range.start.min(prev_len))
-                + usize::from(v.pinned_header.is_some_and(|h| h < prev_len && !v.range.contains(&h)));
+                + v.pinned_headers.as_slice().iter().filter(|&&h| h < prev_len && !v.range.contains(&h)).count();
             let mut row_flags = ElFlags::default();
             crate::el::pool::extend_children(
                 &mut el.children,
@@ -471,7 +476,7 @@ impl Measurement<'_> {
                     remaining: mounted_count,
                     iter: prev_children.drain(..).enumerate().filter_map(|(i, mut child)| {
                         if !v.is_mounted(i) {
-                            collect_virtual_inputs(&child, path, i, inert || disabled, self.virtual_inputs);
+                            collect_virtual_inputs(&child, path, i, inert || disabled, in_secure, self.virtual_inputs);
                             if pinned.contains(&i) {
                                 collect_offscreen_pin(&mut v.selection.pins, &child, path, &v.keys[i], i, list_group.as_deref(), inert, selection_off, freeze_while_selected, in_secure, frozen_texts, state);
                             }
@@ -479,10 +484,10 @@ impl Measurement<'_> {
                             return None;
                         }
                         row_flags.propagate_from(child.flags);
-                        let is_sticky = v.is_sticky_header(i);
+                        let sticky_depth = v.sticky_header_depth(i);
                         let full_row = v.is_grid_full_row(i).then_some(full_row_w);
                         let quiet = v.mounts_quietly(i, self.commits);
-                        finish_mounted_row(&mut child, i, pinned_geom, is_sticky, full_row, quiet);
+                        finish_mounted_row(&mut child, i, pinned_geoms.as_slice(), sticky_depth, full_row, quiet);
                         Some(child)
                     }),
                 },
@@ -513,6 +518,7 @@ struct MeasureVirtualCtx<'a, 'b> {
     reduced_motion: bool,
     viewport: (f32, f32),
     scrollport_ends: HashMap<(usize, bool), f64>,
+    uniform_grid_hint: Option<(NodeId, u64, u32)>,
 }
 
 fn measure_one_virtual(
@@ -523,28 +529,25 @@ fn measure_one_virtual(
 ) -> bool {
     let nodes = ctx.nodes;
     let mut retry = false;
+    let unsettled = if !ctx.pass.forced() && virtuals.len() > 1 {
+        nested_anchor::unsettled_nested_rows(nodes, virtuals, path, ci, ctx.path_ids, ctx.node_index, ctx.scrolls, ctx.scroll_requests, ctx.pin_bottom)
+    } else { Vec::new() };
     let (horizontal, sole_scroll_child, nested, si) = {
         let Some(v) = virtuals.get_mut(path) else { return false };
     if v.is_grid() {
-        let skip_grid_measure = ctx.splice_undo.is_none()
-            && !v.keys.is_empty()
-            && ctx.node_index.last_solve_taffy_visits() == Some(0)
-            && ctx.node_index.is_same_grid(nodes[ci].id);
-        if !skip_grid_measure {
-            let items = children(nodes, ci).map(|c| {
-                let n = &nodes[c];
-                (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor)
-            });
+        let same_grid = ctx.splice_undo.is_none() && !v.keys.is_empty() && ctx.node_index.is_same_grid(nodes[ci].id);
+        let skip_grid_measure = same_grid && ctx.node_index.last_solve_taffy_visits() == Some(0);
+        let uniform_h = (!skip_grid_measure && ctx.splice_undo.is_none() && !v.keys.is_empty() && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !nodes[ci].in_whole_rows())
+            .then_some(ctx.uniform_grid_hint).flatten()
+            .filter(|&(gid, commits, hb)| gid == nodes[ci].id && commits == ctx.commits && nodes.get(ci + 1).is_none_or(|c| c.parent() != Some(ci) || c.local.h.to_bits() == hb))
+            .map(|(_, _, hb)| f32::from_bits(hb));
+        if let Some(h) = uniform_h {
+            for r in v.mounted_row_range() { v.set_row_height(r, h); }
+        } else if !skip_grid_measure {
+            let items = children(nodes, ci).map(|c| &nodes[c]).map(|n| (n.key.as_deref(), n.local.h, n.scroll_edges.no_anchor));
             let splice_undo = &mut *ctx.splice_undo;
-            measure_grid_children(v, items, |v, ev| {
-                if let Some(undo) = splice_undo.as_mut() {
-                    match ev {
-                        GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r),
-                        GridMeasureUndo::NoAnchor(idx, no_anchor) => {
-                            undo.record_no_anchor(path, v, idx, no_anchor);
-                        }
-                    }
-                }
+            measure_grid_children(v, items, |v, ev| if let Some(undo) = splice_undo.as_mut() {
+                match ev { GridMeasureUndo::Row(r) => undo.record_measured_row(path, v, r), GridMeasureUndo::NoAnchor(idx, na) => undo.record_no_anchor(path, v, idx, na) }
             });
         }
         let actual_w = nodes[ci].local.w;
@@ -567,7 +570,7 @@ fn measure_one_virtual(
     } else {
         let mut expected = v.mounted_indices();
         let mut in_lockstep = true;
-        for n in children(nodes, ci).map(|c| &nodes[c]) {
+        for (c, n) in children(nodes, ci).map(|c| (c, &nodes[c])) {
             let Some(key) = n.key.as_deref() else { continue };
             let idx = if in_lockstep
                 && let Some(cand) = expected.next()
@@ -579,11 +582,12 @@ fn measure_one_virtual(
                 v.index_of(key)
             };
             if let Some(idx) = idx {
+                let skip = !unsettled.is_empty() && unsettled.contains(&c);
                 if let Some(undo) = ctx.splice_undo.as_mut() {
-                    undo.record_measured_row(path, v, idx);
+                    if !skip { undo.record_measured_row(path, v, idx); }
                     undo.record_no_anchor(path, v, idx, n.scroll_edges.no_anchor);
                 }
-                v.set_row_height(idx, if v.horizontal { n.local.w } else { n.local.h });
+                if !skip { v.set_row_height(idx, if v.horizontal { n.local.w } else { n.local.h }); }
                 v.set_row_no_anchor(idx, n.scroll_edges.no_anchor);
             }
         }
@@ -663,19 +667,19 @@ fn unmounted_pinned_indices(v: &crate::el::virtual_list::VirtualList) -> Vec<usi
     v.selection.pins.rows().iter().filter_map(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i)).collect()
 }
 
-fn pinned_header_geom(v: &crate::el::virtual_list::VirtualList) -> Option<(usize, (f32, f32, f32))> {
-    v.pinned_header.map(|h| (h, (v.pad_top + (v.item_offset(h) - v.layout_origin) as f32, v.pad_left, v.pad_right)))
+fn pinned_headers_geom(v: &crate::el::virtual_list::VirtualList) -> crate::el::virtual_list::PinnedSlot<(usize, (f32, f32, f32))> {
+    v.pinned_headers.map(|&h| (h, (v.pad_top + (v.item_offset(h) - v.layout_origin) as f32, v.pad_left, v.pad_right)))
 }
 
-fn finish_mounted_row(row: &mut El, i: usize, pinned: Option<(usize, (f32, f32, f32))>, is_sticky: bool, full_row_w: Option<f32>, quiet: bool) {
-    if let Some((h, geom)) = pinned && h == i {
-        crate::el::virtual_rows::prepare_sticky_row(row, Some(geom));
+fn finish_mounted_row(row: &mut El, i: usize, pinned: &[(usize, (f32, f32, f32))], sticky_depth: Option<u8>, full_row_w: Option<f32>, quiet: bool) {
+    if let Some(&(_, geom)) = pinned.iter().find(|&&(h, _)| h == i) {
+        crate::el::virtual_rows::prepare_sticky_row(row, sticky_depth.unwrap_or(0), Some(geom));
     } else {
         if let Some(w) = full_row_w {
             crate::el::virtual_rows::prepare_grid_full_row(row, w);
         }
-        if is_sticky {
-            crate::el::virtual_rows::prepare_sticky_row(row, None);
+        if let Some(depth) = sticky_depth {
+            crate::el::virtual_rows::prepare_sticky_row(row, depth, None);
         }
     }
     row.flags.set(ElFlags::VIRTUAL_MOUNT, quiet);
@@ -689,7 +693,7 @@ fn collect_offscreen_pin(
     state: crate::states::StatesRef<'_>,
 ) {
     let before = pins.texts().len();
-    selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, state);
+    selectable::virtual_selection::collect_row_into_pins_with_state(pins, row, path, key, index, list_group, inert, selection_off, in_secure, state);
     if let Some(fm) = frozen_texts && let Some((texts, _)) = pins.text_buffers() {
         crate::runtime::hooks::apply_frozen_offscreen(row, path, key, freeze_while_selected, in_secure, fm, &mut texts[before..]);
     }

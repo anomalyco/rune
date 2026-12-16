@@ -18,10 +18,10 @@ mod wayland {
     use std::time::Duration;
     use rune::{App, AppSpec, CpuFirst, DisplayQueueWatch, el};
     use rune::raw_window_handle::RawDisplayHandle;
-    use wayland_backend::client::Backend;
-    use wayland_client::protocol::wl_callback::{self, WlCallback};
-    use wayland_client::protocol::wl_registry::{self, WlRegistry};
-    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use rune_core::linux_wayland::backend::Backend;
+    use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
+    use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+    use rune_core::linux_wayland::{Connection, Dispatch, QueueHandle};
 
     #[derive(Default)]
     struct WlState {
@@ -45,7 +45,7 @@ mod wayland {
 
     struct Substrate {
         _conn: Connection,
-        queue: wayland_client::EventQueue<WlState>,
+        queue: rune_core::linux_wayland::EventQueue<WlState>,
         state: WlState,
         _reg: WlRegistry,
         _cb: WlCallback,
@@ -77,9 +77,11 @@ mod wayland {
             .cpu_first(CpuFirst::Auto);
         let handle = app.handle();
         let timeout_handle = handle.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(10));
-            timeout_handle.quit();
+            if matches!(done_rx.recv_timeout(Duration::from_secs(10)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                timeout_handle.quit();
+            }
         });
 
         let sub_win = substrate.clone();
@@ -146,6 +148,7 @@ mod wayland {
             sub_close.borrow_mut().take();
         })
         .run();
+        let _sent = done_tx.send(());
 
         let g = globals_seen.load(Ordering::SeqCst);
         let s = syncs_seen.load(Ordering::SeqCst);

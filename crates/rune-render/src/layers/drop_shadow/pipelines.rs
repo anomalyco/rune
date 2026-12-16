@@ -11,29 +11,29 @@ use super::{
 use crate::{BlendMode, blend_mode_state, metallib, pipelines::cache};
 
 /// Standalone group 0 bind-group layout entries for the drop-shadow `R8Unorm` alpha blur pass.
-pub const fn blur_bind_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+pub const fn blur_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 3] {
     [
-        wgpu::BindGroupLayoutEntry {
+        rune_gpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Texture {
+                sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                view_dimension: rune_gpu::TextureViewDimension::D2,
                 multisampled: false,
             },
             count: None,
         },
-        wgpu::BindGroupLayoutEntry {
+        rune_gpu::BindGroupLayoutEntry {
             binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
             count: None,
         },
-        wgpu::BindGroupLayoutEntry {
+        rune_gpu::BindGroupLayoutEntry {
             binding: 2,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Buffer {
+                ty: rune_gpu::BufferBindingType::Uniform,
                 has_dynamic_offset: true,
                 min_binding_size: NonZeroU64::new(size_of::<DropShadowBlurUniforms>() as u64),
             },
@@ -42,13 +42,13 @@ pub const fn blur_bind_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     ]
 }
 
-const fn comp_tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
+const fn comp_tex_entry(binding: u32) -> rune_gpu::BindGroupLayoutEntry {
+    rune_gpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
+        visibility: rune_gpu::ShaderStages::FRAGMENT,
+        ty: rune_gpu::BindingType::Texture {
+            sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+            view_dimension: rune_gpu::TextureViewDimension::D2,
             multisampled: false,
         },
         count: None,
@@ -56,22 +56,22 @@ const fn comp_tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// Group 1 bind-group layout entries for the drop-shadow composite pass.
-pub const fn composite_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+pub const fn composite_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 6] {
     [
-        wgpu::BindGroupLayoutEntry {
+        rune_gpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
+            visibility: rune_gpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: rune_gpu::BindingType::Buffer {
+                ty: rune_gpu::BufferBindingType::Uniform,
                 has_dynamic_offset: true,
                 min_binding_size: NonZeroU64::new(size_of::<DropShadowCompositeUniforms>() as u64),
             },
             count: None,
         },
-        wgpu::BindGroupLayoutEntry {
+        rune_gpu::BindGroupLayoutEntry {
             binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
+            ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
             count: None,
         },
         comp_tex_entry(2),
@@ -84,18 +84,18 @@ pub const fn composite_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
 /// Pipeline ABI hash for the drop-shadow `R8Unorm` alpha blur pass (standalone group 0, fullscreen triangle).
 #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
 pub const fn drop_shadow_alpha_blur_abi_hash() -> u64 {
-    const EMPTY_VERTEX: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    const EMPTY_VERTEX: rune_gpu::VertexBufferLayout<'static> = rune_gpu::VertexBufferLayout {
         array_stride: 0,
-        step_mode: wgpu::VertexStepMode::Vertex,
+        step_mode: rune_gpu::VertexStepMode::Vertex,
         attributes: &[],
     };
-    const FULLSCREEN_PRIM: wgpu::PrimitiveState = wgpu::PrimitiveState {
-        topology: wgpu::PrimitiveTopology::TriangleList,
+    const FULLSCREEN_PRIM: rune_gpu::PrimitiveState = rune_gpu::PrimitiveState {
+        topology: rune_gpu::PrimitiveTopology::TriangleList,
         strip_index_format: None,
-        front_face: wgpu::FrontFace::Ccw,
+        front_face: rune_gpu::FrontFace::Ccw,
         cull_mode: None,
         unclipped_depth: false,
-        polygon_mode: wgpu::PolygonMode::Fill,
+        polygon_mode: rune_gpu::PolygonMode::Fill,
         conservative: false,
     };
     let group0 = blur_bind_entries();
@@ -117,12 +117,12 @@ pub const fn drop_shadow_composite_abi_hash() -> u64 {
 }
 
 /// Compiles the drop-shadow alpha blur pass directly from WGSL (bypassing DXBC), for `regen_dxbc`.
-pub(crate) fn compile_blur_wgsl_now(device: &wgpu::Device) {
-    let blur_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+pub(crate) fn compile_blur_wgsl_now(device: &rune_gpu::Device) {
+    let blur_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("drop shadow blur bind layout"),
         entries: &blur_bind_entries(),
     });
-    let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let blur_pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("drop shadow blur"),
         bind_group_layouts: &[Some(&blur_bind_layout)],
         immediate_size: 0,
@@ -136,13 +136,13 @@ pub(crate) fn compile_blur_wgsl_now(device: &wgpu::Device) {
             layout: Some(&blur_pipeline_layout),
             vertex_entry: Some("vs"),
             vertex_buffers: &[],
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: rune_gpu::PrimitiveState::default(),
             fragment_entry: Some("fs"),
             fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::R8Unorm,
+            targets: &[Some(rune_gpu::ColorTargetState {
+                format: rune_gpu::TextureFormat::R8Unorm,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
             cache: None,
         },
@@ -151,15 +151,15 @@ pub(crate) fn compile_blur_wgsl_now(device: &wgpu::Device) {
 
 /// Compiles the drop-shadow composite pass directly from WGSL (bypassing DXBC), for `regen_dxbc`.
 pub(crate) fn compile_composite_wgsl_now(
-    device: &wgpu::Device,
-    base_bind_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    base_bind_layout: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
 ) {
-    let comp_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let comp_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("drop shadow composite bind layout"),
         entries: &composite_bind_entries(),
     });
-    let comp_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let comp_pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("drop shadow composite"),
         bind_group_layouts: &[Some(base_bind_layout), Some(&comp_bind_layout)],
         immediate_size: 0,
@@ -176,10 +176,10 @@ pub(crate) fn compile_composite_wgsl_now(
             primitive: metallib::uber_primitive(),
             fragment_entry: Some("fs"),
             fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format,
                 blend: Some(blend_mode_state(BlendMode::Normal)),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
             cache: None,
         },
@@ -187,23 +187,23 @@ pub(crate) fn compile_composite_wgsl_now(
 }
 
 pub(super) fn make_r8_texture(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     label: &'static str,
     size: [u32; 2],
-) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
+) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
     let texture =
-        rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+        rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some(label),
-            size: wgpu::Extent3d {
+            size: rune_gpu::Extent3d {
                 width: size[0].max(1),
                 height: size[1].max(1),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::R8Unorm,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }));
     let view = texture.create_view(&Default::default());
@@ -211,23 +211,23 @@ pub(super) fn make_r8_texture(
 }
 
 pub(super) fn make_accum_texture(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
     size: [u32; 2],
-) -> (rune_staging::OwnedTexture, wgpu::TextureView) {
+) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
     let texture =
-        rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+        rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("drop shadow accum"),
-            size: wgpu::Extent3d {
+            size: rune_gpu::Extent3d {
                 width: size[0].max(1),
                 height: size[1].max(1),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         }));
     let view = texture.create_view(&Default::default());
@@ -235,15 +235,15 @@ pub(super) fn make_accum_texture(
 }
 
 fn make_uniform_buffer(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     label: &'static str,
     stride: u32,
     capacity: usize,
 ) -> rune_staging::OwnedBuffer {
-    rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+    rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some(label),
         size: u64::from(stride) * (capacity.max(1) as u64),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }))
 }
@@ -251,54 +251,55 @@ fn make_uniform_buffer(
 /// Lazy GPU pipelines and shared dynamic uniform slabs for drop shadows.
 pub struct DropShadowPipelines {
     uber_key: Option<cache::UberKey>,
-    blur_bind_layout: wgpu::BindGroupLayout,
-    blur_pipeline_layout: wgpu::PipelineLayout,
+    blur_bind_layout: rune_gpu::BindGroupLayout,
+    blur_pipeline_layout: rune_gpu::PipelineLayout,
     blur_shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     blur_precompiled: bool,
     #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
     blur_built_precompiled: bool,
-    pub(super) blur_pipeline: Option<wgpu::RenderPipeline>,
+    pub(super) blur_pipeline: Option<rune_gpu::RenderPipeline>,
     pub(super) blur_stride: u32,
     blur_capacity: usize,
     pub(super) blur_uniforms: rune_staging::OwnedBuffer,
     pub(super) blur_slab_gen: u64,
 
-    comp_bind_layout: wgpu::BindGroupLayout,
-    comp_pipeline_layout: wgpu::PipelineLayout,
+    comp_bind_layout: rune_gpu::BindGroupLayout,
+    comp_pipeline_layout: rune_gpu::PipelineLayout,
     comp_shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     comp_precompiled: bool,
     #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
     comp_built_precompiled: bool,
-    comp_entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
+    comp_entries: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     pub(super) comp_stride: u32,
     comp_capacity: usize,
     pub(super) comp_uniforms: rune_staging::OwnedBuffer,
     pub(super) comp_slab_gen: u64,
 
-    linear_sampler: wgpu::Sampler,
+    linear_sampler: rune_gpu::Sampler,
     pub(super) dummy_r8: rune_staging::OwnedTexture,
-    pub(super) dummy_view: wgpu::TextureView,
-    pub(super) zero_blur_composite_bind: Option<(u64, wgpu::BindGroup)>,
+    pub(super) dummy_view: rune_gpu::TextureView,
+    pub(super) zero_blur_composite_bind: Option<(u64, rune_gpu::BindGroup)>,
 }
 
 impl DropShadowPipelines {
-    pub fn new(device: &wgpu::Device, base_bind_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &rune_gpu::Device, base_bind_layout: &rune_gpu::BindGroupLayout) -> Self {
         Self::new_with_key(device, base_bind_layout, None)
     }
 
     pub fn new_with_key(
-        device: &wgpu::Device,
-        base_bind_layout: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        base_bind_layout: &rune_gpu::BindGroupLayout,
         uber_key: Option<cache::UberKey>,
     ) -> Self {
+        rune_gpu::register_effects_metallib();
         let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
-        let blur_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let blur_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("drop shadow blur bind layout"),
             entries: &blur_bind_entries(),
         });
-        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let blur_pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("drop shadow blur"),
             bind_group_layouts: &[Some(&blur_bind_layout)],
             immediate_size: 0,
@@ -312,11 +313,11 @@ impl DropShadowPipelines {
             blur_capacity,
         );
 
-        let comp_bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let comp_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("drop shadow composite bind layout"),
             entries: &composite_bind_entries(),
         });
-        let comp_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let comp_pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("drop shadow composite"),
             bind_group_layouts: &[Some(base_bind_layout), Some(&comp_bind_layout)],
             immediate_size: 0,
@@ -330,10 +331,10 @@ impl DropShadowPipelines {
             comp_capacity,
         );
 
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let linear_sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("drop shadow linear sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: rune_gpu::FilterMode::Linear,
+            min_filter: rune_gpu::FilterMode::Linear,
             ..Default::default()
         });
         let (dummy_r8, dummy_view) = make_r8_texture(device, "drop shadow dummy r8", [1, 1]);
@@ -398,7 +399,7 @@ impl DropShadowPipelines {
             .saturating_add(self.comp_uniforms.size())
     }
 
-    fn ensure_blur_shaders(&mut self, device: &wgpu::Device) {
+    fn ensure_blur_shaders(&mut self, device: &rune_gpu::Device) {
         if self.blur_shader.is_some() {
             return;
         }
@@ -420,7 +421,7 @@ impl DropShadowPipelines {
         self.blur_shader = Some(shaders);
     }
 
-    pub fn ensure_blur_pipeline(&mut self, device: &wgpu::Device) {
+    pub fn ensure_blur_pipeline(&mut self, device: &rune_gpu::Device) {
         if self.blur_pipeline.is_some() {
             return;
         }
@@ -434,13 +435,13 @@ impl DropShadowPipelines {
                     layout: Some(&self.blur_pipeline_layout),
                     vertex_entry: Some("vs"),
                     vertex_buffers: &[],
-                    primitive: wgpu::PrimitiveState::default(),
+                    primitive: rune_gpu::PrimitiveState::default(),
                     fragment_entry: Some("fs"),
                     fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R8Unorm,
+                    targets: &[Some(rune_gpu::ColorTargetState {
+                        format: rune_gpu::TextureFormat::R8Unorm,
                         blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                     cache: pipeline_cache.as_deref(),
                 },
@@ -485,13 +486,13 @@ impl DropShadowPipelines {
         self.blur_pipeline = Some(pipeline);
     }
 
-    fn ensure_comp_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn ensure_comp_shaders(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.comp_shader.is_some() {
             return;
         }
         let wgsl = composite_source();
         #[cfg(target_os = "windows")]
-        let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
+        let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm
             && matches!(
                 self.uber_key,
                 Some(cache::UberKey::Windfoil { precompiled: true })
@@ -518,8 +519,8 @@ impl DropShadowPipelines {
 
     pub fn ensure_composite(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
     ) {
         if self
@@ -542,10 +543,10 @@ impl DropShadowPipelines {
                     primitive: metallib::uber_primitive(),
                     fragment_entry: Some("fs"),
                     fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format,
                         blend: Some(blend_mode_state(blend)),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                     cache: pipeline_cache.as_deref(),
                 },
@@ -591,7 +592,7 @@ impl DropShadowPipelines {
         self.comp_entries.push((format, blend, pipeline));
     }
 
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
         let mut len = 1;
         for &(_, m, _) in &self.comp_entries {
@@ -608,16 +609,16 @@ impl DropShadowPipelines {
     #[inline]
     pub fn get_composite(
         &self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
-    ) -> Option<&wgpu::RenderPipeline> {
+    ) -> Option<&rune_gpu::RenderPipeline> {
         self.comp_entries
             .iter()
             .find(|(f, b, _)| *f == format && *b == blend)
             .map(|(_, _, p)| p)
     }
 
-    pub(super) fn ensure_blur_capacity(&mut self, device: &wgpu::Device, needed: usize) {
+    pub(super) fn ensure_blur_capacity(&mut self, device: &rune_gpu::Device, needed: usize) {
         if needed > self.blur_capacity {
             let new_cap = needed.next_power_of_two();
             self.blur_uniforms = make_uniform_buffer(
@@ -631,7 +632,7 @@ impl DropShadowPipelines {
         }
     }
 
-    pub(super) fn ensure_comp_capacity(&mut self, device: &wgpu::Device, needed: usize) {
+    pub(super) fn ensure_comp_capacity(&mut self, device: &rune_gpu::Device, needed: usize) {
         if needed > self.comp_capacity {
             let new_cap = needed.next_power_of_two();
             self.comp_uniforms = make_uniform_buffer(
@@ -647,25 +648,25 @@ impl DropShadowPipelines {
 
     pub(super) fn make_blur_bind(
         &self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         label: &'static str,
-        view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        view: &rune_gpu::TextureView,
+    ) -> rune_gpu::BindGroup {
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.blur_bind_layout,
             entries: &[
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
+                    resource: rune_gpu::BindingResource::TextureView(view),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    resource: rune_gpu::BindingResource::Sampler(&self.linear_sampler),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                         buffer: &self.blur_uniforms,
                         offset: 0,
                         size: NonZeroU64::new(size_of::<DropShadowBlurUniforms>() as u64),
@@ -677,40 +678,40 @@ impl DropShadowPipelines {
 
     pub(super) fn make_composite_bind(
         &self,
-        device: &wgpu::Device,
-        views: [&wgpu::TextureView; MAX_DROP_SHADOW_BLUR_SLOTS],
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device: &rune_gpu::Device,
+        views: [&rune_gpu::TextureView; MAX_DROP_SHADOW_BLUR_SLOTS],
+    ) -> rune_gpu::BindGroup {
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("drop shadow composite bind"),
             layout: &self.comp_bind_layout,
             entries: &[
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                         buffer: &self.comp_uniforms,
                         offset: 0,
                         size: NonZeroU64::new(size_of::<DropShadowCompositeUniforms>() as u64),
                     }),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    resource: rune_gpu::BindingResource::Sampler(&self.linear_sampler),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(views[0]),
+                    resource: rune_gpu::BindingResource::TextureView(views[0]),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(views[1]),
+                    resource: rune_gpu::BindingResource::TextureView(views[1]),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(views[2]),
+                    resource: rune_gpu::BindingResource::TextureView(views[2]),
                 },
-                wgpu::BindGroupEntry {
+                rune_gpu::BindGroupEntry {
                     binding: 5,
-                    resource: wgpu::BindingResource::TextureView(views[3]),
+                    resource: rune_gpu::BindingResource::TextureView(views[3]),
                 },
             ],
         })

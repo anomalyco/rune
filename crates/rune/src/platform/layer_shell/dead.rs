@@ -1,8 +1,8 @@
 //! Which errors on a layer surface's Wayland connection mean the display is gone, and the
 //! words a dead connection is reported with.
 
-use wayland_backend::client::{Backend, WaylandError};
-use wayland_client::DispatchError;
+use rune_core::linux_wayland::backend::{Backend, WaylandError};
+use rune_core::linux_wayland::DispatchError;
 use winit::raw_window_handle::RawDisplayHandle;
 
 use super::connection;

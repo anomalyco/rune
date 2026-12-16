@@ -3,8 +3,8 @@
 
 use std::hash::{Hash, Hasher};
 
-use accesskit::Role;
-use rustc_hash::FxHasher;
+use rune_a11y::Role;
+use rune_core::fx::FxHasher;
 
 use super::super::super::node::A11yModalMask;
 use super::super::{Slot, Walk, scroll};
@@ -94,6 +94,7 @@ impl InhFlags {
     const ANC_IN_FOCUS_GROUP: u16 = 1 << 6;
     const PARENT_HAS_INLINE_WIDGETS: u16 = 1 << 7;
     const PARENT_IS_LEAF_CONTROL: u16 = 1 << 8;
+    const ANC_PRESS_DISABLED: u16 = 1 << 9;
     const HASH_MASK: u16 = (1 << 8) - 1;
 
     #[inline]
@@ -138,7 +139,8 @@ impl InhState {
         let bits = walk_bits
             | (u32::from(self.flags.0 & InhFlags::HASH_MASK) << 8)
             | (u32::from(direct_parent) << 16)
-            | (u32::from(ordered_list) << 17);
+            | (u32::from(ordered_list) << 17)
+            | (u32::from(self.flags.has(InhFlags::ANC_PRESS_DISABLED)) << 18);
         (bits, parent_role as u8).hash(&mut h);
         // Inside a transform-origin container (`in_transform == true`), every descendant validates
         // its container-local bounds in `node_geom_hash` and any `long_field` reading `clip_y` is
@@ -212,13 +214,19 @@ pub(super) fn step_child_inh(
     if up.flags.has(InhFlags::ANC_FOCUS_DISABLED) || pn.focus.disabled {
         raw |= InhFlags::ANC_FOCUS_DISABLED;
     }
+    if up.flags.has(InhFlags::ANC_PRESS_DISABLED)
+        || pn.focus.disabled
+        || (pn.a11y.disabled && !pn.a11y.disabled_pressable())
+    {
+        raw |= InhFlags::ANC_PRESS_DISABLED;
+    }
     if up.flags.has(InhFlags::ANC_INVISIBLE) || pn.inert() || pn.hidden() || pn.vis.opacity <= 0.0 {
         raw |= InhFlags::ANC_INVISIBLE;
     }
     if anc_exiting {
         raw |= InhFlags::ANC_EXITING;
     }
-    if up.flags.has(InhFlags::ANC_READ_ONLY) || pn.a11y.more.as_ref().is_some_and(|m| m.read_only) {
+    if up.flags.has(InhFlags::ANC_READ_ONLY) || pn.a11y.more.as_ref().is_some_and(|m| m.read_only()) {
         raw |= InhFlags::ANC_READ_ONLY;
     }
     if anc_secondary_press {
@@ -247,6 +255,10 @@ pub(super) fn step_child_inh(
 
 #[inline]
 pub(super) fn input_focus_hash(view: SemanticView<'_>, n: &Node) -> u64 {
+    crate::runtime::hooks::a11y_input_focus_hash(view, n)
+}
+
+pub(crate) fn input_focus_hash_impl(view: SemanticView<'_>, n: &Node) -> u64 {
     let Some(input) = n.input.as_deref() else {
         return 0;
     };
@@ -266,7 +278,7 @@ pub(super) fn input_focus_hash(view: SemanticView<'_>, n: &Node) -> u64 {
         e.focused,
         e.anchor,
         e.focus,
-        e.affinity == parley::Affinity::Upstream,
+        e.affinity == rune_core::Affinity::Upstream,
         e.text.len(),
         e.preedit().map(|p| (p.0.len(), p.1)),
         view.input_scroll(&n.path).map(f32::to_bits),

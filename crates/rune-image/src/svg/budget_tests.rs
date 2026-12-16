@@ -1,11 +1,9 @@
-use super::{
-    MAX_CSS_MATCH_BUDGET, MAX_SVG_HREF_CHAIN, MAX_SVG_RESOURCE_DEPTH, MAX_SVG_RESOURCE_REFS,
+use rune_svg::limits::{
+    MAX_CSS_DECL_TERMS, MAX_CSS_DECLARATIONS, MAX_CSS_DESCENDANT_COMBINATORS,
+    MAX_CSS_EXPANDED_DECLARATIONS, MAX_CSS_MATCH_BUDGET, MAX_CSS_SELECTOR_COMPONENTS,
+    MAX_CSS_STYLE_BYTES, MAX_INLINE_STYLE_BYTES, MAX_INLINE_STYLE_DECLARATIONS,
+    MAX_INLINE_STYLE_TERMS, MAX_SVG_HREF_CHAIN, MAX_SVG_RESOURCE_DEPTH, MAX_SVG_RESOURCE_REFS,
     MAX_SVG_TREF_BYTES, MAX_SVG_TREF_COUNT,
-};
-use crate::svg::css::{
-    MAX_CSS_DECLARATIONS, MAX_CSS_DECL_TERMS, MAX_CSS_DESCENDANT_COMBINATORS,
-    MAX_CSS_EXPANDED_DECLARATIONS, MAX_CSS_SELECTOR_COMPONENTS, MAX_CSS_STYLE_BYTES,
-    MAX_INLINE_STYLE_BYTES, MAX_INLINE_STYLE_DECLARATIONS, MAX_INLINE_STYLE_TERMS,
 };
 use crate::svg::{svg_rgba, svg_rgba_cover};
 
@@ -436,12 +434,19 @@ fn rejects_tref_and_use_text_amplification_and_sub_svg_vectors() {
     );
     assert!(svg_rgba(use_tref.as_bytes(), 8).is_err(), "use-amplified tref must fail");
 
-    // 3. Excessive <tref> count even with missing targets (blocks O(N*M) linear find).
-    let missing_trefs = r##"<tref href="#missing"/>"##.repeat(MAX_SVG_TREF_COUNT + 5);
-    let count_svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><text>{missing_trefs}</text><rect width="8" height="8"/></svg>"##
+    // 3. Exact MAX_SVG_TREF_COUNT (256) boundary: 256 passes, 257 fails even with missing targets.
+    assert_eq!(MAX_SVG_TREF_COUNT, 256, "MAX_SVG_TREF_COUNT security contract must remain 256");
+    let at_cap_trefs = r##"<tref href="#missing"/>"##.repeat(MAX_SVG_TREF_COUNT);
+    let at_cap_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><text>{at_cap_trefs}</text><rect width="8" height="8" fill="#0f0"/></svg>"##
     );
-    assert!(svg_rgba(count_svg.as_bytes(), 8).is_err(), "tref count bomb must fail");
+    assert!(svg_rgba(at_cap_svg.as_bytes(), 8).is_ok(), "exactly 256 <tref> elements must succeed");
+
+    let over_cap_trefs = r##"<tref href="#missing"/>"##.repeat(MAX_SVG_TREF_COUNT + 1);
+    let count_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><text>{over_cap_trefs}</text><rect width="8" height="8"/></svg>"##
+    );
+    assert!(svg_rgba(count_svg.as_bytes(), 8).is_err(), "257 <tref> elements must fail");
 
     // 4. <use>-amplified plain <text> inside embedded data:image/svg+xml (> 256 KiB sub-SVG cap).
     let sub_text = format!(
@@ -534,4 +539,53 @@ fn valid_svgs_with_masks_markers_styles_tref_and_crisp_edges_still_render() {
     );
     let (_, _, rgba) = svg_rgba(deep_ok.as_bytes(), 8).expect("deep SVG with 1-descendant selector");
     assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255]);
+}
+
+#[test]
+fn compiled_svg_cache_hits_across_resizes_and_clears_on_rest() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#2288ff"/></svg>"##;
+    let limits = crate::ImageLimits::new();
+    let opts = super::build_options(
+        limits,
+        true,
+        #[cfg(feature = "svg-text")]
+        None,
+    );
+    let key = super::CompiledSvgKey {
+        bytes_hash: *rune_core::blake3::hash(svg).as_bytes(),
+        bytes_len: svg.len(),
+        max_side: limits.max_side(),
+        max_pixels: limits.max_pixels(),
+        max_alloc_bytes: limits.max_alloc(),
+        decode_rasters: true,
+    };
+
+    // Exercise an isolated local `CompiledSvgCache` so concurrent tests cannot race global state.
+    let mut cache = super::CompiledSvgCache::default();
+    assert!(cache.get(key).is_none());
+    let compiled = std::sync::Arc::new(rune_svg::compile_svg(svg, &opts).expect("compile"));
+    cache.insert(key, std::sync::Arc::clone(&compiled));
+    assert_eq!(cache.entries.len(), 1);
+    assert!(cache.total_bytes >= compiled.estimated_bytes());
+
+    for px in [32u32, 64, 128] {
+        let hit = cache.get(key).expect("compiled SVG cache hit across resize");
+        assert!(std::sync::Arc::ptr_eq(&hit, &compiled));
+        let (w, h, _, _) = rune_svg::render_compiled_svg_pixmap(&hit, px, &opts).expect("render");
+        assert_eq!((w, h), (px, px));
+    }
+    assert_eq!(cache.hits, 3);
+
+    // Entry-count cap evicts least-recently-used keys.
+    for i in 0..super::MAX_COMPILED_SVG_ENTRIES + 8 {
+        let mut k = key;
+        k.bytes_len = i + 1000;
+        cache.insert(k, std::sync::Arc::clone(&compiled));
+    }
+    assert!(cache.entries.len() <= super::MAX_COMPILED_SVG_ENTRIES);
+    assert!(cache.total_bytes <= super::MAX_COMPILED_SVG_BYTES);
+
+    cache.clear();
+    assert_eq!(cache.entries.len(), 0);
+    assert_eq!(cache.total_bytes, 0);
 }

@@ -138,7 +138,15 @@ impl Host {
         // `RedrawRequested` in winit's queue. Skip it while resting with nothing changed so it
         // cannot bump a coasting display link back to `Active` for a duplicate frame.
         #[cfg(target_os = "macos")]
-        if satisfied && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission()) {
+        let demote_skip = unsolicited_os
+            && self.rest == crate::window::Rest::Idle
+            && self.win.as_mut().is_some_and(|l| l.native.demote_expose.consume_if_within(crate::time::now()));
+        #[cfg(target_os = "macos")]
+        if !demote_skip && let Some(l) = self.win.as_mut() {
+            l.native.demote_expose.clear();
+        }
+        #[cfg(target_os = "macos")]
+        if (satisfied || demote_skip) && self.win.as_ref().is_some_and(|l| crate::window::Presented::is_valid(&l.presented) && !l.has_urgent_admission()) {
             let rt = self.app.rt();
             if !rt.stale() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && !rt.has_pending_input() && !rt.has_pending_frame_captures() && !rt.has_pending_after_presented() && !self.window_motion_pending() && !self.opacity_moving() {
                 return;
@@ -183,6 +191,11 @@ impl Host {
         let _kb_changed = self.sync_windows_input_pane_inset();
         #[cfg(target_os = "windows")]
         let dm_keep_polling = self.flush_direct_manipulation();
+        #[cfg(target_os = "macos")]
+        if !unsolicited_os && self.can_skip_host_draw_for_metal_pose_lease() {
+            self.drain_frame_presented();
+            return;
+        }
         self.redraw();
         self.shell(event_loop);
         #[cfg(target_os = "windows")]

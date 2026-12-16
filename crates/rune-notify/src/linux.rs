@@ -12,7 +12,7 @@
 //! `AccessDenied` without retrying.
 
 mod backend;
-mod session;
+pub(crate) mod session;
 
 use crate::linux_format::{
     BackendStatus, DbusErrorKind, FdoSound, apply_status_transition, classify_dbus_error_name,
@@ -22,14 +22,11 @@ use crate::{
     DeliveredNotification, Identity, Notification, NotificationImage, Permission, caught,
     deliver_permission,
 };
-use async_channel::{Sender, unbounded};
-use futures_lite::FutureExt;
-use std::borrow::Cow;
+use rune_dbus::{Signature, Value, VarDict, WakeSender, wake_channel};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
 
 /// How long a single session-bus connect or backend probe waits before timing out.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -78,7 +75,7 @@ type PermissionCallback = Box<dyn FnOnce(Permission) + Send + 'static>;
 
 #[derive(Default)]
 struct SharedState {
-    commands: Option<Sender<Command>>,
+    commands: Option<WakeSender<Command>>,
     status: Option<BackendStatus>,
     waiters: Vec<PermissionCallback>,
 }
@@ -135,30 +132,27 @@ impl Drop for WorkerGuard {
 
 /// Returns the active command sender, spawning the background D-Bus worker without blocking if no
 /// worker is currently running.
-fn ensure_started() -> Option<Sender<Command>> {
+fn ensure_started() -> Option<WakeSender<Command>> {
     let spawn_failed = {
         let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = s.commands.as_ref()
-            && !tx.is_closed()
-        {
+        if let Some(tx) = s.commands.as_ref() {
             return Some(tx.clone());
         }
-        let (commands, receiver) = unbounded();
-        match std::thread::Builder::new()
-            .name("rune-notify".into())
-            .spawn(move || async_io::block_on(session::run(receiver)))
-        {
-            Ok(_) => {
-                s.commands = Some(commands.clone());
-                return Some(commands);
-            }
-            Err(_) => {
-                s.commands = None;
-                let changed = apply_status_transition(&mut s.status, BackendStatus::Unavailable);
-                let waiters = std::mem::take(&mut s.waiters);
-                (changed, waiters)
-            }
+        let started = wake_channel::<Command>().ok().and_then(|(commands, receiver)| {
+            std::thread::Builder::new()
+                .name("rune-notify".into())
+                .spawn(move || session::run(receiver))
+                .ok()
+                .map(|_| commands)
+        });
+        if let Some(commands) = started {
+            s.commands = Some(commands.clone());
+            return Some(commands);
         }
+        s.commands = None;
+        let changed = apply_status_transition(&mut s.status, BackendStatus::Unavailable);
+        let waiters = std::mem::take(&mut s.waiters);
+        (changed, waiters)
     };
     finish_status_update(BackendStatus::Unavailable, spawn_failed.0, spawn_failed.1);
     None
@@ -189,7 +183,7 @@ pub(crate) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
     let resolved = {
         let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(status) = s.status
-            && s.commands.as_ref().is_some_and(|tx| !tx.is_closed())
+            && s.commands.is_some()
         {
             Some((cb, status.permission()))
         } else {
@@ -246,13 +240,8 @@ pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'st
         caught("a delivered-notifications callback", (), || cb(Vec::new()));
         return;
     };
-    if let Err(err) = commands.try_send(Command::Delivered(Box::new(cb))) {
-        let cmd = match err {
-            async_channel::TrySendError::Full(cmd) | async_channel::TrySendError::Closed(cmd) => cmd,
-        };
-        if let Command::Delivered(cb) = cmd {
-            caught("a delivered-notifications callback", (), || cb(Vec::new()));
-        }
+    if let Err(Command::Delivered(cb)) = commands.try_send(Command::Delivered(Box::new(cb))) {
+        caught("a delivered-notifications callback", (), || cb(Vec::new()));
     }
 }
 
@@ -264,46 +253,21 @@ fn program_name() -> String {
         .unwrap_or_default()
 }
 
-async fn timeout<T>(limit: Duration, future: impl Future<Output = T>) -> Option<T> {
-    async { Some(future.await) }
-        .or(async {
-            async_io::Timer::after(limit).await;
-            None
-        })
-        .await
-}
-
-/// Classifies a `zbus::Error` so `AccessDenied` / portal `NotAllowed` map to `Permission::Denied`
-/// instead of `Permission::Unavailable`.
-pub(crate) fn classify_zbus_error(err: &zbus::Error) -> DbusErrorKind {
-    match err {
-        zbus::Error::FDO(fdo) => match **fdo {
-            zbus::fdo::Error::AccessDenied(_)
-            | zbus::fdo::Error::InteractiveAuthorizationRequired(_) => DbusErrorKind::AccessDenied,
-            zbus::fdo::Error::ServiceUnknown(_)
-            | zbus::fdo::Error::NameHasNoOwner(_)
-            | zbus::fdo::Error::UnknownInterface(_)
-            | zbus::fdo::Error::UnknownMethod(_)
-            | zbus::fdo::Error::UnknownObject(_)
-            | zbus::fdo::Error::SpawnExecFailed(_)
-            | zbus::fdo::Error::SpawnForkFailed(_)
-            | zbus::fdo::Error::SpawnChildExited(_)
-            | zbus::fdo::Error::SpawnChildSignaled(_)
-            | zbus::fdo::Error::SpawnFailed(_)
-            | zbus::fdo::Error::SpawnServiceNotFound(_) => DbusErrorKind::ServiceUnavailable,
-            _ => DbusErrorKind::Other,
-        },
-        zbus::Error::MethodError(name, _, _) => classify_dbus_error_name(name.as_str()),
-        _ => DbusErrorKind::Other,
+/// Classifies a `rune_dbus::Error` so `AccessDenied` / portal `NotAllowed` map to
+/// `Permission::Denied` instead of `Permission::Unavailable`.
+pub(crate) fn classify_dbus_error(err: &rune_dbus::Error) -> DbusErrorKind {
+    match err.error_name() {
+        Some(name) => classify_dbus_error_name(name),
+        None => DbusErrorKind::Other,
     }
 }
 
 /// Builds the FDO `Notify` hints dictionary for `n`.
-pub(crate) fn fdo_hints<'a>(
-    n: &'a Notification,
-    desktop_entry: Option<&'a str>,
-) -> HashMap<&'static str, Value<'a>> {
-    let mut hints: HashMap<&'static str, Value<'a>> = HashMap::new();
+pub(crate) fn fdo_hints(
+    n: &Notification,
+    desktop_entry: Option<&str>,
+) -> HashMap<&'static str, Value> {
+    let mut hints: HashMap<&'static str, Value> = HashMap::new();
     hints.insert("urgency", Value::from(fdo_urgency(n.urgency)));
     match fdo_sound_for(n.sound, n.urgency) {
         FdoSound::Suppress => {
@@ -326,26 +290,25 @@ pub(crate) fn fdo_hints<'a>(
     hints
 }
 
-fn insert_fdo_image_hint(
-    hints: &mut HashMap<&'static str, Value<'_>>,
-    img: &NotificationImage,
-) {
+fn insert_fdo_image_hint(hints: &mut HashMap<&'static str, Value>, img: &NotificationImage) {
     match img {
         NotificationImage::Rgba { width, height, pixels } => {
             if crate::image::validate_rgba(*width, *height, pixels).is_some()
                 && let (Ok(w), Ok(h)) = (i32::try_from(*width), i32::try_from(*height))
                 && let Some(rowstride) = w.checked_mul(4)
-                && let Ok(structure) = StructureBuilder::new()
-                    .append_field(Value::from(w))
-                    .append_field(Value::from(h))
-                    .append_field(Value::from(rowstride))
-                    .append_field(Value::from(true))
-                    .append_field(Value::from(8i32))
-                    .append_field(Value::from(4i32))
-                    .append_field(Value::from(pixels.clone()))
-                    .build()
             {
-                hints.insert("image-data", Value::Structure(structure));
+                hints.insert(
+                    "image-data",
+                    Value::Struct(vec![
+                        Value::I32(w),
+                        Value::I32(h),
+                        Value::I32(rowstride),
+                        Value::Bool(true),
+                        Value::I32(8),
+                        Value::I32(4),
+                        Value::Bytes(pixels.clone()),
+                    ]),
+                );
             }
         }
         NotificationImage::Path(_) | NotificationImage::Encoded { .. } => {
@@ -360,12 +323,9 @@ fn insert_fdo_image_hint(
 
 /// Builds the `org.freedesktop.portal.Notification.AddNotification` vardict for `n` at
 /// `version`, omitting v2-only keys when `version < 2`.
-pub(crate) fn portal_notification<'a>(
-    n: &'a Notification,
-    version: u32,
-) -> HashMap<&'static str, Value<'a>> {
+pub(crate) fn portal_notification(n: &Notification, version: u32) -> HashMap<&'static str, Value> {
     let payload = portal_payload(n, version);
-    let mut map: HashMap<&'static str, Value<'a>> = HashMap::new();
+    let mut map: HashMap<&'static str, Value> = HashMap::new();
     map.insert("title", Value::from(payload.title));
     if let Some(body) = payload.body {
         map.insert("body", Value::from(body));
@@ -373,21 +333,17 @@ pub(crate) fn portal_notification<'a>(
     map.insert("priority", Value::from(payload.priority));
     map.insert("default-action", Value::from(payload.default_action));
     if !payload.buttons.is_empty() {
-        let buttons: Vec<HashMap<&'static str, Value<'a>>> = payload
+        let buttons: Vec<Value> = payload
             .buttons
             .into_iter()
             .map(|b| {
-                let mut button: HashMap<&'static str, Value<'a>> = HashMap::new();
-                button.insert("label", Value::from(b.label));
-                let action = match b.action {
-                    Cow::Borrowed(s) => Value::from(s),
-                    Cow::Owned(s) => Value::from(s),
-                };
-                button.insert("action", action);
-                button
+                let mut button = VarDict::with_capacity(2);
+                button.insert("label".into(), Value::from(b.label));
+                button.insert("action".into(), Value::from(b.action.into_owned()));
+                Value::from(button)
             })
             .collect();
-        map.insert("buttons", Value::from(buttons));
+        map.insert("buttons", Value::Array(Signature::from_static("a{sv}"), buttons));
     }
     if let Some(sound) = payload.sound {
         map.insert("sound", Value::from(sound));
@@ -401,11 +357,10 @@ pub(crate) fn portal_notification<'a>(
 /// Extracts the XDG activation token from `org.freedesktop.portal.Notification::ActionInvoked`'s
 /// `parameter` (`av`) array, where portal v2 places `platform-data` (`a{sv}`) containing
 /// `activation-token` (`s`).
-pub(crate) fn portal_activation_token(params: &[OwnedValue]) -> Option<String> {
+pub(crate) fn portal_activation_token(params: &[Value]) -> Option<String> {
     for param in params {
-        let Ok(cloned) = param.try_clone() else { continue };
-        let Ok(map) = HashMap::<String, OwnedValue>::try_from(cloned) else { continue };
-        if let Some(token) = map.get("activation-token").and_then(|v| <&str>::try_from(v).ok())
+        let Ok(map) = VarDict::try_from(param.clone()) else { continue };
+        if let Some(token) = map.get("activation-token").and_then(Value::as_str)
             && !token.is_empty()
         {
             return Some(token.to_owned());

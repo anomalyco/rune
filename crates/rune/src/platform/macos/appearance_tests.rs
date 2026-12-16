@@ -2,6 +2,7 @@ use super::*;
 use objc2::AnyThread;
 use objc2_foundation::NSString;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct TestDefaultsSuite {
     name: Retained<NSString>,

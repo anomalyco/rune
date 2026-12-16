@@ -17,10 +17,10 @@ pub(crate) struct SharedCore {
     /// What the overlay's meter last published.
     pub(in crate::overlay) stats: Arc<Mutex<crate::SurfaceStats>>,
     /// Bounded zero-allocation ring buffer of app-injected `PointerInput` events.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(in crate::overlay) pointers: Mutex<pointer_inject::PointerQueue>,
     /// Latest physical top-left origin and backing scale for `OverlayHandle::screen_to_local`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(in crate::overlay) screen_transform: Mutex<Option<((i32, i32), f32)>>,
     /// Latest requested `inhibit_idle` state (`OverlayOptions::inhibit_idle` or the most recent
     /// `OverlayHandle::set_inhibit_idle`), readable immediately before the event loop applies it.
@@ -77,7 +77,7 @@ impl SharedCore {
     }
 
     pub(crate) fn finish_close(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let pending = self
                 .requests
@@ -158,7 +158,7 @@ impl<T: 'static> OverlayHandle<T> {
     pub(crate) fn disconnected() -> Self {
         let core = Arc::new(SharedCore::default());
         core.closed.store(true, Ordering::Release);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         let _ = core.requests.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tokens.close();
         Self {
             shared: Arc::new(Shared {

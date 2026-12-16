@@ -175,6 +175,14 @@ impl Range {
     }
 }
 
+/// One-shot live-region announcement carried by a settled async region (such as `LazyView`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SettleAnnounce {
+    pub attempt: u64,
+    pub text: String,
+    pub how: LiveRegion,
+}
+
 /// Bit-packed boolean accessibility flags stored on [`A11yMore`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct A11yMoreFlags(u8);
@@ -183,6 +191,9 @@ impl A11yMoreFlags {
     pub(crate) const INVALID: u8 = 1 << 0;
     pub(crate) const MULTISELECTABLE: u8 = 1 << 1;
     pub(crate) const REQUIRED: u8 = 1 << 2;
+    pub(crate) const DISABLED_PRESSABLE: u8 = 1 << 3;
+    pub(crate) const BUSY: u8 = 1 << 4;
+    pub(crate) const READ_ONLY: u8 = 1 << 5;
 
     #[inline]
     pub(crate) const fn has(self, bit: u8) -> bool {
@@ -212,9 +223,8 @@ pub(crate) struct A11yMore {
     pub shortcut: Option<String>,
     /// `El::active_descendant`'s key.
     pub active: Option<String>,
-    /// Packed boolean flags (`invalid`, `multiselectable`, `required`).
+    /// Packed boolean flags (`invalid`, `multiselectable`, `required`, `disabled_pressable`, `busy`, `read_only`).
     pub flags: A11yMoreFlags,
-    pub read_only: bool,
     /// `El::sorted`: ascending or descending.
     pub sorted: Option<bool>,
     /// `El::href`: the URL this element links to.
@@ -223,8 +233,6 @@ pub(crate) struct A11yMore {
     pub labelled_by: Option<Cow<'static, str>>,
     /// `El::described_by`'s key.
     pub described_by: Option<Cow<'static, str>>,
-    /// `El::busy`.
-    pub busy: bool,
     /// Total rows in a `table`, `grid` or `treegrid` (`El::row_count`).
     pub row_count: Option<u32>,
     /// Total columns in a `table`, `grid` or `treegrid` (`El::column_count`).
@@ -246,15 +254,17 @@ pub(crate) struct A11yMore {
     /// Which item this element currently represents in a set (`El::current`, ARIA `aria-current`).
     pub current: Option<Current>,
     /// `El::controls`'s key (ARIA `aria-controls`).
-    pub controls: Option<String>,
+    pub controls: Option<Box<str>>,
     /// `El::owns`'s key (ARIA `aria-owns`).
-    pub owns: Option<String>,
+    pub owns: Option<Box<str>>,
     /// Starting ordinal of an ordered `"list"` element (HTML `<ol start="…">`).
     pub list_start: Option<u64>,
     /// Test selector identifier (`El::test_id`).
-    pub test_id: Option<String>,
+    pub test_id: Option<Box<str>>,
     /// Native AccessKit proxy hooks (`El::a11y_clip`, `a11y_scroll_y`, `a11y_selected`, …).
     pub proxy: A11yProxy,
+    /// One-shot live-region announcement emitted when this node settles on a non-initial commit.
+    pub settle_announce: Option<Box<SettleAnnounce>>,
 }
 
 impl A11yMore {
@@ -287,6 +297,36 @@ impl A11yMore {
     pub(crate) fn set_required(&mut self, on: bool) {
         self.flags.set(A11yMoreFlags::REQUIRED, on);
     }
+
+    #[inline]
+    pub(crate) const fn disabled_pressable(&self) -> bool {
+        self.flags.has(A11yMoreFlags::DISABLED_PRESSABLE)
+    }
+
+    #[inline]
+    pub(crate) fn set_disabled_pressable(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::DISABLED_PRESSABLE, on);
+    }
+
+    #[inline]
+    pub(crate) const fn busy(&self) -> bool {
+        self.flags.has(A11yMoreFlags::BUSY)
+    }
+
+    #[inline]
+    pub(crate) fn set_busy(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::BUSY, on);
+    }
+
+    #[inline]
+    pub(crate) const fn read_only(&self) -> bool {
+        self.flags.has(A11yMoreFlags::READ_ONLY)
+    }
+
+    #[inline]
+    pub(crate) fn set_read_only(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::READ_ONLY, on);
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -305,9 +345,6 @@ pub(crate) struct A11y {
     /// `El::unselectable`: a web page's mirror leaves this subtree's text out of the selection.
     pub unselectable: bool,
     pub live: Option<LiveRegion>,
-    /// `El::role("group")` was called explicitly (distinguishes an explicit ARIA `group` role
-    /// from a plain layout container whose default `RoleTag` is `GROUP`).
-    pub explicit_group: bool,
     pub more: Option<Box<A11yMore>>,
 }
 
@@ -321,11 +358,28 @@ impl A11y {
         hidden: false,
         unselectable: false,
         live: None,
-        explicit_group: false,
         more: None,
     };
 
     pub(in crate::el) fn more(&mut self) -> &mut A11yMore {
         self.more.get_or_insert_with(Default::default)
+    }
+
+    #[inline]
+    pub(crate) fn disabled_pressable(&self) -> bool {
+        self.more.as_deref().is_some_and(A11yMore::disabled_pressable)
+    }
+}
+
+impl El {
+    /// Attaches a one-shot live-region announcement keyed by settled `attempt` to this element.
+    ///
+    /// No-op when `how == LiveRegion::Off` or `text` is blank.
+    pub(crate) fn set_settle_announce(&mut self, attempt: u64, text: String, how: LiveRegion) {
+        if how == LiveRegion::Off || text.trim().is_empty() {
+            return;
+        }
+        self.cold_mut().a11y.more().settle_announce =
+            Some(Box::new(SettleAnnounce { attempt, text, how }));
     }
 }

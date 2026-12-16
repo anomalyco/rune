@@ -4,7 +4,7 @@
 //! `present_event_time_s()`, yielding to higher-z normal UI, popovers, portals, and modals.
 
 use rune_motion::{NodeId, Vec2};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::grid::{GridKind, RevCursor};
 use super::presented_cursor::{HitRun, resolve_content_idx, valid_run_entries};
@@ -248,7 +248,7 @@ impl RuntimeCore {
                 if self.has_base_hit_id(self.tree.nodes[i].id) { live |= 1u64 << bit; } else { missing |= 1u64 << bit; }
             }
             if missing == 0 { return; }
-            let query = HitQuery::hover(Vec2::ZERO, self.present_event_time_s());
+            let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()));
             if let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) {
                 let reg = targets.as_ref();
                 let mut cur_layer: Option<(RetainedLayerId, TargetGeneration, bool)> = None;
@@ -278,7 +278,7 @@ impl RuntimeCore {
             return;
         }
         if nodes.iter().all(|&i| self.has_base_hit_id(self.tree.nodes[i].id)) { return; }
-        let query = HitQuery::hover(Vec2::ZERO, self.present_event_time_s());
+        let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()));
         let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
             nodes.retain(|&i| self.has_base_hit_id(self.tree.nodes[i].id));
             return;
@@ -311,7 +311,7 @@ impl RuntimeCore {
             .then(|| self.paint.present.as_deref())
             .flatten()
             .and_then(|b| {
-                b.select_frame_for_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()))
+                b.select_frame_for_query(&b.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s())))
                     .ok()
                     .map(|sel| (b, sel))
             });
@@ -447,7 +447,7 @@ impl RuntimeCore {
             return slice.iter().rev().find_map(|&(id, r)| f(id, r));
         };
         let point = Vec2::new(x, y);
-        let query = HitQuery::hover(point, self.present_event_time_s());
+        let query = bridge.effective_hit_query(&HitQuery::hover(point, self.present_event_time_s()));
         let selected = bridge.select_frame_for_query(&query).ok();
         let layer_slots = selected
             .as_ref()
@@ -506,7 +506,7 @@ impl RuntimeCore {
         let point = Vec2::new(x, y);
         let has_retained_help = bridge.contents.iter().any(|c| !c.help_targets.is_empty());
         let selected = has_retained_help
-            .then(|| bridge.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())).ok())
+            .then(|| bridge.select_frame_for_query(&bridge.effective_hit_query(&HitQuery::hover(point, self.present_event_time_s()))).ok())
             .flatten();
         if let Some((ref frame, _, _)) = selected {
             self.ensure_presented_runs(bridge, frame, base_hits_len);
@@ -578,7 +578,7 @@ impl RuntimeCore {
         let (hits, drops) = (&self.hit.hits, &self.hit.drop_hits);
         let (base_len, point) = (hits.len(), Vec2::new(x, y));
         let bridge = self.paint.present.as_deref();
-        let selected = bridge.and_then(|b| b.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())).ok());
+        let selected = bridge.and_then(|b| b.select_frame_for_query(&b.effective_hit_query(&HitQuery::hover(point, self.present_event_time_s()))).ok());
         let (use_h, use_d) = (self.should_use_grid(base_len, x, y), self.should_use_grid(drops.len(), x, y));
         if use_h { self.ensure_grid(GridKind::Hits, hits, |&e| e); }
         if use_d { self.ensure_grid(GridKind::Drops, drops, |&(id, r, _)| (id, r)); }
@@ -642,7 +642,7 @@ impl RuntimeCore {
         let content = bridge.contents.iter().find(|c| c.targets.iter().any(|t| t.node_id == id))?;
         let point = Vec2::new(x, y);
         if content.is_occluded_at(point) { return Some(false); }
-        let query = HitQuery::release(point, self.present_event_time_s());
+        let query = bridge.effective_hit_query(&HitQuery::release(point, self.present_event_time_s()));
         let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else { return Some(false); };
         let reg = targets.as_ref();
         Some(frame.hit_order.iter().any(|e| {
@@ -695,7 +695,7 @@ impl RuntimeCore {
         }
         let base_len = slice.len();
         let Some(bridge) = self.paint.present.as_deref() else { return; };
-        let query = HitQuery::hover(Vec2::ZERO, self.present_event_time_s());
+        let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()));
         let Ok((frame, _, targets)) = bridge.select_frame_for_query(&query) else {
             for &(id, _) in slice { f(id); }
             return;

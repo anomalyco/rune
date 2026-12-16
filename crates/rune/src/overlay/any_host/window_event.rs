@@ -21,6 +21,19 @@ impl OverlayCore {
                     let (area, _) = core.target_metrics(event_loop);
                     if area.is_some() { core.last_work_area = area; }
                 }
+                #[cfg(target_os = "windows")]
+                if let Some(live) = core.surface.live_mut()
+                    && let Some(w) = live.backing.window()
+                {
+                    let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(w);
+                    if monitor.is_unspecified() || monitor != live.compositor_pace.monitor() {
+                        let hz = w
+                            .current_monitor()
+                            .and_then(|m| m.refresh_rate_millihertz())
+                            .map(|mhz| mhz as f64 / 1000.0);
+                        live.compositor_pace.on_display_changed(hz, monitor);
+                    }
+                }
                 if let Some(live) = core.surface.live() && let Some(w) = live.backing.window() {
                     let scale = crate::window::backing_scale(w);
                     if (scale - live.scale).abs() > f32::EPSILON && let Some(gpu) = core.gpu.clone() {
@@ -191,10 +204,6 @@ impl OverlayCore {
                 {
                     return;
                 }
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if crate::platform::wayland::serial::wire::has_listeners() {
-                    crate::platform::wayland::serial::wire::drain_all();
-                }
                 let pressed = event.state == winit::event::ElementState::Pressed;
                 let live_window = pressed.then(|| core.live_window().cloned()).flatten();
                 let key_commands = live_window
@@ -244,10 +253,6 @@ impl OverlayCore {
                 }
             }
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Left, .. } => {
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if crate::platform::wayland::serial::wire::has_listeners() {
-                    crate::platform::wayland::serial::wire::drain_all();
-                }
                 let pressed = state.is_pressed();
                 let _activation = pressed
                     .then(|| core.live_window().map(|w| crate::input::press_activation::for_window(w)))

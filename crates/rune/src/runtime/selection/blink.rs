@@ -75,7 +75,7 @@ impl CaretFingerprint {
         let extra_hash = if edit.has_extra_carets() {
             let mut h = rune_motion::Fx::default();
             for (sa, sf, aff) in edit.secondary_carets() {
-                (sa, sf, matches!(aff, parley::Affinity::Upstream)).hash(&mut h);
+                (sa, sf, matches!(aff, rune_core::Affinity::Upstream)).hash(&mut h);
             }
             h.finish()
         } else {
@@ -85,7 +85,7 @@ impl CaretFingerprint {
             node,
             anchor: edit.anchor,
             focus: edit.focus,
-            upstream: matches!(edit.affinity, parley::Affinity::Upstream),
+            upstream: matches!(edit.affinity, rune_core::Affinity::Upstream),
             text_len: edit.text.len(),
             around_hash: around.finish(),
             extra_hash,
@@ -93,12 +93,12 @@ impl CaretFingerprint {
     }
 
     /// Fingerprint for a collapsed `El::caret_browsing(true)` caret.
-    pub(crate) fn for_browse(node: NodeId, byte: usize, affinity: parley::Affinity) -> Self {
+    pub(crate) fn for_browse(node: NodeId, byte: usize, affinity: crate::text::Affinity) -> Self {
         Self {
             node,
             anchor: byte,
             focus: byte,
-            upstream: matches!(affinity, parley::Affinity::Upstream),
+            upstream: matches!(affinity, crate::text::Affinity::Upstream),
             text_len: 0,
             around_hash: 0,
             extra_hash: 0,

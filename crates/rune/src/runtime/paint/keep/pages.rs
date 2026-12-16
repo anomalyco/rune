@@ -130,6 +130,8 @@ impl RuntimeCore {
     /// Resets current-frame `PaintKeep` recording buffers before a same-frame fallback retry
     /// without swapping away the previous frame's kept buffers. Preserves `PaintKeep` for clean
     /// subtrees outside the retried retained layer(s) whenever Pass 1 was already `k.on`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn keep_reset_retry(&mut self) {
         let n = self.tree.nodes.len();
         let k = &mut self.paint.keep;
@@ -146,6 +148,7 @@ impl RuntimeCore {
         k.recs.resize(n, PaintRec::default());
         k.shift.clear();
         k.shift.resize(n, shift::ShiftRec::default());
+        k.shift_origins.clear();
         k.rec_extras.clear();
         k.pages.clear();
         k.images.clear();
@@ -157,6 +160,9 @@ impl RuntimeCore {
         k.retained.clear_cur();
         k.clip_remap.fill(0);
         k.cold_remap.fill(0);
+        k.shifted_cold_remap.fill(shift::ShiftedColdEntry::default());
+        k.mod_remap.fill(0);
+        k.origin_remap.fill(0);
         k.sticky_remap.fill(0);
         k.cur_nodes_gen = None;
         if !preserve_keep {
@@ -177,6 +183,8 @@ impl RuntimeCore {
     /// Re-validates Pass 1's `scan_flags` on a same-frame retained fallback retry pass: invalidates
     /// any pages evicted during Pass 1 and clears `SCAN_CLEAN` strictly on the retried retained
     /// layer subtree(s) and their ancestors, leaving unrelated clean subtrees reusable.
+    #[cold]
+    #[inline(never)]
     pub(super) fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
         let n = self.tree.nodes.len();
         let (present, keep) = (&self.paint.present, &mut self.paint.keep);

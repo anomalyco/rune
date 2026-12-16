@@ -1,6 +1,8 @@
 //! Isolated layer composition specification ([`LayerSpec`]) and rounded-clip corner curve
 //! ([`ClipCurve`]).
 
+#![forbid(unsafe_code)]
+
 use std::mem::{align_of, size_of};
 
 use rune_core::Blend;

@@ -14,11 +14,11 @@ impl El {
         /// window; buttons and other controls inside keep their own presses. With zero or more
         /// than one reachable editor inside, the container does nothing special.
         [fn(e)] role / set_role(role: &'static str) => {
-            e.set_role_name(role);
+            // Pack explicit "group" into RoleTag so .role("group") never allocates ElCold.
             if role == "group" {
-                e.cold_mut().a11y.explicit_group = true;
-            } else if e.cold.a11y.explicit_group {
-                e.cold_mut().a11y.explicit_group = false;
+                e.role = crate::el::RoleTag::EXPLICIT_GROUP;
+            } else {
+                e.set_role_name(role);
             }
         };
         [fn(e)] label / set_label(label: impl Into<String>) => {
@@ -53,7 +53,7 @@ impl El {
         [a11y_more(described_by)] described_by(key: impl Into<String>) => Some(Cow::Owned(key.into()));
         /// The element is still changing and a reader should wait for it to settle (ARIA
         /// `aria-busy`): a turn while the reply streams, a tool call while it runs.
-        [a11y_more_bool(busy)] busy(busy: bool);
+        [el(e)] busy(busy: bool) => if busy || e.cold.a11y.more.is_some() { e.cold_mut().a11y.more().set_busy(busy); };
         /// Whether the value entered here fails validation (ARIA `aria-invalid`).
         [el(e)] invalid(invalid: bool) => e.cold_mut().a11y.more().set_invalid(invalid);
         /// How a column header sorts its table: `Some(true)` ascending, `Some(false)` descending
@@ -63,7 +63,7 @@ impl El {
         /// picker's chosen item, a colour well's colour, a step counter's "3 of 5". Text fields
         /// report their text and range controls their number without it.
         [a11y_more(value)] a11y_value(text: impl Into<String>) => Some(text.into());
-        /// Whether a toggleable or selectable control is on across native AccessKit and the web
+        /// Whether a toggleable or selectable control is on across native accessibility and the web
         /// accessibility mirror:
         ///
         /// - `checkbox`, `switch`, `radio`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, and
@@ -84,7 +84,8 @@ impl El {
         /// `Cx::web_focus`, and an earlier [`El::disabled`] untouched, so a pending or unavailable
         /// control can remain in the Tab order and accept assistive focus while activation actions
         /// stay suppressed (WAI-ARIA Authoring Practices: *Focusability of Disabled Controls*).
-        /// Leave its press handler off as well.
+        /// Leave its press handler off as well, or call [`El::aria_disabled_pressable`] with
+        /// `true` to opt into press delivery while remaining `aria-disabled`.
         ///
         /// ```
         /// # use rune::{el, text};
@@ -97,6 +98,16 @@ impl El {
         /// ```
         [el(e)] aria_disabled(disabled: bool) => if disabled || !e.cold.is_empty() {
             e.cold_mut().a11y.disabled = disabled;
+        };
+        /// Opt an [`El::aria_disabled`] control into delivering [`El::on_press`] events (pointer
+        /// clicks, touch taps, `Space`/`Enter`, and assistive `Click`) while still announcing
+        /// unavailable state (`aria-disabled="true"`), keeping the default cursor, and suppressing
+        /// hover/press visual feedback, drags, and secondary/double/middle presses.
+        ///
+        /// Has no effect when the control (or an ancestor) is hard-disabled via [`El::disabled`]
+        /// or sits inside a non-pressable [`El::aria_disabled`] ancestor.
+        [el(e)] aria_disabled_pressable(pressable: bool) => if pressable || e.cold.a11y.more.is_some() {
+            e.cold_mut().a11y.more().set_disabled_pressable(pressable);
         };
         /// Whether users may select more than one item in a `listbox`, `tree`, `grid`, or
         /// `tablist` (ARIA `aria-multiselectable`).
@@ -218,7 +229,7 @@ impl El {
         ///
         /// On web, the accessibility mirror and static HTML export emit `<ol>` (with `start` when
         /// `start != 1`) instead of `<ul>`. Natively, `"listitem"` children receive
-        /// `accesskit::ListStyle::Numeric` and `"list-marker"` children expose their number.
+        /// `rune_a11y::ListStyle::Numeric` and `"list-marker"` children expose their number.
         ///
         /// ```
         /// # use rune::{col, row, text};
@@ -352,7 +363,7 @@ impl El {
     /// ```
     pub fn read_only(mut self, read_only: bool) -> Self {
         if read_only || self.cold.a11y.more.is_some() {
-            self.cold_mut().a11y.more().read_only = read_only;
+            self.cold_mut().a11y.more().set_read_only(read_only);
         }
         if let Some(input) = self
             .cold

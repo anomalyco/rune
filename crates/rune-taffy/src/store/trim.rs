@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
-use std::hash::BuildHasherDefault;
-
 use super::slot::reserve_quarter_octave;
-use super::tables::{FxU64, detailed_grid_info_bytes, key_map_bytes, remap_key_map, shrink_key_map};
+use super::tables::{
+    PtrSet, detailed_grid_info_bytes, hash_set_bytes, key_map_bytes, key_map_usable_cap,
+    remap_key_map, shrink_key_map,
+};
 use super::*;
 
 impl LayoutStore {
@@ -73,6 +73,7 @@ impl LayoutStore {
             boxes_clean_since_apply,
             cache_overflows,
             grid_infos,
+            uniform_grids,
             resolved_insets,
             ..
         } = self;
@@ -146,6 +147,8 @@ impl LayoutStore {
             }
         });
         remap_key_map(grid_infos, &remap_table, idle_rest, 8);
+        uniform_grids.clear();
+        shrink_key_map(uniform_grids, idle_rest, 4);
         remap_key_map(resolved_insets, &remap_table, idle_rest, 8);
         for slot in &mut new_slots {
             if slot.cache_overflow != NO_OVERFLOW {
@@ -157,8 +160,10 @@ impl LayoutStore {
                 );
             }
         }
-        cache_overflows
-            .compact_handles(idle_rest, new_slots.iter_mut().map(|s| &mut s.cache_overflow));
+        cache_overflows.compact_handles(
+            idle_rest,
+            new_slots.iter_mut().map(|s| &mut s.cache_overflow),
+        );
         *slots = new_slots;
         *node_idx = new_node_idx;
         *slot_keys = new_slot_keys;
@@ -204,6 +209,10 @@ impl LayoutStore {
         }
         if !already_remapped_aux {
             shrink_key_map(&mut self.grid_infos, idle_rest, 8);
+            if idle_rest {
+                self.uniform_grids.clear();
+            }
+            shrink_key_map(&mut self.uniform_grids, idle_rest, 4);
             shrink_key_map(&mut self.resolved_insets, idle_rest, 8);
             let Self {
                 slots,
@@ -230,10 +239,13 @@ impl LayoutStore {
                 .compact_handles(idle_rest, slots.iter_mut().map(|s| &mut s.cache_overflow));
         }
         self.child_scratch.clear();
+        self.dirty_child_positions.clear();
         if idle_rest {
             self.prev_children = Vec::new();
             self.prev_live_slots = Vec::new();
             self.child_scratch = Vec::new();
+            self.commit_dirty_slots = Vec::new();
+            self.dirty_child_positions = Vec::new();
             if self.curr_live_slots.is_empty() {
                 self.curr_live_slots = Vec::new();
             } else if self.curr_live_slots.capacity() > self.curr_live_slots.len() {
@@ -276,6 +288,12 @@ impl LayoutStore {
             }
             if self.child_scratch.capacity() > 64 {
                 self.child_scratch.shrink_to(64);
+            }
+            if self.commit_dirty_slots.capacity() > 64 {
+                self.commit_dirty_slots.shrink_to(64);
+            }
+            if self.dirty_child_positions.capacity() > 64 {
+                self.dirty_child_positions.shrink_to(64);
             }
             let mut_cap = self.mutated_slots.len().saturating_mul(2).max(64);
             if self.mutated_slots.capacity() > mut_cap {
@@ -338,6 +356,9 @@ impl LayoutStore {
         let live = self.live_count();
         if live == 0 {
             self.mutated_slots.clear();
+            self.commit_dirty_slots.clear();
+            self.dirty_child_positions.clear();
+            self.uniform_grids.clear();
             self.curr_live_slots.clear();
             self.prev_live_slots.clear();
             self.zero_key_slot = None;
@@ -348,6 +369,9 @@ impl LayoutStore {
                 self.slot_keys = Vec::new();
                 self.dense_by_key = Vec::new();
                 self.free = Vec::new();
+                if self.seen_styles_scratch.get_mut().capacity() > 0 {
+                    *self.seen_styles_scratch.get_mut() = PtrSet::default();
+                }
             } else {
                 self.slots.clear();
                 self.node_idx.clear();
@@ -462,6 +486,8 @@ impl LayoutStore {
             + (self.prev_children.capacity()
                 + self.curr_children.capacity()
                 + self.child_scratch.capacity()
+                + self.commit_dirty_slots.capacity()
+                + self.dirty_child_positions.capacity()
                 + self.mutated_slots.capacity()
                 + self.curr_live_slots.capacity()
                 + self.prev_live_slots.capacity()
@@ -470,17 +496,57 @@ impl LayoutStore {
                 * core::mem::size_of::<u32>()
             + key_map_bytes(&self.sparse_by_key);
         let mut cold_style_bytes = 0usize;
-        let mut seen_styles: HashSet<usize, BuildHasherDefault<FxU64>> = HashSet::default();
-        for &s in self.dense_by_key.iter() {
-            if s != UNMOUNTED {
+        let mut stack_seen = [0usize; 32];
+        let mut stack_len = 0usize;
+        let mut spilled: Option<core::cell::RefMut<'_, PtrSet>> = None;
+        {
+            let mut mark_seen = |ptr: usize| -> bool {
+                if let Some(set) = spilled.as_mut() {
+                    return set.insert(ptr);
+                }
+                if stack_seen[..stack_len].contains(&ptr) {
+                    return false;
+                }
+                if stack_len < stack_seen.len() {
+                    stack_seen[stack_len] = ptr;
+                    stack_len += 1;
+                    return true;
+                }
+                let mut set = self.seen_styles_scratch.borrow_mut();
+                set.clear();
+                set.reserve(stack_len + 1);
+                for &prev in &stack_seen[..stack_len] {
+                    set.insert(prev);
+                }
+                let inserted = set.insert(ptr);
+                spilled = Some(set);
+                inserted
+            };
+            for &s in self.dense_by_key.iter() {
+                if s != UNMOUNTED {
+                    let slot = &self.slots[s as usize];
+                    cold_style_bytes += slot.style.heap_bytes_dedup_with(&mut mark_seen);
+                }
+            }
+            for &s in self.sparse_by_key.values() {
                 let slot = &self.slots[s as usize];
-                cold_style_bytes += slot.style.heap_bytes_dedup(&mut seen_styles);
+                cold_style_bytes += slot.style.heap_bytes_dedup_with(&mut mark_seen);
             }
         }
-        for &s in self.sparse_by_key.values() {
-            let slot = &self.slots[s as usize];
-            cold_style_bytes += slot.style.heap_bytes_dedup(&mut seen_styles);
-        }
+        let seen_scratch_bytes = if let Some(mut set) = spilled {
+            let keep = set.len();
+            set.clear();
+            if set.capacity() > key_map_usable_cap(keep) {
+                set.shrink_to(keep);
+            }
+            hash_set_bytes(&set)
+        } else {
+            let mut set = self.seen_styles_scratch.borrow_mut();
+            if set.capacity() > 0 {
+                *set = PtrSet::default();
+            }
+            0
+        };
         let cold_cache_bytes = self.cache_overflows.heap_bytes();
         let grid_payload_bytes: usize = self
             .grid_infos
@@ -490,9 +556,17 @@ impl LayoutStore {
                 DetailedLayoutInfo::None => 0,
             })
             .sum();
+        let uniform_grid_payload_bytes: usize = self
+            .uniform_grids
+            .values()
+            .map(UniformGridCache::heap_bytes)
+            .sum();
         let cold_aux_bytes = key_map_bytes(&self.grid_infos)
             + grid_payload_bytes
-            + key_map_bytes(&self.resolved_insets);
+            + key_map_bytes(&self.uniform_grids)
+            + uniform_grid_payload_bytes
+            + key_map_bytes(&self.resolved_insets)
+            + seen_scratch_bytes;
         StorageStats {
             live_nodes: self.live_count(),
             slot_capacity,

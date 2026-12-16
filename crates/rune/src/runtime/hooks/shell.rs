@@ -7,12 +7,12 @@
 //! worker, and OS dialog/menu/shortcut bindings automatically with zero feature-flag friction.
 
 use super::HookSlot;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::runtime::Waker;
 
 /// Dispatch table for native share-sheet presentation and macOS picker teardown (`Tx::share`,
 /// `Share::new`, `Share::default`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 struct ShareHooks {
     show_in_window:
         fn(&mut crate::runtime::RuntimeCore, Option<&winit::window::Window>, Waker) -> bool,
@@ -20,10 +20,10 @@ struct ShareHooks {
     forget_native: fn(&crate::share::Sharing),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOOK: HookSlot<ShareHooks> = HookSlot::new();
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 static SHARE_HOOK: HookSlot<()> = HookSlot::new();
 
 /// Registers the share-sheet host hooks on first `Share` or `Tx::share` use.
@@ -38,13 +38,13 @@ pub(crate) fn register_share() {
 #[cold]
 #[inline(never)]
 fn register_share_cold() {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     SHARE_HOOK.register(ShareHooks {
         show_in_window: crate::share::show_in_window_impl,
         #[cfg(target_os = "macos")]
         forget_native: crate::share::macos::forget,
     });
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     SHARE_HOOK.register(());
 }
 
@@ -55,7 +55,7 @@ pub(crate) fn share_registered() -> bool {
 }
 
 /// Dispatches native share-sheet presentation through `SHARE_HOOK`; no-op when unregistered.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline]
 pub(crate) fn share_show_in_window(
     rt: &mut crate::runtime::RuntimeCore,

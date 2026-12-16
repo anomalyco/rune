@@ -72,6 +72,14 @@ impl HeightsCache {
         self.restored_pending = false;
         self.restored_check_cross = None;
     }
+
+    /// Heap bytes owned by boxed known-height and estimate invalidation stamps.
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.known
+            .heap_bytes()
+            .saturating_add(self.estimates.heap_bytes())
+    }
 }
 
 impl VirtualList {
@@ -186,18 +194,22 @@ impl VirtualList {
         }
         let len = self.measured.len();
         let mounted_rows = self.mounted_row_range();
-        let pinned_row = self.pinned_header.map(|h| self.row_of_item(h));
         let mut mounted_measured = 0usize;
         for r in mounted_rows.start.min(len)..mounted_rows.end.min(len) {
             if self.measured[r].is_some() {
                 mounted_measured += 1;
             }
         }
-        if let Some(p) = pinned_row
-            && !mounted_rows.contains(&p)
-            && self.measured.get(p).is_some_and(|m| m.is_some())
-        {
-            mounted_measured += 1;
+        let mut prev_p = None;
+        for h in self.pinned_headers.iter() {
+            let p = self.row_of_item(h);
+            if prev_p == Some(p) {
+                continue;
+            }
+            prev_p = Some(p);
+            if !mounted_rows.contains(&p) && self.measured.get(p).is_some_and(|m| m.is_some()) {
+                mounted_measured += 1;
+            }
         }
         mounted_measured < self.heights_cache.measured_count
     }
@@ -306,10 +318,10 @@ impl VirtualList {
             return;
         }
         let mounted_rows = self.mounted_row_range();
-        let pinned_row = self.pinned_header.map(|h| self.row_of_item(h));
+        let pinned_rows = self.pinned_headers.map(|&h| self.row_of_item(h));
         let mut dirty = DirtyExtents::new(self.measured.len());
         for r in 0..self.measured.len() {
-            if mounted_rows.contains(&r) || pinned_row == Some(r) {
+            if mounted_rows.contains(&r) || pinned_rows.contains(r) {
                 continue;
             }
             if self.set_measured_slot(r, None).is_some() {

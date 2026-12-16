@@ -24,6 +24,22 @@ pub enum SignatureMode {
     Disabled,
 }
 
+/// Apple code-signing certificate class enforced by [`MacTeamPolicy::WithCertificate`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MacCertificate {
+    /// Production Developer ID Application certificate (intermediate OID
+    /// `1.2.840.113635.100.6.2.6`, leaf OID `1.2.840.113635.100.6.1.13`).
+    #[default]
+    DeveloperId,
+    /// Apple Development certificate (WWDR intermediate OID `1.2.840.113635.100.6.2.1`,
+    /// Apple Development leaf OID `1.2.840.113635.100.6.1.12`).
+    AppleDevelopment,
+    /// Any Apple-anchored signing certificate matching the allowed Team ID(s)
+    /// (`anchor apple generic` + `certificate leaf[subject.OU]`).
+    AnyApple,
+}
+
 /// macOS code-signing Team ID trust policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MacTeamPolicy {
@@ -31,6 +47,261 @@ pub enum MacTeamPolicy {
     Disabled,
     TeamId(String),
     AnyOf(Vec<String>),
+    /// Allow one or more Apple Team IDs signed with a specific [`MacCertificate`] class.
+    WithCertificate {
+        teams: Vec<String>,
+        #[serde(default)]
+        certificate: MacCertificate,
+    },
+    /// Enforce a custom macOS `codesign -R` designated requirement verbatim while still requiring
+    /// `Info.plist` bundle ID equality and post-verify `TeamIdentifier` membership in `teams`.
+    Requirement {
+        teams: Vec<String>,
+        requirement: String,
+    },
+}
+
+fn validate_mac_teams(teams: &[String]) -> Result<Vec<&str>, String> {
+    if teams.is_empty() {
+        return Err("macOS Team ID policy requires at least one non-empty Team ID".to_owned());
+    }
+    let mut out = Vec::with_capacity(teams.len());
+    for team in teams {
+        let trimmed = team.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "macOS Team ID policy contains an empty or whitespace-only Team ID".to_owned(),
+            );
+        }
+        out.push(trimmed);
+    }
+    Ok(out)
+}
+
+/// Resolved macOS `codesign` verification plan derived from a [`MacTeamPolicy`].
+#[cfg(any(all(target_os = "macos", feature = "in-app"), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MacCodesignPlan<'a> {
+    pub(crate) allowed_teams: Vec<&'a str>,
+    pub(crate) requirement: Option<String>,
+}
+
+#[cfg(any(all(target_os = "macos", feature = "in-app"), test))]
+impl MacCodesignPlan<'_> {
+    /// Builds the `/usr/bin/codesign` verification arguments preceding the `.app` bundle path.
+    pub(crate) fn codesign_verify_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--verify".to_owned(),
+            "--strict".to_owned(),
+            "--deep".to_owned(),
+        ];
+        if let Some(req) = &self.requirement {
+            args.push(format!("-R={req}"));
+        }
+        args
+    }
+
+    /// Enforces that `actual_team` (from `codesign --display`) belongs to `allowed_teams`.
+    pub(crate) fn check_team_membership(&self, actual_team: Option<&str>) -> Result<(), String> {
+        if self.allowed_teams.is_empty() {
+            return Ok(());
+        }
+        let team_ok = actual_team.is_some_and(|t| self.allowed_teams.contains(&t));
+        if !team_ok {
+            return Err(format!(
+                "update signing team {actual_team:?} did not match policy {:?}",
+                self.allowed_teams
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Builds a macOS `codesign --verify -R` designated requirement for `bundle_id`, `certificate`,
+/// one or more trimmed allowed `teams`, and optional Apple notarization.
+#[cfg(any(all(target_os = "macos", feature = "in-app"), test))]
+pub(crate) fn build_certificate_requirement(
+    bundle_id: &str,
+    teams: &[&str],
+    certificate: MacCertificate,
+    notarized: bool,
+) -> String {
+    let team_clause = if teams.len() == 1 {
+        format!("certificate leaf[subject.OU] = \"{}\"", teams[0])
+    } else {
+        let parts: Vec<String> = teams
+            .iter()
+            .map(|t| format!("certificate leaf[subject.OU] = \"{t}\""))
+            .collect();
+        format!("({})", parts.join(" or "))
+    };
+    let base = match certificate {
+        MacCertificate::DeveloperId => format!(
+            "anchor apple generic and identifier \"{bundle_id}\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and {team_clause}"
+        ),
+        MacCertificate::AppleDevelopment => format!(
+            "anchor apple generic and identifier \"{bundle_id}\" and certificate 1[field.1.2.840.113635.100.6.2.1] exists and certificate leaf[field.1.2.840.113635.100.6.1.12] exists and {team_clause}"
+        ),
+        MacCertificate::AnyApple => {
+            format!("anchor apple generic and identifier \"{bundle_id}\" and {team_clause}")
+        }
+    };
+    if notarized {
+        format!("{base} and notarized")
+    } else {
+        base
+    }
+}
+
+impl MacTeamPolicy {
+    /// Constructs a policy accepting an Apple Development certificate for a single Team ID.
+    pub fn apple_development(team: impl Into<String>) -> Self {
+        Self::WithCertificate {
+            teams: vec![team.into()],
+            certificate: MacCertificate::AppleDevelopment,
+        }
+    }
+
+    /// Constructs a policy accepting any of `teams` signed with `certificate`.
+    pub fn with_certificate(
+        teams: impl IntoIterator<Item = impl Into<String>>,
+        certificate: MacCertificate,
+    ) -> Self {
+        Self::WithCertificate {
+            teams: teams.into_iter().map(Into::into).collect(),
+            certificate,
+        }
+    }
+
+    /// Constructs a policy enforcing a custom `codesign -R` designated `requirement` alongside
+    /// allowed `teams`.
+    pub fn requirement(
+        teams: impl IntoIterator<Item = impl Into<String>>,
+        requirement: impl Into<String>,
+    ) -> Self {
+        Self::Requirement {
+            teams: teams.into_iter().map(Into::into).collect(),
+            requirement: requirement.into(),
+        }
+    }
+
+    /// Validates that non-disabled policies specify at least one non-empty trimmed Team ID and,
+    /// for [`Self::Requirement`], a non-empty designated requirement string.
+    pub fn validate(&self) -> Result<(), UpdateError> {
+        match self {
+            Self::Disabled => Ok(()),
+            Self::TeamId(team) => validate_mac_teams(std::slice::from_ref(team))
+                .map(|_| ())
+                .map_err(UpdateError::verification),
+            Self::AnyOf(teams) | Self::WithCertificate { teams, .. } => validate_mac_teams(teams)
+                .map(|_| ())
+                .map_err(UpdateError::verification),
+            Self::Requirement { teams, requirement } => {
+                validate_mac_teams(teams).map_err(UpdateError::verification)?;
+                if requirement.trim().is_empty() {
+                    return Err(UpdateError::verification(
+                        "macOS custom designated requirement policy requires a non-empty requirement",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns whether Gatekeeper (`spctl --assess` and `and notarized`) should run by default
+    /// when `MacUpdateConfig::require_gatekeeper` is `None` and `skip_gatekeeper` is `false`.
+    pub fn enforces_gatekeeper_by_default(&self) -> bool {
+        matches!(
+            self,
+            Self::TeamId(_)
+                | Self::AnyOf(_)
+                | Self::WithCertificate {
+                    certificate: MacCertificate::DeveloperId,
+                    ..
+                }
+        )
+    }
+
+    /// Resolves whether Gatekeeper (`spctl --assess`) should run given an optional explicit
+    /// `require_gatekeeper` override and legacy `skip_gatekeeper` flag.
+    pub fn should_check_gatekeeper(
+        &self,
+        require_gatekeeper: Option<bool>,
+        skip_gatekeeper: bool,
+    ) -> bool {
+        if let Some(require) = require_gatekeeper {
+            return require;
+        }
+        !skip_gatekeeper && self.enforces_gatekeeper_by_default()
+    }
+
+    /// Resolves and validates this policy into a [`MacCodesignPlan`] for `bundle_id` and
+    /// `notarized`.
+    #[cfg(any(all(target_os = "macos", feature = "in-app"), test))]
+    pub(crate) fn codesign_plan(
+        &self,
+        bundle_id: &str,
+        notarized: bool,
+    ) -> Result<MacCodesignPlan<'_>, String> {
+        match self {
+            Self::Disabled => Ok(MacCodesignPlan {
+                allowed_teams: Vec::new(),
+                requirement: None,
+            }),
+            Self::TeamId(team) => {
+                let allowed_teams = validate_mac_teams(std::slice::from_ref(team))?;
+                let req = build_certificate_requirement(
+                    bundle_id,
+                    &allowed_teams,
+                    MacCertificate::DeveloperId,
+                    notarized,
+                );
+                Ok(MacCodesignPlan {
+                    allowed_teams,
+                    requirement: Some(req),
+                })
+            }
+            Self::AnyOf(teams) => {
+                let allowed_teams = validate_mac_teams(teams)?;
+                let req = build_certificate_requirement(
+                    bundle_id,
+                    &allowed_teams,
+                    MacCertificate::DeveloperId,
+                    notarized,
+                );
+                Ok(MacCodesignPlan {
+                    allowed_teams,
+                    requirement: Some(req),
+                })
+            }
+            Self::WithCertificate { teams, certificate } => {
+                let allowed_teams = validate_mac_teams(teams)?;
+                let req = build_certificate_requirement(
+                    bundle_id,
+                    &allowed_teams,
+                    *certificate,
+                    notarized,
+                );
+                Ok(MacCodesignPlan {
+                    allowed_teams,
+                    requirement: Some(req),
+                })
+            }
+            Self::Requirement { teams, requirement } => {
+                let allowed_teams = validate_mac_teams(teams)?;
+                if requirement.trim().is_empty() {
+                    return Err(
+                        "macOS custom designated requirement policy requires a non-empty requirement"
+                            .to_owned(),
+                    );
+                }
+                Ok(MacCodesignPlan {
+                    allowed_teams,
+                    requirement: Some(requirement.clone()),
+                })
+            }
+        }
+    }
 }
 
 /// Windows Authenticode publisher CN trust policy.
@@ -176,7 +447,7 @@ pub fn patch_signing_message(meta: PatchSigningMeta<'_>) -> Result<Vec<u8>, Upda
 }
 
 /// Verifies a standard-base64 Ed25519 signature over `message` against any key in `public_keys`
-/// using strict canonical signature verification (`VerifyingKey::verify_strict`).
+/// using strict canonical RFC 8032 signature verification.
 pub fn verify_signature_strict(
     public_keys: &[[u8; 32]],
     message: &[u8],
@@ -189,7 +460,6 @@ pub fn verify_signature_strict(
     {
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD;
-        use ed25519_dalek::{Signature, VerifyingKey};
 
         if public_keys.is_empty() {
             return Err(UpdateError::verification(
@@ -205,12 +475,8 @@ pub fn verify_signature_strict(
                 v.len()
             ))
         })?;
-        let sig = Signature::from_bytes(&sig_arr);
         for key_bytes in public_keys {
-            let Ok(vk) = VerifyingKey::from_bytes(key_bytes) else {
-                continue;
-            };
-            if vk.verify_strict(message, &sig).is_ok() {
+            if crate::ed25519::verify_strict(key_bytes, message, &sig_arr) {
                 return Ok(());
             }
         }
@@ -315,9 +581,7 @@ impl TrustPolicy {
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
 ))]
 pub fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
-    ed25519_dalek::SigningKey::from_bytes(secret_key)
-        .verifying_key()
-        .to_bytes()
+    crate::ed25519::public_key_from_secret(secret_key)
 }
 
 /// Signs raw bytes with a 32-byte Ed25519 secret key seed and returns standard base64.
@@ -328,11 +592,8 @@ pub fn public_key_from_secret(secret_key: &[u8; 32]) -> [u8; 32] {
 pub fn sign_message(secret_key: &[u8; 32], message: &[u8]) -> String {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use ed25519_dalek::Signer as _;
 
-    let signing = ed25519_dalek::SigningKey::from_bytes(secret_key);
-    let sig = signing.sign(message);
-    STANDARD.encode(sig.to_bytes())
+    STANDARD.encode(crate::ed25519::sign_message(secret_key, message))
 }
 
 /// Signs a canonical 10-field target tuple and returns its standard-base64 Ed25519 signature.

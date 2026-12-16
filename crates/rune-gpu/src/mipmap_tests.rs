@@ -1,4 +1,4 @@
-use wgpu::{Features, TextureDimension, TextureFormat, TextureUsages};
+use crate::{Features, TextureDimension, TextureFormat, TextureUsages};
 
 use super::{
     MipmapError, RENDER_DOWNSAMPLE_USAGES, Strategy, select_strategy, supports_metal_blit_format,
@@ -300,8 +300,8 @@ fn compressed_astc_and_etc2_and_planar_formats_are_rejected() {
         TextureFormat::Etc2Rgb8Unorm,
         TextureFormat::EacRg11Snorm,
         TextureFormat::Astc {
-            block: wgpu::AstcBlock::B4x4,
-            channel: wgpu::AstcChannel::Hdr,
+            block: crate::AstcBlock::B4x4,
+            channel: crate::AstcChannel::Hdr,
         },
         TextureFormat::NV12,
         TextureFormat::P010,

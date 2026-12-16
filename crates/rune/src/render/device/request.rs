@@ -7,16 +7,16 @@ use crate::render::SurfaceSetupError;
 
 impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn try_picked(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
+    pub(super) fn try_picked(instance: rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>, wanted: rune_gpu::Features, translucent: bool, presented: bool) -> Result<Gpu, String> {
         Self::try_picked_with_requirement(instance, surface, wanted, translucent, presented, false)
             .map_err(DisplayDeviceError::into_message)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn try_picked_with_requirement(
-        instance: wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-        wanted: wgpu::Features,
+        instance: rune_gpu::Instance,
+        surface: Option<&rune_gpu::Surface<'_>>,
+        wanted: rune_gpu::Features,
         translucent: bool,
         presented: bool,
         hardware_only: bool,
@@ -39,13 +39,13 @@ impl Gpu {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::render) fn try_picked_with_fallback(
-        instance: wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-        wanted: wgpu::Features,
+        instance: rune_gpu::Instance,
+        surface: Option<&rune_gpu::Surface<'_>>,
+        wanted: rune_gpu::Features,
         translucent: bool,
         presented: bool,
         can_switch_backend: bool,
-        switch_backend: impl FnOnce(&str) -> wgpu::Instance,
+        switch_backend: impl FnOnce(&str) -> rune_gpu::Instance,
     ) -> Result<Gpu, String> {
         Self::try_picked_with_fallback_for(
             instance,
@@ -63,14 +63,14 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     fn try_picked_with_fallback_for(
-        instance: wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-        wanted: wgpu::Features,
+        instance: rune_gpu::Instance,
+        surface: Option<&rune_gpu::Surface<'_>>,
+        wanted: rune_gpu::Features,
         translucent: bool,
         presented: bool,
         hardware_only: bool,
         can_switch_backend: bool,
-        switch_backend: impl FnOnce(&str) -> wgpu::Instance,
+        switch_backend: impl FnOnce(&str) -> rune_gpu::Instance,
     ) -> Result<Gpu, DisplayDeviceError> {
         match Self::try_picked_once(instance, surface, wanted, translucent, presented, hardware_only) {
             Ok(gpu) => Ok(gpu),
@@ -91,15 +91,37 @@ impl Gpu {
         }
     }
 
+    /// Evaluates any installed app-level adapter selector strictly OUTSIDE `GPU_INIT` so a user
+    /// callback that calls [`crate::gpu_adapters`] re-entrantly can never deadlock.
+    ///
+    /// Returns `Some(choice)` unconditionally (including `Some(None)` when no selector is
+    /// installed or `WGPU_ADAPTER_NAME` overrides it) so a selector installed concurrently on
+    /// another thread can never execute while `GPU_INIT` is held.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn evaluate_app_selector_unlocked(instance: &rune_gpu::Instance) -> Option<Option<usize>> {
+        if rune_core::env::var("WGPU_ADAPTER_NAME").is_some() {
+            return Some(None);
+        }
+        let Some(selector) = crate::gpu::selector::current() else {
+            return Some(None);
+        };
+        let infos = {
+            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            crate::gpu::pick::enumerate_adapter_infos(instance)
+        };
+        Some(selector(&infos))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn try_picked_once(
-        instance: wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-        wanted: wgpu::Features,
+        instance: rune_gpu::Instance,
+        surface: Option<&rune_gpu::Surface<'_>>,
+        wanted: rune_gpu::Features,
         translucent: bool,
         presented: bool,
         hardware_only: bool,
     ) -> Result<Gpu, DisplayDeviceError> {
+        let app_choice = Self::evaluate_app_selector_unlocked(&instance);
         let mut pending = Vec::new();
         let mut report_pick_failure = false;
         let result = {
@@ -111,6 +133,7 @@ impl Gpu {
                 translucent,
                 presented,
                 hardware_only,
+                app_choice,
                 &mut pending,
                 &mut report_pick_failure,
             )
@@ -127,12 +150,13 @@ impl Gpu {
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     fn try_picked_once_locked(
-        mut instance: wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-        wanted: wgpu::Features,
+        mut instance: rune_gpu::Instance,
+        surface: Option<&rune_gpu::Surface<'_>>,
+        wanted: rune_gpu::Features,
         translucent: bool,
         presented: bool,
         hardware_only: bool,
+        app_choice: Option<Option<usize>>,
         pending: &mut Vec<(rune_core::diagnostic::DiagnosticCode, String)>,
         report_pick_failure: &mut bool,
     ) -> Result<Gpu, DisplayDeviceError> {
@@ -140,7 +164,7 @@ impl Gpu {
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
         // new device on that adapter is the removed one again.
         #[cfg(feature = "media")] crate::native_surface::release_removed_device();
-        let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only) {
+        let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only, app_choice) {
             Ok(pick) => pick,
             Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
                 return Err(DisplayDeviceError::NoHardwareAdapter(msg));
@@ -179,10 +203,10 @@ impl Gpu {
             }
             Err(error) => Event::Failed { kind: Failure::DeviceCreate, error },
         };
-        let mut adapters: Vec<wgpu::Adapter> = Vec::new();
+        let mut adapters: Vec<rune_gpu::Adapter> = Vec::new();
         let mut candidates: Vec<Candidate> = Vec::new();
         let (mut widened, mut tried_gl, mut saw_software_fallback) = (false, false, false);
-        let enumerate = |inst: &wgpu::Instance, tried: &[Candidate], saw_sw: &mut bool| {
+        let enumerate = |inst: &rune_gpu::Instance, tried: &[Candidate], saw_sw: &mut bool| {
             let list = rune_core::task::block_on(inst.enumerate_adapters(Self::default_backends()));
             let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
             let mut ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
@@ -257,7 +281,7 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn candidate_info(index: usize, adapter: &wgpu::Adapter, surface: Option<&wgpu::Surface<'_>>) -> crate::gpu::fallback::Candidate {
+    pub(crate) fn candidate_info(index: usize, adapter: &rune_gpu::Adapter, surface: Option<&rune_gpu::Surface<'_>>) -> crate::gpu::fallback::Candidate {
         let info = adapter.get_info();
         let supported = surface.is_none_or(|s| adapter.is_surface_supported(s));
         let translucent = surface.is_none_or(|s| crate::render::translucency::mode(s, adapter).is_some());
@@ -276,19 +300,19 @@ impl Gpu {
     /// 3.0 adapters with zero compute/storage limits succeed for Rune's fragment renderer), and
     /// capping `max_non_sampler_bindings` at `MAX_VIEWS` (16,384) to limit D3D12 heap commit.
     #[cfg(not(target_arch = "wasm32"))]
-    fn required_device_limits_baseline(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
-        let defaults = wgpu::Limits::default();
+    fn required_device_limits_baseline(adapter_limits: &rune_gpu::Limits, max_immediate_size: u32) -> rune_gpu::Limits {
+        let defaults = rune_gpu::Limits::default();
         let views = MAX_VIEWS.min(adapter_limits.max_non_sampler_bindings);
         let base = if adapter_limits.max_inter_stage_shader_variables < defaults.max_inter_stage_shader_variables
             || adapter_limits.max_color_attachments < defaults.max_color_attachments
             || adapter_limits.max_compute_workgroup_storage_size < defaults.max_compute_workgroup_storage_size
             || adapter_limits.max_uniform_buffer_binding_size < defaults.max_uniform_buffer_binding_size
         {
-            wgpu::Limits::downlevel_defaults()
+            rune_gpu::Limits::downlevel_defaults()
         } else {
             defaults
         };
-        wgpu::Limits {
+        rune_gpu::Limits {
             max_immediate_size,
             max_non_sampler_bindings: views,
             max_buffer_size: adapter_limits.max_buffer_size,
@@ -301,15 +325,15 @@ impl Gpu {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn required_device_limits(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
-        let features = if max_immediate_size > 0 { wgpu::Features::IMMEDIATES } else { wgpu::Features::empty() };
+    pub(crate) fn required_device_limits(adapter_limits: &rune_gpu::Limits, max_immediate_size: u32) -> rune_gpu::Limits {
+        let features = if max_immediate_size > 0 { rune_gpu::Features::IMMEDIATES } else { rune_gpu::Features::empty() };
         crate::gpu::limits::apply(Self::required_device_limits_baseline(adapter_limits, max_immediate_size), adapter_limits, features)
     }
 
     /// Chooses `wgpu::Limits` for a native adapter, applying any `set_gpu_limits` modifier.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn required_device_limits_for(adapter_limits: &wgpu::Limits, required_features: wgpu::Features) -> wgpu::Limits {
-        let max_immediate_size = if required_features.contains(wgpu::Features::IMMEDIATES) { adapter_limits.max_immediate_size } else { 0 };
+    pub(crate) fn required_device_limits_for(adapter_limits: &rune_gpu::Limits, required_features: rune_gpu::Features) -> rune_gpu::Limits {
+        let max_immediate_size = if required_features.contains(rune_gpu::Features::IMMEDIATES) { adapter_limits.max_immediate_size } else { 0 };
         crate::gpu::limits::apply(Self::required_device_limits_baseline(adapter_limits, max_immediate_size), adapter_limits, required_features)
     }
 
@@ -320,8 +344,8 @@ impl Gpu {
     const WEBGPU_BASELINE_MAX_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
     #[cfg(test)]
-    pub(crate) fn webgpu_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
-        Self::webgpu_required_limits_for(adapter_limits, wgpu::Features::empty())
+    pub(crate) fn webgpu_required_limits(adapter_limits: &rune_gpu::Limits) -> rune_gpu::Limits {
+        Self::webgpu_required_limits_for(adapter_limits, rune_gpu::Features::empty())
     }
 
     /// Chooses `wgpu::Limits` for a browser WebGPU adapter: adopts adapter resolution and
@@ -331,13 +355,13 @@ impl Gpu {
     /// Android WebGPU adapters never fail `requestDevice`, and applies any `set_gpu_limits`
     /// modifier.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(crate) fn webgpu_required_limits_for(adapter_limits: &wgpu::Limits, required_features: wgpu::Features) -> wgpu::Limits {
+    pub(crate) fn webgpu_required_limits_for(adapter_limits: &rune_gpu::Limits, required_features: rune_gpu::Features) -> rune_gpu::Limits {
         let max_buffer_size = adapter_limits.max_buffer_size.min(Self::WEBGPU_BASELINE_MAX_BUFFER_SIZE);
         let max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size.min(max_buffer_size);
-        let base = wgpu::Limits {
+        let base = rune_gpu::Limits {
             max_buffer_size,
             max_storage_buffer_binding_size,
-            ..wgpu::Limits::default()
+            ..rune_gpu::Limits::default()
                 .using_resolution(adapter_limits.clone())
                 .using_alignment(adapter_limits.clone())
                 .or_worse_values_from(adapter_limits)
@@ -346,17 +370,17 @@ impl Gpu {
     }
 
     #[cfg(test)]
-    pub(crate) fn webgl2_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
-        Self::webgl2_required_limits_for(adapter_limits, wgpu::Features::empty())
+    pub(crate) fn webgl2_required_limits(adapter_limits: &rune_gpu::Limits) -> rune_gpu::Limits {
+        Self::webgl2_required_limits_for(adapter_limits, rune_gpu::Features::empty())
     }
 
     /// Chooses `wgpu::Limits` for a browser WebGL2 adapter, applying any `set_gpu_limits` modifier.
     #[cfg_attr(not(any(all(target_arch = "wasm32", feature = "webgl"), test)), allow(dead_code))]
-    pub(crate) fn webgl2_required_limits_for(adapter_limits: &wgpu::Limits, required_features: wgpu::Features) -> wgpu::Limits {
-        let base = wgpu::Limits {
+    pub(crate) fn webgl2_required_limits_for(adapter_limits: &rune_gpu::Limits, required_features: rune_gpu::Features) -> rune_gpu::Limits {
+        let base = rune_gpu::Limits {
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-            ..wgpu::Limits::downlevel_webgl2_defaults()
+            ..rune_gpu::Limits::downlevel_webgl2_defaults()
                 .using_resolution(adapter_limits.clone())
                 .using_alignment(adapter_limits.clone())
         };
@@ -369,36 +393,33 @@ impl Gpu {
     /// adapters without optional formats (for example GLES without 16-bit normalized textures) still
     /// create devices cleanly.
     #[cfg(not(target_arch = "wasm32"))]
-    fn default_optional_features(wanted: wgpu::Features) -> wgpu::Features {
+    fn default_optional_features(wanted: rune_gpu::Features) -> rune_gpu::Features {
         // Dual-source blending is for subpixel text (`FontSmoothing::WindfoilRgb`, `ClearType`).
-        let features = wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::DUAL_SOURCE_BLENDING
-            | wgpu::Features::TEXTURE_COMPRESSION_BC
-            | wgpu::Features::TEXTURE_COMPRESSION_ASTC
+        let features = rune_gpu::Features::TIMESTAMP_QUERY
+            | rune_gpu::Features::DUAL_SOURCE_BLENDING
+            | rune_gpu::Features::TEXTURE_COMPRESSION_BC
+            | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC
             | wanted;
         // 10-bit P010 video planes (`R16Unorm` / `Rg16Unorm`) for `NativeSurface::push_bytes` and
         // hardware decoders on wgpu devices.
         #[cfg(feature = "media")]
-        let features = features | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        let features = features | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         // Linux Vulkan 1.1+ dmabuf imports for biplanar `NV12` / `P010` video surfaces.
         #[cfg(all(feature = "media", target_os = "linux"))]
-        let features = features | wgpu::Features::TEXTURE_FORMAT_NV12 | wgpu::Features::TEXTURE_FORMAT_P010;
-        // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let features = features | wgpu::Features::PASSTHROUGH_SHADERS;
+        let features = features | rune_gpu::Features::TEXTURE_FORMAT_NV12 | rune_gpu::Features::TEXTURE_FORMAT_P010;
         #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
-        let features = features | wgpu::Features::PIPELINE_CACHE;
+        let features = features | rune_gpu::Features::PIPELINE_CACHE;
         features
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn device_on(adapter: &wgpu::Adapter, wanted: wgpu::Features) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    fn device_on(adapter: &rune_gpu::Adapter, wanted: rune_gpu::Features) -> Result<(rune_gpu::Device, rune_gpu::Queue), String> {
         let optional_features = Self::default_optional_features(wanted)
             | crate::gpu::backend::free_features(adapter);
         let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), optional_features);
         let adapter_limits = adapter.limits();
         let required_limits = Self::required_device_limits_for(&adapter_limits, required_features);
-        let made = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let made = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("rune"),
             required_features,
             required_limits,
@@ -420,13 +441,20 @@ impl Gpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::render) fn pick_first_adapter_quiet(
-        instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>,
+        instance: &rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>,
         policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
-    ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
+        let app_choice = Self::evaluate_app_selector_unlocked(instance);
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "media")] crate::native_surface::release_removed_device();
-        let pick = crate::gpu::pick::pick_quiet(instance, surface, false)
-            .map_err(|message| SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message })?;
+        let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
+            instance,
+            surface,
+            false,
+            false,
+            app_choice,
+        )
+        .map_err(|err| SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message: err.into_message() })?;
         let policy = policy_override.unwrap_or_else(|| pick.policy());
         let compositor = pick.compositor().map(str::to_owned);
         crate::marks::mark("gpu.adapter");
@@ -442,18 +470,18 @@ impl Gpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::render) fn pick_first_adapter(
-        instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>,
+        instance: &rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>,
         policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
-    ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
         Self::pick_first_adapter_quiet(instance, surface, policy_override, translucent)
             .inspect_err(|err| crate::gpu::pick::report_failure(&err.message))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::render) fn pick_software_adapter(
-        instance: &wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-    ) -> Result<wgpu::Adapter, SurfaceSetupError> {
+        instance: &rune_gpu::Instance,
+        surface: Option<&rune_gpu::Surface<'_>>,
+    ) -> Result<rune_gpu::Adapter, SurfaceSetupError> {
         let pick = {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "media")] crate::native_surface::release_removed_device();
@@ -466,13 +494,13 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::render) fn create_device_serialized(adapter: &wgpu::Adapter, wanted: wgpu::Features) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    pub(in crate::render) fn create_device_serialized(adapter: &rune_gpu::Adapter, wanted: rune_gpu::Features) -> Result<(rune_gpu::Device, rune_gpu::Queue), String> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         Self::device_on(adapter, wanted)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::render) fn enumerate_adapters_serialized(instance: &wgpu::Instance) -> Vec<wgpu::Adapter> {
+    pub(in crate::render) fn enumerate_adapters_serialized(instance: &rune_gpu::Instance) -> Vec<rune_gpu::Adapter> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         rune_core::task::block_on(instance.enumerate_adapters(Self::default_backends()))
     }
@@ -484,69 +512,69 @@ mod tests {
 
     #[test]
     fn default_optional_features_requests_media_formats_and_intersects_with_adapter() {
-        let optional = Gpu::default_optional_features(wgpu::Features::empty());
+        let optional = Gpu::default_optional_features(rune_gpu::Features::empty());
         assert_eq!(
-            optional.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            optional.contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
             cfg!(feature = "media"),
         );
         assert_eq!(
-            optional.contains(wgpu::Features::TEXTURE_FORMAT_NV12),
+            optional.contains(rune_gpu::Features::TEXTURE_FORMAT_NV12),
             cfg!(all(feature = "media", target_os = "linux")),
         );
         assert_eq!(
-            optional.contains(wgpu::Features::TEXTURE_FORMAT_P010),
+            optional.contains(rune_gpu::Features::TEXTURE_FORMAT_P010),
             cfg!(all(feature = "media", target_os = "linux")),
         );
         assert_eq!(
-            optional.contains(wgpu::Features::PIPELINE_CACHE),
+            optional.contains(rune_gpu::Features::PIPELINE_CACHE),
             cfg!(any(target_os = "android", target_os = "linux", target_os = "macos")),
         );
 
         // Explicit compositor features pass through alongside Rune's optional defaults.
-        let with_wanted = Gpu::default_optional_features(wgpu::Features::POLYGON_MODE_LINE);
-        assert!(with_wanted.contains(wgpu::Features::POLYGON_MODE_LINE));
+        let with_wanted = Gpu::default_optional_features(rune_gpu::Features::POLYGON_MODE_LINE);
+        assert!(with_wanted.contains(rune_gpu::Features::POLYGON_MODE_LINE));
         assert_eq!(
-            with_wanted.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            with_wanted.contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
             cfg!(feature = "media"),
         );
 
         // Supported adapters retain 16-bit norm (and Linux NV12/P010) without experimental opt-in.
-        let supported_adapter = wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
-            | wgpu::Features::TEXTURE_FORMAT_NV12
-            | wgpu::Features::TEXTURE_FORMAT_P010;
+        let supported_adapter = rune_gpu::Features::TIMESTAMP_QUERY
+            | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            | rune_gpu::Features::TEXTURE_FORMAT_NV12
+            | rune_gpu::Features::TEXTURE_FORMAT_P010;
         let (required_supported, exp_supported) = crate::gpu::experimental::resolve_with(
             supported_adapter,
             optional,
-            wgpu::ExperimentalFeatures::disabled(),
+            rune_gpu::ExperimentalFeatures::disabled(),
         );
         assert!(!exp_supported.is_enabled());
-        assert!(required_supported.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert!(required_supported.contains(rune_gpu::Features::TIMESTAMP_QUERY));
         assert_eq!(
-            required_supported.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            required_supported.contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
             cfg!(feature = "media"),
         );
         assert_eq!(
-            required_supported.contains(wgpu::Features::TEXTURE_FORMAT_NV12),
+            required_supported.contains(rune_gpu::Features::TEXTURE_FORMAT_NV12),
             cfg!(all(feature = "media", target_os = "linux")),
         );
         assert_eq!(
-            required_supported.contains(wgpu::Features::TEXTURE_FORMAT_P010),
+            required_supported.contains(rune_gpu::Features::TEXTURE_FORMAT_P010),
             cfg!(all(feature = "media", target_os = "linux")),
         );
 
         // Downlevel adapters (such as GLES without 16-bit normalized formats) drop unsupported
         // optional bits cleanly instead of failing `request_device`.
-        let downlevel_adapter = wgpu::Features::TIMESTAMP_QUERY;
+        let downlevel_adapter = rune_gpu::Features::TIMESTAMP_QUERY;
         let (required_downlevel, exp_downlevel) = crate::gpu::experimental::resolve_with(
             downlevel_adapter,
             optional,
-            wgpu::ExperimentalFeatures::disabled(),
+            rune_gpu::ExperimentalFeatures::disabled(),
         );
         assert!(!exp_downlevel.is_enabled());
-        assert!(required_downlevel.contains(wgpu::Features::TIMESTAMP_QUERY));
-        assert!(!required_downlevel.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
-        assert!(!required_downlevel.contains(wgpu::Features::TEXTURE_FORMAT_NV12));
-        assert!(!required_downlevel.contains(wgpu::Features::TEXTURE_FORMAT_P010));
+        assert!(required_downlevel.contains(rune_gpu::Features::TIMESTAMP_QUERY));
+        assert!(!required_downlevel.contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM));
+        assert!(!required_downlevel.contains(rune_gpu::Features::TEXTURE_FORMAT_NV12));
+        assert!(!required_downlevel.contains(rune_gpu::Features::TEXTURE_FORMAT_P010));
     }
 }

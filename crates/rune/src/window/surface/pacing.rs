@@ -367,8 +367,8 @@ pub(crate) const TIMER_FRAME: Duration = Duration::from_micros(16_667);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Missed {
-    pub(in crate::window) fn of(status: wgpu::CurrentSurfaceTexture) -> Result<wgpu::SurfaceTexture, Missed> {
-        use wgpu::CurrentSurfaceTexture as S;
+    pub(in crate::window) fn of(status: rune_gpu::CurrentSurfaceTexture) -> Result<rune_gpu::SurfaceTexture, Missed> {
+        use rune_gpu::CurrentSurfaceTexture as S;
         match status {
             S::Success(f) | S::Suboptimal(f) => Ok(f),
             S::Occluded => Err(Missed::Occluded),
@@ -416,8 +416,8 @@ pub(crate) enum TimeoutCause {
 /// wgpu would call occluded is never asked: each failed `get_current_texture` leaks a texture
 /// id in wgpu-core 30.0.1.
 #[cfg(all(not(target_arch = "wasm32"), any(test, not(target_os = "macos"))))]
-pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
-    meter: &mut SurfaceMeter) -> Result<wgpu::SurfaceTexture, Missed> {
+pub(crate) fn acquire(surface: &rune_gpu::Surface, gpu: &Gpu, config: &rune_gpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
+    meter: &mut SurfaceMeter) -> Result<rune_gpu::SurfaceTexture, Missed> {
     acquire_checked(surface, gpu, config, configured, reconfigures, meter, true)
 }
 
@@ -425,14 +425,14 @@ pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surface
 /// can distinguish expected Metal GPU-slot backpressure (`SlotBusy`) from `nextDrawable` nil.
 #[cfg(target_os = "macos")]
 pub(crate) fn acquire_with_cause(
-    surface: &wgpu::Surface,
+    surface: &rune_gpu::Surface,
     gpu: &Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     reconfigures: u32,
     meter: &mut SurfaceMeter,
     timeout_cause: &mut Option<TimeoutCause>,
-) -> Result<wgpu::SurfaceTexture, Missed> {
+) -> Result<rune_gpu::SurfaceTexture, Missed> {
     *timeout_cause = None;
     acquire_checked_inner(surface, gpu, config, configured, reconfigures, meter, true, Some(timeout_cause))
 }
@@ -443,26 +443,8 @@ pub(crate) fn acquire_with_cause(
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[allow(unsafe_code)]
 mod vulkan_acquire_timeout {
-    #[allow(unused_imports)]
-    use without_patch::AcquireTimeout as _;
-
-    mod without_patch {
-        #[allow(dead_code)]
-        pub(super) trait AcquireTimeout {
-            fn set_next_acquire_timeout(&self, _timeout: Option<std::time::Duration>) -> bool {
-                false
-            }
-        }
-
-        impl AcquireTimeout for wgpu::hal::vulkan::Surface {}
-    }
-
-    pub(super) fn set(surface: &wgpu::Surface<'_>, timeout: Option<std::time::Duration>) -> bool {
-        // SAFETY: borrows the Vulkan HAL surface handle only to stage a one-shot acquire timeout cap.
-        unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
-            let hal: &wgpu::hal::vulkan::Surface = &hal;
-            hal.set_next_acquire_timeout(timeout)
-        })
+    pub(super) fn set(surface: &rune_gpu::Surface<'_>, timeout: Option<std::time::Duration>) -> bool {
+        surface.set_next_acquire_timeout(timeout)
     }
 }
 
@@ -473,16 +455,16 @@ mod vulkan_acquire_timeout {
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_checked_capped(
-    surface: &wgpu::Surface<'_>,
+    surface: &rune_gpu::Surface<'_>,
     gpu: &Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     reconfigures: u32,
     meter: &mut SurfaceMeter,
     _check_occlusion: bool,
     timeout: std::time::Duration,
-) -> Result<wgpu::SurfaceTexture, Missed> {
-    struct ClearTimeout<'a, 'b>(&'a wgpu::Surface<'b>);
+) -> Result<rune_gpu::SurfaceTexture, Missed> {
+    struct ClearTimeout<'a, 'b>(&'a rune_gpu::Surface<'b>);
     impl Drop for ClearTimeout<'_, '_> {
         fn drop(&mut self) {
             let _ = vulkan_acquire_timeout::set(self.0, None);
@@ -517,8 +499,8 @@ pub(crate) fn acquire_checked_capped(
 /// drawable (`Missed::Unconfigured`), so it is never asked.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
-    meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<wgpu::SurfaceTexture, Missed> {
+pub(crate) fn acquire_checked(surface: &rune_gpu::Surface, gpu: &Gpu, config: &rune_gpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
+    meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<rune_gpu::SurfaceTexture, Missed> {
     #[cfg(target_os = "macos")]
     return acquire_checked_inner(surface, gpu, config, configured, reconfigures, meter, check_occlusion, None);
     #[cfg(not(target_os = "macos"))]
@@ -540,15 +522,15 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn acquire_checked_inner(
-    surface: &wgpu::Surface,
+    surface: &rune_gpu::Surface,
     gpu: &Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     reconfigures: u32,
     meter: &mut SurfaceMeter,
     check_occlusion: bool,
     timeout_cause: Option<&mut Option<TimeoutCause>>,
-) -> Result<wgpu::SurfaceTexture, Missed> {
+) -> Result<rune_gpu::SurfaceTexture, Missed> {
     // Native Metal checks `occluded(&self.layer)` inside `MetalSurface::get_current_texture`
     // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     let native_metal = crate::gpu::native(&gpu.queue);
@@ -586,7 +568,7 @@ fn acquire_checked_inner(
 #[allow(clippy::too_many_arguments)]
 fn acquire_checked_with<T>(
     gpu_lost: bool,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     reconfigures: u32,
     meter: &mut SurfaceMeter,
@@ -614,7 +596,7 @@ fn acquire_checked_with<T>(
 #[allow(clippy::too_many_arguments)]
 fn acquire_checked_with_timeout_cause<T>(
     gpu_lost: bool,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
     configured: bool,
     mut reconfigures: u32,
     meter: &mut SurfaceMeter,

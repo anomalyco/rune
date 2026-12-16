@@ -143,9 +143,10 @@ impl Renderer<'_> {
         let frame = col().role("code").dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).clip_rounded(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
         let frame = if self.has_streaming_motion() { frame.growth_card(0.0, 36.0) } else { frame };
         if self.scroll_wide {
-            // Keep `frame -> scroll -> pad -> body` in both states so toggling wrap keeps `body`'s
-            // `NodeId` (preventing word-reveal replay and selection loss), while leaving the
-            // unwrapped tree identical to `scroll_wide(true)` without wrapping.
+            // Keep `frame -> scroll -> pad -> body` (or `frame -> scroll-scroll-area -> scroll ->
+            // pad -> body` when `code_bar` is configured) in both states so toggling wrap keeps
+            // `body`'s `NodeId` (preventing word-reveal replay and selection loss), while leaving
+            // the unwrapped tree identical when `code_bar` is `None`.
             let viewport = if wrapped {
                 col().key("scroll").w_full()
             } else {
@@ -158,7 +159,16 @@ impl Renderer<'_> {
             } else {
                 inner.child(self.select(body))
             };
-            return frame.child(viewport.child(inner));
+            let viewport = viewport.child(inner);
+            let content = match s.code_bar {
+                Some(_) if wrapped => {
+                    let (_, _, outer, viewport) = viewport.wrap_scroll_area(("markdown/code", 0, 0));
+                    outer.child(viewport)
+                }
+                Some(bar) => crate::ScrollBar::scroll_bar_styled(viewport, bar.horizontal()),
+                None => viewport,
+            };
+            return frame.child(content);
         }
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
     }

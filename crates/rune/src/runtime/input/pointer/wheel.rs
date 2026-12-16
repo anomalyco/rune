@@ -101,11 +101,11 @@ impl RuntimeCore {
     /// An element that names the viewport it scrolls (`El::wheel_scrolls`, an overlay scroll bar's
     /// track beside the viewport it follows) hands the wheel to that viewport first, then chains on
     /// up from it as a wheel over the viewport itself does. One hand-off, so it can't loop.
-    fn scroll_in_chain(
+    pub(in crate::runtime) fn scroll_in_chain(
         &self,
         mut at: Option<usize>,
         horizontal: bool,
-        has_room: impl Fn(&ScrollState) -> bool,
+        has_room: impl Fn(usize, &ScrollState) -> bool,
     ) -> Option<NodeId> {
         let mut handed = false;
         while let Some(i) = at {
@@ -114,7 +114,7 @@ impl RuntimeCore {
                     .scroll
                     .scrolls
                     .get(&self.tree.nodes[i].id)
-                    .is_some_and(&has_room)
+                    .is_some_and(|st| has_room(i, st))
                 {
                     return Some(self.tree.nodes[i].id);
                 }
@@ -199,7 +199,7 @@ impl RuntimeCore {
         self.scroll_in_chain(
             at,
             horizontal,
-            |st| if horizontal { st.x.max } else { st.max } > 0.0,
+            |_, st| if horizontal { st.x.max } else { st.max } > 0.0,
         )
     }
 
@@ -219,7 +219,7 @@ impl RuntimeCore {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
             crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
         };
-        self.scroll_in_chain(at, true, |st| {
+        self.scroll_in_chain(at, true, |_, st| {
             let cur = match st.x.motion {
                 XMotion::Wheel(c) => c.target(),
                 _ => st.x.offset,
@@ -300,7 +300,7 @@ impl RuntimeCore {
                     }
                 } else if n.scroll_axes.y() {
                     let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
-                    let has_room = if ev.dy > 0.0 { cur > 0.0 } else { cur < st.max };
+                    let has_room = st.max > 0.0 && if ev.dy > 0.0 { cur > 0.0 } else { cur < st.max };
                     if has_room || n.scroll_edges.overscroll_y.stops_chaining() {
                         return None;
                     }
@@ -317,12 +317,7 @@ impl RuntimeCore {
         None
     }
 
-    /// The vertical viewport a delta `dy` at (x, y) starts a run on: from where a gesture there
-    /// starts (`Self::chain_start`: the topmost hit, or a scroll view inside it) up its ancestors,
-    /// the first that can still move that way, as Chromium chains a wheel's scroll. One at its end
-    /// passes the run to the one around it, so a short region inside a page never traps the wheel;
-    /// a viewport that only lies beneath (the timeline under an open menu, with or without a list
-    /// of its own, or under a raised panel) never takes it. A wheel's ease counts from where it heads.
+    /// Innermost vertical viewport in the hit chain that still has room to scroll along `dy`.
     pub(in crate::runtime) fn wheel_target(
         &self,
         x: f32,
@@ -334,9 +329,9 @@ impl RuntimeCore {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
             crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
         };
-        self.scroll_in_chain(at, false, |st| {
+        self.scroll_in_chain(at, false, |_, st| {
             let cur = st.mode.wheel().map_or(st.offset, |c| c.target());
-            if dy > 0.0 { cur > 0.0 } else { cur < st.max }
+            st.max > 0.0 && if dy > 0.0 { cur > 0.0 } else { cur < st.max }
         })
     }
 
@@ -397,6 +392,11 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
         snap_rigid: bool,
     ) {
+        if phased && !snap_rigid && self.uses_host_trackpad()
+            && self.host_trackpad_wheel_y(x, y, dy, mods, momentum, start)
+        {
+            return;
+        }
         self.wheel_input_begins();
         let Some(WheelPick {
             now,
@@ -490,7 +490,7 @@ impl RuntimeCore {
             crate::runtime::gesture_dispatch::WheelStart::At(s) => s,
             crate::runtime::gesture_dispatch::WheelStart::Unknown => self.chain_start(x, y),
         };
-        let id = self.scroll_in_chain(at, false, |st| {
+        let id = self.scroll_in_chain(at, false, |_, st| {
             st.let_down && !st.pinned() && st.offset >= st.max - 0.5
         })?;
         let &i = self.tree.node_index.get(&id)?;

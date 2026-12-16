@@ -5,10 +5,9 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
-use accesskit::{
+use rune_a11y::{
     Affine, Node, NodeId, Rect, Role, TextPosition, TextSelection, TreeId, TreeInfo, TreeUpdate,
 };
-use accesskit_windows::{LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, OBJID_CLIENT,
 };
@@ -102,7 +101,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
         s.adapter
-            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+            .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(res.is_some());
     drop(res);
@@ -126,8 +125,9 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         tree: Some(TreeInfo::new(NodeId(1))),
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: rune_a11y::UpdateKind::Full,
     };
-    let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
+    let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, full, &sample, &mut ignore);
     let count_init = shared.state.borrow().adapter.cached_platform_node_count();
 
@@ -152,6 +152,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: rune_a11y::UpdateKind::Incremental,
     };
     update_with(&shared, hwnd, moved, &sample, &mut ignore);
     assert_eq!(
@@ -178,6 +179,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: rune_a11y::UpdateKind::Incremental,
     };
     update_with(&shared, hwnd, sel_delta, &sample, &mut ignore);
     let count_after_sel = shared.state.borrow().adapter.cached_platform_node_count();
@@ -195,6 +197,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: rune_a11y::UpdateKind::Incremental,
     };
     update_with(&shared, hwnd, text_delta, &sample, &mut ignore);
     let count_after_text = shared.state.borrow().adapter.cached_platform_node_count();
@@ -212,6 +215,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(1),
+        kind: rune_a11y::UpdateKind::Incremental,
     };
     update_with(&shared, hwnd, kids_delta, &sample, &mut ignore);
     assert!(
@@ -219,10 +223,12 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         "children change on supports_text_ranges() node must still materialize PlatformNode",
     );
 
-    // 5. Patch parity check.
-    let patch = include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+    // 5. Direct ChangeFlags::BOUNDS_OR_TRANSFORM check in owned rune-a11y::windows.
+    let changes_rs =
+        include_str!("../../../rune-a11y/src/windows/changes.rs").replace("\r\n", "\n");
     assert!(
-        patch.contains("text_children_unchanged"),
-        "vendor/accesskit_windows.patch must record `text_children_unchanged`",
+        changes_rs.contains("ChangeFlags::BOUNDS_OR_TRANSFORM")
+            && changes_rs.contains("dirty_text_ancestors"),
+        "crates/rune-a11y/src/windows/changes.rs must use ChangeFlags::BOUNDS_OR_TRANSFORM + dirty_text_ancestors",
     );
 }

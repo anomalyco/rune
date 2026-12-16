@@ -2,6 +2,7 @@
 //! video frames without CPU readback, with pooled ping-pong intermediates, cached 3D LUT textures,
 //! uniform-invariant pipeline caching, and single-turn external-texture execution.
 
+mod binds;
 mod passes;
 
 use super::config::{GradeConfig, GradeError};
@@ -18,14 +19,14 @@ use crate::native_surface::{
 /// Video or texture frame fed into [`GradeRunner::encode`].
 pub enum GradeInput<'a> {
     /// A 2D texture view already in the desired grading color space.
-    Texture2d { view: &'a wgpu::TextureView, size: [u32; 2] },
+    Texture2d { view: &'a rune_gpu::TextureView, size: [u32; 2] },
     /// A zero-copy decoded [`ImportedSurface`] (single-plane BGRA/Rgba16Float or biplanar
     /// NV12/P010); decoded directly on the GPU without CPU readback.
     Imported(&'a ImportedSurface),
-    /// A [`wgpu::ExternalTexture`]-backed [`ExternalSurface`] sampled in a single frame turn.
+    /// A [`rune_gpu::ExternalTexture`]-backed [`ExternalSurface`] sampled in a single frame turn.
     External(&'a ExternalSurface),
-    /// A caller-managed `wgpu::ExternalTexture` (for example browser `importExternalTexture`).
-    RawExternal { texture: &'a wgpu::ExternalTexture, size: [u32; 2] },
+    /// A caller-managed `rune_gpu::ExternalTexture` (for example browser `importExternalTexture`).
+    RawExternal { texture: &'a rune_gpu::ExternalTexture, size: [u32; 2] },
 }
 
 impl GradeInput<'_> {
@@ -37,8 +38,8 @@ impl GradeInput<'_> {
 
 /// Final render target destination for [`GradeRunner::encode`].
 pub struct GradeOutput<'a> {
-    pub view: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
+    pub view: &'a rune_gpu::TextureView,
+    pub format: rune_gpu::TextureFormat,
     pub size: [u32; 2],
 }
 
@@ -50,7 +51,7 @@ pub struct GradePassReport {
     /// `true` when every stage in the [`GradeChain`] was identity and bypassed.
     pub bypassed: bool,
     /// Intermediate texture format configured on the runner.
-    pub intermediate_format: wgpu::TextureFormat,
+    pub intermediate_format: rune_gpu::TextureFormat,
     /// Pool residency and reuse counters after releasing frame leases.
     pub pool_stats: TargetPoolStats,
     /// Pipeline cache compile and hit counters.
@@ -79,37 +80,38 @@ pub struct GradeRunner {
     config: GradeConfig,
     pool: TargetPool,
     pipelines: PipelineCache,
-    sampler_linear: wgpu::Sampler,
-    sampler_lut: wgpu::Sampler,
+    sampler_linear: rune_gpu::Sampler,
+    sampler_lut: rune_gpu::Sampler,
     uniform_buffers: Vec<rune_staging::OwnedBuffer>,
     lut_cache: LutTextureCache,
+    bind_cache: binds::BindCache,
 }
 
 impl GradeRunner {
     /// Creates a grading runner with [`GradeConfig::default`] (`Rgba16Float` intermediates).
     #[must_use]
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &rune_gpu::Device) -> Self {
         Self::with_config(device, GradeConfig::default())
     }
 
     /// Creates a grading runner auto-probing `Rgba16Float` vs `Rgba8Unorm` support from `adapter`.
     #[must_use]
-    pub fn for_adapter(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+    pub fn for_adapter(adapter: &rune_gpu::Adapter, device: &rune_gpu::Device) -> Self {
         Self::with_config(device, GradeConfig::for_adapter(adapter))
     }
 
     /// Creates a grading runner with explicit [`GradeConfig`].
     #[must_use]
-    pub fn with_config(device: &wgpu::Device, config: GradeConfig) -> Self {
+    pub fn with_config(device: &rune_gpu::Device, config: GradeConfig) -> Self {
         let make_sampler = |label| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
+            device.create_sampler(&rune_gpu::SamplerDescriptor {
                 label: Some(label),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                address_mode_u: rune_gpu::AddressMode::ClampToEdge,
+                address_mode_v: rune_gpu::AddressMode::ClampToEdge,
+                address_mode_w: rune_gpu::AddressMode::ClampToEdge,
+                mag_filter: rune_gpu::FilterMode::Linear,
+                min_filter: rune_gpu::FilterMode::Linear,
+                mipmap_filter: rune_gpu::MipmapFilterMode::Nearest,
                 ..Default::default()
             })
         };
@@ -120,13 +122,14 @@ impl GradeRunner {
             sampler_lut: make_sampler("grade 3d lut sampler"),
             uniform_buffers: Vec::new(),
             lut_cache: LutTextureCache::new(config.max_cached_luts),
+            bind_cache: binds::BindCache::new(),
             config,
         }
     }
 
     /// Configured intermediate ping-pong target format (`Rgba16Float` or fallback `Rgba8Unorm`).
     #[must_use]
-    pub const fn intermediate_format(&self) -> wgpu::TextureFormat {
+    pub const fn intermediate_format(&self) -> rune_gpu::TextureFormat {
         self.config.intermediate_format
     }
 
@@ -152,11 +155,24 @@ impl GradeRunner {
     pub fn set_pool_budget_bytes(&mut self, budget_bytes: u64) {
         self.config.pool_budget_bytes = budget_bytes;
         self.pool.set_budget_bytes(budget_bytes);
+        self.bind_cache.sync_pool_evictions(self.pool.stats().evictions);
     }
 
-    /// Immediately releases all pooled intermediate textures.
+    /// Immediately releases all pooled intermediate textures and cached pass bind groups.
     pub fn clear_pool(&mut self) {
         self.pool.clear();
+        self.bind_cache.clear();
+        self.bind_cache.sync_pool_evictions(self.pool.stats().evictions);
+    }
+
+    #[cfg(test)]
+    fn bind_cache_stats(&self) -> binds::BindCacheStats {
+        self.bind_cache.stats
+    }
+
+    #[cfg(test)]
+    fn bind_cache_counts(&self) -> binds::BindCacheCounts {
+        self.bind_cache.counts()
     }
 
     /// Encodes the ordered grading and compositing chain into `encoder` without CPU readback.
@@ -166,17 +182,19 @@ impl GradeRunner {
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         primary: GradeInput<'_>,
         secondary: Option<GradeInput<'_>>,
         chain: &GradeChain,
         output: GradeOutput<'_>,
     ) -> Result<GradePassReport, GradeError> {
         rune_staging::track_encoder(encoder);
+        self.bind_cache.begin_frame(self.pool.stats().evictions);
         let res = self.encode_inner(device, queue, encoder, primary, secondary, chain, output);
         self.pool.release_all();
+        self.bind_cache.end_frame(self.pool.stats().evictions);
         res.map(|(passes_executed, bypassed)| GradePassReport {
             passes_executed,
             bypassed,
@@ -187,7 +205,7 @@ impl GradeRunner {
     }
 
     /// Single-turn external-texture grading helper: imports `primary` (and optional `secondary`)
-    /// via `wgpu::ExternalTexture` (falling back cleanly to [`ImportedSurface`] when external
+    /// via `rune_gpu::ExternalTexture` (falling back cleanly to [`ImportedSurface`] when external
     /// textures are unavailable or unsupported for HDR transfers), encodes the entire pass chain,
     /// and submits on `queue` within one synchronous frame turn so WebGPU external textures never
     /// expire before submission.
@@ -196,15 +214,15 @@ impl GradeRunner {
     #[allow(clippy::too_many_arguments)]
     pub fn run_external_single_turn(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         importer: &mut SurfaceImporter,
         primary: &NativeSurface,
         secondary: Option<&NativeSurface>,
         options: ExternalTextureOptions,
         chain: &GradeChain,
         output: GradeOutput<'_>,
-    ) -> Result<Option<(GradePassReport, wgpu::SubmissionIndex)>, GradeError> {
+    ) -> Result<Option<(GradePassReport, rune_gpu::SubmissionIndex)>, GradeError> {
         enum ResolvedInput {
             External(ExternalSurface),
             Imported(ImportedSurface),
@@ -241,7 +259,7 @@ impl GradeRunner {
             ResolvedInput::Imported(i) => GradeInput::Imported(i),
         });
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("grade single-turn encoder"),
         });
         importer.encode_waits(&mut encoder);
@@ -254,9 +272,9 @@ impl GradeRunner {
     #[allow(clippy::too_many_arguments)]
     fn encode_inner(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
         primary: GradeInput<'_>,
         secondary: Option<GradeInput<'_>>,
         chain: &GradeChain,
@@ -348,13 +366,13 @@ impl GradeRunner {
             [Some(a), Some(b)]
         };
 
-        let slot_views: [Option<wgpu::TextureView>; 2] = [
+        let slot_views: [Option<rune_gpu::TextureView>; 2] = [
             ping_pong[0].and_then(|s| self.pool.view(s).cloned()),
             ping_pong[1].and_then(|s| self.pool.view(s).cloned()),
         ];
-        let sec_view_owned: Option<wgpu::TextureView> =
+        let sec_view_owned: Option<rune_gpu::TextureView> =
             sec_slot.and_then(|s| self.pool.view(s).cloned());
-        let secondary_view_ref: Option<&wgpu::TextureView> = if let Some(v) = sec_view_owned.as_ref()
+        let secondary_view_ref: Option<&rune_gpu::TextureView> = if let Some(v) = sec_view_owned.as_ref()
         {
             Some(v)
         } else if let Some(GradeInput::Texture2d { view, .. }) = secondary.as_ref() {
@@ -370,7 +388,7 @@ impl GradeRunner {
             let is_last = step_idx + 1 == total_steps;
             let dst_format = if is_last { output.format } else { inter_fmt };
             let write_ping = next_write_ping;
-            let dst_view: &wgpu::TextureView = if is_last {
+            let dst_view: &rune_gpu::TextureView = if is_last {
                 output.view
             } else {
                 slot_views[write_ping].as_ref().ok_or(GradeError::ZeroDimensions)?
@@ -390,7 +408,7 @@ impl GradeRunner {
                     )?;
                 }
                 _ => {
-                    let src_view: &wgpu::TextureView = match read_ping {
+                    let src_view: &rune_gpu::TextureView = match read_ping {
                         Some(idx) => slot_views[idx].as_ref().ok_or(GradeError::ZeroDimensions)?,
                         None => match &primary {
                             GradeInput::Texture2d { view, .. } => view,

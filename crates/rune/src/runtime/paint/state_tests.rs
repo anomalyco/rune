@@ -223,6 +223,7 @@ fn bitvec_boundary_indices_copy_iter_and_memory_accounting() {
 fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     struct State {
         use_growth: bool,
+        grow_tall: bool,
         scale: f32,
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -230,7 +231,10 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
         if s.use_growth {
             list = list.growth(crate::GrowthSpec::default());
         }
-        list = list.children((0..70).map(|k| el().key(format!("r-{k}")).size(100.0, 12.0)));
+        list = list.children((0..70).map(|k| {
+            let h = if k == 0 && s.grow_tall { 36.0 } else { 12.0 };
+            el().key(format!("r-{k}")).size(100.0, h)
+        }));
         let mut root = col().key("root").size(300.0, 300.0).child(list);
         if (s.scale - 1.0).abs() > 1e-5 {
             root = root.child(el().key("scaled").size(40.0, 40.0).scale(s.scale));
@@ -239,7 +243,7 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     }
 
     let mut rt = Runtime::new(
-        State { use_growth: false, scale: 1.0 },
+        State { use_growth: false, grow_tall: false, scale: 1.0 },
         view,
         (300.0, 300.0),
         Env::new(true, 1.0),
@@ -284,12 +288,19 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     assert_eq!(rt.core().paint.row_h.capacity(), 0);
     assert_eq!(rt.core().paint.row_mask.capacity(), 0);
 
-    // Return to unit scale + activate `GrowthSpec`: growth vecs materialize, `drawn_scale` clears.
+    // Return to unit scale + activate settled `GrowthSpec`: settled stack keeps growth vecs empty.
     rt.update(|s, tx| {
         tx.instant();
         s.scale = 1.0;
         s.use_growth = true;
     });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().paint.row_dy.is_empty(), "settled growth stack leaves row_dy empty");
+    assert!(rt.core().paint.row_h.is_empty(), "settled growth stack leaves row_h empty");
+    assert!(rt.core().paint.row_mask.is_empty(), "settled growth stack leaves row_mask empty");
+
+    // Trigger an active growth transition: growth vecs materialize, `drawn_scale` stays empty.
+    rt.update(|s, _| s.grow_tall = true);
     rt.frame(1.0 / 60.0);
     let n_growth = rt.core().tree.nodes.len();
     let list_idx = rt
@@ -339,11 +350,11 @@ fn scaled_capture_preserves_empty_drawn_scale_and_keep_copy_materializes_lazily(
 #[test]
 fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     assert!(
-        std::mem::size_of::<Inh>() <= 56,
-        "Inh must stay <= 56 B, got {} B",
+        std::mem::size_of::<Inh>() <= 32,
+        "Inh must stay <= 32 B, got {} B",
         std::mem::size_of::<Inh>()
     );
-    assert_eq!(std::mem::size_of::<Inh>(), 52);
+    assert_eq!(std::mem::size_of::<Inh>(), 32);
 
     let mut paint = PaintState::new();
     let mut cold = InhCold::DEFAULT;
@@ -403,8 +414,8 @@ fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     // and InhCold equality (clip_spill is excluded from default/hash checks).
     assert!(spill_cold.is_default_sans_clip_spill());
     assert!(spill_cold.eq_sans_clip_spill(&InhCold::DEFAULT));
-    let k_inline = inh::inh_keys(&Inh::default(), &InhCold::DEFAULT, true, (spill_c, spill_pc));
-    let k_spilled = inh::inh_keys(&h_spill, &spill_cold, false, (spill_c, spill_pc));
+    let k_inline = inh::inh_keys(&Inh::default(), &inh::InhMod::DEFAULT, &InhCold::DEFAULT, true, (spill_c, spill_pc));
+    let k_spilled = inh::inh_keys(&h_spill, &inh::InhMod::DEFAULT, &spill_cold, false, (spill_c, spill_pc));
     assert_eq!(k_inline, k_spilled, "clip_spill must not perturb inh_keys across spill boundary");
 
     // Resetting an overflowed Inh back to NO_CLIP clears the spill cleanly.
@@ -412,6 +423,91 @@ fn inh_size_and_indexed_clip_table_including_overflow_spill() {
     assert_eq!(h_spill.clip_id, inh::CLIP_DEFAULT);
     assert_eq!(paint.inh_clips_of(&h_spill), (NO_CLIP, NO_CLIP));
     assert_eq!(paint.inh_cold_of(&h_spill).clip_spill, None);
+
+    // Non-default InhMod interning deduplicates, preserves bit-exact fields, and tracks retained bytes.
+    assert_eq!(paint.store_inh_mod(0, inh::InhMod::DEFAULT), 0);
+    assert!(paint.inh_mods.is_empty());
+    let m1 = inh::InhMod { paint_opacity: 0.5, hit_opacity: 0.75, scale: 1.5, group: 0.25, mark: 9, turn: 2 };
+    let cap_m0 = paint.inh_mods.capacity();
+    let bytes_m0 = paint.scratch_retained_bytes();
+    let mid1 = paint.store_inh_mod(0, m1);
+    assert_eq!(mid1, 1);
+    assert_eq!(paint.store_inh_mod(mid1, m1), mid1, "parent mod_id O(1) inheritance");
+    assert_eq!(paint.store_inh_mod(0, m1), mid1, "tail dedup");
+    assert_eq!(paint.inh_mods.len(), 1);
+    let h_mod = Inh { mod_id: mid1, ..Inh::default() };
+    assert!(paint.inh_mod_of(&h_mod).eq_bits(&m1));
+    let cap_m1 = paint.inh_mods.capacity();
+    assert_eq!(
+        paint.scratch_retained_bytes() - bytes_m0,
+        (cap_m1 - cap_m0) * std::mem::size_of::<inh::InhMod>(),
+        "scratch_retained_bytes must track inh_mods capacity"
+    );
+    let k_def = inh::inh_keys(&Inh::default(), &inh::InhMod::DEFAULT, &InhCold::DEFAULT, true, (NO_CLIP, NO_CLIP));
+    let k_mod = inh::inh_keys(&h_mod, paint.inh_mod_of(&h_mod), &InhCold::DEFAULT, true, (NO_CLIP, NO_CLIP));
+    assert_ne!(k_def, k_mod, "non-default InhMod must distinguish inh_keys");
+}
+
+#[test]
+fn inh_mods_stays_bounded_across_500_animation_only_ticks() {
+    let mut paint = PaintState::new();
+    let shared_mod = inh::InhMod { paint_opacity: 0.8, hit_opacity: 0.8, scale: 1.0, group: 0.0, mark: 0, turn: 0 };
+    let shared_id = paint.store_inh_mod(0, shared_mod);
+    assert_eq!(shared_id, 1);
+    paint.inh_scratch = vec![
+        Inh { mod_id: shared_id, ..Inh::default() },
+        Inh { mod_id: shared_id, ..Inh::default() },
+        Inh { mod_id: 0, ..Inh::default() },
+    ];
+    for tick in 1..=500u32 {
+        let v = 0.1 + 0.8 * ((tick % 97) as f32 / 97.0);
+        paint.update_inh_mod_at_anim(1, |m| {
+            m.paint_opacity = v;
+            m.hit_opacity = v;
+        });
+        paint.update_inh_mod_at_anim(2, |m| {
+            m.hit_opacity = v * 0.5;
+            m.scale = 1.0 + v * 0.25;
+        });
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[0]).paint_opacity.to_bits(), 0.8f32.to_bits());
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[1]).paint_opacity.to_bits(), v.to_bits());
+        assert_eq!(paint.inh_mod_of(&paint.inh_scratch[2]).hit_opacity.to_bits(), (v * 0.5).to_bits());
+    }
+    assert_eq!(
+        paint.inh_mods.len(),
+        3,
+        "500 animation-only ticks across 2 animated nodes must stay bounded to build_len (1) + 2 slots, got {}",
+        paint.inh_mods.len(),
+    );
+
+    // End-to-end continuous LoopSpec::opacity ticks via animation-only loop_step stay strictly bounded.
+    let mut rt = crate::Runtime::new(
+        (),
+        |_, _| {
+            crate::col().size(200.0, 80.0).child(
+                crate::el()
+                    .key("pulse")
+                    .size(40.0, 20.0)
+                    .fill(crate::Color::WHITE)
+                    .looping(rune_motion::LoopSpec::opacity(1.0, 0.0, 0.2, 0.8)),
+            )
+        },
+        (200.0, 80.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    let base_len = rt.core().paint.inh_mods.len();
+    for _ in 0..500 {
+        if rt.core_mut().loop_step(1.0 / 120.0).is_err() {
+            rt.frame(1.0 / 120.0);
+        }
+    }
+    let after_len = rt.core().paint.inh_mods.len();
+    assert!(
+        after_len <= base_len + 4,
+        "500 continuous opacity ticks must keep inh_mods bounded: base={base_len}, after={after_len}",
+    );
 }
 
 #[test]

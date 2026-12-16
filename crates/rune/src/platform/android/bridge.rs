@@ -16,7 +16,7 @@ mod attach;
 #[cfg(test)]
 pub(super) mod thread_name;
 
-use jni_sys::{
+use rune_core::android_ffi::{
     JNI_FALSE, JNI_OK, JNI_TRUE, JNIEnv, JNINativeMethod, JavaVM, jbyte, jbyteArray, jclass, jint,
     jintArray, jlong, jmethodID, jobject, jsize, jstring, jvalue,
 };
@@ -215,7 +215,7 @@ pub(super) unsafe fn register_natives(
     }
 }
 
-fn jni_bool(value: bool) -> jni_sys::jboolean {
+fn jni_bool(value: bool) -> rune_core::android_ffi::jboolean {
     if value { JNI_TRUE } else { JNI_FALSE }
 }
 

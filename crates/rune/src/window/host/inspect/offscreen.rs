@@ -9,7 +9,7 @@ use crate::render::Gpu;
 use crate::time::Instant;
 use crate::window::DriverBridge;
 use crate::window::host::{CompositorFrame, Host};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Grace period before an awaited frame or `snap` on an apparently uncovered window falls back to
 /// offscreen GPU rendering (for example when the desktop is locked or display-link ticks stall).
@@ -18,9 +18,9 @@ pub(super) const OFFSCREEN_FALLBACK_DELAY: Duration = Duration::from_millis(250)
 struct CachedTarget {
     gpu_ptr: usize,
     size: (u32, u32),
-    format: wgpu::TextureFormat,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    format: rune_gpu::TextureFormat,
+    texture: rune_gpu::Texture,
+    view: rune_gpu::TextureView,
 }
 
 /// Event-loop-owned cache of offscreen fallback textures keyed by window key so repeated occluded
@@ -37,22 +37,22 @@ impl OffscreenFallbackCache {
         key: &str,
         gpu: &Arc<Gpu>,
         size: (u32, u32),
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> &CachedTarget {
         let gpu_ptr = Arc::as_ptr(gpu).addr();
         let create = || {
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some("inspect offscreen fallback"),
-                size: wgpu::Extent3d {
+                size: rune_gpu::Extent3d {
                     width: size.0,
                     height: size.1,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = texture.create_view(&Default::default());

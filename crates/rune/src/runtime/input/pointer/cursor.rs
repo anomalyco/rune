@@ -317,6 +317,7 @@ impl RuntimeCore {
                         screen: self.screen_at(x, y),
                         velocity,
                         time,
+                        frame_id: self.frame.active_frame_id(),
                         telemetry,
                         ..d
                     };
@@ -368,6 +369,7 @@ impl RuntimeCore {
                 screen: self.screen_at(x, y),
                 velocity,
                 time,
+                frame_id: self.frame.active_frame_id(),
                 telemetry,
                 ..d
             };
@@ -586,6 +588,7 @@ impl RuntimeCore {
         }
         self.refresh_hover_within();
         self.refresh_link_hover(false);
+        self.refresh_text_hover(false);
     }
 
     /// A press on an element is held (the hand drives whatever follows it).
@@ -646,7 +649,7 @@ impl RuntimeCore {
                 let Some(h) = self.paint.inh_scratch.get(i) else {
                     continue;
                 };
-                if h.anchor_hidden() || (h.opacity <= 0.001 && h.hit_opacity <= 0.001) {
+                if h.anchor_hidden() || (h.opacity <= 0.001 && self.paint.inh_mod_of(h).hit_opacity <= 0.001) {
                     continue;
                 }
                 if let Some((rect, _)) = self.node_conservative_screen_rect(i) {

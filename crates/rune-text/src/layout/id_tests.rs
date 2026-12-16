@@ -1,53 +1,60 @@
 use super::*;
 
-/// A layout built where a freed one stood is a new layout, whatever its address.
 #[test]
-fn an_address_stamped_again_never_brings_its_old_id_back() {
-    let mut ids = LayoutIds::default();
-    let first = ids.stamp(0x1000);
-    let second = ids.stamp(0x1000);
-    assert_ne!(first, second);
-    assert_eq!(ids.of_at(0x1000), Some(second));
+fn restamping_a_layout_always_advances_its_id() {
+    let layout = BrokenParagraph::empty();
+    assert_eq!(of(&layout), None);
+    let first = stamp(&layout);
+    let second = stamp(&layout);
+    assert_ne!(first, 0);
+    assert!(second > first);
+    assert_eq!(of(&layout), Some(second));
 }
 
 #[test]
-fn stamps_are_bounded_and_keep_the_newest() {
-    let mut ids = LayoutIds::default();
-    let mut last = 0;
-    for a in 0..MAX_STAMPED + 100 {
-        last = ids.stamp(a);
-    }
-    assert!(ids.by_address.len() <= MAX_STAMPED);
-    assert_eq!(ids.of_at(MAX_STAMPED + 99), Some(last));
+fn clear_resets_inline_stamp_for_recycled_or_unstamped_use() {
+    let mut layout = BrokenParagraph::empty();
+    let id = stamp(&layout);
+    assert_eq!(of(&layout), Some(id));
+    layout.clear();
+    assert_eq!(of(&layout), None);
+    let next = stamp(&layout);
+    assert!(next > id);
+    forget(&layout);
+    assert_eq!(of(&layout), None);
 }
 
-/// A lookup never stamps: it adds nothing, and neither a miss nor a hit moves any other id.
 #[test]
-fn a_lookup_never_stamps_a_layout() {
-    let mut ids = LayoutIds::default();
-    let id = ids.stamp(0x2000);
-    let before = (ids.by_address.len(), ids.of_at(0x2000));
-    assert_eq!(ids.of_at(0x2001), None);
-    assert_eq!(ids.of_at(0x2000), Some(id));
-    assert_eq!((ids.by_address.len(), ids.of_at(0x2000)), before);
+fn lookup_never_stamps_and_live_layouts_never_evict_each_other() {
+    let unstamped = BrokenParagraph::empty();
+    assert_eq!(of(&unstamped), None);
+    assert_eq!(of(&unstamped), None);
+
+    let layouts: Vec<(BrokenParagraph, LayoutId)> = (0..128)
+        .map(|_| {
+            let bp = BrokenParagraph::empty();
+            let id = stamp(&bp);
+            (bp, id)
+        })
+        .collect();
+    for (bp, id) in &layouts {
+        assert_eq!(of(bp), Some(*id));
+    }
 }
 
-/// Past the bound, repeated lookups across every still layout leave the table as it was: the
-/// kept ids stay, and none is stamped again or pushed out.
 #[test]
-fn lookups_at_capacity_neither_evict_nor_restamp() {
-    let mut ids = LayoutIds::default();
-    for a in 0..MAX_STAMPED + 1 {
-        ids.stamp(a);
-    }
-    let kept = |ids: &LayoutIds| -> Vec<Option<LayoutId>> { (0..MAX_STAMPED + 1).map(|a| ids.of_at(a)).collect() };
-    assert!(kept(&ids).iter().filter(|id| id.is_some()).count() >= MAX_STAMPED / 2);
-    let before = kept(&ids);
-    for _ in 0..8 {
-        for a in 0..MAX_STAMPED + 1 {
-            let _ = ids.of_at(a);
-        }
-    }
-    assert_eq!(ids.by_address.len(), before.iter().filter(|id| id.is_some()).count());
-    assert!(kept(&ids) == before, "a lookup never stamps or evicts");
+fn clone_and_direct_rebreak_reset_inline_layout_id() {
+    let mut bp = BrokenParagraph::empty();
+    let stamped = stamp(&bp);
+    assert_eq!(of(&bp), Some(stamped));
+
+    let cloned = bp.clone();
+    assert_eq!(of(&cloned), None, "cloning BrokenParagraph must reset inline layout_id");
+    assert_eq!(of(&bp), Some(stamped), "cloning must not disturb source layout_id");
+
+    let mut scratch = crate::engine::breaker::BreakerScratch::default();
+    let shaped = crate::engine::shaped::ShapedParagraph::empty();
+    let params = crate::engine::breaker::BreakParams::default();
+    bp.rebreak_into(shaped, &params, &mut scratch);
+    assert_eq!(of(&bp), None, "direct rebreak_into must clear stale inline layout_id");
 }

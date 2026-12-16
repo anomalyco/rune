@@ -60,17 +60,17 @@ fn empty_damage_blit_matches_retained_pixels_with_single_pass_and_fails_closed()
         let clear = rt.clear_color();
         renderer.set_fade_stops(rt.fade_stops());
 
-        let make_target = |label: &'static str, sz: (u32, u32), fmt: wgpu::TextureFormat| {
-            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let make_target = |label: &'static str, sz: (u32, u32), fmt: rune_gpu::TextureFormat| {
+            let mut usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
             if copy_dst {
-                usage |= wgpu::TextureUsages::COPY_DST;
+                usage |= rune_gpu::TextureUsages::COPY_DST;
             }
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: fmt,
                 usage,
                 view_formats: &[],
@@ -281,16 +281,16 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
         assert!(!renderer.core.has_retained_damage());
 
         let make_target = |label: &'static str| {
-            let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+            let mut usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
             if copy_dst {
-                usage |= wgpu::TextureUsages::COPY_DST;
+                usage |= rune_gpu::TextureUsages::COPY_DST;
             }
-            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: rune_gpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage,
                 view_formats: &[],
@@ -447,7 +447,7 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
         assert!(!renderer.core.has_retained_damage());
         assert!(matches!(renderer.core.lock_damage().retained, RetainedState::ColdUnfocused { .. }));
 
-        // Apple TBDR size cap (> 24 MiB) still rejects unfocused quiet blits without allocating.
+        // Apple TBDR size cap (> 8 MiB) still rejects unfocused quiet blits without allocating.
         renderer.core.lock_damage().policy = RetainedDamagePolicy::AppleTbdr;
         assert_eq!(
             prepare_unfocused_synthetic_quiet_blit(
@@ -464,7 +464,7 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
         );
         assert!(!renderer.core.has_retained_damage());
 
-        // Apple TBDR within 24 MiB (e.g. 2560x1640 = 16.02 MiB Retina) primes in 2 frames for
+        // Apple TBDR within 8 MiB (e.g. 1800x1100 = 7.55 MiB) primes in 2 frames for
         // synthetic_present just like focused RetainedState::arm.
         assert_eq!(
             prepare_unfocused_synthetic_quiet_blit(
@@ -472,7 +472,7 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
                 &gpu.device,
                 &[[0, 0, 1, 1]],
                 clear,
-                (2560, 1640),
+                (1800, 1100),
                 OFFSCREEN_FORMAT,
                 copy_dst,
                 last_active + Duration::from_secs(6),
@@ -512,5 +512,97 @@ fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
             ),
             UnfocusedQuietArm::ArmedDirectly,
         );
+    }
+}
+
+#[test]
+fn unchanged_present_blit_matches_retained_pixels_and_fails_closed_when_armed_or_mismatched() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let size = (160u32, 96u32);
+
+    for (copy_dst, expected_passes, expected_draws) in [(false, 1u8, 1u16), (true, 0u8, 0u16)] {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut rt = Runtime::new((), demo_view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let clear = rt.clear_color();
+        renderer.set_fade_stops(rt.fade_stops());
+
+        let make_target = |label: &'static str, sz: (u32, u32)| {
+            let mut usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
+            if copy_dst { usage |= rune_gpu::TextureUsages::COPY_DST; }
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+                label: Some(label),
+                size: rune_gpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: rune_gpu::TextureDimension::D2,
+                format: OFFSCREEN_FORMAT,
+                usage,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+
+        // Prime (frame 0) and catch up (frame 1) so `RetainedState::Current` holds the scene.
+        let mut reference = Vec::new();
+        for _ in 0..2 {
+            let (tex, view) = make_target("seed", size);
+            let readback = rune_staging::Readback::new(&gpu.device, "seed-rb", size.0, size.1, 4);
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+            renderer.arm_damage_culled(
+                &gpu.device, &gpu.queue, &rt.instances, &[[0, 0, 1, 1]], clear, size, OFFSCREEN_FORMAT, copy_dst,
+            );
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            assert!(renderer.draw_armed(&mut enc, &view));
+            readback.copy_from(&mut enc, &tex);
+            renderer.submit(&gpu.queue, enc);
+            reference = readback.read(&gpu.device);
+        }
+
+        // Now `d.armed` is empty and `d.retained` is Current -> UnchangedPresentBlit is ready.
+        let (dst_tex, dst_view) = make_target("unchanged-blit", size);
+        assert!(super::retained_ready_for_unchanged_blit(
+            &renderer, &dst_tex, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, size, clear, crate::time::now(),
+        ));
+        assert!(!super::retained_ready_for_unchanged_blit(
+            &renderer, &dst_tex, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, size, [1.0, 0.0, 0.0, 1.0], crate::time::now(),
+        ));
+        assert!(!super::retained_ready_for_unchanged_blit(
+            &renderer, &dst_tex, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, (size.0 + 1, size.1), clear, crate::time::now(),
+        ));
+
+        let readback = rune_staging::Readback::new(&gpu.device, "blit-rb", size.0, size.1, 4);
+        renderer.core.reset_frame_draw_stats();
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        assert!(
+            super::try_draw_unchanged_present_blit_core(
+                &renderer, &mut enc, &dst_view, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, size, clear,
+            ),
+            "UnchangedPresentBlit must succeed for copy_dst={copy_dst}"
+        );
+        let stats = renderer.core.take_frame_draw_stats();
+        assert_eq!((stats.render_passes, stats.draw_calls), (expected_passes, expected_draws));
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
+        readback.copy_from(&mut enc, &dst_tex);
+        renderer.submit(&gpu.queue, enc);
+        assert_eq!(readback.read(&gpu.device), reference, "UnchangedPresentBlit pixels must match retained frame");
+
+        // Non-empty `d.armed` must fail closed on UnchangedPresentBlit.
+        renderer.arm_damage_culled(
+            &gpu.device, &gpu.queue, &rt.instances, &[[0, 0, 16, 16]], clear, size, OFFSCREEN_FORMAT, copy_dst,
+        );
+        let (dst2, view2) = make_target("armed-reject", size);
+        assert!(!super::retained_ready_for_unchanged_blit(
+            &renderer, &dst2, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, size, clear, crate::time::now(),
+        ));
+        let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+        assert!(!super::try_draw_unchanged_present_blit_core(
+            &renderer, &mut enc2, &view2, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, size, clear,
+        ));
+        // Independent GPU baseline proof rejects mismatched target format or stale paint baseline.
+        assert!(!super::ui_baseline_ready_for_unchanged_draw(
+            rt.core(), &renderer, rune_gpu::TextureFormat::Rgba8Unorm,
+        ));
     }
 }

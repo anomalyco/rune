@@ -1,12 +1,11 @@
 mod index;
 
 use std::collections::{HashSet, VecDeque};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::decode::{has_svg_extension, is_svg};
-use crate::mips::{mip_chain, mip_chain_with_intrinsic};
+use crate::mips::mip_chain_from_owned_alive;
 use crate::svg::svg_rgba_with_size;
 use crate::{DecodeFailure, Decoded, ImageError};
 
@@ -277,10 +276,9 @@ pub(crate) fn decode_themed_icon_in(
         return Err(DecodeFailure::not_found(format!("no themed icon for {label}")));
     };
     let (w, h, intrinsic, rgba) = decode_icon_file(&file, raster_px)?;
-    match intrinsic {
-        Some(size) => mip_chain_with_intrinsic(w, h, &rgba, Some(size)).map_err(DecodeFailure::from),
-        None => mip_chain(w, h, &rgba).map_err(DecodeFailure::from),
-    }
+    mip_chain_from_owned_alive(w, h, rgba, intrinsic, crate::ColorGamut::Srgb, true, &|| true)
+        .expect("always alive")
+        .map_err(DecodeFailure::from)
 }
 
 /// `<path>: <e>` as a decode failure, built out of line since only failed loads reach it.
@@ -299,21 +297,7 @@ fn too_large_icon(path: &Path) -> DecodeFailure {
 }
 
 fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
-    let map_io = |e: std::io::Error| {
-        let msg = format!("{}: {e}", path.display());
-        if e.kind() == std::io::ErrorKind::NotFound { DecodeFailure::not_found(msg) } else { DecodeFailure::from(ImageError(msg)) }
-    };
-    let meta = std::fs::metadata(path).map_err(map_io)?;
-    if !meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-    if meta.len() > max_bytes { return Err(too_large_icon(path)); }
-    let file = std::fs::File::open(path).map_err(map_io)?;
-    let handle_meta = file.metadata().map_err(map_io)?;
-    if !handle_meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-    let cap = handle_meta.len().min(max_bytes) as usize;
-    let mut out = Vec::with_capacity(cap.min(64 * 1024));
-    file.take(max_bytes + 1).read_to_end(&mut out).map_err(map_io)?;
-    if out.len() as u64 > max_bytes { return Err(too_large_icon(path)); }
-    Ok(out)
+    crate::decode::read_regular_file_checked_max(path, max_bytes)
 }
 
 fn read_bounded_text(path: &Path) -> Option<String> { String::from_utf8(read_bounded_bytes(path, MAX_TEXT_FILE_BYTES).ok()?).ok() }

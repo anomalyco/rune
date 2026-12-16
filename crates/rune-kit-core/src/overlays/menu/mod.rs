@@ -29,20 +29,26 @@ mod modal_tests;
 #[cfg(test)]
 mod press_tests;
 #[cfg(test)]
+mod radio_keybind_tests;
+mod state;
+#[cfg(test)]
+mod state_tests;
+#[cfg(test)]
 mod tests;
 mod wiring;
 
 pub use item::MenuItem;
 pub use menubar::{Menubar, MenubarMenu, MenubarState, native_menu_bar};
+pub use state::{MenuEvent, MenuPhase, MenuState};
 
 use rune::{Color, El, PointerPress, Tx, TxHandler, col, el, row, text};
 
-use super::overlay::{Modal, Placement, anchor_trigger, push_anchored_modal, scrim_key, trigger_key};
-use super::popover::{anchored, fit_scroll_bar};
+use super::overlay::{Placement, anchor_trigger, push_anchored_modal, scrim_key, trigger_key};
+use super::popover::fit_scroll_bar;
 use crate::{Kit, MenuCheckPlacement, headless};
 use wiring::{
-    AnyState, Bind, Closers, Dismiss, HoverFn, KeyFn, Look, MenuStyle, RowHover, SetOpen,
-    close_submenus, note_trigger_built, open_submenus, plain, push_virtual_anchor, shield_surface,
+    Closers, Look, MenuStyle, RowHover, SetOpen, close_submenus, note_trigger_built,
+    open_submenus, plain, push_non_modal_overlay, resolve_anchor, shield_surface,
     submenu_arrows, trigger_built_this_commit,
 };
 
@@ -78,7 +84,10 @@ pub struct Menu {
     pub(super) label: Option<String>,
     pub(super) trigger: Option<El>,
     pub(super) entries: Vec<MenuEntry>,
-    open: bool,
+    pub(super) open: bool,
+    pub(super) state_lens: Option<crate::headless::Lens<MenuState>>,
+    pub(super) open_submenu: Vec<String>,
+    pub(super) toggle: Option<TxHandler>,
     standard: bool,
     pub(super) placement: Placement,
     pub(super) gutter: f32,
@@ -93,7 +102,7 @@ pub struct Menu {
     context: bool,
     modal: bool,
     modal_wheel_outside: bool,
-    dismiss: Option<Dismiss>,
+    dismiss: Option<TxHandler>,
     /// Override for `El::modal_secondary_repost` when the menu's modal closes on an outside
     /// secondary press (`None` keeps Rune's per-OS policy).
     secondary_repost: Option<bool>,
@@ -119,6 +128,9 @@ impl Menu {
             trigger: None,
             entries: Vec::new(),
             open: false,
+            state_lens: None,
+            open_submenu: Vec::new(),
+            toggle: None,
             standard: false,
             placement: Placement::BottomStart,
             gutter: 6.0,
@@ -273,6 +285,12 @@ impl Menu {
         self.look.selected_fill = Some(fill);
         self
     }
+    /// Renders item shortcuts as styled [`crate::Keybind`] chips instead of plain text for this
+    /// menu and its open submenus (default `false`).
+    pub fn keybind_shortcuts(mut self, enabled: bool) -> Self {
+        self.look.keybind_shortcuts = Some(enabled);
+        self
+    }
     pub fn group_label(mut self, l: impl Into<String>) -> Self {
         self.entries.push(MenuEntry::Label(l.into()));
         self
@@ -291,8 +309,12 @@ impl Menu {
         self.entries.push(MenuEntry::Custom(row));
         self
     }
+    /// Controls whether the menu overlay is mounted manually (clears any prior
+    /// [`Self::open_state`] / [`Self::open_state_lens`] binding; last call wins).
     pub fn open(mut self, o: bool) -> Self {
         self.open = o;
+        self.state_lens = None;
+        self.open_submenu.clear();
         self
     }
     /// The older bordered look (`appearance="standard"`).
@@ -368,14 +390,7 @@ impl Menu {
     /// });
     /// ```
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        // Escape and an outside press also close the open controlled submenus, so the menu
-        // reopens with them closed.
-        self.dismiss = Some(Box::new(move |closers: Closers| {
-            TxHandler::new(move |s: &mut S, tx: &mut Tx| {
-                close_submenus(&closers, s, tx);
-                f(s, tx)
-            })
-        }));
+        self.dismiss = Some(TxHandler::new(f));
         self
     }
     /// Controls whether the open menu mounts as a modal focus trap (`true`, the default) or a
@@ -475,7 +490,7 @@ impl Menu {
     }
 
     pub(super) fn surface(self, k: &Kit, tree: &Closers, layer: &mut Vec<El>) -> El {
-        self.surface_inner(k, tree, layer, None)
+        self.surface_inner(k, tree, layer, None, None)
     }
 
     pub(super) fn surface_inner(
@@ -484,6 +499,7 @@ impl Menu {
         tree: &Closers,
         layer: &mut Vec<El>,
         parent_menu_key: Option<&str>,
+        menu_closer: Option<&state::MenuCloser>,
     ) -> El {
         let c = &k.c;
         let standard = self.standard;
@@ -529,7 +545,7 @@ impl Menu {
         // 16 pt accessory column on every row whenever any item in this menu has a check indicator
         // or submenu chevron, so shortcuts end on one vertical edge across rows.
         let check_leading = look.check_placement.unwrap_or(mm.check_placement) == MenuCheckPlacement::Leading;
-        let mut bind: Option<Bind<HoverFn>> = None;
+        let mut has_controlled_sub = false;
         let mut open_closers_vec: Vec<(usize, String, SetOpen)> = Vec::new();
         let mut has_checked_item = false;
         let mut trailing_slots = 0u8;
@@ -540,22 +556,20 @@ impl Menu {
                 }
                 trailing_slots = trailing_slots.max(item.trailing_slots(check_leading));
                 if let Some((_, open)) = &item.sub
-                    && let Some(t) = &item.sub_toggle
+                    && let Some(toggle) = &item.sub_toggle
                 {
-                    if bind.is_none() {
-                        bind = Some(t.hover.clone());
-                    }
+                    has_controlled_sub = true;
                     if *open {
                         let sub_key = [item.resolved_key(&self.key, i).as_str(), "-sub"].concat();
-                        open_closers_vec.push((i, sub_key, t.set.clone()));
+                        open_closers_vec.push((i, sub_key, toggle.clone()));
                     }
                 }
             }
         }
         let leading_check = check_leading && has_checked_item;
-        let aim = (bind.is_some() || parent_menu_key.is_some()).then(aim::aim_store);
+        let aim = (has_controlled_sub || parent_menu_key.is_some()).then(aim::aim_store);
         if let Some(aim) = &aim
-            && bind.is_some()
+            && has_controlled_sub
         {
             let active_sub = open_closers_vec.first().map(|(_, sub_key, _)| sub_key.as_str());
             aim.borrow_mut().sync_open_sub(&self.key, active_sub);
@@ -563,26 +577,21 @@ impl Menu {
         let open_closers: Rc<[(usize, String, SetOpen)]> = open_closers_vec.into();
         let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
         let mut mnemonics = Vec::new();
-        let mut mnemonic_bind: Option<Bind<KeyFn>> = None;
         for (i, entry) in self.entries.into_iter().enumerate() {
             list = list.child(match entry {
                 MenuEntry::Item(item) => {
-                    if let Some((target, key_bind)) = item.mnemonic_target(&self.key, i, tree) {
-                        if mnemonic_bind.is_none() {
-                            mnemonic_bind = key_bind;
-                        }
+                    if let Some(target) = item.mnemonic_target(&self.key, i, tree, menu_closer) {
                         mnemonics.push(target);
                     }
-                    let hover = match (&bind, &aim) {
-                        (Some(bind), Some(aim)) => Some(RowHover {
-                            bind: bind.clone(),
+                    let hover = has_controlled_sub
+                        .then_some(aim.as_ref())
+                        .flatten()
+                        .map(|aim| RowHover {
                             index: i,
                             close: open_closers.clone(),
                             menu_key: self.key.clone(),
                             aim: aim.clone(),
-                        }),
-                        _ => None,
-                    };
+                        });
                     item.build(
                         k,
                         MenuStyle { standard, look, leading_check, trailing_slots, show_cues },
@@ -590,6 +599,7 @@ impl Menu {
                         i,
                         hover,
                         tree,
+                        menu_closer,
                         layer,
                     )
                 }
@@ -633,7 +643,7 @@ impl Menu {
                     tx.live_only();
                 });
         }
-        access_key::wire_menu_mnemonics(frame, mnemonics, mnemonic_bind)
+        access_key::wire_menu_mnemonics(frame, mnemonics)
     }
 
     fn trigger_el(&mut self) -> El {
@@ -642,9 +652,22 @@ impl Menu {
         let open = self.open;
         let pointer = self.context || self.at.is_some();
         let h_menu = headless::Menu::new(&self.key).open(open);
+        let toggle = (!pointer)
+            .then(|| state::compose_toggle(self.state_lens.clone(), self.toggle.take()))
+            .flatten();
         anchor_trigger(
             anchor_key,
-            self.trigger.take().map(|t| if pointer { t } else { h_menu.wire_trigger(t) }),
+            self.trigger.take().map(|t| {
+                if pointer {
+                    t
+                } else {
+                    let t = h_menu.wire_trigger(t);
+                    match toggle {
+                        Some(handler) => t.chain_on_press(handler),
+                        None => t,
+                    }
+                }
+            }),
         )
     }
 
@@ -671,6 +694,9 @@ impl Menu {
         if !self.open {
             return;
         }
+        if let Some(lens) = &self.state_lens {
+            state::hydrate_auto_submenus(&self.key, &mut self.entries, &self.open_submenu, lens);
+        }
         let anchor_key = trigger_key(&self.key);
         let is_modal = self.modal;
         let scope_key = (!is_modal
@@ -681,80 +707,54 @@ impl Menu {
                 || trigger_built_this_commit(&self.key)
                 || rune::memo::window_layout_with(&anchor_key, |_| true).is_some()))
             .then_some(anchor_key.as_str());
-        let (placement, gutter, key) = match (self.anchor_rect, self.at) {
-            (Some([x, y, w, h]), _) => {
-                let rect_key = [self.key.as_str(), "-anchor"].concat();
-                push_virtual_anchor(
-                    layer,
-                    &self.key,
-                    scope_key,
-                    el().key(rect_key.clone()).absolute(x, y).size(w, h).unmirrored().a11y_hidden(),
-                );
-                (self.placement, self.gutter, rect_key)
-            }
-            (None, Some((x, y))) => {
-                let point = [self.key.as_str(), "-point"].concat();
-                push_virtual_anchor(
-                    layer,
-                    &self.key,
-                    scope_key,
-                    el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden(),
-                );
-                (Placement::BottomStart, 0.0, point)
-            }
-            (None, None) => (self.placement, self.gutter, anchor_key.clone()),
-        };
+        let (placement, gutter, key) = resolve_anchor(
+            layer,
+            &self.key,
+            &anchor_key,
+            scope_key,
+            self.anchor_rect,
+            self.at,
+            self.placement,
+            self.gutter,
+        );
         // Submenus anchor to items inside this surface, so they mount after it.
         let mut subs = Vec::new();
         let mut open_subs = Vec::new();
         open_submenus(&self.entries, &mut open_subs);
         let tree: Closers = open_subs.into();
         let secondary_repost = self.secondary_repost;
-        let dismiss = self.dismiss.take().map(|d| d(tree.clone()));
+        let menu_closer = state::state_closer(self.state_lens.as_ref());
+        let dismiss = state::compose_dismiss(self.state_lens.take(), self.dismiss.take(), tree.clone());
+        let surface_keys = (is_modal && dismiss.is_some())
+            .then(|| state::open_menu_surface_keys(&self.key, &self.entries));
         let explicit_focus_return = self.focus_return.take();
         let return_to = explicit_focus_return.clone().unwrap_or(anchor_key);
         let wheel_outside = self.modal_wheel_outside;
         let boundary = self.boundary.take();
         let scrim = scrim_key(&self.key);
-        let surface = self.surface(k, &tree, &mut subs).focus_return(return_to.as_str());
+        let surface = self
+            .surface_inner(k, &tree, &mut subs, None, menu_closer.as_ref())
+            .focus_return(return_to.as_str());
         let shield_subs = !is_modal && dismiss.is_some();
         if is_modal {
             let dismiss = dismiss.map(|close| {
-                let (scrim_el, modal) = headless::dismissal_handler(scrim, close);
-                let modal: Modal = match secondary_repost {
-                    Some(repost) => Box::new(move |e| modal(e).modal_secondary_repost(repost)),
-                    None => modal,
-                };
-                (scrim_el, modal)
+                state::modal_dismissal(scrim, close, secondary_repost, surface_keys)
             });
             push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter, wheel_outside);
         } else {
-            let surface = match dismiss {
-                Some(close) => {
-                    let middle = close.clone();
-                    let mut scrim_el = headless::scrim_handler(scrim, close.clone())
-                        .hover_passes_below()
-                        .anchored_backdrop(key.as_str())
-                        .on_middle_press(middle);
-                    if wheel_outside {
-                        scrim_el = scrim_el.wheel_dismiss_below(true);
-                    }
-                    if let Some(repost) = secondary_repost {
-                        scrim_el = scrim_el.modal_secondary_repost(repost);
-                    }
-                    layer.push(scrim_el);
-                    let escape_close = match explicit_focus_return {
-                        Some(target) => TxHandler::from_erased(move |s, tx| {
-                            close.call(s, tx);
-                            tx.return_focus(target.clone(), true);
-                        }),
-                        None => close,
-                    };
-                    shield_surface(surface).on_escape_handler(escape_close)
-                }
-                None => surface,
-            };
-            layer.push(anchored(k, surface, &key, placement, gutter));
+            push_non_modal_overlay(
+                k,
+                layer,
+                scrim,
+                dismiss,
+                explicit_focus_return,
+                surface,
+                &key,
+                placement,
+                gutter,
+                wheel_outside,
+                secondary_repost,
+            );
         }
         if let Some(boundary) = boundary
             && let Some(surface) = layer.pop()

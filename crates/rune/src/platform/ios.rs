@@ -18,6 +18,8 @@
 
 #[cfg(all(target_os = "ios", feature = "accessibility"))]
 mod accessibility;
+#[cfg(test)]
+mod background_poll_tests;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) mod chrome;
 #[cfg(test)]
@@ -99,6 +101,9 @@ mod tint_tests;
 pub(crate) mod touch;
 #[cfg(test)]
 mod touch_tests;
+pub(crate) mod trackpad;
+#[cfg(test)]
+mod trackpad_tests;
 #[cfg(target_os = "ios")]
 mod view;
 #[cfg(all(test, not(target_os = "ios")))]

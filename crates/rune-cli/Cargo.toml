@@ -12,16 +12,18 @@ path = "src/main.rs"
 
 [dependencies]
 rune-core = { workspace = true }
-miniz_oxide = { workspace = true }
+rune-deflate = { workspace = true, default-features = false }
 notify = "8.2"
-quote = "1"
 rune-preview = { workspace = true }
 serde_json = { workspace = true }
-syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 toml_edit = "0.25"
+wasmparser = { version = "0.239", default-features = false, features = ["std", "validate", "features", "simd"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[dev-dependencies]
+rune-update = { workspace = true, features = ["manifest-sign", "win-install"] }
 
 [lints]
 workspace = true

@@ -74,7 +74,7 @@ impl Renderer {
     /// the `24 B` compact gray-glyph pipeline for this renderer's primary and layer formats so
     /// browser WebGPU async warming pre-compiles `glyph_compact.wgsl` before Frame 1 text runs.
     #[doc(hidden)]
-    pub fn prewarm_compact_glyph_pipeline(&self, device: &wgpu::Device) {
+    pub fn prewarm_compact_glyph_pipeline(&self, device: &rune_gpu::Device) {
         if !self.compact_glyphs_allowed() || !supports_compact_glyphs(device) { return; }
         let mut base = super::pipeline::get_or_build_base(device, self.uber_key, &self.bind_layout);
         let _ = super::pipeline::get_or_build_pipeline(device, self.uber_key, &mut base, self.format);
@@ -92,9 +92,9 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn build_spawn_event(
         &self,
-        device: &wgpu::Device,
-        primary: wgpu::TextureFormat,
-        additional: Option<wgpu::TextureFormat>,
+        device: &rune_gpu::Device,
+        primary: rune_gpu::TextureFormat,
+        additional: Option<rune_gpu::TextureFormat>,
         want_lcd: bool,
         plan: CompactGlyphPlan,
         preserve_active: bool,
@@ -118,8 +118,8 @@ impl Renderer {
 
     pub(crate) fn ensure_compact_glyph_extra_format(
         &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
     ) {
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
@@ -167,9 +167,9 @@ impl Renderer {
     /// (leaving active state intact for `old_format`) when wide uploads are skipped and build fails.
     pub(crate) fn promote_compact_glyph_format(
         &mut self,
-        device: &wgpu::Device,
-        old_format: wgpu::TextureFormat,
-        new_format: wgpu::TextureFormat,
+        device: &rune_gpu::Device,
+        old_format: rune_gpu::TextureFormat,
+        new_format: rune_gpu::TextureFormat,
     ) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
@@ -202,7 +202,7 @@ impl Renderer {
         true
     }
 
-    pub(crate) fn rebind_compact_glyphs_for_uber(&mut self, device: &wgpu::Device) {
+    pub(crate) fn rebind_compact_glyphs_for_uber(&mut self, device: &rune_gpu::Device) {
         let supported = supports_compact_glyphs(device);
         if !supported {
             self.apply_compact_lifecycle(CompactLifecycleEvent::UberChanged { supported: false });
@@ -295,7 +295,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn shrink_compact_glyphs_if_oversized(&mut self, device: &wgpu::Device) -> bool {
+    pub(crate) fn shrink_compact_glyphs_if_oversized(&mut self, device: &rune_gpu::Device) -> bool {
         let Some(cg) = self.compact_glyphs.active_mut() else {
             return false;
         };
@@ -318,13 +318,13 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn collect_built_pipelines(
         &self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         built: &CompactGlyphBuildOutput,
     ) -> Option<(
-        wgpu::RenderPipeline,
-        Option<wgpu::RenderPipeline>,
-        Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-        Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+        rune_gpu::RenderPipeline,
+        Option<rune_gpu::RenderPipeline>,
+        Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+        Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     )> {
         let primary_pipe = take_pipeline_for(device, self.uber_key, self.format, built)?;
         let primary_unfaded = take_unfaded_pipeline_for(device, self.uber_key, self.format, built);
@@ -346,7 +346,7 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn finish_compact_glyph_build(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
         instances: &[Instance],
         built: CompactGlyphBuildOutput,
@@ -415,7 +415,7 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     fn finish_active_compact_glyph_build(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
         instances: &[Instance],
         first_dirty: usize,
@@ -509,7 +509,7 @@ impl Renderer {
     /// to the pixel-identical wide `128 B` stream, notifying `frame_wake` on completion.
     pub(crate) fn prepare_compact_glyphs(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
         instances: &[Instance],
         allow_compact: bool,

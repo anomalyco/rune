@@ -1,54 +1,29 @@
-//! CLDR formatting for one locale from ICU4X's compiled data on native targets and the browser's
-//! `Intl.*` APIs on `wasm32-unknown-unknown`, each formatter built on first use.
+//! CLDR formatting for one locale from compact first-party CLDR tables on native and non-browser
+//! targets and the browser's `Intl.*` APIs on `wasm32-unknown-unknown`.
 
+#[cfg(feature = "runtime")]
+mod datetime;
 #[cfg(all(
     feature = "runtime",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
-use std::sync::OnceLock;
+mod names_data;
+#[cfg(all(
+    feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod relative_data;
 
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-use fixed_decimal::{Decimal, FloatPrecision, SignedRoundingMode, UnsignedRoundingMode};
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-use icu_decimal::DecimalFormatter;
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-use icu_decimal::options::DecimalFormatterOptions;
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-use icu_list::ListFormatter;
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-use icu_list::options::{ListFormatterOptions, ListLength};
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-use icu_locale::Locale;
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-use icu_plurals::{PluralOperands, PluralRules};
-#[cfg(all(
-    feature = "runtime",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-use writeable::Writeable;
+#[cfg(feature = "runtime")]
+pub use datetime::{DateSkeleton, RelativeNumeric, RelativeUnit, TimeZone};
 
-#[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(feature = "runtime")]
+use rune_core::{
+    DateFieldFormat, DateLocaleData, DateLocaleSource, DecimalSymbols, HourCycle, NameWidth,
+    Weekday,
+};
+
+#[cfg(feature = "runtime")]
 use crate::Decimal;
 
 /// A CLDR plural category, in the order the generated plural tables use.
@@ -89,35 +64,18 @@ impl PluralCategory {
         self as usize
     }
 
-    #[cfg(all(
-        feature = "runtime",
-        not(all(target_arch = "wasm32", target_os = "unknown"))
-    ))]
-    fn from_icu(category: icu_plurals::PluralCategory) -> Self {
-        match category {
-            icu_plurals::PluralCategory::Zero => Self::Zero,
-            icu_plurals::PluralCategory::One => Self::One,
-            icu_plurals::PluralCategory::Two => Self::Two,
-            icu_plurals::PluralCategory::Few => Self::Few,
-            icu_plurals::PluralCategory::Many => Self::Many,
-            icu_plurals::PluralCategory::Other => Self::Other,
-        }
-    }
 }
 
-/// One locale's formatters. A formatter whose data is missing for the locale falls back to the
-/// root locale's; without either, plurals read `other`, numbers show ASCII digits and lists join
-/// with commas.
+/// One locale's formatters resolved eagerly into compact static CLDR table indices (zero locks,
+/// falling back along CLDR `parentLocales` to the root locale `und`).
 #[cfg(all(
     feature = "runtime",
     not(all(target_arch = "wasm32", target_os = "unknown"))
 ))]
 pub(crate) struct Formats {
-    locale: Locale,
-    plurals: OnceLock<Option<PluralRules>>,
-    decimal: OnceLock<Option<DecimalFormatter>>,
-    list: OnceLock<Option<ListFormatter>>,
-    list_or: OnceLock<Option<ListFormatter>>,
+    tag: Box<str>,
+    locale: crate::cldr::LocaleId,
+    resolved: crate::cldr::Resolved,
 }
 
 #[cfg(all(
@@ -126,114 +84,128 @@ pub(crate) struct Formats {
 ))]
 impl Formats {
     pub(crate) fn new(tag: &str) -> Self {
+        let locale = crate::cldr::LocaleId::parse_or_und(tag);
+        let resolved = crate::cldr::Resolved::for_locale(&locale);
         Self {
-            locale: Locale::try_from_str(tag).unwrap_or(Locale::UNKNOWN),
-            plurals: OnceLock::new(),
-            decimal: OnceLock::new(),
-            list: OnceLock::new(),
-            list_or: OnceLock::new(),
+            tag: Box::from(tag),
+            locale,
+            resolved,
         }
     }
 
     pub(crate) fn root() -> Self {
         Self {
-            locale: Locale::UNKNOWN,
-            plurals: OnceLock::new(),
-            decimal: OnceLock::new(),
-            list: OnceLock::new(),
-            list_or: OnceLock::new(),
+            tag: Box::from("und"),
+            locale: crate::cldr::LocaleId::UND,
+            resolved: crate::cldr::Resolved::ROOT,
         }
     }
 
     pub(crate) fn plural(&self, count: u64) -> PluralCategory {
-        self.plural_operands(count)
+        self.resolved.plural(count)
     }
 
     pub(crate) fn plural_i64(&self, count: i64) -> PluralCategory {
-        self.plural_operands(count.unsigned_abs())
+        self.resolved.plural(count.unsigned_abs())
     }
 
     pub(crate) fn plural_decimal(&self, count: &Decimal) -> PluralCategory {
-        self.plural_operands(count)
-    }
-
-    fn plural_operands(&self, operands: impl Into<PluralOperands>) -> PluralCategory {
-        let rules = self.plurals.get_or_init(|| {
-            PluralRules::try_new_cardinal((&self.locale).into())
-                .or_else(|_| PluralRules::try_new_cardinal(Locale::UNKNOWN.into()))
-                .ok()
-        });
-        rules.as_ref().map_or(PluralCategory::Other, |rules| {
-            PluralCategory::from_icu(rules.category_for(operands))
-        })
+        self.resolved.plural_decimal(count)
     }
 
     /// `n` with the locale's digits and grouping, as `Intl.NumberFormat(locale)` shows an integer.
     pub(crate) fn integer(&self, n: i64) -> String {
-        self.format(&Decimal::from(n))
+        self.resolved.format_decimal(&Decimal::from(n))
     }
 
     /// `n` rounded half away from zero to at most `max_fraction` digits, trailing zeros dropped,
     /// as `Intl.NumberFormat(locale, { maximumFractionDigits })` shows it.
     pub(crate) fn decimal_to(&self, n: f64, max_fraction: u8) -> String {
-        let Ok(mut value) = Decimal::try_from_f64(n, FloatPrecision::RoundTrip) else {
+        let Ok(mut value) = Decimal::try_from_f64_round_trip(n) else {
             return format!("{n}");
         };
-        value.round_with_mode(
-            -i16::from(max_fraction),
-            SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
-        );
-        value.absolute.trim_end();
-        self.format(&value)
+        value.round_half_expand(-i16::from(max_fraction));
+        value.trim_end();
+        self.resolved.format_decimal(&value)
     }
 
     /// The items joined as the locale's long conjunction (`a, b and c`, `a, b und c`).
     pub(crate) fn list<'a>(&self, items: impl Iterator<Item = &'a str> + Clone) -> String {
-        let formatter = self.list.get_or_init(|| {
-            let options = ListFormatterOptions::default().with_length(ListLength::Wide);
-            ListFormatter::try_new_and((&self.locale).into(), options)
-                .or_else(|_| ListFormatter::try_new_and(Locale::UNKNOWN.into(), options))
-                .ok()
-        });
-        match formatter {
-            Some(formatter) => formatter.format(items).write_to_string().into_owned(),
-            None => join_commas(items),
-        }
+        self.resolved.list_and(items)
     }
 
     /// The items joined as the locale's long disjunction (`a, b, or c`, `a, b oder c`).
     pub(crate) fn list_or<'a>(&self, items: impl Iterator<Item = &'a str> + Clone) -> String {
-        let formatter = self.list_or.get_or_init(|| {
-            let options = ListFormatterOptions::default().with_length(ListLength::Wide);
-            ListFormatter::try_new_or((&self.locale).into(), options)
-                .or_else(|_| ListFormatter::try_new_or(Locale::UNKNOWN.into(), options))
-                .ok()
-        });
-        match formatter {
-            Some(formatter) => formatter.format(items).write_to_string().into_owned(),
-            None => join_commas(items),
-        }
+        self.resolved.list_or(items)
     }
 
     pub(crate) fn format_decimal(&self, value: &Decimal) -> String {
-        self.format(value)
+        self.resolved.format_decimal(value)
     }
 
-    fn format(&self, value: &Decimal) -> String {
-        let formatter = self.decimal.get_or_init(|| {
-            DecimalFormatter::try_new((&self.locale).into(), DecimalFormatterOptions::default())
-                .or_else(|_| {
-                    DecimalFormatter::try_new(
-                        Locale::UNKNOWN.into(),
-                        DecimalFormatterOptions::default(),
-                    )
-                })
-                .ok()
-        });
-        match formatter {
-            Some(formatter) => formatter.format(value).write_to_string().into_owned(),
-            None => value.to_string(),
-        }
+    pub(crate) fn decimal_symbols(&self) -> DecimalSymbols {
+        self.resolved.decimal_symbols()
+    }
+
+    pub(crate) fn date_field_format(&self) -> DateFieldFormat {
+        DateFieldFormat::from_locale(&self.tag)
+    }
+
+    pub(crate) fn hour_cycle(&self) -> HourCycle {
+        rune_core::hour_cycle::from_locale_tag(&self.tag).unwrap_or(HourCycle::H24)
+    }
+
+    pub(crate) fn first_day_of_week(&self) -> Weekday {
+        Weekday::first_day_from_locale(&self.tag)
+    }
+
+    pub(crate) fn ordinal(&self, count: u64) -> PluralCategory {
+        self.resolved.ordinal(count)
+    }
+
+    pub(crate) fn ordinal_i64(&self, count: i64) -> PluralCategory {
+        self.resolved.ordinal(count.unsigned_abs())
+    }
+
+    pub(crate) fn date_time(
+        &self,
+        epoch_ms: i64,
+        skeleton: DateSkeleton,
+        tz: TimeZone,
+    ) -> String {
+        datetime::format_date_time(&self.tag, self.hour_cycle(), epoch_ms, skeleton, tz)
+    }
+
+    pub(crate) fn relative(
+        &self,
+        value: i64,
+        unit: RelativeUnit,
+        numeric: RelativeNumeric,
+    ) -> String {
+        datetime::format_relative(
+            &self.tag,
+            value,
+            unit,
+            numeric,
+            |abs| self.plural(abs),
+            |abs| self.resolved.format_decimal(&Decimal::from(abs)),
+        )
+    }
+
+    pub(crate) fn month_names(&self, width: NameWidth) -> [String; 12] {
+        datetime::month_names(&self.tag, width)
+    }
+
+    pub(crate) fn weekday_names(&self, width: NameWidth) -> [String; 7] {
+        datetime::weekday_names(&self.tag, width)
+    }
+
+    pub(crate) fn day_periods(&self) -> (String, String) {
+        datetime::day_periods(&self.tag)
+    }
+
+    pub(crate) fn date_locale_data(&self) -> DateLocaleData {
+        datetime::date_locale_data(&self.tag)
     }
 }
 
@@ -290,9 +262,67 @@ impl Formats {
     pub(crate) fn format_decimal(&self, value: &Decimal) -> String {
         crate::web_intl::format_decimal(&self.locale, value)
     }
+
+    pub(crate) fn decimal_symbols(&self) -> DecimalSymbols {
+        crate::web_intl::decimal_symbols(&self.locale)
+    }
+
+    pub(crate) fn date_field_format(&self) -> DateFieldFormat {
+        crate::web_intl::date_field_format(&self.locale)
+    }
+
+    pub(crate) fn hour_cycle(&self) -> HourCycle {
+        crate::web_intl::hour_cycle(&self.locale)
+    }
+
+    pub(crate) fn ordinal(&self, count: u64) -> PluralCategory {
+        crate::web_intl::ordinal(&self.locale, count)
+    }
+
+    pub(crate) fn ordinal_i64(&self, count: i64) -> PluralCategory {
+        crate::web_intl::ordinal_i64(&self.locale, count)
+    }
+
+    pub(crate) fn date_time(
+        &self,
+        epoch_ms: i64,
+        skeleton: DateSkeleton,
+        tz: TimeZone,
+    ) -> String {
+        crate::web_intl::format_date_time(&self.locale, epoch_ms, skeleton, tz)
+    }
+
+    pub(crate) fn relative(
+        &self,
+        value: i64,
+        unit: RelativeUnit,
+        numeric: RelativeNumeric,
+    ) -> String {
+        crate::web_intl::format_relative(&self.locale, value, unit, numeric)
+    }
+
+    pub(crate) fn month_names(&self, width: NameWidth) -> [String; 12] {
+        crate::web_intl::month_names(&self.locale, width)
+    }
+
+    pub(crate) fn weekday_names(&self, width: NameWidth) -> [String; 7] {
+        crate::web_intl::weekday_names(&self.locale, width)
+    }
+
+    pub(crate) fn day_periods(&self) -> (String, String) {
+        crate::web_intl::day_periods(&self.locale)
+    }
+
+    pub(crate) fn date_locale_data(&self) -> DateLocaleData {
+        crate::web_intl::date_locale_data(&self.locale)
+    }
+
+    pub(crate) fn first_day_of_week(&self) -> Weekday {
+        Weekday::first_day_from_locale(&self.locale)
+    }
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) fn join_commas<'a>(items: impl Iterator<Item = &'a str> + Clone) -> String {
     let mut count = 0usize;
     let mut bytes = 0usize;
@@ -316,8 +346,9 @@ pub(crate) fn join_commas<'a>(items: impl Iterator<Item = &'a str> + Clone) -> S
 /// CLDR plural selection, number formatting, and list formatting for one BCP 47 locale tag,
 /// usable without a generated [`Catalog`](crate::Catalog).
 ///
-/// Each underlying ICU4X formatter is built on first use. An empty or invalid tag falls back to
-/// the CLDR root locale (`und`).
+/// Backed by compact static CLDR tables on native and non-browser targets (and browser `Intl.*`
+/// on `wasm32-unknown-unknown`). An empty or invalid tag falls back to the CLDR root locale
+/// (`und`).
 #[cfg(feature = "runtime")]
 pub struct LocaleFormats(Formats);
 
@@ -382,8 +413,93 @@ impl LocaleFormats {
     pub fn list_or<S: AsRef<str>>(&self, items: &[S]) -> String {
         self.0.list_or(items.iter().map(AsRef::as_ref))
     }
+
+    /// Decimal and thousands-grouping separators for this locale.
+    pub fn decimal_symbols(&self) -> DecimalSymbols {
+        self.0.decimal_symbols()
+    }
+
+    /// Short numeric date segment order, separators, and padding rules for this locale.
+    pub fn date_field_format(&self) -> DateFieldFormat {
+        self.0.date_field_format()
+    }
+
+    /// Default 12-hour vs. 24-hour clock cycle for this locale (honoring `-u-hc-*`).
+    pub fn hour_cycle(&self) -> HourCycle {
+        self.0.hour_cycle()
+    }
+
+    /// The CLDR ordinal plural category for `count` in this locale (`1st` -> `One`, `2nd` -> `Two`,
+    /// `3rd` -> `Few`, `4th` -> `Other` in English).
+    pub fn ordinal(&self, count: u64) -> PluralCategory {
+        self.0.ordinal(count)
+    }
+
+    /// The CLDR ordinal plural category for signed integer `count` in this locale (uses
+    /// `count.unsigned_abs()` so `i64::MIN` never overflows).
+    pub fn ordinal_i64(&self, count: i64) -> PluralCategory {
+        self.0.ordinal_i64(count)
+    }
+
+    /// Formats an ICU MessageFormat `template` (also accepting Rune `{{name}}` placeholders) using
+    /// this locale's cardinal/ordinal plural rules and number formatting.
+    pub fn format_icu(&self, template: &str, args: &[(&str, crate::icu::Arg<'_>)]) -> String {
+        crate::icu::render(template, &self.0, args)
+    }
+
+    /// Formats `epoch_ms` as a localized date according to `skeleton` in `tz`.
+    pub fn date(&self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
+        self.0.date_time(epoch_ms, skeleton, tz)
+    }
+
+    /// Formats `epoch_ms` as a localized time according to `skeleton` in `tz`.
+    pub fn time(&self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
+        self.0.date_time(epoch_ms, skeleton, tz)
+    }
+
+    /// Formats `epoch_ms` as a localized date/time according to `skeleton` in `tz`.
+    pub fn date_time(&self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
+        self.0.date_time(epoch_ms, skeleton, tz)
+    }
+
+    /// Formats a relative offset `value` in `unit` (negative = past, positive = future) using
+    /// `numeric` (`Auto` prefers words like `"yesterday"` / `"昨日"`, `Always` uses numeric form).
+    pub fn relative(&self, value: i64, unit: RelativeUnit, numeric: RelativeNumeric) -> String {
+        self.0.relative(value, unit, numeric)
+    }
+
+    /// Standalone (nominative) month names (`January..December`) at `width` in this locale.
+    pub fn month_names(&self, width: NameWidth) -> [String; 12] {
+        self.0.month_names(width)
+    }
+
+    /// Standalone weekday names (`Sunday..Saturday`) at `width` in this locale.
+    pub fn weekday_names(&self, width: NameWidth) -> [String; 7] {
+        self.0.weekday_names(width)
+    }
+
+    /// Localized 12-hour day-period markers `(AM, PM)` for this locale.
+    pub fn day_periods(&self) -> (String, String) {
+        self.0.day_periods()
+    }
+
+    /// First day of the week for this locale (honoring `-u-fw-*` and CLDR `weekData`).
+    pub fn first_day_of_week(&self) -> Weekday {
+        self.0.first_day_of_week()
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl DateLocaleSource for LocaleFormats {
+    fn date_locale_data(&self) -> DateLocaleData {
+        self.0.date_locale_data()
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]
 #[path = "format_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "runtime"))]
+#[path = "format_datetime_tests.rs"]
+mod datetime_tests;

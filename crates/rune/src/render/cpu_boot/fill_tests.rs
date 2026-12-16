@@ -316,3 +316,64 @@ fn cpu_fill_and_flush_never_fabricate_zero_masks_for_dropped_outline_records() {
         );
     });
 }
+
+#[test]
+fn fill_scratch_row_groups_retains_steady_batches_and_trims() {
+    let sample = "The quick brown fox jumps over the lazy dog 0123456789";
+    let queue_phases = |text: &mut TextSystem, s: &str, size: f32| {
+        text.begin_frame();
+        let layout = text.layout_rich(s, &[], TextStyle::new(size, 400.0), 1.0, None);
+        let mut quads = Vec::new();
+        for phase in [0.0f32, 0.25, 0.5] {
+            text.glyphs_for_layout(&layout, 1.0, [phase, 0.0], true, &mut quads);
+        }
+    };
+
+    let mut t1 = TextSystem::default();
+    let _ = t1.set_respect_user_font_smoothing(false);
+    t1.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    attach_text(&mut t1.atlas);
+    queue_phases(&mut t1, sample, 15.0);
+
+    let mut scratch = FillScratch::default();
+    let r1 = fill_with_scratch(&mut t1.atlas, &|_| Spawn(1), &mut scratch);
+    assert!(r1.masks > 0);
+    assert!(!scratch.groups.is_empty());
+    let steady_group_bytes = scratch.groups.retained_bytes();
+    let steady_total_bytes = scratch.retained_bytes();
+    assert!(steady_group_bytes > 0);
+
+    // Repeat identical steady batch: CSR row-group scratch does not reallocate.
+    let mut t2 = TextSystem::default();
+    let _ = t2.set_respect_user_font_smoothing(false);
+    t2.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    attach_text(&mut t2.atlas);
+    queue_phases(&mut t2, sample, 15.0);
+    let r2 = fill_with_scratch(&mut t2.atlas, &|_| Spawn(1), &mut scratch);
+    assert_eq!((r2.masks, r2.texels), (r1.masks, r1.texels));
+    assert_eq!(scratch.groups.retained_bytes(), steady_group_bytes);
+    assert_eq!(scratch.retained_bytes(), steady_total_bytes);
+
+    // clear() empties groups while keeping warm allocations.
+    scratch.clear();
+    assert!(scratch.groups.is_empty());
+    assert_eq!(scratch.groups.retained_bytes(), steady_group_bytes);
+
+    // Closing the steady window keeps buffers warm; a tiny next batch shrinks via 2× hysteresis.
+    scratch.trim_unused();
+    assert!(scratch.groups.retained_bytes() > 0);
+
+    let mut t3 = TextSystem::default();
+    let _ = t3.set_respect_user_font_smoothing(false);
+    t3.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    attach_text(&mut t3.atlas);
+    queue_text(&mut t3, "a", 14.0);
+    assert!(fill_with_scratch(&mut t3.atlas, &|_| Spawn(1), &mut scratch).masks > 0);
+    scratch.trim_unused();
+    assert!(scratch.groups.retained_bytes() < steady_group_bytes);
+
+    // release_all() drops row-group and fill scratch buffers to exact 0 B.
+    scratch.release_all();
+    assert_eq!(scratch.groups.retained_bytes(), 0);
+    assert_eq!(scratch.retained_bytes(), 0);
+}

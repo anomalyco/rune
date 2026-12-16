@@ -1,45 +1,122 @@
-//! Non-transacted `Mode::Plain` directory swap, crash recovery (`repair_interrupted`), and
-//! unified `publish` / `retire` dispatch (KTM TxF with plain fallback).
+//! Non-transacted `Mode::Plain` and `Mode::InPlace` directory swap, crash recovery
+//! (`repair_interrupted`), and unified `publish` / `publish_ext` / `retire` dispatch (KTM TxF
+//! with plain and in-place fallbacks).
 
 #![forbid(unsafe_code)]
 
 use std::io;
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use crate::handoff::windows::{PublishFailure, RepairAction, repair_plan};
 use crate::store::UpdateStore;
 pub use crate::tx::windows::{
-    FAULT_SWAP_THREE_STEP_PLACE_NEW, publish_plain_with_status as publish_plain,
-    retire_dir_retrying, unlink_node,
+    EVACUATION_COMPLETE_MARKER, FAULT_SWAP_THREE_STEP_PLACE_NEW, FAULT_WIN_INPLACE_MID_POPULATE,
+    PublishError, STAGE_DRAINING_MARKER, is_dir_hold_error, merge_into_dir, os_has_txf_driver,
+    publish_inplace, publish_plain_with_status as publish_plain, retire_dir_retrying, unlink_node,
 };
 
-use super::txf::{self, Mode, TransactedError};
-use super::{bundle, receipt};
+use super::txf::{self, Mode, TransactedError, TransactedPhase};
+use super::{SEQ, beside, bundle, receipt};
 
-/// Publishes `stage` into `root` (moving `root` aside to `previous`), preferring KTM TxF and
-/// falling back to [`publish_plain`] on explicit `tx_not_supported` errors.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Publishes `stage` into `root` (moving `root` aside to `previous`), preferring KTM TxF when
+/// available on this OS and falling back to [`publish_plain`] on explicit `tx_not_supported`
+/// errors.
 pub fn publish(
     root: &Path,
     stage: &Path,
     previous: &Path,
 ) -> Result<Mode, (io::Error, PublishFailure)> {
+    if !os_has_txf_driver() {
+        return publish_plain(root, stage, previous).map(|()| Mode::Plain);
+    }
     match txf::publish_transacted(root, stage, previous) {
         Ok(mode) => Ok(mode),
         Err(TransactedError::Unsupported(_)) => {
             publish_plain(root, stage, previous).map(|()| Mode::Plain)
         }
-        Err(TransactedError::Failed(e)) => Err((e, PublishFailure::Unchanged)),
+        Err(TransactedError::Failed { err, .. }) => Err((err, PublishFailure::Unchanged)),
     }
 }
 
-/// Retires `old` via KTM TxF with plain handle-bound fallback.
+/// Extended publish dispatch supporting per-operation KTM TxF latching (`try_txf`) and optional
+/// `Mode::InPlace` fallback (`allow_inplace`) when `MoveOldAside` is blocked with a directory-hold
+/// error while `root` remains intact (`PublishFailure::Unchanged`).
+///
+/// Never falls back to `Mode::InPlace` on KTM `Begin`, `PlaceNew`, or `Commit` failures, or after
+/// `root` has already moved aside during plain swap.
+pub fn publish_ext(
+    root: &Path,
+    stage: &Path,
+    previous: &Path,
+    exe_name: Option<&str>,
+    companion_dll: Option<&str>,
+    try_txf: &mut bool,
+    allow_inplace: bool,
+) -> Result<Mode, (PublishError, PublishFailure)> {
+    if *try_txf {
+        match txf::publish_transacted(root, stage, previous) {
+            Ok(mode) => return Ok(mode),
+            Err(TransactedError::Unsupported(_)) => {
+                *try_txf = false;
+            }
+            Err(TransactedError::Failed { phase, err }) => {
+                if allow_inplace
+                    && phase == TransactedPhase::MoveOldAside
+                    && root.exists()
+                    && is_dir_hold_error(&err)
+                {
+                    return publish_inplace(root, stage, previous, exe_name, companion_dll)
+                        .map(|()| Mode::InPlace);
+                }
+                let diag_phase = match phase {
+                    TransactedPhase::Begin | TransactedPhase::MoveOldAside => "move",
+                    TransactedPhase::PlaceNew => "place",
+                    TransactedPhase::Commit => "commit",
+                };
+                return Err((
+                    PublishError::new(diag_phase, root, err),
+                    PublishFailure::Unchanged,
+                ));
+            }
+        }
+    }
+
+    match publish_plain(root, stage, previous) {
+        Ok(()) => Ok(Mode::Plain),
+        Err((e, status)) => {
+            if allow_inplace
+                && status == PublishFailure::Unchanged
+                && root.exists()
+                && is_dir_hold_error(&e)
+            {
+                return publish_inplace(root, stage, previous, exe_name, companion_dll)
+                    .map(|()| Mode::InPlace);
+            }
+            let phase = if status == PublishFailure::Unchanged {
+                "move"
+            } else {
+                "place"
+            };
+            Err((PublishError::new(phase, root, e), status))
+        }
+    }
+}
+
+/// Retires `old` via KTM TxF (when available) with plain handle-bound fallback.
 pub fn retire(old: &Path, guard_exe: Option<&str>) -> io::Result<Mode> {
+    if !os_has_txf_driver() {
+        return unlink_node(None, old, guard_exe).map(|()| Mode::Plain);
+    }
     match txf::retire_transacted(old, guard_exe) {
         Ok(mode) => Ok(mode),
         Err(TransactedError::Unsupported(_)) => {
             unlink_node(None, old, guard_exe).map(|()| Mode::Plain)
         }
-        Err(TransactedError::Failed(e)) => Err(e),
+        Err(TransactedError::Failed { err, .. }) => Err(err),
     }
 }
 
@@ -48,8 +125,98 @@ pub fn retire_retrying(old: &Path, guard_exe: Option<&str>) -> io::Result<Mode> 
     retire_dir_retrying(old, guard_exe)
 }
 
-/// Recovers an interrupted `Mode::Plain` swap (where a helper crashed between `MoveOldAside` and
-/// `PlaceNew`, leaving `root` absent and a dead `.{name}.old-<pid>` sibling beside it).
+fn stage_has_draining_marker(dir: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(dir.join(STAGE_DRAINING_MARKER)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    )
+}
+
+fn retire_interrupted_stage(
+    root: &Path,
+    restored_old: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    store: Option<&dyn UpdateStore>,
+) {
+    let store_rel = store.and_then(receipt::staged);
+    let (dir, is_broken) = if let Some(ref st) = store_rel {
+        let path = st.staged_path(root);
+        let intact = !stage_has_draining_marker(&path)
+            && path.join(exe_name).is_file()
+            && bundle::matches_id_for_version(
+                &path,
+                exe_name,
+                companion_dll,
+                &st.bundle,
+                &st.version,
+            );
+        (path, !intact)
+    } else {
+        #[cfg(feature = "win-install")]
+        {
+            let Some(path) = crate::win_install::read_stage_receipt(root)
+                .and_then(|disk| root.parent().map(|p| p.join(disk.dir)))
+            else {
+                return;
+            };
+            let needs_dll = companion_dll.is_some_and(|d| root.join(d).is_file());
+            let dll_ok = !needs_dll || companion_dll.is_none_or(|d| path.join(d).is_file());
+            let intact = !stage_has_draining_marker(&path) && path.join(exe_name).is_file() && dll_ok;
+            (path, !intact)
+        }
+        #[cfg(not(feature = "win-install"))]
+        {
+            return;
+        }
+    };
+    if !is_broken || dir == restored_old || dir == root {
+        return;
+    }
+    if let Some(stage_name) = dir.file_name().and_then(|n| n.to_str()) {
+        if let Some(store) = store {
+            receipt::clear_stage_if_dir(root, store, stage_name);
+        } else {
+            #[cfg(feature = "win-install")]
+            crate::win_install::clear_stage_receipt(root, Some(stage_name));
+        }
+    }
+    retire_retrying(&dir, Some(exe_name)).ok();
+}
+
+fn place_bundle_into_root(
+    src: &Path,
+    root: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+) -> bool {
+    match std::fs::symlink_metadata(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(src, root).is_ok(),
+        Ok(meta)
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 =>
+        {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let scrap = beside(root, &format!("repair-{}-{seq}", std::process::id()));
+            match publish_inplace(root, src, &scrap, Some(exe_name), companion_dll) {
+                Ok(()) => {
+                    retire_retrying(&scrap, None).ok();
+                    root.join(exe_name).is_file()
+                }
+                Err(_) => {
+                    std::fs::remove_dir(&scrap).ok();
+                    false
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Recovers an interrupted `Mode::Plain` or `Mode::InPlace` swap (where a helper crashed between
+/// `MoveOldAside` and `PlaceNew`, or mid-`populate_dir` before placing `exe_name`, leaving
+/// `root\<exe_name>` absent while a dead `.{name}.old-<pid>` sibling or verified stage remains).
 ///
 /// Uses [`repair_plan`] to decide whether to promote a verified staged bundle or restore `.old-*`.
 /// Must run before any `.old-*` cleanup can execute.
@@ -59,8 +226,8 @@ pub fn repair_interrupted(
     companion_dll: Option<&str>,
     store: Option<&dyn UpdateStore>,
 ) -> bool {
-    let root_exists = root.exists();
-    if root_exists {
+    let root_intact = root.join(exe_name).is_file();
+    if root_intact {
         return false;
     }
     let Some(parent) = root.parent() else {
@@ -88,6 +255,9 @@ pub fn repair_interrupted(
 
     let verified_stage = store.and_then(receipt::staged).and_then(|st| {
         let staged_dir = st.staged_path(root);
+        if stage_has_draining_marker(&staged_dir) {
+            return None;
+        }
         bundle::matches_id_for_version(
             &staged_dir,
             exe_name,
@@ -98,11 +268,60 @@ pub fn repair_interrupted(
         .then_some((staged_dir, st.version))
     });
 
-    match repair_plan(root_exists, verified_stage.is_some(), dead_old.is_some()) {
+    // When `root` still exists as a directory without `exe_name`, an `InPlace` swap was
+    // interrupted mid-flight:
+    // - If `dead_old` contains `EVACUATION_COMPLETE_MARKER` (Phase 2 crash), `dead_old` is a 100%
+    //   complete backup of v1 while `root` holds only partial v2 leftovers -> clean partial v2
+    //   entries and restore `dead_old` (`exe_name` last), then clear/retire any broken stage.
+    // - If `dead_old` lacks `EVACUATION_COMPLETE_MARKER` (Phase 1 evacuation or rollback crash),
+    //   untouched v1 siblings still sit in `root` -> non-destructively merge `dead_old` back into
+    //   `root` (`exe_name` last) preserving every non-colliding v1 file already in `root`.
+    // - Only if no intact `dead_old` exists, merge remaining `verified_stage` entries into `root`.
+    if root.is_dir() {
+        if let Some(old) = dead_old {
+            let evac_complete = match std::fs::symlink_metadata(old.join(EVACUATION_COMPLETE_MARKER))
+            {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => return false,
+            };
+            let restored = if evac_complete {
+                place_bundle_into_root(&old, root, exe_name, companion_dll)
+            } else {
+                merge_into_dir(&old, root, Some(exe_name), companion_dll).is_ok()
+                    && root.join(exe_name).is_file()
+            };
+            if restored {
+                std::fs::remove_file(root.join(EVACUATION_COMPLETE_MARKER)).ok();
+                if evac_complete {
+                    retire_interrupted_stage(root, &old, exe_name, companion_dll, store);
+                }
+                super::log(&format!(
+                    "updater: restored {} from {}",
+                    root.display(),
+                    old.display()
+                ));
+                return true;
+            }
+        }
+        if let Some((staged_dir, version)) = verified_stage
+            && merge_into_dir(&staged_dir, root, Some(exe_name), companion_dll).is_ok()
+            && root.join(exe_name).is_file()
+        {
+            super::log(&format!(
+                "updater: completed interrupted in-place swap of {version} into {}",
+                root.display()
+            ));
+            return true;
+        }
+        return false;
+    }
+
+    match repair_plan(root_intact, verified_stage.is_some(), dead_old.is_some()) {
         RepairAction::NothingNeeded | RepairAction::Unrecoverable => false,
         RepairAction::PromoteVerifiedStage => {
             if let Some((staged_dir, version)) = verified_stage
-                && std::fs::rename(&staged_dir, root).is_ok()
+                && place_bundle_into_root(&staged_dir, root, exe_name, companion_dll)
             {
                 super::log(&format!(
                     "updater: completed interrupted swap of {version} into {}",
@@ -111,7 +330,7 @@ pub fn repair_interrupted(
                 return true;
             }
             if let Some(old) = dead_old
-                && std::fs::rename(&old, root).is_ok()
+                && place_bundle_into_root(&old, root, exe_name, companion_dll)
             {
                 super::log(&format!(
                     "updater: restored {} from {}",
@@ -124,7 +343,7 @@ pub fn repair_interrupted(
         }
         RepairAction::RestorePrevious => {
             if let Some(old) = dead_old
-                && std::fs::rename(&old, root).is_ok()
+                && place_bundle_into_root(&old, root, exe_name, companion_dll)
             {
                 super::log(&format!(
                     "updater: restored {} from {}",
@@ -194,7 +413,7 @@ pub(super) fn check_replaceable(root: &Path) -> Result<(), String> {
     let probe = parent.join(format!(
         ".rune-update-write-probe-{}-{}",
         std::process::id(),
-        super::SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::OpenOptions::new()
         .write(true)

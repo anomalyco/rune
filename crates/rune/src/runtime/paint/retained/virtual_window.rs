@@ -252,11 +252,11 @@ impl RuntimeCore {
             || v.horizontal
             || v.nested
             || v.passed()
-            || v.is_rebased()
-            || v.has_extent_correction()
+            || v.layout_origin != 0.0
+            || f64::from(v.pad_start()) + v.before_f64 >= 16_777_216.0
             // Unpinned `virtual_sticky_headers` stay Phase-A bounded via `ScrollThresholdBounds`;
-            // an actively out-of-window `pinned_header` always fails closed.
-            || v.pinned_header.is_some()
+            // actively out-of-window `pinned_headers` always fail closed.
+            || !v.pinned_headers.is_empty()
             || v.focused_row.is_some()
             || !v.selection.pins.rows().is_empty()
             || !v.selection.pins.texts().is_empty()
@@ -320,8 +320,9 @@ impl RuntimeCore {
         };
         let list_path = self.tree.nodes[list_idx].path.as_str();
         if (self.commit.virtual_fill.is_active()
-            && ((!v.indexed && self.virtual_window_changed()) || self.wants_window(list_path, v)))
-            || v.has_deferred_overscan_fill()
+            && ((!v.indexed && self.virtual_window_changed())
+                || (!v.has_deferred_overscan_fill() && self.wants_window(list_path, v))))
+            || v.has_unhydrated_prefix()
             || v.has_stale_extents()
             || v.is_restored_pending()
             || self.has_unsettled_entering_rows(list_path, v)
@@ -408,11 +409,13 @@ impl RuntimeCore {
         let Some(st) = self.scroll.scrolls.get(&cap.root_node) else { block_cert!() };
         let (arm_list_offset, arm_pinned) = v.at(st.offset, st.pinned());
         let (baked_list_offset, _) = v.at(f64::from(base_scroll_offset.y), false);
+        let deferred_fill = v.has_deferred_overscan_fill();
         if arm_pinned
-            || v.needs_window(arm_list_offset, false)
             || v.viewport_uncovered(arm_list_offset, false)
-            || v.needs_window(baked_list_offset, false)
             || v.viewport_uncovered(baked_list_offset, false)
+            || (!deferred_fill
+                && (v.needs_mounted_window(arm_list_offset, false)
+                    || v.needs_mounted_window(baked_list_offset, false)))
         {
             block_cert!();
         }
@@ -479,7 +482,7 @@ impl RuntimeCore {
             list_viewport_pt: vp,
             scroll_max_y_pt: st.max,
             max_list_offset_pt: max_list_offset,
-            edge_pt: vp * f64::from(v.edge_vp()),
+            edge_pt: if deferred_fill { 0.0 } else { vp * f64::from(v.edge_vp()) },
             mounted_start_end_pt: pad + v.row_end(cur.start),
             mounted_end_start_pt: pad + v.prefix(cur.end),
             painted_interval: painted_coverage.painted_interval,
@@ -601,7 +604,7 @@ impl RuntimeCore {
             || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
             || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()
             || v.camera_max_offset().to_bits() != cert.max_list_offset_pt.to_bits()
-            || (f64::from(v.viewport) * f64::from(v.edge_vp())).to_bits() != cert.edge_pt.to_bits()
+            || (if v.has_deferred_overscan_fill() { 0.0 } else { f64::from(v.viewport) * f64::from(v.edge_vp()) }).to_bits() != cert.edge_pt.to_bits()
             || live_scroll_max != Some(cert.scroll_max_y_pt.to_bits())
         {
             return Err(PoseRejectReason::GenerationMismatch);
@@ -664,7 +667,9 @@ impl RuntimeCore {
         {
             let (lo, lp) = v.at(sy_cl, false);
             debug_assert!(
-                !lp && !v.needs_window(lo, false) && !v.viewport_uncovered(lo, false),
+                !lp
+                    && (v.has_deferred_overscan_fill() || !v.needs_mounted_window(lo, false))
+                    && !v.viewport_uncovered(lo, false),
                 "VirtualWindowCertificate admitted unsafe list_offset={lo} at sy={sy}"
             );
             if cert.has_visible_rows_observer && !allow_visible_slide {
@@ -678,4 +683,75 @@ impl RuntimeCore {
         Ok(())
     }
 
+    /// Returns `true` when `AnimSource::VIRTUAL_FILL` is solely due to the armed scrollport's
+    /// own deferred offscreen overscan hydration (no `virtual_items` and no other virtual list
+    /// waiting for a fill frame), allowing active in-certificate `PoseOnly` scrolling to continue
+    /// until the viewport approaches its mounted boundary or scroll stops.
+    pub(super) fn armed_scrollport_sole_virtual_fill(&self) -> bool {
+        if !self.commit.virtual_items.is_empty() {
+            return false;
+        }
+        let Some(cert) = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|b| b.armed_pose_layer())
+            .and_then(|a| a.virtual_window.as_ref())
+        else {
+            return false;
+        };
+        let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
+            return false;
+        };
+        let armed_path = self.tree.nodes[list_idx].path.as_str();
+        let Some(armed_v) = self.commit.virtuals.get(armed_path) else {
+            return false;
+        };
+        if !armed_v.indexed
+            || !armed_v.has_deferred_overscan_fill()
+            || armed_v.has_unhydrated_prefix()
+        {
+            return false;
+        }
+        self.commit.virtuals.iter().all(|(path, v)| {
+            path == armed_path || !v.indexed || !self.wants_window(path, v)
+        })
+    }
+
+    /// Returns `true` when an armed `PoseOnly` layer has already presented its latest pose with
+    /// zero pending scroll/motion/commit/input/wake work, so an untouched coasting display tick
+    /// can skip without disarming `PoseOnly` or triggering a redundant full `PaintKeep` redraw.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn armed_pose_idle_unchanged(&self) -> bool {
+        let Some(bridge) = self.paint.present.as_deref() else { return false };
+        if bridge.armed_pose_layer().is_none()
+            || bridge.has_pending_pose_wheel()
+            || bridge.has_uncomposited_frame()
+            || bridge.is_animating()
+            || bridge.wants_lazy_pose_arm()
+        {
+            return false;
+        }
+        let now = self.now_clock();
+        !self.animating
+            && !self.needs_commit()
+            && !self.stale()
+            && !self.has_pending_input()
+            && !self.keys_queued()
+            && !self.drag_ends_pending()
+            && !self.live_pending()
+            && !self.any_wheel_ease_active()
+            && !self.touch_coast_animating()
+            && !self.has_active_scroll_coast()
+            && !self.has_pending_frame_captures()
+            && !self.has_pending_subtree_captures()
+            && !self.has_pending_after_presented()
+            && self.host.window_frame.is_none()
+            && self.host.window_opacity.is_none()
+            && self.frame.next_wake_deadline(self.clock).is_none_or(|due| due > now)
+            && self.non_frame_poll_wake_deadline().is_none_or(|due| due > now)
+            && self.motion.loop_wake().is_none_or(|w| w.0 > now)
+            && !self.edit.caret_blink.is_pulsing()
+            && self.edit.caret_blink.due().is_none_or(|(_, due)| due > now)
+    }
 }

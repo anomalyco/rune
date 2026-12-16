@@ -39,7 +39,7 @@ mod hdr_tests;
 mod importer_tests;
 #[cfg(target_os = "linux")]
 pub mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos;
 #[cfg(any(
     not(all(target_arch = "wasm32", target_os = "unknown")),
@@ -62,11 +62,34 @@ mod release;
 mod read_worker_tests;
 #[cfg(test)]
 mod release_tests;
+#[cfg(any(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+    test
+))]
+mod spv;
+#[cfg(test)]
+mod spv_tests;
 #[cfg(test)]
 mod surface_tests;
 #[cfg(test)]
 mod transfer_tests;
 mod types;
+
+/// Lazily registers `rune-media`'s precompiled shader archives (Metal, DXBC, SPIR-V) so
+/// standalone video and color-grading pipelines resolve without `wgsl-compiler`.
+pub(crate) fn register_builtin_libraries() {
+    #[cfg(any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+        test
+    ))]
+    {
+        metal::register_builtin_library();
+        spv::register_builtin_library();
+    }
+    crate::dxbc_archive::register_builtin_library();
+}
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vk_sync_fd;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -101,6 +124,7 @@ pub use hdr::{
 };
 #[doc(hidden)]
 pub use pipeline::Building;
+pub(crate) use pipeline::ImportedToken;
 pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,
@@ -407,14 +431,14 @@ impl NativeSurface {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn push(&self, buffer: macos::PixelBuffer, frame_id: u64) -> Result<(), String> {
         self.push_oriented(buffer, frame_id, Orient::UP)
     }
 
     /// Like [`Self::push`], turning or flipping the frame with `orient` while sampling.
     /// Placement uses `orient.upright(size)`; see [`Orient`].
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn push_oriented(
         &self,
         buffer: macos::PixelBuffer,
@@ -681,7 +705,7 @@ impl NativeSurface {
 /// A device Rune made, `presented` when it draws a window: its GPU is the one shared-texture
 /// producers render on (`windows::adapter_luid`, `linux::import_target`).
 #[doc(hidden)]
-pub fn note_device(device: &wgpu::Device, presented: bool) {
+pub fn note_device(device: &rune_gpu::Device, presented: bool) {
     #[cfg(target_os = "windows")]
     if presented {
         windows::note_adapter(device);

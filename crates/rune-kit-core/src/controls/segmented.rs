@@ -1,9 +1,10 @@
 //! SegmentedControl (`@opencode/ui` navigation/segmented-control): equal segments over a layer
 //! with a sliding raised indicator.
 
-use rune::{El, Icon, TextStyle, Tx, row};
+use rune::{Color, El, Icon, TextStyle, Tx, row};
 
-use crate::{Acts, Kit, ScrollOverflow, State};
+use crate::tokens::metrics::non_neg;
+use crate::{Acts, Kit, ScrollOverflow, SegmentedLook, State, nonblank};
 
 mod control;
 use control::groove;
@@ -46,14 +47,27 @@ fn sanitize_dim(points: f32) -> f32 {
     if points.is_finite() { points.max(1.0) } else { 1.0 }
 }
 
+/// What a [`SegmentedControl`] segment draws in its leading icon slot: a static vector [`Icon`], a
+/// fixed caller-supplied [`El`], or a closure producing an [`El`] from the resolved ink colour.
+pub(super) enum SegmentGlyph {
+    Icon(&'static Icon),
+    El(El),
+    ElWith(Box<dyn FnMut(Color) -> El>),
+}
+
 #[derive(Default)]
 struct Segment {
-    icon: Option<&'static Icon>,
+    key: Option<String>,
+    glyph: Option<SegmentGlyph>,
     trailing: Option<El>,
     help: Option<String>,
     shortcut: Option<String>,
     description: Option<String>,
     controls: Option<String>,
+    aria_disabled: bool,
+    active_fill: Option<Color>,
+    active_ink: Option<Color>,
+    active_border: Option<Color>,
 }
 
 type Pick = Box<dyn Fn(usize, &mut Acts)>;
@@ -84,6 +98,7 @@ fn label_font(k: &Kit) -> TextStyle {
 /// # ;
 /// ```
 pub struct SegmentedControl {
+    key: Option<String>,
     labels: Vec<String>,
     selected: Option<usize>,
     width: Width,
@@ -94,6 +109,10 @@ pub struct SegmentedControl {
     segments: Vec<Segment>,
     as_tabs: bool,
     scrolls: Option<bool>,
+    aria_disabled: bool,
+    focus_follows: bool,
+    look: Option<SegmentedLook>,
+    flat: bool,
     pick: Option<Pick>,
     label: Option<String>,
 }
@@ -106,6 +125,7 @@ impl SegmentedControl {
 
     fn from_labels(labels: Vec<String>, selected: Option<usize>) -> SegmentedControl {
         SegmentedControl {
+            key: None,
             labels,
             selected,
             width: Width::Default,
@@ -116,6 +136,10 @@ impl SegmentedControl {
             segments: Vec::new(),
             as_tabs: false,
             scrolls: None,
+            aria_disabled: false,
+            focus_follows: true,
+            look: None,
+            flat: false,
             pick: None,
             label: None,
         }
@@ -159,9 +183,10 @@ impl SegmentedControl {
         let mut segments = Vec::with_capacity(cap);
         for (l, ic) in items {
             labels.push(l.to_owned());
-            segments.push(Segment { icon: Some(ic), ..Segment::default() });
+            segments.push(Segment { glyph: Some(SegmentGlyph::Icon(ic)), ..Segment::default() });
         }
         SegmentedControl {
+            key: None,
             labels,
             selected,
             width: Width::Default,
@@ -172,6 +197,10 @@ impl SegmentedControl {
             segments,
             as_tabs: false,
             scrolls: None,
+            aria_disabled: false,
+            focus_follows: true,
+            look: None,
+            flat: false,
             pick: None,
             label: None,
         }
@@ -187,6 +216,19 @@ impl SegmentedControl {
         Some(&mut self.segments[i])
     }
 
+    /// Explicit element key placed on the outermost control groove (even when
+    /// [`Self::scrolls`] wraps the segment row).
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = nonblank(key);
+        self
+    }
+    /// Explicit element key for segment `i` (overrides the default `segment{i}` key).
+    pub fn segment_key(mut self, i: usize, key: impl Into<String>) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.key = nonblank(key);
+        }
+        self
+    }
     /// The accessible name of the choice the segments make ("View").
     pub fn label(mut self, l: impl Into<String>) -> Self {
         self.label = Some(l.into());
@@ -284,7 +326,56 @@ impl SegmentedControl {
     /// ```
     pub fn icon(mut self, i: usize, icon: &'static Icon) -> Self {
         if let Some(seg) = self.segment_mut(i) {
-            seg.icon = Some(icon);
+            seg.glyph = Some(SegmentGlyph::Icon(icon));
+        }
+        self
+    }
+    /// Custom leading glyph element for segment `i` (for example an icon-font glyph, a rasterized
+    /// image, or a colour swatch), centred inside an `icon_size × icon_size` box and hidden from
+    /// assistive technology. Keeps its own colours (use [`Self::icon_with`] to tint with the
+    /// segment's resolved ink and hover colour); out-of-range indices are ignored.
+    ///
+    /// ```
+    /// # use rune::el;
+    /// # use rune_kit_core::{Kit, SegmentedControl};
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// SegmentedControl::new(&["List", "Grid"], Some(0))
+    ///     .icon_el(0, el().size(12.0, 12.0).fill(k.c.text_base))
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn icon_el(mut self, i: usize, el: El) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.glyph = Some(SegmentGlyph::El(el));
+        }
+        self
+    }
+    /// Custom leading glyph element for segment `i` built from the segment's resolved ink colour
+    /// (for example a PUA icon-font glyph or an `El::pixels` alpha mask), centred inside an
+    /// `icon_size × icon_size` box and hidden from assistive technology. Out-of-range indices are
+    /// ignored.
+    ///
+    /// For live (`State::Rest`, unselected, interactive) segments whose rest ink differs from the
+    /// look's `active_ink`, `f` is called twice — first with the rest ink and then with
+    /// `active_ink` — and both layers cross-fade inside the segment's own pointer hover group so
+    /// hovering an enclosing `.hover_group()` or moving keyboard focus onto the segment does not
+    /// tint it prematurely. In every other state (or when both inks match), `f` is called once.
+    ///
+    /// ```
+    /// # use rune::text;
+    /// # use rune_kit_core::{Kit, SegmentedControl};
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// SegmentedControl::new(&["Preview", "Code"], Some(0))
+    ///     .icon_with(0, |ink| text("\u{e9b0}").color(ink))
+    ///     .icon_only(true)
+    ///     .build(&k)
+    /// # ;
+    /// ```
+    pub fn icon_with(mut self, i: usize, f: impl FnMut(Color) -> El + 'static) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.glyph = Some(SegmentGlyph::ElWith(Box::new(f)));
         }
         self
     }
@@ -309,7 +400,7 @@ impl SegmentedControl {
             self.segments.resize_with(count, Segment::default);
         }
         for (idx, seg) in self.segments.iter_mut().enumerate() {
-            seg.icon = icons.get(idx).copied().flatten();
+            seg.glyph = icons.get(idx).copied().flatten().map(SegmentGlyph::Icon);
         }
         self
     }
@@ -439,6 +530,69 @@ impl SegmentedControl {
         self.scrolls = Some(on);
         self
     }
+    /// Marks the control and all non-hard-disabled segments `aria-disabled` while keeping them
+    /// focusable and dropping selection handlers.
+    pub fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.aria_disabled = disabled;
+        self
+    }
+    /// Marks segment `i` `aria-disabled` while keeping it focusable (so roving arrows can land on
+    /// it and show tooltips) and dropping its selection handler. Hard `State::Disabled` takes
+    /// precedence.
+    pub fn segment_aria_disabled(mut self, i: usize, disabled: bool) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.aria_disabled = disabled;
+        }
+        self
+    }
+    /// Disables selection-follows-focus so arrow keys move focus between segments without invoking
+    /// [`Self::on_pick`] until the user presses `Space` or `Enter`.
+    pub fn no_focus_follows(mut self) -> Self {
+        self.focus_follows = false;
+        self
+    }
+    /// Overrides the track, active indicator, and segment ink styling for this control (superseding
+    /// `Kit::metrics.segmented_look`).
+    pub fn look(mut self, look: SegmentedLook) -> Self {
+        self.look = Some(look);
+        self
+    }
+    /// Flat presentation: omits the track and indicator ring shadows (and zeroes both border
+    /// widths) without mutating `Kit::metrics`.
+    pub fn flat(mut self) -> Self {
+        self.flat = true;
+        self
+    }
+    /// Sets both the active indicator fill and active text/icon ink colour for segment `i` when
+    /// selected.
+    pub fn segment_active_tint(mut self, i: usize, fill: Color, ink: Color) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.active_fill = Some(fill);
+            seg.active_ink = Some(ink);
+        }
+        self
+    }
+    /// Overrides the active indicator fill colour for segment `i` when selected.
+    pub fn segment_active_fill(mut self, i: usize, fill: Color) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.active_fill = Some(fill);
+        }
+        self
+    }
+    /// Overrides the active text and icon ink colour for segment `i` when selected.
+    pub fn segment_active_ink(mut self, i: usize, ink: Color) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.active_ink = Some(ink);
+        }
+        self
+    }
+    /// Overrides the active indicator border/ring colour for segment `i` when selected.
+    pub fn segment_active_border(mut self, i: usize, color: Color) -> Self {
+        if let Some(seg) = self.segment_mut(i) {
+            seg.active_border = Some(color);
+        }
+        self
+    }
     pub fn on_pick<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static) -> Self {
         self.pick = Some(Box::new(move |i, acts: &mut Acts| {
             let f = f.clone();
@@ -458,7 +612,7 @@ impl SegmentedControl {
     }
 
     fn has_icon(&self, i: usize) -> bool {
-        self.segments.get(i).is_some_and(|s| s.icon.is_some())
+        self.segments.get(i).is_some_and(|s| s.glyph.is_some())
     }
 
     fn resolve_width(&self, k: &Kit, r: &Resolved) -> ResolvedWidth {
@@ -561,14 +715,47 @@ impl SegmentedControl {
         Some(need)
     }
 
-    pub fn build(self, k: &Kit) -> El {
-        let scrolls = self.scrolls.unwrap_or(self.as_tabs && self.width == Width::Fit);
-        if !scrolls {
-            return groove(self.control(k), k);
+    fn resolve_look(&self, k: &Kit) -> SegmentedLook {
+        let mut look = match self.look {
+            Some(l) => SegmentedLook {
+                track_border_width: non_neg(l.track_border_width),
+                indicator_border_width: non_neg(l.indicator_border_width),
+                ..l
+            },
+            None => k.segmented_look(),
+        };
+        if self.flat {
+            look.flat = true;
+            look.track_border_width = 0.0;
+            look.indicator_border_width = 0.0;
         }
-        let radius = k.segmented_metrics().radius;
-        let viewport = row().scroll_x().clip_rounded(radius).child(self.control(k));
-        groove(ScrollOverflow::new("segments", viewport).fill(k.c.layer_01).build(k).shrink().min_w(0.0).clip_rounded(radius), k)
+        look
+    }
+
+    pub fn build(mut self, k: &Kit) -> El {
+        let look = self.resolve_look(k);
+        let key = self.key.take();
+        let scrolls = self.scrolls.unwrap_or(self.as_tabs && self.width == Width::Fit);
+        let mut out = if !scrolls {
+            groove(self.control(k, &look), k, &look)
+        } else {
+            let radius = k.segmented_metrics().radius;
+            let viewport = row().scroll_x().clip_rounded(radius).child(self.control(k, &look));
+            groove(
+                ScrollOverflow::new("segments", viewport)
+                    .fill(look.track_fill)
+                    .build(k)
+                    .shrink()
+                    .min_w(0.0)
+                    .clip_rounded(radius),
+                k,
+                &look,
+            )
+        };
+        if let Some(key) = key {
+            out = out.key(key);
+        }
+        out
     }
 }
 

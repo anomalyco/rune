@@ -15,6 +15,7 @@ pub mod generate;
 pub mod gpu;
 #[cfg(all(test, feature = "gpu"))]
 mod gpu_tests;
+mod json;
 mod layer;
 mod shader;
 mod validate;
@@ -25,13 +26,11 @@ pub use blame::{
 };
 pub use compare::{Difference, PixelBlame, compare};
 
-use serde::{Deserialize, Serialize};
-
 pub const NO_CLIP: [f32; 4] = [-1e6, -1e6, 1e6, 1e6];
 
 /// Same payload as rune::render::Instance; independent so the CPU lane has no
 /// window, GPU, system-font or platform dependency. Source metadata is a sidecar.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Primitive {
     pub node: u32,
     pub source: String,
@@ -44,19 +43,16 @@ pub struct Primitive {
     pub uv: [f32; 4],
     pub clip: [f32; 4],
     pub fade: [f32; 4],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_origin: Option<[f32; 4]>,
     /// For a layer (kind 8), `[turn, pivot_x, pivot_y]`: the composite turns `turn` radians
     /// clockwise about the pivot (device pixels).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<[f32; 3]>,
     /// Signed per-corner rounded-clip radii `[tl, tr, br, bl]` (`Instance::fade[3]`). Layers
     /// also carry theirs in `border` for saved replays.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_radii: Option<[f32; 4]>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Atlas {
     pub width: u32,
     pub height: u32,
@@ -71,7 +67,7 @@ impl Atlas {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Scene {
     pub width: u32,
     pub height: u32,

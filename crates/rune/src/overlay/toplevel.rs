@@ -41,8 +41,8 @@ impl OverlayCore {
 /// Whether `window` is a Wayland toplevel, which is only ever an overlay's fallback backing.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(super) fn is_toplevel(window: &Window) -> bool {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+    use winit::platform::wayland::WindowExtWayland;
+    window.is_wayland()
 }
 
 /// What a toplevel fallback with `input` can do: no capture exclusion, global pointer,

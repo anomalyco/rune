@@ -135,7 +135,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
 
     // Initial load at 800pt (eager populate, Clean).
     let mut v = build_large_list(N, VIEWPORT_H, (0.5, 0.25));
-    let sticky: Rc<[usize]> = Rc::from((0..N).step_by(500).collect::<Vec<_>>());
+    let sticky: Rc<[(usize, u8)]> = Rc::from((0..N).step_by(500).map(|i| (i, 0)).collect::<Vec<_>>());
     v.set_sticky_headers(Some(sticky));
     let _ = v.sync_extents_checked(
         Some(&heights),
@@ -238,7 +238,7 @@ fn fifty_thousand_row_continuous_mixed_width_resize_is_viewport_bounded_with_zer
         for r in v.range.clone() {
             assert_eq!(v.height(&format!("r{r}")), mixed_width_height(w, r));
         }
-        let pinned_h = v.pinned_header.expect("active sticky header at row 25,000");
+        let pinned_h = *v.pinned_headers.as_slice().first().expect("active sticky header at row 25,000");
         assert!(!v.extent_index().is_row_stale(pinned_h));
         assert_eq!(
             v.height(&format!("r{pinned_h}")),

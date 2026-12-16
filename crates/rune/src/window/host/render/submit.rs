@@ -88,10 +88,11 @@ pub(in crate::window::host) fn submit_and_present_window(
         host.note_frame_texture_released();
         return crate::time::now();
     };
-    {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    let frame_submission = {
         let _submit = StageGuard::enter(FrameStage::Submit);
-        renderer.core.submit_tracked(&gpu.queue, encoder);
-    }
+        renderer.core.submit_tracked(&gpu.queue, encoder)
+    };
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
     // either `Terminal` or `Recover`.
@@ -159,18 +160,16 @@ pub(in crate::window::host) fn submit_and_present_window(
     if !gpu.forces_whole_frames()
         && !l.compositor_forces_whole_present()
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
-        // SAFETY: only names the rectangles the next present changed.
-        && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }
     {
         if let Some([left, top, right, bottom]) = coalesce_dx12_present_rects(rects.as_slice()) {
-            hal.set_present_rects(&[windows::Win32::Foundation::RECT {
+            surface.set_present_rects(&[windows_sys::Win32::Foundation::RECT {
                 left,
                 top,
                 right,
                 bottom,
             }]);
         } else {
-            let mut buf = [windows::Win32::Foundation::RECT {
+            let mut buf = [windows_sys::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
                 right: 0,
@@ -178,14 +177,14 @@ pub(in crate::window::host) fn submit_and_present_window(
             }; crate::render::MAX_RECTS];
             let count = rects.len().min(buf.len());
             for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
-                *d = windows::Win32::Foundation::RECT {
+                *d = windows_sys::Win32::Foundation::RECT {
                     left,
                     top,
                     right,
                     bottom,
                 };
             }
-            hal.set_present_rects(&buf[..count]);
+            surface.set_present_rects(&buf[..count]);
         }
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
@@ -345,12 +344,13 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(target_os = "windows")]
     if matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
         && idle_wait.wait_live(
-            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
             || gpu.is_lost(),
         )
         && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
     {
         under_dcomp_dirty = false;
+        l.native.under_dcomp_pending_commit = None;
         if let Err(error) = handover.commit() {
             let msg = format!("the window's new swap chain couldn't take over: {error}");
             terminal_commit_error = crate::window::host::create::handle_rebind_commit_failure(
@@ -371,9 +371,16 @@ pub(in crate::window::host) fn submit_and_present_window(
         }
     }
     #[cfg(target_os = "windows")]
-    if under_dcomp_dirty
-        && !matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
-        && let Some(handover) = l.native.mode.handover()
+    if should_commit_dirty_under_dcomp(
+        &mut l.native.under_dcomp_pending_commit,
+        under_dcomp_dirty,
+        matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. }),
+        l.native.mode.handover().map(|h| h.generation()),
+        || {
+            let poll = rune_gpu::PollType::Wait { submission_index: Some(frame_submission.clone()), timeout: None };
+            idle_wait.wait_submission_live(|| rune_gpu::health::poll(&gpu.device, poll), || gpu.is_lost())
+        },
+    ) && let Some(handover) = l.native.mode.handover()
     {
         handover.commit().ok();
     }
@@ -382,7 +389,7 @@ pub(in crate::window::host) fn submit_and_present_window(
     #[cfg(target_os = "windows")]
     let drag_exit_completed = if l.native.resize_sync.is_leaving() {
         Some(idle_wait.wait_live(
-            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
             || gpu.is_lost(),
         ))
     } else {
@@ -401,7 +408,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         }
     } else if !l.first_frame.ready()
         && idle_wait.wait_live(
-            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
             || gpu.is_lost(),
         )
     {
@@ -423,7 +430,7 @@ pub(in crate::window::host) fn submit_and_present_window(
             )
         }
         && idle_wait.wait_live(
-            || rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()),
+            || rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()),
             || gpu.is_lost(),
         )
     {
@@ -735,6 +742,52 @@ fn native_views_need_sync(key: (winit::window::WindowId, u64), current_empty: bo
 #[inline]
 fn record_native_views_synced(key: (winit::window::WindowId, u64), current_empty: bool) {
     NATIVE_VIEW_EMPTY_CACHE.with(|cache| cache.borrow_mut().record_synced(key, current_empty));
+}
+
+/// Per-frame memo of synchronous GPU drain polls after submit/present so sequential post-present
+/// gates poll the device at most once per wait scope in the same frame.
+#[derive(Default)]
+pub(in crate::window::host) struct FrameIdleWait {
+    polled_ok: Option<bool>,
+    #[cfg(any(target_os = "windows", test))]
+    submission_ok: Option<bool>,
+}
+
+type PollOut = Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>;
+
+impl FrameIdleWait {
+    fn latch_lost(&mut self) -> bool {
+        self.polled_ok = Some(false);
+        #[cfg(any(target_os = "windows", test))]
+        { self.submission_ok = Some(false); }
+        false
+    }
+
+    pub(in crate::window::host) fn wait_live(&mut self, poll: impl FnOnce() -> PollOut, is_lost: impl FnOnce() -> bool) -> bool {
+        let ok = *self.polled_ok.get_or_insert_with(|| super::super::draw::settle::should_commit_rebind(&poll(), false));
+        if ok && !is_lost() { true } else { self.latch_lost() }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub(in crate::window::host) fn wait_submission_live(&mut self, poll: impl FnOnce() -> PollOut, is_lost: impl FnOnce() -> bool) -> bool {
+        let ok = self.polled_ok.unwrap_or_else(|| {
+            *self.submission_ok.get_or_insert_with(|| super::super::draw::settle::should_commit_rebind(&poll(), false))
+        });
+        if ok && !is_lost() { true } else { self.latch_lost() }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn should_commit_dirty_under_dcomp(
+    pending_commit: &mut Option<u64>, sync_dirty: bool, is_rebinding: bool,
+    handover_gen: Option<u64>, wait_submission_live: impl FnOnce() -> bool,
+) -> bool {
+    let Some(hgen) = handover_gen else { *pending_commit = None; return false; };
+    if *pending_commit != Some(hgen) { *pending_commit = sync_dirty.then_some(hgen); }
+    if *pending_commit != Some(hgen) || is_rebinding { return false; }
+    let ok = wait_submission_live();
+    if ok { *pending_commit = None; }
+    ok
 }
 
 #[cfg(test)]

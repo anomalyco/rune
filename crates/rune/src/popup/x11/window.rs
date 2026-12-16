@@ -1,19 +1,17 @@
-//! Native `x11rb::xcb_ffi::XCBConnection` window creation, EWMH popup-menu hints, RandR /
+//! Native `rune_core::linux_x11::XcbConn` window creation, EWMH popup-menu hints, RandR /
 //! `_NET_WORKAREA` queries, pointer/keyboard grabbing, keyboard-mapping cache, and socket `Watch`
 //! management for [`super::X11PopupBackend`].
 
 use std::ffi::c_void;
 use std::os::fd::AsRawFd;
 
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::randr::ConnectionExt as _;
-use x11rb::protocol::shape::ConnectionExt as _;
-use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, ConnectionExt as _, EventMask, KeyButMask,
-    NotifyDetail, NotifyMode, VisualClass,
+use rune_core::linux_x11::{
+    Event as XEvent, XcbConn,
+    xproto::{
+        AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, EventMask, KeyButMask, NotifyDetail,
+        NotifyMode, VisualClass,
+    },
 };
-use x11rb::xcb_ffi::XCBConnection;
 
 use crate::platform::layer_shell::Watch;
 use crate::runtime::Waker;
@@ -36,7 +34,7 @@ pub(super) struct X11PopupAtoms {
 }
 
 impl X11PopupAtoms {
-    fn intern(conn: &XCBConnection) -> Option<Self> {
+    fn intern(conn: &XcbConn) -> Option<Self> {
         let c_type = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE").ok()?;
         let c_popup = conn
             .intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")
@@ -73,7 +71,7 @@ struct X11KeyboardMapping {
 }
 
 impl X11KeyboardMapping {
-    fn refresh(&mut self, conn: &XCBConnection) {
+    fn refresh(&mut self, conn: &XcbConn) {
         let min = conn.setup().min_keycode;
         let max = conn.setup().max_keycode;
         if max < min {
@@ -106,7 +104,7 @@ pub(super) struct X11PopupConnection {
     // Declared FIRST so `Watch::drop` stops and joins its `poll(2)` thread strictly BEFORE
     // `conn` closes the underlying XCB socket FD.
     watch: Option<Watch>,
-    conn: XCBConnection,
+    conn: XcbConn,
     screen: usize,
     root: u32,
     visual: u32,
@@ -122,7 +120,7 @@ pub(super) struct X11PopupConnection {
 
 impl X11PopupConnection {
     pub(super) fn connect(preferred_screen: Option<usize>) -> Option<Self> {
-        let (conn, default_screen) = XCBConnection::connect(None).ok()?;
+        let (conn, default_screen) = XcbConn::connect(None).ok()?;
         let screen = preferred_screen
             .filter(|&s| s < conn.setup().roots.len())
             .unwrap_or(default_screen);
@@ -389,7 +387,7 @@ impl Drop for X11PopupConnection {
     }
 }
 
-/// Converts `x11rb`'s `KeyButMask` into the compact bitmask expected by
+/// Converts X11's `KeyButMask` into the compact bitmask expected by
 /// [`super::keys::decode_x11_modifiers`].
 pub(super) fn key_but_mask_bits(mask: KeyButMask) -> u16 {
     let mut bits = 0u16;

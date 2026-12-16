@@ -31,7 +31,17 @@ impl RuntimeCore {
 
     /// Use the scene's just-sampled local geometry, independent of paint order.
     /// Common ancestor transforms (including scroll) apply to the whole diagram.
+    #[inline]
     pub(in crate::runtime) fn project_shape_links(&self) {
+        if self.tree.versioned_shape_nodes.is_empty() {
+            return;
+        }
+        self.project_shape_links_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn project_shape_links_cold(&self) {
         let mut path = String::new();
         for &i in &self.tree.versioned_shape_nodes {
             let Some(n) = self.tree.nodes.get(i) else { continue };

@@ -54,6 +54,7 @@ impl<S: 'static> crate::App<S> {
                         })
                         .clone();
                     self.shared.core.set_gpu_loss_latch(Some(Arc::clone(&latch)));
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     for overlay in &mut self.overlays {
                         overlay.set_gpu_loss_latch(Some(Arc::clone(&latch)));
                     }
@@ -61,6 +62,7 @@ impl<S: 'static> crate::App<S> {
                 GpuLossPolicy::Recover => {
                     self.gpu_loss_latch = None;
                     self.shared.core.set_gpu_loss_latch(None);
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     for overlay in &mut self.overlays {
                         overlay.set_gpu_loss_latch(None);
                     }
@@ -93,20 +95,20 @@ impl<S: 'static> crate::AppHandle<S> {
     /// ```no_run
     /// use rune::{App, AppSpec, GpuLossPolicy, el};
     ///
-    /// fn build_embedded_pipelines(_device: &wgpu::Device) {}
+    /// fn build_embedded_pipelines(_device: &rune::wgpu::Device) {}
     ///
     /// let spec = AppSpec::new("App", (960.0, 640.0), || (), |_, _| el());
     /// let app = App::new(spec).gpu_loss_policy(GpuLossPolicy::Terminal);
     /// let handle = app.handle();
-    /// handle.warm_gpu_with(wgpu::Features::empty(), |device| {
+    /// handle.warm_gpu_with(rune::wgpu::Features::empty(), |device| {
     ///     build_embedded_pipelines(device);
     /// });
     /// app.run();
     /// ```
     pub fn warm_gpu_with(
         &self,
-        features: wgpu::Features,
-        prepare: impl FnOnce(&wgpu::Device) + Send + 'static,
+        features: rune_gpu::Features,
+        prepare: impl FnOnce(&rune_gpu::Device) + Send + 'static,
     ) {
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {

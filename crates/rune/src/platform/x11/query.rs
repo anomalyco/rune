@@ -1,10 +1,11 @@
 //! Shared connection slot for X11 queries and one-shot client messages (`pointer_position`,
-//! `output_crtc` and `activation::activate`). Kept free of `x11rb` except for the shared
+//! `output_crtc` and `activation::activate`). Kept free of X11 wire types except for the shared
 //! connection wrapper and error classification so its reuse and reconnect tests run on every host.
 
 use std::sync::Mutex;
 
 /// The outcome of running one query on a cached X11 connection.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueryOutcome<T> {
     /// The server answered with a value; keep the connection.
@@ -17,10 +18,12 @@ pub(crate) enum QueryOutcome<T> {
 }
 
 /// One lazily-opened connection shared across X11 queries.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct QueryCache<C> {
     connection: Mutex<Option<C>>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl<C> QueryCache<C> {
     pub(crate) const fn new() -> Self {
         Self { connection: Mutex::new(None) }
@@ -64,11 +67,11 @@ impl<C> QueryCache<C> {
     }
 }
 
-/// Maps an `x11rb` query result into `QueryOutcome`: X11 protocol errors and missing extensions
+/// Maps an X11 query result into `QueryOutcome`: X11 protocol errors and missing extensions
 /// leave the connection healthy, while transport errors mean the connection must be dropped.
-#[cfg(x11)]
-pub(crate) fn classify_reply<T>(result: Result<Option<T>, x11rb::errors::ReplyError>) -> QueryOutcome<T> {
-    use x11rb::errors::{ConnectionError, ReplyError};
+#[cfg(all(test, x11))]
+pub(crate) fn classify_reply<T>(result: Result<Option<T>, rune_core::linux_x11::ReplyError>) -> QueryOutcome<T> {
+    use rune_core::linux_x11::{ConnectionError, ReplyError};
     match result {
         Ok(Some(value)) => QueryOutcome::Answer(value),
         Ok(None)
@@ -78,12 +81,12 @@ pub(crate) fn classify_reply<T>(result: Result<Option<T>, x11rb::errors::ReplyEr
     }
 }
 
-/// Maps an `x11rb` result that may also allocate an XID into `QueryOutcome`: X11 protocol
+/// Maps an X11 result that may also allocate an XID into `QueryOutcome`: X11 protocol
 /// errors and missing extensions leave the connection healthy, while transport errors or an
 /// exhausted XID range mean the connection must be dropped.
-#[cfg(x11)]
-pub(crate) fn classify_reply_or_id<T>(result: Result<Option<T>, x11rb::errors::ReplyOrIdError>) -> QueryOutcome<T> {
-    use x11rb::errors::{ConnectionError, ReplyOrIdError};
+#[cfg(all(test, x11))]
+pub(crate) fn classify_reply_or_id<T>(result: Result<Option<T>, rune_core::linux_x11::ReplyOrIdError>) -> QueryOutcome<T> {
+    use rune_core::linux_x11::{ConnectionError, ReplyOrIdError};
     match result {
         Ok(Some(value)) => QueryOutcome::Answer(value),
         Ok(None)
@@ -93,51 +96,8 @@ pub(crate) fn classify_reply_or_id<T>(result: Result<Option<T>, x11rb::errors::R
     }
 }
 
-#[cfg(x11)]
-pub(super) struct X11Connection {
-    pub(super) connection: x11rb::rust_connection::RustConnection,
-    pub(super) screen: usize,
-    pub(super) root: u32,
-    /// Cached EWMH/GTK atoms interned once per X11 connection for `wm_state` queries.
-    /// Dropped automatically when the connection resets after a transport error.
-    pub(super) wm_state_atoms: std::sync::OnceLock<super::wm_state::WmStateAtoms>,
-    /// Cached KDE/Canonical AppMenu atoms interned once per X11 connection.
-    /// Dropped automatically when the connection resets after a transport error.
-    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
-    pub(super) appmenu_atoms: std::sync::OnceLock<super::appmenu::AppMenuAtoms>,
-}
-
-#[cfg(x11)]
-impl X11Connection {
-    fn connect() -> Option<Self> {
-        use x11rb::connection::Connection as _;
-        let (connection, screen) = x11rb::connect(None).ok()?;
-        let root = connection.setup().roots.get(screen)?.root;
-        Some(Self {
-            connection,
-            screen,
-            root,
-            wm_state_atoms: std::sync::OnceLock::new(),
-            appmenu_atoms: std::sync::OnceLock::new(),
-        })
-    }
-
-    pub(super) fn screen_info(&self, screen: Option<usize>) -> Option<&x11rb::protocol::xproto::Screen> {
-        use x11rb::connection::Connection as _;
-        let roots = &self.connection.setup().roots;
-        screen.and_then(|s| roots.get(s)).or_else(|| roots.get(self.screen))
-    }
-}
-
-#[cfg(x11)]
-static SHARED: QueryCache<X11Connection> = QueryCache::new();
-
-/// Runs one X11 request on the process's shared lazily-opened X11 connection, dropping and
-/// reconnecting once on a transport error.
-#[cfg(x11)]
-pub(super) fn with_connection<T>(run: impl FnMut(&X11Connection) -> QueryOutcome<T>) -> Option<T> {
-    SHARED.query(X11Connection::connect, run)
-}
+// Primary X11 queries run directly on `rune-window`'s live `XConnection` without opening
+// secondary `XcbConn::connect(None)` sockets.
 
 /// Parses `Xft.dpi: <value>` from an X11 `RESOURCE_MANAGER` database string.
 /// When multiple valid entries appear, the last one wins (matching Xrm precedence).
@@ -231,36 +191,20 @@ pub(crate) fn parse_xsettings_dpi(bytes: &[u8]) -> Option<f64> {
 }
 
 /// Queries an Xft setting from XSETTINGS (`_XSETTINGS_SETTINGS`) first, falling back to the root
-/// window's `RESOURCE_MANAGER` database.
+/// window's `RESOURCE_MANAGER` database on `rune-window`'s primary X11 connection.
 #[cfg(x11)]
 fn query_xft_setting<T>(
     screen: Option<usize>,
     from_xsettings: impl Fn(&[u8]) -> Option<T>,
     from_resources: impl Fn(&str) -> Option<T>,
 ) -> Option<T> {
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
-    with_connection(|q| {
-        let Some(info) = q.screen_info(screen) else { return QueryOutcome::NoAnswer };
-        let screen_idx = screen.unwrap_or(q.screen);
-        let root = info.root;
-        let query = || -> Result<Option<T>, x11rb::errors::ReplyError> {
-            let sel_name = format!("_XSETTINGS_S{screen_idx}");
-            let sel_atom = q.connection.intern_atom(true, sel_name.as_bytes())?.reply()?.atom;
-            let prop_atom = q.connection.intern_atom(true, b"_XSETTINGS_SETTINGS")?.reply()?.atom;
-            if sel_atom != x11rb::NONE && prop_atom != x11rb::NONE {
-                let owner = q.connection.get_selection_owner(sel_atom)?.reply()?.owner;
-                if owner != x11rb::NONE {
-                    let reply = q.connection.get_property(false, owner, prop_atom, AtomEnum::ANY, 0, 1 << 16)?.reply()?;
-                    if let Some(value) = from_xsettings(&reply.value) {
-                        return Ok(Some(value));
-                    }
-                }
-            }
-            let reply = q.connection.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)?.reply()?;
-            Ok(from_resources(&String::from_utf8_lossy(&reply.value)))
-        };
-        classify_reply(query())
-    })
+    let (xsettings_bytes, resources) = winit::platform::x11::x11_xsettings_and_resources(screen)?;
+    if let Some(bytes) = xsettings_bytes.as_deref()
+        && let Some(value) = from_xsettings(bytes)
+    {
+        return Some(value);
+    }
+    resources.as_deref().and_then(from_resources)
 }
 
 /// Reads the desktop's horizontal LCD subpixel order from X11 XSETTINGS (`Xft/RGBA`), falling

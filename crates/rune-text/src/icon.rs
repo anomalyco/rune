@@ -4,13 +4,17 @@
 //! `<clipPath>` definitions and `clip-path="url(#...)"` on groups and shapes). What
 //! `defs`, `clipPath`, `mask` and the like hold doesn't paint directly.
 
-pub(crate) mod aaa;
+pub(crate) use rune_svg::aaa;
 pub(crate) mod anim;
-mod area;
+pub(crate) mod area;
 mod clip;
 pub(crate) mod color;
-#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg"))))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
+#[path = "icon/color_canvas/web.rs"]
 mod color_canvas;
+#[cfg(all(test, feature = "svg"))]
+#[path = "icon/color_canvas_tests.rs"]
+mod color_canvas_tests;
 mod convex;
 mod dash;
 pub(crate) mod dynamic;
@@ -27,7 +31,7 @@ pub use rune_image::{
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use zeno::{Cap, Fill, Join, Point, Transform};
+use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 use super::{Atlas, Rasterized};
 
@@ -613,8 +617,7 @@ fn transform(list: &str) -> Transform {
     m
 }
 
-/// `a`, then `b`. zeno's `Transform::then` mixes up its off-diagonal terms (a skew under a
-/// translate moves the wrong way), so compose here as `Transform::transform_point` reads them.
+/// Composes `a`, then `b` (`p -> b(a(p))`), matching `Transform::transform_point`.
 pub(super) fn then(a: Transform, b: Transform) -> Transform {
     Transform::new(
         a.xx * b.xx + a.xy * b.yx,

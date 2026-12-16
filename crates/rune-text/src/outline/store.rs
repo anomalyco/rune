@@ -3,6 +3,7 @@
 //! beside them. It only grows within a frame; past its budget it empties at the next frame.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use rune_core::shape::{DiagramPathSpec, DiagramPathTransform, PathBudget, PathFallbackReason};
 
@@ -12,6 +13,34 @@ use super::diagram::{
     ResolvedAnalyticPath, check_compiled_budget, compile_diagram_path_with_scale,
 };
 
+struct DiagramCacheHooks {
+    trim_unused_for: fn(&mut DiagramPathCache, u64),
+    release: fn(&mut DiagramPathCache),
+    clear_residents: fn(&mut DiagramPathCache),
+}
+
+static DIAGRAM_CACHE_HOOK: OnceLock<DiagramCacheHooks> = OnceLock::new();
+
+#[inline]
+fn register_diagram_cache_hooks() {
+    if DIAGRAM_CACHE_HOOK.get().is_some() {
+        return;
+    }
+    register_diagram_cache_hooks_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_diagram_cache_hooks_cold() {
+    DIAGRAM_CACHE_HOOK
+        .set(DiagramCacheHooks {
+            trim_unused_for: DiagramPathCache::trim_unused_for,
+            release: DiagramPathCache::release,
+            clear_residents: DiagramPathCache::clear_residents,
+        })
+        .ok();
+}
+
 mod backing;
 pub use backing::OutlineBacking;
 use backing::push_texels;
@@ -20,7 +49,7 @@ use backing::push_texels;
 #[path = "store_tests.rs"]
 mod store_tests;
 
-static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outline");
+pub(super) static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outline");
 
 /// Texels per row of the store's texture.
 #[doc(hidden)]
@@ -193,7 +222,7 @@ impl OutlineStore {
     }
 
     /// The record of `key`, built by `build` the first time it's asked for.
-    pub(crate) fn glyph(&mut self, key: Key, build: impl FnOnce() -> Option<Built>) -> Found {
+    #[allow(dead_code)] pub(crate) fn glyph(&mut self, key: Key, build: impl FnOnce() -> Option<Built>) -> Found {
         if let Some(g) = self.glyphs.get(&key) {
             return g.map_or(Found::Empty, Found::Outline);
         }
@@ -244,7 +273,7 @@ impl OutlineStore {
         Found::Outline(g)
     }
 
-    fn record_empty_glyph(&mut self, key: Key) {
+    pub(super) fn record_empty_glyph(&mut self, key: Key) {
         if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
             self.prune_empty_glyphs();
         }
@@ -328,6 +357,7 @@ impl OutlineStore {
     #[doc(hidden)]
     #[inline]
     pub fn diagram_cache_mut(&mut self) -> &mut DiagramPathCache {
+        register_diagram_cache_hooks();
         &mut self.diagrams
     }
 
@@ -374,6 +404,7 @@ impl OutlineStore {
         transform: DiagramPathTransform,
         budget: &PathBudget,
     ) -> DiagramPathResolution {
+        register_diagram_cache_hooks();
         if self.support == Support::Unavailable {
             return DiagramPathResolution::Fallback(PathFallbackReason::OutlinesUnavailable);
         }
@@ -541,7 +572,9 @@ impl OutlineStore {
         self.hints.clear();
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
-        self.diagrams.clear_residents();
+        if let Some(h) = DIAGRAM_CACHE_HOOK.get() {
+            (h.clear_residents)(&mut self.diagrams);
+        }
         self.sync_gauge();
         true
     }
@@ -594,7 +627,9 @@ impl OutlineStore {
         if self.hints.capacity() > hints_cap {
             self.hints.shrink_to(hints_cap);
         }
-        self.diagrams.trim_unused_for(self.generation);
+        if let Some(h) = DIAGRAM_CACHE_HOOK.get() {
+            (h.trim_unused_for)(&mut self.diagrams, self.generation);
+        }
         self.sync_gauge();
     }
 
@@ -625,10 +660,12 @@ impl OutlineStore {
         self.full = false;
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
-        if reset_backing {
-            self.diagrams.release();
-        } else {
-            self.diagrams.clear_residents();
+        if let Some(h) = DIAGRAM_CACHE_HOOK.get() {
+            if reset_backing {
+                (h.release)(&mut self.diagrams);
+            } else {
+                (h.clear_residents)(&mut self.diagrams);
+            }
         }
         self.sync_gauge();
     }

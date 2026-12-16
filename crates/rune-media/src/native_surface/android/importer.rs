@@ -10,7 +10,6 @@ use crate::native_surface::fence;
 use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
 use std::sync::Arc;
 use std::time::Duration;
-use wgpu::hal::api::Vulkan;
 
 mod pools;
 mod submit;
@@ -22,7 +21,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct PendingFrame {
     state: Arc<HardwareBufferState>,
-    textures: [wgpu::Texture; 2],
+    textures: [rune_gpu::Texture; 2],
     lease: Option<Arc<()>>,
     in_flight: InFlightFrame,
 }
@@ -35,23 +34,23 @@ pub(crate) struct Importer {
     //    `VkSamplerYcbcrConversion`s, pipelines, and render passes.
     // 3. `ycbcr` drops after all views and framebuffers.
     // 4. `device` drops last.
-    reads: ReadWorker<(wgpu::SubmissionIndex, OnRead)>,
+    reads: ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
     direct_cache: Vec<DirectAhbPool>,
     blit_sources: Vec<BlitSourcePool>,
     copies: Vec<CopyPool>,
     blits: Vec<BlitPool>,
     alpha_fill: AlphaFill,
     ycbcr: YcbcrBlitCache,
-    device: wgpu::Device,
+    device: rune_gpu::Device,
     queue_family_index: u32,
     external_queue_family: ExternalQueueFamily,
     caps: ImportCapabilities,
-    pending_copy: Option<wgpu::CommandEncoder>,
-    pending_copy_sources: Vec<(wgpu::Texture, ash::vk::Image)>,
-    unique_copy_images: Vec<ash::vk::Image>,
-    pending_blit_cbs: Vec<wgpu::CommandBuffer>,
+    pending_copy: Option<rune_gpu::CommandEncoder>,
+    pending_copy_sources: Vec<(rune_gpu::Texture, rune_gpu::vk::Image)>,
+    unique_copy_images: Vec<rune_gpu::vk::Image>,
+    pending_blit_cbs: Vec<rune_gpu::CommandBuffer>,
     pending_batch: Vec<PendingFrame>,
-    pending_wait_sems: Vec<ash::vk::Semaphore>,
+    pending_wait_sems: Vec<rune_gpu::vk::Semaphore>,
     has_submitted: bool,
 }
 
@@ -70,7 +69,7 @@ impl Drop for Importer {
 
 impl Importer {
     #[allow(unsafe_code)]
-    pub(super) fn new(device: &wgpu::Device) -> Result<Self, String> {
+    pub(super) fn new(device: &rune_gpu::Device) -> Result<Self, String> {
         let caps = vulkan::query_device_capabilities(device);
         if !caps.can_import() {
             return Err(
@@ -78,10 +77,9 @@ impl Importer {
                     .into(),
             );
         }
-        // SAFETY: read-only query of Vulkan queue family index on live device.
-        let queue_family_index = unsafe { device.as_hal::<Vulkan>() }
-            .ok_or("AHardwareBuffer import needs wgpu's Vulkan backend")?
-            .queue_family_index();
+        let queue_family_index = device
+            .try_graphics_queue_family()
+            .ok_or("AHardwareBuffer import needs Rune's Vulkan backend")?;
         let external_queue_family =
             ExternalQueueFamily::from_extension_support(caps.queue_family_foreign);
         let reads = ReadWorker::spawn_device("rune-ahb-read", device.clone(), READ_TIMEOUT)
@@ -112,7 +110,7 @@ impl Importer {
         if std::mem::take(&mut self.has_submitted) {
             rune_gpu::health::poll(
                 &self.device,
-                wgpu::PollType::Wait { submission_index: None, timeout: Some(READ_TIMEOUT) },
+                rune_gpu::PollType::Wait { submission_index: None, timeout: Some(READ_TIMEOUT) },
             )
             .ok();
         }
@@ -133,7 +131,7 @@ impl Importer {
     }
 
     pub(crate) fn idle_pool_residency(&self) -> (u64, u32) {
-        let tex_bytes = |t: &wgpu::Texture| {
+        let tex_bytes = |t: &rune_gpu::Texture| {
             let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
             u64::from(t.width()).saturating_mul(u64::from(t.height())).saturating_mul(bpp)
         };
@@ -160,11 +158,11 @@ impl Importer {
 
     pub(super) fn import(
         &mut self,
-        queue: &wgpu::Queue,
+        queue: &rune_gpu::Queue,
         surface: usize,
         frame: &HardwareBuffer,
         batch: bool,
-    ) -> Result<fence::ImportStep<([wgpu::Texture; 2], Option<Arc<()>>)>, String> {
+    ) -> Result<fence::ImportStep<([rune_gpu::Texture; 2], Option<Arc<()>>)>, String> {
         if let Some(ds) = crate::lock::lock(&frame.state.direct).as_ref() {
             if ds.device == self.device {
                 return Ok(fence::ImportStep::Ready((ds.textures.clone(), ds.lease.clone())));
@@ -310,11 +308,11 @@ impl Importer {
                 let (target, lease) =
                     self.acquire_copy(surface, frame.validated.size, wgpu_format, opaque_alpha);
                 let mut encoder = self.pending_copy.take().unwrap_or_else(|| {
-                    self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
                         label: Some("ahb copy"),
                     })
                 });
-                let full = wgpu::Extent3d {
+                let full = rune_gpu::Extent3d {
                     width: frame.validated.size[0],
                     height: frame.validated.size[1],
                     depth_or_array_layers: 1,

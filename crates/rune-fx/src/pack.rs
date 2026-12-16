@@ -69,7 +69,7 @@ const PING_LIFE: f32 = 2.2;
 // ---------------------------------------------------------------- packing
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct InstRaw {
     pub rect: [f32; 4],
     pub shape: [f32; 4],
@@ -108,6 +108,30 @@ const _: () = {
     assert!(std::mem::offset_of!(InstRaw, clip) == 224);
     assert!(std::mem::offset_of!(InstRaw, fade) == 240);
 };
+
+impl InstRaw {
+    #[inline]
+    pub(crate) const fn to_words(&self) -> [u32; 64] {
+        [
+            self.rect[0].to_bits(), self.rect[1].to_bits(), self.rect[2].to_bits(), self.rect[3].to_bits(),
+            self.shape[0].to_bits(), self.shape[1].to_bits(), self.shape[2].to_bits(), self.shape[3].to_bits(),
+            self.bounds[0].to_bits(), self.bounds[1].to_bits(), self.bounds[2].to_bits(), self.bounds[3].to_bits(),
+            self.c0[0].to_bits(), self.c0[1].to_bits(), self.c0[2].to_bits(), self.c0[3].to_bits(),
+            self.c1[0].to_bits(), self.c1[1].to_bits(), self.c1[2].to_bits(), self.c1[3].to_bits(),
+            self.c2[0].to_bits(), self.c2[1].to_bits(), self.c2[2].to_bits(), self.c2[3].to_bits(),
+            self.p0[0].to_bits(), self.p0[1].to_bits(), self.p0[2].to_bits(), self.p0[3].to_bits(),
+            self.p1[0].to_bits(), self.p1[1].to_bits(), self.p1[2].to_bits(), self.p1[3].to_bits(),
+            self.p2[0].to_bits(), self.p2[1].to_bits(), self.p2[2].to_bits(), self.p2[3].to_bits(),
+            self.p3[0].to_bits(), self.p3[1].to_bits(), self.p3[2].to_bits(), self.p3[3].to_bits(),
+            self.t[0].to_bits(), self.t[1].to_bits(), self.t[2].to_bits(), self.t[3].to_bits(),
+            self.aux[0].to_bits(), self.aux[1].to_bits(), self.aux[2].to_bits(), self.aux[3].to_bits(),
+            self.aux2[0].to_bits(), self.aux2[1].to_bits(), self.aux2[2].to_bits(), self.aux2[3].to_bits(),
+            self.xf[0].to_bits(), self.xf[1].to_bits(), self.xf[2].to_bits(), self.xf[3].to_bits(),
+            self.clip[0].to_bits(), self.clip[1].to_bits(), self.clip[2].to_bits(), self.clip[3].to_bits(),
+            self.fade[0], self.fade[1], self.fade[2], self.fade[3],
+        ]
+    }
+}
 
 const KIND_GLOW: usize = 0;
 const KIND_PULSE: usize = 1;
@@ -366,7 +390,7 @@ impl FxLayer {
     }
 
     /// Second stage, only for layers that survived culling: per-frame CPU tables into `data`.
-    pub(crate) fn fill(&self, i: &mut InstRaw, data: &mut Vec<[f32; 4]>) {
+    pub(crate) fn fill(&self, i: &mut InstRaw, data: &mut Vec<[f32; 4]>, blue_noise: &mut Option<u32>) {
         let t = i.t[0];
         let rm = self.reduced_motion;
         match &self.fx {
@@ -392,7 +416,7 @@ impl FxLayer {
                 let tt = if rm { CALM_T } else { t };
                 i.xf = [cpu::aurora(p, self.shape.rect, tt, self.seed, data), cpu::AURORA_SAMPLES as f32, 0.0, 0.0];
             }
-            Fx::Fill(p) => p.tables(i, self.shape.rect, t, self.seed, data),
+            Fx::Fill(p) => p.tables(i, self.shape.rect, t, self.seed, data, blue_noise),
             _ => {}
         }
     }

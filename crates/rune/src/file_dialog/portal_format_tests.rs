@@ -222,3 +222,41 @@ fn accept_label_forwards_non_blank_and_rejects_empty_whitespace_or_nul() {
         Some("_Export")
     );
 }
+
+#[test]
+fn choices_format_boolean_tuples_and_parse_reply_with_default_fallback() {
+    let options = FileDialogOptions::new()
+        .checkbox("", "Empty ID", true)
+        .checkbox("blank_label", "   ", true)
+        .checkbox("bad\0id", "Nul ID", true)
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("hidden", "Include hidden files", true)
+        .checkbox("readonly", "Duplicate ignored", true);
+
+    assert_eq!(
+        choices(&options),
+        vec![
+            ("readonly".to_owned(), "Open read-only".to_owned(), Vec::new(), "false".to_owned()),
+            ("hidden".to_owned(), "Include hidden files".to_owned(), Vec::new(), "true".to_owned()),
+        ]
+    );
+
+    // Portal returns explicit boolean strings for both checkboxes.
+    let reply = vec![
+        ("readonly".to_owned(), "true".to_owned()),
+        ("hidden".to_owned(), "false".to_owned()),
+        ("extra".to_owned(), "true".to_owned()),
+    ];
+    assert_eq!(checked_from_choices(&options, &reply), vec!["readonly".to_owned()]);
+
+    // Both unchecked returns empty vec (does not fall back to default when explicitly "false").
+    let all_false = vec![
+        ("readonly".to_owned(), "false".to_owned()),
+        ("hidden".to_owned(), "false".to_owned()),
+    ];
+    assert!(checked_from_choices(&options, &all_false).is_empty());
+
+    // Omitted choices (older portal) fall back to initial defaults.
+    assert_eq!(checked_from_choices(&options, &[]), vec!["hidden".to_owned()]);
+    assert!(checked_from_choices(&FileDialogOptions::default(), &reply).is_empty());
+}

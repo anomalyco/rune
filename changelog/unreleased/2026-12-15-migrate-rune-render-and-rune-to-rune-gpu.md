@@ -1,0 +1,1 @@
+- **GPU crates (`rune-render`, `rune`):** Migrate `rune-render` and `rune` off direct `wgpu` dependencies onto `rune-gpu` (preserving `rune::wgpu` as `pub use rune_gpu as wgpu;` for source compatibility with downstream `Compositor` implementations), leaving `rune-gpu` as the sole workspace crate depending on `wgpu`.

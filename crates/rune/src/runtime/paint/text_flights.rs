@@ -4,8 +4,32 @@ use super::*;
 impl state::PaintState {
     /// All destination rectangles below come from this frame's completed growth/scroll build.
     /// The overlay only writes draw instances, never layout or app state.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn draw_text_flights(
+        &mut self,
+        flights: &mut Vec<TextFlight>,
+        nodes: &[Node],
+        tables: &types::NodeTables,
+        scene: &Scene,
+        text: &mut TextSystem,
+        images: &mut crate::pixels::ImageAtlas,
+        instances: &mut Vec<Instance>,
+        s: f32,
+        now: f64,
+        reduced: bool,
+        viewport: (f32, f32),
+    ) -> bool {
+        if flights.is_empty() {
+            return false;
+        }
+        self.draw_text_flights_cold(flights, nodes, tables, scene, text, images, instances, s, now, reduced, viewport)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_flights_cold(
         &mut self,
         flights: &mut Vec<TextFlight>,
         nodes: &[Node],
@@ -41,7 +65,7 @@ impl state::PaintState {
             f.presented = MRect::new(edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]);
             let p = f.progress(now, reduced);
             let (source_alpha, target_alpha) = f.alphas(target, now, reduced);
-            let actual_clip = screen_clip_of(n.parent(), &self.inh_scratch, &self.inh_clips, &self.inh_cold, &self.turn_scratch).map(|v| v / s);
+            let actual_clip = screen_clip_of(n.parent(), &self.inh_scratch, &self.inh_mods, &self.inh_clips, &self.inh_cold, &self.turn_scratch).map(|v| v / s);
             let actual_clip = [actual_clip[0].max(0.0), actual_clip[1].max(0.0), actual_clip[2].min(viewport[2]), actual_clip[3].min(viewport[3])];
             let current = f.presented;
             let zoom = current.w / f.source.w;

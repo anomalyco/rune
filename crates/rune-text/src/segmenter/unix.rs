@@ -3,7 +3,7 @@
 //! mirroring Apple's `libicucore.A.dylib` (`segmenter/macos.rs`) and Windows' `icu.dll`
 //! (`segmenter/win32.rs`) backends. Parley takes `ubrk_open(UBRK_WORD, ...)` boundaries (filtered
 //! for UAX #14 LB9/LB21) for both word navigation inside those runs and line-break opportunities
-//! in Thai, Lao, Khmer and Burmese (`parley_engine::dictionary`), while double-click and word
+//! in Thai, Lao, Khmer and Burmese (`engine::analyze`), while double-click and word
 //! movement take `UBRK_WORD` boundaries from [`words`]. The default Linux build therefore links
 //! none of ICU4X's complex-script word or line dictionaries (~3.8 MB: ~2.0 MB CJK word data plus
 //! ~1.8 MB Thai/Lao/Khmer/Burmese word and line data).
@@ -53,7 +53,6 @@ static EMPTY_U16: [u16; 1] = [0];
 /// with Parley, once per process. Spawns zero threads and loads zero shared libraries; pure
 /// ASCII/Latin launches never touch `libicuuc.so`.
 pub(crate) fn install() {
-    parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
 }
 
 /// Appends the word boundaries strictly inside `text` (ascending UTF-8 byte offsets) for one
@@ -64,12 +63,12 @@ pub(crate) fn install() {
 /// boundaries (preserving Burmese `၏` boundaries that `UBRK_LINE` omits) and UAX #14 Southeast
 /// Asian line-break opportunities (after LB9/LB21 filtering), falling back gracefully (leaving
 /// `out` untouched) when `libicuuc.so` is unavailable.
-pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) -> bool {
     if text.is_empty() {
-        return;
+        return true;
     }
     let Some(bounds) = word_bounds(text, language) else {
-        return;
+        return false;
     };
     // ICU's word iterator can end a token where UAX #14 forbids a line break: after standalone
     // marks with no base letter (U+0E31 U+0308; LineBreakTest 17.0.0, case 14571), and before a
@@ -80,6 +79,7 @@ pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
             .into_iter()
             .filter(|&b| super::is_valid_dictionary_boundary(text, b)),
     );
+    true
 }
 
 /// `text`'s word boundaries as strictly ascending UTF-8 byte offsets past `0`, ending with
@@ -183,9 +183,14 @@ fn try_dlopen_icu(soname: &CStr, suffix: Option<u32>) -> Option<Icu> {
     None
 }
 
-/// Resolves Linux's system ICU (`libicuuc.so.<ver>` or `libicuuc.so`) break-iterator exports once.
+/// Resolves system ICU break-iterator exports once: Android NDK `libicu.so` first on Android
+/// (API 31+, unversioned C ABI), then `libicuuc.so.<ver>` and `libicuuc.so`.
 fn icu() -> Option<&'static Icu> {
     ICU.get_or_init(|| {
+        #[cfg(target_os = "android")]
+        if let Some(found) = try_dlopen_icu(c"libicu.so", None) {
+            return Some(found);
+        }
         // One buffer for every versioned soname probe.
         let mut soname = String::with_capacity(24);
         for ver in (ICU_MAJOR_MIN..=ICU_MAJOR_MAX).rev() {

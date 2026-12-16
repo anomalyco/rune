@@ -5,40 +5,26 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::mem::{offset_of, size_of};
+use std::ptr;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::AtomicU32;
 
-use windows::Win32::Foundation::{HWND as WinHwnd, RECT as WinRect, RPC_E_CHANGED_MODE};
-use windows::Win32::Graphics::DirectManipulation::{
-    DIRECTMANIPULATION_BUILDING, DIRECTMANIPULATION_CONFIGURATION_INTERACTION,
-    DIRECTMANIPULATION_CONFIGURATION_RAILS_X, DIRECTMANIPULATION_CONFIGURATION_RAILS_Y,
-    DIRECTMANIPULATION_CONFIGURATION_SCALING,
-    DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA,
-    DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X,
-    DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y, DIRECTMANIPULATION_DISABLED,
-    DIRECTMANIPULATION_ENABLED, DIRECTMANIPULATION_INERTIA,
-    DIRECTMANIPULATION_INTERACTION_BEGIN, DIRECTMANIPULATION_INTERACTION_END,
-    DIRECTMANIPULATION_INTERACTION_TYPE, DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_CROSS_SLIDE,
-    DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_HOLD,
-    DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_PINCH_ZOOM,
-    DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_TAP,
-    DIRECTMANIPULATION_INTERACTION_TYPE_MANIPULATION, DIRECTMANIPULATION_READY,
-    DIRECTMANIPULATION_RUNNING, DIRECTMANIPULATION_STATUS, DIRECTMANIPULATION_SUSPENDED,
-    DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE, DirectManipulationManager,
-    IDirectManipulationContent, IDirectManipulationFrameInfoProvider,
-    IDirectManipulationInteractionEventHandler, IDirectManipulationInteractionEventHandler_Impl,
-    IDirectManipulationManager, IDirectManipulationPrimaryContent,
-    IDirectManipulationUpdateManager, IDirectManipulationViewport, IDirectManipulationViewport2,
-    IDirectManipulationViewportEventHandler, IDirectManipulationViewportEventHandler_Impl,
+use rune_core::com::{
+    ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, co_create, ffi_guard,
+    iunknown_vtbl_for_slot,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoUninitialize,
+use windows_sys::Win32::Foundation::{HWND, RECT, RPC_E_CHANGED_MODE};
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+    CoUninitialize,
 };
-use windows::core::{Ref, implement};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DM_POINTERHITTEST, GetClientRect, PT_TOUCHPAD, WM_NCDESTROY,
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, PT_TOUCHPAD};
+use winit::platform::windows::{
+    Win32DirectManipulationHook, Win32HookOutcome, WindowExtWindows,
+    set_hwnd_direct_manipulation_hook,
 };
 
 use super::{
@@ -46,41 +32,41 @@ use super::{
     RPC_E_CHANGED_MODE_HR, State, ViewportStatus, classify_com_init_hr, pointer_id_from_wparam,
     run_com_guarded, sanitize_viewport_size, should_claim_pointer_type, step,
 };
+use crate::platform::win32::win_com::dmanip::{
+    CLSID_DIRECT_MANIPULATION_MANAGER, DIRECTMANIPULATION_CONFIGURATION_INTERACTION,
+    DIRECTMANIPULATION_CONFIGURATION_RAILS_X, DIRECTMANIPULATION_CONFIGURATION_RAILS_Y,
+    DIRECTMANIPULATION_CONFIGURATION_SCALING,
+    DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA,
+    DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X,
+    DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y,
+    DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE, IDirectManipulationContent,
+    IDirectManipulationInteractionEventHandler, IDirectManipulationInteractionEventHandlerVtbl,
+    IDirectManipulationManager, IDirectManipulationPrimaryContent,
+    IDirectManipulationUpdateManager, IDirectManipulationViewport,
+    IDirectManipulationViewportEventHandler, IDirectManipulationViewportEventHandlerVtbl,
+};
+use crate::platform::win32::win_com::take_out_ptr;
 
-const SUBCLASS_ID: usize = 0x5255_444d; // "RUDM"
 const IDENTITY_MATRIX: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 10.0;
-const NO_FRAME_INFO: Option<&IDirectManipulationFrameInfoProvider> = None;
 
 const _: () = assert!(POINTER_TYPE_TOUCHPAD == PT_TOUCHPAD);
-const _: () = assert!(RPC_E_CHANGED_MODE_HR == RPC_E_CHANGED_MODE.0);
-const _: () = assert!(DIRECTMANIPULATION_BUILDING.0 == 0);
-const _: () = assert!(DIRECTMANIPULATION_ENABLED.0 == 1);
-const _: () = assert!(DIRECTMANIPULATION_DISABLED.0 == 2);
-const _: () = assert!(DIRECTMANIPULATION_RUNNING.0 == 3);
-const _: () = assert!(DIRECTMANIPULATION_INERTIA.0 == 4);
-const _: () = assert!(DIRECTMANIPULATION_READY.0 == 5);
-const _: () = assert!(DIRECTMANIPULATION_SUSPENDED.0 == 6);
-const _: () = assert!(DIRECTMANIPULATION_INTERACTION_BEGIN.0 == 0);
-const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_MANIPULATION.0 == 1);
-const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_TAP.0 == 2);
-const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_HOLD.0 == 3);
-const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_CROSS_SLIDE.0 == 4);
-const _: () = assert!(DIRECTMANIPULATION_INTERACTION_TYPE_GESTURE_PINCH_ZOOM.0 == 5);
-const _: () = assert!(DIRECTMANIPULATION_INTERACTION_END.0 == 100);
+const _: () = assert!(RPC_E_CHANGED_MODE_HR == RPC_E_CHANGED_MODE);
 
-/// RAII STA apartment guard. Declared LAST in [`ComObjects`] so every COM interface pointer
-/// releases strictly before `CoUninitialize`.
-struct ComApartment(ComApartmentState);
+/// Thread-bound `!Send + !Sync` RAII STA apartment guard. Declared LAST in [`ComObjects`] so every
+/// COM interface pointer releases strictly before `CoUninitialize`.
+struct ComApartment(ComApartmentState, PhantomData<*const ()>);
 
 impl ComApartment {
     fn enter() -> Option<Self> {
         // SAFETY: enters COM STA on this UI thread without legacy OLE1 DDE; every `S_OK` or
         // `S_FALSE` return is balanced exactly once in `Drop`.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        match classify_com_init_hr(hr.0) {
-            ComInit::NeedsUninit => Some(Self(ComApartmentState::initialized())),
+        let hr = unsafe {
+            CoInitializeEx(ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32)
+        };
+        match classify_com_init_hr(hr) {
+            ComInit::NeedsUninit => Some(Self(ComApartmentState::initialized(), PhantomData)),
             ComInit::WrongApartment | ComInit::Failed => None,
         }
     }
@@ -97,8 +83,6 @@ impl Drop for ComApartment {
 }
 
 /// Cloned STA COM interface paired with an [`Rc<ComApartment>`] guard.
-/// Field declaration order guarantees `value` drops (`IUnknown::Release`) strictly before
-/// `_apartment` can run `CoUninitialize`, even across re-entrant `WM_NCDESTROY`.
 struct ApartmentGuard<T> {
     value: T,
     _apartment: Rc<ComApartment>,
@@ -107,8 +91,8 @@ struct ApartmentGuard<T> {
 /// Owned arguments for `reset_viewport_transform`. Field order releases `content` and
 /// `viewport` strictly before `_apartment`.
 struct ResetArgs {
-    content: Option<IDirectManipulationContent>,
-    viewport: IDirectManipulationViewport,
+    content: Option<ComPtr<IDirectManipulationContent>>,
+    viewport: ComPtr<IDirectManipulationViewport>,
     size: (i32, i32),
     _apartment: Rc<ComApartment>,
 }
@@ -116,14 +100,14 @@ struct ResetArgs {
 /// Owned COM objects for one window's viewport. Field declaration order ensures child interfaces
 /// (`content`, `viewport`, `update_manager`, `manager`) release before `apartment` drops.
 struct ComObjects {
-    hwnd: WinHwnd,
+    hwnd: HWND,
     cookie: Option<u32>,
     activated: bool,
     enabled: bool,
-    content: Option<IDirectManipulationContent>,
-    viewport: IDirectManipulationViewport,
-    update_manager: IDirectManipulationUpdateManager,
-    manager: IDirectManipulationManager,
+    content: Option<ComPtr<IDirectManipulationContent>>,
+    viewport: ComPtr<IDirectManipulationViewport>,
+    update_manager: ComPtr<IDirectManipulationUpdateManager>,
+    manager: ComPtr<IDirectManipulationManager>,
     apartment: Rc<ComApartment>,
 }
 
@@ -139,17 +123,17 @@ impl Drop for ComObjects {
         // struct fields drop in declaration order after `drop` returns.
         unsafe {
             if self.enabled {
-                self.viewport.Stop().ok();
+                let _ = (self.viewport.vtbl().Stop)(self.viewport.as_raw());
             }
             if let Some(cookie) = self.cookie.take() {
-                self.viewport.RemoveEventHandler(cookie).ok();
+                let _ = (self.viewport.vtbl().RemoveEventHandler)(self.viewport.as_raw(), cookie);
             }
             if self.enabled {
-                self.viewport.Disable().ok();
+                let _ = (self.viewport.vtbl().Disable)(self.viewport.as_raw());
             }
-            self.viewport.Abandon().ok();
+            let _ = (self.viewport.vtbl().Abandon)(self.viewport.as_raw());
             if self.activated {
-                self.manager.Deactivate(self.hwnd).ok();
+                let _ = (self.manager.vtbl().Deactivate)(self.manager.as_raw(), self.hwnd);
             }
         }
     }
@@ -160,8 +144,7 @@ struct Shared {
     pending: Vec<GestureStep>,
     viewport_size: (i32, i32),
     wake_pending: bool,
-    subclass_installed: bool,
-    subclass_ptr: *const RefCell<Shared>,
+    hook_installed: bool,
     com: Option<ComObjects>,
 }
 
@@ -189,120 +172,203 @@ impl Shared {
 }
 
 fn reset_viewport_transform(
-    viewport: &IDirectManipulationViewport,
-    content: Option<&IDirectManipulationContent>,
+    viewport: &ComPtr<IDirectManipulationViewport>,
+    content: Option<&ComPtr<IDirectManipulationContent>>,
     (w, h): (i32, i32),
 ) {
     // SAFETY: live STA COM interfaces on this thread; `(w, h)` are strictly positive.
     unsafe {
-        if viewport.ZoomToRect(0.0, 0.0, w as f32, h as f32, false).is_err()
+        let hr = (viewport.vtbl().ZoomToRect)(viewport.as_raw(), 0.0, 0.0, w as f32, h as f32, 0);
+        if hr.is_err()
             && let Some(content) = content
         {
-            content.SyncContentTransform(&IDENTITY_MATRIX).ok();
+            let _ = (content.vtbl().SyncContentTransform)(
+                content.as_raw(),
+                IDENTITY_MATRIX.as_ptr(),
+                IDENTITY_MATRIX.len() as u32,
+            );
         }
     }
 }
 
-#[implement(
-    IDirectManipulationViewportEventHandler,
-    IDirectManipulationInteractionEventHandler
-)]
-struct EventHandler {
+/// 2-vtable STA COM handler implementing `IDirectManipulationViewportEventHandler` (slot 0) and
+/// `IDirectManipulationInteractionEventHandler` (slot 1).
+#[repr(C)]
+struct EventHandlerCom {
+    vtbl_viewport: *const IDirectManipulationViewportEventHandlerVtbl,
+    vtbl_interaction: *const IDirectManipulationInteractionEventHandlerVtbl,
+    refs: AtomicU32,
     shared: Weak<RefCell<Shared>>,
 }
 
-impl IDirectManipulationViewportEventHandler_Impl for EventHandler_Impl {
-    fn OnViewportStatusChanged(
-        &self,
-        _viewport: Ref<IDirectManipulationViewport>,
-        current: DIRECTMANIPULATION_STATUS,
-        previous: DIRECTMANIPULATION_STATUS,
-    ) -> windows::core::Result<()> {
-        let _ok = run_com_guarded(|| {
-            let Some(shared) = self.shared.upgrade() else { return };
-            let (reset, wake_hwnd) = {
-                let Ok(mut s) = shared.try_borrow_mut() else { return };
-                let was_polling = s.machine.should_poll();
-                let needs_reset = s.apply_event(Event::StatusChanged {
-                    current: ViewportStatus::from_raw(current.0),
-                    previous: ViewportStatus::from_raw(previous.0),
-                });
-                let reset = if needs_reset { s.reset_args() } else { None };
-                let wake_hwnd = if !was_polling && s.machine.should_poll() {
-                    s.wake_pending = true;
-                    s.com.as_ref().map(|c| c.hwnd.0)
-                } else {
-                    None
-                };
-                (reset, wake_hwnd)
-            };
-            if let Some(reset) = reset {
-                reset_viewport_transform(&reset.viewport, reset.content.as_ref(), reset.size);
-            }
-            if let Some(hwnd) = wake_hwnd {
-                // Wakes the event loop if an async status transition started polling from `Idle`
-                // without marking the OS update region dirty.
-                crate::platform::win32::paint_wake::request_internal_paint(hwnd);
-            }
-        });
-        Ok(())
-    }
+const _: () = {
+    assert!(offset_of!(EventHandlerCom, vtbl_viewport) == 0);
+    assert!(offset_of!(EventHandlerCom, vtbl_interaction) == size_of::<usize>());
+};
 
-    fn OnViewportUpdated(
-        &self,
-        _viewport: Ref<IDirectManipulationViewport>,
-    ) -> windows::core::Result<()> {
-        Ok(())
+// SAFETY: `#[repr(C)]` with 2 contiguous vtable pointers starting at offset 0; heap-allocated via
+// `Box::into_raw` with initial refcount 1; `IUnknown` maps to canonical slot 0.
+unsafe impl ComServer for EventHandlerCom {
+    fn ref_count(&self) -> &AtomicU32 {
+        &self.refs
     }
-
-    fn OnContentUpdated(
-        &self,
-        _viewport: Ref<IDirectManipulationViewport>,
-        content: Ref<IDirectManipulationContent>,
-    ) -> windows::core::Result<()> {
-        let _ok = run_com_guarded(|| {
-            let Some(content) = content.as_ref() else { return };
-            let mut matrix = IDENTITY_MATRIX;
-            // SAFETY: `content` is a valid STA COM pointer and `matrix` is a 6-float buffer.
-            if unsafe { content.GetContentTransform(&mut matrix) }.is_err() {
-                return;
-            }
-            let Some(shared) = self.shared.upgrade() else { return };
-            let Ok(mut s) = shared.try_borrow_mut() else { return };
-            let _reset = s.apply_event(Event::ContentTransform(matrix));
-        });
-        Ok(())
+    unsafe fn query_interface(this: *mut Self, iid: &Guid) -> Option<*mut c_void> {
+        if *iid == IDirectManipulationViewportEventHandler::IID {
+            Some(this.cast())
+        } else if *iid == IDirectManipulationInteractionEventHandler::IID {
+            // SAFETY: slot 1 is `vtbl_interaction` inside `Self`.
+            Some(unsafe { this.cast::<*const c_void>().add(1) }.cast())
+        } else {
+            None
+        }
     }
 }
 
-impl IDirectManipulationInteractionEventHandler_Impl for EventHandler_Impl {
-    fn OnInteraction(
-        &self,
-        _viewport: Ref<IDirectManipulationViewport2>,
-        interaction: DIRECTMANIPULATION_INTERACTION_TYPE,
-    ) -> windows::core::Result<()> {
-        let _ok = run_com_guarded(|| {
-            let Some(shared) = self.shared.upgrade() else { return };
-            let wake_hwnd = {
-                let Ok(mut s) = shared.try_borrow_mut() else { return };
-                let was_polling = s.machine.should_poll();
-                let _reset = s.apply_event(Event::Interaction(
-                    InteractionType::from_raw(interaction.0),
-                ));
-                if !was_polling && s.machine.should_poll() {
-                    s.wake_pending = true;
-                    s.com.as_ref().map(|c| c.hwnd.0)
-                } else {
-                    None
+impl EventHandlerCom {
+    const VTBL_VIEWPORT: IDirectManipulationViewportEventHandlerVtbl =
+        IDirectManipulationViewportEventHandlerVtbl {
+            base: iunknown_vtbl_for_slot::<Self, 0>(),
+            OnViewportStatusChanged: Self::on_viewport_status_changed,
+            OnViewportUpdated: Self::on_viewport_updated,
+            OnContentUpdated: Self::on_content_updated,
+        };
+    const VTBL_INTERACTION: IDirectManipulationInteractionEventHandlerVtbl =
+        IDirectManipulationInteractionEventHandlerVtbl {
+            base: iunknown_vtbl_for_slot::<Self, 1>(),
+            OnInteraction: Self::on_interaction,
+        };
+
+    fn create(shared: Weak<RefCell<Shared>>) -> ComPtr<IDirectManipulationViewportEventHandler> {
+        let raw = Box::into_raw(Box::new(Self {
+            vtbl_viewport: &Self::VTBL_VIEWPORT,
+            vtbl_interaction: &Self::VTBL_INTERACTION,
+            refs: AtomicU32::new(1),
+            shared,
+        }))
+        .cast::<c_void>();
+        // SAFETY: Non-null allocation starting with `VTBL_VIEWPORT`, refcount 1.
+        unsafe { ComPtr::from_raw(raw).unwrap_unchecked() }
+    }
+
+    unsafe extern "system" fn on_viewport_status_changed(
+        this: *mut c_void,
+        _viewport: *mut c_void,
+        current: i32,
+        previous: i32,
+    ) -> HResult {
+        if this.is_null() {
+            return HResult::E_POINTER;
+        }
+        ffi_guard(|| {
+            let _ok = run_com_guarded(|| {
+                // SAFETY: `this` is slot 0 of a live `EventHandlerCom`.
+                let base = unsafe { &*base_from_slot::<Self, 0>(this) };
+                let Some(shared) = base.shared.upgrade() else { return };
+                let (reset, wake_hwnd) = {
+                    let Ok(mut s) = shared.try_borrow_mut() else { return };
+                    let was_polling = s.machine.should_poll();
+                    let needs_reset = s.apply_event(Event::StatusChanged {
+                        current: ViewportStatus::from_raw(current),
+                        previous: ViewportStatus::from_raw(previous),
+                    });
+                    let reset = if needs_reset { s.reset_args() } else { None };
+                    let wake_hwnd = if !was_polling && s.machine.should_poll() {
+                        s.wake_pending = true;
+                        s.com.as_ref().map(|c| c.hwnd)
+                    } else {
+                        None
+                    };
+                    (reset, wake_hwnd)
+                };
+                if let Some(reset) = reset {
+                    reset_viewport_transform(&reset.viewport, reset.content.as_ref(), reset.size);
                 }
-            };
-            if let Some(hwnd) = wake_hwnd {
-                // Wakes the event loop when `OnInteraction` transitions `Idle -> Interacting`
-                // without marking the OS update region dirty.
-                crate::platform::win32::paint_wake::request_internal_paint(hwnd);
-            }
-        });
-        Ok(())
+                if let Some(hwnd) = wake_hwnd {
+                    crate::platform::win32::paint_wake::request_internal_paint(hwnd);
+                }
+            });
+            Ok(())
+        })
+    }
+
+    unsafe extern "system" fn on_viewport_updated(
+        _this: *mut c_void,
+        _viewport: *mut c_void,
+    ) -> HResult {
+        HResult::S_OK
+    }
+
+    unsafe extern "system" fn on_content_updated(
+        this: *mut c_void,
+        _viewport: *mut c_void,
+        content_raw: *mut c_void,
+    ) -> HResult {
+        if this.is_null() {
+            return HResult::E_POINTER;
+        }
+        ffi_guard(|| {
+            let _ok = run_com_guarded(|| {
+                // SAFETY: `content_raw` is a borrowed `IDirectManipulationContent` for this call.
+                let Some(content) =
+                    (unsafe { ComPtr::<IDirectManipulationContent>::from_raw_borrowed(&content_raw) })
+                else {
+                    return;
+                };
+                let mut matrix = IDENTITY_MATRIX;
+                // SAFETY: `content` is a valid STA COM pointer and `matrix` is a 6-float buffer.
+                if unsafe {
+                    (content.vtbl().GetContentTransform)(
+                        content.as_raw(),
+                        matrix.as_mut_ptr(),
+                        matrix.len() as u32,
+                    )
+                }
+                .is_err()
+                {
+                    return;
+                }
+                // SAFETY: `this` is slot 0 of a live `EventHandlerCom`.
+                let base = unsafe { &*base_from_slot::<Self, 0>(this) };
+                let Some(shared) = base.shared.upgrade() else { return };
+                let Ok(mut s) = shared.try_borrow_mut() else { return };
+                let _reset = s.apply_event(Event::ContentTransform(matrix));
+            });
+            Ok(())
+        })
+    }
+
+    unsafe extern "system" fn on_interaction(
+        this: *mut c_void,
+        _viewport: *mut c_void,
+        interaction: i32,
+    ) -> HResult {
+        if this.is_null() {
+            return HResult::E_POINTER;
+        }
+        ffi_guard(|| {
+            let _ok = run_com_guarded(|| {
+                // SAFETY: `this` is slot 1 (`vtbl_interaction`) of a live `EventHandlerCom`.
+                let base = unsafe { &*base_from_slot::<Self, 1>(this) };
+                let Some(shared) = base.shared.upgrade() else { return };
+                let wake_hwnd = {
+                    let Ok(mut s) = shared.try_borrow_mut() else { return };
+                    let was_polling = s.machine.should_poll();
+                    let _reset = s.apply_event(Event::Interaction(
+                        InteractionType::from_raw(interaction),
+                    ));
+                    if !was_polling && s.machine.should_poll() {
+                        s.wake_pending = true;
+                        s.com.as_ref().map(|c| c.hwnd)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(hwnd) = wake_hwnd {
+                    crate::platform::win32::paint_wake::request_internal_paint(hwnd);
+                }
+            });
+            Ok(())
+        })
     }
 }
 
@@ -322,7 +388,6 @@ impl DirectManipulation {
         if hwnd.is_null() {
             return None;
         }
-        let win_hwnd = WinHwnd(hwnd);
         let apartment = Rc::new(ComApartment::enter()?);
 
         let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -341,8 +406,7 @@ impl DirectManipulation {
             pending: Vec::new(),
             viewport_size: initial_size,
             wake_pending: false,
-            subclass_installed: false,
-            subclass_ptr: std::ptr::null(),
+            hook_installed: false,
             com: None,
         }));
 
@@ -350,14 +414,32 @@ impl DirectManipulation {
         // locals (and placed LAST in `ComObjects`), so every early `?` releases all COM objects
         // strictly before `CoUninitialize`.
         let mut com = unsafe {
-            let manager: IDirectManipulationManager =
-                CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER).ok()?;
-            let update_manager: IDirectManipulationUpdateManager =
-                manager.GetUpdateManager().ok()?;
-            let viewport: IDirectManipulationViewport =
-                manager.CreateViewport(NO_FRAME_INFO, win_hwnd).ok()?;
+            let manager: ComPtr<IDirectManipulationManager> =
+                co_create(&CLSID_DIRECT_MANIPULATION_MANAGER, CLSCTX_INPROC_SERVER).ok()?;
+            let mut um_raw = ptr::null_mut();
+            let update_manager: ComPtr<IDirectManipulationUpdateManager> = take_out_ptr(
+                (manager.vtbl().GetUpdateManager)(
+                    manager.as_raw(),
+                    &IDirectManipulationUpdateManager::IID,
+                    &mut um_raw,
+                ),
+                um_raw,
+            )
+            .ok()?;
+            let mut vp_raw = ptr::null_mut();
+            let viewport: ComPtr<IDirectManipulationViewport> = take_out_ptr(
+                (manager.vtbl().CreateViewport)(
+                    manager.as_raw(),
+                    ptr::null_mut(),
+                    hwnd,
+                    &IDirectManipulationViewport::IID,
+                    &mut vp_raw,
+                ),
+                vp_raw,
+            )
+            .ok()?;
             ComObjects {
-                hwnd: win_hwnd,
+                hwnd,
                 cookie: None,
                 activated: false,
                 enabled: false,
@@ -379,47 +461,68 @@ impl DirectManipulation {
                 | DIRECTMANIPULATION_CONFIGURATION_RAILS_X
                 | DIRECTMANIPULATION_CONFIGURATION_RAILS_Y
                 | DIRECTMANIPULATION_CONFIGURATION_SCALING;
-            com.viewport.ActivateConfiguration(config).ok()?;
-            com.viewport
-                .SetViewportOptions(DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE)
-                .ok()?;
+            (com.viewport.vtbl().ActivateConfiguration)(com.viewport.as_raw(), config).ok().ok()?;
+            (com.viewport.vtbl().SetViewportOptions)(
+                com.viewport.as_raw(),
+                DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE,
+            )
+            .ok()
+            .ok()?;
 
-            let handler: IDirectManipulationViewportEventHandler =
-                EventHandler { shared: Rc::downgrade(&shared) }.into();
-            com.cookie = Some(com.viewport.AddEventHandler(Some(win_hwnd), &handler).ok()?);
+            let handler = EventHandlerCom::create(Rc::downgrade(&shared));
+            let mut cookie = 0u32;
+            (com.viewport.vtbl().AddEventHandler)(
+                com.viewport.as_raw(),
+                hwnd,
+                handler.as_raw(),
+                &mut cookie,
+            )
+            .ok()
+            .ok()?;
+            com.cookie = Some(cookie);
 
-            let rect = WinRect { left: 0, top: 0, right: initial_size.0, bottom: initial_size.1 };
-            com.viewport.SetViewportRect(&rect).ok()?;
+            let rect = RECT { left: 0, top: 0, right: initial_size.0, bottom: initial_size.1 };
+            (com.viewport.vtbl().SetViewportRect)(com.viewport.as_raw(), &rect).ok().ok()?;
 
-            // Best-effort: widen zoom range so pinching out below 1.0 works cleanly.
-            if let Ok(primary) = com.viewport.GetPrimaryContent::<IDirectManipulationPrimaryContent>() {
-                primary.SetZoomBoundaries(MIN_ZOOM, MAX_ZOOM).ok();
+            let mut prim_raw = ptr::null_mut();
+            if let Ok(primary) = take_out_ptr::<IDirectManipulationPrimaryContent>(
+                (com.viewport.vtbl().GetPrimaryContent)(
+                    com.viewport.as_raw(),
+                    &IDirectManipulationPrimaryContent::IID,
+                    &mut prim_raw,
+                ),
+                prim_raw,
+            ) {
+                let _ = (primary.vtbl().SetZoomBoundaries)(primary.as_raw(), MIN_ZOOM, MAX_ZOOM);
             }
-            com.content = com.viewport.GetPrimaryContent::<IDirectManipulationContent>().ok();
+            let mut content_raw = ptr::null_mut();
+            com.content = take_out_ptr::<IDirectManipulationContent>(
+                (com.viewport.vtbl().GetPrimaryContent)(
+                    com.viewport.as_raw(),
+                    &IDirectManipulationContent::IID,
+                    &mut content_raw,
+                ),
+                content_raw,
+            )
+            .ok();
 
-            com.manager.Activate(win_hwnd).ok()?;
+            (com.manager.vtbl().Activate)(com.manager.as_raw(), hwnd).ok().ok()?;
             com.activated = true;
-            com.viewport.Enable().ok()?;
+            (com.viewport.vtbl().Enable)(com.viewport.as_raw()).ok().ok()?;
             com.enabled = true;
-            com.update_manager.Update(NO_FRAME_INFO).ok();
+            let _ = (com.update_manager.vtbl().Update)(com.update_manager.as_raw(), ptr::null_mut());
         }
 
         shared.borrow_mut().com = Some(com);
 
-        let data = Rc::into_raw(shared.clone());
-        // SAFETY: `data` is reclaimed once, by `Drop` or `WM_NCDESTROY`, whichever removes the subclass.
-        if unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, data as usize) } == 0 {
-            // SAFETY: `SetWindowSubclass` failed, so Windows does not hold `data`.
-            drop(unsafe { Rc::from_raw(data) });
+        let hook: Rc<dyn Win32DirectManipulationHook> =
+            Rc::new(DirectManipulationHook(Rc::clone(&shared)));
+        if !window.set_win32_direct_manipulation_hook(Some(hook)) {
             let com = shared.borrow_mut().com.take();
             drop(com);
             return None;
         }
-        {
-            let mut s = shared.borrow_mut();
-            s.subclass_installed = true;
-            s.subclass_ptr = data;
-        }
+        shared.borrow_mut().hook_installed = true;
         Some(Self { hwnd, shared })
     }
 
@@ -435,17 +538,16 @@ impl DirectManipulation {
         std::mem::take(&mut s.wake_pending)
     }
 
-    /// Drives `IDirectManipulationUpdateManager::Update(None)` and returns `(steps, keep_polling)`.
+    /// Drives `IDirectManipulationUpdateManager::Update(null)` and returns `(steps, keep_polling)`.
     pub(crate) fn poll(&self) -> (Vec<GestureStep>, bool) {
         let update_manager = {
             let Ok(mut s) = self.shared.try_borrow_mut() else { return (Vec::new(), false) };
             s.wake_pending = false;
             s.com.as_ref().map(|c| c.guard(c.update_manager.clone()))
         };
-        if let Some(update_manager) = update_manager {
-            // SAFETY: live STA COM pointer on this thread; `RefCell` borrow was dropped above
-            // and `update_manager` retains `Rc<ComApartment>` past `IUnknown::Release`.
-            unsafe { update_manager.value.Update(NO_FRAME_INFO).ok(); }
+        if let Some(um) = update_manager {
+            // SAFETY: live STA COM pointer on this thread; `RefCell` borrow was dropped above.
+            let _ = unsafe { (um.value.vtbl().Update)(um.value.as_raw(), ptr::null_mut()) };
         }
         let Ok(mut s) = self.shared.try_borrow_mut() else { return (Vec::new(), false) };
         let _reset = s.apply_event(Event::PollTick);
@@ -463,11 +565,10 @@ impl DirectManipulation {
             s.viewport_size = size;
             s.com.as_ref().map(|c| c.guard(c.viewport.clone()))
         };
-        if let Some(viewport) = viewport {
-            let rect = WinRect { left: 0, top: 0, right: size.0, bottom: size.1 };
-            // SAFETY: live STA COM viewport and strictly positive local `RECT`;
-            // `viewport` retains `Rc<ComApartment>` past `IUnknown::Release`.
-            unsafe { viewport.value.SetViewportRect(&rect).ok(); }
+        if let Some(vp) = viewport {
+            let rect = RECT { left: 0, top: 0, right: size.0, bottom: size.1 };
+            // SAFETY: live STA COM viewport and strictly positive local `RECT`.
+            let _ = unsafe { (vp.value.vtbl().SetViewportRect)(vp.value.as_raw(), &rect) };
         }
     }
 
@@ -480,10 +581,9 @@ impl DirectManipulation {
             let vp = s.com.as_ref().map(|c| c.guard(c.viewport.clone()));
             (vp, std::mem::take(&mut s.pending))
         };
-        if let Some(viewport) = viewport {
-            // SAFETY: live STA COM viewport on this thread; `viewport` retains
-            // `Rc<ComApartment>` past `IUnknown::Release`.
-            unsafe { viewport.value.Stop().ok(); }
+        if let Some(vp) = viewport {
+            // SAFETY: live STA COM viewport on this thread.
+            let _ = unsafe { (vp.value.vtbl().Stop)(vp.value.as_raw()) };
         }
         steps
     }
@@ -491,118 +591,60 @@ impl DirectManipulation {
 
 impl Drop for DirectManipulation {
     fn drop(&mut self) {
-        let subclass_ptr = self.shared.try_borrow_mut().ok().and_then(|mut s| {
+        let was_installed = self.shared.try_borrow_mut().ok().is_some_and(|mut s| {
             s.wake_pending = false;
             let _reset = s.apply_event(Event::Cancel);
             s.pending.clear();
-            if std::mem::take(&mut s.subclass_installed) {
-                Some(std::mem::replace(&mut s.subclass_ptr, std::ptr::null()))
-            } else {
-                None
-            }
+            std::mem::take(&mut s.hook_installed)
         });
-        if let Some(ptr) = subclass_ptr {
-            // SAFETY: removes the subclass on the owning UI thread only while `subclass_installed`
-            // is true (skipping stale/recycled `HWND`s after `WM_NCDESTROY`); if removed, reclaims
-            // the exact `Rc::into_raw` pointer handed to `SetWindowSubclass`.
-            unsafe {
-                if RemoveWindowSubclass(self.hwnd, Some(subclass), SUBCLASS_ID) != 0
-                    && !ptr.is_null()
-                {
-                    drop(Rc::from_raw(ptr));
-                }
-            }
+        if was_installed {
+            let _ = set_hwnd_direct_manipulation_hook(self.hwnd as isize, None);
         }
         let com = self.shared.try_borrow_mut().ok().and_then(|mut s| s.com.take());
         drop(com);
     }
 }
 
-unsafe extern "system" fn subclass(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _: usize,
-    data: usize,
-) -> LRESULT {
-    let mut handled = false;
-    let ok = run_com_guarded(|| {
-        let raw = data as *const RefCell<Shared>;
-        if raw.is_null() {
-            return;
-        }
-        if message == WM_NCDESTROY {
-            // SAFETY: comctl32 invokes `subclass` synchronously on the UI thread while installed,
-            // so `raw` points to a live `Rc<RefCell<Shared>>` allocation.
-            let (com, exact_ptr) = unsafe { &*raw }
-                .try_borrow_mut()
-                .ok()
-                .map(|mut s| {
-                    s.subclass_installed = false;
-                    s.wake_pending = false;
-                    s.pending.clear();
-                    let ptr = std::mem::replace(&mut s.subclass_ptr, std::ptr::null());
-                    (s.com.take(), ptr)
-                })
-                .unwrap_or((None, std::ptr::null()));
-            let reclaim = if exact_ptr.is_null() { raw } else { exact_ptr };
-            // SAFETY: removes this subclass on the owning UI thread; if still installed,
-            // reclaims the exact `Rc::into_raw` reference handed to `SetWindowSubclass`.
-            let removed = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) } != 0;
-            let shared = if removed {
-                // SAFETY: balances the `Rc::into_raw` installed by `SetWindowSubclass`.
-                Some(unsafe { Rc::from_raw(reclaim) })
-            } else {
-                None
-            };
-            drop(com);
-            drop(shared);
-            return;
-        }
+struct DirectManipulationHook(Rc<RefCell<Shared>>);
 
-        if message == DM_POINTERHITTEST {
+impl Win32DirectManipulationHook for DirectManipulationHook {
+    fn on_pointer_hittest(&self, raw_hwnd: isize, wparam: usize, _lparam: isize) -> Win32HookOutcome {
+        let hwnd = raw_hwnd as HWND;
+        let mut handled = false;
+        let ok = run_com_guarded(|| {
             let pointer_id = pointer_id_from_wparam(wparam);
             let pointer_type = crate::platform::win32::touch_input::query_pointer_type(pointer_id);
             if should_claim_pointer_type(pointer_type) {
-                // SAFETY: `raw` is the live `Rc<RefCell<Shared>>` owned by this subclass until
-                // removal; prefer `subclass_ptr` for exact `Rc::into_raw` provenance.
-                let ptr = unsafe { &*raw }
-                    .try_borrow()
-                    .ok()
-                    .map(|s| s.subclass_ptr)
-                    .filter(|p| !p.is_null())
-                    .unwrap_or(raw);
-                // SAFETY: `ptr` stays valid with strong count >= 1 until `RemoveWindowSubclass`.
-                let shared: Rc<RefCell<Shared>> = unsafe {
-                    Rc::increment_strong_count(ptr);
-                    Rc::from_raw(ptr)
-                };
-                let viewport = shared
+                let viewport = self
+                    .0
                     .try_borrow()
                     .ok()
                     .and_then(|s| s.com.as_ref().map(|c| c.guard(c.viewport.clone())));
-                if let Some(viewport) = viewport {
-                    // SAFETY: live STA COM viewport; `pointer_id` came from `DM_POINTERHITTEST`,
-                    // and `viewport` retains `Rc<ComApartment>` past `IUnknown::Release`.
-                    if unsafe { viewport.value.SetContact(pointer_id) }.is_ok() {
-                        if let Ok(mut s) = shared.try_borrow_mut() {
+                if let Some(vp) = viewport {
+                    // SAFETY: live STA COM viewport; `pointer_id` came from `DM_POINTERHITTEST`.
+                    if unsafe { (vp.value.vtbl().SetContact)(vp.value.as_raw(), pointer_id) }.is_ok() {
+                        if let Ok(mut s) = self.0.try_borrow_mut() {
                             let _reset = s.apply_event(Event::ContactClaimed);
                             s.wake_pending = true;
                         }
-                        // Wakes the loop for the first poll without marking the OS update region dirty.
                         crate::platform::win32::paint_wake::request_internal_paint(hwnd);
                         handled = true;
                     }
                 }
             }
-        }
-    });
-
-    if ok && handled {
-        return 0;
+        });
+        if ok && handled { Win32HookOutcome::Handled(0) } else { Win32HookOutcome::Pass }
     }
-    // SAFETY: forwards unhandled messages, `WM_NCDESTROY`, or post-panic fallthrough to the next
-    // procedure in this window's subclass chain.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        let _ = run_com_guarded(|| {
+            let com = self.0.try_borrow_mut().ok().and_then(|mut s| {
+                s.hook_installed = false;
+                s.wake_pending = false;
+                s.pending.clear();
+                s.com.take()
+            });
+            drop(com);
+        });
+    }
 }

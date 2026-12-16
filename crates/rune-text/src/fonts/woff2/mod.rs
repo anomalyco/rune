@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
 
-use parley::fontique::Blob;
+use crate::fonts::blob::FontBlob;
 
 #[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
 mod glyf;
@@ -245,15 +245,15 @@ pub(crate) fn decode_if_woff2(bytes: Arc<[u8]>, max_bytes: usize) -> Option<Arc<
 /// Normalizes a static embedded font slice for registration: zero-copy for SFNT slices, or
 /// decoded SFNT `Blob` when `data` is a WOFF2 container. Returns `None` on empty, oversized,
 /// or corrupt WOFF2 input.
-pub(crate) fn normalize_static_font(data: &'static [u8]) -> Option<Blob<u8>> {
+pub(crate) fn normalize_static_font(data: &'static [u8]) -> Option<FontBlob> {
     if data.is_empty() || data.len() > MAX_WOFF2_DECOMPRESSED_BYTES {
         return None;
     }
     if is_woff2(data) {
         let decoded = decode_woff2_for_registration(data, MAX_WOFF2_DECOMPRESSED_BYTES)?;
-        Some(Blob::new(Arc::new(Arc::<[u8]>::from(decoded))))
+        Some(FontBlob::from_vec(decoded))
     } else {
-        Some(Blob::new(Arc::new(data)))
+        Some(FontBlob::from_static(data))
     }
 }
 

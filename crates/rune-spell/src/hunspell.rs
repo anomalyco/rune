@@ -6,7 +6,7 @@
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 use std::borrow::Cow;
 
-use unicode_segmentation::UnicodeSegmentation;
+use crate::word_bounds::split_word_bound_indices;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoding {
@@ -34,11 +34,8 @@ pub(crate) fn misspelled_with(
         {
             continue;
         }
-        for (at, word) in chunk.split_word_bound_indices() {
-            if !checked(word) {
-                continue;
-            }
-            if !is_correct(word) {
+        for (at, word) in split_word_bound_indices(chunk) {
+            if checked(word) && !is_correct(word) {
                 out.push((chunk_at + at, chunk_at + at + word.len()));
             }
         }

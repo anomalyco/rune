@@ -19,12 +19,14 @@
 //! socket this process took over) doesn't serve the interface; launches still reach it through
 //! the socket.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use zbus::fdo::{RequestNameFlags, RequestNameReply};
-use zbus::zvariant::OwnedValue;
+use rune_dbus::{
+    CallContext, Connection, DbusDecode, Decoder, EncodedBody, Interface, MethodError, PollSource,
+    Value, VarDict, Wakeup, fdo, poll_until,
+};
 
 use super::handoff::{Launch, deliver, keep_token, loop_started};
 
@@ -33,61 +35,86 @@ const SETUP_WITHIN: Duration = Duration::from_secs(5);
 /// How long releasing the name may take; `release` waits for that and the close.
 const RELEASE_WITHIN: Duration = Duration::from_secs(1);
 
+struct StopSignal {
+    stopped: AtomicBool,
+    wakeup: Wakeup,
+}
+
+impl StopSignal {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self { stopped: AtomicBool::new(false), wakeup: Wakeup::new()? })
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.wakeup.wake();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
 /// What stops the serving thread, and what it says once it has let go of the name.
-static SERVING: Mutex<Option<(async_channel::Sender<()>, std::sync::mpsc::Receiver<()>)>> = Mutex::new(None);
+static SERVING: Mutex<Option<(Arc<StopSignal>, mpsc::Receiver<()>)>> = Mutex::new(None);
 
 /// Owns `id` on the session bus and serves `org.freedesktop.Application`, on a thread of its own;
 /// nothing when `id` isn't a valid bus name or the bus can't be reached.
 pub(super) fn serve(id: &str) {
     let Some(path) = object_path(id) else { return };
+    let Ok(stop) = StopSignal::new().map(Arc::new) else { return };
+    let worker_stop = Arc::clone(&stop);
     let name = id.to_owned();
-    let (stop, stopped) = async_channel::bounded::<()>(1);
-    let (done, finished) = std::sync::mpsc::channel();
+    let (done, finished) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("rune-instance-dbus".into()).spawn(move || {
-        async_io::block_on(async move {
-            let setup = async {
-                let conn = zbus::connection::Builder::session()?.serve_at(path.as_str(), Application)?.build().await?;
-                let reply = conn.request_name_with_flags(name.as_str(), RequestNameFlags::DoNotQueue.into()).await?;
-                Ok::<_, zbus::Error>((conn, reply))
-            };
-            match crate::platform::portal::timeout(SETUP_WITHIN, setup).await {
-                Some(Ok((conn, RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner))) => {
-                    stopped.recv().await.ok();
-                    // Released before the close returns, so a next process (`Tx::relaunch`)
-                    // that asks once `release_instance` has returned finds the name free.
-                    crate::platform::portal::timeout(RELEASE_WITHIN, conn.release_name(name.as_str())).await;
-                    conn.close().await.ok();
+        if let Ok(conn) = Connection::session_timeout(SETUP_WITHIN) {
+            conn.serve_at(path.as_str(), Application);
+            if let Ok(fdo::REQUEST_NAME_REPLY_PRIMARY_OWNER | fdo::REQUEST_NAME_REPLY_ALREADY_OWNER) =
+                conn.request_name(name.as_str(), fdo::REQUEST_NAME_DO_NOT_QUEUE, SETUP_WITHIN)
+            {
+                while !worker_stop.is_stopped() {
+                    let mut sources = [
+                        PollSource::read(conn.as_fd()),
+                        PollSource::read(worker_stop.wakeup.as_fd()),
+                    ];
+                    if poll_until(&mut sources, None).is_err() || worker_stop.is_stopped() {
+                        break;
+                    }
+                    if sources[0].is_readable() && conn.pump_incoming().is_err() {
+                        break;
+                    }
                 }
-                Some(Ok((conn, _))) => {
-                    conn.close().await.ok();
-                }
-                Some(Err(_)) | None => {}
+                // Released before the close returns, so a next process (`Tx::relaunch`)
+                // that asks once `release_instance` has returned finds the name free.
+                conn.release_name(name.as_str(), RELEASE_WITHIN).ok();
             }
-        });
+            conn.close();
+        }
         done.send(()).ok();
     });
     if spawned.is_ok() {
         let prev = SERVING.lock().unwrap_or_else(|e| e.into_inner()).replace((stop, finished));
-        drop(prev);
+        if let Some((prev_stop, _)) = prev {
+            prev_stop.stop();
+        }
     }
 }
 
 /// Lets go of the bus name: returns once it has, or after twice `RELEASE_WITHIN`.
 pub(super) fn release() {
     let Some((stop, finished)) = SERVING.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    stop.close();
+    stop.stop();
     finished.recv_timeout(RELEASE_WITHIN * 2).ok();
 }
 
 struct Application;
 
-#[zbus::interface(name = "org.freedesktop.Application")]
 impl Application {
-    fn activate(&self, platform_data: HashMap<String, OwnedValue>) {
+    fn activate(&self, platform_data: VarDict) {
         reopen(token(&platform_data));
     }
 
-    fn open(&self, uris: Vec<String>, platform_data: HashMap<String, OwnedValue>) {
+    fn open(&self, uris: Vec<String>, platform_data: VarDict) {
         // As a launch's arguments: local `file://` URIs are files, and links only those on the
         // app's own schemes once it named them (`url_schemes`).
         let (links, files) = super::sort_arguments(&uris);
@@ -108,8 +135,60 @@ impl Application {
 
     /// Rune has no named app actions: an action reopens the app, as a jump list entry's launch
     /// without a link does on Windows.
-    fn activate_action(&self, _action_name: String, _parameter: Vec<OwnedValue>, platform_data: HashMap<String, OwnedValue>) {
+    fn activate_action(&self, _action_name: String, _parameter: Vec<Value>, platform_data: VarDict) {
         reopen(token(&platform_data));
+    }
+}
+
+impl Interface for Application {
+    fn name(&self) -> &'static str {
+        "org.freedesktop.Application"
+    }
+
+    fn introspect_methods(&self, out: &mut String) {
+        out.push_str(
+            "    <method name=\"Activate\"><arg name=\"platform_data\" type=\"a{sv}\" direction=\"in\"/></method>\n\
+             \x20   <method name=\"Open\"><arg name=\"uris\" type=\"as\" direction=\"in\"/><arg name=\"platform_data\" type=\"a{sv}\" direction=\"in\"/></method>\n\
+             \x20   <method name=\"ActivateAction\"><arg name=\"action_name\" type=\"s\" direction=\"in\"/><arg name=\"parameter\" type=\"av\" direction=\"in\"/><arg name=\"platform_data\" type=\"a{sv}\" direction=\"in\"/></method>\n",
+        );
+    }
+
+    fn expected_method_signature(&self, member: &str) -> Option<&'static str> {
+        match member {
+            "Activate" => Some("a{sv}"),
+            "Open" => Some("asa{sv}"),
+            "ActivateAction" => Some("sava{sv}"),
+            _ => None,
+        }
+    }
+
+    fn call(
+        &self,
+        _ctx: &CallContext<'_>,
+        member: &str,
+        args: &mut Decoder<'_>,
+    ) -> Result<EncodedBody, MethodError> {
+        match member {
+            "Activate" => {
+                let platform_data = VarDict::decode(args)?;
+                self.activate(platform_data);
+                Ok(EncodedBody::empty())
+            }
+            "Open" => {
+                let uris = Vec::<String>::decode(args)?;
+                let platform_data = VarDict::decode(args)?;
+                self.open(uris, platform_data);
+                Ok(EncodedBody::empty())
+            }
+            "ActivateAction" => {
+                let action_name = String::decode(args)?;
+                let parameter = Vec::<Value>::decode(args)?;
+                let platform_data = VarDict::decode(args)?;
+                self.activate_action(action_name, parameter, platform_data);
+                Ok(EncodedBody::empty())
+            }
+            _ => Err(MethodError::unknown_method(member)),
+        }
     }
 }
 
@@ -123,10 +202,16 @@ fn reopen(token: Option<String>) {
 }
 
 /// The activation token in a call's platform data.
-fn token(platform_data: &HashMap<String, OwnedValue>) -> Option<String> {
+fn token(platform_data: &VarDict) -> Option<String> {
     ["activation-token", "desktop-startup-id"]
         .into_iter()
-        .find_map(|key| platform_data.get(key).and_then(|v| <&str>::try_from(v).ok()).filter(|t| !t.is_empty()).map(str::to_owned))
+        .find_map(|key| {
+            platform_data
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        })
 }
 
 /// What starts the app again with an `Open` (while it quits, or once its loop has ended): the

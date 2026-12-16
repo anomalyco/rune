@@ -5,15 +5,17 @@
 #![allow(unsafe_code)]
 
 use crate::video::source::{ByteStream, MediaStream};
-use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::NonNull;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+#[cfg(target_os = "macos")]
+use objc2_av_foundation::AVURLAssetShouldSupportAliasDataReferencesKey;
 use objc2_av_foundation::{
     AVAssetReferenceRestrictions, AVAssetResourceLoader, AVAssetResourceLoaderDelegate,
     AVAssetResourceLoadingContentInformationRequest, AVAssetResourceLoadingDataRequest,
     AVAssetResourceLoadingRequest, AVURLAsset, AVURLAssetReferenceRestrictionsKey,
-    AVURLAssetShouldSupportAliasDataReferencesKey,
 };
 use objc2_foundation::{NSData, NSDictionary, NSError, NSLocalizedDescriptionKey, NSNumber, NSString, NSURL};
 use std::borrow::Cow;
@@ -199,10 +201,45 @@ pub(in crate::video) struct StreamAsset {
     handle: Option<StreamHandle>,
 }
 
+#[link(name = "System", kind = "dylib")]
+unsafe extern "C" {
+    fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+    fn dispatch_release(object: *mut c_void);
+}
+
+/// RAII owner of a serial libdispatch queue created via `dispatch_queue_create`.
+struct SerialQueue(NonNull<c_void>);
+
+// SAFETY: libdispatch queues are thread-safe and may be sent or released from any thread.
+unsafe impl Send for SerialQueue {}
+// SAFETY: serial libdispatch queues synchronize submitted work internally.
+unsafe impl Sync for SerialQueue {}
+
+impl SerialQueue {
+    fn new(label: &CStr) -> Result<Self, String> {
+        // SAFETY: `label` is a NUL-terminated C string and `NULL` (`DISPATCH_QUEUE_SERIAL`)
+        // creates a serial queue with a +1 retain count owned by this wrapper.
+        let raw = unsafe { dispatch_queue_create(label.as_ptr(), std::ptr::null()) };
+        NonNull::new(raw).map(Self).ok_or_else(|| format!("dispatch_queue_create({label:?}) returned null"))
+    }
+
+    #[inline]
+    fn as_objc_ptr(&self) -> *const AnyObject {
+        self.0.as_ptr().cast::<AnyObject>()
+    }
+}
+
+impl Drop for SerialQueue {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned non-null `dispatch_queue_t` with a balanced +1 retain count.
+        unsafe { dispatch_release(self.0.as_ptr()) };
+    }
+}
+
 /// The retained resource-loader delegate and its serial queue.
 pub(in crate::video) struct StreamHandle {
     _delegate: Retained<StreamLoader>,
-    _queue: DispatchRetained<DispatchQueue>,
+    _queue: SerialQueue,
 }
 
 impl StreamAsset {
@@ -236,27 +273,44 @@ pub(super) fn open(stream: &MediaStream) -> Result<StreamAsset, String> {
     let text = format!("{SCHEME}://{}.{ext}", stream.id());
     let url = NSURL::URLWithString(&NSString::from_str(&text)).ok_or_else(|| format!("invalid media stream URL: {text}"))?;
     let restrictions = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
-    let aliases = NSNumber::new_bool(false);
     let restrictions: &AnyObject = &restrictions;
-    let aliases: &AnyObject = &aliases;
-    // SAFETY: both `AVURLAsset*Key` constants are immutable static AVFoundation strings and the
-    // values are live `NSNumber`s.
-    let options = unsafe {
-        NSDictionary::<NSString, AnyObject>::from_slices(
-            &[AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey],
-            &[restrictions, aliases],
-        )
+    #[cfg(target_os = "macos")]
+    let options = {
+        let aliases = NSNumber::new_bool(false);
+        let aliases: &AnyObject = &aliases;
+        // SAFETY: both `AVURLAsset*Key` constants are immutable static AVFoundation strings and the
+        // values are live `NSNumber`s.
+        unsafe {
+            NSDictionary::<NSString, AnyObject>::from_slices(
+                &[AVURLAssetReferenceRestrictionsKey, AVURLAssetShouldSupportAliasDataReferencesKey],
+                &[restrictions, aliases],
+            )
+        }
+    };
+    #[cfg(target_os = "ios")]
+    let options = {
+        // SAFETY: `AVURLAssetReferenceRestrictionsKey` is an immutable static AVFoundation string
+        // and `restrictions` is a live `NSNumber`.
+        unsafe {
+            NSDictionary::<NSString, AnyObject>::from_slices(
+                &[AVURLAssetReferenceRestrictionsKey],
+                &[restrictions],
+            )
+        }
     };
     // SAFETY: `url` is a live `NSURL` and `options` is a live dictionary of AVURLAsset options.
     let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, Some(&options)) };
     let ivars = LoaderIvars { stream: Arc::clone(stream.byte_stream()) };
     // SAFETY: `init` is `NSObject`'s designated initializer on a freshly allocated `StreamLoader`.
     let delegate: Retained<StreamLoader> = unsafe { msg_send![super(StreamLoader::alloc().set_ivars(ivars)), init] };
-    let queue = DispatchQueue::new("rune.media.stream", None);
-    // SAFETY: `asset` is live; its resource loader stores the delegate weakly, and the returned
-    // `StreamHandle` keeps both alive for the asset's whole life.
+    let queue = SerialQueue::new(c"rune.media.stream")?;
+    // SAFETY: `asset` is live; its resource loader stores the delegate weakly (`setDelegate:queue:`
+    // takes `id<AVAssetResourceLoaderDelegate>` and `dispatch_queue_t`, both ObjC `@` pointers),
+    // and the returned `StreamHandle` keeps both alive for the asset's whole life.
     unsafe {
-        asset.resourceLoader().setDelegate_queue(Some(ProtocolObject::from_ref(&*delegate)), Some(&queue));
+        let loader = asset.resourceLoader();
+        let delegate_proto: &ProtocolObject<dyn AVAssetResourceLoaderDelegate> = ProtocolObject::from_ref(&*delegate);
+        let _: () = msg_send![&loader, setDelegate: delegate_proto, queue: queue.as_objc_ptr()];
     }
     Ok(StreamAsset { asset, handle: Some(StreamHandle { _delegate: delegate, _queue: queue }) })
 }

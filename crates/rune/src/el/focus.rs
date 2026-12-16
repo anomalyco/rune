@@ -1,7 +1,11 @@
 //! What `El` holds for focus and keys: `FocusSpec`, kept behind `Cold` because most elements set none of it.
 
+mod group;
 mod modal;
 mod ring;
+
+pub use group::{FocusGroupAxis, FocusGroupMove};
+pub(crate) use group::FocusGroupMoveFn;
 
 use std::rc::Rc;
 
@@ -55,6 +59,12 @@ pub(crate) struct FocusSpec {
     pub tab_always: bool,
     pub order: i32,
     pub group: bool,
+    /// [`crate::El::focus_group_axis`]: arrow-key axis override for roving [`crate::El::focus_group`].
+    pub group_axis: FocusGroupAxis,
+    /// [`crate::El::focus_group_wrap`]: wrap-around override for roving [`crate::El::focus_group`].
+    pub group_wrap: Option<bool>,
+    /// [`crate::El::on_focus_group_move`] / [`crate::El::on_focus_group_move_handler`].
+    pub on_group_move: Option<FocusGroupMoveFn>,
     /// [`crate::El::directional_focus`]: unhandled arrow keys move focus geometrically among
     /// focusable descendants while keeping all controls as normal Tab stops.
     pub directional: bool,
@@ -86,6 +96,9 @@ pub(crate) struct FocusSpec {
     pub default: bool,
     /// [`crate::El::press_on_return`]: Return presses this element while it has focus.
     pub press_on_return: bool,
+    /// [`crate::El::press_on_space_release`] / [`crate::El::space_activates_on_release`]:
+    /// `Some(true)` activates on Space key-up; `Some(false)` forces Space-down; `None` inherits.
+    pub press_on_space_release: Option<bool>,
     pub highlight: Option<Color>,
     /// `focus_fill`: painted over the element while it shows keyboard focus.
     pub fill: Option<Color>,
@@ -134,6 +147,9 @@ impl crate::cold::Empty for FocusSpec {
         tab_always: false,
         order: 0,
         group: false,
+        group_axis: FocusGroupAxis::Auto,
+        group_wrap: None,
+        on_group_move: None,
         directional: false,
         selected: false,
         reveal_selected: false,
@@ -153,6 +169,7 @@ impl crate::cold::Empty for FocusSpec {
         ring_except: Vec::new(),
         default: false,
         press_on_return: false,
+        press_on_space_release: None,
         highlight: None,
         fill: None,
         border: None,
@@ -185,7 +202,7 @@ fn chain_key_bubble<S: 'static>(
     slot: &mut Option<InputKeyFn>,
     f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
 ) {
-    *slot = Some(match slot.take() {
+    rune_render::layers::register_layer_effects(); *slot = Some(match slot.take() {
         Some(prev) => Rc::new(move |mut s, key, tx| {
             Tx::took(prev(s.reborrow(), key, tx), tx) || f(downcast::<S>(s), key, tx)
         }),
@@ -197,7 +214,7 @@ fn chain_bool_handler<S: 'static>(
     slot: &mut Option<WindowFocusFn>,
     f: impl Fn(&mut S, bool, &mut Tx) + 'static,
 ) {
-    *slot = Some(match slot.take() {
+    rune_render::layers::register_layer_effects(); *slot = Some(match slot.take() {
         Some(prev) => Rc::new(move |mut s, v, tx| {
             prev(s.reborrow(), v, tx);
             let flags = super::handlers::take_chain_flags(tx);
@@ -586,10 +603,22 @@ impl El {
         ///     .on_press(|s: &mut App| s.count += 1);
         /// ```
         [focus(press_on_return)] press_on_return() => true;
+        /// Hold press state on unmodified Space key-down and activate on Space key-up instead of
+        /// Rune's default Space-down activation.
+        ///
+        /// While Space is held, press visuals (`press`, `press_scale`, `press_offset`) and
+        /// [`El::on_pressing_change`] stay engaged; releasing Space while this control still holds
+        /// focus activates it once. Key repeats are ignored, and Escape, focus change, disabling,
+        /// unmounting, or losing window focus cancels without firing `on_press`.
+        [focus(press_on_space_release)] press_on_space_release() => Some(true);
+        /// Per-element override for [`El::press_on_space_release`] and
+        /// [`Cx::press_on_space_release`](crate::Cx::press_on_space_release): `true` activates on
+        /// Space key-up, `false` keeps Space-down activation even when enabled window-wide.
+        [focus(press_on_space_release)] space_activates_on_release(on: bool) => Some(on);
         /// A slider's Home and End (see [`El::on_step`]): `f` gets `false` for Home, which goes to
         /// the minimum, and `true` for End, the maximum. Without it they scroll, as elsewhere.
         [focus_cb1(step_limit)] on_step_limit<S>(f: impl Fn(&mut S, bool, &mut Tx) + 'static);
-        /// Sets a range control's numeric value when assistive technology invokes AccessKit's numeric
+        /// Sets a range control's numeric value when assistive technology invokes the numeric
         /// `SetValue` action, as a browser sets `<input type="range">` directly to the requested
         /// number.
         ///
@@ -682,7 +711,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
-        let focus = &mut *self.cold_mut().focus;
+        rune_render::layers::register_layer_effects(); let focus = &mut *self.cold_mut().focus;
         focus.key_preview = Some(match focus.key_preview.take() {
             Some(prev) => Rc::new(move |mut s, key, tx| {
                 Tx::took(f(downcast::<S>(s.reborrow()), key, tx), tx) || prev(s, key, tx)
@@ -754,12 +783,12 @@ impl El {
     /// The element becomes focusable, and its role `slider` unless it has another. Home and End
     /// go to the ends with [`El::on_step_limit`].
     pub fn on_step<S: 'static>(mut self, f: impl Fn(&mut S, i32, &mut Tx) + 'static) -> Self {
-        let focus = &mut self.cold_mut().focus;
+        rune_render::layers::register_layer_effects(); let focus = &mut self.cold_mut().focus;
         focus.step = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
         if !focus.opt_out && !focus.disabled {
             focus.enabled = true;
         }
-        if self.role == RoleTag::GROUP {
+        if self.role.is_group() {
             self.role = RoleTag::SLIDER;
         }
         self

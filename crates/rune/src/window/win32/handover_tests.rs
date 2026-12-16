@@ -28,13 +28,13 @@ fn warm_frame_rebuilds_renderer_for_target_format() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let instances = [rect_instance()];
     for (initial, target, srgb) in [
-        (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb, false),
-        (wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Bgra8Unorm, true),
-        (wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8Unorm, true),
-        (wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Bgra8UnormSrgb, false),
+        (rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8UnormSrgb, false),
+        (rune_gpu::TextureFormat::Bgra8UnormSrgb, rune_gpu::TextureFormat::Bgra8Unorm, true),
+        (rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8Unorm, true),
+        (rune_gpu::TextureFormat::Bgra8UnormSrgb, rune_gpu::TextureFormat::Bgra8UnormSrgb, false),
     ] {
         let mut renderer = Renderer::new(&gpu.device, initial);
-        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         warm_frame(&gpu, &mut renderer, target, srgb, (32, 32), &instances);
         let error = rune_core::task::block_on(scope.pop());
         assert!(error.is_none(), "warm_frame({initial:?} -> {target:?}, srgb={srgb}) hit validation error: {error:?}");
@@ -45,7 +45,7 @@ fn warm_frame_rebuilds_renderer_for_target_format() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdapterEnv {
-    Hardware(wgpu::DeviceType),
+    Hardware(rune_gpu::DeviceType),
     SoftwareOnly,
     HeadlessWarp0x1414,
     NonD3d12Fallback,
@@ -81,7 +81,7 @@ fn simulate_handover(
     let picked_device_type = match env {
         AdapterEnv::Hardware(dt) => dt,
         AdapterEnv::SoftwareOnly | AdapterEnv::HeadlessWarp0x1414 | AdapterEnv::NonD3d12Fallback => {
-            wgpu::DeviceType::Cpu
+            rune_gpu::DeviceType::Cpu
         }
     };
 
@@ -264,7 +264,7 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
     );
 
     // 3. Hardware GPUs: bit-identical promotion on plain frames AND frame-1 cosmetic blockers.
-    for dt in [wgpu::DeviceType::IntegratedGpu, wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::VirtualGpu] {
+    for dt in [rune_gpu::DeviceType::IntegratedGpu, rune_gpu::DeviceType::DiscreteGpu, rune_gpu::DeviceType::VirtualGpu] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             let (c, state, _) = simulate_handover(AdapterEnv::Hardware(dt), CpuFirst::Auto, policy, None);
             assert_eq!(state, "handed", "{dt:?} {policy:?}");
@@ -312,13 +312,13 @@ fn windows_handover_state_machine_matrix_software_deferred_and_hardware_bit_iden
         assert_eq!(s_off, "handed", "off {env:?}");
         assert!(c_off.committed);
     }
-    let (c_gpu_hw, s_gpu_hw, _) = simulate_handover(AdapterEnv::Hardware(wgpu::DeviceType::DiscreteGpu), CpuFirst::Gpu, Policy::Automatic, None);
+    let (c_gpu_hw, s_gpu_hw, _) = simulate_handover(AdapterEnv::Hardware(rune_gpu::DeviceType::DiscreteGpu), CpuFirst::Gpu, Policy::Automatic, None);
     assert_eq!(s_gpu_hw, "handed");
     assert!(c_gpu_hw.committed);
 
     // 5. CpuFirst::Only: stays on CPU with 0 GPU work for plain and cosmetic frames (frame 1 and
     // mid-session), and still hands over for hard content (NativeSurface, LayerMask, ElementShader).
-    let (c_only, s_only, _) = simulate_handover(AdapterEnv::Hardware(wgpu::DeviceType::DiscreteGpu), CpuFirst::Only, Policy::Automatic, None);
+    let (c_only, s_only, _) = simulate_handover(AdapterEnv::Hardware(rune_gpu::DeviceType::DiscreteGpu), CpuFirst::Only, Policy::Automatic, None);
     assert_eq!(s_only, "waiting");
     assert_eq!(c_only, FakeCounters::default());
     for reason in [NeedsGpu::TurnedLayer, NeedsGpu::LayerBlur] {
@@ -571,7 +571,7 @@ fn an_unpaused_hand_over_waits_nudges_and_fails_as_on_dev() {
 fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
     use crate::gpu::fallback::Policy;
     use crate::window::CpuFirst;
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+    use rune_gpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
     // Opaque second window on software-only machine whose transparent window/overlay populated
     // gpu_pool with WARP (DeviceType::Cpu): stays on CpuPainter under Auto + Automatic.
@@ -610,7 +610,7 @@ fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
 #[test]
 fn vrr_alpha_mode_premultiplies_initial_nvidia_directcomposition_only() {
     use super::{vrr_alpha_mode, vrr_guard};
-    use wgpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
+    use rune_gpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
 
     // NVIDIA (0x10DE) with a DirectComposition surface that supports PreMultiplied:
     // select PreMultiplied up front so the initial swap chain never starts opaque (`Auto`).
@@ -632,7 +632,7 @@ fn vrr_alpha_mode_premultiplies_initial_nvidia_directcomposition_only() {
 #[test]
 fn hold_premultiplied_covers_transparent_windows_and_nvidia_vrr_guard() {
     use super::hold_premultiplied;
-    use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+    use rune_gpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
 
     // Transparent DirectComposition windows hold PreMultiplied on every GPU vendor so
     // VideoLayers never tries to downgrade them back to Opaque after OPAQUE_AFTER.
@@ -656,25 +656,25 @@ fn hold_premultiplied_covers_transparent_windows_and_nvidia_vrr_guard() {
 #[cfg(target_os = "windows")]
 #[test]
 fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {
-    use windows::Win32::Graphics::Dxgi::{
+    use rune_gpu::win_com::{
         DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     };
-    use wgpu::hal::dx12::swapchain_flags;
+    use rune_gpu::dx12::swapchain_flags;
 
     let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     let tearing = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
-    for mode in [wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox] {
+    for mode in [rune_gpu::PresentMode::Fifo, rune_gpu::PresentMode::Mailbox] {
         assert_eq!(swapchain_flags(true, mode), waitable, "tearing supported, {mode:?}");
         assert_eq!(swapchain_flags(false, mode), waitable, "tearing unsupported, {mode:?}");
     }
     assert_eq!(
-        swapchain_flags(true, wgpu::PresentMode::Immediate),
+        swapchain_flags(true, rune_gpu::PresentMode::Immediate),
         waitable | tearing,
         "Immediate sets ALLOW_TEARING when supported"
     );
     assert_eq!(
-        swapchain_flags(false, wgpu::PresentMode::Immediate),
+        swapchain_flags(false, rune_gpu::PresentMode::Immediate),
         waitable,
         "Immediate omits ALLOW_TEARING when unsupported"
     );
@@ -740,7 +740,7 @@ fn warp_hwnd_handover_policy_skips_dcomp_only_for_automatic_warp_without_visual_
         should_start_warp_hwnd_directly,
     };
     use crate::gpu::fallback::Policy;
-    use wgpu::{AdapterInfo, Backend, DeviceType, Dx12SwapchainKind};
+    use rune_gpu::{AdapterInfo, Backend, DeviceType, Dx12SwapchainKind};
 
     // Automatic selection prefers HWND for WARP unless WGPU_DX12_PRESENTATION_SYSTEM=visual.
     assert!(should_prefer_warp_hwnd_handover(Policy::Automatic, None));

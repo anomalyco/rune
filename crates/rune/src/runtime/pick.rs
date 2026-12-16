@@ -232,6 +232,11 @@ impl RuntimeCore {
             Some(key) => Some(self.tree.selects_index(key)?),
             None => None,
         };
+        if pick.interactive && !pick.drop_targets && !self.paint.has_active_retained_layers() {
+            return self
+                .find_packed_interactive_hit_at(x, y, scope)
+                .map(|p| self.picked_fast(p, x, y));
+        }
         let hit = if pick.interactive || pick.drop_targets {
             let resolve = |id: NodeId| {
                 let i = *self.tree.node_index.get(&id)?;
@@ -242,9 +247,6 @@ impl RuntimeCore {
                     .then_some(i)
             };
             match (pick.interactive, pick.drop_targets) {
-                (true, false) if !self.paint.has_active_retained_layers() => {
-                    self.find_packed_interactive_hit_at(x, y, scope)
-                }
                 (true, false) => self.find_hit_at(x, y, |id, r| {
                     self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten()
                 }),
@@ -255,7 +257,7 @@ impl RuntimeCore {
                 (false, false) => None,
             }
         } else if let Some(hit) = self.pick_top_in_grid(x, y, pick.transparent, scope) {
-            hit
+            return hit.map(|p| self.picked_fast(p, x, y));
         } else {
             let n = self.tree.nodes.len();
             let order = self.paint.layer_paint_order();
@@ -362,6 +364,27 @@ impl RuntimeCore {
             && self.paint.inh_scratch.get(i).is_some_and(|h| pick.transparent || h.opacity > 0.0)
             && !self.subtree_exiting(i)
             && self.node_contains(i, x, y)
+    }
+
+    #[inline]
+    fn picked_fast(&self, p: super::input::hit::PackedPick, x: f32, y: f32) -> Picked {
+        if p.unit_axis_aligned {
+            let rect = p.drawn_rect.unwrap_or_else(|| self.paint.drawn[p.node_idx]);
+            let data = if p.no_el_data {
+                Vec::new()
+            } else {
+                self.data_path(p.node_idx)
+            };
+            let n = &self.tree.nodes[p.node_idx];
+            return Picked {
+                path: n.path.clone(),
+                key: n.key.clone(),
+                rect,
+                local: [x - rect[0], y - rect[1]],
+                data,
+            };
+        }
+        self.picked(p.node_idx, x, y)
     }
 
     fn picked(&self, i: usize, x: f32, y: f32) -> Picked {

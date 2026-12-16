@@ -2,11 +2,15 @@
 //! goldens. Bounds are in window points, transforms applied; names follow AccessKit's rules
 //! (a label, a label's value, or a button's text inside).
 
-use accesskit::{Action, Node, NodeId, Role, Toggled, TreeUpdate};
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+use rune_a11y::{Action, NodeId, Toggled, TreeUpdate};
+use rune_a11y::{Node, Role};
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::{Value, json};
 
 use crate::runtime::{HashMap, HashSet};
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(super) const ACTIONS: [(Action, &str); 17] = [
     (Action::Click, "click"), (Action::Focus, "focus"), (Action::ShowContextMenu, "context-menu"),
     (Action::CustomAction, "custom-action"),
@@ -17,8 +21,10 @@ pub(super) const ACTIONS: [(Action, &str); 17] = [
     (Action::SetScrollOffset, "set-scroll-offset"),
 ];
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn r1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 struct Tree<'a> {
     nodes: HashMap<u64, &'a Node>,
     focus: NodeId,
@@ -30,6 +36,7 @@ struct Tree<'a> {
 }
 
 /// `update` (a whole tree) as nested JSON from its root.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn json(update: &TreeUpdate, runs: bool) -> Value {
     json_inner(update, runs, None)
 }
@@ -37,10 +44,12 @@ pub(crate) fn json(update: &TreeUpdate, runs: bool) -> Value {
 /// `update` as nested JSON for inspect/trace output, stripping sensitive text fields
 /// (`name`, `value`, `description`, `placeholder`, `url`, `selection`, `chars`) on every node
 /// in `secure` and its descendants while leaving live OS screen-reader trees untouched.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn json_redacted(update: &TreeUpdate, runs: bool, secure: &HashSet<u64>) -> Value {
     json_inner(update, runs, Some(secure))
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn json_inner(update: &TreeUpdate, runs: bool, secure: Option<&HashSet<u64>>) -> Value {
     let nodes = update.nodes.iter().map(|(id, n)| (id.0, n)).collect();
     let tree = Tree { nodes, focus: update.focus, runs, secure };
@@ -48,10 +57,12 @@ fn json_inner(update: &TreeUpdate, runs: bool, secure: Option<&HashSet<u64>>) ->
     tree.node(root, [0.0, 0.0], true, false).unwrap_or(Value::Null)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn super_root(update: &TreeUpdate) -> NodeId {
     update.nodes.first().map_or(NodeId(1), |(id, _)| *id)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Tree<'_> {
     #[inline]
     fn is_secure(&self, id: NodeId) -> bool {
@@ -88,12 +99,12 @@ impl Tree<'_> {
         if let Some(s) = n.size_of_set() { v["setSize"] = s.into(); }
         if let Some(ls) = n.list_style() {
             v["listStyle"] = match ls {
-                accesskit::ListStyle::Circle => "circle",
-                accesskit::ListStyle::Disc => "disc",
-                accesskit::ListStyle::Image => "image",
-                accesskit::ListStyle::Numeric => "numeric",
-                accesskit::ListStyle::Square => "square",
-                accesskit::ListStyle::Other => "other",
+                rune_a11y::ListStyle::Circle => "circle",
+                rune_a11y::ListStyle::Disc => "disc",
+                rune_a11y::ListStyle::Image => "image",
+                rune_a11y::ListStyle::Numeric => "numeric",
+                rune_a11y::ListStyle::Square => "square",
+                rune_a11y::ListStyle::Other => "other",
             }.into();
         }
         if let Some(r) = n.row_count() { v["rowCount"] = r.into(); }
@@ -123,43 +134,43 @@ impl Tree<'_> {
         }
         if let Some(hp) = n.has_popup() {
             v["hasPopup"] = match hp {
-                accesskit::HasPopup::Menu => "menu",
-                accesskit::HasPopup::Listbox => "listbox",
-                accesskit::HasPopup::Tree => "tree",
-                accesskit::HasPopup::Grid => "grid",
-                accesskit::HasPopup::Dialog => "dialog",
+                rune_a11y::HasPopup::Menu => "menu",
+                rune_a11y::HasPopup::Listbox => "listbox",
+                rune_a11y::HasPopup::Tree => "tree",
+                rune_a11y::HasPopup::Grid => "grid",
+                rune_a11y::HasPopup::Dialog => "dialog",
             }.into();
         }
         if let Some(o) = n.orientation() {
             v["orientation"] = match o {
-                accesskit::Orientation::Horizontal => "horizontal",
-                accesskit::Orientation::Vertical => "vertical",
+                rune_a11y::Orientation::Horizontal => "horizontal",
+                rune_a11y::Orientation::Vertical => "vertical",
             }.into();
         }
         if let Some(ac) = n.auto_complete() {
             v["autoComplete"] = match ac {
-                accesskit::AutoComplete::Inline => "inline",
-                accesskit::AutoComplete::List => "list",
-                accesskit::AutoComplete::Both => "both",
+                rune_a11y::AutoComplete::Inline => "inline",
+                rune_a11y::AutoComplete::List => "list",
+                rune_a11y::AutoComplete::Both => "both",
             }.into();
         }
         if let Some(cur) = n.aria_current() {
             let s = match cur {
-                accesskit::AriaCurrent::Page => Some("page"),
-                accesskit::AriaCurrent::Step => Some("step"),
-                accesskit::AriaCurrent::Location => Some("location"),
-                accesskit::AriaCurrent::Date => Some("date"),
-                accesskit::AriaCurrent::Time => Some("time"),
-                accesskit::AriaCurrent::True => Some("true"),
-                accesskit::AriaCurrent::False => None,
+                rune_a11y::AriaCurrent::Page => Some("page"),
+                rune_a11y::AriaCurrent::Step => Some("step"),
+                rune_a11y::AriaCurrent::Location => Some("location"),
+                rune_a11y::AriaCurrent::Date => Some("date"),
+                rune_a11y::AriaCurrent::Time => Some("time"),
+                rune_a11y::AriaCurrent::True => Some("true"),
+                rune_a11y::AriaCurrent::False => None,
             };
             if let Some(s) = s {
                 v["current"] = s.into();
             }
         }
         match n.sort_direction() {
-            Some(accesskit::SortDirection::Ascending) => v["sort"] = "ascending".into(),
-            Some(accesskit::SortDirection::Descending) => v["sort"] = "descending".into(),
+            Some(rune_a11y::SortDirection::Ascending) => v["sort"] = "ascending".into(),
+            Some(rune_a11y::SortDirection::Descending) => v["sort"] = "descending".into(),
             _ => {}
         }
         let mut states = Vec::new();
@@ -181,8 +192,8 @@ impl Tree<'_> {
         match n.is_expanded() { Some(true) => states.push("expanded"), Some(false) => states.push("collapsed"), None => {} }
         match n.is_selected() { Some(true) => states.push("selected"), Some(false) => states.push("unselected"), None => {} }
         match n.live() {
-            Some(accesskit::Live::Polite) => states.push("live-polite"),
-            Some(accesskit::Live::Assertive) => states.push("live-assertive"),
+            Some(rune_a11y::Live::Polite) => states.push("live-polite"),
+            Some(rune_a11y::Live::Assertive) => states.push("live-assertive"),
             _ => {}
         }
         if n.clips_children() { states.push("clips"); }
@@ -253,33 +264,59 @@ impl Tree<'_> {
 
     /// The name a reader hears.
     fn name(&self, n: &Node) -> Option<String> {
-        if let Some(l) = n.label() { return Some(l.to_owned()); }
-        if n.role() == Role::Label { return n.value().map(str::to_owned); }
-        if !super::roles::named_by_accesskit(n.role()) { return None; }
-        let mut out = String::new();
-        let mut count = 0usize;
-        self.descendant_labels(n, &mut out, &mut count);
-        (count > 0).then_some(out)
+        computed_name(&self.nodes, n, self.secure)
     }
+}
 
-    fn descendant_labels(&self, n: &Node, out: &mut String, count: &mut usize) {
-        for c in n.children() {
-            if self.is_secure(*c) { continue; }
-            let Some(c) = self.nodes.get(&c.0) else { continue };
-            match c.role() {
-                Role::Label => if let Some(v) = c.value() {
-                    if *count > 0 { out.push(' '); }
-                    out.push_str(v);
-                    *count += 1;
-                },
-                Role::Image => if let Some(l) = c.label() {
-                    if *count > 0 { out.push(' '); }
-                    out.push_str(l);
-                    *count += 1;
-                },
-                Role::GenericContainer => self.descendant_labels(c, out, count),
-                _ => {}
-            }
+/// The accessible name a reader hears for `n`: explicit `label`, a `Label`'s `value`, or the
+/// visible descendant text/image labels for roles named by the AccessKit bridge.
+pub(super) fn computed_name(
+    nodes: &HashMap<u64, &Node>,
+    n: &Node,
+    secure: Option<&HashSet<u64>>,
+) -> Option<String> {
+    if let Some(l) = n.label() { return Some(l.to_owned()); }
+    if n.role() == Role::Label { return n.value().map(str::to_owned); }
+    if !super::roles::named_by_bridge(n.role()) { return None; }
+    visible_descendant_text(nodes, n, secure)
+}
+
+/// Concatenated visible descendant `Label` values and `Image` labels under `n`, traversing
+/// `GenericContainer` wrappers and skipping any node in `secure`.
+pub(super) fn visible_descendant_text(
+    nodes: &HashMap<u64, &Node>,
+    n: &Node,
+    secure: Option<&HashSet<u64>>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    collect_descendant_labels(nodes, n, secure, &mut out, &mut count);
+    (count > 0).then_some(out)
+}
+
+fn collect_descendant_labels(
+    nodes: &HashMap<u64, &Node>,
+    n: &Node,
+    secure: Option<&HashSet<u64>>,
+    out: &mut String,
+    count: &mut usize,
+) {
+    for c in n.children() {
+        if secure.is_some_and(|s| s.contains(&c.0)) { continue; }
+        let Some(c) = nodes.get(&c.0) else { continue };
+        match c.role() {
+            Role::Label => if let Some(v) = c.value() {
+                if *count > 0 { out.push(' '); }
+                out.push_str(v);
+                *count += 1;
+            },
+            Role::Image => if let Some(l) = c.label() {
+                if *count > 0 { out.push(' '); }
+                out.push_str(l);
+                *count += 1;
+            },
+            Role::GenericContainer => collect_descendant_labels(nodes, c, secure, out, count),
+            _ => {}
         }
     }
 }

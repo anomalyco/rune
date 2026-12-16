@@ -76,11 +76,11 @@ fn relayout(
     pl
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -103,7 +103,7 @@ fn snapshot_digest(pl: &ParagraphLayout, indices: &[usize]) -> SnapshotDigest {
     let sampled = indices
         .iter()
         .map(|&i| {
-            let p = &pl.paragraphs[i];
+            let p = pl.paragraph(i).unwrap();
             (
                 p.start,
                 p.end,
@@ -136,7 +136,7 @@ fn assert_prefill_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, label: &
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: pre-fill width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: pre-fill full_width");
     assert_eq!(inc.total_visual_lines(), cold.total_visual_lines(), "{label}: pre-fill visual lines");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: pre-fill para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: pre-fill para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: pre-fill para {i} y_frac");
@@ -164,7 +164,7 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
             "{label}: placed widget {i}"
         );
     }
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -178,15 +178,15 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     }
     let (fi, fc) = (TextFlow::Paragraphs(inc), TextFlow::Paragraphs(cold));
     for &at in sample_bytes {
-        let ci = fi.caret(at, parley::layout::Affinity::Downstream, 2.0);
-        let cc = fc.caret(at, parley::layout::Affinity::Downstream, 2.0);
+        let ci = fi.caret(at, crate::Affinity::Downstream, 2.0);
+        let cc = fc.caret(at, crate::Affinity::Downstream, 2.0);
         assert_eq!(
             (ci.x0.to_bits(), ci.y0.to_bits(), ci.x1.to_bits(), ci.y1.to_bits()),
             (cc.x0.to_bits(), cc.y0.to_bits(), cc.x1.to_bits(), cc.y1.to_bits()),
             "{label}: caret at {at}"
         );
-        let mid_x = ((ci.x0 + ci.x1) * 0.5) as f32;
-        let mid_y = ((ci.y0 + ci.y1) * 0.5) as f32;
+        let mid_x = (ci.x0 + ci.x1) * 0.5;
+        let mid_y = (ci.y0 + ci.y1) * 0.5;
         let hi = fi.hit(mid_x, mid_y);
         let hc = fc.hit(mid_x, mid_y);
         assert_eq!((hi.index, hi.side, hi.before), (hc.index, hc.side, hc.before), "{label}: hit at {at}");
@@ -496,8 +496,7 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     assert!(staged_cap <= 8, "overflow-220 staged cap ({staged_cap}) must stay <= 8");
     assert_eq!(layout::take_rebreak_run_rescans(), 1, "overflow-220 must rescan only the overflowing run");
     let wide_p = pl3
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == ranges0[700].0 && p.end_byte() == ranges0[700].1)
         .expect("line 700 must be split into its own shaped paragraph");
     assert!(wide_p.is_shaped() && wide_p.layout.len() >= 2, "line 700 must wrap at 220 px");

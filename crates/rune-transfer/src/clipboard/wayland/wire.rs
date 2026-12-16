@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use rustc_hash::FxHashMap;
-use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
+use rune_core::fx::FxHashMap;
+use rune_core::linux_wayland::globals::{GlobalList, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::{Connection, EventQueue, Proxy, QueueHandle};
 
 use super::super::native::SelectionOwnership;
 use super::super::offer::{
@@ -522,22 +522,6 @@ pub(super) fn connect_data_control_on(
         return None;
     }
     Some((conn, globals, queue, state))
-}
-
-#[cfg(x11)]
-pub(super) fn read_format_once(
-    kind: SelectionKind,
-    mime: &str,
-    max_bytes: usize,
-) -> Option<Vec<u8>> {
-    std::env::var_os("WAYLAND_DISPLAY")?;
-    let ownership = Arc::new(SelectionOwnership::default());
-    let wake = Arc::new(StopSignal::new()?);
-    let (conn, _globals, mut queue, mut state) = connect_data_control(ownership, wake)?;
-    let bytes = read_offer_bytes(&conn, &mut queue, &mut state, kind, mime, max_bytes);
-    state.teardown();
-    queue.flush().ok();
-    bytes
 }
 
 fn read_offer_bytes(

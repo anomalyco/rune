@@ -3,6 +3,7 @@ use crate::machine::Effects;
 use crate::{KeyModifierState, Mods, TouchPhase};
 
 use super::super::keys::{self, RepeatEvent};
+use super::super::pacing::DEFAULT_REFRESH_PERIOD_SECS;
 use super::{Effect, LinkState, State, Surface};
 
 pub(super) fn ensure_link_running(state: &mut State, effects: &mut Effects<Effect>) {
@@ -25,6 +26,13 @@ pub(super) fn ensure_link_stopped(state: &mut State, effects: &mut Effects<Effec
     }
 }
 
+pub(super) fn sync_background_task(state: &mut State, effects: &mut Effects<Effect>, want: bool) {
+    if state.background_task_active != want {
+        state.background_task_active = want;
+        effects.push(Effect::SetBackgroundTask(want));
+    }
+}
+
 fn cancel_active_touches(state: &mut State, effects: &mut Effects<Effect>) {
     for (id, kind) in state.touches.cancel_all_with_kind() {
         let telemetry = crate::el::PointerTelemetry { kind, id, metrics: None };
@@ -36,6 +44,12 @@ fn clear_hover(state: &mut State, effects: &mut Effects<Effect>) {
     if state.hovering {
         state.hovering = false;
         effects.push(Effect::PointerLeave);
+    }
+}
+
+fn cancel_trackpad_gestures(state: &mut State, effects: &mut Effects<Effect>) {
+    for output in state.trackpad.cancel_all() {
+        effects.push(Effect::Trackpad(output));
     }
 }
 
@@ -64,26 +78,35 @@ pub(super) enum Detach {
 /// Tears down what a view holds on screen: in-flight touches and keys, the display link's parked
 /// wake, its visibility, and its surface. Callers set their own lifecycle flags first.
 pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>, why: Detach) {
+    state.refresh_period_secs = DEFAULT_REFRESH_PERIOD_SECS;
     cancel_active_touches(state, effects);
     clear_hover(state, effects);
+    cancel_trackpad_gestures(state, effects);
     cancel_hardware_keys(state, effects);
     if !matches!(why, Detach::Destroy) && (state.link == LinkState::Running || state.wake_timer.is_some()) {
         state.pending_wake = true;
     }
-    state.wake_timer = None;
+    if matches!(why, Detach::Destroy) && state.wake_timer.take().is_some() {
+        effects.push(Effect::CancelWakeTimer);
+    } else {
+        state.wake_timer = None;
+    }
     ensure_link_stopped(state, effects);
     let attached = matches!(state.surface, Surface::Attached { .. });
     match why {
         // Leaving the window hides the view whenever it was shown and drops its surface.
         Detach::Window => {
+            sync_background_task(state, effects, false);
             if state.visible {
                 state.visible = false;
                 effects.push(Effect::SetVisible(false));
             }
         }
-        // Backgrounding keeps the surface (foregrounding reuses it) and trims caches.
+        // Backgrounding keeps the surface (foregrounding reuses it), trims caches, and runs one
+        // non-drawing poll tick to schedule any pending background wakes while CADisplayLink stays stopped.
         Detach::Background { was_active, was_foreground } => {
             if !attached {
+                sync_background_task(state, effects, false);
                 return;
             }
             if was_active {
@@ -96,10 +119,16 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
             if was_foreground {
                 effects.push(Effect::TrimMemory { all: true, memory_warning: false });
             }
+            if state.background_poll && !state.terminated {
+                effects.push(Effect::BackgroundTick);
+            }
             return;
         }
-        // Destruction hides without notifying the host, then drops the surface.
-        Detach::Destroy => state.visible = false,
+        // Destruction hides without notifying the host, releases any background task, and drops its surface.
+        Detach::Destroy => {
+            sync_background_task(state, effects, false);
+            state.visible = false;
+        }
     }
     if attached {
         state.surface = Surface::Detached;

@@ -10,7 +10,10 @@ mod presented_cursor;
 mod query;
 mod register;
 
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(in crate::runtime::input) use grid::GRID_THRESHOLD;
 pub use large_content::LargeContentItem;
+pub(in crate::runtime) use packed::PackedPick;
 
 /// Per-frame hit-test lists built during paint in paint order and queried by pointer, wheel and
 /// overlay hit testing. Kept together under `#[repr(C)]` because the per-node paint walk and
@@ -110,6 +113,7 @@ impl HitState {
         nodes_gen: u64,
         commit_gen: u64,
         meta: (u32, u16, u16),
+        drawn: Option<[f32; 4]>,
     ) {
         let cur_seq = self.grid_seq;
         let packed = self.packed_hits.get_mut();
@@ -123,8 +127,13 @@ impl HitState {
             packed.recorded_commit_gen = commit_gen;
         }
         if packed.recording && packed.entries.len() == hits_before {
-            let (node_idx, flags, turn_plus_one) = meta;
+            let (node_idx, base_flags, turn_plus_one) = meta;
+            let unit_aligned = (base_flags & packed::HIT_UNIT_AXIS_ALIGNED) != 0;
             for &(_, rect) in &self.hits[hits_before..hits_after] {
+                let mut flags = base_flags;
+                if unit_aligned && drawn.is_some_and(|d| packed::rect_matches_drawn_bits(rect, d)) {
+                    flags |= packed::HIT_RECT_IS_DRAWN;
+                }
                 packed.entries.push(packed::HitEntry {
                     rect,
                     node_idx,
@@ -196,6 +205,9 @@ impl HitState {
                     entry.rect[2] + dx,
                     entry.rect[3] + dy,
                 ];
+                // Shifting by `[dx, dy]` can alter `(x1 - x0)` by 1 ULP relative to `paint.drawn`,
+                // so clear `HIT_RECT_IS_DRAWN` and let `picked_fast` read `paint.drawn[node_idx]`.
+                shifted.flags &= !packed::HIT_RECT_IS_DRAWN;
                 packed.entries.push(shifted);
             }
         } else {

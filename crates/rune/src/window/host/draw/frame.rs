@@ -38,7 +38,7 @@ impl Drop for DrawGuard<'_> {
 }
 
 impl FrameHost for WindowFrame<'_> {
-    type Drawable = wgpu::SurfaceTexture;
+    type Drawable = rune_gpu::SurfaceTexture;
     type Prepared = PreparedWindowFrame;
 
     fn gate(&mut self) -> Gate {
@@ -135,7 +135,7 @@ impl FrameHost for WindowFrame<'_> {
                         w.native.mode,
                         crate::window::win32::handover::SurfaceMode::Rebinding { .. }
                     ),
-                    is_premultiplied: w.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                    is_premultiplied: w.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied,
                     fixed_premultiplied: crate::window::win32::handover::hold_premultiplied(
                         transparent,
                         vendor,
@@ -423,6 +423,9 @@ impl FrameHost for WindowFrame<'_> {
                 && crate::window::is_wide_color_config(&l.config));
         let compositor_draws_own = self.host.app.compositor_draws_own();
         let virtual_clock = self.host.virtual_clock_enabled();
+        if self.try_skip_idle_armed_pose_tick(loop_gate, urgent_admitted, compositor_draws_own, srgb_matches, virtual_clock) {
+            return Gate::Skip;
+        }
         let resolved = super::quiet::resolve_pose_frame_decision(
             self.host.app.as_mut(),
             &self.host.app_woken,
@@ -496,7 +499,7 @@ impl FrameHost for WindowFrame<'_> {
         {
             let suppress = crate::window::win32::alpha::should_suppress_under_punch(
                 l.native.mode.handover().is_some(),
-                l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
+                l.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied,
                 l.native.under_alpha.is_refused(),
             );
             self.host.app.rt_mut().paint.set_suppress_under_punch(suppress);
@@ -526,7 +529,7 @@ impl FrameHost for WindowFrame<'_> {
 
     fn on_quiet_will_draw(&mut self) { self.prepare_quiet_draw(); }
 
-    fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
+    fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
         if self.host.poll_gpu_loss() {
             return Acquire::Missed(Missed::Unconfigured);
         }
@@ -756,7 +759,7 @@ impl FrameHost for WindowFrame<'_> {
 
     fn prepare_render(
         &mut self,
-        drawable: wgpu::SurfaceTexture,
+        drawable: rune_gpu::SurfaceTexture,
         info: &mut StepInfo,
     ) -> RenderPrep<PreparedWindowFrame> {
         #[cfg(target_os = "windows")]

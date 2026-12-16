@@ -2,7 +2,7 @@
 
 use super::Host;
 use crate::PresentedOutcome;
-use crate::frame::after_presented::WaitKind;
+use crate::frame::after_presented::{InlineU64s, WaitKind};
 use crate::window::DriverBridge;
 
 /// Returns `true` when Wayland `wp_presentation_feedback` outcomes contain any
@@ -22,35 +22,40 @@ pub(in crate::window) fn has_wayland_presented_feedback(
 }
 
 impl Host {
-    /// Records `ids` claimed by a just-presented visible window frame, waking the loop when
-    /// using the next-turn-after-present fallback.
-    pub(in crate::window) fn record_window_presented(&mut self, ids: Vec<u64>, wait: Option<WaitKind>) {
+    /// Zero-allocation inline variant of [`Self::record_window_presented`].
+    pub(in crate::window) fn record_window_presented_inline(
+        &mut self,
+        ids: InlineU64s,
+        wait: Option<WaitKind>,
+    ) {
         if ids.is_empty() {
             return;
         }
         match wait {
             Some(kind) => {
                 let wake_next = matches!(kind, WaitKind::NextTurn { .. });
-                let evicted = self.after_presented.push(kind, ids);
+                let evicted = self.after_presented.push_inline(kind, ids);
                 if wake_next {
                     (self.wake)();
                 }
                 if !evicted.is_empty() {
-                    let discarded = evicted
-                        .into_iter()
-                        .map(|id| (id, PresentedOutcome::Discarded))
-                        .collect();
+                    let mut discarded = self.after_presented.take_completed_scratch();
+                    evicted.extend_outcomes(PresentedOutcome::Discarded, &mut discarded);
                     self.deliver_window_after_presented(discarded);
                 }
             }
             None => {
-                let discarded = ids
-                    .into_iter()
-                    .map(|id| (id, PresentedOutcome::Discarded))
-                    .collect();
+                let mut discarded = self.after_presented.take_completed_scratch();
+                ids.extend_outcomes(PresentedOutcome::Discarded, &mut discarded);
                 self.deliver_window_after_presented(discarded);
             }
         }
+    }
+
+    /// Records `ids` claimed by a just-presented visible window frame, waking the loop when
+    /// using the next-turn-after-present fallback.
+    pub(in crate::window) fn record_window_presented(&mut self, ids: Vec<u64>, wait: Option<WaitKind>) {
+        self.record_window_presented_inline(InlineU64s::from_vec(ids), wait);
     }
 
     /// Advances next-turn-after-present waits at the start of a new event-loop turn.
@@ -63,10 +68,12 @@ impl Host {
         if self.after_presented.is_empty() {
             return;
         }
-        let mut completed = Vec::new();
+        let mut completed = self.after_presented.take_completed_scratch();
         self.after_presented.take_ready_next_turn(&mut completed);
         if !completed.is_empty() {
             self.deliver_window_after_presented(completed);
+        } else {
+            self.after_presented.recycle_completed_scratch(completed);
         }
     }
 
@@ -147,12 +154,14 @@ impl Host {
         if self.after_presented.is_empty() {
             return;
         }
-        let mut completed = Vec::new();
+        let mut completed = self.after_presented.take_completed_scratch();
         for &(seq, outcome) in outcomes {
             self.after_presented.complete_drawable(seq, outcome, &mut completed);
         }
         if !completed.is_empty() {
             self.deliver_window_after_presented(completed);
+        } else {
+            self.after_presented.recycle_completed_scratch(completed);
         }
     }
 
@@ -161,6 +170,20 @@ impl Host {
     /// log, mapping skipped Metal drawables (`presentedTime == 0.0`) to
     /// [`PresentedOutcome::Discarded`].
     #[cfg(target_os = "macos")]
+    fn max_registered_macos_drawable_seq(&self) -> Option<u64> {
+        let a = self.frame_presented.max_pending_drawable_seq();
+        let b = self.after_presented.max_pending_drawable_seq();
+        let c = self
+            .app
+            .rt()
+            .paint
+            .present
+            .as_deref()
+            .and_then(crate::present::PresentBridge::max_pending_drawable_seq);
+        [a, b, c].into_iter().flatten().max()
+    }
+
+    #[cfg(target_os = "macos")]
     pub(in crate::window) fn drain_macos_after_presented_only(&mut self) {
         if !self.after_presented.has_pending_drawable() && !self.app.rt().has_pending_present_confirmations() {
             return;
@@ -168,16 +191,27 @@ impl Host {
         let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.clone()) else {
             return;
         };
-        let mut raw = Vec::new();
-        log.poll_callbacks(&mut raw, true);
+        let Some(max_seq) = self.max_registered_macos_drawable_seq() else {
+            return;
+        };
+        let mut raw = self.after_presented.take_raw_callbacks_scratch();
+        log.poll_callbacks_up_to(&mut raw, true, max_seq);
         if !raw.is_empty() {
-            let outcomes: Vec<_> = raw
-                .into_iter()
-                .map(|(seq, at)| (seq, crate::frame::present_time::metal_drawable_outcome(at)))
-                .collect();
+            let mut outcomes = self.after_presented.take_outcomes_scratch();
+            outcomes.extend(
+                raw.drain(..)
+                    .map(|(seq, at)| (seq, crate::frame::present_time::metal_drawable_outcome(at))),
+            );
+            self.after_presented.recycle_raw_callbacks_scratch(raw);
             self.apply_drawable_after_presented(&outcomes);
+            self.after_presented.recycle_outcomes_scratch(outcomes);
+        } else {
+            self.after_presented.recycle_raw_callbacks_scratch(raw);
         }
-        if !self.after_presented.has_pending_drawable() && !self.app.rt().has_pending_present_confirmations() {
+        if !self.after_presented.has_pending_drawable()
+            && !self.app.rt().has_pending_present_confirmations()
+            && !self.has_metal_pose_lease_or_undrained()
+        {
             log.set_after_presented_active(false);
             self.maybe_detach_macos_launch_hook();
         }
@@ -213,11 +247,12 @@ impl Host {
 
     /// Delivers completed `after_presented` callbacks on the UI thread, flushing requests and
     /// arming a quiet redraw check on the live window if shown.
-    pub(in crate::window) fn deliver_window_after_presented(&mut self, completed: Vec<(u64, PresentedOutcome)>) {
+    pub(in crate::window) fn deliver_window_after_presented(&mut self, mut completed: Vec<(u64, PresentedOutcome)>) {
         let mut any = false;
-        for (id, outcome) in completed {
+        for (id, outcome) in completed.drain(..) {
             any |= self.app.driver(|rt, app| rt.deliver_after_presented(app, id, outcome));
         }
+        self.after_presented.recycle_completed_scratch(completed);
         if !any {
             return;
         }
@@ -309,14 +344,19 @@ impl Host {
     pub(in crate::window) fn drain_frame_presented_with(&mut self, allow_wayland_retry: bool) {
         #[cfg(target_os = "macos")]
         {
-            let mut comps = Vec::new();
-            self.frame_presented.drain_with(|seq, at| {
-                comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
-            });
-            self.apply_drawable_after_presented(&comps);
-            if (self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()) && !self.frame_presented.has_pending() {
-                self.drain_macos_after_presented_only();
+            let lease_flags = self.drain_metal_pose_lease_records();
+            if let Some(max_seq) = self.max_registered_macos_drawable_seq() {
+                let mut comps = self.after_presented.take_outcomes_scratch();
+                self.frame_presented.drain_up_to_with(max_seq, |seq, at| {
+                    comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
+                });
+                self.apply_drawable_after_presented(&comps);
+                self.after_presented.recycle_outcomes_scratch(comps);
+                if (self.after_presented.has_pending_drawable() || self.app.rt().has_pending_present_confirmations()) && !self.frame_presented.has_pending() {
+                    self.drain_macos_after_presented_only();
+                }
             }
+            self.finish_metal_pose_lease_drain(lease_flags);
         }
         #[cfg(target_os = "windows")]
         self.poll_dxgi_present();

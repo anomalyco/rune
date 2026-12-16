@@ -7,7 +7,7 @@ impl RuntimeCore {
     pub(crate) fn now_clock(&self) -> f64 {
         #[cfg(test)]
         if let Some(now) = self.frame.test_clock_now() { return now; }
-        self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
+        self.wall_start.map_or(self.clock, |t| crate::time::turn_now().saturating_duration_since(t).as_secs_f64())
     }
 
     /// Clock seconds stamped on memo entries as they go cold for age expiry on
@@ -27,14 +27,26 @@ impl RuntimeCore {
         self.now_clock()
     }
 
-    /// The window's content size in view points for [`Cx::window_size`]: `self.viewport`, except
-    /// in `App::web_document` page mode where `self.viewport.1` is the overscan canvas band and
-    /// the layout viewport's height is `page.view / zoom`.
+    /// Height, in view points, reserved at the top of the surface by Rune's active Linux/Wayland
+    /// GPU system headerbar (zero on other frames or in full screen).
+    #[inline]
+    fn system_headerbar_height(&self) -> f32 {
+        self.host.titlebar.caption
+            .filter(|c| c.system_bar && !c.hidden)
+            .map_or(0.0, |c| {
+                crate::titlebar::system_bar_height(c.height, self.window_scale(), self.host.zoom.k)
+            })
+    }
+
+    /// The window's content size in view points for [`Cx::window_size`]: `self.viewport` less
+    /// any active Rune system headerbar height, except in `App::web_document` page mode where
+    /// `self.viewport.1` is the overscan canvas band and the layout viewport's height is
+    /// `page.view / zoom`.
     #[inline]
     pub(in crate::runtime) fn cx_window_size(&self) -> (f32, f32) {
         let h = match self.host.page {
             Some(page) if page.view > 0.0 => page.view / self.host.zoom.k,
-            _ => self.viewport.1,
+            _ => (self.viewport.1 - self.system_headerbar_height()).max(0.0),
         };
         (self.viewport.0, h)
     }
@@ -98,6 +110,7 @@ impl RuntimeCore {
     /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
     fn purge_stale_scale_masks(&mut self) {
         self.paint.fast.invalidate_idle();
+        self.paint.text_rows.clear();
         self.paint.text_quads.clear();
         self.paint.gradient_glyphs.clear();
         if self.text.has_masks() {
@@ -115,8 +128,12 @@ impl RuntimeCore {
         if focused { self.kbd.keys_lost = false; self.kbd.focus_lost_sent = false; }
         self.host.press_activation.on_focus(focused);
         self.sync_pointer_focus(focused);
+        let was_focused = self.host.window_focused == Some(true);
         let changed = self.host.window_focused != Some(focused);
         if changed {
+            if was_focused != focused && self.window_focused_read() {
+                self.commit.dirty = true;
+            }
             // Refocused, the pointer where it was hovers again; blurred, it waits for a move.
             if focused && self.host.window_focused == Some(false) { self.pointer.hover_paused = false; self.pointer.hover_dirty = true; }
             // A selection takes its active or inactive pair (`El::selection_style`): a focused
@@ -251,6 +268,13 @@ impl RuntimeCore {
         self.kbd.has_held_physical_keys()
     }
 
+    /// Whether the last committed view, reused memo/region, or mounted `RetainedRegion` read
+    /// `Cx::window_focused`.
+    #[inline]
+    pub(in crate::runtime) fn window_focused_read(&self) -> bool {
+        self.host.window_focused_read || self.commit.retained.window_focused_read()
+    }
+
     /// The last focus change the window reported was a gain.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn window_has_focus(&self) -> bool { self.host.window_focused == Some(true) }
@@ -260,7 +284,11 @@ impl RuntimeCore {
     /// suppresses any initial pre-focus `Focused(false)` until it actually gains focus.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reset_window_focus(&mut self) {
+        let was_focused = self.host.window_focused == Some(true);
         self.host.window_focused = None;
+        if was_focused && self.window_focused_read() {
+            self.commit.dirty = true;
+        }
         self.pointer.hover_paused = false;
     }
 
@@ -273,6 +301,7 @@ impl RuntimeCore {
     pub(crate) fn keys_lost(&mut self, app: &mut dyn AppDriver) {
         self.cancel_pending_keymap();
         self.cancel_pending_pastes();
+        self.disarm_space_notifying(app);
         if self.has_active_or_queued_ime_composition_for(app) {
             self.finish_composition();
         }
@@ -307,7 +336,7 @@ impl RuntimeCore {
     }
 
     /// Host time on the logical clock.
-    pub(in crate::runtime) fn wall_clock(&self) -> Option<f64> {
+    pub(crate) fn wall_clock(&self) -> Option<f64> {
         #[cfg(test)]
         if let Some(now) = self.frame.test_clock_now() { return Some(now); }
         self.wall_start.map(|t0| t0.elapsed().as_secs_f64())

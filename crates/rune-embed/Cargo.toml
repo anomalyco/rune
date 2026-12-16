@@ -15,8 +15,8 @@ wasm = ["json", "dep:js-sys", "dep:wasm-bindgen"]
 
 [dependencies]
 rune = { workspace = true }
-rustc-hash = { workspace = true }
-serde = { workspace = true, features = ["derive"], optional = true }
+rune-core = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

@@ -8,7 +8,7 @@
 
 use super::geom::{self, V};
 use super::{El, conic_quads, map};
-use zeno::{Join, Transform};
+use rune_svg::{Join, Transform};
 
 mod ring;
 

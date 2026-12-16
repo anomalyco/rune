@@ -34,6 +34,11 @@ pub(crate) fn read_keyboard_resizes_viewport(resizes: bool) {
     record(|| Read::KeyboardResizesViewport(resizes));
 }
 
+/// Records a `Cx::window_focused` read for the memo building, if any.
+pub(crate) fn read_window_focused(focused: bool) {
+    record(|| Read::WindowFocused(focused));
+}
+
 /// Records a `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read for the memo
 /// building, if any.
 pub(crate) fn read_popup_open(flag: &Rc<Cell<bool>>, open: bool) {
@@ -64,6 +69,11 @@ pub(crate) fn read_clock_generation(cell: &Rc<Cell<u64>>, generation: u64) {
     record(|| Read::ClockGeneration(Rc::clone(cell), generation));
 }
 
+/// Records an external generation-cell read for the memo building, if any.
+pub(crate) fn read_external_generation(cell: &Rc<Cell<u64>>, generation: u64) {
+    record(|| Read::ExternalGeneration(Rc::clone(cell), generation));
+}
+
 /// Records a `Cx::wake_at_wall_time` / `Cx::wake_at_unix` request for the memo building, if any.
 pub(crate) fn read_wall_wake(cell: &Rc<Cell<i128>>, deadline_ns: i128) {
     record(|| Read::WallWake(Rc::clone(cell), deadline_ns));
@@ -77,14 +87,22 @@ pub(crate) fn read_system_chrome(
     record(|| Read::SystemChrome(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::shortcuts_inhibit_status` read for the memo building, if any.
+pub(crate) fn read_shortcuts_inhibit_status(
+    cell: &Rc<Cell<crate::ShortcutsInhibitStatus>>,
+    value: crate::ShortcutsInhibitStatus,
+) {
+    record(|| Read::ShortcutsInhibitStatus(Rc::clone(cell), value));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
-    record(|| Read::Caret(key.to_owned(), rect));
+    record(|| Read::Caret(Rc::from(key), rect));
 }
 
 /// Records a `Cx::layout` read for the memo building, if any.
 pub(crate) fn read_layout(key: &str, rect: Option<[f32; 4]>) {
-    record(|| Read::Layout(key.to_owned(), rect));
+    record(|| Read::Layout(Rc::from(key), rect));
 }
 
 /// Records a `Cx::selection_rects` read for the memo building, if any.
@@ -94,23 +112,28 @@ pub(crate) fn read_selection(boxes: &Rc<[[f32; 4]]>) {
 
 /// Records a `Cx::field_selection_rects` read for the memo building, if any.
 pub(crate) fn read_field_selection(key: &str, boxes: &Rc<[[f32; 4]]>) {
-    record(|| Read::FieldSelection(key.to_owned(), boxes.clone()));
+    record(|| Read::FieldSelection(Rc::from(key), boxes.clone()));
+}
+
+/// Records a `Cx::touch_selection_snapshot` read for the memo building, if any.
+pub(crate) fn read_touch_selection(snapshot: Option<crate::TouchSelectionSnapshot>) {
+    record(|| Read::TouchSelection(snapshot));
 }
 
 /// Records a `Cx::layout_with` read for the memo building, if any.
 pub(crate) fn read_layout_with(key: &str, same: &Same, rect: Option<[f32; 4]>) {
-    record(|| Read::LayoutWith(key.to_owned(), same.clone(), rect));
+    record(|| Read::LayoutWith(Rc::from(key), same.clone(), rect));
 }
 
 /// Records a `Cx::anchor_placement` read for the memo building, if any.
 pub(crate) fn read_anchor_placement(key: &str, placement: Option<(crate::Side, crate::Align)>) {
-    record(|| Read::AnchorPlacement(key.to_owned(), placement));
+    record(|| Read::AnchorPlacement(Rc::from(key), placement));
 }
 
 /// [`Cx::layout`](crate::Cx::layout) for a component that builds inside a view without taking
 /// [`Cx`](crate::Cx); `None` outside a view build.
 pub fn layout(key: &str) -> Option<[f32; 4]> {
-    read_outside_cx(key, |rect| Read::Layout(key.to_owned(), rect)).flatten()
+    read_outside_cx(key, |rect| Read::Layout(Rc::from(key), rect)).flatten()
 }
 
 /// [`Cx::layout_with`](crate::Cx::layout_with) for a component that builds inside a view
@@ -120,7 +143,7 @@ pub fn layout_with<T: PartialEq + 'static>(key: &str, f: impl Fn([f32; 4]) -> T 
     let found = read_outside_cx(key, |rect| {
         value = rect.map(&f);
         let same = Same::new(f);
-        Read::LayoutWith(key.to_owned(), same, rect)
+        Read::LayoutWith(Rc::from(key), same, rect)
     });
     found.and(value)
 }
@@ -187,9 +210,54 @@ pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
         if s.verifying { return placement; }
         note_read(&mut s.replayed.layout, &anchor_key(key), None);
         if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[], &[]);
+            note_reads(&mut s.reads, &[Read::AnchorPlacement(Rc::from(key), placement)], &[], &[], &[]);
         }
         placement
+    })
+}
+
+/// [`Cx::window_size`](crate::Cx::window_size) for a component that builds inside a view without
+/// taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_size() -> Option<(f32, f32)> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let size = s.seen.window_size;
+        if s.verifying { return Some(size); }
+        s.replayed.window_size = crate::runtime::WindowSizeRead::BOTH;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowSize(size)], &[], &[], &[]);
+        }
+        Some(size)
+    })
+}
+
+/// [`Cx::window_width`](crate::Cx::window_width) for a component that builds inside a view
+/// without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_width() -> Option<f32> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let width = s.seen.window_size.0;
+        if s.verifying { return Some(width); }
+        s.replayed.window_size.width = true;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowWidth(width)], &[], &[], &[]);
+        }
+        Some(width)
+    })
+}
+
+/// [`Cx::window_height`](crate::Cx::window_height) for a component that builds inside a view
+/// without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_height() -> Option<f32> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut()?;
+        let height = s.seen.window_size.1;
+        if s.verifying { return Some(height); }
+        s.replayed.window_size.height = true;
+        if !s.reads.is_empty() {
+            note_reads(&mut s.reads, &[Read::WindowHeight(height)], &[], &[], &[]);
+        }
+        Some(height)
     })
 }
 

@@ -40,7 +40,7 @@ mod selection_toolbar;
 mod text_selection;
 mod runs;
 mod units;
-use bands::{group_bands, pick_band_text};
+pub(in crate::runtime) use bands::{group_bands, pick_band_text};
 pub(crate) use copy_join::CopyJoin;
 pub(crate) use selection_toolbar::OnPress;
 pub(crate) use text_selection::LazyVirtualSelection;
@@ -387,10 +387,22 @@ impl RuntimeCore {
 
     /// Steps the selection's phase and carries out what it asks for.
     pub(in crate::runtime) fn select_step(&mut self, event: phase::Event<'_>) {
+        // Plain tap / click release with no active selection, edge scroll, pending virtual caret
+        // seek, or frozen text snapshot is a no-op outside sticky caret metadata.
+        if matches!(event, phase::Event::Release)
+            && matches!(self.edit.selectable.phase, phase::Phase::Empty)
+            && self.edit.selectable.edge.is_idle()
+            && !self.edit.selectable.pending_move.is_seeking()
+            && self.edit.selectable.frozen_texts.is_empty()
+        {
+            self.edit.selectable.goal_x = None;
+            self.edit.selectable.affinity = crate::text::Affinity::Downstream;
+            return;
+        }
         // Only the held press's own drag keeps the list scrolling at its edge.
         if !matches!(event, phase::Event::Drag { .. }) { self.edit.stop_edge_scroll(); }
         self.edit.selectable.goal_x = None;
-        self.edit.selectable.affinity = parley::Affinity::Downstream;
+        self.edit.selectable.affinity = crate::text::Affinity::Downstream;
         self.cancel_pending_caret();
         let before = self.edit.selectable.phase.selection().map(|s| {
             (s.path.clone(), s.anchor, s.focus, s.far.as_ref().map(|f| f.path.clone()))

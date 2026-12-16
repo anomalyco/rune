@@ -12,15 +12,17 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(feature = "macos-backdrop")]
+mod backdrop;
 mod live;
 mod mask;
 mod sync;
 mod views;
 
 use super::{
-    cpu_material_update, material_sync_flag, materials_require_sync, slots_match_draws_by,
-    CpuMaterialUpdate, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode, PresentFlag,
-    SystemMaterial,
+    BackdropConfig, CpuMaterialUpdate, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode,
+    PresentFlag, SystemMaterial, cpu_material_update, material_sync_flag, materials_require_sync,
+    slots_match_draws_by,
 };
 use live::Transaction;
 pub(super) use live::{unwatch_live_end, watch_live_end};
@@ -34,7 +36,7 @@ use objc2::{msg_send, sel};
 use std::{cell::Cell, rc::Rc};
 #[cfg(test)]
 pub(super) use views::make_view;
-use views::{glass_effect_class, metal_layer, retain_content_view};
+use views::{backdrop_availability_runtime, glass_effect_class, metal_layer, retain_content_view};
 
 /// The host view: flipped, so frames come straight from Rune's top-left points, never hit by
 /// pointer events, and hidden from AppKit accessibility so backdrop effect views neither appear
@@ -77,10 +79,14 @@ pub(super) struct Slot {
     /// Frame, corner radius and curve last set, and the alpha (`None` once hidden).
     shape: Option<([f64; 4], f64, bool)>,
     shown: Option<f64>,
-    /// Last applied `(material, blendingMode, state)` on `NSVisualEffectView` (`None` for glass).
+    /// Last applied `(material, blendingMode, state)` on `NSVisualEffectView` (`None` for glass/backdrop).
     pub(super) ve_config: Option<(isize, isize, isize)>,
-    /// Last applied fade mask key on `NSVisualEffectView` (`None` for glass or unmasked).
+    /// Last applied fade mask key on `NSVisualEffectView` (`None` for glass/backdrop or unmasked).
     pub(super) fade: Option<FadeMaskKey>,
+    /// Last applied filter config on `SystemMaterial::Backdrop` (`None` for glass/visual-effect).
+    pub(super) backdrop: Option<BackdropConfig>,
+    /// Digest of last applied upper-backdrop overlap cutouts (`0` when unmasked or non-backdrop).
+    pub(super) backdrop_cutout_digest: u64,
 }
 
 
@@ -105,6 +111,9 @@ pub(crate) struct Materials {
     /// Consecutive frames where every shown native material kept the exact same geometry, corner
     /// radius/curve, alpha, visual-effect config, fade mask, and owner.
     static_frames: u8,
+    /// Latched true if runtime `CABackdropLayer` / `CAFilter` setup ever fails so subsequent
+    /// frames fall back cleanly to `SystemMaterial::Popover` without retrying a broken backdrop.
+    backdrop_failed: bool,
 }
 
 impl Materials {
@@ -125,6 +134,7 @@ impl Materials {
             slots: Vec::new(),
             masks: mask::MaskCache::new(),
             static_frames: 0,
+            backdrop_failed: false,
         }
     }
 
@@ -142,6 +152,11 @@ impl Materials {
         }
         let mode = self.mode;
         let has_glass = glass_effect_class().is_some();
+        let (has_backdrop, has_backdrop_tone) = if self.backdrop_failed {
+            (false, false)
+        } else {
+            backdrop_availability_runtime()
+        };
         slots_match_draws_by(
             self.slots.len(),
             |i| {
@@ -153,11 +168,13 @@ impl Materials {
                     shown: s.shown,
                     ve_config: s.ve_config,
                     fade: s.fade,
+                    backdrop: s.backdrop,
+                    backdrop_cutout_digest: s.backdrop_cutout_digest,
                 }
             },
             draws,
             scale,
-            |m| mode.resolve_with(m, has_glass),
+            |m, p| mode.resolve_draw_with(m, p, has_glass, has_backdrop, has_backdrop_tone),
         )
     }
 
@@ -197,21 +214,21 @@ impl Materials {
 
     /// A window frame animation started or stopped: it presents with transactions while it
     /// moves, and native materials keep them on after it lands.
-    pub(crate) fn set_moving(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_moving(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
         if let Some(on) = self.update_flag(|f| f.moving(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
 
     /// A newly created window's first frame presents inside the order-in Core Animation
     /// transaction so the window comes on screen with its first drawable; turning it off right
     /// after restores async presentation unless materials, a move, or live resize need it.
-    pub(crate) fn set_launch(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_launch(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
         if let Some(on) = self.update_flag(|f| f.launch(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
 
     /// The user started or stopped dragging the window's edge: each frame of the drag presents
     /// in the transaction that resizes the window, and `NSWindowDidEndLiveResizeNotification`
     /// turns it off as soon as they let go even if the window is idle afterwards.
-    pub(crate) fn set_live(&mut self, window: &winit::window::Window, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_live(&mut self, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>, on: bool) {
         if on && self.live_end.is_none()
             && let (Some(win), Some(metal)) = (crate::platform::macos::ns_window(window), metal_layer(surface))
         {
@@ -228,7 +245,7 @@ impl Materials {
     /// Clearing (`on == false`) updates `PresentFlag::sync_resize` unconditionally even when
     /// `surface` disappeared mid-draw (such as failed surface recovery), preventing a permanently
     /// latched transaction flag.
-    pub(crate) fn set_sync_resize(&mut self, surface: Option<&wgpu::Surface<'_>>, on: bool) {
+    pub(crate) fn set_sync_resize(&mut self, surface: Option<&rune_gpu::Surface<'_>>, on: bool) {
         let Some(write) = self.update_flag(|f| f.apply_sync_resize(surface.is_some(), on)) else {
             return;
         };
@@ -321,7 +338,7 @@ impl Materials {
     fn attach_metal(
         &mut self,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> Option<bool> {
         let metal = metal_layer(surface)?;
         let view = match self.view.clone() {
@@ -371,7 +388,7 @@ impl Materials {
     /// elements, and off when it found none (or lost transparency). True when it switched them on,
     /// handed over from CPU to Metal with transactions armed, or needs a fallback rebuild: wgpu
     /// reads `presentsWithTransaction` when it acquires a drawable, and this one is already out.
-    pub(crate) fn update(&mut self, transparent: bool, found: bool, window: &winit::window::Window, surface: &wgpu::Surface<'_>) -> bool {
+    pub(crate) fn update(&mut self, transparent: bool, found: bool, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>) -> bool {
         if self.active && (!found || !transparent || self.mode == Mode::Off) {
             let _attached = self.attach_metal(window, surface);
             // `present` hides the views in this frame's transaction; they stay for the next activation.
@@ -410,7 +427,7 @@ impl Materials {
         draws: &[MaterialDraw],
         scale: f32,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> bool {
         if !self.active {
             return self.update(transparent, !draws.is_empty(), window, surface);
@@ -522,6 +539,11 @@ impl Materials {
     #[cfg(test)]
     pub(super) fn slot_is_glass(&self, index: usize) -> Option<bool> {
         self.slots.get(index).map(|s| s.glass)
+    }
+
+    #[cfg(test)]
+    pub(super) fn slot_material(&self, index: usize) -> Option<SystemMaterial> {
+        self.slots.get(index).map(|s| s.material)
     }
 
     #[cfg(test)]

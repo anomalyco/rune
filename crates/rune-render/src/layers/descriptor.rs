@@ -211,7 +211,7 @@ impl DescriptorCommit {
         &mut self,
         slot: &mut DescriptorSlot<N>,
         staging: &rune_staging::Staging,
-        buffer: &wgpu::Buffer,
+        buffer: &rune_gpu::Buffer,
         value: &T,
         ctx: DescriptorCtx,
     ) -> bool {
@@ -257,7 +257,7 @@ impl DescriptorCommit {
     ///
     /// Steady frames with zero staged descriptor writes return after one atomic load.
     #[inline]
-    pub fn attach_to_encoder(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn attach_to_encoder(&self, encoder: &mut rune_gpu::CommandEncoder) {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = encoder;
@@ -290,7 +290,7 @@ impl DescriptorCommit {
     #[inline]
     pub fn track_outstanding_encoder(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut rune_gpu::CommandEncoder,
         counter: &Arc<AtomicUsize>,
     ) {
         let key = super::encode::EncoderKey::from_encoder(encoder);

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use psychoscript::{Clock, Limits};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::bridge::{FnHandle, HostCtx, Session, Val, ValHandle};
 use crate::error::{JsError, JsResult};
@@ -22,7 +22,10 @@ use crate::ui::view::{view_handler, view_memo};
 use crate::workers::Shared;
 use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
 
-const PRELUDE_PSBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.psbc"));
+#[cfg(feature = "compiler")]
+const PRELUDE_PSBC: &[u8] = include_bytes!("prelude.psbc");
+#[cfg(not(feature = "compiler"))]
+const PRELUDE_PSBC: &[u8] = include_bytes!("prelude_stripped.psbc");
 
 static PRELUDE_BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
 static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> =

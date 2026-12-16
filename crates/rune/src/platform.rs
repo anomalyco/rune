@@ -22,6 +22,7 @@ pub(crate) mod android;
 pub mod embed;
 #[cfg(any(test, target_vendor = "apple", target_os = "android", desktop_embed))]
 pub(crate) mod embed_frame;
+pub(crate) mod foreground;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod gl_links;
 pub(crate) mod hour_cycle;
@@ -76,6 +77,7 @@ pub(crate) mod scroll_bars;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) mod session_lock;
 pub(crate) mod session_lock_machine;
+pub(crate) mod shortcuts_inhibit;
 pub(crate) mod text_offsets;
 pub(crate) mod text_scale;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -121,6 +123,9 @@ pub(crate) mod win32_popup {
     pub(crate) mod geometry;
     pub(crate) mod machine;
 }
+#[cfg(all(test, not(target_os = "windows"), not(target_arch = "wasm32")))]
+#[path = "platform/win32/vblank_clock.rs"]
+pub(crate) mod win32_vblank_clock;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/winrt.rs"]
 pub(crate) mod win32_winrt;

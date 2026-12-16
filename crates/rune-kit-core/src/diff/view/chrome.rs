@@ -247,7 +247,7 @@ impl View {
                 .child(icon(if collapsed { l.triangle_right } else { l.triangle_down }, l.glyph(16.0)).color(l.muted)),
         );
         let toggle = self.bind.bind_toggle_file(toggle, f, sticky);
-        let path = |p: &str, c: Color| text(p.to_owned()).font(l.label).color(c).truncate_head().min_w(0.0).shrink();
+        let path = |p: &str, c: Color| text(p).font(l.label).color(c).truncate_head().min_w(0.0).shrink();
         let mut name = row().key("path").items_center().gap(6.0).min_w(0.0).shrink();
         name = match (file.status, old, new) {
             (FileStatus::Renamed | FileStatus::Copied, Some(a), Some(b)) => name
@@ -271,14 +271,14 @@ impl View {
         if let (Some(a), Some(b)) = (&file.old_mode, &file.new_mode)
             && a != b
         {
-            inner = inner.child(text(format!("{a} → {b}")).font(l.small).color(l.faint).key("mode"));
+            inner = inner.child(text(format_args!("{a} → {b}")).font(l.small).color(l.faint).key("mode"));
         }
         inner = inner.child(row().key("space").grow(1.0).a11y_hidden());
         if adds > 0 {
-            inner = inner.child(text(format!("+{adds}")).font(l.small).color(l.add.count).key("adds"));
+            inner = inner.child(text(format_args!("+{adds}")).font(l.small).color(l.add.count).key("adds"));
         }
         if dels > 0 {
-            inner = inner.child(text(format!("−{dels}")).font(l.small).color(l.del.count).key("dels"));
+            inner = inner.child(text(format_args!("−{dels}")).font(l.small).color(l.del.count).key("dels"));
         }
         if let Some(actions) = self.bind.header_action(s, f) {
             inner = inner.child(actions.key("actions"));

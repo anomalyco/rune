@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use accesskit::{Action, CustomAction, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+use rune_a11y::{Action, CustomAction, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
 
 use super::IosTreeState;
 use crate::a11y::ios::{IosAdapter, IosTraits, traits_for_node};
@@ -77,14 +77,17 @@ fn deep_subtree_memoizes_interactive_descendants_linearly_and_preserves_leaves()
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(state.elements().len(), 1);
     assert_eq!(state.elements()[0].node_id, top_id);
 
     // Verify `has_interactive_descendant_cached` memoizes every visited node as `Some(false)`.
-    let mut cache = rustc_hash::FxHashMap::default();
-    let top = state.nodes.get(&top_id.0).unwrap();
-    assert!(!state.has_interactive_descendant_cached(top_id.0, top, &mut cache));
+    let mut cache = rune_core::fx::FxHashMap::default();
+    let shared = state.shared.as_ref().unwrap().read();
+    let top = &shared.entry(top_id).unwrap().node;
+    assert!(!super::IosWalker(&shared).has_interactive_descendant_cached(top_id.0, top, &mut cache));
+    drop(shared);
     assert_eq!(cache.len(), DEPTH as usize + 1);
     assert!(cache.values().all(|v| *v == Some(false)));
 
@@ -103,6 +106,7 @@ fn deep_subtree_memoizes_interactive_descendants_linearly_and_preserves_leaves()
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(state.elements().len(), 1);
     assert_eq!(state.elements()[0].node_id, leaf_id);
@@ -125,6 +129,7 @@ fn cyclic_tree_updates_terminate_without_poisoning_interactive_descendant_cache(
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(state.elements().len(), 1);
     assert_eq!(state.elements()[0].node_id, a);
@@ -141,10 +146,12 @@ fn cyclic_tree_updates_terminate_without_poisoning_interactive_descendant_cache(
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
-    let mut cache = rustc_hash::FxHashMap::default();
-    let node_b = state2.nodes.get(&b.0).unwrap();
-    assert!(state2.has_interactive_descendant_cached(b.0, node_b, &mut cache));
+    let mut cache = rune_core::fx::FxHashMap::default();
+    let shared2 = state2.shared.as_ref().unwrap().read();
+    let node_b = &shared2.entry(b).unwrap().node;
+    assert!(super::IosWalker(&shared2).has_interactive_descendant_cached(b.0, node_b, &mut cache));
 }
 
 #[test]
@@ -335,6 +342,7 @@ fn paragraph_with_text_run_or_value_prose_and_inline_link_preserves_paragraph_an
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let ids: Vec<NodeId> = state.elements().iter().map(|e| e.node_id).collect();
@@ -431,6 +439,7 @@ fn named_inline_icons_inside_label_heading_and_paragraph_are_preserved() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(state.elements().len(), 1);
     assert_eq!(state.elements()[0].node_id, btn_id);
@@ -553,6 +562,7 @@ fn actionable_or_focused_child_labels_and_list_items_do_not_double_read() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: focused_lbl_id,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let summary: Vec<(NodeId, Role, Option<&str>)> = state
@@ -640,6 +650,7 @@ fn named_images_preserve_nested_interactive_links_both_top_level_and_inline() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let summary: Vec<(NodeId, Role, Option<&str>)> = state
@@ -744,6 +755,7 @@ fn mixed_inline_icons_and_links_emit_in_visual_reading_order() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let labels: Vec<Option<&str>> = state.elements().iter().map(|e| e.label.as_deref()).collect();
@@ -813,6 +825,7 @@ fn text_input_editability_and_password_value_redaction_matrix() {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus: root,
+        kind: rune_a11y::UpdateKind::Full,
     });
 
     let pw = IosTraits::TEXT_ENTRY.union(IosTraits::SECURE_TEXT_FIELD);

@@ -120,6 +120,55 @@ fn main() {
         std::process::exit(0);
     }
 
+    #[cfg(all(windows, feature = "win-install"))]
+    {
+        let first = args.get(1).map(String::as_str);
+        if !matches!(
+            first,
+            Some("--version" | "--stage-warm" | "--grandchild-sleep" | "--hold-file")
+        ) {
+            let probe_stamp_app = stamp.app.clone();
+            let probe_stamp_ver = stamp.version.clone();
+            let probe_stamp_ch = stamp.channel.clone();
+            let data_dir = || {
+                std::env::var_os("RUNE_UPDATE_TEST_DATA_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+            };
+            let cfg = rune_update::apply::ApplyHostConfig::new(data_dir).with_windows(move || {
+                let product = if std::env::var_os("RUNE_UPDATE_TEST_NO_PRODUCT").is_some() {
+                    None
+                } else {
+                    std::env::var_os("RUNE_UPDATE_TEST_PRODUCT_JSON")
+                    .and_then(|v| v.into_string().ok())
+                    .and_then(|raw| {
+                        serde_json::from_str::<rune_update::win_install::SetupMeta>(&raw).ok()
+                    })
+                    .map(|meta| meta.to_product())
+                    .or_else(|| {
+                        let exe_name = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                            .unwrap_or_else(|| "rune-probe.exe".to_owned());
+                        let mut spec = rune_update::win_install::ProductSpec::new(
+                            &probe_stamp_app,
+                            format!("test.{}", probe_stamp_app),
+                            exe_name,
+                            &probe_stamp_ver,
+                        );
+                        spec.feed_channel = probe_stamp_ch.clone();
+                        spec.build_channel = probe_stamp_ch;
+                        Some(spec)
+                    })
+                };
+                let mut sc = rune_update::windows::supervisor::SupervisorConfig::default();
+                sc.product = product;
+                sc
+            });
+            rune_update::apply::run_if_asked_with(cfg);
+        }
+    }
+
     if args.get(1).map(String::as_str) == Some("--version") {
         writeln!(
             std::io::stdout(),
@@ -151,6 +200,30 @@ fn main() {
             .get(2)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(500);
+        std::thread::sleep(Duration::from_millis(ms));
+        std::process::exit(0);
+    }
+
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some("--hold-file") {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let Some(target) = args.get(2) else {
+            std::process::exit(2);
+        };
+        let Some(marker) = args.get(3) else {
+            std::process::exit(2);
+        };
+        let ms = args
+            .get(4)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(10_000);
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(target)
+            .expect("open target with share_mode(0)");
+        std::fs::write(marker, format!("{}", std::process::id())).ok();
         std::thread::sleep(Duration::from_millis(ms));
         std::process::exit(0);
     }

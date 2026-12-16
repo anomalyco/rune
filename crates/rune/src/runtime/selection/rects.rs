@@ -87,13 +87,13 @@ impl<S> Cx<S> {
         self.core.selection_rects()
     }
 
-    /// The focused text field's selection line boxes, `[x, y, w, h]` each in window points after
-    /// scrolling (including a single-line field's horizontal scroll), in reading order, when that
-    /// field is keyed `key`, sits inside an element keyed `key`, or matches key path `key`.
+    /// The focused (or in-window field-menu-held) text field's selection line boxes, `[x, y, w, h]`
+    /// each in window points after scrolling (including single-line horizontal scroll), in reading
+    /// order, when that field is keyed `key`, sits inside `key`, or matches key path `key`.
     ///
-    /// Empty (and allocating nothing) when the field is unfocused, has only a caret, is composing
-    /// an IME preedit, or is secure. Like [`Cx::selection_rects`] and [`Cx::caret`], boxes are
-    /// unclipped layout points (an ancestor's [`El::scale`](crate::El::scale) isn't applied).
+    /// Empty (and allocating nothing) when the field is unfocused outside an open in-window field
+    /// menu, has only a caret, is composing an IME preedit, or is secure. Like [`Cx::selection_rects`]
+    /// and [`Cx::caret`], boxes are unclipped layout points (an ancestor's [`El::scale`](crate::El::scale) isn't applied).
     ///
     /// A view that reads it re-runs when a box appears, goes, or moves by more than half a point:
     /// in the same commit when layout or an edit moved it, and the next frame when scrolling
@@ -183,26 +183,38 @@ impl RuntimeCore {
         }
     }
 
-    /// The focused non-secure text field's path and selection line boxes in `nodes`.
+    /// The focused (or menu-held) non-secure text field's path and selection line boxes in `nodes`.
     pub(super) fn field_selection_boxes_in(&self, nodes: &[Node]) -> FieldSelection {
         let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        let i = nodes.iter().enumerate().position(|(i, n)| {
-            (!live_tree || !self.subtree_exiting(i))
-                && n.input.as_ref().is_some_and(|inp| inp.edit.focused)
-        })?;
+        let i = nodes
+            .iter()
+            .enumerate()
+            .position(|(i, n)| {
+                (!live_tree || !self.subtree_exiting(i))
+                    && n.input.as_ref().is_some_and(|inp| inp.edit.focused)
+            })
+            .or_else(|| {
+                let held = self.menu_held_input()?;
+                if live_tree {
+                    Some(held)
+                } else {
+                    let path = &self.tree.nodes[held].path;
+                    nodes.iter().position(|n| n.path == *path)
+                }
+            })?;
         let boxes = self.field_selection_boxes_of(nodes, i);
         if boxes.is_empty() { return None; }
         Some((nodes[i].path.to_rc(), boxes.into()))
     }
 
-    /// Selection line boxes of focused non-secure text field `i` in `nodes`.
+    /// Selection line boxes of focused (or menu-held) non-secure text field `i` in `nodes`.
     fn field_selection_boxes_of(&self, nodes: &[Node], i: usize) -> Vec<[f32; 4]> {
         let n = &nodes[i];
         if n.is_secure() { return Vec::new(); }
         let (Some(inp), Some(spec), Some(laid)) = (n.input.as_ref(), n.text(), n.text_layout()) else {
             return Vec::new();
         };
-        if !inp.edit.focused || inp.edit.preedit().is_some() { return Vec::new(); }
+        if inp.edit.preedit().is_some() { return Vec::new(); }
         let secondary = inp.edit.secondary_carets();
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(1 + secondary.size_hint().0);
         let (a, b) = inp.edit.range();
@@ -241,6 +253,9 @@ impl RuntimeCore {
     /// Once a frame (or after scroll requests): a watched field selection moved since the view
     /// last read it. That isn't layout feedback, so the view re-runs as for a state change.
     pub(in crate::runtime) fn field_selection_read_moved(&self) -> bool {
+        if self.touch_selection_read_moved() {
+            return true;
+        }
         let seen = &self.commit.layout_seen;
         let mut keys = seen.reads.iter().filter_map(|r| field_selection_read_key(&r.key)).peekable();
         if keys.peek().is_none() { return false; }

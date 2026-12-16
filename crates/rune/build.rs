@@ -1,4 +1,5 @@
-//! Emits build-time target cfgs (`desktop_embed`, `x11` / `wayland_only`) and `RUNE_BUILD_REV`.
+//! Emits build-time target cfgs (`desktop_embed`, `x11` / `wayland_only`), `RUNE_BUILD_REV`, and
+//! `RUNE_DYLIB_ABI_FINGERPRINT`.
 //!
 //! Built-in WGSL shader minification, assembly, and DXBC/metallib hash verification live in
 //! `crates/rune-render/build.rs`; WGSL ABI constants live in `crates/rune-paint/build.rs`.
@@ -12,6 +13,7 @@ fn main() {
     rune_dylib_abi_fingerprint();
     x11_cfg();
     desktop_embed_cfg();
+    println!("cargo::rustc-check-cfg=cfg(rune_wasm_split)");
 }
 
 fn env(key: &str) -> OsString {
@@ -20,6 +22,11 @@ fn env(key: &str) -> OsString {
 
 /// Emits `RUNE_BUILD_REV` so `inspect_socket` `hello` reports the server's Rune git revision
 /// across local checkouts, worktrees, and Cargo git-pinned dependencies.
+///
+/// Local dev builds resolve `.git/HEAD` (including worktree `gitdir`/`commondir` and
+/// `packed-refs`) directly via `std::fs` so they never spawn `git` subprocesses. CI, release, and
+/// `RUNE_TRACK_GIT_HEAD=1` builds emit `rerun-if-changed` watches and fall back to `git` only if
+/// the checkout uses a non-files ref backend (such as reftable).
 fn rune_build_rev() {
     println!("cargo::rerun-if-env-changed=RUNE_BUILD_REV");
     if let Some(rev) = std::env::var_os("RUNE_BUILD_REV")
@@ -38,7 +45,8 @@ fn rune_build_rev() {
         || env("PROFILE") == "release";
 
     let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR"));
-    let rev = git_head_rev(&manifest_dir, track_git_head)
+    let rev = read_git_head_rev(&manifest_dir, track_git_head)
+        .or_else(|| track_git_head.then(|| git_head_rev(&manifest_dir, true)).flatten())
         .or_else(|| cargo_git_checkout_rev(&manifest_dir))
         .unwrap_or_default();
     println!("cargo::rustc-env=RUNE_BUILD_REV={rev}");
@@ -47,6 +55,9 @@ fn rune_build_rev() {
 /// Emits a non-empty compile-time compiler, target, and profile fingerprint for
 /// `rune::hot::RUNE_DYLIB_ABI_HASH` so host binaries and hot-reloaded `cdylib` modules verify
 /// exact toolchain and build-flag identity even when `RUNE_DYLIB_RUSTC_TAG` is unset.
+///
+/// Skips spawning `rustc -Vv` when `feature = "hot"` is disabled (or on `wasm32`, where
+/// `hot::slot` is not compiled).
 fn rune_dylib_abi_fingerprint() {
     println!("cargo::rerun-if-env-changed=RUNE_DYLIB_RUSTC_TAG");
     if let Some(tag) = std::env::var_os("RUNE_DYLIB_RUSTC_TAG")
@@ -55,6 +66,10 @@ fn rune_dylib_abi_fingerprint() {
         .filter(|s| !s.is_empty())
     {
         println!("cargo::rustc-env=RUNE_DYLIB_ABI_FINGERPRINT={tag}");
+        return;
+    }
+    if std::env::var_os("CARGO_FEATURE_HOT").is_none() || env("CARGO_CFG_TARGET_ARCH") == "wasm32" {
+        println!("cargo::rustc-env=RUNE_DYLIB_ABI_FINGERPRINT=hot-disabled");
         return;
     }
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
@@ -78,6 +93,90 @@ fn rune_dylib_abi_fingerprint() {
 
 fn is_valid_git_sha(sha: &str) -> bool {
     (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_git_head_rev(dir: &Path, watch_head: bool) -> Option<String> {
+    let git_dir = locate_git_dir(dir)?;
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| git_dir.clone(), |rel| git_dir.join(rel));
+
+    let head_path = git_dir.join("HEAD");
+    let head = std::fs::read_to_string(&head_path).ok()?;
+    if watch_head && head_path.is_file() {
+        println!("cargo::rerun-if-changed={}", head_path.display());
+    }
+    let head = head.trim();
+    if is_valid_git_sha(head) {
+        return Some(head.to_owned());
+    }
+    let symref = head.strip_prefix("ref:")?.trim();
+    if symref.is_empty()
+        || symref.starts_with('/')
+        || symref.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+
+    // Always watch `<common_dir>/<symref>` when tracking HEAD—even when the loose file does not
+    // exist yet because the branch currently lives in `packed-refs`—so Cargo re-runs `build.rs`
+    // the instant the next commit creates that loose ref file.
+    let common_ref_path = common_dir.join(symref);
+    if watch_head {
+        println!("cargo::rerun-if-changed={}", common_ref_path.display());
+    }
+
+    for base in [&git_dir, &common_dir] {
+        let ref_path = base.join(symref);
+        if let Ok(raw) = std::fs::read_to_string(&ref_path) {
+            let sha = raw.trim();
+            if is_valid_git_sha(sha) {
+                if watch_head && ref_path != common_ref_path {
+                    println!("cargo::rerun-if-changed={}", ref_path.display());
+                }
+                return Some(sha.to_owned());
+            }
+        }
+    }
+
+    let packed_path = common_dir.join("packed-refs");
+    let packed = std::fs::read_to_string(&packed_path).ok()?;
+    for line in packed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((sha, name)) = line.split_once(' ')
+            && name.trim() == symref
+            && is_valid_git_sha(sha)
+        {
+            if watch_head {
+                println!("cargo::rerun-if-changed={}", packed_path.display());
+            }
+            return Some(sha.to_owned());
+        }
+    }
+    None
+}
+
+fn locate_git_dir(dir: &Path) -> Option<PathBuf> {
+    for ancestor in dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let rel = content.trim().strip_prefix("gitdir:")?.trim();
+            if !rel.is_empty() {
+                return Some(ancestor.join(rel));
+            }
+            return None;
+        }
+    }
+    None
 }
 
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {

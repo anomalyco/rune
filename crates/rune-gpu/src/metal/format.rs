@@ -1,6 +1,6 @@
-//! Fallible exhaustive mappings from `wgpu::TextureFormat` (all 42 WebGPU core formats plus
+//! Fallible exhaustive mappings from `crate::types::TextureFormat` (all 42 WebGPU core formats plus
 //! `Depth32FloatStencil8`, 16-bit unorm CoreVideo planes, and BC1–BC7 / ETC2/EAC / ASTC
-//! compressed formats) to `objc2_metal::MTLPixelFormat`, and from `wgpu::VertexFormat` (all 41
+//! compressed formats) to `objc2_metal::MTLPixelFormat`, and from `crate::types::VertexFormat` (all 41
 //! non-`Float64` WebGPU core vertex formats) to `objc2_metal::MTLVertexFormat`.
 
 use objc2_metal::{MTLPixelFormat, MTLVertexFormat};
@@ -8,11 +8,11 @@ use objc2_metal::{MTLPixelFormat, MTLVertexFormat};
 /// Maps `format` to its `MTLPixelFormat`, or `None` when Rune's native Metal backend does not
 /// implement `format`.
 ///
-/// Matched exhaustively without a wildcard so new upstream `wgpu::TextureFormat` variants fail to
+/// Matched exhaustively without a wildcard so new upstream `crate::types::TextureFormat` variants fail to
 /// compile until audited.
-pub(crate) fn try_pixel_format(format: wgpu::TextureFormat) -> Option<MTLPixelFormat> {
+pub(crate) fn try_pixel_format(format: crate::types::TextureFormat) -> Option<MTLPixelFormat> {
     use MTLPixelFormat as M;
-    use wgpu::{AstcBlock as B, AstcChannel as C, TextureFormat as F};
+    use crate::types::{AstcBlock as B, AstcChannel as C, TextureFormat as F};
     let mapped = match format {
         // Normal 8-bit formats.
         F::R8Unorm => M::R8Unorm,
@@ -170,13 +170,13 @@ pub(crate) const fn compact_format_of_mtl(
 }
 
 /// Maps `format` to its `MTLVertexFormat`, or `None` when Metal has no hardware vertex format for
-/// it (`Float64*`, which require `wgpu::Features::VERTEX_ATTRIBUTE_64BIT`).
+/// it (`Float64*`, which require `crate::types::Features::VERTEX_ATTRIBUTE_64BIT`).
 ///
-/// Matched exhaustively without a wildcard so new upstream `wgpu::VertexFormat` variants fail to
+/// Matched exhaustively without a wildcard so new upstream `crate::types::VertexFormat` variants fail to
 /// compile until audited.
-pub(crate) fn try_vertex_format(format: wgpu::VertexFormat) -> Option<MTLVertexFormat> {
+pub(crate) fn try_vertex_format(format: crate::types::VertexFormat) -> Option<MTLVertexFormat> {
     use MTLVertexFormat as M;
-    use wgpu::VertexFormat as V;
+    use crate::types::VertexFormat as V;
     let mapped = match format {
         V::Unorm8 => M::UCharNormalized,
         V::Snorm8 => M::CharNormalized,
@@ -225,26 +225,31 @@ pub(crate) fn try_vertex_format(format: wgpu::VertexFormat) -> Option<MTLVertexF
 }
 
 /// Metal pixel format for a texture view over a texture of `texture_format`, or `None` when the
-/// requested format or aspect is unsupported.
+/// requested format or aspect is unsupported or incompatible with `texture_format`.
 ///
-/// Combined depth-stencil formats use `X32_Stencil8` for stencil-only views and keep
-/// `Depth32Float_Stencil8` for depth-only views (Metal forbids aliasing combined depth-stencil
-/// textures to `Depth32Float`).
+/// Enforces WebGPU aspect-specific formats and sRGB-suffix-only view compatibility. Combined
+/// depth-stencil formats use `X32_Stencil8` for stencil-only views and keep `Depth32Float_Stencil8`
+/// for depth-only views (Metal forbids aliasing combined depth-stencil textures to `Depth32Float`).
 pub(super) fn try_view_pixel_format(
-    texture_format: wgpu::TextureFormat,
-    view_format: Option<wgpu::TextureFormat>,
-    aspect: wgpu::TextureAspect,
+    texture_format: crate::types::TextureFormat,
+    view_format: Option<crate::types::TextureFormat>,
+    aspect: crate::types::TextureAspect,
 ) -> Option<MTLPixelFormat> {
+    let base = texture_format.aspect_specific_format(aspect)?;
+    let req = view_format.unwrap_or(base);
+    if req.remove_srgb_suffix() != base.remove_srgb_suffix() {
+        return None;
+    }
     if texture_format.is_combined_depth_stencil_format() {
         return match aspect {
-            wgpu::TextureAspect::StencilOnly => Some(MTLPixelFormat::X32_Stencil8),
-            wgpu::TextureAspect::DepthOnly | wgpu::TextureAspect::All => {
+            crate::types::TextureAspect::StencilOnly => Some(MTLPixelFormat::X32_Stencil8),
+            crate::types::TextureAspect::DepthOnly | crate::types::TextureAspect::All => {
                 try_pixel_format(texture_format)
             }
             _ => None,
         };
     }
-    try_pixel_format(view_format.unwrap_or(texture_format))
+    try_pixel_format(req)
 }
 
 #[cfg(test)]

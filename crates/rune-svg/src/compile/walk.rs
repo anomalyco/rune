@@ -1,0 +1,716 @@
+//! Pass 2: strictly iterative (`Vec<WalkTask>`) SVG compiler with zero call-stack recursion
+//! across `<g>`, `<svg>`, `<use>`, `<mask>`, `<clipPath>`, `<pattern>`, `<marker>`, `<filter>`,
+//! `<feImage>`, and embedded `data:image/svg+xml` sub-SVGs.
+
+use crate::geom::Transform;
+
+use crate::css::Stylesheet;
+use crate::filter::parse::{PendingFeImage, parse_filter_attr};
+use crate::limits::{CompileBudget, SvgError, SvgOptions};
+use crate::xml::{NodeId, XmlDoc};
+
+use super::defs::{DefsTable, MaskType, ancestor_chain};
+use super::resources::{
+    OwnedDoc, ResourceGuard, build_clip_plan, parse_sub_svg_doc, prepare_mask_level, record_bbox,
+    union_bbox,
+};
+use super::shapes::transform_rect_aabb;
+use super::style::{InheritedStyle, LocalProps};
+use super::{DrawCmd, FilterPrimKind, MaskPlan, Paint};
+
+/// Pending isolated layer metadata finalized on `WalkTask::ExitElement { finish_layer: true }`.
+pub(crate) struct PendingLayer {
+    pub(crate) push_cmd_idx: usize,
+    pub(crate) doc_idx: usize,
+    pub(crate) owner_ctm: Transform,
+    pub(crate) vp: [f32; 2],
+    pub(crate) font_size: f32,
+    pub(crate) current_color: [u8; 4],
+    pub(crate) sub_depth: usize,
+    pub(crate) clip_id: Option<Box<str>>,
+    pub(crate) mask_id: Option<Box<str>>,
+    pub(crate) filter_raw: Option<Box<str>>,
+    pub(crate) bbox_root: Option<[f32; 4]>,
+    pub(crate) bbox_local: Option<[f32; 4]>,
+}
+
+pub(super) struct CmdSink {
+    pub(super) cmds: Vec<DrawCmd>,
+    pub(super) layer_stack: Vec<PendingLayer>,
+}
+
+impl CmdSink {
+    pub(super) fn new() -> Self {
+        Self {
+            cmds: Vec::new(),
+            layer_stack: Vec::new(),
+        }
+    }
+}
+
+/// Explicit heap worklist frame (ZERO call-stack recursion anywhere in `compile`).
+pub(super) enum WalkTask {
+    Enter {
+        doc_idx: usize,
+        node: NodeId,
+        ctm: Transform,
+        vp: [f32; 2],
+        style: InheritedStyle,
+        parent_local: Option<LocalProps>,
+        xml_depth: usize,
+        sub_depth: usize,
+        use_target: Option<NodeId>,
+        is_use_root: bool,
+    },
+    ExitElement {
+        pop_ancestor: bool,
+        pop_use_cycle: bool,
+        finish_layer: bool,
+    },
+    PopResourceGuard,
+    PushCmd(DrawCmd),
+    RestoreContext {
+        ancestors: Vec<NodeId>,
+        use_cycle: Vec<NodeId>,
+    },
+    StartMarker {
+        doc_idx: usize,
+        marker_node: NodeId,
+        ctm: Transform,
+        clip: Option<([f32; 4], Transform)>,
+        vp: [f32; 2],
+        color: [u8; 4],
+        sub_depth: usize,
+    },
+    FinishPattern {
+        target_sink_idx: usize,
+        cmd_idx: usize,
+        is_stroke: bool,
+    },
+    FinishMask {
+        target_sink_idx: usize,
+        push_cmd_idx: usize,
+        doc_idx: usize,
+        mask_type: MaskType,
+        rect_user: Option<[f32; 4]>,
+        owner_ctm: Transform,
+        owner_bbox: Option<[f32; 4]>,
+        vp: [f32; 2],
+        font_size: f32,
+        current_color: [u8; 4],
+        sub_depth: usize,
+        parent_mask_id: Option<Box<str>>,
+        mask_chain_depth: usize,
+    },
+    FinishFeImage {
+        target_sink_idx: usize,
+        push_cmd_idx: usize,
+        prim_idx: usize,
+        pop_guard: bool,
+    },
+}
+
+/// Compiles the full tree rooted at `doc.root` strictly iteratively into flat [`DrawCmd`]s.
+pub(crate) fn compile_tree(
+    doc: XmlDoc,
+    sheet: Stylesheet,
+    defs: DefsTable,
+    initial_ctm: Transform,
+    initial_vp: [f32; 2],
+    options: &SvgOptions,
+    budget: &mut CompileBudget,
+) -> Result<Vec<DrawCmd>, SvgError> {
+    let root_node = doc.root;
+    let mut engine = CompileEngine {
+        docs: vec![OwnedDoc { doc, sheet, defs }],
+        sinks: vec![CmdSink::new()],
+        guard: ResourceGuard::new(),
+        tasks: Vec::with_capacity(64),
+        ancestors: vec![root_node],
+        use_cycle: Vec::new(),
+    };
+
+    // Resolve style on root `<svg>` itself (including opacity, clip-path, mask, filter!).
+    let mut root_style = InheritedStyle::root(options.current_color);
+    if engine.docs[0].doc.xml_attr(root_node, "space") == Some("preserve") {
+        root_style.xml_space_preserve = true;
+    }
+    let root_props = engine.docs[0]
+        .sheet
+        .resolve_props(&engine.docs[0].doc, &engine.ancestors, budget)?;
+    let root_local = root_style.apply_props(&root_props, None, initial_vp);
+    if root_local.display_none {
+        return Ok(Vec::new());
+    }
+
+    let root_needs_layer = root_local.opacity < 1.0
+        || root_local.blend_mode != crate::blit::pixmap::BlendMode::Normal
+        || root_local.clip_path_id.is_some()
+        || root_local.mask_id.is_some()
+        || root_local.filter_raw.is_some();
+
+    if root_needs_layer {
+        let sink = &mut engine.sinks[0];
+        let push_cmd_idx = sink.cmds.len();
+        sink.cmds.push(DrawCmd::PushLayer {
+            opacity: root_local.opacity,
+            blend_mode: root_local.blend_mode,
+            rect_clip: None,
+            clip: None,
+            mask: None,
+            filter: None,
+            layer_bbox_root: None,
+        });
+        sink.layer_stack.push(PendingLayer {
+            push_cmd_idx,
+            doc_idx: 0,
+            owner_ctm: initial_ctm,
+            vp: initial_vp,
+            font_size: root_style.font_size,
+            current_color: root_style.color,
+            sub_depth: 0,
+            clip_id: root_local.clip_path_id.clone(),
+            mask_id: root_local.mask_id.clone(),
+            filter_raw: root_local.filter_raw.clone(),
+            bbox_root: None,
+            bbox_local: None,
+        });
+        engine.tasks.push(WalkTask::ExitElement {
+            pop_ancestor: false,
+            pop_use_cycle: false,
+            finish_layer: true,
+        });
+    }
+
+    let children: Vec<NodeId> = engine.docs[0].doc.children(root_node).collect();
+    for cid in children.into_iter().rev() {
+        engine.tasks.push(WalkTask::Enter {
+            doc_idx: 0,
+            node: cid,
+            ctm: initial_ctm,
+            vp: initial_vp,
+            style: root_style.clone(),
+            parent_local: Some(root_local.clone()),
+            xml_depth: 1,
+            sub_depth: 0,
+            use_target: None,
+            is_use_root: false,
+        });
+    }
+
+    engine.run(options, budget)?;
+    Ok(engine.sinks.swap_remove(0).cmds)
+}
+
+pub(super) struct CompileEngine {
+    pub(super) docs: Vec<OwnedDoc>,
+    pub(super) sinks: Vec<CmdSink>,
+    pub(super) guard: ResourceGuard,
+    pub(super) tasks: Vec<WalkTask>,
+    pub(super) ancestors: Vec<NodeId>,
+    pub(super) use_cycle: Vec<NodeId>,
+}
+
+impl CompileEngine {
+    fn run(&mut self, options: &SvgOptions, budget: &mut CompileBudget) -> Result<(), SvgError> {
+        while let Some(task) = self.tasks.pop() {
+            match task {
+                WalkTask::PopResourceGuard => {
+                    self.guard.exit();
+                }
+                WalkTask::PushCmd(cmd) => {
+                    if let Some(sink) = self.sinks.last_mut() {
+                        sink.cmds.push(cmd);
+                    }
+                }
+                WalkTask::RestoreContext {
+                    ancestors,
+                    use_cycle,
+                } => {
+                    self.ancestors = ancestors;
+                    self.use_cycle = use_cycle;
+                }
+                WalkTask::StartMarker {
+                    doc_idx,
+                    marker_node,
+                    ctm,
+                    clip,
+                    vp,
+                    color,
+                    sub_depth,
+                } => {
+                    if !self.guard.enter(doc_idx, marker_node, budget)? {
+                        continue;
+                    }
+                    let saved_anc = std::mem::replace(
+                        &mut self.ancestors,
+                        ancestor_chain(&self.docs[doc_idx].doc, marker_node),
+                    );
+                    let saved_use = std::mem::take(&mut self.use_cycle);
+                    self.tasks.push(WalkTask::RestoreContext {
+                        ancestors: saved_anc,
+                        use_cycle: saved_use,
+                    });
+                    self.tasks.push(WalkTask::PopResourceGuard);
+
+                    if let Some((c, clip_ctm)) = clip {
+                        let sink = self.sinks.last_mut().expect("active sink");
+                        record_bbox(&mut sink.layer_stack, clip_ctm, c);
+                        sink.cmds.push(DrawCmd::PushLayer {
+                            opacity: 1.0,
+                            blend_mode: crate::blit::pixmap::BlendMode::Normal,
+                            rect_clip: Some((c, clip_ctm)),
+                            clip: None,
+                            mask: None,
+                            filter: None,
+                            layer_bbox_root: Some(transform_rect_aabb(clip_ctm, c)),
+                        });
+                        self.tasks.push(WalkTask::PushCmd(DrawCmd::PopLayer));
+                    }
+                    let children: Vec<NodeId> =
+                        self.docs[doc_idx].doc.children(marker_node).collect();
+                    let mstyle = InheritedStyle::root(color);
+                    for cid in children.into_iter().rev() {
+                        self.tasks.push(WalkTask::Enter {
+                            doc_idx,
+                            node: cid,
+                            ctm,
+                            vp,
+                            style: mstyle.clone(),
+                            parent_local: None,
+                            xml_depth: 1,
+                            sub_depth,
+                            use_target: None,
+                            is_use_root: false,
+                        });
+                    }
+                }
+                WalkTask::FinishPattern {
+                    target_sink_idx,
+                    cmd_idx,
+                    is_stroke,
+                } => {
+                    let sub_sink = self.sinks.pop().expect("pattern sink");
+                    self.guard.exit();
+                    if let DrawCmd::DrawPath { fill, stroke, .. } =
+                        &mut self.sinks[target_sink_idx].cmds[cmd_idx]
+                    {
+                        let target_paint = if is_stroke {
+                            stroke.as_mut().map(|s| &mut s.paint)
+                        } else {
+                            fill.as_mut().map(|f| &mut f.paint)
+                        };
+                        if let Some(Paint::Pattern(pat)) = target_paint {
+                            pat.cmds = sub_sink.cmds;
+                        }
+                    }
+                }
+                WalkTask::FinishMask {
+                    target_sink_idx,
+                    push_cmd_idx,
+                    doc_idx,
+                    mask_type,
+                    rect_user,
+                    owner_ctm,
+                    owner_bbox,
+                    vp,
+                    font_size,
+                    current_color,
+                    sub_depth,
+                    parent_mask_id,
+                    mask_chain_depth,
+                } => {
+                    let sub_sink = self.sinks.pop().expect("mask sink");
+                    let new_mask = MaskPlan {
+                        mask_type,
+                        rect_user,
+                        owner_ctm,
+                        cmds: sub_sink.cmds,
+                        parent_mask: None,
+                    };
+                    if let DrawCmd::PushLayer { mask, .. } =
+                        &mut self.sinks[target_sink_idx].cmds[push_cmd_idx]
+                    {
+                        attach_mask_tail(mask, new_mask);
+                    }
+                    let continued = if let Some(pid) = parent_mask_id {
+                        match self.enqueue_mask(
+                            target_sink_idx,
+                            push_cmd_idx,
+                            doc_idx,
+                            &pid,
+                            owner_ctm,
+                            owner_bbox,
+                            vp,
+                            font_size,
+                            current_color,
+                            sub_depth,
+                            mask_chain_depth + 1,
+                            budget,
+                        ) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                for _ in 0..mask_chain_depth {
+                                    self.guard.exit();
+                                }
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !continued {
+                        for _ in 0..mask_chain_depth {
+                            self.guard.exit();
+                        }
+                    }
+                }
+                WalkTask::FinishFeImage {
+                    target_sink_idx,
+                    push_cmd_idx,
+                    prim_idx,
+                    pop_guard,
+                } => {
+                    let sub_sink = self.sinks.pop().expect("feImage sink");
+                    if let DrawCmd::PushLayer {
+                        filter: Some(ref mut flt),
+                        ..
+                    } = self.sinks[target_sink_idx].cmds[push_cmd_idx]
+                        && let Some(prim) = flt.prims.get_mut(prim_idx)
+                        && let FilterPrimKind::Image { ref mut cmds, .. } = prim.kind
+                    {
+                        *cmds = sub_sink.cmds;
+                    }
+                    if pop_guard {
+                        self.guard.exit();
+                    }
+                }
+                WalkTask::ExitElement {
+                    pop_ancestor,
+                    pop_use_cycle,
+                    finish_layer,
+                } => {
+                    if pop_ancestor {
+                        self.ancestors.pop();
+                    }
+                    if pop_use_cycle {
+                        self.use_cycle.pop();
+                    }
+                    if finish_layer {
+                        self.finish_layer(options, budget)?;
+                    }
+                }
+                WalkTask::Enter {
+                    doc_idx,
+                    node,
+                    ctm,
+                    vp,
+                    style,
+                    parent_local,
+                    xml_depth,
+                    sub_depth,
+                    use_target,
+                    is_use_root,
+                } => {
+                    self.enter_element(
+                        doc_idx,
+                        node,
+                        ctm,
+                        vp,
+                        style,
+                        parent_local,
+                        xml_depth,
+                        sub_depth,
+                        use_target,
+                        is_use_root,
+                        options,
+                        budget,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_layer(
+        &mut self,
+        options: &SvgOptions,
+        budget: &mut CompileBudget,
+    ) -> Result<(), SvgError> {
+        let sink_idx = self.sinks.len() - 1;
+        let Some(layer) = self.sinks[sink_idx].layer_stack.pop() else {
+            return Ok(());
+        };
+        let clip = match layer.clip_id.as_deref() {
+            Some(id) => build_clip_plan(
+                layer.doc_idx,
+                &self.docs[layer.doc_idx],
+                id,
+                layer.owner_ctm,
+                layer.bbox_local,
+                layer.vp,
+                layer.font_size,
+                budget,
+                &mut self.guard,
+            )?,
+            None => None,
+        };
+        let parsed_filter = match layer.filter_raw.as_deref() {
+            Some(raw) => parse_filter_attr(
+                raw,
+                layer.doc_idx,
+                &self.docs[layer.doc_idx].doc,
+                &self.docs[layer.doc_idx].sheet,
+                &self.docs[layer.doc_idx].defs,
+                layer.owner_ctm,
+                layer.bbox_local,
+                layer.vp,
+                layer.font_size,
+                layer.current_color,
+                layer.sub_depth,
+                options,
+                budget,
+                &mut self.guard,
+            )?,
+            None => None,
+        };
+
+        let (filter_plan, pending_fe_imgs, guarded_filter) = match parsed_filter {
+            Some(pf) => (Some(pf.plan), pf.pending_images, pf.guarded_filter_node),
+            None => (None, Vec::new(), None),
+        };
+
+        if let DrawCmd::PushLayer {
+            clip: ref mut c_slot,
+            filter: ref mut f_slot,
+            layer_bbox_root: ref mut b_slot,
+            ..
+        } = self.sinks[sink_idx].cmds[layer.push_cmd_idx]
+        {
+            *c_slot = clip.map(Box::new);
+            *f_slot = filter_plan.map(Box::new);
+            *b_slot = layer.bbox_root;
+        }
+        self.sinks[sink_idx].cmds.push(DrawCmd::PopLayer);
+
+        if let (Some(parent), Some(child_b)) = (
+            self.sinks[sink_idx].layer_stack.last_mut(),
+            layer.bbox_root,
+        ) {
+            union_bbox(&mut parent.bbox_root, child_b);
+        }
+
+        // Schedule deferred `<feImage>` sub-scenes onto the explicit heap worklist.
+        if guarded_filter.is_some() {
+            self.tasks.push(WalkTask::PopResourceGuard);
+        }
+        for pending in pending_fe_imgs.into_iter().rev() {
+            match pending {
+                PendingFeImage::ElementRef { prim_idx, target } => {
+                    if !self.guard.enter(layer.doc_idx, target, budget)? {
+                        continue;
+                    }
+                    self.sinks.push(CmdSink::new());
+                    let saved_anc = std::mem::replace(
+                        &mut self.ancestors,
+                        ancestor_chain(&self.docs[layer.doc_idx].doc, target),
+                    );
+                    self.ancestors.pop();
+                    let saved_use = std::mem::take(&mut self.use_cycle);
+                    self.tasks.push(WalkTask::RestoreContext {
+                        ancestors: saved_anc,
+                        use_cycle: saved_use,
+                    });
+                    self.tasks.push(WalkTask::FinishFeImage {
+                        target_sink_idx: sink_idx,
+                        push_cmd_idx: layer.push_cmd_idx,
+                        prim_idx,
+                        pop_guard: true,
+                    });
+                    self.tasks.push(WalkTask::Enter {
+                        doc_idx: layer.doc_idx,
+                        node: target,
+                        ctm: Transform::IDENTITY,
+                        vp: layer.vp,
+                        style: InheritedStyle::root(layer.current_color),
+                        parent_local: None,
+                        xml_depth: 1,
+                        sub_depth: layer.sub_depth,
+                        use_target: None,
+                        is_use_root: true,
+                    });
+                }
+                PendingFeImage::SubSvg { prim_idx, bytes } => {
+                    let (sub_doc, _intrinsic, sub_vb_tf, sub_vp) =
+                        parse_sub_svg_doc(&bytes, budget)?;
+                    let new_doc_idx = self.docs.len();
+                    let sub_root = sub_doc.doc.root;
+                    self.docs.push(sub_doc);
+                    self.sinks.push(CmdSink::new());
+                    let saved_anc = std::mem::replace(&mut self.ancestors, vec![sub_root]);
+                    let saved_use = std::mem::take(&mut self.use_cycle);
+                    self.tasks.push(WalkTask::RestoreContext {
+                        ancestors: saved_anc,
+                        use_cycle: saved_use,
+                    });
+                    self.tasks.push(WalkTask::FinishFeImage {
+                        target_sink_idx: sink_idx,
+                        push_cmd_idx: layer.push_cmd_idx,
+                        prim_idx,
+                        pop_guard: false,
+                    });
+                    self.enqueue_doc_root_children(
+                        new_doc_idx,
+                        sub_vb_tf,
+                        sub_vp,
+                        layer.sub_depth + 1,
+                        options,
+                        budget,
+                    )?;
+                }
+            }
+        }
+
+        // Schedule `<mask>` compilation onto the explicit heap worklist.
+        if let Some(mask_id) = layer.mask_id.as_deref() {
+            self.enqueue_mask(
+                sink_idx,
+                layer.push_cmd_idx,
+                layer.doc_idx,
+                mask_id,
+                layer.owner_ctm,
+                layer.bbox_local,
+                layer.vp,
+                layer.font_size,
+                layer.current_color,
+                layer.sub_depth,
+                1,
+                budget,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_mask(
+        &mut self,
+        target_sink_idx: usize,
+        push_cmd_idx: usize,
+        doc_idx: usize,
+        mask_id: &str,
+        owner_ctm: Transform,
+        owner_bbox: Option<[f32; 4]>,
+        vp: [f32; 2],
+        font_size: f32,
+        current_color: [u8; 4],
+        sub_depth: usize,
+        mask_chain_depth: usize,
+        budget: &mut CompileBudget,
+    ) -> Result<bool, SvgError> {
+        let Some(prep) = prepare_mask_level(
+            doc_idx,
+            &self.docs[doc_idx],
+            mask_id,
+            owner_ctm,
+            owner_bbox,
+            vp,
+            font_size,
+            budget,
+            &mut self.guard,
+        )?
+        else {
+            return Ok(false);
+        };
+        self.sinks.push(CmdSink::new());
+        let saved_anc = std::mem::replace(
+            &mut self.ancestors,
+            ancestor_chain(&self.docs[doc_idx].doc, prep.mask_node),
+        );
+        let saved_use = std::mem::take(&mut self.use_cycle);
+        self.tasks.push(WalkTask::RestoreContext {
+            ancestors: saved_anc,
+            use_cycle: saved_use,
+        });
+        self.tasks.push(WalkTask::FinishMask {
+            target_sink_idx,
+            push_cmd_idx,
+            doc_idx,
+            mask_type: prep.mask_type,
+            rect_user: prep.rect_user,
+            owner_ctm,
+            owner_bbox,
+            vp,
+            font_size,
+            current_color,
+            sub_depth,
+            parent_mask_id: prep.parent_mask_id,
+            mask_chain_depth,
+        });
+        let children: Vec<NodeId> = self.docs[doc_idx].doc.children(prep.mask_node).collect();
+        let mstyle = InheritedStyle::root(current_color);
+        for cid in children.into_iter().rev() {
+            self.tasks.push(WalkTask::Enter {
+                doc_idx,
+                node: cid,
+                ctm: prep.content_ctm,
+                vp,
+                style: mstyle.clone(),
+                parent_local: None,
+                xml_depth: 1,
+                sub_depth,
+                use_target: None,
+                is_use_root: false,
+            });
+        }
+        Ok(true)
+    }
+
+    pub(super) fn enqueue_doc_root_children(
+        &mut self,
+        doc_idx: usize,
+        ctm: Transform,
+        vp: [f32; 2],
+        sub_depth: usize,
+        options: &SvgOptions,
+        budget: &mut CompileBudget,
+    ) -> Result<(), SvgError> {
+        let root_node = self.docs[doc_idx].doc.root;
+        let mut style = InheritedStyle::root(options.current_color);
+        if self.docs[doc_idx].doc.xml_attr(root_node, "space") == Some("preserve") {
+            style.xml_space_preserve = true;
+        }
+        let props =
+            self.docs[doc_idx]
+                .sheet
+                .resolve_props(&self.docs[doc_idx].doc, &self.ancestors, budget)?;
+        let local = style.apply_props(&props, None, vp);
+        if local.display_none {
+            return Ok(());
+        }
+        let children: Vec<NodeId> = self.docs[doc_idx].doc.children(root_node).collect();
+        for cid in children.into_iter().rev() {
+            self.tasks.push(WalkTask::Enter {
+                doc_idx,
+                node: cid,
+                ctm,
+                vp,
+                style: style.clone(),
+                parent_local: Some(local.clone()),
+                xml_depth: 1,
+                sub_depth,
+                use_target: None,
+                is_use_root: false,
+            });
+        }
+        Ok(())
+    }
+
+}
+
+fn attach_mask_tail(slot: &mut Option<Box<MaskPlan>>, next: MaskPlan) {
+    let mut cur = slot;
+    while let Some(m) = cur {
+        cur = &mut m.parent_mask;
+    }
+    *cur = Some(Box::new(next));
+}

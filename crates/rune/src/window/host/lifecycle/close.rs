@@ -60,6 +60,11 @@ impl Host {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.sync_metal_surface_host_occluded(true);
+            self.revoke_metal_pose_lease();
+        }
         self.reset_frame_hold();
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         if let Some(w) = &mut self.win {
@@ -68,7 +73,7 @@ impl Host {
             { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); }
         }
         self.secure_input.set(false);
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         if !self.closes() { return; }
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
@@ -168,6 +173,8 @@ impl Host {
     /// Tears down a native window that the OS or window manager already destroyed
     /// (`WindowEvent::Destroyed`) without invoking live native handle calls against a dead XID/HWND.
     pub(in crate::window) fn destroyed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease_for_drop();
         if self.life.finished() {
             return;
         }
@@ -175,8 +182,9 @@ impl Host {
         self.deferred_flash_close.clear();
         let window_existed = self.win.is_some();
         self.ends_app = false;
+        self.reset_minimized_gpu();
         self.reset_frame_hold();
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.recover_wake.disconnect();
         self.secure_input.set(false);
         self.ime.clear();
@@ -246,6 +254,7 @@ impl Host {
         self.clear_native_handle();
         self.win = None;
         self.app.rt_mut().set_render_tier(None);
+        self.sync_gpu_adapter_info(None);
         #[cfg(target_os = "macos")]
         self.app.rt_mut().paint.set_native_materials(false);
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -316,6 +325,7 @@ impl Host {
         if let Some(window) = self.native_handle.native_window() {
             crate::taskbar::remove_window(&window);
         }
+        self.reset_minimized_gpu();
         self.life.finish();
         self.native_handle.mark_closed(None);
         self.app.close_shared();
@@ -357,7 +367,7 @@ impl Host {
         );
         if finished {
             self.recover_wake.disconnect();
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.reset_frame_hold();
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
@@ -389,6 +399,15 @@ impl Host {
         self.native_handle.native.number.store(0, Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
         self.native_handle.set_transient_outcome(None);
+        self.native_handle.set_gpu_adapter_info(None);
+    }
+
+    /// Publishes or clears the live GPU adapter identity across `WindowHandle`, `AppHandle`, and
+    /// `Cx` in lockstep.
+    pub(in crate::window) fn sync_gpu_adapter_info(&mut self, info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>) {
+        self.native_handle.set_gpu_adapter_info(info.clone());
+        self.shared.set_gpu_adapter_info(info.clone());
+        self.app.rt_mut().set_gpu_adapter_info(info);
     }
 
     /// Whether a close runs `on_close` (`Life::closes`).
@@ -410,6 +429,11 @@ impl Host {
     }
 
     fn hide_window(&mut self, event_loop: &ActiveEventLoop, already_hidden: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            self.sync_metal_surface_host_occluded(true);
+            self.revoke_metal_pose_lease();
+        }
         if !already_hidden {
             self.record_live_window_state();
         }
@@ -419,6 +443,7 @@ impl Host {
         if rest_ran {
             self.clipboard.flush_core(self.app.rt_mut());
         }
+        self.cancel_minimized_gpu_wait();
         self.stop_showing();
         self.wind_down();
         let launcher = self.launcher();
@@ -429,6 +454,7 @@ impl Host {
             self.release();
         } else if is_wayland(event_loop) {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
+            self.reset_minimized_gpu();
             self.notify_window_released();
             self.reset_frame_presented();
             #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -464,7 +490,7 @@ impl Host {
     /// whose surface can't be replaced does the same before `wind_down`
     /// (`Host::replace_lost_surface`).
     pub(in crate::window) fn stop_showing(&mut self) {
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.recover_wake.disconnect();
         self.life.hide(crate::platform::reopen::stamp);
         self.shared.set_visible(false);

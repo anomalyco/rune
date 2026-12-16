@@ -4,6 +4,72 @@ use super::*;
 use crate::states::{downcast, downcast_ref};
 
 impl El {
+    #[inline(never)]
+    fn set_app_drag_payload_inner(mut self, payload: PayloadBuildFn) -> Self {
+        rune_render::layers::register_layer_effects();
+        self.handlers.app_drag.get_or_insert_default().payload = Some(payload);
+        self
+    }
+
+    #[inline(never)]
+    fn set_app_drag_fixed_payload_inner(mut self, payload: DragPayload) -> Self {
+        rune_render::layers::register_layer_effects();
+        self.handlers.app_drag.get_or_insert_default().payload =
+            Some(Rc::new(move |_| Some(payload.clone())));
+        self
+    }
+
+    #[inline(never)]
+    fn set_drag_preview_inner(mut self, preview: PreviewBuildFn) -> Self {
+        rune_render::layers::register_layer_effects();
+        self.handlers.app_drag.get_or_insert_default().preview_el = Some(preview);
+        self
+    }
+
+    #[inline(never)]
+    fn set_drag_preview_label_inner(mut self, label: String) -> Self {
+        self.handlers.app_drag.get_or_insert_default().preview.label = Some(label);
+        self
+    }
+
+    #[inline(never)]
+    fn set_payload_drag_start_inner(mut self, f: PayloadDragStartFn) -> Self {
+        self.handlers.app_drag.get_or_insert_default().on_start = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_payload_drag_end_inner(mut self, f: PayloadDragEndFn) -> Self {
+        self.handlers.app_drag.get_or_insert_default().on_end = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_accepts_payload_inner(mut self, f: AcceptsPayloadFn) -> Self {
+        self.handlers.app_drop.get_or_insert_default().accepts = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_payload_hover_inner(mut self, f: PayloadHoverFn) -> Self {
+        self.handlers.app_drop.get_or_insert_default().on_hover = Some(f);
+        self
+    }
+
+    #[inline(never)]
+    fn set_payload_drop_inner(mut self, f: PayloadDropFn) -> Self {
+        rune_render::layers::register_layer_effects();
+        self.handlers.app_drop.get_or_insert_default().drops.set_untyped(f);
+        self
+    }
+
+    #[inline(never)]
+    fn insert_payload_drop_typed_inner(mut self, type_id: TypeId, f: PayloadDropFn) -> Self {
+        rune_render::layers::register_layer_effects();
+        self.handlers.app_drop.get_or_insert_default().drops.insert_typed(type_id, f);
+        self
+    }
+
     /// Makes this element an in-app drag source carrying a typed [`DragPayload`].
     ///
     /// Once a primary press on this element travels past [`El::drag_threshold`] (default
@@ -15,12 +81,10 @@ impl El {
     /// another window delivers [`El::on_payload_hover`] and [`El::on_payload_drop`] to its
     /// accepting targets.
     pub fn on_drag_payload<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&S) -> Option<DragPayload> + 'static,
     ) -> Self {
-        self.handlers.app_drag.get_or_insert_default().payload =
-            Some(Rc::new(move |s| f(downcast_ref::<S>(s))));
-        self
+        self.set_app_drag_payload_inner(Rc::new(move |s| f(downcast_ref::<S>(s))))
     }
 
     /// Alias for [`El::on_drag_payload`]: marks this element draggable with a state-derived
@@ -36,11 +100,8 @@ impl El {
     ///
     /// Equivalent to [`El::on_drag_payload`] returning `Some(DragPayload::new(payload))`, cloning
     /// the `Arc`-backed payload each time a drag begins.
-    pub fn drag_payload<T: Any + Send + Sync + 'static>(mut self, payload: T) -> Self {
-        let payload = DragPayload::new(payload);
-        self.handlers.app_drag.get_or_insert_default().payload =
-            Some(Rc::new(move |_| Some(payload.clone())));
-        self
+    pub fn drag_payload<T: Any + Send + Sync + 'static>(self, payload: T) -> Self {
+        self.set_app_drag_fixed_payload_inner(DragPayload::new(payload))
     }
 
     /// Supplies a custom preview element drawn in a raised, non-hit-tested overlay that follows
@@ -54,18 +115,15 @@ impl El {
     /// When neither `drag_preview` nor [`El::drag_preview_label`] is set, Rune draws a ghost copy
     /// of the source element itself at [`DEFAULT_DRAG_PREVIEW_OPACITY`] (or
     /// [`El::drag_preview_opacity`]).
-    pub fn drag_preview<S: 'static>(mut self, f: impl Fn(&S) -> El + 'static) -> Self {
-        self.handlers.app_drag.get_or_insert_default().preview_el =
-            Some(Rc::new(move |s| f(downcast_ref::<S>(s))));
-        self
+    pub fn drag_preview<S: 'static>(self, f: impl Fn(&S) -> El + 'static) -> Self {
+        self.set_drag_preview_inner(Rc::new(move |s| f(downcast_ref::<S>(s))))
     }
 
     /// Sets an optional preview label on this in-app drag source, exposed through
     /// [`ActiveAppDragInfo::preview_label`] and rendered as a compact pill following the pointer
     /// when no custom [`El::drag_preview`] builder is set.
-    pub fn drag_preview_label(mut self, label: impl Into<String>) -> Self {
-        self.handlers.app_drag.get_or_insert_default().preview.label = Some(label.into());
-        self
+    pub fn drag_preview_label(self, label: impl Into<String>) -> Self {
+        self.set_drag_preview_label_inner(label.into())
     }
 
     /// Sets an optional opacity (`0.0..=1.0`) for the rendered in-app drag preview.
@@ -91,24 +149,20 @@ impl El {
     /// Called once when an in-app drag from this source begins (after crossing
     /// [`El::drag_threshold`]). Every start is paired with exactly one [`El::on_payload_drag_end`].
     pub fn on_payload_drag_start<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, &DragPayload, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.app_drag.get_or_insert_default().on_start =
-            Some(Rc::new(move |s, payload, tx| f(downcast::<S>(s), payload, tx)));
-        self
+        self.set_payload_drag_start_inner(Rc::new(move |s, payload, tx| f(downcast::<S>(s), payload, tx)))
     }
 
     /// Called once when an in-app drag started from this source finishes (dropped, released outside
     /// every window, cancelled, or escaped), including when the drop or Escape happened in
     /// another window or after this source element unmounted.
     pub fn on_payload_drag_end<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, PayloadDragOutcome, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.app_drag.get_or_insert_default().on_end =
-            Some(Rc::new(move |s, outcome, tx| f(downcast::<S>(s), outcome, tx)));
-        self
+        self.set_payload_drag_end_inner(Rc::new(move |s, outcome, tx| f(downcast::<S>(s), outcome, tx)))
     }
 
     /// Restricts which in-app [`DragPayload`]s this drop target accepts, inspecting both app
@@ -118,12 +172,10 @@ impl El {
     /// [`El::on_payload_drop`] for that drag, and hit-testing continues to enclosing ancestor
     /// targets.
     pub fn accepts_payload<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&S, &DragPayload) -> bool + 'static,
     ) -> Self {
-        self.handlers.app_drop.get_or_insert_default().accepts =
-            Some(Rc::new(move |s, payload| f(downcast_ref::<S>(s), payload)));
-        self
+        self.set_accepts_payload_inner(Rc::new(move |s, payload| f(downcast_ref::<S>(s), payload)))
     }
 
     /// Observes an accepted in-app [`DragPayload`] entering, moving over, and leaving this
@@ -133,12 +185,10 @@ impl El {
     /// notification (followed by [`El::on_payload_drag_end`]), so hover-tracked target state
     /// remains readable during drop while hover highlights still clear afterward.
     pub fn on_payload_hover<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, &PayloadHover, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.app_drop.get_or_insert_default().on_hover =
-            Some(Rc::new(move |s, hover, tx| f(downcast::<S>(s), hover, tx)));
-        self
+        self.set_payload_hover_inner(Rc::new(move |s, hover, tx| f(downcast::<S>(s), hover, tx)))
     }
 
     /// Accepts an in-app [`DragPayload`] dropped on this target, delivering the payload and
@@ -176,17 +226,12 @@ impl El {
     ///     });
     /// ```
     pub fn on_payload_drop<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, &DragPayload, PointerEvent, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers
-            .app_drop
-            .get_or_insert_default()
-            .drops
-            .set_untyped(Rc::new(move |s, payload, point, tx| {
-                f(downcast::<S>(s), payload, point, tx)
-            }));
-        self
+        self.set_payload_drop_inner(Rc::new(move |s, payload, point, tx| {
+            f(downcast::<S>(s), payload, point, tx)
+        }))
     }
 
     /// Typed convenience over [`El::on_payload_drop`] that accepts payloads of concrete type `T`
@@ -220,18 +265,16 @@ impl El {
     ///     });
     /// ```
     pub fn on_payload_drop_as<S: 'static, T: Any + Send + Sync + 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, &T, PointerEvent, &mut Tx) + 'static,
     ) -> Self {
-        let spec = self.handlers.app_drop.get_or_insert_default();
-        spec.drops.insert_typed(
+        self.insert_payload_drop_typed_inner(
             TypeId::of::<T>(),
             Rc::new(move |s, payload, point, tx| {
                 if let Some(typed) = payload.downcast_ref::<T>() {
                     f(downcast::<S>(s), typed, point, tx);
                 }
             }),
-        );
-        self
+        )
     }
 }

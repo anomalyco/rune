@@ -15,33 +15,33 @@ use crate::{ActivePass, Instance, Renderer};
 pub(crate) struct BackdropBlurHooks {
     pub(crate) has_active_backdrop_blur: fn(&Renderer, (u32, u32), bool) -> bool,
     pub(crate) prepare_backdrop_blur:
-        fn(&mut Renderer, &wgpu::Device, &wgpu::Queue, &[Instance], (u32, u32), bool, bool, bool),
+        fn(&mut Renderer, &rune_gpu::Device, &rune_gpu::Queue, &[Instance], (u32, u32), bool, bool, bool),
     pub(crate) draw_backdrop_blur: fn(
         &Renderer,
         &mut ActivePass<'_, '_>,
-        wgpu::TextureFormat,
+        rune_gpu::TextureFormat,
         u32,
         &Instance,
         Option<usize>,
         u32,
     ),
-    pub(crate) from_warmed: fn(&wgpu::Device, WarmedBackdropBlur) -> BackdropBlur,
+    pub(crate) from_warmed: fn(&rune_gpu::Device, WarmedBackdropBlur) -> BackdropBlur,
     pub(crate) bind_backdrop:
-        fn(&mut BackdropBlur, &wgpu::Device, wgpu::TextureFormat, &wgpu::TextureView),
-    pub(crate) unbind_backdrop: fn(&mut BackdropBlur, wgpu::TextureFormat),
-    pub(crate) ensure_composite: fn(&mut BackdropBlur, &wgpu::Device, wgpu::TextureFormat),
+        fn(&mut BackdropBlur, &rune_gpu::Device, rune_gpu::TextureFormat, &rune_gpu::TextureView),
+    pub(crate) unbind_backdrop: fn(&mut BackdropBlur, rune_gpu::TextureFormat),
+    pub(crate) ensure_composite: fn(&mut BackdropBlur, &rune_gpu::Device, rune_gpu::TextureFormat),
     pub(crate) drop_pyramid: fn(&mut BackdropBlur),
     pub(crate) give_back: fn(&mut BackdropBlur),
     pub(crate) drop_shader_module: fn(&mut BackdropBlur),
-    pub(crate) warm_backdrop_blur_pipelines: fn(&mut Renderer, &wgpu::Device, bool),
-    pub(crate) prewarm_backdrop_blur_for_cache: fn(&mut Renderer, &wgpu::Device),
+    pub(crate) warm_backdrop_blur_pipelines: fn(&mut Renderer, &rune_gpu::Device, bool),
+    pub(crate) prewarm_backdrop_blur_for_cache: fn(&crate::effect_warm::WebEffectWarmContext, &rune_gpu::Device),
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) build_warmed_for_worker: fn(
-        &wgpu::Device,
-        &wgpu::BindGroupLayout,
+        &rune_gpu::Device,
+        &rune_gpu::BindGroupLayout,
         crate::pipelines::cache::UberKey,
-        wgpu::TextureFormat,
-        wgpu::TextureFormat,
+        rune_gpu::TextureFormat,
+        rune_gpu::TextureFormat,
         bool,
         &dyn Fn() -> bool,
     ) -> Option<WarmedBackdropBlur>,
@@ -61,6 +61,7 @@ pub fn register_backdrop_blur() {
 #[cold]
 #[inline(never)]
 fn register_backdrop_blur_cold() {
+    rune_gpu::register_effects_metallib();
     BACKDROP_BLUR_HOOK
         .set(BackdropBlurHooks {
             has_active_backdrop_blur: Renderer::has_active_backdrop_blur_impl,
@@ -74,7 +75,7 @@ fn register_backdrop_blur_cold() {
             give_back: BackdropBlur::give_back,
             drop_shader_module: BackdropBlur::drop_shader_module,
             warm_backdrop_blur_pipelines: Renderer::warm_backdrop_blur_pipelines_impl,
-            prewarm_backdrop_blur_for_cache: Renderer::prewarm_backdrop_blur_for_cache_impl,
+            prewarm_backdrop_blur_for_cache: crate::effect_warm::WebEffectWarmContext::prewarm_backdrop_blur_impl,
             #[cfg(not(target_arch = "wasm32"))]
             build_warmed_for_worker: crate::effect_warm::worker::build_backdrop_blur_impl,
         })
@@ -96,7 +97,7 @@ pub fn backdrop_blur_registered() -> bool {
 
 #[inline]
 pub(crate) fn from_warmed(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     warmed: WarmedBackdropBlur,
 ) -> Option<BackdropBlur> {
     get().map(|h| (h.from_warmed)(device, warmed))
@@ -105,9 +106,9 @@ pub(crate) fn from_warmed(
 #[inline]
 pub(crate) fn bind_backdrop(
     blur: &mut BackdropBlur,
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    view: &wgpu::TextureView,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+    view: &rune_gpu::TextureView,
 ) {
     if let Some(h) = get() {
         (h.bind_backdrop)(blur, device, format, view);
@@ -115,7 +116,7 @@ pub(crate) fn bind_backdrop(
 }
 
 #[inline]
-pub(crate) fn unbind_backdrop(blur: &mut BackdropBlur, format: wgpu::TextureFormat) {
+pub(crate) fn unbind_backdrop(blur: &mut BackdropBlur, format: rune_gpu::TextureFormat) {
     if let Some(h) = get() {
         (h.unbind_backdrop)(blur, format);
     }
@@ -124,8 +125,8 @@ pub(crate) fn unbind_backdrop(blur: &mut BackdropBlur, format: wgpu::TextureForm
 #[inline]
 pub(crate) fn ensure_composite(
     blur: &mut BackdropBlur,
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
 ) {
     if let Some(h) = get() {
         (h.ensure_composite)(blur, device, format);

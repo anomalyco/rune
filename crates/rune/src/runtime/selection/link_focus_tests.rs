@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    Cx, El, Env, Key, KeyEvent, Link, LinkFocusHandler, Mods, Runtime, TextStyle, Transition,
-    accesskit, col, el, text,
+    Cx, El, Env, Key, KeyEvent, Link, LinkFocusHandler, Mark, MarkRange, Mods, Runtime, TextEdit,
+    TextStyle, Transition, col, el, text, text_input,
 };
 
 fn approx_rect(got: [f32; 4], want: [f32; 4], label: &str) {
@@ -246,14 +246,14 @@ fn link_focus_programmatic_tx_focus_blur_and_a11y_focus() {
 
     // 5. AccessKit Action::Focus lands on link 1 and switches directly to link 2.
     rt.state.log.clear();
-    assert!(rt.accessibility_action("l1", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("l1", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.log.len(), 1);
     assert_eq!(rt.state.log[0].0.as_deref(), Some("l1"));
     approx_rect(rt.state.log[0].1.expect("a11y l1 rect"), r1, "a11y l1");
 
     rt.state.log.clear();
-    assert!(rt.accessibility_action("l2", accesskit::Action::Focus, None));
+    assert!(rt.accessibility_action("l2", rune_a11y::Action::Focus, None));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.log.len(), 1);
     assert_eq!(rt.state.log[0].0.as_deref(), Some("l2"));
@@ -457,4 +457,108 @@ fn link_focus_single_text_wrap_multiline_live_only_zero_cost_and_sizes() {
     assert_eq!(q1, 0, "unset on_link_focus must add 0 span box queries on enter, got {q1}");
     assert_eq!(q2, 0, "unset on_link_focus must add 0 span box queries on link tab, got {q2}");
     assert!(prt.core().edit.link_focus_reported().is_none(), "unset on_link_focus must keep reported None");
+}
+
+#[test]
+fn text_input_with_links_reports_field_focus_and_focusable() {
+    struct State {
+        plain: TextEdit,
+        rich: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().size(360.0, 160.0).padding(12.0).gap(8.0)
+            .child(el().key("before").size(80.0, 24.0).role("button").label("Before").focusable(true))
+            .child(
+                text_input(&s.plain, style)
+                    .key("f")
+                    .label("Plain link field")
+                    .size(280.0, 28.0)
+                    .single_line()
+                    .link(Link::new(4..8, "plain-link"))
+                    .on_edit(|s: &mut State| &mut s.plain),
+            )
+            .child(
+                text_input(&s.rich, style)
+                    .key("rich")
+                    .label("Rich link field")
+                    .size(280.0, 28.0)
+                    .single_line()
+                    .on_edit(|s: &mut State| &mut s.rich),
+            )
+    }
+
+    let rich = TextEdit::from_parts(
+        "See docs here",
+        vec![MarkRange::new(4..8, Mark::Link("https://example.com/docs".into()))],
+        vec![],
+    );
+    let mut rt = Runtime::new(
+        State { plain: TextEdit::new("See docs here"), rich },
+        view,
+        (360.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Unfocused fields with `.link(...)` or rich `Mark::Link` stay focusable and never leak `edit_range`.
+    let els = rt.elements();
+    for (field_key, link_key) in [("f", "plain-link"), ("rich", "https://example.com/docs")] {
+        let field = els.iter().find(|e| e.key.as_deref() == Some(field_key)).expect(field_key);
+        let link = els.iter().find(|e| e.key.as_deref() == Some(link_key)).expect(link_key);
+        assert!(field.focusable && !field.focused && !field.focus_visible, "{field_key} unfocused");
+        assert!(link.path.ends_with("#link-0"), "{link_key} path={}", link.path);
+        assert!(!link.focused && !link.focus_visible, "{link_key} unfocused");
+        assert_eq!(link.edit_range, None, "{link_key} must never carry edit_range");
+    }
+    assert_eq!(rt.presented_focus_key(), None);
+
+    // Clicking and typing into either field reports field focus (not focus_visible) and keeps `#link-0` unfocused.
+    for (field_key, link_key) in [("f", "plain-link"), ("rich", "https://example.com/docs")] {
+        let rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(field_key)).unwrap().rect;
+        let (x, y) = (rect[0] + rect[2] - 12.0, rect[1] + rect[3] * 0.5);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.key(KeyEvent { key: Key::Text("!".into()), mods: Mods::default() });
+        rt.frame(0.0);
+
+        let els = rt.elements();
+        let field = els.iter().find(|e| e.key.as_deref() == Some(field_key)).expect(field_key);
+        let link = els.iter().find(|e| e.key.as_deref() == Some(link_key)).expect(link_key);
+        assert!(field.focusable && field.focused && !field.focus_visible, "{field_key} clicked+typed");
+        assert!(field.edit_range.is_some(), "{field_key} should report edit_range while focused");
+        assert!(!link.focused && !link.focus_visible, "{link_key} must stay unfocused");
+        assert_eq!(link.edit_range, None, "{link_key} must not inherit parent edit_range");
+        assert_eq!(rt.presented_focus_key(), Some(field_key));
+        assert_eq!(els.iter().filter(|e| e.focused).count(), 1);
+    }
+    assert!(rt.state.plain.text.ends_with('!'));
+    assert!(rt.state.rich.text.ends_with('!'));
+
+    // Tabbing from the preceding button focuses `f` (then `rich`) with `focus_visible == true`.
+    let (bx, by) = rt.find("before").unwrap();
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some("before"));
+
+    tab(&mut rt, false);
+    let els = rt.elements();
+    let f = els.iter().find(|e| e.key.as_deref() == Some("f")).unwrap();
+    let plain_link = els.iter().find(|e| e.key.as_deref() == Some("plain-link")).unwrap();
+    assert!(f.focusable && f.focused && f.focus_visible);
+    assert!(!plain_link.focused && !plain_link.focus_visible);
+    assert_eq!(plain_link.edit_range, None);
+    assert_eq!(rt.presented_focus_key(), Some("f"));
+
+    tab(&mut rt, false);
+    let els = rt.elements();
+    let r = els.iter().find(|e| e.key.as_deref() == Some("rich")).unwrap();
+    let rich_link = els.iter().find(|e| e.key.as_deref() == Some("https://example.com/docs")).unwrap();
+    assert!(r.focusable && r.focused && r.focus_visible);
+    assert!(!rich_link.focused && !rich_link.focus_visible);
+    assert_eq!(rich_link.edit_range, None);
+    assert_eq!(rt.presented_focus_key(), Some("rich"));
 }

@@ -117,15 +117,15 @@ pub(crate) fn choose_drag_visual(
 
 #[cfg(x11)]
 pub(super) mod window {
-    use x11rb::connection::{Connection, RequestConnection};
-    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-    use x11rb::protocol::xproto::{
-        AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
-        ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder,
-        PropMode, StackMode, VisualClass, WindowClass,
+    use rune_core::linux_x11::{
+        XcbConn,
+        shape::{SK, SO},
+        xproto::{
+            AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+            CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder, PropMode, StackMode,
+            VisualClass, WindowClass,
+        },
     };
-    use x11rb::rust_connection::RustConnection;
-    use x11rb::wrapper::ConnectionExt as _;
 
     use super::{PreparedX11Icon, VisualCandidate, choose_drag_visual};
 
@@ -140,7 +140,7 @@ pub(super) mod window {
 
     impl DragIconWindow {
         pub(crate) fn create(
-            conn: &RustConnection,
+            conn: &XcbConn,
             screen_index: usize,
             icon: &PreparedX11Icon,
             root_x: i16,
@@ -292,7 +292,7 @@ pub(super) mod window {
             self.window
         }
 
-        pub(crate) fn move_to(&self, conn: &RustConnection, root_x: i16, root_y: i16) {
+        pub(crate) fn move_to(&self, conn: &XcbConn, root_x: i16, root_y: i16) {
             let x = i32::from(root_x) - i32::from(self.hotspot.0);
             let y = i32::from(root_y) - i32::from(self.hotspot.1);
             conn.configure_window(
@@ -301,7 +301,7 @@ pub(super) mod window {
             ).ok();
         }
 
-        pub(crate) fn destroy(self, conn: &RustConnection) {
+        pub(crate) fn destroy(self, conn: &XcbConn) {
             conn.destroy_window(self.window).ok();
             if let Some(cm) = self.colormap {
                 conn.free_colormap(cm).ok();

@@ -93,6 +93,79 @@ impl TextStr {
         Self::Static(s)
     }
 
+    /// Formats `args` directly into a compact [`TextStr`] without an intermediate `String`:
+    /// literal `format_args!` slices stay [`TextStr::Static`], formatted outputs up to 22 UTF-8
+    /// bytes on 64-bit (10 on 32-bit) write straight into [`TextStr::Inline`] on the stack with
+    /// zero heap allocations, outputs up to 96 bytes reuse pooled exact-capacity buffers from
+    /// `EL_POOL`, and only outputs above 96 bytes fall back to a heap `String`. Returns
+    /// [`Self::EMPTY`] without panicking if a `Display` implementation returns `Err(fmt::Error)`.
+    #[inline]
+    pub fn from_args(args: fmt::Arguments<'_>) -> Self {
+        if let Some(s) = args.as_str() {
+            return if s.is_empty() { Self::EMPTY } else { Self::Static(s) };
+        }
+        Self::from_args_slow(args)
+    }
+
+    fn from_args_slow(args: fmt::Arguments<'_>) -> Self {
+        struct Writer {
+            stack: [u8; crate::el::pool::MAX_EXACT_STR_BUF_LEN],
+            len: usize,
+            overflow: Option<String>,
+        }
+
+        impl fmt::Write for Writer {
+            #[inline]
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if let Some(owned) = &mut self.overflow {
+                    owned.push_str(s);
+                    return Ok(());
+                }
+                let next = self.len.saturating_add(s.len());
+                if next <= self.stack.len() {
+                    self.stack[self.len..next].copy_from_slice(s.as_bytes());
+                    self.len = next;
+                    return Ok(());
+                }
+                let mut owned = String::with_capacity(next);
+                if let Ok(prefix) = std::str::from_utf8(&self.stack[..self.len]) {
+                    owned.push_str(prefix);
+                }
+                owned.push_str(s);
+                self.overflow = Some(owned);
+                Ok(())
+            }
+        }
+
+        let mut w = Writer {
+            stack: [0u8; crate::el::pool::MAX_EXACT_STR_BUF_LEN],
+            len: 0,
+            overflow: None,
+        };
+        if fmt::write(&mut w, args).is_err() {
+            return Self::EMPTY;
+        }
+        if let Some(owned) = w.overflow {
+            return if owned.is_empty() {
+                Self::EMPTY
+            } else {
+                Self::Owned(owned.into_boxed_str())
+            };
+        }
+        if w.len == 0 {
+            Self::EMPTY
+        } else if w.len <= INLINE_CAP {
+            let mut buf = [0u8; INLINE_CAP];
+            buf[..w.len].copy_from_slice(&w.stack[..w.len]);
+            Self::Inline(InlineTextStr { len: w.len as u8, buf })
+        } else {
+            match std::str::from_utf8(&w.stack[..w.len]) {
+                Ok(s) => Self::Owned(crate::el::pool::alloc_exact_boxed_str(s)),
+                Err(_) => unreachable!("TextStr::from_args only appends valid UTF-8 &str slices"),
+            }
+        }
+    }
+
     /// Wraps a shared `Rc<str>` with zero heap allocation and O(1) clones (`EMPTY` when empty).
     ///
     /// Because `Rc<str>` is shared and immutable (and cannot be volatile-zeroized in place under
@@ -235,7 +308,7 @@ impl Clone for TextStr {
         match self {
             Self::Static(s) => Self::Static(s),
             Self::Shared(rc) => Self::Shared(Rc::clone(rc)),
-            Self::Owned(b) => Self::Owned(b.clone()),
+            Self::Owned(b) => Self::Owned(crate::el::pool::alloc_exact_boxed_str(b)),
             Self::Inline(inline) => Self::Inline(inline.clone()),
         }
     }
@@ -417,6 +490,10 @@ impl From<char> for TextStr {
         Self::Inline(InlineTextStr::from_short(c.encode_utf8(&mut buf)))
     }
 }
+impl From<fmt::Arguments<'_>> for TextStr {
+    #[inline]
+    fn from(args: fmt::Arguments<'_>) -> Self { Self::from_args(args) }
+}
 impl From<TextStr> for String {
     #[inline]
     fn from(s: TextStr) -> Self { s.into_string() }
@@ -475,6 +552,10 @@ impl IntoTextStr for Cow<'_, str> {
 impl IntoTextStr for char {
     #[inline]
     fn into_text_str(self) -> TextStr { TextStr::from(self) }
+}
+impl IntoTextStr for fmt::Arguments<'_> {
+    #[inline]
+    fn into_text_str(self) -> TextStr { TextStr::from_args(self) }
 }
 
 #[cfg(test)]

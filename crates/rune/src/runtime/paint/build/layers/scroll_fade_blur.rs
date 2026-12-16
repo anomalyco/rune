@@ -42,6 +42,8 @@ pub(in crate::runtime::paint::build) fn maybe_isolate_flight_fade_stops(
 
 /// Applies a deferred `MixedMaskFade` split and/or per-flight stop-curve isolation onto enclosing
 /// `Kind::Layer` marker(s) before nested rounded clips and own-node isolation run.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn isolate_mixed_and_flight_fade(
     i: usize,
@@ -232,7 +234,7 @@ impl RuntimeCore {
     /// a deferred `MixedMaskFade` split when either ramp overlaps an active ancestor soft fade
     /// with a different curve tag. Only conflicting edges are placed on `MixedMaskFade::outer_*`;
     /// non-conflicting edges stay composed once in `inner_*` via `inherit_fade`. Also updates
-    /// `growth_bottom` for streaming/paced growth rows.
+    /// `growth_bottom` for streaming and folding rows.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -243,8 +245,6 @@ impl RuntimeCore {
         r: [f32; 4],
         k: f32,
         row_mask: f32,
-        growth_card_clamped: bool,
-        pcold_growth_bottom: Option<f32>,
         growth_bottom: &mut Option<f32>,
         (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
     ) -> Option<super::MixedMaskFade> {
@@ -299,6 +299,10 @@ impl RuntimeCore {
             inherit_fade(fade, fade_origin, *clip, mask_rect, fea);
         }
         if row_mask >= 0.0 {
+            let row = &self.tree.nodes[i];
+            let track = self.motion.grows.get(&row.id);
+            let mut r = r;
+            if let Some(g) = track { r[3] += g.text_lead() * k; }
             let mut next_clip = *clip;
             next_clip[3] = next_clip[3].min(r[3]);
             // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its held header.
@@ -338,29 +342,8 @@ impl RuntimeCore {
             }
             *clip = next_clip;
             inherit_fade(fade, fade_origin, *clip, r, fea);
-            let id = self.tree.nodes[i].id;
-            if self.motion.grows.get(&id).is_some_and(|g| g.streaming || g.paced()) {
-                *growth_bottom = Some(r[3]);
-            }
-        }
-        if growth_card_clamped {
-            // Keep the bordered card's rounded bottom edge crisp and 100% opaque at `r[3]`
-            // instead of fading its side borders off into space.
-            fade[3] = 0.0;
-            if let Some(mf) = mixed.as_mut() {
-                mf.inner_fade[3] = 0.0;
-                mf.outer_fade[3] = 0.0;
-                mf.outer_clip[3] = NO_CLIP[3];
-                mf.outer_origin[3] = NO_CLIP[3];
-                if mf.outer_fade == [0.0; 4] {
-                    mixed = None;
-                }
-            }
-            if let Some(gb) = pcold_growth_bottom && r[3] <= gb + 1.0 {
-                clip[3] = clip[3].max(r[3] + 1.0);
-                if let Some(mf) = mixed.as_mut() {
-                    mf.inner_clip[3] = mf.inner_clip[3].max(r[3] + 1.0);
-                }
+            if track.is_some_and(|g| g.streaming || g.paced() || g.glide().is_some()) {
+                *growth_bottom = Some(growth_bottom.map_or(r[3], |outer| outer.min(r[3])));
             }
         }
         mixed

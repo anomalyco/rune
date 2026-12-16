@@ -23,32 +23,84 @@ pub(crate) type OnIslandFrameObservation =
 pub(crate) type RedrawKey<S> = Box<dyn Fn(&S) -> u64 + Send>;
 
 pub(crate) struct IslandControl {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     id: u64,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    owner_app_id: AtomicU64,
     canvas_id: String,
     mounted: AtomicBool,
     unmount_requested: AtomicBool,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    closed: AtomicBool,
     redraw_requested: AtomicBool,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    release_surface_buffers: AtomicBool,
     wake: Mutex<Option<crate::Waker>>,
     error: Mutex<Option<String>>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    on_purge: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl IslandControl {
     pub(crate) fn new(canvas_id: String) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_ISLAND_ID.fetch_add(1, Ordering::Relaxed),
+            owner_app_id: AtomicU64::new(0),
             canvas_id,
             mounted: AtomicBool::new(false),
             unmount_requested: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             redraw_requested: AtomicBool::new(false),
+            release_surface_buffers: AtomicBool::new(false),
             wake: Mutex::new(None),
             error: Mutex::new(None),
+            on_purge: Mutex::new(None),
         })
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn bind_owner_app(&self, app_id: u64) {
+        self.owner_app_id.store(app_id, Ordering::Release);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn owner_app_id(&self) -> u64 {
+        self.owner_app_id.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.unmount_requested.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn set_purge(&self, purge: Box<dyn FnOnce() + Send>) {
+        if self.is_closed() {
+            purge();
+            return;
+        }
+        let prev = {
+            let mut slot = crate::sync::lock_unpoisoned(&self.on_purge);
+            if self.is_closed() {
+                drop(slot);
+                purge();
+                return;
+            }
+            slot.replace(purge)
+        };
+        drop(prev);
+    }
+
+    pub(crate) fn run_purge(&self) {
+        let purge = crate::sync::lock_unpoisoned(&self.on_purge).take();
+        if let Some(purge) = purge {
+            purge();
+        }
     }
 
     pub(crate) fn canvas_id(&self) -> &str {
@@ -67,10 +119,14 @@ impl IslandControl {
     pub(crate) fn mark_mounted(&self, mounted: bool) {
         if mounted {
             *crate::sync::lock_unpoisoned(&self.error) = None;
+            self.mounted.store(true, Ordering::Release);
         } else {
             *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.mounted.store(false, Ordering::Release);
+            self.closed.store(true, Ordering::Release);
+            self.release_surface_buffers.store(false, Ordering::Release);
+            self.run_purge();
         }
-        self.mounted.store(mounted, Ordering::Release);
     }
 
     #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
@@ -78,6 +134,9 @@ impl IslandControl {
         *crate::sync::lock_unpoisoned(&self.error) = Some(err.into());
         *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.mounted.store(false, Ordering::Release);
+        self.closed.store(true, Ordering::Release);
+        self.release_surface_buffers.store(false, Ordering::Release);
+        self.run_purge();
     }
 
     pub(crate) fn mount_error(&self) -> Option<String> {
@@ -98,7 +157,12 @@ impl IslandControl {
         self.redraw_requested.swap(false, Ordering::AcqRel)
     }
 
-    fn notify(&self) {
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_release_surface_buffers(&self) -> bool {
+        self.release_surface_buffers.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn notify(&self) {
         let wake = self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(wake) = wake {
             wake();
@@ -182,12 +246,40 @@ impl IslandHandle {
         }
     }
 
+    /// Requests an immediate WebGPU swap-buffer release on this web island's canvas.
+    ///
+    /// When the island is visible and currently holds multiple swap-chain buffers on a WebGPU
+    /// surface, Rune schedules a single uncapped `requestAnimationFrame` that synchronously
+    /// unconfigures, reconfigures, and repaints the canvas to drop spare swap buffers. When the
+    /// island is already hidden, occluded, or zero-sized, its WebGPU surface is unconfigured
+    /// directly without scheduling `requestAnimationFrame`. Safe no-op on native targets, before
+    /// mount, after [`Self::unmount`], on WebGL2 or CPU 2D canvases, on single-buffer surfaces, or
+    /// when `globalThis.RUNE_IDLE_SURFACE_RECONFIGURE` disables release.
+    pub fn release_surface_buffers(&self) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            if !self.is_mounted() || self.inner.is_closed() {
+                return;
+            }
+            self.inner.release_surface_buffers.store(true, Ordering::Release);
+            if self.inner.is_closed() {
+                self.inner.release_surface_buffers.store(false, Ordering::Release);
+                return;
+            }
+            self.inner.notify();
+        }
+    }
+
     /// Unmounts this island from its `<canvas>`, releasing its listeners, `ResizeObserver`,
     /// frame wakes, surface, and `[data-rune-a11y]` mirror while leaving sibling islands alive.
     /// Safe to call multiple times or before the island finishes mounting.
     pub fn unmount(&self) {
         self.inner.mounted.store(false, Ordering::Release);
-        if !self.inner.unmount_requested.swap(true, Ordering::AcqRel) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.release_surface_buffers.store(false, Ordering::Release);
+        let first = !self.inner.unmount_requested.swap(true, Ordering::AcqRel);
+        self.inner.run_purge();
+        if first {
             self.inner.notify();
         }
     }
@@ -207,6 +299,7 @@ pub struct WebIsland<S: 'static> {
     pub(crate) fit_content_height: bool,
     pub(crate) transparent: bool,
     pub(crate) cpu_first: Option<crate::CpuFirst>,
+    pub(crate) web_idle_surface_reconfigure: Option<Option<std::time::Duration>>,
     pub(crate) click_through_empty: bool,
     pub(crate) preserve_host_focus: bool,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
@@ -231,6 +324,7 @@ impl<S: 'static> WebIsland<S> {
             fit_content_height: false,
             transparent: false,
             cpu_first: None,
+            web_idle_surface_reconfigure: None,
             click_through_empty: false,
             preserve_host_focus: false,
             on_key: None,
@@ -278,6 +372,20 @@ impl<S: 'static> WebIsland<S> {
     /// `<canvas>` element.
     pub fn cpu_first(mut self, mode: crate::CpuFirst) -> Self {
         self.cpu_first = Some(mode);
+        self
+    }
+
+    /// Overrides the owning [`crate::App`]'s [`crate::App::web_idle_surface_reconfigure`] idle
+    /// WebGPU swap-buffer reclaim delay for this island.
+    ///
+    /// When unset (the default), inherits the owning app's setting. Automatic idle reconfiguration
+    /// runs only while the window is focused and visible (never on `window.blur`), while hiding or
+    /// occluding the tab unconfigures immediately. Pass `Some(duration)` to set a custom idle
+    /// delay, or `None` (or `Some(Duration::ZERO)`) to opt this island out of automatic idle
+    /// reconfiguration while keeping [`IslandHandle::release_surface_buffers`] available. Ignored
+    /// on WebGL2, CPU 2D canvases, and native targets.
+    pub fn web_idle_surface_reconfigure(mut self, after: Option<std::time::Duration>) -> Self {
+        self.web_idle_surface_reconfigure = Some(after.filter(|d| !d.is_zero()));
         self
     }
 
@@ -457,6 +565,56 @@ pub(crate) fn classify_web_window_event<Id: Copy + Eq>(
         WebWindowEventTarget::Primary
     } else {
         WebWindowEventTarget::Stale
+    }
+}
+
+impl<S: 'static> super::AppHandle<S> {
+    /// Runs `f` on the UI thread against shared state `S` and a [`Tx`] scoped strictly to
+    /// `island`, in call order.
+    ///
+    /// Unlike [`Self::update`], [`Tx`] operations such as [`Tx::focus`], [`Tx::focus_in`],
+    /// [`Tx::focus_when_shown`], [`Tx::focus_next_in`], [`Tx::focus_previous_in`],
+    /// [`Tx::blur`], [`Tx::scroll_into_view`], and [`Tx::announce`] target `island`'s own
+    /// retained tree, focus state, and accessibility mirror without disturbing the primary canvas
+    /// or sibling islands, and without stealing browser DOM focus from the host page. Mutating
+    /// shared state `S` still fans out to sibling islands sharing `S`.
+    ///
+    /// Updates queued before `island` finishes mounting drain in FIFO order once `island` mounts.
+    /// Ignored (dropping `f`) on native targets, after [`IslandHandle::unmount`], on mount
+    /// failure, after the owning app closes, or when `island` belongs to a different
+    /// [`crate::App`].
+    pub fn update_island(
+        &self,
+        island: &IslandHandle,
+        f: impl FnOnce(&mut S, &mut Tx) + Send + 'static,
+    ) {
+        self.update_island_if(island, move |s, tx| {
+            f(s, tx);
+            true
+        });
+    }
+
+    /// Conditional variant of [`Self::update_island`] matching [`Self::update_if`]: `f` returns
+    /// whether it changed shared state `S` that views read.
+    ///
+    /// Returning `false` skips dirtying sibling islands while still applying any [`Tx`] requests
+    /// made on `island` (such as [`Tx::focus`], [`Tx::blur`], [`Tx::scroll_into_view`], or
+    /// [`Tx::announce`]). Ignored (dropping `f`) on native targets, after
+    /// [`IslandHandle::unmount`], on mount failure, after the owning app closes, or when `island`
+    /// belongs to a different [`crate::App`].
+    pub fn update_island_if(
+        &self,
+        island: &IslandHandle,
+        f: impl FnOnce(&mut S, &mut Tx) -> bool + Send + 'static,
+    ) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.shared.push_island_update(island, Box::new(f));
+        }
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        {
+            let _ = (island, f);
+        }
     }
 }
 

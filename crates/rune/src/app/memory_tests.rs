@@ -7,17 +7,17 @@ use crate::{
 fn make_surface_config(
     width: u32,
     height: u32,
-    format: wgpu::TextureFormat,
-    usage: wgpu::TextureUsages,
-) -> wgpu::SurfaceConfiguration {
-    wgpu::SurfaceConfiguration {
+    format: rune_gpu::TextureFormat,
+    usage: rune_gpu::TextureUsages,
+) -> rune_gpu::SurfaceConfiguration {
+    rune_gpu::SurfaceConfiguration {
         usage,
         format,
         width,
         height,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: Vec::new(),
         color_space: Default::default(),
     }
@@ -46,12 +46,12 @@ fn memory_types_and_handles_remain_send_and_sync() {
 
 #[test]
 fn surface_config_summary_single_buffer_bytes_and_swap_pool_estimates() {
-    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-    let cfg = make_surface_config(1800, 2072, wgpu::TextureFormat::Bgra8Unorm, usage);
+    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
+    let cfg = make_surface_config(1800, 2072, rune_gpu::TextureFormat::Bgra8Unorm, usage);
     let summary = SurfaceConfigSummary::from_config(&cfg);
     assert_eq!(summary.width, 1800);
     assert_eq!(summary.height, 2072);
-    assert_eq!(summary.format, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(summary.format, rune_gpu::TextureFormat::Bgra8Unorm);
     assert_eq!(summary.bytes_per_pixel, 4);
     assert_eq!(summary.usage, usage);
     assert_eq!(summary.single_buffer_bytes(), 1800 * 2072 * 4);
@@ -61,8 +61,8 @@ fn surface_config_summary_single_buffer_bytes_and_swap_pool_estimates() {
     let f16 = SurfaceConfigSummary::new(
         640,
         480,
-        wgpu::TextureFormat::Rgba16Float,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     assert_eq!(f16.bytes_per_pixel, 8);
     assert_eq!(f16.single_buffer_bytes(), 640 * 480 * 8);
@@ -70,8 +70,8 @@ fn surface_config_summary_single_buffer_bytes_and_swap_pool_estimates() {
     let zero = SurfaceConfigSummary::new(
         0,
         480,
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     assert_eq!(zero.single_buffer_bytes(), 0);
     assert_eq!(zero.estimated_swap_pool_bytes(4), 0);
@@ -79,8 +79,8 @@ fn surface_config_summary_single_buffer_bytes_and_swap_pool_estimates() {
     let huge = SurfaceConfigSummary::new(
         u32::MAX,
         u32::MAX,
-        wgpu::TextureFormat::Rgba16Float,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureFormat::Rgba16Float,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     assert_eq!(huge.single_buffer_bytes(), u64::MAX);
     assert_eq!(huge.estimated_swap_pool_bytes(4), u64::MAX);
@@ -107,10 +107,10 @@ fn runtime_memory_total_bytes_sums_all_buckets_with_saturation() {
 
 #[test]
 fn compose_per_island_surfaces_counts_shared_fonts_once_without_double_counting() {
-    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-    let p_surf = SurfaceConfigSummary::new(1800, 2072, wgpu::TextureFormat::Bgra8Unorm, usage);
-    let s1_surf = SurfaceConfigSummary::new(900, 1000, wgpu::TextureFormat::Bgra8Unorm, usage);
-    let s2_surf = SurfaceConfigSummary::new(600, 800, wgpu::TextureFormat::Bgra8Unorm, usage);
+    let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
+    let p_surf = SurfaceConfigSummary::new(1800, 2072, rune_gpu::TextureFormat::Bgra8Unorm, usage);
+    let s1_surf = SurfaceConfigSummary::new(900, 1000, rune_gpu::TextureFormat::Bgra8Unorm, usage);
+    let s2_surf = SurfaceConfigSummary::new(600, 800, rune_gpu::TextureFormat::Bgra8Unorm, usage);
 
     let sharing = IslandMemorySharing {
         device: true,
@@ -209,8 +209,8 @@ fn compose_shared_surface_reports_surface_only_once_on_primary() {
     let shared_surf = SurfaceConfigSummary::new(
         2560,
         1440,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     let sharing = IslandMemorySharing {
         device: true,
@@ -250,8 +250,8 @@ fn compose_private_fonts_and_clear_gpu_preserve_cpu_accounting() {
     let surf = SurfaceConfigSummary::new(
         800,
         600,
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        rune_gpu::TextureFormat::Bgra8Unorm,
+        rune_gpu::TextureUsages::RENDER_ATTACHMENT,
     );
     let rt = RuntimeMemory {
         retained_tree_bytes: 12_000,

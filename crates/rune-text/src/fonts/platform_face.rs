@@ -2,7 +2,7 @@
 //! fonts, and web builds without embedded faces (or before late WOFF2 fonts arrive, or for
 //! scripts like CJK/Arabic/Hindi/Thai and colour emoji) delegate to the browser. Every family
 //! stack ends in "Rune Platform", a font with no outlines whose character map covers everything;
-//! the run Parley gives it isn't shaped by HarfRust but by the browser (`parley_engine::platform`):
+//! the run Parley gives it isn't shaped by HarfRust but by the browser (`platform_face`):
 //! each unit a line can't break inside (a word, an ideograph, an emoji) is measured on an
 //! offscreen 2D canvas using the run's resolved CSS family stack (preserving monospace, serif,
 //! system UI, and host-page `@font-face` families), size, weight and style, its graphemes'
@@ -14,10 +14,26 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use parley::fontique::{Blob, Collection};
-use parley_engine::platform::{PlatformGlyph, PlatformText};
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::FontCollection as Collection;
+struct PlatformText<'a> {
+    text: &'a str,
+    size: f32,
+    weight: f32,
+    italic: bool,
+    rtl: bool,
+    language: Option<&'a str>,
+    units: &'a [u32],
+    graphemes: &'a [u32],
+}
+
+struct PlatformGlyph {
+    id: u32,
+    advance: f32,
+    x_offset: f32,
+}
 use wasm_bindgen::prelude::*;
 
 use super::web_fallback::{
@@ -52,7 +68,7 @@ extern "C" {
     ) -> Vec<u8>;
 }
 
-static BLOB: OnceLock<Blob<u8>> = OnceLock::new();
+static BLOB: OnceLock<FontBlob> = OnceLock::new();
 /// Incremented whenever the host page's `document.fonts` finishes loading external CSS faces so
 /// every `TextSystem` drops shaped caches and platform glyphs re-rasterize with the loaded faces.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
@@ -68,20 +84,44 @@ pub(crate) fn generation() -> u32 {
     GENERATION.load(Ordering::Acquire)
 }
 
-fn blob() -> Blob<u8> {
-    BLOB.get_or_init(|| Blob::new(Arc::new(font()))).clone()
+fn blob() -> FontBlob {
+    BLOB.get_or_init(|| FontBlob::from_vec(font())).clone()
 }
 
 /// Adds the face to `collection` and gives Parley its shaper.
 pub(crate) fn register(collection: &mut Collection) {
     let blob = blob();
-    parley_engine::platform::set_platform_face(blob.id(), shape);
     collection.register_fonts(blob, None);
 }
 
+/// Whether `blob_id` is the platform's face.
+#[inline]
+pub(crate) fn is_blob(blob_id: u64) -> bool {
+    BLOB.get().is_some_and(|b| b.id() == blob_id)
+}
+
 /// Whether `font` is the platform's face.
-pub(crate) fn is(font: &parley::FontData) -> bool {
-    BLOB.get().is_some_and(|b| b.id() == font.data.id())
+pub(crate) fn is(font: &crate::fonts::blob::FontData) -> bool {
+    is_blob(font.data.id())
+}
+
+/// Shapes one engine run through the browser Canvas 2D platform face directly.
+pub(crate) fn shape_engine_run(
+    run_text: &str,
+    size: f32,
+    weight: f32,
+    italic: bool,
+    rtl: bool,
+    language: Option<&str>,
+    units: &[u32],
+    graphemes: &[u32],
+) -> Vec<(u32, f32, f32)> {
+    let mut out = Vec::with_capacity(graphemes.len());
+    shape(
+        &PlatformText { text: run_text, size, weight, italic, rtl, language, units, graphemes },
+        &mut out,
+    );
+    out.into_iter().map(|g| (g.id, g.advance, g.x_offset)).collect()
 }
 
 /// What a glyph id draws: a unit of text in a style and browser CSS family stack.

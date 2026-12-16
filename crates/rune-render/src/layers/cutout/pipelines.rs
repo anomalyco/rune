@@ -8,12 +8,12 @@ use super::{InlineCutoutDraw, InlineCutoutUniforms, source};
 use crate::{Blend, blend_state, metallib, pipelines::cache};
 
 /// Group 1 bind-group layout entries for inline leaf cutouts.
-pub const fn bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [wgpu::BindGroupLayoutEntry {
+pub const fn bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 1] {
+    [rune_gpu::BindGroupLayoutEntry {
         binding: 0,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
+        visibility: rune_gpu::ShaderStages::FRAGMENT,
+        ty: rune_gpu::BindingType::Buffer {
+            ty: rune_gpu::BufferBindingType::Uniform,
             has_dynamic_offset: true,
             min_binding_size: NonZeroU64::new(size_of::<InlineCutoutUniforms>() as u64),
         },
@@ -37,15 +37,15 @@ pub const fn cutout_abi_hash() -> u64 {
 
 /// Compiles the inline cutout leaf pipeline directly from WGSL (bypassing DXBC), for `regen_dxbc`.
 pub(crate) fn compile_wgsl_now(
-    device: &wgpu::Device,
-    bind_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    bind_layout: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
 ) {
-    let cutout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let cutout_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("inline cutout bind layout"),
         entries: &bind_entries(),
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("inline cutout leaf"),
         bind_group_layouts: &[Some(bind_layout), Some(&cutout_layout)],
         immediate_size: 0,
@@ -62,10 +62,10 @@ pub(crate) fn compile_wgsl_now(
             primitive: metallib::uber_primitive(),
             fragment_entry: Some("fs"),
             fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format,
                 blend: Some(blend_state(Blend::SourceOver)),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
             cache: None,
         },
@@ -73,25 +73,25 @@ pub(crate) fn compile_wgsl_now(
 }
 
 fn make_uniform_slab(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
     stride: u32,
     capacity: usize,
-) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
+) -> (rune_staging::OwnedBuffer, rune_gpu::BindGroup) {
     let size =
         (u64::from(stride) * capacity.max(1) as u64).max(size_of::<InlineCutoutUniforms>() as u64);
-    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("inline cutout uniforms"),
         size,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind_group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("inline cutout bind group"),
         layout,
-        entries: &[wgpu::BindGroupEntry {
+        entries: &[rune_gpu::BindGroupEntry {
             binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                 buffer: &buffer,
                 offset: 0,
                 size: NonZeroU64::new(size_of::<InlineCutoutUniforms>() as u64),
@@ -104,18 +104,18 @@ fn make_uniform_slab(
 /// Lazily compiled per-format pipelines and dynamic-offset uniform slab for inline leaf cutouts.
 pub struct InlineCutoutPipelines {
     uber_key: Option<cache::UberKey>,
-    layout: wgpu::PipelineLayout,
-    cutout_layout: wgpu::BindGroupLayout,
+    layout: rune_gpu::PipelineLayout,
+    cutout_layout: rune_gpu::BindGroupLayout,
     shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     shaders_precompiled: bool,
     #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
     last_built_precompiled: bool,
-    entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    entries: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
     uniforms: rune_staging::OwnedBuffer,
-    pub bind_group: wgpu::BindGroup,
+    pub bind_group: rune_gpu::BindGroup,
     upload_meta: crate::layers::descriptor::SlotMeta,
 }
 
@@ -125,20 +125,21 @@ impl InlineCutoutPipelines {
         self.uniforms.size()
     }
 
-    pub fn new(device: &wgpu::Device, bind_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout) -> Self {
         Self::new_with_key(device, bind_layout, None)
     }
 
     pub fn new_with_key(
-        device: &wgpu::Device,
-        bind_layout: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        bind_layout: &rune_gpu::BindGroupLayout,
         uber_key: Option<cache::UberKey>,
     ) -> Self {
-        let cutout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        rune_gpu::register_effects_metallib();
+        let cutout_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("inline cutout bind layout"),
             entries: &bind_entries(),
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("inline cutout leaf"),
             bind_group_layouts: &[Some(bind_layout), Some(&cutout_layout)],
             immediate_size: 0,
@@ -193,13 +194,13 @@ impl InlineCutoutPipelines {
         self.last_built_precompiled
     }
 
-    fn ensure_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn ensure_shaders(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.shader.is_some() {
             return;
         }
         let wgsl = source();
         #[cfg(target_os = "windows")]
-        let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
+        let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm
             && matches!(
                 self.uber_key,
                 Some(cache::UberKey::Windfoil { precompiled: true })
@@ -224,7 +225,7 @@ impl InlineCutoutPipelines {
         self.shader = Some(shaders);
     }
 
-    pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.entries.iter().any(|(f, _)| *f == format) {
             return;
         }
@@ -241,10 +242,10 @@ impl InlineCutoutPipelines {
                     primitive: metallib::uber_primitive(),
                     fragment_entry: Some("fs"),
                     fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format,
                         blend: Some(blend_state(Blend::SourceOver)),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                     cache: pipeline_cache.as_deref(),
                 },
@@ -283,13 +284,13 @@ impl InlineCutoutPipelines {
         self.entries.push((format, pipeline));
     }
 
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         self.ensure(device, format);
     }
 
     pub fn upload(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         draws: &[InlineCutoutDraw],
         ctx: crate::layers::descriptor::DescriptorCtx,
@@ -322,7 +323,7 @@ impl InlineCutoutPipelines {
     }
 
     #[inline]
-    pub fn get(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+    pub fn get(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::RenderPipeline> {
         self.entries
             .iter()
             .find(|(f, _)| *f == format)

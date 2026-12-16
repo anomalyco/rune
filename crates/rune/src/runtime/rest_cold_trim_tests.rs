@@ -85,7 +85,8 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
     let target_bytes: u64 = 1_700_000;
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let target_bytes: u64 = 160 << 10;
-    {
+    let initial_bytes = rt.core().text.cached_layout_bytes();
+    let seeded_bytes = {
         let text_sys = &mut rt.core_mut().text;
         let style = TextStyle::new(14.0, 400.0);
         let body = "let value = compute_diff_hunk(line_index, &source_buffer, &target_buffer); ";
@@ -95,8 +96,10 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
             drop(text_sys.layout_rich(&s, &[], style, 1.0, Some(640.0)));
             i += 1;
         }
+        let seeded = text_sys.cached_layout_bytes().saturating_sub(initial_bytes);
         text_sys.end_commit();
-    }
+        seeded
+    };
 
     // Close the heavy view via a normal handler calling `Tx::request_cold_trim()` and commit the
     // compact mounted view.
@@ -105,10 +108,13 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
     assert!(!rt.state.heavy_open);
     assert!(rt.core().tree.nodes.len() < 16, "heavy view unmounted cleanly");
 
+    // `hr0..hr239` (shaped 2 commits earlier at gen 0) age out on the close commit under
+    // `PROB_MAX_AGE_COMMITS = 1`, while the 1-commit-old seeded layouts (`gen 1`) stay cached
+    // until cold trim.
     let stale_before = rt.core().text.cached_layout_bytes();
     assert!(
-        stale_before >= target_bytes,
-        "stale layouts stay cached right after close commit ({stale_before})",
+        stale_before >= seeded_bytes && stale_before < initial_bytes + seeded_bytes,
+        "close commit evicts 2-commit-old unmounted layouts while keeping 1-commit-old seeded layouts (stale_before={stale_before}, seeded={seeded_bytes}, initial={initial_bytes})",
     );
     let memo_before = rt.core().commit.memo_len();
     assert!(
@@ -176,4 +182,147 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
         "mounted view must remain valid without rebuilding after cold trim",
     );
     assert_eq!(rt.core().commit.memo_len(), 1);
+}
+
+#[test]
+fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scroll() {
+    use crate::ScrollSpec;
+
+    struct ListState {
+        clicked: Option<usize>,
+    }
+
+    fn list_view(_: &ListState, _: &mut Cx<ListState>) -> El {
+        col()
+            .key("scroll")
+            .size(320.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..80).map(|i| {
+                el().key(format!("row-{i}"))
+                    .h(40.0)
+                    .w_full()
+                    .on_press(move |s: &mut ListState, _: &mut Tx| s.clicked = Some(i))
+                    .child(text(format!("Eager scroll row {i:02} body text")).key(format!("t-{i}")))
+            }))
+    }
+
+    let mut rt = Runtime::new(ListState { clicked: None }, list_view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.core().commit.eager_scroll_cull.is_empty());
+
+    let t6_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.named("t-6"))
+        .expect("row 6 text node");
+    assert!(
+        !rt.core().tree.nodes[t6_idx].deferred_offscreen()
+            && rt.core().tree.nodes[t6_idx].text_layout().is_some(),
+        "row 6 starts materialized inside initial 1x overscan (y = 240..280)",
+    );
+
+    let cached_before = rt.core().text.cached_layout_count();
+    let held_before = rt.core().tree.nodes.iter().filter(|n| n.text_layout().is_some()).count();
+    assert!(held_before >= 8, "initial frame materializes visible + overscan rows: {held_before}");
+
+    rt.rest();
+    assert!(!rt.stale(), "idle rest must not mark the runtime stale");
+    assert!(
+        rt.core().tree.nodes[t6_idx].deferred_offscreen()
+            && rt.core().tree.nodes[t6_idx].text_layout().is_none(),
+        "idle rest must defer offscreen overscan row 6 and drop its TextLayout",
+    );
+    let held_after = rt.core().tree.nodes.iter().filter(|n| n.text_layout().is_some()).count();
+    assert!(
+        held_after < held_before,
+        "idle rest must drop unseen overscan TextLayouts (before={held_before}, after={held_after})",
+    );
+    assert!(
+        rt.core().text.cached_layout_count() < cached_before,
+        "idle rest must evict dropped overscan layouts from TextSystem cache (before={cached_before}, after={})",
+        rt.core().text.cached_layout_count(),
+    );
+
+    // Scroll > 100 pt down so deferred row 6 (y = 240..280) enters the 200 pt viewport squarely.
+    let vp_id = rt.core().commit.eager_scroll_cull.viewports()[0].vp_id;
+    for _ in 0..32 {
+        rt.wheel(160.0, 100.0, -5.0);
+        rt.frame(1.0 / 60.0);
+        if rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32) >= 110.0 {
+            break;
+        }
+    }
+    for _ in 0..40 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    let scroll_y = rt.core().scroll.scrolls.get(&vp_id).map_or(0.0, |st| st.offset as f32);
+    assert!(
+        (100.0..240.0).contains(&scroll_y),
+        "expected scroll_y inside 100..240 so row 6 is visible, got {scroll_y}",
+    );
+
+    let t6_now = rt.core().tree.nodes.iter().position(|n| n.named("t-6")).expect("row 6 text node");
+    assert!(
+        rt.core().paint.seen().get(t6_now).copied().unwrap_or(false),
+        "scrolled row 6 must be visible in paint.seen()",
+    );
+    assert!(
+        !rt.core().tree.nodes[t6_now].deferred_offscreen()
+            && rt.core().tree.nodes[t6_now].text_layout().is_some(),
+        "scrolled row 6 must re-materialize and shape before paint",
+    );
+    let (row6_top, row6_bot) = (240.0 - scroll_y, 280.0 - scroll_y);
+    let painted_row6_glyphs = rt.instances.iter().any(|inst| {
+        inst.kind() == Some(crate::render::Kind::Glyph)
+            && inst.rect[1] < row6_bot
+            && inst.rect[3] > row6_top
+    });
+    assert!(painted_row6_glyphs, "re-materialized row 6 must paint glyph quads inside {row6_top}..{row6_bot}");
+
+    // Clicking the re-materialized row confirms hit-testing works immediately.
+    rt.click("row-6");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicked, Some(6), "re-materialized row 6 must be hittable");
+}
+
+#[test]
+fn hash_usable_cap_is_idempotent_across_shrink_to_targets() {
+    use std::collections::{HashMap, HashSet};
+
+    fn check_map<K: Eq + std::hash::Hash, V>(cap: usize) {
+        let mut map: HashMap<K, V> = HashMap::with_capacity(256);
+        let bound = super::hash_usable_cap(cap);
+        assert!(map.capacity() > bound);
+        map.shrink_to(cap);
+        assert!(
+            map.capacity() <= bound,
+            "second guarded shrink_to({cap}) would re-trigger (cap={}, bound={bound})",
+            map.capacity()
+        );
+    }
+
+    fn check_set<K: Eq + std::hash::Hash>(cap: usize) {
+        let mut set: HashSet<K> = HashSet::with_capacity(256);
+        let bound = super::hash_usable_cap(cap);
+        assert!(set.capacity() > bound);
+        set.shrink_to(cap);
+        assert!(
+            set.capacity() <= bound,
+            "second guarded HashSet::shrink_to({cap}) would re-trigger (cap={}, bound={bound})",
+            set.capacity()
+        );
+    }
+
+    for cap in [0usize, 1, 2, 3, 4, 7, 8, 14, 15, 16, 20, 28, 32, 56, 64, 112, 128] {
+        check_map::<u8, u8>(cap);
+        check_map::<u64, u64>(cap);
+        check_map::<u64, [u64; 8]>(cap);
+        check_set::<u8>(cap);
+        check_set::<u64>(cap);
+        check_set::<[u64; 8]>(cap);
+    }
 }

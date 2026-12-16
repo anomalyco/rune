@@ -49,15 +49,15 @@ pub(crate) const fn fill_projection_buffer_size(min_uniform_align: u32) -> u64 {
 /// Cached `R8Unorm` render-attachment view for one glyph atlas page, paired with the exact
 /// `wgpu::Texture` handle so any resize or replacement invalidates cleanly.
 struct CachedFillView {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    texture: rune_gpu::Texture,
+    view: rune_gpu::TextureView,
 }
 
 /// Live GPU resources for [`FillPass`], allocated lazily on the first pending outline fill so
 /// renderers that never fill outlines (or before the first outline fill arrives) pay zero fill PSO
 /// compilation and zero uniform/vertex buffer VRAM.
 struct FillGpu {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: rune_gpu::RenderPipeline,
     /// Single packed uniform buffer holding one `16 B` projection per page height
     /// (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`) at aligned stride.
     projections: rune_staging::OwnedBuffer,
@@ -66,7 +66,7 @@ struct FillGpu {
     /// Number of packed projection slots (`256/512/1024/2048` -> `4`).
     projection_slots: usize,
     /// Bind group paired with each slot in `projections`.
-    binds: Vec<wgpu::BindGroup>,
+    binds: Vec<rune_gpu::BindGroup>,
     instances: rune_staging::GrowBuffer,
     /// Glyph fill instances staged on the current/latest frame (`0` when idle).
     last_fill_instances: usize,
@@ -86,11 +86,11 @@ pub struct FillPass {
 
 /// What a fill pass binds besides its own buffers.
 pub struct FillBindings<'a> {
-    pub layout: &'a wgpu::BindGroupLayout,
-    pub globals: &'a wgpu::Buffer,
-    pub outlines: &'a wgpu::Texture,
-    pub stand_in: &'a wgpu::Texture,
-    pub image_sampler: &'a wgpu::Sampler,
+    pub layout: &'a rune_gpu::BindGroupLayout,
+    pub globals: &'a rune_gpu::Buffer,
+    pub outlines: &'a rune_gpu::Texture,
+    pub stand_in: &'a rune_gpu::Texture,
+    pub image_sampler: &'a rune_gpu::Sampler,
 }
 
 impl FillPass {
@@ -105,13 +105,15 @@ impl FillPass {
         self.gpu.is_some()
     }
 
-    pub fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
+    pub fn build_pipeline(device: &rune_gpu::Device, layout: &rune_gpu::PipelineLayout, shader: &dxbc::Shaders) -> rune_gpu::RenderPipeline {
         let make = |s: &dxbc::Shaders| {
             super::pipelines::fullscreen::fullscreen_pipeline(
                 device,
                 super::pipelines::fullscreen::FullscreenPipeline::shaders(
-                    "atlas fill", layout, s, wgpu::TextureFormat::R8Unorm,
-                ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
+                    "atlas fill", layout, s, rune_gpu::TextureFormat::R8Unorm,
+                )
+                .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
+                .uber_cache(),
             )
         };
         // Prefer the Windfoil `Kind::Glyph`-pinned DXBC fragment (`uber.fs-k2.dxbc`) when fresh
@@ -124,18 +126,18 @@ impl FillPass {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders, bindings: FillBindings<'_>) -> FillPass {
+    pub fn new(device: &rune_gpu::Device, layout: &rune_gpu::PipelineLayout, shader: &dxbc::Shaders, bindings: FillBindings<'_>) -> FillPass {
         let pipeline = Self::build_pipeline(device, layout, shader);
         Self::from_pipeline(device, pipeline, bindings)
     }
 
-    pub fn from_pipeline(device: &wgpu::Device, pipeline: wgpu::RenderPipeline, bindings: FillBindings<'_>) -> FillPass {
+    pub fn from_pipeline(device: &rune_gpu::Device, pipeline: rune_gpu::RenderPipeline, bindings: FillBindings<'_>) -> FillPass {
         let mut pass = Self::lazy();
         pass.init_from_pipeline(device, pipeline, bindings);
         pass
     }
 
-    pub(crate) fn init_from_pipeline(&mut self, device: &wgpu::Device, pipeline: wgpu::RenderPipeline, bindings: FillBindings<'_>) {
+    pub(crate) fn init_from_pipeline(&mut self, device: &rune_gpu::Device, pipeline: rune_gpu::RenderPipeline, bindings: FillBindings<'_>) {
         // Pack all page-height projections (`ATLAS_START_ROWS` doubling up to `ATLAS_SIZE`) into
         // one uniform buffer at `min_uniform_buffer_offset_alignment` stride: 1 GPU allocation
         // instead of 4, while binding each height at its exact aligned offset with zero blits.
@@ -144,10 +146,10 @@ impl FillPass {
         let projection_stride = fill_projection_stride(min_uniform_align);
         let projection_slots = fill_projection_slot_count();
         debug_assert_eq!(heights.len(), projection_slots);
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("atlas fill projections"),
             size: fill_projection_buffer_size(min_uniform_align),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: rune_gpu::BufferUsages::UNIFORM,
             mapped_at_creation: true,
         });
         if let Ok(mut range) = buf.slice(..).get_mapped_range_mut() {
@@ -165,7 +167,7 @@ impl FillPass {
         let instances = rune_staging::GrowBuffer::new(
             device,
             "instances",
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             std::mem::size_of::<Instance>(),
             FILL_INSTANCE_FLOOR,
             0,
@@ -182,7 +184,7 @@ impl FillPass {
         });
     }
 
-    fn bind(device: &wgpu::Device, b: &FillBindings<'_>, projections: &wgpu::Buffer, offset: u64) -> wgpu::BindGroup {
+    fn bind(device: &rune_gpu::Device, b: &FillBindings<'_>, projections: &rune_gpu::Buffer, offset: u64) -> rune_gpu::BindGroup {
         crate::layers::slab::bind_group(
             device,
             b.layout,
@@ -196,7 +198,7 @@ impl FillPass {
     }
 
     /// Binds a new outline texture and drops any cached fill target views.
-    pub fn rebind(&mut self, device: &wgpu::Device, bindings: FillBindings<'_>) {
+    pub fn rebind(&mut self, device: &rune_gpu::Device, bindings: FillBindings<'_>) {
         let Some(gpu) = self.gpu.as_mut() else { return };
         gpu.binds = (0..gpu.projection_slots)
             .map(|slot| Self::bind(device, &bindings, &gpu.projections, fill_projection_offset(slot, gpu.projection_stride)))
@@ -206,7 +208,7 @@ impl FillPass {
 
     /// Shrinks `FillPass::instances` back toward its `64`-instance (`8 KiB`) floor when oversized.
     /// Callers must flush any staged [`PendingFills`] before calling.
-    pub fn shrink_if_oversized(&mut self, device: &wgpu::Device) -> bool {
+    pub fn shrink_if_oversized(&mut self, device: &rune_gpu::Device) -> bool {
         let Some(gpu) = self.gpu.as_mut() else { return false };
         let shrunk = gpu.instances.shrink_if_oversized(device, 0, FILL_INSTANCE_MIN_BYTES);
         if shrunk {
@@ -225,7 +227,7 @@ impl FillPass {
 
     /// Ensures `page` has a cached `R8Unorm` render-attachment view matching `texture`.
     /// Returns `true` if a new view was created (or replaced after texture resize), `false` on hit.
-    pub(crate) fn cache_page_view(&mut self, page: usize, texture: &wgpu::Texture) -> bool {
+    pub(crate) fn cache_page_view(&mut self, page: usize, texture: &rune_gpu::Texture) -> bool {
         let Some(gpu) = self.gpu.as_mut() else { return false };
         if gpu.page_views.len() <= page {
             gpu.page_views.resize_with(page + 1, || None);
@@ -244,7 +246,7 @@ impl FillPass {
 
     /// Returns the cached `R8Unorm` view for `page` when it matches `texture`'s exact handle.
     #[inline]
-    pub(crate) fn cached_page_view(&self, page: usize, texture: &wgpu::Texture) -> Option<&wgpu::TextureView> {
+    pub(crate) fn cached_page_view(&self, page: usize, texture: &rune_gpu::Texture) -> Option<&rune_gpu::TextureView> {
         self.gpu
             .as_ref()?
             .page_views
@@ -257,8 +259,8 @@ impl FillPass {
     /// Drops any cached per-page fill views whose atlas texture was resized, replaced, or removed.
     pub(crate) fn invalidate_stale_page_views(
         &mut self,
-        page0: &wgpu::Texture,
-        overflow_pages: &[(rune_staging::OwnedTexture, wgpu::BindGroup)],
+        page0: &rune_gpu::Texture,
+        overflow_pages: &[(rune_staging::OwnedTexture, rune_gpu::BindGroup)],
     ) {
         let Some(gpu) = self.gpu.as_mut() else { return };
         gpu.page_views.truncate(1 + overflow_pages.len());
@@ -325,7 +327,7 @@ impl FillPass {
 
     /// Writes the instances of `pages`' fills through `staging`, for [`FillPass::encode`]: the
     /// instance range each page draws.
-    fn stage(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging, pages: &[(usize, Vec<QueuedFill>)]) -> Vec<(usize, std::ops::Range<u32>)> {
+    fn stage(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, pages: &[(usize, Vec<QueuedFill>)]) -> Vec<(usize, std::ops::Range<u32>)> {
         let gpu = self.gpu.as_mut().expect("FillPass initialized before stage");
         let count: usize = pages.iter().map(|(_, f)| f.len()).sum();
         gpu.last_fill_instances = count;
@@ -342,7 +344,7 @@ impl FillPass {
     }
 
     /// Records the fills `stage` wrote into `encoder`: one pass a page, each drawing into it.
-    fn encode(&self, encoder: &mut wgpu::CommandEncoder, pages: &[(usize, &wgpu::Texture, std::ops::Range<u32>)]) {
+    fn encode(&self, encoder: &mut rune_gpu::CommandEncoder, pages: &[(usize, &rune_gpu::Texture, std::ops::Range<u32>)]) {
         let Some(gpu) = &self.gpu else { return };
         for (page, texture, range) in pages {
             debug_assert!(
@@ -360,13 +362,13 @@ impl FillPass {
                     &fallback_view
                 }
             };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("atlas fill"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -386,8 +388,8 @@ impl FillPass {
 /// submits once, as any frame does; or submitted on their own ahead of a caller's pass
 /// (`submit_uploads`). The device and queue are for that.
 pub struct PendingFills {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: rune_gpu::Device,
+    queue: rune_gpu::Queue,
     pages: Vec<(usize, std::ops::Range<u32>)>,
 }
 /// A queued fill as the Windfoil glyph instance that draws it, over its mask and one-texel border
@@ -421,8 +423,8 @@ pub(crate) const GPU_ATLAS_COPY_ON_SHRINK: bool =
 /// every sparse mask through staging / `writeTexture`. Enabled on native non-Apple backends
 /// and browser WebGPU; kept off on Apple Metal (`MTLStorageMode::Shared` zero-blit
 /// `replaceRegion`) and WebGL2 (`Backend::Gl`).
-pub(crate) const fn backend_atlas_copy_src(backend: wgpu::Backend) -> bool {
-    GPU_ATLAS_COPY_ON_SHRINK || matches!(backend, wgpu::Backend::BrowserWebGpu)
+pub(crate) const fn backend_atlas_copy_src(backend: rune_gpu::Backend) -> bool {
+    GPU_ATLAS_COPY_ON_SHRINK || matches!(backend, rune_gpu::Backend::BrowserWebGpu)
 }
 
 /// Whether Windfoil atlas pages should carry `COPY_SRC` for GPU-to-CPU readback diagnostics
@@ -433,22 +435,49 @@ fn atlas_copy_src() -> bool {
 }
 
 impl Renderer {
-    /// A glyph atlas page; a Windfoil renderer also draws into its pages (`FillPass`).
+    /// Whether glyph atlas pages on this renderer include `RENDER_ATTACHMENT` for GPU `FillPass`.
+    #[inline]
+    pub(crate) fn atlas_needs_render_attachment(&self) -> bool {
+        !self.cpu_atlas_fills
+            && variant::windfoil_warm::atlas_needs_render_attachment(self.uber.outlines().is_some())
+    }
+
+    /// Allocates a glyph atlas page honoring this renderer's CPU-fill and T2T-copy policies.
+    #[inline]
+    pub(crate) fn new_atlas_texture(&self, device: &rune_gpu::Device, rows: u32) -> rune_gpu::Texture {
+        Self::atlas_texture_for(device, self.atlas_needs_render_attachment(), self.allow_atlas_t2t_copy, rows)
+    }
+
     /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): each starts at
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
-    pub fn atlas_texture(device: &wgpu::Device, filled: bool, rows: u32) -> wgpu::Texture {
-        let mut extra = if filled { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::empty() };
-        if backend_atlas_copy_src(device.adapter_info().backend) || (filled && atlas_copy_src()) {
-            extra |= wgpu::TextureUsages::COPY_SRC;
+    pub fn atlas_texture(device: &rune_gpu::Device, filled: bool, rows: u32) -> rune_gpu::Texture {
+        let allow_t2t_copy =
+            !rune_gpu::present_policy::dx12_disables_sub4byte_t2t_copy(&device.adapter_info());
+        Self::atlas_texture_for(device, filled, allow_t2t_copy, rows)
+    }
+
+    /// Like [`Self::atlas_texture`], using an explicit `allow_t2t_copy` gate so legacy Intel DX12
+    /// adapters (and policy tests) omit `COPY_SRC` when sub-4-byte T2T copies are disabled.
+    pub(crate) fn atlas_texture_for(
+        device: &rune_gpu::Device,
+        filled: bool,
+        allow_t2t_copy: bool,
+        rows: u32,
+    ) -> rune_gpu::Texture {
+        let mut extra = if filled { rune_gpu::TextureUsages::RENDER_ATTACHMENT } else { rune_gpu::TextureUsages::empty() };
+        if (allow_t2t_copy && backend_atlas_copy_src(device.adapter_info().backend))
+            || (filled && atlas_copy_src())
+        {
+            extra |= rune_gpu::TextureUsages::COPY_SRC;
         }
-        device.create_texture(&wgpu::TextureDescriptor {
+        device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("glyph atlas"),
-            size: wgpu::Extent3d { width: ATLAS_SIZE, height: rows, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: ATLAS_SIZE, height: rows, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::R8Unorm,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST | extra,
             view_formats: &[],
         })
     }
@@ -478,13 +507,14 @@ impl Renderer {
         &self,
         atlas: &Atlas,
         page: usize,
-        old: &wgpu::Texture,
+        old: &rune_gpu::Texture,
         staging_lost: bool,
     ) -> bool {
         let epoch = atlas.page_epoch(page);
         let drained = atlas.page_drained_rev(page);
-        !staging_lost
-            && old.usage().contains(wgpu::TextureUsages::COPY_SRC)
+        self.allow_atlas_t2t_copy
+            && !staging_lost
+            && old.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
             && self.uploads.external_atlas_rows(page) == 0
             && atlas.page_data(page).is_none_or(<[u8]>::is_empty)
             && !atlas.page_needs_full_resend(page)
@@ -547,7 +577,7 @@ impl Renderer {
     }
 
     /// Materializes the lazy [`FillPass`] PSO and GPU buffers on the first pending outline fill.
-    pub(crate) fn ensure_fill_pass(&mut self, device: &wgpu::Device) {
+    pub(crate) fn ensure_fill_pass(&mut self, device: &rune_gpu::Device) {
         if matches!(&self.uber, variant::Uber::Windfoil { fill, .. } if fill.is_ready()) {
             return;
         }
@@ -557,10 +587,19 @@ impl Renderer {
         use super::pipelines::cache;
         let device_cache = cache::for_device(device);
         let mut compiled = false;
-        let fill_pipe = device_cache
-            .as_ref()
-            .and_then(|c| c.get_fill_pipeline(self.uber_key))
-            .unwrap_or_else(|| {
+        let cached_or_joined = device_cache.as_ref().and_then(|c| {
+            c.get_fill_pipeline(self.uber_key)
+                .or_else(|| c.join_fill_pipeline(self.uber_key))
+        });
+        let fill_pipe = match cached_or_joined {
+            Some(p) => p,
+            None => {
+                if device_cache
+                    .as_ref()
+                    .is_some_and(|c| c.is_evicted() || c.is_fill_coordinator_shutdown())
+                {
+                    return;
+                }
                 compiled = true;
                 let p = match &self.shader {
                     Some(s) => FillPass::build_pipeline(device, &self.layout, s),
@@ -579,7 +618,8 @@ impl Renderer {
                     c.put_fill_pipeline(self.uber_key, p.clone());
                 }
                 p
-            });
+            }
+        };
         if compiled {
             cache::flush_pipeline_cache_async(device);
         }
@@ -601,8 +641,8 @@ impl Renderer {
     /// Stages the atlas's queued fills (after this frame's row uploads, which they draw over), to
     /// be recorded into the frame's encoder after those uploads (`encode_fills`). Returns `true`
     /// when any fill pass was staged.
-    pub fn fill_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, staging: &rune_staging::Staging, atlas: &mut Atlas) -> bool {
-        if !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
+    pub fn fill_atlas(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, staging: &rune_staging::Staging, atlas: &mut Atlas) -> bool {
+        if self.cpu_atlas_fills || !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
         let mut fills = atlas.take_fills();
         if cfg!(debug_assertions) && drift::fill_stats_enabled() && fills.iter().any(|(_, f)| !f.is_empty()) {
             let masks: usize = fills.iter().map(|(_, f)| f.len()).sum();
@@ -619,8 +659,11 @@ impl Renderer {
         self.submit_fills();
         self.ensure_fill_pass(device);
         let variant::Uber::Windfoil { fill, .. } = &mut self.uber else { return false };
+        if !fill.is_ready() {
+            return false;
+        }
         for (page, _) in &fills {
-            let texture: Option<&wgpu::Texture> = if *page == 0 {
+            let texture: Option<&rune_gpu::Texture> = if *page == 0 {
                 Some(&self.atlas)
             } else {
                 self.atlas_pages.get(page - 1).map(|p| p.0.as_ref())
@@ -646,13 +689,13 @@ impl Renderer {
     }
 
     /// Records the fills `prepare` staged into `encoder`, after the uploads already recorded there.
-    pub fn encode_fills(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn encode_fills(&self, encoder: &mut rune_gpu::CommandEncoder) {
         let Some(pending) = self.fills.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let variant::Uber::Windfoil { fill, .. } = &self.uber else { return };
         rune_staging::track_encoder(encoder);
         let _glyph_atlas = rune_present::timing::stage::StageGuard::enter(rune_present::timing::stage::FrameStage::GlyphAtlas);
-        let pages: Vec<(usize, &wgpu::Texture, std::ops::Range<u32>)> = pending.pages.iter().filter_map(|(page, range)| {
-            let texture: Option<&wgpu::Texture> = if *page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| p.0.as_ref()) };
+        let pages: Vec<(usize, &rune_gpu::Texture, std::ops::Range<u32>)> = pending.pages.iter().filter_map(|(page, range)| {
+            let texture: Option<&rune_gpu::Texture> = if *page == 0 { Some(&self.atlas) } else { self.atlas_pages.get(page - 1).map(|p| p.0.as_ref()) };
             texture.map(|t| (*page, t, range.clone()))
         }).collect();
         fill.encode(encoder, &pages);
@@ -669,7 +712,7 @@ impl Renderer {
             return;
         };
         let mut encoder = self.track_command_encoder(
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("atlas fill") }),
+            device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("atlas fill") }),
         );
         self.flush_uploads(encoder.encoder_mut());
         encoder.submit_on(&queue);

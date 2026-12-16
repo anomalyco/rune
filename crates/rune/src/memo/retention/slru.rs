@@ -19,7 +19,7 @@ impl MemoCache {
         let mut accounted = 1usize;
         let mut cur = e;
         while accounted < shared_refs {
-            let Some(next) = cur.nested.iter().find_map(|nid| {
+            let Some(next) = cur.cold.nested.iter().find_map(|nid| {
                 self.entry_ref(nid)
                     .filter(|c| std::rc::Rc::ptr_eq(&c.built.children, &e.built.children))
             }) else {
@@ -48,10 +48,10 @@ impl MemoCache {
             .entries
             .values()
             .chain(self.digest_entries.values())
-            .filter(|e| e.cold_since != 0 && e.virtual_row == 0)
+            .filter(|e| e.cold.cold_since != 0 && e.virtual_row == 0)
         {
             let item = ColdEvictItem {
-                cold_since: e.cold_since,
+                cold_since: e.cold.cold_since,
                 pass: e.pass,
                 depth: e.depth,
                 sort_len: e.id.sort_len(),
@@ -162,7 +162,9 @@ impl MemoCache {
             self.ghost.push(hash_of(&removed.id));
             *cold_count -= 1;
             *cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
-            cascade.extend(removed.nested.iter().cloned());
+            if let Some(c) = removed.cold.get() {
+                cascade.extend(c.nested.iter().cloned());
+            }
             drop(removed);
             while let Some(nid) = cascade.pop() {
                 if *cold_count <= max_cold && *cold_bytes <= max_cold_bytes {
@@ -170,7 +172,7 @@ impl MemoCache {
                     break;
                 }
                 let unpinned_cold = self.entry_ref(&nid).is_some_and(|e| {
-                    e.cold_since != 0 && e.virtual_row == 0 && !self.entry_is_pinned(e)
+                    e.cold.cold_since != 0 && e.virtual_row == 0 && !self.entry_is_pinned(e)
                 });
                 if !unpinned_cold {
                     continue;
@@ -179,7 +181,9 @@ impl MemoCache {
                     self.ghost.push(hash_of(&child.id));
                     *cold_count -= 1;
                     *cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&child));
-                    cascade.extend(child.nested.iter().cloned());
+                    if let Some(c) = child.cold.get() {
+                        cascade.extend(c.nested.iter().cloned());
+                    }
                     drop(child);
                 }
             }

@@ -58,9 +58,9 @@ impl SpanRunPolicy {
     /// Selects [`Self::VulkanWide`] strictly for [`wgpu::Backend::Vulkan`] and [`Self::Standard`]
     /// for all other backends.
     #[inline]
-    pub const fn for_backend(backend: wgpu::Backend) -> Self {
+    pub const fn for_backend(backend: rune_gpu::Backend) -> Self {
         match backend {
-            wgpu::Backend::Vulkan => Self::VulkanWide,
+            rune_gpu::Backend::Vulkan => Self::VulkanWide,
             _ => Self::Standard,
         }
     }
@@ -272,11 +272,11 @@ pub(crate) fn span_has_glyph(kinds: &[RunKind], span: std::ops::Range<u32>) -> b
 /// skip a stale glyph batch instead of silently binding page 0.
 #[inline]
 pub(crate) fn resolve_glyph_bind<'a>(
-    bound: Option<&'a wgpu::BindGroup>,
-    base: &'a wgpu::BindGroup,
+    bound: Option<&'a rune_gpu::BindGroup>,
+    base: &'a rune_gpu::BindGroup,
     has_glyph: bool,
     page: usize,
-) -> Option<&'a wgpu::BindGroup> {
+) -> Option<&'a rune_gpu::BindGroup> {
     if let Some(bind) = bound {
         Some(bind)
     } else if has_glyph {
@@ -495,7 +495,7 @@ pub const fn can_use_pinned(
 }
 
 #[inline]
-pub fn pinned_mask(pinned: &[Option<wgpu::RenderPipeline>]) -> [bool; variant::PINNED_SLOTS] {
+pub fn pinned_mask(pinned: &[Option<rune_gpu::RenderPipeline>]) -> [bool; variant::PINNED_SLOTS] {
     std::array::from_fn(|i| pinned.get(i).and_then(Option::as_ref).is_some())
 }
 
@@ -789,15 +789,15 @@ mod tests {
     fn span_run_policy_selects_vulkan_wide_only_for_vulkan() {
         assert_eq!(SpanRunPolicy::default(), SpanRunPolicy::Standard);
         assert_eq!(
-            SpanRunPolicy::for_backend(wgpu::Backend::Vulkan),
+            SpanRunPolicy::for_backend(rune_gpu::Backend::Vulkan),
             SpanRunPolicy::VulkanWide
         );
         for backend in [
-            wgpu::Backend::Dx12,
-            wgpu::Backend::Metal,
-            wgpu::Backend::Gl,
-            wgpu::Backend::BrowserWebGpu,
-            wgpu::Backend::Noop,
+            rune_gpu::Backend::Dx12,
+            rune_gpu::Backend::Metal,
+            rune_gpu::Backend::Gl,
+            rune_gpu::Backend::BrowserWebGpu,
+            rune_gpu::Backend::Noop,
         ] {
             assert_eq!(
                 SpanRunPolicy::for_backend(backend),

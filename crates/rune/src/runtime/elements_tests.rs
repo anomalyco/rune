@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
-use accesskit::{Action as Ak, ActionRequest, TreeId};
+use rune_a11y::{Action as Ak, ActionRequest, TreeId};
 use rune_motion::{Edge, Transition};
 
-use crate::edit::{Key, KeyEvent, Mods, TextEdit};
+use crate::edit::{Key, KeyEvent, Mark, MarkRange, Mods, TextEdit};
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::text::{Link, Run, TextHighlight};
 use crate::tok::TextStyle;
@@ -768,4 +768,88 @@ fn element_info_reports_busy_and_clears_when_false() {
     let els = rt.elements();
     assert!(!info(&els, "loading").busy);
     assert!(!info(&els, "busy-text").busy);
+}
+
+#[test]
+fn presented_focus_key_and_elements_track_text_input_links_deletion_and_exit() {
+    struct State {
+        edit: TextEdit,
+        show_field: bool,
+    }
+    let view = |s: &State, _: &mut Cx<State>| {
+        let mut root = col().key("root").size(320.0, 120.0).padding(8.0);
+        if s.show_field {
+            root = root.child(
+                text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
+                    .key("f")
+                    .label("Rich field")
+                    .size(280.0, 28.0)
+                    .single_line()
+                    .on_edit(|s: &mut State| &mut s.edit)
+                    .transition(Transition::opacity()),
+            );
+        }
+        root
+    };
+    let link_a = "https://example.com/a";
+    let link_b = "https://example.com/b";
+    let edit = TextEdit::from_parts(
+        "See alpha and beta",
+        vec![
+            MarkRange::new(4..9, Mark::Link(link_a.into())),
+            MarkRange::new(14..18, Mark::Link(link_b.into())),
+        ],
+        vec![],
+    );
+    let mut rt = Runtime::new(
+        State { edit, show_field: true },
+        view,
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let assert_agrees = |rt: &Runtime<State>, expected: Option<&str>, ctx: &str| {
+        let (fast, builds) = super::elements::count_elements_builds(|| rt.presented_focus_key());
+        assert_eq!(builds, 0, "{ctx}: presented_focus_key must never build elements()");
+        let slow = elements_focus_key(rt);
+        assert_eq!(fast, expected, "{ctx}: presented_focus_key");
+        assert_eq!(slow.as_deref(), expected, "{ctx}: elements() focus key");
+    };
+
+    // 1. AccessKit Focus on an inline link inside text_input transfers focus to that link alone.
+    let tree = rt.accessibility_tree();
+    let (ak_link, _) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(link_b)).expect("inline link node");
+    assert!(rt.a11y_action(&ActionRequest { action: Ak::Focus, target_tree: TreeId::ROOT, target_node: *ak_link, data: None }));
+    rt.frame(0.0);
+    assert_agrees(&rt, Some(link_b), "a11y Focus on inline link inside text_input");
+    let els = rt.elements();
+    assert_eq!(els.iter().filter(|e| e.focused).count(), 1, "exactly one focused element");
+    assert!(info(&els, "f").focusable && !info(&els, "f").focused && !info(&els, "f").focus_visible);
+    assert!(info(&els, link_b).focused && info(&els, link_b).focus_visible);
+    assert_eq!(info(&els, link_b).edit_range, None);
+
+    // 2. Deleting the focused link span while focus stays on `f` restores `Some("f")` on both paths.
+    rt.update(|s, tx| {
+        s.edit.set_selection(14, 18);
+        s.edit.key(&KeyEvent { key: Key::Backspace, mods: Mods::default() }, None);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert_agrees(&rt, Some("f"), "after deleting focused link span while another link remains");
+    let els = rt.elements();
+    assert_eq!(els.iter().filter(|e| e.focused).count(), 1);
+    assert!(info(&els, "f").focused && !info(&els, link_a).focused);
+
+    // 3. Exit transition on a focused text_input with links reports None on both paths.
+    let f_path = info(&els, "f").path.clone();
+    rt.update(|s, tx| {
+        s.show_field = false;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_agrees(&rt, None, "exiting focused text_input after sync");
+    rt.set_focus(Some(f_path), false);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("f") && e.exiting && e.focused));
+    assert_agrees(&rt, None, "exiting focused text_input pinned to exiting path");
 }

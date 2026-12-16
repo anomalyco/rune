@@ -139,20 +139,23 @@ impl Host {
         let active = self.poll_pace_active();
         let rt = self.app.rt();
         let Some(w) = self.win.as_mut() else { return };
-        let window = &w.window;
-        w.native.poll_pace.sync_with(rt, now, active, |previous, polled| {
+        let mut poll_pace = w.native.poll_pace;
+        poll_pace.sync_with(rt, now, active, |previous, polled| {
             #[cfg(target_os = "windows")]
             {
                 let _ = polled;
-                let mhz = window.current_monitor().and_then(|m| m.refresh_rate_millihertz());
+                let mhz = w
+                    .cached_display_hz()
+                    .and_then(crate::window::host::draw::settle_pace::hz_to_millihertz);
                 crate::platform::win32::vsync_grid(now, mhz, previous)
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let mhz = crate::window::poll_pace::window_refresh_mhz(window);
+                let mhz = crate::window::poll_pace::window_refresh_mhz(&w.window);
                 crate::window::poll_pace::monitor_grid(mhz, previous, polled)
             }
         });
+        w.native.poll_pace = poll_pace;
     }
 
     /// The runtime's next timer as the loop waits for it and checks it on wake. On Windows and
@@ -182,7 +185,7 @@ impl Host {
     }
 
     pub(super) fn terminate_in_turn(&mut self) {
-        self.idle_inhibit.release();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.native_handle.mark_closed(None);
         self.app.close_shared();
@@ -323,6 +326,7 @@ impl Host {
         self.tick_frame_hold(crate::time::now());
         let now = crate::time::now();
         if self.rest_step_and_flush(event_loop, RestEvent::Woke { now }) { return; }
+        self.tick_minimized_gpu(now);
         self.retire_due(now);
         self.flush_due_frame_cap(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
@@ -401,6 +405,7 @@ impl Host {
             self.fn_key(Some(event_loop)); self.media_keys(Some(event_loop)); self.drain_macos_quick_look(); self.drain_macos_keyboard_lookup();
             if self.life.shown() && !self.gpu_loss_failed() && let Some(w) = self.win.as_mut() { w.flush_deferred_cursor_core(event_loop, self.app.rt()); }
         }
+        self.poll_shortcuts_inhibit(Some(event_loop));
         self.flush_files(event_loop);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {

@@ -11,22 +11,24 @@ use std::cell::RefCell;
 use std::os::fd::AsFd;
 use std::sync::{Arc, mpsc};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
-use wayland_backend::client::Backend;
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
-use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
-use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::backend::Backend;
+use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_data_device::{self, WlDataDevice};
+use rune_core::linux_wayland::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use rune_core::linux_wayland::protocol::wl_data_offer::{self, WlDataOffer};
+use rune_core::linux_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::{self, WlSeat};
+use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
+use rune_core::linux_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use std::borrow::Cow;
 
@@ -36,7 +38,10 @@ use super::machine::{
 };
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
-use super::watch::{WakePool, destroy_globals, seat_globals, wayland_ids, wayland_surface_id};
+use super::watch::{
+    WakePool, destroy_globals, has_viewporter_global, seat_globals, wayland_ids,
+    wayland_surface_id,
+};
 use crate::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::PreparedIcon;
@@ -142,6 +147,18 @@ pub(crate) fn has_active_drag(window: &winit::window::Window) -> bool {
     let Some((display_ptr, _)) = wayland_ids(window) else { return false };
     CONTROLLERS.try_with(|map| {
         map.borrow().get(&display_ptr).is_some_and(|c| c.state.drag_source.is_active() || c.state.app_drag.is_active())
+    }).unwrap_or(false)
+}
+
+/// Whether `window`'s live display controller currently advertises `wp_viewporter`.
+pub(crate) fn has_viewporter(window: &winit::window::Window) -> bool {
+    let Some((display_ptr, _)) = wayland_ids(window) else { return false };
+    CONTROLLERS.try_with(|map| {
+        map.borrow()
+            .get(&display_ptr)
+            .filter(|c| !c.is_dead())
+            .and_then(|c| c.globals.as_ref())
+            .is_some_and(has_viewporter_global)
     }).unwrap_or(false)
 }
 
@@ -371,6 +388,8 @@ impl Dispatch<WlShm, ()> for QueueState { fn event(_: &mut Self, _: &WlShm, _: w
 impl Dispatch<WlShmPool, ()> for QueueState { fn event(_: &mut Self, _: &WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<WlBuffer, ()> for QueueState { fn event(_: &mut Self, _: &WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<WlSurface, ()> for QueueState { fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WpViewporter, ()> for QueueState { fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WpViewport, ()> for QueueState { fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 
 impl Dispatch<WlDataSource, DragId> for QueueState {
     fn event(
@@ -445,7 +464,7 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
         }
     }
 
-    wayland_client::event_created_child!(QueueState, WlDataDevice, [
+    rune_core::linux_wayland::event_created_child!(QueueState, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
 }
@@ -602,7 +621,7 @@ impl Controller {
         seat: u32,
         serial: u32,
         origin_surface: SurfaceId,
-        origin_obj_id: wayland_backend::client::ObjectId,
+        origin_obj_id: rune_core::linux_wayland::backend::ObjectId,
         within_app: bool,
         offers: Vec<OfferedMime>,
         actions_mask: u32,

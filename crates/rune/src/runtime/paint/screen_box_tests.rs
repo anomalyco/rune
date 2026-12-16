@@ -688,8 +688,8 @@ fn screen_box_preserves_screen_text_strokes_flights_scaled_paint_and_keep() {
     rt_fly.frame(4.0 / 60.0);
     let chip_idx = idx_of(&rt_fly, "chip_b");
     let lbl_idx = idx_of(&rt_fly, "lbl_b");
-    let fly_box_scale = rt_fly.core().paint.inh_scratch[chip_idx].scale;
-    let fly_text_scale = rt_fly.core().paint.inh_scratch[lbl_idx].scale;
+    let fly_box_scale = rt_fly.core().paint.inh_mod_of(&rt_fly.core().paint.inh_scratch[chip_idx]).scale;
+    let fly_text_scale = rt_fly.core().paint.inh_mod_of(&rt_fly.core().paint.inh_scratch[lbl_idx]).scale;
     let fly_box_w_scale = rt_fly.core().paint.drawn[chip_idx][2] / 60.0;
     let fly_text_w_scale = rt_fly.core().paint.drawn[lbl_idx][2] / 60.0;
     assert!(

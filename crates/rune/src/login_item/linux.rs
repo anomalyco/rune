@@ -16,14 +16,14 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Bare Wayland `app_id` / X11 `WM_CLASS` values never carry a `.desktop` filename extension, so
 /// reverse-DNS IDs ending in `.desktop` (such as `ai.opencode.desktop` or `org.telegram.desktop`)
 /// preserve that segment and map to `<app-id>.desktop` (`ai.opencode.desktop.desktop`).
-pub(super) fn desktop_filename(app_id: &str) -> String {
+pub(crate) fn desktop_filename(app_id: &str) -> String {
     [app_id, ".desktop"].concat()
 }
 
 /// Legacy XDG autostart filename written by earlier Rune versions that stripped a trailing
 /// `.desktop` segment before appending `.desktop`. Only applies when `app_id` itself ends in
 /// `.desktop`.
-pub(super) fn legacy_desktop_filename(app_id: &str) -> Option<&str> {
+pub(crate) fn legacy_desktop_filename(app_id: &str) -> Option<&str> {
     (app_id.ends_with(".desktop") && app_id.len() > ".desktop".len()).then_some(app_id)
 }
 
@@ -46,21 +46,29 @@ pub(super) fn autostart_dir_from_env(var: impl Fn(&str) -> Option<OsString>) -> 
     home_path.is_absolute().then(|| home_path.join(".config").join("autostart"))
 }
 
-/// Resolves the executable path written to the XDG autostart `Exec=` line.
+/// Resolves the executable path written to Linux Desktop Entry `Exec=` lines.
 ///
 /// Inside an AppImage, `std::env::current_exe()` points into a temporary FUSE mount (such as
 /// `/tmp/.mount_AppXXXXXX/usr/bin/app`) that vanishes after exit or reboot. When the AppImage
 /// runtime exports a non-empty `$APPIMAGE`, prefer that path over `current_exe`.
-pub(super) fn autostart_exe_from_env(
+pub(crate) fn preferred_exe_from_env(
     var: impl Fn(&str) -> Option<OsString>,
     current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
-) -> Result<PathBuf, LoginItemError> {
+) -> std::io::Result<PathBuf> {
     if let Some(appimage) = var("APPIMAGE")
         && !appimage.is_empty()
     {
         return Ok(PathBuf::from(appimage));
     }
-    current_exe().map_err(|e| failed("current exe", &e))
+    current_exe()
+}
+
+/// Resolves the executable path written to the XDG autostart `Exec=` line.
+pub(super) fn autostart_exe_from_env(
+    var: impl Fn(&str) -> Option<OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, LoginItemError> {
+    preferred_exe_from_env(var, current_exe).map_err(|e| failed("current exe", &e))
 }
 
 /// `LoginItemError::Failed` for an I/O step: `"{step}: {error}"`.
@@ -72,7 +80,7 @@ fn failed(step: &str, error: &dyn std::fmt::Display) -> LoginItemError {
 
 /// Escapes a Desktop Entry `string` / `localestring` value per the Freedesktop Desktop Entry
 /// specification (`\`, `\n`, `\r`, `\t`, and a leading space as `\s`).
-pub(super) fn escape_desktop_string(value: &str) -> String {
+pub(crate) fn escape_desktop_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for (idx, ch) in value.chars().enumerate() {
         match ch {
@@ -116,7 +124,7 @@ fn is_exec_reserved(ch: char) -> bool {
 /// 2. Quotes arguments that are empty or contain reserved characters, escaping `"`, `` ` ``, `$`,
 ///    and `\` inside double quotes.
 /// 3. Applies general Desktop Entry string-value escaping (`\` -> `\\`, etc.).
-pub(super) fn format_exec_arg(arg: &str) -> String {
+pub(crate) fn format_exec_arg(arg: &str) -> String {
     let pct_escaped: Cow<'_, str> = if arg.as_bytes().contains(&b'%') {
         Cow::Owned(arg.replace('%', "%%"))
     } else {
@@ -141,7 +149,7 @@ pub(super) fn format_exec_arg(arg: &str) -> String {
 }
 
 /// Formats the full `Exec=` value for an executable and optional arguments.
-pub(super) fn format_exec_line(exe: &str, args: &[String]) -> String {
+pub(crate) fn format_exec_line(exe: &str, args: &[String]) -> String {
     let mut out = format_exec_arg(exe);
     for arg in args {
         out.push(' ');
@@ -151,7 +159,7 @@ pub(super) fn format_exec_line(exe: &str, args: &[String]) -> String {
 }
 
 /// Unescapes a Desktop Entry `string` / `localestring` value (`\s`, `\n`, `\t`, `\r`, `\\`).
-fn unescape_desktop_string(value: &str) -> Cow<'_, str> {
+pub(crate) fn unescape_desktop_string(value: &str) -> Cow<'_, str> {
     if !value.as_bytes().contains(&b'\\') {
         return Cow::Borrowed(value);
     }
@@ -492,116 +500,92 @@ pub(super) mod live {
         use std::collections::HashMap;
         use std::time::Duration;
 
-        use zbus::{Connection, Proxy, zvariant::Value};
+        use rune_dbus::{Connection, Error, Value};
 
-        use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
+        use crate::platform::portal::{self, RequestError, RequestTimeouts};
 
         const INTERFACE: &str = "org.freedesktop.portal.Background";
         const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
-        async_io::block_on(async {
-            let conn = match portal::timeout(RPC_TIMEOUT, Connection::session()).await {
-                Some(Ok(conn)) => conn,
-                Some(Err(e)) => {
-                    return Err(LoginItemError::Unsupported(format!(
-                        "session bus unavailable: {e}"
-                    )));
-                }
-                None => return Err(LoginItemError::Failed("session bus timed out".into())),
-            };
-            portal::register_app_id(&conn).await;
-            let proxy = match portal::timeout(
-                RPC_TIMEOUT,
-                Proxy::new(&conn, DEST, PATH, INTERFACE),
-            )
-            .await
+        let conn = match Connection::session_timeout(RPC_TIMEOUT) {
+            Ok(conn) => conn,
+            Err(Error::TimedOut) => {
+                return Err(LoginItemError::Failed("session bus timed out".into()));
+            }
+            Err(e) => {
+                return Err(LoginItemError::Unsupported(format!(
+                    "session bus unavailable: {e}"
+                )));
+            }
+        };
+        portal::register_app_id(&conn);
+
+        let token = portal::next_token("login_item");
+        let mut opts: HashMap<&str, Value> = HashMap::from([
+            ("handle_token", Value::from(token.as_str())),
+            ("autostart", Value::from(enabled)),
+            ("background", Value::from(enabled)),
+            ("dbus-activatable", Value::from(false)),
+        ]);
+        if enabled && !args.is_empty() {
+            let mut cmd = Vec::with_capacity(args.len() + 1);
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(name) = exe.file_name().and_then(|n| n.to_str())
             {
-                Some(Ok(proxy)) => proxy,
-                Some(Err(e)) if portal::is_unavailable(&e) => {
-                    conn.close().await.ok();
-                    return Err(LoginItemError::Unsupported(
-                        "XDG Background portal is unavailable".into(),
-                    ));
-                }
-                Some(Err(e)) => {
-                    conn.close().await.ok();
-                    return Err(LoginItemError::Failed(format!("background portal proxy: {e}")));
-                }
-                None => {
-                    conn.close().await.ok();
-                    return Err(LoginItemError::Failed("background portal timed out".into()));
-                }
-            };
-
-            let token = portal::next_token("login_item");
-            let mut opts: HashMap<&str, Value<'_>> = HashMap::from([
-                ("handle_token", Value::from(token.as_str())),
-                ("autostart", Value::from(enabled)),
-                ("background", Value::from(enabled)),
-                ("dbus-activatable", Value::from(false)),
-            ]);
-            if enabled && !args.is_empty() {
-                let mut cmd = Vec::with_capacity(args.len() + 1);
-                if let Ok(exe) = std::env::current_exe()
-                    && let Some(name) = exe.file_name().and_then(|n| n.to_str())
-                {
-                    cmd.push(name.to_owned());
-                    cmd.extend_from_slice(args);
-                    opts.insert("commandline", Value::from(cmd));
-                }
+                cmd.push(name.to_owned());
+                cmd.extend_from_slice(args);
+                opts.insert("commandline", Value::from(cmd));
             }
+        }
 
-            let resp = portal::request(
-                &conn,
-                &proxy,
-                &token,
-                "RequestBackground",
-                &("", opts),
-                RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
-                std::future::pending::<()>(),
-            )
-            .await;
-            conn.close().await.ok();
+        let resp = portal::request(
+            &conn,
+            INTERFACE,
+            &token,
+            "RequestBackground",
+            &("", opts),
+            RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
+            None,
+        );
+        conn.close();
 
-            match resp {
-                Ok((0, results)) => {
-                    let autostart = results
-                        .get("autostart")
-                        .and_then(|v| v.try_clone().ok())
-                        .and_then(|v| bool::try_from(v).ok())
-                        .unwrap_or(enabled);
-                    Ok(if autostart {
-                        LoginItemStatus::Enabled
-                    } else {
-                        LoginItemStatus::Disabled
-                    })
-                }
-                Ok((1, _)) => Err(LoginItemError::Denied(
-                    "background portal request was cancelled".into(),
-                )),
-                Ok((code, _)) => Err(LoginItemError::Failed(format!(
-                    "background portal returned response {code}"
-                ))),
-                Err(RequestError::Unavailable) => Err(LoginItemError::Unsupported(
-                    "XDG Background portal is unavailable".into(),
-                )),
-                Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => Err(
-                    LoginItemError::Unsupported("XDG Background portal is unavailable".into()),
-                ),
-                Err(RequestError::Dbus(e)) => {
-                    Err(LoginItemError::Failed(format!("background portal: {e}")))
-                }
-                Err(RequestError::TimedOut) => {
-                    Err(LoginItemError::Failed("background portal timed out".into()))
-                }
-                Err(RequestError::Disconnected) => Err(LoginItemError::Failed(
-                    "background portal disconnected before replying".into(),
-                )),
-                Err(RequestError::Cancelled) => Err(LoginItemError::Denied(
-                    "background portal request was cancelled".into(),
-                )),
+        match resp {
+            Ok((0, results)) => {
+                let autostart = results
+                    .get("autostart")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(enabled);
+                Ok(if autostart {
+                    LoginItemStatus::Enabled
+                } else {
+                    LoginItemStatus::Disabled
+                })
             }
-        })
+            Ok((1, _)) => Err(LoginItemError::Denied(
+                "background portal request was cancelled".into(),
+            )),
+            Ok((code, _)) => Err(LoginItemError::Failed(format!(
+                "background portal returned response {code}"
+            ))),
+            Err(RequestError::Unavailable) => Err(LoginItemError::Unsupported(
+                "XDG Background portal is unavailable".into(),
+            )),
+            Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => Err(
+                LoginItemError::Unsupported("XDG Background portal is unavailable".into()),
+            ),
+            Err(RequestError::Dbus(e)) => {
+                Err(LoginItemError::Failed(format!("background portal: {e}")))
+            }
+            Err(RequestError::TimedOut) => {
+                Err(LoginItemError::Failed("background portal timed out".into()))
+            }
+            Err(RequestError::Disconnected) => Err(LoginItemError::Failed(
+                "background portal disconnected before replying".into(),
+            )),
+            Err(RequestError::Cancelled) => Err(LoginItemError::Denied(
+                "background portal request was cancelled".into(),
+            )),
+        }
     }
 
     #[cfg(not(feature = "dbus"))]

@@ -517,10 +517,11 @@ impl SubmitPool {
     pub(super) fn make_drawable_texture(
         &self,
         raw: Obj<dyn MTLTexture>,
-        format: wgpu::TextureFormat,
-        usage: wgpu::TextureUsages,
+        format: crate::types::TextureFormat,
+        usage: crate::types::TextureUsages,
+        view_formats: Option<Arc<[crate::types::TextureFormat]>>,
     ) -> Arc<TextureRaw> {
-        let fresh = TextureRaw::drawable(raw, format, usage);
+        let fresh = TextureRaw::drawable(raw, format, usage, view_formats);
         let recycled = {
             let mut inner = self.inner.lock();
             let slot = inner.drawable_textures.pop();
@@ -552,6 +553,7 @@ impl SubmitPool {
         inner.uses = None;
         inner.lazy_init = None;
         inner.live = None;
+        inner.view_formats = None;
         inner.drawable = false;
         drop(owner);
         let mut pool = self.inner.lock();
@@ -709,20 +711,20 @@ fn empty_texture_raw() -> Arc<TextureRaw> {
     Arc::clone(EMPTY.get_or_init(|| {
         Arc::new(TextureRaw {
             raw: None,
-            size: wgpu::Extent3d::default(),
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            size: crate::types::Extent3d::default(),
+            format: crate::types::TextureFormat::Rgba8Unorm,
             mtl_format: MTLPixelFormat::Invalid,
-            dimension: wgpu::TextureDimension::D2,
+            view_formats: None,
+            dimension: crate::types::TextureDimension::D2,
             raw_type: MTLTextureType::Type2D,
             sample_count: 1,
             layers: 1,
             mips: 1,
-            usage: wgpu::TextureUsages::empty(),
+            usage: crate::types::TextureUsages::empty(),
             drawable: false,
             shared_storage: false,
             uses: None,
             lazy_init: None,
-            #[cfg(test)]
             zero_count: AtomicU64::new(0),
             owner: None,
             live: None,
@@ -735,12 +737,12 @@ fn empty_view_raw() -> Arc<ViewRaw> {
     Arc::clone(EMPTY.get_or_init(|| {
         Arc::new(ViewRaw {
             raw: None,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: crate::types::TextureFormat::Rgba8Unorm,
             mtl_format: MTLPixelFormat::Invalid,
-            aspect: wgpu::TextureAspect::All,
-            dimension: wgpu::TextureViewDimension::D2,
+            aspect: crate::types::TextureAspect::All,
+            dimension: crate::types::TextureViewDimension::D2,
             sample_count: 1,
-            usage: wgpu::TextureUsages::empty(),
+            usage: crate::types::TextureUsages::empty(),
             device_id: None,
             drawable: false,
             uses: None,

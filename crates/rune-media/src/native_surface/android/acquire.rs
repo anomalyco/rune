@@ -4,7 +4,7 @@
 use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
 use crate::native_surface::release;
 use crate::native_surface::vk_sync_fd;
-use ash::vk;
+use rune_gpu::vk;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,12 +19,12 @@ use super::ycbcr_blit::BlitInFlight;
 pub(super) struct InFlightFrame {
     // Field order matters: Vulkan blit descriptor/source handles destroy/drop first, then
     // `src_lease` (keeping the cached blit source slot occupied), then `target` (retaining the
-    // pooled `wgpu::Texture` and its blit `VkFramebuffer`/`VkImageView`/`VkImage` drop callback),
+    // pooled `rune_gpu::Texture` and its blit `VkFramebuffer`/`VkImageView`/`VkImage` drop callback),
     // then `lease` (keeping the 3-slot pool entry occupied), then `ahb` releases its NDK refcount
     // (`AHardwareBuffer_release`), and finally `release` notifies the producer once.
     pub(super) blit: Option<BlitInFlight>,
     pub(super) src_lease: Option<Arc<()>>,
-    pub(super) target: Option<wgpu::Texture>,
+    pub(super) target: Option<rune_gpu::Texture>,
     pub(super) lease: Option<Arc<()>>,
     pub(super) ahb: Option<Arc<OwnedAhb>>,
     pub(super) release: Option<Arc<release::ReleaseGuard>>,
@@ -33,7 +33,7 @@ pub(super) struct InFlightFrame {
 impl InFlightFrame {
     /// Retires every owned resource in strict dependency order once GPU work finishes (or when
     /// tearing down unsubmitted work).
-    pub(super) fn retire(mut self, device: Option<&wgpu::Device>) {
+    pub(super) fn retire(mut self, device: Option<&rune_gpu::Device>) {
         if let Some(blit) = self.blit.take()
             && let Some(dev) = device
         {
@@ -49,7 +49,7 @@ impl InFlightFrame {
 
 /// Imports a dup'd Android `sync_file` fd into a temporary binary `VkSemaphore`.
 pub(super) fn import_sync_file_semaphore(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     fd: OwnedFd,
 ) -> Result<vk::Semaphore, String> {
     vk_sync_fd::import_sync_file_semaphore(
@@ -63,10 +63,10 @@ pub(super) fn import_sync_file_semaphore(
 /// and pool leases, NDK AHB refcounts, and producer `on_release` guards once `submission`
 /// completes on the GPU.
 pub(super) fn finish_batch(
-    reads: &ReadWorker<(wgpu::SubmissionIndex, OnRead)>,
-    device: &wgpu::Device,
+    reads: &ReadWorker<(rune_gpu::SubmissionIndex, OnRead)>,
+    device: &rune_gpu::Device,
     timeout: Duration,
-    submission: wgpu::SubmissionIndex,
+    submission: rune_gpu::SubmissionIndex,
     wait_sems: Vec<vk::Semaphore>,
     in_flight: Vec<InFlightFrame>,
 ) {
@@ -96,7 +96,7 @@ pub(super) fn finish_batch(
     if let Err((submission, f)) = reads.send((submission, cleanup)) {
         let res = if rune_gpu::health::poll(
             device,
-            wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) },
+            rune_gpu::PollType::Wait { submission_index: Some(submission), timeout: Some(timeout) },
         )
         .is_ok()
         {

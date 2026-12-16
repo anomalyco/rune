@@ -6,7 +6,6 @@
 use rune_paint::Instance;
 
 use super::{CapturedLayer, PresentBridge};
-use crate::composite::CompositeShift;
 
 impl PresentBridge {
     /// Returns `true` when this bridge has been manually driven outside `El::retained_layer`.
@@ -55,15 +54,18 @@ impl PresentBridge {
             let c = comp_idx as usize;
             let Some(b) = self.shifts.base_index_for(c) else {
                 self.has_base_stream = false;
+                self.invalidate_base_fingerprint();
                 return false;
             };
             if let (Some(src), Some(dst)) = (composited.get(c), self.base_instances.get_mut(b)) {
                 *dst = *src;
             } else {
                 self.has_base_stream = false;
+                self.invalidate_base_fingerprint();
                 return false;
             }
         }
+        self.invalidate_base_fingerprint();
         true
     }
 
@@ -80,6 +82,7 @@ impl PresentBridge {
             return;
         }
         let delta = new_slice.len() as isize - (base_end - base_start) as isize;
+        self.invalidate_base_fingerprint();
         if delta == 0 {
             self.base_instances[base_start..base_end].copy_from_slice(new_slice);
             if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut())
@@ -168,20 +171,11 @@ impl PresentBridge {
                 *z_slot = z_slot.saturating_add(count);
             }
         }
+        self.spliced_captures
+            .sort_unstable_by_key(|&(z_slot, content_idx, _, _)| (z_slot, content_idx));
         self.shifts.clear();
         for &(z_slot, _, surface_slot, inserted) in &self.spliced_captures {
-            if let Some(last) = self.shifts.entries.last_mut()
-                && last.z_slot == z_slot
-                && last.surface_slot == surface_slot
-            {
-                last.inserted = last.inserted.saturating_add(inserted);
-            } else {
-                self.shifts.entries.push(CompositeShift {
-                    z_slot,
-                    surface_slot,
-                    inserted,
-                });
-            }
+            self.shifts.push_merged(z_slot, surface_slot, inserted);
         }
         let add = count as u32;
         for off in &mut self.base_surface_offsets {
@@ -199,6 +193,7 @@ impl PresentBridge {
                 *off = off.saturating_add(add);
             }
         }
+        self.invalidate_base_fingerprint();
         self.update_gauge();
     }
 
@@ -246,6 +241,7 @@ impl PresentBridge {
             }
         }
         if changed {
+            self.invalidate_base_fingerprint();
             self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
             self.clear_lazy_pose_arm();
             self.reset_pose_to_full_quiet();

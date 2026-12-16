@@ -320,3 +320,103 @@ fn font_store_loader_validates_deflated_pack_and_rejects_corrupt_or_html_bytes()
         super::super::raster::load_font_store_from_deflate(super::super::raster::KATEX_FONTS_PACK_DEFLATE).is_some()
     );
 }
+
+#[test]
+fn stamped_math_urls_apply_while_unloaded_and_explicit_set_base_url_always_wins() {
+    // Stamped URLs apply before EnsureLoaded (including partial stamping).
+    let mut m = AssetMachine::default();
+    assert!(m.can_apply_stamped_urls());
+    assert!(!m.base_url_changes_effective_urls(DEFAULT_BASE_URL));
+    assert!(!m.apply_stamped_urls(None, Some("   ")));
+    assert!(m.apply_stamped_urls(
+        Some("  math/ratex-math.a1b2c3d4.wasm.deflate  "),
+        Some("math/katex-fonts.e5f6a7b8.pack.deflate"),
+    ));
+    assert!(m.base_url_changes_effective_urls(DEFAULT_BASE_URL));
+    assert_eq!(m.asset_url(MathAsset::Wasm), "math/ratex-math.a1b2c3d4.wasm.deflate");
+    assert_eq!(m.asset_url(MathAsset::Fonts), "math/katex-fonts.e5f6a7b8.pack.deflate");
+
+    let fx: Vec<_> = m.step(AssetEvent::EnsureLoaded).into_iter().collect();
+    assert_eq!(fx.len(), 2);
+    assert_eq!(expect_fetch(&fx[0]).2, "math/ratex-math.a1b2c3d4.wasm.deflate");
+    assert_eq!(expect_fetch(&fx[1]).2, "math/katex-fonts.e5f6a7b8.pack.deflate");
+
+    // Once Loading, apply_stamped_urls is ignored.
+    assert!(!m.can_apply_stamped_urls());
+    assert!(!m.apply_stamped_urls(Some("math/other.wasm.deflate"), None));
+    assert_eq!(m.asset_url(MathAsset::Wasm), "math/ratex-math.a1b2c3d4.wasm.deflate");
+
+    // Explicit SetBaseUrl (even to the default "math/") overrides stamped URLs and re-fetches.
+    let reset_fx: Vec<_> = m.step(AssetEvent::SetBaseUrl("math/".into())).into_iter().collect();
+    assert_eq!(reset_fx.len(), 2);
+    assert_eq!(expect_fetch(&reset_fx[0]).2, "math/ratex-math.wasm.deflate");
+    assert_eq!(expect_fetch(&reset_fx[1]).2, "math/katex-fonts.pack.deflate");
+    assert!(!m.base_url_changes_effective_urls(DEFAULT_BASE_URL));
+    assert!(!m.can_apply_stamped_urls());
+
+    // Setting unchanged default "math/" during an unstamped in-flight fetch must NOT report a
+    // URL change or discard active attempts (regression guard against aborting without replacement).
+    let mut in_flight = AssetMachine::default();
+    let start_fx: Vec<_> = in_flight.step(AssetEvent::EnsureLoaded).into_iter().collect();
+    let (_, wasm_attempt, _) = expect_fetch(&start_fx[0]);
+    let (_, fonts_attempt, _) = expect_fetch(&start_fx[1]);
+    assert!(!in_flight.base_url_changes_effective_urls(DEFAULT_BASE_URL));
+    assert_eq!(in_flight.step(AssetEvent::SetBaseUrl("math".into())), Effects::none());
+    assert!(!in_flight.can_apply_stamped_urls());
+    assert_eq!(*in_flight.state(MathAsset::Wasm), AssetState::Loading { attempt: wasm_attempt });
+    assert_eq!(*in_flight.state(MathAsset::Fonts), AssetState::Loading { attempt: fonts_attempt });
+    // Original attempts still complete cleanly into Ready.
+    assert_eq!(
+        in_flight.step(AssetEvent::Fetched {
+            asset: MathAsset::Wasm,
+            attempt: wasm_attempt,
+            bytes: Some(Arc::from([1u8, 2])),
+        }),
+        Effects::none()
+    );
+    assert_eq!(
+        in_flight.step(AssetEvent::Fetched {
+            asset: MathAsset::Fonts,
+            attempt: fonts_attempt,
+            bytes: Some(Arc::from([3u8, 4])),
+        }),
+        Effects::one(AssetEffect::AssetsReady)
+    );
+
+    // Explicit SetBaseUrl before any stamped lookup prevents stamped URLs from applying.
+    let mut custom = AssetMachine::default();
+    assert!(!custom.base_url_changes_effective_urls(DEFAULT_BASE_URL));
+    assert_eq!(custom.step(AssetEvent::SetBaseUrl("math".into())), Effects::none());
+    assert!(!custom.base_url_changes_effective_urls(DEFAULT_BASE_URL));
+    assert!(!custom.can_apply_stamped_urls());
+    assert!(!custom.apply_stamped_urls(
+        Some("math/ratex-math.deadbeef.wasm.deflate"),
+        Some("math/katex-fonts.deadbeef.pack.deflate"),
+    ));
+    assert_eq!(custom.asset_url(MathAsset::Wasm), "math/ratex-math.wasm.deflate");
+    assert_eq!(custom.asset_url(MathAsset::Fonts), "math/katex-fonts.pack.deflate");
+
+    // Partial stamping uses the stamped URL for one asset and base_url join for the other.
+    let mut partial = AssetMachine::default();
+    assert!(partial.apply_stamped_urls(Some("math/ratex-math.11223344.wasm.deflate"), None));
+    assert!(partial.base_url_changes_effective_urls(DEFAULT_BASE_URL));
+    assert_eq!(partial.asset_url(MathAsset::Wasm), "math/ratex-math.11223344.wasm.deflate");
+    assert_eq!(partial.asset_url(MathAsset::Fonts), "math/katex-fonts.pack.deflate");
+
+    // Stamped URLs that already match a new base URL + filename must NOT restart active fetches.
+    let mut same_effective = AssetMachine::default();
+    assert!(same_effective.apply_stamped_urls(
+        Some("/cdn/math/ratex-math.wasm.deflate"),
+        Some("/cdn/math/katex-fonts.pack.deflate"),
+    ));
+    let stamped_fx: Vec<_> = same_effective.step(AssetEvent::EnsureLoaded).into_iter().collect();
+    let (_, a_wasm, _) = expect_fetch(&stamped_fx[0]);
+    let (_, a_fonts, _) = expect_fetch(&stamped_fx[1]);
+    assert!(!same_effective.base_url_changes_effective_urls("/cdn/math/"));
+    assert_eq!(same_effective.step(AssetEvent::SetBaseUrl("/cdn/math".into())), Effects::none());
+    assert_eq!(same_effective.base_url(), "/cdn/math/");
+    assert_eq!(same_effective.asset_url(MathAsset::Wasm), "/cdn/math/ratex-math.wasm.deflate");
+    assert_eq!(same_effective.asset_url(MathAsset::Fonts), "/cdn/math/katex-fonts.pack.deflate");
+    assert_eq!(*same_effective.state(MathAsset::Wasm), AssetState::Loading { attempt: a_wasm });
+    assert_eq!(*same_effective.state(MathAsset::Fonts), AssetState::Loading { attempt: a_fonts });
+}

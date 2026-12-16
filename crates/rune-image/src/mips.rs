@@ -3,11 +3,18 @@
 use super::{ColorGamut, Decoded, ImageError, Mip, MipChain};
 
 mod area;
+mod convert;
 mod halve;
 mod precise;
 mod srgb;
 
 pub use area::downsample_rgba;
+pub(crate) use convert::{
+    convert_straight_bt2020_to_srgb, convert_straight_p3_to_srgb, downsample_premul_to_srgb,
+    straight_rgba_for_gamut, straight_rgba_native,
+};
+#[cfg(feature = "png")]
+pub(crate) use convert::{convert_rgb_bt2020_to_srgb, convert_rgb_p3_to_srgb};
 use area::{downsample_area_alive, downsample_rgba_alive};
 #[allow(unused_imports)]
 pub(crate) use area::{
@@ -72,7 +79,7 @@ impl ResizeTarget {
     }
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(test)]
 pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded, ImageError> {
     mip_chain_with_options(width, height, bytes, None, ColorGamut::Srgb, true)
 }
@@ -96,7 +103,7 @@ pub fn take_sub_mip_builds_on_current_thread() -> u64 {
     SUB_MIP_BUILDS.with(|c| c.replace(0))
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 pub(super) fn mip_chain_with_intrinsic(
     width: u32,
     height: u32,
@@ -106,14 +113,7 @@ pub(super) fn mip_chain_with_intrinsic(
     mip_chain_with_options(width, height, bytes, intrinsic, ColorGamut::Srgb, true)
 }
 
-#[cfg(any(
-    test,
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "linux",
-    feature = "png",
-    all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
-))]
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 pub(crate) fn mip_chain_with_options(
     width: u32,
     height: u32,
@@ -137,14 +137,92 @@ pub(crate) fn mip_chain_with_options_alive(
     with_mips: bool,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    if !alive() {
-        return None;
-    }
+    if !alive() { return None; }
     let (mip0, has_alpha) = match build_mip0_alive(width, height, bytes, alive)? {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
+    let mips = finish_mips_from_straight(width, height, bytes, mip0, has_alpha, with_mips, alive)?;
+    Some(Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut, opaque: !has_alpha }))
+}
+
+/// Like [`mip_chain_with_options_alive`], taking ownership of decoded straight-alpha `bytes` to
+/// premultiply mip 0 in place (zero full-frame `bytes.to_vec()` copy on 4K/8K decodes).
+pub(crate) fn mip_chain_from_owned_alive(
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+    intrinsic: Option<[f32; 2]>,
+    gamut: ColorGamut,
+    with_mips: bool,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !alive() { return None; }
+    if let Err(e) = validate_mip0_bytes(width, height, bytes.len()) { return Some(Err(e)); }
+    let need_mip1 = with_mips && (width > 1 || height > 1);
+    let eager = u64::from(width) * u64::from(height) > LAZY_MIP_MAX_PIXELS;
+    // Build mip 1 from straight-alpha bytes BEFORE premultiplying `bytes` in place for mip 0.
+    let prebuilt_mip1 = if need_mip1 && (eager || bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 255)) {
+        Some(build_mip1_straight_alive(width, height, &bytes, alive)?)
+    } else {
+        None
+    };
+    let (mip0, has_alpha) = match build_mip0_owned_alive(width, height, bytes, alive)? {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
     let mips = if !with_mips {
+        MipChain::from_mip0_only(mip0)
+    } else if let Some(mip1) = prebuilt_mip1 {
+        if eager {
+            let tail = build_sub_mips_alive(&mip1, alive)?;
+            let mut all = Vec::with_capacity(2 + tail.len());
+            all.push(mip0); all.push(mip1); all.extend(tail);
+            MipChain::from_eager(all)
+        } else {
+            MipChain::from_mip0_and_mip1(mip0, mip1)
+        }
+    } else {
+        MipChain::from_mip0(mip0)
+    };
+    Some(Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut, opaque: !has_alpha }))
+}
+
+/// Builds a `Decoded` mip chain directly from a premultiplied [`rune_svg::Pixmap`] in place
+/// (zero straight-alpha intermediate buffer and zero `to_vec()` copy).
+#[cfg(feature = "svg")]
+pub(crate) fn mip_chain_from_pixmap_alive(
+    width: u32,
+    height: u32,
+    pm: rune_svg::Pixmap,
+    intrinsic: Option<[f32; 2]>,
+    with_mips: bool,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !alive() { return None; }
+    if let Err(e) = validate_mip0_bytes(width, height, pm.data().len()) { return Some(Err(e)); }
+    let (top, has_alpha) = pm.into_linear_premul();
+    if !alive() { return None; }
+    let mip0 = Mip { width, height, pixels: top.into_boxed_slice() };
+    let mips = if !with_mips {
+        MipChain::from_mip0_only(mip0)
+    } else if width == 1 && height == 1 {
+        MipChain::from_mip0(mip0)
+    } else if u64::from(width) * u64::from(height) > LAZY_MIP_MAX_PIXELS {
+        let tail = build_sub_mips_alive(&mip0, alive)?;
+        let mut all = Vec::with_capacity(1 + tail.len());
+        all.push(mip0); all.extend(tail);
+        MipChain::from_eager(all)
+    } else {
+        MipChain::from_mip0(mip0)
+    };
+    Some(Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut: ColorGamut::Srgb, opaque: !has_alpha }))
+}
+
+fn finish_mips_from_straight(
+    width: u32, height: u32, bytes: &[u8], mip0: Mip, has_alpha: bool, with_mips: bool, alive: &dyn Fn() -> bool,
+) -> Option<MipChain> {
+    Some(if !with_mips {
         MipChain::from_mip0_only(mip0)
     } else if width == 1 && height == 1 {
         MipChain::from_mip0(mip0)
@@ -152,16 +230,13 @@ pub(crate) fn mip_chain_with_options_alive(
         let mip1 = build_mip1_straight_alive(width, height, bytes, alive)?;
         let tail = build_sub_mips_alive(&mip1, alive)?;
         let mut all = Vec::with_capacity(2 + tail.len());
-        all.push(mip0);
-        all.push(mip1);
-        all.extend(tail);
+        all.push(mip0); all.push(mip1); all.extend(tail);
         MipChain::from_eager(all)
     } else if has_alpha {
         MipChain::from_mip0_and_mip1(mip0, build_mip1_straight_alive(width, height, bytes, alive)?)
     } else {
         MipChain::from_mip0(mip0)
-    };
-    Some(Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut, opaque: !has_alpha }))
+    })
 }
 
 /// Eagerly builds every mip level down to `1 × 1` into a flat `Vec<Mip>` (used by bounded
@@ -236,7 +311,10 @@ pub(crate) fn select_mip_level_for_size(mut w: u32, mut h: u32, drawn: [f32; 2])
 }
 
 /// Exact CPU byte length of an RGBA8 mip chain from `w × h` down to `1 × 1`.
-pub(crate) fn mip_chain_bytes(mut w: u32, mut h: u32) -> usize {
+///
+/// Returns `0` when either dimension is `0`, halving each side down to `1` per level with
+/// saturating arithmetic (`4` bytes per pixel).
+pub fn mip_chain_bytes(mut w: u32, mut h: u32) -> usize {
     if w == 0 || h == 0 {
         return 0;
     }
@@ -320,6 +398,7 @@ pub(crate) fn resized_dimensions(
 
 /// Validates straight-alpha RGBA8 `bytes` and resamples them in linear-premultiplied light to
 /// `(nw, nh)`. Returns `bytes` unchanged when `(nw, nh) == (w, h)`.
+#[cfg(test)]
 pub(crate) fn downsample_rgba_to(
     w: u32,
     h: u32,
@@ -466,38 +545,36 @@ pub(crate) fn build_mip0(width: u32, height: u32, bytes: &[u8]) -> Result<(Mip, 
     build_mip0_alive(width, height, bytes, &|| true).expect("always alive")
 }
 
-fn build_mip0_alive(
+#[inline]
+fn validate_mip0_bytes(width: u32, height: u32, len: usize) -> Result<(), ImageError> {
+    if width == 0 || height == 0 || width > super::MAX_SIDE || height > super::MAX_SIDE
+        || len != width as usize * height as usize * 4
+    {
+        return Err(ImageError("RGBA image dimensions or byte length are invalid".into()));
+    }
+    Ok(())
+}
+
+/// Premultiplies owned straight-alpha `top` into mip level 0 in place (zero copy).
+pub(crate) fn build_mip0_owned_alive(
     width: u32,
     height: u32,
-    bytes: &[u8],
+    mut top: Vec<u8>,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<(Mip, bool), ImageError>> {
-    if width == 0 || height == 0 || width > super::MAX_SIDE || height > super::MAX_SIDE
-        || bytes.len() != width as usize * height as usize * 4
-    {
-        return Some(Err(ImageError("RGBA image dimensions or byte length are invalid".into())));
-    }
-    if !alive() {
-        return None;
-    }
+    if let Err(e) = validate_mip0_bytes(width, height, top.len()) { return Some(Err(e)); }
+    if !alive() { return None; }
     let srgb = &*SRGB;
-    // Mip 0 is the source with RGB premultiplied in linear light; an opaque pixel is unchanged.
-    let mut top = bytes.to_vec();
     let mut has_alpha = false;
     let dec = &srgb.decode_u16;
     let chunk_pixels = (width as usize).saturating_mul(64).max(1);
     for (chunk_idx, chunk) in top.as_chunks_mut::<4>().0.chunks_mut(chunk_pixels).enumerate() {
-        if chunk_idx > 0 && !alive() {
-            return None;
-        }
+        if chunk_idx > 0 && !alive() { return None; }
         for p in chunk {
             let a = p[3];
             if a == 255 { continue; }
             has_alpha = true;
-            if a == 0 {
-                *p = [0; 4];
-                continue;
-            }
+            if a == 0 { *p = [0; 4]; continue; }
             let a32 = u32::from(a);
             for c in 0..3 {
                 let lin = ((u32::from(dec[p[c] as usize]) * a32 + 127) / 255) as u16;
@@ -506,6 +583,12 @@ fn build_mip0_alive(
         }
     }
     Some(Ok((Mip { width, height, pixels: top.into_boxed_slice() }, has_alpha)))
+}
+
+fn build_mip0_alive(width: u32, height: u32, bytes: &[u8], alive: &dyn Fn() -> bool) -> Option<Result<(Mip, bool), ImageError>> {
+    if let Err(e) = validate_mip0_bytes(width, height, bytes.len()) { return Some(Err(e)); }
+    if !alive() { return None; }
+    build_mip0_owned_alive(width, height, bytes.to_vec(), alive)
 }
 
 /// Builds mip 1 directly from straight-alpha `src` so translucent edges premultiply once.
@@ -638,120 +721,6 @@ pub(crate) fn pick_mip_level_for_size(
     (level, mw, mh)
 }
 
-/// Linear-premultiplied mip bytes back to straight-alpha RGBA8 in the stored pixels' native
-/// [`ColorGamut`] (sRGB or Display P3, both sharing the sRGB transfer curve) without gamut
-/// conversion or Display P3 clipping.
-///
-/// Opaque pixels (`a == 255`) pass through unchanged, translucent pixels (`1..=254`) undo
-/// linear-light premultiplication, and fully transparent pixels (`a == 0`) zero RGB.
-pub(crate) fn straight_rgba_native(pixels: &[u8]) -> Vec<u8> {
-    straight_rgba_for_gamut(pixels, ColorGamut::Srgb)
-}
-
-/// Linear-premultiplied mip bytes back to straight-alpha sRGB RGBA8, undoing [`build_mip0`]:
-/// opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear light, and
-/// [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.
-pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u8> {
-    let srgb = &*SRGB;
-    let mut out = pixels.to_vec();
-    match gamut {
-        ColorGamut::Srgb => {
-            for p in out.as_chunks_mut::<4>().0 {
-                match p[3] {
-                    255 => {}
-                    0 => *p = [0; 4],
-                    alpha => {
-                        let a = alpha as f32 / 255.0;
-                        for c in &mut p[..3] { *c = srgb.encode(srgb.decode[*c as usize] / a, 255); }
-                    }
-                }
-            }
-        }
-        ColorGamut::DisplayP3 | ColorGamut::Bt2020 => {
-            let to_srgb: fn([f32; 3]) -> [f32; 3] = if gamut == ColorGamut::Bt2020 {
-                rune_core::color::linear_bt2020_to_srgb
-            } else {
-                rune_core::color::linear_p3_to_srgb
-            };
-            for p in out.as_chunks_mut::<4>().0 {
-                match p[3] {
-                    0 => *p = [0; 4],
-                    alpha => {
-                        let lin = if alpha == 255 {
-                            [
-                                srgb.decode[p[0] as usize],
-                                srgb.decode[p[1] as usize],
-                                srgb.decode[p[2] as usize],
-                            ]
-                        } else {
-                            let inv_a = 255.0 / alpha as f32;
-                            [
-                                srgb.decode[p[0] as usize] * inv_a,
-                                srgb.decode[p[1] as usize] * inv_a,
-                                srgb.decode[p[2] as usize] * inv_a,
-                            ]
-                        };
-                        let [sr, sg, sb] = to_srgb(lin);
-                        p[0] = srgb.encode(sr, 255);
-                        p[1] = srgb.encode(sg, 255);
-                        p[2] = srgb.encode(sb, 255);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn convert_straight_gamut_to_srgb(rgba: &mut [u8], to_srgb: fn([f32; 3]) -> [f32; 3]) {
-    let srgb = &*SRGB;
-    for p in rgba.as_chunks_mut::<4>().0 {
-        let lin = [
-            srgb.decode[p[0] as usize],
-            srgb.decode[p[1] as usize],
-            srgb.decode[p[2] as usize],
-        ];
-        let [sr, sg, sb] = to_srgb(lin);
-        p[0] = srgb.encode(sr, 255);
-        p[1] = srgb.encode(sg, 255);
-        p[2] = srgb.encode(sb, 255);
-    }
-}
-
-/// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
-/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs and `Pixels::to_rgba` /
-/// `Pixels::with_copy_pixels` on Display P3 `Pixels` buffers).
-pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
-    convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_p3_to_srgb);
-}
-
-/// Converts straight-alpha BT.2020 RGBA8 pixels in place to clamped sRGB RGBA8.
-pub(super) fn convert_straight_bt2020_to_srgb(rgba: &mut [u8]) {
-    convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_bt2020_to_srgb);
-}
-
-#[cfg(feature = "png")]
-fn convert_rgb_gamut_to_srgb(rgb: &mut [u8], to_srgb: fn([f32; 3]) -> [f32; 3]) {
-    let srgb = &*SRGB;
-    for p in rgb.as_chunks_mut::<3>().0 {
-        let lin = [srgb.decode[p[0] as usize], srgb.decode[p[1] as usize], srgb.decode[p[2] as usize]];
-        let [sr, sg, sb] = to_srgb(lin);
-        p[0] = srgb.encode(sr, 255);
-        p[1] = srgb.encode(sg, 255);
-        p[2] = srgb.encode(sb, 255);
-    }
-}
-
-#[cfg(feature = "png")]
-pub(super) fn convert_rgb_p3_to_srgb(rgb: &mut [u8]) {
-    convert_rgb_gamut_to_srgb(rgb, rune_core::color::linear_p3_to_srgb);
-}
-
-#[cfg(feature = "png")]
-pub(super) fn convert_rgb_bt2020_to_srgb(rgb: &mut [u8]) {
-    convert_rgb_gamut_to_srgb(rgb, rune_core::color::linear_bt2020_to_srgb);
-}
-
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }
 
 /// Borrows the precomputed sRGB-byte-to-linear-`f32` LUT (`[0.0, 1.0]`).
@@ -768,7 +737,7 @@ pub(crate) fn srgb_encode_straight(v: f32) -> u8 {
 
 /// Encodes a linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte using the precomputed
 /// transfer LUT, clamping finite values and mapping non-finite (`NaN`/`±Inf`) samples to `0`.
-#[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+#[cfg(any(test, feature = "icc", all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 #[inline]
 pub(crate) fn srgb_encode_linear(v: f32) -> u8 {
     if !v.is_finite() {

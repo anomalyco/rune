@@ -2,7 +2,7 @@
 //! toast read their role, name, value and state, and open, choose and close by assistive
 //! action, pointer and keys.
 
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::{Cx, El, Key, col, text};
 use rune_kit::*;
 

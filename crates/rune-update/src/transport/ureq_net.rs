@@ -1,16 +1,16 @@
-//! Built-in `ureq` + `rustls` HTTP transport (`feature = "net"` on desktop).
+//! Built-in `ureq` + OS-native TLS HTTP transport (`feature = "net"` on desktop).
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
-use std::io::{Read, Write};
-use std::sync::{Arc, OnceLock};
+use std::io::Read;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use ureq::unversioned::transport::Buffers as _;
-
+use super::tls::{NativeTlsConnector, is_tls_error};
 use super::{HttpRequest, HttpResponse, Transport, TransportError};
-use crate::feed::{allowed_update_url, is_loopback_http, requires_https, resolve_asset_url};
+#[cfg(debug_assertions)]
+use crate::feed::is_loopback_http;
+use crate::feed::{allowed_update_url, requires_https, resolve_asset_url};
 
 const MAX_HTTPS_REDIRECTS: usize = 5;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -20,184 +20,7 @@ const INPUT_BUFFER_SIZE: usize = 64 * 1024 + 1;
 const OUTPUT_BUFFER_SIZE: usize = 32 * 1024;
 const MAX_RESPONSE_HEADER_SIZE: usize = 64 * 1024;
 
-static SHARED_RUSTLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-static FALLBACK_WEBPKI_RUSTLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-
-fn finish_client_config(store: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
-    #[allow(deprecated)]
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-    Arc::new(
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("default TLS protocol versions")
-            .with_root_certificates(store)
-            .with_no_client_auth(),
-    )
-}
-
-fn shared_rustls_config() -> Arc<rustls::ClientConfig> {
-    SHARED_RUSTLS
-        .get_or_init(|| {
-            let mut store = rustls::RootCertStore::empty();
-            let system = rustls_native_certs::load_native_certs().certs;
-            let cap = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + system.len();
-            let mut seen: HashSet<&[u8]> = HashSet::with_capacity(cap);
-            let mut unique: Vec<rustls::pki_types::CertificateDer<'_>> = Vec::with_capacity(cap);
-            for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-                let der: &[u8] = cert.as_ref();
-                if seen.insert(der) {
-                    unique.push(rustls::pki_types::CertificateDer::from(der));
-                }
-            }
-            for cert in &system {
-                let der: &[u8] = cert.as_ref();
-                if seen.insert(der) {
-                    unique.push(rustls::pki_types::CertificateDer::from(der));
-                }
-            }
-            store.add_parsable_certificates(unique);
-            store.roots.shrink_to_fit();
-            finish_client_config(store)
-        })
-        .clone()
-}
-
-fn fallback_webpki_rustls_config() -> Arc<rustls::ClientConfig> {
-    FALLBACK_WEBPKI_RUSTLS
-        .get_or_init(|| {
-            let mut store = rustls::RootCertStore::empty();
-            store.add_parsable_certificates(
-                webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                    .iter()
-                    .map(|c| rustls::pki_types::CertificateDer::from(c.as_ref())),
-            );
-            store.roots.shrink_to_fit();
-            finish_client_config(store)
-        })
-        .clone()
-}
-
-fn is_certificate_refusal(err: &ureq::Error) -> bool {
-    match err {
-        ureq::Error::Rustls(_) => true,
-        ureq::Error::Io(io) => io.get_ref().is_some_and(|e| e.is::<rustls::Error>()),
-        _ => false,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum TlsKind {
-    SystemAndWebPki,
-    WebPkiOnly,
-}
-
-#[derive(Debug)]
-struct SharedRustlsConnector(TlsKind);
-
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
-    for SharedRustlsConnector
-{
-    type Out = ureq::unversioned::transport::Either<In, SharedRustlsTransport>;
-
-    fn connect(
-        &self,
-        details: &ureq::unversioned::transport::ConnectionDetails,
-        chained: Option<In>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        use ureq::unversioned::transport::{Either, LazyBuffers, TransportAdapter};
-
-        let Some(transport) = chained else {
-            return Err(ureq::Error::Tls(
-                "SharedRustlsConnector requires a chained transport",
-            ));
-        };
-        if !details.needs_tls() || transport.is_tls() {
-            return Ok(Some(Either::A(transport)));
-        }
-        let authority = details
-            .uri
-            .authority()
-            .ok_or(ureq::Error::Tls("Missing URI authority for TLS"))?;
-        let host = authority.host();
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
-        let name = rustls::pki_types::ServerName::try_from(bare)
-            .map_err(|_| ureq::Error::Tls("invalid DNS name for TLS"))?
-            .to_owned();
-        let config = match self.0 {
-            TlsKind::SystemAndWebPki => shared_rustls_config(),
-            TlsKind::WebPkiOnly => fallback_webpki_rustls_config(),
-        };
-        let mut conn = rustls::ClientConnection::new(config, name)?;
-        let mut sock = TransportAdapter::new(
-            Box::new(transport) as Box<dyn ureq::unversioned::transport::Transport>,
-            details.current_time.clone(),
-        );
-        sock.set_timeout(details.timeout);
-        conn.complete_io(&mut sock)?;
-        let stream = rustls::StreamOwned { conn, sock };
-        let buffers = LazyBuffers::new(
-            details.config.input_buffer_size(),
-            details.config.output_buffer_size(),
-        );
-        Ok(Some(Either::B(SharedRustlsTransport { buffers, stream })))
-    }
-}
-
-struct SharedRustlsTransport {
-    buffers: ureq::unversioned::transport::LazyBuffers,
-    stream: rustls::StreamOwned<
-        rustls::ClientConnection,
-        ureq::unversioned::transport::TransportAdapter,
-    >,
-}
-
-impl std::fmt::Debug for SharedRustlsTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SharedRustlsTransport").finish()
-    }
-}
-
-impl ureq::unversioned::transport::Transport for SharedRustlsTransport {
-    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
-        &mut self.buffers
-    }
-
-    fn transmit_output(
-        &mut self,
-        amount: usize,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<(), ureq::Error> {
-        self.stream.get_mut().set_timeout(timeout);
-        self.stream.write_all(&self.buffers.output()[..amount])?;
-        Ok(())
-    }
-
-    fn await_input(
-        &mut self,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<bool, ureq::Error> {
-        self.stream.get_mut().set_timeout(timeout);
-        let input = self.buffers.input_append_buf();
-        let amount = self.stream.read(input)?;
-        self.buffers.input_appended(amount);
-        Ok(amount > 0)
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.stream.get_mut().get_mut().is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        true
-    }
-}
-
-fn build_https_agent(kind: TlsKind) -> ureq::Agent {
+fn build_https_agent() -> ureq::Agent {
     use ureq::unversioned::transport::{ConnectProxyConnector, Connector, TcpConnector};
 
     let config = ureq::Agent::config_builder()
@@ -213,7 +36,7 @@ fn build_https_agent(kind: TlsKind) -> ureq::Agent {
     let chain =
         ().chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default())
-            .chain(SharedRustlsConnector(kind));
+            .chain(NativeTlsConnector);
     ureq::Agent::with_parts(
         config,
         chain,
@@ -266,17 +89,16 @@ pub(crate) fn resolve_https_redirect(
     Ok(resolved)
 }
 
-/// Built-in `ureq` + `rustls` HTTP transport (`feature = "net"`).
+/// Built-in `ureq` + OS-native TLS HTTP transport (`feature = "net"`).
 ///
-/// Lazily shares one process-wide `Arc<rustls::ClientConfig>` uniting `rustls-native-certs`
-/// and `webpki-root-certs` (`max_idle_connections(1)`, `max_idle_connections_per_host(1)`),
-/// falls back lazily to WebPKI-only roots on certificate refusal, honors per-request
+/// Uses each platform's native TLS stack and system certificate store (Schannel on Windows,
+/// `Security.framework` on macOS, runtime-`dlopen` OpenSSL on Linux/BSD) with TLS 1.2+ enforced,
+/// `max_idle_connections(1)`, `max_idle_connections_per_host(1)`, per-request
 /// [`HttpRequest::timeout`] (separating connect/header timeouts from long streaming body reads),
-/// and uses a dedicated debug-only loopback agent with `.max_redirects(0)` and `.proxy(None)`.
+/// and a dedicated debug-only loopback agent with `.max_redirects(0)` and `.proxy(None)`.
 pub struct UreqTransport {
     timeout: Duration,
     https_agent: OnceLock<ureq::Agent>,
-    fallback_agent: OnceLock<ureq::Agent>,
     #[cfg(debug_assertions)]
     loopback_agent: OnceLock<ureq::Agent>,
 }
@@ -292,7 +114,6 @@ impl UreqTransport {
         Self {
             timeout: DEFAULT_TIMEOUT,
             https_agent: OnceLock::new(),
-            fallback_agent: OnceLock::new(),
             #[cfg(debug_assertions)]
             loopback_agent: OnceLock::new(),
         }
@@ -330,19 +151,8 @@ impl UreqTransport {
         headers: &[(String, String)],
         total_timeout: Duration,
     ) -> Result<ureq::http::Response<ureq::Body>, TransportError> {
-        let primary = self
-            .https_agent
-            .get_or_init(|| build_https_agent(TlsKind::SystemAndWebPki));
-        match Self::send_once(primary, url, headers, total_timeout) {
-            Ok(resp) => Ok(resp),
-            Err(err) if is_certificate_refusal(&err) => {
-                let fallback = self
-                    .fallback_agent
-                    .get_or_init(|| build_https_agent(TlsKind::WebPkiOnly));
-                Self::send_once(fallback, url, headers, total_timeout).map_err(map_ureq_err)
-            }
-            Err(err) => Err(map_ureq_err(err)),
-        }
+        let agent = self.https_agent.get_or_init(build_https_agent);
+        Self::send_once(agent, url, headers, total_timeout).map_err(map_ureq_err)
     }
 
     fn into_http_response(resp: ureq::http::Response<ureq::Body>) -> HttpResponse {
@@ -366,7 +176,7 @@ impl UreqTransport {
 }
 
 fn map_ureq_err(err: ureq::Error) -> TransportError {
-    if is_certificate_refusal(&err) {
+    if is_tls_error(&err) {
         TransportError::Tls(err.to_string())
     } else {
         TransportError::Network(err.to_string())

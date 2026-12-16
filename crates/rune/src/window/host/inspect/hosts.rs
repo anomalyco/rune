@@ -206,7 +206,7 @@ pub(super) fn is_file_dialog_only_batch(events: &[Ev]) -> bool {
     !events.is_empty()
         && events
             .iter()
-            .all(|ev| matches!(ev.kind, Kind::FileDialog(_) | Kind::FileDialogFiles(_)))
+            .all(|ev| matches!(ev.kind, Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_)))
 }
 
 /// Dispatches an `--inspect-socket` input batch targeting a live overlay host.
@@ -228,6 +228,75 @@ pub(super) fn dispatch_overlay_inspect_batch(
     Ok((ov.name().to_owned(), ov.inspect_presented_frame(), dispatched))
 }
 
+/// Marks a live window surface non-quiet and touched so the next draw cannot be skipped as a
+/// quiet timer no-op or loop-only frame.
+pub(super) fn mark_inspect_surface_dirty(
+    timer_frame: &mut crate::window::surface::TimerFrame,
+    loop_frame: &mut crate::window::surface::LoopFrame,
+) {
+    timer_frame.no_longer_quiet();
+    loop_frame.touched();
+}
+
+/// Computes the offscreen fallback instant for an inspector wait or frame ack given whether the
+/// host can render offscreen and whether its window is currently occluded.
+pub(super) fn fallback_instant_for_state(
+    can_offscreen: bool,
+    occluded: bool,
+    now: crate::time::Instant,
+) -> Option<crate::time::Instant> {
+    if !can_offscreen {
+        return None;
+    }
+    if occluded {
+        Some(now)
+    } else {
+        now.checked_add(super::offscreen::OFFSCREEN_FALLBACK_DELAY)
+    }
+}
+
+/// Computes the next offscreen fallback instant after a due fallback attempt so an unavailable or
+/// failing offscreen render never leaves an expired `Instant` armed in a busy loop.
+pub(super) fn next_offscreen_fallback_at(
+    can_offscreen: bool,
+    now: crate::time::Instant,
+) -> Option<crate::time::Instant> {
+    if !can_offscreen {
+        return None;
+    }
+    now.checked_add(super::offscreen::OFFSCREEN_FALLBACK_DELAY)
+}
+
+/// Collects unique live window keys touched by an `input` batch, always including `final_idx`.
+pub(super) fn touched_host_keys(
+    hosts: &[Option<Box<dyn AnyHost>>],
+    touched: &[usize],
+    final_idx: usize,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(touched.len().saturating_add(1));
+    for &idx in touched.iter().chain(std::iter::once(&final_idx)) {
+        if let Some(h) = hosts.get(idx).and_then(|s| s.as_deref()).and_then(|s| s.as_inspect_host_ref())
+            && !h.life.finished()
+        {
+            let key = h.native_handle.key();
+            if !keys.iter().any(|existing| existing == key) {
+                keys.push(key.to_owned());
+            }
+        }
+    }
+    keys
+}
+
+/// Wakes a live window host for a synthetic inspector mutation, clearing any frame hold and
+/// marking its surface non-quiet and touched so the next draw cannot be skipped as a quiet no-op.
+pub(super) fn request_inspect_host_redraw(h: &mut Host) {
+    h.reset_frame_hold();
+    if let Some(w) = &mut h.win {
+        mark_inspect_surface_dirty(&mut w.timer_frame, &mut w.loop_frame);
+        w.request_redraw();
+    }
+}
+
 pub(super) fn request_inspect_redraws(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     touched: &[usize],
@@ -242,31 +311,184 @@ pub(super) fn request_inspect_redraws(
         let was_touched = touched.contains(&idx) || final_idx == Some(idx);
         let needs = h.app.rt().drag_ends_pending()
             || h.app.rt().has_app_drag_pending()
+            || h.app.rt().has_pending_clipboard()
             || (was_touched && (!only_if_stale || h.app.rt().stale()));
-        if needs && let Some(w) = &h.win {
-            w.request_redraw();
+        if needs {
+            request_inspect_host_redraw(h);
         }
     }
 }
 
-pub(super) struct HostWindowSet<'a>(pub(super) &'a mut [Option<Box<dyn AnyHost>>]);
+/// Attaches a lazily created inspector memory clipboard to every live window that does not
+/// already have a memory clipboard installed.
+pub(super) fn attach_live_inspect_clipboard(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    board: &crate::clipboard::MemoryClipboard,
+) {
+    for slot in hosts.iter_mut().flatten() {
+        if let Some(h) = slot.as_inspect_host()
+            && !h.life.finished()
+            && !h.app.rt().has_memory_clipboard()
+        {
+            h.app.rt_mut().use_clipboard(board);
+        }
+    }
+}
+
+/// Lazily creates and attaches an isolated in-memory clipboard on explicit `Kind::Clipboard`
+/// injection, leaving native OS clipboard reads untouched unless this path runs.
+pub(super) fn seed_live_inspect_clipboard(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    target_idx: Option<usize>,
+    slot: &mut Option<crate::clipboard::MemoryClipboard>,
+    content: &crate::ClipboardContent,
+) {
+    let board = slot.get_or_insert_with(crate::clipboard::memory);
+    attach_live_inspect_clipboard(hosts, board);
+    if let Some(idx) = target_idx {
+        crate::tooling::seed_script_clipboard(
+            host_mut_at(hosts, idx).app.rt_mut(),
+            Some(board),
+            content,
+        );
+    } else {
+        crate::clipboard::register_clipboard();
+        board.set_offer(crate::ClipboardOffer::from_content(&content.clone().untrusted()));
+    }
+}
+
+pub(super) fn is_runtime_settled(rt: &crate::runtime::RuntimeCore) -> bool {
+    !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+}
+
+impl super::PendingKind {
+    pub(super) fn is_settled(&self, rt: &crate::runtime::RuntimeCore) -> bool {
+        match self {
+            Self::InputAck { .. } | Self::ActionAck { .. } => is_runtime_settled(rt),
+            Self::Wait
+            | Self::ClockAdvance { .. }
+            | Self::WindowResize { .. }
+            | Self::WindowAppearance => true,
+        }
+    }
+}
+
+/// Checks whether `target_key` (and every still-open touched window for multi-window `InputAck`)
+/// has settled pending clipboard, input, and commit work, requesting redraws on any window still
+/// pending.
+pub(super) fn pending_item_settled(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    target_key: &str,
+    kind: &super::PendingKind,
+) -> bool {
+    let mut settled = match find_host_by_key_mut(hosts, target_key) {
+        Some(h) => {
+            let ok = kind.is_settled(h.app.rt());
+            if !ok && (h.shown_win().is_some() || h.can_offscreen_render()) {
+                request_inspect_host_redraw(h);
+            }
+            ok
+        }
+        None => false,
+    };
+    if let super::PendingKind::InputAck { touched_keys, .. } = kind {
+        for key in touched_keys {
+            if key == target_key {
+                continue;
+            }
+            let Some(h) = find_host_by_key_mut(hosts, key) else { continue };
+            if is_runtime_settled(h.app.rt()) {
+                continue;
+            }
+            if h.shown_win().is_some() || h.can_offscreen_render() {
+                request_inspect_host_redraw(h);
+                settled = false;
+            } else {
+                h.app.with_driver(&mut |rt, app| {
+                    if rt.has_pending_clipboard() || rt.stale() {
+                        rt.hidden_timer_frame(app);
+                        let wake_clock = rt.polled_at();
+                        rt.drain_hidden_input(app, wake_clock);
+                    } else {
+                        rt.hidden_wake(app);
+                    }
+                    if rt.has_pending_input() {
+                        rt.hidden_timer_frame(app);
+                    }
+                });
+                h.clipboard.flush_core(h.app.rt_mut());
+                if !is_runtime_settled(h.app.rt()) {
+                    settled = false;
+                }
+            }
+        }
+    }
+    settled
+}
+
+/// Attempts an offscreen fallback frame for `target_key` (when `!cond_matched` or unsettled) and
+/// any other still-unsettled touched windows in an `InputAck` batch. Returns `(rendered_any,
+/// can_offscreen_any)` so the caller advances `fallback_at` cleanly without busy-looping.
+pub(super) fn run_inspect_offscreen_fallback(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    target_key: &str,
+    cond_matched: bool,
+    kind: &super::PendingKind,
+    offscreen: &mut super::offscreen::OffscreenFallbackCache,
+    now: crate::time::Instant,
+) -> (bool, bool) {
+    let mut rendered_any = false;
+    let mut can_offscreen_any = false;
+    if let Some(h) = find_host_by_key_mut(hosts, target_key)
+        && (!cond_matched || !kind.is_settled(h.app.rt()))
+        && h.can_offscreen_render()
+    {
+        if super::offscreen::render_inspect_offscreen_frame(h, offscreen, now) {
+            rendered_any = true;
+        }
+        can_offscreen_any = h.can_offscreen_render();
+    }
+    if let super::PendingKind::InputAck { touched_keys, .. } = kind {
+        for key in touched_keys {
+            if key == target_key {
+                continue;
+            }
+            let Some(h) = find_host_by_key_mut(hosts, key) else { continue };
+            if is_runtime_settled(h.app.rt()) {
+                continue;
+            }
+            if h.can_offscreen_render() {
+                if super::offscreen::render_inspect_offscreen_frame(h, offscreen, now) {
+                    rendered_any = true;
+                }
+                can_offscreen_any |= h.can_offscreen_render();
+            }
+        }
+    }
+    (rendered_any, can_offscreen_any)
+}
+
+pub(super) struct HostWindowSet<'a> {
+    pub(super) hosts: &'a mut [Option<Box<dyn AnyHost>>],
+    pub(super) inspect_clipboard: &'a mut Option<crate::clipboard::MemoryClipboard>,
+}
 
 impl InspectWindowSet for HostWindowSet<'_> {
     fn find_window(&self, key: &str) -> Option<usize> {
-        find_host_index_by_key(self.0, key)
+        find_host_index_by_key(self.hosts, key)
     }
     fn window_key(&self, idx: usize) -> &str {
-        host_ref_at(self.0, idx).native_handle.key()
+        host_ref_at(self.hosts, idx).native_handle.key()
     }
     fn available_keys(&self) -> Vec<String> {
-        available_host_keys(self.0)
+        available_host_keys(self.hosts)
     }
     fn with_window_rt<R>(
         &mut self,
         idx: usize,
         f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R,
     ) -> R {
-        f(host_mut_at(self.0, idx).app.rt_mut())
+        f(host_mut_at(self.hosts, idx).app.rt_mut())
     }
     fn dispatch_one(
         &mut self,
@@ -275,7 +497,11 @@ impl InspectWindowSet for HostWindowSet<'_> {
         ev: &Ev,
         active_drag_out: &mut Option<SyntheticDragOut>,
     ) -> Result<(), String> {
-        host_mut_at(self.0, idx).dispatch_inspect_event(event_idx, ev, active_drag_out)
+        if let Kind::Clipboard(content) = &ev.kind {
+            seed_live_inspect_clipboard(self.hosts, Some(idx), self.inspect_clipboard, content);
+            return Ok(());
+        }
+        host_mut_at(self.hosts, idx).dispatch_inspect_event(event_idx, ev, active_drag_out)
     }
 }
 
@@ -313,6 +539,7 @@ impl Host {
             && !rt.animating
             && !rt.stale()
             && !rt.has_pending_input()
+            && !rt.has_pending_clipboard()
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_after_presented()
             && !self.inspect.has_pending_virtual_dt()
@@ -440,9 +667,7 @@ impl Host {
                 }
             }),
         );
-        if let Some(w) = &self.win {
-            w.request_redraw();
-        }
+        request_inspect_host_redraw(self);
         true
     }
 }

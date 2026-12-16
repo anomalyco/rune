@@ -61,12 +61,18 @@ fn decide_own_frame_resolves_per_window_and_skips_probe_when_decided() {
 
     let never_probe = || -> bool { panic!("xdg-decoration probe must not run when the result is already decided") };
 
-    // No titlebar (or borderless window, which clears titlebar): never Rune's own frame.
-    for forced in [None, Some(false), Some(true)] {
-        for wayland in [false, true] {
-            assert!(!decide_own_frame(None, forced, wayland, never_probe));
-        }
+    // No custom titlebar (default system chrome):
+    // - RUNE_LINUX_FRAME=0 keeps native/winit frame without probing.
+    // - RUNE_LINUX_FRAME=1 draws Rune's own GPU system headerbar without probing.
+    // - X11 keeps the native WM frame without probing.
+    // - Wayland probes xdg-decoration once: true when absent (GNOME), false when present (KDE/Sway/Hyprland/niri).
+    for wayland in [false, true] {
+        assert!(!decide_own_frame(None, Some(false), wayland, never_probe));
+        assert!(decide_own_frame(None, Some(true), wayland, never_probe));
     }
+    assert!(!decide_own_frame(None, None, false, never_probe));
+    assert!(decide_own_frame(None, None, true, || true));
+    assert!(!decide_own_frame(None, None, true, || false));
 
     // RUNE_LINUX_FRAME=0 keeps the native frame whatever the app asks, on both Wayland and X11.
     for tb in [default_tb, own_tb] {
@@ -529,15 +535,17 @@ fn layout_slot_enforces_source_precedence_and_avoids_redundant_redraws() {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
 fn parse_portal_button_placement_handles_nested_variants_and_rejects_bad_types() {
-    use zbus::zvariant::{Array, Signature, StructureBuilder, Value};
+    use rune_dbus::{Signature, Value};
 
-    fn make_asas<'a>(left: Vec<&'a str>, right: Vec<&'a str>) -> Value<'a> {
-        let s = StructureBuilder::new()
-            .append_field(Value::Array(Array::from(left)))
-            .append_field(Value::Array(Array::from(right)))
-            .build()
-            .unwrap();
-        Value::Structure(s)
+    fn str_array(items: Vec<&str>) -> Value {
+        Value::Array(
+            Signature::from_static("s"),
+            items.into_iter().map(Value::from).collect(),
+        )
+    }
+
+    fn make_asas(left: Vec<&str>, right: Vec<&str>) -> Value {
+        Value::Struct(vec![str_array(left), str_array(right)])
     }
 
     // Direct `(asas)` (leading cluster).
@@ -548,12 +556,12 @@ fn parse_portal_button_placement_handles_nested_variants_and_rejects_bad_types()
     );
     // Single-wrapped (`ReadOne`) and double-wrapped (`Read`) variants.
     let trailing = make_asas(vec![], vec!["close"]);
-    let once = Value::Value(Box::new(trailing));
+    let once = Value::Variant(Box::new(trailing));
     assert_eq!(
         parse_portal_button_placement(&once),
         Some(ButtonLayout { buttons: [Some(Close), None, None], leading: false }),
     );
-    let twice = Value::Value(Box::new(once));
+    let twice = Value::Variant(Box::new(once));
     assert_eq!(
         parse_portal_button_placement(&twice),
         Some(ButtonLayout { buttons: [Some(Close), None, None], leading: false }),
@@ -566,37 +574,269 @@ fn parse_portal_button_placement_handles_nested_variants_and_rejects_bad_types()
     // Malformed / wrong D-Bus types return None.
     assert_eq!(parse_portal_button_placement(&Value::Str("appmenu:close".into())), None);
     assert_eq!(parse_portal_button_placement(&Value::U32(1)), None);
-    let one_field = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::Array(Array::from(vec!["close"])))
-            .build()
-            .unwrap(),
-    );
+    let one_field = Value::Struct(vec![str_array(vec!["close"])]);
     assert_eq!(parse_portal_button_placement(&one_field), None);
-    let three_fields = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::Array(Array::from(vec!["close"])))
-            .append_field(Value::Array(Array::new(&Signature::Str)))
-            .append_field(Value::Array(Array::new(&Signature::Str)))
-            .build()
-            .unwrap(),
-    );
+    let three_fields = Value::Struct(vec![str_array(vec!["close"]), str_array(vec![]), str_array(vec![])]);
     assert_eq!(parse_portal_button_placement(&three_fields), None);
-    let wrong_empty_elem = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::Array(Array::new(&Signature::U32)))
-            .append_field(Value::Array(Array::new(&Signature::Str)))
-            .build()
-            .unwrap(),
-    );
+    let wrong_empty_elem = Value::Struct(vec![
+        Value::Array(Signature::from_static("u"), Vec::new()),
+        str_array(vec![]),
+    ]);
     assert_eq!(parse_portal_button_placement(&wrong_empty_elem), None);
-    let wrong_elem = Value::Structure(
-        StructureBuilder::new()
-            .append_field(Value::Array(Array::from(vec![1u32])))
-            .append_field(Value::Array(Array::from(vec!["close"])))
-            .build()
-            .unwrap(),
-    );
+    let wrong_elem = Value::Struct(vec![
+        Value::Array(Signature::from_static("u"), vec![Value::U32(1)]),
+        str_array(vec!["close"]),
+    ]);
     assert_eq!(parse_portal_button_placement(&wrong_elem), None);
 }
 
+#[test]
+fn system_csd_headerbar_and_corner_radius_follow_window_state() {
+    let layout = ButtonLayout::parse("appmenu:minimize,maximize,close");
+    let floating = Caption::system_headerbar(layout, FLOATING);
+    assert!(floating.system_bar);
+    assert_eq!(floating.height, SYSTEM_HEADERBAR_HEIGHT);
+    assert_eq!(floating.buttons().to_vec(), [Minimize, Maximize, Close]);
+    assert_eq!(floating.edges, Sides::ALL);
+    assert_eq!(floating.csd_radius, SYSTEM_CORNER_RADIUS);
+    assert_eq!(system_csd_corner_radius(true, false, false, Sides::NONE), SYSTEM_CORNER_RADIUS);
+
+    let maximized = Caption::system_headerbar(layout, WindowState { maximized: true, ..FLOATING });
+    assert!(maximized.system_bar && maximized.maximized && !maximized.edges.any());
+    assert_eq!(maximized.csd_radius, 0.0);
+    assert_eq!(system_csd_corner_radius(true, true, false, Sides::NONE), 0.0);
+
+    let full = Caption::system_headerbar(layout, WindowState { full_screen: true, ..FLOATING });
+    assert!(full.system_bar && full.hidden && full.buttons().is_empty() && !full.edges.any());
+    assert_eq!(full.csd_radius, 0.0);
+    assert_eq!(system_csd_corner_radius(true, false, true, Sides::NONE), 0.0);
+
+    let left_tiled = Sides { left: true, ..Sides::NONE };
+    assert_eq!(system_csd_corner_radius(true, false, false, left_tiled), 0.0);
+    assert_eq!(system_csd_corner_radius(false, false, false, Sides::NONE), 0.0);
+}
+
+#[test]
+fn system_headerbar_wraps_root_with_title_buttons_edges_and_tracks_live_title_updates() {
+    use std::cell::Cell;
+    use crate::runtime::TitlebarAction;
+    use crate::titlebar::{BORDER_KEY, BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY};
+    use crate::{Cx, El, Env, Runtime, el};
+
+    struct State {
+        seen_size: Cell<(f32, f32)>,
+        zoom: f32,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        s.seen_size.set(cx.window_size());
+        el().key("content").w_full().h_full().child(el().key("field").focusable(true).size(120.0, 32.0))
+    }
+
+    let focused_key = |rt: &Runtime<State>| {
+        rt.core()
+            .focused_index()
+            .and_then(|i| rt.tree.nodes[i].key.as_deref().map(str::to_owned))
+    };
+
+    let state = State { seen_size: Cell::new((0.0, 0.0)), zoom: 1.0 };
+    let mut rt = Runtime::new(state, view, (640.0, 480.0), Env { scale: 1.0, system_dark: true });
+    rt.core_mut().host.window_title.start("Initial Title");
+    rt.set_caption(Some(Caption::system_headerbar(ButtonLayout::default(), FLOATING)));
+    rt.frame(0.0);
+
+    let has_key = |rt: &Runtime<State>, key: &str| {
+        rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(key))
+    };
+    assert!(has_key(&rt, FRAME_KEY));
+    assert!(has_key(&rt, HEADERBAR_KEY));
+    assert!(has_key(&rt, BUTTONS_KEY));
+    assert!(has_key(&rt, EDGES_KEY));
+    assert!(has_key(&rt, BORDER_KEY));
+    let has_text = |rt: &Runtime<State>, needle: &str| {
+        rt.tree.nodes.iter().any(|n| n.text_spec().map(|t| t.content.as_str()) == Some(needle))
+    };
+    assert!(has_text(&rt, "Initial Title"));
+
+    // Cx::window_size reports the exact content height below the 36 pt headerbar.
+    let content_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("content")).unwrap();
+    assert_eq!(content_idx, 1, "view root must remain child 0 of FRAME_KEY");
+    let content_box = rt.core().drawn_box(content_idx);
+    assert!((content_box[1] - SYSTEM_HEADERBAR_HEIGHT).abs() < 0.5, "content_y={}", content_box[1]);
+    let content_h = content_box[3] - content_box[1];
+    assert_eq!(rt.state.seen_size.get(), (640.0, 480.0 - SYSTEM_HEADERBAR_HEIGHT));
+    assert!((content_h - rt.state.seen_size.get().1).abs() < 0.5, "content_h={content_h}");
+
+    // Pressing and double-clicking the maximizable headerbar preserves focus and maximizes.
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"));
+    rt.pointer_down(120.0, 18.0);
+    let _ = rt.take_titlebar_action();
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("field"), "pressing headerbar must preserve focus");
+    rt.pointer_up(120.0, 18.0);
+    rt.frame(0.05);
+    rt.pointer_down(120.0, 18.0);
+    assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+    rt.pointer_up(120.0, 18.0);
+    rt.frame(0.6);
+
+    // Non-maximizable windows switch the system headerbar to window_drag_only (never double-click maximizes).
+    rt.set_caption(Some(Caption::system_headerbar(
+        ButtonLayout::default(),
+        WindowState { resizable: false, maximizable: false, ..FLOATING },
+    )));
+    rt.frame(0.0);
+    rt.pointer_down(120.0, 18.0);
+    let _ = rt.take_titlebar_action();
+    rt.pointer_up(120.0, 18.0);
+    rt.frame(0.05);
+    rt.pointer_down(120.0, 18.0);
+    assert_ne!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
+    rt.pointer_up(120.0, 18.0);
+    rt.frame(0.0);
+
+    // Live title updates dirty the system headerbar commit immediately.
+    rt.update(|_, tx| tx.set_title("Updated Title"));
+    rt.frame(0.0);
+    assert!(has_text(&rt, "Updated Title"));
+
+    // Under zoom, Cx::window_size still matches the available content height below the fixed 36 pt bar.
+    rt.update(|s, _| s.zoom = 1.5);
+    rt.frame(0.0);
+    let expected_zoomed_h = (480.0 - SYSTEM_HEADERBAR_HEIGHT) / 1.5;
+    assert!((rt.state.seen_size.get().1 - expected_zoomed_h).abs() < 1e-3, "zoomed={:?}", rt.state.seen_size.get());
+
+    // Fullscreen hides headerbar, buttons, and resize edges while restoring full window height.
+    rt.update(|s, _| s.zoom = 1.0);
+    rt.set_caption(Some(Caption::system_headerbar(
+        ButtonLayout::default(),
+        WindowState { full_screen: true, ..FLOATING },
+    )));
+    rt.frame(0.0);
+    assert!(has_key(&rt, FRAME_KEY));
+    assert!(!has_key(&rt, HEADERBAR_KEY));
+    assert!(!has_key(&rt, BUTTONS_KEY));
+    assert!(!has_key(&rt, EDGES_KEY));
+    assert!(!has_key(&rt, BORDER_KEY));
+    let content_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("content")).unwrap();
+    assert!(rt.core().drawn_box(content_idx)[1].abs() < 0.5);
+    assert_eq!(rt.state.seen_size.get(), (640.0, 480.0));
+}
+
+#[test]
+fn system_headerbar_chrome_unmounts_immediately_with_motion_enabled() {
+    use crate::titlebar::{BORDER_KEY, BUTTONS_KEY, EDGES_KEY, FRAME_KEY, HEADERBAR_KEY};
+    use crate::{Cx, El, Env, Runtime, el};
+
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        el().key("content").w_full().h_full()
+    }
+
+    let has_key = |rt: &Runtime<u32>, key: &str| {
+        rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(key))
+    };
+
+    let mut rt = Runtime::new(0u32, view, (640.0, 480.0), Env { scale: 1.0, system_dark: true });
+    rt.set_system_reduced_motion(false);
+    rt.set_caption(Some(Caption::system_headerbar(ButtonLayout::default(), FLOATING)));
+    rt.frame(0.0);
+    assert!(has_key(&rt, FRAME_KEY));
+    assert!(has_key(&rt, HEADERBAR_KEY));
+    assert!(has_key(&rt, BUTTONS_KEY));
+    assert!(has_key(&rt, EDGES_KEY));
+    assert!(has_key(&rt, BORDER_KEY));
+
+    // Fullscreen toggle alongside an animated update unmounts chrome immediately (no exit fade).
+    rt.update(|s, _| *s += 1);
+    rt.set_caption(Some(Caption::system_headerbar(
+        ButtonLayout::default(),
+        WindowState { full_screen: true, ..FLOATING },
+    )));
+    rt.frame(0.0);
+    assert!(has_key(&rt, FRAME_KEY));
+    assert!(!has_key(&rt, HEADERBAR_KEY));
+    assert!(!has_key(&rt, BUTTONS_KEY));
+    assert!(!has_key(&rt, EDGES_KEY));
+    assert!(!has_key(&rt, BORDER_KEY));
+
+    // Remounting then removing the caption (Titlebar::System -> Titlebar::None) also unmounts immediately.
+    rt.set_caption(Some(Caption::system_headerbar(ButtonLayout::default(), FLOATING)));
+    rt.frame(0.0);
+    assert!(
+        has_key(&rt, HEADERBAR_KEY)
+            && has_key(&rt, BUTTONS_KEY)
+            && has_key(&rt, EDGES_KEY)
+            && has_key(&rt, BORDER_KEY)
+    );
+
+    rt.update(|s, _| *s += 1);
+    rt.set_caption(None);
+    rt.frame(0.0);
+    assert!(!has_key(&rt, HEADERBAR_KEY));
+    assert!(!has_key(&rt, BUTTONS_KEY));
+    assert!(!has_key(&rt, EDGES_KEY));
+    assert!(!has_key(&rt, BORDER_KEY));
+}
+
+#[test]
+fn custom_titlebar_floating_wayland_border_ring_scales_with_zoom_passes_hits_and_clears_when_square() {
+    use crate::titlebar::{BORDER_KEY, FRAME_KEY, HEADERBAR_KEY};
+    use crate::{Cx, El, Env, Runtime, el};
+
+    struct State {
+        zoom: f32,
+        presses: u32,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        el().key("content")
+            .w_full()
+            .h_full()
+            .child(el().key("btn").size(120.0, 40.0).on_press(|s: &mut State| s.presses += 1))
+    }
+
+    let mut rt = Runtime::new(State { zoom: 1.0, presses: 0 }, view, (640.0, 480.0), Env { scale: 1.0, system_dark: true });
+    let floating = Caption {
+        csd_radius: SYSTEM_CORNER_RADIUS,
+        ..Caption::own_frame(40.0, ButtonLayout::default(), FLOATING)
+    };
+    rt.set_caption(Some(floating));
+    rt.frame(0.0);
+
+    let border_idx = |rt: &Runtime<State>| {
+        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(BORDER_KEY))
+    };
+    assert!(rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(FRAME_KEY)));
+    assert!(!rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some(HEADERBAR_KEY)));
+    let ring = &rt.tree.nodes[border_idx(&rt).expect("floating Wayland custom titlebar mounts 1 pt border ring")];
+    assert!(ring.inert(), "perimeter border ring must stay hit-transparent");
+    assert!((ring.vis.border_width() - 1.0).abs() < 1e-4);
+    assert_eq!(ring.vis.radii(), [SYSTEM_CORNER_RADIUS; 4]);
+
+    // Clicks pass through the pinned perimeter border ring to content underneath.
+    rt.pointer_down(24.0, 16.0);
+    rt.pointer_up(24.0, 16.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.presses, 1, "inert border ring must never swallow presses");
+
+    // Under UI zoom, border thickness and corner radius divide by zoom to stay 1 pt / 10 pt in window points.
+    rt.update(|s, _| s.zoom = 1.5);
+    rt.frame(0.0);
+    let zoomed_ring = &rt.tree.nodes[border_idx(&rt).expect("border ring stays mounted under zoom")];
+    assert!((zoomed_ring.vis.border_width() - 1.0 / 1.5).abs() < 1e-4);
+    for r in zoomed_ring.vis.radii() {
+        assert!((r - SYSTEM_CORNER_RADIUS / 1.5).abs() < 1e-4);
+    }
+
+    // Maximizing, tiling, or full screen clears csd_radius to 0.0 and removes the border ring.
+    rt.set_caption(Some(Caption {
+        csd_radius: 0.0,
+        ..Caption::own_frame(40.0, ButtonLayout::default(), WindowState { maximized: true, ..FLOATING })
+    }));
+    rt.frame(0.0);
+    assert!(border_idx(&rt).is_none(), "square window must omit floating perimeter border ring");
+}

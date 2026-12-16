@@ -89,18 +89,18 @@ where
 ///   `Transfer::Linear`.
 #[inline]
 pub const fn capture_color_info(
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     srgb_blend: bool,
 ) -> crate::image::ColorInfo {
     let transfer = if matches!(
         format,
-        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+        rune_gpu::TextureFormat::Rgba8UnormSrgb | rune_gpu::TextureFormat::Bgra8UnormSrgb
     ) || (srgb_blend
         && matches!(
             format,
-            wgpu::TextureFormat::Rgba8Unorm
-                | wgpu::TextureFormat::Bgra8Unorm
-                | wgpu::TextureFormat::Rgb10a2Unorm
+            rune_gpu::TextureFormat::Rgba8Unorm
+                | rune_gpu::TextureFormat::Bgra8Unorm
+                | rune_gpu::TextureFormat::Rgb10a2Unorm
         ))
     {
         crate::image::Transfer::Srgb
@@ -185,7 +185,7 @@ impl CaptureEncode {
     #[inline]
     pub const fn color_info(
         self,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         srgb_blend: bool,
     ) -> crate::image::ColorInfo {
         match self {
@@ -219,7 +219,7 @@ pub struct GpuFrameRequest {
     /// Virtual time in seconds when this frame was rendered.
     pub time_s: f64,
     /// Texture format Rune will render into for this frame.
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     /// Color representation (`matrix`, `transfer`, `gamut`) of pixels written into the texture.
     ///
     /// For `Rgba16Float`, values are linear extended sRGB (`Transfer::Linear`, `ColorGamut::Srgb`)
@@ -232,7 +232,7 @@ pub struct GpuFrameRequest {
     /// Always includes [`wgpu::TextureUsages::RENDER_ATTACHMENT`]. Also includes
     /// [`wgpu::TextureUsages::COPY_SRC`] when a companion readback output (`--out`, `--strip`,
     /// `--snap`, `--video`, `--first-pixels`, or a CPU [`FrameSink`]) needs pixels from this frame.
-    pub required_usage: wgpu::TextureUsages,
+    pub required_usage: rune_gpu::TextureUsages,
 }
 
 impl GpuFrameRequest {
@@ -246,7 +246,7 @@ impl GpuFrameRequest {
     /// companion readback output on this frame.
     #[inline]
     pub const fn needs_copy_src(&self) -> bool {
-        self.required_usage.contains(wgpu::TextureUsages::COPY_SRC)
+        self.required_usage.contains(rune_gpu::TextureUsages::COPY_SRC)
     }
 }
 
@@ -265,24 +265,24 @@ pub struct CapturedGpuFrame {
     /// Virtual time in seconds when this frame was rendered.
     pub time_s: f64,
     /// Texture format that was rendered into.
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     /// Color representation (`matrix`, `transfer`, `gamut`) of the rendered pixels.
     pub color: crate::image::ColorInfo,
     /// The caller-supplied texture lent from [`GpuFrameSink::acquire`], whose GPU rendering has
     /// now completed.
-    pub texture: wgpu::Texture,
+    pub texture: rune_gpu::Texture,
 }
 
 impl CapturedGpuFrame {
     /// Returns a reference to the rendered [`wgpu::Texture`].
     #[inline]
-    pub fn texture(&self) -> &wgpu::Texture {
+    pub fn texture(&self) -> &rune_gpu::Texture {
         &self.texture
     }
 
     /// Consumes this frame and returns ownership of the rendered [`wgpu::Texture`].
     #[inline]
-    pub fn into_texture(self) -> wgpu::Texture {
+    pub fn into_texture(self) -> rune_gpu::Texture {
         self.texture
     }
 
@@ -324,7 +324,7 @@ pub trait GpuFrameSink: Send + 'static {
     /// Supported explicit formats are `Rgba8Unorm`, `Rgba8UnormSrgb`, `Bgra8Unorm`,
     /// `Bgra8UnormSrgb`, `Rgb10a2Unorm`, and `Rgba16Float`. Both `Rgb10a2Unorm` and `Rgba16Float`
     /// blend in linear light (`Transfer::Linear`).
-    fn format(&self) -> Option<wgpu::TextureFormat> {
+    fn format(&self) -> Option<rune_gpu::TextureFormat> {
         None
     }
 
@@ -346,15 +346,15 @@ pub trait GpuFrameSink: Send + 'static {
     /// `required_usage`) for Rune to render the next captured frame into.
     fn acquire(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         request: &GpuFrameRequest,
-    ) -> Result<wgpu::Texture, String>;
+    ) -> Result<rune_gpu::Texture, String>;
 
     /// Invoked after rendering (and any companion readback copy) has been encoded into `encoder`,
     /// right before `queue.submit`.
     fn before_submit(
         &mut self,
-        _encoder: &mut wgpu::CommandEncoder,
+        _encoder: &mut rune_gpu::CommandEncoder,
         _request: &GpuFrameRequest,
     ) -> Result<(), String> {
         Ok(())

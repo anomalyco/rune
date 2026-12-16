@@ -19,13 +19,13 @@ pub(crate) use windows::{
 
 /// Publishes the focused field's logical cursor area and fallback scale factor for Windows
 /// `IMR_QUERYCHARPOSITION` screen-coordinate queries. No-op on other platforms.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "ios", target_os = "android")))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn sync_cursor_area(_window: &winit::window::Window, _area: Option<([f32; 4], f64)>) {}
 
 /// Text an input method inserted directly without marked text during the current key press,
 /// when the platform drops it and emits the raw key instead (macOS).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn take_direct_commit(_window: &winit::window::Window) -> Option<String> { None }
 
@@ -33,25 +33,26 @@ pub(crate) fn take_direct_commit(_window: &winit::window::Window) -> Option<Stri
 /// `keyDown:`'s `interpretKeyEvents:` pass for `window`, once. Empty off macOS.
 #[cfg(target_os = "macos")]
 pub(crate) fn take_key_commands(window: &winit::window::Window) -> Vec<String> {
-    winit::platform::macos::take_key_commands(window.id())
+    use winit::platform::macos::WindowExtMacOS;
+    window.take_key_commands()
 }
 
 /// Non-`noop:` AppKit `doCommandBySelector:` selector names recorded during the current
 /// `keyDown:`'s `interpretKeyEvents:` pass for `window`, once. Empty off macOS.
-#[cfg(not(target_os = "macos"))]
-#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn take_key_commands(_window: &winit::window::Window) -> Vec<String> { Vec::new() }
 
 /// macOS device-dependent modifier masks from IOKit's `IOLLEvent.h` (`NX_DEVICELALTKEYMASK` and
 /// `NX_DEVICERALTKEYMASK`), matching winit's `lalt_pressed` / `ralt_pressed`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) const NX_DEVICELALTKEYMASK: usize = 0x0000_0020;
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) const NX_DEVICERALTKEYMASK: usize = 0x0000_0040;
 
 /// Whether the active macOS `OptionAsAlt` mode treats the pressed Option key(s) in `flags_bits`
 /// (from `NSEvent::modifierFlags().bits()`) as Alt rather than layout-composed text.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn option_as_alt_matches(
     mode: crate::OptionAsAlt,
     alt_pressed: bool,
@@ -70,7 +71,7 @@ pub(crate) fn option_as_alt_matches(
 
 /// Key-down context captured while macOS `WinitView::keyDown:` runs `interpretKeyEvents:`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) struct KeyDown {
     pub(crate) view: usize,
     pub(crate) chars: Option<String>,
@@ -85,7 +86,7 @@ pub(crate) struct KeyDown {
 /// is text the input method substituted for the key (such as full-width CJK punctuation `，`
 /// for `,`) and should be committed as `Ime::Commit` instead of falling through as the raw
 /// `KeyboardInput`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn should_direct_commit(
     key_down: &KeyDown,
     has_marked_text: bool,
@@ -106,7 +107,7 @@ pub(crate) fn should_direct_commit(
     true
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 struct ActiveKeyDown {
     key_down: KeyDown,
     commit: Option<String>,
@@ -116,12 +117,12 @@ struct ActiveKeyDown {
 /// text that substitutes the key's characters is handed to the matching `KeyboardInput` press
 /// as `Ime::Commit` and never leaks across views or keypresses.
 #[derive(Default)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) struct DirectCommit {
     stack: Vec<ActiveKeyDown>,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 impl DirectCommit {
     pub(crate) const fn new() -> Self {
         Self { stack: Vec::new() }
@@ -152,21 +153,21 @@ impl DirectCommit {
 /// Publishes the focused field's text for the input method (reconversion). On Wayland and X11
 /// winit gives the input method no text to read (text-input-v3's surrounding text, XIM's
 /// string conversion), and the web's field holds its own.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android")))]
 pub(crate) fn sync(_window: &winit::window::Window, _text: Option<crate::edit::ImeText>) {}
 
 /// The clauses the platform gave composition `preedit`: none where winit doesn't pass them.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android")))]
 pub(crate) fn take_clauses(_window: &winit::window::Window, _preedit: &str) -> Vec<crate::edit::Clause> { Vec::new() }
 
 /// A reconversion's range of the field's text.
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android")))]
 pub(crate) fn take_select(_window: &winit::window::Window) -> Option<std::ops::Range<usize>> { None }
 
 /// Effect returned by [`MacosImeSlot`] telling the macOS backend how to update winit's
 /// process-global `ime_text` thread-locals (`TEXT`, `CLAUSES`, `REPLACEMENT`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) enum MacosImeSyncOp {
     /// Leave winit's global `ime_text` thread-locals untouched.
     Ignore,
@@ -193,7 +194,7 @@ pub(crate) enum MacosImeSyncOp {
 /// events, and out-of-order blurs from wiping or stealing the key window's surrounding text,
 /// reconversion offset, clauses, or replacement range.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) enum MacosImeSlot {
     /// No view currently owns published text or active-composition clauses.
     #[default]
@@ -205,7 +206,7 @@ pub(crate) enum MacosImeSlot {
     Published { view: usize, start: usize },
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 impl MacosImeSlot {
     const fn active_view(self) -> Option<usize> {
         match self {
@@ -415,11 +416,7 @@ pub(crate) fn cancel(window: &winit::window::Window) {
 /// Drops the window's open composition, if any.
 #[cfg(target_os = "macos")]
 pub(crate) fn cancel(window: &winit::window::Window) {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = window.window_handle() else { return };
-    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
-    macos::release_view(h.ns_view.as_ptr() as usize);
-    let _discarded = macos::discard_marked_text(h.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>());
+    macos::cancel(window);
 }
 
 /// Linux (Wayland and X11): winit ends the input method when turned off; also reset XKB
@@ -429,8 +426,8 @@ pub(crate) fn cancel(window: &winit::window::Window) {
     window.reset_dead_keys();
 }
 
-/// Other non-Windows/macOS targets (iOS, Android, web) end composition when focus leaves.
-#[cfg(not(any(target_os = "windows", target_os = "macos", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+/// Other non-Windows/macOS targets (web) end composition when focus leaves.
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android", unix)))]
 pub(crate) fn cancel(_window: &winit::window::Window) {}
 
 /// Whether a Windows primary language ID (`PRIMARYLANGID(LOWORD(hkl))`) belongs to a

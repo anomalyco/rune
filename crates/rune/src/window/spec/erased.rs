@@ -77,8 +77,8 @@ impl AnyWindowSpec {
     pub(crate) fn opens_at_launch(&self) -> bool { self.0.opens_at_launch() }
 
     /// Wraps a native [`OverlayHost`](crate::overlay::OverlayHost) for headless hosting.
-    #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(crate) fn overlay(host: crate::overlay::OverlayHost) -> Self {
         Self(Box::new(ErasedOverlay(host)))
     }
@@ -108,7 +108,7 @@ impl AnyWindowSpec {
         match self.0.into_shared_any() {
             Ok(boxed) => match boxed.downcast::<(super::SharedWindowSpec<S>, crate::WindowHandle)>() {
                 Ok(pair) => Ok(*pair),
-                Err(_) => unreachable!("App<S>::windows only holds SharedWindowSpec<S> for its own S"),
+                Err(_) => shared_spec_type_mismatch(),
             },
             Err(erased) => Err(Self(erased)),
         }
@@ -154,7 +154,7 @@ impl AnyWindowSpec {
         self.0.collect_service_messages(out);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn start(self, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         self.0.start(inherited, cx)
     }
@@ -222,7 +222,7 @@ trait ErasedWindow {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn opens_at_launch(&self) -> bool;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test))]
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool;
@@ -261,7 +261,7 @@ fn collect_child_service_messages(windows: &[AnyWindowSpec], out: &mut Vec<Strin
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 #[inline(never)]
 fn take_overlays_core(
     overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
@@ -305,6 +305,32 @@ fn wants_mobile_prewarm_core(cpu_first: crate::CpuFirst, has_gpu: bool, env_cpu_
     cpu_first.resolve(env_cpu_first).mobile_auto_prewarm(has_gpu)
 }
 
+#[cold]
+#[inline(never)]
+fn shared_spec_type_mismatch() -> ! {
+    unreachable!("App<S>::windows only holds SharedWindowSpec<S> for its own S")
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn prepare_web_island_control(
+    canvas_id: Option<&str>,
+) -> Result<(String, std::sync::Arc<crate::app::IslandControl>), String> {
+    let Some(canvas_id) = canvas_id else {
+        return Err("web extra windows without canvas_id must open in-canvas".into());
+    };
+    let canvas_id = canvas_id.to_owned();
+    let control = crate::app::IslandControl::new(canvas_id.clone());
+    Ok((canvas_id, control))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn shared_web_island_error() -> String {
+    "shared native windows are unsupported on web; use App::web_island or WebIsland".to_owned()
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 #[cold]
 #[inline(never)]
@@ -336,7 +362,7 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let overlays = std::mem::take(&mut self.spec.app.overlays);
             let app = &self.spec.app;
@@ -344,7 +370,7 @@ impl<S: 'static> ErasedWindow for Erased<S> {
                 crate::overlay::headless::overlay_defaults_from_app(app)
             })
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         Vec::new()
     }
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
@@ -389,7 +415,7 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     }
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool { self.spec.app.dev_state.is_some() }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         let inherited = secondary_args(self.secondary, &self.spec.key, inherited);
         crate::window::start(self.spec, self.handle, !self.secondary, inherited, cx)
@@ -408,11 +434,8 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
         let Erased { mut spec, .. } = *self;
-        let Some(canvas_id) = spec.app.canvas_id.clone() else {
-            return Err("web extra windows without canvas_id must open in-canvas".into());
-        };
+        let (canvas_id, control) = prepare_web_island_control(spec.app.canvas_id.as_deref())?;
         spec.app.window_options = spec.options;
-        let control = crate::app::IslandControl::new(canvas_id.clone());
         crate::platform::web::pending_island_from_app(canvas_id, spec.key, spec.app, control, false)
     }
     #[cfg(any(target_arch = "wasm32", test))]
@@ -481,7 +504,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool { false }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         let inherited = secondary_args(true, &self.spec.key, inherited);
         crate::window::start_shared(self.spec, self.shared_state, self.handle, inherited, cx)
@@ -497,7 +520,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
-        Err("shared native windows are unsupported on web; use App::web_island or WebIsland".into())
+        Err(shared_web_island_error())
     }
     #[cfg(any(target_arch = "wasm32", test))]
     fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
@@ -505,7 +528,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(never)]
 fn secondary_args(secondary: bool, key: &str, mut inherited: crate::tooling::Args) -> crate::tooling::Args {
     // A secondary window is not what --scene, --size or --stage describe unless --window selects it.
@@ -517,11 +540,11 @@ fn secondary_args(secondary: bool, key: &str, mut inherited: crate::tooling::Arg
     inherited
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 struct ErasedOverlay(crate::overlay::OverlayHost);
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 impl ErasedWindow for ErasedOverlay {
     fn key(&self) -> &str { self.0.name() }
@@ -624,7 +647,7 @@ fn flatten_with_overlays_iter(windows: &mut dyn Iterator<Item = AnyWindowSpec>) 
 
 pub(crate) fn validate(windows: &[AnyWindowSpec]) -> Result<(), String> {
     // Window keys are app-defined identifiers, not untrusted input, so FxHash is safe here.
-    let mut keys = rustc_hash::FxHashSet::with_capacity_and_hasher(windows.len(), Default::default());
+    let mut keys = rune_core::fx::FxHashSet::with_capacity_and_hasher(windows.len(), Default::default());
     for window in windows {
         if window.key().is_empty() || !keys.insert(window.key()) { return Err(format!("empty or duplicate window key: {:?}", window.key())); }
     }

@@ -19,15 +19,17 @@ use super::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::Win32::Foundation::{HANDLE, PROPERTYKEY};
-use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, EDataFlow, ERole, IAudioClient, IAudioRenderClient,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    WAVEFORMATEX, eConsole, eRender,
+use crate::win_com::wasapi::{
+    IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, IMMNotificationClient,
+    NotificationHandler, notification_client,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
-use windows::core::{GUID, PCWSTR};
+use crate::win_com::{Guid, HResult, hr_message};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Media::Audio::{
+    AUDCLNT_SHAREMODE_SHARED, EDataFlow, ERole, WAVEFORMATEX, eConsole, eRender,
+};
+use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
+use windows_sys::Win32::System::Threading::{SetEvent, WaitForSingleObject};
 
 /// Default shared-mode WASAPI endpoint buffer duration in push mode (ms).
 const DEFAULT_PUSH_BUFFER_MS: u64 = 40;
@@ -40,9 +42,9 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// `KSDATAFORMAT_SUBTYPE_PCM` (`00000001-0000-0010-8000-00aa00389b71`).
-const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
+const SUBTYPE_PCM: Guid = Guid::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
 /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`00000003-0000-0010-8000-00aa00389b71`).
-const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
+const SUBTYPE_IEEE_FLOAT: Guid = Guid::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
 
 /// Whether this backend can open real OS audio devices.
 pub(super) const IS_SUPPORTED: bool = true;
@@ -62,7 +64,6 @@ impl ComGuard {
 
 /// Lock-free `IMMNotificationClient` setting `default_changed` when the console default render
 /// endpoint switches. Allocates nothing after construction.
-#[windows::core::implement(IMMNotificationClient)]
 struct DefaultDeviceNotifier {
     default_changed: Arc<AtomicBool>,
     wake_event: HANDLE,
@@ -73,36 +74,16 @@ unsafe impl Send for DefaultDeviceNotifier {}
 // SAFETY: `AtomicBool` and `SetEvent` on a live kernel handle are thread-safe.
 unsafe impl Sync for DefaultDeviceNotifier {}
 
-impl IMMNotificationClient_Impl for DefaultDeviceNotifier_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
-        Ok(())
-    }
-
-    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
-        Ok(())
-    }
-
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
-        Ok(())
-    }
-
-    fn OnDefaultDeviceChanged(
-        &self,
-        flow: EDataFlow,
-        role: ERole,
-        _: &PCWSTR,
-    ) -> windows::core::Result<()> {
+impl NotificationHandler for DefaultDeviceNotifier {
+    fn on_default_device_changed(&self, flow: EDataFlow, role: ERole) {
         if flow == eRender && role == eConsole {
             self.default_changed.store(true, Ordering::Release);
             // SAFETY: `self.wake_event` remains live until `UnregisterEndpointNotificationCallback`
             // finishes in `WasapiSink::drop`.
-            unsafe { SetEvent(self.wake_event).ok() };
+            unsafe {
+                SetEvent(self.wake_event);
+            }
         }
-        Ok(())
-    }
-
-    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
-        Ok(())
     }
 }
 
@@ -111,7 +92,7 @@ struct WaveFormatExtensible {
     format: WAVEFORMATEX,
     valid_bits_per_sample: u16,
     channel_mask: u32,
-    sub_format: GUID,
+    sub_format: Guid,
 }
 
 fn default_channel_mask(channels: u16) -> u32 {
@@ -130,11 +111,11 @@ fn default_channel_mask(channels: u16) -> u32 {
 
 #[cold]
 #[inline(never)]
-fn map_wasapi_error(err: windows::core::Error) -> SinkError {
-    if is_wasapi_rebind_hresult(err.code().0) {
-        SinkError::Rebind(err.message())
+fn map_wasapi_error(err: HResult) -> SinkError {
+    if is_wasapi_rebind_hresult(err.code()) {
+        SinkError::Rebind(hr_message(err))
     } else {
-        SinkError::Lost(err.message())
+        SinkError::Lost(hr_message(err))
     }
 }
 
@@ -279,14 +260,14 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
     // SAFETY: Caller initializes COM MTA via `ComGuard` on the worker thread; every COM interface
     // returned below is managed by `windows` smart wrappers.
     unsafe {
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            .map_err(|e| AudioOutputError::OpenFailed(e.message()))?;
+        let enumerator = IMMDeviceEnumerator::create()
+            .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
         let device = enumerator
             .GetDefaultAudioEndpoint(eRender, eConsole)
             .map_err(|_| AudioOutputError::OpenFailed("no default audio output device".to_owned()))?;
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
-            .map_err(|e| AudioOutputError::OpenFailed(e.message()))?;
+            .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
 
         let (mut rate, mut channels) = (spec.sample_rate, spec.channels);
         if spec.negotiate_format
@@ -295,7 +276,7 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
         {
             let mix_rate = (*mix_ptr).nSamplesPerSec;
             let mix_channels = (*mix_ptr).nChannels;
-            CoTaskMemFree(Some(mix_ptr.cast()));
+            CoTaskMemFree(mix_ptr.cast());
             if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&mix_rate) {
                 rate = mix_rate;
             }
@@ -331,7 +312,7 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
             let format = wave_format_ex(tag, channels, rate, avg_bytes_per_sec, block_align, bits_per_sample, 0);
             client
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_hns, 0, &format, None)
-                .map_err(|e| AudioOutputError::OpenFailed(e.message()))?;
+                .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
         } else {
             let ext = WaveFormatExtensible {
                 format: wave_format_ex(
@@ -359,29 +340,26 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
                     (&raw const ext).cast::<WAVEFORMATEX>(),
                     None,
                 )
-                .map_err(|e| AudioOutputError::OpenFailed(e.message()))?;
+                .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
         }
 
-        let event = OwnedEvent(
-            CreateEventW(None, false, false, None)
-                .map_err(|e| AudioOutputError::OpenFailed(e.message()))?,
-        );
+        let event = OwnedEvent::create(false, false)
+            .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
         client
             .SetEventHandle(event.0)
-            .map_err(|e| AudioOutputError::OpenFailed(e.message()))?;
+            .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
         let render: IAudioRenderClient = client
             .GetService()
-            .map_err(|e| AudioOutputError::OpenFailed(e.message()))?;
+            .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
         let buffer_frames = client
             .GetBufferSize()
-            .map_err(|e| AudioOutputError::OpenFailed(e.message()))?;
+            .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
 
         let default_changed = Arc::new(AtomicBool::new(false));
-        let notifier_obj: IMMNotificationClient = DefaultDeviceNotifier {
+        let notifier_obj = notification_client(DefaultDeviceNotifier {
             default_changed: default_changed.clone(),
             wake_event: event.0,
-        }
-        .into();
+        });
         let notifier = if enumerator.RegisterEndpointNotificationCallback(&notifier_obj).is_ok() {
             Some(notifier_obj)
         } else {

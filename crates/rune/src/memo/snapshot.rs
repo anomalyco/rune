@@ -4,7 +4,7 @@ use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 // `TypeId` and component-chosen history keys are trusted internal keys, so Fx skips SipHash.
 type Snapshots = FxHashMap<TypeId, FxHashMap<Rc<str>, Rc<dyn Any>>>;

@@ -18,7 +18,10 @@ impl Host {
     }
 
     fn release_inner(&mut self, allow_park: bool) {
-        self.idle_inhibit.release();
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
+        self.reset_minimized_gpu();
+        self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -53,6 +56,7 @@ impl Host {
         self.native_handle.clear_minimized_state();
         self.win = None;
         self.app.rt_mut().set_render_tier(None);
+        self.sync_gpu_adapter_info(None);
         #[cfg(target_os = "macos")]
         self.app.rt_mut().paint.set_native_materials(false);
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -64,6 +68,7 @@ impl Host {
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
             self.parked_gpu = None;
+            self.parked_gpu_policy_epoch = 0;
         }
         self.recover_wake.disconnect();
         match self.gpu.take() {
@@ -83,6 +88,7 @@ impl Host {
                     renderer.clear_for_park();
                     crate::window::host::gpu_loss::publish_gpu_snapshots(&renderer, self.app.rt(), &self.native_handle);
                     self.retire.retire_now(&gpu, crate::time::now());
+                    self.parked_gpu_policy_epoch = crate::gpu::selector::policy_epoch();
                     self.parked_gpu = Some((gpu, renderer));
                 } else {
                     let lost_epoch = gpu.is_lost().then(|| renderer.device_key().as_u64());
@@ -142,6 +148,8 @@ impl Host {
         &mut self,
         on_shared: impl FnMut(std::sync::Arc<crate::render::Gpu>),
     ) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease_for_drop();
         if self.gpu_dropped {
             return;
         }
@@ -156,7 +164,7 @@ impl Host {
             // tracing and Wayland idle inhibition settle before the surface drops, and surface,
             // compositor holds, and staging readbacks release before `strong_count` or polling.
             self.clear_trace();
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             if self.win.is_some() {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 self.flush_wayland_external_links(None);
@@ -182,6 +190,7 @@ impl Host {
                 self.native_handle.clear_minimized_state();
                 self.win = None;
                 self.clear_native_handle();
+                self.sync_gpu_adapter_info(None);
                 #[cfg(target_os = "windows")]
                 self.reset_windows_input_pane_inset();
             }

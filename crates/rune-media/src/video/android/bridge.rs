@@ -1,7 +1,7 @@
 //! Cross-crate bridge between `rune-media`'s Android playback backend and `crates/rune`'s JNI
 //! host (`dev.rune.RuneMediaPlayer`).
 //!
-//! Keeping the JNI implementation in `crates/rune` (which already carries `jni-sys`) keeps
+//! Keeping the JNI implementation in `crates/rune` (backed by `rune_core::android_ffi`) keeps
 //! `rune-media` free of JNI dependencies while letting Android apps play video and audio through
 //! hardware `MediaCodec` + `MediaExtractor` + `AudioTrack`, pause cleanly on `Activity.onStop`,
 //! and deterministically release codec instances on `Drop` or `Activity.onDestroy`.

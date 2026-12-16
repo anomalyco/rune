@@ -21,7 +21,7 @@ fn main() {
     log::set_logger(&Capture).expect("the only logger");
     log::set_max_level(log::LevelFilter::Debug);
     let gpu = rune::render::Gpu::headless();
-    let mut renderer = rune::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let mut renderer = rune::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let uber_logged = HLSL.lock().unwrap().len();
     // The subpixel variant (render/variant.rs `dual_wgsl`): FXC takes about a minute for it.
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
@@ -48,7 +48,7 @@ fn main() {
     let (dual_vertex, dual_fragment) = (stage(&logged[uber_logged..dual_end], "vs"), stage(&logged[uber_logged..dual_end], "fs"));
     let (vs, fs) = (fxc(&vertex, "vs", "vs_5_1"), fxc(&fragment, "fs", "ps_5_1"));
     let started = rune::time::now();
-    let (vs_dual, fs_dual) = (fxc(&dual_vertex, "vs", "vs_5_1"), fxc(&dual_fragment, "fs", "ps_5_1"));
+    let (_vs_dual, fs_dual) = (fxc(&dual_vertex, "vs", "vs_5_1"), fxc(&dual_fragment, "fs", "ps_5_1"));
     println!("FXC took {:.1} s for the subpixel variant", started.elapsed().as_secs_f64());
     // The hash the build took of the WGSL it joined, CRLF read as LF (crates/rune/build.rs).
     let (_, wgsl, abi) = rune::render::uber_shader_identity();
@@ -57,10 +57,8 @@ fn main() {
     let render_root = format!("{root}/../rune-render");
     let dxbc_dir = format!("{render_root}/shaders/dxbc");
     std::fs::create_dir_all(&dxbc_dir).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.vs.dxbc"), &vs).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.fs.dxbc"), &fs).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.vs-dual.dxbc"), &vs_dual).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.fs-dual.dxbc"), &fs_dual).unwrap();
+    // Uber and pinned DXBC bytecode now lives solely in `crates/rune-gpu/src/shaders/uber_dx12.dxbc`
+    // (regenerated via `scripts/precompile-dxbc-shaders.ps1`); only the metadata hashes below are updated.
     // Each pinned fragment beside the shared vertex stage (render/dxbc.rs `uber_pinned_slot`), and its file's BLAKE3.
     let mut pinned_fs = Vec::new();
     for (n, &(spec, at)) in pinned_logged.iter().enumerate() {
@@ -68,9 +66,8 @@ fn main() {
         let started = rune::time::now();
         let fs_pinned = fxc(&stage(&logged[at..end], "fs"), "fs", "ps_5_1");
         let tag = spec.tag;
-        std::fs::write(format!("{dxbc_dir}/uber.fs-{tag}.dxbc"), &fs_pinned).unwrap();
         pinned_fs.push(format!("\"{}\"", rune_core::blake3::hash(&fs_pinned).to_hex()));
-        println!("uber.fs-{tag}.dxbc {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
+        println!("pinned {tag} {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
     }
     let dual = rune_core::blake3::hash(format!("{dual_vertex}\0{dual_fragment}").as_bytes()).to_hex();
     std::fs::write(format!("{render_root}/src/uber/dxbc_hash.rs"), format!(
@@ -99,7 +96,7 @@ fn main() {
 
     // The other built-in passes, each made once from its WGSL (render/dxbc.rs loads them).
     let start = HLSL.lock().unwrap().len();
-    rune::render::make_straight_alpha(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    rune::render::make_straight_alpha(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let logged = HLSL.lock().unwrap();
     let (alpha_vs, alpha_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     std::fs::write(format!("{dxbc_dir}/alpha.vs.dxbc"), &alpha_vs).unwrap();
@@ -127,7 +124,7 @@ fn main() {
 
     // The backdrop blur: its down and up passes (one vertex stage, `fs_down`, `fs_up`), then its
     // composite (`vs`, `fs`), made after a renderer whose own uber logs come first.
-    let renderer = rune::render::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    let renderer = rune::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let start = HLSL.lock().unwrap().len();
     renderer.make_backdrop_blur(&gpu.device);
     let logged = HLSL.lock().unwrap();
@@ -479,7 +476,7 @@ fn main() {
 
     // rune-media's video pass (native surfaces: browser pages, video frames), written into rune-media.
     let start = HLSL.lock().unwrap().len();
-    rune::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
+    rune::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let logged = HLSL.lock().unwrap();
     let (video_vs, video_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
     let media = format!("{root}/../rune-media");

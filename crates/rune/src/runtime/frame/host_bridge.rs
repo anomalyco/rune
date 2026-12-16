@@ -36,20 +36,25 @@ impl window_requests::HostState {
         crate::open_url::open_system_with_token(link, token)
     }
 
-    /// Claims each scheme with the system in a live window, or records it in a headless run.
-    pub(crate) fn claim_url_schemes(&mut self, claims: Vec<crate::open_url::scheme::Claim>) {
-        for crate::open_url::scheme::Claim { scheme, reply } in claims {
+    /// Handles URL scheme status, claim, register, and restore requests natively in a live window,
+    /// or against the headless in-memory handler map in headless runs and tests.
+    pub(crate) fn handle_url_scheme_requests(
+        &mut self,
+        requests: Vec<crate::open_url::scheme::Request>,
+    ) {
+        for request in requests {
             if self.open_urls_natively {
-                crate::open_url::scheme::register(scheme, reply);
+                crate::open_url::scheme::dispatch_native(request);
             } else {
-                self.push_url_scheme_request(scheme);
-                reply.send(Ok(()));
+                crate::open_url::scheme::dispatch_headless(self, request);
             }
         }
     }
 }
 
 impl RuntimeCore {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn open_urls(&mut self, links: Vec<crate::open_url::Link>) {
         if crate::compose::offscreen_dialogs_suppressed() {
             if !links.is_empty() {
@@ -71,6 +76,8 @@ impl RuntimeCore {
 
     /// `open_urls` with the opener as a seam, for tests: each `Tx::open_url_then` callback is
     /// queued with its link's result.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn open_urls_with(
         &mut self,
         links: Vec<crate::open_url::Link>,
@@ -96,6 +103,8 @@ impl RuntimeCore {
     /// Applies queued `Tx::push_url` / `Tx::replace_url` requests: mutates browser history on
     /// live `wasm32` pages, resolves and records them in headless runs, and no-ops on live native
     /// windows or offscreen renders.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn apply_history_urls(&mut self, requests: Vec<crate::open_url::HistoryRequest>) {
         if crate::compose::offscreen_dialogs_suppressed() {
             return;
@@ -182,7 +191,6 @@ impl RuntimeCore {
     /// Whether the last frame stayed animating solely because deferred text shaping
     /// (`AnimSource::TEXT_FILL`) still has waiting offscreen paragraphs, with no other flagged or
     /// unflagged animation source active.
-    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     #[inline]
     pub(crate) fn text_fill_only_animating(&self) -> bool {
         self.animating

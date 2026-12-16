@@ -1,11 +1,13 @@
 //! Deterministic CPU unit tests for [`OutputResolve`], [`ResolveMode`], [`OutputAlpha`], frame
 //! uniform packing, and the soft-shoulder math mirrored in `shaders/composite.wgsl`.
 
+#![forbid(unsafe_code)]
+
 use crate::resolve::{
     FRAME_FLAG_ALPHA_PREMUL, FRAME_FLAG_ENCODE_SRGB, FRAME_FLAG_RESOLVE_LINEAR, OutputAlpha, OutputResolve,
     PackedResolve, ResolveMode, SHOULDER_KNEE, is_float_format, pack_frame_resolve,
 };
-use wgpu::TextureFormat as Tf;
+use rune_gpu::TextureFormat as Tf;
 
 /// Reference implementation of `shoulder(x, headroom)` in `shaders/composite.wgsl`.
 fn shoulder_wgsl(x: f32, headroom: f32) -> f32 {

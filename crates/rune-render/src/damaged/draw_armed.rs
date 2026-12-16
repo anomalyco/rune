@@ -5,33 +5,33 @@ use super::*;
 enum ScrollExec {
     Copy {
         blit: ScrollBlit,
-        back_texture: wgpu::Texture,
-        back_view: wgpu::TextureView,
+        back_texture: rune_gpu::Texture,
+        back_view: rune_gpu::TextureView,
     },
     RenderPass {
         blit: ScrollBlit,
         shift_packed: u32,
-        back_texture: wgpu::Texture,
-        back_view: wgpu::TextureView,
-        back_blit_bind: wgpu::BindGroup,
-        kept_offset_blit_bind: wgpu::BindGroup,
-        offset_blit_pipeline: wgpu::RenderPipeline,
+        back_texture: rune_gpu::Texture,
+        back_view: rune_gpu::TextureView,
+        back_blit_bind: rune_gpu::BindGroup,
+        kept_offset_blit_bind: rune_gpu::BindGroup,
+        offset_blit_pipeline: rune_gpu::RenderPipeline,
     },
 }
 
 impl Renderer {
     /// `draw`'s part, when armed: redraws the armed rectangles into the kept frame (all of it
     /// when it's behind) and copies or blits it to `dst_view`. False when `draw` should draw whole.
-    pub fn draw_armed(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView) -> bool {
+    pub fn draw_armed(&self, encoder: &mut rune_gpu::CommandEncoder, dst_view: &rune_gpu::TextureView) -> bool {
         self.draw_armed_timed(encoder, dst_view, None)
     }
 
     /// `draw_armed` with optional render-pass GPU timestamp writes.
     pub fn draw_armed_timed(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        dst_view: &wgpu::TextureView,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        encoder: &mut rune_gpu::CommandEncoder,
+        dst_view: &rune_gpu::TextureView,
+        timestamps: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
     ) -> bool {
         self.draw_armed_with_timed(encoder, dst_view, None, timestamps, false)
     }
@@ -40,16 +40,16 @@ impl Renderer {
     /// effect slots that paint what they painted in the last frame are drawn by `hook` where they
     /// reach an armed rectangle, and left as kept elsewhere. The damage state isn't locked while
     /// anything is drawn: `hook` may use the renderer.
-    pub fn draw_armed_with(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView, hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>) -> bool {
+    pub fn draw_armed_with(&self, encoder: &mut rune_gpu::CommandEncoder, dst_view: &rune_gpu::TextureView, hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>) -> bool {
         self.draw_armed_with_timed(encoder, dst_view, hook, None, false)
     }
 
     pub(crate) fn draw_armed_with_timed(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        dst_view: &wgpu::TextureView,
+        encoder: &mut rune_gpu::CommandEncoder,
+        dst_view: &rune_gpu::TextureView,
         hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        timestamps: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
         owns_ring: bool,
     ) -> bool {
         rune_staging::track_encoder(encoder);
@@ -106,11 +106,11 @@ impl Renderer {
                     if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
                     (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
                 });
-                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                let _ = self.draw_target_range_with_timed(encoder, dst_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, pass_ts, owns_ring, true);
+                let clear = rune_gpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                let _ = self.draw_target_range_with_timed(encoder, dst_view, self.format, rune_gpu::LoadOp::Clear(clear), 0..self.count, hook, pass_ts, owns_ring, true);
             } else {
-                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                let _ = self.draw_load_inner(encoder, dst_view, wgpu::LoadOp::Clear(clear), timestamps, owns_ring, true);
+                let clear = rune_gpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                let _ = self.draw_load_inner(encoder, dst_view, rune_gpu::LoadOp::Clear(clear), timestamps, owns_ring, true);
             }
             let mut d = lock(&self.damage);
             let policy = d.policy;
@@ -133,8 +133,8 @@ impl Renderer {
         } else {
             None
         };
-        let can_copy = d.use_copy && dst.usage().contains(wgpu::TextureUsages::COPY_DST)
-            && d.retained.as_allocated().is_some_and(|k| k.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
+        let can_copy = d.use_copy && dst.usage().contains(rune_gpu::TextureUsages::COPY_DST)
+            && d.retained.as_allocated().is_some_and(|k| k.texture.usage().contains(rune_gpu::TextureUsages::COPY_SRC));
         let can_blit = !can_copy
             && d.blit.as_ref().is_some_and(|b| b.format == self.format)
             && d.retained.as_allocated().is_some_and(|k| k.blit_bind.is_some());
@@ -167,7 +167,7 @@ impl Renderer {
         }
         let scroll_targets = if partial && let Some(blit) = scroll_blit {
             let target_size = (dst.width(), dst.height());
-            let copy_both = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+            let copy_both = rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::COPY_DST;
             let exec = if can_copy {
                 kept.scroll_back
                     .as_ref()
@@ -187,7 +187,7 @@ impl Renderer {
                 && self.supports_first_instance
                 && crate::pass::blit::supports_render_pass_blit(self.format)
                 && blit.is_valid_for(target_size)
-                && kept.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                && kept.texture.usage().contains(rune_gpu::TextureUsages::TEXTURE_BINDING)
             {
                 if let Some(shift_packed) = blit.pack_render_pass_offset()
                     && let Some(offset_blit) =
@@ -253,7 +253,7 @@ impl Renderer {
         drop(guard);
         let begin_only = timestamps.as_ref().and_then(|t| {
             t.beginning_of_pass_write_index
-                .map(|b| wgpu::RenderPassTimestampWrites {
+                .map(|b| rune_gpu::RenderPassTimestampWrites {
                     query_set: t.query_set,
                     beginning_of_pass_write_index: Some(b),
                     end_of_pass_write_index: None,
@@ -261,7 +261,7 @@ impl Renderer {
         });
         let end_only = timestamps.as_ref().and_then(|t| {
             t.end_of_pass_write_index
-                .map(|e| wgpu::RenderPassTimestampWrites {
+                .map(|e| rune_gpu::RenderPassTimestampWrites {
                     query_set: t.query_set,
                     beginning_of_pass_write_index: None,
                     end_of_pass_write_index: Some(e),
@@ -287,7 +287,7 @@ impl Renderer {
                     if layers_wrote_begin { None } else { t.beginning_of_pass_write_index };
                 let end_of_pass_write_index = if can_copy { t.end_of_pass_write_index } else { None };
                 (beginning_of_pass_write_index.is_some() || end_of_pass_write_index.is_some()).then_some(
-                    wgpu::RenderPassTimestampWrites {
+                    rune_gpu::RenderPassTimestampWrites {
                         query_set: t.query_set,
                         beginning_of_pass_write_index,
                         end_of_pass_write_index,
@@ -305,23 +305,23 @@ impl Renderer {
                 );
             }
             let (render_view, load_op) = match &scroll_targets {
-                Some(ScrollExec::Copy { back_view, .. }) => (back_view, wgpu::LoadOp::Load),
+                Some(ScrollExec::Copy { back_view, .. }) => (back_view, rune_gpu::LoadOp::Load),
                 Some(ScrollExec::RenderPass { back_view, .. }) => {
-                    (back_view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
+                    (back_view, rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT))
                 }
-                None => (&kept_view, wgpu::LoadOp::Load),
+                None => (&kept_view, rune_gpu::LoadOp::Load),
             };
             if owns_ring {
                 self.frame_draw_counters.mark_timestamps_written();
             }
             self.frame_draw_counters.add_pass();
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: render_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: load_op, store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: load_op, store: rune_gpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: pass_ts,
@@ -390,16 +390,16 @@ impl Renderer {
         } else {
             // Behind: this frame draws whole, into the kept frame (a compositor's as its `draw_with` would).
             let draw_ts = if can_copy { timestamps.clone() } else { begin_only.clone() };
-            let clear_color = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+            let clear_color = rune_gpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
             if slots {
                 let layers_wrote_begin = self.encode_layers_timed_inner(encoder, draw_ts.as_ref(), hook);
                 let pass_ts = draw_ts.and_then(|mut t| {
                     if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
                     (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
                 });
-                reused_blur_epoch = self.draw_target_range_with_timed(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear_color), 0..self.count, hook, pass_ts, owns_ring, true);
+                reused_blur_epoch = self.draw_target_range_with_timed(encoder, &kept_view, self.format, rune_gpu::LoadOp::Clear(clear_color), 0..self.count, hook, pass_ts, owns_ring, true);
             } else {
-                reused_blur_epoch = self.draw_load_inner(encoder, &kept_view, wgpu::LoadOp::Clear(clear_color), draw_ts, owns_ring, true);
+                reused_blur_epoch = self.draw_load_inner(encoder, &kept_view, rune_gpu::LoadOp::Clear(clear_color), draw_ts, owns_ring, true);
             }
         }
         let restore_texture = match &scroll_targets {
@@ -415,7 +415,7 @@ impl Renderer {
         if can_copy {
             match copy_plan {
                 CopyPlan::Whole => {
-                    let whole = wgpu::Extent3d {
+                    let whole = rune_gpu::Extent3d {
                         width: dst.width(),
                         height: dst.height(),
                         depth_or_array_layers: 1,
@@ -438,15 +438,15 @@ impl Renderer {
             };
             self.frame_draw_counters.add_pass();
             self.frame_draw_counters.add_draws(1);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("damage blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: dst_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -515,60 +515,34 @@ impl Renderer {
 /// (`wgpu_hal::dx12::Texture::set_next_copy_subrects`), using the `without_patch` trait fallback
 /// so downstream workspaces without `[patch.crates-io]` still compile and fail closed to `Whole`.
 #[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
 mod dx12_subrect_copy {
-    // Unused when the vendored wgpu-hal's inherent `set_next_copy_subrects` takes the call.
-    #[allow(unused_imports)]
-    use without_patch::CopySubrects as _;
-
-    mod without_patch {
-        #[allow(dead_code)]
-        pub(super) trait CopySubrects {
-            fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool {
-                false
-            }
-        }
-
-        impl CopySubrects for wgpu::hal::dx12::Texture {}
-    }
-
     pub(super) enum Stage {
-        /// Patched DX12 HAL staged the sub-rectangles; issue a full-extent copy so `wgpu-core`
-        /// marks the swap-chain back buffer `ImplicitlyInitialized` without zero-clearing it.
+        /// Direct DX12 staged the sub-rectangles; issue a full-extent copy so the back buffer
+        /// records dirty-rect copies cleanly without zero-clearing it.
         Staged,
-        /// Texture is DX12 but `wgpu-hal` is unpatched or refused the slice; fail closed to whole.
-        FailClosedWhole,
-        /// Texture is not backed by DX12; issue direct sub-rectangle copies.
+        /// Texture is not backed by DX12 (e.g. headless noop); issue direct sub-rectangle copies.
         NotDx12,
     }
 
-    pub(super) fn stage(dst: &wgpu::Texture, rects: &[[u32; 4]]) -> Stage {
-        // SAFETY: borrows the DX12 HAL texture handle for the duration of this call only to stage
-        // one-shot copy sub-rectangles consumed by the immediately following full-extent copy.
-        match unsafe { dst.as_hal::<wgpu::hal::api::Dx12>() } {
-            Some(hal) => {
-                let hal: &wgpu::hal::dx12::Texture = &hal;
-                if hal.set_next_copy_subrects(rects) {
-                    Stage::Staged
-                } else {
-                    Stage::FailClosedWhole
-                }
-            }
-            None => Stage::NotDx12,
+    pub(super) fn stage(dst: &rune_gpu::Texture, rects: &[[u32; 4]]) -> Stage {
+        if dst.set_next_copy_subrects(rects) {
+            Stage::Staged
+        } else {
+            Stage::NotDx12
         }
     }
 }
 
 fn encode_subrect_copy(
-    encoder: &mut wgpu::CommandEncoder,
-    kept_texture: &wgpu::Texture,
-    dst: &wgpu::Texture,
+    encoder: &mut rune_gpu::CommandEncoder,
+    kept_texture: &rune_gpu::Texture,
+    dst: &rune_gpu::Texture,
     rects: &[[u32; 4]],
 ) {
     #[cfg(target_os = "windows")]
     match dx12_subrect_copy::stage(dst, rects) {
-        dx12_subrect_copy::Stage::Staged | dx12_subrect_copy::Stage::FailClosedWhole => {
-            let whole = wgpu::Extent3d {
+        dx12_subrect_copy::Stage::Staged => {
+            let whole = rune_gpu::Extent3d {
                 width: dst.width(),
                 height: dst.height(),
                 depth_or_array_layers: 1,
@@ -583,7 +557,7 @@ fn encode_subrect_copy(
         dx12_subrect_copy::Stage::NotDx12 => {}
     }
     for &[x, y, w, h] in rects {
-        let origin = wgpu::Origin3d { x, y, z: 0 };
+        let origin = rune_gpu::Origin3d { x, y, z: 0 };
         let mut src = kept_texture.as_image_copy();
         src.origin = origin;
         let mut dst_copy = dst.as_image_copy();
@@ -591,7 +565,7 @@ fn encode_subrect_copy(
         encoder.copy_texture_to_texture(
             src,
             dst_copy,
-            wgpu::Extent3d {
+            rune_gpu::Extent3d {
                 width: w,
                 height: h,
                 depth_or_array_layers: 1,

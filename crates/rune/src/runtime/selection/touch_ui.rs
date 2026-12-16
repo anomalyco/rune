@@ -7,10 +7,12 @@
 //! shared `edge_scroll` machine.
 #![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
 
+mod cx_tx;
 mod drag;
 
 use super::*;
 use super::selectable::virtual_selection::EndRef;
+pub(crate) use cx_tx::{TOUCH_SELECTION, TouchHandleOp, touch_selection_moved};
 pub(in crate::runtime) use drag::HandleDrag;
 
 /// Which handle of a touch selection is being manipulated.
@@ -26,8 +28,13 @@ pub enum TouchSelectionHandle {
 
 pub(crate) use self::TouchSelectionHandle as Handle;
 
-/// Where a caret stands at one end of a selection, in window points (after zoom), along with
-/// whether it lies inside its enclosing clip rect and viewport.
+/// Where a caret stands at one end of a selection, along with whether it lies inside its
+/// enclosing clip rect and viewport.
+///
+/// Coordinates are in post-zoom window points when returned by
+/// [`Runtime::touch_selection_snapshot`](crate::Runtime::touch_selection_snapshot) and in pre-zoom
+/// logical view points when returned by
+/// [`Cx::touch_selection_snapshot`](crate::Cx::touch_selection_snapshot).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TouchHandleAnchor {
     pub x: f32,
@@ -55,8 +62,12 @@ pub enum TouchSelectionKind {
     SelectableRange,
 }
 
-/// Snapshot of the active selection's clipped handle geometry and toolbar avoidance rect in
-/// window points (after zoom).
+/// Snapshot of the active selection's clipped handle geometry and toolbar avoidance rect.
+///
+/// Coordinates (`start`, `end`, and `content_rect`) are in post-zoom window points when returned
+/// by [`Runtime::touch_selection_snapshot`](crate::Runtime::touch_selection_snapshot) and in
+/// pre-zoom logical view points when returned by
+/// [`Cx::touch_selection_snapshot`](crate::Cx::touch_selection_snapshot).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TouchSelectionSnapshot {
     pub kind: TouchSelectionKind,
@@ -64,8 +75,11 @@ pub struct TouchSelectionSnapshot {
     pub start: HandleAnchor,
     /// End handle for a range, or `None` for `FieldCaret`.
     pub end: Option<HandleAnchor>,
-    /// Visible bounding box `[left, top, right, bottom]` of the selection in window points
-    /// (`[0.0; 4]` when clipped completely out of sight).
+    /// Visible bounding box `[left, top, right, bottom]` of the selection in the snapshot's
+    /// coordinate space (post-zoom window points for
+    /// [`Runtime::touch_selection_snapshot`](crate::Runtime::touch_selection_snapshot), pre-zoom
+    /// view points for [`Cx::touch_selection_snapshot`](crate::Cx::touch_selection_snapshot);
+    /// `[0.0; 4]` when clipped completely out of sight).
     pub content_rect: [f32; 4],
     /// Whether the target allows edits (Cut and Paste).
     pub editable: bool,
@@ -129,7 +143,7 @@ impl RuntimeCore {
         }
         let clip = self.node_visible_clip(i, Some(rect));
         let zoom = self.host.zoom.k;
-        let anchor_at = |byte: usize, affinity: parley::Affinity| -> HandleAnchor {
+        let anchor_at = |byte: usize, affinity: crate::text::Affinity| -> HandleAnchor {
             let bb = flow.caret(byte, affinity, 0.0);
             let x = ox + (bb.x0 as f32 / s) * z;
             let top = oy + (bb.y0 as f32 / s) * z;
@@ -162,8 +176,8 @@ impl RuntimeCore {
             });
         }
         let (da, db) = inp.edit.display_selection_range(a, b);
-        let start = anchor_at(da, parley::Affinity::Downstream);
-        let end = anchor_at(db, parley::Affinity::Upstream);
+        let start = anchor_at(da, crate::text::Affinity::Downstream);
+        let end = anchor_at(db, crate::text::Affinity::Upstream);
         let mut content: Option<[f32; 4]> = None;
         for (bb, _) in flow.range_boxes(da, db, true) {
             let r = [
@@ -205,8 +219,8 @@ impl RuntimeCore {
         } else {
             ((f, sel.focus), (h, sel.anchor))
         };
-        let start = self.selectable_end_anchor(start_end, start_byte, parley::Affinity::Downstream);
-        let end = self.selectable_end_anchor(end_end, end_byte, parley::Affinity::Upstream);
+        let start = self.selectable_end_anchor(start_end, start_byte, crate::text::Affinity::Downstream);
+        let end = self.selectable_end_anchor(end_end, end_byte, crate::text::Affinity::Upstream);
         let zoom = self.host.zoom.k;
         let mut content: Option<[f32; 4]> = None;
         for (i, a, b) in self.selection_ranges() {
@@ -230,7 +244,7 @@ impl RuntimeCore {
         })
     }
 
-    fn selectable_end_anchor(&self, end: EndRef, byte: usize, affinity: parley::Affinity) -> HandleAnchor {
+    fn selectable_end_anchor(&self, end: EndRef, byte: usize, affinity: crate::text::Affinity) -> HandleAnchor {
         let EndRef::Mounted(i) = end else {
             return HandleAnchor::hidden();
         };
@@ -419,6 +433,8 @@ impl RuntimeCore {
     }
 }
 
+#[cfg(test)]
+mod cx_tx_tests;
 #[cfg(test)]
 #[path = "touch_ui_tests.rs"]
 mod tests;

@@ -57,6 +57,8 @@ mod handle;
 mod lifecycle;
 #[cfg(feature = "runtime")]
 mod options;
+#[cfg(test)]
+mod prelude_tests;
 #[cfg(feature = "runtime")]
 mod require;
 #[cfg(feature = "runtime")]

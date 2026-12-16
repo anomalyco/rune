@@ -372,8 +372,8 @@ fn tall_upward_launch_clips_below_sticky_scroll_header() {
             // stays soft under the sticky header / unroll edge, and bottom fade (edge 3) softens
             // the editor-slot exit while extending past the slot.
             for inst in &rt.instances {
-                let top_w = half::f16::from_bits((inst.fade[0] >> 16) as u16).to_f32();
-                let bot_w = half::f16::from_bits((inst.fade[1] >> 16) as u16).to_f32();
+                let top_w = rune_paint::f16_bits_to_f32((inst.fade[0] >> 16) as u16);
+                let bot_w = rune_paint::f16_bits_to_f32((inst.fade[1] >> 16) as u16);
                 if inst.clip[1] >= 47.5 && top_w < -1.0 {
                     saw_top_fade = true;
                 }

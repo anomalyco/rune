@@ -51,14 +51,15 @@ fn images_are_equal_by_bytes_and_hot_spot() {
 #[cfg(feature = "png")]
 #[test]
 fn the_cache_decodes_each_image_once_per_scale() {
-    let image = CursorImage::png(png(32, 32), [4.0, 4.0]);
+    let bytes = png(32, 32);
+    let image = CursorImage::png(bytes, [4.0, 4.0]);
     let mut cache = ImageCursors::<u32>::new();
     let mut made = 0;
     for _ in 0..3 {
         assert_eq!(cache.get(image, 2.0, |d| { made += 1; Ok(d.width) }), Some(32));
     }
     assert_eq!((cache.decodes, made), (1, 1), "hit, not decoded again");
-    let copy: &'static [u8] = Box::leak(image.bytes().to_vec().into_boxed_slice());
+    let copy: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
     assert_eq!(cache.get(CursorImage::png(copy, [4.0, 4.0]), 2.0, |_| Ok(0)), Some(32), "a copy of the bytes hits too");
     assert_eq!(cache.decodes, 1);
     assert_eq!(cache.get(image, 1.0, |d| Ok(d.width)), Some(16), "another display's scale is another cursor");
@@ -163,6 +164,12 @@ fn a_macos_image_cursor_is_sized_in_points() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_resize_cursors_resolve_distinct_nscursors() {
+    crate::testing::on_main();
+}
+
+#[cfg(target_os = "macos")]
+fn macos_resize_cursors_resolve_distinct_nscursors_on_main(mtm: objc2::MainThreadMarker) {
+    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     let kinds = [
         Cursor::ResizeEw, Cursor::ResizeNs, Cursor::ResizeNwse, Cursor::ResizeNesw,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
@@ -239,6 +246,12 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
+    crate::testing::on_main();
+}
+
+#[cfg(target_os = "macos")]
+fn macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main(mtm: objc2::MainThreadMarker) {
+    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     for cursor in [Cursor::Wait, Cursor::AllScroll] {
         assert!(
             crate::platform::macos::cursor::resolve_ns_cursor(cursor).is_some(),
@@ -367,7 +380,393 @@ fn rejected_cursor_image_emits_image_cursor_rejected_diagnostic() {
     assert!(list[0].message().contains("not a valid PNG"));
 }
 
+static GLOBAL_POOL_TEST_LOCK: crate::sync::RwLock<()> = crate::sync::RwLock::new(());
+
+fn rgba_solid(w: u32, h: u32, color: [u8; 4]) -> Vec<u8> {
+    color.repeat((w * h) as usize)
+}
+
+fn rgba_tagged(w: u32, h: u32, tag: u32) -> Vec<u8> {
+    let mut buf = vec![255u8; (w * h * 4) as usize];
+    let bytes = tag.to_le_bytes();
+    buf[..4].copy_from_slice(&bytes);
+    buf
+}
+
+#[test]
+fn cursor_image_and_cursor_stay_copy_and_within_32_bytes() {
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<CursorImage>();
+    assert_copy::<Cursor>();
+    assert_copy::<Option<Cursor>>();
+    assert!(std::mem::size_of::<CursorImage>() <= 32);
+    assert!(std::mem::size_of::<Cursor>() <= 32);
+    assert!(std::mem::size_of::<Option<Cursor>>() <= 32);
+}
+
+#[test]
+fn rgba_rejects_invalid_dimensions_length_and_scale() {
+    let _guard = GLOBAL_POOL_TEST_LOCK.read();
+    let valid_4 = vec![255u8; 4];
+    // Dimensions outside 1..=256.
+    assert!(CursorImage::rgba(0, 8, &[], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(8, 0, &[], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(257, 1, &vec![0u8; 257 * 4], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(1, 257, &vec![0u8; 257 * 4], [0, 0], 1.0).is_none());
+    // Buffer length mismatch.
+    assert!(CursorImage::rgba(2, 2, &vec![0u8; 15], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(2, 2, &vec![0u8; 17], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(1, 1, &[], [0, 0], 1.0).is_none());
+    // Non-finite or non-positive scale.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -1.0, -0.01] {
+        assert!(CursorImage::rgba(1, 1, &valid_4, [0, 0], bad).is_none(), "scale {bad}");
+    }
+    // Boundary dimensions succeed.
+    assert!(CursorImage::rgba(1, 1, &valid_4, [0, 0], 1.0).is_some());
+    let max_buf = vec![255u8; 256 * 256 * 4];
+    assert!(CursorImage::rgba(256, 256, &max_buf, [255, 255], 2.0).is_some());
+}
+
+#[test]
+fn rgba_copy_eq_hash_stability_and_blake3_deduplication() {
+    use std::hash::BuildHasher;
+    let _guard = GLOBAL_POOL_TEST_LOCK.read();
+
+    let buf_a = rgba_tagged(4, 2, 0x1122_3344);
+    let buf_b = buf_a.clone();
+    let buf_c = rgba_tagged(4, 2, 0x5566_7788);
+
+    let a = CursorImage::rgba(4, 2, &buf_a, [1, 1], 2.0).unwrap();
+    let b = CursorImage::rgba(4, 2, &buf_b, [1, 1], 2.0).unwrap();
+    let copied = a;
+    assert_eq!(a, copied);
+    assert_eq!(a, b, "identical pixels deduplicate to equal handles");
+    assert_eq!(Cursor::Image(a), Cursor::Image(b));
+
+    let id_of = |img: CursorImage| match img.source() {
+        CursorSource::Rgba { id, .. } => id,
+        CursorSource::Png { .. } => panic!("expected Rgba"),
+    };
+    assert_eq!(id_of(a), id_of(b), "identical RGBA content reuses pool id");
+
+    // Same raw byte slice with different dimensions (4x2 vs 2x4) must hash distinctly.
+    let transposed = CursorImage::rgba(2, 4, &buf_a, [1, 1], 2.0).unwrap();
+    assert_ne!(id_of(a), id_of(transposed));
+    assert_ne!(a, transposed);
+
+    let c = CursorImage::rgba(4, 2, &buf_c, [1, 1], 2.0).unwrap();
+    assert_ne!(a, c);
+    assert_ne!(id_of(a), id_of(c));
+
+    let diff_hot = CursorImage::rgba(4, 2, &buf_a, [2, 1], 2.0).unwrap();
+    assert_eq!(id_of(a), id_of(diff_hot), "hot spot does not duplicate pixel storage");
+    assert_ne!(a, diff_hot);
+
+    let diff_scale = CursorImage::rgba(4, 2, &buf_a, [1, 1], 1.0).unwrap();
+    assert_eq!(id_of(a), id_of(diff_scale), "scale does not duplicate pixel storage");
+    assert_ne!(a, diff_scale);
+
+    static PNG_DUMMY: [u8; 4] = [1, 2, 3, 4];
+    assert_ne!(a, CursorImage::png(&PNG_DUMMY, [1.0, 1.0]));
+
+    let state = std::hash::RandomState::new();
+    assert_eq!(state.hash_one(a), state.hash_one(b));
+    let dbg = format!("{a:?}");
+    assert!(dbg.contains("rgba_id") && dbg.contains("hot_px") && dbg.contains("scale"), "{dbg}");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut cache = ImageCursors::<u32>::new();
+        let mut made = 0;
+        assert_eq!(cache.get(a, 2.0, |d| { made += 1; Ok(d.width) }), Some(4));
+        assert_eq!(cache.get(b, 2.0, |d| { made += 1; Ok(d.width) }), Some(4));
+        assert_eq!((cache.decodes, made), (1, 1), "deduped handle hits OS cursor cache");
+    }
+}
+
+#[test]
+fn rgba_pool_enforces_64_entry_cap_and_refreshes_lru_on_intern_and_lookup() {
+    use crate::cursor::{RGBA_POOL_MAX_ENTRIES, RgbaCursorPool, hash_rgba_content};
+    assert_eq!(RGBA_POOL_MAX_ENTRIES, 64);
+
+    let mut pool = RgbaCursorPool::new();
+    let mut ids = Vec::with_capacity(RGBA_POOL_MAX_ENTRIES);
+    for i in 0..RGBA_POOL_MAX_ENTRIES as u32 {
+        let buf = rgba_tagged(4, 4, i);
+        let (h128, _) = hash_rgba_content(4, 4, &buf);
+        ids.push(pool.intern(4, 4, &buf, h128));
+    }
+    assert_eq!(pool.len(), 64);
+
+    // Refresh entry 0 via re-interning (identical id) and entry 1 via lookup (decode path).
+    let buf0 = rgba_tagged(4, 4, 0);
+    let (h0, _) = hash_rgba_content(4, 4, &buf0);
+    assert_eq!(pool.intern(4, 4, &buf0, h0), ids[0]);
+    assert!(pool.lookup(ids[1]).is_some());
+
+    // Inserting 2 more entries evicts the 2 least-recently-used entries (2 and 3), keeping 0 and 1.
+    for extra in 64u32..66 {
+        let buf = rgba_tagged(4, 4, extra);
+        let (h128, _) = hash_rgba_content(4, 4, &buf);
+        pool.intern(4, 4, &buf, h128);
+    }
+    assert_eq!(pool.len(), 64);
+    assert!(pool.lookup(ids[0]).is_some(), "entry refreshed by intern stays");
+    assert!(pool.lookup(ids[1]).is_some(), "entry refreshed by lookup stays");
+    assert!(pool.lookup(ids[2]).is_none(), "oldest unrefreshed entry evicted");
+    assert!(pool.lookup(ids[3]).is_none(), "second oldest unrefreshed entry evicted");
+}
+
+#[test]
+fn rgba_pool_enforces_8_mib_byte_cap() {
+    use crate::cursor::{RGBA_POOL_MAX_BYTES, RgbaCursorPool, hash_rgba_content};
+    assert_eq!(RGBA_POOL_MAX_BYTES, 8 << 20);
+
+    let mut pool = RgbaCursorPool::new();
+    let mut ids = Vec::new();
+    // 32 × (256 × 256 × 4) = 32 × 256 KiB = exactly 8 MiB (well below 64 entries).
+    for i in 0u32..32 {
+        let buf = rgba_tagged(256, 256, i);
+        let (h128, _) = hash_rgba_content(256, 256, &buf);
+        ids.push(pool.intern(256, 256, &buf, h128));
+    }
+    assert_eq!(pool.len(), 32);
+    assert_eq!(pool.bytes(), RGBA_POOL_MAX_BYTES);
+
+    // Refresh entry 0 via lookup so entry 1 becomes the LRU victim.
+    assert!(pool.lookup(ids[0]).is_some());
+
+    let extra = rgba_tagged(256, 256, 999);
+    let (h_extra, _) = hash_rgba_content(256, 256, &extra);
+    let extra_id = pool.intern(256, 256, &extra, h_extra);
+
+    assert_eq!(pool.len(), 32);
+    assert!(pool.bytes() <= RGBA_POOL_MAX_BYTES);
+    assert!(pool.lookup(ids[0]).is_some(), "refreshed entry survives byte-cap eviction");
+    assert!(pool.lookup(ids[1]).is_none(), "LRU entry evicted to honor 8 MiB cap");
+    assert!(pool.lookup(extra_id).is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rgba_hotspot_clamping_and_scaled_resampling_work_without_png_feature() {
+    let _guard = GLOBAL_POOL_TEST_LOCK.read();
+
+    // 32x20 image at 2x: opaque red with transparent blue left column.
+    let mut src = Vec::with_capacity(32 * 20 * 4);
+    for _y in 0..20u32 {
+        for x in 0..32u32 {
+            let px = if x == 0 { [0, 0, 255, 0] } else { [255, 0, 0, 255] };
+            src.extend_from_slice(&px);
+        }
+    }
+
+    // Out-of-bounds hot spot clamps into [0..width, 0..height), and equal scale skips resampling.
+    let clamped = CursorImage::rgba(32, 20, &src, [100, 999], 2.0).unwrap();
+    let d_same = decode(clamped, 2.0).unwrap();
+    assert_eq!((d_same.width, d_same.height, d_same.hot, d_same.scale), (32, 20, [31, 19], 2.0));
+    assert_eq!(d_same.rgba, src, "matching scale keeps exact source bytes without resampling");
+
+    // Scaling down (2x -> 1x) and up (2x -> 3x) resamples cleanly with proportional hot spot.
+    let img = CursorImage::rgba(32, 20, &src, [7, 4], 2.0).unwrap();
+    let d1 = decode(img, 1.0).unwrap();
+    assert_eq!((d1.width, d1.height, d1.hot, d1.scale), (16, 10, [3, 2], 1.0));
+    assert_eq!(d1.rgba[2], 0, "no blue bleed from transparent left column on downscale");
+
+    let d3 = decode(img, 3.0).unwrap();
+    assert_eq!((d3.width, d3.height, d3.hot, d3.scale), (48, 30, [10, 6], 3.0));
+    assert_eq!(d3.rgba[2], 0, "no blue bleed from transparent left column on upscale");
+
+    // Non-finite or non-positive display scale falls back to the image's own scale.
+    for bad_scale in [f32::NAN, 0.0, -2.0] {
+        let fallback = decode(img, bad_scale).unwrap();
+        assert_eq!((fallback.width, fallback.height, fallback.hot, fallback.scale), (32, 20, [7, 4], 2.0));
+    }
+
+    // Valid 256x256 cursor at 1x scales cleanly to 512x512 at 2x on high-DPI displays.
+    let hidpi_src = rgba_solid(256, 256, [30, 120, 210, 255]);
+    let hidpi = CursorImage::rgba(256, 256, &hidpi_src, [100, 50], 1.0).unwrap();
+    let d_hidpi = decode(hidpi, 2.0).unwrap();
+    assert_eq!((d_hidpi.width, d_hidpi.height, d_hidpi.hot, d_hidpi.scale), (512, 512, [200, 100], 2.0));
+    assert_eq!(d_hidpi.rgba.len(), 512 * 512 * 4);
+
+    // Extreme scale ratio caps resampled output at MAX_RESAMPLED_SIDE while preserving aspect ratio.
+    let wide = rgba_solid(256, 128, [10, 20, 30, 255]);
+    let tiny_scale = CursorImage::rgba(256, 128, &wide, [128, 64], 0.001).unwrap();
+    let capped = decode(tiny_scale, 2.0).unwrap();
+    assert_eq!((capped.width, capped.height), (MAX_RESAMPLED_SIDE, MAX_RESAMPLED_SIDE / 2));
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "png")))]
+#[test]
+fn rgba_decodes_directly_when_png_feature_is_off() {
+    let _guard = GLOBAL_POOL_TEST_LOCK.read();
+    let buf = rgba_solid(16, 16, [0, 200, 100, 255]);
+    let img = CursorImage::rgba(16, 16, &buf, [4, 8], 2.0).unwrap();
+    let d = decode(img, 1.0).expect("RGBA cursor decode must work without `png` feature");
+    assert_eq!((d.width, d.height, d.hot), (8, 8, [2, 4]));
+}
+
+#[test]
+fn rgba_evicted_from_global_pool_degrades_gracefully_and_updates_gauge() {
+    use crate::cursor::{RGBA_POOL_GAUGE, RGBA_POOL_MAX_ENTRIES};
+    let _guard = GLOBAL_POOL_TEST_LOCK.write();
+
+    assert_eq!(RGBA_POOL_GAUGE.kind(), procwatch::GaugeKind::Heap);
+    let first = CursorImage::rgba(4, 4, &rgba_tagged(4, 4, 0xAAAA_0000), [1, 2], 2.0).unwrap();
+    if procwatch::gauges_enabled() {
+        assert!(RGBA_POOL_GAUGE.get() > 0);
+    }
+
+    // Evict `first` by filling the global pool with 64 newer distinct buffers.
+    let mut last = first;
+    for i in 1..=RGBA_POOL_MAX_ENTRIES as u32 {
+        last = CursorImage::rgba(4, 4, &rgba_tagged(4, 4, 0xAAAA_0000 + i), [1, 2], 2.0).unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert!(decode(first, 2.0).is_err(), "evicted RGBA cursor returns Err on decode");
+        let mut os_cache = ImageCursors::<u32>::new();
+        let mut made = false;
+        assert_eq!(os_cache.get(first, 2.0, |_| { made = true; Ok(1) }), None);
+        assert!(!made, "evicted entry never calls OS cursor constructor");
+        assert_eq!(os_cache.cached(first, 2.0), Some(None));
+        assert!(decode(last, 2.0).is_ok(), "newest RGBA cursor remains decodable");
+    }
+
+    // Web cache also handles evicted RGBA entries cleanly without creating a Blob URL.
+    let mut web_cache = crate::cursor::web::WebCursorCache::new();
+    let mut created = 0usize;
+    let (css_val, rejected) = web_cache.get(
+        first,
+        |_, _| {
+            created += 1;
+            "blob:leaked".into()
+        },
+        |_| {},
+    );
+    assert_eq!(css_val, None);
+    assert!(rejected.is_some());
+    assert_eq!(created, 0, "evicted entry must not create a Blob URL");
+
+    let (last_css, last_rej) = web_cache.get(
+        last,
+        |bytes, mime| {
+            assert_eq!(mime, "image/png");
+            assert_eq!(super::png_size(bytes), Some([4, 4]));
+            created += 1;
+            "blob:last".into()
+        },
+        |_| {},
+    );
+    assert!(last_css.is_some() && last_rej.is_none());
+    assert_eq!(created, 1);
+}
+
+#[test]
+fn web_cursor_cache_encodes_rgba_to_png_blob_url_and_revokes_evicted_entries() {
+    let _guard = GLOBAL_POOL_TEST_LOCK.read();
+
+    let buf_2x = rgba_solid(64, 40, [20, 140, 220, 255]);
+    let img_2x = CursorImage::rgba(64, 40, &buf_2x, [4, 60], 2.0).unwrap();
+    assert_eq!(
+        super::css(img_2x, "blob:rgba").unwrap(),
+        r#"image-set(url("blob:rgba") 2x) 2 19, auto"#,
+    );
+
+    let buf_1x = rgba_solid(32, 32, [20, 140, 220, 255]);
+    let img_1x = CursorImage::rgba(32, 32, &buf_1x, [5, 7], 1.0).unwrap();
+    assert_eq!(
+        super::css(img_1x, "blob:rgba1").unwrap(),
+        r#"image-set(url("blob:rgba1") 1x) 5 7, auto"#,
+    );
+
+    let buf_15 = rgba_solid(48, 48, [20, 140, 220, 255]);
+    let img_15 = CursorImage::rgba(48, 48, &buf_15, [6, 9], 1.5).unwrap();
+    assert_eq!(
+        super::css(img_15, "blob:rgba15").unwrap(),
+        r#"image-set(url("blob:rgba15") 1.5x) 4 6, auto"#,
+    );
+
+    let mut cache = crate::cursor::web::WebCursorCache::new();
+    let mut created_urls = 0usize;
+    let mut revoked = Vec::<String>::new();
+
+    // First insert encodes RGBA to a valid PNG and caches its Blob URL.
+    let buf = rgba_solid(64, 4, [255, 80, 40, 200]);
+    let first = CursorImage::rgba(64, 4, &buf, [0, 2], 2.0).unwrap();
+    let (css0, rej0) = cache.get(
+        first,
+        |bytes, mime| {
+            assert_eq!(mime, "image/png");
+            assert_eq!(super::png_size(bytes), Some([64, 4]), "encoded valid PNG header");
+            let u = format!("blob:{created_urls}");
+            created_urls += 1;
+            u
+        },
+        |u| revoked.push(u.to_string()),
+    );
+    assert_eq!(rej0, None);
+    assert_eq!(css0.as_deref(), Some(r#"image-set(url("blob:0") 2x) 0 1, auto"#));
+    assert_eq!(created_urls, 1);
+
+    // Cache hit with identical RGBA cursor reuses cached Blob URL without re-encoding.
+    let again = CursorImage::rgba(64, 4, &buf, [0, 2], 2.0).unwrap();
+    let (css_hit, rej_hit) = cache.get(
+        again,
+        |_, _| panic!("cache hit must not create another Blob URL"),
+        |_| {},
+    );
+    assert_eq!(rej_hit, None);
+    assert_eq!(css_hit, css0);
+
+    // Fill cache to MAX_ENTRIES (32), refresh entry 0, then add 3 more to trigger eviction.
+    for i in 1..MAX_ENTRIES as u32 {
+        let img = CursorImage::rgba(64, 4, &buf, [i, 0], 2.0).unwrap();
+        let (c, r) = cache.get(
+            img,
+            |bytes, mime| {
+                assert_eq!(mime, "image/png");
+                assert_eq!(super::png_size(bytes), Some([64, 4]));
+                let u = format!("blob:{created_urls}");
+                created_urls += 1;
+                u
+            },
+            |u| revoked.push(u.to_string()),
+        );
+        assert!(c.is_some() && r.is_none());
+    }
+    assert_eq!(cache.len(), MAX_ENTRIES);
+    assert!(revoked.is_empty());
+
+    // Refresh `first` (blob:0) so blob:1, blob:2, blob:3 are evicted next.
+    let (refreshed, _) = cache.get(first, |_, _| panic!("must hit"), |_| {});
+    assert_eq!(refreshed, css0);
+
+    for i in MAX_ENTRIES as u32..(MAX_ENTRIES as u32 + 3) {
+        let img = CursorImage::rgba(64, 4, &buf, [i, 0], 2.0).unwrap();
+        let (c, r) = cache.get(
+            img,
+            |_, _| {
+                let u = format!("blob:{created_urls}");
+                created_urls += 1;
+                u
+            },
+            |u| revoked.push(u.to_string()),
+        );
+        assert!(c.is_some() && r.is_none());
+    }
+    assert_eq!(cache.len(), MAX_ENTRIES);
+    assert_eq!(revoked, vec!["blob:1", "blob:2", "blob:3"]);
+    // `first` (blob:0) is still cached after refresh.
+    let (still_there, _) = cache.get(first, |_, _| panic!("refreshed entry must stay cached"), |_| {});
+    assert_eq!(still_there, css0);
+}
+
 #[cfg(target_os = "macos")]
 crate::testing::register_main_thread_tests! {
+    macos_resize_cursors_resolve_distinct_nscursors => macos_resize_cursors_resolve_distinct_nscursors_on_main,
     macos_column_and_row_resize_cursors_resolve_distinct_nscursors => macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main,
+    macos_wait_and_all_scroll_cursors_resolve_nscursors => macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main,
 }

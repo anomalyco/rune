@@ -95,8 +95,8 @@ impl RuntimeCore {
 
     /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes. Leaves all three
     /// vectors empty (`len == 0`, never allocating until a `GrowthSpec` stack is active).
+    #[inline]
     pub(in crate::runtime) fn place_growth_rows(&mut self) {
-        let n_nodes = self.tree.nodes.len();
         self.paint.row_dy.clear();
         self.paint.row_h.clear();
         self.paint.row_mask.clear();
@@ -105,6 +105,20 @@ impl RuntimeCore {
         self.paint.row_dy_exact.clear();
         self.paint.clear_row_lifts();
         self.motion.has_active_growth = false;
+        if self.motion.stacks.is_empty()
+            && self.scroll.fold_sections.is_empty()
+            && self.motion.fold_headers.is_empty()
+            && self.motion.ride_dy.is_empty()
+        {
+            return;
+        }
+        self.place_growth_rows_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn place_growth_rows_cold(&mut self) {
+        let n_nodes = self.tree.nodes.len();
         if self.motion.stacks.is_empty() {
             if !self.scroll.fold_sections.is_empty() {
                 self.scroll.fold_sections.retain(|(row, section), _| {
@@ -150,6 +164,9 @@ impl RuntimeCore {
                 self.motion.has_active_growth = true;
             }
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
+            if self.stack_all_settled(ci, stack) {
+                continue;
+            }
             self.paint.ensure_growth_rows(n_nodes);
             // Rows live in the list's scene space: layout less `scene_before`.
             let (origin, scene_before) = self.commit.virtuals
@@ -232,11 +249,17 @@ impl RuntimeCore {
                         let withheld_floor = spec.edge.floor + (spec.edge.mask_max * 0.5 - spec.edge.floor).max(0.0) * motion_k;
                         let mut want = g.mask.max(withheld.min(withheld_floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
                         if (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
+                            let lead = g.text_lead();
+                            let bottom = g.h + lead;
+                            if self.tree.nodes[ri].vis.adaptive_stream.is_some() {
+                                want = want.min(g.text_feather(spec.edge.mask_max));
+                            }
+                            want += 1.55 * lead;
                             if let Some(&top) = self.paint.edge_top.get(id) {
-                                want = want.min((g.h - top).max(0.0));
+                                want = want.min((bottom - top).max(0.0));
                             }
                             let top = self.paint.edge_top.entry(*id).or_insert(f32::NEG_INFINITY);
-                            *top = (*top).max(g.h - want);
+                            *top = (*top).max(bottom - want);
                         } else {
                             self.paint.edge_top.remove(id);
                         }
@@ -504,6 +527,107 @@ impl RuntimeCore {
                     && (lifted.contains(id) || self.motion.grows.get(id).is_some_and(GrowTrack::has_lift))
             });
         }
+    }
+
+    /// Returns `true` when growth stack `ci` and all of its mounted rows sit at rest at their
+    /// exact layout geometry with no active animations, margins, masks, lifts, exits, seams, or
+    /// causal phases, allowing `place_growth_rows` to leave `row_dy`/`row_h`/`row_mask` empty.
+    fn stack_all_settled(&self, ci: usize, stack: &Stack) -> bool {
+        if stack.moving
+            || stack.growing
+            || stack.slides.shifts().next().is_some()
+            || !stack.seams.is_empty()
+            || stack.pinned_lead != 0.0
+            || !stack.pinned_after.is_empty()
+            || !stack.nested_deficits.is_empty()
+            || !stack.shut_exits.is_empty()
+            || !self.paint.edge_top.is_empty()
+            || !self.scroll.fold_sections.is_empty()
+            || !self.motion.fold_headers.is_empty()
+            || !self.scene.exiting().is_empty()
+            || !self.motion.ride_dy.is_empty()
+        {
+            return false;
+        }
+        let cn = &self.tree.nodes[ci];
+        let store = self.scene.store();
+        if store.is_node_animating(cn.id) {
+            return false;
+        }
+        let Some(cp) = self.scene.presented(cn.id) else {
+            return false;
+        };
+        let c_layout_h = cn.target[3] - cn.target[1];
+        if (cp.rect.h - c_layout_h).abs() > 1e-4 {
+            return false;
+        }
+        let (origin, scene_before) = self.commit.virtuals
+            .get(cn.path.as_str())
+            .filter(|v| v.uses_growth_rows())
+            .map_or((0.0, 0.0), |v| (v.before_f64, v.scene_before()));
+        if scene_before != 0.0
+            && (crate::runtime::paint::helpers::own_paints(cn) > 0
+                || cn.vis.clip.is_some()
+                || cn.vis.clip_radius.is_some()
+                || cn.vis.clip_corners.is_some()
+                || cn.handlers.get().is_some())
+        {
+            return false;
+        }
+        let mut y = f64::from(stack.pad_top) - scene_before;
+        let mut first_row = true;
+        for id in &stack.order {
+            let Some(g) = self.motion.grows.get(id) else {
+                continue;
+            };
+            if g.moving()
+                || g.streaming
+                || g.paced()
+                || g.shut()
+                || g.shutting_fold()
+                || g.mask > 0.01
+                || g.lift() > 0.0
+                || stack.row_margin_unsettled(id, g.h)
+            {
+                return false;
+            }
+            if !first_row {
+                y += f64::from(stack.gap);
+            }
+            first_row = false;
+            let (mt, mb) = stack.row_margin(id, g.h);
+            y += f64::from(mt);
+            let Some(&ri) = self.tree.node_index.get(id) else {
+                return false;
+            };
+            let rn = &self.tree.nodes[ri];
+            if store.is_node_animating(rn.id) {
+                return false;
+            }
+            let Some(rp) = self.scene.presented(rn.id) else {
+                return false;
+            };
+            let target_h = rn.target[3] - rn.target[1];
+            if (g.h - g.target).abs() > 1e-4
+                || (g.h - target_h).abs() > 1e-4
+                || (rp.rect.h - g.h).abs() > 1e-4
+                || (stack.pending_heights.contains_key(id) && rn.local.h > g.h + 0.01)
+            {
+                return false;
+            }
+            let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
+            let diff = (y - top_rel) as f32;
+            if diff != 0.0 && !(origin != 0.0 && diff.abs() <= 1e-3) {
+                return false;
+            }
+            let rel_y = f64::from(rp.rect.y) - f64::from(cp.rect.y);
+            if (rel_y - top_rel).abs() > 1e-3 && (rel_y - y).abs() > 1e-3 {
+                return false;
+            }
+            y += f64::from(g.h) + f64::from(mb);
+        }
+        let stack_h = (y + f64::from(stack.pad_bottom) + scene_before) as f32;
+        (stack_h - c_layout_h).abs() <= 1e-4 && (stack_h - cp.rect.h).abs() <= 1e-4
     }
 
     /// Restores frozen `El::ride_bottom` offsets for exiting nodes (even once stacks settle or

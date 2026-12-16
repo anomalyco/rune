@@ -17,7 +17,9 @@
 
 use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
 #[cfg(target_os = "linux")]
-use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use winit::platform::wayland::WindowExtWayland;
+#[cfg(all(target_os = "linux", x11))]
+use winit::platform::x11::WindowExtX11;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use winit::window::Window;
 
@@ -160,18 +162,22 @@ impl Frames {
     /// alpha. Returns `None` when the display has no matching CPU buffer path.
     #[cfg(target_os = "linux")]
     pub(crate) fn new(window: &Window, size: (u32, u32), alpha: bool) -> Option<Frames> {
-        match (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw()) {
-            (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(handle)) => {
-                wayland::Frames::new(display.display.as_ptr().cast(), handle.surface.as_ptr().cast(), size, alpha).map(Frames::Wayland)
-            }
-            #[cfg(x11)]
-            (_, RawWindowHandle::Xlib(handle)) => {
-                x11::Frames::new(u32::try_from(handle.window).ok()?, u32::try_from(handle.visual_id).ok()?, alpha).map(Frames::X11)
-            }
-            #[cfg(x11)]
-            (_, RawWindowHandle::Xcb(handle)) => x11::Frames::new(handle.window.get(), handle.visual_id?.get(), alpha).map(Frames::X11),
-            _ => None,
+        if let (Some(display), Some(surface)) =
+            (window.wayland_display_ptr(), window.wayland_surface_ptr())
+        {
+            return wayland::Frames::new(
+                display.as_ptr().cast(),
+                surface.as_ptr().cast(),
+                size,
+                alpha,
+            )
+            .map(Frames::Wayland);
         }
+        #[cfg(x11)]
+        if let (Some(xwin), Some(visual)) = (window.x11_window_id(), window.x11_visual_id()) {
+            return x11::Frames::new(xwin, visual, alpha).map(Frames::X11);
+        }
+        None
     }
 
     #[cfg(all(test, target_os = "linux"))]

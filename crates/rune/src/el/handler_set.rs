@@ -1,9 +1,13 @@
 //! Event, gesture, layout-watch and pointer-feedback handlers shared by `El` and `Node` behind
 //! `Cold<Handlers>`, so elements without callbacks pay one pointer.
 //!
-//! Hot interactive callbacks and pointer-feedback fields stay inline inside `Handlers` (`<= 128 B`
-//! on 64-bit), while rarely set drag/wheel/key/focus/drop/observer handlers live behind
-//! `Handlers::rare: Cold<HandlersRare>` with zero-allocation auto-deref reads.
+//! Three-tier layout for element handlers:
+//! - Tier 1: hot press/hover/cursor callbacks inline in `Handlers` (`<= 128 B` on 64-bit).
+//! - Tier 2: common desktop interactive callbacks (double/middle press, focus, pointer move,
+//!   escape, hover delay, layout, visibility) boxed behind `Handlers::mid: Cold<HandlersMid>`
+//!   (`<= 176 B` on 64-bit).
+//! - Tier 3: rare drag/wheel/key/modal/drop/scroll/clipboard observers boxed behind
+//!   `HandlersMid::rare: Cold<HandlersRare>` with zero-allocation auto-deref reads.
 use std::ops::{Deref, DerefMut};
 
 use crate::cold::{Cold, Empty};
@@ -106,15 +110,16 @@ pub(crate) enum FarFromBottomBasis {
 }
 
 /// Hot interactive handlers kept inline (`<= 128 B` on 64-bit) so buttons and clickable rows never
-/// allocate the ~700 B [`HandlersRare`] tail. Rare fields auto-deref through `rare`.
+/// allocate [`HandlersMid`] or [`HandlersRare`]. Mid and rare fields auto-deref through `mid`.
 #[derive(Clone)]
 pub(crate) struct Handlers {
-    pub(crate) rare: Cold<HandlersRare>,
+    pub(crate) mid: Cold<HandlersMid>,
     pub on_press: Option<PressFn>,
     pub on_secondary_press: Option<PointerFn>,
     pub on_hover: Option<PressFn>,
     pub on_hover_change: Option<WindowFocusFn>,
-    pub press_scale: Option<f32>,
+    /// Target `[sx, sy]` press scale (`[1.0, 1.0]` sentinel when unset, keeping `Handlers <= 128 B`).
+    pub press_scale: [f32; 2],
     pub press_offset: Option<[f32; 2]>,
     pub cursor: Option<Cursor>,
     /// `El::no_disabled_cursor`: keep the enclosing cursor on a disabled control.
@@ -127,6 +132,56 @@ pub(crate) struct Handlers {
 const _: () = assert!(std::mem::size_of::<Handlers>() <= 128);
 
 impl Deref for Handlers {
+    type Target = HandlersMid;
+    #[inline(always)]
+    fn deref(&self) -> &HandlersMid {
+        &self.mid
+    }
+}
+
+impl DerefMut for Handlers {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut HandlersMid {
+        &mut self.mid
+    }
+}
+
+/// Mid-tier desktop interactive callbacks (`<= 176 B` on 64-bit) boxed behind `Handlers::mid` so
+/// rows with double-press, focus, pointer-move, escape, hover-delay, layout, or visibility
+/// callbacks never allocate the ~600 B [`HandlersRare`] tail.
+#[derive(Clone)]
+pub(crate) struct HandlersMid {
+    pub(crate) rare: Cold<HandlersRare>,
+    pub on_double_press: Option<PressFn>,
+    /// `El::on_middle_press`.
+    pub on_middle_press: Option<PressFn>,
+    /// `El::on_focus_change`: this element gained (`true`) or lost (`false`) focus.
+    pub on_focus_change: Option<WindowFocusFn>,
+    /// `El::on_focus_within_change`: focus entered (`true`) or left (`false`) this element or a descendant.
+    pub on_focus_within_change: Option<WindowFocusFn>,
+    /// `El::on_pressing_change`: passive press-ownership observer (`true` on press begin,
+    /// `false` on release, cancellation, loss of ownership, or unmount).
+    pub on_pressing_change: Option<WindowFocusFn>,
+    pub on_pointer_move: Option<PointerFn>,
+    /// `El::on_escape`: what closes this open surface (a popover) on Escape.
+    pub on_escape: Option<PressFn>,
+    pub on_layout: Option<LayoutTxFn>,
+    /// `El::on_visible`: the element came on screen (`true`) or left it.
+    pub on_visible: Option<WindowFocusFn>,
+    /// Seconds the pointer must stay inside, then outside, before `on_hover_change` hears it.
+    pub hover_delay: [f32; 2],
+    /// `El::hover_tracks_bounds`.
+    pub hover_tracks_bounds: bool,
+    /// `El::wheel_passes_below`.
+    pub wheel_passes_below: bool,
+    /// `El::on_layout_any_exact`: report any laid-out rect change without the half-point deadband.
+    pub on_layout_exact: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<HandlersMid>() <= 176);
+
+impl Deref for HandlersMid {
     type Target = HandlersRare;
     #[inline(always)]
     fn deref(&self) -> &HandlersRare {
@@ -134,15 +189,15 @@ impl Deref for Handlers {
     }
 }
 
-impl DerefMut for Handlers {
+impl DerefMut for HandlersMid {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut HandlersRare {
         &mut self.rare
     }
 }
 
-/// Rarely set drag, wheel, keyboard-layer, focus, drop, scroll, layout-observer, and clipboard
-/// handlers allocated behind `Handlers::rare` only when populated.
+/// Rarely set drag, wheel, keyboard-layer, modal, drop, scroll, layout-observer, and clipboard
+/// handlers allocated behind `HandlersMid::rare` only when populated.
 #[derive(Clone)]
 pub(crate) struct HandlersRare {
     pub on_a11y_action: Option<A11yActionFn>,
@@ -163,8 +218,6 @@ pub(crate) struct HandlersRare {
     /// `El::on_spellcheck_languages`: keeps the dictionaries a field's menu chose.
     pub on_spellcheck_languages: Option<LanguagesFn>,
     pub modal: Option<ModalSpec>,
-    /// `El::on_escape`: what closes this open surface (a popover) on Escape.
-    pub on_escape: Option<PressFn>,
     /// `El::on_back_gesture`: predictive back gesture handler (`Started`, `Progressed`, `Cancelled`, `Committed`).
     pub on_back_gesture: Option<BackGestureFn>,
     /// `El::key_layer`: keyboard layer for an open popup while another element keeps focus.
@@ -177,9 +230,6 @@ pub(crate) struct HandlersRare {
     pub menu_shortcut: Option<InputKeyFn>,
     /// `El::on_menu_shortcut_fallback`: fallback window-wide menu shortcut handler (`keys_first`).
     pub menu_shortcut_fallback: Option<InputKeyFn>,
-    pub on_double_press: Option<PressFn>,
-    /// `El::on_middle_press`.
-    pub on_middle_press: Option<PressFn>,
     /// `El::on_press_with`: pointer-only modifier-chord press handlers (`Alt+click`, `Cmd+click`,
     /// etc.), boxed so elements without them pay one pointer inside `Cold<HandlersRare>`.
     #[allow(
@@ -189,22 +239,8 @@ pub(crate) struct HandlersRare {
     pub modified_presses: Option<Box<Vec<ModifiedPress>>>,
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
     pub on_any_press: Option<AnyPressFn>,
-    /// `El::on_pressing_change`: passive press-ownership observer (`true` on press begin,
-    /// `false` on release, cancellation, loss of ownership, or unmount).
-    pub on_pressing_change: Option<WindowFocusFn>,
-    /// `El::on_focus_change`: this element gained (`true`) or lost (`false`) focus.
-    pub on_focus_change: Option<WindowFocusFn>,
-    /// `El::on_focus_within_change`: focus entered (`true`) or left (`false`) this element or a descendant.
-    pub on_focus_within_change: Option<WindowFocusFn>,
-    /// Seconds the pointer must stay inside, then outside, before `on_hover_change` hears it.
-    pub hover_delay: [f32; 2],
-    /// `El::hover_tracks_bounds`.
-    pub hover_tracks_bounds: bool,
-    /// `El::wheel_passes_below`.
-    pub wheel_passes_below: bool,
     /// `El::modal_secondary_repost` on a non-modal dismiss scrim.
     pub secondary_repost: bool,
-    pub on_pointer_move: Option<PointerFn>,
     /// `El::pointer_lock`: declarative relative mouse-look capture.
     pub pointer_lock: Option<PointerMotionFn>,
     /// `on_wheel`, `on_magnify` and the other canvas handlers (`canvas_input.rs`).
@@ -250,17 +286,15 @@ pub(crate) struct HandlersRare {
     pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_fully_visible_rows: Option<VisibleRowsFn>,
     pub on_visible_rows_detail: Option<VisibleRowsDetailFn>,
-    pub on_layout: Option<LayoutTxFn>,
-    /// `El::on_layout_any_exact`: report any laid-out rect change without the half-point deadband.
-    pub on_layout_exact: bool,
     pub on_screen_layout: Option<LayoutTxFn>,
     pub on_drawn_layout: Option<LayoutTxFn>,
-    /// `El::on_visible`: the element came on screen (`true`) or left it.
-    pub on_visible: Option<WindowFocusFn>,
     /// `El::on_intersection`: configurable intersection observer (boxed so unused elements pay 8 bytes).
     pub on_intersection: Option<Box<IntersectionObserver>>,
     /// `El::on_mount`: runs once when this element mounts, in the same frame before drawing.
     pub on_mount: Option<PressFn>,
+    /// `El::on_unmount`: runs once when this element logically unmounts from the live tree
+    /// (removed or entering an exit transition), in the same frame before drawing.
+    pub on_unmount: Option<PressFn>,
     /// `El::drawn_rect_into`: where each frame draws the element.
     pub drawn_rect: Option<crate::Live<[f32; 4]>>,
     /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
@@ -446,9 +480,24 @@ impl LongPressSpec {
 }
 
 impl Handlers {
+    /// Borrows [`HandlersRare`] when both mid and rare tiers are allocated (zero allocation).
+    #[inline(always)]
+    pub(crate) fn rare_get(&self) -> Option<&HandlersRare> {
+        self.mid.get().and_then(|m| m.rare.get())
+    }
+
+    /// Mutably borrows [`HandlersRare`] only when both mid and rare tiers are already allocated,
+    /// avoiding allocating `HandlersMid` on clear/reset paths.
+    #[inline(always)]
+    pub(crate) fn rare_mut_if_some(&mut self) -> Option<&mut HandlersRare> {
+        self.mid
+            .get_mut_if_some()
+            .and_then(|m| m.rare.get_mut_if_some())
+    }
+
     #[inline]
     pub(crate) fn has_long_press(&self) -> bool {
-        self.rare.get().is_some_and(|r| {
+        self.rare_get().is_some_and(|r| {
             r.long_press
                 .as_deref()
                 .is_some_and(LongPressSpec::has_handler)
@@ -457,8 +506,7 @@ impl Handlers {
 
     #[inline]
     pub(crate) fn has_modified_press(&self) -> bool {
-        self.rare
-            .get()
+        self.rare_get()
             .is_some_and(|r| r.modified_presses.as_deref().is_some_and(|m| !m.is_empty()))
     }
 
@@ -473,7 +521,7 @@ impl Handlers {
         if got == 0 {
             return None;
         }
-        let list = self.rare.get()?.modified_presses.as_deref()?;
+        let list = self.rare_get()?.modified_presses.as_deref()?;
         list.iter()
             .rev()
             .find(|entry| {
@@ -483,19 +531,33 @@ impl Handlers {
             .map(|entry| entry.handler.clone())
     }
 
+    /// Active `El::press_scale` / `El::press_scale_xy` factors, or `None` when at the `[1.0, 1.0]` sentinel.
+    #[inline]
+    pub(crate) fn press_scale_opt(&self) -> Option<[f32; 2]> {
+        (self.press_scale != [1.0, 1.0]).then_some(self.press_scale)
+    }
+
+    /// True when `El::press_scale` or `El::press_scale_xy` is set.
+    #[inline]
+    pub(crate) fn has_press_scale(&self) -> bool {
+        self.press_scale != [1.0, 1.0]
+    }
+
     #[inline]
     pub(crate) fn has_primary(&self) -> bool {
         self.on_press.is_some()
             || self.on_hover.is_some()
-            || self.rare.get().is_some_and(|r| {
-                r.on_double_press.is_some()
-                    || r.on_drag.is_some()
-                    || r.drag_out.is_some()
-                    || r.app_drag.is_some()
-                    || r.pointer_lock.is_some()
-                    || r.long_press
-                        .as_deref()
-                        .is_some_and(LongPressSpec::has_handler)
+            || self.mid.get().is_some_and(|m| {
+                m.on_double_press.is_some()
+                    || m.rare.get().is_some_and(|r| {
+                        r.on_drag.is_some()
+                            || r.drag_out.is_some()
+                            || r.app_drag.is_some()
+                            || r.pointer_lock.is_some()
+                            || r.long_press
+                                .as_deref()
+                                .is_some_and(LongPressSpec::has_handler)
+                    })
             })
     }
 
@@ -505,31 +567,33 @@ impl Handlers {
             || self.on_secondary_press.is_some()
             || self.on_hover.is_some()
             || self.on_hover_change.is_some()
-            || self.rare.get().is_some_and(|r| {
-                r.on_pointer_move.is_some()
-                    || r.pointer_lock.is_some()
-                    || r.on_double_press.is_some()
-                    || r.on_middle_press.is_some()
-                    || r.modified_presses.as_deref().is_some_and(|m| !m.is_empty())
-                    || r.on_drag.is_some()
-                    || r.drag_out.is_some()
-                    || r.app_drag.is_some()
-                    || r.long_press
-                        .as_deref()
-                        .is_some_and(LongPressSpec::has_handler)
-                    || r.system_context_menu.is_some()
-                    || r.modal.is_some()
-                    || r.control_click_presses
-                    || r.gestures.as_ref().is_some_and(|g| g.takes_gestures())
+            || self.mid.get().is_some_and(|m| {
+                m.on_pointer_move.is_some()
+                    || m.on_double_press.is_some()
+                    || m.on_middle_press.is_some()
+                    || m.rare.get().is_some_and(|r| {
+                        r.pointer_lock.is_some()
+                            || r.modified_presses.as_deref().is_some_and(|m| !m.is_empty())
+                            || r.on_drag.is_some()
+                            || r.drag_out.is_some()
+                            || r.app_drag.is_some()
+                            || r.long_press
+                                .as_deref()
+                                .is_some_and(LongPressSpec::has_handler)
+                            || r.system_context_menu.is_some()
+                            || r.modal.is_some()
+                            || r.control_click_presses
+                            || r.gestures.as_ref().is_some_and(|g| g.takes_gestures())
+                    })
             })
     }
 
-    /// Resets every field back to [`Handlers::EMPTY`], dropping closures and `Cold<HandlersRare>`
+    /// Resets every field back to [`Handlers::EMPTY`], dropping closures and `Cold<HandlersMid>`
     /// in place (strictly outside any TLS pool borrow).
     #[inline]
     pub(crate) fn reset_to_empty(&mut self) {
         let Self {
-            rare,
+            mid,
             on_press,
             on_secondary_press,
             on_hover,
@@ -540,12 +604,12 @@ impl Handlers {
             no_disabled_cursor,
             press_on_down,
         } = self;
-        *rare = Cold::NONE;
+        *mid = Cold::NONE;
         *on_press = None;
         *on_secondary_press = None;
         *on_hover = None;
         *on_hover_change = None;
-        *press_scale = None;
+        *press_scale = [1.0, 1.0];
         *press_offset = None;
         *cursor = None;
         *no_disabled_cursor = false;
@@ -555,12 +619,12 @@ impl Handlers {
 
 impl Empty for Handlers {
     const EMPTY: &'static Self = &Handlers {
-        rare: Cold::NONE,
+        mid: Cold::NONE,
         on_press: None,
         on_secondary_press: None,
         on_hover: None,
         on_hover_change: None,
-        press_scale: None,
+        press_scale: [1.0, 1.0],
         press_offset: None,
         cursor: None,
         no_disabled_cursor: false,
@@ -580,6 +644,25 @@ impl Empty for Handlers {
     }
 }
 
+impl Empty for HandlersMid {
+    const EMPTY: &'static Self = &HandlersMid {
+        rare: Cold::NONE,
+        on_double_press: None,
+        on_middle_press: None,
+        on_focus_change: None,
+        on_focus_within_change: None,
+        on_pressing_change: None,
+        on_pointer_move: None,
+        on_escape: None,
+        on_layout: None,
+        on_visible: None,
+        hover_delay: [0.0; 2],
+        hover_tracks_bounds: false,
+        wheel_passes_below: false,
+        on_layout_exact: false,
+    };
+}
+
 impl Empty for HandlersRare {
     const EMPTY: &'static Self = &HandlersRare {
         on_a11y_action: None,
@@ -590,25 +673,15 @@ impl Empty for HandlersRare {
         on_spellcheck: None,
         on_spellcheck_languages: None,
         modal: None,
-        on_escape: None,
         on_back_gesture: None,
         key_layer: None,
         key_layer_up: None,
         menu_bar_key: None,
         menu_shortcut: None,
         menu_shortcut_fallback: None,
-        on_double_press: None,
-        on_middle_press: None,
         modified_presses: None,
         on_any_press: None,
-        on_pressing_change: None,
-        on_focus_change: None,
-        on_focus_within_change: None,
-        hover_delay: [0.0; 2],
-        hover_tracks_bounds: false,
-        wheel_passes_below: false,
         secondary_repost: false,
-        on_pointer_move: None,
         pointer_lock: None,
         gestures: None,
         on_drag: None,
@@ -638,13 +711,11 @@ impl Empty for HandlersRare {
         on_visible_rows: None,
         on_fully_visible_rows: None,
         on_visible_rows_detail: None,
-        on_layout: None,
-        on_layout_exact: false,
         on_screen_layout: None,
         on_drawn_layout: None,
-        on_visible: None,
         on_intersection: None,
         on_mount: None,
+        on_unmount: None,
         drawn_rect: None,
         reveal_caret: None,
         on_scroll_offset: None,

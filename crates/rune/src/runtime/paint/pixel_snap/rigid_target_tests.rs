@@ -589,7 +589,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
             .sticky_top(0.0)
             .child(text("Header").color(Color::BLACK));
         let steps = col().key("steps").w_full().children([
-            el().w_full().h(572.0),
+            el().w_full().h(424.0),
             row()
                 .key("lifted-last")
                 .w_full()
@@ -597,6 +597,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 .center_y()
                 .fill(BLUE)
                 .child(text("Lifted line").color(GREEN)),
+            el().w_full().h(148.0),
         ]);
         let body = col()
             .key("steps-box")
@@ -830,5 +831,53 @@ fn targeted_rigid_release_is_monotone_and_lands_at_rest_without_settling_tail() 
         assert_eq!(gl_land, [false, false], "case {idx}: must land directly at Rest");
         assert!(!g.easing(), "case {idx}: must not schedule RIGID_SETTLE tail");
         assert!(!g.has_active_rigid(id), "case {idx}: rigid track must be idle at Rest");
+    }
+}
+
+#[test]
+fn glides_under_subpixel_rigid_shift_stay_bit_exact_without_double_phase_ease() {
+    let rest = [0.0, 517.0, 240.0, 545.0];
+    let r0 = [0.0, 35.0, 300.0, 70.0];
+
+    // 1. Explicit active RigidGlide starting directly on an integer-aligned first moving frame
+    //    (by_y = 10.0 -> rigid_y = -621.25, eff_y = -621.0 == round(-621.25)): must stay bit-exact
+    //    at [35.0, 70.0] with zero +0.25 * (10.0 / 13.75) drift and zero follow residual for children.
+    let id = NodeId(950);
+    let mut g = Glides::default();
+    g.begin_frame(0.0, [300.0, 320.0]);
+    let m0 = super::Motion { by: [0.0, 13.75, 0.0, 13.75], rest, k: 1.0 };
+    let (out0, _) = g.glide(id, m0, r0, super::RigidSnap::rigid_only([0.0, -625.0]), None);
+    assert_eq!(out0, r0);
+
+    for (step, &by_y) in [10.0_f32, 7.25, 4.0, 2.25, 0.5, 0.0].iter().enumerate() {
+        g.begin_frame((step as f64 + 1.0) / 60.0, [300.0, 320.0]);
+        let rigid_y = -611.25 - by_y;
+        let eff_y = rigid_y + 0.25;
+        let m = super::Motion { by: [0.0, by_y, 0.0, by_y], rest, k: 1.0 };
+        let ctx = super::RigidSnap { rigid_gliding: [false, true], ..super::RigidSnap::with_shift([0.0, rigid_y], [0.0, eff_y]) };
+        let (out, parent) = g.glide(id, m, r0, ctx, None);
+        assert_eq!(out[1], 35.0, "step={step} by_y={by_y}: top edge drifted from 35.0 to {}", out[1]);
+        assert_eq!(out[3], 70.0, "step={step} by_y={by_y}: bottom edge drifted from 70.0 to {}", out[3]);
+        assert_eq!([parent.left[1], parent.left[3]], [0.0, 0.0], "step={step}: rigid-owned axis must not leak phase follow");
+    }
+    // Settle frame after rigid_gliding flips false keeps the exact same landing pixels.
+    g.begin_frame(7.0 / 60.0, [300.0, 320.0]);
+    let m_end = super::Motion { by: [0.0; 4], rest, k: 1.0 };
+    let (out_end, _) = g.glide(id, m_end, r0, super::RigidSnap::rigid_only([0.0, -611.25]), None);
+    assert_eq!([out_end[1], out_end[3]], [35.0, 70.0]);
+
+    // 2. Fallback residual detection when callers pass only a fractional shift via RigidSnap::with_shift.
+    let id_fb = NodeId(951);
+    g.begin_frame(8.0 / 60.0, [300.0, 320.0]);
+    let (fb0, _) = g.glide(id_fb, m0, r0, super::RigidSnap::rigid_only([0.0, -625.0]), None);
+    assert_eq!(fb0, r0);
+    for (step, &by_y) in [10.5_f32, 4.0, 0.0].iter().enumerate() {
+        g.begin_frame((step as f64 + 9.0) / 60.0, [300.0, 320.0]);
+        let rigid_y = -611.25 - by_y;
+        let eff_y = rigid_y + 0.25;
+        let m = super::Motion { by: [0.0, by_y, 0.0, by_y], rest, k: 1.0 };
+        let (out, _) = g.glide(id_fb, m, r0, super::RigidSnap::with_shift([0.0, rigid_y], [0.0, eff_y]), None);
+        assert_eq!(out[1], 35.0, "fallback step={step} by_y={by_y}: top edge drifted to {}", out[1]);
+        assert_eq!(out[3], 70.0, "fallback step={step} by_y={by_y}: bottom edge drifted to {}", out[3]);
     }
 }

@@ -8,8 +8,6 @@ use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
-use bytemuck::{Pod, Zeroable};
-
 use super::plan::Planned;
 use super::*;
 
@@ -154,7 +152,7 @@ impl LayerMaskDraw {
 
 /// GPU uniform block matching `MaskUniforms` in [`WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct MaskUniforms {
     /// `[center_x, center_y, dx / span, dy / span]` in device pixels.
     pub box_center_axis: [f32; 4],
@@ -170,6 +168,9 @@ const _: () = {
     assert!(offset_of!(MaskUniforms, mask_meta) == 16);
     assert!(offset_of!(MaskUniforms, stops) == 32);
 };
+crate::pod::impl_pod_zeroable!(MaskUniforms {
+    box_center_axis: [f32; 4], mask_meta: [u32; 4], stops: [[f32; 4]; MAX_MASK_STOPS / 2],
+});
 
 /// Vertex + fragment shader body appended to `clip.wgsl` (`uber_wgsl::CLIP`).
 ///
@@ -315,12 +316,12 @@ pub fn source() -> String {
 }
 
 /// Group 1 bind-group layout entries for linear-gradient alpha-masked layer compositing.
-pub const fn mask_bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [wgpu::BindGroupLayoutEntry {
+pub const fn mask_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 1] {
+    [rune_gpu::BindGroupLayoutEntry {
         binding: 0,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
+        visibility: rune_gpu::ShaderStages::FRAGMENT,
+        ty: rune_gpu::BindingType::Buffer {
+            ty: rune_gpu::BufferBindingType::Uniform,
             has_dynamic_offset: true,
             min_binding_size: NonZeroU64::new(size_of::<MaskUniforms>() as u64),
         },
@@ -345,15 +346,15 @@ pub const fn layer_mask_abi_hash() -> u64 {
 /// Compiles the linear-mask layer composite pipeline directly from WGSL (bypassing DXBC), for
 /// `regen_dxbc` and `dxbc_tests`.
 pub(crate) fn compile_wgsl_now(
-    device: &wgpu::Device,
-    bind_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    bind_layout: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
 ) {
-    let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let mask_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("linear mask bind layout"),
         entries: &mask_bind_entries(),
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("linear mask layer composite"),
         bind_group_layouts: &[Some(bind_layout), Some(&mask_layout)],
         immediate_size: 0,
@@ -371,10 +372,10 @@ pub(crate) fn compile_wgsl_now(
             primitive: super::super::metallib::uber_primitive(),
             fragment_entry: Some("fs"),
             fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format,
                 blend: Some(super::super::blend_mode_state(BlendMode::Normal)),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
             cache: None,
         },
@@ -382,24 +383,24 @@ pub(crate) fn compile_wgsl_now(
 }
 
 fn make_uniform_slab(
-    device: &wgpu::Device,
-    mask_layout: &wgpu::BindGroupLayout,
+    device: &rune_gpu::Device,
+    mask_layout: &rune_gpu::BindGroupLayout,
     stride: u32,
     capacity: usize,
-) -> (rune_staging::OwnedBuffer, wgpu::BindGroup) {
+) -> (rune_staging::OwnedBuffer, rune_gpu::BindGroup) {
     let bytes = u64::from(stride) * (capacity.max(1) as u64);
-    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("linear mask uniforms"),
         size: bytes,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bind_group = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
         label: Some("linear mask uniforms"),
         layout: mask_layout,
-        entries: &[wgpu::BindGroupEntry {
+        entries: &[rune_gpu::BindGroupEntry {
             binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
                 buffer: &buffer,
                 offset: 0,
                 size: NonZeroU64::new(size_of::<MaskUniforms>() as u64),
@@ -413,18 +414,18 @@ fn make_uniform_slab(
 /// linear-gradient alpha-masked layers.
 pub struct MaskPipelines {
     uber_key: crate::pipelines::cache::UberKey,
-    layout: wgpu::PipelineLayout,
-    mask_layout: wgpu::BindGroupLayout,
+    layout: rune_gpu::PipelineLayout,
+    mask_layout: rune_gpu::BindGroupLayout,
     shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     shaders_precompiled: bool,
     #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
     last_built_precompiled: bool,
-    entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
+    entries: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
     uniforms: rune_staging::OwnedBuffer,
-    pub bind_group: wgpu::BindGroup,
+    pub bind_group: rune_gpu::BindGroup,
     upload_meta: super::descriptor::SlotMeta,
 }
 
@@ -435,15 +436,16 @@ impl MaskPipelines {
     }
 
     pub fn new(
-        device: &wgpu::Device,
-        bind_layout: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        bind_layout: &rune_gpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
     ) -> Self {
-        let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        rune_gpu::register_effects_metallib();
+        let mask_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("linear mask bind layout"),
             entries: &mask_bind_entries(),
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("linear mask layer composite"),
             bind_group_layouts: &[Some(bind_layout), Some(&mask_layout)],
             immediate_size: 0,
@@ -498,13 +500,13 @@ impl MaskPipelines {
         self.last_built_precompiled
     }
 
-    fn ensure_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn ensure_shaders(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.shader.is_some() {
             return;
         }
         let wgsl = source();
         #[cfg(target_os = "windows")]
-        let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
+        let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm
             && matches!(self.uber_key, crate::pipelines::cache::UberKey::Windfoil { precompiled: true })
         {
             crate::dxbc::layer_mask(device, &wgsl)
@@ -527,7 +529,7 @@ impl MaskPipelines {
         self.shader = Some(shaders);
     }
 
-    pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: BlendMode) {
+    pub fn ensure(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, blend: BlendMode) {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
@@ -544,10 +546,10 @@ impl MaskPipelines {
                     primitive: super::super::metallib::uber_primitive(),
                     fragment_entry: Some("fs"),
                     fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format,
                         blend: Some(super::super::blend_mode_state(blend)),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                     cache: pipeline_cache.as_deref(),
                 },
@@ -587,7 +589,7 @@ impl MaskPipelines {
         self.entries.push((format, blend, pipeline));
     }
 
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         // At most `BlendMode::COUNT` distinct modes: dedup on the stack in first-seen order.
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
         let mut len = 1;
@@ -604,7 +606,7 @@ impl MaskPipelines {
 
     fn upload(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         masks: &[LayerMaskDraw],
         ctx: super::descriptor::DescriptorCtx,
@@ -636,7 +638,7 @@ impl MaskPipelines {
     }
 
     #[inline]
-    pub fn get(&self, format: wgpu::TextureFormat, blend: BlendMode) -> Option<&wgpu::RenderPipeline> {
+    pub fn get(&self, format: rune_gpu::TextureFormat, blend: BlendMode) -> Option<&rune_gpu::RenderPipeline> {
         self.entries.iter().find(|(f, b, _)| *f == format && *b == blend).map(|(_, _, p)| p)
     }
 
@@ -649,7 +651,7 @@ impl MaskPipelines {
 impl Renderer {
     /// Ensures the lazy linear-mask composite pipeline exists for every active target format when
     /// the current frame contains at least one visible masked layer.
-    pub fn ensure_mask_layer_pipelines(&mut self, device: &wgpu::Device, plus_lighter: bool) {
+    pub fn ensure_mask_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
         // Runs every frame with an isolated layer: dedup the (at most `BlendMode::COUNT`) modes
         // on the stack in first-seen order instead of allocating a `Vec`.
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
@@ -694,7 +696,7 @@ impl Renderer {
     }
 
     /// Uploads uniform blocks for this frame's pending linear-mask draws when the cache is active.
-    pub fn upload_layer_masks(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
+    pub fn upload_layer_masks(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
         if self.layers.mask.is_some() && self.layers.plan.iter().any(|l| l.mask.is_some()) {
             let ctx = self.descriptor_ctx(staging);
             let layers = &mut self.layers;
@@ -708,7 +710,7 @@ impl Renderer {
     pub fn draw_masked_layer(
         &self,
         pass: &mut ActivePass<'_, '_>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
         target: &Target,
         mask_idx: usize,
@@ -718,8 +720,8 @@ impl Renderer {
 
     pub(crate) fn draw_masked_pass(
         &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        format: wgpu::TextureFormat,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
         blend: BlendMode,
         target: &Target,
         mask_idx: usize,

@@ -15,9 +15,16 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
+pub(crate) fn gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    // Lock pass-through hooks before `Instance::new` so `--lib` tests exercise real staging blits.
+    crate::set_direct(|_, _, _| false);
+    crate::set_direct_texture(|_, _, _| false);
+    crate::set_direct_texture_rect(|_, _, _, _, _, _| false);
+    crate::set_direct_copy_texture_rows(|_, _, _| false);
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    desc.backend_options.noop.enable = true;
+    let instance = rune_gpu::Instance::new(desc);
+    let adapter = match block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
         Err(error) => {
             if std::env::var_os("RUNE_ALLOW_NO_GPU")
@@ -29,27 +36,27 @@ pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
             panic!("a wgpu adapter: {error}");
         }
     };
-    Some(block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("a wgpu device"))
+    Some(block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).expect("a wgpu device"))
 }
 
-pub(crate) fn texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+pub(crate) fn texture(device: &rune_gpu::Device, width: u32, height: u32) -> rune_gpu::Texture {
+    device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("staging test texture"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::COPY_DST,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        usage: rune_gpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
 
-pub(crate) fn flush_and_wait(device: &wgpu::Device, queue: &wgpu::Queue, staging: &Staging) {
+pub(crate) fn flush_and_wait(device: &rune_gpu::Device, queue: &rune_gpu::Queue, staging: &Staging) {
     let mut encoder = device.create_command_encoder(&Default::default());
     staging.flush(&mut encoder);
     queue.submit([encoder.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
 }
 
 /// 1 MiB and 2 MiB uploads are kept on return and reused within `KEEP_BYTES` (2 MiB) without
@@ -79,10 +86,10 @@ fn large_chunks_up_to_keep_bytes_are_reused() {
 
     // 4 MiB: exceeds KEEP_BYTES (2 MiB), so first write is one-shot oversized and second allocates fresh.
     let staging_4m = Staging::new(&device, &queue);
-    let buf_4m = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf_4m = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging test 4m"),
         size: 4 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let data_4m = vec![0xCCu8; 4 << 20];
@@ -94,10 +101,10 @@ fn large_chunks_up_to_keep_bytes_are_reused() {
     assert_eq!(kept_normal_bytes(&staging_4m), 0);
 
     // Active normal ring enforces KEEP_CHUNKS (8) without cutting off small 128 KiB chunks early.
-    let buf_small = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf_small = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging keep cap buf"),
         size: 1 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let st_cap = Staging::new(&device, &queue);
@@ -110,7 +117,7 @@ fn large_chunks_up_to_keep_bytes_are_reused() {
         encs.push(enc.finish());
     }
     queue.submit(encs);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(kept_normal_bytes(&st_cap), (KEEP_CHUNKS as u64) * CHUNK, "active ring caps kept chunks at KEEP_CHUNKS (8)");
 }
 
@@ -147,10 +154,10 @@ fn stage_picks_smallest_fitting_free_chunk() {
 #[test]
 fn mixed_size_return_displaces_smaller_free_chunk_for_steady_1mib_reuse() {
     let Some((device, queue)) = gpu() else { return };
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging mixed displacement buf"),
         size: 2 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let small_4k = vec![0x11u8; 4096];
@@ -170,7 +177,7 @@ fn mixed_size_return_displaces_smaller_free_chunk_for_steady_1mib_reuse() {
     st.write_buffer(&buf, 0, &data_1m);
     st.flush(&mut enc2);
     queue.submit([enc1.finish(), enc2.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     // Stale 128 KiB chunk is evicted so both 1 MiB chunks fit in KEEP_BYTES (2 MiB).
     assert_eq!(kept_normal_bytes(&st), 2 << 20);
 
@@ -183,7 +190,7 @@ fn mixed_size_return_displaces_smaller_free_chunk_for_steady_1mib_reuse() {
         st.write_buffer(&buf, 0, &data_1m);
         st.flush(&mut b);
         queue.submit([a.finish(), b.finish()]);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     }
     assert_eq!(st.stats().chunks, steady_chunks, "recurring 2-in-flight 1 MiB uploads allocate 0 new chunks");
 
@@ -276,14 +283,14 @@ fn recurring_oversized_1080x2400_reuses_10mib_chunks_serial_and_pipelined() {
 
     // 2-in-flight pipelined loop: keep previous submission in flight while submitting the next.
     let pipelined = Staging::new(&device, &queue);
-    let mut prev: Option<wgpu::SubmissionIndex> = None;
+    let mut prev: Option<rune_gpu::SubmissionIndex> = None;
     for i in 0..12 {
         pipelined.write_texture_rows(&tex, 0, &frame);
         let mut enc = device.create_command_encoder(&Default::default());
         pipelined.flush(&mut enc);
         let sub = queue.submit([enc.finish()]);
         if let Some(old) = prev.replace(sub) {
-            device.poll(wgpu::PollType::Wait { submission_index: Some(old), timeout: None }).unwrap();
+            device.poll(rune_gpu::PollType::Wait { submission_index: Some(old), timeout: None }).unwrap();
         }
         if i == 4 {
             // By frame 5 (index 4), warmup (1 one-shot + at most 2 pipelined chunks) is done.
@@ -292,7 +299,7 @@ fn recurring_oversized_1080x2400_reuses_10mib_chunks_serial_and_pipelined() {
         }
     }
     if let Some(old) = prev.take() {
-        device.poll(wgpu::PollType::Wait { submission_index: Some(old), timeout: None }).unwrap();
+        device.poll(rune_gpu::PollType::Wait { submission_index: Some(old), timeout: None }).unwrap();
     }
     let chunks_before_steady = pipelined.stats().chunks;
     for _ in 0..6 {
@@ -301,11 +308,11 @@ fn recurring_oversized_1080x2400_reuses_10mib_chunks_serial_and_pipelined() {
         pipelined.flush(&mut enc);
         let sub = queue.submit([enc.finish()]);
         if let Some(old) = prev.replace(sub) {
-            device.poll(wgpu::PollType::Wait { submission_index: Some(old), timeout: None }).unwrap();
+            device.poll(rune_gpu::PollType::Wait { submission_index: Some(old), timeout: None }).unwrap();
         }
     }
     if let Some(old) = prev.take() {
-        device.poll(wgpu::PollType::Wait { submission_index: Some(old), timeout: None }).unwrap();
+        device.poll(rune_gpu::PollType::Wait { submission_index: Some(old), timeout: None }).unwrap();
     }
     assert_eq!(pipelined.stats().chunks, chunks_before_steady, "steady 2-in-flight pipelined stream allocates 0 new chunks/frame");
     let (count, bytes) = kept_oversized(&pipelined);
@@ -320,10 +327,10 @@ fn oversized_pool_bounds_and_2x_slack_limit() {
     let Some((device, queue)) = gpu() else { return };
 
     // > 20 MiB is never kept even when repeated (e.g. 24 MiB / 32 MiB 4K uploads stay one-shot).
-    let buf_24m = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf_24m = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging test 24m"),
         size: 24 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let data_24m = vec![0x11u8; 24 << 20];
@@ -336,10 +343,10 @@ fn oversized_pool_bounds_and_2x_slack_limit() {
     assert_eq!(kept_oversized(&st_24m), (0, 0));
 
     // Byte cap: two 12 MiB chunks cannot both stay under 20 MiB, so oldest is evicted.
-    let buf_16m = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf_16m = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging test 16m"),
         size: 16 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let st = Staging::new(&device, &queue);
@@ -363,7 +370,7 @@ fn oversized_pool_bounds_and_2x_slack_limit() {
     st.write_buffer(&buf_16m, 0, &data_12m);
     st.flush(&mut enc2);
     queue.submit([enc1.finish(), enc2.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let (count, bytes) = kept_oversized(&st);
     assert_eq!((count, bytes), (1, 12 << 20), "20 MiB byte cap evicts oldest 12 MiB chunk");
 
@@ -388,10 +395,10 @@ fn oversized_pool_bounds_and_2x_slack_limit() {
 #[test]
 fn intermittent_oversized_every_5_flushes_stays_pooled_without_thrash() {
     let Some((device, queue)) = gpu() else { return };
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging intermittent 4m"),
         size: 4 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let frame_4m = vec![0x66u8; 4 << 20];
@@ -426,10 +433,10 @@ fn intermittent_oversized_every_5_flushes_stays_pooled_without_thrash() {
 #[test]
 fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     let Some((device, queue)) = gpu() else { return };
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging idle test"),
         size: 10 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let big = vec![0x77u8; 8 << 20];
@@ -493,7 +500,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     let sub = queue.submit([enc.finish()]);
     assert!(st2.has_oversized_in_flight(), "recyclable oversized chunk reports in-flight before poll");
 
-    device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
+    device.poll(rune_gpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
     assert!(!st2.has_oversized_in_flight(), "in-flight clears once GPU completes and returns chunk");
     st2.trim_oversized();
     assert_eq!(kept_oversized(&st2), (0, 0), "trim_oversized drops returned and free oversized chunks");
@@ -516,7 +523,7 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
         drop(empty_enc);
     }
     let sub = queue.submit([late_enc.finish()]);
-    device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
+    device.poll(rune_gpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
     assert_eq!(st3.lost(), 0, "late return after eviction must not increment lost()");
     assert!(!st3.has_oversized_in_flight(), "in-flight clears after late completion");
     assert!(st3.lock().oversized_free.is_empty());
@@ -526,10 +533,10 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
     );
 
     // 4. Non-poolable (> OVERSIZED_KEEP_BYTES) one-shot uploads do NOT keep an older pool warm.
-    let buf_big = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf_big = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging non-poolable test"),
         size: 24 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let huge = vec![0x99u8; 24 << 20];
@@ -560,14 +567,14 @@ fn oversized_evicts_after_idle_flushes_and_on_trim_oversized() {
 fn write_texture_rect_writes_unaligned_subrects_without_clobbering_neighbors() {
     let Some((device, queue)) = gpu() else { return };
     let (w, h) = (32u32, 16u32);
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+    let tex = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("staging rect test"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Rgba8Unorm,
+        usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let st = Staging::new(&device, &queue);
@@ -584,25 +591,25 @@ fn write_texture_rect_writes_unaligned_subrects_without_clobbering_neighbors() {
     flush_and_wait(&device, &queue, &st);
 
     let bpr = padded_row_bytes(w, 4);
-    let rb = device.create_buffer(&wgpu::BufferDescriptor {
+    let rb = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging rect readback"),
         size: u64::from(bpr) * u64::from(h),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
         tex.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &rb,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     queue.submit([enc.finish()]);
     let slice = rb.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let pixels = unpad_rows(&slice.get_mapped_range().unwrap(), w as usize * 4, h, bpr);
     let px = |x: u32, y: u32| -> [u8; 4] {
         let i = ((y * w + x) * 4) as usize;
@@ -622,14 +629,14 @@ fn write_texture_rect_writes_unaligned_subrects_without_clobbering_neighbors() {
 #[test]
 fn texture_writes_out_of_range_or_without_a_block_size_stage_nothing() {
     let Some((device, queue)) = gpu() else { return };
-    let depth = device.create_texture(&wgpu::TextureDescriptor {
+    let depth = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("staging depth-stencil"),
-        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth24PlusStencil8,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: rune_gpu::TextureFormat::Depth24PlusStencil8,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let st = Staging::new(&device, &queue);
@@ -653,7 +660,7 @@ fn texture_writes_out_of_range_or_without_a_block_size_stage_nothing() {
 /// Row strides, buffer sizes and unpadding can't overflow or read past the data.
 #[test]
 fn row_math_saturates_and_unpad_stops_at_the_data() {
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let max = u32::MAX / align * align;
     assert_eq!(padded_row_bytes(u32::MAX, 4), max, "saturates to the largest aligned stride");
     assert_eq!(padded_row_bytes(u32::MAX / 4 + 1, 4), max);
@@ -669,9 +676,9 @@ fn row_math_saturates_and_unpad_stops_at_the_data() {
 #[test]
 fn grow_buffer_past_the_largest_power_of_two_saturates() {
     let Some((device, _queue)) = gpu() else { return };
-    let mut grow = GrowBuffer::new(&device, "grow test", wgpu::BufferUsages::STORAGE, 16, 4, 64);
+    let mut grow = GrowBuffer::new(&device, "grow test", rune_gpu::BufferUsages::STORAGE, 16, 4, 64);
     let count = (usize::MAX >> 1) + 2;
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     assert!(grow.ensure(&device, count));
     let err = block_on(scope.pop());
     assert_eq!(grow.capacity(), count);
@@ -685,10 +692,10 @@ fn grow_buffer_past_the_largest_power_of_two_saturates() {
 #[test]
 fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     let Some((device, queue)) = gpu() else { return };
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging idle trim buf"),
         size: 2 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let big_2m = vec![0xAAu8; 2 << 20];
@@ -704,11 +711,11 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     st.write_buffer(&buf, 0, &small_4k);
     st.flush(&mut enc2);
     queue.submit([enc1.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     // Move the 2 MiB chunk into `free` before the 128 KiB chunk returns.
     assert_eq!(kept_normal_bytes(&st), 2 << 20);
     queue.submit([enc2.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
 
     st.trim_oversized();
     assert_eq!(kept_normal_bytes(&st), CHUNK, "2 MiB chunk dropped while returning 128 KiB chunk stays warm");
@@ -730,7 +737,7 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     st2.write_buffer(&buf, 0, &small_4k);
     st2.flush(&mut e3);
     queue.submit([e1.finish(), e2.finish(), e3.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
 
     st2.trim_oversized();
     let (count, bytes) = {
@@ -741,10 +748,10 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
 
     // Case 3: oversized pool is `Pooled` while `free` holds a stale 2 MiB chunk and `returned`
     // holds a 128 KiB warm chunk; evicting oversized must drop the 2 MiB chunk and keep 128 KiB.
-    let buf_big = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf_big = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging idle trim oversized buf"),
         size: 8 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let big_8m = vec![0xDDu8; 8 << 20];
@@ -763,10 +770,10 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     st3.write_buffer(&buf, 0, &small_4k);
     st3.flush(&mut e_small);
     queue.submit([e_big.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(kept_normal_bytes(&st3), 2 << 20);
     queue.submit([e_small.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     // Pool is active (`IdleCounting`), so `Event::Trim` takes the `Effect::Evict` arm.
     assert!(matches!(st3.lock().oversized, oversized::State::IdleCounting { .. }));
 
@@ -789,9 +796,9 @@ fn trim_oversized_trims_normal_free_chunks_to_idle_floor_keeping_smallest() {
     st4.flush(&mut f_small);
     // Submit sequentially and poll each so FIFO channel order is guaranteed to be [2 MiB, 128 KiB].
     queue.submit([f_big.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     queue.submit([f_small.finish()]);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
 
     st4.trim_oversized();
     assert_eq!(
@@ -834,14 +841,14 @@ fn write_texture_rect_aligns_buffer_offsets_to_512_bytes() {
 fn copy_texture_rows_preserves_fifo_order_between_staged_writes() {
     let Some((device, queue)) = gpu() else { return };
     let make_copyable = |h: u32| {
-        device.create_texture(&wgpu::TextureDescriptor {
+        device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("copyable staging texture"),
-            size: wgpu::Extent3d { width: 64, height: h, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: 64, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba8Unorm,
+            usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     };
@@ -862,25 +869,25 @@ fn copy_texture_rows_preserves_fifo_order_between_staged_writes() {
     }
     flush_and_wait(&device, &queue, &st);
 
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+    let readback = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("copy_texture_rows readback"),
         size: 64 * 4 * 4,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
         grown.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None },
+            layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None },
         },
-        wgpu::Extent3d { width: 64, height: 4, depth_or_array_layers: 1 },
+        rune_gpu::Extent3d { width: 64, height: 4, depth_or_array_layers: 1 },
     );
     queue.submit([enc.finish()]);
     let slice = readback.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let got = slice.get_mapped_range().expect("mapped readback");
     assert_eq!(&got[0..256], &row0[..]);
     assert_eq!(&got[256..512], &row1[..]);
@@ -892,14 +899,14 @@ fn copy_texture_rows_preserves_fifo_order_between_staged_writes() {
 fn copy_only_record_clears_busy_and_tracks_dropped_encoder_loss() {
     let Some((device, queue)) = gpu() else { return };
     let make_copyable = |h: u32| {
-        device.create_texture(&wgpu::TextureDescriptor {
+        device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("copy-only staging test"),
-            size: wgpu::Extent3d { width: 64, height: h, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: 64, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba8Unorm,
+            usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     };
@@ -932,7 +939,7 @@ fn grow_buffer_shrink_if_oversized_recreates_at_4x_hysteresis() {
     let mut buf = GrowBuffer::new(
         &device,
         "shrink test",
-        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         stride,
         256,
         0,
@@ -966,10 +973,10 @@ fn single_arc_handle_and_trim_drop_in_flight_after_staging_teardown() {
     assert_eq!(std::mem::size_of::<Staging>(), std::mem::size_of::<usize>());
     assert_eq!(std::mem::align_of::<StagingAtomics>(), 64);
     let Some((device, queue)) = gpu() else { return };
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("staging teardown buf"),
         size: 1 << 20,
-        usage: wgpu::BufferUsages::COPY_DST,
+        usage: rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let st = Staging::new(&device, &queue);
@@ -982,5 +989,5 @@ fn single_arc_handle_and_trim_drop_in_flight_after_staging_teardown() {
     // immediately so the completion callback drops the returned buffer without leaking or panicking.
     drop(st);
     drop(cloned);
-    device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
+    device.poll(rune_gpu::PollType::Wait { submission_index: Some(sub), timeout: None }).unwrap();
 }

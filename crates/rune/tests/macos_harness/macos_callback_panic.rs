@@ -18,11 +18,11 @@ mod mac {
     use objc2_app_kit::{NSApplication, NSEventMask};
     use objc2_foundation::{NSDate, NSString};
     use rune::{App, AppSpec, Cx, El, RunOptions, Tx, el};
-    use winit::application::ApplicationHandler;
-    use winit::event::WindowEvent;
-    use winit::event_loop::{ActiveEventLoop, EventLoop};
-    use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-    use winit::window::WindowId;
+    use rune_window::application::ApplicationHandler;
+    use rune_window::event::WindowEvent;
+    use rune_window::event_loop::{ActiveEventLoop, EventLoop};
+    use rune_window::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+    use rune_window::window::WindowId;
 
     const CASE: &str = "RUNE_MACOS_PANIC_CASE";
 
@@ -90,14 +90,26 @@ mod mac {
         }
     }
 
-    pub fn main() {
-        if std::env::var_os(CASE).is_some() {
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(15));
-                eprintln!("macos_callback_panic: child timed out");
-                std::process::exit(99);
-            });
+    struct WatchdogGuard(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for WatchdogGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() { let _sent = tx.send(()); }
         }
+    }
+
+    pub fn main() {
+        let _watchdog = if std::env::var_os(CASE).is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if matches!(rx.recv_timeout(Duration::from_secs(15)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    eprintln!("macos_callback_panic: child timed out");
+                    std::process::exit(99);
+                }
+            });
+            Some(WatchdogGuard(Some(tx)))
+        } else {
+            None
+        };
         match rune::env::var(CASE).as_deref() {
             Some("probe_nested_tracking") => case_probe_nested_tracking(),
             Some("resumed_uncaught") => case_resumed_uncaught(),
@@ -297,7 +309,7 @@ mod mac {
         struct Wake;
 
         struct Probe {
-            proxy: winit::event_loop::EventLoopProxy<Wake>,
+            proxy: rune_window::event_loop::EventLoopProxy<Wake>,
         }
 
         impl ApplicationHandler<Wake> for Probe {

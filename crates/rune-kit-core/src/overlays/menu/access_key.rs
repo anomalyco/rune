@@ -5,11 +5,15 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Color, El, Key, KeyEvent, Modifier, Mods, Span, TextStyle, Tx, text};
+use rune::{
+    Color, El, Key, KeyEvent, KeyHandler, Modifier, Mods, Span, StateAccess, TextStyle, Tx,
+    TxHandler, text,
+};
 
 use super::super::overlay::trigger_key;
 use super::menubar::{MenubarShared, OpenChangeFn, focus_slot_menu};
-use super::{AnyState, Bind, Closers, KeyFn, Menu, MenuEntry, close_submenus};
+use super::state::{MenuCloser, run_item_select};
+use super::{Closers, Menu, MenuEntry, SetOpen};
 
 /// Precomputed keys and focus targets for one enabled [`super::MenubarMenu`] slot.
 #[derive(Clone)]
@@ -29,7 +33,7 @@ impl EnabledSlot {
         let mut last_item_key = None;
         for (i, entry) in menu.entries.iter().enumerate() {
             if let MenuEntry::Item(item) = entry
-                && item.is_enabled()
+                && item.is_focusable()
             {
                 has_focusable_item = true;
                 last_item_key = Some(item.resolved_key(&menu.key, i));
@@ -47,48 +51,16 @@ impl EnabledSlot {
     }
 }
 
-/// Type-erased [`super::MenuItem::on_select_tx`] callback.
-pub(super) type SelectFn = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
-
-/// One state-erased item select callback paired with typed element binders so both pointer/Enter
-/// presses and single-key open-menu mnemonics invoke the exact same callback without making `Menu`
-/// generic over app state.
-#[derive(Clone)]
-pub(super) struct SelectEntry {
-    pub(super) call: SelectFn,
-    pub(super) press: Rc<dyn Fn(El, SelectFn) -> El>,
-    pub(super) key: Bind<KeyFn>,
-}
-
-impl SelectEntry {
-    pub(super) fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        Self {
-            call: Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
-                if let Some(s) = s.downcast_mut::<S>() {
-                    f(s, tx);
-                }
-            }),
-            press: Rc::new(|e: El, h: SelectFn| {
-                e.on_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))
-            }),
-            key: Rc::new(|e: El, h: KeyFn| {
-                e.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-                    h(s as &mut AnyState, ev, tx)
-                })
-            }),
-        }
-    }
-}
-
 /// Action taken when a single-key mnemonic matches an enabled item inside an open [`super::Menu`].
 pub(super) enum MnemonicAction {
     Select {
-        calls: Rc<[SelectFn]>,
+        calls: Rc<[TxHandler]>,
         closers: Closers,
-        keep_cues: bool,
+        menu_closer: Option<MenuCloser>,
+        clear_cues: bool,
     },
     Submenu {
-        toggle: super::SetOpen,
+        toggle: SetOpen,
         sub_menu_key: String,
         already_open: bool,
     },
@@ -235,16 +207,12 @@ pub(super) fn is_plain_mnemonic_key(ev: &KeyEvent, tx: &Tx) -> bool {
 /// controlled submenu and focuses inside). When multiple enabled items share the same access key,
 /// cycles keyboard focus among them without activating. When no access key matches, returns
 /// `false` so Rune's built-in focus-moving typeahead runs unchanged.
-pub(super) fn wire_menu_mnemonics(
-    surface: El,
-    targets: Vec<MnemonicTarget>,
-    bind: Option<Bind<KeyFn>>,
-) -> El {
+pub(super) fn wire_menu_mnemonics(surface: El, targets: Vec<MnemonicTarget>) -> El {
     if targets.is_empty() {
         return surface;
     }
     let targets: Rc<[MnemonicTarget]> = targets.into();
-    let dispatch = Rc::new(move |s: Option<&mut AnyState>, ev: &KeyEvent, tx: &mut Tx| -> bool {
+    surface.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
         if !is_plain_mnemonic_key(ev, tx) {
             return false;
         }
@@ -271,23 +239,17 @@ pub(super) fn wire_menu_mnemonics(
                 return true;
             }
             let target = &targets[first_idx];
-            match (&target.action, s) {
-                (MnemonicAction::Select { calls, closers, keep_cues }, Some(state)) => {
-                    close_submenus(closers, state, tx);
-                    if !*keep_cues {
-                        tx.set_keyboard_cues(false);
-                    }
-                    for call in calls.iter() {
-                        call(state, tx);
-                    }
+            match &target.action {
+                MnemonicAction::Select { calls, closers, menu_closer, clear_cues } => {
+                    run_item_select(s, tx, closers, menu_closer.as_ref(), *clear_cues, calls);
                 }
-                (MnemonicAction::Submenu { toggle, sub_menu_key, already_open }, Some(state)) => {
+                MnemonicAction::Submenu { toggle, sub_menu_key, already_open } => {
                     tx.focus_when_shown(sub_menu_key.clone(), true);
                     if !*already_open {
-                        toggle(state, true, tx);
+                        toggle.call(s, true, tx);
                     }
                 }
-                _ => {
+                MnemonicAction::FocusOnly => {
                     tx.focus(target.row_key.clone(), true);
                 }
             }
@@ -310,16 +272,7 @@ pub(super) fn wire_menu_mnemonics(
         }
         tx.focus(targets[next_idx].row_key.clone(), true);
         true
-    });
-    match bind {
-        Some(bind) => bind(
-            surface,
-            Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
-                dispatch(Some(s), ev, tx)
-            }),
-        ),
-        None => surface.on_key_any(move |ev: &KeyEvent, tx: &mut Tx| dispatch(None, ev, tx)),
-    }
+    }))
 }
 
 /// Finds the enabled menubar slot matching `ch`, cycling to the next match when `current_slot_idx`
@@ -351,7 +304,7 @@ pub(super) fn find_matching_slot(
 /// Handles lone Alt release, plain `F10`, and `Alt+<char>` activation chords for [`super::Menubar`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_menubar_activation_key(
-    s: &mut AnyState,
+    mut s: StateAccess<'_>,
     ev: &KeyEvent,
     tx: &mut Tx,
     menubar_key: &str,
@@ -368,7 +321,7 @@ pub(super) fn handle_menubar_activation_key(
             return true;
         }
         if shared.live_open.replace(None).is_some() {
-            shared.close_submenus(s, tx);
+            shared.close_submenus(s.reborrow(), tx);
             set(s, None, tx);
             tx.set_keyboard_cues(false);
             tx.restore_menu_return_focus();
@@ -396,7 +349,7 @@ pub(super) fn handle_menubar_activation_key(
         }
         tx.set_keyboard_cues(true);
         if shared.live_open.replace(Some(target.slot_idx)) != Some(target.slot_idx) {
-            shared.close_submenus(s, tx);
+            shared.close_submenus(s.reborrow(), tx);
             set(s, Some(&target.key), tx);
         }
         focus_slot_menu(tx, target, true, false);
@@ -408,7 +361,7 @@ pub(super) fn handle_menubar_activation_key(
 /// Handles Escape (exiting an armed closed bar back to saved focus) and single-key slot mnemonics
 /// while focus rests on a trigger of a closed [`super::Menubar`].
 pub(super) fn handle_closed_menubar_key(
-    s: &mut AnyState,
+    s: StateAccess<'_>,
     ev: &KeyEvent,
     tx: &mut Tx,
     slots: &[EnabledSlot],

@@ -398,10 +398,7 @@ fn large_live_set_scales_sweep_threshold_and_reclaims_transient_entries() {
 }
 
 fn encode_test_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let img = image::RgbaImage::from_pixel(width, height, image::Rgba(rgba));
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
-    out
+    crate::test_fixtures::encode_png_solid(width, height, rgba)
 }
 
 struct CountingBytes {
@@ -698,20 +695,12 @@ fn with_default_limits_applies_to_cache_loads_without_affecting_default_caches()
 
     #[cfg(feature = "gif")]
     {
-        let mut gif = Vec::new();
-        {
-            let mut enc = ::image::codecs::gif::GifEncoder::new(&mut gif);
-            let delay = ::image::Delay::from_numer_denom_ms(100, 1);
-            for rgba in [[255, 0, 0, 255], [0, 255, 0, 255]] {
-                let frame = ::image::Frame::from_parts(
-                    ::image::RgbaImage::from_pixel(16, 16, ::image::Rgba(rgba)),
-                    0,
-                    0,
-                    delay,
-                );
-                enc.encode_frame(frame).unwrap();
-            }
-        }
+        let gif = crate::test_fixtures::encode_gif_solid_frames(
+            16,
+            16,
+            &[([255, 0, 0, 255], 100), ([0, 255, 0, 255], 100)],
+            false,
+        );
         let anim_default = default_cache.load(gif.clone());
         assert_eq!(anim_default.wait(), Ok([16, 16]));
         assert!(anim_default.is_animated());

@@ -144,11 +144,14 @@ impl Tx {
     }
 }
 
+mod inline_ids;
+pub(crate) use inline_ids::InlineU64s;
+
 /// Per-runtime queue of pending and in-flight `after_presented` callbacks owned by `HostState`.
 #[derive(Default)]
 pub(crate) struct AfterPresentedQueue {
     next_id: u64,
-    pending: Vec<u64>,
+    pending: InlineU64s,
     callbacks: VecDeque<(u64, AfterPresentedFn)>,
 }
 
@@ -161,7 +164,7 @@ impl AfterPresentedQueue {
     pub(crate) fn enqueue_fn(&mut self, f: AfterPresentedFn) {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
-        self.pending.push(id);
+        self.pending.push_back(id);
         self.callbacks.push_back((id, f));
     }
 
@@ -170,9 +173,15 @@ impl AfterPresentedQueue {
         !self.pending.is_empty()
     }
 
+    /// Claims all pending callback IDs inline with zero heap allocation in the common case.
+    #[inline]
+    pub(crate) fn take_pending_inline(&mut self) -> InlineU64s {
+        std::mem::take(&mut self.pending)
+    }
+
     /// Claims all pending callback IDs for the frame about to be presented.
     pub(crate) fn take_pending(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.pending)
+        self.take_pending_inline().into_vec()
     }
 
     pub(crate) fn take_callback(&mut self, id: u64) -> Option<AfterPresentedFn> {
@@ -234,7 +243,7 @@ enum TrackedWait {
     /// `PresentedOutcome::Discarded`, while `presented` on the original sequence still completes
     /// immediately if it already scanned out.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    WaylandPresentation { seqs: VecDeque<u64>, retries: u8 },
+    WaylandPresentation { seqs: InlineU64s, retries: u8 },
     /// A shown surface's `wp_presentation_feedback` was discarded without a pre-armed
     /// superseding sequence; eligible for at most [`MAX_WAYLAND_DISCARD_RETRIES`] automatic
     /// follow-up commit attempts while shown, then stays quietly pending until the surface's next
@@ -251,7 +260,7 @@ enum TrackedWait {
     /// while `Presented(_)` on any tracked sequence completes immediately and discarding the last
     /// tracked sequence reports `PresentedOutcome::Discarded`.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
-    Drawable { seqs: VecDeque<u64>, surface_gen: u64 },
+    Drawable { seqs: InlineU64s, surface_gen: u64 },
     /// Waiting for the next event-loop turn after `present` returned (`Presented(None)`).
     NextTurn { ready: bool },
 }
@@ -260,9 +269,9 @@ enum TrackedWait {
 impl TrackedWait {
     fn from_wait(wait: WaitKind, surface_gen: u64) -> Self {
         match wait {
-            WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: VecDeque::from([seq]), retries: 0 },
+            WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: InlineU64s::from_one(seq), retries: 0 },
             WaitKind::WaylandFrame(id) => Self::WaylandFrame(id),
-            WaitKind::Drawable(seq) => Self::Drawable { seqs: VecDeque::from([seq]), surface_gen },
+            WaitKind::Drawable(seq) => Self::Drawable { seqs: InlineU64s::from_one(seq), surface_gen },
             WaitKind::NextTurn { ready } => Self::NextTurn { ready },
         }
     }
@@ -271,7 +280,7 @@ impl TrackedWait {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct InFlight {
     wait: TrackedWait,
-    ids: Vec<u64>,
+    ids: InlineU64s,
 }
 
 /// Host-owned tracker mapping committed frames to their pending `after_presented` callback IDs.
@@ -282,23 +291,84 @@ struct InFlight {
 pub(crate) struct AfterPresentedTracker {
     in_flight: VecDeque<InFlight>,
     surface_gen: u64,
+    completed_scratch: Vec<(u64, PresentedOutcome)>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    outcomes_scratch: Vec<(u64, PresentedOutcome)>,
+    #[cfg(target_os = "macos")]
+    raw_callbacks_scratch: Vec<(u64, Option<crate::time::Instant>)>,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl AfterPresentedTracker {
-    /// Records `ids` as waiting on `wait`. If the queue exceeds [`MAX_PENDING`], evicts the oldest
-    /// batch and returns its IDs so the caller can report [`PresentedOutcome::Discarded`].
-    pub(crate) fn push(&mut self, wait: WaitKind, ids: Vec<u64>) -> Vec<u64> {
+    /// Takes the pooled completion buffer (preserving heap capacity across steady-state frames).
+    #[inline]
+    pub(crate) fn take_completed_scratch(&mut self) -> Vec<(u64, PresentedOutcome)> {
+        let mut buf = std::mem::take(&mut self.completed_scratch);
+        buf.clear();
+        buf
+    }
+
+    /// Returns a completion buffer to the pool (bounded to avoid retaining spike capacity).
+    #[inline]
+    pub(crate) fn recycle_completed_scratch(&mut self, mut buf: Vec<(u64, PresentedOutcome)>) {
+        buf.clear();
+        if buf.capacity() > 0 && buf.capacity() <= 64 && buf.capacity() >= self.completed_scratch.capacity() {
+            self.completed_scratch = buf;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[inline]
+    pub(crate) fn take_outcomes_scratch(&mut self) -> Vec<(u64, PresentedOutcome)> {
+        let mut buf = std::mem::take(&mut self.outcomes_scratch);
+        buf.clear();
+        buf
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[inline]
+    pub(crate) fn recycle_outcomes_scratch(&mut self, mut buf: Vec<(u64, PresentedOutcome)>) {
+        buf.clear();
+        if buf.capacity() > 0 && buf.capacity() <= 64 && buf.capacity() >= self.outcomes_scratch.capacity() {
+            self.outcomes_scratch = buf;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn take_raw_callbacks_scratch(&mut self) -> Vec<(u64, Option<crate::time::Instant>)> {
+        let mut buf = std::mem::take(&mut self.raw_callbacks_scratch);
+        buf.clear();
+        buf
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(crate) fn recycle_raw_callbacks_scratch(&mut self, mut buf: Vec<(u64, Option<crate::time::Instant>)>) {
+        buf.clear();
+        if buf.capacity() > 0 && buf.capacity() <= 64 && buf.capacity() >= self.raw_callbacks_scratch.capacity() {
+            self.raw_callbacks_scratch = buf;
+        }
+    }
+
+    /// Zero-allocation inline push for `ids` waiting on `wait`.
+    pub(crate) fn push_inline(&mut self, wait: WaitKind, ids: InlineU64s) -> InlineU64s {
         if ids.is_empty() {
-            return Vec::new();
+            return InlineU64s::new();
         }
         let evicted = if self.in_flight.len() >= MAX_PENDING {
-            self.in_flight.pop_front().map_or_else(Vec::new, |old| old.ids)
+            self.in_flight.pop_front().map_or_else(InlineU64s::new, |old| old.ids)
         } else {
-            Vec::new()
+            InlineU64s::new()
         };
         self.in_flight.push_back(InFlight { wait: TrackedWait::from_wait(wait, self.surface_gen), ids });
         evicted
+    }
+
+    /// Records `ids` as waiting on `wait`. If the queue exceeds [`MAX_PENDING`], evicts the oldest
+    /// batch and returns its IDs so the caller can report [`PresentedOutcome::Discarded`].
+    pub(crate) fn push(&mut self, wait: WaitKind, ids: Vec<u64>) -> Vec<u64> {
+        self.push_inline(wait, InlineU64s::from_vec(ids)).into_vec()
     }
 
     #[inline]
@@ -352,7 +422,7 @@ impl AfterPresentedTracker {
                 }
                 TrackedWait::WaylandPresentationAwaitingCommit { retries } => {
                     let retries = *retries;
-                    entry.wait = TrackedWait::WaylandPresentation { seqs: VecDeque::from([seq]), retries };
+                    entry.wait = TrackedWait::WaylandPresentation { seqs: InlineU64s::from_one(seq), retries };
                 }
                 TrackedWait::WaylandFrame(_)
                 | TrackedWait::Drawable { .. }
@@ -387,6 +457,20 @@ impl AfterPresentedTracker {
     #[inline]
     pub(crate) fn has_pending_drawable(&self) -> bool {
         self.in_flight.iter().any(|entry| matches!(entry.wait, TrackedWait::Drawable { .. }))
+    }
+
+    /// Highest pending platform drawable sequence registered across in-flight drawable waits.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn max_pending_drawable_seq(&self) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for entry in &self.in_flight {
+            if let TrackedWait::Drawable { seqs, .. } = &entry.wait {
+                seqs.for_each(|seq| {
+                    best = Some(best.map_or(seq, |prev| prev.max(seq)));
+                });
+            }
+        }
+        best
     }
 
     /// Attaches a superseding platform drawable sequence `seq` from a newly submitted frame on a
@@ -424,7 +508,7 @@ impl AfterPresentedTracker {
         while i < self.in_flight.len() {
             if matches!(self.in_flight[i].wait, TrackedWait::NextTurn { ready: true }) {
                 if let Some(entry) = self.in_flight.remove(i) {
-                    out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
+                    entry.ids.extend_outcomes(PresentedOutcome::Presented(None), out);
                 }
             } else {
                 i += 1;
@@ -458,12 +542,12 @@ impl AfterPresentedTracker {
             match outcome {
                 PresentedOutcome::Presented(_) => {
                     if let Some(entry) = self.in_flight.remove(i) {
-                        out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
+                        entry.ids.extend_outcomes(outcome, out);
                     }
                 }
                 PresentedOutcome::Discarded => {
                     if let TrackedWait::WaylandPresentation { seqs, retries } = &mut self.in_flight[i].wait {
-                        seqs.retain(|&s| s != seq);
+                        seqs.retain(|s| s != seq);
                         if seqs.is_empty() {
                             let retries = *retries;
                             self.in_flight[i].wait = TrackedWait::WaylandPresentationAwaitingCommit { retries };
@@ -499,7 +583,7 @@ impl AfterPresentedTracker {
         while i < self.in_flight.len() {
             if matches!(self.in_flight[i].wait, TrackedWait::WaylandFrame(id) if id == frame_id) {
                 if let Some(entry) = self.in_flight.remove(i) {
-                    out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
+                    entry.ids.extend_outcomes(PresentedOutcome::Presented(None), out);
                 }
             } else {
                 i += 1;
@@ -535,19 +619,19 @@ impl AfterPresentedTracker {
             match outcome {
                 PresentedOutcome::Presented(_) => {
                     if let Some(entry) = self.in_flight.remove(i) {
-                        out.extend(entry.ids.into_iter().map(|id| (id, outcome)));
+                        entry.ids.extend_outcomes(outcome, out);
                     }
                 }
                 PresentedOutcome::Discarded => {
                     let empty = if let TrackedWait::Drawable { seqs, .. } = &mut self.in_flight[i].wait {
-                        seqs.retain(|&s| s != drawable_seq);
+                        seqs.retain(|s| s != drawable_seq);
                         seqs.is_empty()
                     } else {
                         false
                     };
                     if empty {
                         if let Some(entry) = self.in_flight.remove(i) {
-                            out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Discarded)));
+                            entry.ids.extend_outcomes(PresentedOutcome::Discarded, out);
                         }
                     } else {
                         i += 1;
@@ -564,11 +648,11 @@ impl AfterPresentedTracker {
             if let TrackedWait::Drawable { seqs, surface_gen } = &entry.wait
                 && *surface_gen == self.surface_gen
             {
-                for &seq in seqs {
+                seqs.for_each(|seq| {
                     if !out.contains(&seq) {
                         out.push(seq);
                     }
-                }
+                });
             }
         }
     }
@@ -581,7 +665,7 @@ impl AfterPresentedTracker {
         while i < self.in_flight.len() {
             if matches!(self.in_flight[i].wait, TrackedWait::Drawable { .. }) {
                 if let Some(entry) = self.in_flight.remove(i) {
-                    out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Presented(None))));
+                    entry.ids.extend_outcomes(PresentedOutcome::Presented(None), out);
                 }
             } else {
                 i += 1;
@@ -603,7 +687,7 @@ impl AfterPresentedTracker {
     /// surface loss, or GPU device loss).
     pub(crate) fn discard_all(&mut self, out: &mut Vec<(u64, PresentedOutcome)>) {
         for entry in self.in_flight.drain(..) {
-            out.extend(entry.ids.into_iter().map(|id| (id, PresentedOutcome::Discarded)));
+            entry.ids.extend_outcomes(PresentedOutcome::Discarded, out);
         }
     }
 

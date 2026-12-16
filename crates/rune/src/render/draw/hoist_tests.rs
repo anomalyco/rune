@@ -5,6 +5,7 @@
 
 use bytemuck::Zeroable as _;
 
+use super::GlyphPackStats;
 use crate::render::{
     Gpu, Instance, KIND_GLYPH, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
 };
@@ -61,20 +62,20 @@ fn has_hoistable_rect_and_glyph_pipelines(renderer: &Renderer) -> bool {
         PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST,
         PINNED_SLOT_RECT_OPAQUE,
     };
-    let has_rect = renderer.pinned.as_deref().is_some_and(|p| {
+    let has_compact_glyph = renderer.compact_glyphs.active().is_some();
+    let has_pinned_rect = renderer.pinned.as_deref().is_some_and(|p| {
         p.get(PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).is_some()
             || p.get(PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).is_some()
             || p.get(PINNED_SLOT_RECT).and_then(Option::as_ref).is_some()
     });
-    let has_glyph = renderer.compact_glyphs.active().is_some()
-        || renderer.pinned.as_deref().is_some_and(|p| {
-            p.get(PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).is_some()
-                || p.get(PINNED_SLOT_GLYPH).and_then(Option::as_ref).is_some()
-        });
-    has_rect && has_glyph
+    let has_pinned_glyph = renderer.pinned.as_deref().is_some_and(|p| {
+        p.get(PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).is_some()
+            || p.get(PINNED_SLOT_GLYPH).and_then(Option::as_ref).is_some()
+    });
+    has_compact_glyph || (has_pinned_rect && has_pinned_glyph)
 }
 
-fn render_with_hoist(
+fn render_with_hoist_stats(
     gpu: &Gpu,
     renderer: &mut Renderer,
     target: &Offscreen,
@@ -82,7 +83,7 @@ fn render_with_hoist(
     instances: &[Instance],
     hoist: bool,
     use_ui_prepare: bool,
-) -> (Vec<u8>, u64) {
+) -> (Vec<u8>, GlyphPackStats, u16) {
     let size = (target.width, target.height);
     renderer.set_hoist_disjoint_runs(hoist);
     renderer.set_glyph_pack_telemetry(true);
@@ -98,6 +99,7 @@ fn render_with_hoist(
     }
     // Re-prepare once pinned + compact pipelines are ready so both paths measure steady-state binds.
     renderer.reset_glyph_pack_stats();
+    renderer.reset_frame_draw_stats();
     if use_ui_prepare {
         renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, instances, size);
     } else {
@@ -107,9 +109,24 @@ fn render_with_hoist(
     renderer.draw(&mut enc, &target.view, [0.05, 0.06, 0.08, 1.0]);
     target.copy(&mut enc);
     renderer.submit(&gpu.queue, enc);
-    let binds = renderer.glyph_pack_stats().pipeline_binds;
+    let stats = renderer.glyph_pack_stats();
+    let draws = renderer.take_frame_draw_stats().draw_calls;
     let pixels = target.read(&gpu.device);
-    (pixels, binds)
+    (pixels, stats, draws)
+}
+
+fn render_with_hoist(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    target: &Offscreen,
+    atlas: &mut crate::text::Atlas,
+    instances: &[Instance],
+    hoist: bool,
+    use_ui_prepare: bool,
+) -> (Vec<u8>, u64) {
+    let (pixels, stats, _) =
+        render_with_hoist_stats(gpu, renderer, target, atlas, instances, hoist, use_ui_prepare);
+    (pixels, stats.pipeline_binds)
 }
 
 #[test]
@@ -258,4 +275,143 @@ fn overlapping_rect_glyph_rect_never_reorders_and_preserves_painter_order_zero_l
         hoisted_binds, unhoisted_binds,
         "overlapping Rect/Glyph/Rect stack must not reorder (unhoisted={unhoisted_binds}, hoisted={hoisted_binds})"
     );
+}
+
+#[test]
+fn unpinned_web_and_macos_uber_rect_plus_compact_glyph_cards_cut_binds_and_draws_zero_lsb() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let target = Offscreen::new(&gpu.device, 512, 336);
+    let build_cards = |u0: f32, v0: f32, page: f32, glyph_dx: f32| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(16 * 25);
+        for card in 0..16u32 {
+            let cx = 8.0 + (card % 2) as f32 * 252.0;
+            let cy = 8.0 + (card / 2) as f32 * 40.0;
+            let tint = [
+                0.14 + (card % 4) as f32 * 0.08,
+                0.24 + (card / 4) as f32 * 0.07,
+                0.58 - (card % 4) as f32 * 0.06,
+                1.0,
+            ];
+            out.push(rect_rounded(cx, cy, 240.0, 34.0, 6.0, tint));
+            for g in 0..24u32 {
+                let gx = cx + 8.0 + (g % 12) as f32 * 18.0 + glyph_dx;
+                let gy = cy + 2.0 + (g / 12) as f32 * 16.0;
+                out.push(gray_glyph(gx, gy, 14.0, 14.0, u0, v0, page, [0.95, 0.94, 0.90, 1.0]));
+            }
+        }
+        out
+    };
+
+    // Exercise both active UI (`Baseline::Shadow`) and non-UI (`Baseline::Hashes` + `RunBound`).
+    for use_ui_prepare in [true, false] {
+        let (mut text, [u0, v0], page) = seeded_text();
+        let cards = build_cards(u0, v0, page, 0.0);
+
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.pinned = Some(Vec::new());
+        let _ = render_with_hoist_stats(&gpu, &mut renderer, &target, &mut text.atlas, &cards, false, use_ui_prepare);
+        let (unhoisted_px, unhoisted_stats, unhoisted_draws) =
+            render_with_hoist_stats(&gpu, &mut renderer, &target, &mut text.atlas, &cards, false, use_ui_prepare);
+        let (hoisted_px, hoisted_stats, hoisted_draws) =
+            render_with_hoist_stats(&gpu, &mut renderer, &target, &mut text.atlas, &cards, true, use_ui_prepare);
+
+        assert!(
+            renderer.compact_glyphs.is_active(),
+            "use_ui_prepare={use_ui_prepare}: compact glyphs must be active on steady-state frame"
+        );
+        assert!(has_hoistable_rect_and_glyph_pipelines(&renderer));
+        assert_eq!(
+            hoisted_px, unhoisted_px,
+            "use_ui_prepare={use_ui_prepare}: unpinned uber Rect + compact Glyph hoisting must preserve 0-LSB parity"
+        );
+        assert_eq!(
+            unhoisted_stats.pipeline_binds, 32,
+            "use_ui_prepare={use_ui_prepare}: 16 alternating unpinned cards should bind 32 times unhoisted"
+        );
+        assert!(
+            hoisted_stats.pipeline_binds <= 6,
+            "use_ui_prepare={use_ui_prepare}: expected <= 6 pipeline binds hoisted, got {}",
+            hoisted_stats.pipeline_binds
+        );
+        assert!(
+            hoisted_stats.vertex_buffer_binds < unhoisted_stats.vertex_buffer_binds,
+            "use_ui_prepare={use_ui_prepare}: hoisting must cut vertex-buffer binds ({} vs {})",
+            hoisted_stats.vertex_buffer_binds,
+            unhoisted_stats.vertex_buffer_binds
+        );
+        assert!(
+            hoisted_draws < unhoisted_draws,
+            "use_ui_prepare={use_ui_prepare}: coalescing contiguous hoisted compact runs must cut GPU draws ({hoisted_draws} vs {unhoisted_draws})"
+        );
+        assert_eq!(hoisted_stats.compact_drawn_runs, 16);
+        assert_eq!(hoisted_stats.compact_drawn_glyphs, 16 * 24);
+
+        if use_ui_prepare {
+            let size = (target.width, target.height);
+            let step_ui = |renderer: &mut Renderer,
+                           atlas: &mut crate::text::Atlas,
+                           frame: &[Instance],
+                           hoist: bool|
+             -> (Vec<u8>, GlyphPackStats, u16) {
+                renderer.set_hoist_disjoint_runs(hoist);
+                renderer.reset_glyph_pack_stats();
+                renderer.reset_frame_draw_stats();
+                renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, frame, size);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                renderer.draw(&mut enc, &target.view, [0.05, 0.06, 0.08, 1.0]);
+                target.copy(&mut enc);
+                renderer.submit(&gpu.queue, enc);
+                let stats = renderer.glyph_pack_stats();
+                let draws = renderer.take_frame_draw_stats().draw_calls;
+                (target.read(&gpu.device), stats, draws)
+            };
+
+            // Multi-card scroll: hoisting must match unhoisted wide uploads (zero degenerate wide-hole inflation).
+            let scrolled = build_cards(u0, v0, page, 3.0);
+            let (scroll_hoisted_px, scroll_hoisted_stats, scroll_hoisted_draws) =
+                step_ui(&mut renderer, &mut text.atlas, &scrolled, true);
+            let _ = step_ui(&mut renderer, &mut text.atlas, &cards, false);
+            let (scroll_unhoisted_px, scroll_unhoisted_stats, scroll_unhoisted_draws) =
+                step_ui(&mut renderer, &mut text.atlas, &scrolled, false);
+
+            assert_eq!(
+                scroll_hoisted_px, scroll_unhoisted_px,
+                "multi-card compact scroll frame must preserve 0-LSB parity"
+            );
+            assert_eq!(
+                scroll_hoisted_stats.actual_upload_bytes,
+                scroll_unhoisted_stats.actual_upload_bytes,
+                "hoisting must not inflate wide-buffer uploads on multi-card scroll"
+            );
+            assert_eq!(scroll_hoisted_stats.compact_upload_glyphs, 16 * 24);
+            assert!(scroll_hoisted_stats.pipeline_binds <= 6);
+            assert!(scroll_hoisted_draws < scroll_unhoisted_draws);
+
+            // Isolated single-card compact-only scroll: zero interleaved dirty rects -> 0 B wide upload.
+            let mut single_card_scrolled = scrolled.clone();
+            for inst in &mut single_card_scrolled[1..25] {
+                inst.rect[0] += 2.0;
+            }
+            let (single_hoisted_px, single_stats, single_draws) =
+                step_ui(&mut renderer, &mut text.atlas, &single_card_scrolled, true);
+            assert_eq!(
+                single_stats.actual_upload_spans, 0,
+                "isolated single-card compact scroll must stage 0 wide spans"
+            );
+            assert_eq!(
+                single_stats.actual_upload_bytes, 0,
+                "isolated single-card compact scroll must write 0 B wide bytes"
+            );
+            assert!(single_stats.compact_upload_glyphs >= 24);
+            assert!(single_stats.pipeline_binds <= 6);
+            assert!(single_draws < scroll_unhoisted_draws);
+
+            let (single_unhoisted_px, _, _) =
+                step_ui(&mut renderer, &mut text.atlas, &single_card_scrolled, false);
+            assert_eq!(
+                single_hoisted_px, single_unhoisted_px,
+                "isolated single-card compact scroll must preserve 0-LSB parity"
+            );
+        }
+    }
 }

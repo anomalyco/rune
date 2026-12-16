@@ -1,6 +1,8 @@
 //! AppKit class lookups and material view construction for [`super::Materials`].
 
 use super::Slot;
+#[cfg(feature = "macos-backdrop")]
+use crate::system_material::BackdropConfig;
 use crate::system_material::{MaterialParams, Mode, SystemMaterial, visual_effect_config};
 use objc2::msg_send;
 use objc2::rc::Retained;
@@ -17,16 +19,77 @@ pub(super) fn glass_effect_class() -> Option<&'static AnyClass> {
     *CLASS.get_or_init(|| AnyClass::get(c"NSGlassEffectView"))
 }
 
+/// Returns `(base_available, tone_filters_available)` for opt-in `SystemMaterial::Backdrop`.
+#[cfg(feature = "macos-backdrop")]
+pub(super) fn backdrop_availability_runtime() -> (bool, bool) {
+    super::backdrop::availability()
+}
+
+/// Default builds omit private QuartzCore backdrop classes completely.
+#[cfg(not(feature = "macos-backdrop"))]
+pub(super) fn backdrop_availability_runtime() -> (bool, bool) {
+    (false, false)
+}
+
 impl Mode {
-    /// The material actually shown: `Glass` falls back to the popover effect view before
-    /// macOS 26 and in legacy mode; `Popover` and `Sidebar` stay as requested.
+    /// The material actually shown for default params: `Glass` falls back to the popover effect
+    /// view before macOS 26 and in legacy mode; `Backdrop` falls back to `Popover` unless
+    /// `macos-backdrop` is compiled in, enabled, and available at runtime; `Popover` and
+    /// `Sidebar` stay as requested.
+    #[cfg(test)]
     pub(in crate::system_material) fn resolve(self, material: SystemMaterial) -> SystemMaterial {
-        self.resolve_with(material, glass_effect_class().is_some())
+        self.resolve_with(
+            material,
+            glass_effect_class().is_some(),
+            backdrop_availability_runtime().0,
+        )
+    }
+
+    /// Resolves the native material for a specific draw `(material, params)`, taking both
+    /// tone-filter availability and any runtime failure latch into account.
+    pub(super) fn resolve_draw(
+        self,
+        material: SystemMaterial,
+        params: MaterialParams,
+        backdrop_failed: bool,
+    ) -> SystemMaterial {
+        let (has_backdrop, has_backdrop_tone) = if backdrop_failed {
+            (false, false)
+        } else {
+            backdrop_availability_runtime()
+        };
+        self.resolve_draw_with(
+            material,
+            params,
+            glass_effect_class().is_some(),
+            has_backdrop,
+            has_backdrop_tone,
+        )
     }
 }
 
-/// A transparent material view in `host`.
+/// A transparent material view in `host` with default parameters (used by tests).
+#[cfg(test)]
 pub(in crate::system_material) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
+    make_view_with_params(material, MaterialParams::new(), host)
+}
+
+/// A transparent material view in `host`, validating initial `Backdrop` filters before attaching
+/// the view to `host`.
+pub(super) fn make_view_with_params(
+    material: SystemMaterial,
+    params: MaterialParams,
+    host: &AnyObject,
+) -> Option<Slot> {
+    if material == SystemMaterial::Backdrop {
+        #[cfg(feature = "macos-backdrop")]
+        return super::backdrop::make_view(host, BackdropConfig::from_params(params));
+        #[cfg(not(feature = "macos-backdrop"))]
+        {
+            let _ = params;
+            return None;
+        }
+    }
     let glass = material == SystemMaterial::Glass;
     let class = if glass { glass_effect_class() } else { AnyClass::get(c"NSVisualEffectView") }?;
     // SAFETY: AppKit initializers and setters on the main thread; the view is retained by its slot.
@@ -54,7 +117,18 @@ pub(in crate::system_material) fn make_view(material: SystemMaterial, host: &Any
         let _: () = msg_send![&*view, setAlphaValue: 0.0f64];
         let _: () = msg_send![host, addSubview: &*view];
         let _: () = msg_send![&*view, displayIfNeeded];
-        Some(Slot { view, material, glass, owner: None, shape: None, shown: None, ve_config, fade: None })
+        Some(Slot {
+            view,
+            material,
+            glass,
+            owner: None,
+            shape: None,
+            shown: None,
+            ve_config,
+            fade: None,
+            backdrop: None,
+            backdrop_cutout_digest: 0,
+        })
     }
 }
 
@@ -66,6 +140,6 @@ pub(super) fn retain_content_view(window: &winit::window::Window) -> Option<Reta
 }
 
 /// The surface's CAMetalLayer, when it is one on Metal.
-pub(super) fn metal_layer(surface: &wgpu::Surface<'_>) -> Option<Retained<AnyObject>> {
+pub(super) fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
     crate::gpu::with_layer(surface, objc2::Message::retain)
 }

@@ -11,7 +11,19 @@
 //! `field_menu.rs` (including its `PopupMenu` root), `paint/content/text/field.rs`, host IME
 //! dispatch, and `a11y` edit/spelling paths automatically with zero feature-flag friction.
 
+mod a11y;
 mod runtime;
+
+pub(in crate::runtime) use a11y::{
+    InputPrepFlags, input_prep_flags, placeholder_measure_key, prepare_secure_input_text,
+};
+pub(crate) use a11y::{
+    a11y_field_display_selection, a11y_field_select_bytes, a11y_field_selection,
+    a11y_focused_input_hash, a11y_hash_input_line_cache, a11y_hash_input_node_print,
+    a11y_hash_input_text, a11y_input_drawn_len, a11y_input_drawn_text, a11y_input_focus_hash,
+    a11y_input_props, a11y_long_field_build_lines_box, a11y_long_field_lines_box_print,
+    a11y_uses_long_field,
+};
 
 use super::{HookSlot, register_selection};
 use crate::KeyEvent;
@@ -20,7 +32,7 @@ use crate::edit::EditOutcome;
 use crate::el::{EditFn, InputSpec, Tx};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 use crate::runtime::app_ime::{KeyboardEdit, KeyboardTarget};
-use crate::runtime::{AppDriver, HashMap, RuntimeCore, field_menu, frame, paint, selection};
+use crate::runtime::{AppDriver, RuntimeCore, field_menu, frame, paint, selection};
 
 /// Dispatch table for text-field editing, spellcheck, IME, field context menus, and field paint.
 #[allow(clippy::type_complexity)]
@@ -28,7 +40,7 @@ pub(crate) struct EditHooks {
     pub(in crate::runtime) with_focused_state_dyn: fn(
         &mut RuntimeCore,
         &mut dyn AppDriver,
-        &mut dyn FnMut(crate::states::States<'_>, &EditFn, &mut Tx) -> EditOutcome,
+        &mut dyn FnMut(crate::states::States<'_>, &EditFn, &mut Tx) -> (EditOutcome, crate::InputCause),
         bool,
         &mut Tx,
     ) -> bool,
@@ -136,11 +148,14 @@ pub(crate) struct EditHooks {
         fn(&mut RuntimeCore, &mut dyn AppDriver, &str, crate::DragOutcome, &mut Tx) -> bool,
     pub(in crate::runtime) paint_text_field: fn(&mut RuntimeCore, &mut paint::content::TextLeaf),
     pub(in crate::runtime) single_line_scroll: fn(
-        &mut HashMap<String, f32>,
+        &mut selection::caret::TextInputState,
+        &crate::text::TextSystem,
         &str,
         &InputSpec,
         &str,
-        crate::text::TextFlow<'_>,
+        &crate::text::TextLayout,
+        bool,
+        bool,
         f32,
         f32,
     ) -> f32,
@@ -154,10 +169,8 @@ pub(crate) struct EditHooks {
     pub(crate) spell_refresh_user_replacements: fn(),
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(in crate::runtime) spell_misspelled_at: fn(&str, usize) -> Option<(usize, usize)>,
-    #[cfg_attr(
-        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-        allow(dead_code)
-    )]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) host_ime: fn(
         &mut RuntimeCore,
         bool,
@@ -165,10 +178,8 @@ pub(crate) struct EditHooks {
         &mut crate::input::host_events::ImeSync,
         winit::event::Ime,
     ) -> crate::input::host_events::ImeOutcome,
-    #[cfg_attr(
-        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-        allow(dead_code)
-    )]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) sync_ime: fn(
         &winit::window::Window,
         &mut RuntimeCore,
@@ -182,25 +193,17 @@ pub(crate) struct EditHooks {
     pub(crate) ime_install: fn(&winit::window::Window) -> bool,
     #[cfg(target_os = "windows")]
     pub(crate) ime_take_layout_changed: fn(&winit::window::Window) -> bool,
-    #[cfg_attr(
-        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-        allow(dead_code)
-    )]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ime_blur_cleanup: fn(&winit::window::Window),
-    #[cfg_attr(
-        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-        allow(dead_code)
-    )]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ime_take_key_commands: fn(&winit::window::Window) -> Vec<String>,
-    #[cfg_attr(
-        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-        allow(dead_code)
-    )]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) ime_take_direct_commit: fn(&winit::window::Window) -> Option<String>,
-    #[cfg_attr(
-        any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-        allow(dead_code)
-    )]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) key_commands_from_macos_selectors: fn(&[String]) -> crate::edit::KeyCommands,
     pub(crate) a11y_edit_set_value: fn(
         &mut SemanticHost<'_>,
@@ -226,23 +229,55 @@ pub(crate) struct EditHooks {
         fn(&str, Vec<Line>, &[(usize, usize)], usize) -> Vec<Line>,
     pub(crate) a11y_split_lines_for_spelling_with:
         fn(Option<&str>, Vec<Line>, &[(usize, usize)], usize, bool) -> Vec<Line>,
+    pub(crate) a11y_field_select_bytes: fn(&InputSpec, usize, usize) -> (usize, usize),
+    pub(crate) a11y_hash_input_node_print: fn(
+        SemanticView<'_>,
+        usize,
+        &InputSpec,
+        bool,
+        bool,
+        bool,
+        &mut rune_core::fx::FxHasher,
+        &mut u64,
+    ),
+    pub(crate) a11y_hash_input_text: fn(&InputSpec, &mut rune_core::fx::FxHasher),
+    pub(crate) a11y_field_selection:
+        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<rune_a11y::TextSelection>,
+    pub(crate) a11y_field_display_selection: fn(&InputSpec, bool) -> Option<(usize, usize)>,
+    pub(crate) a11y_input_drawn_text: for<'a> fn(&'a InputSpec) -> std::borrow::Cow<'a, str>,
+    pub(crate) a11y_input_drawn_len:
+        fn(Option<&crate::el::TextSpec>, &InputSpec) -> Option<usize>,
+    pub(crate) a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut rune_a11y::Node),
+    pub(crate) a11y_uses_long_field: fn(SemanticView<'_>, usize) -> bool,
+    pub(crate) a11y_long_field_lines_box_print:
+        fn(SemanticView<'_>, usize, &crate::a11y::tree::Walk) -> u64,
+    pub(crate) a11y_long_field_build_lines_box:
+        fn(
+            SemanticView<'_>,
+            usize,
+            &crate::a11y::tree::Walk,
+        ) -> Vec<(rune_a11y::NodeId, rune_a11y::Node)>,
+    pub(crate) a11y_hash_input_line_cache:
+        fn(SemanticView<'_>, usize, &InputSpec, &mut rune_core::fx::FxHasher),
+    pub(crate) a11y_focused_input_hash: fn(SemanticView<'_>) -> u64,
+    pub(crate) a11y_input_focus_hash:
+        fn(SemanticView<'_>, &crate::runtime::types::Node) -> u64,
+    pub(in crate::runtime) input_prep_flags: fn(&InputSpec) -> InputPrepFlags,
+    pub(in crate::runtime) prepare_secure_input_text: fn(&mut crate::el::TextSpec, &InputSpec),
+    pub(in crate::runtime) placeholder_measure_key: fn(&InputSpec, &crate::el::TextSpec, f32) -> u64,
 }
 
 static EDIT_HOOK: HookSlot<EditHooks> = HookSlot::new();
 
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(dead_code)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn ime_blur_cleanup_impl(window: &winit::window::Window) {
     crate::platform::ime::cancel(window);
     crate::platform::ime::sync_cursor_area(window, None);
 }
 
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(dead_code)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn key_commands_from_macos_selectors_impl(selectors: &[String]) -> crate::edit::KeyCommands {
     crate::edit::KeyCommands::from_macos_selectors(selectors)
 }
@@ -267,6 +302,7 @@ fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> 
 #[cold]
 #[inline(never)]
 fn register_edit_cold() {
+    rune_render::layers::register_layer_effects();
     register_selection();
     crate::clipboard::register_clipboard();
     crate::popup_menu::register_popup_menu();
@@ -312,7 +348,9 @@ fn register_edit_cold() {
         #[cfg(target_os = "macos")]
         spell_refresh_user_replacements: crate::spell::refresh_user_replacements,
         spell_misspelled_at: crate::spell::misspelled_at,
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         host_ime: crate::input::host_events::ime_impl,
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         sync_ime: crate::input::host_events::sync_ime_impl,
         #[cfg(target_os = "windows")]
         prewarm_win32_ime: crate::input::host_events::prewarm_win32_ime_impl,
@@ -320,9 +358,13 @@ fn register_edit_cold() {
         ime_install: crate::platform::ime::install,
         #[cfg(target_os = "windows")]
         ime_take_layout_changed: crate::platform::ime::take_layout_changed,
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         ime_blur_cleanup: ime_blur_cleanup_impl,
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         ime_take_key_commands: crate::platform::ime::take_key_commands,
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         ime_take_direct_commit: crate::platform::ime::take_direct_commit,
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         key_commands_from_macos_selectors: key_commands_from_macos_selectors_impl,
         a11y_edit_set_value: crate::a11y::actions::edit_set_value,
         a11y_edit_replace: crate::a11y::actions::edit_replace,
@@ -331,6 +373,23 @@ fn register_edit_cold() {
         a11y_field_display_misspelled_in_bands: crate::a11y::text::field_display_misspelled_in_bands,
         a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
         a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
+        a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
+        a11y_hash_input_node_print: crate::a11y::node::hash_input_node_print_impl,
+        a11y_hash_input_text: crate::a11y::node::hash_input_text_impl,
+        a11y_field_selection: crate::a11y::text::field_selection_impl,
+        a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
+        a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
+        a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
+        a11y_input_props: crate::a11y::text::input_props_impl,
+        a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
+        a11y_long_field_lines_box_print: crate::a11y::text::lines_box_print_impl,
+        a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
+        a11y_hash_input_line_cache: crate::a11y::text::hash_input_line_cache_impl,
+        a11y_focused_input_hash: crate::a11y::tree::focused_input_hash_impl,
+        a11y_input_focus_hash: crate::a11y::tree::input_focus_hash_impl,
+        input_prep_flags: a11y::input_prep_flags_impl,
+        prepare_secure_input_text: a11y::prepare_secure_input_text_impl,
+        placeholder_measure_key: a11y::placeholder_measure_key_impl,
     });
 }
 
@@ -341,13 +400,17 @@ pub(crate) fn edit() -> Option<&'static EditHooks> {
     EDIT_HOOK.get()
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::runtime) fn single_line_scroll(
-    scrolls: &mut HashMap<String, f32>,
+    edit_state: &mut selection::caret::TextInputState,
+    text: &crate::text::TextSystem,
     path: &str,
     inp: &InputSpec,
     content: &str,
-    layout: crate::text::TextFlow<'_>,
+    laid: &crate::text::TextLayout,
+    redacted: bool,
+    keep_unfocused: bool,
     s: f32,
     visible: f32,
 ) -> f32 {
@@ -358,7 +421,7 @@ pub(in crate::runtime) fn single_line_scroll(
         );
         return 0.0;
     };
-    (h.single_line_scroll)(scrolls, path, inp, content, layout, s, visible)
+    (h.single_line_scroll)(edit_state, text, path, inp, content, laid, redacted, keep_unfocused, s, visible)
 }
 
 #[inline]
@@ -415,10 +478,8 @@ pub(in crate::runtime) fn spell_misspelled_at(text: &str, at: usize) -> Option<(
     (h.spell_misspelled_at)(text, at)
 }
 
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(dead_code)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn host_ime(
     rt: &mut RuntimeCore,
@@ -436,10 +497,8 @@ pub(crate) fn host_ime(
     (h.host_ime)(rt, has_on_ime, window, ime_state, ime)
 }
 
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(dead_code)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn sync_ime(
     window: &winit::window::Window,
@@ -482,10 +541,8 @@ pub(crate) fn ime_take_layout_changed(window: &winit::window::Window) -> bool {
     (h.ime_take_layout_changed)(window)
 }
 
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(dead_code)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn ime_blur_cleanup(window: &winit::window::Window) {
     if let Some(h) = edit() {
@@ -493,10 +550,8 @@ pub(crate) fn ime_blur_cleanup(window: &winit::window::Window) {
     }
 }
 
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(dead_code)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn ime_take_key_commands(window: &winit::window::Window) -> Vec<String> {
     let Some(h) = edit() else {
@@ -505,20 +560,16 @@ pub(crate) fn ime_take_key_commands(window: &winit::window::Window) -> Vec<Strin
     (h.ime_take_key_commands)(window)
 }
 
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(dead_code)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn ime_take_direct_commit(window: &winit::window::Window) -> Option<String> {
     let h = edit()?;
     (h.ime_take_direct_commit)(window)
 }
 
-#[cfg_attr(
-    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
-    allow(dead_code)
-)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn key_commands_from_macos_selectors(selectors: &[String]) -> crate::edit::KeyCommands {
     if selectors.is_empty() {

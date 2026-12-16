@@ -4,8 +4,8 @@
 //! every target (including `wasm32` and builds with `exr` disabled) so `probe_raster` and
 //! `header::probe_dimensions_with_limits` validate OpenEXR headers without decoding pixel buffers
 //! or linking the `exr` crate. When the opt-in `exr` feature is enabled on non-browser targets,
-//! `decode` decodes stills through `image/exr` (pure Rust, single-threaded with `rayon` off),
-//! enforces `ImageLimits` against both header dimensions and `decoder.total_bytes()`, clamps
+//! `decode` decodes stills directly through `exr` (pure Rust, single-threaded with `rayon` off),
+//! enforces `ImageLimits` against both header dimensions and float buffer byte budgets, clamps
 //! linear float samples to `[0, 1]` (mapping `NaN` and `±Inf` safely to `0.0`), and encodes to
 //! sRGB RGBA8.
 #![forbid(unsafe_code)]
@@ -393,6 +393,11 @@ pub(crate) fn downsample_linear_rgba32f_to_srgb_rgba(
     }
     ds.finish()
 }
+
+#[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod decode;
+#[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) use decode::decode_f32;
 
 #[cfg(all(test, feature = "png"))]
 mod tests;

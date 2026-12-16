@@ -305,7 +305,7 @@ pub(crate) fn file_dialog_hook_registered() -> bool {
     FILE_DIALOG_HOOK.get().is_some()
 }
 
-/// Focused X11 window id kept lightweight outside `portal.rs` (zero zbus/portal code rooted) so
+/// Focused X11 window id kept lightweight outside `portal.rs` (zero D-Bus/portal code rooted) so
 /// direct `FileDialogs::native()` calls and background-window dialogs observe the true focused
 /// parent window even before `FILE_DIALOG_HOOK` registers.
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
@@ -319,15 +319,10 @@ pub(super) fn focused_x11_parent() -> u32 {
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
     use std::sync::atomic::Ordering;
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::platform::x11::WindowExtX11;
 
     crate::platform::wayland::foreign::wire::window_focus(window, focused);
-    let Ok(handle) = window.window_handle() else { return };
-    let id = match handle.as_raw() {
-        RawWindowHandle::Xlib(w) => u32::try_from(w.window).unwrap_or(0),
-        RawWindowHandle::Xcb(w) => w.window.get(),
-        _ => 0,
-    };
+    let id = window.x11_window_id().unwrap_or(0);
     if id == 0 {
         return;
     }

@@ -16,8 +16,8 @@ type LocalCallback = std::rc::Rc<std::cell::RefCell<Box<dyn FnMut(EmbedEvent) + 
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
 thread_local! {
-    static LOCAL_CALLBACKS: std::cell::RefCell<rustc_hash::FxHashMap<u64, LocalCallback>> =
-        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+    static LOCAL_CALLBACKS: std::cell::RefCell<rune_core::fx::FxHashMap<u64, LocalCallback>> =
+        std::cell::RefCell::new(rune_core::fx::FxHashMap::default());
 }
 
 type SharedCallback = Arc<Mutex<dyn FnMut(EmbedEvent) + Send + 'static>>;

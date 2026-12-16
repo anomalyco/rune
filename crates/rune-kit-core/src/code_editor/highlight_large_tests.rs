@@ -2,10 +2,11 @@
 
 use std::rc::Rc;
 
-use rune::{Color, ColorSpan, Cx, El, Env, Ime, PaintCommand, Runtime, SharedSpans, Span, TextEdit, col};
+use rune::{Color, ColorSpan, Cx, El, Env, Ime, PaintCommand, Runtime, SharedSpans, Span, TextEdit};
 
 use super::highlight::session_cache::{
-    editor_syntax_cache_stats, resolve_editor_spans, rest_editor_syntax_cache, trim_editor_syntax_cache,
+    editor_syntax_cache_stats, peek_editor_spans, resolve_editor_spans, rest_editor_syntax_cache,
+    trim_editor_syntax_cache,
 };
 use super::*;
 use crate::Kit;
@@ -148,13 +149,33 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
         let mut rt = Runtime::new(S { code: TextEdit::new(&src) }, view, (460.0, 280.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let mut frames = 0usize;
-        while rt.frame(1.0 / 60.0) && frames < 32 {
+        let mut needs_more = true;
+        let mut settled_spans = None;
+        while needs_more && frames < 8 {
+            needs_more = rt.frame(1.0 / 60.0);
+            frames += 1;
+            if let Some((spans, true)) = peek_editor_spans(&rt.state.code, "tex", &theme) {
+                settled_spans = Some(spans);
+                break;
+            }
+        }
+        let final_spans = settled_spans
+            .or_else(|| peek_editor_spans(&rt.state.code, "tex", &theme).and_then(|(s, ok)| ok.then_some(s)))
+            .expect("runtime continuation ticks must finish full document within 8 frames");
+        assert!(last_line.clone().any(|b| final_spans.color_at(b).is_some()));
+        // Background `TEXT_FILL` shaping is wall-clock budgeted (1.5 ms/frame), so debug builds
+        // may take more frames after syntax highlighting has settled to reach full idle, while
+        // no unrelated animation source may remain active.
+        while needs_more && frames < 512 {
+            assert!(
+                rt.text_fill_only_animating(),
+                "only AnimSource::TEXT_FILL may keep CodeEditor animating after syntax settles",
+            );
+            needs_more = rt.frame(1.0 / 60.0);
             frames += 1;
         }
-        assert!(frames < 32, "CodeEditor continuation ticks must settle to idle cleanly");
-        let (final_spans, still_pending) = resolve_editor_spans(&rt.state.code, "tex", &theme, 0);
-        assert!(still_pending.is_none(), "runtime continuation ticks must finish full document");
-        assert!(last_line.clone().any(|b| final_spans.color_at(b).is_some()));
+        assert!(!needs_more, "CodeEditor continuation and shaping ticks must settle to idle cleanly");
+        assert!(rt.wake_deadline().is_none(), "settled CodeEditor must not leak pending wake deadlines");
 
         // Rapid back-to-back edits while a large file has pending lines must preserve trailing suffix colors.
         let mut rapid = TextEdit::new(&src);
@@ -375,7 +396,7 @@ fn syntax_gauge_returns_to_zero_on_rest_and_drops_prev_on_trim() {
 
         let theme = SyntaxTheme::neutral(true);
         let mut e1 = TextEdit::new(&make_large_tex(300));
-        let mut e2 = TextEdit::new(&make_large_tex(200));
+        let e2 = TextEdit::new(&make_large_tex(200));
 
         let _ = resolve_until_settled(&e1, "tex", &theme, 0);
         // Trigger a bulk delete so `prev` snapshot is populated for e1.

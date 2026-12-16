@@ -21,8 +21,8 @@
 //!   errors can never fire.
 
 use crate::popup::{
-    PopupAnchorEdge, PopupConstraintAdjustment, PopupFallbackReason, PopupGravity, PopupPlacement,
-    sanitize_scale_factor,
+    AxisSide, PopupAnchorEdge, PopupConstraintAdjustment, PopupFallbackReason, PopupGravity,
+    PopupPlacement, sanitize_scale_factor,
 };
 
 /// Minimum `xdg_wm_base` / `xdg_positioner` / `xdg_popup` version that supports
@@ -316,25 +316,50 @@ fn round_positive_i32(value: f32) -> i32 {
     round_i32(value).max(1)
 }
 
-/// Clamps `[start, start + len]` inside `[0, parent_len]` while preserving `min_len`, returning
-/// `(new_start, new_len, spill_start, spill_end)` independently so anchors overflowing *both*
-/// sides still report the exact clipped delta for whichever edge `anchor` pins to.
-fn clamp_anchor_axis(start: i32, len: i32, parent_len: i32, min_len: i32) -> (i32, i32, i32, i32) {
-    let max_len = parent_len.max(min_len);
-    let orig_end = start.saturating_add(len);
-    let clamped_start = start.clamp(0, max_len);
-    let clamped_end = orig_end.clamp(clamped_start, max_len);
-    let mut new_len = clamped_end.saturating_sub(clamped_start);
-    let mut new_start = clamped_start;
-    if new_len < min_len {
-        new_len = min_len;
-        if new_start.saturating_add(new_len) > max_len {
-            new_start = max_len.saturating_sub(new_len).max(0);
-        }
+/// Computes the integer anchor coordinate along one axis matching wlroots / KWin / Weston
+/// `xdg_positioner` center truncation (`start + len / 2`).
+pub(super) const fn anchor_axis_point(start: i32, len: i32, side: AxisSide) -> i32 {
+    match side {
+        AxisSide::Start => start,
+        AxisSide::Center => start.saturating_add(len / 2),
+        AxisSide::End => start.saturating_add(len),
     }
-    let spill_start = start.saturating_sub(new_start);
-    let spill_end = orig_end.saturating_sub(new_start.saturating_add(new_len));
-    (new_start, new_len, spill_start, spill_end)
+}
+
+/// Normalizes one anchor-rectangle axis to a non-zero integer span (`new_len >= 1`) clamped
+/// inside `[0, parent_len.max(1)]` when parent bounds are known, returning
+/// `(new_start, new_len, offset_delta)` so the compositor's anchor point plus `offset_delta`
+/// preserves the exact original `side` anchor point without double-counting inflation or spill.
+pub(super) fn normalize_anchor_axis(
+    start: i32,
+    len: i32,
+    parent_len: Option<i32>,
+    side: AxisSide,
+) -> (i32, i32, i32) {
+    const MIN_ANCHOR_LEN: i32 = 1;
+    let orig_len = len.max(0);
+    let (new_start, new_len) = match parent_len {
+        Some(limit) => {
+            let max_len = limit.max(MIN_ANCHOR_LEN);
+            let orig_end = start.saturating_add(orig_len);
+            let clamped_start = start.clamp(0, max_len);
+            let clamped_end = orig_end.clamp(clamped_start, max_len);
+            let mut new_len = clamped_end.saturating_sub(clamped_start);
+            let mut new_start = clamped_start;
+            if new_len < MIN_ANCHOR_LEN {
+                new_len = MIN_ANCHOR_LEN;
+                if new_start > max_len - new_len {
+                    new_start = (max_len - new_len).max(0);
+                }
+            }
+            (new_start, new_len)
+        }
+        None => (start, orig_len.max(MIN_ANCHOR_LEN)),
+    };
+    let desired = anchor_axis_point(start, orig_len, side);
+    let actual = anchor_axis_point(new_start, new_len, side);
+    let offset_delta = desired.saturating_sub(actual);
+    (new_start, new_len, offset_delta)
 }
 
 impl XdgPositionerParams {
@@ -344,11 +369,12 @@ impl XdgPositionerParams {
     /// - Translates content-local `parent_size` hints into full window-geometry dimensions
     ///   (preserving CSD header and border insets from `parent_geometry`) while retaining the
     ///   original content size in `parent_content_size`.
-    /// - Always clamps the inflated anchor rectangle inside the authoritative `parent_geometry`
-    ///   (falling back to the translated `parent_size` when `parent_geometry` is absent), spilling
-    ///   whichever side's clipped delta corresponds to `placement.get_anchor()` into `offset`.
-    /// - On `xdg_shell` v1–v2, enforces `anchor_width >= 1` and `anchor_height >= 1` and omits
-    ///   v3-only fields (`reactive`, `parent_size`, `parent_configure_serial`).
+    /// - Always enforces `anchor_width >= 1` and `anchor_height >= 1` across all `xdg_shell`
+    ///   versions (`v1..=v6`), clamping inside the authoritative `parent_geometry` (falling back
+    ///   to the translated `parent_size`) and preserving exact anchor-point placement in
+    ///   `offset_x` / `offset_y` without double-counting spill.
+    /// - On `xdg_shell` v1–v2, omits v3-only fields (`reactive`, `parent_size`,
+    ///   `parent_configure_serial`).
     pub(crate) fn from_placement(
         placement: &PopupPlacement,
         scale_factor: f32,
@@ -362,20 +388,13 @@ impl XdgPositionerParams {
         let width = round_positive_i32(req_w);
         let height = round_positive_i32(req_h);
         let eff = placement.effective_anchor_rect();
-        let min_anchor_len = if protocol_version < XDG_SHELL_V3 {
-            1
-        } else {
-            0
-        };
 
         let (origin_x, origin_y) = parent_geometry.map_or((0, 0), |g| (g.origin_x, g.origin_y));
-        let mut anchor_x = round_i32(eff.x()).saturating_sub(origin_x);
-        let mut anchor_y = round_i32(eff.y()).saturating_sub(origin_y);
-        let mut anchor_width = round_i32(eff.width()).max(min_anchor_len);
-        let mut anchor_height = round_i32(eff.height()).max(min_anchor_len);
+        let raw_anchor_x = round_i32(eff.x()).saturating_sub(origin_x);
+        let raw_anchor_y = round_i32(eff.y()).saturating_sub(origin_y);
+        let raw_anchor_w = round_i32(eff.width()).max(0);
+        let raw_anchor_h = round_i32(eff.height()).max(0);
         let (off_x_f, off_y_f) = placement.get_offset();
-        let mut offset_x = round_i32(off_x_f);
-        let mut offset_y = round_i32(off_y_f);
 
         let content_parent_size = placement
             .get_parent_size()
@@ -387,47 +406,21 @@ impl XdgPositionerParams {
             .map(|g| (g.width.max(1), g.height.max(1)))
             .or(wire_parent_size);
 
-        if let Some((pw, ph)) = clamp_bounds {
-            let (cx, cw, spill_left, spill_right) =
-                clamp_anchor_axis(anchor_x, anchor_width, pw, min_anchor_len);
-            let (cy, ch, spill_top, spill_bottom) =
-                clamp_anchor_axis(anchor_y, anchor_height, ph, min_anchor_len);
-            anchor_x = cx;
-            anchor_width = cw;
-            anchor_y = cy;
-            anchor_height = ch;
-
-            match placement.get_anchor() {
-                PopupAnchorEdge::Left | PopupAnchorEdge::TopLeft | PopupAnchorEdge::BottomLeft
-                    if spill_left < 0 =>
-                {
-                    offset_x = offset_x.saturating_add(spill_left);
-                }
-                PopupAnchorEdge::Right
-                | PopupAnchorEdge::TopRight
-                | PopupAnchorEdge::BottomRight
-                    if spill_right > 0 =>
-                {
-                    offset_x = offset_x.saturating_add(spill_right);
-                }
-                _ => {}
-            }
-            match placement.get_anchor() {
-                PopupAnchorEdge::Top | PopupAnchorEdge::TopLeft | PopupAnchorEdge::TopRight
-                    if spill_top < 0 =>
-                {
-                    offset_y = offset_y.saturating_add(spill_top);
-                }
-                PopupAnchorEdge::Bottom
-                | PopupAnchorEdge::BottomLeft
-                | PopupAnchorEdge::BottomRight
-                    if spill_bottom > 0 =>
-                {
-                    offset_y = offset_y.saturating_add(spill_bottom);
-                }
-                _ => {}
-            }
-        }
+        let anchor = placement.get_anchor();
+        let (anchor_x, anchor_width, delta_x) = normalize_anchor_axis(
+            raw_anchor_x,
+            raw_anchor_w,
+            clamp_bounds.map(|(pw, _)| pw),
+            anchor.axis_x(),
+        );
+        let (anchor_y, anchor_height, delta_y) = normalize_anchor_axis(
+            raw_anchor_y,
+            raw_anchor_h,
+            clamp_bounds.map(|(_, ph)| ph),
+            anchor.axis_y(),
+        );
+        let offset_x = round_i32(off_x_f).saturating_add(delta_x);
+        let offset_y = round_i32(off_y_f).saturating_add(delta_y);
 
         let v3 = protocol_version >= XDG_SHELL_V3;
         let needs_viewport_scale = requires_viewport_scale(scale_factor);

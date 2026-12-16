@@ -58,23 +58,285 @@ impl RuntimeCore {
         { false }
     }
 
+    /// Scroll-current layout target rects and check modes for [`Self::view_print`] when any
+    /// anchored overlay exists, mirroring `Measurement::place`, `place_deferred`, `place_span_y`,
+    /// and `fit_anchored` without mutating `self`. Returns `None` on the zero-allocation fast path
+    /// when no node carries `El::above` / `El::anchored`.
+    #[cfg(debug_assertions)]
+    fn live_check_targets(&self) -> Option<(Vec<[f32; 4]>, Vec<TargetMode>)> {
+        let nodes = &self.tree.nodes;
+        if !nodes.iter().any(|n| n.above.is_some()) {
+            return None;
+        }
+        let mut rects: Vec<[f32; 4]> = nodes.iter().map(|n| n.target).collect();
+        let mut modes = vec![TargetMode::Exact; nodes.len()];
+        let inset_win = self.anchor_window_bounds(false);
+        let mut deferred: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
+        let mut span_y: Vec<usize> = Vec::new();
+        for i in 0..nodes.len() {
+            if nodes[i].deferred_offscreen() {
+                continue;
+            }
+            if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
+                span_y.push(i);
+            }
+            let Some(a) = nodes[i].above.as_ref() else { continue };
+            if a.rect.is_some() {
+                if a.explicit_target().is_some() {
+                    let b = anchor::boundary_index(nodes, i);
+                    if b.is_none_or(|b| b < i) && deferred.is_empty() {
+                        let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, None, b, inset_win);
+                        set_live_check_anchor_target(nodes, &mut rects, &mut modes, i, placed, mode);
+                    } else {
+                        deferred.push((i, None, b));
+                    }
+                } else {
+                    set_live_check_anchor_target(nodes, &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
+                }
+            } else if let Some(j) = anchor::anchor_index(nodes, i, a) {
+                let b = anchor::boundary_index(nodes, i);
+                if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
+                    let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, Some(j), b, inset_win);
+                    set_live_check_anchor_target(nodes, &mut rects, &mut modes, i, placed, mode);
+                } else {
+                    deferred.push((i, Some(j), b));
+                }
+            } else {
+                set_live_check_anchor_target(nodes, &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
+            }
+        }
+        let mut remaining = deferred;
+        while !remaining.is_empty() {
+            let mut next = Vec::new();
+            let mut progressed = false;
+            for &(i, j, b) in &remaining {
+                if remaining.iter().any(|&(k, _, _)| {
+                    k != i
+                        && (j.is_some_and(|j| anchor::in_subtree(nodes, j, k))
+                            || b.is_some_and(|b| anchor::in_subtree(nodes, b, k)))
+                }) {
+                    next.push((i, j, b));
+                    continue;
+                }
+                let a = nodes[i].above.as_ref().unwrap();
+                let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, j, b, inset_win);
+                set_live_check_anchor_target(nodes, &mut rects, &mut modes, i, placed, mode);
+                progressed = true;
+            }
+            if !progressed {
+                for (i, _, _) in next {
+                    rects[i] = [0.0; 4];
+                }
+                break;
+            }
+            remaining = next;
+        }
+        for i in span_y {
+            apply_live_check_span_y(nodes, &mut rects, &mut modes, i);
+        }
+        Some((rects, modes))
+    }
+
+    /// Scroll-current layout rect and [`TargetMode`] for anchored overlay `i`: reclamped
+    /// `anchored_fit` / `anchored_rect_fit` subtrees are `Omitted`, non-fit siblings anchored to
+    /// or bounded by them are `SizeOnly` (so position shifts from reclamping never false-warn
+    /// while size mutations still fire), and all other overlays stay `Exact`.
+    #[cfg(debug_assertions)]
+    #[allow(clippy::too_many_arguments)]
+    fn place_live_check_anchor(
+        &self,
+        rects: &[[f32; 4]],
+        modes: &[TargetMode],
+        i: usize,
+        a: &crate::el::Anchor,
+        j: Option<usize>,
+        b: Option<usize>,
+        inset_win: [f32; 4],
+    ) -> ([f32; 4], TargetMode) {
+        let nodes = &self.tree.nodes;
+        let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+        let target = match j {
+            Some(j) => self.live_check_target_rect(rects, j, inset_win),
+            None => match a.explicit_target() {
+                Some(t) => t,
+                None => return ([0.0; 4], TargetMode::Exact),
+            },
+        };
+        let bounds = self.live_check_anchor_bounds(rects, b, j.is_none(), win);
+        let mut fit_clamped = a.fit
+            && self.commit.reuse.above_fit_styles.iter().any(|&(idx, _)| idx == i);
+        if a.fit && !fit_clamped {
+            let (fit_target, k) = if let Some(j) = j {
+                let k = anchor::inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(anchor::MIN_ZOOM);
+                let zt = if k == 1.0 { target } else { self.live_check_zoomed_rect(rects, j, target, inset_win) };
+                (zt, k)
+            } else {
+                (target, 1.0)
+            };
+            let fit_bounds = self.live_check_anchor_bounds(rects, b, true, win);
+            let zoomed;
+            let fa = if k == 1.0 { a } else { zoomed = anchor::zoomed_gap(a, k); &zoomed };
+            let vertical = matches!(fa.side, crate::el::Side::Top | crate::el::Side::Bottom);
+            let (main_len, cross_len) = if vertical { (nodes[i].local.h, nodes[i].local.w) } else { (nodes[i].local.w, nodes[i].local.h) };
+            fit_clamped = anchor::fit::fit_bound(fa, fit_target, main_len * k, fit_bounds).is_some()
+                || anchor::fit::cross_fit_bound(fa, cross_len * k, fit_bounds).is_some();
+        }
+        let dep_uncertain = j.is_some_and(|j| modes[j] != TargetMode::Exact)
+            || b.is_some_and(|b| modes[b] != TargetMode::Exact);
+        let mode = if fit_clamped || (a.fit && dep_uncertain) {
+            TargetMode::Omitted
+        } else if dep_uncertain {
+            TargetMode::SizeOnly
+        } else {
+            TargetMode::Exact
+        };
+        let (w, h) = (nodes[i].local.w, nodes[i].local.h);
+        let (x, y, _, _) = anchor::anchor_position(a, target, (w, h), bounds);
+        ([x, y, x + w, y + h], mode)
+    }
+
+    /// Scroll-current target rect for node `j`, accounting for already-recomputed ancestor `above`
+    /// deltas in `rects`.
+    #[cfg(debug_assertions)]
+    fn live_check_target_rect(&self, rects: &[[f32; 4]], j: usize, win: [f32; 4]) -> [f32; 4] {
+        if let Some(t) = self.live_check_recomputed_target(rects, j) {
+            return t;
+        }
+        sticky::anchored_target(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport, win)
+    }
+
+    /// Scroll-current rect for `idx` when `idx` sits inside an already-placed `above` subtree with
+    /// no sticky descendants under that `above` root, matching `Measurement::place` bit-for-bit.
+    #[cfg(debug_assertions)]
+    fn live_check_recomputed_target(&self, rects: &[[f32; 4]], idx: usize) -> Option<[f32; 4]> {
+        let nodes = &self.tree.nodes;
+        let has_above_anc = std::iter::successors(Some(idx), |&p| nodes[p].parent())
+            .any(|p| nodes[p].above.is_some());
+        if !has_above_anc {
+            return None;
+        }
+        let has_sticky = std::iter::successors(Some(idx), |&p| {
+            nodes[p].parent().filter(|_| nodes[p].above.is_none())
+        })
+        .any(|a| nodes[a].sticky.is_some());
+        if has_sticky {
+            return None;
+        }
+        let raw = rects[idx];
+        let [sx, sy] = scrolled_delta_f64(nodes, &self.scroll.scrolls, &self.commit.virtuals, idx);
+        Some([
+            (f64::from(raw[0]) + sx) as f32,
+            (f64::from(raw[1]) + sy) as f32,
+            (f64::from(raw[2]) + sx) as f32,
+            (f64::from(raw[3]) + sy) as f32,
+        ])
+    }
+
+    /// Scroll-current rect `t` of node `idx` after its ancestors' static scales (mirroring
+    /// `anchor::zoomed_rect`), reading scroll-current `rects` through moving `above` ancestors.
+    #[cfg(debug_assertions)]
+    fn live_check_zoomed_rect(&self, rects: &[[f32; 4]], idx: usize, t: [f32; 4], win: [f32; 4]) -> [f32; 4] {
+        let nodes = &self.tree.nodes;
+        let mut has_scale = false;
+        let mut at = nodes[idx].parent();
+        while let Some(p) = at {
+            let n = &nodes[p];
+            let scale = n.static_scale * anchor::inherited_zoom(nodes, p, &|m: &Node| m.static_scale);
+            if (scale - 1.0).abs() > 1e-5 {
+                has_scale = true;
+                break;
+            }
+            if n.above.is_some() {
+                break;
+            }
+            at = n.parent();
+        }
+        if !has_scale {
+            return t;
+        }
+        let mut chain = Vec::new();
+        let mut at = nodes[idx].parent();
+        while let Some(p) = at {
+            chain.push(p);
+            if nodes[p].above.is_some() {
+                break;
+            }
+            at = nodes[p].parent();
+        }
+        let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
+        for &p in chain.iter().rev() {
+            let n = &nodes[p];
+            let scale = n.static_scale * anchor::inherited_zoom(nodes, p, &|m: &Node| m.static_scale);
+            if (scale - 1.0).abs() <= 1e-5 {
+                continue;
+            }
+            let pr = self.live_check_target_rect(rects, p, win);
+            let [ox, oy] = match (n.above.is_some(), n.vis.origin) {
+                (true, _) => [0.0, 0.0],
+                (false, Some(o)) => o,
+                (false, None) => [0.5, 0.5],
+            };
+            let pivot = [pr[0] + ox * (pr[2] - pr[0]), pr[1] + oy * (pr[3] - pr[1])];
+            to = [to[0] + (pivot[0] - from[0]) * k, to[1] + (pivot[1] - from[1]) * k];
+            from = pivot;
+            k *= scale;
+        }
+        [to[0] + (t[0] - from[0]) * k, to[1] + (t[1] - from[1]) * k, to[0] + (t[2] - from[0]) * k, to[1] + (t[3] - from[1]) * k]
+    }
+
+    /// Scroll-current boundary rect for optional boundary node `b`, intersected with `win`,
+    /// reading recomputed `rects` for both keyed and explicit-rect (`zoomed`) overlays.
+    #[cfg(debug_assertions)]
+    fn live_check_anchor_bounds(&self, rects: &[[f32; 4]], b: Option<usize>, zoomed: bool, win: [f32; 4]) -> [f32; 4] {
+        let Some(b) = b else { return win };
+        let t = self.live_check_target_rect(rects, b, win);
+        let mut r = if zoomed { self.live_check_zoomed_rect(rects, b, t, win) } else { t };
+        if zoomed {
+            let own = self.tree.nodes[b].static_scale;
+            if (own - 1.0).abs() > 1e-5 {
+                let [ox, oy] = self.tree.nodes[b].vis.origin.unwrap_or([0.5, 0.5]);
+                let (px, py) = (r[0] + ox * (r[2] - r[0]), r[1] + oy * (r[3] - r[1]));
+                r = [px + (r[0] - px) * own, py + (r[1] - py) * own, px + (r[2] - px) * own, py + (r[3] - py) * own];
+            }
+        }
+        let x0 = r[0].clamp(win[0], win[2]);
+        let y0 = r[1].clamp(win[1], win[3]);
+        let x1 = r[2].clamp(x0, win[2]);
+        let y1 = r[3].clamp(y0, win[3]);
+        [x0, y0, x1, y1]
+    }
+
     /// What the last commit built: each element's path, layout, colours and text. Live values
     /// are left out, since a commit rebuilds them from the view and the next latch sets them.
     #[cfg(debug_assertions)]
     pub(in crate::runtime) fn view_print(&self) -> ViewPrint {
+        let targets = self.live_check_targets();
         ViewPrint(self.tree.nodes.iter()
+            .enumerate()
             // Retained exits can disappear between commits without a model change.
-            .filter(|n| !self.is_exiting(n.id))
-            .map(|n| {
+            .filter(|(_, n)| !self.is_exiting(n.id))
+            .map(|(i, n)| {
                 let live = super::paint_tracks::live_colors(n);
                 let mut text = n.text().cloned();
                 if live.text && let Some(t) = &mut text { t.color = Color::TRANSPARENT; }
                 let input_text = n.text_spec()
                     .filter(|t| t.is_input_plain_content() && !t.redacted)
                     .and_then(|_| n.input.as_deref().map(|i| i.edit.text.clone()));
+                let rect = targets.as_ref().map_or(n.target, |(rects, _)| rects[i]);
+                let size = if n.deferred_offscreen() || rect == [0.0; 4] {
+                    [0.0, 0.0]
+                } else {
+                    [n.local.w, n.local.h]
+                };
+                let target = targets.as_ref().map_or(TargetCheck::Exact(rect), |(_, modes)| match modes[i] {
+                    TargetMode::Exact => TargetCheck::Exact(rect),
+                    TargetMode::SizeOnly => TargetCheck::SizeOnly(size),
+                    TargetMode::Omitted => TargetCheck::Omitted,
+                });
                 NodePrint {
                     path: n.path.to_string(),
-                    target: n.target,
+                    target,
+                    size,
                     fill: (!live.fill).then_some(n.vis.fill),
                     border: (if live.border { Color::TRANSPARENT } else { n.vis.border() }, n.vis.border_width()),
                     opacity: n.vis.opacity,
@@ -112,14 +374,123 @@ impl RuntimeCore {
     }
 }
 
+/// Propagates updated `(px, py)` from `root` into all non-`above` descendants using stored
+/// post-RTL `Node::local` coordinates (mirroring `Measurement::place` / `place_deferred` to 0 ULP).
+#[cfg(debug_assertions)]
+fn propagate_live_check_subtree(nodes: &[Node], rects: &mut [[f32; 4]], root: usize) {
+    let mut c = root + 1;
+    while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= root) {
+        if nodes[c].above.is_some() || is_elided_inline_child(nodes, c) {
+            let skip = c;
+            c += 1;
+            while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= skip) {
+                c += 1;
+            }
+            continue;
+        }
+        let p = nodes[c].parent().unwrap();
+        let (px, py) = (rects[p][0], rects[p][1]);
+        rects[c] = if nodes[c].deferred_offscreen() {
+            [px, py, px, py]
+        } else {
+            let l = nodes[c].local;
+            [px + l.x, py + l.y, px + l.x + l.w, py + l.y + l.h]
+        };
+        c += 1;
+    }
+}
+
+/// Marks `root` and its own non-`above` descendants with `mode` in `modes`.
+#[cfg(debug_assertions)]
+fn mark_live_check_mode_subtree(nodes: &[Node], modes: &mut [TargetMode], root: usize, mode: TargetMode) {
+    modes[root] = mode;
+    let mut c = root + 1;
+    while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= root) {
+        if nodes[c].above.is_some() {
+            let skip = c;
+            c += 1;
+            while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= skip) {
+                c += 1;
+            }
+            continue;
+        }
+        modes[c] = mode;
+        c += 1;
+    }
+}
+
+/// Writes `placed` into `rects[root]`, propagates into non-`above` descendants whenever `root`
+/// moved, and marks `root`'s own non-`above` subtree in `modes` when non-`Exact`.
+#[cfg(debug_assertions)]
+fn set_live_check_anchor_target(
+    nodes: &[Node],
+    rects: &mut [[f32; 4]],
+    modes: &mut [TargetMode],
+    root: usize,
+    placed: [f32; 4],
+    mode: TargetMode,
+) {
+    rects[root] = placed;
+    if bits(&placed) != bits(&nodes[root].target) {
+        propagate_live_check_subtree(nodes, rects, root);
+    }
+    if mode != TargetMode::Exact {
+        mark_live_check_mode_subtree(nodes, modes, root, mode);
+    }
+}
+
+/// Re-applies `El::span_y_of` vertical alignment on `rects` after anchored overlays move,
+/// unconditionally normalizing descendants from `(px, py) + Node::local` in both `before` and
+/// `after` snapshots so fractional moves stay bit-identical regardless of `orig_y`.
+#[cfg(debug_assertions)]
+fn apply_live_check_span_y(nodes: &[Node], rects: &mut [[f32; 4]], modes: &mut [TargetMode], i: usize) {
+    let Some(parent) = nodes[i].parent() else { return };
+    let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
+    let mut found = None;
+    let mut j = parent + 1;
+    while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= parent) {
+        if j != i && !anchor::in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
+            found = Some(j);
+            break;
+        }
+        j += 1;
+    }
+    let Some(j) = found else { return };
+    let y0 = rects[j][1];
+    let h = (rects[j][3] - y0).max(0.0);
+    rects[i][1] = y0;
+    rects[i][3] = y0 + h;
+    propagate_live_check_subtree(nodes, rects, i);
+    if modes[j] != TargetMode::Exact && modes[i] != TargetMode::Omitted {
+        mark_live_check_mode_subtree(nodes, modes, i, modes[j]);
+    }
+}
+
 /// What a commit built, node by node, taken only while a live-only check runs.
 #[cfg(debug_assertions)]
 pub(crate) struct ViewPrint(Vec<NodePrint>);
 
 #[cfg(debug_assertions)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetMode {
+    Exact,
+    SizeOnly,
+    Omitted,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy)]
+enum TargetCheck {
+    Exact([f32; 4]),
+    SizeOnly([f32; 2]),
+    Omitted,
+}
+
+#[cfg(debug_assertions)]
 struct NodePrint {
     path: String,
-    target: [f32; 4],
+    target: TargetCheck,
+    size: [f32; 2],
     /// `None` while a `Live` sets it.
     fill: Option<Color>,
     border: (Color, f32),
@@ -247,9 +618,18 @@ fn snippet_str(t: &TextSpec, content: &str) -> String {
 impl NodePrint {
     fn difference(&self, now: &NodePrint) -> Option<Difference> {
         use std::hash::Hash;
+        let rect_diff = match (self.target, now.target) {
+            (TargetCheck::Exact(a), TargetCheck::Exact(b)) if bits(&a) != bits(&b) => Some((points(&a), points(&b))),
+            (TargetCheck::SizeOnly(a), TargetCheck::SizeOnly(b)) if bits(&a) != bits(&b) => Some((points(&a), points(&b))),
+            (TargetCheck::SizeOnly(a), TargetCheck::Exact(_)) if bits(&a) != bits(&now.size) => Some((points(&a), points(&now.size))),
+            (TargetCheck::Exact(_), TargetCheck::SizeOnly(b)) if bits(&self.size) != bits(&b) => Some((points(&self.size), points(&b))),
+            _ => None,
+        };
+        if let Some(values) = rect_diff {
+            return Some(Difference { path: self.path.clone(), what: "layout rect", values: Some(values) });
+        }
         type Part = (&'static str, fn(&NodePrint) -> u64, fn(&NodePrint) -> String);
-        let parts: [Part; 5] = [
-            ("layout rect", |n| key(|h| bits(&n.target).hash(h)), |n| points(&n.target)),
+        let parts: [Part; 4] = [
             ("fill", |n| key(|h| n.fill.map(rgba).hash(h)), |n| n.fill.map_or_else(|| "(live)".into(), colour)),
             ("border", |n| key(|h| (rgba(n.border.0), n.border.1.to_bits()).hash(h)), |n| format!("{} {:.1}pt", ColorHex(n.border.0), n.border.1)),
             ("opacity", |n| key(|h| n.opacity.to_bits().hash(h)), |n| format!("{:.3}", n.opacity)),
@@ -326,6 +706,8 @@ impl NodePrint {
                     b.slot.height().to_bits(),
                     b.slot.alignment(),
                     b.slot.baseline_offset().map(f32::to_bits),
+                    b.slot.keeps_with_prev(),
+                    b.slot.keeps_with_next(),
                     b.child,
                 ).hash(h);
             }), None),

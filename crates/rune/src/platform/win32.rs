@@ -2,7 +2,7 @@
 
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::platform::windows::WindowExtWindows;
 
 mod aspect_ratio;
 pub(crate) mod backdrop;
@@ -30,13 +30,14 @@ mod placement;
 pub(crate) mod pointer;
 pub(crate) mod popup;
 pub(crate) mod press_point;
-#[cfg(not(feature = "segmenter-dictionaries"))]
 pub(crate) use rune_text::segmenter;
 #[cfg(test)]
 mod maximize_no_activate_tests;
 pub(crate) mod session_lock;
 pub(crate) mod taskbar;
 pub(crate) mod touch_input;
+pub(crate) mod vblank_clock;
+pub(crate) mod win_com;
 mod window_options;
 pub(crate) mod winrt;
 pub(crate) mod wm_paste;
@@ -102,14 +103,11 @@ pub(crate) fn running_under_wine() -> bool {
 /// Rejects names containing path separators, drive prefixes, or embedded NULs.
 /// Callers must not pass the returned handle to `FreeLibrary`.
 pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
-    rune_gpu::d3d11_interop::load_system_dll(name).map_or(std::ptr::null_mut(), |h| h.0)
+    rune_gpu::d3d11_interop::load_system_dll(name).unwrap_or(std::ptr::null_mut())
 }
 
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
-    let RawWindowHandle::Win32(h) = window.window_handle().ok()?.as_raw() else {
-        return None;
-    };
-    Some(h.hwnd.get() as HWND)
+    window.win32_hwnd().map(|h| h as HWND)
 }
 
 /// Whether `hwnd` currently identifies an existing Win32 window (`IsWindow != 0`).
@@ -408,8 +406,8 @@ fn for_each_own_thread(mut f: impl FnMut(windows_sys::Win32::Foundation::HANDLE)
                 &mut thread,
             )
         };
-        // SAFETY: `prev` is a non-null thread handle returned by the prior `NtGetNextThread` call and is closed once here.
         if !prev.is_null() {
+            // SAFETY: `prev` is a non-null thread handle returned by the prior `NtGetNextThread` call and is closed once here.
             unsafe { CloseHandle(prev) };
         }
         if status < 0 || thread.is_null() {

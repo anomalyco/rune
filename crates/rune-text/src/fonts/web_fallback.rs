@@ -6,7 +6,8 @@
 
 use std::ops::Range;
 
-use parley::{FontFamilyName, GenericFamily};
+use crate::fonts::css::FontFamilyName;
+use crate::fonts::locale::GenericFamily;
 
 /// Internal synthetic family appended to every web stack so runs no loaded SFNT face covers
 /// delegate cleanly to the browser's font stack (`platform_face`).
@@ -21,27 +22,33 @@ pub(crate) const DEFAULT_WEB_SANS: &str = "system-ui, sans-serif";
 #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
 pub(crate) const DEFAULT_WEB_MONO: &str = "ui-monospace, monospace";
 
-/// Default `(sans, mono)` slot families on web: bundled Inter / IBM Plex Mono when `embedded-fonts`
-/// is enabled, or browser/system generic stacks when omitted.
+/// Default `(sans, mono)` slot families on web: bundled Inter when `embedded_sans` is enabled
+/// (else browser/system sans-serif) and bundled IBM Plex Mono when `embedded_mono` is enabled
+/// (else browser/system monospace).
 #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
-pub(crate) const fn web_default_families(embedded_fonts: bool) -> (&'static str, &'static str) {
-    if embedded_fonts {
-        ("Inter", "IBM Plex Mono")
-    } else {
-        (DEFAULT_WEB_SANS, DEFAULT_WEB_MONO)
-    }
+pub(crate) const fn web_default_families(
+    embedded_sans: bool,
+    embedded_mono: bool,
+) -> (&'static str, &'static str) {
+    let sans = if embedded_sans { "Inter" } else { DEFAULT_WEB_SANS };
+    let mono = if embedded_mono { "IBM Plex Mono" } else { DEFAULT_WEB_MONO };
+    (sans, mono)
 }
 
-/// Builds web `(sans, mono)` slot CSS lists. When `embedded-fonts` is enabled, appends the
-/// bundled faces so custom/missing families fall back to them before the browser's own fonts;
-/// when omitted, preserves the caller's stacks cleanly without injecting absent bundled names.
+/// Builds web `(sans, mono)` slot CSS lists. Appends `, Inter` when `embedded_sans` is enabled
+/// and `, IBM Plex Mono` when `embedded_mono` is enabled so custom/missing families fall back to
+/// the bundled faces before the browser's own fonts; omits each suffix when its bundled family is
+/// excluded.
 #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
-pub(crate) fn web_slot_families(sans: &str, mono: &str, embedded_fonts: bool) -> (String, String) {
-    if embedded_fonts {
-        ([sans, ", Inter"].concat(), [mono, ", IBM Plex Mono"].concat())
-    } else {
-        (sans.to_owned(), mono.to_owned())
-    }
+pub(crate) fn web_slot_families(
+    sans: &str,
+    mono: &str,
+    embedded_sans: bool,
+    embedded_mono: bool,
+) -> (String, String) {
+    let sans_slot = if embedded_sans { [sans, ", Inter"].concat() } else { sans.to_owned() };
+    let mono_slot = if embedded_mono { [mono, ", IBM Plex Mono"].concat() } else { mono.to_owned() };
+    (sans_slot, mono_slot)
 }
 
 /// Converts a Parley family stack into a safe CSS `font-family` list for Canvas 2D fallback
@@ -243,20 +250,18 @@ impl PlatformFamilyScope {
 /// Builds `layout` from Parley's `RangedBuilder`, scoping the resolved browser CSS family stacks
 /// on `wasm32` so runs delegated to `platform_face` inherit the exact requested sans, mono, or
 /// named browser/system font families.
+/// Runs `f` with the resolved browser CSS family scope installed on `wasm32` (`web-browser`).
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")), allow(unused_variables))]
-pub(crate) fn build_layout_into(
-    builder: parley::RangedBuilder<'_, crate::Ink>,
-    layout: &mut parley::Layout<crate::Ink>,
+pub(crate) fn with_platform_family_scope<R>(
     text: &str,
-    byte_order: bool,
-    no_wrap_analysis: bool,
     sans: &[FontFamilyName<'_>],
     mono: &[FontFamilyName<'_>],
     mono_style: bool,
     spans: &[crate::Span],
     span_families: &[(Range<usize>, Vec<FontFamilyName<'static>>)],
-) {
+    f: impl FnOnce() -> R,
+) -> R {
     #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
     {
         let default_css = format_css_family_stack(sans, mono_style);
@@ -285,21 +290,11 @@ pub(crate) fn build_layout_into(
             overrides.push((range.clone(), format_css_family_stack(stack, is_mono)));
         }
         let scope = PlatformFamilyScope::new(text, default_css, overrides);
-        crate::fonts::platform_face::with_family_scope(scope, || {
-            parley_engine::with_byte_order_ltr(byte_order, || {
-                parley_engine::with_no_wrap_analysis(no_wrap_analysis, || {
-                    builder.build_into(layout, text);
-                });
-            });
-        });
+        crate::fonts::platform_face::with_family_scope(scope, f)
     }
     #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
     {
-        parley_engine::with_byte_order_ltr(byte_order, || {
-            parley_engine::with_no_wrap_analysis(no_wrap_analysis, || {
-                builder.build_into(layout, text);
-            });
-        });
+        f()
     }
 }
 

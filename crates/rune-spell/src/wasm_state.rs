@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rune_core::fx::{FxHashMap, FxHashSet};
 
 /// Default URL from which browser `wasm32-unknown-unknown` builds fetch `spell.wasm`.
 pub(crate) const DEFAULT_WEB_SPELL_URL: &str = "spell.wasm";
@@ -136,6 +136,7 @@ pub(crate) enum ModuleEffect {
 pub(crate) struct ModuleMachine<M> {
     state: ModuleState<M>,
     url: String,
+    custom_url: bool,
     next_attempt: u64,
 }
 
@@ -150,8 +151,28 @@ impl<M> ModuleMachine<M> {
         Self {
             state: ModuleState::Unloaded,
             url: DEFAULT_WEB_SPELL_URL.to_owned(),
+            custom_url: false,
             next_attempt: 0,
         }
+    }
+
+    pub(crate) fn can_apply_stamped_url(&self) -> bool {
+        !self.custom_url && matches!(self.state, ModuleState::Unloaded)
+    }
+
+    pub(crate) fn apply_stamped_url(&mut self, stamped: Option<&str>) -> bool {
+        if !self.can_apply_stamped_url() {
+            return false;
+        }
+        let Some(trimmed) = stamped.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if trimmed == self.url {
+            return false;
+        }
+        self.url.clear();
+        self.url.push_str(trimmed);
+        true
     }
 
     #[cfg(test)]
@@ -215,7 +236,11 @@ impl<M> ModuleMachine<M> {
             },
             ModuleEvent::SetUrl(raw_url) => {
                 let trimmed = raw_url.trim();
-                if trimmed.is_empty() || trimmed == self.url {
+                if trimmed.is_empty() {
+                    return None;
+                }
+                self.custom_url = true;
+                if trimmed == self.url {
                     return None;
                 }
                 self.url.clear();

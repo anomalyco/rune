@@ -11,83 +11,36 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
-use objc2_metal::{MTLBinaryArchive, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLSize};
+use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineState, MTLSize};
 use rune_core::sync::Mutex;
-use wgpu::custom::*;
 
 
-use super::binding::{BoundGroup, GROUPS, SmallU32, StageSlots, StoreCache, bind_group, bind_group_raw, recycle_pass_keep, set_immediates};
-use super::derive::Use;
+use super::binding::{BoundGroup, GROUPS, SmallU32, StageSlots, StoreCache, bind_group_raw, recycle_pass_keep, set_immediates};
 use super::encode::Rec;
-use super::layout::{COMPUTE, Counts, GroupRaw, LayoutRaw, PipelineLayout};
-use super::pipeline::{make_state_with_builtin_retry, report_pipeline_error, resolve_or_derive_layout};
+use super::layout::{COMPUTE, Counts, GroupRaw, LayoutRaw};
 use super::resource::MetalBuffer;
-use super::shader::{ResourceBinding, ShaderStage, Stage, compile};
+use super::shader::{ResourceBinding};
 use super::store::SWAPS;
 use super::submit::Keep;
 use super::{Obj, Shared, query, send_sync};
 
 pub(crate) struct ComputePipeline {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     pub(super) raw: Arc<ComputeRaw>,
 }
 
 pub(crate) struct ComputeRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
-    state: Option<Obj<dyn MTLComputePipelineState>>,
-    layout: Arc<LayoutRaw>,
+    pub(super) state: Option<Obj<dyn MTLComputePipelineState>>,
+    pub(super) layout: Arc<LayoutRaw>,
     /// The `(binding, array_index)` storage entries whose sizes the shader reads, in order.
-    sized: Vec<(ResourceBinding, u32)>,
+    pub(super) sized: Vec<(ResourceBinding, u32)>,
     /// Byte lengths of each `var<workgroup>` parameter, rounded up to Metal's 16-byte alignment.
-    workgroup_memory: Box<[u32]>,
-    workgroup: MTLSize,
+    pub(super) workgroup_memory: Box<[u32]>,
+    pub(super) workgroup: MTLSize,
 }
 send_sync!(ComputeRaw);
 
-pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescriptor<'_>) -> ComputePipeline {
-    let label = desc.label.unwrap_or("compute pipeline");
-    let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants, kind: ShaderStage::Compute };
-    // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
-    let built = resolve_or_derive_layout(shared, desc.layout, [Use { module: desc.module, entry: desc.entry_point, kind: ShaderStage::Compute }]).and_then(|layout| {
-        let Some(layout) = layout else { return Ok(None) };
-        let mut cs = compile(shared, &stage, &layout, COMPUTE, false)?;
-        let d = MTLComputePipelineDescriptor::new();
-        d.setComputeFunction(Some(&cs.function));
-        #[cfg(debug_assertions)]
-        if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
-        let state = make_state_with_builtin_retry(
-            shared, desc.cache, cs.from_builtin,
-            |archives| d.setBinaryArchives(Some(archives)),
-            |archive| archive.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok(),
-            |options| shared.device.newComputePipelineStateWithDescriptor_options_reflection_error(&d, options, None),
-            || { cs = compile(shared, &stage, &layout, COMPUTE, false)?; d.setComputeFunction(Some(&cs.function)); Ok(()) },
-        )?;
-        Ok(Some((state, cs, layout)))
-    });
-    // As render pipelines do: an error scope catches the failure, else it panics.
-    let (state, sized, workgroup_memory, workgroup, layout) = match built {
-        Ok(Some((state, cs, layout))) => {
-            let [x, y, z] = cs.workgroup.map(|n| n as usize);
-            let workgroup_memory = cs.workgroup_memory.into_iter().map(|size| size.next_multiple_of(16)).collect();
-            (Some(state), cs.sized, workgroup_memory, MTLSize { width: x, height: y, depth: z }, layout)
-        }
-        Ok(None) => (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 }, PipelineLayout::empty()),
-        Err(error) => {
-            report_pipeline_error(shared, label, error);
-            (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 }, PipelineLayout::empty())
-        }
-    };
-    ComputePipeline { shared: shared.clone(), raw: Arc::new(ComputeRaw { state, layout, sized, workgroup_memory, workgroup }) }
-}
-
-impl ComputePipelineInterface for ComputePipeline {
-    fn get_bind_group_layout(&self, index: u32) -> DispatchBindGroupLayout {
-        self.raw.layout.group(&self.shared, index)
-    }
-}
-
-/// Opens a Metal render or compute command encoder on `rec`, recycling `keep` and poisoning `rec`
-/// (or capturing into an active error scope) if command-buffer or encoder creation fails.
 pub(super) fn open_pass_encoder<T>(
     rec: &Mutex<Rec>, shared: &Shared, keep: Keep, label: Option<&str>, kind: &str, drawable: bool,
     make: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Option<T>,
@@ -178,10 +131,7 @@ impl PassBindings {
         self.immediates.clear();
         self.immediates_dirty = false;
     }
-    pub(super) fn set_bind_group(&mut self, rec: &Mutex<Rec>, keep: &mut Keep, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
-        bind_group(rec, &mut self.groups, keep, &mut self.dirty, index, group, offsets);
-    }
-    pub(super) fn set_bind_group_raw(&mut self, rec: &Mutex<Rec>, keep: &mut Keep, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[wgpu::DynamicOffset]) {
+    pub(super) fn set_bind_group_raw(&mut self, rec: &Mutex<Rec>, keep: &mut Keep, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) {
         bind_group_raw(rec, &mut self.groups, keep, &mut self.dirty, index, group, offsets);
     }
     pub(super) fn set_immediates(&mut self, offset: u32, data: &[u8]) { set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data); }
@@ -226,11 +176,15 @@ impl MetalComputePass {
         MetalComputePass { rec, raw, keep, pipeline: None, bindings: PassBindings::new(), slots: StageSlots::default() }
     }
 
-    pub(super) fn begin(rec: Arc<Mutex<Rec>>, desc: &wgpu::ComputePassDescriptor<'_>) -> Self {
+    pub(super) fn begin_direct(
+        rec: Arc<Mutex<Rec>>,
+        label: Option<&str>,
+        timestamp_writes: Option<(&query::QuerySet, Option<u32>, Option<u32>)>,
+    ) -> Self {
         let shared = rec.lock().shared_arc();
         let d = MTLComputePassDescriptor::new();
         let mut keep = shared.keep_list();
-        if !query::attach_compute_timestamps(&shared, &d, &mut keep, desc.timestamp_writes.as_ref()) {
+        if !query::attach_compute_timestamps_direct(&shared, &d, &mut keep, timestamp_writes) {
             shared.recycle(keep);
             return Self::new(rec, None, Keep::default());
         }
@@ -238,13 +192,13 @@ impl MetalComputePass {
             shared.recycle(keep);
             return Self::new(rec, None, Keep::default());
         }
-        let Some((raw, keep)) = open_pass_encoder(&rec, &shared, keep, desc.label, "compute", false, |cb| {
+        let Some((raw, keep)) = open_pass_encoder(&rec, &shared, keep, label, "compute", false, |cb| {
             shared.compute_encoder(cb, &d)
         }) else {
             return Self::new(rec, None, Keep::default());
         };
         #[cfg(debug_assertions)]
-        raw.setLabel(Some(&NSString::from_str(desc.label.unwrap_or("rune metal compute pass"))));
+        raw.setLabel(Some(&NSString::from_str(label.unwrap_or("rune metal compute pass"))));
         Self::new(rec, Some(raw), keep)
     }
 
@@ -265,7 +219,7 @@ impl MetalComputePass {
                 let offsets = bound.offsets.as_slice();
                 if offsets.len() != group.dynamic_count {
                     rec.lock().shared_arc().report(
-                        wgpu::ErrorFilter::Validation,
+                        crate::types::ErrorFilter::Validation,
                         format!(
                             "compute pass: bind group expects {} dynamic offsets, got {}",
                             group.dynamic_count,
@@ -309,38 +263,81 @@ impl MetalComputePass {
                         }
                     }
                 }
-                if !binds.arg_buffers.is_empty() || !group.indirect_resources.is_empty() {
-                    for (slot, _) in &binds.arg_buffers {
-                        slots.invalidate_buffer(usize::from(base.buffers + slot));
-                    }
-                    super::arg_buffer::apply_compute(enc, base.buffers, &binds.arg_buffers, &group.indirect_resources);
-                }
-                #[cfg(feature = "metal-ray-query")]
-                {
-                    for (slot, _) in &binds.acceleration_structures {
-                        slots.invalidate_buffer(usize::from(base.buffers + slot));
-                    }
-                    super::ray_query::apply_compute(rec, enc, group, base.buffers, keep)
-                }
-                #[cfg(not(feature = "metal-ray-query"))]
-                {
-                    let _ = (rec, keep);
-                    true
-                }
+                let _ = (rec, keep);
+                true
             },
             |groups, scratch, keep, slots| {
                 let Some(slot) = layout.stages[COMPUTE].sizes_buffer else { return true };
                 if pipeline.sized.is_empty() { return true }
                 slots.invalidate_buffer(usize::from(slot));
-                super::arg_buffer::upload_compute_sizes(rec, enc, slot, groups, &pipeline.sized, scratch, keep)
+                super::pass::context::upload_compute_sizes(rec, enc, slot, groups, &pipeline.sized, scratch, keep)
             },
             |immediates, slots| {
                 if let Some(slot) = layout.stages[COMPUTE].immediates_buffer {
                     slots.invalidate_buffer(usize::from(slot));
-                    super::arg_buffer::set_compute_bytes(enc, immediates, usize::from(slot));
+                    super::pass::context::set_compute_bytes(enc, immediates, usize::from(slot));
                 }
             },
         )
+    }
+}
+
+impl MetalComputePass {
+    pub(super) fn set_pipeline_direct(&mut self, pipeline: &ComputePipeline) {
+        let Some(enc) = &self.raw else { return };
+        let next = &pipeline.raw;
+        if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
+        let Some(state) = &next.state else {
+            self.pipeline = None;
+            return;
+        };
+        let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
+        enc.setComputePipelineState(state);
+        for (index, &size) in next.workgroup_memory.iter().enumerate() {
+            // SAFETY: `index` and 16-byte-aligned `size` match the `threadgroup` arguments.
+            unsafe { enc.setThreadgroupMemoryLength_atIndex(size as usize, index) };
+        }
+        self.bindings.on_pipeline_change(relayout, next.layout.immediates);
+        self.keep.retain(next);
+        self.pipeline = Some(Arc::clone(next));
+    }
+
+    pub(super) fn set_bind_group_direct(&mut self, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[crate::types::DynamicOffset]) {
+        if self.raw.is_some() {
+            self.bindings.set_bind_group_raw(&self.rec, &mut self.keep, index, group, offsets);
+        }
+    }
+
+    pub(super) fn set_immediates_direct(&mut self, offset: u32, data: &[u8]) {
+        if self.raw.is_some() { self.bindings.set_immediates(offset, data); }
+    }
+
+    pub(super) fn dispatch_workgroups_direct(&mut self, x: u32, y: u32, z: u32) {
+        if x == 0 || y == 0 || z == 0 || !self.flush() { return }
+        let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
+        let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(groups, pipeline.workgroup);
+    }
+
+    pub(super) fn dispatch_workgroups_indirect_direct(&mut self, buffer: &MetalBuffer, indirect_offset: crate::types::BufferAddress) {
+        if self.raw.is_none() { return }
+        let shared = self.rec.lock().shared_arc();
+        let validated = (|| -> Result<Option<(_, usize)>, String> {
+            if !shared.supports_indirect { return Err("dispatch_workgroups_indirect: Metal device does not support indirect dispatch execution".into()) }
+            if buffer.shared.device_id() != shared.device_id() { return Err("dispatch_workgroups_indirect: indirect buffer belongs to a different device".into()) }
+            let Some(raw) = buffer.raw() else { return Ok(None) };
+            crate::indirect::validate_dispatch(buffer.usage, indirect_offset, raw.size).map(|offset| Some((raw, offset)))
+        })();
+        let (raw, offset) = match validated {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(error) => return shared.report(crate::types::ErrorFilter::Validation, error),
+        };
+        if !self.flush() { return }
+        let (Some(enc), Some(workgroup)) = (&self.raw, self.pipeline.as_ref().map(|p| p.workgroup)) else { return };
+        // SAFETY: `offset` is 4-byte aligned and `offset..offset + 12` fits within `raw.size`.
+        unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(&raw.raw, offset, workgroup) };
+        self.keep.push(raw);
     }
 }
 
@@ -349,73 +346,4 @@ impl Drop for MetalComputePass {
         if let Some(raw) = &self.raw { raw.endEncoding(); }
         recycle_pass_keep(&self.rec, &mut self.keep);
     }
-}
-
-impl ComputePassInterface for MetalComputePass {
-    fn set_pipeline(&mut self, pipeline: &DispatchComputePipeline) {
-        let Some(enc) = &self.raw else { return };
-        let next = &pipeline.as_custom::<ComputePipeline>().expect("a Metal compute pipeline").raw;
-        if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
-        // A pipeline an error scope caught has no state: the pass dispatches nothing until a
-        // valid one is set, as wgpu-core invalidates the pass.
-        let Some(state) = &next.state else {
-            self.pipeline = None;
-            return;
-        };
-        let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
-        enc.setComputePipelineState(state);
-        for (index, &size) in next.workgroup_memory.iter().enumerate() {
-            // SAFETY: `index` and 16-byte-aligned `size` match the `threadgroup` arguments Naga
-            // emitted for this compute function.
-            unsafe { enc.setThreadgroupMemoryLength_atIndex(size as usize, index) };
-        }
-        self.bindings.on_pipeline_change(relayout, next.layout.immediates);
-        self.keep.retain(next);
-        self.pipeline = Some(Arc::clone(next));
-    }
-    fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
-        if self.raw.is_some() { self.bindings.set_bind_group(&self.rec, &mut self.keep, index, group, offsets); }
-    }
-    fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        if self.raw.is_some() { self.bindings.set_immediates(offset, data); }
-    }
-    fn insert_debug_marker(&mut self, _: &str) {}
-    fn push_debug_group(&mut self, _: &str) {}
-    fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, set: &DispatchQuerySet, query_index: u32) {
-        query::encode_compute_pass_timestamp(&self.rec, self.raw.as_deref(), &mut self.keep, set, query_index);
-    }
-    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
-    fn end_pipeline_statistics_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
-    fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
-        if x == 0 || y == 0 || z == 0 || !self.flush() { return }
-        let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
-        let groups = MTLSize { width: x as usize, height: y as usize, depth: z as usize };
-        enc.dispatchThreadgroups_threadsPerThreadgroup(groups, pipeline.workgroup);
-    }
-    fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
-        if self.raw.is_none() { return }
-        let shared = self.rec.lock().shared_arc();
-        let validated = (|| -> Result<Option<(_, usize)>, String> {
-            if !shared.supports_indirect { return Err("dispatch_workgroups_indirect: Metal device does not support indirect dispatch execution".into()) }
-            let Some(buffer) = indirect_buffer.as_custom::<MetalBuffer>() else { return Err("dispatch_workgroups_indirect: buffer does not belong to Rune's Metal backend".into()) };
-            if buffer.shared.device_id() != shared.device_id() { return Err("dispatch_workgroups_indirect: indirect buffer belongs to a different device".into()) }
-            let Some(raw) = buffer.raw() else { return Ok(None) };
-            crate::indirect::validate_dispatch(buffer.usage, indirect_offset, raw.size).map(|offset| Some((raw, offset)))
-        })();
-        let (raw, offset) = match validated {
-            Ok(Some(v)) => v,
-            Ok(None) => return,
-            Err(error) => return shared.report(wgpu::ErrorFilter::Validation, error),
-        };
-        if !self.flush() { return }
-        let (Some(enc), Some(workgroup)) = (&self.raw, self.pipeline.as_ref().map(|p| p.workgroup)) else { return };
-        // SAFETY: `offset` is 4-byte aligned and `offset..offset + 12` fits within `raw.size`
-        // (validated above), `raw` stays alive in `self.keep` until the command buffer completes,
-        // and `workgroup` matches the bound compute pipeline's entry point.
-        unsafe { enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(&raw.raw, offset, workgroup) };
-        self.keep.push(raw);
-    }
-    fn transition_resources<'a>(&mut self, _: &mut dyn Iterator<Item = wgpu::wgt::BufferTransition<&'a DispatchBuffer>>,
-        _: &mut dyn Iterator<Item = wgpu::wgt::TextureTransition<&'a DispatchTextureView>>) {}
 }

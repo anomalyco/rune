@@ -236,7 +236,7 @@ impl TextGeometryLine {
         lines: &[TextGeometryLine],
         content: &str,
         at: usize,
-        side: crate::text::parley::Affinity,
+        side: crate::text::Affinity,
     ) -> Option<(usize, [f32; 3])> {
         let (li, _) = Self::visual_line(lines, content, at, side)?;
         let l = lines.get(li)?;
@@ -252,9 +252,9 @@ impl TextGeometryLine {
         lines: &[TextGeometryLine],
         content: &str,
         at: usize,
-        side: crate::text::parley::Affinity,
+        side: crate::text::Affinity,
     ) -> Option<(usize, usize)> {
-        use crate::text::parley::Affinity;
+        use crate::text::Affinity;
         let n = lines.len();
         if n == 0 {
             return None;
@@ -324,6 +324,8 @@ pub struct InputSpec {
     pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
     pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(crate) byte_order_override: Option<bool>,
+    /// [`El::viewport_text_fill`]: override for viewport-bounded background shaping and off-screen eviction (`None` auto-enables at `>= 64 KiB`).
+    pub(crate) viewport_text_fill: Option<bool>,
     pub(crate) decorations: SharedSpans,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
@@ -386,8 +388,12 @@ pub struct InputSpec {
     pub(crate) multi_caret_click: MultiCaretClick,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
+    /// `El::selectable`: opts a read-only field into selectable-text demotion for `El::selection_group`.
+    pub(crate) selectable: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
     pub(crate) local_only: bool,
+    /// `El::secure`: mirrors inherited secure ancestry onto offscreen virtual inputs.
+    pub(crate) secure: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
@@ -553,6 +559,7 @@ impl InputSpec {
             concealed_override: None,
             replacements_override: None,
             byte_order_override: None,
+            viewport_text_fill: None,
             decorations: SharedSpans::EMPTY,
             decoration_strikes: Vec::new(),
             decoration_double_strikes: Vec::new(),
@@ -592,7 +599,9 @@ impl InputSpec {
             accepts_text_drop: true,
             multi_caret_click: MultiCaretClick::Off,
             read_only: false,
+            selectable: false,
             local_only: false,
+            secure: false,
             selection_style: None,
             input_mode: InputMode::Text,
             enter_key_hint: None,
@@ -609,7 +618,7 @@ impl InputSpec {
     /// and overrides strictly outside any pool borrow while keeping `edit.text`'s heap capacity.
     /// Returns `false` if `self.edit.is_secure()` so secure specs drop and wipe immediately.
     pub(crate) fn reset_for_pool(&mut self) -> bool {
-        if !self.edit.reset_for_non_secure_pool() {
+        if self.secure || !self.edit.reset_for_non_secure_pool() {
             return false;
         }
         self.animate_layout = false;
@@ -632,6 +641,7 @@ impl InputSpec {
         self.concealed_override = None;
         self.replacements_override = None;
         self.byte_order_override = None;
+        self.viewport_text_fill = None;
         self.decorations = SharedSpans::EMPTY;
         self.decoration_strikes = Vec::new();
         self.decoration_double_strikes = Vec::new();
@@ -671,7 +681,9 @@ impl InputSpec {
         self.accepts_text_drop = true;
         self.multi_caret_click = MultiCaretClick::Off;
         self.read_only = false;
+        self.selectable = false;
         self.local_only = false;
+        self.secure = false;
         self.selection_style = None;
         self.input_mode = InputMode::Text;
         self.enter_key_hint = None;

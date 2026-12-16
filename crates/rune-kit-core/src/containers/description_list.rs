@@ -116,7 +116,7 @@ fn list_metrics(k: &Kit, size: ControlSize) -> ListMetrics {
 
 /// Read-only label-and-value rows backed by [`Kit`] tokens and semantic description-list roles.
 ///
-/// The root emits `role("description-list")` (`accesskit::Role::DescriptionList`, HTML `<dl>`).
+/// The root emits `role("description-list")` (`rune::a11y::Role::DescriptionList`, HTML `<dl>`).
 /// Each item's layout container carries `role("none")` so assistive technology sees direct
 /// `role("term")` (`Role::Term`, `<dt>`) and `role("definition")` (`Role::Definition`, `<dd>`)
 /// children without redundant intermediate groups. Plain and monospace values wrap and share a

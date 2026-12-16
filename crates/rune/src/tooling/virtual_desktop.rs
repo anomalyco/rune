@@ -16,14 +16,14 @@ pub(crate) mod displays;
 #[cfg(test)] mod fit_anchor_tests;
 #[cfg(test)] mod frame_spring_tests;
 mod frames;
-#[cfg(not(target_arch = "wasm32"))] mod overlay;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] mod overlay;
 mod shared;
 #[cfg(test)] mod tests;
 mod window;
 
 use composite::Slot;
 pub(crate) use frames::run;
-#[cfg(not(target_arch = "wasm32"))] pub(crate) use overlay::DesktopOverlay;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(crate) use overlay::DesktopOverlay;
 pub(crate) use window::{Changes, Member, Window};
 
 /// Bound on rounds of windows asking things of each other within one frame.
@@ -42,6 +42,7 @@ struct Desk {
     /// Output origin in global points, and points to pixels.
     origin: (f32, f32),
     scale: f32,
+    clipboard: crate::clipboard::MemoryClipboard,
     script_prefs: crate::tooling::LivePrefs,
 }
 
@@ -195,6 +196,7 @@ impl Desk {
                 let is_target = args.window.as_deref() == Some(spec.key());
                 let mut member = spec.desktop(args, false, self.scale)?;
                 member.apply_prefs(self.script_prefs);
+                member.use_clipboard(&self.clipboard);
                 if is_target && args.tree.is_some() { member.enable_key_warnings(); }
                 member.start(desktop);
                 let idx = self.members.len();

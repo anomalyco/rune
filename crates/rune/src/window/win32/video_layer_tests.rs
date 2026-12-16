@@ -379,7 +379,7 @@ fn layered_clip_entering_rotated_layer_unlayers_immediately_and_retires_visual_o
 #[test]
 fn transparent_dcomp_window_settles_idle_after_opaque_after_without_spinning() {
     use crate::window::win32::handover::hold_premultiplied;
-    use wgpu::CompositeAlphaMode::PreMultiplied;
+    use rune_gpu::CompositeAlphaMode::PreMultiplied;
 
     let t0 = crate::time::now();
 

@@ -6,6 +6,8 @@ use super::super::*;
 use crate::runtime::paint::build::layers::{LayerScope, NodeLayers};
 
 impl paint_state::PaintState {
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::type_complexity)]
     pub(super) fn snapshot_open_turned_layer(
         &mut self,
@@ -48,6 +50,8 @@ impl paint_state::PaintState {
     /// for a bordered `clip_rounded`/`clip_corners`, `El::scroll`, `El::clip`, collapsing
     /// container, fold lift, or flight cover), plus a `"soft_clip"` diagnostic when scroll/clip
     /// edge fades are non-zero.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::build) fn snapshot_push_child_clip(
         &mut self,
@@ -100,6 +104,8 @@ impl paint_state::PaintState {
 
 impl RuntimeCore {
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_reopen_raised_layers(
         &mut self,
         node_parent: Option<usize>,
@@ -109,7 +115,8 @@ impl RuntimeCore {
         pcold: &mut InhCold,
     ) {
         // Out of its ancestors' layers: their opacity applies directly instead.
-        pinh.paint_opacity = pinh.opacity;
+        let pinh_op = pinh.opacity;
+        self.paint.update_inh_mod(pinh, |m| m.paint_opacity = pinh_op);
         pinh_clips.1 = pinh_clips.0;
         pcold.paint_fade = pcold.fade;
         pcold.paint_fade_origin = pcold.fade_origin;
@@ -156,6 +163,8 @@ impl RuntimeCore {
         self.paint.order_above = chain;
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_close_layers(
         &mut self,
         to_parent: Option<Option<usize>>,
@@ -184,12 +193,14 @@ impl RuntimeCore {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_open_node_layers(
         &mut self,
         node: NodeLayers<'_>,
     ) -> LayerScope {
         let NodeLayers {
-            i, s, p, pinh, pinh_clips, pcold, r, radii, w, h, sc,
+            i, s, p, pinh, pinh_clips, pcold_buf, r, radii, w, h, sc,
             effective_opacity, paint_own, visible, dissolve, node_turn,
             clip, fade, fade_origin, rounded, isolate,
             ..
@@ -224,10 +235,11 @@ impl RuntimeCore {
         if let Some((rect, _)) = own_round {
             hit_clip = intersect(hit_clip, rect);
         }
-        let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
+        let (mut hit_fade, mut hit_origin) = { let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)); (pc.fade, pc.fade_origin) };
         inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
 
-        let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
+        let pinh_paint_opacity = self.paint.inh_mod_of(pinh).paint_opacity;
+        let paint_visible_alpha = (paint_own * pinh_paint_opacity) > 0.001;
         let shader_isolate =
             own_shader.is_some() && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
         if let Some(shader) = own_shader.as_ref()
@@ -250,7 +262,7 @@ impl RuntimeCore {
             && !skip_paint
             && visible
             && effective_opacity > 0.001
-            && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001;
+            && paint_own * pinh_paint_opacity * n.vis.paint_alpha > 0.001;
         let backdrop_effect = n.vis.effect.is_some_and(|e| e.backdrop && e.applies_opacity)
             && !skip_paint
             && visible
@@ -340,7 +352,7 @@ impl RuntimeCore {
         if !paint_visible_alpha {
             *isolate = false;
         }
-        let group_alpha = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
+        let group_alpha = (paint_own * pinh_paint_opacity).clamp(0.0, 1.0);
         let push_opacity = !skip_paint && *isolate && group_alpha < 0.9999;
         let o = if push_opacity { 1.0 } else { group_alpha };
 
@@ -377,6 +389,8 @@ impl RuntimeCore {
 
 
     /// Modulates colors of commands emitted by node `i` when `eff_brightness != 1.0`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_apply_brightness(
         &mut self,
         i: usize,
@@ -428,6 +442,8 @@ impl RuntimeCore {
     }
 
     /// Applies a 5×4 sRGB colour-matrix filter to commands emitted by node `i`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_apply_color_matrix(
         &mut self,
         i: usize,

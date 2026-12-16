@@ -1,0 +1,569 @@
+//! Direct DX12 render pass and compute pass encoders with deferred root-signature, bind-group,
+//! and vertex-stride flushing, declaration-order dynamic offset binding, full GPU resource
+//! retention, and automatic UAV barriers between compute dispatches.
+
+#![allow(unsafe_code)]
+
+use std::mem::ManuallyDrop;
+use std::ops::Range;
+
+use windows_sys::Win32::Foundation::RECT;
+use crate::win_com::d3d12::*;
+use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+
+use super::Dx12CommandEncoder;
+use super::pass_state::{GraphicsCommandSink, RootCommandSink};
+use crate::dx12::device::CommandSignatures;
+use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
+use crate::dx12::upload::{Dx12Buffer, Dx12Texture};
+use crate::dx12::{Dx12Error, borrow_interface_temporarily};
+use crate::types;
+
+pub(crate) type ResolveEntry = (Dx12Texture, u32, Dx12Texture, u32, DXGI_FORMAT);
+
+fn validate_indirect_range(buffer: &Dx12Buffer, offset: u64, stride: u32) -> Result<(), Dx12Error> {
+    if offset % 4 != 0 {
+        return Err(Dx12Error::InvalidArgument(
+            "indirect buffer offset must be 4-byte aligned".into(),
+        ));
+    }
+    if offset
+        .checked_add(u64::from(stride))
+        .is_none_or(|end| end > buffer.size())
+    {
+        return Err(Dx12Error::InvalidArgument(
+            "indirect arguments exceed buffer size".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct Dx12GraphicsSink<'a> {
+    encoder: &'a mut Dx12CommandEncoder,
+}
+
+impl Dx12GraphicsSink<'_> {
+    #[inline]
+    fn list(&self) -> &ID3D12GraphicsCommandList {
+        self.encoder.list.as_deref().expect("render pass has open list")
+    }
+}
+
+impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_> {
+    fn set_root_signature(&mut self, pipeline: &Dx12RenderPipeline) {
+        // SAFETY: binding live graphics root signature on open command list.
+        unsafe { self.list().SetGraphicsRootSignature(&pipeline.layout.raw) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_pipeline_state(&mut self, pipeline: &Dx12RenderPipeline) {
+        self.encoder.retained.render_pipelines.push(pipeline.clone());
+        // SAFETY: binding live graphics PSO on open command list.
+        unsafe { self.list().SetPipelineState(&pipeline.raw) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_sampler_heap(&mut self, root_index: u32) {
+        let base = self.encoder.device.heaps.samplers.gpu_base();
+        // SAFETY: binding the global 2048-slot sampler heap table to `root_index`.
+        unsafe { self.list().SetGraphicsRootDescriptorTable(root_index, base) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) {
+        self.encoder.retained.bind_groups.push(group.clone());
+        for (buf, state) in group.buffers_to_bind.iter() {
+            self.encoder.queue_buffer_transition(buf, *state);
+        }
+        for (tv, state) in group.views_to_bind.iter() {
+            self.encoder.queue_texture_view(tv, *state);
+        }
+    }
+
+    fn flush_barriers(&mut self) {
+        self.encoder.flush_pending_barriers();
+    }
+
+    fn set_descriptor_table(&mut self, root_index: u32, gpu_ptr: u64) {
+        let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_ptr };
+        // SAFETY: `handle` is a valid slice inside the currently bound `GeneralHeap`.
+        unsafe { self.list().SetGraphicsRootDescriptorTable(root_index, handle) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64) {
+        // SAFETY: `gpu_va` is a validated, 256-byte-aligned, in-bounds dynamic uniform buffer VA.
+        unsafe { self.list().SetGraphicsRootConstantBufferView(root_index, gpu_va) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_root_constants(&mut self, root_index: u32, dest_offset_dwords: u32, values: &[u32]) {
+        // SAFETY: `values` holds `values.len()` 32-bit constants matching the validated root param.
+        unsafe {
+            self.list().SetGraphicsRoot32BitConstants(
+                root_index,
+                values.len() as u32,
+                values.as_ptr().cast(),
+                dest_offset_dwords,
+            );
+        }
+        self.encoder.stats.commands += 1;
+    }
+}
+
+impl GraphicsCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_> {
+    fn set_primitive_topology(&mut self, topology: D3D_PRIMITIVE_TOPOLOGY) {
+        // SAFETY: `topology` comes from a valid `Dx12RenderPipeline` on an open command list.
+        unsafe { self.list().IASetPrimitiveTopology(topology) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_vertex_buffer(&mut self, slot: u32, gpu_va: u64, size: u32, stride: u32) {
+        let view = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: gpu_va,
+            SizeInBytes: size,
+            StrideInBytes: stride,
+        };
+        // SAFETY: valid retained vertex buffer view with active pipeline stride on open list.
+        unsafe { self.list().IASetVertexBuffers(slot, Some(&[view])) };
+        self.encoder.stats.commands += 1;
+    }
+}
+
+struct Dx12ComputeSink<'a> {
+    encoder: &'a mut Dx12CommandEncoder,
+    uav_resources: &'a mut Vec<ID3D12Resource>,
+}
+
+impl Dx12ComputeSink<'_> {
+    #[inline]
+    fn list(&self) -> &ID3D12GraphicsCommandList {
+        self.encoder.list.as_deref().expect("compute pass has open list")
+    }
+}
+
+impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_> {
+    fn set_root_signature(&mut self, pipeline: &Dx12ComputePipeline) {
+        // SAFETY: binding live compute root signature on open command list.
+        unsafe { self.list().SetComputeRootSignature(&pipeline.layout.raw) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_pipeline_state(&mut self, pipeline: &Dx12ComputePipeline) {
+        self.encoder.retained.compute_pipelines.push(pipeline.clone());
+        // SAFETY: binding live compute PSO on open command list.
+        unsafe { self.list().SetPipelineState(&pipeline.raw) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_sampler_heap(&mut self, root_index: u32) {
+        let base = self.encoder.device.heaps.samplers.gpu_base();
+        // SAFETY: binding the global 2048-slot sampler heap table to `root_index`.
+        unsafe { self.list().SetComputeRootDescriptorTable(root_index, base) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn prepare_bind_group(&mut self, group: &Dx12BindGroup) {
+        self.encoder.retained.bind_groups.push(group.clone());
+        for (buf, state) in group.buffers_to_bind.iter() {
+            self.encoder.queue_buffer_transition(buf, *state);
+            if *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                && !self.uav_resources.contains(&buf.resource)
+            {
+                self.uav_resources.push(buf.resource.clone());
+            }
+        }
+        for (tv, state) in group.views_to_bind.iter() {
+            self.encoder.queue_texture_view(tv, *state);
+            if *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                && !self.uav_resources.contains(&tv.texture.resource)
+            {
+                self.uav_resources.push(tv.texture.resource.clone());
+            }
+        }
+    }
+
+    fn flush_barriers(&mut self) {
+        self.encoder.flush_pending_barriers();
+    }
+
+    fn set_descriptor_table(&mut self, root_index: u32, gpu_ptr: u64) {
+        let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_ptr };
+        // SAFETY: `handle` is a valid slice inside the currently bound `GeneralHeap`.
+        unsafe { self.list().SetComputeRootDescriptorTable(root_index, handle) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_root_cbv(&mut self, root_index: u32, gpu_va: u64) {
+        // SAFETY: `gpu_va` is a validated, 256-byte-aligned, in-bounds dynamic uniform buffer VA.
+        unsafe { self.list().SetComputeRootConstantBufferView(root_index, gpu_va) };
+        self.encoder.stats.commands += 1;
+    }
+
+    fn set_root_constants(&mut self, root_index: u32, dest_offset_dwords: u32, values: &[u32]) {
+        // SAFETY: `values` holds `values.len()` 32-bit constants matching the validated root param.
+        unsafe {
+            self.list().SetComputeRoot32BitConstants(
+                root_index,
+                values.len() as u32,
+                values.as_ptr().cast(),
+                dest_offset_dwords,
+            );
+        }
+        self.encoder.stats.commands += 1;
+    }
+}
+
+/// Concrete zero-vtable DX12 render pass encoder.
+///
+/// Deferred pipeline, bind-group, immediate, and vertex-buffer state lives on
+/// `encoder.graphics_state` so it persists across `dx12::exports` transient `with_raw_pass` calls.
+pub struct Dx12RenderPass<'a> {
+    pub(crate) encoder: &'a mut Dx12CommandEncoder,
+    pub(crate) resolves: Vec<ResolveEntry>,
+}
+
+impl<'a> Dx12RenderPass<'a> {
+    pub(super) fn new(encoder: &'a mut Dx12CommandEncoder, resolves: Vec<ResolveEntry>) -> Self {
+        Self { encoder, resolves }
+    }
+
+    fn list(&self) -> &ID3D12GraphicsCommandList {
+        self.encoder.list.as_deref().expect("render pass has open list")
+    }
+
+    fn flush_before_draw(&mut self, special: [u32; 3]) -> Result<(), Dx12Error> {
+        let mut state = core::mem::take(&mut self.encoder.graphics_state);
+        let mut sink = Dx12GraphicsSink { encoder: self.encoder };
+        let res = state.flush_before_draw(special, &mut sink);
+        self.encoder.graphics_state = state;
+        res
+    }
+
+    pub fn set_pipeline(&mut self, pipeline: &Dx12RenderPipeline) {
+        self.encoder.graphics_state.set_pipeline(pipeline);
+    }
+
+    pub(crate) fn clear_pipeline(&mut self) {
+        self.encoder.graphics_state.clear_pipeline();
+    }
+
+    /// Stages `bind_group` at group `index`, consuming `dynamic_offsets` strictly in binding
+    /// declaration order when flushed before the next draw.
+    pub fn set_bind_group(
+        &mut self,
+        index: u32,
+        bind_group: &Dx12BindGroup,
+        dynamic_offsets: &[u32],
+    ) -> Result<(), Dx12Error> {
+        self.encoder.graphics_state.set_bind_group(index, bind_group, dynamic_offsets)
+    }
+
+    pub(crate) fn clear_bind_group(
+        &mut self,
+        index: u32,
+        dynamic_offsets: &[u32],
+    ) -> Result<(), Dx12Error> {
+        self.encoder.graphics_state.clear_bind_group(index, dynamic_offsets)
+    }
+
+    pub(crate) fn poison_bind_group(&mut self, index: u32) -> Result<(), Dx12Error> {
+        self.encoder.graphics_state.poison_bind_group(index)
+    }
+
+    pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
+        self.encoder.graphics_state.set_immediates(offset, data);
+    }
+
+    pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Dx12Buffer, offset: u64, size: u64) {
+        let Some(gpu_va) = buffer.gpu_va.checked_add(offset) else {
+            self.encoder.device.error_hub.report_validation("vertex buffer offset overflow");
+            return;
+        };
+        let size_u32 = size.min(u64::from(u32::MAX)) as u32;
+        if let Err(err) = self.encoder.graphics_state.set_vertex_buffer(slot, gpu_va, size_u32) {
+            self.encoder.device.error_hub.report_validation(err.to_string());
+            return;
+        }
+        self.encoder
+            .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        self.encoder.retained.buffers.push(buffer.clone());
+    }
+
+    pub fn set_index_buffer(
+        &mut self,
+        buffer: &Dx12Buffer,
+        format: types::IndexFormat,
+        offset: u64,
+        size: u64,
+    ) {
+        self.encoder
+            .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        self.encoder.flush_pending_barriers();
+        self.encoder.retained.buffers.push(buffer.clone());
+        let view = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: buffer.gpu_va + offset,
+            SizeInBytes: size as u32,
+            Format: match format {
+                types::IndexFormat::Uint16 => DXGI_FORMAT_R16_UINT,
+                types::IndexFormat::Uint32 => DXGI_FORMAT_R32_UINT,
+            },
+        };
+        // SAFETY: valid index buffer view on open command list.
+        unsafe { self.list().IASetIndexBuffer(Some(&view)) };
+        self.encoder.stats.commands += 1;
+    }
+
+    pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
+        let vp = D3D12_VIEWPORT {
+            TopLeftX: x,
+            TopLeftY: y,
+            Width: w,
+            Height: h,
+            MinDepth: min_depth,
+            MaxDepth: max_depth,
+        };
+        // SAFETY: setting viewport on open command list.
+        unsafe { self.list().RSSetViewports(&[vp]) };
+    }
+
+    pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        let r = RECT {
+            left: x as i32,
+            top: y as i32,
+            right: (x + w) as i32,
+            bottom: (y + h) as i32,
+        };
+        // SAFETY: setting scissor rect on open command list.
+        unsafe { self.list().RSSetScissorRects(&[r]) };
+    }
+
+    pub fn set_blend_constant(&mut self, color: types::Color) {
+        let f = [color.r as f32, color.g as f32, color.b as f32, color.a as f32];
+        // SAFETY: setting blend factor on open command list.
+        unsafe { self.list().OMSetBlendFactor(Some(&f)) };
+    }
+
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        // SAFETY: setting stencil reference on open command list.
+        unsafe { self.list().OMSetStencilRef(reference) };
+    }
+
+    pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
+        if let Err(err) = self.flush_before_draw([vertices.start, instances.start, 0]) {
+            self.encoder.device.error_hub.report_validation(err.to_string());
+            return;
+        }
+        // SAFETY: draw call on open command list after validated deferred state flush.
+        unsafe {
+            self.list().DrawInstanced(
+                vertices.end.saturating_sub(vertices.start),
+                instances.end.saturating_sub(instances.start),
+                vertices.start,
+                instances.start,
+            );
+        }
+        self.encoder.stats.commands += 1;
+    }
+
+    pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
+        if let Err(err) = self.flush_before_draw([base_vertex as u32, instances.start, 0]) {
+            self.encoder.device.error_hub.report_validation(err.to_string());
+            return;
+        }
+        // SAFETY: indexed draw call on open command list after validated deferred state flush.
+        unsafe {
+            self.list().DrawIndexedInstanced(
+                indices.end.saturating_sub(indices.start),
+                instances.end.saturating_sub(instances.start),
+                indices.start,
+                base_vertex,
+                instances.start,
+            );
+        }
+        self.encoder.stats.commands += 1;
+    }
+
+    pub fn draw_indirect(&mut self, buffer: &Dx12Buffer, offset: u64) -> Result<(), Dx12Error> {
+        validate_indirect_range(buffer, offset, CommandSignatures::DRAW_STRIDE)?;
+        self.flush_before_draw([0, 0, 0])?;
+        self.encoder
+            .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.encoder.flush_pending_barriers();
+        self.encoder.retained.buffers.push(buffer.clone());
+        let sig = self.encoder.device.command_signatures()?.draw.clone();
+        // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` command signature (16 B).
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        self.encoder.stats.commands += 1;
+        Ok(())
+    }
+
+    pub fn draw_indexed_indirect(
+        &mut self,
+        buffer: &Dx12Buffer,
+        offset: u64,
+    ) -> Result<(), Dx12Error> {
+        validate_indirect_range(buffer, offset, CommandSignatures::DRAW_INDEXED_STRIDE)?;
+        self.flush_before_draw([0, 0, 0])?;
+        self.encoder
+            .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.encoder.flush_pending_barriers();
+        self.encoder.retained.buffers.push(buffer.clone());
+        let sig = self.encoder.device.command_signatures()?.draw_indexed.clone();
+        // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED` signature (20 B).
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        self.encoder.stats.commands += 1;
+        Ok(())
+    }
+}
+
+impl Drop for Dx12RenderPass<'_> {
+    fn drop(&mut self) {
+        self.encoder.graphics_state.reset();
+        if self.resolves.is_empty() {
+            return;
+        }
+        let resolves = std::mem::take(&mut self.resolves);
+        for (src, src_mip, dst, dst_mip, fmt) in resolves {
+            let src_sub = src.calc_subresource(src_mip, 0);
+            let dst_sub = dst.calc_subresource(dst_mip, 0);
+            self.encoder
+                .queue_texture_subresource(&src, src_sub, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+            self.encoder
+                .queue_texture_subresource(&dst, dst_sub, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            self.encoder.flush_pending_barriers();
+            if let Some(list) = self.encoder.list.as_ref() {
+                // SAFETY: resolving MSAA `src` into single-sample `dst` in resolve states.
+                unsafe {
+                    list.ResolveSubresource(&dst.resource, dst_sub, &src.resource, src_sub, fmt);
+                }
+            }
+        }
+    }
+}
+
+/// Concrete zero-vtable DX12 compute pass encoder with automatic inter-dispatch UAV barriers.
+pub struct Dx12ComputePass<'a> {
+    pub(crate) encoder: &'a mut Dx12CommandEncoder,
+    pub(crate) uav_resources: Vec<ID3D12Resource>,
+    pub(crate) had_dispatch: bool,
+}
+
+impl<'a> Dx12ComputePass<'a> {
+    pub(super) fn new(encoder: &'a mut Dx12CommandEncoder) -> Self {
+        Self { encoder, uav_resources: Vec::new(), had_dispatch: false }
+    }
+
+    fn list(&self) -> &ID3D12GraphicsCommandList {
+        self.encoder.list.as_deref().expect("compute pass has open list")
+    }
+
+    fn flush_before_dispatch(&mut self, special: [u32; 3]) -> Result<(), Dx12Error> {
+        let mut state = core::mem::take(&mut self.encoder.compute_state);
+        let mut sink = Dx12ComputeSink {
+            encoder: self.encoder,
+            uav_resources: &mut self.uav_resources,
+        };
+        let res = state.flush_before_dispatch(special, &mut sink);
+        self.encoder.compute_state = state;
+        res
+    }
+
+    fn emit_inter_dispatch_uav_barriers(&mut self) {
+        if !self.had_dispatch || self.uav_resources.is_empty() {
+            return;
+        }
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = self
+            .uav_resources
+            .iter()
+            .map(|res| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: `res` is kept alive in `self.uav_resources` and `self.encoder.retained`.
+                        pResource: unsafe { borrow_interface_temporarily(res) },
+                    }),
+                },
+            })
+            .collect();
+        // SAFETY: valid UAV barrier slice synchronizing successive compute dispatches.
+        unsafe { self.list().ResourceBarrier(&barriers) };
+    }
+
+    pub fn set_pipeline(&mut self, pipeline: &Dx12ComputePipeline) {
+        self.encoder.compute_state.set_pipeline(pipeline);
+    }
+
+    pub(crate) fn clear_pipeline(&mut self) {
+        self.encoder.compute_state.clear_pipeline();
+    }
+
+    pub fn set_bind_group(
+        &mut self,
+        index: u32,
+        bind_group: &Dx12BindGroup,
+        dynamic_offsets: &[u32],
+    ) -> Result<(), Dx12Error> {
+        self.encoder.compute_state.set_bind_group(index, bind_group, dynamic_offsets)
+    }
+
+    pub(crate) fn clear_bind_group(
+        &mut self,
+        index: u32,
+        dynamic_offsets: &[u32],
+    ) -> Result<(), Dx12Error> {
+        self.encoder.compute_state.clear_bind_group(index, dynamic_offsets)
+    }
+
+    pub(crate) fn poison_bind_group(&mut self, index: u32) -> Result<(), Dx12Error> {
+        self.encoder.compute_state.poison_bind_group(index)
+    }
+
+    pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
+        self.encoder.compute_state.set_immediates(offset, data);
+    }
+
+    pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
+        if let Err(err) = self.encoder.compute_state.validate_ready() {
+            self.encoder.device.error_hub.report_validation(err.to_string());
+            return;
+        }
+        self.emit_inter_dispatch_uav_barriers();
+        if let Err(err) = self.flush_before_dispatch([x, y, z]) {
+            self.encoder.device.error_hub.report_validation(err.to_string());
+            return;
+        }
+        // SAFETY: compute dispatch on open command list after validated deferred state flush.
+        unsafe { self.list().Dispatch(x, y, z) };
+        self.had_dispatch = true;
+        self.encoder.stats.commands += 1;
+    }
+
+    pub fn dispatch_workgroups_indirect(
+        &mut self,
+        buffer: &Dx12Buffer,
+        offset: u64,
+    ) -> Result<(), Dx12Error> {
+        validate_indirect_range(buffer, offset, CommandSignatures::DISPATCH_STRIDE)?;
+        self.encoder.compute_state.validate_ready()?;
+        self.emit_inter_dispatch_uav_barriers();
+        self.flush_before_dispatch([0, 0, 0])?;
+        self.encoder
+            .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.encoder.flush_pending_barriers();
+        self.encoder.retained.buffers.push(buffer.clone());
+        let sig = self.encoder.device.command_signatures()?.dispatch.clone();
+        // SAFETY: `sig` is a live 12-byte `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` signature.
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        self.had_dispatch = true;
+        self.encoder.stats.commands += 1;
+        Ok(())
+    }
+}
+
+impl Drop for Dx12ComputePass<'_> {
+    fn drop(&mut self) {
+        self.encoder.compute_state.reset();
+    }
+}

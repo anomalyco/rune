@@ -1,18 +1,15 @@
-//! Regression tests for Linux AT-SPI `TableCell` column/row header resolution and vendored
-//! `accesskit_atspi_common` / `accesskit_unix` patch parity (`#5071`).
+//! Regression tests for Linux AT-SPI2 `TableCell` column/row header resolution in
+//! `rune-a11y::linux` (`#5071`).
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use super::tests_support::ak_node;
 use crate::{Cx, El, Env, Runtime, col, row, text};
 
-const ATSPI_NODE_RS: &str =
-    include_str!("../../../../vendor/accesskit_atspi_common/src/node.rs");
-const ATSPI_COMMON_PATCH: &str =
-    include_str!("../../../../vendor/accesskit_atspi_common.patch");
-const UNIX_TABLE_CELL_RS: &str =
-    include_str!("../../../../vendor/accesskit_unix/src/atspi/interfaces/table_cell.rs");
-const UNIX_PATCH: &str = include_str!("../../../../vendor/accesskit_unix.patch");
+const LINUX_NODE_RS: &str = include_str!("../../../rune-a11y/src/linux/node.rs");
+const LINUX_TABLE_RS: &str = include_str!("../../../rune-a11y/src/linux/table.rs");
+const LINUX_TABLE_CELL_RS: &str =
+    include_str!("../../../rune-a11y/src/linux/interfaces/table_cell.rs");
 
 #[test]
 fn table_headers_and_spans_emit_accesskit_roles_and_zero_based_indices() {
@@ -61,37 +58,26 @@ fn table_headers_and_spans_emit_accesskit_roles_and_zero_based_indices() {
 }
 
 #[test]
-fn atspi_table_cell_header_vendor_matches_patches() {
-    assert!(ATSPI_NODE_RS.contains("pub fn table_cell_column_header_cells(&self) -> Result<Vec<FullNodeId>>"));
-    assert!(ATSPI_NODE_RS.contains("pub fn table_cell_row_header_cells(&self) -> Result<Vec<FullNodeId>>"));
-    assert!(ATSPI_NODE_RS.contains("fn table_cell_headers("));
-    assert!(ATSPI_NODE_RS.contains("Role::ColumnHeader"));
-    assert!(ATSPI_NODE_RS.contains("Role::RowHeader"));
-    assert!(ATSPI_NODE_RS.contains("if is_table_role(role)"));
-    assert!(ATSPI_NODE_RS.contains("cell.id == target_id"));
+fn atspi_table_cell_header_bridge_preserves_scoped_resolution() {
+    assert!(LINUX_NODE_RS.contains("pub(crate) fn table_cell_column_header_cells(&self) -> Result<Vec<NodeId>>"));
+    assert!(LINUX_NODE_RS.contains("pub(crate) fn table_cell_row_header_cells(&self) -> Result<Vec<NodeId>>"));
+    assert!(LINUX_TABLE_RS.contains("pub(crate) fn table_cell_headers("));
+    assert!(LINUX_TABLE_RS.contains("Role::ColumnHeader"));
+    assert!(LINUX_TABLE_RS.contains("Role::RowHeader"));
+    assert!(LINUX_TABLE_RS.contains("if is_table_role(role)"));
+    assert!(LINUX_TABLE_RS.contains("cell.id == target_id"));
 
-    assert!(ATSPI_COMMON_PATCH.contains("+    pub fn table_cell_column_header_cells(&self) -> Result<Vec<FullNodeId>>"));
-    assert!(ATSPI_COMMON_PATCH.contains("+    pub fn table_cell_row_header_cells(&self) -> Result<Vec<FullNodeId>>"));
-    assert!(ATSPI_COMMON_PATCH.contains("+fn table_cell_headers("));
-
-    assert!(UNIX_TABLE_CELL_RS.contains("fn get_column_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>>"));
-    assert!(UNIX_TABLE_CELL_RS.contains("fn get_row_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>>"));
-    assert!(UNIX_TABLE_CELL_RS.contains(".table_cell_column_header_cells()"));
-    assert!(UNIX_TABLE_CELL_RS.contains(".table_cell_row_header_cells()"));
-    assert!(!UNIX_TABLE_CELL_RS.contains("Header cells aren't linked"));
-
-    assert!(UNIX_PATCH.contains("+    fn get_column_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>>"));
-    assert!(UNIX_PATCH.contains("+    fn get_row_header_cells(&self) -> fdo::Result<Vec<OwnedObjectAddress>>"));
-    assert!(UNIX_PATCH.contains("+            .table_cell_column_header_cells()"));
-    assert!(UNIX_PATCH.contains("+            .table_cell_row_header_cells()"));
-    assert!(!UNIX_PATCH.contains("Header cells aren't linked"));
+    assert!(LINUX_TABLE_CELL_RS.contains("fn get_row_column_span(&self) -> fdo::Result<(i32, i32, i32, i32)>"));
+    assert!(LINUX_TABLE_CELL_RS.contains("fn get_column_header_cells(&self) -> fdo::Result<Vec<ObjectAddress>>"));
+    assert!(LINUX_TABLE_CELL_RS.contains("fn get_row_header_cells(&self) -> fdo::Result<Vec<ObjectAddress>>"));
+    assert!(LINUX_TABLE_CELL_RS.contains(".table_cell_column_header_cells()"));
+    assert!(LINUX_TABLE_CELL_RS.contains(".table_cell_row_header_cells()"));
 }
 
 #[cfg(all(feature = "accessibility", target_os = "linux", feature = "dbus"))]
 #[test]
 fn decodes_atspi_screen_reader_enabled_values_and_properties_changed() {
-    use std::collections::HashMap;
-    use zbus::zvariant::{OwnedValue, Value};
+    use rune_dbus::{Value, VarDict};
 
     use super::unix::status::{
         decode_bool_value, decode_properties_changed, decode_screen_reader_reply,
@@ -99,34 +85,34 @@ fn decodes_atspi_screen_reader_enabled_values_and_properties_changed() {
 
     assert_eq!(decode_bool_value(&Value::Bool(true)), Some(true));
     assert_eq!(decode_bool_value(&Value::Bool(false)), Some(false));
-    assert_eq!(decode_bool_value(&Value::Value(Box::new(Value::Bool(true)))), Some(true));
+    assert_eq!(decode_bool_value(&Value::Variant(Box::new(Value::Bool(true)))), Some(true));
     assert_eq!(
-        decode_bool_value(&Value::Value(Box::new(Value::Value(Box::new(Value::Bool(false)))))),
+        decode_bool_value(&Value::Variant(Box::new(Value::Variant(Box::new(Value::Bool(false)))))),
         Some(false),
     );
     assert_eq!(decode_bool_value(&Value::U32(1)), None);
     assert_eq!(decode_bool_value(&Value::Str("true".into())), None);
 
     assert!(decode_screen_reader_reply(&Value::Bool(true)));
-    assert!(decode_screen_reader_reply(&Value::Value(Box::new(Value::Bool(true)))));
+    assert!(decode_screen_reader_reply(&Value::Variant(Box::new(Value::Bool(true)))));
     assert!(!decode_screen_reader_reply(&Value::Bool(false)));
     assert!(!decode_screen_reader_reply(&Value::U32(1)));
 
-    let enabled_map = HashMap::from([("ScreenReaderEnabled".to_owned(), OwnedValue::from(true))]);
+    let enabled_map = VarDict::from([("ScreenReaderEnabled".to_owned(), Value::from(true))]);
     assert_eq!(decode_properties_changed("org.a11y.Status", &enabled_map), Some(true));
     assert_eq!(decode_properties_changed("org.other.Status", &enabled_map), None);
 
-    let wrapped = OwnedValue::try_from(Value::Value(Box::new(Value::Bool(true)))).unwrap();
-    let wrapped_map = HashMap::from([("ScreenReaderEnabled".to_owned(), wrapped)]);
+    let wrapped = Value::Variant(Box::new(Value::Bool(true)));
+    let wrapped_map = VarDict::from([("ScreenReaderEnabled".to_owned(), wrapped)]);
     assert_eq!(decode_properties_changed("org.a11y.Status", &wrapped_map), Some(true));
 
-    let disabled_map = HashMap::from([("ScreenReaderEnabled".to_owned(), OwnedValue::from(false))]);
+    let disabled_map = VarDict::from([("ScreenReaderEnabled".to_owned(), Value::from(false))]);
     assert_eq!(decode_properties_changed("org.a11y.Status", &disabled_map), Some(false));
 
-    let missing_map = HashMap::from([("IsEnabled".to_owned(), OwnedValue::from(true))]);
+    let missing_map = VarDict::from([("IsEnabled".to_owned(), Value::from(true))]);
     assert!(!decode_properties_changed("org.a11y.Status", &missing_map).unwrap_or(false));
 
-    let empty_map: HashMap<String, OwnedValue> = HashMap::new();
+    let empty_map = VarDict::new();
     assert!(!decode_properties_changed("org.a11y.Status", &empty_map).unwrap_or(false));
 }
 
@@ -135,7 +121,7 @@ fn decodes_atspi_screen_reader_enabled_values_and_properties_changed() {
 fn atspi_watcher_invalidation_errors_and_stream_end_clear_stale_state_with_bounded_backoff() {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
-    use zbus::zvariant::Value;
+    use rune_dbus::Value;
 
     use super::unix::status::{
         INITIAL_BACKOFF, MAX_BACKOFF, reconnect_backoff, resolve_invalidation_read,
@@ -155,7 +141,7 @@ fn atspi_watcher_invalidation_errors_and_stream_end_clear_stale_state_with_bound
     // Successful invalidation re-reads keep watching without reconnect.
     assert_eq!(resolve_invalidation_read(Some(Ok(&Value::Bool(true)))), (true, false));
     assert_eq!(
-        resolve_invalidation_read(Some(Ok(&Value::Value(Box::new(Value::Bool(true)))))),
+        resolve_invalidation_read(Some(Ok(&Value::Variant(Box::new(Value::Bool(true)))))),
         (true, false),
     );
     assert_eq!(resolve_invalidation_read(Some(Ok(&Value::Bool(false)))), (false, false));

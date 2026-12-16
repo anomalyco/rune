@@ -24,11 +24,11 @@ fn invalid(args: std::fmt::Arguments<'_>) -> String {
 }
 
 /// Surface pixel formats advertised by `MetalSurface::get_capabilities`.
-pub(crate) const SURFACE_FORMATS: [wgpu::TextureFormat; 4] = [
-    wgpu::TextureFormat::Bgra8Unorm,
-    wgpu::TextureFormat::Bgra8UnormSrgb,
-    wgpu::TextureFormat::Rgba16Float,
-    wgpu::TextureFormat::Rgb10a2Unorm,
+pub(crate) const SURFACE_FORMATS: [crate::types::TextureFormat; 4] = [
+    crate::types::TextureFormat::Bgra8Unorm,
+    crate::types::TextureFormat::Bgra8UnormSrgb,
+    crate::types::TextureFormat::Rgba16Float,
+    crate::types::TextureFormat::Rgb10a2Unorm,
 ];
 
 /// Runtime CoreGraphics availability of OS-version-gated color space symbols.
@@ -41,7 +41,7 @@ pub(crate) struct ColorSpaceSupport {
     pub extended_display_p3: bool,
 }
 
-/// CoreGraphics color space constant mapped from an explicit `wgpu::SurfaceColorSpace`.
+/// CoreGraphics color space constant mapped from an explicit `crate::types::SurfaceColorSpace`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CgColorSpaceKey {
     Srgb,
@@ -91,23 +91,23 @@ impl CgColorSpaceKey {
 pub(crate) const fn resolve_compact_wide_color(
     compact: bool,
     supports_bgr10_xr: bool,
-    format: wgpu::TextureFormat,
-    alpha_mode: wgpu::CompositeAlphaMode,
-    color_space: wgpu::SurfaceColorSpace,
+    format: crate::types::TextureFormat,
+    alpha_mode: crate::types::CompositeAlphaMode,
+    color_space: crate::types::SurfaceColorSpace,
 ) -> Option<(crate::CompactWideColorFormat, CgColorSpaceKey)> {
     if !compact
         || !supports_bgr10_xr
-        || !matches!(format, wgpu::TextureFormat::Rgba16Float)
-        || !matches!(alpha_mode, wgpu::CompositeAlphaMode::Opaque | wgpu::CompositeAlphaMode::Auto)
+        || !matches!(format, crate::types::TextureFormat::Rgba16Float)
+        || !matches!(alpha_mode, crate::types::CompositeAlphaMode::Opaque | crate::types::CompositeAlphaMode::Auto)
     {
         return None;
     }
     match color_space {
-        wgpu::SurfaceColorSpace::ExtendedSrgbLinear => Some((
+        crate::types::SurfaceColorSpace::ExtendedSrgbLinear => Some((
             crate::CompactWideColorFormat::Bgr10XrSrgb,
             CgColorSpaceKey::ExtendedSrgb,
         )),
-        wgpu::SurfaceColorSpace::ExtendedSrgb => Some((
+        crate::types::SurfaceColorSpace::ExtendedSrgb => Some((
             crate::CompactWideColorFormat::Bgr10Xr,
             CgColorSpaceKey::ExtendedSrgb,
         )),
@@ -217,10 +217,10 @@ impl EdrMetadata {
 /// Returns the `SurfaceColorSpaces` supported for `format` on Metal, matching `wgpu-hal`'s Metal
 /// adapter capabilities (`vendor/wgpu-hal/src/metal/adapter.rs`).
 pub(crate) fn format_color_spaces(
-    format: wgpu::TextureFormat,
+    format: crate::types::TextureFormat,
     support: ColorSpaceSupport,
-) -> wgpu::SurfaceColorSpaces {
-    use wgpu::{SurfaceColorSpaces as CS, TextureFormat as F};
+) -> crate::types::SurfaceColorSpaces {
+    use crate::types::{SurfaceColorSpaces as CS, TextureFormat as F};
     if !SURFACE_FORMATS.contains(&format) {
         return CS::empty();
     }
@@ -243,11 +243,11 @@ pub(crate) fn format_color_spaces(
 /// Validates `(format, color_space)` for `MetalSurface::configure` and returns the CoreGraphics
 /// action to apply, or a validation error containing `"surface color space"`.
 pub(crate) fn validate_color_space(
-    format: wgpu::TextureFormat,
-    color_space: wgpu::SurfaceColorSpace,
+    format: crate::types::TextureFormat,
+    color_space: crate::types::SurfaceColorSpace,
     support: ColorSpaceSupport,
 ) -> Result<ColorSpaceAction, String> {
-    use wgpu::{SurfaceColorSpace as CS, TextureFormat as F};
+    use crate::types::{SurfaceColorSpace as CS, TextureFormat as F};
     match color_space {
         CS::Auto => Ok(ColorSpaceAction::PreserveAuto),
         CS::Srgb => Ok(ColorSpaceAction::Tag(CgColorSpaceKey::Srgb)),
@@ -319,7 +319,7 @@ pub(crate) fn finite_f32(value: f64) -> Option<f32> {
     (value.is_finite() && narrowed.is_finite()).then_some(narrowed)
 }
 
-/// Builds a [`wgpu::DisplayHdrInfo`] from Apple `NSScreen` / `UIScreen` relative EDR headroom
+/// Builds a [`crate::types::DisplayHdrInfo`] from Apple `NSScreen` / `UIScreen` relative EDR headroom
 /// multipliers (`1.0` == SDR white), matching `vendor/wgpu-hal/src/metal/surface.rs`.
 ///
 /// - `high_dynamic_range` tracks live `current > 1.0` (HDR active, not merely capable), or `None`
@@ -332,18 +332,18 @@ pub(crate) fn display_hdr_info_from_headroom(
     current: f64,
     potential: Option<f64>,
     reference: Option<f64>,
-) -> wgpu::DisplayHdrInfo {
+) -> crate::types::DisplayHdrInfo {
     let high_dynamic_range = current.is_finite().then_some(current > 1.0);
-    let headroom = wgpu::DisplayHeadroom {
+    let headroom = crate::types::DisplayHeadroom {
         current: finite_f32(current),
         potential: potential.and_then(finite_f32),
         reference: reference.and_then(finite_f32).filter(|&v| v > 0.0),
     };
-    let coarse = wgpu::DisplayCoarseRange {
+    let coarse = crate::types::DisplayCoarseRange {
         high_dynamic_range,
         gamut: None,
     };
-    wgpu::DisplayHdrInfo {
+    crate::types::DisplayHdrInfo {
         luminance: None,
         headroom: Some(headroom),
         chromaticity: None,

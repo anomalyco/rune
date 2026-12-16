@@ -352,17 +352,17 @@ impl RuntimeCore {
 
     fn reused_measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, view_reads: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let (reads, caret_read) = (self.commit.layout_seen.reads.clone(), self.edit.caret_watch);
-        let (window_size_read, edr_headroom_read, network_status_read, clock_generation_read) = (self.commit.reuse.window_size_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.clock_generation_read);
+        let (window_size_read, window_focused_read, edr_headroom_read, network_status_read, shortcuts_inhibit_status_read, clock_generation_read) = (self.commit.reuse.window_size_read, self.host.window_focused_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.shortcuts_inhibit_status_read, self.host.clock_generation_read);
         let shader_status_reads = if view_reads { self.host.shader_status_reads.clone() } else { Vec::new() };
         let view_wall_wake = self.host.base_view_wall_wake;
         let (mut m, text) = self.measurement(app, true);
         m.layout_reads = reads;
         m.caret_read = caret_read;
         if view_reads {
-            m.window_size_read = window_size_read;
+            m.window_size_read = window_size_read; m.window_focused_read = window_focused_read;
             m.edr_headroom_read = edr_headroom_read;
             m.shader_status_reads = shader_status_reads;
-            m.network_status_read = network_status_read;
+            m.network_status_read = network_status_read; m.shortcuts_inhibit_status_read = shortcuts_inhibit_status_read;
             m.clock_generation_read = clock_generation_read;
             m.view_wall_wake = view_wall_wake;
         }
@@ -430,48 +430,45 @@ impl RuntimeCore {
         if kind == CommitKind::Remount {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
-                let boundary_env = commit::remount::RemountBoundaryEnv {
-                    selection_paths: this.remount_selection_paths(&selection),
-                    has_focus_or_ime_pending: this.kbd.focus_request.is_some()
-                        || this.kbd.pending_virtual_focus.is_some()
-                        || this.edit.caret_follow
-                        || this.edit.caret_follow_check.is_some()
-                        || this.edit.app_ime_owner.is_some(),
-                    has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
-                    above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
-                    has_active_live_sizes: this.frame.live_size_springs
-                        || !this.frame.live_size_patches.is_empty(),
-                    spine_motion_scrolls: this.remount_spine_motion_scrolls(),
-                    #[cfg(test)]
-                    force_full_solve: this.commit.reuse.force_full_remount_solve,
-                    #[cfg(test)]
-                    inject_mid_pass_epoch_bump: std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump),
+                let build_boundary_env = |this: &mut RuntimeCore, inject_bump: bool| {
+                    let _ = inject_bump;
+                    commit::remount::RemountBoundaryEnv {
+                        selection_paths: this.remount_selection_paths(&selection),
+                        has_focus_or_ime_pending: this.kbd.focus_request.is_some()
+                            || this.kbd.pending_virtual_focus.is_some()
+                            || this.edit.caret_follow
+                            || this.edit.caret_follow_check.is_some()
+                            || this.edit.app_ime_owner.is_some(),
+                        has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
+                        above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
+                        has_active_live_sizes: this.frame.live_size_springs
+                            || !this.frame.live_size_patches.is_empty(),
+                        spine_motion_scrolls: this.remount_spine_motion_scrolls(),
+                        #[cfg(test)]
+                        force_full_solve: this.commit.reuse.force_full_remount_solve,
+                        #[cfg(test)]
+                        inject_mid_pass_epoch_bump: if inject_bump {
+                            std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump)
+                        } else {
+                            false
+                        },
+                    }
                 };
                 let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
-                let retry_env = (!full_virtual_window).then(|| {
-                    #[cfg(test)]
-                    let mut env = boundary_env.clone();
-                    #[cfg(not(test))]
-                    let env = boundary_env.clone();
-                    #[cfg(test)]
-                    { env.inject_mid_pass_epoch_bump = false; }
-                    env
-                });
+                let can_retry = !full_virtual_window;
+                let boundary_env = build_boundary_env(this, true);
                 let (m, text) = this.reused_measurement(app, true);
                 let outcome = match m.remount_virtuals_pass(
                     text,
                     boundary_env,
                     full_virtual_window,
-                    retry_env.is_some(),
+                    can_retry,
                     false,
                 ) {
-                    commit::remount::RemountOutcome::Retry => {
-                        if let Some(env) = retry_env {
-                            let (m, text) = this.reused_measurement(app, true);
-                            m.remount_virtuals_pass(text, env, true, false, true)
-                        } else {
-                            commit::remount::RemountOutcome::Retry
-                        }
+                    commit::remount::RemountOutcome::Retry if can_retry => {
+                        let retry_env = build_boundary_env(this, false);
+                        let (m, text) = this.reused_measurement(app, true);
+                        m.remount_virtuals_pass(text, retry_env, true, false, true)
                     }
                     other => other,
                 };
@@ -557,16 +554,53 @@ impl RuntimeCore {
     /// Re-break only moving labels, without displacing siblings or filling the
     /// shared layout cache with intermediate widths. Restore the canonical break
     /// on the final sample, including when width converged a tick before `prop::FRAME`.
+    #[inline]
     pub(in crate::runtime) fn wrap_presented_text(&mut self) -> bool {
-        if self.motion.reflow_widths.is_empty() {
-            return false;
-        }
+        if self.motion.reflow_widths.is_empty() && self.motion.wrap_glides.is_empty() { return false; }
+        self.wrap_presented_text_cold()
+    }
+    #[cold]
+    #[inline(never)]
+    fn wrap_presented_text_cold(&mut self) -> bool {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let scale = self.env.scale;
         let mut wrapped = false;
         let mut inline_placed = false;
+        // A selection, caret or mark needs the same line boxes as hit testing.
+        // Rejoin normal live wrapping even if it appeared between commits.
+        if !self.motion.wrap_glides.is_empty() {
+            let mut marks = paint_state::PooledRanges::take();
+            self.mark_ranges_into(marks.as_mut_vec());
+            for i in self.selection_holder().into_iter()
+                .chain(self.selection_ranges().into_iter().map(|r| r.0))
+                .chain(marks.iter().map(|r| r.0))
+            {
+                let id = self.tree.nodes[i].id;
+                if self.motion.wrap_glides.remove(&id).is_some() {
+                    self.motion.reflow_widths.insert(id, tracks::ReflowState { width: self.tree.nodes[i].local.w, live: false });
+                    self.tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    self.paint.record_moved([id]);
+                    wrapped = true;
+                }
+            }
+        }
         let Self { motion, tree, scene, text, commit, paint, .. } = self;
+        // Only the glyph origins move. The canonical lines can include
+        // freshly appended words that never had a departing position.
+        motion.wrap_glides.retain(|&id, glide| {
+            let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else { return false };
+            let moving = scene.store().is_animating(id, prop::FRAME);
+            if moving && let Some(f) = scene.get(id, prop::FRAME) {
+                let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.tables.node_inset(&tree.nodes[p]));
+                glide.sample(f, pad);
+            }
+            tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            paint.record_moved([id]);
+            wrapped = true;
+            moving
+        });
         motion.reflow_widths.retain(|&id, last| {
+            if motion.wrap_glides.contains_key(&id) { return true; }
             let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else {
                 return false;
             };
@@ -646,26 +680,6 @@ pub(super) fn take_lay_out_text_calls() -> usize {
     LAY_OUT_TEXT_CALLS.with(|c| c.replace(0))
 }
 
-fn elide_custom_layout(
-    text: &TextSystem,
-    spec: &TextSpec,
-    content: &str,
-    w: f32,
-    scale: f32,
-    mut custom: Rc<crate::text::CustomTextLayout>,
-) -> (Rc<crate::text::CustomTextLayout>, Option<text_layout::Elision>) {
-    let mut elided = None;
-    let max_w = w * custom.scale;
-    if spec.truncate && super::text_layout::custom_first_line_width(&custom) > max_w + 0.5 {
-        if let Some((cut, e)) = super::text_layout::truncated_custom(text, spec, content, scale, max_w) {
-            (custom, elided) = (cut, Some(e));
-        }
-    } else if let Some((cut, e)) = super::text_layout::clamped_custom(text, spec, content, w, scale, &custom) {
-        (custom, elided) = (cut, Some(e));
-    }
-    (custom, elided)
-}
-
 fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32, live: bool) {
     #[cfg(test)]
     LAY_OUT_TEXT_CALLS.with(|c| c.set(c.get() + 1));
@@ -679,7 +693,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             &spec.as_text_input(scale, false),
             scale,
             None,
-            parley::Alignment::Start,
+            crate::text::Alignment::Start,
         );
         return finish_text_layout(n, Some(TextLayout::Single(layout)), None, text.text_epoch());
     }
@@ -737,7 +751,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             }
             if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
                 let content = spec.display_str(n.input.as_deref());
-                let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
+                let (custom, elided) = super::text_layout::elide_custom_layout(text, spec, content, w, scale, custom);
                 return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
             }
         }
@@ -771,12 +785,15 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
             TextLayout::Single(l) => l,
             TextLayout::Custom(custom) => {
                 let content = spec.display_str(n.input.as_deref());
-                let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
+                let (custom, elided) = super::text_layout::elide_custom_layout(text, spec, content, w, scale, custom);
                 return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
             }
             other @ TextLayout::Columns(_) => return finish_text_layout(n, Some(other), None, text.text_epoch()),
             TextLayout::Paragraphs(mut p) => {
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
+                if let Some(inp) = n.input.as_deref() && !inp.edit.is_secure() {
+                    text.prepare_byte(&mut p, super::text_layout::caret_index(&inp.edit, spec.display_str(Some(inp))));
+                }
                 return finish_text_layout(n, Some(TextLayout::Paragraphs(p)), None, text.text_epoch());
             }
         }

@@ -16,7 +16,7 @@ use rune::{
     KeyHandler, Mods, StateAccess, TextEdit, Tx, TxHandler, el, row, text,
 };
 
-use crate::{ControlSize, IconButton, IconButtonVariant, Kit, State, TextInput, nonblank};
+use crate::{ButtonSkin, ControlSize, IconButton, IconButtonVariant, Kit, State, TextInput, nonblank};
 
 const DEFAULT_FLOATING_WIDTH: f32 = 340.0;
 
@@ -65,6 +65,18 @@ pub enum FindBarAppearance {
     /// Full-width docked toolbar strip (`c.layer_01`, bottom hairline `c.border_base`, square
     /// corners, no drop shadow) for sitting above or below a pane's content.
     Inline,
+}
+
+/// Placement of [`FindBar`]'s `role="status"` match readout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum FindBarStatusPlacement {
+    /// Renders the match readout as a sibling beside the query input (default), after any
+    /// [`FindBar::option`] toggles and before the divider.
+    #[default]
+    Beside,
+    /// Renders the match readout inside the query [`TextInput`]'s trailing slot, before any
+    /// [`FindBar::input_trailing`] accessory.
+    InsideInput,
 }
 
 /// Formats the status text and whether it represents a "no matches" state.
@@ -173,6 +185,27 @@ fn handle_bar_key_up(
     tx.focused().is_some() && ((has_enter && is_step_enter(ev)) || (has_close && is_plain_escape(ev)))
 }
 
+enum CloseSkin {
+    Fixed(ButtonSkin),
+    With(Box<dyn FnOnce(ButtonSkin) -> ButtonSkin>),
+}
+
+#[derive(Default)]
+struct Keys {
+    root: Option<String>,
+    input: Option<String>,
+    previous: Option<String>,
+    next: Option<String>,
+    close: Option<String>,
+    status: Option<String>,
+    options: Option<String>,
+    divider: Option<String>,
+}
+
+fn resolve_key(opt: Option<String>, default: &'static str) -> String {
+    opt.filter(|key| !key.is_empty()).unwrap_or_else(|| default.to_owned())
+}
+
 #[derive(Default)]
 struct Labels {
     status_text: Option<String>,
@@ -270,16 +303,21 @@ fn apply_opt<T, V>(v: V, opt: Option<T>, f: impl FnOnce(V, T) -> V) -> V {
 pub struct FindBar {
     edit: TextEdit,
     appearance: FindBarAppearance,
+    boxed_input: bool,
+    status_placement: FindBarStatusPlacement,
     width: Option<Option<f32>>,
     control_size: ControlSize,
     state: State,
     matches: Option<(Option<usize>, usize)>,
     show_search_icon: bool,
-    input_key: Option<String>,
+    keys: Keys,
+    close_variant: IconButtonVariant,
+    close_skin: Option<CloseSkin>,
     autofocus: bool,
     max_len: Option<usize>,
     input_budget: Option<InputBudget>,
     dir: Option<Direction>,
+    input_trailing: Option<El>,
     options: Vec<El>,
     labels: Labels,
     hooks: Hooks,
@@ -291,20 +329,39 @@ impl FindBar {
         FindBar {
             edit: edit.clone(),
             appearance: FindBarAppearance::Floating,
+            boxed_input: false,
+            status_placement: FindBarStatusPlacement::Beside,
             width: None,
             control_size: ControlSize::Regular,
             state: State::Rest,
             matches: None,
             show_search_icon: true,
-            input_key: None,
+            keys: Keys::default(),
+            close_variant: IconButtonVariant::GhostMuted,
+            close_skin: None,
             autofocus: false,
             max_len: None,
             input_budget: None,
             dir: None,
+            input_trailing: None,
             options: Vec::new(),
             labels: Labels::default(),
             hooks: Hooks::default(),
         }
+    }
+
+    /// Overrides the Close [`IconButton`]'s surface [`ButtonSkin`], replacing any prior
+    /// [`Self::close_skin`] or [`Self::close_skin_with`] override.
+    pub fn close_skin(mut self, skin: ButtonSkin) -> Self {
+        self.close_skin = Some(CloseSkin::Fixed(skin));
+        self
+    }
+
+    /// Customizes the Close [`IconButton`]'s resolved variant [`ButtonSkin`] at build time,
+    /// replacing any prior [`Self::close_skin`] or [`Self::close_skin_with`] override.
+    pub fn close_skin_with(mut self, f: impl FnOnce(ButtonSkin) -> ButtonSkin + 'static) -> Self {
+        self.close_skin = Some(CloseSkin::With(Box::new(f)));
+        self
     }
 
     /// Appends an app-specific control (e.g. match-case, whole-word, regex toggle) to the bar.
@@ -330,6 +387,15 @@ impl FindBar {
     find_bar_setters! {
         /// Selects [`FindBarAppearance::Floating`] (default) or [`FindBarAppearance::Inline`].
         [set] appearance(appearance: FindBarAppearance) => appearance;
+        /// Renders the query [`TextInput`] with its framed input surface instead of `.plain()`
+        /// (`false` by default).
+        [set] boxed_input(on: bool) => boxed_input;
+        /// Places the `role="status"` match readout beside the query input
+        /// ([`FindBarStatusPlacement::Beside`], default) or inside the query input's trailing slot
+        /// ([`FindBarStatusPlacement::InsideInput`]).
+        [set] status_placement(placement: FindBarStatusPlacement) => status_placement;
+        /// Visual variant for the Close [`IconButton`] (default [`IconButtonVariant::GhostMuted`]).
+        [set] close_variant(variant: IconButtonVariant) => close_variant;
         /// Width in points; `None` fills the parent (`w_full`). Defaults to `Some(340.0)` for
         /// [`FindBarAppearance::Floating`] and `None` for [`FindBarAppearance::Inline`].
         [some] width(width: Option<f32>) => width;
@@ -365,8 +431,54 @@ impl FindBar {
         [some_into] close_shortcut(shortcut: impl Into<String>) => labels.close_shortcut;
         /// Whether to show the leading `k.glyph.search` icon inside the query input (default `true`).
         [set] show_search_icon(show: bool) => show_search_icon;
-        /// Key for the inner query [`TextInput`] wrapper (default `"query"`).
-        [some_into] input_key(key: impl Into<String>) => input_key;
+        /// Trailing accessory placed inside the query [`TextInput`] via [`TextInput::trailing`]
+        /// (for example, a localized Clear [`IconButton`] shown while the query is non-empty).
+        ///
+        /// Unlike [`Self::option`], which appends controls outside the query input box alongside
+        /// the match status and Previous/Next buttons, `input_trailing` sits at the trailing edge
+        /// of the query input (`{input_key}/trailing`). When the bar is disabled, the control is
+        /// marked [`El::disabled`] automatically.
+        ///
+        /// ```
+        /// # use rune::{TextEdit, Tx};
+        /// # use rune_kit_core::{ControlSize, FindBar, IconButton, IconButtonVariant, Kit};
+        /// # struct App { query: TextEdit }
+        /// # let s = App { query: TextEdit::new("rust") };
+        /// # let kit = Kit::neutral(true);
+        /// let mut bar = FindBar::new(&s.query).on_edit(|s: &mut App| &mut s.query);
+        /// if !s.query.text.is_empty() {
+        ///     bar = bar.input_trailing(
+        ///         IconButton::new(kit.glyph.clear)
+        ///             .variant(IconButtonVariant::GhostMuted)
+        ///             .control_size(ControlSize::Regular)
+        ///             .label("Clear search")
+        ///             .on_press(|s: &mut App, tx: &mut Tx| {
+        ///                 s.query.replace_text("");
+        ///                 tx.focus("query", false);
+        ///             })
+        ///             .build(&kit)
+        ///             .key("clear"),
+        ///     );
+        /// }
+        /// # drop(bar.build(&kit));
+        /// ```
+        [some] input_trailing(control: El) => input_trailing;
+        /// Optional key for the outer `role="search"` bar container (empty strings leave it unkeyed).
+        [some_into] key(key: impl Into<String>) => keys.root;
+        /// Key for the inner query [`TextInput`] wrapper (default `"query"`; empty falls back to default).
+        [some_into] input_key(key: impl Into<String>) => keys.input;
+        /// Key for the Previous match button (default `"prev"`; empty falls back to default).
+        [some_into] previous_key(key: impl Into<String>) => keys.previous;
+        /// Key for the Next match button (default `"next"`; empty falls back to default).
+        [some_into] next_key(key: impl Into<String>) => keys.next;
+        /// Key for the Close button (default `"close"`; empty falls back to default).
+        [some_into] close_key(key: impl Into<String>) => keys.close;
+        /// Key for the `role="status"` match readout (default `"status"`; empty falls back to default).
+        [some_into] status_key(key: impl Into<String>) => keys.status;
+        /// Key for the inline options container (default `"options"`; empty falls back to default).
+        [some_into] options_key(key: impl Into<String>) => keys.options;
+        /// Key for the vertical divider before the action buttons (default `"divider"`; empty falls back to default).
+        [some_into] divider_key(key: impl Into<String>) => keys.divider;
         /// Marks the inner query input with [`TextInput::autofocus`].
         [flag] autofocus => autofocus;
         /// Caps the query length in Unicode scalar values ([`TextInput::max_len`]).
@@ -426,21 +538,48 @@ impl FindBar {
         let resolve = |opt: Option<String>, fallback: rune::Label<'_>| {
             opt.as_deref().and_then(nonblank).unwrap_or_else(|| rune::labels::label(fallback))
         };
-        let input_key = self.input_key.filter(|key| !key.is_empty()).unwrap_or_else(|| "query".to_owned());
+        let root_key = self.keys.root.filter(|key| !key.is_empty());
+        let input_key = resolve_key(self.keys.input, "query");
+        let previous_key = resolve_key(self.keys.previous, "prev");
+        let next_key = resolve_key(self.keys.next, "next");
+        let close_key = resolve_key(self.keys.close, "close");
+        let status_key = resolve_key(self.keys.status, "status");
+        let options_key = resolve_key(self.keys.options, "options");
+        let divider_key = resolve_key(self.keys.divider, "divider");
 
-        let status = format_status(&self.edit.text, self.matches, labels.status_text.as_deref());
+        let status_el = format_status(&self.edit.text, self.matches, labels.status_text.as_deref()).map(
+            |(status_str, no_matches)| {
+                let status_font = k.ty.small.features("'tnum' 1");
+                let status_color = if k.forced.is_some() {
+                    c.text_base
+                } else if no_matches {
+                    c.danger.fg
+                } else {
+                    c.text_muted
+                };
+                row()
+                    .key(status_key)
+                    .role("status")
+                    .label(status_str.clone())
+                    .px(4.0)
+                    .center_y()
+                    .child(text(status_str).key("label").font(status_font).color(status_color).a11y_hidden())
+            },
+        );
         let step_disabled = disabled || matches!(self.matches, Some((_, 0)));
         let has_enter = hooks.on_enter.is_some() || hooks.on_step.is_some();
         let has_close = hooks.on_close.is_some();
 
         let mut field = TextInput::new(&self.edit)
-            .plain()
             .input_mode(InputMode::Search)
             .width(None)
             .height(input_height)
             .placeholder(placeholder)
             .label(input_label)
             .state(self.state);
+        if !self.boxed_input {
+            field = field.plain();
+        }
         if self.show_search_icon {
             field = field.leading_icon(k.glyph.search).leading_icon_size(k.text_size(14.0));
         }
@@ -450,6 +589,21 @@ impl FindBar {
         field = apply_opt(field, self.max_len, TextInput::max_len);
         field = apply_opt(field, self.input_budget, TextInput::input_budget);
         field = apply_opt(field, self.dir, TextInput::dir);
+        let mut sibling_status = None;
+        if let Some(status_el) = status_el {
+            match self.status_placement {
+                FindBarStatusPlacement::Beside => sibling_status = Some(status_el),
+                // `TextInput::build` -> `field_shell` already dims the entire field including
+                // `trailing`, so avoid applying a second `k.disabled_dim`.
+                FindBarStatusPlacement::InsideInput => field = field.trailing_prefix(status_el),
+            }
+        }
+        if let Some(mut trailing) = self.input_trailing {
+            if disabled {
+                trailing = trailing.disabled(true);
+            }
+            field = field.trailing(trailing);
+        }
 
         let btn = |glyph, label: Option<String>, fallback, shortcut: Option<String>, off| {
             let b = IconButton::new(glyph)
@@ -468,7 +622,13 @@ impl FindBar {
         );
         let mut next =
             btn(k.glyph.chevron_down, labels.next, rune::Label::NextMatch, labels.next_shortcut, step_disabled);
-        let mut close = btn(k.glyph.close, labels.close, rune::Label::Close, labels.close_shortcut, disabled);
+        let mut close = btn(k.glyph.close, labels.close, rune::Label::Close, labels.close_shortcut, disabled)
+            .variant(self.close_variant);
+        match self.close_skin {
+            Some(CloseSkin::Fixed(skin)) => close = close.skin(skin),
+            Some(CloseSkin::With(f)) => close = close.skin_with(f),
+            None => {}
+        }
 
         let gate = (!disabled && (hooks.on_key.is_some() || hooks.on_key_up.is_some() || has_enter || has_close))
             .then(release_gate);
@@ -502,6 +662,9 @@ impl FindBar {
         }
 
         let mut bar = row().role("search").label(bar_label).gap(4.0).center_y();
+        if let Some(key) = root_key {
+            bar = bar.key(key);
+        }
         bar = match self.appearance {
             FindBarAppearance::Floating => {
                 let b = bar.padding(4.0).radius(k.radius.md).fill(c.surface_raised);
@@ -528,43 +691,29 @@ impl FindBar {
         bar = bar.child(field.build(k).key(input_key).grow(1.0).shrink().min_w(0.0));
 
         if !self.options.is_empty() {
-            let mut opts = row().key("options").gap(2.0).center_y().children(self.options);
+            let mut opts = row().key(options_key).gap(2.0).center_y().children(self.options);
             if disabled {
                 opts = opts.disabled(true);
             }
             bar = bar.child(opts);
         }
 
-        if let Some((status_str, no_matches)) = status {
-            let status_font = k.ty.small.features("'tnum' 1");
-            let status_color = if k.forced.is_some() {
-                c.text_base
-            } else if no_matches {
-                c.danger.fg
-            } else {
-                c.text_muted
-            };
-            let status_el = row()
-                .key("status")
-                .role("status")
-                .label(status_str.clone())
-                .px(4.0)
-                .center_y()
-                .child(text(status_str).key("label").font(status_font).color(status_color).a11y_hidden());
+        if let Some(status_el) = sibling_status {
             bar = bar.child(k.disabled_dim(status_el, disabled));
         }
 
         let divider_h = (btn_size - 8.0).clamp(10.0, 20.0);
         let divider_color = if k.forced.is_some() { c.text_base } else { c.border_base };
         bar = bar
-            .child(el().key("divider").size(1.0, divider_h).mx(2.0).fill(divider_color).a11y_hidden())
-            .child(prev.build(k).key("prev").keeps_text_selection().press_on_return())
-            .child(next.build(k).key("next").keeps_text_selection().press_on_return())
-            .child(close.build(k).key("close").press_on_return());
+            .child(el().key(divider_key).size(1.0, divider_h).mx(2.0).fill(divider_color).a11y_hidden())
+            .child(prev.build(k).key(previous_key).keeps_text_selection().press_on_return())
+            .child(next.build(k).key(next_key).keeps_text_selection().press_on_return())
+            .child(close.build(k).key(close_key).press_on_return());
 
         if !disabled {
             // When focus is on a non-input control inside the bar (Previous/Next/Close/option
-            // toggle), bare Escape closes the bar while Enter stays on the focused button.
+            // toggle/input_trailing accessory), bare Escape closes the bar while Enter stays on
+            // the focused button.
             if let (Some(close_cb), Some(key_gate)) = (hooks.on_close, gate.clone()) {
                 bar = bar.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                     if is_plain_escape(ev) {
@@ -592,3 +741,7 @@ impl FindBar {
 #[cfg(test)]
 #[path = "find_bar_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "find_bar_surface_tests.rs"]
+mod surface_tests;

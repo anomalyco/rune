@@ -11,7 +11,7 @@
 //!   displayed number grows and down as it shrinks; one that doesn't change holds still. Every
 //!   wheel rolls on rolling-number's spring, `x(t) = target + (d + (v + 10d)·t)·e^(−10t)` over
 //!   the duration (500 ms by default), and a newer value retargets it from where it is, with its
-//!   velocity ([`wheel`]).
+//!   velocity. On a burst the reel skips unpainted laps and limits its cruising speed.
 //! - Columns slide to their new x on the same spring and the label's width follows, so the text
 //!   around it glides with it.
 //! - A new digit slides out from where its neighbour was (`collapsePositions`), holds below its
@@ -190,20 +190,129 @@ impl RollingText {
         let plan = memory::plan(&self.key, &self.text, font, opts);
         let look = Look { font, color, h: font.line_px(), d: self.duration, rise: if opts.flip { -1.0 } else { 1.0 }, run: Run::new(self.text.as_str()), spring: self.spring, reduced: self.reduced, blur: self.blur, trailing: self.trailing, edge: self.edge };
         // Digits and Latin read left to right even in a right-to-left window, so 12 never reads 21.
-        let mut e = row().key(self.key.clone()).dir(Direction::Ltr).role("text").label(self.text).h(look.h).motion(self.spring);
+        let mut e = row().key(self.key.as_str()).dir(Direction::Ltr).role("text").label(self.text).h(look.h).motion(self.spring);
         e = look.lead(e);
         if plan.kiss {
             // A replaced symbol leaves growing a little as its replacement settles in.
             e = e.child_exit(Transition::asymmetric(Transition::identity(), Transition::scale(1.04)).springs(SpringPair::new(look.quick(), look.quick())));
         }
-        for c in &plan.cols {
-            let key = format!("{}.{}", self.key, c.id);
+        let mut key_buf = KeyBuf::new(&self.key);
+        for c in plan.cols.iter() {
+            key_buf.set_col(c.id);
             e = e.child(match &c.wheel {
-                Some(w) => look.wheel(&key, c, w),
-                None => look.symbol(&key, c),
+                Some(w) => look.wheel(&mut key_buf, c, w),
+                None => look.symbol(&mut key_buf, c),
             });
         }
         e
+    }
+}
+
+/// Reusable key formatter for one [`RollingText`] build: formats `"{prefix}.{col_id}"`,
+/// `"{col}.t"`, `"{col}.t.{face}"`, etc. in place on a stack buffer (falling back to a single
+/// reused heap `String` only for prefixes > 64 bytes) so digit columns pay 0 `format!` allocs.
+struct KeyBuf {
+    stack: [u8; 128],
+    heap: String,
+    use_heap: bool,
+    prefix_len: usize,
+    col_len: usize,
+}
+
+impl KeyBuf {
+    fn new(prefix: &str) -> Self {
+        let mut stack = [0u8; 128];
+        if prefix.len() <= 64 {
+            stack[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            Self { stack, heap: String::new(), use_heap: false, prefix_len: prefix.len(), col_len: prefix.len() }
+        } else {
+            let mut heap = String::with_capacity(prefix.len() + 40);
+            heap.push_str(prefix);
+            Self { stack, heap, use_heap: true, prefix_len: prefix.len(), col_len: prefix.len() }
+        }
+    }
+
+    fn set_col(&mut self, id: u64) {
+        use std::fmt::Write as _;
+        if self.use_heap {
+            self.heap.truncate(self.prefix_len);
+            write!(self.heap, ".{id}").ok();
+            self.col_len = self.heap.len();
+        } else {
+            let mut pos = self.prefix_len;
+            self.stack[pos] = b'.';
+            pos += 1;
+            pos += write_u64_ascii(&mut self.stack[pos..], id);
+            self.col_len = pos;
+        }
+    }
+
+    #[inline]
+    fn col(&self) -> &str {
+        if self.use_heap {
+            &self.heap[..self.col_len]
+        } else {
+            std::str::from_utf8(&self.stack[..self.col_len]).expect("UTF-8 column key")
+        }
+    }
+
+    #[inline]
+    fn with_suffix(&mut self, suffix: &str) -> &str {
+        if self.use_heap {
+            self.heap.truncate(self.col_len);
+            self.heap.push_str(suffix);
+            self.heap.as_str()
+        } else {
+            let end = self.col_len + suffix.len();
+            self.stack[self.col_len..end].copy_from_slice(suffix.as_bytes());
+            std::str::from_utf8(&self.stack[..end]).expect("UTF-8 suffixed key")
+        }
+    }
+
+    #[inline]
+    fn with_suffix_face(&mut self, suffix: &str, face: i64) -> &str {
+        use std::fmt::Write as _;
+        if self.use_heap {
+            self.heap.truncate(self.col_len);
+            self.heap.push_str(suffix);
+            write!(self.heap, ".{face}").ok();
+            self.heap.as_str()
+        } else {
+            let mut pos = self.col_len;
+            self.stack[pos..pos + suffix.len()].copy_from_slice(suffix.as_bytes());
+            pos += suffix.len();
+            self.stack[pos] = b'.';
+            pos += 1;
+            pos += write_i64_ascii(&mut self.stack[pos..], face);
+            std::str::from_utf8(&self.stack[..pos]).expect("UTF-8 face key")
+        }
+    }
+}
+
+#[inline]
+fn write_u64_ascii(dst: &mut [u8], mut n: u64) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let len = tmp.len() - i;
+    dst[..len].copy_from_slice(&tmp[i..]);
+    len
+}
+
+#[inline]
+fn write_i64_ascii(dst: &mut [u8], n: i64) -> usize {
+    if n < 0 {
+        dst[0] = b'-';
+        1 + write_u64_ascii(&mut dst[1..], n.unsigned_abs())
+    } else {
+        write_u64_ascii(dst, n as u64)
     }
 }
 
@@ -239,47 +348,58 @@ impl Look {
         if c.enters && c.dx.abs() > 0.01 { Transition::offset(c.dx, 0.0) } else { Transition::identity() }
     }
 
+    /// One strip of faces `lo..=hi` on `key_buf` with suffix `suffix`.
+    fn build_reel(&self, key_buf: &mut KeyBuf, suffix: &str, w: &memory::Wheel, lo: i64, hi: i64, roll: Anim, dy: f32) -> El {
+        let mut r = el()
+            .key(key_buf.with_suffix(suffix))
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h(self.h)
+            .frame_motion(Anim::INSTANT)
+            .offset(0.0, -((w.target - w.base) as f32) * self.h + dy)
+            .offset_motion(roll)
+            .pixel_snap_offset(false)
+            .transition(Transition::identity());
+        for p in lo..=hi {
+            r = r.child(
+                text(wheel::face_str(p))
+                    .key(key_buf.with_suffix_face(suffix, p))
+                    .font(self.font)
+                    .color(self.color)
+                    .absolute(0.0, (p - w.base) as f32 * self.h)
+                    .w_full()
+                    .align(Align::Center)
+                    .transition(Transition::none())
+                    .a11y_hidden(),
+            );
+        }
+        r
+    }
+
     /// A digit: a wheel of faces in a slot that clips and softens only its top and bottom (0.12
     /// em each), padded 0.15 em each side so an italic overhang is never cut.
-    fn wheel(&self, key: &str, c: &Col, w: &memory::Wheel) -> El {
+    fn wheel(&self, key_buf: &mut KeyBuf, c: &Col, w: &memory::Wheel) -> El {
         let size = self.font.size;
         let side = size * 0.15;
         let clear = ((self.h - 0.73 * size) * 0.5 - 0.5).max(0.0);
         let fade = self.edge.unwrap_or_else(|| (size * 0.12).max(2.5).min(clear));
         let (lo, hi) = w.span();
-        let roll: Anim = if self.reduced { Anim::INSTANT } else { Anim::from(self.spring).delay(w.delay) };
+        let roll: Anim = if self.reduced { Anim::INSTANT } else { Anim::from(w.curve(self.spring)).delay(w.delay) };
         // The reel moves by whole lines from its base; face `p` sits at line `p − base` of it
         // for the wheel's life, so faces come and go without anything moving, a face's baseline
         // is the same at rest and in flight, and the reel lands exactly.
-        let reel = |k: String, dy: f32| {
-            let mut r = el().key(k.clone()).absolute(0.0, 0.0).w_full().h(self.h).frame_motion(Anim::INSTANT)
-                .offset(0.0, -((w.target - w.base) as f32) * self.h + dy)
-                .offset_motion(roll)
-                .pixel_snap_offset(false)
-                .transition(Transition::identity());
-            for p in lo..=hi {
-                r = r.child(
-                    text(wheel::face_str(p))
-                        .key(format!("{k}.{p}"))
-                        .font(self.font)
-                        .color(self.color)
-                        .absolute(0.0, (p - w.base) as f32 * self.h)
-                        .w_full()
-                        .align(Align::Center)
-                        .transition(Transition::none())
-                        .a11y_hidden(),
-                );
-            }
-            r
-        };
-        let sharp = reel(format!("{key}.t"), 0.0);
+        let mut sharp = self.build_reel(key_buf, ".t", w, lo, hi, roll, 0.0);
         // The slot takes the digit's slice of the label shaped as one line; the faces centre in it.
-        let size_to = text(c.text.clone()).key(format!("{key}.w")).font(self.font).advance_in(&self.run, c.at).opacity(0.0).transition(Transition::identity()).a11y_hidden();
-        let mut rise = el().key(format!("{key}.r")).h(self.h).child(size_to);
+        let size_to = text(c.text.as_str()).key(key_buf.with_suffix(".w")).font(self.font).advance_in(&self.run, c.at).opacity(0.0).transition(Transition::identity()).a11y_hidden();
+        let mut rise = el().key(key_buf.with_suffix(".r")).h(self.h).child(size_to);
+        if let Some(track) = &w.track {
+            rise = rise.drawn_rect_into(&track.slot);
+            sharp = sharp.drawn_rect_into(&track.reel);
+        }
         if self.blur && !self.reduced {
-            let (fade, layer) = self.smear(key, w, &reel);
+            let (fade, layer) = self.smear(key_buf, w, lo, hi, roll);
             // A sequence on the reel itself would hold its offset, so the fade sits around it.
-            let mut wrap = el().key(format!("{key}.k")).absolute(0.0, 0.0).w_full().h_full().transition(Transition::identity());
+            let mut wrap = el().key(key_buf.with_suffix(".k")).absolute(0.0, 0.0).w_full().h_full().transition(Transition::identity());
             if let Some(fade) = fade {
                 wrap = wrap.sequence(fade);
             }
@@ -298,8 +418,8 @@ impl Look {
         let enter = if c.enters { self.slide(c).combined(Transition::opacity()) } else { Transition::identity() };
         // Rune lets a child under an entering parent ride its entrance, so the rise sits under a
         // spacer that is simply there.
-        let spacer = el().key(format!("{key}.s")).h(self.h).transition(Transition::identity()).child(rise);
-        let slot = el().key(key.to_owned())
+        let spacer = el().key(key_buf.with_suffix(".s")).h(self.h).transition(Transition::identity()).child(rise);
+        let slot = el().key(key_buf.col())
             .h(self.h)
             .a11y_hidden()
             .px(side)
@@ -317,15 +437,15 @@ impl Look {
 
     /// A sign, currency, separator, decimal point or prose glyph: it slides and crossfades over
     /// `min(duration, 180 ms)`, a replacement with a small scale.
-    fn symbol(&self, key: &str, c: &Col) -> El {
+    fn symbol(&self, key_buf: &mut KeyBuf, c: &Col) -> El {
         let quick = self.quick();
         // A new separator waits for the digit beside it to rise.
         let hold = if c.kind == Kind::Group && !c.replaces && !self.reduced { wheel::HOLD * self.d } else { 0.0 };
         let wait = c.delay + hold;
         let fade = if c.replaces { Transition::scale(0.96) } else { Transition::opacity() };
-        let mut glyph = text(c.text.clone()).key(format!("{key}.t")).font(self.font).color(self.color).advance_in(&self.run, c.at).transition(Transition::identity()).a11y_hidden();
+        let mut glyph = text(c.text.as_str()).key(key_buf.with_suffix(".t")).font(self.font).color(self.color).advance_in(&self.run, c.at).transition(Transition::identity()).a11y_hidden();
         // The row reads the whole label; its columns are only drawing.
-        let col = el().key(key.to_owned()).h(self.h).a11y_hidden();
+        let col = el().key(key_buf.col()).h(self.h).a11y_hidden();
         let col = if !c.enters {
             col.transition(Transition::asymmetric(Transition::identity(), Transition::opacity()).springs(SpringPair::new(quick, quick)))
         } else if c.dx.abs() <= 0.01 {
@@ -337,7 +457,7 @@ impl Look {
             glyph = glyph.transition(Transition::asymmetric(fade, Transition::identity()).springs(SpringPair::new(quick, quick))).enter_delay(wait.max(1e-4));
             col.transition(Transition::asymmetric(Transition::offset(c.dx, 0.0).combined(Transition::opacity()), Transition::opacity()).springs(SpringPair::new(self.spring, quick)))
         };
-        let spacer = el().key(format!("{key}.s")).h(self.h).transition(Transition::identity()).child(glyph);
+        let spacer = el().key(key_buf.with_suffix(".s")).h(self.h).transition(Transition::identity()).child(glyph);
         self.lead(col.child(spacer))
     }
 
@@ -345,17 +465,21 @@ impl Look {
     /// the reel passes 4 rows a second and fully by 24, while the sharp strip gives way. Rune's
     /// blur is round, so the smear stacks four faint copies a fraction of a line apart rather
     /// than blurring sideways too.
-    fn smear(&self, key: &str, w: &memory::Wheel, strip: &dyn Fn(String, f32) -> El) -> (Option<rune::Sequence>, El) {
+    fn smear(&self, key_buf: &mut KeyBuf, w: &memory::Wheel, lo: i64, hi: i64, roll: Anim) -> (Option<rune::Sequence>, El) {
+        const SMEAR_SUFFIXES: [&str; 4] = [".m0", ".m1", ".m2", ".m3"];
         let sigma = 0.035 * self.h;
-        let (sharp, smear) = wheel::blur_beats(w.moved.unsigned_abs(), self.d);
+        let (sharp, smear) = match w.curve(self.spring) {
+            Curve::Hermite { duration, .. } => wheel::blur_beats(wheel::Roll::Cruise(wheel::cruise(self.spring).round() as u32), duration),
+            _ => wheel::blur_beats(wheel::Roll::FromRest(w.travel().abs().round() as u64), self.d),
+        };
         // A new spec replays a one-shot sequence; the parity keeps a rebuild from replaying it.
         let replay = |s: &'static [rune::Beat]| rune::Sequence::new(s).delay(f64::from(w.delay) + (w.rolls % 2) as f64 * 1e-6);
-        let mut layer = el().key(format!("{key}.m")).absolute(0.0, 0.0).w_full().h_full().transition(Transition::identity()).opacity(0.0);
+        let mut layer = el().key(key_buf.with_suffix(".m")).absolute(0.0, 0.0).w_full().h_full().transition(Transition::identity()).opacity(0.0);
         if let Some(beats) = smear.filter(|_| w.rolls > 0) {
             layer = layer.opacity(1.0).sequence(replay(beats));
         }
-        for (i, dy) in [-1.5_f32, -0.5, 0.5, 1.5].into_iter().enumerate() {
-            layer = layer.child(strip(format!("{key}.m{i}"), dy * sigma).opacity(0.3));
+        for (suffix, dy) in SMEAR_SUFFIXES.into_iter().zip([-1.5_f32, -0.5, 0.5, 1.5]) {
+            layer = layer.child(self.build_reel(key_buf, suffix, w, lo, hi, roll, dy * sigma).opacity(0.3));
         }
         (sharp.filter(|_| w.rolls > 0).map(replay), layer)
     }

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use rune_core::tok::TextStyle;
-use unicode_segmentation::UnicodeSegmentation;
+use crate::segmenter::{grapheme_indices, graphemes};
 
 use super::{MiddleFit, MiddleTruncate, fit_middle, fit_middle_by};
 use crate::{advance, with_fonts};
@@ -11,7 +11,7 @@ fn style() -> TextStyle {
 }
 
 fn unit_measure(s: &str) -> f32 {
-    s.graphemes(true).count() as f32 * 10.0
+    graphemes(s).count() as f32 * 10.0
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn fit_middle_ascii_preserves_requested_tail_and_shrinks_prefix() {
     // Path tail preservation (`src/components/.../Button.tsx`).
     let path = "src/components/navigation/sidebar/Button.tsx";
     let leaf = "/Button.tsx";
-    let path_opts = MiddleTruncate::tail(leaf.graphemes(true).count()).ellipsis("...");
+    let path_opts = MiddleTruncate::tail(graphemes(leaf).count()).ellipsis("...");
     let mid_w = (advance(".../Button.tsx", s) + advance(path, s)) * 0.5;
     let fit = fit_middle(path, s, mid_w, &path_opts);
     assert!(fit.truncated);
@@ -146,7 +146,7 @@ fn fit_middle_falls_back_to_end_truncation_when_narrower_than_ellipsis_plus_tail
 #[test]
 fn fit_middle_tail_longer_than_or_equal_to_string() {
     let text = "report.pdf";
-    let n = text.graphemes(true).count();
+    let n = graphemes(text).count();
     for tail_g in [n, n + 1, n + 100, usize::MAX] {
         let opts = MiddleTruncate::tail(tail_g).ellipsis("...");
         // Fits whole string -> uncut.
@@ -238,8 +238,7 @@ fn fit_middle_multibyte_utf8_cjk_combining_and_emoji_respect_grapheme_boundaries
 
     // ZWJ family emoji and flag sequences are single grapheme clusters.
     let emoji = "alpha_👨‍👩‍👧‍👦_beta_🇯🇵_👩‍👩‍👧‍👦.png";
-    let bounds: Vec<usize> = emoji
-        .grapheme_indices(true)
+    let bounds: Vec<usize> = grapheme_indices(emoji)
         .map(|(i, _)| i)
         .chain([emoji.len()])
         .collect();
@@ -250,8 +249,7 @@ fn fit_middle_multibyte_utf8_cjk_combining_and_emoji_respect_grapheme_boundaries
 
     // Real shaper sweep across mixed scripts (ZWJ emoji, combining, RTL, flags, Devanagari, CJK).
     let mixed = "👩‍👩‍👧‍👦 cafe\u{301} 東京 שלום 🇯🇵 नमस्ते e\u{301}e\u{301} 👩‍👩‍👧‍👦.pdf";
-    let mixed_bounds: Vec<usize> = mixed
-        .grapheme_indices(true)
+    let mixed_bounds: Vec<usize> = grapheme_indices(mixed)
         .map(|(i, _)| i)
         .chain([mixed.len()])
         .collect();
@@ -288,8 +286,8 @@ fn fit_middle_even_split_and_explicit_tail_whitespace() {
     let text = "abcdefghijklmnopqrstuvwxyz";
     let fit = fit_middle_by(text, 100.0, &MiddleTruncate::default(), unit_measure);
     assert!(fit.truncated);
-    let h = fit.prefix(text).graphemes(true).count();
-    let t = fit.suffix(text).graphemes(true).count();
+    let h = graphemes(fit.prefix(text)).count();
+    let t = graphemes(fit.suffix(text)).count();
     assert!(h.abs_diff(t) <= 1, "head={h} tail={t}");
     assert_eq!(fit.format(text, "…"), "abcde…wxyz");
 

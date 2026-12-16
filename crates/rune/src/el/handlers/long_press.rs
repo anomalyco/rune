@@ -24,6 +24,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static,
     ) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers
             .long_press
             .get_or_insert_with(Default::default)
@@ -55,7 +56,7 @@ impl El {
         if let Some(rare) = self
             .handlers
             .get_mut_if_some()
-            .and_then(|h| h.rare.get_mut_if_some())
+            .and_then(|h| h.rare_mut_if_some())
         {
             if let Some(spec) = rare.long_press.as_deref_mut() {
                 spec.delay = sanitized;
@@ -96,7 +97,7 @@ impl El {
         if let Some(rare) = self
             .handlers
             .get_mut_if_some()
-            .and_then(|h| h.rare.get_mut_if_some())
+            .and_then(|h| h.rare_mut_if_some())
         {
             if let Some(spec) = rare.long_press.as_deref_mut() {
                 spec.pointer_kinds = mask;
@@ -129,6 +130,7 @@ impl El {
         mut self,
         f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static,
     ) -> Self {
+        rune_render::layers::register_layer_effects();
         self.handlers
             .long_press
             .get_or_insert_with(Default::default)

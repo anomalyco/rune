@@ -1,7 +1,7 @@
 //! Host-side unit tests for Android TalkBack custom actions, collection/item info, and pane
 //! titles (`a11y::android::semantics` + `AndroidTreeIndex`).
 
-use accesskit::{
+use rune_a11y::{
     Action, ActionData, CustomAction, Node, NodeId, Orientation, Rect, Role, TreeId, TreeInfo,
     TreeUpdate,
 };
@@ -28,6 +28,7 @@ fn tree(root: NodeId, focus: NodeId, nodes: Vec<(NodeId, Node)>) -> TreeUpdate {
         tree: Some(TreeInfo::new(root)),
         tree_id: TreeId::ROOT,
         focus,
+        kind: rune_a11y::UpdateKind::Full,
     }
 }
 
@@ -50,13 +51,13 @@ fn custom_action_ids_never_collide_with_android_standard_or_framework_actions() 
         0x0102_0036, 0x0102_003d, 0x0102_005e, 0x7F00_0001, -1, i32::MIN, i32::MAX,
     ];
     let mut id_map = CustomActionIdMap::new();
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = rune_core::fx::FxHashSet::default();
     for ak_id in samples {
         let android_id = id_map.get_or_assign(ak_id).expect("custom action id assigned");
         assert!(seen.insert(android_id), "distinct AccessKit IDs must get distinct Android IDs");
         assert_eq!(id_map.get_or_assign(ak_id), Some(android_id), "mapping must be idempotent");
         assert_eq!(id_map.android_id(ak_id), Some(android_id));
-        assert_eq!(id_map.accesskit_id(android_id), Some(ak_id));
+        assert_eq!(id_map.custom_id(android_id), Some(ak_id));
         assert!(is_custom_action_id(android_id), "mapped id must be in custom namespace");
         assert!(android_id > 0, "mapped id {android_id:#x} must be positive");
         assert_eq!(
@@ -76,7 +77,7 @@ fn custom_action_ids_never_collide_with_android_standard_or_framework_actions() 
     // classified as Rune custom actions.
     for standard in [0, -1, 0x0102_0036, 0x0102_003d, 0x0102_0054, 0x0102_005e, 0x7F08_0001] {
         assert!(!is_custom_action_id(standard));
-        assert_eq!(id_map.accesskit_id(standard), None);
+        assert_eq!(id_map.custom_id(standard), None);
     }
 }
 
@@ -621,22 +622,26 @@ fn horizontal_list_and_focus_input_lookup_work() {
 #[test]
 fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
     // Direct helper checks: label, labelled_by, blank, and non-pane roles.
-    let mut nodes = crate::runtime::HashMap::default();
     let mut heading = Node::new(Role::Label);
     heading.set_value("  Confirm delete  ");
-    nodes.insert(50, heading);
+    let mut dummy_root = Node::new(Role::Window);
+    dummy_root.set_children(vec![NodeId(50)]);
+    let direct_tree = rune_a11y::A11yTree::new(
+        tree(NodeId(1), NodeId(1), vec![(NodeId(1), dummy_root), (NodeId(50), heading)]),
+        true,
+    );
 
     let mut alert = Node::new(Role::AlertDialog);
     alert.set_labelled_by(vec![NodeId(50)]);
-    assert_eq!(pane_title_for_node(&alert, &nodes).as_deref(), Some("Confirm delete"));
+    assert_eq!(pane_title_for_node(&alert, &direct_tree).as_deref(), Some("Confirm delete"));
 
     let mut blank_dialog = Node::new(Role::Dialog);
     blank_dialog.set_label("   ");
-    assert_eq!(pane_title_for_node(&blank_dialog, &nodes), None);
+    assert_eq!(pane_title_for_node(&blank_dialog, &direct_tree), None);
 
     let mut group = Node::new(Role::Group);
     group.set_label("Card");
-    assert_eq!(pane_title_for_node(&group, &nodes), None);
+    assert_eq!(pane_title_for_node(&group, &direct_tree), None);
 
     // Lifecycle transitions across tree updates.
     let mut root1 = Node::new(Role::Window);
@@ -662,6 +667,7 @@ fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(90),
+        kind: rune_a11y::UpdateKind::Full,
     });
     assert_eq!(ev1.len(), 1);
     assert_eq!(ev1[0].change_type, CONTENT_CHANGE_TYPE_PANE_APPEARED);
@@ -693,6 +699,7 @@ fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
         tree: None,
         tree_id: TreeId::ROOT,
         focus: NodeId(90),
+        kind: rune_a11y::UpdateKind::Incremental,
     });
     assert_eq!(ev2.len(), 1);
     assert_eq!(ev2[0].virtual_view_id, 15);

@@ -1,6 +1,6 @@
 //! A system tray icon with a native menu (including nested submenus and display-only shortcut
 //! hints): StatusNotifierItem and `com.canonical.dbusmenu` over
-//! zbus on Linux, `NSStatusBar` / `NSStatusItem` on macOS, and `Shell_NotifyIcon` on its own
+//! `rune-dbus` on Linux, `NSStatusBar` / `NSStatusItem` on macOS, and `Shell_NotifyIcon` on its own
 //! hidden top-level window on Windows. By default a primary click sends [`TrayEvent::Activate`]
 //! and a secondary click (or Control-click on macOS, or keyboard `WM_CONTEXTMENU` on Windows)
 //! sends [`TrayEvent::MenuOpened`] before opening the menu, whose picks send [`TrayEvent::Menu`];

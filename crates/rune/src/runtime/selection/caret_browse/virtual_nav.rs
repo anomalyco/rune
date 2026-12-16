@@ -259,7 +259,7 @@ impl RuntimeCore {
         texts: &[usize],
         focus_node: usize,
         focus_byte: usize,
-        affinity: parley::Affinity,
+        affinity: crate::text::Affinity,
         down: bool,
         shift: bool,
         goal_x: f32,
@@ -613,7 +613,7 @@ impl RuntimeCore {
         }
     }
 
-    fn land_paragraph_edge(&self, node: usize, forward: bool) -> (usize, usize, parley::Affinity) {
+    fn land_paragraph_edge(&self, node: usize, forward: bool) -> (usize, usize, crate::text::Affinity) {
         let content = self.content_of(node);
         let pills = self.tree.nodes[node].text_spec().map(pill_ranges).unwrap_or_default();
         let byte = if forward {
@@ -625,7 +625,7 @@ impl RuntimeCore {
         } else {
             snap_out_of_pill(&pills, super::steps::para_start(content, content.len()), false)
         };
-        (node, byte, parley::Affinity::Downstream)
+        (node, byte, crate::text::Affinity::Downstream)
     }
 
     fn land_pending_caret(&mut self, app: &mut dyn AppDriver, target: Target) {
@@ -659,8 +659,8 @@ impl RuntimeCore {
         };
 
         let (dest_node, dest_byte, dest_aff) = match target.landing {
-            Landing::Start => (first, 0, parley::Affinity::Downstream),
-            Landing::End => (last, self.content_of(last).len(), parley::Affinity::Downstream),
+            Landing::Start => (first, 0, crate::text::Affinity::Downstream),
+            Landing::End => (last, self.content_of(last).len(), crate::text::Affinity::Downstream),
             Landing::WordForward => {
                 let byte = if self.kbd.key_platform == crate::KeyPlatform::Mac
                     && let Some(spec) = self.tree.nodes[first].text()
@@ -670,14 +670,14 @@ impl RuntimeCore {
                 } else {
                     0
                 };
-                (first, byte, parley::Affinity::Downstream)
+                (first, byte, crate::text::Affinity::Downstream)
             }
             Landing::WordBackward => {
                 let byte = self.tree.nodes[last].text().map_or(0, |spec| {
                     let pills = pill_ranges(spec);
                     crate::edit::prev_word_in(spec.content_str(), spec.content_str().len(), &pills)
                 });
-                (last, byte, parley::Affinity::Downstream)
+                (last, byte, crate::text::Affinity::Downstream)
             }
             Landing::ParagraphForward => self.land_paragraph_edge(first, true),
             Landing::ParagraphBackward => self.land_paragraph_edge(last, false),
@@ -759,7 +759,7 @@ impl RuntimeCore {
                     .unwrap_or(first);
                 let content = self.content_of(chosen);
                 let clamped = content.floor_char_boundary(offset.min(content.len()));
-                (chosen, clamped, parley::Affinity::Downstream)
+                (chosen, clamped, crate::text::Affinity::Downstream)
             }
         };
 

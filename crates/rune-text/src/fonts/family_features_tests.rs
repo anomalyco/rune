@@ -4,7 +4,7 @@
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use parley::{Alignment, PositionedLayoutItem};
+use crate::{Alignment, PositionedItem};
 use rune_core::tok::TextStyle;
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
@@ -15,8 +15,8 @@ use crate::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index)
+fn font_name_of(font: &crate::engine::ShapedFace) -> String {
+    FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
         .and_then(|f| {
             f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
@@ -27,11 +27,11 @@ fn font_name_of(font: &parley::FontData) -> String {
         .unwrap_or_default()
 }
 
-fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
+fn glyph_ids_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {
@@ -47,11 +47,11 @@ fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
     ids
 }
 
-fn families_covering(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<String> {
+fn families_covering(layout: &crate::BrokenParagraph, range: Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {
@@ -392,11 +392,11 @@ fn make_trak_test_font(family: &str, codepoints: &[char]) -> Vec<u8> {
     bytes
 }
 
-fn advance_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> f32 {
+fn advance_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> f32 {
     let mut adv = 0.0f32;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             for cluster in gr.run().visual_clusters() {
                 let cr = cluster.text_range();
                 if cr.start >= range.start && cr.end <= range.end {
@@ -413,19 +413,19 @@ fn advance_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> f32 {
 /// overrides it and fallback runs in other tracked families do not inherit it.
 #[test]
 fn family_default_trak_zero_disables_tracking_consistently_with_style() {
-    let trak_tag = parley::setting::Tag::new(b"trak");
-    let ss01_tag = parley::setting::Tag::new(b"ss01");
-    let merged = super::merge_family_and_parley(&[(*b"trak", 0), (*b"ss01", 1)], &[], None, None, &[]);
+    let trak_tag = *b"trak";
+    let ss01_tag = *b"ss01";
+    let merged = super::merge_family_features(&[(*b"trak", 0), (*b"ss01", 1)], &[], None, None, &[]);
     assert_eq!(
         merged,
-        vec![parley::FontFeature::new(trak_tag, 0), parley::FontFeature::new(ss01_tag, 1)],
+        vec![crate::engine::Feature::new(trak_tag, 0), crate::engine::Feature::new(ss01_tag, 1)],
         "'trak' must be preserved in merged family defaults",
     );
-    let style_override = super::merge_family_and_parley(&[(*b"trak", 0)], &[], Some(true), None, &[]);
-    assert_eq!(style_override, vec![parley::FontFeature::new(trak_tag, 1)]);
+    let style_override = super::merge_family_features(&[(*b"trak", 0)], &[], Some(true), None, &[]);
+    assert_eq!(style_override, vec![crate::engine::Feature::new(trak_tag, 1)]);
     let span_override =
-        super::merge_family_and_parley(&[(*b"trak", 0)], &[], Some(true), None, &[(*b"trak", 0)]);
-    assert_eq!(span_override, vec![parley::FontFeature::new(trak_tag, 0)]);
+        super::merge_family_features(&[(*b"trak", 0)], &[], Some(true), None, &[(*b"trak", 0)]);
+    assert_eq!(span_override, vec![crate::engine::Feature::new(trak_tag, 0)]);
     assert!(!super::resolve_tracked(Some(&[(*b"trak", 0)]), None));
     assert!(super::resolve_tracked(Some(&[(*b"trak", 0)]), Some(true)));
     assert!(!super::resolve_tracked(None, Some(false)));
@@ -545,14 +545,14 @@ fn family_defaults_do_not_attach_to_emoji_or_system_fallback_runs() {
             if r.start < emoji_end && emoji_start < r.end {
                 saw_emoji = true;
                 assert!(
-                    ts.face_family_features(&run.font().data, run.font().index).is_none(),
+                    ts.face_family_features(&run.font().blob, run.font().index).is_none(),
                     "emoji fallback face must not match Inter defaults",
                 );
             }
             if r.start < cjk_end && cjk_start < r.end {
                 saw_fallback = true;
                 assert!(
-                    ts.face_family_features(&run.font().data, run.font().index).is_none(),
+                    ts.face_family_features(&run.font().blob, run.font().index).is_none(),
                     "system fallback face must not match Inter defaults",
                 );
             }
@@ -601,7 +601,7 @@ fn family_defaults_do_not_attach_to_emoji_or_system_fallback_runs() {
         "trailing Inter run must not be overridden",
     );
 
-    let tnum = [parley::FontFeature::new(parley::setting::Tag::new(b"tnum"), 1)];
+    let tnum = [crate::engine::Feature::new(*b"tnum", 1)];
     let styled_overrides = ts.family_feature_overrides(
         &layout,
         text,

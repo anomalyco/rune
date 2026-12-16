@@ -37,7 +37,7 @@ pub struct TargetPoolStats {
 
 /// Logical texel bytes for a single 2D render target texture.
 #[must_use]
-pub fn target_byte_size(width: u32, height: u32, format: wgpu::TextureFormat) -> u64 {
+pub fn target_byte_size(width: u32, height: u32, format: rune_gpu::TextureFormat) -> u64 {
     let bpp = u64::from(format.block_copy_size(None).unwrap_or(8));
     u64::from(width)
         .saturating_mul(u64::from(height))
@@ -47,7 +47,7 @@ pub fn target_byte_size(width: u32, height: u32, format: wgpu::TextureFormat) ->
 struct PoolEntry<T> {
     width: u32,
     height: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     byte_size: u64,
     last_used_gen: u64,
     in_use: bool,
@@ -101,7 +101,7 @@ impl<T> SlotPool<T> {
         &mut self,
         width: u32,
         height: u32,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         create: impl FnOnce() -> T,
     ) -> Result<usize, GradeError> {
         if width == 0 || height == 0 {
@@ -222,7 +222,7 @@ impl<T> SlotPool<T> {
     fn evict_idle_until(
         &mut self,
         target_bytes: u64,
-        prefer_keep: Option<(u32, u32, wgpu::TextureFormat)>,
+        prefer_keep: Option<(u32, u32, rune_gpu::TextureFormat)>,
     ) {
         while self.allocated_bytes > target_bytes {
             // Evict mismatched dimensions/formats first, then oldest LRU idle slots.
@@ -253,7 +253,7 @@ impl<T> SlotPool<T> {
 
 struct GpuTarget {
     texture: rune_staging::OwnedTexture,
-    view: wgpu::TextureView,
+    view: rune_gpu::TextureView,
 }
 
 /// Bounded pool of reusable GPU intermediate textures (`Rgba16Float` by default) for ping-pong
@@ -294,10 +294,10 @@ impl TargetPool {
     /// Leases one `(width, height, format)` target slot, reusing a warm idle texture when present.
     pub fn acquire_one(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         width: u32,
         height: u32,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> Result<usize, GradeError> {
         self.inner.acquire(width, height, format, || create_gpu_target(device, width, height, format))
     }
@@ -305,10 +305,10 @@ impl TargetPool {
     /// Leases two distinct `(width, height, format)` slots for ping-pong pass execution.
     pub fn acquire_pair(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         width: u32,
         height: u32,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
     ) -> Result<[usize; 2], GradeError> {
         let a = self.acquire_one(device, width, height, format)?;
         match self.acquire_one(device, width, height, format) {
@@ -320,15 +320,15 @@ impl TargetPool {
         }
     }
 
-    /// Returns the `wgpu::TextureView` for an active slot index.
+    /// Returns the `rune_gpu::TextureView` for an active slot index.
     #[must_use]
-    pub fn view(&self, slot: usize) -> Option<&wgpu::TextureView> {
+    pub fn view(&self, slot: usize) -> Option<&rune_gpu::TextureView> {
         self.inner.get(slot).map(|t| &t.view)
     }
 
-    /// Returns the underlying `wgpu::Texture` for an active slot index.
+    /// Returns the underlying `rune_gpu::Texture` for an active slot index.
     #[must_use]
-    pub fn texture(&self, slot: usize) -> Option<&wgpu::Texture> {
+    pub fn texture(&self, slot: usize) -> Option<&rune_gpu::Texture> {
         self.inner.get(slot).map(|t| t.texture.as_ref())
     }
 
@@ -351,31 +351,31 @@ impl TargetPool {
 }
 
 fn create_gpu_target(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     width: u32,
     height: u32,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
 ) -> GpuTarget {
-    let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+    let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("grade intermediate"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::TEXTURE_BINDING
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     }));
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let view = texture.create_view(&rune_gpu::TextureViewDescriptor::default());
     GpuTarget { texture, view }
 }
 struct CachedLut {
     content_hash: u64,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     _texture: rune_staging::OwnedTexture,
-    view: wgpu::TextureView,
+    view: rune_gpu::TextureView,
     last_used: u64,
 }
 
@@ -384,24 +384,33 @@ pub(crate) struct LutTextureCache {
     entries: Vec<CachedLut>,
     max_entries: usize,
     stamp: u64,
+    evictions: u64,
 }
 
 impl LutTextureCache {
     pub(crate) fn new(max_entries: usize) -> Self {
-        Self { entries: Vec::new(), max_entries: max_entries.max(1), stamp: 0 }
+        Self { entries: Vec::new(), max_entries: max_entries.max(1), stamp: 0, evictions: 0 }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
+    pub(crate) fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    pub(crate) fn contains(&self, content_hash: u64, format: rune_gpu::TextureFormat) -> bool {
+        self.entries.iter().any(|e| e.content_hash == content_hash && e.format == format)
+    }
+
     pub(crate) fn get_or_upload(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         lut: &Arc<Lut3d>,
-        format: wgpu::TextureFormat,
-    ) -> wgpu::TextureView {
+        format: rune_gpu::TextureFormat,
+    ) -> rune_gpu::TextureView {
         self.stamp = self.stamp.wrapping_add(1);
         let stamp = self.stamp;
         let hash = lut.content_hash();
@@ -413,39 +422,39 @@ impl LutTextureCache {
         }
 
         let n = lut.size();
-        let (bytes, bpp, upload_format) = if format == wgpu::TextureFormat::Rgba16Float {
-            (lut.pack_rgba16f(), 8u32, wgpu::TextureFormat::Rgba16Float)
+        let (bytes, bpp, upload_format) = if format == rune_gpu::TextureFormat::Rgba16Float {
+            (lut.pack_rgba16f(), 8u32, rune_gpu::TextureFormat::Rgba16Float)
         } else {
-            (lut.pack_rgba8_unorm(), 4u32, wgpu::TextureFormat::Rgba8Unorm)
+            (lut.pack_rgba8_unorm(), 4u32, rune_gpu::TextureFormat::Rgba8Unorm)
         };
-        let size = wgpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+        let size = rune_gpu::Extent3d { width: n, height: n, depth_or_array_layers: n };
+        let texture = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("grade 3d lut"),
             size,
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
+            dimension: rune_gpu::TextureDimension::D3,
             format: upload_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
+            rune_gpu::TexelCopyTextureInfo {
                 texture: &texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+                origin: rune_gpu::Origin3d::ZERO,
+                aspect: rune_gpu::TextureAspect::All,
             },
             &bytes,
-            wgpu::TexelCopyBufferLayout {
+            rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(n * bpp),
                 rows_per_image: Some(n),
             },
             size,
         );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D3),
+        let view = texture.create_view(&rune_gpu::TextureViewDescriptor {
+            dimension: Some(rune_gpu::TextureViewDimension::D3),
             ..Default::default()
         });
         if self.entries.len() >= self.max_entries
@@ -457,6 +466,7 @@ impl LutTextureCache {
                 .map(|(i, _)| i)
         {
             self.entries.swap_remove(victim);
+            self.evictions = self.evictions.saturating_add(1);
         }
         let view_clone = view.clone();
         self.entries.push(CachedLut {

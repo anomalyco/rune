@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use accesskit::{Action as Ak, ActionData, Point};
+use rune_a11y::{Action as Ak, ActionData, Point};
 
 use super::*;
 use crate::el::virtual_rows::RowHeights;

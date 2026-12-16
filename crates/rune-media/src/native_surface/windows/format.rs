@@ -21,7 +21,7 @@ pub(crate) const MAX_SHARED_DIM: u32 = 16384;
 
 #[cfg(target_os = "windows")]
 const _: () = {
-    use ::windows::Win32::Graphics::Dxgi::Common::{
+    use rune_gpu::win_com::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
         DXGI_FORMAT_R16G16B16A16_FLOAT,
     };
@@ -100,17 +100,17 @@ pub(crate) fn default_color(format: Format) -> ColorInfo {
 
 /// Owned copy-target `(formats, is_biplanar)` for `format`. Single-plane formats repeat the
 /// single format in both slots; biplanar formats return `[luma, chroma]`.
-pub(crate) const fn copy_plane_formats(format: Format) -> ([wgpu::TextureFormat; 2], bool) {
+pub(crate) const fn copy_plane_formats(format: Format) -> ([rune_gpu::TextureFormat; 2], bool) {
     match format {
-        Format::Bgra => ([wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8Unorm], false),
+        Format::Bgra => ([rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8Unorm], false),
         Format::Rgba16Float => {
-            ([wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float], false)
+            ([rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureFormat::Rgba16Float], false)
         }
         Format::Nv12Video | Format::Nv12Full => {
-            ([wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm], true)
+            ([rune_gpu::TextureFormat::R8Unorm, rune_gpu::TextureFormat::Rg8Unorm], true)
         }
         Format::P010Video | Format::P010Full => {
-            ([wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm], true)
+            ([rune_gpu::TextureFormat::R16Unorm, rune_gpu::TextureFormat::Rg16Unorm], true)
         }
     }
 }

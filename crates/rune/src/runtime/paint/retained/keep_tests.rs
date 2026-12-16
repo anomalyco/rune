@@ -115,15 +115,15 @@ fn retained_scroll_layer_keeps_descendants_bit_exact_during_streaming_appends() 
         .position(|n| n.key.as_deref() == Some("msg-0"))
         .expect("msg-0 node");
     assert!(
-        !rt.core().paint.keep.recs[scroller_idx].keep,
+        !rt.core().paint.keep.recs[scroller_idx].keep(),
         "retained capture root must never be keepable so capture open/close always runs"
     );
     assert!(
-        rt.core().paint.keep.recs[msg0_idx].keep,
+        rt.core().paint.keep.recs[msg0_idx].keep(),
         "descendant strictly inside eligible retained layer must be keepable"
     );
     assert_ne!(
-        rt.core().paint.keep.recs[msg0_idx].capture_slot,
+        rt.core().paint.keep.recs[msg0_idx].capture_slot(),
         0,
         "descendant PaintRec must be tagged with non-zero retained capture slot"
     );
@@ -296,7 +296,7 @@ fn retained_layer_keep_preserves_marks_and_handles_late_drop_fallback() {
         .position(|n| n.key.as_deref() == Some("steady-row"))
         .expect("steady-row");
     assert!(
-        !rt.core().paint.keep.recs[steady_idx].keep,
+        !rt.core().paint.keep.recs[steady_idx].keep(),
         "late fallback must invalidate kept descendant records for the next frame"
     );
 
@@ -443,7 +443,7 @@ fn retained_capture_root_isolation_fold_unmarks_single_child() {
         "isolation layer on capture root must fold into its single child primitive"
     );
     assert!(
-        !rt.core().paint.keep.recs[child_idx].keep,
+        !rt.core().paint.keep.recs[child_idx].keep(),
         "folding capture root isolation layer must unmark and invalidate its single child"
     );
 
@@ -838,7 +838,7 @@ fn unseen_offscreen_text_rows_and_partial_clipped_text_preserve_paint_keep_in_vi
     let tall_row_idx = rt.core().tree.nodes.iter()
         .position(|n| n.key.as_deref() == Some("vr-3")).expect("vr-3 mounted");
     assert!(
-        rt.core().paint.keep.recs[tall_row_idx].keep,
+        rt.core().paint.keep.recs[tall_row_idx].keep(),
         "omitted clipped text lines outside cull_rect_px must not clear PaintRec::keep on ancestor row"
     );
     let cov0 = rt.present_layer_content(RetainedLayerId(81)).expect("retained content").painted_coverage;

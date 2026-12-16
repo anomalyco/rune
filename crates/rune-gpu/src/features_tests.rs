@@ -12,23 +12,22 @@ use super::{
     validate_compressed_texture,
 };
 
-const ALL_THREE: wgpu::Features = wgpu::Features::FLOAT32_FILTERABLE
-    .union(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
-    .union(wgpu::Features::SHADER_F16);
+const ALL_THREE: crate::types::Features = crate::types::Features::FLOAT32_FILTERABLE
+    .union(crate::types::Features::RG11B10UFLOAT_RENDERABLE)
+    .union(crate::types::Features::SHADER_F16);
 
-const ALL_COMPRESSION: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
-    .union(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_ETC2)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR)
-    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D);
+const ALL_COMPRESSION: crate::types::Features = crate::types::Features::TEXTURE_COMPRESSION_BC
+    .union(crate::types::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ETC2)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC_HDR)
+    .union(crate::types::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D);
 
-const BASELINE: wgpu::Features = wgpu::Features::IMMEDIATES
-    .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
-    .union(wgpu::Features::DEPTH_CLIP_CONTROL)
-    .union(wgpu::Features::PIPELINE_CACHE)
-    .union(wgpu::Features::CLEAR_TEXTURE)
-    .union(wgpu::Features::EXTERNAL_TEXTURE);
+const BASELINE: crate::types::Features = crate::types::Features::IMMEDIATES
+    .union(crate::types::Features::DEPTH32FLOAT_STENCIL8)
+    .union(crate::types::Features::DEPTH_CLIP_CONTROL)
+    .union(crate::types::Features::CLEAR_TEXTURE)
+    .union(crate::types::Features::EXTERNAL_TEXTURE);
 
 const ALL_SAMPLES: SampleCounts = SampleCounts {
     x2: true,
@@ -36,85 +35,85 @@ const ALL_SAMPLES: SampleCounts = SampleCounts {
     x8: true,
 };
 
-const BC_FORMATS: [wgpu::TextureFormat; 14] = [
-    wgpu::TextureFormat::Bc1RgbaUnorm,
-    wgpu::TextureFormat::Bc1RgbaUnormSrgb,
-    wgpu::TextureFormat::Bc2RgbaUnorm,
-    wgpu::TextureFormat::Bc2RgbaUnormSrgb,
-    wgpu::TextureFormat::Bc3RgbaUnorm,
-    wgpu::TextureFormat::Bc3RgbaUnormSrgb,
-    wgpu::TextureFormat::Bc4RUnorm,
-    wgpu::TextureFormat::Bc4RSnorm,
-    wgpu::TextureFormat::Bc5RgUnorm,
-    wgpu::TextureFormat::Bc5RgSnorm,
-    wgpu::TextureFormat::Bc6hRgbUfloat,
-    wgpu::TextureFormat::Bc6hRgbFloat,
-    wgpu::TextureFormat::Bc7RgbaUnorm,
-    wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+const BC_FORMATS: [crate::types::TextureFormat; 14] = [
+    crate::types::TextureFormat::Bc1RgbaUnorm,
+    crate::types::TextureFormat::Bc1RgbaUnormSrgb,
+    crate::types::TextureFormat::Bc2RgbaUnorm,
+    crate::types::TextureFormat::Bc2RgbaUnormSrgb,
+    crate::types::TextureFormat::Bc3RgbaUnorm,
+    crate::types::TextureFormat::Bc3RgbaUnormSrgb,
+    crate::types::TextureFormat::Bc4RUnorm,
+    crate::types::TextureFormat::Bc4RSnorm,
+    crate::types::TextureFormat::Bc5RgUnorm,
+    crate::types::TextureFormat::Bc5RgSnorm,
+    crate::types::TextureFormat::Bc6hRgbUfloat,
+    crate::types::TextureFormat::Bc6hRgbFloat,
+    crate::types::TextureFormat::Bc7RgbaUnorm,
+    crate::types::TextureFormat::Bc7RgbaUnormSrgb,
 ];
 
-const ETC2_EAC_FORMATS: [wgpu::TextureFormat; 10] = [
-    wgpu::TextureFormat::Etc2Rgb8Unorm,
-    wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
-    wgpu::TextureFormat::Etc2Rgb8A1Unorm,
-    wgpu::TextureFormat::Etc2Rgb8A1UnormSrgb,
-    wgpu::TextureFormat::Etc2Rgba8Unorm,
-    wgpu::TextureFormat::Etc2Rgba8UnormSrgb,
-    wgpu::TextureFormat::EacR11Unorm,
-    wgpu::TextureFormat::EacR11Snorm,
-    wgpu::TextureFormat::EacRg11Unorm,
-    wgpu::TextureFormat::EacRg11Snorm,
+const ETC2_EAC_FORMATS: [crate::types::TextureFormat; 10] = [
+    crate::types::TextureFormat::Etc2Rgb8Unorm,
+    crate::types::TextureFormat::Etc2Rgb8UnormSrgb,
+    crate::types::TextureFormat::Etc2Rgb8A1Unorm,
+    crate::types::TextureFormat::Etc2Rgb8A1UnormSrgb,
+    crate::types::TextureFormat::Etc2Rgba8Unorm,
+    crate::types::TextureFormat::Etc2Rgba8UnormSrgb,
+    crate::types::TextureFormat::EacR11Unorm,
+    crate::types::TextureFormat::EacR11Snorm,
+    crate::types::TextureFormat::EacRg11Unorm,
+    crate::types::TextureFormat::EacRg11Snorm,
 ];
 
-const ASTC_BLOCKS: [wgpu::AstcBlock; 14] = [
-    wgpu::AstcBlock::B4x4,
-    wgpu::AstcBlock::B5x4,
-    wgpu::AstcBlock::B5x5,
-    wgpu::AstcBlock::B6x5,
-    wgpu::AstcBlock::B6x6,
-    wgpu::AstcBlock::B8x5,
-    wgpu::AstcBlock::B8x6,
-    wgpu::AstcBlock::B8x8,
-    wgpu::AstcBlock::B10x5,
-    wgpu::AstcBlock::B10x6,
-    wgpu::AstcBlock::B10x8,
-    wgpu::AstcBlock::B10x10,
-    wgpu::AstcBlock::B12x10,
-    wgpu::AstcBlock::B12x12,
+const ASTC_BLOCKS: [crate::types::AstcBlock; 14] = [
+    crate::types::AstcBlock::B4x4,
+    crate::types::AstcBlock::B5x4,
+    crate::types::AstcBlock::B5x5,
+    crate::types::AstcBlock::B6x5,
+    crate::types::AstcBlock::B6x6,
+    crate::types::AstcBlock::B8x5,
+    crate::types::AstcBlock::B8x6,
+    crate::types::AstcBlock::B8x8,
+    crate::types::AstcBlock::B10x5,
+    crate::types::AstcBlock::B10x6,
+    crate::types::AstcBlock::B10x8,
+    crate::types::AstcBlock::B10x10,
+    crate::types::AstcBlock::B12x10,
+    crate::types::AstcBlock::B12x12,
 ];
 
-fn all_compressed_formats() -> Vec<wgpu::TextureFormat> {
+fn all_compressed_formats() -> Vec<crate::types::TextureFormat> {
     let mut out = Vec::with_capacity(66);
     out.extend_from_slice(&BC_FORMATS);
     out.extend_from_slice(&ETC2_EAC_FORMATS);
     for block in ASTC_BLOCKS {
         for channel in [
-            wgpu::AstcChannel::Unorm,
-            wgpu::AstcChannel::UnormSrgb,
-            wgpu::AstcChannel::Hdr,
+            crate::types::AstcChannel::Unorm,
+            crate::types::AstcChannel::UnormSrgb,
+            crate::types::AstcChannel::Hdr,
         ] {
-            out.push(wgpu::TextureFormat::Astc { block, channel });
+            out.push(crate::types::TextureFormat::Astc { block, channel });
         }
     }
     out
 }
 
 fn desc_2d(
-    format: wgpu::TextureFormat,
+    format: crate::types::TextureFormat,
     width: u32,
     height: u32,
-    usage: wgpu::TextureUsages,
-) -> wgpu::TextureDescriptor<'static> {
-    wgpu::TextureDescriptor {
+    usage: crate::types::TextureUsages,
+) -> crate::TextureDescriptor<'static> {
+    crate::TextureDescriptor {
         label: Some("test-compressed"),
-        size: wgpu::Extent3d {
+        size: crate::types::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: crate::types::TextureDimension::D2,
         format,
         usage,
         view_formats: &[],
@@ -124,13 +123,12 @@ fn desc_2d(
 #[test]
 fn metal_features_constant_includes_baseline_float_f16_and_compression_features() {
     assert!(METAL_FEATURES.contains(BASELINE));
-    assert!(METAL_FEATURES.contains(wgpu::Features::EXTERNAL_TEXTURE));
-    assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY));
-    assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
-    assert!(METAL_FEATURES.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));
-    assert!(METAL_FEATURES.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE));
-    assert!(!METAL_FEATURES.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT));
-    assert!(!METAL_FEATURES.contains(wgpu::Features::PIPELINE_STATISTICS_QUERY));
+    assert!(METAL_FEATURES.contains(crate::types::Features::PIPELINE_CACHE));
+    assert!(METAL_FEATURES.contains(crate::types::Features::EXTERNAL_TEXTURE));
+    assert!(METAL_FEATURES.contains(crate::types::Features::TIMESTAMP_QUERY));
+    assert!(METAL_FEATURES.contains(crate::types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
+    assert!(METAL_FEATURES.contains(crate::types::Features::TIMESTAMP_QUERY_INSIDE_PASSES));
+    assert!(METAL_FEATURES.contains(crate::types::Features::INDIRECT_FIRST_INSTANCE));
     assert!(METAL_FEATURES.contains(ALL_THREE));
     assert!(METAL_FEATURES.contains(ALL_COMPRESSION));
     assert_eq!(SHADER_F16_MIN_MSL, (2, 3));
@@ -159,7 +157,7 @@ fn apple_silicon_m3_and_m4_macos_offer_all_features_including_compression() {
         msl_version: (4, 0),
     };
     let offered = metal_features(m3_max);
-    let apple_silicon_expected = METAL_FEATURES - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    let apple_silicon_expected = METAL_FEATURES - crate::types::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
     assert_eq!(offered, apple_silicon_expected);
     assert!(supports_timestamp_query_inside_encoders(m3_max));
     assert!(!supports_timestamp_query_inside_passes(m3_max));
@@ -197,24 +195,24 @@ fn apple_silicon_m1_and_m2_macos_and_capture_proxy_offer_all_features() {
         supports_raytracing: true,
         msl_version: (3, 2),
     };
-    let expected = METAL_FEATURES - wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    let expected = METAL_FEATURES - crate::types::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
     assert_eq!(metal_features(m1), expected);
 
     // Under CaptureMTLDevice the proxy may not declare `supports32BitFloatFiltering`,
-    // `supportsBCTextureCompression`, or `architecture`; `Mac2` guarantees float/BC and
-    // absent `architecture` falls back to `PIPELINE_CACHE` enabled.
+    // `supportsBCTextureCompression`, or `architecture`; `Mac2` guarantees float/BC while
+    // unknown `binary_archive` (`None`) fails closed so `PIPELINE_CACHE` stays off.
     let capture_proxy = MetalCapabilities {
         float32_filtering: None,
         bc_texture_compression: None,
         binary_archive: None,
         ..m1
     };
-    assert_eq!(metal_features(capture_proxy), expected);
+    assert_eq!(metal_features(capture_proxy), expected - crate::types::Features::PIPELINE_CACHE);
 }
 
 #[test]
 fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
-    use wgpu::Features as F;
+    use crate::types::Features as F;
 
     // A17 Pro / A18 (Apple9) without Mac2 or BC: offers ETC2, ASTC, ASTC HDR, ASTC 3D, not BC.
     let a17 = MetalCapabilities {
@@ -333,7 +331,7 @@ fn ios_apple_gpu_families_gate_float32_rg11b10_and_compression_accurately() {
 
 #[test]
 fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() {
-    use wgpu::Features as F;
+    use crate::types::Features as F;
 
     // Modern Intel/AMD Mac2 GPU: supports BC (and BC 3D), never ETC2 or ASTC.
     let intel_mac2 = MetalCapabilities {
@@ -358,7 +356,7 @@ fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() 
     };
     let intel_features = metal_features(intel_mac2);
     assert!(intel_features.contains(ALL_THREE | F::INDIRECT_FIRST_INSTANCE));
-    assert!(!intel_features.contains(F::MULTI_DRAW_INDIRECT_COUNT));
+    assert!(!intel_features.contains(F::PIPELINE_CACHE));
     assert!(intel_features.contains(F::TEXTURE_COMPRESSION_BC | F::TEXTURE_COMPRESSION_BC_SLICED_3D));
     assert!(!intel_features.intersects(
         F::TEXTURE_COMPRESSION_ETC2
@@ -391,7 +389,7 @@ fn intel_amd_and_legacy_mac_gpus_never_falsely_advertise_unsupported_features() 
 
 #[test]
 fn paravirtual_gpu_and_low_msl_version_gating() {
-    use wgpu::Features as F;
+    use crate::types::Features as F;
 
     let pv_no_filter = MetalCapabilities {
         timestamp_query: false,
@@ -449,7 +447,7 @@ fn paravirtual_gpu_and_low_msl_version_gating() {
 
 #[test]
 fn compressed_texture_format_features_are_strictly_sample_filter_copy_only() {
-    use wgpu::{Features as F, TextureFormatFeatureFlags as FF, TextureUsages as U};
+    use crate::types::{Features as F, TextureFormatFeatureFlags as FF, TextureUsages as U};
 
     let forbidden_usages =
         U::RENDER_ATTACHMENT | U::TRANSIENT_ATTACHMENT | U::STORAGE_BINDING | U::STORAGE_ATOMIC;
@@ -487,13 +485,13 @@ fn compressed_texture_format_features_are_strictly_sample_filter_copy_only() {
     }
 
     // Cross-isolation: ASTC LDR does not unlock ASTC HDR, and vice versa.
-    let astc_ldr = wgpu::TextureFormat::Astc {
-        block: wgpu::AstcBlock::B4x4,
-        channel: wgpu::AstcChannel::UnormSrgb,
+    let astc_ldr = crate::types::TextureFormat::Astc {
+        block: crate::types::AstcBlock::B4x4,
+        channel: crate::types::AstcChannel::UnormSrgb,
     };
-    let astc_hdr = wgpu::TextureFormat::Astc {
-        block: wgpu::AstcBlock::B4x4,
-        channel: wgpu::AstcChannel::Hdr,
+    let astc_hdr = crate::types::TextureFormat::Astc {
+        block: crate::types::AstcBlock::B4x4,
+        channel: crate::types::AstcChannel::Hdr,
     };
     assert_eq!(
         texture_format_features(astc_hdr, F::TEXTURE_COMPRESSION_ASTC, ALL_SAMPLES).allowed_usages,
@@ -508,7 +506,7 @@ fn compressed_texture_format_features_are_strictly_sample_filter_copy_only() {
 
 #[test]
 fn texture_format_features_gate_float32_filtering_and_rg11b10_renderability() {
-    use wgpu::{TextureFormat as Tf, TextureFormatFeatureFlags as F, TextureUsages as U};
+    use crate::types::{TextureFormat as Tf, TextureFormatFeatureFlags as F, TextureUsages as U};
 
     for fmt in [Tf::R32Float, Tf::Rg32Float, Tf::Rgba32Float] {
         let with = texture_format_features(fmt, METAL_FEATURES, ALL_SAMPLES);
@@ -516,7 +514,7 @@ fn texture_format_features_gate_float32_filtering_and_rg11b10_renderability() {
 
         let without = texture_format_features(
             fmt,
-            METAL_FEATURES - wgpu::Features::FLOAT32_FILTERABLE,
+            METAL_FEATURES - crate::types::Features::FLOAT32_FILTERABLE,
             ALL_SAMPLES,
         );
         assert!(!without.flags.contains(F::FILTERABLE), "{fmt:?} unfilterable without feature");
@@ -525,7 +523,7 @@ fn texture_format_features_gate_float32_filtering_and_rg11b10_renderability() {
     // 16-bit float remains filterable even without FLOAT32_FILTERABLE.
     let f16_tex = texture_format_features(
         Tf::Rgba16Float,
-        METAL_FEATURES - wgpu::Features::FLOAT32_FILTERABLE,
+        METAL_FEATURES - crate::types::Features::FLOAT32_FILTERABLE,
         ALL_SAMPLES,
     );
     assert!(f16_tex.flags.contains(F::FILTERABLE));
@@ -537,7 +535,7 @@ fn texture_format_features_gate_float32_filtering_and_rg11b10_renderability() {
 
     let rg11_off = texture_format_features(
         Tf::Rg11b10Ufloat,
-        METAL_FEATURES - wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+        METAL_FEATURES - crate::types::Features::RG11B10UFLOAT_RENDERABLE,
         ALL_SAMPLES,
     );
     assert!(rg11_off.allowed_usages.contains(U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST));
@@ -556,7 +554,7 @@ fn texture_format_features_gate_float32_filtering_and_rg11b10_renderability() {
 
 #[test]
 fn validate_compressed_texture_accepts_valid_and_rejects_invalid_descriptors() {
-    use wgpu::{AstcBlock as B, AstcChannel as C, Features as F, TextureDimension as D, TextureFormat as Tf, TextureUsages as U};
+    use crate::types::{AstcBlock as B, AstcChannel as C, Features as F, TextureDimension as D, TextureFormat as Tf, TextureUsages as U};
 
     let sample_copy = U::TEXTURE_BINDING | U::COPY_DST | U::COPY_SRC;
 
@@ -633,8 +631,8 @@ fn validate_compressed_texture_accepts_valid_and_rejects_invalid_descriptors() {
 
 #[test]
 fn clamp_copy_size_to_mip_virtual_handles_small_and_npot_compressed_mips() {
-    let ext = |w, h| wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-    let at = |x, y| wgpu::Origin3d { x, y, z: 0 };
+    let ext = |w, h| crate::types::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let at = |x, y| crate::types::Origin3d { x, y, z: 0 };
 
     // 8x8 BC7: mip 0 = 8x8, mip 1 = 4x4, mip 2 = 2x2 (physical 4x4), mip 3 = 1x1 (physical 4x4).
     assert_eq!(clamp_copy_size_to_mip_virtual(ext(8, 8), 0, at(0, 0), ext(8, 8)), (8, 8));
@@ -656,19 +654,19 @@ fn clamp_copy_size_to_mip_virtual_handles_small_and_npot_compressed_mips() {
 
 #[test]
 fn pack_block_rows_repacks_only_unaligned_multi_row_or_multi_slice_compressed_writes() {
-    let bc7 = wgpu::TextureFormat::Bc7RgbaUnorm; // 4x4, 16 bytes/block
-    let size_2rows = wgpu::Extent3d { width: 4, height: 8, depth_or_array_layers: 1 };
+    let bc7 = crate::types::TextureFormat::Bc7RgbaUnorm; // 4x4, 16 bytes/block
+    let size_2rows = crate::types::Extent3d { width: 4, height: 8, depth_or_array_layers: 1 };
 
     // Aligned stride (16 or 256) returns None (zero-copy fast path).
     assert!(pack_block_rows(&[0u8; 32], bc7, size_2rows, 16, 32).is_none());
     assert!(pack_block_rows(&[0u8; 272], bc7, size_2rows, 256, 512).is_none());
 
     // Single row, single slice returns None even with unaligned stride.
-    let size_1x1 = wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+    let size_1x1 = crate::types::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
     assert!(pack_block_rows(&[0u8; 16], bc7, size_1x1, 20, 20).is_none());
 
     // Uncompressed format returns None.
-    assert!(pack_block_rows(&[0u8; 64], wgpu::TextureFormat::Rgba8Unorm, size_2rows, 18, 144).is_none());
+    assert!(pack_block_rows(&[0u8; 64], crate::types::TextureFormat::Rgba8Unorm, size_2rows, 18, 144).is_none());
 
     // Unaligned stride (20 bytes) across 2 block rows, 2 layers with rows_per_image = 3 (60 bytes/slice).
     // Span ends right after the last valid row of slice 1: 60 + 20 + 16 = 96 bytes.
@@ -683,7 +681,7 @@ fn pack_block_rows_repacks_only_unaligned_multi_row_or_multi_slice_compressed_wr
     fill(&mut src, 60, 0x30);
     fill(&mut src, 80, 0x40);
 
-    let size_2layers = wgpu::Extent3d { width: 4, height: 8, depth_or_array_layers: 2 };
+    let size_2layers = crate::types::Extent3d { width: 4, height: 8, depth_or_array_layers: 2 };
     let (packed, row_bytes, image_bytes) =
         pack_block_rows(&src, bc7, size_2layers, 20, 60).expect("must repack unaligned stride");
     assert_eq!(row_bytes, 16);
@@ -695,83 +693,54 @@ fn pack_block_rows_repacks_only_unaligned_multi_row_or_multi_slice_compressed_wr
     assert_eq!(&packed[48..64], &src[80..96]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn naga_validates_enable_f16_wgsl_only_with_shader_float16_capability() {
-    use wgpu::naga::{
-        self,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
-
-    let wgsl = r#"
-enable f16;
-@group(0) @binding(0) var<storage, read> src: array<vec4<f16>>;
-@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f16>>;
-@compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    dst[id.x] = fma(src[id.x], vec4<f16>(1.5h), vec4<f16>(0.25h));
-}
-"#;
-    let module = naga::front::wgsl::parse_str(wgsl).expect("parse f16 WGSL");
-    Validator::new(ValidationFlags::all(), Capabilities::all())
-        .validate(&module)
-        .expect("validate f16 WGSL with SHADER_FLOAT16");
-    let without_f16 = Validator::new(
-        ValidationFlags::all(),
-        Capabilities::all() - Capabilities::SHADER_FLOAT16,
-    )
-    .validate(&module);
-    assert!(without_f16.is_err(), "f16 WGSL must fail validation without SHADER_FLOAT16");
-}
-
-const CORE_TEXTURE_FORMATS: [wgpu::TextureFormat; 42] = [
-    wgpu::TextureFormat::R8Unorm,
-    wgpu::TextureFormat::R8Snorm,
-    wgpu::TextureFormat::R8Uint,
-    wgpu::TextureFormat::R8Sint,
-    wgpu::TextureFormat::R16Uint,
-    wgpu::TextureFormat::R16Sint,
-    wgpu::TextureFormat::R16Float,
-    wgpu::TextureFormat::Rg8Unorm,
-    wgpu::TextureFormat::Rg8Snorm,
-    wgpu::TextureFormat::Rg8Uint,
-    wgpu::TextureFormat::Rg8Sint,
-    wgpu::TextureFormat::R32Uint,
-    wgpu::TextureFormat::R32Sint,
-    wgpu::TextureFormat::R32Float,
-    wgpu::TextureFormat::Rg16Uint,
-    wgpu::TextureFormat::Rg16Sint,
-    wgpu::TextureFormat::Rg16Float,
-    wgpu::TextureFormat::Rgba8Unorm,
-    wgpu::TextureFormat::Rgba8UnormSrgb,
-    wgpu::TextureFormat::Rgba8Snorm,
-    wgpu::TextureFormat::Rgba8Uint,
-    wgpu::TextureFormat::Rgba8Sint,
-    wgpu::TextureFormat::Bgra8Unorm,
-    wgpu::TextureFormat::Bgra8UnormSrgb,
-    wgpu::TextureFormat::Rgb9e5Ufloat,
-    wgpu::TextureFormat::Rgb10a2Uint,
-    wgpu::TextureFormat::Rgb10a2Unorm,
-    wgpu::TextureFormat::Rg11b10Ufloat,
-    wgpu::TextureFormat::Rg32Uint,
-    wgpu::TextureFormat::Rg32Sint,
-    wgpu::TextureFormat::Rg32Float,
-    wgpu::TextureFormat::Rgba16Uint,
-    wgpu::TextureFormat::Rgba16Sint,
-    wgpu::TextureFormat::Rgba16Float,
-    wgpu::TextureFormat::Rgba32Uint,
-    wgpu::TextureFormat::Rgba32Sint,
-    wgpu::TextureFormat::Rgba32Float,
-    wgpu::TextureFormat::Stencil8,
-    wgpu::TextureFormat::Depth16Unorm,
-    wgpu::TextureFormat::Depth24Plus,
-    wgpu::TextureFormat::Depth24PlusStencil8,
-    wgpu::TextureFormat::Depth32Float,
+const CORE_TEXTURE_FORMATS: [crate::types::TextureFormat; 42] = [
+    crate::types::TextureFormat::R8Unorm,
+    crate::types::TextureFormat::R8Snorm,
+    crate::types::TextureFormat::R8Uint,
+    crate::types::TextureFormat::R8Sint,
+    crate::types::TextureFormat::R16Uint,
+    crate::types::TextureFormat::R16Sint,
+    crate::types::TextureFormat::R16Float,
+    crate::types::TextureFormat::Rg8Unorm,
+    crate::types::TextureFormat::Rg8Snorm,
+    crate::types::TextureFormat::Rg8Uint,
+    crate::types::TextureFormat::Rg8Sint,
+    crate::types::TextureFormat::R32Uint,
+    crate::types::TextureFormat::R32Sint,
+    crate::types::TextureFormat::R32Float,
+    crate::types::TextureFormat::Rg16Uint,
+    crate::types::TextureFormat::Rg16Sint,
+    crate::types::TextureFormat::Rg16Float,
+    crate::types::TextureFormat::Rgba8Unorm,
+    crate::types::TextureFormat::Rgba8UnormSrgb,
+    crate::types::TextureFormat::Rgba8Snorm,
+    crate::types::TextureFormat::Rgba8Uint,
+    crate::types::TextureFormat::Rgba8Sint,
+    crate::types::TextureFormat::Bgra8Unorm,
+    crate::types::TextureFormat::Bgra8UnormSrgb,
+    crate::types::TextureFormat::Rgb9e5Ufloat,
+    crate::types::TextureFormat::Rgb10a2Uint,
+    crate::types::TextureFormat::Rgb10a2Unorm,
+    crate::types::TextureFormat::Rg11b10Ufloat,
+    crate::types::TextureFormat::Rg32Uint,
+    crate::types::TextureFormat::Rg32Sint,
+    crate::types::TextureFormat::Rg32Float,
+    crate::types::TextureFormat::Rgba16Uint,
+    crate::types::TextureFormat::Rgba16Sint,
+    crate::types::TextureFormat::Rgba16Float,
+    crate::types::TextureFormat::Rgba32Uint,
+    crate::types::TextureFormat::Rgba32Sint,
+    crate::types::TextureFormat::Rgba32Float,
+    crate::types::TextureFormat::Stencil8,
+    crate::types::TextureFormat::Depth16Unorm,
+    crate::types::TextureFormat::Depth24Plus,
+    crate::types::TextureFormat::Depth24PlusStencil8,
+    crate::types::TextureFormat::Depth32Float,
 ];
 
 #[test]
 fn all_42_core_texture_formats_are_mapped_and_expose_accurate_features() {
-    use wgpu::{Features as F, TextureFormat as Tf, TextureFormatFeatureFlags as FF, TextureUsages as U};
+    use crate::types::{Features as F, TextureFormat as Tf, TextureFormatFeatureFlags as FF, TextureUsages as U};
 
     let msaa4 = SampleCounts { x2: true, x4: true, x8: false };
     for fmt in CORE_TEXTURE_FORMATS {
@@ -849,7 +818,7 @@ fn all_42_core_texture_formats_are_mapped_and_expose_accurate_features() {
 
 #[test]
 fn unmapped_and_missing_feature_texture_formats_report_empty_features() {
-    use wgpu::{Features as F, TextureFormat as Tf, TextureFormatFeatureFlags as FF, TextureUsages as U};
+    use crate::types::{Features as F, TextureFormat as Tf, TextureFormatFeatureFlags as FF, TextureUsages as U};
 
     for fmt in [
         Tf::NV12,
@@ -879,7 +848,7 @@ fn unmapped_and_missing_feature_texture_formats_report_empty_features() {
 
 #[test]
 fn all_45_vertex_formats_classified_with_only_float64_unsupported() {
-    use wgpu::VertexFormat as V;
+    use crate::types::VertexFormat as V;
     let supported = [
         V::Unorm8, V::Snorm8, V::Uint8, V::Sint8,
         V::Unorm8x2, V::Snorm8x2, V::Uint8x2, V::Sint8x2,
@@ -932,7 +901,7 @@ fn max_color_attachments_and_bytes_per_sample_match_metal_gpu_families() {
 
 #[test]
 fn timestamp_and_pipeline_statistics_features_gate_by_counter_sampling_caps() {
-    use wgpu::Features as F;
+    use crate::types::Features as F;
     let ts_all = F::TIMESTAMP_QUERY | F::TIMESTAMP_QUERY_INSIDE_ENCODERS | F::TIMESTAMP_QUERY_INSIDE_PASSES;
 
     // Missing stage-boundary timestamp set disables all timestamp features even if other bits set.
@@ -944,13 +913,13 @@ fn timestamp_and_pipeline_statistics_features_gate_by_counter_sampling_caps() {
         statistic_counter_set: true,
         ..MetalCapabilities::default()
     };
-    assert!(!metal_features(no_stage).intersects(ts_all | F::PIPELINE_STATISTICS_QUERY));
+    assert!(!metal_features(no_stage).intersects(ts_all));
 
     // Apple Silicon: stage-boundary only -> TIMESTAMP_QUERY + TIMESTAMP_QUERY_INSIDE_ENCODERS.
     let stage_only = MetalCapabilities { timestamp_query: true, ..MetalCapabilities::default() };
     let sf = metal_features(stage_only);
     assert!(sf.contains(F::TIMESTAMP_QUERY | F::TIMESTAMP_QUERY_INSIDE_ENCODERS));
-    assert!(!sf.intersects(F::TIMESTAMP_QUERY_INSIDE_PASSES | F::PIPELINE_STATISTICS_QUERY));
+    assert!(!sf.intersects(F::TIMESTAMP_QUERY_INSIDE_PASSES));
 
     // Draw without dispatch (or vice versa) must NOT advertise TIMESTAMP_QUERY_INSIDE_PASSES.
     let draw_only = MetalCapabilities { timestamp_at_draw_boundary: true, ..stage_only };
@@ -968,5 +937,4 @@ fn timestamp_and_pipeline_statistics_features_gate_by_counter_sampling_caps() {
     };
     let ff = metal_features(full);
     assert!(ff.contains(ts_all));
-    assert!(!ff.contains(F::PIPELINE_STATISTICS_QUERY));
 }

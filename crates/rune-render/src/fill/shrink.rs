@@ -5,67 +5,88 @@ use super::Atlas;
 use super::{ATLAS_SIZE, ATLAS_START_ROWS, GPU_ATLAS_COPY_ON_SHRINK, Renderer, variant};
 
 impl Renderer {
-    /// Non-Apple 4× hysteresis shrink of oversized glyph atlas GPU pages during `trim_unused` /
-    /// `give_back`: copies live rows `0..used_rows` GPU-to-GPU via `COPY_SRC` into a smaller
-    /// power-of-two page (`ATLAS_START_ROWS..=ATLAS_SIZE`), rebinds, and submits the copy so the
-    /// oversized texture drops immediately. Never runs on Apple Silicon (keeping `R8Unorm` pages
-    /// off `COPY_SRC` and in `MTLStorageMode::Shared` with zero blits).
+    /// 4× hysteresis shrink of oversized glyph atlas GPU pages during `trim_unused` / `give_back`:
+    /// copies live rows `0..used_rows` into a smaller power-of-two page
+    /// (`ATLAS_START_ROWS..=ATLAS_SIZE`), rebinds, and releases the oversized texture immediately.
+    ///
+    /// On native non-Apple backends, copies GPU-to-GPU via `COPY_SRC`. On physical Apple Silicon
+    /// native Metal (`rune_gpu::uses_shared_textures`), copies live rows directly in unified
+    /// `MTLStorageMode::Shared` memory via `staging.try_copy_texture_rows` (`getBytes` +
+    /// `replaceRegion`, zero `COPY_SRC`, zero `MTLBlitCommandEncoder`) once the source texture is
+    /// idle, leaving the existing page intact if the GPU is still reading it.
     pub(crate) fn shrink_oversized_glyph_atlas(&mut self) -> bool {
-        if !GPU_ATLAS_COPY_ON_SHRINK {
-            return false;
-        }
         let Some(staging) = self.uploads.staging.clone() else { return false };
         let Some(device) = self.live_device_for_trim() else { return false };
-        let filled = self.uber.outlines().is_some();
+        let shared_textures = rune_gpu::uses_shared_textures(&device);
+        let allow_gpu_copy = GPU_ATLAS_COPY_ON_SHRINK && self.allow_atlas_t2t_copy;
+        if !allow_gpu_copy && !shared_textures {
+            return false;
+        }
         let mut rebind_page0 = false;
         let mut page_replaced = false;
         let mut copied = false;
 
         if let Some(&used0) = self.uploads.atlas_used_rows.first() {
             let target0 = used0.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            if self.atlas.height() >= target0.saturating_mul(4)
-                && self.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC)
-            {
+            let can_gpu_copy = self.allow_atlas_t2t_copy
+                && self.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
+            if self.atlas.height() >= target0.saturating_mul(4) && (can_gpu_copy || shared_textures) {
                 self.submit_fills();
-                let shrunk = rune_staging::OwnedTexture::from(Self::atlas_texture(&device, filled, target0));
-                let old = std::mem::replace(&mut self.atlas, shrunk);
-                if used0 > 0 {
-                    staging.copy_texture_rows(&old, &self.atlas, used0);
-                    copied = true;
-                } else {
-                    self.uploads.set_atlas_page_state(0, (0, 0));
+                if can_gpu_copy || used0 == 0 || rune_gpu::is_shared_texture_idle(&self.atlas) {
+                    let shrunk = rune_staging::OwnedTexture::from(self.new_atlas_texture(&device, target0));
+                    if used0 == 0 {
+                        self.atlas = shrunk;
+                        self.uploads.set_atlas_page_state(0, (0, 0));
+                        rebind_page0 = true;
+                    } else if staging.try_copy_texture_rows(&self.atlas, &shrunk, used0) {
+                        self.atlas = shrunk;
+                        copied |= staging.busy();
+                        rebind_page0 = true;
+                    }
                 }
-                rebind_page0 = true;
             }
         }
         for index in 0..self.atlas_pages.len() {
             let Some(&used) = self.uploads.atlas_used_rows.get(index + 1) else { continue };
             let target = used.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let can_gpu_copy = self.allow_atlas_t2t_copy
+                && self.atlas_pages[index].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
             if self.atlas_pages[index].0.height() >= target.saturating_mul(4)
-                && self.atlas_pages[index].0.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                && (can_gpu_copy || shared_textures)
             {
                 self.submit_fills();
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(&device, filled, target));
-                let bind = Self::bind_group(
-                    &device,
-                    &self.bind_layout,
-                    &self.globals,
-                    self.uber.outlines(),
-                    &texture,
-                    &texture,
-                    &self.image_sampler,
-                    None,
-                );
-                let (old, _) = std::mem::replace(&mut self.atlas_pages[index], (texture, bind));
-                if used > 0 {
-                    staging.copy_texture_rows(&old, &self.atlas_pages[index].0, used);
-                    copied = true;
-                } else {
-                    self.uploads.set_atlas_page_state(index + 1, (0, 0));
+                if can_gpu_copy
+                    || used == 0
+                    || rune_gpu::is_shared_texture_idle(&self.atlas_pages[index].0)
+                {
+                    let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(&device, target));
+                    let ok = used == 0
+                        || staging.try_copy_texture_rows(&self.atlas_pages[index].0, &texture, used);
+                    if ok {
+                        let bind = Self::bind_group(
+                            &device,
+                            &self.bind_layout,
+                            &self.globals,
+                            self.uber.outlines(),
+                            &texture,
+                            &texture,
+                            &self.image_sampler,
+                            None,
+                        );
+                        self.atlas_pages[index] = (texture, bind);
+                        if used > 0 {
+                            copied |= staging.busy();
+                        } else {
+                            self.uploads.set_atlas_page_state(index + 1, (0, 0));
+                        }
+                        self.layers.bump_glyph_version(index);
+                        page_replaced = true;
+                    }
                 }
-                self.layers.bump_glyph_version(index);
-                page_replaced = true;
             }
+        }
+        if rebind_page0 || page_replaced {
+            self.disarm_pose();
         }
         if rebind_page0 {
             self.rebind_all(&device);
@@ -112,7 +133,6 @@ impl Renderer {
         let Some(device) = self.live_device_for_trim() else {
             return false;
         };
-        let filled = self.uber.outlines().is_some();
         self.submit_fills();
         // Always disarm any armed GPU pose before dropping overflow pages or shrinking page 0 so
         // `pose.glyph_binds` can never retain a dropped overflow page texture.
@@ -127,7 +147,7 @@ impl Renderer {
             }
         }
         if shrink_page0 {
-            self.atlas = Self::atlas_texture(&device, filled, ATLAS_START_ROWS).into();
+            self.atlas = self.new_atlas_texture(&device, ATLAS_START_ROWS).into();
             self.uploads.atlas_external_rows.clear();
             self.rebind_all(&device);
             self.rebind_spare_targets_for_shrink(&device);

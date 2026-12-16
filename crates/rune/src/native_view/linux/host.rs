@@ -5,11 +5,10 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use wayland_client::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
-    WaylandWindowHandle,
+    HasDisplayHandle, RawDisplayHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 
 use crate::platform::layer_shell::SharedGlobals;
@@ -242,33 +241,29 @@ impl NativeViewsInner {
         if draws.is_empty() && matches!(self.host, ActiveHost::None) {
             return;
         }
-        let (Ok(display), Ok(handle)) = (
-            window.display_handle().map(|h| h.as_raw()),
-            window.window_handle().map(|h| h.as_raw()),
-        ) else {
-            self.detach_all();
+        use winit::platform::wayland::WindowExtWayland;
+        #[cfg(x11)]
+        use winit::platform::x11::WindowExtX11;
+
+        if let (Some(wl_disp), Some(wl_surf)) =
+            (window.wayland_display_ptr(), window.wayland_surface_ptr())
+        {
+            self.sync_wayland(
+                WaylandDisplayHandle::new(wl_disp),
+                WaylandWindowHandle::new(wl_surf),
+                draws,
+                scale,
+            );
             return;
-        };
-        match (display, handle) {
-            #[cfg(x11)]
-            (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
-                if let Ok(xwin) = u32::try_from(w.window) {
-                    self.sync_x11(display, xwin, usize::try_from(d.screen).ok(), draws);
-                } else {
-                    self.detach_all();
-                }
-            }
-            #[cfg(x11)]
-            (RawDisplayHandle::Xcb(d), RawWindowHandle::Xcb(w)) => {
-                self.sync_x11(display, w.window.get(), usize::try_from(d.screen).ok(), draws);
-            }
-            (RawDisplayHandle::Wayland(wl_disp), RawWindowHandle::Wayland(wl_win)) => {
-                self.sync_wayland(wl_disp, wl_win, draws, scale);
-            }
-            _ => {
-                self.detach_all();
+        }
+        #[cfg(x11)]
+        if let Some(xwin) = window.x11_window_id() {
+            if let Ok(display) = window.display_handle().map(|h| h.as_raw()) {
+                self.sync_x11(display, xwin, window.x11_screen_id(), draws);
+                return;
             }
         }
+        self.detach_all();
     }
 
     #[cfg(x11)]

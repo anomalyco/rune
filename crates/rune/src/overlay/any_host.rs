@@ -13,6 +13,9 @@ impl OverlayCore {
     /// Answers what assistive clients asked of the overlay and sends its tree's changes. An
     /// action draws the frame that runs it.
     fn a11y_turn(&mut self, rt: &mut RuntimeCore) -> bool {
+        if crate::a11y::env_a11y_disabled() {
+            return false;
+        }
         #[cfg(target_os = "windows")]
         let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut()).or_else(|| self.cpu.as_mut().and_then(|c| c.a11y.as_mut()));
         #[cfg(not(target_os = "windows"))]
@@ -286,6 +289,19 @@ impl AnyHost for OverlayHost {
         if let WindowEvent::Focused(focused) = &event {
             #[cfg(target_os = "macos")]
             if core.panel.as_ref().is_some_and(|p| p.is_key() != *focused) { return; }
+            #[cfg(all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ))]
+            if !*focused
+                && let Some(window) = core.live_window()
+            {
+                let _ = crate::platform::wayland::popup::wire::consumes_parent_window_event(
+                    window, &event,
+                );
+            }
             app.window_focus(*focused);
             if !*focused {
                 core.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
@@ -367,6 +383,17 @@ impl AnyHost for OverlayHost {
             _ => {}
         }
         if !core.presence.shown() { return; }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        if let Some(window) = core.live_window()
+            && crate::platform::wayland::popup::wire::consumes_parent_window_event(window, &event)
+        {
+            return;
+        }
         #[cfg(x11)]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. })
             && let Some(x11) = &core.x11 { x11.update_geometry(); }

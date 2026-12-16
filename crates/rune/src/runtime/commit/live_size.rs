@@ -69,6 +69,8 @@ impl RuntimeCore {
         if self.frame.live_size_patches.is_empty() && self.frame.live_text_reflows.is_empty() {
             return LiveSizeResult::default();
         }
+        let captured_reflow = self.edit.reflow_caret.is_none();
+        self.capture_reflow_caret_live();
         let mut patches = std::mem::take(&mut self.frame.live_size_patches);
         let mut reflows = std::mem::take(&mut self.frame.live_text_reflows);
         let mut res = self.run_live_size_patches(app, &patches, &reflows);
@@ -76,6 +78,9 @@ impl RuntimeCore {
         reflows.clear();
         self.frame.live_size_patches = patches;
         self.frame.live_text_reflows = reflows;
+        if captured_reflow && !res.relaid_out {
+            self.edit.reflow_caret = None;
+        }
         if res.relaid_out && !self.commit.layout_seen.is_empty() && self.layout_reads_moved() {
             self.commit.dirty = true;
             res.layout_reads_moved = true;
@@ -85,6 +90,8 @@ impl RuntimeCore {
 
     /// Reads active `P_LIVE_W` / `P_LIVE_H` smoothed spring values after `Scene::frame()` ticks
     /// and applies any changed dimensions in place.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn apply_animated_live_sizes(&mut self, app: &dyn ViewDriver) -> LiveSizeResult {
         if !self.frame.live_size_springs {
             return LiveSizeResult::default();

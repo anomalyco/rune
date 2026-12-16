@@ -231,7 +231,7 @@ impl Measurement<'_> {
         }
         for plan in plans {
             for i in (plan.new_idx + 1)..plan.new_subtree_end {
-                layout_spliced_node_text(taffy, text, nodes, self.tables, i, false, false, scale);
+                layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, i, false, false, scale);
             }
         }
         for &new_idx in &scan.relayout_text {
@@ -239,7 +239,7 @@ impl Measurement<'_> {
                 .reflow_widths
                 .filter(|m| !m.is_empty())
                 .is_some_and(|m| m.contains_key(&nodes[new_idx].id));
-            layout_spliced_node_text(taffy, text, nodes, self.tables, new_idx, true, reflow_relaid, scale);
+            layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, new_idx, true, reflow_relaid, scale);
         }
         if let Some(rw) = self.reflow_widths.filter(|m| !m.is_empty()) {
             for (&id, r) in rw {
@@ -248,7 +248,7 @@ impl Measurement<'_> {
                     && !plans.iter().any(|p| i > p.new_idx && i < p.new_subtree_end)
                     && !scan.relayout_text.contains(&i)
                 {
-                    layout_spliced_node_text(taffy, text, nodes, self.tables, i, true, true, scale);
+                    layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, i, true, true, scale);
                 }
             }
         }
@@ -300,6 +300,7 @@ fn layout_spliced_node_text(
     text: &mut TextSystem,
     nodes: &mut [Node],
     tables: &mut types::NodeTables,
+    departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
     i: usize,
     is_reused: bool,
     reflow_relaid: bool,
@@ -319,7 +320,7 @@ fn layout_spliced_node_text(
             relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, scale);
             nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
             if has_inline {
-                inline::place_inline_children(taffy, text, nodes, tables, i, scale);
+                inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);
                 if reflow_relaid {
                     inline::bump_inline_descendant_epochs(nodes, i);
                 }
@@ -331,6 +332,7 @@ fn layout_spliced_node_text(
             epoch_bumped = true;
         }
     } else {
+        crate::runtime::motion::tracks::record_departing_glide(departing_glides, &nodes[i]);
         text_layout::release_non_paragraph_layout(&mut nodes[i]);
     }
     relayout::lay_out_text(text, &mut nodes[i], tables, w, scale);
@@ -338,7 +340,7 @@ fn layout_spliced_node_text(
         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
     }
     if has_inline {
-        inline::place_inline_children(taffy, text, nodes, tables, i, scale);
+        inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);
         if reflow_relaid {
             inline::bump_inline_descendant_epochs(nodes, i);
         }

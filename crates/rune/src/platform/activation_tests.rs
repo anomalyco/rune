@@ -3,12 +3,12 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::backend::{Backend, ObjectId};
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 
 use crate::open_url::Link;
 use crate::open_url::wayland::EXTERNAL_TOKEN_TIMEOUT;
@@ -36,7 +36,7 @@ impl Dispatch<WlCompositor, ()> for SurfaceSetup {
     fn event(
         _: &mut Self,
         _: &WlCompositor,
-        _: <WlCompositor as wayland_client::Proxy>::Event,
+        _: <WlCompositor as rune_core::linux_wayland::Proxy>::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
@@ -70,7 +70,7 @@ fn link(url: &str) -> Link {
     Link { url: url.into(), same_tab: false, redact_logs: false, opened: None }
 }
 
-fn create_test_surface(conn: &Connection) -> (wayland_client::globals::GlobalList, wayland_client::EventQueue<SurfaceSetup>, WlCompositor, WlSurface) {
+fn create_test_surface(conn: &Connection) -> (rune_core::linux_wayland::globals::GlobalList, rune_core::linux_wayland::EventQueue<SurfaceSetup>, WlCompositor, WlSurface) {
     let (globals, queue) = registry_queue_init::<SurfaceSetup>(conn).expect("surface registry");
     let compositor = globals.bind::<WlCompositor, _, _>(&queue.handle(), 1..=4, ()).expect("bind compositor");
     let surface = compositor.create_surface(&queue.handle(), ());

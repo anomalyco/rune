@@ -7,7 +7,7 @@ impl RuntimeCore {
     #[inline]
     fn node_hit_geom_same(&self, prev: &paint_keep::PrevHitGeom<'_>, i: usize, any_turned: bool) -> bool {
         let (cur, was) = (&self.paint.inh_scratch[i], &prev.inh[i]);
-        if any_turned && (cur.turn != 0 || was.turn != 0) {
+        if any_turned && (self.paint.inh_mod_of(cur).turn != 0 || prev.inh_turn_at(i) != 0) {
             return false;
         }
         if (cur.opacity > 0.001) != (was.opacity > 0.001) {
@@ -38,7 +38,7 @@ impl RuntimeCore {
                 if !self.node_hit_geom_same(prev, i, any_turned) {
                     return true;
                 }
-            } else if node.text_spec().is_some_and(|t| !t.cold.links.is_empty())
+            } else if node.text_spec().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some())
                 && (!same_f32_4(self.paint.drawn[i], prev.drawn[i])
                     || self.paint.drawn_scale_at(i).to_bits() != prev.drawn_scale_at(i).to_bits())
             {
@@ -98,7 +98,7 @@ impl RuntimeCore {
         let help_has_turn = |list: &[(NodeId, [f32; 4], usize, Option<usize>)]| {
             list.iter().any(|&(id, _, _, _)| {
                 let Some(&i) = self.tree.node_index.get(&id) else { return true };
-                self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0
+                self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0
             })
         };
         if hits_same && help_same {
@@ -113,7 +113,7 @@ impl RuntimeCore {
         let mut has_drag = false;
         for &(id, r) in self.hit.hits.iter().chain(prev.hits.iter()) {
             let Some(&i) = self.tree.node_index.get(&id) else { return true };
-            if any_turned && (self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0) {
+            if any_turned && (self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0) {
                 return true;
             }
             if self.tree.nodes[i].window_drag().is_drag() && r[2] > r[0] && r[3] > r[1] {
@@ -219,7 +219,7 @@ impl RuntimeCore {
                 let carry_ptr = (hits_same && !any_turned).then(|| prev.hits.as_ptr().cast());
                 let hit_has_turn = any_turned && hits_same && self.hit.hits.iter().any(|&(id, _)| {
                     let Some(&i) = self.tree.node_index.get(&id) else { return true };
-                    self.paint.inh_scratch[i].turn != 0 || prev.inh[i].turn != 0
+                    self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0
                 });
                 let hit_changed = !hover_cached
                     || text_rows_changed
@@ -286,7 +286,7 @@ fn node_tracks_interaction(node: &Node) -> bool {
                 || c.group_scale.is_some()
                 || c.group_motion.is_some()
         })
-        || node.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some())
+        || node.handlers.get().is_some_and(|h| h.has_press_scale() || h.press_offset.is_some())
 }
 
 /// Order-independent content/geometry fingerprint of `PaintState::text_rows` (0 when empty).

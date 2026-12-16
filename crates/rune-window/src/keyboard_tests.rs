@@ -1,0 +1,231 @@
+use std::collections::HashSet;
+
+use crate::event::ElementState;
+use crate::keyboard::scancode::{
+    PhysicalKeyExtScancode, from_evdev_scancode, from_macos_scancode, from_win32_scancode,
+    from_xkb_keycode, to_evdev_scancode, to_macos_scancode, to_win32_scancode,
+    to_win32_scancode_with_layout,
+};
+use crate::keyboard::{
+    Key, KeyCode, KeyEvent, KeyEventExtModifierSupplement, KeyLocation, Modifiers,
+    ModifiersKeyState, ModifiersKeys, ModifiersState, NamedKey, NativeKey, NativeKeyCode,
+    PhysicalKey, SmolStr,
+};
+
+#[test]
+fn modifiers_state_all_ten_bits_are_distinct_and_queried_accurately() {
+    let flags = [
+        (ModifiersState::SHIFT, ModifiersState::shift_key as fn(ModifiersState) -> bool),
+        (ModifiersState::CONTROL, ModifiersState::control_key),
+        (ModifiersState::ALT, ModifiersState::alt_key),
+        (ModifiersState::SUPER, ModifiersState::super_key),
+        (ModifiersState::CAPS_LOCK, ModifiersState::caps_lock),
+        (ModifiersState::NUM_LOCK, ModifiersState::num_lock),
+        (ModifiersState::SCROLL_LOCK, ModifiersState::scroll_lock),
+        (ModifiersState::ALT_GRAPH, ModifiersState::alt_graph),
+        (ModifiersState::HYPER, ModifiersState::hyper_key),
+        (ModifiersState::XKB_META, ModifiersState::xkb_meta_key),
+    ];
+
+    let mut combined = ModifiersState::empty();
+    for (i, &(flag, pred)) in flags.iter().enumerate() {
+        assert_ne!(flag.bits(), 0);
+        assert!(combined.intersection(flag).is_empty(), "duplicate modifier bit at index {i}");
+        combined |= flag;
+        assert!(pred(flag));
+        for (j, &(_, other_pred)) in flags.iter().enumerate() {
+            assert_eq!(other_pred(flag), i == j);
+        }
+    }
+    assert_eq!(combined, ModifiersState::all());
+}
+
+#[test]
+fn modifiers_sided_keys_and_from_state() {
+    let mods = Modifiers::new(
+        ModifiersState::SHIFT | ModifiersState::SUPER,
+        ModifiersKeys::LSHIFT | ModifiersKeys::RSUPER,
+    );
+    assert_eq!(mods.state(), ModifiersState::SHIFT | ModifiersState::SUPER);
+    assert_eq!(mods.lshift_state(), ModifiersKeyState::Pressed);
+    assert_eq!(mods.rshift_state(), ModifiersKeyState::Unknown);
+    assert_eq!(mods.lsuper_state(), ModifiersKeyState::Unknown);
+    assert_eq!(mods.rsuper_state(), ModifiersKeyState::Pressed);
+
+    let plain = Modifiers::from(ModifiersState::ALT_GRAPH);
+    assert!(plain.state().alt_graph());
+    assert_eq!(plain.lalt_state(), ModifiersKeyState::Unknown);
+}
+
+#[test]
+fn smol_str_inline_and_heap_behavior() {
+    const SPACE: SmolStr = SmolStr::new_inline(" ");
+    assert_eq!(SPACE.as_str(), " ");
+    assert_eq!(SPACE, " ");
+    assert_eq!(SPACE.len(), 1);
+    assert!(!SPACE.is_empty());
+    assert!(SmolStr::default().is_empty());
+
+    let long_src = "this string is definitely longer than twenty-three bytes";
+    let long = SmolStr::new(long_src);
+    let long_from_string = SmolStr::from(long_src.to_owned());
+    assert_eq!(long, long_from_string);
+    assert_eq!(long, long_src);
+    assert_eq!(String::from(long.clone()), long_src);
+
+    let mut set = HashSet::new();
+    set.insert(SPACE);
+    set.insert(long);
+    assert!(set.contains(" "));
+    assert!(set.contains(long_src));
+}
+
+#[test]
+fn key_event_modifier_supplement_without_shadowing_and_key_helpers() {
+    assert_eq!(NamedKey::Enter.to_text(), Some("\r"));
+    assert_eq!(NamedKey::Tab.to_text(), Some("\t"));
+    assert_eq!(NamedKey::Space.to_text(), Some(" "));
+    assert_eq!(NamedKey::Escape.to_text(), Some("\x1b"));
+    for named in [
+        NamedKey::Enter,
+        NamedKey::Tab,
+        NamedKey::Space,
+        NamedKey::Escape,
+        NamedKey::ArrowLeft,
+        NamedKey::AltGraph,
+        NamedKey::Control,
+        NamedKey::Super,
+        NamedKey::Hyper,
+        NamedKey::Meta,
+        NamedKey::CapsLock,
+        NamedKey::F1,
+        NamedKey::F12,
+        NamedKey::F35,
+        NamedKey::MediaPlayPause,
+        NamedKey::TVInputHDMI1,
+        NamedKey::BrowserBack,
+    ] {
+        assert_eq!(named.name(), format!("{named:?}"));
+    }
+    assert_eq!(NamedKey::Backspace.to_text(), Some("\x08"));
+    assert_eq!(NamedKey::Meta.to_text(), None);
+    assert_eq!(NamedKey::Hyper.to_text(), None);
+
+    let key = Key::character("a");
+    assert_eq!(key.to_text(), Some("a"));
+    assert_eq!(key.as_ref(), Key::Character("a"));
+
+    let event = KeyEvent {
+        physical_key: PhysicalKey::Code(KeyCode::KeyC),
+        logical_key: Key::character("c"),
+        text: None,
+        location: KeyLocation::Standard,
+        state: ElementState::Pressed,
+        repeat: false,
+        text_with_all_modifiers: Some(SmolStr::new_inline("\x03")),
+        key_without_modifiers: Key::character("c"),
+    };
+    // Direct method calls resolve cleanly through `KeyEventExtModifierSupplement` with zero shadowing.
+    assert_eq!(event.text_with_all_modifiers(), Some("\x03"));
+    assert_eq!(event.key_without_modifiers(), Key::character("c"));
+}
+
+#[test]
+fn win32_scancode_round_trips_aliases_and_korean_layout() {
+    let samples = [
+        KeyCode::Escape,
+        KeyCode::KeyA,
+        KeyCode::KeyZ,
+        KeyCode::Enter,
+        KeyCode::Space,
+        KeyCode::ArrowUp,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::NumpadEnter,
+        KeyCode::F12,
+        KeyCode::PrintScreen,
+        KeyCode::Pause,
+    ];
+    for key in samples {
+        let sc = to_win32_scancode(PhysicalKey::Code(key)).expect("win32 scancode");
+        assert_eq!(from_win32_scancode(sc), PhysicalKey::Code(key));
+    }
+    assert_eq!(from_win32_scancode(0x0054), PhysicalKey::Code(KeyCode::PrintScreen));
+    assert_eq!(from_win32_scancode(0xe046), PhysicalKey::Code(KeyCode::Pause));
+
+    // Layout-agnostic Lang1/Lang2 return None, while layout-aware helper resolves Japanese vs Korean.
+    assert_eq!(to_win32_scancode(PhysicalKey::Code(KeyCode::Lang1)), None);
+    assert_eq!(to_win32_scancode(PhysicalKey::Code(KeyCode::Lang2)), None);
+    assert_eq!(to_win32_scancode_with_layout(PhysicalKey::Code(KeyCode::Lang1), false), Some(0x0072));
+    assert_eq!(to_win32_scancode_with_layout(PhysicalKey::Code(KeyCode::Lang1), true), Some(0xe0f2));
+    assert_eq!(to_win32_scancode_with_layout(PhysicalKey::Code(KeyCode::Lang2), false), Some(0x0071));
+    assert_eq!(to_win32_scancode_with_layout(PhysicalKey::Code(KeyCode::Lang2), true), Some(0xe0f1));
+    assert_eq!(from_win32_scancode(0x0072), PhysicalKey::Code(KeyCode::Lang1));
+    assert_eq!(from_win32_scancode(0xe0f2), PhysicalKey::Code(KeyCode::Lang1));
+    assert_eq!(from_win32_scancode(0x0071), PhysicalKey::Code(KeyCode::Lang2));
+    assert_eq!(from_win32_scancode(0xe0f1), PhysicalKey::Code(KeyCode::Lang2));
+
+    assert_eq!(from_win32_scancode(0x1234), PhysicalKey::Unidentified(NativeKeyCode::Windows(0x1234)));
+    assert_eq!(to_win32_scancode(PhysicalKey::Unidentified(NativeKeyCode::Windows(0x1234))), Some(0x1234));
+}
+
+#[test]
+fn macos_scancode_round_trips_and_iso_alias() {
+    for key in [
+        KeyCode::KeyA,
+        KeyCode::KeyS,
+        KeyCode::Enter,
+        KeyCode::Escape,
+        KeyCode::Space,
+        KeyCode::Tab,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::CapsLock,
+        KeyCode::Fn,
+        KeyCode::Backquote,
+        KeyCode::ArrowLeft,
+        KeyCode::F20,
+    ] {
+        let sc = to_macos_scancode(PhysicalKey::Code(key)).expect("macos scancode");
+        assert_eq!(from_macos_scancode(sc), PhysicalKey::Code(key));
+    }
+    assert_eq!(from_macos_scancode(0x0a), PhysicalKey::Code(KeyCode::Backquote));
+    assert_eq!(from_macos_scancode(0xff), PhysicalKey::Unidentified(NativeKeyCode::MacOS(0xff)));
+    assert_eq!(to_macos_scancode(PhysicalKey::Unidentified(NativeKeyCode::MacOS(0xff))), Some(0xff));
+}
+
+#[test]
+fn evdev_and_xkb_scancode_round_trips() {
+    for key in [
+        KeyCode::Escape,
+        KeyCode::Digit1,
+        KeyCode::KeyW,
+        KeyCode::Enter,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::SuperLeft,
+        KeyCode::ArrowDown,
+        KeyCode::MediaPlayPause,
+        KeyCode::F24,
+    ] {
+        let sc = to_evdev_scancode(PhysicalKey::Code(key)).expect("evdev scancode");
+        assert_eq!(from_evdev_scancode(sc), PhysicalKey::Code(key));
+        assert_eq!(from_xkb_keycode(sc + 8), PhysicalKey::Code(key));
+    }
+    assert_eq!(from_evdev_scancode(0), PhysicalKey::Unidentified(NativeKeyCode::Xkb(0)));
+    assert_eq!(from_evdev_scancode(240), PhysicalKey::Unidentified(NativeKeyCode::Unidentified));
+    assert_eq!(to_evdev_scancode(PhysicalKey::Unidentified(NativeKeyCode::Unidentified)), Some(240));
+    assert_eq!(to_evdev_scancode(PhysicalKey::Unidentified(NativeKeyCode::Xkb(512))), Some(512));
+}
+
+#[test]
+fn active_target_scancode_trait_round_trips_common_keys() {
+    for key in [KeyCode::KeyA, KeyCode::Space, KeyCode::Escape, KeyCode::Enter] {
+        let sc = key.to_scancode().expect("active platform scancode");
+        assert_eq!(PhysicalKey::from_scancode(sc), PhysicalKey::Code(key));
+        assert_eq!(KeyCode::from_scancode(sc), PhysicalKey::Code(key));
+    }
+    let web_key = NativeKey::Web(SmolStr::new_inline("CustomKey"));
+    assert_eq!(Key::from(web_key.clone()), Key::Unidentified(web_key));
+    assert_eq!(NativeKeyCode::Xkb(42), NativeKey::Xkb(42));
+}

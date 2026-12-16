@@ -13,11 +13,11 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
-use rustc_hash::FxHashMap;
-use wayland_client::protocol::wl_data_device::WlDataDevice;
-use wayland_client::protocol::wl_data_offer::WlDataOffer;
-use wayland_client::protocol::wl_data_source::WlDataSource;
-use wayland_client::Proxy;
+use rune_core::fx::FxHashMap;
+use rune_core::linux_wayland::protocol::wl_data_device::WlDataDevice;
+use rune_core::linux_wayland::protocol::wl_data_offer::WlDataOffer;
+use rune_core::linux_wayland::protocol::wl_data_source::WlDataSource;
+use rune_core::linux_wayland::Proxy;
 
 use super::super::layer_shell_machine::dnd::{
     self as dnd_machine, DataDeviceSync, DragSerial, DragSerialEvent,

@@ -1,27 +1,36 @@
-//! Default multi-select trigger chrome: wrapping removable chips and disclosure chevron.
+//! Default multi-select trigger chrome: wrapping removable chips, custom chip slots, roving
+//! keyboard navigation, and disclosure chevron.
+
+use std::rc::Rc;
 
 use rune::{El, Icon, el, icon, row, text};
 use rune_headless::{
-    ComboboxOption, combobox_chip_key, combobox_chip_remove_key,
+    ComboboxChipRemove, ComboboxChipState, ComboboxLabels, ComboboxOption, combobox_chip_key,
     resolve_combobox_multi_trigger_value, resolve_combobox_selected_labels,
 };
 
-use super::ComboboxBind;
+use super::{ChipContentFn, ChipWithFn, ComboboxBind};
 use crate::overlays::overlay::trigger_key;
-use crate::{Kit, over};
+use crate::{Kit, State};
 
 pub(super) struct MultiTriggerSpec<'a> {
     pub(super) key: &'a str,
     pub(super) open: bool,
     pub(super) disabled: bool,
+    pub(super) invalid: bool,
+    pub(super) read_only: bool,
     pub(super) fill: bool,
     pub(super) width: f32,
     pub(super) label: Option<&'a str>,
     pub(super) placeholder: &'a str,
     pub(super) current_label: Option<&'a str>,
+    pub(super) focused_chip: Option<&'a str>,
+    pub(super) labels: &'a ComboboxLabels,
     pub(super) options: &'a [ComboboxOption],
     pub(super) selected: &'a [String],
     pub(super) selected_labels: Option<&'a [String]>,
+    pub(super) render_chip: Option<&'a ChipContentFn>,
+    pub(super) render_chip_with: Option<&'a ChipWithFn>,
 }
 
 pub(super) fn build_multi_trigger(
@@ -30,7 +39,10 @@ pub(super) fn build_multi_trigger(
     bind: &dyn ComboboxBind,
 ) -> El {
     let c = &k.c;
-    let open = spec.open && !spec.disabled;
+    let m = k.field_metrics();
+    let show_invalid = spec.invalid && !spec.disabled;
+    let read_only = spec.read_only && !spec.disabled;
+    let open = spec.open && !spec.disabled && !spec.read_only;
     let name = spec.label.unwrap_or(spec.placeholder);
     let trigger_value = resolve_combobox_multi_trigger_value(
         spec.options,
@@ -40,58 +52,134 @@ pub(super) fn build_multi_trigger(
     );
     let sm = k.select_metrics();
     let chevron: &'static Icon = if open { k.glyph.chevron_up } else { k.glyph.chevron_down };
-    let mut chips =
-        row().key("chips").grow(1.0).shrink().min_w(0.0).flex_wrap().gap(4.0).center_y();
+    let touch = k.touch_controls();
+    let mut chips = row()
+        .key("chips")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .flex_wrap()
+        .gap(if touch { 6.0 } else { 4.0 })
+        .center_y();
+    let selected_rc: Rc<[String]> = Rc::from(spec.selected);
     if spec.selected.is_empty() {
         chips = chips.child(
             text(spec.placeholder)
                 .key("placeholder")
                 .font(k.ty.ui_compact)
-                .color(k.field_placeholder_color())
+                .color(if show_invalid && k.invalid_text { c.danger.fg } else { k.field_placeholder_color() })
                 .truncate()
                 .a11y_hidden(),
         );
     } else {
-        let chip_h = k.text_size(20.0);
+        let base_chip_h = k.text_size(20.0);
+        let chip_h = if touch { 38.0_f32.max(base_chip_h) } else { base_chip_h };
         let btn_s = k.text_size(16.0);
         let close_s = k.text_size(10.0);
-        for (id, label) in
+        for (index, (id, label)) in
             resolve_combobox_selected_labels(spec.options, spec.selected, spec.selected_labels)
+                .into_iter()
+                .enumerate()
         {
-            let mut remove_btn = el()
-                .key(combobox_chip_remove_key(spec.key, id))
-                .size(btn_s, btn_s)
-                .center()
-                .radius(k.radius.sm)
-                .role("button")
-                .label(format!("Remove {label}"))
-                .disabled(spec.disabled)
-                .focusable(!spec.disabled)
-                .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
-            if !spec.disabled {
-                remove_btn = bind
-                    .bind_chip_remove(k.apply_hover_motion(remove_btn.hover(c.hover)), id.to_owned());
-            }
-            let chip = row()
-                .key(combobox_chip_key(spec.key, id))
-                .h(chip_h)
-                .pl(6.0)
-                .pr(2.0)
-                .gap(2.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(1.0, c.border_base)
-                .child(
-                    text(label)
+            let option = spec.options.iter().find(|o| o.id == id);
+            let focused = !spec.disabled && spec.focused_chip == Some(id);
+            let chip_state = ComboboxChipState {
+                index,
+                id,
+                label,
+                option,
+                focused,
+                disabled: spec.disabled,
+            };
+            let remove_handle = ComboboxChipRemove::new(
+                spec.key,
+                id,
+                spec.labels.remove_label(label),
+                spec.labels.removed_announcement(label),
+                spec.disabled || spec.read_only,
+                bind.chip_remove_handler(id.to_owned()),
+            );
+            let mut chip = if let Some(render_with) = spec.render_chip_with {
+                render_with(chip_state, remove_handle)
+            } else {
+                let inner = match spec.render_chip {
+                    Some(render) => render(chip_state).a11y_hidden(),
+                    None => text(label)
                         .key("label")
                         .font(k.ty.small_medium)
                         .color(c.text_base)
                         .shrink()
                         .truncate()
                         .a11y_hidden(),
-                )
-                .child(remove_btn);
+                };
+                let pill = row()
+                    .min_h(chip_h)
+                    .gap(2.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_base);
+                if read_only {
+                    pill.px(if touch { 10.0 } else { 6.0 }).child(inner)
+                } else {
+                    let remove_visual = if touch {
+                        let hit_s = k.touch_floor(btn_s);
+                        let pad_y = ((hit_s - chip_h) * 0.5).max(0.0);
+                        let mut vis = el()
+                            .key("remove-visual")
+                            .size(btn_s, btn_s)
+                            .center()
+                            .radius(k.radius.sm)
+                            .a11y_hidden()
+                            .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
+                        if !spec.disabled {
+                            vis = k.apply_hover_motion(vis.group_fill(c.hover));
+                        }
+                        el().size(hit_s, hit_s)
+                            .my(-pad_y)
+                            .center()
+                            .radius(k.radius.sm)
+                            .hover_group_pointer()
+                            .child(vis)
+                    } else {
+                        let b = el()
+                            .size(btn_s, btn_s)
+                            .center()
+                            .radius(k.radius.sm)
+                            .child(icon(k.glyph.close, close_s).color(c.icon_muted).a11y_hidden());
+                        if !spec.disabled { k.apply_hover_motion(b.hover(c.hover)) } else { b }
+                    };
+                    let remove_btn = remove_handle.bind(remove_visual);
+                    pill.pl(if touch { 10.0 } else { 6.0 })
+                        .pr(if touch { 0.0 } else { 2.0 })
+                        .child(inner)
+                        .child(remove_btn)
+                }
+            };
+            chip = chip
+                .key(combobox_chip_key(spec.key, id))
+                .role("group")
+                .label(label)
+                .disabled(spec.disabled)
+                .focusable(!spec.disabled)
+                .tab_index(-1)
+                .keyboard_focus_only();
+            if !spec.disabled {
+                chip = chip.focus_ring(1.5, 0.0, c.border_focus).focus_ring_always();
+                if !spec.read_only {
+                    chip = bind.bind_trigger(chip, spec.selected.first().cloned(), spec.key.to_owned());
+                }
+                chip = bind.bind_chip(
+                    chip,
+                    spec.key.to_owned(),
+                    Rc::clone(&selected_rc),
+                    index,
+                    id.to_owned(),
+                    label.to_owned(),
+                    spec.labels.clone(),
+                    spec.read_only,
+                );
+            }
             chips = chips.child(chip);
         }
     }
@@ -103,29 +191,45 @@ pub(super) fn build_multi_trigger(
     let base = row().center_y();
     let mut t = if spec.fill { base.w_full().shrink() } else { base.w(spec.width) }
         .key(trigger_key(&[spec.key, "-value"].concat()))
-        .min_h(k.text_size(28.0))
-        .pl(if spec.selected.is_empty() { 8.0 } else { 4.0 })
+        .min_h(m.height)
+        .pl(if spec.selected.is_empty() { m.padding_x } else { (m.padding_x - 4.0).max(4.0) })
         .pr(6.0)
         .py(3.0)
         .gap(6.0)
-        .radius(k.radius.md)
-        .fill(if open { over(c.hover, c.bg_base) } else { c.bg_base })
         .role("combobox")
         .label(name)
         .disabled(spec.disabled)
         .focusable(!spec.disabled)
+        .tab_always(!spec.disabled)
         .child(chips)
         .child(chevron_el);
+    if show_invalid {
+        t = t.invalid(true);
+    }
+    if read_only {
+        t = t.read_only(true);
+    }
+    if !spec.disabled && !spec.selected.is_empty() {
+        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc, read_only);
+    }
     if let Some(val) = trigger_value {
         t = t.a11y_value(val);
     }
-    t = k.elevate(t, k.elevation.input());
     t = if open || spec.disabled {
         t.no_focus_ring()
+    } else if let Some(highlight) = k.forced {
+        t.focus_within_ring(2.0, 2.0, highlight)
+    } else if show_invalid {
+        t.no_focus_ring()
     } else {
-        k.apply_hover_motion(
-            t.focus_within_ring(1.0, -1.0, c.border_focus).focus_within_flat().hover(c.hover),
-        )
+        t.focus_within_ring(m.focus_width, m.focus_offset, c.border_focus).focus_within_flat()
     };
-    k.disabled_dim(t, spec.disabled)
+    let shell_state = if spec.disabled {
+        State::Disabled
+    } else if open {
+        State::Hover
+    } else {
+        State::Rest
+    };
+    crate::controls::text_input::shell(k, t, shell_state, show_invalid, false)
 }

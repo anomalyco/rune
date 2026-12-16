@@ -200,6 +200,7 @@ impl RuntimeCore {
     /// animated virtual reveals jump straight to the glide launch point and refine against exact
     /// measured geometry once the glide enters the destination overscan window (`GlideRevealState`).
     pub(in crate::runtime) fn reveal_row(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId]) {
+        self.hydrate_virtual_prefixes_for_reveal(app, r);
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         self.resolve_stale_virtuals_for_reveal(app, scope, key);
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
@@ -227,7 +228,12 @@ impl RuntimeCore {
                 st.spring = None;
                 st.moved();
                 if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                if self.virtual_window_changed() {
+                let needs_window = if self.has_unhydrated_virtual_prefix() {
+                    self.virtual_viewport_uncovered()
+                } else {
+                    self.virtual_window_changed()
+                };
+                if needs_window {
                     self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
                 }
             }
@@ -245,7 +251,7 @@ impl RuntimeCore {
                 let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
                 vtx.cold_mut().full_virtual_window = true;
                 self.commit_virtual_scroll(app, &vtx);
-                if let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) {
+                if let Some(&i) = self.tree.node_index.get(&id) {
                     let max = self.scroll_overflow(i).max(0.0);
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.max = max;
@@ -680,14 +686,18 @@ impl RuntimeCore {
                 return (false, was);
             }
         }
-        let window = if first || g.estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
+        let window = if g.estimated || (first && !self.has_unhydrated_virtual_prefix()) {
+            self.virtual_window_changed()
+        } else {
+            self.virtual_viewport_uncovered()
+        };
         if window {
             let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
             if full_window { vtx.cold_mut().full_virtual_window = true; }
             self.commit_virtual_scroll(app, &vtx);
             // The commit measured rows that were estimates: the next placement clamps to the end
             // they make.
-            if let Some(i) = self.tree.nodes.iter().position(|n| n.id == g.id) {
+            if let Some(&i) = self.tree.node_index.get(&g.id) {
                 let max = self.scroll_overflow(i).max(0.0);
                 if let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) {
                     scroll.max = max;
@@ -704,13 +714,40 @@ impl RuntimeCore {
 impl RuntimeCore {
     /// Resolves a scroll selector `key` (within optional ancestor `scope`) to an unmounted
     /// virtual list and row index in tree order.
-    pub(super) fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {
+    pub(in crate::runtime) fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {
         if key.is_empty() || self.commit.virtuals.is_empty() {
             return None;
         }
-        let lists: Vec<(&str, &VirtualList)> = self.tree.nodes.iter()
-            .filter_map(|n| Some((n.path.as_str(), self.commit.virtuals.get(n.path.as_str())?)))
-            .collect();
+        const INLINE: usize = 8;
+        if self.commit.virtuals.len() <= INLINE {
+            let first = self.commit.virtuals.values().next()?;
+            let mut indexed: [(usize, &str, &VirtualList); INLINE] = [(0, "", first); INLINE];
+            let mut len = 0usize;
+            for (path, list) in &self.commit.virtuals {
+                if let Some(idx) = self.tree.find_path(path.as_str(), |_| true) {
+                    indexed[len] = (idx, path.as_str(), list);
+                    len += 1;
+                }
+            }
+            if len == 0 {
+                return None;
+            }
+            indexed[..len].sort_unstable_by_key(|&(idx, _, _)| idx);
+            let mut lists: [(&str, &VirtualList); INLINE] = [("", indexed[0].2); INLINE];
+            for k in 0..len {
+                lists[k] = (indexed[k].1, indexed[k].2);
+            }
+            let (list_idx, row_idx) = resolve_virtual_row_in(&lists[..len], scope, key)?;
+            return Some((lists[list_idx].1, row_idx));
+        }
+        let mut indexed: Vec<(usize, &str, &VirtualList)> = Vec::with_capacity(self.commit.virtuals.len());
+        for (path, list) in &self.commit.virtuals {
+            if let Some(idx) = self.tree.find_path(path.as_str(), |_| true) {
+                indexed.push((idx, path.as_str(), list));
+            }
+        }
+        indexed.sort_unstable_by_key(|&(idx, _, _)| idx);
+        let lists: Vec<(&str, &VirtualList)> = indexed.iter().map(|&(_, p, l)| (p, l)).collect();
         let (list_idx, row_idx) = resolve_virtual_row_in(&lists, scope, key)?;
         Some((lists[list_idx].1, row_idx))
     }

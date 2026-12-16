@@ -5,6 +5,8 @@
 //! - [`ground_truth`]: brute force. Many rays from the receiver to points spread over the spherical source's disc,
 //!   each sphere traced against the exact 3D distance to every slab; visibility is the unblocked share.
 
+#![forbid(unsafe_code)]
+
 use crate::{FLAG_OCCLUDER, Light, Prim};
 
 const CONTINUOUS_K: f32 = 1.528_664_8;

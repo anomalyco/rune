@@ -1,0 +1,326 @@
+//! Graphics and compute PSO creation with process-wide `DX12_PSO_LOCK` serialization
+//! (preventing `dxilconv.dll+0xB28E5` concurrent LLVM `DenseMap` crash), dual-source blending,
+//! `LOC` vertex semantics, and immediate shader-IR drop.
+
+#![allow(unsafe_code)]
+
+use std::ptr;
+use std::sync::{Arc, Mutex};
+
+use crate::win_com::d3d12::*;
+use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+use super::Dx12PipelineLayout;
+use crate::dx12::shader::{Dx12ShaderModule, ShaderStageKind};
+use crate::dx12::{
+    Dx12Error, borrow_interface_temporarily, map_blend_factor, map_blend_op, map_compare_function,
+    map_stencil_op, map_texture_format, map_topology, map_vertex_format, set_debug_name,
+};
+use crate::types;
+
+/// Process-wide serialization lock around raw `ID3D12Device::CreateGraphicsPipelineState` and
+/// `CreateComputePipelineState` FFI calls.
+///
+/// Prevents the `dxilconv.dll+0xB28E5` LLVM `ManagedStatic<PassRegistry>` `DenseMap` concurrent
+/// initialization crash when multiple threads compile DXBC pipelines simultaneously.
+pub static DX12_PSO_LOCK: Mutex<()> = Mutex::new(());
+
+/// Vertex stage descriptor for [`Dx12RenderPipelineDescriptor`].
+pub struct Dx12VertexState<'a> {
+    pub module: &'a Dx12ShaderModule,
+    pub entry_point: &'a str,
+    pub buffers: &'a [Option<types::VertexBufferLayout<'a>>],
+    pub constants: &'a [(&'a str, f64)],
+}
+
+/// Fragment stage descriptor for [`Dx12RenderPipelineDescriptor`].
+pub struct Dx12FragmentState<'a> {
+    pub module: &'a Dx12ShaderModule,
+    pub entry_point: &'a str,
+    pub targets: &'a [Option<types::ColorTargetState>],
+    pub constants: &'a [(&'a str, f64)],
+}
+
+/// Descriptor for creating a [`Dx12RenderPipeline`].
+pub struct Dx12RenderPipelineDescriptor<'a> {
+    pub label: types::Label<'a>,
+    pub layout: &'a Dx12PipelineLayout,
+    pub vertex: Dx12VertexState<'a>,
+    pub primitive: types::PrimitiveState,
+    pub depth_stencil: Option<types::DepthStencilState>,
+    pub multisample: types::MultisampleState,
+    pub fragment: Option<Dx12FragmentState<'a>>,
+}
+
+/// Concrete zero-vtable DX12 graphics pipeline state.
+///
+/// Drops all shader bytecode/IR immediately after `CreateGraphicsPipelineState` returns.
+#[derive(Clone)]
+pub struct Dx12RenderPipeline {
+    pub raw: ID3D12PipelineState,
+    pub layout: Arc<Dx12PipelineLayout>,
+    pub topology: D3D_PRIMITIVE_TOPOLOGY,
+    pub vertex_strides: Arc<[u32]>,
+}
+
+impl Dx12RenderPipeline {
+    pub(crate) fn new(
+        device: &ID3D12Device,
+        desc: &Dx12RenderPipelineDescriptor<'_>,
+    ) -> Result<Self, Dx12Error> {
+        let vs_bytes = desc
+            .vertex
+            .module
+            .resolve_bytecode(
+                desc.vertex.entry_point,
+                ShaderStageKind::Vertex,
+                &desc.layout.bindings,
+                desc.vertex.constants,
+            )
+            .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
+        let fs_bytes = match &desc.fragment {
+            Some(frag) => Some(
+                frag.module
+                    .resolve_bytecode(
+                        frag.entry_point,
+                        ShaderStageKind::Fragment,
+                        &desc.layout.bindings,
+                        frag.constants,
+                    )
+                    .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let mut input_elements = Vec::new();
+        let mut vertex_strides = Vec::with_capacity(desc.vertex.buffers.len());
+        for (slot, opt_buf) in desc.vertex.buffers.iter().enumerate() {
+            let Some(vbuf) = opt_buf else {
+                vertex_strides.push(0);
+                continue;
+            };
+            vertex_strides.push(vbuf.array_stride as u32);
+            let (slot_class, step_rate) = match vbuf.step_mode {
+                types::VertexStepMode::Vertex => {
+                    (D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0)
+                }
+                types::VertexStepMode::Instance => {
+                    (D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1)
+                }
+            };
+            for attr in vbuf.attributes {
+                input_elements.push(D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: c"LOC".as_ptr().cast(),
+                    SemanticIndex: attr.shader_location,
+                    Format: map_vertex_format(attr.format),
+                    InputSlot: slot as u32,
+                    AlignedByteOffset: attr.offset as u32,
+                    InputSlotClass: slot_class,
+                    InstanceDataStepRate: step_rate,
+                });
+            }
+        }
+
+        let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
+        let mut rt_blends = [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
+        let num_rtvs = if let Some(ref frag) = desc.fragment {
+            for (i, opt_ct) in frag.targets.iter().enumerate().take(8) {
+                let Some(ct) = opt_ct else { continue };
+                rtv_formats[i] = map_texture_format(ct.format);
+                let mut bd = D3D12_RENDER_TARGET_BLEND_DESC {
+                    RenderTargetWriteMask: ct.write_mask.bits() as u8,
+                    ..Default::default()
+                };
+                if let Some(blend) = ct.blend {
+                    bd.BlendEnable = true.into();
+                    bd.SrcBlend = map_blend_factor(blend.color.src_factor, false);
+                    bd.DestBlend = map_blend_factor(blend.color.dst_factor, false);
+                    bd.BlendOp = map_blend_op(blend.color.operation);
+                    bd.SrcBlendAlpha = map_blend_factor(blend.alpha.src_factor, true);
+                    bd.DestBlendAlpha = map_blend_factor(blend.alpha.dst_factor, true);
+                    bd.BlendOpAlpha = map_blend_op(blend.alpha.operation);
+                }
+                rt_blends[i] = bd;
+            }
+            frag.targets.len().min(8) as u32
+        } else {
+            0
+        };
+
+        let (topology_type, topology) = map_topology(desc.primitive.topology);
+        let bias = desc.depth_stencil.as_ref().map(|d| d.bias).unwrap_or_default();
+        let rasterizer = D3D12_RASTERIZER_DESC {
+            FillMode: match desc.primitive.polygon_mode {
+                types::PolygonMode::Fill => D3D12_FILL_MODE_SOLID,
+                types::PolygonMode::Line | types::PolygonMode::Point => D3D12_FILL_MODE_WIREFRAME,
+            },
+            CullMode: match desc.primitive.cull_mode {
+                None => D3D12_CULL_MODE_NONE,
+                Some(types::Face::Front) => D3D12_CULL_MODE_FRONT,
+                Some(types::Face::Back) => D3D12_CULL_MODE_BACK,
+            },
+            FrontCounterClockwise: (desc.primitive.front_face == types::FrontFace::Ccw).into(),
+            DepthBias: bias.constant,
+            DepthBiasClamp: bias.clamp,
+            SlopeScaledDepthBias: bias.slope_scale,
+            DepthClipEnable: (!desc.primitive.unclipped_depth).into(),
+            MultisampleEnable: (desc.multisample.count > 1).into(),
+            ForcedSampleCount: 0,
+            AntialiasedLineEnable: false.into(),
+            ConservativeRaster: if desc.primitive.conservative {
+                D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+            } else {
+                D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            },
+        };
+
+        let (ds_state, dsv_format): (D3D12_DEPTH_STENCIL_DESC, DXGI_FORMAT) =
+            if let Some(ref ds) = desc.depth_stencil {
+                let map_face = |f: types::StencilFaceState| D3D12_DEPTH_STENCILOP_DESC {
+                    StencilFailOp: map_stencil_op(f.fail_op),
+                    StencilDepthFailOp: map_stencil_op(f.depth_fail_op),
+                    StencilPassOp: map_stencil_op(f.pass_op),
+                    StencilFunc: map_compare_function(f.compare),
+                };
+                (
+                    D3D12_DEPTH_STENCIL_DESC {
+                        DepthEnable: ds.is_depth_enabled().into(),
+                        DepthWriteMask: if ds.depth_write_enabled.unwrap_or(false) {
+                            D3D12_DEPTH_WRITE_MASK_ALL
+                        } else {
+                            D3D12_DEPTH_WRITE_MASK_ZERO
+                        },
+                        DepthFunc: ds
+                            .depth_compare
+                            .map_or(D3D12_COMPARISON_FUNC_ALWAYS, map_compare_function),
+                        StencilEnable: ds.stencil.is_enabled().into(),
+                        StencilReadMask: ds.stencil.read_mask as u8,
+                        StencilWriteMask: ds.stencil.write_mask as u8,
+                        FrontFace: map_face(ds.stencil.front),
+                        BackFace: map_face(ds.stencil.back),
+                    },
+                    map_texture_format(ds.format),
+                )
+            } else {
+                (D3D12_DEPTH_STENCIL_DESC::default(), DXGI_FORMAT_UNKNOWN)
+            };
+
+        let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: `desc.layout.raw` outlives `CreateGraphicsPipelineState`.
+            pRootSignature: unsafe { borrow_interface_temporarily(&desc.layout.raw) },
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs_bytes.as_ptr().cast(),
+                BytecodeLength: vs_bytes.len(),
+            },
+            PS: fs_bytes.as_ref().map_or_else(D3D12_SHADER_BYTECODE::default, |b| {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: b.as_ptr().cast(),
+                    BytecodeLength: b.len(),
+                }
+            }),
+            BlendState: D3D12_BLEND_DESC {
+                AlphaToCoverageEnable: desc.multisample.alpha_to_coverage_enabled.into(),
+                IndependentBlendEnable: true.into(),
+                RenderTarget: rt_blends,
+            },
+            SampleMask: desc.multisample.mask as u32,
+            RasterizerState: rasterizer,
+            DepthStencilState: ds_state,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: if input_elements.is_empty() {
+                    ptr::null()
+                } else {
+                    input_elements.as_ptr()
+                },
+                NumElements: input_elements.len() as u32,
+            },
+            IBStripCutValue: match desc.primitive.strip_index_format {
+                Some(types::IndexFormat::Uint16) => D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF,
+                Some(types::IndexFormat::Uint32) => D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF,
+                None => D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            },
+            PrimitiveTopologyType: topology_type,
+            NumRenderTargets: num_rtvs,
+            RTVFormats: rtv_formats,
+            DSVFormat: dsv_format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: desc.multisample.count.max(1),
+                Quality: 0,
+            },
+            NodeMask: 0,
+            ..Default::default()
+        };
+
+        // Serialize raw PSO creation process-wide to prevent `dxilconv.dll+0xB28E5` crash!
+        let raw: ID3D12PipelineState = {
+            let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: all pointers inside `pso_desc` remain valid through the synchronous FFI call.
+            unsafe { device.CreateGraphicsPipelineState(&pso_desc) }
+        }
+        .map_err(|e| Dx12Error::from_win("CreateGraphicsPipelineState", &e))?;
+        set_debug_name(&raw, desc.label);
+
+        // `vs_bytes` and `fs_bytes` drop immediately here — zero retained shader IR!
+        Ok(Self {
+            raw,
+            layout: Arc::new(desc.layout.clone()),
+            topology,
+            vertex_strides: vertex_strides.into(),
+        })
+    }
+}
+
+/// Descriptor for creating a [`Dx12ComputePipeline`].
+pub struct Dx12ComputePipelineDescriptor<'a> {
+    pub label: types::Label<'a>,
+    pub layout: &'a Dx12PipelineLayout,
+    pub module: &'a Dx12ShaderModule,
+    pub entry_point: &'a str,
+    pub constants: &'a [(&'a str, f64)],
+}
+
+/// Concrete zero-vtable DX12 compute pipeline state (zero retained shader IR).
+#[derive(Clone)]
+pub struct Dx12ComputePipeline {
+    pub raw: ID3D12PipelineState,
+    pub layout: Arc<Dx12PipelineLayout>,
+}
+
+impl Dx12ComputePipeline {
+    pub(crate) fn new(
+        device: &ID3D12Device,
+        desc: &Dx12ComputePipelineDescriptor<'_>,
+    ) -> Result<Self, Dx12Error> {
+        let cs_bytes = desc
+            .module
+            .resolve_bytecode(
+                desc.entry_point,
+                ShaderStageKind::Compute,
+                &desc.layout.bindings,
+                desc.constants,
+            )
+            .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: `desc.layout.raw` outlives `CreateComputePipelineState`.
+            pRootSignature: unsafe { borrow_interface_temporarily(&desc.layout.raw) },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: cs_bytes.as_ptr().cast(),
+                BytecodeLength: cs_bytes.len(),
+            },
+            NodeMask: 0,
+            ..Default::default()
+        };
+        let raw: ID3D12PipelineState = {
+            let _pso_guard = DX12_PSO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: all pointers inside `pso_desc` remain valid through the synchronous FFI call.
+            unsafe { device.CreateComputePipelineState(&pso_desc) }
+        }
+        .map_err(|e| Dx12Error::from_win("CreateComputePipelineState", &e))?;
+        set_debug_name(&raw, desc.label);
+
+        Ok(Self {
+            raw,
+            layout: Arc::new(desc.layout.clone()),
+        })
+    }
+}

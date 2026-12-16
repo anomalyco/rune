@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub(super) const OFFSCREEN_FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Rgba8UnormSrgb;
 
 static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// One test's GPU at a time on Windows, so the overlap probe's pending workload is timed alone,
@@ -12,9 +12,9 @@ static GPU_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// owns it, at the latest when the test ends: a loss also completes work and fires callbacks,
 /// which would otherwise read as the GPU having done what the test asked.
 pub(super) struct Gpu {
-    pub adapter: wgpu::Adapter,
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
+    pub adapter: rune_gpu::Adapter,
+    pub device: rune_gpu::Device,
+    pub queue: rune_gpu::Queue,
     lost: Arc<std::sync::Mutex<Option<String>>>,
     #[cfg(target_os = "windows")]
     _serial: std::sync::MutexGuard<'static, ()>,
@@ -29,7 +29,7 @@ impl Drop for Gpu {
 }
 
 impl Gpu {
-    pub(super) fn try_new(instance: wgpu::Instance) -> Option<Self> {
+    pub(super) fn try_new(instance: rune_gpu::Instance) -> Option<Self> {
         #[cfg(target_os = "windows")]
         let _serial = GPU_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let _init = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -40,28 +40,28 @@ impl Gpu {
                 return None;
             }
         };
-        let required_features = pick.adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | rune_gpu::backend::free_features(&pick.adapter));
+        let required_features = pick.adapter.features() & (rune_gpu::Features::TIMESTAMP_QUERY | rune_gpu::backend::free_features(&pick.adapter));
         let adapter_limits = pick.adapter.limits();
-        let required_limits = if adapter_limits.max_inter_stage_shader_variables < wgpu::Limits::default().max_inter_stage_shader_variables
-            || adapter_limits.max_color_attachments < wgpu::Limits::default().max_color_attachments
-            || adapter_limits.max_compute_workgroup_storage_size < wgpu::Limits::default().max_compute_workgroup_storage_size
+        let required_limits = if adapter_limits.max_inter_stage_shader_variables < rune_gpu::Limits::default().max_inter_stage_shader_variables
+            || adapter_limits.max_color_attachments < rune_gpu::Limits::default().max_color_attachments
+            || adapter_limits.max_compute_workgroup_storage_size < rune_gpu::Limits::default().max_compute_workgroup_storage_size
         {
-            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone()).using_alignment(adapter_limits)
+            rune_gpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone()).using_alignment(adapter_limits)
         } else {
-            wgpu::Limits::default().using_resolution(adapter_limits.clone()).using_alignment(adapter_limits)
+            rune_gpu::Limits::default().using_resolution(adapter_limits.clone()).using_alignment(adapter_limits)
         };
-        let (device, queue) = rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+        let (device, queue) = rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
             label: Some("rune-media-test"),
             required_features,
             required_limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: rune_gpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .expect("request GPU device");
         let lost = Arc::new(std::sync::Mutex::new(None));
         let heard = lost.clone();
         device.set_device_lost_callback(move |reason, message| {
-            if reason != wgpu::DeviceLostReason::Destroyed {
+            if reason != rune_gpu::DeviceLostReason::Destroyed {
                 *heard.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{reason:?}: {message}"));
             }
         });
@@ -102,68 +102,68 @@ impl Gpu {
     }
 
     pub(super) fn headless_wgpu() -> Option<Self> {
-        static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+        static INSTANCE: std::sync::OnceLock<rune_gpu::Instance> = std::sync::OnceLock::new();
         let instance = INSTANCE.get_or_init(|| {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
             #[cfg(target_os = "windows")]
             {
-                desc.backends = wgpu::Backends::DX12;
+                desc.backends = rune_gpu::Backends::DX12;
             }
-            desc.flags &= !wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-            wgpu::Instance::new(desc)
+            desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+            rune_gpu::Instance::new(desc)
         });
         Self::try_new(instance.clone())
     }
 }
 
 pub(super) struct Offscreen {
-    texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
-    buffer: wgpu::Buffer,
+    texture: rune_gpu::Texture,
+    pub view: rune_gpu::TextureView,
+    buffer: rune_gpu::Buffer,
     width: u32,
     height: u32,
     padded_row: u32,
 }
 
 impl Offscreen {
-    pub(super) fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+    pub(super) fn new(device: &rune_gpu::Device, width: u32, height: u32) -> Self {
+        let texture = device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("offscreen"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
         let padded_row = (width * 4).div_ceil(256) * 256;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("readback"),
             size: (padded_row * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         Self { texture, view, buffer, width, height, padded_row }
     }
 
-    pub(super) fn copy(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn copy(&self, encoder: &mut rune_gpu::CommandEncoder) {
         encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo {
+            rune_gpu::TexelCopyTextureInfo { texture: &self.texture, mip_level: 0, origin: rune_gpu::Origin3d::ZERO, aspect: rune_gpu::TextureAspect::All },
+            rune_gpu::TexelCopyBufferInfo {
                 buffer: &self.buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.padded_row), rows_per_image: Some(self.height) },
+                layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.padded_row), rows_per_image: Some(self.height) },
             },
-            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+            rune_gpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
         );
     }
 
-    pub(super) fn read(&self, device: &wgpu::Device) -> Vec<u8> {
+    pub(super) fn read(&self, device: &rune_gpu::Device) -> Vec<u8> {
         let slice = self.buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        slice.map_async(rune_gpu::MapMode::Read, |_| {});
+        device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
         let row = (self.width * 4) as usize;
         let stride = self.padded_row as usize;
         let out = {
@@ -232,7 +232,7 @@ pub(super) fn render(gpu: &Gpu, renderer: &mut SurfaceRenderer, draws: &[Surface
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.encode_waits(&mut encoder);
     {
-        let mut pass = clear_pass(&mut encoder, &target.view, wgpu::Color::TRANSPARENT, renderer.timestamp_writes());
+        let mut pass = clear_pass(&mut encoder, &target.view, rune_gpu::Color::TRANSPARENT, renderer.timestamp_writes());
         for i in 0..renderer.len() {
             renderer.draw(&mut pass, i);
         }
@@ -246,17 +246,17 @@ pub(super) fn render(gpu: &Gpu, renderer: &mut SurfaceRenderer, draws: &[Surface
     pixels
 }
 fn clear_pass<'e>(
-    encoder: &'e mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-    clear: wgpu::Color,
-    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
-) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+    encoder: &'e mut rune_gpu::CommandEncoder,
+    view: &rune_gpu::TextureView,
+    clear: rune_gpu::Color,
+    timestamp_writes: Option<rune_gpu::RenderPassTimestampWrites<'_>>,
+) -> rune_gpu::RenderPass<'e> {
+    encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(clear), store: rune_gpu::StoreOp::Store },
         })],
         timestamp_writes,
         ..Default::default()
@@ -325,9 +325,9 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
     let surface = NativeSurface::new();
     surface.push_bytes(synthetic(16, 16, 0), 1).unwrap();
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let shader = gpu.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("overlap workload"),
-        source: wgpu::ShaderSource::Wgsl(
+        source: rune_gpu::ShaderSource::Wgsl(
             r#"
             @group(0) @binding(0) var<storage, read_write> result: array<u32>;
             @group(0) @binding(1) var<uniform> iterations: vec4<u32>;
@@ -343,34 +343,64 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
             .into(),
         ),
     });
-    let compute = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    let compute_bgl = gpu.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("overlap workload"),
-        layout: None,
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::COMPUTE,
+                ty: rune_gpu::BindingType::Buffer {
+                    ty: rune_gpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: rune_gpu::ShaderStages::COMPUTE,
+                ty: rune_gpu::BindingType::Buffer {
+                    ty: rune_gpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let compute_layout = gpu.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+        label: Some("overlap workload"),
+        bind_group_layouts: &[Some(&compute_bgl)],
+        immediate_size: 0,
+    });
+    let compute = gpu.device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
+        label: Some("overlap workload"),
+        layout: Some(&compute_layout),
         module: &shader,
         entry_point: Some("main"),
         compilation_options: Default::default(),
         cache: None,
     });
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
         label: None,
         size: u64::from(INVOCATIONS) * 4,
-        usage: wgpu::BufferUsages::STORAGE,
+        usage: rune_gpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
     let bind_for = |iterations: u32| {
-        let work = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let work = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("overlap iterations"),
             size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         gpu.queue.write_buffer(&work, 0, bytemuck::cast_slice(&[iterations, 0, 0, 0]));
-        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        gpu.device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: None,
             layout: &compute.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: work.as_entire_binding() },
+                rune_gpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                rune_gpu::BindGroupEntry { binding: 1, resource: work.as_entire_binding() },
             ],
         })
     };
@@ -379,7 +409,7 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
     let sizes = [CHUNK / 64, CHUNK / 16, CHUNK / 4, CHUNK];
     let binds = sizes.map(bind_for);
     let small = &binds[0];
-    let submit = |bind: &wgpu::BindGroup| {
+    let submit = |bind: &rune_gpu::BindGroup| {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -389,10 +419,10 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
         }
         gpu.queue.submit([encoder.finish()])
     };
-    let time = |bind: &wgpu::BindGroup| {
+    let time = |bind: &rune_gpu::BindGroup| {
         let started = rune_core::time::now();
         let index = submit(bind);
-        if gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(5)) }).is_err() {
+        if gpu.device.poll(rune_gpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(5)) }).is_err() {
             gpu.assert_alive();
             panic!("a calibration submission didn't complete in 5 s");
         }
@@ -407,7 +437,7 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
     // bound on the next size's time whatever the round trip is) fits in `PLANNED_MOST`. No
     // submission is issued that a smaller one hasn't predicted fits. A software adapter (WARP)
     // runs the work on the CPU, with no GPU to reset; it stays at the first size.
-    let software = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let software = gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu;
     let mut step = (0, floor);
     let mut steps = vec![floor.as_micros()];
     while !software && step.0 + 1 < sizes.len() && step.1 * 4 <= PLANNED_MOST {
@@ -434,10 +464,10 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
         let planned = planned.min(PLANNED_MOST);
         let chunks = (planned.as_secs_f64() / per_chunk.as_secs_f64().max(1e-6)).ceil().clamp(1.0, f64::from(chunks_most)) as u32;
         renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16));
-        let probe = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let probe = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("present lock probe"),
             size: 4,
-            usage: wgpu::BufferUsages::COPY_DST,
+            usage: rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let submitted = rune_core::time::now();
@@ -446,7 +476,7 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = clear_pass(&mut encoder, &target.view, wgpu::Color::BLACK, renderer.timestamp_writes());
+            let mut pass = clear_pass(&mut encoder, &target.view, rune_gpu::Color::BLACK, renderer.timestamp_writes());
             renderer.draw(&mut pass, 0);
         }
         let (done, completed) = std::sync::mpsc::channel();
@@ -461,7 +491,7 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
             ("finished before the probe", at)
         } else {
             probe.destroy();
-            gpu.device.poll(wgpu::PollType::Poll).unwrap();
+            gpu.device.poll(rune_gpu::PollType::Poll).unwrap();
             match completed.try_recv() {
                 Err(TryRecvError::Empty) => {
                     let at = gpu.wait(&completed, Duration::from_secs(30));
@@ -486,7 +516,7 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
     panic!("on {name}, no attempt found the snatch write lock free while GPU work was pending: {outcomes:?}");
 }
 fn publish(s: &NativeSurface, b: ByteFrame, id: u64, native: bool) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if native {
         s.push(macos::PixelBuffer::from_bytes(&b).unwrap(), id).unwrap();
         return;
@@ -504,7 +534,7 @@ fn queued_video_frames_then_readback_on(gpu: Gpu) {
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            publish(s, synthetic(640, 360, 0), 0, cfg!(target_os = "macos"));
+            publish(s, synthetic(640, 360, 0), 0, cfg!(any(target_os = "macos", target_os = "ios")));
             let done = done.clone();
             s.set_observer(Arc::new(move |t| {
                 if t.completed_at.is_some() {
@@ -524,7 +554,7 @@ fn queued_video_frames_then_readback_on(gpu: Gpu) {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             {
                 let mut pass =
-                    clear_pass(&mut encoder, &target.view, wgpu::Color::TRANSPARENT, renderer.timestamp_writes());
+                    clear_pass(&mut encoder, &target.view, rune_gpu::Color::TRANSPARENT, renderer.timestamp_writes());
                 for i in 0..renderer.len() {
                     renderer.draw(&mut pass, i);
                 }
@@ -551,7 +581,7 @@ fn queued_video_frames_then_readback_on(gpu: Gpu) {
             timed += 1;
         }
     }
-    if gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    if gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
         assert!(timed > 0, "queued frames must still produce GPU timing samples");
     }
 }
@@ -560,7 +590,7 @@ on_each_backend!(video_gpu_colour_sharpness_geometry_and_lifetime, video_gpu_col
 fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
     // Other renderers (including the parallel burst test) may own native planes.
     // Their lifetime must not affect this renderer's ownership assertions.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let _unrelated = {
         let surface = NativeSurface::new();
         publish(&surface, synthetic(16, 16, 0), 0, true);
@@ -572,7 +602,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let surface = NativeSurface::new();
     let mut id = 0;
-    for native in [false, cfg!(target_os = "macos")] {
+    for native in [false, cfg!(any(target_os = "macos", target_os = "ios"))] {
         for format in [Format::Nv12Video, Format::Nv12Full] {
             for matrix in [Matrix::Bt601, Matrix::Bt709] {
                 for transfer in [Transfer::Srgb, Transfer::Bt709] {
@@ -653,16 +683,16 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
     surface.clear();
     assert!(weak.upgrade().is_some(), "renderer must retain its current frame");
     renderer.prepare(&gpu.device, &gpu.queue, &[], (256, 16));
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     assert!(weak.upgrade().is_none(), "old frame leaked after completion and removal");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     assert_eq!(renderer.live_planes(), 0, "CVMetalTexture ownership leaked");
     let (submitted, completed) = surface.counts();
     assert_eq!(submitted, completed);
     let timing = surface.timing().unwrap();
     assert_eq!(timing.frame_id, id);
     assert!(timing.completed_at.unwrap() >= timing.submitted_at);
-    if gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    if gpu.device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
         assert!(timing.gpu_end_seconds.is_some(), "timestamp query produced no times: {timing:?}");
         assert!(timing.gpu_end_seconds.unwrap() >= timing.gpu_start_seconds.unwrap());
     } else {
@@ -696,7 +726,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
     assert_eq!(p[(8 * 16 + 14) * 4 + 3], 0);
     assert_eq!(p[(8 * 16 + 8) * 4 + 3], 255);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         // Drop mailbox + renderer references while commands are encoded but unsubmitted.
         // The wgpu HAL ownership guard, not a borrowed CoreVideo/Metal pointer, must survive.
@@ -705,7 +735,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
         let target = Offscreen::new(&gpu.device, 16, 16);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
-            let mut pass = clear_pass(&mut encoder, &target.view, wgpu::Color::TRANSPARENT, None);
+            let mut pass = clear_pass(&mut encoder, &target.view, rune_gpu::Color::TRANSPARENT, None);
             renderer.draw(&mut pass, 0);
         }
         surface.clear();
@@ -750,7 +780,7 @@ on_each_backend!(mirrored_video_is_exact_cropped_centred_and_toggles_without_a_n
 fn mirrored_video_is_exact_cropped_centred_and_toggles_without_a_new_frame_on(gpu: Gpu) {
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut id = 0;
-    for native in [false, cfg!(target_os = "macos")] {
+    for native in [false, cfg!(any(target_os = "macos", target_os = "ios"))] {
         let surface = NativeSurface::new();
         surface.set_mirrored(true);
         let mut publish_next = |b: ByteFrame| {
@@ -902,7 +932,7 @@ fn turned(b: &ByteFrame, o: Orient) -> ByteFrame {
     ByteFrame { width, height, format: b.format, color: b.color, planes }
 }
 fn publish_oriented(s: &NativeSurface, b: ByteFrame, id: u64, native: bool, o: Orient) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     if native {
         s.push_oriented(macos::PixelBuffer::from_bytes(&b).unwrap(), id, o).unwrap();
         return;
@@ -932,7 +962,7 @@ on_each_backend!(oriented_frames_draw_like_frames_turned_upright, oriented_frame
 fn oriented_frames_draw_like_frames_turned_upright_on(gpu: Gpu) {
     let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut id = 0;
-    for native in [false, cfg!(target_os = "macos")] {
+    for native in [false, cfg!(any(target_os = "macos", target_os = "ios"))] {
         for m in ORIENTS {
             let o = Orient(m);
             for frame in [bgra_ramp(16, 8).0, synthetic(32, 16, 3)] {
@@ -957,9 +987,9 @@ fn oriented_frames_draw_like_frames_turned_upright_on(gpu: Gpu) {
 
 // A portrait clip stored sideways (display matrix rotate=90): its player buffers, drawn with
 // the track's orientation, match the upright poster AVFoundation decodes, quadrant by quadrant.
-#[cfg(target_os = "macos")]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
 on_each_backend!(rotated_clip_buffers_draw_upright_like_its_poster, rotated_clip_on_metal, rotated_clip_buffers_draw_upright_like_its_poster_on);
-#[cfg(target_os = "macos")]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media")))]
 fn rotated_clip_buffers_draw_upright_like_its_poster_on(gpu: Gpu) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/quadrants-rot90.mp4");
     let (upright, raw, o) = crate::video::test_frames(&crate::MediaSource::File(path), 0.125).unwrap();

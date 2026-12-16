@@ -1,0 +1,12 @@
+[package]
+name = "rune-split-macro"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Opt-in #[rune::split] proc-macro for lazy WebAssembly code-splitting boundaries in Rune."
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true

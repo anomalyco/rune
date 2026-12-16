@@ -19,15 +19,15 @@ pub(super) enum UploadPlan<'a> {
 #[inline]
 pub(in crate::native_surface::pipeline) fn byte_plane_formats(
     format: Format,
-) -> ([wgpu::TextureFormat; 2], bool, bool) {
+) -> ([rune_gpu::TextureFormat; 2], bool, bool) {
     match format {
         Format::Bgra => {
             #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
             {
                 (
                     [
-                        wgpu::TextureFormat::Rgba8Unorm,
-                        wgpu::TextureFormat::Rgba8Unorm,
+                        rune_gpu::TextureFormat::Rgba8Unorm,
+                        rune_gpu::TextureFormat::Rgba8Unorm,
                     ],
                     false,
                     true,
@@ -37,8 +37,8 @@ pub(in crate::native_surface::pipeline) fn byte_plane_formats(
             {
                 (
                     [
-                        wgpu::TextureFormat::Bgra8Unorm,
-                        wgpu::TextureFormat::Bgra8Unorm,
+                        rune_gpu::TextureFormat::Bgra8Unorm,
+                        rune_gpu::TextureFormat::Bgra8Unorm,
                     ],
                     false,
                     false,
@@ -47,21 +47,21 @@ pub(in crate::native_surface::pipeline) fn byte_plane_formats(
         }
         Format::Rgba16Float => (
             [
-                wgpu::TextureFormat::Rgba16Float,
-                wgpu::TextureFormat::Rgba16Float,
+                rune_gpu::TextureFormat::Rgba16Float,
+                rune_gpu::TextureFormat::Rgba16Float,
             ],
             false,
             false,
         ),
         Format::Nv12Video | Format::Nv12Full => (
-            [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm],
+            [rune_gpu::TextureFormat::R8Unorm, rune_gpu::TextureFormat::Rg8Unorm],
             true,
             false,
         ),
         Format::P010Video | Format::P010Full => (
             [
-                wgpu::TextureFormat::R16Unorm,
-                wgpu::TextureFormat::Rg16Unorm,
+                rune_gpu::TextureFormat::R16Unorm,
+                rune_gpu::TextureFormat::Rg16Unorm,
             ],
             true,
             false,
@@ -70,8 +70,8 @@ pub(in crate::native_surface::pipeline) fn byte_plane_formats(
 }
 
 #[inline]
-pub(super) fn byte_slot_residency(textures: &[wgpu::Texture; 2]) -> (u64, u32) {
-    let tex_bytes = |t: &wgpu::Texture| {
+pub(super) fn byte_slot_residency(textures: &[rune_gpu::Texture; 2]) -> (u64, u32) {
+    let tex_bytes = |t: &rune_gpu::Texture| {
         let bpp = u64::from(t.format().block_copy_size(None).unwrap_or(4));
         u64::from(t.width())
             .saturating_mul(u64::from(t.height()))
@@ -128,27 +128,27 @@ fn pack_sub_rows(
 }
 
 fn queue_write_rect(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
+    queue: &rune_gpu::Queue,
+    texture: &rune_gpu::Texture,
     [x, y, width, height]: [u32; 4],
     data: &[u8],
     offset: u64,
     bytes_per_row: u32,
 ) {
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
+        rune_gpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
-            origin: wgpu::Origin3d { x, y, z: 0 },
-            aspect: wgpu::TextureAspect::All,
+            origin: rune_gpu::Origin3d { x, y, z: 0 },
+            aspect: rune_gpu::TextureAspect::All,
         },
         data,
-        wgpu::TexelCopyBufferLayout {
+        rune_gpu::TexelCopyBufferLayout {
             offset,
             bytes_per_row: Some(bytes_per_row),
             rows_per_image: None,
         },
-        wgpu::Extent3d {
+        rune_gpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
@@ -158,10 +158,10 @@ fn queue_write_rect(
 
 #[allow(clippy::too_many_arguments)]
 fn write_plane_rect(
-    queue: &wgpu::Queue,
+    queue: &rune_gpu::Queue,
     staging: Option<&rune_staging::Staging>,
     scratch: &mut Vec<u8>,
-    texture: &wgpu::Texture,
+    texture: &rune_gpu::Texture,
     plane: &[u8],
     plane_width: u32,
     bpp: usize,
@@ -229,10 +229,10 @@ fn write_plane_rect(
 }
 
 pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
-    queue: &wgpu::Queue,
+    queue: &rune_gpu::Queue,
     staging: Option<&rune_staging::Staging>,
     scratch: &mut Vec<u8>,
-    textures: &[wgpu::Texture; 2],
+    textures: &[rune_gpu::Texture; 2],
     b: &ByteFrame,
     swizzle_bgra: bool,
     rect: [u32; 4],
@@ -289,18 +289,18 @@ pub(in crate::native_surface::pipeline) fn write_byte_frame_rect(
 }
 
 pub(in crate::native_surface::pipeline) fn create_byte_textures(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     width: u32,
     height: u32,
-    formats: [wgpu::TextureFormat; 2],
+    formats: [rune_gpu::TextureFormat; 2],
     biplanar: bool,
-) -> ([wgpu::Texture; 2], usize) {
+) -> ([rune_gpu::Texture; 2], usize) {
     let mut d0 = descriptor(width, height, formats[0]);
-    d0.usage |= wgpu::TextureUsages::COPY_DST;
+    d0.usage |= rune_gpu::TextureUsages::COPY_DST;
     let t0 = device.create_texture(&d0);
     if biplanar {
         let mut d1 = descriptor(width / 2, height / 2, formats[1]);
-        d1.usage |= wgpu::TextureUsages::COPY_DST;
+        d1.usage |= rune_gpu::TextureUsages::COPY_DST;
         ([t0, device.create_texture(&d1)], 2)
     } else {
         ([t0.clone(), t0], 1)

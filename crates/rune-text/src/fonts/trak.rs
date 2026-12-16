@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use parley::fontique::Blob;
+use super::blob::BlobBytes;
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, Tag};
 
@@ -117,8 +117,8 @@ impl Traks {
     }
 
     #[inline]
-    fn resolve(&mut self, data: &Blob<u8>, index: u32) -> &Option<Rc<Trak>> {
-        let key = (data.id(), index);
+    fn resolve(&mut self, data: &(impl BlobBytes + ?Sized), index: u32) -> &Option<Rc<Trak>> {
+        let key = (data.blob_id(), index);
         if self.last.as_ref().is_some_and(|(k, _)| *k == key) {
             return &self.last.as_ref().unwrap().1;
         }
@@ -126,7 +126,7 @@ impl Traks {
             .map
             .entry(key)
             .or_insert_with(|| {
-                FontRef::from_index(data.as_ref(), index)
+                FontRef::from_index(data.blob_bytes(), index)
                     .ok()
                     .and_then(|f| Trak::of(&f))
                     .map(Rc::new)
@@ -138,12 +138,12 @@ impl Traks {
 
     /// Returns whether `(data, index)` has an AAT `trak` table without cloning `Rc<Trak>`.
     #[inline]
-    pub(crate) fn has_trak(&mut self, data: &Blob<u8>, index: u32) -> bool {
+    pub(crate) fn has_trak(&mut self, data: &(impl BlobBytes + ?Sized), index: u32) -> bool {
         self.resolve(data, index).is_some()
     }
 }
 
-pub(crate) fn font_trak(traks: &mut Traks, data: &Blob<u8>, index: u32) -> Option<Rc<Trak>> {
+pub(crate) fn font_trak(traks: &mut Traks, data: &(impl BlobBytes + ?Sized), index: u32) -> Option<Rc<Trak>> {
     traks.resolve(data, index).clone()
 }
 

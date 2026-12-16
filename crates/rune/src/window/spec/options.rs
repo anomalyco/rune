@@ -11,9 +11,11 @@ pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 pub(crate) struct WindowOptionsExtra {
     pub(crate) native: Option<MacWindowOptions>,
     pub(crate) windows: Option<WindowsWindowOptions>,
+    pub(crate) linux: Option<LinuxWindowOptions>,
     pub(crate) resize_edges: Option<super::ResizeEdges>,
     pub(crate) transient: super::TransientSpec,
     pub(crate) inspect_deny_input: bool,
+    pub(crate) rest_after: Option<std::time::Duration>,
 }
 
 #[non_exhaustive]
@@ -96,6 +98,17 @@ impl WindowOptions {
         /// let _ = opts;
         /// ```
         windows(WindowsWindowOptions) => windows;
+        /// Amends Linux/BSD settings in place, preserving preset or prior `.linux(...)` calls. Ignored elsewhere.
+        ///
+        /// ```no_run
+        /// use rune::WindowOptions;
+        ///
+        /// let opts = WindowOptions::default()
+        ///     .borderless(true)
+        ///     .linux(|l| l.skip_taskbar(true));
+        /// let _ = opts;
+        /// ```
+        linux(LinuxWindowOptions) => linux;
     }
 
     /// A hidden, retained launcher. On macOS, prepares its first frame at alpha zero;
@@ -116,6 +129,12 @@ impl WindowOptions {
             min_size: Some((0.0, 0.0)), max_size: None, resizable: true, extra: None,
         }
     }
+    /// How long this window stays idle after presenting a frame before giving back unused
+    /// renderer and runtime caches (default `2 s`), like [`App::rest_after`](crate::App::rest_after).
+    /// Low-memory pressure still clamps to `1 s`, sustained active drawing still trims every
+    /// `30 s`, and hiding or full occlusion still gives back everything immediately.
+    pub fn rest_after(mut self, after: std::time::Duration) -> Self { self.extra_mut().rest_after = Some(after); self }
+    pub(crate) fn rest_after_override(&self) -> Option<std::time::Duration> { self.extra.as_ref().and_then(|e| e.rest_after) }
     /// Refuses synthetic `--inspect-socket` `input` and `action` calls for this window while
     /// keeping read-only inspection (`tree`, `tree.diff`, `find`, `snap`) available.
     pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
@@ -124,23 +143,29 @@ impl WindowOptions {
     pub(crate) fn extra_mut(&mut self) -> &mut WindowOptionsExtra { self.extra.get_or_insert_with(Default::default) }
     pub(crate) fn apply_to(
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
-        win: &mut WindowsWindowOptions, edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
-    ) {
+        win: &mut WindowsWindowOptions, linux: &mut LinuxWindowOptions,
+        edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
+    ) -> Option<std::time::Duration> {
         *mac = MacWindowOptions::default();
         *win = WindowsWindowOptions::default();
-        self.apply_pending_extra(mac, win, edges, tr);
+        *linux = LinuxWindowOptions::default();
+        let rest_after = self.apply_pending_extra(mac, win, linux, edges, tr);
         *target = self;
+        rest_after
     }
     pub(crate) fn apply_pending_extra(
         &mut self, mac: &mut MacWindowOptions, win: &mut WindowsWindowOptions,
-        edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
-    ) {
-        let Some(extra) = self.extra.as_mut() else { return };
+        linux: &mut LinuxWindowOptions, edges: &mut super::ResizeEdges, tr: &mut super::TransientSpec,
+    ) -> Option<std::time::Duration> {
+        let extra = self.extra.as_mut()?;
         if let Some(n) = extra.native.take() { *mac = n; }
         if let Some(w) = extra.windows.take() { *win = w; }
+        if let Some(l) = extra.linux.take() { *linux = l; }
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
+        let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
         if !extra.inspect_deny_input { self.extra = None; }
+        rest_after
     }
 
     /// The window's minimum and maximum content sizes, with `AppSpec::min_size` as the
@@ -154,12 +179,12 @@ impl WindowOptions {
 
     /// The minimum a window that fits its content height opens with: the content sets the
     /// height, so the default minimum height doesn't apply.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn fit_min_size(&self, app_min: Option<(f32, f32)>) -> Option<(f32, f32)> {
         if app_min.is_none() && self.min_size.is_none() { Some((DEFAULT_MIN_SIZE.0, 0.0)) } else { app_min }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn attributes_with_theme(
         &self, title: &str, size: (f32, f32), app_min: Option<(f32, f32)>,
         visible: bool, theme: Option<winit::window::Theme>,
@@ -167,7 +192,7 @@ impl WindowOptions {
         self.attributes(title, size, app_min, visible).with_theme(theme)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn attributes(&self, title: &str, size: (f32, f32), app_min: Option<(f32, f32)>, visible: bool) -> winit::window::WindowAttributes {
         use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
         use winit::window::{Window, WindowButtons, WindowLevel};
@@ -201,8 +226,8 @@ impl WindowOptions {
 /// Whether a Windows window should set `WS_EX_NOREDIRECTIONBITMAP`: only when the window is
 /// transparent and DirectComposition (`DxgiFromVisual`) is active.
 #[cfg(any(target_os = "windows", test))]
-pub(crate) const fn needs_no_redirection_bitmap(transparent: bool, swapchain: wgpu::Dx12SwapchainKind) -> bool {
-    transparent && matches!(swapchain, wgpu::Dx12SwapchainKind::DxgiFromVisual)
+pub(crate) const fn needs_no_redirection_bitmap(transparent: bool, swapchain: rune_gpu::Dx12SwapchainKind) -> bool {
+    transparent && matches!(swapchain, rune_gpu::Dx12SwapchainKind::DxgiFromVisual)
 }
 
 /// Colour space for a macOS window's presentation (`NSWindow.colorSpace` and its
@@ -681,7 +706,9 @@ pub(crate) fn represented_file_title(path: &std::path::Path) -> Option<String> {
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn represented_path_is_dir(path: &std::path::Path) -> bool { path.to_string_lossy().ends_with('/') }
 
+mod linux;
 mod windows;
+pub use linux::LinuxWindowOptions;
 pub use windows::WindowsWindowOptions;
 
 #[cfg(test)]
@@ -691,6 +718,9 @@ impl WindowOptions {
     }
     pub(crate) fn windows_options(&self) -> WindowsWindowOptions {
         self.extra.as_ref().and_then(|e| e.windows.clone()).unwrap_or_default()
+    }
+    pub(crate) fn linux_options(&self) -> LinuxWindowOptions {
+        self.extra.as_ref().and_then(|e| e.linux).unwrap_or_default()
     }
     pub(crate) fn resize_edges_override(&self) -> Option<super::ResizeEdges> {
         self.extra.as_ref().and_then(|e| e.resize_edges)

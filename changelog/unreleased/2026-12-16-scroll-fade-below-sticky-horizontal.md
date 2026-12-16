@@ -1,0 +1,1 @@
+- Inset horizontal `ScrollFade::below_sticky` side fades and clips to the inner edge of stuck `El::sticky_left` / `El::sticky_right` groups (including multi-column frozen table groups and `Direction::Rtl` mirroring) so scrolled cells fade smoothly beside frozen columns instead of cutting hard beneath them while frozen cells stay unclipped and unfaded (#7931).

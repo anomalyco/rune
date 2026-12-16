@@ -4,11 +4,16 @@ use core::fmt::Display;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rune_core::{Tracked, TrackedToken};
+use rune_core::{
+    DateFieldFormat, DateLocaleData, DateLocaleSource, DecimalSymbols, HourCycle, NameWidth,
+    Tracked, TrackedToken, Weekday,
+};
 
 use crate::Decimal;
 use crate::catalog::{Catalog, Key, LocaleInfo, PluralKey};
-use crate::format::{Formats, PluralCategory};
+use crate::format::{
+    DateSkeleton, Formats, PluralCategory, RelativeNumeric, RelativeUnit, TimeZone,
+};
 
 const ROOT_LOCALE: LocaleInfo = LocaleInfo::new("und", "und", "und", false);
 
@@ -69,7 +74,9 @@ impl I18n {
     /// A monotonic revision counter incremented whenever [`I18n::set_locale`] changes the active
     /// locale or [`I18n::invalidate`] is called. Does not record a reactive read.
     pub fn locale_revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
+        self.revision
+            .load(Ordering::Acquire)
+            .wrapping_add(self.catalog.revision())
     }
 
     /// The lightweight [`Copy`] reactive token for this translator's locale cell. Obtaining the
@@ -230,10 +237,92 @@ impl I18n {
         self.formats().list_or(items.iter().map(AsRef::as_ref))
     }
 
+    /// Decimal and thousands-grouping separators for the current locale.
+    pub fn decimal_symbols(&self) -> DecimalSymbols {
+        self.formats().decimal_symbols()
+    }
+
+    /// Short numeric date segment order, separators, and padding rules for the current locale.
+    pub fn date_field_format(&self) -> DateFieldFormat {
+        self.formats().date_field_format()
+    }
+
+    /// Default 12-hour vs. 24-hour clock cycle for the current locale (honoring `-u-hc-*`).
+    pub fn hour_cycle(&self) -> HourCycle {
+        self.formats().hour_cycle()
+    }
+
+    /// The message for `key` evaluated as ICU MessageFormat (also supporting `{{name}}`) with
+    /// typed [`crate::Arg`] arguments (`plural`, `selectordinal`, `select`, `#`, nesting).
+    pub fn format_args(&self, key: Key, args: &[(&str, crate::icu::Arg<'_>)]) -> String {
+        let locale = self.locale();
+        let template = self.text_in(locale, key);
+        crate::icu::render(template, self.formats_for(locale), args)
+    }
+
+    /// The CLDR ordinal plural category for `count` in the current locale.
+    pub fn ordinal(&self, count: u64) -> PluralCategory {
+        self.formats().ordinal(count)
+    }
+
+    /// The CLDR ordinal plural category for signed integer `count` in the current locale (uses
+    /// `count.unsigned_abs()` so `i64::MIN` never overflows).
+    pub fn ordinal_i64(&self, count: i64) -> PluralCategory {
+        self.formats().ordinal_i64(count)
+    }
+
+    /// Formats `epoch_ms` as a localized date according to `skeleton` in `tz` (reactive to locale
+    /// changes).
+    pub fn date(&self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
+        self.formats().date_time(epoch_ms, skeleton, tz)
+    }
+
+    /// Formats `epoch_ms` as a localized time according to `skeleton` in `tz` (reactive to locale
+    /// changes).
+    pub fn time(&self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
+        self.formats().date_time(epoch_ms, skeleton, tz)
+    }
+
+    /// Formats `epoch_ms` as a localized date/time according to `skeleton` in `tz` (reactive to
+    /// locale changes).
+    pub fn date_time(&self, epoch_ms: i64, skeleton: DateSkeleton, tz: TimeZone) -> String {
+        self.formats().date_time(epoch_ms, skeleton, tz)
+    }
+
+    /// Formats a relative offset `value` in `unit` in the current locale (reactive to locale
+    /// changes).
+    pub fn relative(&self, value: i64, unit: RelativeUnit, numeric: RelativeNumeric) -> String {
+        self.formats().relative(value, unit, numeric)
+    }
+
+    /// Standalone (nominative) month names (`January..December`) at `width` in the current locale
+    /// (reactive to locale changes).
+    pub fn month_names(&self, width: NameWidth) -> [String; 12] {
+        self.formats().month_names(width)
+    }
+
+    /// Standalone weekday names (`Sunday..Saturday`) at `width` in the current locale (reactive to
+    /// locale changes).
+    pub fn weekday_names(&self, width: NameWidth) -> [String; 7] {
+        self.formats().weekday_names(width)
+    }
+
+    /// Localized 12-hour day-period markers `(AM, PM)` in the current locale (reactive to locale
+    /// changes).
+    pub fn day_periods(&self) -> (String, String) {
+        self.formats().day_periods()
+    }
+
+    /// First day of the week for the current locale (honoring `-u-fw-*` and CLDR `weekData`).
+    pub fn first_day_of_week(&self) -> Weekday {
+        self.formats().first_day_of_week()
+    }
+
     #[inline]
     fn record_read(&self) {
         if rune_core::tracked::is_recording() {
             self.locale_token().record();
+            self.catalog.token().record();
         }
     }
 
@@ -277,6 +366,12 @@ impl I18n {
         static ROOT: OnceLock<Formats> = OnceLock::new();
         let all = self.formats.get_or_init(|| self.locales().iter().map(|locale| Formats::new(locale.tag())).collect());
         all.get(locale).or_else(|| all.first()).unwrap_or_else(|| ROOT.get_or_init(Formats::root))
+    }
+}
+
+impl DateLocaleSource for I18n {
+    fn date_locale_data(&self) -> DateLocaleData {
+        self.formats().date_locale_data()
     }
 }
 

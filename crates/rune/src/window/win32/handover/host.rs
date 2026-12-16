@@ -281,11 +281,15 @@ impl Host {
                     crate::marks::mark("window.shown");
                 }
                 w.presented = None;
-                let tier = crate::render::render_tier_for_adapter(&gpu.adapter.get_info());
+                let gpu_info = std::sync::Arc::new(gpu.adapter.get_info());
+                let tier = crate::render::render_tier_for_adapter(&gpu_info);
+                self.native_handle.set_gpu_adapter_info(Some(gpu_info.clone()));
+                self.shared.set_gpu_adapter_info(Some(gpu_info.clone()));
                 {
                     let rt = self.app.rt_mut();
                     rt.set_renderer_kind(crate::RendererKind::Gpu);
                     rt.set_render_tier(Some(tier));
+                    rt.set_gpu_adapter_info(Some(gpu_info));
                 }
                 crate::marks::mark("gpu.window.handed");
             }
@@ -302,7 +306,7 @@ impl Host {
         w.surface_ok = true;
         w.bump_swap_generation();
         w.configure_compositor_pace(gpu.backend());
-        if gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        if gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu {
             w.surface_retries.note_software();
         }
         // The window changed size while the GPU was made.
@@ -363,7 +367,7 @@ impl Host {
         self.terminal_loss.note_frame_texture_acquired_direct();
         let target_format = crate::window::blend_target(l.config.format, self.app.rt().srgb_blend());
         debug_assert_eq!(renderer.format(), target_format);
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: (target_format != l.config.format).then_some(target_format), ..Default::default() });
+        let view = frame.texture.create_view(&rune_gpu::TextureViewDescriptor { format: (target_format != l.config.format).then_some(target_format), ..Default::default() });
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         let size = (l.config.width, l.config.height);
         {
@@ -402,6 +406,7 @@ impl Host {
                 renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
                 renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
                 renderer.set_backdrop_filters(rt.backdrop_filters());
+                renderer.set_effect_backdrops(rt.effect_backdrops());
                 renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
                 renderer.draw(&mut enc, &view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
             }
@@ -412,17 +417,17 @@ impl Host {
         // A copy of the frame, for the drift count once it's the one the window commits to: only
         // when it's asked for (`RUNE_CPU_BOOT_DRIFT`), as the count is a diagnostic.
         *readback = (crate::render::cpu_boot::drift_wanted()
-            && l.config.usage.contains(wgpu::TextureUsages::COPY_SRC)
-            && l.config.format.remove_srgb_suffix() == wgpu::TextureFormat::Bgra8Unorm).then(|| {
+            && l.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC)
+            && l.config.format.remove_srgb_suffix() == rune_gpu::TextureFormat::Bgra8Unorm).then(|| {
             let (width, height) = size;
-            let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("rune hand-over readback"), size: u64::from(row) * u64::from(height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-            enc.copy_texture_to_buffer(frame.texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } },
-                wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+            let row = (width * 4).div_ceil(rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT) * rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let buffer = gpu.device.create_buffer(&rune_gpu::BufferDescriptor { label: Some("rune hand-over readback"), size: u64::from(row) * u64::from(height), usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            enc.copy_texture_to_buffer(frame.texture.as_image_copy(), rune_gpu::TexelCopyBufferInfo { buffer: &buffer, layout: rune_gpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } },
+                rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 });
             Readback { buffer, row, size: (width, height) }
         });
         if self.terminal_loss.is_terminal() {
-            if matches!(rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll), Err(rune_gpu::health::PollFailed::Lost)) {
+            if matches!(rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll), Err(rune_gpu::health::PollFailed::Lost)) {
                 gpu.mark_lost();
             }
             if gpu.sample_removal() || gpu.is_lost() || self.terminal_loss.is_failed() {
@@ -450,7 +455,7 @@ impl Host {
         // A thread waits for the GPU and wakes the loop, which commits (`hand_over_if_done`).
         let (waiting, handle) = (gpu.clone(), self.native_handle.clone());
         let spawned = std::thread::Builder::new().name("rune-gpu-wait".into()).spawn(move || {
-            rune_gpu::health::poll(&waiting.device, wgpu::PollType::wait_indefinitely()).ok();
+            rune_gpu::health::poll(&waiting.device, rune_gpu::PollType::wait_indefinitely()).ok();
             handle.send(WakeEvent::GpuReady);
         });
         if let Err(error) = spawned {
@@ -478,7 +483,7 @@ impl Host {
         match &mut w.native.mode {
             SurfaceMode::HandingOver { done: Some((done, _)), tries, .. } => {
                 let tries = *tries;
-                rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+                rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
                 let lost = gpu.is_lost();
                 if !lost && !done.load(Ordering::Acquire) { return; }
                 let committed = if lost { Err("its device was lost".to_owned()) } else if let SurfaceMode::HandingOver { handover, .. } = &w.native.mode { handover.commit() } else { unreachable!() };
@@ -525,12 +530,16 @@ impl Host {
                 w.presented = None;
                 // What was asked for while the GPU finished its frame draws now, on the GPU.
                 w.request_redraw();
-                let tier = crate::render::render_tier_for_adapter(&gpu.adapter.get_info());
+                let gpu_info = std::sync::Arc::new(gpu.adapter.get_info());
+                let tier = crate::render::render_tier_for_adapter(&gpu_info);
+                self.native_handle.set_gpu_adapter_info(Some(gpu_info.clone()));
+                self.shared.set_gpu_adapter_info(Some(gpu_info.clone()));
                 {
                     let rt = self.app.rt_mut();
                     renderer.attach_text(&mut rt.text.atlas);
                     rt.set_renderer_kind(crate::RendererKind::Gpu);
                     rt.set_render_tier(Some(tier));
+                    rt.set_gpu_adapter_info(Some(gpu_info));
                 }
                 self.sync_window_backdrop(false);
                 self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Handover);
@@ -588,9 +597,12 @@ impl Host {
         // Its hand-over frame took the atlases' dirty rows into the renderer that just went: the
         // next try's renderer starts empty and gets them all again.
         if handing_over { crate::window::cpu_takes_atlases_back(self.app.rt_mut()); }
+        self.native_handle.set_gpu_adapter_info(None);
+        self.shared.set_gpu_adapter_info(None);
         {
             let rt = self.app.rt_mut();
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.set_gpu_adapter_info(None);
             rt.reset_shader_statuses();
             if permanently_failed {
                 rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));

@@ -16,34 +16,32 @@ use rune_core::sync::Mutex;
 use super::super::Obj;
 use super::super::queue::MetalQueue;
 use super::super::submit::State;
-#[cfg(feature = "metal-ray-query")]
-use super::probe_residency_set;
 use super::{ErrorScopes, Lost, MetalDevice, Shared};
 
 pub(in crate::metal) fn new(
     device: Obj<dyn MTLDevice>,
     caps: crate::features::MetalCapabilities,
-    supported_features: wgpu::Features,
-    desc: &wgpu::DeviceDescriptor<'_>,
-) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
-    if desc.required_features.intersects(wgpu::Features::all_experimental_mask())
+    supported_features: crate::types::Features,
+    desc: &crate::types::DeviceDescriptor<crate::types::Label<'_>>,
+) -> Result<(MetalDevice, MetalQueue), crate::types::RequestDeviceError> {
+    if desc.required_features.intersects(crate::types::Features::all_experimental_mask())
         && !desc.experimental_features.is_enabled()
     {
-        return Err(wgpu::RequestDeviceError::from_message(
-            "Experimental features require `ExperimentalFeatures::enabled()`".into(),
+        return Err(crate::types::RequestDeviceError::from_message(
+            "Experimental features require `ExperimentalFeatures::enabled()`",
         ));
     }
     let unsupported = desc.required_features - supported_features;
     if !unsupported.is_empty() {
-        return Err(wgpu::RequestDeviceError::from_message(format!(
+        return Err(crate::types::RequestDeviceError::from_message(format!(
             "Metal device does not support required features: {unsupported:?}",
         )));
     }
     let queue = device.newCommandQueue().ok_or_else(|| {
-        wgpu::RequestDeviceError::from_message("Metal device could not create a command queue".into())
+        crate::types::RequestDeviceError::from_message("Metal device could not create a command queue")
     })?;
     let event = device.newSharedEvent().ok_or_else(|| {
-        wgpu::RequestDeviceError::from_message("Metal device does not support MTLSharedEvent".into())
+        crate::types::RequestDeviceError::from_message("Metal device does not support MTLSharedEvent")
     })?;
     #[cfg(debug_assertions)]
     {
@@ -66,41 +64,23 @@ pub(in crate::metal) fn new(
     let hw_max_color = crate::features::max_color_attachments(caps);
     let max_color_attachments = desc.required_limits.max_color_attachments.min(hw_max_color);
     let apple4 = device.supportsFamily(MTLGPUFamily::Apple4);
-    let apple7 = device.supportsFamily(MTLGPUFamily::Apple7);
     let hw_max_bytes = crate::features::max_color_attachment_bytes_per_sample(apple4, caps);
     let max_color_attachment_bytes_per_sample = desc
         .required_limits
         .max_color_attachment_bytes_per_sample
         .min(hw_max_bytes);
-    let hw_max_array_elements = crate::binding_array::max_elements_per_shader_stage(apple4, caps);
-    let hw_max_array_samplers = crate::binding_array::max_sampler_elements_per_shader_stage(apple7, caps);
-    let binding_array_limits = crate::binding_array::BindingArrayLimits {
-        max_elements_per_shader_stage: desc
-            .required_limits
-            .max_binding_array_elements_per_shader_stage
-            .min(hw_max_array_elements),
-        max_sampler_elements_per_shader_stage: desc
-            .required_limits
-            .max_binding_array_sampler_elements_per_shader_stage
-            .min(hw_max_array_samplers),
-    };
     let sample_counts = crate::features::SampleCounts {
         x2: device.supportsTextureSampleCount(2),
         x4: device.supportsTextureSampleCount(4),
         x8: device.supportsTextureSampleCount(8),
     };
-    let hw_rq = crate::ray_query::adapter_limits(caps);
-    let ray_query_limits = crate::ray_query::RayQueryLimits::clamp_for_device(
-        desc.required_features,
-        &desc.required_limits,
-        hw_rq,
-    );
-    #[cfg(feature = "metal-ray-query")]
-    let supports_residency_set = probe_residency_set(&device);
     let supports_indirect = crate::features::supports_indirect_first_instance(caps);
     let supports_bgr10_xr = caps.apple3 && objc2::available!(macos = 11.0, ios = 10.0, tvos = 10.0, visionos = 1.0);
     let msl = AtomicU16::new(crate::msl_version::encode_msl_version(caps.msl_version));
     let shared = Arc::new(Shared {
+        key: crate::types::DeviceKey::next(),
+        error_gen: AtomicU64::new(0),
+        error_hub: crate::error_hub::ErrorHub::new(),
         queue,
         event,
         msl,
@@ -112,12 +92,6 @@ pub(in crate::metal) fn new(
         supports_indirect,
         supports_bgr10_xr,
         device_features: desc.required_features,
-        binding_array_limits,
-        ray_query_limits,
-        #[cfg(feature = "metal-ray-query")]
-        supports_residency_set,
-        #[cfg(all(test, feature = "metal-ray-query"))]
-        force_legacy_residency: AtomicBool::new(false),
         counter_caps,
         timestamp_period,
         state: Mutex::new(State::default()),
@@ -128,15 +102,12 @@ pub(in crate::metal) fn new(
         render_pipelines: Arc::default(),
         recording: AtomicUsize::new(0),
         blit_encoders: AtomicU64::new(0),
-        #[cfg(test)]
         shared_texture_zeros: AtomicU64::new(0),
         has_spares: AtomicBool::new(false),
         spare_stores: Mutex::new(Vec::new()),
         zeros: OnceLock::new(),
         timestamp_scratch: OnceLock::new(),
         default_external_texture_params: OnceLock::new(),
-        #[cfg(feature = "metal-ray-query")]
-        rt_zero_buffer: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
         builtin: Mutex::new(crate::builtin_lib::BuiltinLibSet::new()),
         lost: Mutex::new(Lost::default()),
@@ -149,15 +120,6 @@ pub(in crate::metal) fn new(
     });
     let mut limits = desc.required_limits.clone();
     limits.max_color_attachments = max_color_attachments;
-    limits.max_binding_array_elements_per_shader_stage = binding_array_limits.max_elements_per_shader_stage;
-    limits.max_binding_array_sampler_elements_per_shader_stage = binding_array_limits.max_sampler_elements_per_shader_stage;
-    limits.max_blas_primitive_count = ray_query_limits.max_blas_primitive_count;
-    limits.max_blas_geometry_count = ray_query_limits.max_blas_geometry_count;
-    limits.max_tlas_instance_count = ray_query_limits.max_tlas_instance_count;
-    limits.max_acceleration_structures_per_shader_stage = ray_query_limits.max_acceleration_structures_per_shader_stage;
-    limits.max_buffers_and_acceleration_structures_per_shader_stage = limits
-        .max_buffers_and_acceleration_structures_per_shader_stage
-        .min(crate::ray_query::MAX_BUFFERS_AND_ACCELERATION_STRUCTURES_PER_SHADER_STAGE);
     let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits };
     Ok((device, MetalQueue(shared)))
 }

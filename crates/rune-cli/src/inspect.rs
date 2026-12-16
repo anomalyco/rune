@@ -24,10 +24,10 @@ use crate::capture::read_file_bounded;
 use crate::inspect_mcp::{forward_input_rpc, send_inspect_rpc};
 
 pub use args::{
-    InspectActionArgs, InspectActionTarget, InspectCallArgs, InspectCaptureSaveArgs,
-    InspectClockArgs, InspectCommand, InspectHelloArgs, InspectInputArgs, InspectJsonSource,
-    InspectMcpArgs, InspectSnapArgs, InspectTreeArgs, InspectTreeDiffArgs, InspectWaitArgs,
-    InspectWindowsArgs,
+    InspectA11yAuditArgs, InspectActionArgs, InspectActionTarget, InspectCallArgs,
+    InspectCaptureSaveArgs, InspectClockArgs, InspectCommand, InspectHelloArgs, InspectInputArgs,
+    InspectJsonSource, InspectMcpArgs, InspectSnapArgs, InspectTreeArgs, InspectTreeDiffArgs,
+    InspectWaitArgs, InspectWindowsArgs,
 };
 pub use compat::{
     ClientVersionInfo, CompatDiagnostic, CompatSeverity, INSPECT_PROTOCOL_MIN_VERSION,
@@ -48,6 +48,7 @@ impl InspectCommand {
             Self::Windows(a) => &a.socket,
             Self::Tree(a) => &a.socket,
             Self::TreeDiff(a) => &a.socket,
+            Self::A11yAudit(a) => &a.socket,
             Self::Action(a) => &a.socket,
             Self::Input(a) => &a.socket,
             Self::Snap(a) => &a.socket,
@@ -189,6 +190,25 @@ pub(crate) fn build_rpc_call_with_reader<R: Read>(
                 params.insert("allowKeys".into(), json!(opts.allow_keys));
             }
             Ok(("tree.diff".into(), Value::Object(params), opts.compact))
+        }
+        InspectCommand::A11yAudit(opts) => {
+            let mut params = Map::new();
+            if let Some(w) = &opts.window {
+                params.insert("window".into(), json!(w));
+            }
+            if opts.contrast {
+                params.insert("contrast".into(), json!(true));
+            }
+            if let Some(min_target) = opts.min_target_size {
+                params.insert("minTargetSize".into(), json!(min_target));
+            }
+            if !opts.disable.is_empty() {
+                params.insert("disable".into(), json!(opts.disable));
+            }
+            if !opts.allow_keys.is_empty() {
+                params.insert("allowKeys".into(), json!(opts.allow_keys));
+            }
+            Ok(("a11y.audit".into(), Value::Object(params), opts.compact))
         }
         InspectCommand::Action(opts) => {
             let mut params = Map::new();

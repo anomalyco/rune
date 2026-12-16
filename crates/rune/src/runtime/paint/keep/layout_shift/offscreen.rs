@@ -52,7 +52,7 @@ pub(super) fn offscreen_still_hidden_x(
 ) -> bool {
     if (sr.flags & shift::SHIFT_OFF) == 0
         || (fade_changed && (sr.flags & shift::INNER_CLIP) != 0)
-        || r.inst[0] != r.inst[1]
+        || !r.inst_empty()
         || (r.range_mask & (RANGE_IMAGES | RANGE_HIT_ANY)) != 0
     {
         return false;
@@ -131,8 +131,30 @@ impl RuntimeCore {
     /// Fast-skips a dirty `SCAN_KEEP` subtree `i..end` strictly outside `intersect(vis_clip, vp)`
     /// by `> 2.0 px`, including scroll-clipped offscreen overscan rows inside virtual and settled
     /// growth lists while preserving exact `Inh`, `PaintRec`, and `ShiftRec` state.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint) fn try_skip_offscreen_subtree(
+        &mut self,
+        i: usize,
+        pinh: &Inh,
+        pinh_clips: ([f32; 4], [f32; 4]),
+        pcold_buf: Option<&InhCold>,
+        parent_cold: u32,
+        parent_clip_id: u16,
+        vp: [f32; 4],
+        s: f32,
+        tree_order: bool,
+    ) -> Option<usize> {
+        let k = &self.paint.keep;
+        if tree_order || !k.recording || !k.on || k.in_lifted || !k.recs[i].keep() {
+            return None;
+        }
+        self.try_skip_offscreen_subtree_active(i, pinh, pinh_clips, pcold_buf, parent_cold, parent_clip_id, vp, s, tree_order)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_skip_offscreen_subtree_active(
         &mut self,
         i: usize,
         pinh: &Inh,
@@ -157,7 +179,7 @@ impl RuntimeCore {
             || !k.recording
             || !k.on
             || k.in_lifted
-            || !k.recs[i].keep
+            || !k.recs[i].keep()
             || self.paint.is_snapshot()
             || self.paint.is_capturing_retained()
             || self.tree.has_sticky
@@ -175,14 +197,9 @@ impl RuntimeCore {
             || pcold_buf.is_some()
             || parent_clip_id == inh::CLIP_OVERFLOW
             || pinh.flags != 0
-            || pinh.turn != 0
-            || pinh.mark != 0
-            || pinh.scale != 1.0
+            || pinh.mod_id != 0
             || pinh.scale_motion != ScaleMotion::Still
             || pinh.opacity != 1.0
-            || pinh.paint_opacity != 1.0
-            || pinh.hit_opacity != 1.0
-            || pinh.group != 0.0
             || pinh.cold != parent_cold
             || pinh.clip_id != parent_clip_id
             || pinh_clips.0.map(f32::to_bits) != pinh_clips.1.map(f32::to_bits)
@@ -230,7 +247,7 @@ impl RuntimeCore {
                 || n.vis.tracks_hover_paint()
                 || n.handlers
                     .get()
-                    .is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some())
+                    .is_some_and(|h| h.has_press_scale() || h.press_offset.is_some())
                 || n.cold
                     .get()
                     .and_then(|c| c.rare.get())
@@ -345,6 +362,7 @@ impl RuntimeCore {
                 && !self.scene.store().is_node_animating(n.id)
                 && !(n.vis.tracks_press() && self.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0);
             let k = &mut self.paint.keep;
+            let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
             k.recs[j] = PaintRec {
                 id: n.id,
                 own: k.own_at[j],
@@ -352,17 +370,15 @@ impl RuntimeCore {
                 epoch: n.epoch,
                 up: n.parent().map_or(0, |pr| (j - pr) as u32),
                 end: k.end[j],
-                inst: [inst_pos, inst_pos],
-                glyphs: 0,
-                extra_base: NONE,
+                inst_start: inst_pos,
+                extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, 0),
+                inst_len: 0,
                 range_mask: 0,
-                flags: REC_FLAG_FITS | if lv { REC_FLAG_LAYOUT_VIS } else { 0 },
-                keep: true,
-                capture_slot: 0,
+                flags: REC_FLAG_FITS | REC_FLAG_KEEP | if lv { REC_FLAG_LAYOUT_VIS } else { 0 },
             };
             k.shift[j] = shift::ShiftRec {
                 inh_base: inh_base_i,
-                origin,
+                origin_id,
                 bounds,
                 cull,
                 flags,
@@ -379,6 +395,187 @@ impl RuntimeCore {
             fold_child_rec(&self.tree.nodes, k, i, p);
         }
         k.hi = k.hi.max(end);
+        Some(len)
+    }
+
+    /// Bulk-skips a contiguous unpinned offscreen `DEFERRED_OFFSCREEN` row run `[run_start..run_end)`
+    /// inside an active [`crate::runtime::commit::eager_scroll_cull::EagerCullViewport`] when
+    /// `PaintKeep` is active on identical topology, every node in the run is `SCAN_CLEAN` with
+    /// empty offscreen previous records strictly outside `intersect(vis_clip, vp)`, and scroll
+    /// origin is unchanged. Copies `prev` records/shifts/drawn in one sequential pass and folds
+    /// each row root into `list_idx`, avoiding thousands of per-row `keep_open` + `Scene` lookups.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime::paint) fn try_skip_deferred_cull_run(
+        &mut self,
+        i: usize,
+        node_parent: Option<usize>,
+        vp: [f32; 4],
+        tree_order: bool,
+    ) -> Option<usize> {
+        let parent = node_parent?;
+        let n_nodes = self.tree.nodes.len();
+        let k = &self.paint.keep;
+        if tree_order
+            || !k.recording
+            || !k.on
+            || k.in_lifted
+            || !k.last_same_topo
+            || k.prev.len() != n_nodes
+            || k.prev_shift.len() != n_nodes
+            || k.drawn.len() != n_nodes
+            || self.paint.drawn.len() != n_nodes
+            || self.paint.inh_scratch.len() != n_nodes
+            || self.paint.is_snapshot()
+            || self.paint.is_capturing_retained()
+            || self.tree.has_sticky
+            || self.tree.has_dissolve
+            || self.tree.has_cache
+            || self.tree.has_versioned_shapes()
+            || k.cycles.has_open_cycle()
+            || !self.motion.loops_is_empty()
+            || !self.scene.exiting().is_empty()
+            || self.host.system_invert_colors
+            || !self.paint.self_origin_delta.is_empty()
+            || !self.paint.offset_snap_now.is_empty()
+            || self.paint.paint_rank.is_some()
+            || !self.paint.row_dy.is_empty()
+            || !self.paint.row_h.is_empty()
+            || !self.paint.row_mask.is_empty()
+        {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        if !k.force_copy {
+            return None;
+        }
+        let (run_start, run_end) = self
+            .commit
+            .eager_scroll_cull
+            .viewports()
+            .iter()
+            .find_map(|c| {
+                (c.list_idx() == parent)
+                    .then(|| c.unpinned_offscreen_run_at(&self.tree.nodes, i))
+                    .flatten()
+            })?;
+        if run_start != i || run_end <= run_start + 1 || run_end > n_nodes {
+            return None;
+        }
+        let pinh = self.paint.inh_scratch[parent];
+        let pcold = self.paint.inh_cold_of(&pinh);
+        let pinh_clips = self.paint.inh_clips_of(&pinh);
+        if pinh.clip_id == inh::CLIP_OVERFLOW
+            || pinh.flags != 0
+            || pinh.mod_id != 0
+            || pinh.scale_motion != ScaleMotion::Still
+            || pinh.opacity != 1.0
+            || pinh_clips.0.map(f32::to_bits) != pinh_clips.1.map(f32::to_bits)
+            || !inh_cold_allows_offscreen_skip(pcold)
+        {
+            return None;
+        }
+        let vis_clip = pinh_clips.1;
+        let eff_clip = [
+            vis_clip[0].max(vp[0]),
+            vis_clip[1].max(vp[1]),
+            vis_clip[2].min(vp[2]),
+            vis_clip[3].min(vp[3]),
+        ];
+        if !eff_clip.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
+        let origin_bits = origin.map(f32::to_bits);
+        // Validate the maximal clean prefix of complete rows so a single dirty row near the end
+        // of the run still bulk-skips all preceding rows in O(N) total work without O(N^2) rescans.
+        let nodes = &self.tree.nodes;
+        let mut last_origin_id = u32::MAX;
+        let mut valid_end = run_start;
+        let mut failed = false;
+        for j in run_start..run_end {
+            if j > run_start && nodes[j].parent() == Some(parent) {
+                valid_end = j;
+            }
+            if (k.scan_flags[j] & SCAN_CLEAN) == 0 {
+                failed = true;
+                break;
+            }
+            let pr = k.prev[j];
+            let ps = k.prev_shift[j];
+            if !pr.inst_empty()
+                || pr.range_mask != 0
+                || (ps.flags & shift::SHIFT_OFF) == 0
+                || (ps.flags & shift::INNER_ROUND) != 0
+                || ps.contain != 0
+            {
+                failed = true;
+                break;
+            }
+            if ps.origin_id != last_origin_id {
+                let po = k.prev_origin_of(ps);
+                if po.map(f32::to_bits) != origin_bits {
+                    failed = true;
+                    break;
+                }
+                last_origin_id = ps.origin_id;
+            }
+            if !(ps.cull[3] < eff_clip[1] - 4.0 || ps.cull[1] > eff_clip[3] + 4.0) {
+                failed = true;
+                break;
+            }
+        }
+        if !failed {
+            valid_end = run_end;
+        }
+        if valid_end <= run_start {
+            return None;
+        }
+        let (inh_i, inh_base_i) = {
+            let k = &mut self.paint.keep;
+            scan::cached_inh_keys(
+                &mut k.base_cache,
+                &self.paint.inh_mods,
+                &self.paint.inh_cold,
+                &self.paint.pixel_snap,
+                &self.tree.nodes,
+                self.tree.has_sticky,
+                &k.sticky_frame,
+                i,
+                &pinh,
+                pinh_clips,
+                None,
+            )
+        };
+        let inst_pos = self.instances.len() as u32;
+        let len = valid_end - run_start;
+        self.paint.drawn[run_start..valid_end]
+            .copy_from_slice(&self.paint.keep.drawn[run_start..valid_end]);
+        self.paint.inh_scratch[run_start..valid_end].fill(pinh);
+        if !self.paint.drawn_scale.is_empty() {
+            self.paint.drawn_scale[run_start..valid_end].fill(1.0);
+        }
+        let k = &mut self.paint.keep;
+        let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
+        let nodes = &self.tree.nodes;
+        for j in run_start..valid_end {
+            let mut r = k.prev[j];
+            r.inh = inh_i;
+            r.inst_start = inst_pos;
+            k.recs[j] = r;
+            let mut sr = k.prev_shift[j];
+            sr.inh_base = inh_base_i;
+            sr.origin_id = origin_id;
+            k.shift[j] = sr;
+            if nodes[j].parent() == Some(parent) {
+                fold_child_rec(nodes, k, j, parent);
+            }
+        }
+        k.hi = k.hi.max(valid_end);
+        k.kept += len;
+        k.unshifted_kept += len;
+        k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);
         Some(len)
     }
 }

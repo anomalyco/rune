@@ -1,0 +1,251 @@
+//! Platform-specific typed interop stubs on `Noop*` handles so downstream crates (`rune-gpu`,
+//! `rune-render`, `rune-media`, `rune`) compile uniformly under `--features test-gpu-noop` and
+//! headless `direct_noop` targets with zero `as_hal` backdoors or `#[cfg(test-gpu-noop)]` clutter.
+
+#![allow(unsafe_code)]
+
+
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod vulkan_stubs {
+    use std::time::Duration;
+
+    use crate::vulkan::vk_ffi as vk;
+
+    use crate::noop::command::NoopCommandEncoder;
+    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue, NoopSurface};
+    use crate::noop::exports::{Texture, TextureDescriptor};
+
+    impl NoopInstance {
+        #[must_use]
+        pub const fn is_direct_driver_instance(&self) -> bool {
+            false
+        }
+    }
+
+    impl NoopAdapter {
+        #[must_use]
+        pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) {
+            (0, 0, [0u8; 16])
+        }
+    }
+
+    impl NoopDevice {
+        #[must_use] pub const fn try_raw_vk_instance(&self) -> Option<&vk::Instance> { None }
+        #[must_use] pub const fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { None }
+        #[must_use] pub const fn try_raw_vk_device(&self) -> Option<&vk::Device> { None }
+        #[must_use] pub const fn try_graphics_queue_family(&self) -> Option<u32> { None }
+        #[must_use] pub const fn instance_api_version(&self) -> u32 { 0 }
+        #[must_use] pub const fn has_queue_family_foreign(&self) -> bool { false }
+        #[must_use] pub const fn has_external_semaphore_fd(&self) -> bool { false }
+        #[must_use] pub const fn has_external_memory_dma_buf(&self) -> bool { false }
+        #[must_use] pub const fn has_image_drm_format_modifier(&self) -> bool { false }
+        #[must_use] pub const fn has_android_hardware_buffer(&self) -> bool { false }
+        #[must_use] pub const fn has_sampler_ycbcr_conversion(&self) -> bool { false }
+
+        /// # Safety
+        /// No-op stub; returns a headless dummy texture.
+        pub unsafe fn texture_from_vk_image(
+            &self,
+            _raw_image: vk::Image,
+            desc: &TextureDescriptor<'_>,
+            _drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+        ) -> Texture {
+            self.create_texture(desc)
+        }
+
+        /// # Safety
+        /// No-op stub; returns a headless dummy texture.
+        pub unsafe fn texture_from_vk_image_with_components(
+            &self,
+            _raw_image: vk::Image,
+            desc: &TextureDescriptor<'_>,
+            _drop_callback: Option<Box<dyn FnOnce() + Send + Sync>>,
+            _view_components: vk::ComponentMapping,
+            _initial_layout: vk::ImageLayout,
+        ) -> Texture {
+            self.create_texture(desc)
+        }
+    }
+
+    impl NoopQueue {
+        pub fn add_vk_wait_semaphore(
+            &self,
+            _semaphore: vk::Semaphore,
+            _value: Option<u64>,
+            _stage_mask: vk::PipelineStageFlags,
+        ) {
+        }
+    }
+
+    impl NoopCommandEncoder {
+        /// # Safety
+        /// No-op stub; never invokes `f` because no Vulkan command buffer exists.
+        pub unsafe fn with_raw_vk_cmd<R>(
+            &mut self,
+            _f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
+        ) -> Option<R> {
+            None
+        }
+    }
+
+    impl NoopSurface<'_> {
+        #[must_use] pub const fn presents_rects(&self) -> bool { false }
+        pub fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
+        #[must_use] pub const fn set_next_acquire_timeout(&self, _timeout: Option<Duration>) -> bool { false }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod dx12_stubs {
+    use windows_sys::Win32::Foundation::{HANDLE, LUID, RECT};
+    use crate::win_com::{
+        D3D12_RESOURCE_STATES, DXGI_FRAME_STATISTICS, ID3D12Device, ID3D12Fence, ID3D12Resource,
+        IDXGIAdapter1, IDXGIFactory4, IDXGISwapChain3,
+    };
+
+    use crate::noop::resources::{NoopShaderModule, NoopTexture};
+    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue, NoopSurface};
+    use crate::noop::exports::{Texture, TextureDescriptor};
+    use crate::types::Label;
+
+    impl NoopInstance {
+        #[must_use] pub const fn is_current(&self) -> bool { true }
+        #[must_use] pub const fn raw_factory(&self) -> Option<&IDXGIFactory4> { None }
+        #[must_use] pub fn expose_dxgi_adapter(&self, _raw: IDXGIAdapter1) -> Option<NoopAdapter> { None }
+    }
+
+    impl NoopAdapter {
+        #[must_use] pub const fn luid(&self) -> LUID { LUID { LowPart: 0, HighPart: 0 } }
+    }
+
+    impl NoopDevice {
+        #[must_use] pub const fn try_raw_d3d12_device(&self) -> Option<&ID3D12Device> { None }
+        #[must_use] pub const fn try_adapter_luid(&self) -> Option<LUID> { None }
+
+        #[must_use]
+        pub fn texture_from_d3d12(
+            &self,
+            _resource: ID3D12Resource,
+            desc: &TextureDescriptor<'_>,
+            _initial_state: D3D12_RESOURCE_STATES,
+        ) -> Texture {
+            self.create_texture(desc)
+        }
+
+        #[must_use]
+        pub fn texture_from_d3d12_plane(
+            &self,
+            _resource: ID3D12Resource,
+            desc: &TextureDescriptor<'_>,
+            _initial_state: D3D12_RESOURCE_STATES,
+            _plane_slice: u32,
+        ) -> Texture {
+            self.create_texture(desc)
+        }
+
+        #[must_use]
+        pub fn create_shader_dxbc(&self, _label: Label<'_>, _bytecode: &[u8]) -> NoopShaderModule {
+            self.create_shader_module(crate::types::ShaderModuleDescriptor {
+                label: None,
+                source: crate::types::ShaderSource::Wgsl(std::borrow::Cow::Borrowed("")),
+            })
+        }
+    }
+
+    impl NoopQueue {
+        pub fn wait_d3d12_fence(&self, _fence: &ID3D12Fence, _value: u64) -> Result<(), String> {
+            Err("noop queue does not support D3D12 fences".into())
+        }
+
+        pub fn signal_d3d12_fence(&self, _fence: &ID3D12Fence, _value: u64) -> Result<(), String> {
+            Err("noop queue does not support D3D12 fences".into())
+        }
+    }
+
+    impl NoopSurface<'_> {
+        #[must_use] pub const fn buffer_count(&self) -> Option<u32> { None }
+        #[must_use] pub const fn waitable_handle(&self) -> Option<HANDLE> { None }
+        #[must_use] pub const fn swap_chain(&self) -> Option<IDXGISwapChain3> { None }
+        #[must_use] pub const fn last_present_count(&self) -> Option<u32> { None }
+        #[must_use] pub const fn frame_statistics(&self) -> Option<DXGI_FRAME_STATISTICS> { None }
+        pub fn set_present_rects(&self, _rects: &[RECT]) {}
+    }
+
+    impl NoopTexture {
+        #[must_use] pub const fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool { false }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+mod metal_stubs {
+    use crate::noop::command::NoopCommandEncoder;
+    use crate::noop::resources::{NoopShaderModule, NoopTexture};
+    use crate::noop::{NoopDevice, NoopSurface};
+    use crate::types::Label;
+
+    impl NoopDevice {
+        #[must_use] pub const fn current_allocated_size(&self) -> Option<u64> { None }
+
+        #[cfg(feature = "metal-backend")]
+        #[must_use]
+        pub const fn try_raw_metal_device(
+            &self,
+        ) -> Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>> {
+            None
+        }
+
+        #[cfg(feature = "metal-backend")]
+        #[must_use]
+        pub fn texture_from_metal(
+            &self,
+            _raw: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>,
+            desc: &crate::noop::exports::TextureDescriptor<'_>,
+            _owner: crate::metal::Owner,
+        ) -> NoopTexture {
+            self.create_texture(desc)
+        }
+
+        pub fn create_shader_metallib(
+            &self,
+            _label: Label<'_>,
+            _bytes: &[u8],
+            _entry_points: &[(&str, [u32; 3])],
+        ) -> Result<NoopShaderModule, String> {
+            Err("noop device does not support Metal libraries".into())
+        }
+    }
+
+    impl NoopShaderModule {
+        #[must_use] pub const fn ready(&self) -> bool { false }
+    }
+
+    impl NoopTexture {
+        #[must_use] pub const fn set_purgeable(&self, _state: crate::PurgeableState) -> bool { false }
+    }
+
+    impl NoopCommandEncoder {
+        #[cfg(feature = "metal-backend")]
+        pub fn wait_for_metal_event(
+            &mut self,
+            _event: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLEvent>,
+            _value: u64,
+        ) {
+        }
+
+        #[cfg(feature = "metal-backend")]
+        pub fn signal_metal_event_on_finish(
+            &mut self,
+            _event: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLEvent>,
+            _value: u64,
+        ) {
+        }
+    }
+
+    impl NoopSurface<'_> {
+        #[must_use]
+        pub const fn layer(&self) -> Option<&objc2::runtime::AnyObject> {
+            None
+        }
+    }
+}

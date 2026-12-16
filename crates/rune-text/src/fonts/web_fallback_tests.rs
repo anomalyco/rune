@@ -1,4 +1,5 @@
-use parley::{FontFamilyName, GenericFamily};
+use crate::fonts::css::FontFamilyName;
+use crate::fonts::locale::GenericFamily;
 
 use super::{
     DEFAULT_WEB_MONO, DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope,
@@ -7,16 +8,71 @@ use super::{
 
 #[test]
 fn default_and_slot_families_reflect_embedded_fonts_mode() {
-    assert_eq!(web_default_families(true), ("Inter", "IBM Plex Mono"));
-    assert_eq!(web_default_families(false), (DEFAULT_WEB_SANS, DEFAULT_WEB_MONO));
+    assert_eq!(web_default_families(true, true), ("Inter", "IBM Plex Mono"));
+    assert_eq!(web_default_families(true, false), ("Inter", DEFAULT_WEB_MONO));
+    assert_eq!(web_default_families(false, true), (DEFAULT_WEB_SANS, "IBM Plex Mono"));
+    assert_eq!(web_default_families(false, false), (DEFAULT_WEB_SANS, DEFAULT_WEB_MONO));
 
     assert_eq!(
-        web_slot_families("Geist", "Geist Mono", true),
+        web_slot_families("Geist", "Geist Mono", true, true),
         ("Geist, Inter".to_owned(), "Geist Mono, IBM Plex Mono".to_owned()),
     );
     assert_eq!(
-        web_slot_families("Geist, system-ui", "Geist Mono, ui-monospace", false),
+        web_slot_families("Geist", "Geist Mono", true, false),
+        ("Geist, Inter".to_owned(), "Geist Mono".to_owned()),
+    );
+    assert_eq!(
+        web_slot_families("Geist", "Geist Mono", false, true),
+        ("Geist".to_owned(), "Geist Mono, IBM Plex Mono".to_owned()),
+    );
+    assert_eq!(
+        web_slot_families("Geist, system-ui", "Geist Mono, ui-monospace", false, false),
         ("Geist, system-ui".to_owned(), "Geist Mono, ui-monospace".to_owned()),
+    );
+}
+
+#[test]
+fn web_platform_face_family_list_preserves_ui_monospace_without_falling_back_to_sans() {
+    let web_default = crate::fonts::system_fonts::family_list_for(
+        DEFAULT_WEB_MONO,
+        &[],
+        "Inter",
+        true,
+    );
+    assert_eq!(
+        web_default,
+        vec![
+            FontFamilyName::Generic(GenericFamily::UiMonospace),
+            FontFamilyName::Generic(GenericFamily::Monospace),
+        ],
+    );
+
+    let web_custom = crate::fonts::system_fonts::family_list_for(
+        "JetBrains Mono, ui-monospace",
+        &[],
+        "Inter",
+        true,
+    );
+    assert_eq!(
+        web_custom,
+        vec![
+            FontFamilyName::named("JetBrains Mono"),
+            FontFamilyName::Generic(GenericFamily::UiMonospace),
+        ],
+    );
+
+    let headless_fallback = crate::fonts::system_fonts::family_list_for(
+        DEFAULT_WEB_MONO,
+        &[],
+        "Inter",
+        false,
+    );
+    assert_eq!(
+        headless_fallback,
+        vec![
+            FontFamilyName::Generic(GenericFamily::Monospace),
+            FontFamilyName::named("Inter"),
+        ],
     );
 }
 

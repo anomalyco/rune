@@ -195,18 +195,22 @@ impl Host {
             own_frame,
             // AT-SPI's adapter waits for the first frame, where the loop makes it
             // (`Host::a11y_after_frame`), so its D-Bus thread and session bus stay off launch.
-            a11y_start: native::A11yStart::AfterFirstFrame,
+            a11y_start: if crate::a11y::env_a11y_disabled() {
+                native::A11yStart::Made
+            } else {
+                native::A11yStart::AfterFirstFrame
+            },
             ..Default::default()
         };
         let init = CpuWinInit {
-            size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            size, scale, usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             has_alpha, visible, settle_reveal: self.shown && !built, launcher: false,
             render_tier,
         };
         install_cpu_win(self, window, a11y, native, init);
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
-        self.sync_keep_awake();
+        self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
         sync_cpu_win_after_create(self, visible);
@@ -260,16 +264,14 @@ impl CpuFrameBackend for LinuxCpuFrame {
     }
 
     fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<PreparedFrame> {
-        let has_comp = host.app.has_compositor();
         let mode = host.effective_cpu_first();
         let policy = crate::gpu::pick::env_policy();
         let radius = host.win.as_ref().map_or(0., |l| host.corner_radius(l));
         let Some(l) = host.win.as_mut() else { return RenderPrep::Abort };
         let size = (l.config.width, l.config.height);
-        let rt = host.app.rt_mut();
         // What the window draws now, for the GPU thread's warm frame (`handover::Latest`).
         if let SurfaceMode::Cpu { job: GpuJob::Building { latest, .. }, .. } = &l.native.mode {
-            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Latest { instances: warm_instances(&rt.instances), size };
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Latest { instances: warm_instances(&host.app.rt().instances), size };
         }
         let first_frame_ready = l.first_frame.ready();
         let gpu_state = match &l.native.mode {
@@ -288,9 +290,9 @@ impl CpuFrameBackend for LinuxCpuFrame {
             cpu.frames.forget();
         }
         let Cpu { frames, painter, needs_gpu_log, .. } = &mut *cpu;
-        let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
+        let opts = CpuPaintOpts { size, dt: state.dt, update_ms: state.update_ms, sync_resident_caches: true, report_degraded_blocker: true };
         match paint_cpu_frames(
-            frames, painter, rt, &host.frame_capture, opts,
+            frames, painter, &mut *host.app, &host.frame_capture, opts,
             |why| mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).paint == NeedsGpuPaint::PaintDegraded,
             |bytes, stride, rects| clear_corners(bytes, stride, size, radius, rects),
         ) {
@@ -303,7 +305,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
                         NeedsGpuEscalation::StayOnCpu => {}
                         NeedsGpuEscalation::GpuUnavailable => {
                             if needs_gpu_log.take(escalation) {
-                                log_needs_gpu(rt, why, cause_idx, !first_frame_ready, false);
+                                log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, false);
                             }
                         }
                         NeedsGpuEscalation::ProbeHardwareOnly => {
@@ -311,7 +313,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
                         }
                         NeedsGpuEscalation::EscalateAllowSoftware => {
                             if needs_gpu_log.take(escalation) {
-                                log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
+                                log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, !gpu_failed);
                             }
                             host.start_gpu_for_needs_gpu();
                         }
@@ -329,7 +331,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
             Err(Some((why, cause_idx))) => {
                 let escalation = mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation;
                 if needs_gpu_log.take(escalation) {
-                    log_needs_gpu(rt, why, cause_idx, !first_frame_ready, !gpu_failed);
+                    log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, !gpu_failed);
                 }
                 if gpu_failed && !first_frame_ready {
                     host.give_up_surface("the window needs a GPU to draw, and none could be made".into());
@@ -412,23 +414,34 @@ impl CpuFrameBackend for LinuxCpuFrame {
 }
 
 /// What `render::csd_corners` does to a GPU frame, to the pixels a CPU frame just painted
-/// (`rects`): outside the arcs of the two bottom corners (`radius` device pixels) the frame
+/// (`rects`): outside the arcs of all four corners (`radius` device pixels) the frame
 /// composites nothing, and a pixel an arc crosses keeps the arc's coverage of it.
 pub(super) fn clear_corners(bytes: &mut [u8], stride: usize, size: (u32, u32), radius: f32, rects: &[[u32; 4]]) {
-    if radius <= 0. { return; }
+    if radius <= 0. || size.0 == 0 || size.1 == 0 { return; }
     let (width, height) = (size.0 as f32, size.1 as f32);
-    let reach = radius.ceil() as u32;
-    let painted = |x: u32, y: u32| rects.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]);
-    for (centre, xs) in [((radius, height - radius), 0..reach.min(size.0)), ((width - radius, height - radius), size.0.saturating_sub(reach)..size.0)] {
-        for y in size.1.saturating_sub(reach)..size.1 {
+    let r = radius.min(width * 0.5).min(height * 0.5);
+    let reach = r.ceil() as u32;
+    let left_xs = 0..reach.min(size.0);
+    let right_xs = size.0.saturating_sub(reach)..size.0;
+    let top_ys = 0..reach.min(size.1);
+    let bottom_ys = size.1.saturating_sub(reach)..size.1;
+    let painted = |x: u32, y: u32| rects.iter().any(|rect| x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]);
+    for (centre, xs, ys, is_left, is_top) in [
+        ((r, r), left_xs.clone(), top_ys.clone(), true, true),
+        ((width - r, r), right_xs.clone(), top_ys, false, true),
+        ((r, height - r), left_xs, bottom_ys.clone(), true, false),
+        ((width - r, height - r), right_xs, bottom_ys, false, false),
+    ] {
+        for y in ys {
             for x in xs.clone() {
                 let at = (x as f32 + 0.5, y as f32 + 0.5);
                 // The corner's square: from the arc's centre out to the window's edges.
-                let inside = at.1 >= centre.1 && if centre.0 == radius { at.0 <= centre.0 } else { at.0 >= centre.0 };
-                if !inside || !painted(x, y) { continue; }
+                let inside_x = if is_left { at.0 <= centre.0 } else { at.0 >= centre.0 };
+                let inside_y = if is_top { at.1 <= centre.1 } else { at.1 >= centre.1 };
+                if !inside_x || !inside_y || !painted(x, y) { continue; }
                 let (dx, dy) = (at.0 - centre.0, at.1 - centre.1);
                 let distance = (dx * dx + dy * dy).sqrt();
-                let t = (distance - (radius - 0.5)).clamp(0., 1.);
+                let t = (distance - (r - 0.5)).clamp(0., 1.);
                 let keep = 1. - t * t * (3. - 2. * t);
                 if keep >= 1. { continue; }
                 let pixel = y as usize * stride + x as usize * 4;

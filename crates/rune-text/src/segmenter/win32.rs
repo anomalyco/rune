@@ -2,7 +2,7 @@
 //! Japanese from Windows' own ICU (`icu.dll`, Windows 10 1903 and later), mirroring macOS's
 //! `libicucore.A.dylib` backend (`segmenter/macos.rs`). Parley takes `ubrk_open(UBRK_WORD, ...)`
 //! boundaries (filtered for UAX #14 LB9/LB21) for both word navigation inside those runs and
-//! line-break opportunities in Thai, Lao, Khmer and Burmese (`parley_engine::dictionary`), while
+//! line-break opportunities in Thai, Lao, Khmer and Burmese (`engine::analyze`), while
 //! double-click and word movement take `UBRK_WORD` boundaries from [`words`]. The default Windows
 //! build therefore links none of ICU4X's complex-script word or line dictionaries (~3.8 MB:
 //! ~2.0 MB CJK word data plus ~1.8 MB Thai/Lao/Khmer/Burmese word and line data).
@@ -66,7 +66,6 @@ static EMPTY_U16: [u16; 1] = [0];
 /// per process. Spawns zero threads and loads zero DLLs; pure ASCII/Latin launches never touch
 /// `icu.dll`.
 pub(crate) fn install() {
-    parley_engine::dictionary::set_dictionary_segmenter(dictionary_words);
 }
 
 /// Opens the cold-launch `icu.dll` gate once the first frame is on screen and dispatches
@@ -94,23 +93,23 @@ pub(crate) fn first_frame_presented() {
 /// first layout without baked ICU4X line dictionaries, falling back gracefully (leaving `out`
 /// untouched) when `icu.dll` is unavailable. CJK (`ja`) runs break lines by rule and keep the lazy
 /// background-warm path.
-pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) -> bool {
     if text.is_empty() {
-        return;
+        return true;
     }
     let Some(lang) = ComplexLang::from_language(language) else {
-        return;
+        return false;
     };
     let bounds = if is_sea_line_break_lang(lang) {
         sea_dictionary_bounds(text, lang)
     } else {
         if !ensure_ready(lang) {
-            return;
+            return false;
         }
         word_bounds(text, lang)
     };
     let Some(bounds) = bounds else {
-        return;
+        return false;
     };
     // ICU's word iterator can end a token where UAX #14 forbids a line break: after standalone
     // marks with no base letter (U+0E31 U+0308; LineBreakTest 17.0.0, case 14571), and before a
@@ -121,6 +120,7 @@ pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
             .into_iter()
             .filter(|&b| super::is_valid_dictionary_boundary(text, b)),
     );
+    true
 }
 
 /// `text`'s word boundaries as strictly ascending UTF-8 byte offsets past `0`, ending with

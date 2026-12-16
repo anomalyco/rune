@@ -159,11 +159,15 @@ impl PresentBridge {
     }
 
     pub fn confirm_presented(&mut self, frame_id: FrameId, actual_present_s: f64) -> bool {
-        dispatch_exec!(
+        let ok = dispatch_exec!(
             &mut self.executor,
             p => p.confirm_presented(frame_id, actual_present_s),
             t => sync_if_ok(t, |t| t.confirm_presented(frame_id, actual_present_s))
-        )
+        );
+        if ok && !self.has_confirmed_frame && self.frame_status(frame_id) == Some(FrameStatus::Confirmed) {
+            self.has_confirmed_frame = true;
+        }
+        ok
     }
 
     pub fn mark_discarded(&mut self, frame_id: FrameId) -> bool {
@@ -172,6 +176,40 @@ impl PresentBridge {
             p => p.mark_discarded(frame_id),
             t => sync_if_ok(t, |t| t.mark_discarded(frame_id))
         )
+    }
+
+    /// Marks every `FrameId` in `lo..=hi` (excluding `keep`) discarded using at most one worker
+    /// sync round-trip, clamped to the newest `2 * MAX_HISTORY_CAPACITY` frames so long pauses
+    /// never overflow the bounded worker control queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mark_discarded_range(&mut self, lo: FrameId, hi: FrameId, keep: &[FrameId]) {
+        if hi.0 < lo.0 {
+            return;
+        }
+        let max_span = (crate::types::MAX_HISTORY_CAPACITY as u64).saturating_mul(2);
+        let start = hi.0.saturating_sub(max_span).max(lo.0);
+        match &mut self.executor {
+            Executor::Inline(p) => {
+                for raw in start..=hi.0 {
+                    let id = FrameId(raw);
+                    if !keep.contains(&id) {
+                        let _ = p.mark_discarded(id);
+                    }
+                }
+            }
+            Executor::Threaded(t) => {
+                let mut sent = false;
+                for raw in start..=hi.0 {
+                    let id = FrameId(raw);
+                    if !keep.contains(&id) && t.mark_discarded(id).is_ok() {
+                        sent = true;
+                    }
+                }
+                if sent {
+                    let _ = t.sync();
+                }
+            }
+        }
     }
 
     pub fn retire_gpu_frame(&mut self, frame_id: FrameId) {

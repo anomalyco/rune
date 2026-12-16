@@ -11,11 +11,11 @@ fn base_inputs() -> MaterialInputs {
     MaterialInputs {
         transparent: true,
         build: Some(26100),
-        swapchain: wgpu::Dx12SwapchainKind::DxgiFromVisual,
-        alpha_mode: Some(wgpu::CompositeAlphaMode::PreMultiplied),
+        swapchain: rune_gpu::Dx12SwapchainKind::DxgiFromVisual,
+        alpha_mode: Some(rune_gpu::CompositeAlphaMode::PreMultiplied),
         cpu_painter: false,
         renderer_kind: crate::RendererKind::Gpu,
-        device_type: Some(wgpu::DeviceType::IntegratedGpu),
+        device_type: Some(rune_gpu::DeviceType::IntegratedGpu),
         window_backdrop: WindowBackdrop::None,
         mode: Mode::Synced,
         has_handover: true,
@@ -66,6 +66,10 @@ fn acrylic_recipes_and_graph_descriptions_match_winui_spec() {
     assert_eq!(glass_light.tint, [0xFC, 0xFC, 0xFC]);
     assert_eq!(glass_light.tint_opacity, 0.00);
     assert_eq!(glass_light.luminosity_opacity, 0.78);
+
+    // Backdrop maps to the same clearer chromatic Acrylic recipe as Glass on Windows 11.
+    assert_eq!(AcrylicRecipe::for_material(SystemMaterial::Backdrop, true), glass_dark);
+    assert_eq!(AcrylicRecipe::for_material(SystemMaterial::Backdrop, false), glass_light);
 
     // Verify the 4-node graph keeps WinUI's D2D input-order blend mode mapping on all 6 recipes.
     for material in [SystemMaterial::Glass, SystemMaterial::Popover, SystemMaterial::Sidebar] {

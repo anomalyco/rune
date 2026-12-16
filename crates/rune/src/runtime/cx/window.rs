@@ -58,6 +58,17 @@ impl CxCore {
         crate::memo::read_popup_open(&self.popup_fallback_open, open);
         open
     }
+
+    pub(crate) fn system_chrome(&self) -> crate::SystemChrome {
+        let value = self.system_chrome.get();
+        crate::memo::read_system_chrome(&self.system_chrome, value);
+        value
+    }
+
+    #[inline]
+    pub(crate) fn gpu_adapter_info(&self) -> Option<&rune_gpu::AdapterInfo> {
+        self.gpu_adapter_info.as_deref()
+    }
 }
 
 impl<S> Cx<S> {
@@ -479,6 +490,17 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn has_native_menubar(&self) -> bool { self.core.has_native_menubar() }
+    /// The opt-in title for the leftmost application menu (slot 0, ahead of `File` and `Edit`) on
+    /// non-macOS/iOS platforms, set via [`App::app_menu_title`](crate::App::app_menu_title),
+    /// [`AppHandle::set_app_menu_title`](crate::AppHandle::set_app_menu_title), or
+    /// [`Runtime::set_app_menu_title`](crate::Runtime::set_app_menu_title).
+    ///
+    /// Defaults to `None` (preserving standard non-macOS menu bar ordering with
+    /// [`MenuLocation::App`](crate::MenuLocation::App) omitted). Forwarded automatically by
+    /// `rune_kit::native_menu_bar` so in-window fallback bars match native Windows and Linux menu
+    /// bars. Views and `memo` closures rebuild automatically when this changes.
+    #[inline(always)]
+    pub fn app_menu_title(&self) -> Option<&str> { self.core.app_menu_title() }
     /// Whether this window currently requests keeping the display awake
     /// ([`App::keep_awake`](crate::App::keep_awake),
     /// [`Tx::set_keep_awake`](crate::Tx::set_keep_awake),
@@ -635,6 +657,22 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn render_tier(&self) -> Option<crate::RenderTier> { self.core.render_tier() }
+    /// Identity of the live GPU adapter backing this window or overlay, or `None` when drawing on
+    /// `CpuPainter`, in headless runs, before a GPU attaches, or while the GPU is released.
+    ///
+    /// Changes invalidate the view and any `memo` scope that reads it.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     assert!(cx.gpu_adapter_info().is_none());
+    ///     el()
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn gpu_adapter_info(&self) -> Option<&rune_gpu::AdapterInfo> { self.core.gpu_adapter_info() }
     /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
     /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
     /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark

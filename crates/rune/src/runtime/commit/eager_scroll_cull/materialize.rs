@@ -141,6 +141,7 @@ impl RuntimeCore {
         }
         let scale = self.env.scale;
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        super::ensure_row_text_shapes(&mut self.tree.nodes[..present_len], row_start, row_end, scale);
         solve_single_row_subtree(
             &mut self.commit.layout,
             &self.tree.nodes[..present_len],
@@ -177,9 +178,12 @@ impl RuntimeCore {
                 (f64::from(row_target0[1]) + dy) as f32,
             ]
         };
+        let row_local = self.tree.nodes[row_start].local;
         if row_start < self.paint.drawn.len() {
-            let rn = &self.tree.nodes[row_start];
-            self.paint.drawn[row_start] = [rx, ry, rn.local.w, rn.local.h];
+            self.paint.drawn[row_start] = [rx, ry, row_local.w, row_local.h];
+        }
+        if self.scene.contains(row_id) {
+            self.scene.land_frame(row_id, row_local);
         }
         self.tree.nodes[row_start].epoch = crate::runtime::paint_keep::next_epoch();
         self.paint.record_moved([row_id]);
@@ -293,11 +297,18 @@ impl RuntimeCore {
     /// viewport height. Whenever scroll moved near or past the materialized window edge, lays out
     /// and shapes newly-entering rows in place BEFORE paint (zero blank frames!) and releases
     /// `NodeText::layout`s on rows that scrolled far outside the active window.
+    #[inline]
     pub(in crate::runtime) fn materialize_eager_scroll_culls(&mut self) -> bool {
         if self.commit.eager_scroll_cull.is_empty() || !self.commit.layout.supports_subtree_layout()
         {
             return false;
         }
+        self.materialize_eager_scroll_culls_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_eager_scroll_culls_cold(&mut self) -> bool {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut entries = std::mem::take(&mut self.commit.eager_scroll_cull.viewports);
         let mut any_materialized = false;
@@ -342,6 +353,8 @@ impl RuntimeCore {
             let mut cur = list_idx + 1;
             let mut row_ord = 0u32;
             let mut any_deferred = false;
+            let mut active_start = u32::MAX;
+            let mut active_end = 0u32;
             while cur < list_end {
                 if self.tree.nodes[cur].parent() != Some(list_idx) {
                     break;
@@ -350,6 +363,10 @@ impl RuntimeCore {
                 let row_y = self.tree.nodes[cur].local.y;
                 let row_h = self.tree.nodes[cur].local.h;
                 let in_window = (row_y + row_h) >= new_y0 && row_y <= new_y1;
+                if in_window {
+                    active_start = active_start.min(row_ord);
+                    active_end = active_end.max(row_ord + 1);
+                }
                 let active = in_window || entry.is_pinned(row_ord);
                 if active {
                     if self.tree.nodes[(cur + 1)..row_end]
@@ -386,6 +403,8 @@ impl RuntimeCore {
             entry.scroll_y = cur_scroll_y;
             entry.mat_y0 = new_y0;
             entry.mat_y1 = new_y1;
+            entry.active_start = active_start.min(row_ord);
+            entry.active_end = active_end;
             entry.has_deferred = any_deferred;
         }
 

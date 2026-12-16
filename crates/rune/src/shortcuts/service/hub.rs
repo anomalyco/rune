@@ -178,6 +178,9 @@ impl<S: 'static> Hub<S> {
         }))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_pending(&self) -> bool { !self.pending.lock().unwrap().is_empty() }
+
     pub(super) fn register_pending(&self) {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         if pending.is_empty() { return; }

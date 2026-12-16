@@ -10,8 +10,8 @@ use rune_core::machine::Effects;
 fn candidate(
     index: usize,
     name: &str,
-    backend: wgpu::Backend,
-    device_type: wgpu::DeviceType,
+    backend: crate::Backend,
+    device_type: crate::DeviceType,
     vendor: u32,
     device: u32,
     pci: &str,
@@ -213,8 +213,8 @@ fn prewarmed_or_pooled_refusal_starts_at_need_fallbacks() {
 
 #[test]
 fn order_fallbacks_tries_other_hardware_before_warp_and_skips_tried() {
-    use wgpu::Backend::Dx12;
-    use wgpu::DeviceType::*;
+    use crate::Backend::Dx12;
+    use crate::DeviceType::*;
 
     let nvidia = candidate(0, "NVIDIA GeForce RTX 5070 Ti", Dx12, DiscreteGpu, 0x10de, 0x2c05, "", true, true);
     let warp = candidate(1, "Microsoft Basic Render Driver", Dx12, Cpu, 0x1414, 0x008c, "", true, true);
@@ -238,15 +238,15 @@ fn order_fallbacks_tries_other_hardware_before_warp_and_skips_tried() {
 
 #[test]
 fn order_fallbacks_prefers_display_compositor_and_translucency_while_keeping_software_last() {
-    use wgpu::Backend::Vulkan;
-    use wgpu::DeviceType::*;
+    use crate::Backend::Vulkan;
+    use crate::DeviceType::*;
 
     let tried = candidate(0, "NVIDIA RTX", Vulkan, DiscreteGpu, 0x10de, 0x2c05, "0000:01:00.0", true, true);
     let cpu_translucent = candidate(1, "llvmpipe", Vulkan, Cpu, 0x10005, 0, "", true, true);
     let hw_opaque = candidate(2, "Intel Arc", Vulkan, DiscreteGpu, 0x8086, 0x56a0, "0000:02:00.0", true, false);
     let hw_translucent = candidate(3, "AMD iGPU", Vulkan, IntegratedGpu, 0x1002, 0x13c0, "0000:0f:00.0", true, true);
     let unsupported = candidate(4, "Broken", Vulkan, IntegratedGpu, 0x9999, 0x1, "0000:03:00.0", false, true);
-    let gl_on_compositor = candidate(5, "NVIDIA RTX", wgpu::Backend::Gl, DiscreteGpu, 0x10de, 0x2c05, "0000:01:00.0", true, false);
+    let gl_on_compositor = candidate(5, "NVIDIA RTX", crate::Backend::Gl, DiscreteGpu, 0x10de, 0x2c05, "0000:01:00.0", true, false);
     let all = [tried.clone(), cpu_translucent, hw_opaque, hw_translucent, unsupported, gl_on_compositor];
 
     // Translucent request without compositor PCI: hardware translucent (3), then hardware opaque (2, 5), then CPU (1); unsupported (4) skipped.
@@ -421,8 +421,8 @@ fn on_software_no_software_adapter_and_replace_failed_transitions() {
 #[test]
 fn is_software_adapter_classifies_cpu_and_mesa_software_gl_while_keeping_hardware_gl() {
     use super::{is_software_adapter, is_software_adapter_fields};
-    use wgpu::Backend::{Dx12, Gl, Vulkan};
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+    use crate::Backend::{Dx12, Gl, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
 
     assert!(is_software_adapter_fields(Vulkan, Cpu, "llvmpipe (LLVM 19.1.0, 256 bits)"));
     assert!(is_software_adapter_fields(Gl, Cpu, "llvmpipe (LLVM 19.1.0, 256 bits)"));
@@ -438,15 +438,15 @@ fn is_software_adapter_classifies_cpu_and_mesa_software_gl_while_keeping_hardwar
         (Gl, Other, "virgl"),
         (Gl, IntegratedGpu, "Mesa Intel(R) HD Graphics 4000"),
     ] {
-        let info = wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(kind, backend) };
+        let info = crate::AdapterInfo { name: name.into(), ..crate::AdapterInfo::new(kind, backend) };
         assert!(!is_software_adapter(&info), "hardware adapter must not classify as software: {name}");
     }
 }
 
 #[test]
 fn order_fallbacks_ranks_hardware_vulkan_then_hardware_gl_then_software_vulkan_then_software_gl() {
-    use wgpu::Backend::{Gl, Vulkan};
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
+    use crate::Backend::{Gl, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other};
 
     let tried = candidate(0, "Broken Vulkan", Vulkan, DiscreteGpu, 0x10de, 0x1234, "", true, true);
     let sw_gl_softpipe = candidate(1, "softpipe", Gl, Other, 0x10005, 0, "", true, true);
@@ -478,14 +478,14 @@ fn order_fallbacks_ranks_hardware_vulkan_then_hardware_gl_then_software_vulkan_t
 #[test]
 fn pick_with_lazy_gl_never_probes_gl_on_hardware_vulkan_and_preserves_full_ranking() {
     use super::{LazyGlChoice, is_software_adapter, pick_best_adapter, pick_with_lazy_gl};
-    use wgpu::Backend::{Gl, Vulkan};
-    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
-    use wgpu::PowerPreference::LowPower;
+    use crate::Backend::{Gl, Vulkan};
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+    use crate::PowerPreference::LowPower;
 
-    let mk = |name: &str, backend: wgpu::Backend, kind: wgpu::DeviceType| {
-        wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(kind, backend) }
+    let mk = |name: &str, backend: crate::Backend, kind: crate::DeviceType| {
+        crate::AdapterInfo { name: name.into(), ..crate::AdapterInfo::new(kind, backend) }
     };
-    let probe = |list: &[(wgpu::AdapterInfo, bool)]| -> Result<wgpu::AdapterInfo, &'static str> {
+    let probe = |list: &[(crate::AdapterInfo, bool)]| -> Result<crate::AdapterInfo, &'static str> {
         pick_best_adapter(LowPower, list).map(|i| list[i].0.clone()).ok_or("no adapter")
     };
 

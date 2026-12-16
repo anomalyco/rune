@@ -105,7 +105,7 @@ impl RuntimeCore {
         let role = self.a11y_role(i)?;
         let parent_role = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
             .find_map(|p| self.a11y_role(p))
-            .unwrap_or(accesskit::Role::Window);
+            .unwrap_or(rune_a11y::Role::Window);
         if !roles::ordered_set_item_in(role, parent_role) { return None; }
         n.a11y.more.as_ref().and_then(|m| m.set)
             .map(|(pos, size)| (pos, Some(size)))
@@ -122,7 +122,7 @@ impl RuntimeCore {
         if let Some(m) = n.a11y.more.as_deref() {
             aria.set_multiselectable(m.multiselectable());
             aria.set_required(m.required());
-            aria.set_read_only(m.read_only);
+            aria.set_read_only(m.read_only());
             aria.set_invalid(m.invalid());
             aria.sorted = m.sorted;
             aria.role_description = self.a11y_role_description(i).map(str::to_owned);

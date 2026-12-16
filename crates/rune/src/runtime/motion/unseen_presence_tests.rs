@@ -767,3 +767,186 @@ fn fold_limit_is_unbounded_for_pinned_stick_bottom_and_tolerates_one_pixel_snap_
         "truly offscreen row must cut to 70.0, got {lim_cut}"
     );
 }
+
+#[test]
+fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_offscreen_initial_mount() {
+    struct State {
+        extra_offscreen: bool,
+        tick: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut content = col().key("content").w_full().child(crate::memo(
+            "settled-4000",
+            0u32,
+            || {
+                col().key("bulk").w_full().children((0..2000).map(|i| {
+                    col()
+                        .key(format!("r{i}"))
+                        .w_full()
+                        .h(20.0)
+                        .child(el().key(format!("d{i}")).size(10.0, 10.0).fill(Color::WHITE))
+                }))
+            },
+        ));
+        if s.extra_offscreen {
+            content = content.child(
+                el().key("new-offscreen")
+                    .w_full()
+                    .h(40.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::opacity().springs(rune_motion::SpringPair {
+                        enter: Spring::new(0.6, 0.0),
+                        exit: Spring::new(0.6, 0.0),
+                    })),
+            );
+        }
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .h(120.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(content),
+            )
+            .child(
+                el().key("ticker")
+                    .size(12.0, 12.0)
+                    .fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK }),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State { extra_offscreen: false, tick: 0 },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.tree.nodes.len() >= 4_000, "expected >= 4000 resting nodes, got {}", rt.tree.nodes.len());
+
+    let sweeps_before = rt.commit.unseen_sweep_runs();
+    let visited_before = rt.commit.unseen_visited_nodes();
+    let finder_builds_before = rt.commit.old_finder_map_builds();
+    let finder_indexed_before = rt.commit.old_finder_indexed_nodes();
+    rt.update(|s, _| {
+        s.extra_offscreen = true;
+        s.tick += 1;
+    });
+    rt.frame(1.0 / 120.0);
+
+    assert_eq!(
+        rt.commit.unseen_sweep_runs(),
+        sweeps_before + 1,
+        "mounting a new offscreen animated node must run unseen_before_and_after"
+    );
+    let visited_delta = rt.commit.unseen_visited_nodes() - visited_before;
+    assert!(
+        visited_delta <= 64,
+        "4,000 resting CleanApplySpan nodes must be skipped in O(1), visited {visited_delta}"
+    );
+    assert!(
+        rt.commit.old_finder_map_builds() - finder_builds_before <= 1,
+        "at most one shared partial Finder::map build per commit across unseen + apply"
+    );
+    let finder_indexed_delta = rt.commit.old_finder_indexed_nodes() - finder_indexed_before;
+    assert!(
+        finder_indexed_delta <= 16,
+        "Finder::find_skipping must skip all 4,000 resting CleanApplySpan nodes, indexed {finder_indexed_delta}"
+    );
+    let new_id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("new-offscreen"))
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.scene.phase(new_id),
+        Some(PresencePhase::Present),
+        "newly mounted offscreen node must still land via Mount::Initial"
+    );
+
+    // A subsequent in-place animated commit (!mounts) must also stay O(dirty_spine) across all
+    // passes without scanning the 4,000 resting CleanApplySpan nodes.
+    let visited_before_tick = rt.commit.unseen_visited_nodes();
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 120.0);
+    let tick_delta = rt.commit.unseen_visited_nodes() - visited_before_tick;
+    assert!(
+        tick_delta <= 64,
+        "in-place commit over 4,000 resting CleanApplySpan nodes must stay O(1), visited {tick_delta}"
+    );
+}
+#[test]
+fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_with_partial_finder() {
+    struct State {
+        reveal_parent: bool,
+        mount_extra: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().w_full().h_full();
+        // Mount a brand-new sibling BEFORE the unskipped CleanApplySpan so `Finder::find_skipping`
+        // builds its partial map (omitting `CleanApplySpan` old ranges) before the sweep enters the
+        // unskipped span under the previously unseen parent.
+        if s.mount_extra {
+            root = root.child(el().key("new-before").size(10.0, 10.0).fill(Color::WHITE));
+        }
+        root.child(
+            col()
+                .key("hidden-parent")
+                .w(120.0)
+                .h(80.0)
+                .opacity(if s.reveal_parent { 1.0 } else { 0.0 })
+                .child(crate::memo("clean-inner", 0u32, || {
+                    col()
+                        .key("inner-box")
+                        .w(100.0)
+                        .h(60.0)
+                        .child(el().key("inner-leaf").size(40.0, 40.0).fill(Color::WHITE))
+                })),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { reveal_parent: false, mount_extra: false },
+        view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+
+    // Record `inner-leaf`'s old index while `hidden-parent` had opacity 0 (unseen before).
+    let leaf_old_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("inner-leaf")).unwrap();
+    let leaf_id = rt.tree.nodes[leaf_old_idx].id;
+
+    // Reveal `hidden-parent` AND mount `new-before` on the same commit:
+    // - `clean-inner` is a `CleanApplySpan`, but `hidden-parent` was unseen (`anc_seen_before == false`)
+    //   so `unseen_before_and_after` must walk inside `clean-inner` (not jump it).
+    // - `new-before` triggers `Finder::find_skipping`'s partial map (skipping `clean-inner`).
+    // - Walking `inner-leaf` must resolve `olds[i] == Some(leaf_old_idx)` via span arithmetic,
+    //   NOT misclassify `inner-leaf` as newly mounted (`None`).
+    rt.update(|s, _| {
+        s.reveal_parent = true;
+        s.mount_extra = true;
+    });
+    rt.frame(1.0 / 120.0);
+
+    let leaf_new_idx = rt.tree.nodes.iter().position(|n| n.id == leaf_id).expect("inner-leaf stayed mounted");
+    assert_eq!(
+        rt.scene.phase(leaf_id),
+        Some(PresencePhase::Present),
+        "existing inner-leaf inside unskipped CleanApplySpan must remain Present"
+    );
+    assert_eq!(
+        rt.core().commit.unseen_last_old_at(leaf_new_idx),
+        Some(leaf_old_idx),
+        "unskipped CleanApplySpan interior node must resolve its exact old index even after partial Finder build"
+    );
+}

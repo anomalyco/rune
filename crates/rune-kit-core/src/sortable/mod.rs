@@ -12,6 +12,8 @@
 
 mod announce;
 mod auto_scroll;
+mod confinement;
+mod eager;
 mod ghost;
 mod handlers;
 mod items;
@@ -21,6 +23,7 @@ mod layout;
 mod list;
 mod machine;
 mod measure;
+mod roles;
 mod types;
 mod virtual_rows;
 
@@ -39,6 +42,8 @@ mod ghost_and_bounds_tests;
 #[cfg(test)]
 mod hit_policy_tests;
 #[cfg(test)]
+mod lift_and_clamp_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(test)]
 mod machine_tests;
@@ -46,6 +51,10 @@ mod machine_tests;
 mod multi_drag_tests;
 #[cfg(test)]
 mod press_and_hooks_tests;
+#[cfg(test)]
+mod roles_and_confinement_tests;
+#[cfg(test)]
+mod roles_virtual_tests;
 #[cfg(test)]
 mod scroll_resync_tests;
 #[cfg(test)]
@@ -73,3 +82,5 @@ pub use machine::{
     SortableMove, SortableMultiMove, SortablePhase, SortableReveal, SortableState, SortableTarget,
 };
 pub use measure::{watch_ghost_host, watch_scroll_viewport};
+pub use roles::SortableItemRole;
+pub use types::{DEFAULT_FLAT_LIFT_OPACITY, SortableLiftStyle};

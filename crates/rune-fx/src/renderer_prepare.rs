@@ -4,24 +4,24 @@ use super::*;
 
 impl FxRenderer {
     /// Cull, pack and upload. Layer `i` of `frame.layers` can then be drawn with `draw_layer(pass, i)`.
-    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FxFrame) -> FxStats {
+    pub fn prepare(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, frame: &FxFrame) -> FxStats {
         self.prepare_with_slots(device, queue, frame, &[])
     }
 
     /// Like `prepare`, with device scale and clipping for each layer's effect slot.
     /// Entries correspond to `frame.layers`; missing entries use `FxSlot::default()`.
-    pub fn prepare_with_slots(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
+    pub fn prepare_with_slots(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
         self.prepare_frame(device, queue, None, frame, slots)
     }
 
     /// Like `prepare_with_slots`, recording the frame's uploads into `encoder` instead of
     /// submitting them on their own: one submission per frame instead of two. Draw the layers
     /// from passes recorded into `encoder` after this (or into an encoder submitted after it).
-    pub fn prepare_with_encoder(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
+    pub fn prepare_with_encoder(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, encoder: &mut rune_gpu::CommandEncoder, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
         self.prepare_frame(device, queue, Some(encoder), frame, slots)
     }
 
-    fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: Option<&mut wgpu::CommandEncoder>, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
+    fn prepare_frame(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, encoder: Option<&mut rune_gpu::CommandEncoder>, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
         if let Some(srgb) = self.srgb {
             let target = if srgb { self.format.remove_srgb_suffix() } else { self.format.add_srgb_suffix() };
             self.set_format(target);
@@ -45,7 +45,8 @@ impl FxRenderer {
         if frame.layers.iter().any(wants_blur) {
             self.blur_passes.get();
             if self.blur.as_ref().is_none_or(|b| b.size != frame.viewport) {
-                self.blur = Some(BlurPyramid::new(device, frame.viewport, &self.blur_bgl, &self.dummy, &self.sampler, &self.blur_uniforms));
+                let blur_uniforms = self.blur_uniforms.ensure_static(device);
+                self.blur = Some(BlurPyramid::new(device, frame.viewport, &self.blur_bgl, &self.dummy, &self.sampler, blur_uniforms));
             }
         } else {
             // Freed with the last frosted layer: two half-resolution Rgba16Float mip chains.
@@ -54,6 +55,7 @@ impl FxRenderer {
         if let Some(sims) = self.sims.as_mut() {
             sims.begin_frame();
         }
+        let mut blue_noise = None;
         for (index, layer) in frame.layers.iter().enumerate() {
             let slot = slots.get(index).copied().unwrap_or_default();
             let Some((kind, mut inst, b)) = layer.pack() else {
@@ -71,7 +73,7 @@ impl FxRenderer {
                 self.prepared.push(None);
                 continue;
             }
-            layer.fill(&mut inst, &mut self.scratch_xf);
+            layer.fill(&mut inst, &mut self.scratch_xf, &mut blue_noise);
             let grid = match (&layer.fx, self.sims.as_mut()) {
                 (Fx::Fire(p), Some(sims)) if matches!(p.style, FireStyle::Top | FireStyle::Heat) => {
                     let pl = sims.plan(device, layer, p, b, layer.reduced_motion);
@@ -109,19 +111,19 @@ impl FxRenderer {
             stats.pixels += ((x1 - x0) * (y1 - y0)) as u64;
             self.prepared.push(Some(Prepared { kind, instance: self.scratch.len() as u32, bind, bounds: [x0, y0, x1, y1], blur_px, needs_backdrop: needs_bd,
                 backdrop_srgb: slot.backdrop_srgb.unwrap_or(frame.backdrop.is_none() && self.srgb.unwrap_or(false)), blend: slot.blend }));
-            self.scratch.push(inst);
+            self.scratch.push(inst.to_words());
         }
         let mut regrow = self.bg0.is_none();
         regrow |= self.insts.ensure(device, self.scratch.len());
         regrow |= self.xforms.ensure(device, self.scratch_xf.len());
         if regrow {
-            self.bg0 = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            self.bg0 = Some(device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                 label: Some("fx0"),
                 layout: &self.bgl0,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.globals.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.insts.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.xforms.as_entire_binding() },
+                    rune_gpu::BindGroupEntry { binding: 0, resource: self.globals.as_entire_binding() },
+                    rune_gpu::BindGroupEntry { binding: 1, resource: self.insts.as_entire_binding() },
+                    rune_gpu::BindGroupEntry { binding: 2, resource: self.xforms.as_entire_binding() },
                 ],
             }));
         }
@@ -136,7 +138,7 @@ impl FxRenderer {
         let written = &mut self.staging.as_mut().unwrap().1;
         if *written != g {
             *written = g;
-            staging.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+            staging.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g.to_floats()));
         }
         if self.uploaded_fade_stops != self.fade_stops {
             let stops = self.fade_stops;
@@ -156,7 +158,7 @@ impl FxRenderer {
     }
 
     /// The upload staging; its globals start unknown (NaN), so the first `prepare` writes them.
-    pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> rune_staging::Staging {
+    pub(super) fn staging(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> rune_staging::Staging {
         let nan = Globals { viewport: [f32::NAN; 2], dither: f32::NAN, srgb: f32::NAN };
         self.staging.get_or_insert_with(|| (rune_staging::Staging::new(device, queue), nan)).0.clone()
     }

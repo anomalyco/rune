@@ -9,15 +9,15 @@ static CACHED: WindowsCache = WindowsCache::new();
 static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
 
 fn read_registry() -> Option<u32> {
-    windows_registry::CURRENT_USER
+    rune_core::win_reg::CURRENT_USER
         .open(r"Control Panel\Accessibility")
-        .and_then(|key| key.get_u32("DynamicScrollbars"))
         .ok()
+        .and_then(|key| crate::platform::win32::win_com::read_u32_lossless(&key, "DynamicScrollbars"))
 }
 
 fn read_live() -> SystemScrollBars {
     let auto_hide = crate::platform::win32::winrt::shared_ui_settings_if_ready()
-        .and_then(|s| s.AutoHideScrollBars().ok());
+        .and_then(|s| s.auto_hide_scroll_bars().ok());
     let dynamic = if auto_hide.is_none() { read_registry() } else { None };
     resolve_windows_scroll_bars(auto_hide, dynamic)
 }
@@ -55,7 +55,7 @@ fn redraw_windows() {
 #[cfg(test)]
 pub(super) fn read_ui_settings() -> Option<bool> {
     let settings = crate::platform::win32::winrt::shared_ui_settings()?;
-    settings.AutoHideScrollBars().ok()
+    settings.auto_hide_scroll_bars().ok()
 }
 
 pub(super) fn watch() {
@@ -73,28 +73,22 @@ pub(super) fn follow(window: &Arc<Window>) {
     watch();
 }
 
-pub(super) fn attach_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
-    use windows::Foundation::TypedEventHandler;
-    use windows::UI::ViewManagement::{UISettings, UISettingsAutoHideScrollBarsChangedEventArgs};
-
+pub(super) fn attach_ui_settings(settings: &crate::platform::win32::win_com::ui_settings::UISettings) {
     // `AutoHideScrollBars` requires `IUISettings5` (Windows 10 1809 / build 17763+); on older
     // builds `cast::<IUISettings5>` returns `E_NOINTERFACE` and we stay on the registry +
     // `WM_SETTINGCHANGE` path.
-    let Ok(auto_hide) = settings.AutoHideScrollBars() else { return };
+    let Ok(auto_hide) = settings.auto_hide_scroll_bars() else { return };
     if CACHED.refresh(from_windows_auto_hide(auto_hide)).1 {
         redraw_windows();
     }
-    let handler =
-        TypedEventHandler::<UISettings, UISettingsAutoHideScrollBarsChangedEventArgs>::new(
-            |sender, _| {
-                if let Some(s) = sender.as_ref()
-                    && let Ok(auto_hide) = s.AutoHideScrollBars()
-                    && CACHED.refresh(from_windows_auto_hide(auto_hide)).1
-                {
-                    redraw_windows();
-                }
-                Ok(())
-            },
-        );
-    settings.AutoHideScrollBarsChanged(&handler).ok();
+    settings
+        .auto_hide_scroll_bars_changed(|sender| {
+            if let Some(s) = sender
+                && let Ok(auto_hide) = s.auto_hide_scroll_bars()
+                && CACHED.refresh(from_windows_auto_hide(auto_hide)).1
+            {
+                redraw_windows();
+            }
+        })
+        .ok();
 }

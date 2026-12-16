@@ -1,6 +1,7 @@
 //! Fail-closed style eligibility & per-row pinning predicates for eager scroll culling.
 
-use taffy::style::{CoreStyle, Direction, ExpandedDimension, FlexboxContainerStyle};
+use taffy::style::{CoreStyle, Direction, ExpandedDimension, FlexboxContainerStyle, Overflow};
+use taffy::util::MaybeMath;
 
 use super::super::*;
 use crate::el::{Flow, Pin};
@@ -80,8 +81,124 @@ pub(super) fn list_style_eligible(st: &CompactStyle) -> bool {
         && fixed_lp(st.gap().height).is_some_and(|g| g >= 0.0)
 }
 
+/// Mirrors `rune_taffy::flex::cull::derive_nowrap_row_height`: verifies an `Auto`-height `NoWrap`
+/// horizontal `FlexDirection::Row` child has `> 0` fixed-height in-flow children and no
+/// unclamped `Overflow::Visible` overflow against `max_size.height`.
 #[inline]
-pub(super) fn child_row_style_eligible(cs: &CompactStyle, list_align: AlignItems) -> bool {
+fn derived_nowrap_row_eligible(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    row_start: usize,
+    row_end: usize,
+    cs: &CompactStyle,
+) -> bool {
+    if cs.display() != Display::Flex
+        || cs.flex_direction() != FlexDirection::Row
+        || cs.flex_wrap() != FlexWrap::NoWrap
+        || cs.flex_basis().expand() != ExpandedDimension::Auto
+        || cs.align_items().keyword == AlignItemsKeyword::Baseline
+    {
+        return false;
+    }
+    let Some(min_h) = fixed_or_auto_lpa(cs.min_size().height) else {
+        return false;
+    };
+    let Some(max_h) = fixed_or_auto_lpa(cs.max_size().height) else {
+        return false;
+    };
+    if min_h.is_some_and(|v| v < 0.0) || max_h.is_some_and(|v| v < 0.0) {
+        return false;
+    }
+    let pad = cs.padding();
+    let bdr = cs.border();
+    let (Some(pt), Some(pb), Some(bt), Some(bb)) = (
+        fixed_lp(pad.top),
+        fixed_lp(pad.bottom),
+        fixed_lp(bdr.top),
+        fixed_lp(bdr.bottom),
+    ) else {
+        return false;
+    };
+    let pb_y = (pt + bt) + (pb + bb);
+    let check_visible_clamp = max_h.is_some() && cs.overflow().y == Overflow::Visible;
+    let mut max_child_outer_h = 0.0f32;
+    let mut in_flow_count = 0usize;
+    for child in &nodes[(row_start + 1)..row_end] {
+        if child.parent() != Some(row_start) {
+            continue;
+        }
+        let gs = taffy.style(child.taffy);
+        if gs.display() == Display::None {
+            continue;
+        }
+        if !matches!(gs.position(), Position::Static | Position::Relative)
+            || (gs.position() == Position::Relative && !inset_all_auto(gs.inset()))
+            || gs.box_sizing() != BoxSizing::BorderBox
+            || gs.aspect_ratio().is_some()
+            || gs
+                .align_self()
+                .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+        {
+            return false;
+        }
+        let ExpandedDimension::Length(gh) = gs.size().height.expand() else {
+            return false;
+        };
+        if !gh.is_finite() || gh < 0.0 {
+            return false;
+        }
+        let (Some(gc_min_h), Some(gc_max_h)) = (
+            fixed_or_auto_lpa(gs.min_size().height),
+            fixed_or_auto_lpa(gs.max_size().height),
+        ) else {
+            return false;
+        };
+        let (gp, gb, gm) = (gs.padding(), gs.border(), gs.margin());
+        let (Some(gpt), Some(gpb), Some(gbt), Some(gbb)) = (
+            fixed_lp(gp.top),
+            fixed_lp(gp.bottom),
+            fixed_lp(gb.top),
+            fixed_lp(gb.bottom),
+        ) else {
+            return false;
+        };
+        if !lpa_non_neg_no_auto(gm.top) || !lpa_non_neg_no_auto(gm.bottom) {
+            return false;
+        }
+        if check_visible_clamp {
+            let gc_pb_y = (gpt + gbt) + (gpb + gbb);
+            let gc_h = gh.maybe_clamp(gc_min_h, gc_max_h).max(gc_pb_y);
+            let (rt, rb) = (gm.top.into_raw(), gm.bottom.into_raw());
+            if rt.tag() == CompactLength::PERCENT_TAG || rb.tag() == CompactLength::PERCENT_TAG {
+                return false;
+            }
+            max_child_outer_h = max_child_outer_h.max(gc_h + (rt.value() + rb.value()));
+        }
+        in_flow_count += 1;
+    }
+    if in_flow_count == 0 {
+        return false;
+    }
+    if check_visible_clamp {
+        let line_cross =
+            max_child_outer_h.maybe_clamp(min_h.maybe_sub(pb_y), max_h.maybe_sub(pb_y));
+        let h = (line_cross + pb_y).maybe_clamp(min_h, max_h).max(pb_y);
+        if (max_child_outer_h + pb_y) > h {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+pub(super) fn child_row_style_eligible(
+    nodes: &[Node],
+    taffy: &LayoutEngine,
+    row_start: usize,
+    row_end: usize,
+    list_align: AlignItems,
+) -> bool {
+    let cs = taffy.style(nodes[row_start].taffy);
     if cs.display() == Display::None
         || !matches!(cs.position(), Position::Static | Position::Relative)
         || (cs.position() == Position::Relative && !inset_all_auto(cs.inset()))
@@ -97,30 +214,38 @@ pub(super) fn child_row_style_eligible(cs: &CompactStyle, list_align: AlignItems
     {
         return false;
     }
-    let h = match cs.size().height.expand() {
-        ExpandedDimension::Length(v) if v.is_finite() && v >= 0.0 => v,
-        _ => return false,
-    };
-    match cs.flex_basis().expand() {
-        ExpandedDimension::Auto => {}
-        ExpandedDimension::Length(fb) if fb == h => {}
-        _ => return false,
-    }
-    if fixed_or_auto_lpa(cs.min_size().height).is_none_or(|mn| mn.is_some_and(|v| v > h)) {
-        return false;
-    }
-    if fixed_or_auto_lpa(cs.max_size().height).is_none_or(|mx| mx.is_some_and(|v| v < h)) {
-        return false;
-    }
     let eff_align = match cs.align_self().unwrap_or(list_align).keyword {
         AlignItemsKeyword::Normal => AlignItemsKeyword::Stretch,
         kw => kw,
     };
-    match cs.size().width.expand() {
+    let width_ok = match cs.size().width.expand() {
         ExpandedDimension::Length(v) => v.is_finite(),
         ExpandedDimension::Percent(p) => p.is_finite(),
         ExpandedDimension::Auto => eff_align == AlignItemsKeyword::Stretch,
         ExpandedDimension::Stretch => true,
+        _ => false,
+    };
+    if !width_ok {
+        return false;
+    }
+    match cs.size().height.expand() {
+        ExpandedDimension::Length(h) if h.is_finite() && h >= 0.0 => {
+            match cs.flex_basis().expand() {
+                ExpandedDimension::Auto => {}
+                ExpandedDimension::Length(fb) if fb == h => {}
+                _ => return false,
+            }
+            if fixed_or_auto_lpa(cs.min_size().height).is_none_or(|mn| mn.is_some_and(|v| v > h)) {
+                return false;
+            }
+            if fixed_or_auto_lpa(cs.max_size().height).is_none_or(|mx| mx.is_some_and(|v| v < h)) {
+                return false;
+            }
+            true
+        }
+        ExpandedDimension::Auto => {
+            derived_nowrap_row_eligible(nodes, taffy, row_start, row_end, cs)
+        }
         _ => false,
     }
 }
@@ -179,12 +304,94 @@ pub(super) fn node_has_transform_or_motion(n: &Node) -> bool {
     false
 }
 
-/// Whether `n` carries any feature that requires eager layout/shaping even while offscreen
-/// (out-of-flow positioning, transforms/offsets/scales/motion, focusability, links, overlays,
-/// sticky, nested scroll/growth/virtual, inputs, live/animated bindings, layout/visibility
-/// observers, external anchor targets, secure/redacted/inline/reveal text, focus, or layout reads).
+/// Whether any ancestor of `j` within `start..j` is hidden, inert, or hard-disabled.
 #[inline]
-pub(super) fn node_pins_row(n: &Node, is_row_root: bool, ctx: &PinContext<'_>) -> bool {
+fn ancestor_blocks_focus(nodes: &[Node], start: usize, j: usize) -> bool {
+    let mut cur = nodes[j].parent();
+    while let Some(p) = cur {
+        if p < start {
+            break;
+        }
+        let anc = &nodes[p];
+        if anc.hidden()
+            || anc.inert()
+            || anc
+                .cold
+                .get()
+                .and_then(|c| c.focus.get())
+                .is_some_and(|f| f.disabled)
+        {
+            return true;
+        }
+        cur = anc.parent();
+    }
+    false
+}
+
+/// Whether `nodes[j]` and all of its ancestors in `start..=j` allow keyboard focus.
+#[inline]
+fn node_focus_eligible(nodes: &[Node], start: usize, j: usize) -> bool {
+    let n = &nodes[j];
+    !n.hidden()
+        && !n.inert()
+        && !n
+            .cold
+            .get()
+            .and_then(|c| c.focus.get())
+            .is_some_and(|f| f.disabled || f.opt_out)
+        && !ancestor_blocks_focus(nodes, start, j)
+}
+
+/// Whether `nodes[j]` is currently live and eligible to hold keyboard focus inside `start..end`.
+#[inline]
+fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: bool) -> bool {
+    if !node_focus_eligible(nodes, start, j) {
+        return false;
+    }
+    let n = &nodes[j];
+    if n.cold
+        .get()
+        .and_then(|c| c.focus.get())
+        .is_some_and(|f| f.enabled || f.autofocus || f.group)
+    {
+        return true;
+    }
+    if n.cold
+        .get()
+        .and_then(|c| c.rare.get())
+        .is_some_and(|r| r.input.is_some() || r.native_view.is_some())
+    {
+        return true;
+    }
+    if n.text_spec()
+        .is_some_and(|spec| spec.cold.get().is_some_and(|c| !c.links.is_empty()))
+    {
+        return true;
+    }
+    web_focus && n.handlers.get().is_some_and(|h| h.on_press.is_some())
+}
+
+/// Whether `nodes[start..end]` still contains a live, non-disabled focusable node at `fp`.
+#[inline]
+pub(super) fn row_contains_live_focus_target(
+    nodes: &[Node],
+    start: usize,
+    end: usize,
+    fp: &str,
+    web_focus: bool,
+) -> bool {
+    (start..end)
+        .any(|j| nodes[j].path.as_str() == fp && node_is_live_focus_target(nodes, start, j, web_focus))
+}
+
+/// Whether `nodes[j]` (inside row `start..end`) carries any feature that requires eager
+/// layout/shaping even while offscreen (out-of-flow positioning, transforms/offsets/scales/motion,
+/// focusability, links, overlays, sticky, nested scroll/growth/virtual, inputs, live/animated
+/// bindings, layout/visibility observers, external anchor targets, secure/redacted/inline/reveal
+/// text, focus, or layout reads).
+#[inline]
+pub(super) fn node_pins_row(nodes: &[Node], start: usize, j: usize, ctx: &PinContext<'_>) -> bool {
+    let n = &nodes[j];
     if !n.in_flow()
         || node_has_transform_or_motion(n)
         || n.virtual_list()
@@ -197,11 +404,8 @@ pub(super) fn node_pins_row(n: &Node, is_row_root: bool, ctx: &PinContext<'_>) -
         return true;
     }
     if let Some(fp) = ctx.focused
-        && (n.path.as_str() == fp
-            || (is_row_root
-                && fp.len() > n.path.len()
-                && fp.starts_with(n.path.as_str())
-                && fp.as_bytes()[n.path.len()] == b'/'))
+        && n.path.as_str() == fp
+        && node_is_live_focus_target(nodes, start, j, ctx.web_focus)
     {
         return true;
     }
@@ -231,9 +435,10 @@ pub(super) fn node_pins_row(n: &Node, is_row_root: bool, ctx: &PinContext<'_>) -
     }
     if let Some(c) = n.cold.get() {
         if c.scroll.is_some()
-            || c.focus
+            || (c.focus
                 .get()
                 .is_some_and(|f| !f.disabled && !f.opt_out && (f.enabled || f.autofocus || f.group))
+                && node_focus_eligible(nodes, start, j))
         {
             return true;
         }
@@ -253,17 +458,19 @@ pub(super) fn node_pins_row(n: &Node, is_row_root: bool, ctx: &PinContext<'_>) -
         }
     }
     if let Some(h) = n.handlers.get() {
-        if ctx.web_focus && h.on_press.is_some() {
+        if ctx.web_focus && h.on_press.is_some() && node_focus_eligible(nodes, start, j) {
             return true;
         }
-        if let Some(r) = h.rare.get()
-            && (r.on_layout.is_some()
-                || r.on_screen_layout.is_some()
-                || r.on_drawn_layout.is_some()
-                || r.on_visible.is_some()
-                || r.on_intersection.is_some()
-                || r.drawn_rect.is_some()
-                || r.reveal_caret.is_some())
+        if let Some(m) = h.mid.get()
+            && (m.on_layout.is_some()
+                || m.on_visible.is_some()
+                || m.rare.get().is_some_and(|r| {
+                    r.on_screen_layout.is_some()
+                        || r.on_drawn_layout.is_some()
+                        || r.on_intersection.is_some()
+                        || r.drawn_rect.is_some()
+                        || r.reveal_caret.is_some()
+                }))
         {
             return true;
         }

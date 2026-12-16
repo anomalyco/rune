@@ -11,12 +11,10 @@
 use rune_gpu::d3d11_interop::{
     D3d11Device, SharedFence, create_d3d11_device_for_luid, create_shared_fence, d3d12_device_luid,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
+use rune_gpu::win_com::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DxWrapper, IDXGIDevice3,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
-use windows::core::Interface;
 
 mod ring;
 #[cfg(test)]
@@ -127,7 +125,7 @@ impl Drop for DragDevice {
 impl DragDevice {
     /// Creates a D3D11 device on `device`'s exact DXGI adapter and a pair of shared fences
     /// (`ready`: D3D12 signals -> D3D11 waits; `release`: D3D11 signals -> D3D12 waits).
-    pub(crate) fn for_wgpu(device: &wgpu::Device) -> Result<Self, String> {
+    pub(crate) fn for_wgpu(device: &rune_gpu::Device) -> Result<Self, String> {
         let (d3d12, luid) =
             d3d12_device_luid(device).ok_or_else(|| "drag resize sync requires D3D12".to_owned())?;
         let d3d11 = create_d3d11_device_for_luid(luid, false, false)?;
@@ -151,7 +149,7 @@ impl DragDevice {
 
     /// Whether this D3D11 device matches `device`'s live D3D12 device and still holds a
     /// live D3D11 device and current DXGI factory.
-    pub(crate) fn matches(&self, device: &wgpu::Device) -> bool {
+    pub(crate) fn matches(&self, device: &rune_gpu::Device) -> bool {
         let Some((d3d12, _)) = d3d12_device_luid(device) else { return false };
         let same_d3d12 = d3d12.as_raw() as usize == self.d3d12_raw;
         // SAFETY: plain status query on the live D3D12 COM device.
@@ -159,37 +157,29 @@ impl DragDevice {
         // SAFETY: plain status query on the live D3D11 COM device.
         let d3d11_ok = d3d12_ok && unsafe { self.d3d11.device.GetDeviceRemovedReason() }.is_ok();
         // SAFETY: plain status query on the live DXGI factory.
-        let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() }.as_bool();
+        let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() };
         drag_device_usable(same_d3d12, d3d12_ok, d3d11_ok, factory_current)
     }
 
     /// Orders subsequent D3D12 work on `queue` after D3D11 finished reading the target slot
     /// (`release_value == 0` when the slot has never been read yet).
-    pub(crate) fn wait_before_d3d12(&self, queue: &wgpu::Queue, release_value: u64) -> Result<(), String> {
+    pub(crate) fn wait_before_d3d12(&self, queue: &rune_gpu::Queue, release_value: u64) -> Result<(), String> {
         if release_value == 0 {
             return Ok(());
         }
-        // SAFETY: accesses only the raw D3D12 command queue to enqueue a GPU wait on our live
-        // shared fence.
-        let hal = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }
-            .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
-        // SAFETY: `self.release.d3d12` was created on this queue's device.
-        unsafe { hal.as_raw().Wait(&self.release.d3d12, release_value) }
-            .map_err(|e| d3d_err("D3D12 queue wait on release fence", &e))
+        queue
+            .wait_d3d12_fence(&self.release.d3d12, release_value)
+            .map_err(|e| format!("D3D12 queue wait on release fence: {e}"))
     }
 
     /// Signals the shared `ready` fence on `queue` after D3D12 submitted a drag frame, returning
     /// the monotonic fence value D3D11 must wait on before reading the shared texture.
-    pub(crate) fn signal_after_d3d12(&mut self, queue: &wgpu::Queue) -> Result<u64, String> {
+    pub(crate) fn signal_after_d3d12(&mut self, queue: &rune_gpu::Queue) -> Result<u64, String> {
         self.next_ready += 1;
         let value = self.next_ready;
-        // SAFETY: accesses only the raw D3D12 command queue to enqueue a GPU signal on our live
-        // shared fence.
-        let hal = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }
-            .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
-        // SAFETY: `self.ready.d3d12` was created on this queue's device.
-        unsafe { hal.as_raw().Signal(&self.ready.d3d12, value) }
-            .map_err(|e| d3d_err("D3D12 queue signal on ready fence", &e))?;
+        queue
+            .signal_d3d12_fence(&self.ready.d3d12, value)
+            .map_err(|e| format!("D3D12 queue signal on ready fence: {e}"))?;
         Ok(value)
     }
 
@@ -243,7 +233,7 @@ impl DragDevice {
                 unsafe {
                     self.release
                         .d3d11
-                        .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE(self.fence_event))
+                        .SetEventOnCompletion(target, self.fence_event)
                 }
                 .map_err(|e| d3d_err("D3D11 release fence SetEventOnCompletion", &e))
             },
@@ -259,12 +249,12 @@ impl DragDevice {
 }
 
 /// Maps Rune's swap-chain target formats to their DXGI equivalents.
-pub(crate) fn dxgi_format_for(format: wgpu::TextureFormat) -> Result<DXGI_FORMAT, String> {
+pub(crate) fn dxgi_format_for(format: rune_gpu::TextureFormat) -> Result<DXGI_FORMAT, String> {
     match format {
-        wgpu::TextureFormat::Bgra8Unorm => Ok(DXGI_FORMAT_B8G8R8A8_UNORM),
-        wgpu::TextureFormat::Bgra8UnormSrgb => Ok(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
-        wgpu::TextureFormat::Rgba8Unorm => Ok(DXGI_FORMAT_R8G8B8A8_UNORM),
-        wgpu::TextureFormat::Rgba8UnormSrgb => Ok(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+        rune_gpu::TextureFormat::Bgra8Unorm => Ok(DXGI_FORMAT_B8G8R8A8_UNORM),
+        rune_gpu::TextureFormat::Bgra8UnormSrgb => Ok(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+        rune_gpu::TextureFormat::Rgba8Unorm => Ok(DXGI_FORMAT_R8G8B8A8_UNORM),
+        rune_gpu::TextureFormat::Rgba8UnormSrgb => Ok(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
         other => Err(unsupported_format(other)),
     }
 }
@@ -272,7 +262,7 @@ pub(crate) fn dxgi_format_for(format: wgpu::TextureFormat) -> Result<DXGI_FORMAT
 /// [`dxgi_format_for`]'s refusal, outlined so the format match stays a small jump table.
 #[cold]
 #[inline(never)]
-fn unsupported_format(format: wgpu::TextureFormat) -> String {
+fn unsupported_format(format: rune_gpu::TextureFormat) -> String {
     format!("drag resize sync does not support surface format {format:?}")
 }
 

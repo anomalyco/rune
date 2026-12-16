@@ -36,11 +36,21 @@ fn assert_instances_bit_identical(
             ib.params.map(f32::to_bits),
             "{label}[{idx}].params"
         );
-        assert_eq!(
-            ia.uv.map(f32::to_bits),
-            ib.uv.map(f32::to_bits),
-            "{label}[{idx}].uv"
-        );
+        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+            // Independent `TextSystem` glyph atlases can pack subpixel glyphs at different shelf
+            // origins (`uv[0..2]`) across frames; compare the glyph mask extent (`uv[2..4]`).
+            assert_eq!(
+                [ia.uv[2], ia.uv[3]].map(f32::to_bits),
+                [ib.uv[2], ib.uv[3]].map(f32::to_bits),
+                "{label}[{idx}].uv[2..4]"
+            );
+        } else {
+            assert_eq!(
+                ia.uv.map(f32::to_bits),
+                ib.uv.map(f32::to_bits),
+                "{label}[{idx}].uv"
+            );
+        }
         assert_eq!(
             ia.clip.map(f32::to_bits),
             ib.clip.map(f32::to_bits),
@@ -282,7 +292,13 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
     rt.frame(4.0 / 60.0);
     assert_eq!(rt.core().paint.keep.check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt.state.clone(), view, (420.0, 360.0), env);
-    fresh_rsz.frame(0.0);
+    if fresh_rsz.frame(0.0) {
+        for _ in 0..12 {
+            if !fresh_rsz.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    }
     assert_full_parity(&rt, &fresh_rsz, "grid-parent-resize");
 }
 
@@ -425,7 +441,11 @@ fn non_virtual_padded_siblings_coalesce_and_preserve_inset_across_resize() {
         s.active = 15;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(plain_slot_reuse_hits(), 30, "30 untouched rows must reuse");
+    assert_eq!(
+        plain_slot_reuse_hits(),
+        32,
+        "30 untouched rows + 2 unchanged unkeyed text children inside mutated rows must reuse"
+    );
     assert_eq!(
         plain_slot_coalesced_merges(),
         28,
@@ -622,8 +642,8 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     rt.frame(1.0 / 60.0);
     assert_eq!(
         plain_slot_reuse_hits(),
-        31,
-        "31/31 untouched rows under .whole_rows() must reuse"
+        32,
+        "31/31 untouched rows + 1 unchanged unkeyed label child in r-5 under .whole_rows() must reuse"
     );
     let mut fresh = Runtime::new(
         rt.state.clone(),
@@ -680,8 +700,8 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     tog.frame(2.0 / 60.0);
     assert_eq!(
         plain_slot_reuse_hits(),
-        31,
-        "steady state after whole_rows = true must hit 31/31"
+        32,
+        "steady state after whole_rows = true must hit 31 untouched rows + 1 unchanged unkeyed child in r-3"
     );
 
     reset_plain_slot_reuse_hits();

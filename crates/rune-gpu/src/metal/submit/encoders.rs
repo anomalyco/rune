@@ -9,24 +9,16 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::ProtocolObject;
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
-#[cfg(feature = "metal-ray-query")]
-use objc2_metal::MTLAccelerationStructureCommandEncoder;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLCommandEncoder,
     MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLEvent,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor,
 };
-#[cfg(feature = "metal-ray-query")]
-use wgpu::custom::BlasCompactCallback;
 use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 
 use super::super::encode::{clear_subresource, zero_shared_subresource};
-#[cfg(feature = "metal-ray-query")]
-use super::super::ray_query::BlasRaw;
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
-#[cfg(feature = "metal-ray-query")]
-use super::Callback;
 use super::{Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
 
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
@@ -141,18 +133,6 @@ impl Shared {
             self,
             COMPUTE_ENCODER,
             cb.computeCommandEncoderWithDescriptor(d)
-        )
-    }
-
-    #[cfg(feature = "metal-ray-query")]
-    pub(in super::super) fn accel_encoder(
-        &self,
-        cb: &ProtocolObject<dyn MTLCommandBuffer>,
-    ) -> Option<Obj<dyn MTLAccelerationStructureCommandEncoder>> {
-        try_create!(
-            self,
-            ACCEL_ENCODER,
-            cb.accelerationStructureCommandEncoder()
         )
     }
 
@@ -276,7 +256,7 @@ impl Shared {
                     .iter()
                     .any(|p| p.value <= target && p.has_external_wait && !completed(&p.cb));
                 if blocked_on_external
-                    && tex.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                    && tex.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT)
                 {
                     let mut to_clear = Vec::new();
                     for sub in needed {
@@ -290,7 +270,7 @@ impl Shared {
                         let Some(cb) = self.command_buffer() else {
                             self.record_lost(
                                 st,
-                                wgpu::DeviceLostReason::Unknown,
+                                crate::types::DeviceLostReason::Unknown,
                                 "Metal could not create a command buffer".to_owned(),
                             );
                             continue;
@@ -313,7 +293,7 @@ impl Shared {
                             drop(cb);
                             self.record_lost(
                                 st,
-                                wgpu::DeviceLostReason::Unknown,
+                                crate::types::DeviceLostReason::Unknown,
                                 "Metal could not create a clear render encoder".to_owned(),
                             );
                         }
@@ -362,7 +342,7 @@ impl Shared {
         if texture.is_valid()
             && texture.is_shared()
             && (texture.wait_idle(self)
-                || !texture.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
+                || !texture.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT))
         {
             for &sub in subresources {
                 lazy.step_with(Event::Read(SubresourceRange::single(sub.mip, sub.layer)), |effects| {
@@ -404,7 +384,7 @@ impl Shared {
         }
         if texture.is_shared()
             && (texture.wait_idle(self)
-                || !texture.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
+                || !texture.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT))
         {
             for sub in iter {
                 zero_shared_subresource(self, texture, sub);
@@ -478,49 +458,6 @@ impl Shared {
             }
         }
     }
-
-    /// Queues a BLAS compaction-size readback callback once submitted GPU work finishes.
-    #[cfg(feature = "metal-ray-query")]
-    pub(in super::super) fn after_blas_compact(
-        &self,
-        blas: Arc<BlasRaw>,
-        generation: u64,
-        callback: BlasCompactCallback,
-    ) {
-        self.after(Callback::BlasCompact(blas, generation, callback));
-    }
-
-    /// Commits a standalone acceleration-structure command buffer (for `Queue::compact_blas`),
-    /// strictly ordered after prior clears, uploads, and held work.
-    #[cfg(feature = "metal-ray-query")]
-    pub(in super::super) fn submit_accel_command(
-        &self,
-        encode: impl FnOnce(&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>),
-        keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
-    ) -> bool {
-        let mut st = self.lock();
-        self.flush_pre_submit(&mut st);
-        let Some(cb) = self.command_buffer() else {
-            self.fail_locked(st, "Metal could not create a command buffer");
-            return false;
-        };
-        let Some(as_enc) = self.accel_encoder(&cb) else {
-            self.fail_locked(
-                st,
-                "Metal could not create an acceleration structure command encoder",
-            );
-            return false;
-        };
-        #[cfg(debug_assertions)]
-        cb.setLabel(Some(&NSString::from_str("rune metal compact blas")));
-        encode(&as_enc);
-        as_enc.endEncoding();
-        let mut k = st.take_keep(4);
-        k.extend(keep);
-        self.commit_standalone(&mut st, cb, k);
-        true
-    }
-
     /// Stamps and commits a buffer recorded outside an encoder, as a submit would.
     pub(in super::super) fn commit(&self, cb: Obj<dyn MTLCommandBuffer>) {
         {

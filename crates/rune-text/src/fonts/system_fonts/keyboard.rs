@@ -7,7 +7,9 @@
 //! families (`Inter`) and non-emoji symbol fallbacks gives prose, keycaps, and inline code one
 //! consistent, baseline-matched glyph set.
 
-use parley::{FontFamilyName, fontique::FamilyId};
+use crate::fonts::css::FontFamilyName;
+
+use crate::fonts::collection::FamilyId;
 
 use crate::{TextSystem, family_list};
 
@@ -30,19 +32,16 @@ impl TextSystem {
         if let Some(&cached) = self.fallbacks.monospace_families.get(&id) {
             return cached;
         }
-        let font = self
-            .font_cx
-            .collection
+        let is_mono = self
+            .fonts
             .family(id)
-            .and_then(|f| f.default_font().or_else(|| f.fonts().first()).cloned());
-        let is_mono = font.is_some_and(|font| {
-            font.load(Some(&mut self.font_cx.source_cache)).is_some_and(|blob| {
+            .and_then(|f| f.default_font().or_else(|| f.fonts().first()).cloned())
+            .is_some_and(|font| {
                 super::installed::reader_is_monospace(
-                    &mut std::io::Cursor::new(blob.as_ref()),
+                    &mut std::io::Cursor::new(font.blob().as_ref()),
                     font.index(),
                 )
-            })
-        });
+            });
         self.fallbacks.monospace_families.insert(id, is_mono);
         is_mono
     }
@@ -64,7 +63,7 @@ impl TextSystem {
         {
             let mut apple_ui = Vec::new();
             push_named_ids(
-                &mut self.font_cx.collection,
+                &self.fonts,
                 &self.family_aliases,
                 SLOT_FALLBACK_FAMILIES.iter().copied(),
                 &mut apple_ui,
@@ -80,13 +79,13 @@ impl TextSystem {
             let mut ids = Vec::new();
             for entry in list {
                 if let FontFamilyName::Named(name) = entry
-                    && let Some(id) = self.family_aliases.resolve_id(&mut self.font_cx.collection, &name)
+                    && let Some(id) = self.family_aliases.resolve_id(&self.fonts, &name)
                     && !ids.contains(&id)
                 {
                     ids.push(id);
                 }
             }
-            if let Some(inter_id) = self.family_aliases.resolve_id(&mut self.font_cx.collection, "Inter")
+            if let Some(inter_id) = self.family_aliases.resolve_id(&self.fonts, "Inter")
                 && !ids.contains(&inter_id)
             {
                 ids.push(inter_id);
@@ -104,7 +103,7 @@ impl TextSystem {
                 .iter()
                 .copied()
                 .filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"));
-            push_named_ids(&mut self.font_cx.collection, &self.family_aliases, names, &mut ids);
+            push_named_ids(&self.fonts, &self.family_aliases, names, &mut ids);
             ids
         };
         for id in symbol_candidates {
@@ -136,7 +135,7 @@ impl TextSystem {
             if apple_mode {
                 let mut apple_ui = Vec::new();
                 push_named_ids(
-                    &mut self.font_cx.collection,
+                    &self.fonts,
                     &self.family_aliases,
                     SLOT_FALLBACK_FAMILIES.iter().copied(),
                     &mut apple_ui,
@@ -159,7 +158,7 @@ impl TextSystem {
                 .iter()
                 .copied()
                 .filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"));
-            push_named_ids(&mut self.font_cx.collection, &self.family_aliases, names, &mut extra);
+            push_named_ids(&self.fonts, &self.family_aliases, names, &mut extra);
             for id in extra {
                 if !out.contains(&id) && !self.is_color_family(id) {
                     out.push(id);
@@ -173,7 +172,7 @@ impl TextSystem {
     pub(crate) fn keyboard_family_names(&mut self) -> Vec<String> {
         self.keyboard_family_ids()
             .into_iter()
-            .filter_map(|id| self.font_cx.collection.family_name(id).map(str::to_owned))
+            .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
             .collect()
     }
 }

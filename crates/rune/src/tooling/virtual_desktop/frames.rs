@@ -50,12 +50,16 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let mut members: Vec<Box<dyn Member>> = windows.into_iter().enumerate()
         .map(|(i, w)| w.desktop(&args, i == scene_index, scale))
         .collect::<Result<_, _>>()?;
-    for m in &mut members { m.start(&desktop); }
+    let clipboard = rune_transfer::clipboard::memory();
+    for m in &mut members {
+        m.use_clipboard(&clipboard);
+        m.start(&desktop);
+    }
     let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
     let n = members.len();
     let mut desk = Desk {
         members, opened_on_frame: vec![None; n], z: (0..n).collect(), focus: Focus::of(None, true),
-        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, script_prefs: Default::default(),
+        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, clipboard, script_prefs: Default::default(),
     };
     let members = &desk.members;
     desk.z.sort_by_key(|&i| members[i].z_rank());
@@ -82,7 +86,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     }).transpose().map_err(StartError::Headless)?;
 
     let t0 = crate::time::now();
-    let features = desk.members.iter().fold(wgpu::Features::empty(), |f, m| f | m.features());
+    let features = desk.members.iter().fold(rune_gpu::Features::empty(), |f, m| f | m.features());
     let need_overlay = args.keys.is_some() || args.pointer;
     let initial_gpu = selected.and_then(|i| desk.members[i].take_initial_gpu())
         .or_else(|| desk.members.iter_mut().find_map(|m| m.take_initial_gpu()));
@@ -97,13 +101,12 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             (gpu, need_overlay.then_some(renderer))
         }
         None => {
-            let (gpu, overlay_renderer) = Gpu::for_headless_setup(features, |gpu| {
+            Gpu::for_headless_setup(features, |gpu| {
                 let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR)
                     .map_err(crate::render::SurfaceSetupError::from_shader)?;
                 renderer.set_srgb_blend(false);
                 Ok(need_overlay.then_some(renderer))
-            }).map_err(|e| StartError::Headless(e.message))?;
-            (Arc::new(gpu), overlay_renderer)
+            }).map_err(|e| StartError::Headless(e.message))?
         }
     };
     let max = gpu.device.limits().max_texture_dimension_2d;
@@ -222,6 +225,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 Kind::Reopen => desk.reopen(&args, accessory, &desktop, real_t, Some(k), &mut selected)?,
                 Kind::Power(event) => for member in &mut desk.members { member.power_hook(*event); },
                 Kind::ClipboardChange => for member in &mut desk.members { member.clipboard_change_hook(); },
+                Kind::Clipboard(content) => {
+                    crate::clipboard::register_clipboard();
+                    desk.clipboard.set_offer(crate::ClipboardOffer::from_content(&content.clone().untrusted()));
+                }
                 Kind::Prefer(p) => { let patch = crate::tooling::LivePrefs::from_prefer(*p); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
                 Kind::TextScale(s) => { let patch = crate::tooling::LivePrefs::from_text_scale(*s); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
                 Kind::CloseRequest => {
@@ -256,6 +263,12 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].file_dialog_open());
                     let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
                     desk.members[i].resolve_file_dialog_files(Some(paths.clone()))
+                        .map_err(|e| script_failed("file dialog", e))?;
+                }
+                Kind::FileDialogChoice(choice) => {
+                    let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].file_dialog_open());
+                    let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
+                    desk.members[i].resolve_file_dialog_choice(Some(choice.clone()))
                         .map_err(|e| script_failed("file dialog", e))?;
                 }
                 Kind::UserPresence(res) => {
@@ -343,7 +356,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             let ort = ov.frame(real_t, step, app_dark);
             if !ort.instances.is_empty() {
                 ui.set_fade_stops(ort.fade_stops());
-                ui.set_element_shaders(ort.element_shaders()); ui.set_layer_masks(ort.layer_masks()); ui.set_layer_motion_blurs(ort.layer_motion_blurs()); ui.set_layer_drop_shadows(ort.layer_drop_shadows()); ui.set_backdrop_filters(ort.backdrop_filters());
+                ui.set_element_shaders(ort.element_shaders()); ui.set_layer_masks(ort.layer_masks()); ui.set_layer_motion_blurs(ort.layer_motion_blurs()); ui.set_layer_drop_shadows(ort.layer_drop_shadows()); ui.set_backdrop_filters(ort.backdrop_filters()); ui.set_effect_backdrops(ort.effect_backdrops());
                 ui.prepare_ui(&gpu.device, &gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                 ui.draw_over(&mut enc, &target.view);
             }
@@ -415,7 +428,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     if let Some(video) = writer.finish().map_err(StartError::Headless)? {
         eprintln!("rune: wrote {} ({frames_written} frames at {fps} fps)", video.display());
     }
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
     if let Some(p) = &args.strip {
         crate::tooling::write_strip(p, &strip, (wp, hp), &crops_px, gap, args.cols).map_err(StartError::Headless)?;
     }

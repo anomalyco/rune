@@ -1,0 +1,67 @@
+//! Media Foundation attribute, media-type, format, category, and codec API GUID constants.
+
+use crate::win_com::Guid;
+
+pub(crate) const MF_MT_MAJOR_TYPE: Guid =
+    Guid::from_u128(0x48eba18e_f8c9_4687_bf11_0a74c9f96a8f);
+pub(crate) const MF_MT_SUBTYPE: Guid =
+    Guid::from_u128(0xf7e34c9a_42e8_4714_b74b_cb29d72c35e5);
+pub(crate) const MF_MT_FRAME_SIZE: Guid =
+    Guid::from_u128(0x1652c33d_d6b2_4012_b834_72030849a37d);
+pub(crate) const MF_MT_FRAME_RATE: Guid =
+    Guid::from_u128(0xc459a2e8_3d2c_4e44_b132_fee5156c7bb0);
+pub(crate) const MF_MT_PIXEL_ASPECT_RATIO: Guid =
+    Guid::from_u128(0xc6376a1e_8d0a_4027_be45_6d9a0ad39bb6);
+pub(crate) const MF_MT_MINIMUM_DISPLAY_APERTURE: Guid =
+    Guid::from_u128(0xd7388766_18fe_48c6_a177_ee894867c8c4);
+pub(crate) const MF_MT_VIDEO_NOMINAL_RANGE: Guid =
+    Guid::from_u128(0xc21b8ee5_b956_4071_8daf_325edf5cab11);
+pub(crate) const MF_MT_YUV_MATRIX: Guid =
+    Guid::from_u128(0x3e23d450_2c75_4d25_a00e_b91670d12327);
+pub(crate) const MF_MT_VIDEO_ROTATION: Guid =
+    Guid::from_u128(0xc380465d_2271_428c_9b83_ecea3b4a85c1);
+pub(crate) const MF_MT_AUDIO_NUM_CHANNELS: Guid =
+    Guid::from_u128(0x37e48bf5_645e_4c5b_89de_ada9e29b696a);
+pub(crate) const MF_MT_AUDIO_SAMPLES_PER_SECOND: Guid =
+    Guid::from_u128(0x5faeeae7_0290_4c31_9e8a_c534f68d9dba);
+pub(crate) const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: Guid =
+    Guid::from_u128(0x1aab75c8_cfef_451c_ab95_ac034b8e1731);
+pub(crate) const MF_MT_AUDIO_BLOCK_ALIGNMENT: Guid =
+    Guid::from_u128(0x322de230_9eeb_43bd_ab7a_ff412251541d);
+pub(crate) const MF_MT_AUDIO_BITS_PER_SAMPLE: Guid =
+    Guid::from_u128(0xf2deb57f_40fa_4764_aa33_ed4f2d1ff669);
+pub(crate) const MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION: Guid =
+    Guid::from_u128(0x7632f0e6_9538_4d61_acda_ea29c8c14456);
+pub(crate) const MF_MT_AAC_PAYLOAD_TYPE: Guid =
+    Guid::from_u128(0xbfbabe79_7434_4d1c_94f0_72a3b9e17188);
+pub(crate) const MF_PD_DURATION: Guid =
+    Guid::from_u128(0x6c990d33_bb8e_477a_8598_0d5d96fcd88a);
+pub(crate) const MF_TRANSCODE_CONTAINERTYPE: Guid =
+    Guid::from_u128(0x150ff23f_4abc_478b_ac4f_e1916fba1cca);
+pub(crate) const MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN: Guid =
+    Guid::from_u128(0x56b67165_219e_456d_a22e_2d3004c7fe56);
+pub(crate) const MF_SOURCE_READER_D3D_MANAGER: Guid =
+    Guid::from_u128(0xec822da2_e1e9_4b29_a0d8_563c719f5269);
+pub(crate) const MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING: Guid =
+    Guid::from_u128(0x0f81da2c_b537_4672_a8b2_a681b17307a3);
+pub(crate) const MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS: Guid =
+    Guid::from_u128(0xa634a91c_822b_41b9_a494_4de4643612b0);
+pub(crate) const MFT_CATEGORY_VIDEO_DECODER: Guid =
+    Guid::from_u128(0xd6c02d4b_6833_45b4_971a_05a4b04bab91);
+pub(crate) const CODECAPI_AVDecNumWorkerThreads: Guid =
+    Guid::from_u128(0x9561c3e8_ea9e_4435_9b1e_a93e691894d8);
+
+pub(crate) const MFMediaType_Video: Guid =
+    Guid::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
+pub(crate) const MFMediaType_Audio: Guid =
+    Guid::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
+pub(crate) const MFVideoFormat_NV12: Guid =
+    Guid::from_u128(0x3231564e_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_PCM: Guid =
+    Guid::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_Float: Guid =
+    Guid::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+pub(crate) const MFAudioFormat_AAC: Guid =
+    Guid::from_u128(0x00001610_0000_0010_8000_00aa00389b71);
+pub(crate) const MFTranscodeContainerType_MPEG4: Guid =
+    Guid::from_u128(0xdc6cd05d_b9d0_40ef_bd35_fa622c1ab28a);

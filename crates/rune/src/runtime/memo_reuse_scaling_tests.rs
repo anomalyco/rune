@@ -653,7 +653,7 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     assert!(old_nodes[span_start + 1].is_moved_stub());
     assert!(!old_nodes[span_start + input_rel].is_moved_stub());
     let span = [ReusedSpan { new_start: 0, old_start: span_start, len: span_len, same_path: true, moved: false }];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &span);
+    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &span, &mut Default::default());
     assert!(old_nodes[span_start..span_start + span_len].iter().all(|n| !n.is_moved_stub()));
     assert_eq!(old_nodes[span_start + 1].path.as_ptr() as usize, old_sib_ptr);
     assert_eq!(old_nodes[span_start + input_rel].epoch, old_input_epoch, "cloned input kept intact in old_nodes");
@@ -820,4 +820,154 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
     let badge1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap();
     assert_eq!(badge1.local, local0);
     assert_eq!(badge1.target, target0);
+}
+
+#[test]
+fn direct_root_text_input_memo_parity_editing_and_discard_measured_rollback() {
+    use crate::{Key, KeyEvent, Mods, TextEdit, TextStyle, text_input};
+
+    struct App { use_region: bool, badge: Tracked<u32>, header_h: Tracked<f32>, draft: Tracked<TextEdit> }
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        let h = cx.layout("hdr").map_or(20.0, |r| r[3]);
+        let build = || text_input(&s.draft, TextStyle::new(13.0, 400.0)).w(180.0).h(48.0).on_edit(|a: &mut App| &mut *a.draft);
+        let field = if s.use_region { region("direct-input", build) } else { build().key("direct-input") };
+        col().w_full().h_full().gap(4.0)
+            .child(col().key("hdr").w(120.0).h(*s.header_h))
+            .child(text(format!("b:{}:{h:.0}", *s.badge)).key("badge"))
+            .child(field)
+    }
+    let snap = |rt: &Runtime<App>| -> Vec<_> { rt.elements().into_iter().map(|e| (e.key, e.focused, e.text, e.caret, e.rect)).collect() };
+    let both = |a: &mut Runtime<App>, b: &mut Runtime<App>, f: fn(&mut Runtime<App>)| {
+        f(a); f(b); a.frame(1.0 / 60.0); b.frame(1.0 / 60.0);
+        assert_eq!(snap(a), snap(b));
+    };
+    let make = |use_region| App {
+        use_region, badge: Tracked::new(0), header_h: Tracked::new(20.0), draft: Tracked::new(TextEdit::new("line 1\nline 2")),
+    };
+    let mut rt_m = Runtime::new(make(true), view, (320.0, 220.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(make(false), view, (320.0, 220.0), Env::new(true, 1.0));
+    rt_m.frame(0.0); rt_f.frame(0.0);
+    assert_eq!(rt_m.core().commit.memo.flattened.len(), 1);
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+
+    let builds0 = rt_m.commit.memo_builds();
+    for _ in 0..3 { both(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| *s.badge += 1)); }
+    assert_eq!(rt_m.commit.memo_builds(), builds0);
+    assert!(rt_m.core().commit.memo.last_reused_nodes >= 1);
+
+    let (px, py) = rt_m.find("direct-input").expect("direct-input");
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.pointer_down(px, py); rt.pointer_up(px, py); rt.frame(1.0 / 60.0);
+        for key in [Key::Text("!".into()), Key::Left, Key::Text("?".into())] {
+            rt.key(KeyEvent { key, mods: Mods::default() }); rt.frame(1.0 / 60.0);
+        }
+    }
+    assert!(rt_m.state.draft.focused && rt_m.state.draft.text.contains("?!"));
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+
+    // Sibling commit while focused + `cx.layout("hdr")` change forcing `discard_measured` rollback.
+    let builds_after_edit = rt_m.commit.memo_builds();
+    both(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| *s.badge += 1));
+    assert_eq!(rt_m.commit.memo_builds(), builds_after_edit);
+    assert!(rt_m.core().commit.memo.last_reused_nodes >= 1);
+    both(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| *s.header_h = 48.0));
+    assert_eq!((rt_m.commit.memo_builds(), rt_m.core().commit.memo.flattened.len()), (builds_after_edit, 1));
+    assert!(rt_m.core().commit.memo.last_reused_nodes >= 1 && rt_m.tree.nodes.iter().all(|n| !n.is_moved_stub()));
+}
+
+#[test]
+fn direct_root_text_input_memo_invalidation_pool_and_security_matrix() {
+    use crate::el::InputSpec;
+    use crate::{Color, Direction, TextEdit, TextStyle, text_input};
+    type Step = fn(&mut Runtime<App>);
+
+    struct App {
+        use_memo: bool, doc: TextEdit, doc_ver: u64, tick: u32,
+        post_placeholder: bool, post_read_only: bool, post_width: bool,
+        fg: Option<Color>, rtl: bool, inert: bool, secure_parent: bool, zoom: f32, prefix: bool,
+    }
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        if let Some(c) = s.fg { cx.foreground(c); }
+        cx.zoom(s.zoom);
+        let build = || text_input(&s.doc, TextStyle::new(13.0, 400.0)).w(180.0).h(32.0);
+        let mut field = if s.use_memo { memo("field", s.doc_ver, build) } else { build().key("field") };
+        if s.post_placeholder { field = field.placeholder("hint", Color::WHITE); }
+        if s.post_read_only { field = field.read_only(true); }
+        if s.post_width { field = field.w(240.0); }
+        let mut host = col().child(field);
+        if s.rtl { host = host.dir(Direction::Rtl); }
+        if s.inert { host = host.inert(); }
+        if s.secure_parent { host = host.secure(); }
+        let mut root = col().w_full().child(text(format!("t{}", s.tick)).key("tick"));
+        if s.prefix { root = root.child(el().h(4.0)); }
+        root.child(host)
+    }
+    let snap = |rt: &Runtime<App>| -> Vec<_> { rt.elements().into_iter().map(|e| (e.key, e.focused, e.inert, e.text, e.caret, e.rect)).collect() };
+    let step = |a: &mut Runtime<App>, b: &mut Runtime<App>, f: Step| {
+        f(a); f(b); a.frame(1.0 / 60.0); b.frame(1.0 / 60.0);
+        assert_eq!(snap(a), snap(b));
+    };
+    let assert_reuses = |a: &mut Runtime<App>, b: &mut Runtime<App>| {
+        let builds = a.commit.memo_builds();
+        step(a, b, |rt| rt.update(|s, _| s.tick += 1));
+        assert_eq!(a.commit.memo_builds(), builds);
+        assert!(a.core().commit.memo.last_reused_nodes >= 1);
+    };
+    let make = |use_memo| App {
+        use_memo, doc: TextEdit::new("hello world"), doc_ver: 1, tick: 0,
+        post_placeholder: false, post_read_only: false, post_width: false,
+        fg: None, rtl: false, inert: false, secure_parent: false, zoom: 1.0, prefix: false,
+    };
+    let mut rt_m = Runtime::new(make(true), view, (320.0, 220.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(make(false), view, (320.0, 220.0), Env::new(true, 1.0));
+    rt_m.frame(0.0); rt_f.frame(0.0);
+    assert_eq!(rt_m.core().commit.memo.flattened.len(), 1);
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+
+    // External edit + `doc_ver += 1` recycles into `INPUT_SPEC_POOL`, then hits the pooled slot.
+    InputSpec::clear_pool(); InputSpec::reset_pool_stats();
+    rt_m.update(|s, _| { s.doc.insert("!"); s.doc_ver += 1; }); rt_m.frame(1.0 / 60.0);
+    assert_eq!((rt_m.core().commit.memo.last_reused_nodes, InputSpec::pool_len()), (0, 1));
+    rt_f.update(|s, _| { s.doc.insert("!"); s.doc_ver += 1; }); rt_f.frame(1.0 / 60.0);
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+    InputSpec::reset_pool_stats();
+    rt_m.update(|s, _| { s.doc.insert("?"); s.doc_ver += 1; }); rt_m.frame(1.0 / 60.0);
+    assert_eq!(InputSpec::pool_stats(), (1, 0));
+    rt_f.update(|s, _| { s.doc.insert("?"); s.doc_ver += 1; }); rt_f.frame(1.0 / 60.0);
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+    assert_reuses(&mut rt_m, &mut rt_f);
+
+    // Post-`memo` modifiers reject reuse and resume once removed; inherited/security/path/env invalidate.
+    let toggles: [(Step, Step, bool, bool); 8] = [
+        (|rt| rt.update(|s, _| s.post_placeholder = true), |rt| rt.update(|s, _| s.post_placeholder = false), true, false),
+        (|rt| rt.update(|s, _| s.post_read_only = true), |rt| rt.update(|s, _| s.post_read_only = false), true, false),
+        (|rt| rt.update(|s, _| s.post_width = true), |rt| rt.update(|s, _| s.post_width = false), true, false),
+        (|rt| rt.update(|s, _| s.fg = Some(Color { r: 0.2, g: 0.8, b: 0.4, a: 1.0 })), |rt| rt.update(|s, _| s.fg = None), false, false),
+        (|rt| rt.update(|s, _| s.rtl = true), |rt| rt.update(|s, _| s.rtl = false), false, false),
+        (|rt| rt.update(|s, _| s.inert = true), |rt| rt.update(|s, _| s.inert = false), false, false),
+        (|rt| rt.update(|s, _| s.secure_parent = true), |rt| rt.update(|s, _| s.secure_parent = false), false, true),
+        (|rt| rt.update(|s, _| s.prefix = true), |rt| rt.update(|s, _| s.prefix = false), false, false),
+    ];
+    for (set_on, set_off, check_re_record, stay_blocked) in toggles {
+        step(&mut rt_m, &mut rt_f, set_on);
+        assert_eq!(rt_m.core().commit.memo.last_reused_nodes, 0);
+        if stay_blocked {
+            step(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| s.tick += 1));
+            assert_eq!(rt_m.core().commit.memo.last_reused_nodes, 0);
+        }
+        step(&mut rt_m, &mut rt_f, set_off);
+        if check_re_record { assert_eq!(rt_m.core().commit.memo.flattened.len(), 1); }
+        assert_reuses(&mut rt_m, &mut rt_f);
+    }
+    let env_steps: [Step; 3] = [
+        |rt| rt.set_system_dark(false),
+        |rt| rt.update(|s, _| s.zoom = 1.5),
+        |rt| rt.set_viewport((320.0, 220.0), 2.0),
+    ];
+    for apply_env in env_steps {
+        step(&mut rt_m, &mut rt_f, apply_env);
+        assert_eq!(rt_m.core().commit.memo.last_reused_nodes, 0);
+        assert_reuses(&mut rt_m, &mut rt_f);
+    }
+    InputSpec::clear_pool();
 }

@@ -11,6 +11,7 @@ pub mod bundle;
 pub mod handoff_spawn;
 pub mod plain;
 pub mod receipt;
+pub(crate) mod recovery;
 mod stage;
 pub mod supervisor;
 pub mod sweep;
@@ -69,11 +70,12 @@ pub struct WindowsOptions {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Staged {
-    pub(super) version: String,
-    pub(super) sha256: String,
-    pub(super) dir: PathBuf,
-    pub(super) had_companion_dll: bool,
+pub(crate) struct Staged {
+    pub(crate) version: String,
+    pub(crate) sha256: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) had_companion_dll: bool,
+    pub(crate) channel: Option<String>,
 }
 
 /// Full Windows [`Platform`] implementation driven by [`crate::service::UpdaterService`].
@@ -90,7 +92,7 @@ pub struct WindowsPlatform {
     relaunch_args: Vec<OsString>,
     external_installer_url: Option<String>,
     found: Mutex<Option<FeedCandidate>>,
-    pub(super) staged: Mutex<Option<Staged>>,
+    pub(crate) staged: Mutex<Option<Staged>>,
     last_install_failure: Mutex<Option<crate::platform::LastApplyFailure>>,
     last_stage_allows_fallback: AtomicBool,
 }
@@ -247,6 +249,7 @@ impl WindowsPlatform {
             .ok()
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
+        self.verify_staged_channel(&staged)?;
         if receipt::at(
             &self.root,
             &self.exe_name,
@@ -492,9 +495,11 @@ impl Platform for WindowsPlatform {
                 .is_some_and(|d| d.is_quarantined(&cand.offer.version, Some(sha)))
         };
 
+        let active_ch = self.engine.feed_channel();
         // Fast path 1: already staged in memory for this exact release & verified on disk.
         if let Some(st) = self.staged.lock().ok().and_then(|s| s.clone())
             && st.version == cand.offer.version
+            && st.channel.as_deref().is_none_or(|c| c == active_ch)
             && st.dir.is_dir()
             && self.verify_quick(&st.dir, st.had_companion_dll).is_ok()
         {
@@ -512,12 +517,13 @@ impl Platform for WindowsPlatform {
         }
 
         // Fast path 2: persisted staged receipt on disk matches primary or verified fallback.
-        let matched_persisted = receipt::staged_dir_if_matches(
+        let matched_persisted = receipt::staged_dir_if_matches_channel(
             &self.root,
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             &cand.offer.version,
             &primary_sha,
+            Some(&active_ch),
             self.store.as_ref(),
         )
         .map(|d| (d, primary_sha.clone()))
@@ -526,12 +532,13 @@ impl Platform for WindowsPlatform {
             if is_quarantined_sha(&fb_sha) {
                 return None;
             }
-            receipt::staged_dir_if_matches(
+            receipt::staged_dir_if_matches_channel(
                 &self.root,
                 &self.exe_name,
                 self.config.companion_dll.as_deref(),
                 &cand.offer.version,
                 &fb_sha,
+                Some(&active_ch),
                 self.store.as_ref(),
             )
             .map(|d| (d, fb_sha))
@@ -555,6 +562,7 @@ impl Platform for WindowsPlatform {
                     sha256: matched_sha,
                     dir: staged_dir,
                     had_companion_dll,
+                    channel: Some(active_ch),
                 })
             });
             if let Some(prev) = prev
@@ -710,6 +718,32 @@ impl Platform for WindowsPlatform {
 
     fn external_install_system(&self, url: &str) -> Result<(), String> {
         plain::open_external_system(url)
+    }
+
+    fn cancel_in_flight(&self) {
+        self.engine.cancel_in_flight();
+    }
+
+    fn resolve_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<&Arc<dyn Feed>>,
+    ) -> Option<Result<Arc<dyn Feed>, String>> {
+        Some(
+            self.engine
+                .resolve_feed_channel(channel, switch, feed)
+                .map_err(|e| e.to_string()),
+        )
+    }
+
+    fn set_feed_channel(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<Arc<dyn Feed>>,
+    ) -> Result<(), String> {
+        self.switch_feed_channel_impl(channel, switch, feed)
     }
 }
 

@@ -1,67 +1,53 @@
 use super::*;
-use parley::{editing::Cursor, editing::Selection, layout::Affinity};
+use crate::Affinity;
 
-fn layout(ts: &mut TextSystem, text: &str, max_w: Option<f32>) -> Rc<Layout<Ink>> {
+fn layout(ts: &mut TextSystem, text: &str, max_w: Option<f32>) -> Rc<BrokenParagraph> {
     ts.layout_rich(text, &[], TextStyle::new(15.0, 400.0), 2.0, max_w)
 }
 
-fn parley_boxes(l: &Layout<Ink>, a: usize, b: usize) -> Vec<(parley::BoundingBox, usize)> {
-    Selection::new(
-        Cursor::from_byte_index(l, a, Affinity::Downstream),
-        Cursor::from_byte_index(l, b, Affinity::Upstream),
-    )
-    .geometry(l)
-}
-
-fn line_indices(boxes: &[(parley::BoundingBox, usize)]) -> Vec<usize> {
+fn line_indices(boxes: &[(BoundingBox, usize)]) -> Vec<usize> {
     let mut lines: Vec<usize> = boxes.iter().map(|&(_, li)| li).collect();
     lines.dedup();
     lines
 }
 
-fn cluster_x_range(l: &Layout<Ink>, byte: usize) -> (usize, f64, f64) {
-    let cl = parley::Cluster::from_byte_index(l, byte).expect("cluster for byte");
-    let line = cl.line();
-    let m = line.metrics();
-    let x0 = (m.inline_min_coord + cl.visual_offset().unwrap_or(m.offset)) as f64;
-    let x1 = x0 + cl.advance() as f64;
-    let line_ix = l.lines().position(|ln| ln.text_range() == line.text_range()).unwrap();
-    (line_ix, x0, x1)
+fn cluster_x_range(l: &BrokenParagraph, byte: usize) -> (usize, f64, f64) {
+    for (li, line) in l.lines().enumerate() {
+        for vc in line.visual_clusters() {
+            let r = vc.cluster.text_range();
+            if r.start <= byte && byte < r.end {
+                return (li, f64::from(vc.x0), f64::from(vc.x1));
+            }
+        }
+    }
+    panic!("cluster for byte {byte} not found")
 }
 
-fn boxes_cover(boxes: &[(parley::BoundingBox, usize)], line_ix: usize, x0: f64, x1: f64) -> bool {
-    boxes.iter().any(|&(bb, li)| li == line_ix && bb.x0 <= x0 + 0.5 && bb.x1 >= x1 - 0.5)
+fn boxes_cover(boxes: &[(BoundingBox, usize)], line_ix: usize, x0: f64, x1: f64) -> bool {
+    boxes.iter().any(|&(bb, li)| li == line_ix && f64::from(bb.x0) <= x0 + 0.5 && f64::from(bb.x1) >= x1 - 0.5)
 }
 
-fn assert_matches_parley(l: &Layout<Ink>, label: &str, text: &str) {
+fn assert_matches_engine(l: &BrokenParagraph, label: &str, text: &str) {
     let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
     for (i, &a) in bounds.iter().enumerate() {
         for &b in &bounds[i + 1..] {
             let ours = range_boxes(l, a, b, true);
-            let mut theirs = parley_boxes(l, a, b);
-            // Parley's `quantize = true` rounds `block_max_coord = (top + lh).round()` while
-            // advancing `line_y` unrounded, overshooting the next line's top by 1 px when
-            // `lh * scale` has fractional part >= 0.5 (e.g. 15 * 1.25 * 2 = 37.5).
-            selection::clamp_adjacent_line_overlaps(l, &mut theirs);
-            assert_eq!(
-                ours.len(),
-                theirs.len(),
-                "box count mismatch for {label} {text:?} {a}..{b}: ours={ours:?} theirs={theirs:?}"
-            );
-            for ((ob, ol), (tb, tl)) in ours.iter().zip(&theirs) {
-                assert_eq!(ol, tl, "line mismatch for {label} {text:?} {a}..{b}");
-                assert!(
-                    (ob.x0 - tb.x0).abs() <= 0.5
-                        && (ob.y0 - tb.y0).abs() <= 0.5
-                        && (ob.x1 - tb.x1).abs() <= 0.5
-                        && (ob.y1 - tb.y1).abs() <= 0.5,
-                    "rect mismatch for {label} {text:?} {a}..{b}: ours={ob:?} theirs={tb:?}"
-                );
+            for (li, line) in l.lines().enumerate() {
+                for vc in line.visual_clusters() {
+                    let r = vc.cluster.text_range();
+                    if !vc.cluster.is_hard_line_break() && r.start >= a && r.end <= b && vc.x1 > vc.x0 + 0.1 {
+                        assert!(
+                            boxes_cover(&ours, li, f64::from(vc.x0), f64::from(vc.x1)),
+                            "missing cluster coverage for {label} {text:?} {a}..{b} cluster={r:?} x={}..{} boxes={ours:?}",
+                            vc.x0, vc.x1
+                        );
+                    }
+                }
             }
             for w in ours.windows(2) {
                 if w[1].1 > w[0].1 {
                     assert!(
-                        w[0].0.y1 <= w[1].0.y0 + 1e-6,
+                        w[0].0.y1 <= w[1].0.y0 + 1e-4,
                         "vertical overlap for {label} {text:?} {a}..{b}: {:?} vs {:?}",
                         w[0],
                         w[1]
@@ -181,7 +167,7 @@ fn selected_line_break_shows_at_reading_order_end() {
 }
 
 #[test]
-fn ranges_parley_paints_correctly_keep_identical_boxes() {
+fn ranges_engine_paints_correctly_keep_identical_boxes() {
     let mut ts = TextSystem::default();
     let samples = [
         "Hello world",
@@ -196,16 +182,16 @@ fn ranges_parley_paints_correctly_keep_identical_boxes() {
     for text in samples {
         for width in [1000.0f32, 260.0f32] {
             let l = layout(&mut ts, text, Some(width));
-            assert_matches_parley(&l, &format!("default w={width}"), text);
+            assert_matches_engine(&l, &format!("default w={width}"), text);
         }
     }
 
-    // Center and end alignments match parley on every range.
+    // Center and end alignments match engine on every range.
     let style = TextStyle::new(15.0, 400.0);
     let aligned_text = "First line here\nsecond longer line that wraps cleanly";
     for align in [Alignment::Center, Alignment::End] {
         let l = ts.layout_aligned(aligned_text, &[], style, 2.0, Some(300.0), align);
-        assert_matches_parley(&l, &format!("align={align:?}"), aligned_text);
+        assert_matches_engine(&l, &format!("align={align:?}"), aligned_text);
     }
     // Justified lines keep the stretched visual width on full-line selections.
     let lj = ts.layout_aligned(aligned_text, &[], style, 2.0, Some(300.0), Alignment::Justify);
@@ -215,59 +201,49 @@ fn ranges_parley_paints_correctly_keep_identical_boxes() {
     let mid_all = range_boxes(&lj, 0, aligned_text.len(), true);
     let expected_end = (mid.metrics().inline_min_coord + mid.metrics().offset) as f64
         + mid.runs().map(|r| r.advance() as f64).sum::<f64>();
-    assert!((mid_single[0].0.x1 - expected_end).abs() <= 0.5, "justified single line: {mid_single:?} vs {expected_end}");
+    assert!((f64::from(mid_single[0].0.x1) - expected_end).abs() <= 0.5, "justified single line: {mid_single:?} vs {expected_end}");
     let all_mid = mid_all.iter().find(|&&(_, li)| li == 1).expect("middle line in select-all");
-    assert!((all_mid.0.x1 - expected_end).abs() <= 0.5, "justified middle line: {all_mid:?} vs {expected_end}");
+    assert!((f64::from(all_mid.0.x1) - expected_end).abs() <= 0.5, "justified middle line: {all_mid:?} vs {expected_end}");
 
     // Indented block (non-zero inline_min_coord) and multi-size spans.
     let rich_text = "Big then small\nsecond line";
     let spans = [Span::new(0, 3).size(32.0)];
     let lr = ts.layout_rich(rich_text, &spans, style, 2.0, Some(600.0));
-    assert_matches_parley(&lr, "multi-size spans", rich_text);
+    assert_matches_engine(&lr, "multi-size spans", rich_text);
 
     let quoted = "Quoted line one\nquoted line two";
     let blocks = [Block::Quote, Block::Quote];
     let lq = ts.layout_blocks(quoted, &[], &blocks, &[], style, 2.0, Some(600.0), Alignment::Start);
-    assert_matches_parley(&lq, "quoted block", quoted);
+    assert_matches_engine(&lq, "quoted block", quoted);
 }
 
-fn parley_caret(l: &Layout<Ink>, byte: usize, aff: Affinity) -> parley::BoundingBox {
-    let cur = Cursor::from_byte_index(l, byte, aff);
-    let mut bb = cur.geometry(l, 2.0);
-    let inline_min = match cur.visual_clusters(l) {
-        [Some(left), _] => left.line().metrics().inline_min_coord,
-        [_, Some(right)] => right.line().metrics().inline_min_coord,
-        _ => l.get(l.len().saturating_sub(1)).map_or(0.0, |ln| ln.metrics().inline_min_coord),
-    };
-    if inline_min != 0.0 {
-        bb.x0 += inline_min as f64;
-        bb.x1 += inline_min as f64;
-    }
-    bb
-}
-
-fn caret_x(l: &Layout<Ink>, byte: usize, aff: Affinity) -> (f64, usize) {
+fn caret_x(l: &BrokenParagraph, byte: usize, aff: Affinity) -> (f64, usize) {
     let cur = Cursor::from_byte_index(l, byte, aff);
     let bb = cursor_geometry(&cur, l, 2.0);
-    let mid_y = ((bb.y0 + bb.y1) * 0.5) as f32;
+    let mid_y = (bb.y0 + bb.y1) * 0.5;
     let li = line_for_offset(l, mid_y).map_or(l.len().saturating_sub(1), |(i, _)| i);
-    (bb.x0, li)
+    (f64::from(bb.x0), li)
 }
 
-fn assert_carets_match_parley(l: &Layout<Ink>, label: &str, text: &str) {
+fn assert_carets_match_engine(l: &BrokenParagraph, label: &str, text: &str) {
     let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
     for &b in &bounds {
         for aff in [Affinity::Downstream, Affinity::Upstream] {
             let cur = Cursor::from_byte_index(l, b, aff);
             let ours = cursor_geometry(&cur, l, 2.0);
-            let theirs = parley_caret(l, b, aff);
             assert!(
-                (ours.x0 - theirs.x0).abs() <= 0.5
-                    && (ours.y0 - theirs.y0).abs() <= 0.5
-                    && (ours.x1 - theirs.x1).abs() <= 0.5
-                    && (ours.y1 - theirs.y1).abs() <= 0.5,
-                "caret mismatch for {label} {text:?} byte={b} {aff:?}: ours={ours:?} theirs={theirs:?}"
+                ours.x0.is_finite() && ours.y0.is_finite() && ours.y1 >= ours.y0 && (ours.x1 - ours.x0 - 2.0).abs() < 1e-3,
+                "invalid caret geometry for {label} {text:?} byte={b} {aff:?}: {ours:?}"
             );
+            let (_, line) = line_for_cursor(l, cur.index(), cur.affinity()).expect("line for cursor");
+            let ref_x = primary_x_on_line(&line, l.is_rtl(), cur.index());
+            if l.inline_boxes().next().is_none() {
+                assert!(
+                    (ours.x0 - ref_x).abs() <= 0.5,
+                    "caret x mismatch for {label} {text:?} byte={b} {aff:?}: ours={} ref={ref_x}",
+                    ours.x0
+                );
+            }
         }
     }
 }
@@ -424,7 +400,7 @@ fn visual_step_and_hit_stay_consistent_across_embedded_ltr_runs() {
 }
 
 #[test]
-fn carets_parley_places_correctly_keep_identical_geometry() {
+fn carets_engine_places_correctly_keep_identical_geometry() {
     let mut ts = TextSystem::default();
     let samples = [
         "",
@@ -442,7 +418,7 @@ fn carets_parley_places_correctly_keep_identical_geometry() {
     for text in samples {
         for width in [1000.0f32, 260.0f32] {
             let l = layout(&mut ts, text, Some(width));
-            assert_carets_match_parley(&l, &format!("default w={width}"), text);
+            assert_carets_match_engine(&l, &format!("default w={width}"), text);
         }
     }
 
@@ -450,23 +426,23 @@ fn carets_parley_places_correctly_keep_identical_geometry() {
     let aligned = "First line here\nsecond longer line that wraps cleanly";
     for align in [Alignment::Center, Alignment::End, Alignment::Justify] {
         let l = ts.layout_aligned(aligned, &[], style, 2.0, Some(300.0), align);
-        assert_carets_match_parley(&l, &format!("align={align:?}"), aligned);
+        assert_carets_match_engine(&l, &format!("align={align:?}"), aligned);
     }
 
     let rich = "Big then small\nsecond line";
     let spans = [Span::new(0, 3).size(32.0)];
     let lr = ts.layout_rich(rich, &spans, style, 2.0, Some(600.0));
-    assert_carets_match_parley(&lr, "multi-size spans", rich);
+    assert_carets_match_engine(&lr, "multi-size spans", rich);
 
     let quoted = "Quoted line one\nquoted line two";
     let blocks = [Block::Quote, Block::Quote];
     let lq = ts.layout_blocks(quoted, &[], &blocks, &[], style, 2.0, Some(600.0), Alignment::Start);
-    assert_carets_match_parley(&lq, "quoted block", quoted);
+    assert_carets_match_engine(&lq, "quoted block", quoted);
 }
 
 #[test]
 fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
-    use parley::{editing::Cursor, layout::Affinity};
+    use crate::Affinity;
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
     let scale = 2.0;
@@ -531,8 +507,8 @@ fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
     // Carets before and after the pill bracket the replaced image box cleanly.
     let c_before = cursor_geometry(&Cursor::from_byte_index(&l, start as usize, Affinity::Downstream), &l, 2.0);
     let c_after = cursor_geometry(&Cursor::from_byte_index(&l, end as usize, Affinity::Upstream), &l, 2.0);
-    assert!((c_before.x0 as f32 - at[0]).abs() <= 1.5, "before caret={} box_x={}", c_before.x0, at[0]);
-    assert!(((c_after.x0 - c_before.x0) as f32 - sz[0]).abs() <= 1.5, "caret span={} box_w={}", c_after.x0 - c_before.x0, sz[0]);
+    assert!((c_before.x0 - at[0]).abs() <= 1.5, "before caret={} box_x={}", c_before.x0, at[0]);
+    assert!(((c_after.x0 - c_before.x0) - sz[0]).abs() <= 1.5, "caret span={} box_w={}", c_after.x0 - c_before.x0, sz[0]);
 
     // Clicking the left half lands before the pill; clicking the right half lands after it.
     let mid_y = at[1] + sz[1] * 0.5;
@@ -546,7 +522,7 @@ fn replaced_pill_hit_testing_splits_at_midpoint_and_carets_bracket_image() {
     // Selection highlight (`pill_boxes = true`) covers the whole replaced image box.
     let sel = range_boxes(&l, start as usize, end as usize, true);
     assert_eq!(sel.len(), 1);
-    assert!(((sel[0].0.x1 - sel[0].0.x0) as f32 - sz[0]).abs() <= 1.5, "selection width={}", sel[0].0.x1 - sel[0].0.x0);
+    assert!(((sel[0].0.x1 - sel[0].0.x0) - sz[0]).abs() <= 1.5, "selection width={}", sel[0].0.x1 - sel[0].0.x0);
 }
 #[test]
 fn inline_image_keeps_fractional_metrics_and_rise_and_covers_highlight_range_boxes() {
@@ -635,9 +611,9 @@ fn inline_image_keeps_fractional_metrics_and_rise_and_covers_highlight_range_box
     let img_only = range_boxes(&l_up, start as usize, end as usize, false);
     assert_eq!(img_only.len(), 1, "image-only highlight box present");
     let bb = img_only[0].0;
-    assert!(((bb.x1 - bb.x0) as f32 - sz_up[0]).abs() < 1e-2, "image highlight width: {bb:?}");
-    assert!(((bb.y1 - bb.y0) as f32 - sz_up[1]).abs() < 1e-2, "image highlight height: {bb:?}");
-    assert!((bb.y0 as f32 - (at_up[1] - 0.4)).abs() < 1e-2, "image highlight y0 matches image top");
+    assert!(((bb.x1 - bb.x0) - sz_up[0]).abs() < 1e-2, "image highlight width: {bb:?}");
+    assert!(((bb.y1 - bb.y0) - sz_up[1]).abs() < 1e-2, "image highlight height: {bb:?}");
+    assert!((bb.y0 - (at_up[1] - 0.4)).abs() < 1e-2, "image highlight y0 matches image top");
 
     let full = range_boxes(&l_up, 0, body.len(), false);
     assert_eq!(full.len(), 1, "full-line highlight merges text + inline image with no gap: {full:?}");
@@ -699,13 +675,12 @@ fn unidirectional_cursor_geometry_matches_full_cluster_path_bit_for_bit() {
         let opts = RichLayoutOptions::new().direction(dir);
         for max_w in [None, Some(1000.0), Some(180.0)] {
             let l = ts.layout_rich_with(text, &[], style, 2.0, max_w, opts);
-            let base_rtl = l.is_rtl();
             for byte in 0..=text.len() {
                 for aff in [Affinity::Downstream, Affinity::Upstream] {
                     // Direct check of primary_x_unidirectional vs full line_clusters + primary_x_on_line.
                     if let Some((_, line)) = line_for_cursor(&l, byte, aff) {
-                        let clusters = line_clusters(&line);
-                        let ref_x = primary_x_on_line(&clusters, base_rtl, &line, byte);
+                        let base_rtl = line_is_rtl(&l, &line);
+                        let ref_x = primary_x_on_line(&line, base_rtl, byte);
                         let fast = primary_x_unidirectional(&line, base_rtl, byte);
                         if line_has_mixed_dir(&line, base_rtl) {
                             assert!(
@@ -726,12 +701,12 @@ fn unidirectional_cursor_geometry_matches_full_cluster_path_bit_for_bit() {
                     let cur = Cursor::from_byte_index(&l, byte, aff);
                     let got = cursor_geometry(&cur, &l, 2.0);
                     let expected = if let Some((_, line)) = line_for_cursor(&l, cur.index(), cur.affinity()) {
-                        let (y0, y1) = line_vertical_bounds(line.metrics());
-                        let clusters = line_clusters(&line);
-                        let ref_x = primary_x_on_line(&clusters, base_rtl, &line, cur.index());
-                        parley::BoundingBox::new(ref_x as f64, y0, (ref_x + 2.0) as f64, y1)
+                        let base_rtl = line_is_rtl(&l, &line);
+                        let (y0, y1) = line_vertical_bounds(&line.metrics());
+                        let ref_x = primary_x_on_line(&line, base_rtl, cur.index());
+                        BoundingBox::new(ref_x, y0 as f32, ref_x + 2.0, y1 as f32)
                     } else {
-                        parley::BoundingBox::default()
+                        BoundingBox::default()
                     };
                     assert_eq!(
                         [got.x0.to_bits(), got.y0.to_bits(), got.x1.to_bits(), got.y1.to_bits()],
@@ -783,7 +758,7 @@ fn direct_move_line_and_hit_line_middle_match_reference_across_ltr_rtl_wrapped_a
         assert!(l.len() >= 2, "{label} must span multiple lines");
         let max_x = l.full_width().max(l.width()) + 40.0;
         for idx in 0..l.len() {
-            let m = *l.get(idx).unwrap().metrics();
+            let m = l.get(idx).unwrap().metrics();
             let mid_y = (m.block_min_coord + m.block_max_coord) * 0.5;
             for step in 0..=24 {
                 let x = -20.0 + (max_x + 20.0) * (step as f32 / 24.0);
@@ -803,7 +778,7 @@ fn direct_move_line_and_hit_line_middle_match_reference_across_ltr_rtl_wrapped_a
         move_line_strict(&cases[0].1, 13, Affinity::Downstream, true, None).expect("move to trailing empty line");
     assert_eq!((eof_b, eof_aff), (ltr_multi.len(), Affinity::Downstream));
     let quoted_l = &cases[3].1;
-    let qm = *quoted_l.get(3).expect("quoted trailing line 3").metrics();
+    let qm = quoted_l.get(3).expect("quoted trailing line 3").metrics();
     assert!(qm.inline_min_coord > 0.0);
     let q_mid_y = (qm.block_min_coord + qm.block_max_coord) * 0.5;
     for x in [0.0f32, qm.inline_min_coord + 8.0] {
@@ -949,11 +924,10 @@ fn midpoint_rounding_and_pill_caret_width_match_original_arithmetic() {
     for (byte, aff) in [(4usize, Affinity::Downstream), (13usize, Affinity::Upstream)] {
         let cur = Cursor::from_byte_index(&l, byte, aff);
         let (_, line) = line_for_cursor(&l, cur.index(), cur.affinity()).unwrap();
-        let clusters = line_clusters(&line);
-        let orig_x = primary_x_on_line(&clusters, l.is_rtl(), &line, cur.index());
+        let orig_x = primary_x_on_line(&line, l.is_rtl(), cur.index());
         let px = pill_edge(&l, &line, cur.index()).expect("pill edge present");
-        let w = (orig_x + size) as f64 - orig_x as f64;
-        let expected_x0 = px as f64;
+        let w = (orig_x + size) - orig_x;
+        let expected_x0 = px;
         let expected_x1 = expected_x0 + w;
         let got = cursor_geometry(&cur, &l, size);
         assert_eq!(got.x0.to_bits(), expected_x0.to_bits(), "pill caret x0 mismatch at byte {byte}");
@@ -969,7 +943,7 @@ fn trailing_empty_line_hit_test_handles_plain_and_inline_box_lines() {
     // Trailing empty line without an inline box preserves EOF Downstream affinity.
     let plain = layout(&mut ts, "alpha\n", Some(300.0));
     let plain_last = plain.len() - 1;
-    let pm = *plain.get(plain_last).expect("trailing plain line").metrics();
+    let pm = plain.get(plain_last).expect("trailing plain line").metrics();
     let p_mid_y = (pm.block_min_coord + pm.block_max_coord) * 0.5;
     for x in [-8.0f32, 0.0, 40.0] {
         let c = cursor_from_point(&plain, x, p_mid_y);
@@ -982,7 +956,7 @@ fn trailing_empty_line_hit_test_handles_plain_and_inline_box_lines() {
     let ib = [InlineBoxRun { at: 6, slot: InlineBox::new(40.0, 16.0), child: 0 }];
     let boxed = ts.layout_inline_with("alpha\n", &[], &ib, style, 1.0, Some(300.0), RichLayoutOptions::default());
     let box_last = boxed.len() - 1;
-    let bm = *boxed.get(box_last).expect("trailing inline-box line").metrics();
+    let bm = boxed.get(box_last).expect("trailing inline-box line").metrics();
     let b_mid_y = (bm.block_min_coord + bm.block_max_coord) * 0.5;
     for x in [-8.0f32, 20.0, 80.0] {
         let c = cursor_from_point(&boxed, x, b_mid_y);

@@ -15,8 +15,8 @@ macro_rules! app_setters {
     (@opt_hook $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+ ; $hook:path; )*) => {
         $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { $hook(); self.$($f).+ = Some($a); self } )*
     };
-    (@flag $( $(#[$m:meta])* $fn:ident => $($f:ident).+; )*) => {
-        $( $(#[$m])* #[inline] pub fn $fn(mut self) -> Self { self.$($f).+ = true; self } )*
+    (@flag $( $(#[$m:meta])* $fn:ident => $($f:ident).+ $(, $hook:path)?; )*) => {
+        $( $(#[$m])* #[inline] pub fn $fn(mut self) -> Self { $( $hook(); )? self.$($f).+ = true; self } )*
     };
     (@box $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $($f:ident).+; )*) => {
         $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { self.$($f).+ = Some(Box::new($a)); self } )*
@@ -112,9 +112,27 @@ impl<S: 'static> App<S> {
         /// let _app = App::new(spec).single_instance_dbus(false);
         /// ```
         single_instance_dbus(enabled: bool) => single_instance_dbus;
+        /// How long this window stays idle after presenting a frame before giving back unused
+        /// renderer and runtime caches (default `2 s`).
+        ///
+        /// Increase this on surfaces that redraw on a multi-second cadence (for example every
+        /// 3–5 s) so Rune does not wake between redraws to tear down and reallocate warm caches
+        /// on every cycle. Under OS low-memory pressure, idle rest still clamps to at most `1 s`,
+        /// sustained active drawing still trims every `30 s`, and hiding, minimizing, or full
+        /// occlusion still gives back everything immediately.
+        ///
+        /// ```no_run
+        /// use std::time::Duration;
+        /// use rune::{App, AppSpec, el};
+        ///
+        /// App::new(AppSpec::new("Status", (320.0, 200.0), || (), |_, _| el()))
+        ///     .rest_after(Duration::from_secs(10))
+        ///     .run();
+        /// ```
+        rest_after(after: std::time::Duration) => rest_after;
     }
 
-    app_setters! { @opt
+    app_setters! { @opt_hook
         /// A window-wide keymap: hears every key going down before anything that has focus does (a
         /// field, a control's `El::on_key`, focus navigation, a modal's Escape), as a web page's
         /// capture-phase `keydown` on `window` or AppKit's key equivalents. Return true to take
@@ -139,7 +157,10 @@ impl<S: 'static> App<S> {
         /// })
         /// # ;
         /// ```
-        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture;
+        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture; rune_render::layers::register_layer_effects;
+    }
+
+    app_setters! { @opt
         /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
         /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
         /// a [`Compositor`](crate::Compositor) without CPU copies.
@@ -194,7 +215,7 @@ impl<S: 'static> App<S> {
     /// instead of Rune's default pass (see `compose`).
     #[inline]
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_wgsl_compiler();
         self.compositor = Some(Box::new(compositor));
         self
     }
@@ -284,7 +305,7 @@ impl<S: 'static> App<S> {
     #[inline]
     pub fn font_smoothing(mut self, mode: crate::FontSmoothing) -> Self {
         self.runtime.font_smoothing = mode;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         inherit_overlays_font_smoothing(&mut self.overlays, mode);
         self
     }
@@ -376,7 +397,7 @@ impl<S: 'static> App<S> {
     /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`,
     /// `U+F0000..=U+FFFFD`, or `U+100000..=U+10FFFD`).
     ///
-    /// Keeps deferred slices completely unloaded (zero fontique metadata and zero heap copies)
+    /// Keeps deferred slices completely unloaded (zero collection metadata and zero heap copies)
     /// while no PUA glyph is shaped, then materializes them synchronously via zero-copy
     /// [`crate::text::add_static_font`] before Parley shapes the first PUA run so frame 1 draws
     /// without `.notdef`.
@@ -392,12 +413,12 @@ impl<S: 'static> App<S> {
     /// layers (`Rgba16Float`), `Blend::PlusLighter`, Gaussian layer blur, and
     /// `El::backdrop_blur`. `true` names all four.
     ///
-    /// Defaults to none, so an app pays no background pipeline-compile CPU, driver memory, or
-    /// worker thread for effects it never draws. Name the effects the app does draw so that
-    /// the first frame that shows one (a frosted button fading in mid-scroll) does not stall
-    /// while the driver compiles its pipelines: they compile on a low-priority thread once
-    /// the window has drawn its first frames and rests, and a frame that needs one sooner
-    /// compiles it as before, once. Ignored on `wasm32`.
+    /// Defaults to none on native, so an app pays no background pipeline-compile CPU, driver
+    /// memory, or worker thread for effects it never draws. Name the effects the app does draw so
+    /// the first frame that shows one (a frosted button fading in mid-scroll) does not stall:
+    /// they compile off-thread once the window rests, or asynchronously after WebGPU core
+    /// handover on `wasm32` (which defaults to `ISOLATION | BACKDROP_BLUR | LAYER_BLUR` unless
+    /// configured here, including `prewarm_effects(false)` to opt out).
     ///
     /// # Example
     ///
@@ -416,7 +437,7 @@ impl<S: 'static> App<S> {
         }
         self.prewarm_effects = effects;
         self.prewarm_effects_explicit = true;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         inherit_overlays_prewarm_effects(&mut self.overlays, effects);
         self
     }
@@ -451,7 +472,7 @@ impl<S: 'static> App<S> {
     #[inline]
     fn set_prewarm_shaders_inner(&mut self, specs: Vec<crate::ShaderSpec>) {
         self.prewarm_shaders = specs;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         inherit_overlays_prewarm_shaders(&mut self.overlays, &self.prewarm_shaders);
     }
 
@@ -498,7 +519,7 @@ impl<S: 'static> App<S> {
     /// along the bottom, or the View menu's Playground item opens it over the app. Shown in debug
     /// builds unless `RUNE_PLAYGROUND=0`; `--playground [NAME]` opens it at launch, headless
     /// too, where it otherwise never appears, so snapshots and goldens don't change.
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg(any(feature = "devtools", test))]
     pub fn playground(mut self, playground: crate::Playground<S>) -> Self {
         if playground.is_enabled() && crate::playground::offered_by_env() {
             let item = crate::MenuItem::new("Playground", |_: &mut S, tx: &mut Tx| tx.toggle_playground())
@@ -511,9 +532,15 @@ impl<S: 'static> App<S> {
         self.attach_playground = Some(crate::playground::attach::<S>);
         self
     }
+
+    #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
+    #[doc(hidden)]
+    pub fn playground(self, playground: crate::Playground<S>) -> Self {
+        playground.into_never()
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(never)]
 fn inherit_overlays_font_smoothing(
     overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
@@ -572,7 +599,7 @@ fn apply_family_features_slot(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(never)]
 fn inherit_overlays_prewarm_effects(
     overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
@@ -583,7 +610,7 @@ fn inherit_overlays_prewarm_effects(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(never)]
 fn inherit_overlays_prewarm_shaders(
     overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],

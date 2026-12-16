@@ -14,22 +14,45 @@ use super::hover;
 use super::insets;
 use super::keys::{HeldKeys, RepeatState};
 use super::lifecycle;
+use super::pacing::{DEFAULT_REFRESH_PERIOD_SECS, MIN_REFRESH_PERIOD_SECS};
 use super::touch::{self, TouchTracker};
+use super::trackpad::TrackpadState;
 
 mod detach;
 mod event;
 mod key_step;
 
-use detach::{Detach, attach_surface, detach_everything, ensure_link_running, ensure_link_stopped};
+use detach::{
+    Detach, attach_surface, detach_everything, ensure_link_running, ensure_link_stopped,
+    sync_background_task,
+};
 pub(crate) use event::{Effect, Event};
 
-/// Maximum `wake_after_secs` delay for which [`Event::FrameDone`] keeps `CADisplayLink` running
-/// instead of pausing it behind [`Effect::ScheduleWakeAfter`].
+/// Multiplier applied to the display's refresh period to decide whether [`Event::FrameDone`]
+/// keeps `CADisplayLink` running instead of pausing it behind [`Effect::ScheduleWakeAfter`].
 ///
-/// Two 60 Hz refreshes (~33.3 ms): restarting a paused `CADisplayLink` delivers its first tick a
-/// refresh or two late, so stopping it for imminent wakes causes `poll`-driven motion (`Tx::wake_at`
-/// one frame ahead) to draw at most every other refresh.
-pub(crate) const KEEP_LINK_WAKE_THRESHOLD_SECS: f64 = 2.0 / 60.0;
+/// At 120 Hz (~10.42 ms) and 60 Hz (~20.83 ms), this absorbs `f32` rounding, 59.94 Hz timing,
+/// and quarter-interval slack for single-refresh wakes while staying strictly below two refreshes
+/// so 30 Hz and 60 Hz `Tx::wake_at` cadences on 120 Hz ProMotion panels pause `CADisplayLink`.
+pub(crate) const KEEP_LINK_WAKE_FACTOR: f64 = 1.25;
+
+#[inline]
+fn sanitize_refresh_period(period: f64) -> Option<f64> {
+    (period.is_finite() && period > 0.0)
+        .then(|| period.clamp(MIN_REFRESH_PERIOD_SECS, DEFAULT_REFRESH_PERIOD_SECS))
+}
+
+/// Maximum frame-clock wake span for which [`Event::FrameDone`] keeps `CADisplayLink` running
+/// at `refresh_period_secs`.
+#[inline]
+pub(crate) fn keep_link_wake_threshold_secs(refresh_period_secs: f64) -> f64 {
+    sanitize_refresh_period(refresh_period_secs).unwrap_or(DEFAULT_REFRESH_PERIOD_SECS)
+        * KEEP_LINK_WAKE_FACTOR
+}
+
+/// Minimum delay between background `poll` ticks (10 Hz clamp) so a 60/120 Hz `Tx::wake_at`
+/// cadence cannot spin the CPU while backgrounded or when the screen is locked.
+pub(crate) const MIN_BACKGROUND_WAKE_SECS: f64 = 0.1;
 
 /// Attachment state of `RuneView`'s `CAMetalLayer` surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -132,15 +155,21 @@ pub(crate) struct State {
     pub(crate) active: bool,
     pub(crate) visible: bool,
     pub(crate) link: LinkState,
+    pub(crate) refresh_period_secs: f64,
     pub(crate) pending_wake: bool,
     pub(crate) wake_timer: Option<Attempt>,
     wake_seq: Seq,
+    pub(crate) background_poll: bool,
+    pub(crate) audio_background_mode: bool,
+    pub(crate) background_task_active: bool,
+    background_task_expired: bool,
     pub(crate) prefs: SystemPrefs,
     pub(crate) keyboard_inset_animating: bool,
     pub(crate) display_features: Vec<crate::DisplayFeature>,
     pub(crate) network_status: Option<crate::NetworkStatus>,
     pub(crate) touches: TouchTracker,
     pub(crate) hovering: bool,
+    pub(crate) trackpad: TrackpadState,
     pub(crate) key_repeat: RepeatState,
     repeat_seq: Seq,
     pub(crate) held_keys: HeldKeys,
@@ -160,15 +189,21 @@ impl Default for State {
             active: true,
             visible: false,
             link: LinkState::Stopped,
+            refresh_period_secs: DEFAULT_REFRESH_PERIOD_SECS,
             pending_wake: false,
             wake_timer: None,
             wake_seq: Seq::default(),
+            background_poll: false,
+            audio_background_mode: false,
+            background_task_active: false,
+            background_task_expired: false,
             prefs: SystemPrefs::default(),
             keyboard_inset_animating: false,
             display_features: Vec::new(),
             network_status: None,
             touches: TouchTracker::default(),
             hovering: false,
+            trackpad: TrackpadState::default(),
             key_repeat: RepeatState::default(),
             repeat_seq: Seq::default(),
             held_keys: HeldKeys::default(),
@@ -181,6 +216,16 @@ impl Default for State {
 }
 
 impl State {
+    /// Initializes lifecycle state for a live UIKit `RuneView`, enabling non-drawing background
+    /// `AppSpec::poll` turns and recording whether `Info.plist` declares `UIBackgroundModes = ["audio"]`.
+    pub(crate) fn for_ios_view(audio_background_mode: bool) -> Self {
+        Self {
+            background_poll: true,
+            audio_background_mode,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub(crate) fn can_draw(&self) -> bool {
         !self.destroyed
@@ -279,6 +324,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let was_active = state.active;
             state.foreground = true;
             state.active = true;
+            state.background_task_expired = false;
+            sync_background_task(state, &mut effects, false);
             if matches!(state.surface, Surface::Attached { .. }) {
                 if !state.visible {
                     state.visible = true;
@@ -295,6 +342,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::Foregrounded => {
             let was_foreground = state.foreground;
             state.foreground = true;
+            state.background_task_expired = false;
+            sync_background_task(state, &mut effects, false);
             if matches!(state.surface, Surface::Attached { .. }) && !state.visible {
                 state.visible = true;
                 effects.push(Effect::SetVisible(true));
@@ -320,6 +369,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             effects.push(Effect::ClockChanged(kind));
         }
         Event::WillTerminate => {
+            if state.wake_timer.take().is_some() {
+                effects.push(Effect::CancelWakeTimer);
+            }
+            sync_background_task(state, &mut effects, false);
             if !state.terminated {
                 state.terminated = true;
                 effects.push(Effect::WillTerminate);
@@ -437,8 +490,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 effects.push(Effect::ScrollToTop);
             }
         }
-        Event::DisplayLinkTick { target_timestamp } => {
+        Event::DisplayLinkTick {
+            target_timestamp,
+            refresh_period_secs,
+        } => {
             if state.can_draw() {
+                if target_timestamp.is_none() {
+                    state.refresh_period_secs = DEFAULT_REFRESH_PERIOD_SECS;
+                } else if let Some(period) = refresh_period_secs.and_then(sanitize_refresh_period) {
+                    state.refresh_period_secs = period;
+                }
                 effects.push(Effect::DrawFrame { target_timestamp });
             } else {
                 ensure_link_stopped(state, &mut effects);
@@ -447,6 +508,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::FrameDone {
             animating,
             wake_after_secs,
+            wake_from_clock_secs,
         } => {
             if !animating {
                 state.keyboard_inset_animating = false;
@@ -460,7 +522,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             } else if let Some(secs) = wake_after_secs
                 && secs.is_finite()
             {
-                if secs <= KEEP_LINK_WAKE_THRESHOLD_SECS {
+                let span = wake_from_clock_secs.filter(|s| s.is_finite()).unwrap_or(secs);
+                if span <= keep_link_wake_threshold_secs(state.refresh_period_secs) {
                     ensure_link_running(state, &mut effects);
                 } else {
                     ensure_link_stopped(state, &mut effects);
@@ -473,16 +536,77 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 ensure_link_stopped(state, &mut effects);
             }
         }
+        Event::BackgroundTickDone {
+            dirty,
+            wake_after_secs,
+        } => {
+            if state.terminated {
+                if state.wake_timer.take().is_some() {
+                    effects.push(Effect::CancelWakeTimer);
+                }
+                sync_background_task(state, &mut effects, false);
+                return effects;
+            }
+            state.pending_wake |= dirty;
+            let finite_wake = wake_after_secs.filter(|secs| secs.is_finite());
+            if state.background_poll
+                && !state.foreground
+                && !state.can_draw()
+                && matches!(state.surface, Surface::Attached { .. })
+            {
+                if let Some(secs) = finite_wake {
+                    let attempt = state.wake_seq.next();
+                    state.wake_timer = Some(attempt);
+                    effects.push(Effect::ScheduleWakeAfter {
+                        attempt,
+                        secs: secs.max(MIN_BACKGROUND_WAKE_SECS),
+                    });
+                } else {
+                    state.wake_timer = None;
+                }
+                let want_task = state.audio_background_mode
+                    && !state.background_task_expired
+                    && finite_wake.is_some();
+                sync_background_task(state, &mut effects, want_task);
+            } else {
+                sync_background_task(state, &mut effects, false);
+            }
+        }
+        Event::BackgroundTaskExpired => {
+            state.background_task_expired = true;
+            sync_background_task(state, &mut effects, false);
+        }
         Event::Wake => {
-            ensure_link_running(state, &mut effects);
+            if state.terminated {
+                return effects;
+            }
+            if state.can_draw() {
+                ensure_link_running(state, &mut effects);
+            } else if state.background_poll
+                && !state.foreground
+                && matches!(state.surface, Surface::Attached { .. })
+            {
+                state.wake_timer = None;
+                effects.push(Effect::BackgroundTick);
+            } else {
+                state.pending_wake = true;
+            }
         }
         Event::WakeTimer(attempt) => {
+            if state.terminated {
+                return effects;
+            }
             if state.wake_timer == Some(attempt) {
                 state.wake_timer = None;
                 if state.can_draw() {
                     state.pending_wake = false;
                     effects.push(Effect::DrawFrame { target_timestamp: None });
-                } else if !state.destroyed {
+                } else if state.background_poll
+                    && !state.foreground
+                    && matches!(state.surface, Surface::Attached { .. })
+                {
+                    effects.push(Effect::BackgroundTick);
+                } else {
                     state.pending_wake = true;
                 }
             }
@@ -522,6 +646,19 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if matches!(state.surface, Surface::Attached { .. }) && state.hovering {
                 state.hovering = false;
                 effects.push(Effect::PointerLeave);
+            }
+        }
+        Event::Trackpad(raw) => {
+            if !matches!(state.surface, Surface::Attached { .. }) || !state.foreground {
+                return effects;
+            }
+            let mut emitted = false;
+            for output in state.trackpad.step(raw) {
+                effects.push(Effect::Trackpad(output));
+                emitted = true;
+            }
+            if emitted {
+                ensure_link_running(state, &mut effects);
             }
         }
         event @ (Event::KeyDown(_) | Event::KeyChanged(_) | Event::KeyUp(_) | Event::KeyRepeatTimer(_)) => {

@@ -153,6 +153,17 @@ pub(crate) enum Effect {
     SyncNow,
 }
 
+/// Whether `event` triggers the [`MOTION_MAX_DEFER`] safety-cap flush from [`State::Defer`],
+/// which must emit updated bounds even while non-streaming motion remains active.
+#[inline]
+pub(crate) fn is_defer_deadline(state: State, event: Event) -> bool {
+    matches!(
+        (state, event),
+        (State::Defer { cap_due }, Event::Turn { now, motion: true, urgent: false, .. })
+            if now >= cap_due
+    )
+}
+
 /// Pure transition for [`State`] using [`SYNC_INTERVAL`].
 #[inline]
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {

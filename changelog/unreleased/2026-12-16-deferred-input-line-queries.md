@@ -1,0 +1,1 @@
+- Fix deferred `text_input` visual-line, caret, hit-test, and range-box queries returning stale offsets on the first frame before background lazy fill completes by resolving unshaped waiting ASCII runs directly in `TextFlow` and preparing the caret row during relayout (#8121).

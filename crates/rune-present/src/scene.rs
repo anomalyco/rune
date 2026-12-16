@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use rune_motion::Vec2;
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::frame::PresentedFrame;
 use super::geom::{ClampedEdges, PresentRect};
@@ -83,8 +83,9 @@ pub struct CommittedScene {
     next_content_rev: u64,
     layers: Vec<RetainedLayer>,
     index_by_id: FxHashMap<RetainedLayerId, usize>,
-    prev_visuals: FxHashMap<RetainedLayerId, PrevLayerVisual>,
-    scratch_visuals: FxHashMap<RetainedLayerId, PrevLayerVisual>,
+    /// Previous visuals of layers removed since the last `sample_frame`, drained to emit
+    /// `DamageReason::LayerRemoved` (or restored onto a same-patch re-inserted layer).
+    removed_visuals: Vec<(RetainedLayerId, PrevLayerVisual)>,
     full_damage_pending: bool,
     targets: Arc<TargetRegistry>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -112,8 +113,7 @@ impl CommittedScene {
             next_content_rev: 1,
             layers: Vec::new(),
             index_by_id: FxHashMap::default(),
-            prev_visuals: FxHashMap::default(),
-            scratch_visuals: FxHashMap::default(),
+            removed_visuals: Vec::new(),
             full_damage_pending: true,
             targets: Arc::new(TargetRegistry::default()),
             targets_gen: 0,
@@ -249,8 +249,7 @@ impl CommittedScene {
         (self.layers, self.index_by_id) = (next_layers, next_index);
         self.targets = Arc::new(next_targets);
         self.targets_gen = self.targets_gen.wrapping_add(1);
-        self.prev_visuals.clear();
-        self.scratch_visuals.clear();
+        self.removed_visuals.clear();
         (self.scene_gen, self.surface_gen, self.device_gen) = (
             snapshot.scene_gen,
             snapshot.surface_gen,
@@ -335,7 +334,7 @@ impl CommittedScene {
                 fences: next_fences,
             } => {
                 if let Some(&idx) = self.index_by_id.get(&id) {
-                    let deduped = dedup_fences(&next_fences);
+                    let deduped = dedup_fences(next_fences);
                     fences.pin_many(&deduped);
                     let rev = self.alloc_content_rev();
                     let old = core::mem::replace(&mut self.layers[idx].resource_fences, deduped);
@@ -382,13 +381,21 @@ impl CommittedScene {
     ) {
         let rev = self.alloc_content_rev();
         let mut next_epoch = self.next_scroll_epoch;
-        let layer = RetainedLayer::from_desc(desc, rev, &mut || bump_nonzero(&mut next_epoch));
+        let mut layer = RetainedLayer::from_desc(desc, rev, &mut || bump_nonzero(&mut next_epoch));
         self.next_scroll_epoch = next_epoch;
 
         // Pin incoming fences BEFORE removing any replaced layer sharing the same ID.
         fences.pin_many(&layer.resource_fences);
         if self.index_by_id.contains_key(&layer.id) {
             self.remove_layer_inner(layer.id, fences, released);
+        }
+        if let Some(pos) = self
+            .removed_visuals
+            .iter()
+            .position(|(rid, _)| *rid == layer.id)
+        {
+            let (_, prev) = self.removed_visuals.swap_remove(pos);
+            layer.prev_visual = Some(prev);
         }
         Arc::make_mut(&mut self.targets).register_layer(
             layer.id,
@@ -409,6 +416,12 @@ impl CommittedScene {
     ) {
         if let Some(&idx) = self.index_by_id.get(&id) {
             let removed = self.layers.remove(idx);
+            if let Some(prev) = removed.prev_visual
+                && !self.full_damage_pending
+                && !self.removed_visuals.iter().any(|(rid, _)| *rid == removed.id)
+            {
+                self.removed_visuals.push((removed.id, prev));
+            }
             Arc::make_mut(&mut self.targets).unregister_layer(
                 removed.id,
                 removed.generation,
@@ -452,11 +465,9 @@ impl CommittedScene {
         if self.layers.capacity() > 64 {
             self.layers.shrink_to(16);
         }
-        for m in [&mut self.prev_visuals, &mut self.scratch_visuals] {
-            m.clear();
-            if m.capacity() > 64 {
-                m.shrink_to(16);
-            }
+        self.removed_visuals.clear();
+        if self.removed_visuals.capacity() > 64 {
+            self.removed_visuals.shrink_to(16);
         }
         self.update_gauge();
     }
@@ -473,7 +484,7 @@ impl CommittedScene {
         super::layer::scene_heap_bytes(
             &self.layers,
             self.index_by_id.capacity(),
-            self.prev_visuals.capacity() + self.scratch_visuals.capacity(),
+            self.removed_visuals.capacity(),
             self.targets.approx_heap_bytes(),
         )
     }

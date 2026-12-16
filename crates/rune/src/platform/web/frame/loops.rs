@@ -1,7 +1,7 @@
 //! Web loop-only step helper (`loop_step`), visible `Rest` trims (`10 s` idle / `30 s` sustained),
 //! `FrameCap` redraw gating, pre-rAF `resting_wake` timer polling, and host frame request commits.
 
-use winit::{platform::web::WindowExtWebSys, window::Window};
+use rune_window::{platform::web::WindowExtWebSys, window::Window};
 
 use crate::frame::clock::FrameClock;
 use crate::runtime::RuntimeCore;
@@ -23,14 +23,17 @@ pub(super) fn restore_cpu_if_flip_deferred(
     let rt = app.rt_mut();
     crate::window::cpu_takes_atlases_back(rt);
     rt.set_renderer_kind(crate::RendererKind::Cpu);
+    rt.set_gpu_adapter_info(None);
     app.frame(0.0);
     if !in_canvas.manager.is_empty() {
         in_canvas.manager.for_each_rt_mut(|c| {
             if c.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(c);
                 c.set_renderer_kind(crate::RendererKind::Cpu);
+                c.set_gpu_adapter_info(None);
             }
         });
+        in_canvas.manager.sync_window_gpu_adapter_info(None, |_| false);
         let _ = in_canvas.step(0.0);
     }
 }
@@ -62,13 +65,12 @@ pub(super) fn paint_handover_cpu(
     app: &mut dyn super::super::app::WebApp,
     in_canvas: &mut super::super::windows::WebWindows,
     size: (u32, u32),
-    has_comp: bool,
     drawn: &mut bool,
     cpu_blocked_on_gpu: &mut bool,
 ) {
     restore_cpu_if_flip_deferred(flip_synced_gpu, app, in_canvas);
-    let cap_boot = cpu.boot_cap() && !in_canvas.manager.has_visible();
-    *drawn = cpu.paint(app.rt_mut(), size, cap_boot, has_comp, false).is_ok();
+    let cap = cpu.cap().effective(!in_canvas.manager.has_visible());
+    *drawn = cpu.paint(app, size, cap, false, 0.0, 0.0).is_ok();
     if *drawn {
         cpu.paint_in_canvas(in_canvas, size);
         *cpu_blocked_on_gpu = false;
@@ -146,11 +148,12 @@ impl Running {
         let idle = !paced && self.frame_cap.deadline(now).is_none();
         let primary = self.rest.wake_deadline(paced, idle, now);
         let in_canvas = self.in_canvas.manager.rest_wake_deadline(paced, idle, now);
-        let earliest = match (primary, in_canvas) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        earliest.map(|at| at.saturating_duration_since(wall_start).as_secs_f64())
+        let idle_surface = self.idle_surface_wake_deadline(paced, idle, now);
+        [primary, in_canvas, idle_surface]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| at.saturating_duration_since(wall_start).as_secs_f64())
     }
 
     /// Armed 30 s covered-wake sustained-trim deadline in seconds since `rt.wall_start`, if any.
@@ -385,7 +388,7 @@ impl Running {
             self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Pending;
         }
         let mut needs_redraw = false;
-        for effect in crate::window::rest::step(&mut self.rest, event) {
+        for effect in crate::window::rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             needs_redraw |= match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back_visible(false).0,
@@ -522,6 +525,7 @@ impl Running {
             if all && super::super::gpu::unconfigure_surface(side) {
                 self.frame_touch.mark_full();
                 self.last_presented = None;
+                self.reset_idle_surface();
                 invalidated = true;
             }
         }
@@ -542,6 +546,7 @@ impl Running {
         let _phase = super::super::panic_hook::enter_phase(crate::PanicPhase::Poll);
         self.reset_covered_trim();
         let rest_needs_redraw = self.step_rest(RestEvent::Woke { now });
+        let idle_reclaim_redraw = self.step_idle_surface_tick(now);
         let cap_due = self.frame_cap.take_due(now);
         let runtime_due = self.app.rt().wall_start.is_some_and(|start| {
             let elapsed = now.saturating_duration_since(start).as_secs_f64();
@@ -551,6 +556,7 @@ impl Running {
         let mut should_end = false;
         let mut urgent = false;
         let resting_poll = if !cap_due
+            && !idle_reclaim_redraw
             && !rest_needs_redraw
             && runtime_due
             && self.raf_wake.is_idle()
@@ -579,7 +585,7 @@ impl Running {
             self.frame_cap.arm_urgent();
         }
         match web_math::raf_wake::decide_web_timer_wake(
-            cap_due,
+            cap_due || idle_reclaim_redraw,
             rest_needs_redraw,
             runtime_due,
             resting_poll,
@@ -759,6 +765,9 @@ impl Running {
         if let Some(keep_awake) = rt.host.window_keep_awake.take() {
             super::super::input::sync_keep_awake(&self.input.handle, keep_awake);
         }
+        if let Some(inhibit) = rt.host.window_inhibit_shortcuts.take() {
+            super::super::input::sync_inhibit_shortcuts(&self.input.handle, inhibit);
+        }
         super::super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
@@ -779,7 +788,7 @@ impl Running {
             rt.host.window_frame = None;
         } else if let Some(req) = rt.host.window_frame.take()
             && let Some((_, h)) = req.size
-            && let Some(canvas) = window.canvas()
+            && let Some(canvas) = window.html_canvas()
         {
             canvas
                 .style()

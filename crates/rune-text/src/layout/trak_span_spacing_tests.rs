@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 use skrifa::FontRef;
 
@@ -111,11 +111,11 @@ fn make_trak_test_font(family: &str, codepoints: &[char]) -> Vec<u8> {
     bytes
 }
 
-fn advance_in(layout: &parley::Layout<crate::Ink>, range: Range<usize>) -> f32 {
+fn advance_in(layout: &crate::BrokenParagraph, range: Range<usize>) -> f32 {
     let mut adv = 0.0f32;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             for cluster in gr.run().visual_clusters() {
                 let cr = cluster.text_range();
                 if cr.start >= range.start && cr.end <= range.end {
@@ -253,4 +253,392 @@ fn merged_close_pad_letter_spacing_survives_exact_trak_retry_at_2x() {
     let fit_px = text_width(unwrapped.full_width()) + 1.0 / 256.0;
     let wrapped = ts.layout_rich_styled(text, &spans, &span_styles, style, 2.0, Some(fit_px), RichLayoutOptions::new());
     assert_eq!(wrapped.len(), 1, "merged CLOSE pad must stay single-line at measured width");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LayoutSig {
+    lines: usize,
+    width: u32,
+    full_width: u32,
+    height: u32,
+    rtl: bool,
+    line_metrics: Vec<(usize, usize, u32, u32, u32, u32, u32, u32)>,
+    runs: Vec<(u64, u32, u32, usize, usize, bool)>,
+    clusters: Vec<(usize, usize, u32, bool, bool)>,
+    glyphs: Vec<(u32, u32, u32, u32)>,
+}
+
+fn layout_sig(layout: &crate::BrokenParagraph) -> LayoutSig {
+    let mut line_metrics = Vec::new();
+    let mut runs = Vec::new();
+    let mut clusters = Vec::new();
+    let mut glyphs = Vec::new();
+    for line in layout.lines() {
+        let m = line.metrics();
+        let tr = line.text_range();
+        line_metrics.push((
+            tr.start,
+            tr.end,
+            m.baseline.to_bits(),
+            m.advance.to_bits(),
+            m.offset.to_bits(),
+            m.inline_min_coord.to_bits(),
+            m.block_min_coord.to_bits(),
+            m.block_max_coord.to_bits(),
+        ));
+        for run in line.runs() {
+            let f = run.font();
+            let rtr = run.text_range();
+            runs.push((
+                f.blob.id(),
+                f.index,
+                run.font_size().to_bits(),
+                rtr.start,
+                rtr.end,
+                run.is_rtl(),
+            ));
+            for cl in run.visual_clusters() {
+                let ctr = cl.text_range();
+                clusters.push((
+                    ctr.start,
+                    ctr.end,
+                    cl.advance().to_bits(),
+                    cl.is_word_boundary(),
+                    cl.is_rtl(),
+                ));
+                for g in cl.glyphs() {
+                    glyphs.push((g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()));
+                }
+            }
+        }
+    }
+    LayoutSig {
+        lines: layout.len(),
+        width: layout.width().to_bits(),
+        full_width: layout.full_width().to_bits(),
+        height: layout.height().to_bits(),
+        rtl: layout.is_rtl(),
+        line_metrics,
+        runs,
+        clusters,
+        glyphs,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct QuadSig {
+    rect: [u32; 4],
+    uv: [u32; 2],
+    ink: u32,
+    byte: u32,
+    color: u32,
+    outline: Option<([u32; 2], u32, u32, u32, u32, u32, u32)>,
+    lcd: bool,
+}
+
+fn quad_sig(quads: &[crate::GlyphQuad]) -> Vec<QuadSig> {
+    quads
+        .iter()
+        .map(|q| {
+            let crate::GlyphQuad { rect, uv, ink, byte, color, outline, lcd } = *q;
+            QuadSig {
+                rect: rect.map(f32::to_bits),
+                uv: uv.map(f32::to_bits),
+                ink,
+                byte,
+                color,
+                outline: outline.map(|o| {
+                    (
+                        o.pen.map(f32::to_bits),
+                        o.scale.to_bits(),
+                        o.zoom.to_bits(),
+                        o.record,
+                        o.hint,
+                        o.radius.to_bits(),
+                        o.coverage,
+                    )
+                }),
+                lcd,
+            }
+        })
+        .collect()
+}
+
+/// ASCII printable set preceded by U+001F so `' '`..=`'~'` land on `gid >= 2` (600-unit advance).
+fn ascii_with_nonzero_space() -> Vec<char> {
+    let mut cps = vec!['\u{001F}'];
+    cps.extend(' '..='~');
+    cps
+}
+
+/// Hebrew + Arabic codepoints preceded by U+00A1 so every letter lands on `gid >= 2` (600-unit advance).
+fn rtl_script_codepoints() -> Vec<char> {
+    let mut cps = vec!['\u{00A1}'];
+    cps.extend('\u{05D0}'..='\u{05EA}');
+    cps.extend('\u{0627}'..='\u{064A}');
+    cps
+}
+
+#[test]
+fn mixed_ltr_rtl_trak_retry_analyzes_once_and_matches_direct_shape_paragraph() {
+    use crate::engine::{
+        AnalysisMode, BaseDirection, BreakParams, EngineScratch, FamilyStack, Feature,
+        LineBreakConfig, LineBreakStrictness, LineHeight as EngineLineHeight, SpanInput,
+        VerticalAlign as EngineVerticalAlign, WordBreakMode,
+    };
+    use crate::fonts::locale::{FontStyle, FontWeight};
+    use crate::{Alignment, Color};
+
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let trak_bytes = make_trak_test_font("TrakPrimary7847", &ascii_with_nonzero_space());
+    let base_trak = Trak::of(&FontRef::from_index(&trak_bytes, 0).unwrap())
+        .unwrap()
+        .spacing(28.0, 14.0, true)
+        / 2.0;
+    register_test_font(&mut ts, trak_bytes);
+    register_test_font(&mut ts, make_test_font("RtlNoTrak7847", &rtl_script_codepoints(), false));
+
+    let text = "Hello world\nשלום עולם\nمرحبا بالعالم\nTrailing English";
+    let style = TextStyle::new(14.0, 400.0)
+        .lh(22.4)
+        .family(Family::Named("TrakPrimary7847, RtlNoTrak7847"));
+
+    let passes_before = ts.engine_scratch.shape_passes();
+    let calls_before = ts.engine_scratch.analyzer.analyze_calls();
+    let bytes_before = ts.engine_scratch.analyzer.analyzed_bytes();
+
+    let layout = ts.layout_rich_styled(text, &[], &[], style, 2.0, Some(260.0), RichLayoutOptions::new());
+
+    assert_eq!(ts.engine_scratch.shape_passes() - passes_before, 2);
+    assert_eq!(ts.engine_scratch.analyzer.analyze_calls() - calls_before, 1);
+    assert_eq!(ts.engine_scratch.analyzer.analyzed_bytes() - bytes_before, text.len());
+    assert_eq!(ts.engine_scratch.analysis.analyzed_text_len(), Some(text.len()));
+    assert!(
+        !ts.engine_scratch.analysis.para_levels.is_empty(),
+        "mixed LTR/RTL paragraphs must populate para_levels"
+    );
+    assert_eq!(
+        ts.engine_scratch.analysis.para_byte_levels.len(),
+        ts.engine_scratch.analysis.para_levels.len(),
+    );
+    assert!(layout.len() >= 4, "four newline-separated paragraphs must produce at least 4 lines");
+
+    // Reconstruct the exact Pass-2 SpanInputs and run direct `EngineScratch::shape_paragraph`
+    // to verify 0-ULP bit-identical lines, runs, clusters, glyphs, and emitted GlyphQuads.
+    let trak_id = ts.fonts.family_id("TrakPrimary7847").unwrap();
+    let rtl_id = ts.fonts.family_id("RtlNoTrak7847").unwrap();
+    let default_feats = [Feature::new(*b"liga", 1), Feature::new(*b"clig", 1)];
+    let mut default_span = SpanInput::plain(FamilyStack::from_slice(&[trak_id, rtl_id]), 14.0 * 2.0);
+    default_span.weight = FontWeight::new(400.0);
+    default_span.font_style = FontStyle::Normal;
+    default_span.line_height = EngineLineHeight::Absolute(22.4 * 2.0);
+    default_span.vertical_align = EngineVerticalAlign::BASELINE;
+    default_span.letter_spacing = base_trak * 2.0;
+    default_span.features = &default_feats;
+
+    let mut non_trak_ranges: Vec<Range<usize>> = Vec::new();
+    for line in layout.lines() {
+        for run in line.runs() {
+            let face = FontRef::from_index(run.font().blob.as_ref(), run.font().index).unwrap();
+            if Trak::of(&face).is_none() {
+                non_trak_ranges.push(run.text_range());
+            }
+        }
+    }
+    assert!(!non_trak_ranges.is_empty(), "mixed-script test must shape fallback non-trak runs");
+    non_trak_ranges.sort_by_key(|r| r.start);
+    let overrides: Vec<SpanInput<'_>> = non_trak_ranges
+        .into_iter()
+        .map(|range| {
+            let mut ov = default_span.clone();
+            ov.range = range;
+            ov.letter_spacing = 0.0;
+            ov
+        })
+        .collect();
+
+    let mut ref_scratch = EngineScratch::new();
+    let ref_shaped = ref_scratch.shape_paragraph(
+        text,
+        &default_span,
+        &overrides,
+        &[],
+        &[],
+        BaseDirection::Auto,
+        AnalysisMode::default(),
+        LineBreakConfig {
+            strictness: LineBreakStrictness::Strict,
+            word_break: WordBreakMode::Normal,
+            is_cj: false,
+        },
+        true,
+        &ts.fonts,
+    );
+    let ref_params = BreakParams {
+        max_width: Some(260.0),
+        alignment: Alignment::Start,
+        alignment_options: crate::layout::justify::alignment(false),
+        ..BreakParams::default()
+    };
+    let ref_layout = ref_scratch.break_paragraph(ref_shaped, &ref_params);
+
+    assert_eq!(layout_sig(&layout), layout_sig(&ref_layout));
+
+    ts.set_glyph_inks(Color::WHITE, &[]);
+    let all = f32::NEG_INFINITY..f32::INFINITY;
+    let mut q_retry = Vec::new();
+    let mut q_direct = Vec::new();
+    ts.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, all.clone(), &mut q_retry);
+    ts.glyphs_in_band(&ref_layout, [0.0, 0.0], 1.0, false, all, &mut q_direct);
+    assert!(!q_retry.is_empty());
+    assert_eq!(quad_sig(&q_retry), quad_sig(&q_direct));
+}
+
+#[test]
+fn stacked_trak_and_mono_wide_quantization_retries_analyze_once() {
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    register_test_font(&mut ts, make_trak_test_font("TrakPrimary7847", &ascii_with_nonzero_space()));
+    register_test_font(
+        &mut ts,
+        make_test_font("WideNoTrak7847", &['\u{00A1}', '★', '中', '文'], false),
+    );
+    ts.apply_families("TrakPrimary7847, WideNoTrak7847", "IBM Plex Mono, WideNoTrak7847");
+
+    let text = "Run ★ code 中文 end";
+    let code_start = text.find("code").unwrap();
+    let code_end = text.find(" end").unwrap();
+    let spans = [Span::new(code_start, code_end).mono()];
+    let style = TextStyle::new(14.0, 400.0).lh(22.4);
+
+    let passes_before = ts.engine_scratch.shape_passes();
+    let calls_before = ts.engine_scratch.analyzer.analyze_calls();
+    let bytes_before = ts.engine_scratch.analyzer.analyzed_bytes();
+
+    let layout = ts.layout_rich_styled(text, &spans, &[], style, 2.0, None, RichLayoutOptions::new());
+
+    assert!(
+        ts.engine_scratch.shape_passes() - passes_before >= 3,
+        "stacked trak mismatch + East Asian Wide mono quantization must run >= 3 shape passes"
+    );
+    assert_eq!(ts.engine_scratch.analyzer.analyze_calls() - calls_before, 1);
+    assert_eq!(ts.engine_scratch.analyzer.analyzed_bytes() - bytes_before, text.len());
+
+    let c_adv = layout.cluster_at_byte(code_start).expect("ascii mono cluster").advance();
+    let wide_adv = layout.cluster_at_byte(text.find('中').unwrap()).expect("wide cluster").advance();
+    assert!(
+        (wide_adv - 2.0 * c_adv).abs() < 0.05,
+        "East Asian Wide glyph must quantize to 2 mono cells (wide={wide_adv:.3}, cell={c_adv:.3})"
+    );
+}
+
+#[test]
+fn tab_widened_mixed_script_trak_retry_with_no_wrap_ranges_isolates_probe_from_paragraph() {
+    use std::num::NonZeroU8;
+    use crate::{Alignment, Keep, TextInput};
+
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    register_test_font(&mut ts, make_trak_test_font("TrakPrimary7847", &ascii_with_nonzero_space()));
+    register_test_font(&mut ts, make_test_font("RtlNoTrak7847", &rtl_script_codepoints(), false));
+
+    let text = "a\tb keep together שלום";
+    let mono_end = text.find(" keep").unwrap();
+    let nowrap_start = text.find("keep").unwrap() as u32;
+    let nowrap_end = text.find(" שלום").unwrap() as u32;
+    let spans = [Span::new(0, mono_end).mono()];
+    let style = TextStyle::new(14.0, 400.0)
+        .lh(22.4)
+        .family(Family::Named("TrakPrimary7847, RtlNoTrak7847"));
+    let input = TextInput {
+        no_wrap_ranges: &[(nowrap_start, nowrap_end)],
+        mono_tab_columns: NonZeroU8::new(4).unwrap(),
+        ..TextInput::plain(text, &spans, style)
+    };
+
+    let passes_before = ts.engine_scratch.shape_passes();
+    let calls_before = ts.engine_scratch.analyzer.analyze_calls();
+    let bytes_before = ts.engine_scratch.analyzer.analyzed_bytes();
+
+    let layout = ts.layout_input(&input, 2.0, Some(220.0), Alignment::Start, Keep::Cached);
+
+    // 1 single-byte `" "` tab-width probe + 1 paragraph analysis across 2 paragraph shape passes.
+    assert_eq!(ts.engine_scratch.analyzer.analyze_calls() - calls_before, 2);
+    assert_eq!(ts.engine_scratch.analyzer.analyzed_bytes() - bytes_before, 1 + text.len());
+    assert_eq!(ts.engine_scratch.shape_passes() - passes_before, 3);
+    assert_eq!(ts.engine_scratch.analysis.analyzed_text_len(), Some(text.len()));
+
+    let a_adv = layout.cluster_at_byte(0).expect("'a' cluster").advance();
+    let tab_adv = layout.cluster_at_byte(1).expect("expanded tab cluster").advance();
+    assert!(
+        (tab_adv - 3.0 * a_adv).abs() < 0.1,
+        "tab after 1-col 'a' at 4-col stops must advance 3 cells (tab={tab_adv:.3}, cell={a_adv:.3})"
+    );
+    let space_in_nowrap = text[..nowrap_end as usize].rfind(' ').unwrap();
+    let space_ci = text[..space_in_nowrap].chars().count();
+    assert!(
+        !ts.engine_scratch.analysis.char_info()[space_ci + 1].is_soft_wrap_before(),
+        "no_wrap_ranges must suppress soft wrap inside 'keep together'"
+    );
+}
+
+#[test]
+fn sequential_single_byte_edits_secret_isolation_and_rest_trim_counters_and_buffers() {
+    use crate::{Alignment, Keep, TextInput};
+
+    let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    register_test_font(&mut ts, make_trak_test_font("TrakPrimary7847", &ascii_with_nonzero_space()));
+    register_test_font(&mut ts, make_test_font("RtlNoTrak7847", &rtl_script_codepoints(), false));
+
+    let style = TextStyle::new(14.0, 400.0)
+        .lh(22.4)
+        .family(Family::Named("TrakPrimary7847, RtlNoTrak7847"));
+
+    let mut buf = String::from("Edit:\nשלום עולם\nمرحبا ");
+    let mut expected_bytes = 0usize;
+
+    for i in 0u8..8 {
+        buf.push((b'a' + i) as char);
+        let passes_before = ts.engine_scratch.shape_passes();
+        let calls_before = ts.engine_scratch.analyzer.analyze_calls();
+        let bytes_before = ts.engine_scratch.analyzer.analyzed_bytes();
+
+        let laid = ts.layout_rich_styled(&buf, &[], &[], style, 2.0, None, RichLayoutOptions::new());
+        assert_eq!(laid.len(), 3);
+        assert_eq!(ts.engine_scratch.shape_passes() - passes_before, 2);
+        assert_eq!(ts.engine_scratch.analyzer.analyze_calls() - calls_before, 1);
+        assert_eq!(ts.engine_scratch.analyzer.analyzed_bytes() - bytes_before, buf.len());
+        assert_eq!(ts.engine_scratch.analysis.analyzed_text_len(), Some(buf.len()));
+        assert!(!ts.engine_scratch.analysis.para_byte_levels.is_empty());
+        expected_bytes += buf.len();
+
+        if i == 3 {
+            let saved_passes = ts.engine_scratch.shape_passes();
+            let saved_calls = ts.engine_scratch.analyzer.analyze_calls();
+            let saved_bytes = ts.engine_scratch.analyzer.analyzed_bytes();
+            let secret = "Secret payload\nשלום\nمرحبا";
+            let secret_layout = ts.layout_input(
+                &TextInput::plain(secret, &[], style),
+                2.0,
+                None,
+                Alignment::Start,
+                Keep::Secret,
+            );
+            assert_eq!(secret_layout.len(), 3);
+            assert_eq!(ts.engine_scratch.shape_passes(), saved_passes);
+            assert_eq!(ts.engine_scratch.analyzer.analyze_calls(), saved_calls);
+            assert_eq!(ts.engine_scratch.analyzer.analyzed_bytes(), saved_bytes);
+            assert_eq!(ts.engine_scratch.analysis.analyzed_text_len(), Some(buf.len()));
+        }
+    }
+
+    assert_eq!(ts.engine_scratch.shape_passes(), 16);
+    assert_eq!(ts.engine_scratch.analyzer.analyze_calls(), 8);
+    assert_eq!(ts.engine_scratch.analyzer.analyzed_bytes(), expected_bytes);
+
+    ts.rest();
+    assert_eq!(ts.engine_scratch.analysis.analyzed_text_len(), None);
+    assert_eq!(ts.engine_scratch.analysis.info.capacity(), 0);
+    assert_eq!(ts.engine_scratch.analysis.levels.capacity(), 0);
+    assert_eq!(ts.engine_scratch.analysis.para_levels.capacity(), 0);
+    assert_eq!(ts.engine_scratch.analysis.para_byte_levels.capacity(), 0);
+    assert_eq!(ts.engine_scratch.shaper.retained_bytes(), 0);
 }

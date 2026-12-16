@@ -18,28 +18,28 @@ const CLEAR_WGSL: &str = r#"
 
 /// Cached fullscreen blit pipeline for targets without `COPY_DST` or preferring render-pass blit.
 pub struct Blit {
-    pub layout: wgpu::BindGroupLayout,
-    pub pipeline: wgpu::RenderPipeline,
-    pub format: wgpu::TextureFormat,
+    pub layout: rune_gpu::BindGroupLayout,
+    pub pipeline: rune_gpu::RenderPipeline,
+    pub format: rune_gpu::TextureFormat,
 }
 
 impl Blit {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         let cache = pipelines::cache::for_device(device);
         let mut base_missing = false;
         let mut base = cache.as_ref().and_then(|c| c.get_damage_blit_base()).unwrap_or_else(|| {
             base_missing = true;
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
                 label: Some("damage blit source"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, count: None,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+                entries: &[rune_gpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: rune_gpu::ShaderStages::FRAGMENT, count: None,
+                    ty: rune_gpu::BindingType::Texture {
+                        sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: rune_gpu::TextureViewDimension::D2, multisampled: false,
                     },
                 }],
             });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                 label: Some("damage blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
             });
             pipelines::cache::DamageBlitBase { layout, pipeline_layout, module: None }
@@ -47,7 +47,7 @@ impl Blit {
         let pipeline = cache.as_ref().and_then(|c| c.get_damage_blit(format)).unwrap_or_else(|| {
             let m = base.module.get_or_insert_with(|| {
                 base_missing = false;
-                let m = crate::dxbc::TrackedShader::from_wgsl(device, Some("damage blit"), BLIT_WGSL);
+                let m = crate::dxbc::shader_from_wgsl(device, Some("damage blit"), BLIT_WGSL);
                 if let Some(c) = &cache { c.put_damage_blit_base(pipelines::cache::DamageBlitBase { layout: base.layout.clone(), pipeline_layout: base.pipeline_layout.clone(), module: Some(m.clone()) }); }
                 m
             });
@@ -66,13 +66,13 @@ impl Blit {
         Self { layout, pipeline, format }
     }
 
-    pub fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+    pub fn bind(&self, device: &rune_gpu::Device, view: &rune_gpu::TextureView) -> rune_gpu::BindGroup {
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("damage blit source"),
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
+            entries: &[rune_gpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
+                resource: rune_gpu::BindingResource::TextureView(view),
             }],
         })
     }
@@ -85,28 +85,28 @@ impl Blit {
 /// packing signed `(src_x - dst_x, src_y - dst_y)` texel offsets into `@builtin(instance_index)`
 /// with zero uniform uploads and zero `wgpu::Device` handles retained in `DamageState`.
 pub struct OffsetBlit {
-    pub layout: wgpu::BindGroupLayout,
-    pub pipeline: wgpu::RenderPipeline,
-    pub format: wgpu::TextureFormat,
+    pub layout: rune_gpu::BindGroupLayout,
+    pub pipeline: rune_gpu::RenderPipeline,
+    pub format: rune_gpu::TextureFormat,
 }
 
 impl OffsetBlit {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         let cache = pipelines::cache::for_device(device);
         let mut base_missing = false;
         let mut base = cache.as_ref().and_then(|c| c.get_backdrop_blit_base()).unwrap_or_else(|| {
             base_missing = true;
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
                 label: Some("backdrop blit source"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, count: None,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+                entries: &[rune_gpu::BindGroupLayoutEntry {
+                    binding: 0, visibility: rune_gpu::ShaderStages::FRAGMENT, count: None,
+                    ty: rune_gpu::BindingType::Texture {
+                        sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: rune_gpu::TextureViewDimension::D2, multisampled: false,
                     },
                 }],
             });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
                 label: Some("backdrop blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
             });
             pipelines::cache::BackdropBlitBase { layout, pipeline_layout, module: None }
@@ -114,7 +114,7 @@ impl OffsetBlit {
         let pipeline = cache.as_ref().and_then(|c| c.get_backdrop_blit(format)).unwrap_or_else(|| {
             let m = base.module.get_or_insert_with(|| {
                 base_missing = false;
-                let m = crate::dxbc::TrackedShader::from_wgsl(
+                let m = crate::dxbc::shader_from_wgsl(
                     device,
                     Some("backdrop blit"),
                     crate::pass::blit::BACKDROP_BLIT_WGSL,
@@ -150,13 +150,13 @@ impl OffsetBlit {
         Self { layout, pipeline, format }
     }
 
-    pub fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+    pub fn bind(&self, device: &rune_gpu::Device, view: &rune_gpu::TextureView) -> rune_gpu::BindGroup {
+        device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("damage scroll blit source"),
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
+            entries: &[rune_gpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
+                resource: rune_gpu::BindingResource::TextureView(view),
             }],
         })
     }
@@ -165,20 +165,20 @@ impl OffsetBlit {
 /// Cached fullscreen transparent-clear pipeline (`blend: None`, scissor-clipped) for
 /// translucent targets (`clear == [0.0; 4]`).
 pub struct Clear {
-    pub pipeline: wgpu::RenderPipeline,
-    pub format: wgpu::TextureFormat,
+    pub pipeline: rune_gpu::RenderPipeline,
+    pub format: rune_gpu::TextureFormat,
 }
 
 impl Clear {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         let cache = pipelines::cache::for_device(device);
         let pipeline = cache.as_ref().and_then(|c| c.get_damage_clear(format)).unwrap_or_else(|| {
             let mut base = cache.as_ref().and_then(|c| c.get_damage_clear_base()).unwrap_or_else(|| {
-                let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("damage clear transparent"), bind_group_layouts: &[], immediate_size: 0 });
+                let pipeline_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: Some("damage clear transparent"), bind_group_layouts: &[], immediate_size: 0 });
                 pipelines::cache::DamageClearBase { pipeline_layout, module: None }
             });
             let m = base.module.get_or_insert_with(|| {
-                let m = crate::dxbc::TrackedShader::from_wgsl(device, Some("damage clear transparent"), CLEAR_WGSL);
+                let m = crate::dxbc::shader_from_wgsl(device, Some("damage clear transparent"), CLEAR_WGSL);
                 if let Some(c) = &cache { c.put_damage_clear_base(pipelines::cache::DamageClearBase { pipeline_layout: base.pipeline_layout.clone(), module: Some(m.clone()) }); }
                 m
             });

@@ -134,7 +134,7 @@ fn layer(kind: u32, d: [f32; 4], shape: Shape, t: f32) -> Option<FxLayer> {
 
 struct FxCache {
     device_key: DeviceKey,
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     fx: FxRenderer,
     compiled_pipelines: usize,
 }

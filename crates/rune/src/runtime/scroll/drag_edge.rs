@@ -339,10 +339,17 @@ impl RuntimeCore {
     /// `on_drag` coordinates) if drag edge auto-scroll stepped this frame, or resumes from `AtEnd`
     /// if a resting viewport's scroll extent grew. Returns `true` when an action was queued so
     /// the next frame runs to deliver it.
+    #[inline]
     pub(in crate::runtime) fn laid_drag_edge_scroll(&mut self) -> bool {
         if !self.scroll.drag_edge.active() {
             return false;
         }
+        self.laid_drag_edge_scroll_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn laid_drag_edge_scroll_cold(&mut self) -> bool {
         if self.active_drag_kind().is_none() {
             self.stop_drag_edge_scroll();
             return false;
@@ -472,6 +479,7 @@ impl RuntimeCore {
             screen: self.screen_at(x, y),
             velocity,
             time,
+            frame_id: self.frame.active_frame_id(),
             ..d
         };
         self.frame.queue.push_press(Action::Drag(path, drag, button), activation);

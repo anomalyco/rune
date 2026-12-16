@@ -12,6 +12,8 @@ use crate::render::{Instance, KIND_SEGMENT};
 /// anti-aliased `KIND_TRIANGLE` meshes whose corner clamping matches `sd_rounded`
 /// (`r.clamp(0.0, min(w, h) * 0.5)`). Solid borders emit an even-odd compound ring, shrinking the
 /// fill under an opaque border by `bw * 0.5` to prevent outer AA fringe bleed (`border_over`).
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn push_rotated_box(
     out: &mut Vec<Instance>,

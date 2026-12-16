@@ -280,7 +280,7 @@ impl RuntimeCore {
         let list_node = self.live(list_path)?;
         let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
         let row_node = self.tree.direct_child_by_path(list_node, self.tree.nodes.len(), &row_path)?;
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = rune_core::fx::FxHasher::default();
         for j in (row_node..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, row_node)) {
             if self.is_selectable(j)
                 && !self.subtree_exiting(j)
@@ -591,11 +591,17 @@ impl RuntimeCore {
 #[inline]
 fn span_has_unmounted(v: &crate::el::virtual_list::VirtualList, r0: usize, r1: usize) -> bool {
     if r0 == r1 {
-        !v.is_mounted(r0)
-    } else {
-        (r0 < v.range.start && !(r0 + 1 == v.range.start && v.pinned_header == Some(r0)))
-            || r1 >= v.range.end
+        return !v.is_mounted(r0);
     }
+    if r1 >= v.range.end {
+        return true;
+    }
+    if r0 >= v.range.start {
+        return false;
+    }
+    let need_hi = r1.min(v.range.start - 1);
+    let need_len = need_hi - r0 + 1;
+    v.pinned_headers.len() < need_len || (r0..=need_hi).any(|r| !v.pinned_headers.contains(r))
 }
 
 /// Returns the row key of `end` inside `list_path` — either directly when `end.list_path == list_path`,

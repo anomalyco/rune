@@ -10,6 +10,7 @@ mod decorations;
 mod flags;
 mod path;
 mod ranges;
+mod rich_copy;
 mod shared_spans;
 mod storage;
 mod style_ref;
@@ -22,6 +23,7 @@ pub(crate) use flags::{TextDir, TextDirEvent, TextFlags, step_text_dir};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
 pub use shared_spans::{SealedSpanProof, SharedSpans};
 pub(crate) use shared_spans::spans_already_flat;
+pub(crate) use rich_copy::{RichCopySpec, wipe_rich_copy_spec};
 pub(crate) use storage::{InlineAnchor, TextCold, TextRare, TrailingLastLine};
 pub use style_ref::StyleBox;
 pub(crate) use style_ref::StyleRef;
@@ -165,6 +167,15 @@ impl TextSpec {
     pub(crate) fn clear_shape(&mut self) {
         self.flags.set(TextFlags::SHAPE_KEYED, false);
         self.shape_scale = 0;
+        self.shape_key = 0;
+    }
+
+    /// Marks shape hashing as deferred for an offscreen row while retaining `scale_bits` so
+    /// subsequent unchanged rebuilds at the same display scale still prove `plain_reuse` parity.
+    #[inline(always)]
+    pub(crate) fn defer_shape_at_scale(&mut self, scale_bits: u32) {
+        self.flags.set(TextFlags::SHAPE_KEYED, false);
+        self.shape_scale = scale_bits;
         self.shape_key = 0;
     }
 
@@ -502,15 +513,15 @@ impl TextSpec {
     }
 
     /// The paragraph direction `content` lays out in as one layout.
-    pub(crate) fn base_for(&self, content: &str) -> parley::BaseDirection {
+    pub(crate) fn base_for(&self, content: &str) -> crate::text::BaseDirection {
         match self.dir() {
             TextDir::Fixed(flow) => flow.base(),
-            TextDir::ByteOrder => parley::BaseDirection::Ltr,
-            TextDir::Auto => parley::BaseDirection::Auto,
+            TextDir::ByteOrder => crate::text::BaseDirection::Ltr,
+            TextDir::Auto => crate::text::BaseDirection::Auto,
             // A paragraph with no strong character reads the way the element does.
             TextDir::Plaintext(flow) => match crate::Direction::of(content) {
-                Some(crate::Direction::Rtl) => parley::BaseDirection::Rtl,
-                Some(_) => parley::BaseDirection::Ltr,
+                Some(crate::Direction::Rtl) => crate::text::BaseDirection::Rtl,
+                Some(_) => crate::text::BaseDirection::Ltr,
                 None => flow.unwrap_or_default().base(),
             },
         }

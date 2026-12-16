@@ -2,11 +2,11 @@
 
 use std::cell::Cell;
 
-use accesskit::{
+use rune_a11y::{
     Action as Ak, ActionData, ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler,
     Node, NodeId, Point, Rect, TextDirection, Toggled, TreeId, TreeUpdate,
 };
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::tests_support::{ak_node, press_key};
 use super::{Actions, Activation, Deactivation};
@@ -35,7 +35,7 @@ impl TreeMirror {
             self.nodes.insert(id, node);
         }
         self.parent.clear();
-        let mut live = rustc_hash::FxHashSet::default();
+        let mut live = rune_core::fx::FxHashSet::default();
         let mut stack: Vec<NodeId> = self.root.into_iter().collect();
         while let Some(id) = stack.pop() {
             if !live.insert(id) { continue; }
@@ -363,7 +363,7 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     let input = rt.tree.nodes[i].input.clone();
     let Paragraphs(waiting) = rt
         .text
-        .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), parley::Alignment::Start, None)
+        .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), crate::text::Alignment::Start, None)
     else {
         panic!("expected paragraph layout");
     };

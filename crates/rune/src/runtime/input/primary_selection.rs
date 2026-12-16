@@ -259,7 +259,7 @@ impl RuntimeCore {
         else { return false };
         let blocked = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent()).any(|k| {
             let n = &self.tree.nodes[k];
-            n.is_secure() || n.a11y.disabled || n.a11y.more.as_ref().is_some_and(|m| m.read_only)
+            n.is_secure() || n.a11y.disabled || n.a11y.more.as_ref().is_some_and(|m| m.read_only())
         });
         if blocked { return false; }
         let takes = self.tree.nodes[i].input.as_ref().is_some_and(|input| input.access.is_some());

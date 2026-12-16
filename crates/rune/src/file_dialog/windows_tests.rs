@@ -2,7 +2,7 @@ use super::*;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Wake;
-use windows::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST};
+use windows_sys::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST};
 
 #[test]
 fn dialog_options_default_omits_dont_add_to_recent_and_preserves_base_flags() {
@@ -13,9 +13,9 @@ fn dialog_options_default_omits_dont_add_to_recent_and_preserves_base_flags() {
     assert_eq!(flags & FOS_PATHMUSTEXIST, FOS_PATHMUSTEXIST);
     assert_eq!(flags & FOS_FILEMUSTEXIST, FOS_FILEMUSTEXIST);
     assert_eq!(flags & FOS_NOCHANGEDIR, FOS_NOCHANGEDIR);
-    assert_eq!(flags & FOS_DONTADDTORECENT, FILEOPENDIALOGOPTIONS(0));
-    assert_eq!(flags & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
-    assert_eq!(flags & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
+    assert_eq!(flags & FOS_DONTADDTORECENT, 0);
+    assert_eq!(flags & FOS_ALLOWMULTISELECT, 0);
+    assert_eq!(flags & FOS_PICKFOLDERS, 0);
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn dialog_options_opt_out_sets_fos_dont_add_to_recent_for_every_kind() {
         false,
         &FileDialogOptions::default().add_to_recent(true),
     );
-    assert_eq!(cleared & FOS_DONTADDTORECENT, FILEOPENDIALOGOPTIONS(0));
+    assert_eq!(cleared & FOS_DONTADDTORECENT, 0);
     assert_eq!(cleared & FOS_PATHMUSTEXIST, FOS_PATHMUSTEXIST);
 }
 
@@ -51,33 +51,34 @@ fn dialog_options_opt_out_sets_fos_dont_add_to_recent_for_every_kind() {
 fn dialog_options_sets_multiselect_and_pickfolders_only_when_applicable() {
     let opts = FileDialogOptions::default();
 
-    let open_many = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Open, true, &opts);
+    let open_many = dialog_options(0, FileDialogKind::Open, true, &opts);
     assert_eq!(open_many & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
-    assert_eq!(open_many & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
+    assert_eq!(open_many & FOS_PICKFOLDERS, 0);
 
-    let folder_single = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Folder, false, &opts);
+    let folder_single = dialog_options(0, FileDialogKind::Folder, false, &opts);
     assert_eq!(folder_single & FOS_PICKFOLDERS, FOS_PICKFOLDERS);
-    assert_eq!(folder_single & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
+    assert_eq!(folder_single & FOS_ALLOWMULTISELECT, 0);
 
-    let folder_many = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Folder, true, &opts);
+    let folder_many = dialog_options(0, FileDialogKind::Folder, true, &opts);
     assert_eq!(folder_many & FOS_PICKFOLDERS, FOS_PICKFOLDERS);
     assert_eq!(folder_many & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
 
     let save = dialog_options(FOS_OVERWRITEPROMPT, FileDialogKind::Save, true, &opts);
     assert_eq!(save & FOS_OVERWRITEPROMPT, FOS_OVERWRITEPROMPT);
-    assert_eq!(save & FOS_ALLOWMULTISELECT, FILEOPENDIALOGOPTIONS(0));
-    assert_eq!(save & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
+    assert_eq!(save & FOS_ALLOWMULTISELECT, 0);
+    assert_eq!(save & FOS_PICKFOLDERS, 0);
 
     // allow_directories is a no-op on Windows (FOS_PICKFOLDERS is folder-only).
     let allow_dirs = FileDialogOptions::default().allow_directories(true);
-    let open_single = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Open, false, &allow_dirs);
-    assert_eq!(open_single & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
-    let open_multi = dialog_options(FILEOPENDIALOGOPTIONS(0), FileDialogKind::Open, true, &allow_dirs);
+    let open_single = dialog_options(0, FileDialogKind::Open, false, &allow_dirs);
+    assert_eq!(open_single & FOS_PICKFOLDERS, 0);
+    let open_multi = dialog_options(0, FileDialogKind::Open, true, &allow_dirs);
     assert_eq!(open_multi & FOS_ALLOWMULTISELECT, FOS_ALLOWMULTISELECT);
-    assert_eq!(open_multi & FOS_PICKFOLDERS, FILEOPENDIALOGOPTIONS(0));
+    assert_eq!(open_multi & FOS_PICKFOLDERS, 0);
 }
 
 #[test]
+
 fn filters_and_default_save_extension_normalize_patterns() {
     let options = FileDialogOptions::default()
         .filter("Subtitles", &["srt", ".vtt", "*.ass"])
@@ -280,4 +281,26 @@ fn cancelled_answer_maps_single_multi_folder_and_save_variants() {
     assert!(matches!(cancelled_answer(FileDialogKind::Folder, true), DialogAnswer::Many(None)));
     assert!(matches!(cancelled_answer(FileDialogKind::Save, false), DialogAnswer::Saved(None)));
     assert!(matches!(cancelled_answer(FileDialogKind::Save, true), DialogAnswer::Saved(None)));
+}
+
+#[test]
+fn format_checkboxes_assigns_unique_nonzero_ids_and_skips_invalid_entries() {
+    let opts = FileDialogOptions::new()
+        .checkbox("", "Missing id", true)
+        .checkbox("blank", "   ", true)
+        .checkbox("nul\0id", "Bad id", true)
+        .checkbox("nul_label", "Bad\0label", true)
+        .checkbox("readonly", "Open read-only", false)
+        .checkbox("hidden", "Include hidden", true)
+        .checkbox("readonly", "Duplicate", true);
+    let formatted = format_checkboxes(&opts);
+    assert_eq!(formatted.len(), 2);
+    assert_eq!(formatted[0].0, 1000);
+    assert_eq!(formatted[0].1, "readonly");
+    assert_eq!(formatted[0].2, encode_wide_label(Some("Open read-only")).unwrap());
+    assert!(!formatted[0].3);
+    assert_eq!(formatted[1].0, 1001);
+    assert_eq!(formatted[1].1, "hidden");
+    assert_eq!(formatted[1].2, encode_wide_label(Some("Include hidden")).unwrap());
+    assert!(formatted[1].3);
 }

@@ -2,7 +2,7 @@ use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row};
 
 use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics, headless};
 
-use super::{EditActs, editor_input_owned, field_shell};
+use super::{EditActs, editor_input_spec, field_shell};
 
 // `Copy` per-view builder value; boxing would heap-allocate on every view build.
 #[allow(clippy::large_enum_variant)]
@@ -38,7 +38,7 @@ enum AreaScrollBar {
 /// # ;
 /// ```
 pub struct TextArea {
-    edit: TextEdit,
+    pub(super) spec: Box<rune::el::InputSpec>,
     label: Option<String>,
     description: Option<String>,
     placeholder: String,
@@ -49,9 +49,13 @@ pub struct TextArea {
     plain: bool,
     trailing: Option<El>,
     scroll_bar: AreaScrollBar,
+    scroll_fade: Option<rune::ScrollFade>,
     stick_bottom: bool,
     invalid: bool,
     read_only: bool,
+    required: Option<bool>,
+    auto_complete: Option<rune::AutoComplete>,
+    active: Option<String>,
     state: State,
     edits: EditActs,
     key_preview: Option<Box<dyn FnOnce(El) -> El>>,
@@ -60,7 +64,7 @@ pub struct TextArea {
 impl TextArea {
     pub fn new(edit: &TextEdit) -> TextArea {
         TextArea {
-            edit: edit.view_snapshot(),
+            spec: rune::el::InputSpec::acquire_snapshot(edit),
             label: None,
             description: None,
             placeholder: String::new(),
@@ -71,9 +75,13 @@ impl TextArea {
             plain: false,
             trailing: None,
             scroll_bar: AreaScrollBar::None,
+            scroll_fade: None,
             stick_bottom: false,
             invalid: false,
             read_only: false,
+            required: None,
+            auto_complete: None,
+            active: None,
             state: State::Rest,
             edits: EditActs::default(),
             key_preview: None,
@@ -261,6 +269,27 @@ impl TextArea {
         /// # ;
         /// ```
         [val] scroll_bar_styled(style: ScrollBarStyle) => scroll_bar = AreaScrollBar::Styled(style);
+        /// Fades the top and bottom edges of the field's internal scroll viewport with
+        /// [`El::scroll_fade`](rune::El::scroll_fade) whenever text is hidden beyond them
+        /// (`None` by default). The fade applies strictly to the inner scroll viewport so any
+        /// [`Self::scroll_bar`], [`Self::trailing`] accessory, and the outer field shell stay
+        /// crisp. Applies when [`Self::auto_grow`] or [`Self::max_height`] creates an internal
+        /// scroll viewport; otherwise a no-op.
+        ///
+        /// ```
+        /// # use rune::{ScrollFade, TextEdit};
+        /// # use rune_kit_core::{Kit, TextArea};
+        /// # struct App { draft: TextEdit }
+        /// # let s = App { draft: TextEdit::default() };
+        /// # let k = Kit::neutral(true);
+        /// # let _ =
+        /// TextArea::new(&s.draft)
+        ///     .auto_grow(2, 6)
+        ///     .scroll_fade(ScrollFade::strength(12.0))
+        ///     .build(&k)
+        /// # ;
+        /// ```
+        [some] scroll_fade(fade: rune::ScrollFade) => scroll_fade;
         /// Keep the internal scroll viewport pinned to its bottom while at the end as lines grow or
         /// are pasted (`ScrollSpec { stick_bottom: on }`, off by default). Scrolling up detaches and
         /// preserves the scroll position until the user returns to the bottom. Applies when
@@ -302,8 +331,8 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { k.field_placeholder_color() };
-        let edit_focused = self.edit.focused;
-        let raw = editor_input_owned(k, self.edit, style, ink, self.placeholder.clone(), hint)
+        let edit_focused = self.spec.edit.focused;
+        let raw = editor_input_spec(k, self.spec, style, ink, self.placeholder.clone(), hint)
             .w_full()
             .wrap_anywhere();
         let field = headless::TextField::wrap(raw)
@@ -313,6 +342,9 @@ impl TextArea {
             .disabled(disabled)
             .invalid(self.invalid)
             .read_only(self.read_only)
+            .required_opt(self.required)
+            .auto_complete_opt(self.auto_complete)
+            .active_descendant(self.active)
             .with_edits(self.edits)
             .build();
         let line = style.line_px();
@@ -321,9 +353,15 @@ impl TextArea {
             AreaScrollBar::Kit => Some(ScrollBarStyle::from_kit(k)),
             AreaScrollBar::Styled(s) => Some(s),
         };
-        let attach_bar = |viewport: El| match bar_style {
-            Some(s) => crate::ScrollBar::scroll_bar_styled(viewport, s),
-            None => viewport,
+        let scroll_fade = self.scroll_fade;
+        let finish_viewport = |mut viewport: El| {
+            if let Some(fade) = scroll_fade {
+                viewport = viewport.scroll_fade(fade);
+            }
+            match bar_style {
+                Some(s) => crate::ScrollBar::scroll_bar_styled(viewport, s),
+                None => viewport,
+            }
         };
         let (content, min_h) = if let Some((min_rows, max_rows)) = self.grow {
             let mut viewport = rune::auto_grow(field, min_rows, max_rows);
@@ -334,7 +372,7 @@ impl TextArea {
                 Some(h) => viewport.max_h(h.min(max_rows as f32 * line).max(line)),
                 None => viewport,
             };
-            (attach_bar(viewport), None)
+            (finish_viewport(viewport), None)
         } else if let Some(h) = self.max_height {
             let max_inner = (h - 2.0 * padding).max(line);
             let min_inner = (self.rows as f32 * line).max(min_height - 2.0 * padding).min(max_inner);
@@ -346,7 +384,7 @@ impl TextArea {
                 .max_h(max_inner)
                 .scroll(rune::ScrollSpec { stick_bottom: self.stick_bottom })
                 .child(field.animate_edit_layout());
-            (attach_bar(viewport), Some(min_inner + 2.0 * padding))
+            (finish_viewport(viewport), Some(min_inner + 2.0 * padding))
         } else {
             // A <textarea rows=3>: rows of its line height plus padding, at least min_height.
             (field, Some((self.rows as f32 * line + 2.0 * padding).max(min_height)))

@@ -2,6 +2,11 @@
 //! under it, and `El::scroll_margin` stops `Tx::scroll_into_view` clear of that fade.
 use super::*;
 
+mod beside;
+pub(in crate::runtime) use beside::{StickyBand, sticky_band_for, upsert_sticky_band};
+#[cfg(test)]
+mod beside_tests;
+
 /// Hidden extent (points) at which an edge's fade reaches full strength.
 const FADE_IN: f64 = 15.0;
 
@@ -67,6 +72,7 @@ impl requests::ScrollTables {
         k: f32,
         stuck: Option<f64>,
         allow_blur: bool,
+        sticky_x_mask: u8,
     ) -> ([f32; 4], [f32; 4], Option<([crate::render::ScrollFadeBlurEdge; 4], [f32; 4], [f32; 4])>) {
         if !allow_blur || !n.scroll_edges.fade_style.has_blur() {
             let (own, origin) = self.edge_fade(n, f, r, k, stuck);
@@ -93,8 +99,10 @@ impl requests::ScrollTables {
             let (es, ew) = style.edge(width, out > 0.0);
             let (w, o) = edge_ramp(es, ew * k, hidden, k);
             let eff_origin = r[edge] + out * o * paint::soft_edges::fade_extent(w);
-            // `below_sticky` top blur is deferred; keep alpha-only on the top edge when set.
-            let blur_allowed = !(es.below_sticky && edge == 1);
+            // `below_sticky` defers progressive blur on the top edge and on horizontal edges that
+            // have a frozen `sticky_left`/`sticky_right` column in this viewport; edges without
+            // frozen columns keep their normal horizontal progressive blur.
+            let blur_allowed = !(es.below_sticky && (edge == 1 || (sticky_x_mask & (1 << edge)) != 0));
             if blur_allowed && es.blur > 0.0 && w != 0.0 {
                 let (strength, cur_w_pt) = edge_strength(es, ew, hidden);
                 let sigma_px = (es.blur * k * strength).clamp(0.0, crate::render::layer_blur::MAX_SIGMA);
@@ -121,23 +129,32 @@ impl requests::ScrollTables {
 }
 
 impl RuntimeCore {
-    /// Whether node `i`'s soft-clip fade ramps apply on this frame: always unless
-    /// `VisualCold::clip_fade_while_moving` gates them on a descendant in `i`'s subtree animating
-    /// `prop::OFFSET` or `prop::PRESENCE`.
-    pub(in crate::runtime) fn clip_fade_active(&self, i: usize) -> bool {
-        if !self.tree.nodes[i].vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) {
-            return true;
+    /// Fade the clipped part of a growth card as its enclosing row folds.
+    /// Other motion-gated masks follow descendant translation and presence.
+    pub(super) fn motion_fade(&self, i: usize, f: [f32; 4], r: [f32; 4], k: f32) -> [f32; 4] {
+        let n = &self.tree.nodes[i];
+        if !n.vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) {
+            return f;
+        }
+        if let Some([inset, _]) = n.vis.growth_card {
+            let hidden = n.local.h * k - (r[3] - r[1]);
+            // Independently rounded resting edges can lose a pixel. Keep
+            // that last pixel of fade only at the enclosing fold's edge.
+            let at_edge = || n.parent()
+                .and_then(|p| self.paint.inh_cold_of(&self.paint.inh_scratch[p]).growth_bottom)
+                .is_some_and(|bottom| (bottom - inset * k - r[3]).abs() < 0.5);
+            let depth = if k > 0.0 && hidden > 0.0 && (hidden > 1.0 || at_edge()) { hidden / k } else { 0.0 };
+            // Side fades still protect wide content at rest.
+            return [f[0], f[1], f[2], f[3].clamp(-depth, depth)];
         }
         let store = self.scene.store();
-        if store.active_len() == 0 {
-            return false;
-        }
-        (i + 1..self.tree.nodes.len())
+        if store.active_len() > 0 && (i + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
             .any(|j| {
                 let id = self.tree.nodes[j].id;
                 store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::PRESENCE)
             })
+        { f } else { [0.0; 4] }
     }
 
     /// Node `i`'s own soft-clip widths `f` (points) as a device-pixel fade and the rect its ramps
@@ -145,7 +162,7 @@ impl RuntimeCore {
     /// the ramp starts outside `r` so the edge itself only partly fades. `bottom` is the
     /// presented bottom edge (see `stuck_offset`).
     pub(in crate::runtime) fn scroll_edge_fade(&self, i: usize, f: [f32; 4], r: [f32; 4], k: f32, bottom: f32) -> ([f32; 4], [f32; 4]) {
-        let f = if self.clip_fade_active(i) { f } else { [0.0; 4] };
+        let f = self.motion_fade(i, f, r, k);
         let n = &self.tree.nodes[i];
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         self.scroll.edge_fade(n, f, r, k, stuck)
@@ -161,11 +178,61 @@ impl RuntimeCore {
         k: f32,
         bottom: f32,
     ) -> ([f32; 4], [f32; 4], Option<([crate::render::ScrollFadeBlurEdge; 4], [f32; 4], [f32; 4])>) {
-        let f = if self.clip_fade_active(i) { f } else { [0.0; 4] };
+        let f = self.motion_fade(i, f, r, k);
         let n = &self.tree.nodes[i];
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
         let allow_blur = !self.host.system_reduced_transparency;
-        self.scroll.edge_fade_with_blur(n, f, r, k, stuck, allow_blur)
+        let sticky_x_mask = if allow_blur
+            && n.scroll_edges.fade_style.has_blur()
+            && n.scroll_edges.fade_style.below_sticky
+            && n.scroll_axes.x()
+        {
+            self.viewport_sticky_x_mask(i)
+        } else {
+            0
+        };
+        self.scroll.edge_fade_with_blur(n, f, r, k, stuck, allow_blur, sticky_x_mask)
+    }
+
+    /// Bitmask (`1 << 0` = physical Left, `1 << 2` = physical Right) of horizontal sticky edges
+    /// owned by horizontal scroll viewport `vp` (excluding descendants inside nested horizontal
+    /// scroll viewports).
+    fn viewport_sticky_x_mask(&self, vp: usize) -> u8 {
+        if !self.tree.has_sticky || !self.scroll.sticky_frame.is_ancestor(vp) {
+            return 0;
+        }
+        let nodes = &self.tree.nodes;
+        let mut mask = 0u8;
+        let mut j = vp + 1;
+        while j < nodes.len() {
+            let Some(p) = nodes[j].parent() else { break };
+            if p < vp {
+                break;
+            }
+            if nodes[j].scroll.is_some() && nodes[j].scroll_axes.x() {
+                let nested = j;
+                j += 1;
+                while j < nodes.len() && nodes[j].parent().is_some_and(|pr| pr >= nested) {
+                    j += 1;
+                }
+                continue;
+            }
+            if !nodes[j].hidden()
+                && nodes[j].above.is_none()
+                && let Some((edge, _)) = self.scroll.sticky_x_of(nodes, j)
+            {
+                match edge {
+                    crate::el::StickyEdge::Left => mask |= 1 << 0,
+                    crate::el::StickyEdge::Right => mask |= 1 << 2,
+                    _ => {}
+                }
+                if mask == ((1 << 0) | (1 << 2)) {
+                    break;
+                }
+            }
+            j += 1;
+        }
+        mask
     }
 
     /// Under [`crate::ScrollFade::below_sticky`], the fade under the header heading `section`
@@ -197,13 +264,14 @@ impl RuntimeCore {
         let next_top = frame[3] + pad_bottom;
         if shift <= 0.0 { return; }
         let pushed = next_top - band < height;
-        let k = inh.scale * s;
+        let im = *self.paint.inh_mod_of(&inh);
+        let k = im.scale * s;
         let (w, o) = if pushed { (0.0, 0.0) } else { edge_ramp(edges.fade_style, edges.fade * k, f64::from(hidden), k) };
         if !pushed && w == 0.0 { return; }
         let mut cold = *self.paint.inh_cold_of(&inh);
-        let raw_top = cold.anchor_to[1] + (top + shift - cold.anchor[1]) * inh.scale;
-        let raw_bottom = cold.anchor_to[1] + (top + shift + height - cold.anchor[1]) * inh.scale;
-        let bottom = if !inh.snap_off() && !n.vis_flags.no_pixel_snap() && inh.turn == 0 && p.transform.rotate == 0.0 && !has_presented_3d(&self.scene, n) && !n.vis.has_layer_affine() && (inh.scale - 1.0).abs() <= 1e-5 {
+        let raw_top = cold.anchor_to[1] + (top + shift - cold.anchor[1]) * im.scale;
+        let raw_bottom = cold.anchor_to[1] + (top + shift + height - cold.anchor[1]) * im.scale;
+        let bottom = if !inh.snap_off() && !n.vis_flags.no_pixel_snap() && im.turn == 0 && p.transform.rotate == 0.0 && !has_presented_3d(&self.scene, n) && !n.vis.has_layer_affine() && presented_press_scale_xy(&self.scene, n).is_none() && (im.scale - 1.0).abs() <= 1e-5 {
             // Snap to the same device-pixel edge the stuck header box itself draws at (`pixel_snap::snap`),
             // rebasing `rigid[1]` to the viewport's pre-scroll rigid offset while pinned to the edge
             // so `round(edge + h)` matches `apply_sticky_inh_active` even for non-flush headers.
@@ -222,7 +290,7 @@ impl RuntimeCore {
         if pushed && bottom <= inh_paint_clip[1].max(inh_clip[1]) { return; }
         cold.paint_fade[1] = w;
         cold.paint_fade_origin[1] = if w == 0.0 { NO_CLIP[1] } else { bottom - o * paint::soft_edges::fade_extent(w) };
-        self.scroll.sticky_bands.push((section, inh_paint_clip[1]));
+        upsert_sticky_band(&mut self.scroll.sticky_bands, StickyBand { parent: section, top: Some(inh_paint_clip[1]), left: None, right: None });
         inh_paint_clip[1] = inh_paint_clip[1].max(bottom);
         let new_clip_id = self.paint.store_inh_clips(inh.clip_id, inh_clip, inh_paint_clip, &mut cold);
         let new_cold = self.paint.store_inh_cold(inh.cold, cold);
@@ -251,7 +319,7 @@ fn edge_strength(style: crate::el::FadeStyle, width_pt: f32, hidden: f64) -> (f3
 /// The packed ramp `(width, offset)` (see [`partial`]) for an edge with `hidden` points under
 /// it, `width` device pixels wide at `k` device pixels a point; a negative width ramps linearly,
 /// and a width above [`crate::render::instance::STOP_FADE_BIAS`] uses explicit piecewise-linear stops.
-fn edge_ramp(style: crate::el::FadeStyle, width: f32, hidden: f64, k: f32) -> (f32, f32) {
+pub(super) fn edge_ramp(style: crate::el::FadeStyle, width: f32, hidden: f64, k: f32) -> (f32, f32) {
     let width = width.clamp(0.0, 65504.0);
     if style.feather {
         let w = width.min(hidden.max(0.0) as f32 * k).min(65504.0);
@@ -460,8 +528,8 @@ mod tests {
             rt.frame(0.0);
             let sec_a_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-a")).unwrap();
             let sec_b_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-b")).unwrap();
-            assert!(!rt.core().scroll.sticky_bands.iter().any(|&(s, _)| s == sec_a_idx), "offscreen sec-a leaves sticky_bands");
-            assert!(rt.core().scroll.sticky_bands.iter().any(|&(s, _)| s == sec_b_idx), "pinned sec-b enters sticky_bands");
+            assert!(!rt.core().scroll.sticky_bands.iter().any(|b| b.parent == sec_a_idx), "offscreen sec-a leaves sticky_bands");
+            assert!(rt.core().scroll.sticky_bands.iter().any(|b| b.parent == sec_b_idx), "pinned sec-b enters sticky_bands");
             assert_eq!(el_rect(&rt, "hdr-b"), [0.0, 0.0, 200.0, 28.0]);
         }
     }

@@ -8,6 +8,7 @@ use super::geometry::{
 };
 use super::groups::{apply_reparent_in_place, refit_groups_in_place, should_reparent_on_drop};
 use super::machine::{NodeGraphEffect, NodeGraphEvent, NodeGraphPhase, step_phase};
+use super::routing::compute_edge_slots;
 use super::state::NodeGraphState;
 use super::types::{
     ChangePhase, ConnectionRequest, GraphEdgeId, GraphNodeId, NodeGraphChange, NodeMove,
@@ -203,11 +204,18 @@ impl NodeGraphState {
         let tolerance = self.effective_edge_hit_tolerance();
         let rects = self.compute_effective_rects();
         let index = self.node_index_map();
+        let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
         let mut best: Option<(GraphEdgeId, f32)> = None;
-        for edge in &self.edges {
+        for (i, edge) in self.edges.iter().enumerate() {
             if !edge.selectable {
                 continue;
             }
+            let Some(&from_idx) = index.get(&edge.from.node) else {
+                continue;
+            };
+            let Some(&to_idx) = index.get(&edge.to.node) else {
+                continue;
+            };
             let Some((from_w, from_side)) =
                 self.port_world_pos_with_rects(&index, &rects, &edge.from)
             else {
@@ -217,10 +225,18 @@ impl NodeGraphState {
             else {
                 continue;
             };
-            let d = if let Some(custom) =
-                self.custom_edge_path(edge, from_w, from_side, to_w, to_side)
-            {
-                distance_to_path(world_point, &custom)
+            let slot = slots.as_ref().map(|s| s[i]);
+            let d = if let Some(routed) = self.routed_edge_path_with_slot(
+                edge,
+                from_w,
+                from_side,
+                rects[from_idx],
+                to_w,
+                to_side,
+                rects[to_idx],
+                slot,
+            ) {
+                distance_to_path(world_point, &routed)
             } else {
                 distance_to_edge(world_point, edge.style, from_w, from_side, to_w, to_side)
             };

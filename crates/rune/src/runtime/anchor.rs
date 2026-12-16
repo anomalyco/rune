@@ -1,6 +1,7 @@
 //! Where `El::anchored` overlays go, how long an `El::anchored_fit` one may be, and the zoom
 //! one inherits from its anchor.
 
+pub(in crate::runtime) mod fit;
 mod layout;
 
 pub(crate) use layout::anchor_position;
@@ -14,7 +15,7 @@ use super::key_index::KeyIndex;
 pub(crate) const MAX_ANCHOR_CHAIN: usize = 32;
 
 /// Whether `candidate` is `root` or inside `root`'s subtree.
-fn in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
+pub(in crate::runtime) fn in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
     loop {
         if candidate == root { return true; }
         let Some(p) = nodes[candidate].parent() else { return false };
@@ -61,6 +62,9 @@ pub(super) fn anchor_index(nodes: &[Node], overlay: usize, a: &Anchor) -> Option
 
 /// [`anchor_index`] through the key index, when it describes `nodes`.
 pub(super) fn anchor_index_in(nodes: &[Node], index: Option<&KeyIndex>, overlay: usize, a: &Anchor) -> Option<usize> {
+    if a.rect.is_some() || a.key.is_empty() {
+        return None;
+    }
     pick_keyed(nodes, index, overlay, &a.key, |_| false)
 }
 
@@ -72,7 +76,18 @@ pub(super) fn anchor_index_live(nodes: &[Node], overlay: usize, a: &Anchor, exit
 
 /// [`anchor_index_live`] through the key index, when it describes `nodes`.
 pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, overlay: usize, a: &Anchor, exiting: impl Fn(usize) -> bool) -> Option<usize> {
+    if a.rect.is_some() || a.key.is_empty() {
+        return None;
+    }
     pick_keyed(nodes, index, overlay, &a.key, exiting)
+}
+
+/// The live element whose modal scope and stacking layer anchored overlay `overlay` joins: its
+/// target element for keyed anchors, or its [`crate::El::anchored_scope`] element for
+/// explicit-rect anchors.
+pub(super) fn scope_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, overlay: usize, a: &Anchor, exiting: impl Fn(usize) -> bool) -> Option<usize> {
+    let key = a.scope_key()?;
+    pick_keyed(nodes, index, overlay, key, exiting)
 }
 
 /// Where a walk from node `i` goes next: the node it is anchored above (excluding full-window
@@ -115,6 +130,103 @@ fn intersect_bounds(b: [f32; 4], win: [f32; 4]) -> [f32; 4] {
 
 type Virtuals = HashMap<String, crate::el::virtual_list::VirtualList>;
 
+/// Immutable geometry context shared across anchor bounds and zoom walks, avoiding 8-argument
+/// plumbing across recursive helpers.
+#[derive(Clone, Copy)]
+struct AnchorGeo<'a> {
+    nodes: &'a [Node],
+    tables: &'a types::NodeTables,
+    scrolls: &'a HashMap<NodeId, ScrollState>,
+    virtuals: &'a Virtuals,
+    vp: (f32, f32),
+    win: [f32; 4],
+}
+
+impl<'a> AnchorGeo<'a> {
+    #[inline]
+    fn anchored_target(self, idx: usize, depth: usize) -> [f32; 4] {
+        sticky::anchored_target_inner(self.nodes, self.tables, self.scrolls, self.virtuals, idx, self.vp, self.win, depth)
+    }
+
+    fn bounds(self, b: Option<usize>, depth: usize) -> [f32; 4] {
+        let Some(b) = b else { return self.win; };
+        if depth >= MAX_ANCHOR_CHAIN { return self.win; }
+        intersect_bounds(self.anchored_target(b, depth), self.win)
+    }
+
+    fn bounds_zoomed(self, b: Option<usize>, depth: usize) -> [f32; 4] {
+        let Some(b) = b else { return self.win; };
+        if depth >= MAX_ANCHOR_CHAIN { return self.win; }
+        let t = self.anchored_target(b, depth);
+        intersect_bounds(self.node_zoomed_rect(b, t, depth), self.win)
+    }
+
+    /// Node `idx`'s rect after its own and its ancestors' static scales, with a zero-allocation
+    /// fast path when unscaled.
+    fn node_zoomed_rect(self, idx: usize, t: [f32; 4], depth: usize) -> [f32; 4] {
+        let own = self.nodes[idx].static_scale;
+        if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(self.nodes, self.nodes[idx].parent()) {
+            return t;
+        }
+        let mut r = self.zoomed_rect(idx, t, depth);
+        if (own - 1.0).abs() > 1e-5 {
+            let [ox, oy] = self.nodes[idx].vis.origin.unwrap_or([0.5, 0.5]);
+            let px = r[0] + ox * (r[2] - r[0]);
+            let py = r[1] + oy * (r[3] - r[1]);
+            r = [px + (r[0] - px) * own, py + (r[1] - py) * own, px + (r[2] - px) * own, py + (r[3] - py) * own];
+        }
+        r
+    }
+
+    /// Transforms layout rect `t` of node `j` by its ancestors' `El::scale`s at rest. Uses a
+    /// stack `[usize; MAX_ANCHOR_CHAIN]` chain (0 heap allocations for depths `<= 32`), spilling
+    /// to a `Vec` only for deeper trees.
+    fn zoomed_rect(self, j: usize, t: [f32; 4], depth: usize) -> [f32; 4] {
+        let mut stack = [0usize; MAX_ANCHOR_CHAIN];
+        let mut len = 0usize;
+        let mut spill = Vec::new();
+        let mut at = self.nodes[j].parent();
+        while let Some(p) = at {
+            if len < MAX_ANCHOR_CHAIN {
+                stack[len] = p;
+                len += 1;
+            } else {
+                if spill.is_empty() {
+                    spill.reserve(MAX_ANCHOR_CHAIN * 2);
+                    spill.extend_from_slice(&stack);
+                }
+                spill.push(p);
+            }
+            at = self.nodes[p].parent();
+        }
+        let chain: &[usize] = if spill.is_empty() { &stack[..len] } else { &spill };
+        // A point `x` draws at `to + (x - from) * k`, as `Inh` composes scales down the tree.
+        let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
+        for &p in chain.iter().rev() {
+            let n = &self.nodes[p];
+            if n.above.is_some() {
+                // An overlay drops its ancestors' scales.
+                (k, from, to) = (1.0, [0.0; 2], [0.0; 2]);
+            }
+            let own = n.static_scale * inherited_zoom(self.nodes, p, &|m: &Node| m.static_scale);
+            if (own - 1.0).abs() <= 1e-5 {
+                continue;
+            }
+            let r = self.anchored_target(p, depth + 1);
+            let [ox, oy] = match (n.above.is_some(), n.vis.origin) {
+                (true, _) => [0.0, 0.0],
+                (false, Some(o)) => o,
+                (false, None) => [0.5, 0.5],
+            };
+            let pivot = [r[0] + ox * (r[2] - r[0]), r[1] + oy * (r[3] - r[1])];
+            to = [to[0] + (pivot[0] - from[0]) * k, to[1] + (pivot[1] - from[1]) * k];
+            from = pivot;
+            k *= own;
+        }
+        [to[0] + (t[0] - from[0]) * k, to[1] + (t[1] - from[1]) * k, to[0] + (t[2] - from[0]) * k, to[1] + (t[3] - from[1]) * k]
+    }
+}
+
 /// The bounds rect `[x0, y0, x1, y1]` for boundary node `b`, intersected with `win`, or `win`
 /// when `b` is `None`.
 pub(super) fn anchor_bounds(
@@ -126,7 +238,7 @@ pub(super) fn anchor_bounds(
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
-    anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, vp, win, 0)
+    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.bounds(b, 0)
 }
 
 /// Depth-bounded [`anchor_bounds`] for recursive anchored-target walks.
@@ -141,11 +253,7 @@ pub(super) fn anchor_bounds_depth(
     win: [f32; 4],
     depth: usize,
 ) -> [f32; 4] {
-    let Some(b) = b else { return win; };
-    if depth >= MAX_ANCHOR_CHAIN {
-        return win;
-    }
-    intersect_bounds(sticky::anchored_target_inner(nodes, tables, scrolls, virtuals, b, vp, win, depth), win)
+    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.bounds(b, depth)
 }
 
 /// Whether any ancestor from `start` up to root carries a scale or anchor.
@@ -163,35 +271,10 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
     false
 }
 
-/// Node `idx`'s rect after its own and its ancestors' static scales, with a zero-allocation
-/// fast path when unscaled.
+/// Zoomed boundary rect intersected with `win`, for `fit_anchored`, explicit-rect overlays, and
+/// zoomed placement.
 #[allow(clippy::too_many_arguments)]
-fn node_zoomed_rect(
-    nodes: &[Node],
-    tables: &types::NodeTables,
-    scrolls: &HashMap<NodeId, ScrollState>,
-    virtuals: &Virtuals,
-    idx: usize,
-    t: [f32; 4],
-    vp: (f32, f32),
-    win: [f32; 4],
-) -> [f32; 4] {
-    let own = nodes[idx].static_scale;
-    if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(nodes, nodes[idx].parent()) {
-        return t;
-    }
-    let mut r = zoomed_rect(nodes, tables, scrolls, virtuals, idx, t, vp, win);
-    if (own - 1.0).abs() > 1e-5 {
-        let [ox, oy] = nodes[idx].vis.origin.unwrap_or([0.5, 0.5]);
-        let px = r[0] + ox * (r[2] - r[0]);
-        let py = r[1] + oy * (r[3] - r[1]);
-        r = [px + (r[0] - px) * own, py + (r[1] - py) * own, px + (r[2] - px) * own, py + (r[3] - py) * own];
-    }
-    r
-}
-
-/// Zoomed boundary rect intersected with `win`, for `fit_anchored` and zoomed placement.
-fn anchor_bounds_zoomed(
+pub(super) fn anchor_bounds_zoomed(
     nodes: &[Node],
     tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,
@@ -200,9 +283,22 @@ fn anchor_bounds_zoomed(
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
-    let Some(b) = b else { return win; };
-    let t = sticky::anchored_target(nodes, tables, scrolls, virtuals, b, vp, win);
-    intersect_bounds(node_zoomed_rect(nodes, tables, scrolls, virtuals, b, t, vp, win), win)
+    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.bounds_zoomed(b, 0)
+}
+
+/// Depth-bounded [`anchor_bounds_zoomed`] for recursive anchored-target walks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn anchor_bounds_zoomed_depth(
+    nodes: &[Node],
+    tables: &types::NodeTables,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &Virtuals,
+    b: Option<usize>,
+    vp: (f32, f32),
+    win: [f32; 4],
+    depth: usize,
+) -> [f32; 4] {
+    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.bounds_zoomed(b, depth)
 }
 
 #[cfg(test)]
@@ -221,11 +317,14 @@ mod index_tests;
 #[path = "anchor_zoom_tests.rs"]
 mod zoom_tests;
 #[cfg(test)]
+#[path = "anchor_rect_tests.rs"]
+mod rect_tests;
+#[cfg(test)]
 #[path = "anchor_zoom_motion_tests.rs"]
 mod zoom_motion_tests;
 
 /// The smallest zoom an anchored overlay is placed at, so placing it never divides by zero.
-const MIN_ZOOM: f32 = 1e-3;
+pub(in crate::runtime) const MIN_ZOOM: f32 = 1e-3;
 
 /// The zoom anchored overlay `i` draws at: its anchor's, the product of the `El::scale`s on the
 /// anchor's ancestors (through any anchored overlay the anchor is in). It is 1 when the overlay
@@ -238,7 +337,7 @@ pub(super) fn inherited_zoom(nodes: &[Node], i: usize, own: &impl Fn(&Node) -> f
 fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &impl Fn(&Node) -> f32, depth: usize) -> f32 {
     if depth >= MAX_ANCHOR_CHAIN { return 1.0; }
     let n = &nodes[i];
-    let Some(a) = n.above.as_ref().filter(|a| !a.unscaled) else { return 1.0 };
+    let Some(a) = n.above.as_ref().filter(|a| !a.unscaled && a.rect.is_none()) else { return 1.0 };
     if n.scale_track() || n.static_scale != 1.0 {
         return 1.0;
     }
@@ -258,7 +357,7 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
 /// `t`, node `j`'s layout rect, where its ancestors' `El::scale`s draw it at rest. An anchored
 /// ancestor zooms about its own top-left corner.
 #[allow(clippy::too_many_arguments)]
-fn zoomed_rect(
+pub(in crate::runtime) fn zoomed_rect(
     nodes: &[Node],
     tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,
@@ -268,36 +367,12 @@ fn zoomed_rect(
     vp: (f32, f32),
     win: [f32; 4],
 ) -> [f32; 4] {
-    let chain: Vec<usize> = std::iter::successors(nodes[j].parent(), |&p| nodes[p].parent()).collect();
-    // A point `x` draws at `to + (x - from) * k`, as `Inh` composes scales down the tree.
-    let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
-    for &p in chain.iter().rev() {
-        let n = &nodes[p];
-        if n.above.is_some() {
-            // An overlay drops its ancestors' scales.
-            (k, from, to) = (1.0, [0.0; 2], [0.0; 2]);
-        }
-        let own = n.static_scale * inherited_zoom(nodes, p, &|m: &Node| m.static_scale);
-        if (own - 1.0).abs() <= 1e-5 {
-            continue;
-        }
-        let r = sticky::anchored_target(nodes, tables, scrolls, virtuals, p, vp, win);
-        let [ox, oy] = match (n.above.is_some(), n.vis.origin) {
-            (true, _) => [0.0, 0.0],
-            (false, Some(o)) => o,
-            (false, None) => [0.5, 0.5],
-        };
-        let pivot = [r[0] + ox * (r[2] - r[0]), r[1] + oy * (r[3] - r[1])];
-        to = [to[0] + (pivot[0] - from[0]) * k, to[1] + (pivot[1] - from[1]) * k];
-        from = pivot;
-        k *= own;
-    }
-    [to[0] + (t[0] - from[0]) * k, to[1] + (t[1] - from[1]) * k, to[0] + (t[2] - from[0]) * k, to[1] + (t[3] - from[1]) * k]
+    AnchorGeo { nodes, tables, scrolls, virtuals, vp, win }.zoomed_rect(j, t, 0)
 }
 
 /// `a` with its gap at zoom `k`; the window margin stays in window points. Placing reads no
 /// key, so it has none.
-fn zoomed_gap(a: &Anchor, k: f32) -> Anchor {
+pub(in crate::runtime) fn zoomed_gap(a: &Anchor, k: f32) -> Anchor {
     Anchor { key: String::new(), gap: a.gap * k, ..*a }
 }
 
@@ -318,6 +393,18 @@ fn attach_point(a: &Anchor, t: [f32; 4], d: [f32; 4]) -> [f32; 2] {
 }
 
 impl RuntimeCore {
+    #[inline]
+    fn anchor_geo(&self, win: [f32; 4]) -> AnchorGeo<'_> {
+        AnchorGeo {
+            nodes: &self.tree.nodes,
+            tables: &self.tree.tables,
+            scrolls: &self.scroll.scrolls,
+            virtuals: &self.commit.virtuals,
+            vp: self.viewport,
+            win,
+        }
+    }
+
     /// Whether node `i` carries an `El::above` / `El::anchored` anchor.
     pub(crate) fn has_anchor(&self, i: usize) -> bool {
         self.tree.nodes.get(i).is_some_and(|n| n.above.is_some())
@@ -359,8 +446,9 @@ impl RuntimeCore {
         let raw = if d != [0.0; 4] {
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         } else {
-            let t = sticky::anchored_target(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, b, vp, inset_win);
-            let mut r = node_zoomed_rect(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, b, t, vp, inset_win);
+            let geo = self.anchor_geo(inset_win);
+            let t = geo.anchored_target(b, 0);
+            let mut r = geo.node_zoomed_rect(b, t, 0);
             let dy = self.root_y_offset();
             r[1] += dy;
             r[3] += dy;
@@ -381,8 +469,9 @@ impl RuntimeCore {
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
-            let t = sticky::anchored_target(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport, inset_win);
-            let mut r = if k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, j, t, self.viewport, inset_win) };
+            let geo = self.anchor_geo(inset_win);
+            let t = geo.anchored_target(j, 0);
+            let mut r = if k == 1.0 { t } else { geo.zoomed_rect(j, t, 0) };
             let dy = self.root_y_offset();
             r[1] += dy;
             r[3] += dy;
@@ -397,27 +486,36 @@ impl RuntimeCore {
     /// Variant of [`Self::anchored_inh`] for isolated scaled paint passes where `drawn` holds
     /// geometry scaled by `scale_ratio = target_scale / self.env.scale`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) {
+    pub(super) fn anchored_inh_scaled(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) -> f32 {
         let tracked = |m: &Node| if m.scale_track() { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
         let base_k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
-            let t = sticky::anchored_target(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport, inset_win);
-            let mut r = if base_k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, j, t, self.viewport, inset_win) };
+            let geo = self.anchor_geo(inset_win);
+            let t = geo.anchored_target(j, 0);
+            let mut r = if base_k == 1.0 { t } else { geo.zoomed_rect(j, t, 0) };
             let dy = self.root_y_offset();
             r[1] += dy;
             r[3] += dy;
             r.map(|v| v * scale_ratio)
         };
-        let win = (if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win }).map(|v| v * scale_ratio);
-        let bounds = match boundary_index_live(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, |idx| self.subtree_exiting(idx)) {
+        let bounds = self.anchored_bounds_drawn_scaled(i, a.backdrop, inset_win, scale_ratio);
+        let k = (base_k * scale_ratio).max(MIN_ZOOM);
+        self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
+        k
+    }
+
+    fn anchored_bounds_drawn_scaled(&self, i: usize, backdrop: bool, inset_win: [f32; 4], scale_ratio: f32) -> [f32; 4] {
+        let win = (if backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win }).map(|v| v * scale_ratio);
+        match boundary_index_live(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, |idx| self.subtree_exiting(idx)) {
             None => win,
             Some(b) => {
                 let bd = self.paint.drawn[b];
                 let raw = if bd != [0.0; 4] { [bd[0], bd[1], bd[0] + bd[2], bd[1] + bd[3]] } else {
-                    let t = sticky::anchored_target(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, b, self.viewport, inset_win);
-                    let mut r = node_zoomed_rect(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, b, t, self.viewport, inset_win);
+                    let geo = self.anchor_geo(inset_win);
+                    let t = geo.anchored_target(b, 0);
+                    let mut r = geo.node_zoomed_rect(b, t, 0);
                     let dy = self.root_y_offset();
                     r[1] += dy;
                     r[3] += dy;
@@ -425,9 +523,45 @@ impl RuntimeCore {
                 };
                 intersect_bounds(raw, win)
             }
+        }
+    }
+
+    /// Variant of [`Self::anchored_inh`] for an explicit-rect anchor (`El::anchored_rect`), placed
+    /// at window scale (`k = 1.0`, `ScaleMotion::Still`) against `raw_target` shifted by
+    /// `root_y_offset()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn anchored_inh_rect(&self, i: usize, a: &Anchor, raw_target: [f32; 4], p: &rune_motion::Presented, pinh: &mut Inh, pcold: &mut InhCold) -> ([f32; 4], f32, [f32; 4]) {
+        let dy = self.root_y_offset();
+        let target = [raw_target[0], raw_target[1] + dy, raw_target[2], raw_target[3] + dy];
+        let bounds = self.anchored_bounds_drawn(i, a.backdrop);
+        self.anchored_inh_at(i, a, target, 1.0, bounds, ScaleMotion::Still, p, pinh, pcold);
+        (target, 1.0, bounds)
+    }
+
+    /// Variant of [`Self::anchored_inh_scaled`] for an explicit-rect anchor (`El::anchored_rect`).
+    /// Scales `margin` alongside target, bounds, and gap, and returns `None` if scaling overflows
+    /// finite bounds so callers suppress the overlay cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn anchored_inh_rect_scaled(&self, i: usize, a: &Anchor, raw_target: [f32; 4], p: &rune_motion::Presented, scale_ratio: f32, pinh: &mut Inh, pcold: &mut InhCold) -> Option<f32> {
+        let inset_win = self.anchor_window_bounds(false);
+        let dy = self.root_y_offset();
+        let target = [raw_target[0], raw_target[1] + dy, raw_target[2], raw_target[3] + dy].map(|v| v * scale_ratio);
+        if !target.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let bounds = self.anchored_bounds_drawn_scaled(i, a.backdrop, inset_win, scale_ratio);
+        if !bounds.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let scaled_margin = a.effective_margin() * scale_ratio;
+        let scaled_a = Anchor {
+            key: String::new(),
+            margin: if scaled_margin.is_finite() { scaled_margin } else { Anchor::DEFAULT_MARGIN },
+            ..*a
         };
-        let k = (base_k * scale_ratio).max(MIN_ZOOM);
-        self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
+        let k = scale_ratio.max(MIN_ZOOM);
+        self.anchored_inh_at(i, &scaled_a, target, k, bounds, ScaleMotion::Still, p, pinh, pcold);
+        Some(k)
     }
 
     /// Places anchored overlay `i` against a resolved `(target, k, bounds)` rect, zoom and bounds.
@@ -455,7 +589,7 @@ impl RuntimeCore {
         }
         if k == 1.0 {
             (pinh.dx, pinh.dy) = (ax - world.x, ay - world.y);
-            (pinh.scale, pcold.anchor, pcold.anchor_to) = (1.0, [0.0; 2], [0.0; 2]);
+            (pcold.anchor, pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
             pcold.still = (1.0, [0.0; 2], [0.0; 2]);
             pcold.held = (1.0, [0.0; 2], [0.0; 2]);
             pinh.set_held_moving(false);
@@ -466,7 +600,7 @@ impl RuntimeCore {
         }
         pinh.dx = pivot[0] + (ax - pivot[0]) / k - world.x;
         pinh.dy = pivot[1] + (ay - pivot[1]) / k - world.y;
-        (pinh.scale, pcold.anchor, pcold.anchor_to) = (k, pivot, pivot);
+        (pcold.anchor, pcold.anchor_to) = (pivot, pivot);
         // Text rasterizes as the anchor's does: crisp at the zoom once it rests.
         pinh.scale_motion = pinh.scale_motion.max(motion);
         pcold.still = if pinh.scale_motion == ScaleMotion::Still { (k, pivot, pivot) } else { (1.0, [0.0; 2], [0.0; 2]) };

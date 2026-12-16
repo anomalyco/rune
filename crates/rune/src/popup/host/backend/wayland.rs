@@ -241,6 +241,13 @@ impl PopupBackend for WaylandBackend {
         crate::platform::wayland::popup::wire::set_buffer_scale(ptr, self.key(id), scale_factor)
     }
 
+    fn is_frame_pending(&self, id: PopupId) -> bool {
+        let Some(ptr) = self.display_ptr else {
+            return false;
+        };
+        crate::platform::wayland::popup::wire::is_frame_pending(ptr, self.key(id))
+    }
+
     fn destroy(&mut self, id: PopupId) {
         if let Some(ptr) = self.display_ptr {
             crate::platform::wayland::popup::wire::destroy_popup(ptr, self.key(id));

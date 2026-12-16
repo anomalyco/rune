@@ -189,6 +189,91 @@ fn order_columns(order: DateOrder) -> [DateCol; 3] {
     }
 }
 
+struct DateOptionCache {
+    years: Vec<((i32, i32), Rc<[WheelOption<i32>]>)>,
+    months_long: Option<Rc<[WheelOption<u8>]>>,
+    months_short: Option<Rc<[WheelOption<u8>]>>,
+    days: [Option<Rc<[WheelOption<u8>]>>; 4],
+}
+
+impl DateOptionCache {
+    const fn new() -> Self {
+        Self { years: Vec::new(), months_long: None, months_short: None, days: [None, None, None, None] }
+    }
+}
+
+thread_local! {
+    // Pure calendar-label tables (bounded: <= 8 year ranges, 2 month tables, 4 day lengths).
+    static DATE_OPTIONS: std::cell::RefCell<DateOptionCache> = const { std::cell::RefCell::new(DateOptionCache::new()) };
+}
+
+fn cached_year_options(min_year: i32, max_year: i32) -> Rc<[WheelOption<i32>]> {
+    let key = (min_year, max_year);
+    DATE_OPTIONS.with_borrow_mut(|cache| {
+        if let Some((_, rc)) = cache.years.iter().find(|(k, _)| *k == key) {
+            return Rc::clone(rc);
+        }
+        let built: Rc<[WheelOption<i32>]> = Rc::from(
+            (min_year..=max_year)
+                .map(|y| WheelOption::new(y, format!("{y:04}")))
+                .collect::<Vec<_>>(),
+        );
+        if cache.years.len() >= 8 {
+            cache.years.remove(0);
+        }
+        cache.years.push((key, Rc::clone(&built)));
+        built
+    })
+}
+
+fn cached_month_options(
+    year: i32,
+    min: DateValue,
+    max: DateValue,
+    custom_names: Option<&[String; 12]>,
+    short: bool,
+) -> Rc<[WheelOption<u8>]> {
+    let all_in_range = custom_names.is_none()
+        && DateValue::new(year, 1, 1).is_some_and(|first| first >= min)
+        && DateValue::new(year, 12, 31).is_some_and(|last| last <= max);
+    if all_in_range {
+        return DATE_OPTIONS.with_borrow_mut(|cache| {
+            let slot = if short { &mut cache.months_short } else { &mut cache.months_long };
+            Rc::clone(slot.get_or_insert_with(|| {
+                Rc::from(
+                    (1u8..=12)
+                        .map(|m| {
+                            let label = if short { DateValue::month_short_name(m) } else { DateValue::month_name(m) };
+                            WheelOption::new(m, label)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }))
+        });
+    }
+    Rc::from(build_month_options(year, min, max, custom_names, short))
+}
+
+fn cached_day_options(year: i32, month: u8, min: DateValue, max: DateValue) -> Rc<[WheelOption<u8>]> {
+    let count = DateValue::days_in_month(year, month);
+    let all_in_range = (28..=31).contains(&count)
+        && DateValue::new(year, month, 1).is_some_and(|first| first >= min)
+        && DateValue::new(year, month, count).is_some_and(|last| last <= max);
+    if all_in_range {
+        let idx = usize::from(count - 28);
+        return DATE_OPTIONS.with_borrow_mut(|cache| {
+            Rc::clone(cache.days[idx].get_or_insert_with(|| {
+                Rc::from(
+                    (1u8..=count)
+                        .map(|d| WheelOption::new(d, super::format_two_digits(d)))
+                        .collect::<Vec<_>>(),
+                )
+            }))
+        });
+    }
+    Rc::from(build_day_options(year, month, min, max))
+}
+
 /// Builds the 12 month options, marking months completely outside `[min, max]` disabled.
 pub(crate) fn build_month_options(
     year: i32,
@@ -287,6 +372,13 @@ impl<'a> DateWheel<'a> {
         self
     }
 
+    /// Derives the column display order from a BCP 47 or POSIX locale tag via
+    /// [`DateOrder::from_locale`].
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.order = DateOrder::from_locale(locale);
+        self
+    }
+
     /// Overrides the 12 month display names (for localization).
     pub fn month_names(mut self, names: [String; 12]) -> Self {
         self.month_names = Some(names);
@@ -362,7 +454,7 @@ impl<'a> DateWheel<'a> {
         &self,
         k: &Kit,
         col_state: &WheelPickerState,
-        items: &[WheelOption<T>],
+        items: Rc<[WheelOption<T>]>,
         key: String,
         value: T,
         label: String,
@@ -375,7 +467,7 @@ impl<'a> DateWheel<'a> {
     ) -> El {
         let mut w = self
             .chrome
-            .apply_to_picker(WheelPicker::new(col_state, items))
+            .apply_to_picker(WheelPicker::shared(col_state, items))
             .key(key)
             .value(Some(value))
             .label(label)
@@ -407,10 +499,9 @@ impl<'a> DateWheel<'a> {
         let (min_d, max_d) = resolve_bounds(self.min, self.max);
         let cur = clamp_date_to_range(self.state.value(), Some(min_d), Some(max_d));
 
-        let years: Vec<WheelOption<i32>> =
-            (min_d.year()..=max_d.year()).map(|y| WheelOption::new(y, format!("{y:04}"))).collect();
-        let months = build_month_options(cur.year(), min_d, max_d, self.month_names.as_ref(), self.short_months);
-        let days = build_day_options(cur.year(), cur.month(), min_d, max_d);
+        let years = cached_year_options(min_d.year(), max_d.year());
+        let months = cached_month_options(cur.year(), min_d, max_d, self.month_names.as_ref(), self.short_months);
+        let days = cached_day_options(cur.year(), cur.month(), min_d, max_d);
 
         let cols = order_columns(self.order);
         let col_keys: [String; 3] = cols.map(|c| match c {
@@ -427,7 +518,7 @@ impl<'a> DateWheel<'a> {
                 DateCol::Year => self.build_column(
                     k,
                     &self.state.year,
-                    &years,
+                    years.clone(),
                     key,
                     cur.year(),
                     self.year_label.clone(),
@@ -441,7 +532,7 @@ impl<'a> DateWheel<'a> {
                 DateCol::Month => self.build_column(
                     k,
                     &self.state.month,
-                    &months,
+                    months.clone(),
                     key,
                     cur.month(),
                     self.month_label.clone(),
@@ -455,7 +546,7 @@ impl<'a> DateWheel<'a> {
                 DateCol::Day => self.build_column(
                     k,
                     &self.state.day,
-                    &days,
+                    days.clone(),
                     key,
                     cur.day(),
                     self.day_label.clone(),

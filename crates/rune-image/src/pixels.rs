@@ -150,6 +150,9 @@ pub(crate) struct FrameInner {
     /// Mirror of `matches!(frame.data, FrameData::RgbaGpuOnly { bytes: None, .. })`, updated under
     /// `frame` so atlas eviction and invalidation skip non-GPU-only slots lock-free.
     pub(crate) gpu_only_released: AtomicBool,
+    /// Mirror of `frame.on_reload.is_some()`, updated under `frame` so atlas lifecycle passes
+    /// identify reloadable GPU-only slots without taking the frame lock.
+    pub(crate) has_on_reload: AtomicBool,
     /// Dedicated wake sources belonging to derived `Pixels::with_animation_control` handles.
     derived: crate::animated::control::DerivedSources,
     /// Off-UI-thread GPU residency slot shared with `Image`'s `State` (unset for raw `Pixels`).
@@ -157,6 +160,30 @@ pub(crate) struct FrameInner {
     /// Weak back-reference to the owning `Image` `State` so `ImageAtlas::place` can enqueue
     /// off-UI-thread GPU uploads without creating a reference cycle.
     image_state: std::sync::OnceLock<std::sync::Weak<crate::State>>,
+}
+
+thread_local! {
+    static SUPPRESS_GPU_ONLY_NOTIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn gpu_only_notify_suppressed() -> bool {
+    SUPPRESS_GPU_ONLY_NOTIFY.with(std::cell::Cell::get)
+}
+
+/// Runs `f` while suppressing synchronous `Pixels::set_gpu_only` live-wake notifications on the
+/// current thread (used by idle-rest atlas compaction so background threads' live updates are
+/// never consumed or dropped while avoiding a redundant idle-rest GPU redraw).
+pub(crate) fn with_suppressed_gpu_only_notify<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SUPPRESS_GPU_ONLY_NOTIFY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SUPPRESS_GPU_ONLY_NOTIFY.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
 }
 
 impl FrameInner {
@@ -168,6 +195,14 @@ impl FrameInner {
     #[inline]
     pub(crate) fn is_gpu_only_released(&self) -> bool {
         self.gpu_only_released.load(Ordering::Acquire)
+    }
+
+    /// Whether this frame holds released `RgbaGpuOnly` pixels (`bytes: None`) with an `on_reload`
+    /// callback registered.
+    #[inline]
+    pub(crate) fn is_gpu_only_reloadable(&self) -> bool {
+        self.gpu_only_released.load(Ordering::Acquire)
+            && self.has_on_reload.load(Ordering::Acquire)
     }
 
     /// Drops the resident CPU bytes inside `FrameData::RgbaGpuOnly` when they still match
@@ -306,6 +341,7 @@ impl Pixels {
                 generation: AtomicU64::new(generation),
                 ticket: AtomicU64::new(0),
                 gpu_only_released: AtomicBool::new(false),
+                has_on_reload: AtomicBool::new(false),
                 derived: crate::animated::control::DerivedSources::default(),
                 gpu: std::sync::OnceLock::new(),
                 image_state: std::sync::OnceLock::new(),
@@ -368,6 +404,7 @@ impl Pixels {
             generation: AtomicU64::new(1),
             ticket: AtomicU64::new(0),
             gpu_only_released: AtomicBool::new(false),
+            has_on_reload: AtomicBool::new(false),
             derived: crate::animated::control::DerivedSources::default(),
             gpu: std::sync::OnceLock::new(),
             image_state: std::sync::OnceLock::new(),
@@ -402,17 +439,49 @@ impl Pixels {
     }
 
     /// Registers a callback fired at most once per release/eviction episode when Rune needs a
-    /// GPU-only handle's CPU pixels again (device loss, hide/wake, unshown slot eviction, shelf
-    /// compaction, or a second window's atlas cache miss).
+    /// GPU-only handle's CPU pixels again (device loss, hide/wake, atlas capacity eviction, idle
+    /// rest, shelf compaction, or a second window's atlas cache miss).
     ///
-    /// Receives a borrowed `&Pixels` handle to this image and runs strictly outside all internal
-    /// locks, so `cb` may call [`Pixels::set_gpu_only`], [`Pixels::set_shared_gpu_only`],
-    /// [`Pixels::needs_reload`], or [`Pixels::take_reload_requested`] directly without capturing a
-    /// strong `Pixels` clone (avoiding reference cycles) and without deadlocking. Replaces any
-    /// previously registered callback.
+    /// While the `Pixels` handle stays live on a non-overflow shelf page, registering `on_reload`
+    /// keeps its released GPU slot resident across off-screen active frames and periodic active
+    /// trims until atlas capacity pressure (`IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` /
+    /// `IMAGE_ATLAS_MAX_PAGES`) or idle `rest()` / `clear()` / `invalidate()`.
+    ///
+    /// **Execution model:** `cb` runs **synchronously on the UI thread** during atlas lifecycle
+    /// passes (`end_frame`, `rest`, `clear`, `invalidate`, `place`, `drain_page_uploads`),
+    /// strictly outside all internal locks. Avoid heavy decode or rasterization inline—enqueue a
+    /// job onto a background worker thread and let that worker call [`Pixels::set_gpu_only`] or
+    /// [`Pixels::set_shared_gpu_only`] to push fresh bytes and wake the UI.
+    ///
+    /// Receives a borrowed `&Pixels` handle so `cb` does not need to capture a strong `Pixels`
+    /// clone (avoiding reference cycles) and replaces any previously registered callback.
+    ///
+    /// # Example (non-blocking worker hand-off)
+    /// ```no_run
+    /// use std::sync::{Mutex, mpsc};
+    /// use rune_image::Pixels;
+    ///
+    /// let (tx, rx) = mpsc::channel::<Pixels>();
+    /// let tx = Mutex::new(tx);
+    /// let pixels = Pixels::from_rgba_gpu_only(64, 64, vec![255; 64 * 64 * 4]);
+    /// pixels.on_reload(move |px| {
+    ///     if let Ok(tx) = tx.lock() {
+    ///         let _ = tx.send(px.clone());
+    ///     }
+    /// });
+    ///
+    /// std::thread::spawn(move || {
+    ///     while let Ok(px) = rx.recv() {
+    ///         let (w, h) = px.size();
+    ///         let rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+    ///         px.set_gpu_only(w, h, rgba);
+    ///     }
+    /// });
+    /// ```
     pub fn on_reload(&self, cb: impl Fn(&Pixels) + Send + Sync + 'static) {
         let prev = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.has_on_reload.store(true, Ordering::Release);
             frame.on_reload.replace((Arc::new(cb), Arc::downgrade(&self.source)))
         };
         drop(prev);

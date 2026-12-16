@@ -402,14 +402,14 @@ impl LayerSurface {
     /// cursor-shape-v1 only `Cursor::Hidden` applies; others keep the cursor the pointer
     /// arrived with, such as a terminal's I-beam.
     pub fn set_cursor(&mut self, want: crate::el::Cursor) {
-        let (Over::Overlay { serial, cursor }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
+        let (Over::Overlay { serial, cursor, pos }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
         if cursor == Some(want) { return; }
         match (want, &self.state.shape) {
             (crate::el::Cursor::Hidden, _) => pointer.set_cursor(serial, None, 0, 0),
             (want, Some(device)) => device.set_shape(serial, shape(want)),
             (_, None) => return,
         }
-        self.state.over = Over::Overlay { serial, cursor: Some(want) };
+        self.state.over = Over::Overlay { serial, cursor: Some(want), pos };
         self.flush_checked();
     }
 

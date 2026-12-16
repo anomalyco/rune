@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, disposeAllGpuWatches, hasNavigatorGpu, isSoftwareDevice, probeWebGpuCanvas, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
+import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, disposeAllGpuWatches, hasNavigatorGpu, isChromiumBrowser, isSoftwareDevice, popScopes, probeWebGpuCanvas, pushScopes, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
 
 test('restoreGpu clears foreign onuncapturederror without duplicating watchGpu listeners', async () => {
     let resolveLost;
@@ -698,4 +698,170 @@ test('probeWebGpuCanvas fails closed when device APIs, detached canvas creation,
         assert.equal(c.width, 0);
         assert.equal(c.height, 0);
     }
+});
+
+test('isChromiumBrowser detects Blink/Chromium via userAgentData.brands and UA while excluding Safari, iOS WebKit, and Firefox', () => {
+    // 1. userAgentData.brands takes precedence when populated (ignoring GREASE brands).
+    assert.equal(isChromiumBrowser({
+        userAgentData: {
+            brands: [
+                { brand: 'Not/A)Brand', version: '8' },
+                { brand: 'Chromium', version: '131' },
+                { brand: 'Google Chrome', version: '131' },
+            ],
+        },
+        userAgent: '',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgentData: {
+            brands: [
+                { brand: 'Not;A=Brand', version: '24' },
+                { brand: 'Microsoft Edge', version: '131' },
+                { brand: 'Chromium', version: '131' },
+            ],
+        },
+        userAgent: '',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgentData: {
+            brands: [{ brand: 'HeadlessChrome', version: '131' }],
+        },
+        userAgent: '',
+    }), true);
+    // Non-Chromium userAgentData.brands rejects even if UA contains Chrome/.
+    assert.equal(isChromiumBrowser({
+        userAgentData: {
+            brands: [{ brand: 'Not/A)Brand', version: '8' }, { brand: 'Firefox', version: '133' }],
+        },
+        userAgent: 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
+    }), false);
+
+    // 2. Empty userAgentData.brands falls back to userAgent.
+    assert.equal(isChromiumBrowser({
+        userAgentData: { brands: [] },
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    }), true);
+
+    // 3. UA fallback: Chrome, Edge, Chromium, Electron -> true.
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) MyApp/1.0 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36',
+    }), true);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Electron/33.0.0',
+    }), true);
+
+    // 4. Safari (macOS/iOS), iOS WebKit wrappers (CriOS, EdgiOS, FxiOS), and Firefox -> false.
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 EdgiOS/131.0.2903.51 Mobile/15E148 Safari/605.1.15',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/132.0 Mobile/15E148 Safari/605.1.15',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
+    }), false);
+    assert.equal(isChromiumBrowser({
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Chrome/131.0.0.0 Firefox/133.0',
+    }), false);
+
+    // 5. Missing/empty navigator -> false.
+    assert.equal(isChromiumBrowser(null), false);
+    assert.equal(isChromiumBrowser({}), false);
+});
+
+test('post-configure pushScopes/popScopes captures unscoped getCurrentTexture GPU errors while steady-state acquires make zero scope calls and route to uncapturederror', async () => {
+    disposeAllGpuWatches();
+    const errorScopeStack = [];
+    const listeners = new Set();
+    let pushCalls = 0;
+    let popCalls = 0;
+
+    const device = {
+        addEventListener(type, fn) {
+            if (type === 'uncapturederror') listeners.add(fn);
+        },
+        removeEventListener(type, fn) {
+            if (type === 'uncapturederror') listeners.delete(fn);
+        },
+        lost: new Promise(() => {}),
+        pushErrorScope(filter) {
+            pushCalls += 1;
+            errorScopeStack.push({ filter, error: null });
+        },
+        popErrorScope() {
+            popCalls += 1;
+            assert.ok(errorScopeStack.length > 0, 'popErrorScope must match a pushed LIFO scope');
+            const scope = errorScopeStack.pop();
+            return Promise.resolve(scope.error);
+        },
+    };
+
+    const emitGpuError = (kind, filter, message) => {
+        const error = { constructor: { name: kind }, message };
+        for (let i = errorScopeStack.length - 1; i >= 0; i -= 1) {
+            if (errorScopeStack[i].filter === filter) {
+                if (!errorScopeStack[i].error) errorScopeStack[i].error = error;
+                return;
+            }
+        }
+        for (const fn of listeners) {
+            fn({ error, preventDefault() {} });
+        }
+    };
+
+    // Unscoped WebGpuSurface::get_current_texture() invokes context.getCurrentTexture() directly
+    // without pushing or popping inner browser error scopes.
+    const context = {
+        getCurrentTexture(message) {
+            emitGpuError('GPUInternalError', 'internal', message);
+            return { label: 'swapchain-texture' };
+        },
+    };
+
+    const uncaptured = [];
+    const dispose = watchGpu(
+        device,
+        (kind, msg) => uncaptured.push([kind, msg]),
+        () => {},
+        false,
+    );
+
+    // 1. Post-configure acquire: caller wraps acquire in pushScopes/popScopes, which captures the
+    // swapchain GPU error because getCurrentTexture() pushes zero shadowing inner scopes.
+    pushScopes(device);
+    context.getCurrentTexture('SharedImage GOB-alignment failure');
+    const captured = await popScopes(device);
+    assert.equal(pushCalls, 3);
+    assert.equal(popCalls, 3);
+    assert.equal(errorScopeStack.length, 0);
+    assert.equal(captured, 'GPUInternalError: SharedImage GOB-alignment failure');
+    assert.deepEqual(uncaptured, []);
+
+    // 2. Steady-state acquire: zero scopes pushed or popped, and runtime swapchain errors route
+    // directly to the device's uncapturederror listener.
+    pushCalls = 0;
+    popCalls = 0;
+    context.getCurrentTexture('steady-state swapchain error');
+    assert.equal(pushCalls, 0);
+    assert.equal(popCalls, 0);
+    assert.equal(errorScopeStack.length, 0);
+    assert.deepEqual(uncaptured, [['GPUInternalError', 'steady-state swapchain error']]);
+
+    dispose();
+    disposeAllGpuWatches();
 });

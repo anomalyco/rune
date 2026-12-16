@@ -364,3 +364,80 @@ fn wide_virtual_rows_in_scroll_xy_are_not_clipped_horizontally() {
         );
     }
 }
+
+#[test]
+fn max_mounted_born_and_has_quiet_mounts_at_track_birth_and_replaced_view() {
+    use crate::el::virtual_list::{RowKey, VirtualList};
+
+    let mut v = VirtualList { viewport: 120.0, ..Default::default() };
+    v.set_estimate(24.0);
+    v.set_keys_deduping((0..30).map(|i| RowKey::from(format!("r{i:02}"))).collect(), 1, None, false);
+    v.range = 0..10;
+    assert_eq!(v.max_mounted_born(), Some(1));
+    assert!(!v.has_quiet_mounts_at(1), "rows born on commit 1 are not quiet on commit 1");
+    // keys_fresh && !held => replaced_view() is true until frame_begins().
+    assert!(!v.has_quiet_mounts_at(2), "replaced_view() must disable quiet-mount fast path");
+
+    v.frame_begins();
+    assert!(v.has_quiet_mounts_at(2), "steady commit 2 has all mounted rows born < 2");
+
+    // Replacing a key at commit 3 bumps max_mounted_born to 3.
+    let mut keys: Vec<RowKey> = (0..30).map(|i| RowKey::from(format!("r{i:02}"))).collect();
+    keys[2] = RowKey::from("new02");
+    v.set_keys_deduping(keys, 3, Some(0.0), false);
+    v.frame_begins();
+    v.range = 0..10;
+    assert_eq!(v.max_mounted_born(), Some(3));
+    assert!(!v.has_quiet_mounts_at(3), "mounted row born at commit 3 is not quiet on commit 3");
+    assert!(v.has_quiet_mounts_at(4), "commit 4 is strictly past max_mounted_born");
+}
+
+#[test]
+fn update_first_visible_anchor_reuses_existing_string_buffer() {
+    use crate::el::virtual_list::{RowKey, VirtualList};
+
+    // Short keys stay inline in RowKey with zero heap allocations across updates.
+    let mut v = VirtualList { viewport: 120.0, ..Default::default() };
+    v.set_estimate(24.0);
+    v.set_keys_deduping((0..50).map(|i| RowKey::from(format!("row-{i:02}"))).collect(), 1, None, false);
+
+    let before = crate::tooling::test_alloc::allocs();
+    v.update_first_visible_anchor(50.0);
+    v.update_first_visible_anchor(50.0);
+    v.update_first_visible_anchor(250.0);
+    assert_eq!(
+        crate::tooling::test_alloc::allocs() - before,
+        0,
+        "inline RowKey anchor updates must perform zero heap allocations"
+    );
+    assert_eq!(v.anchor, v.first_visible(250.0, |_| true));
+
+    // Spilled keys (> 22 B) share Rc<str> with self.keys in O(1) with zero heap allocations.
+    let mut long_v = VirtualList { viewport: 120.0, ..Default::default() };
+    long_v.set_estimate(24.0);
+    long_v.set_keys_deduping(
+        (0..50)
+            .map(|i| RowKey::from(format!("very-long-spilled-virtual-row-key-{i:02}")))
+            .collect(),
+        1,
+        None,
+        false,
+    );
+    let before_long = crate::tooling::test_alloc::allocs();
+    long_v.update_first_visible_anchor(50.0);
+    let ptr0 = long_v.anchor.as_ref().expect("initial spilled anchor").0.as_ptr();
+    long_v.update_first_visible_anchor(50.0);
+    let (k1, p1) = long_v.anchor.as_ref().expect("same-offset spilled anchor");
+    assert_eq!(k1.as_ptr(), ptr0, "spilled anchor shares Rc<str> pointer");
+    assert_eq!(Some((k1.clone(), *p1)), long_v.first_visible(50.0, |_| true));
+    long_v.update_first_visible_anchor(250.0);
+    assert_eq!(
+        crate::tooling::test_alloc::allocs() - before_long,
+        0,
+        "spilled RowKey anchor updates must clone Rc<str> with zero heap allocations"
+    );
+    let (k2, p2) = long_v.anchor.as_ref().expect("moved-offset spilled anchor");
+    let expected_idx = long_v.index_of(k2.as_str()).unwrap();
+    assert_eq!(k2.as_ptr(), long_v.keys[expected_idx].as_ptr());
+    assert_eq!(Some((k2.clone(), *p2)), long_v.first_visible(250.0, |_| true));
+}

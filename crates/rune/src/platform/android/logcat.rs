@@ -11,7 +11,7 @@ use std::sync::Once;
 #[link(name = "log")]
 unsafe extern "C" {}
 
-fn write_log(priority: ndk_sys::android_LogPriority, text: &str) {
+fn write_log(priority: rune_core::android_ffi::android_LogPriority, text: &str) {
     const STACK_CAP: usize = 512;
     let bytes = text.as_bytes();
     let mut stack = [0u8; STACK_CAP];
@@ -36,7 +36,7 @@ fn write_log(priority: ndk_sys::android_LogPriority, text: &str) {
     };
     // SAFETY: both tag and message are valid NUL-terminated C strings.
     unsafe {
-        ndk_sys::__android_log_write(
+        rune_core::android_ffi::__android_log_write(
             priority.0 as std::os::raw::c_int,
             c"Rune".as_ptr(),
             cstr.as_ptr(),
@@ -50,7 +50,7 @@ pub(super) fn install() {
     INSTALLED.call_once(|| {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            write_log(ndk_sys::android_LogPriority::ANDROID_LOG_ERROR, &format!("panic: {info}"));
+            write_log(rune_core::android_ffi::android_LogPriority::ANDROID_LOG_ERROR, &format!("panic: {info}"));
             prev_hook(info);
         }));
 
@@ -86,7 +86,7 @@ pub(super) fn install() {
                                 }
                             }
                             if !line.is_empty() {
-                                write_log(ndk_sys::android_LogPriority::ANDROID_LOG_INFO, &line);
+                                write_log(rune_core::android_ffi::android_LogPriority::ANDROID_LOG_INFO, &line);
                             }
                             if line.capacity() > 4096 {
                                 line.shrink_to(1024);

@@ -27,7 +27,7 @@ fn active_trim_waits_for_the_last_compilation_and_purges_once() {
 #[test]
 fn dx12_trim_skips_in_flight_builds_and_excludes_new_ones_until_clear() {
     use super::{DeviceId, DevicePipelineCache};
-    let cache = DevicePipelineCache::new(Some(DeviceId::Hal(1)));
+    let cache = DevicePipelineCache::new(Some(DeviceId(1)));
     let base = rune_core::time::now();
     let at = |secs| base + Duration::from_secs(secs);
     let compiled = |time| {
@@ -49,14 +49,7 @@ fn dx12_trim_skips_in_flight_builds_and_excludes_new_ones_until_clear() {
 }
 
 fn test_device_id(n: usize) -> super::DeviceId {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        super::DeviceId::Hal(n)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        super::DeviceId::WebGpu(n as u64)
-    }
+    super::DeviceId(n as u64)
 }
 
 #[test]
@@ -89,11 +82,11 @@ fn wgpu_cpu_gauge_tracks_device_lifecycle_entries_and_eviction_without_drift() {
     for i in 0..8u64 {
         cache_a.put_element_shader_failed(ElementShaderPipelineKey {
             content_hash: i + 1,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         });
     }
     cache_a.sync_element_shader_watchers(
-        wgpu::TextureFormat::Bgra8UnormSrgb,
+        rune_gpu::TextureFormat::Bgra8UnormSrgb,
         &[101, 102, 103, 104],
         &wake,
     );
@@ -126,25 +119,25 @@ fn wgpu_cpu_gauge_tracks_device_lifecycle_entries_and_eviction_without_drift() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
         && let Ok(pair) =
-            rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     {
         return Some(pair);
     }
     #[cfg(feature = "test-gpu-noop")]
     {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::NOOP;
+        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = rune_gpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
-        let instance = wgpu::Instance::new(descriptor);
+        let instance = rune_gpu::Instance::new(descriptor);
         let adapter =
-            rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
                 .ok()?;
-        rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
@@ -163,19 +156,19 @@ fn shader_purge_decrements_wgpu_cpu_gauge_by_purged_shader_modules() {
     };
     let wgsl = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } \
                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
-    let lcd_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let lcd_mod = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("wgpu_cpu_purge_test_lcd"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
     });
-    let csd_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let csd_mod = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("wgpu_cpu_purge_test_csd"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
     });
 
     let cache = DevicePipelineCache::new(Some(test_device_id(0xC3)));
     let baseline = cache.wgpu_cpu_leased_bytes();
     cache.put_lcd_shader(false, dxbc::Shaders::one(lcd_mod));
-    cache.put_csd_corners_shader(dxbc::TrackedShader::untracked(csd_mod));
+    cache.put_csd_corners_shader(csd_mod);
 
     let with_shaders = cache.wgpu_cpu_leased_bytes();
     let expected_delta = 2 * rune_gpu::WGPU_CPU_SHADER_MODULE_BYTES;
@@ -210,15 +203,15 @@ fn shader_release_drops_cached_uber_shader_immediately_and_keeps_layouts() {
     };
     let wgsl = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } \
                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
-    let uber_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    let uber_mod = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("uber_release_test"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
     });
-    let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: Some("uber_release_bgl"),
         entries: &[],
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("uber_release_pl"),
         bind_group_layouts: &[Some(&bind_layout)],
         immediate_size: 0,

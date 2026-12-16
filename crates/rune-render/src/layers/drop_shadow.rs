@@ -14,7 +14,7 @@ mod wgsl;
 use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 
-use bytemuck::{Pod, Zeroable};
+use bytemuck::Zeroable;
 
 pub use gpu::DropShadowState;
 pub use pipelines::{DropShadowPipelines, blur_bind_entries, composite_bind_entries};
@@ -295,7 +295,7 @@ pub fn build_gaussian_uniforms(sigma: f32) -> DropShadowBlurUniforms {
 
 /// GPU uniform block matching `DropShadowBlurUniforms` in [`ALPHA_BLUR_WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 pub struct DropShadowBlurUniforms {
     /// `[used_w, used_h, mode (0=r8 H, 1=r8 V, 2=rgba prefilter, 3=rgba H), tap_count]`.
     pub config: [f32; 4],
@@ -314,10 +314,13 @@ const _: () = {
     assert!(offset_of!(DropShadowBlurUniforms, src_info) == 32);
     assert!(offset_of!(DropShadowBlurUniforms, taps) == 48);
 };
+crate::pod::impl_pod_zeroable!(DropShadowBlurUniforms {
+    config: [f32; 4], mapping: [f32; 4], src_info: [f32; 4], taps: [[f32; 4]; BLUR_TAPS],
+});
 
 /// GPU uniform block matching `DropShadowCompositeUniforms` in [`COMPOSITE_WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct DropShadowCompositeUniforms {
     /// `[reach_l, reach_t, reach_r, reach_b]` in device pixels.
     pub reach: [f32; 4],
@@ -342,6 +345,11 @@ const _: () = {
     assert!(offset_of!(DropShadowCompositeUniforms, shadow_geo) == 160);
     assert!(offset_of!(DropShadowCompositeUniforms, shadow_color) == 416);
 };
+crate::pod::impl_pod_zeroable!(DropShadowCompositeUniforms {
+    reach: [f32; 4], origin_meta: [f32; 4], blur_map: [[f32; 4]; MAX_DROP_SHADOW_BLUR_SLOTS],
+    blur_size: [[f32; 4]; MAX_DROP_SHADOW_BLUR_SLOTS], shadow_geo: [[f32; 4]; MAX_DROP_SHADOWS],
+    shadow_color: [[f32; 4]; MAX_DROP_SHADOWS],
+});
 
 pub(super) struct StagedAccumBatch {
     pub(super) comp_uniform_idx: usize,

@@ -6,12 +6,11 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED};
 
 /// `PreferredAppMode`: follow the system's app mode, or force one.
 const ALLOW_DARK: i32 = 1;
@@ -22,7 +21,6 @@ const FORCE_LIGHT: i32 = 3;
 const FIRST_COLOR_POLICY_BUILD: u32 = 17763;
 /// First Windows 10 build (1903) with uxtheme ordinals 135 (`SetPreferredAppMode`) & 136 (`FlushMenuThemes`).
 const FIRST_BUILD: u32 = 18362;
-const THEME_SUBCLASS: usize = 0x5255_4e54;
 
 /// Desired process-wide Win32 native menu theme (`PreferredAppMode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,6 +321,7 @@ pub(crate) fn refresh_color_policy_with(
 }
 
 /// Inspects a `WM_SETTINGCHANGE` message's `lParam` (NULL or NUL-terminated UTF-16 area name).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn should_refresh_color_policy(lparam: LPARAM) -> bool {
     if lparam == 0 {
         return should_refresh_color_policy_area(None);
@@ -354,38 +353,39 @@ fn refresh_fn() -> Option<unsafe extern "system" fn()> {
         unsafe {
             let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
-            let Some(f) = GetProcAddress(module, 104 as *const u8) else {
-                return None;
-            };
+            let f = GetProcAddress(module, 104 as *const u8)?;
             Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f))
         }
     })
 }
 
-/// Subclasses `window` so `WM_SETTINGCHANGE` refreshes uxtheme's cached immersive color policy
-/// before winit's window procedure checks `ShouldAppsUseDarkMode` and emits
-/// `WindowEvent::ThemeChanged`.
-pub(crate) fn install_theme_refresh(window: &winit::window::Window) {
-    let Some(hwnd) = super::hwnd(window) else { return };
-    // SAFETY: the subclass holds no state and removes itself on `WM_NCDESTROY`.
-    unsafe { SetWindowSubclass(hwnd, Some(theme_subclass), THEME_SUBCLASS, 0); }
+/// Registers the process-wide `RuneWndProc` system-settings callback once for all Rune windows
+/// and overlays (theme/accent refresh, scroll bars, system material, tablet posture, and locale).
+pub(crate) fn ensure_theme_refresh_hook() {
+    static REGISTERED: Once = Once::new();
+    REGISTERED.call_once(|| {
+        winit::platform::windows::set_system_settings_hook(Some(on_system_settings_change));
+    });
 }
 
-unsafe extern "system" fn theme_subclass(
-    hwnd: HWND,
+/// Ensures `RuneWndProc`'s unified system-settings hook is registered so `WM_SETTINGCHANGE`
+/// refreshes uxtheme's cached immersive color policy before checking `ShouldAppsUseDarkMode`.
+pub(crate) fn install_theme_refresh(_window: &winit::window::Window) {
+    ensure_theme_refresh_hook();
+}
+
+fn on_system_settings_change(
+    hwnd: isize,
     message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _: usize,
-    _: usize,
-) -> LRESULT {
-    let refresh_theme = message == WM_SETTINGCHANGE && should_refresh_color_policy(lparam);
-    if message == WM_NCDESTROY {
-        // SAFETY: removes this subclass from the window being destroyed.
-        unsafe { RemoveWindowSubclass(hwnd, Some(theme_subclass), THEME_SUBCLASS); }
-    }
+    _wparam: usize,
+    area_utf16: Option<&[u16]>,
+    run_theme_check: &mut dyn FnMut(),
+) {
+    let refresh_theme = message == WM_SETTINGCHANGE && should_refresh_color_policy_area(area_utf16);
     if message == WM_SETTINGCHANGE {
         crate::platform::scroll_bars::notify_wm_setting_change();
+        crate::runtime::invalidate_windows_wheel_spi_cache();
+        super::touch_input::on_wm_setting_change(hwnd as HWND, area_utf16);
     }
     #[cfg(feature = "windows-system-material")]
     if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
@@ -395,15 +395,13 @@ unsafe extern "system" fn theme_subclass(
         with_system_theme_query_and_flush(|| {
             crate::platform::preferences::on_windows_setting_change();
             crate::platform::accent::on_windows_setting_change();
-            // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
-            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
-        })
+            run_theme_check();
+        });
     } else {
         if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
             crate::platform::accent::on_windows_setting_change();
         }
-        // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
-        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        run_theme_check();
     }
 }
 

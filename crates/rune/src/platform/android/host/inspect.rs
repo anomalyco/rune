@@ -11,7 +11,7 @@
 
 use std::ffi::c_void;
 
-use jni_sys::{JNIEnv, JNINativeMethod, jobject, jstring};
+use rune_core::android_ffi::{JNIEnv, JNINativeMethod, jobject, jstring};
 
 use crate::platform::android::bridge::{jni_guard, jni_method};
 
@@ -30,7 +30,7 @@ pub(super) fn native_methods() -> [JNINativeMethod; 1] {
 mod active {
     use std::cell::RefCell;
 
-    use jni_sys::{JNIEnv, jobject, jstring};
+    use rune_core::android_ffi::{JNIEnv, jobject, jstring};
 
     use crate::platform::android::bridge;
     use crate::platform::android::machine::Effect;

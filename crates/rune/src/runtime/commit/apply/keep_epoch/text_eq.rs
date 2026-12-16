@@ -59,6 +59,19 @@ fn same_text_help(a: &crate::el::TextHelp, b: &crate::el::TextHelp) -> bool {
         && a.delay.map(f64::to_bits) == b.delay.map(f64::to_bits)
 }
 
+fn same_rich_copy_spec(a: &crate::el::RichCopySpec, b: &crate::el::RichCopySpec) -> bool {
+    a.pill_replacements == b.pill_replacements
+        && a.isolate_marks == b.isolate_marks
+        && a.edit.is_secure() == b.edit.is_secure()
+        && a.edit.text == b.edit.text
+        && a.edit.marks() == b.edit.marks()
+        && a.edit.blocks() == b.edit.blocks()
+        && a.edit.soft_breaks() == b.edit.soft_breaks()
+        && a.edit.concealed() == b.edit.concealed()
+        && a.edit.replacements() == b.edit.replacements()
+        && a.edit.forced_dir() == b.edit.forced_dir()
+}
+
 fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::Cold<crate::el::TextRare>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
         return a.live.is_none() && a.advance_in.is_none();
@@ -67,14 +80,14 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         source, live, live_reflow,
         #[cfg(debug_assertions)]
         live_source: _,
-        positioned, links, helps, on_link, on_link_secondary, on_link_hover, on_link_focus, advance_in,
+        positioned, links, helps, on_link, on_link_secondary, on_link_hover, on_link_focus, on_hover_offset, advance_in,
         caret, caret_style, selection_style, uncopied, rings,
         hanging_indent, line_layouts, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
         span_styles, font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
-        text_stroke, text_shadows, code_block_style, text_gradient, text_path,
+        text_stroke, text_shadows, code_block_style, text_gradient, text_path, copy_edit,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
     opt_box_eq(&a.source, source)
@@ -93,6 +106,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && a.on_link_secondary.is_some() == on_link_secondary.is_some()
         && a.on_link_hover.is_some() == on_link_hover.is_some()
         && a.on_link_focus.is_some() == on_link_focus.is_some()
+        && a.on_hover_offset.is_some() == on_hover_offset.is_some()
         && a.caret == *caret
         && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
         && a.selection_style == *selection_style
@@ -139,6 +153,11 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && match (&a.text_path, text_path) {
             (None, None) => true,
             (Some(pa), Some(pb)) => pa.eq_bits(pb),
+            _ => false,
+        }
+        && match (&a.copy_edit, copy_edit) {
+            (None, None) => true,
+            (Some(ca), Some(cb)) => same_rich_copy_spec(ca, cb),
             _ => false,
         }
 }

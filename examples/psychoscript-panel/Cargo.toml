@@ -18,7 +18,7 @@ path = "src/bin/bench.rs"
 
 [dependencies]
 rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
 rune-psychoscript = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

@@ -479,10 +479,15 @@ impl RuntimeCore {
 
     /// Queues `on_visible` and `on_intersection` for elements whose visibility state or crossed
     /// threshold bucket changed since the last frame. True when it queued any.
+    #[inline]
     pub(super) fn report_visible(&mut self) -> bool {
-        if !self.tree.has_drawn_layout() && self.commit.visible_fired_empty() { return false; }
+        if (!self.tree.has_drawn_layout() || self.node_lists().on_visible.is_empty()) && self.commit.visible_fired_empty() { return false; }
+        self.report_visible_active()
+    }
+
+    #[inline(never)]
+    fn report_visible_active(&mut self) -> bool {
         let observers = self.node_lists();
-        if observers.on_visible.is_empty() && self.commit.visible_fired_empty() { return false; }
         // A page draws a band that starts above the window and ends below it; what's on screen is
         // the window inside the band, not the band.
         let (top, view) = self.page_window();

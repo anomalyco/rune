@@ -1,4 +1,4 @@
-//! Host-side KaTeX font rasteriser (`skrifa` + `tiny-skia` on native, `skrifa` + browser
+//! Host-side KaTeX font rasteriser (`skrifa` + `rune-svg` on native, `skrifa` + browser
 //! Canvas 2D on `wasm32`) for validated `RM01` display lists.
 //!
 //! - Zero work at startup: the deflated 20-font KaTeX pack (embedded on native, lazily fetched
@@ -12,19 +12,20 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, Pixels};
-use skrifa::FontRef;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use skrifa::MetadataProvider;
+use skrifa::outline::OutlineGlyph;
+use skrifa::{FontRef, MetadataProvider};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use skrifa::outline::DrawSettings;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use skrifa::prelude::{LocationRef, Size};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
-
-use super::wire::DisplayList;
+use rune_svg::Pixmap;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use super::wire::{DisplayItem, PathCmd};
+use rune_svg::aaa::{self, Rule};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use rune_svg::path_stroke::{PathBuf, PathBuilder, PathStroker, Stroke};
+
+use super::wire::{DisplayItem, DisplayList, PathCmd};
 
 /// Maximum bitmap width or height in physical pixels (safe on both native 8192 atlas and WebGL2 4096).
 pub(super) const MAX_TEXTURE_DIM: u32 = 4096;
@@ -199,14 +200,14 @@ impl<'a> FontFaces<'a> {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-struct TinyPen {
+struct OutlinePathPen {
     builder: PathBuilder,
     ox: f32,
     oy: f32,
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-impl skrifa::outline::OutlinePen for TinyPen {
+impl skrifa::outline::OutlinePen for OutlinePathPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.builder.move_to(self.ox + x, self.oy - y);
     }
@@ -243,11 +244,64 @@ pub(super) fn resolve_color(item_color: [u8; 4], default_rgba: [u8; 4]) -> [u8; 
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[inline]
-fn to_paint(item_color: [u8; 4], default_rgba: [u8; 4]) -> Paint<'static> {
-    let mut paint = Paint { anti_alias: true, ..Paint::default() };
-    let [r, g, b, a] = resolve_color(item_color, default_rgba);
-    paint.set_color_rgba8(r, g, b, a);
-    paint
+fn premul_cov(rgba: [u8; 4], cov: u8) -> [u8; 4] {
+    let a = (u16::from(rgba[3]) * u16::from(cov) + 127) / 255;
+    if a == 0 {
+        return [0, 0, 0, 0];
+    }
+    if a == 255 {
+        return [rgba[0], rgba[1], rgba[2], 255];
+    }
+    [
+        ((u16::from(rgba[0]) * a + 127) / 255) as u8,
+        ((u16::from(rgba[1]) * a + 127) / 255) as u8,
+        ((u16::from(rgba[2]) * a + 127) / 255) as u8,
+        a as u8,
+    ]
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn blend_mask_over_rect(pm: &mut Pixmap, mask: &[u8], [x0, y0, x1, y1]: [u32; 4], rgba: [u8; 4]) {
+    if rgba[3] == 0 {
+        return;
+    }
+    let w = pm.width() as usize;
+    for y in y0..y1 {
+        let row = (y as usize) * w;
+        for x in x0..x1 {
+            let cov = mask[row + x as usize];
+            if cov == 0 {
+                continue;
+            }
+            pm.blend_pixel_over(x, y, premul_cov(rgba, cov));
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn fill_rect_aa(pm: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, rgba: [u8; 4]) {
+    if rgba[3] == 0 || x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let px_w = pm.width();
+    let px_h = pm.height();
+    let ix0 = (x0.floor() as i32).clamp(0, px_w as i32) as u32;
+    let iy0 = (y0.floor() as i32).clamp(0, px_h as i32) as u32;
+    let ix1 = (x1.ceil() as i32).clamp(0, px_w as i32) as u32;
+    let iy1 = (y1.ceil() as i32).clamp(0, px_h as i32) as u32;
+    for y in iy0..iy1 {
+        let cy = ((y as f32 + 1.0).min(y1) - (y as f32).max(y0)).clamp(0.0, 1.0);
+        if cy <= 0.0 {
+            continue;
+        }
+        for x in ix0..ix1 {
+            let cx = ((x as f32 + 1.0).min(x1) - (x as f32).max(x0)).clamp(0.0, 1.0);
+            let cov = (cx * cy * 255.0).round() as u8;
+            if cov != 0 {
+                pm.blend_pixel_over(x, y, premul_cov(rgba, cov));
+            }
+        }
+    }
 }
 
 /// Rasterised equation ready for GPU upload, with exact `1 / scale` logical dimensions.
@@ -262,8 +316,34 @@ pub(super) struct Rasterized {
     pub(super) byte_len: usize,
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn rasterize_tiny_skia(
+/// Backend-specific drawing primitives driven by the shared native+web [`walk_display_list`]
+/// walker (glyph lookup, bounds culling, line clipping, dash stepping, and color resolution live
+/// once in `walk_display_list`).
+pub(super) trait RasterBackend {
+    fn draw_glyph(
+        &mut self,
+        outline: OutlineGlyph<'_>,
+        font_px: f32,
+        ox: f32,
+        oy: f32,
+        rgba: [u8; 4],
+    ) -> Option<()>;
+    fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgba: [u8; 4]);
+    fn draw_path(
+        &mut self,
+        ox: f32,
+        oy: f32,
+        em_px: f32,
+        fill: bool,
+        rgba: [u8; 4],
+        commands: &[PathCmd],
+    ) -> Option<()>;
+}
+
+/// Shared native (`rune-svg`) and web (Canvas 2D) `RM01` display-list walker.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn walk_display_list<B: RasterBackend>(
+    backend: &mut B,
     dl: &DisplayList<'_>,
     faces: &FontFaces<'_>,
     px_w: u32,
@@ -271,8 +351,7 @@ fn rasterize_tiny_skia(
     em_px: f32,
     margin_px: f32,
     default_rgba: [u8; 4],
-) -> Option<Vec<u8>> {
-    let mut pixmap = Pixmap::new(px_w, px_h)?;
+) -> Option<()> {
     // RaTeX's display list places every item from the box's top edge (`to_display_list` starts at
     // `baseline_y = root.height`), so only the margin offsets it.
     let top = margin_px;
@@ -307,15 +386,7 @@ fn rasterize_tiny_skia(
                 let Some(outline) = face.outline_glyphs().get(gid) else {
                     continue;
                 };
-                let mut pen = TinyPen { builder: PathBuilder::new(), ox: gx, oy: gy };
-                let settings = DrawSettings::unhinted(Size::new(font_px), LocationRef::default());
-                if outline.draw(settings, &mut pen).is_err() {
-                    continue;
-                }
-                if let Some(path) = pen.builder.finish() {
-                    let paint = to_paint(*color, default_rgba);
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-                }
+                backend.draw_glyph(outline, font_px, gx, gy, resolve_color(*color, default_rgba))?;
             }
             DisplayItem::Line { x, y, width, thickness, color, dashed } => {
                 let lx = margin_px + x * em_px;
@@ -331,7 +402,7 @@ fn rasterize_tiny_skia(
                 if x1 <= x0 || y1 <= y0 {
                     continue;
                 }
-                let paint = to_paint(*color, default_rgba);
+                let rgba = resolve_color(*color, default_rgba);
                 if *dashed {
                     let dash = (0.18 * em_px).max(2.0);
                     let gap = (0.12 * em_px).max(1.5);
@@ -344,15 +415,13 @@ fn rasterize_tiny_skia(
                         }
                         let seg0 = cx.max(x0);
                         let seg1 = (cx + dash).min(x1);
-                        if seg1 > seg0
-                            && let Some(rect) = Rect::from_xywh(seg0, y0, seg1 - seg0, y1 - y0)
-                        {
-                            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+                        if seg1 > seg0 {
+                            backend.fill_rect(seg0, y0, seg1, y1, rgba);
                         }
                         cx += period;
                     }
-                } else if let Some(rect) = Rect::from_xywh(x0, y0, x1 - x0, y1 - y0) {
-                    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+                } else {
+                    backend.fill_rect(x0, y0, x1, y1, rgba);
                 }
             }
             DisplayItem::Rect { x, y, width, height, color } => {
@@ -364,67 +433,131 @@ fn rasterize_tiny_skia(
                 let y0 = ry.max(0.0);
                 let x1 = (rx + rw).min(canvas_w);
                 let y1 = (ry + rh).min(canvas_h);
-                if x1 > x0
-                    && y1 > y0
-                    && let Some(rect) = Rect::from_xywh(x0, y0, x1 - x0, y1 - y0)
-                {
-                    let paint = to_paint(*color, default_rgba);
-                    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+                if x1 > x0 && y1 > y0 {
+                    backend.fill_rect(x0, y0, x1, y1, resolve_color(*color, default_rgba));
                 }
             }
             DisplayItem::Path { x, y, fill, color, commands } => {
+                if commands.is_empty() {
+                    continue;
+                }
                 let ox = margin_px + x * em_px;
                 let oy = top + y * em_px;
-                let mut pb = PathBuilder::new();
-                for &cmd in commands {
-                    match cmd {
-                        PathCmd::MoveTo(px, py) => pb.move_to(ox + px * em_px, oy + py * em_px),
-                        PathCmd::LineTo(px, py) => pb.line_to(ox + px * em_px, oy + py * em_px),
-                        PathCmd::QuadTo(x1, y1, px, py) => {
-                            pb.quad_to(ox + x1 * em_px, oy + y1 * em_px, ox + px * em_px, oy + py * em_px)
-                        }
-                        PathCmd::CubicTo(x1, y1, x2, y2, px, py) => pb.cubic_to(
-                            ox + x1 * em_px,
-                            oy + y1 * em_px,
-                            ox + x2 * em_px,
-                            oy + y2 * em_px,
-                            ox + px * em_px,
-                            oy + py * em_px,
-                        ),
-                        PathCmd::Close => pb.close(),
-                    }
-                }
-                if let Some(path) = pb.finish() {
-                    let paint = to_paint(*color, default_rgba);
-                    if *fill {
-                        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-                    } else {
-                        let stroke = Stroke {
-                            width: (0.04 * em_px).max(1.0),
-                            line_cap: LineCap::Butt,
-                            line_join: LineJoin::Miter,
-                            ..Stroke::default()
-                        };
-                        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-                    }
-                }
+                backend.draw_path(ox, oy, em_px, *fill, resolve_color(*color, default_rgba), commands)?;
             }
         }
     }
+    Some(())
+}
 
-    // Unpremultiply tiny-skia's premultiplied RGBA in place into straight RGBA8 expected by `rune::Pixels`.
-    let mut out = pixmap.take();
-    for px in out.as_chunks_mut::<4>().0 {
-        let a = px[3];
-        if a == 0 || a == 255 {
-            continue;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct NativeBackend {
+    pixmap: Pixmap,
+    w_usize: usize,
+    h_usize: usize,
+    mask: Vec<u8>,
+    stroker: PathStroker,
+    stroked: PathBuf,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl RasterBackend for NativeBackend {
+    fn draw_glyph(
+        &mut self,
+        outline: OutlineGlyph<'_>,
+        font_px: f32,
+        ox: f32,
+        oy: f32,
+        rgba: [u8; 4],
+    ) -> Option<()> {
+        let mut pen = OutlinePathPen { builder: PathBuilder::new(), ox, oy };
+        let settings = DrawSettings::unhinted(Size::new(font_px), LocationRef::default());
+        if outline.draw(settings, &mut pen).is_err() {
+            return Some(());
         }
-        let af = f32::from(a);
-        px[0] = ((f32::from(px[0]) * 255.0 / af).round() as u32).min(255) as u8;
-        px[1] = ((f32::from(px[1]) * 255.0 / af).round() as u32).min(255) as u8;
-        px[2] = ((f32::from(px[2]) * 255.0 / af).round() as u32).min(255) as u8;
+        if let Some(path) = pen.builder.finish()
+            && let Some(rect) = aaa::fill_bounded(&path, Rule::NonZero, self.w_usize, self.h_usize, &mut self.mask)
+        {
+            blend_mask_over_rect(&mut self.pixmap, &self.mask, rect, rgba);
+        }
+        Some(())
     }
-    Some(out)
+
+    fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgba: [u8; 4]) {
+        fill_rect_aa(&mut self.pixmap, x0, y0, x1, y1, rgba);
+    }
+
+    fn draw_path(
+        &mut self,
+        ox: f32,
+        oy: f32,
+        em_px: f32,
+        fill: bool,
+        rgba: [u8; 4],
+        commands: &[PathCmd],
+    ) -> Option<()> {
+        let mut pb = PathBuilder::new();
+        for &cmd in commands {
+            match cmd {
+                PathCmd::MoveTo(px, py) => pb.move_to(ox + px * em_px, oy + py * em_px),
+                PathCmd::LineTo(px, py) => pb.line_to(ox + px * em_px, oy + py * em_px),
+                PathCmd::QuadTo(x1, y1, px, py) => {
+                    pb.quad_to(ox + x1 * em_px, oy + y1 * em_px, ox + px * em_px, oy + py * em_px)
+                }
+                PathCmd::CubicTo(x1, y1, x2, y2, px, py) => pb.cubic_to(
+                    ox + x1 * em_px,
+                    oy + y1 * em_px,
+                    ox + x2 * em_px,
+                    oy + y2 * em_px,
+                    ox + px * em_px,
+                    oy + py * em_px,
+                ),
+                PathCmd::Close => pb.close(),
+            }
+        }
+        if let Some(path) = pb.finish() {
+            if fill {
+                if let Some(rect) = aaa::fill_bounded(&path, Rule::NonZero, self.w_usize, self.h_usize, &mut self.mask) {
+                    blend_mask_over_rect(&mut self.pixmap, &self.mask, rect, rgba);
+                }
+            } else {
+                let stroke = Stroke { width: (0.04 * em_px).max(1.0), ..Stroke::default() };
+                if self.stroker.stroke_into(&path, &stroke, 1.0, &mut self.stroked)
+                    && let Some(rect) =
+                        aaa::fill_bounded(&self.stroked, Rule::NonZero, self.w_usize, self.h_usize, &mut self.mask)
+                {
+                    blend_mask_over_rect(&mut self.pixmap, &self.mask, rect, rgba);
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn rasterize_native(
+    dl: &DisplayList<'_>,
+    faces: &FontFaces<'_>,
+    px_w: u32,
+    px_h: u32,
+    em_px: f32,
+    margin_px: f32,
+    default_rgba: [u8; 4],
+) -> Option<Vec<u8>> {
+    let pixmap = Pixmap::new(px_w, px_h)?;
+    let w_usize = px_w as usize;
+    let h_usize = px_h as usize;
+    let mask = vec![0u8; w_usize.checked_mul(h_usize)?];
+    let mut backend = NativeBackend {
+        pixmap,
+        w_usize,
+        h_usize,
+        mask,
+        stroker: PathStroker::new(),
+        stroked: PathBuf::new(),
+    };
+    walk_display_list(&mut backend, dl, faces, px_w, px_h, em_px, margin_px, default_rgba)?;
+    Some(backend.pixmap.to_straight_rgba())
 }
 
 /// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`.
@@ -461,7 +594,7 @@ pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f
     let default_rgba = color_rgba8(ink);
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    let out = rasterize_tiny_skia(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
+    let out = rasterize_native(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     let out = super::raster_web::rasterize_rgba(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
 

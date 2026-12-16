@@ -17,13 +17,15 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 #[cfg(any(test, target_os = "android"))]
 #[doc(hidden)]
 pub mod android;
 #[cfg(any(test, all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell")))]
 mod hunspell;
+#[cfg(any(test, all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell")))]
+mod word_bounds;
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 mod linux;
 #[doc(hidden)]

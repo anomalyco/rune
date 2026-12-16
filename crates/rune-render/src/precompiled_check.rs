@@ -105,38 +105,7 @@ pub(crate) fn recorded_list_in(file: &str, name: &str) -> Vec<String> {
     list.split('"').skip(1).step_by(2).map(str::to_owned).collect()
 }
 
-/// Extracts the body of `pub const <name>: &str = r#*"..."#*;` or `const <name>: &str = r#*"..."#*;`
-/// from an inline WGSL Rust module.
-pub(crate) fn extract_const<'a>(src: &'a str, name: &str) -> &'a str {
-    let pub_needle = format!("pub const {name}: &str = r");
-    let priv_needle = format!("const {name}: &str = r");
-    let mut offset = 0;
-    let mut found_rest = None;
-    for line in src.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-        if trimmed.starts_with(&pub_needle) {
-            found_rest = Some(&src[offset + indent + pub_needle.len()..]);
-            break;
-        }
-        if trimmed.starts_with(&priv_needle) {
-            found_rest = Some(&src[offset + indent + priv_needle.len()..]);
-            break;
-        }
-        offset += line.len();
-    }
-    let rest =
-        found_rest.unwrap_or_else(|| panic!("inline WGSL source missing `const {name}: &str = r`"));
-    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
-    let body = rest[hashes..]
-        .strip_prefix('"')
-        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing opening quote"));
-    let end = format!("\"{};", "#".repeat(hashes));
-    let len = body
-        .find(&end)
-        .unwrap_or_else(|| panic!("inline WGSL `{name}` missing closing `{end}`"));
-    &body[..len]
-}
+pub(crate) use super::wgsl_const::extract_const;
 
 /// Finds the unique top-level `const PINNED_KIND: f32 = ...;` declaration in `shader.wgsl`.
 pub(crate) fn parse_pinned_kind_decl(src: &str) -> String {
@@ -454,46 +423,23 @@ pub(crate) fn check_dxbc(
 ) -> String {
     let mut decls = String::new();
 
-    // 1. Uber DX12 shader (`dxbc_hash.rs` + uber.{vs,fs,vs-dual,fs-dual}.dxbc).
+    // 1. Uber DX12 shader (`dxbc_hash.rs`; bytecode lives solely in `rune-gpu` `uber_dx12.dxbc`).
     let dxbc_hash_src = read_lf(root, "src/uber/dxbc_hash.rs", on_path);
     let rec_uber = recorded_in(&dxbc_hash_src, "UBER_DXBC_WGSL_BLAKE3");
     if rec_uber != uber.windfoil_hash {
         report.messages.push(format!(
-            "The precompiled DX12 uber shader (uber.vs.dxbc, uber.fs.dxbc) was built from other WGSL (blake3 {rec_uber}, the sources now hash {}), so it isn't used: run `cargo run -p rune --example regen_dxbc` on Windows; until then every Windows launch compiles it with FXC, which takes seconds",
+            "The precompiled DX12 uber shader was built from other WGSL (blake3 {rec_uber}, the sources now hash {}), so it isn't used: run `scripts/precompile-dxbc-shaders.ps1` and update `src/uber/dxbc_hash.rs` on Windows",
             uber.windfoil_hash
         ));
     }
     let uber_abi = recorded_u64_in(&dxbc_hash_src, "UBER_DXBC_ABI_FNV64");
     if !abi_matches(&dxbc_hash_src, "UBER_DXBC_ABI_FNV64", expected_abi_for(expected_abis, "UBER_DXBC_ABI_FNV64")) {
         report.messages.push(
-            "The precompiled DX12 uber shader layout hash (UBER_DXBC_ABI_FNV64) is missing, zero, or mismatched against this build's pipeline layout: run `cargo run -p rune --example regen_dxbc` on Windows".to_owned(),
+            "The precompiled DX12 uber shader layout hash (UBER_DXBC_ABI_FNV64) is missing, zero, or mismatched against this build's pipeline layout: run `scripts/precompile-dxbc-shaders.ps1` on Windows".to_owned(),
         );
     }
-    let (pinned_vs, uber_vs_expr) = opt_blob(root, "shaders/dxbc/uber.vs.dxbc", on_path);
-    let (fs_ok, uber_fs_expr) = opt_presence_expr(root, "shaders/dxbc/uber.fs.dxbc", on_path);
-    let (vs_dual_ok, uber_vs_dual_expr) = opt_presence_expr(root, "shaders/dxbc/uber.vs-dual.dxbc", on_path);
-    let (fs_dual_ok, uber_fs_dual_expr) = opt_presence_expr(root, "shaders/dxbc/uber.fs-dual.dxbc", on_path);
-    let mut missing_uber = Vec::new();
-    for (name, ok) in [
-        ("uber.vs.dxbc", !pinned_vs.is_empty()),
-        ("uber.fs.dxbc", fs_ok),
-        ("uber.vs-dual.dxbc", vs_dual_ok),
-        ("uber.fs-dual.dxbc", fs_dual_ok),
-    ] {
-        if !ok {
-            missing_uber.push(name);
-        }
-    }
-    if !missing_uber.is_empty() {
-        report.messages.push(format!(
-            "The precompiled DX12 uber shader bytecode {missing_uber:?} is missing or empty, so Windows falls back to runtime FXC compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
-        ));
-    }
-    decls.push_str(&format!(
-        "#[cfg(target_os = \"windows\")]\npub(crate) const UBER_DXBC_BYTES: [&[u8]; 4] = [{uber_vs_expr}, {uber_fs_expr}, {uber_vs_dual_expr}, {uber_fs_dual_expr}];\n"
-    ));
 
-    // 2. Pinned DX12 fragments (`dxbc_pinned_hash.rs` + uber.fs-{tag}.dxbc beside uber.vs.dxbc).
+    // 2. Pinned DX12 fragment WGSL digests (`dxbc_pinned_hash.rs`; bytecode lives in `uber_dx12.dxbc`).
     let pinned_wgsl: Vec<String> = DXBC_PINNED_SPECS
         .iter()
         .map(|&(kind, classic_src, _)| {
@@ -501,45 +447,24 @@ pub(crate) fn check_dxbc(
             blake3_hex(base.replacen(pinned_off, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1).as_bytes())
         })
         .collect();
-    let mut pinned_fs = Vec::with_capacity(DXBC_PINNED_SPECS.len());
-    let mut pinned_bytes = Vec::with_capacity(DXBC_PINNED_SPECS.len());
-    for &(_, _, tag) in &DXBC_PINNED_SPECS {
-        let (hash, bytes) = opt_blob(root, &format!("shaders/dxbc/uber.fs-{tag}.dxbc"), on_path);
-        pinned_fs.push(hash);
-        pinned_bytes.push(bytes);
-    }
     let pinned_hash_src = read_lf(root, "src/uber/dxbc_pinned_hash.rs", on_path);
     let recorded_wgsl = recorded_list_in(&pinned_hash_src, "UBER_DXBC_PINNED_WGSL_BLAKE3");
-    let recorded_fs = recorded_list_in(&pinned_hash_src, "UBER_DXBC_PINNED_FS_BLAKE3");
-    let recorded_vs = recorded_in(&pinned_hash_src, "UBER_DXBC_PINNED_VS_BLAKE3");
     let stale_tags: Vec<&str> = DXBC_PINNED_SPECS
         .iter()
         .enumerate()
         .filter_map(|(at, &(_, _, tag))| {
-            let stale = pinned_fs[at].is_empty()
-                || pinned_vs.is_empty()
-                || recorded_wgsl.get(at) != Some(&pinned_wgsl[at])
-                || recorded_fs.get(at) != Some(&pinned_fs[at])
-                || recorded_vs != pinned_vs;
-            stale.then_some(tag)
+            (recorded_wgsl.get(at) != Some(&pinned_wgsl[at])).then_some(tag)
         })
         .collect();
     if !stale_tags.is_empty() {
         report.messages.push(format!(
-            "The precompiled DX12 fragments pinned to {stale_tags:?} (uber.fs-*.dxbc) weren't compiled from this \
-            shader beside this uber.vs.dxbc, or aren't the files regen_dxbc wrote, so they aren't used: Windows scrolling draws on the slow \
-            path (the general shader) until `cargo run -p rune --example regen_dxbc` is run on Windows"
+            "The precompiled DX12 fragments pinned to {stale_tags:?} don't match `UBER_DXBC_PINNED_WGSL_BLAKE3`, so Windows falls back to the general uber shader until `scripts/precompile-dxbc-shaders.ps1` and `src/uber/dxbc_pinned_hash.rs` are updated"
         ));
     }
     let pinned_n = DXBC_PINNED_SPECS.len();
     let pinned_wgsl_lit = pinned_wgsl.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", ");
-    let pinned_fs_lit = pinned_fs.iter().map(|h| format!("\"{h}\"")).collect::<Vec<_>>().join(", ");
-    let pinned_bytes_lit = pinned_bytes.join(", ");
     decls.push_str(&format!(
-        "#[cfg(target_os = \"windows\")]\npub(crate) const PINNED_WGSL_BLAKE3: [&str; {pinned_n}] = [{pinned_wgsl_lit}];\n\
-         #[cfg(target_os = \"windows\")]\npub(crate) const PINNED_FS_BLAKE3: [&str; {pinned_n}] = [{pinned_fs_lit}];\n\
-         #[cfg(target_os = \"windows\")]\npub(crate) const PINNED_FS_BYTES: [&[u8]; {pinned_n}] = [{pinned_bytes_lit}];\n\
-         #[cfg(target_os = \"windows\")]\npub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n"
+        "#[cfg(target_os = \"windows\")]\npub(crate) const PINNED_WGSL_BLAKE3: [&str; {pinned_n}] = [{pinned_wgsl_lit}];\n"
     ));
 
     // 3. All passes in `src/uber/pass_dxbc_hash.rs`.
@@ -744,25 +669,7 @@ pub(crate) fn check_metallib(
 
     let mut decls = String::new();
     let mut missing_metallibs = Vec::new();
-    let uber_expr = if has_wgpu_metal_fallback {
-        let (ok, expr) = opt_presence_expr(root, "src/shaders/uber.metallib", on_path);
-        if !ok {
-            missing_metallibs.push("src/shaders/uber.metallib");
-        }
-        let (wf_ok, wf_expr) = opt_presence_expr(root, "src/shaders/uber_windfoil.metallib", on_path);
-        if !wf_ok {
-            missing_metallibs.push("src/shaders/uber_windfoil.metallib");
-        }
-        decls.push_str(&format!(
-            "#[cfg(all(target_os = \"macos\", feature = \"wgpu-metal-fallback\"))]\npub(crate) const UBER_WINDFOIL_METALLIB_BYTES: &[u8] = {wf_expr};\n"
-        ));
-        expr
-    } else {
-        opt_file_expr(root, "src/shaders/uber.metallib")
-    };
-    decls.push_str(&format!(
-        "#[cfg(any(any(test, feature = \"test-hooks\"), all(target_os = \"macos\", feature = \"wgpu-metal-fallback\")))]\npub(crate) const UBER_METALLIB_BYTES: &[u8] = {uber_expr};\n"
-    ));
+    let _ = has_wgpu_metal_fallback;
     if has_metal_backend {
         let (nat_ok, nat_expr) = opt_presence_expr(root, "src/shaders/uber_native.metallib", on_path);
         if !nat_ok {

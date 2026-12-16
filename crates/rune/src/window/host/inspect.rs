@@ -16,7 +16,7 @@ use crate::tooling::inspect_socket::MAX_PENDING_WAITS;
 use crate::tooling::inspect_socket::protocol::{
     ActionMethod, CaptureSaveMethod, ClockMethod, ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK,
     ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT,
-    ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod, TreeDiffMethod,
+    ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod,
     WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod, hello_result_with_meta,
 };
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
@@ -31,16 +31,18 @@ mod live;
 mod offscreen;
 
 use hosts::{
-    HostWindowSet, check_batch_input_denied, dispatch_overlay_inspect_batch, find_host_by_key_mut,
-    find_overlay_by_key_mut, find_overlay_by_key_ref, find_overlay_with_file_dialog_mut,
-    host_ref_at, is_file_dialog_only_batch, request_inspect_redraws, resolve_host_index,
-    resolve_host_mut, send_window_not_found, summarize_windows,
+    HostWindowSet, attach_live_inspect_clipboard, check_batch_input_denied,
+    dispatch_overlay_inspect_batch, find_host_by_key_mut, find_overlay_by_key_mut,
+    find_overlay_by_key_ref, find_overlay_with_file_dialog_mut, host_ref_at,
+    is_file_dialog_only_batch, next_offscreen_fallback_at, pending_item_settled,
+    request_inspect_host_redraw, request_inspect_redraws, resolve_host_index, resolve_host_mut,
+    run_inspect_offscreen_fallback, send_window_not_found, summarize_windows, touched_host_keys,
 };
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
 pub(super) enum PendingKind {
     Wait,
-    InputAck { dispatched: usize },
+    InputAck { dispatched: usize, touched_keys: Vec<String> },
     ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
     WindowResize { width: f32, height: f32 },
@@ -67,6 +69,7 @@ pub(in crate::window) struct InspectBridge {
     snap_fallbacks: Vec<(String, Instant)>,
     pending_snaps: Arc<AtomicUsize>,
     offscreen: offscreen::OffscreenFallbackCache,
+    inspect_clipboard: Option<crate::clipboard::MemoryClipboard>,
     server: InspectServer,
     default_window: Option<String>,
     background_locked: bool,
@@ -90,6 +93,7 @@ impl InspectBridge {
             snap_fallbacks: Vec::new(),
             pending_snaps: Arc::new(AtomicUsize::new(0)),
             offscreen: offscreen::OffscreenFallbackCache::default(),
+            inspect_clipboard: None,
         }
     }
 
@@ -118,6 +122,9 @@ impl InspectBridge {
         event_loop: &ActiveEventLoop,
         now: Instant,
     ) {
+        if let Some(board) = &self.inspect_clipboard {
+            attach_live_inspect_clipboard(hosts, board);
+        }
         if self.server.take_idle_disconnect() {
             for slot in hosts.iter_mut().flatten() {
                 if let Some(h) = slot.as_inspect_host() {
@@ -148,7 +155,13 @@ impl InspectBridge {
         }
         let pending = std::mem::take(&mut self.waits);
         for mut item in pending {
-            let Some(host) = find_host_by_key_mut(hosts, &item.window) else {
+            let Some((mut frame, mut idle, mut cond_matched)) =
+                find_host_by_key_mut(hosts, &item.window).map(|host| {
+                    let frame = host.presented_frame();
+                    let idle = host.is_inspect_idle();
+                    (frame, idle, item.condition.matches(host.app.rt(), frame, idle))
+                })
+            else {
                 item.reply.send_err(
                     ERR_WINDOW,
                     format!("window {:?} closed while waiting", item.window),
@@ -156,20 +169,27 @@ impl InspectBridge {
                 );
                 continue;
             };
-            let mut frame = host.presented_frame();
-            let mut idle = host.is_inspect_idle();
             let mut used_offscreen = false;
-            if !item.condition.matches(host.app.rt(), frame, idle)
-                && item.fallback_at.is_some_and(|fb| now >= fb)
-                && host.can_offscreen_render()
-                && offscreen::render_inspect_offscreen_frame(host, &mut self.offscreen, now)
-            {
-                used_offscreen = true;
-                frame = host.presented_frame();
-                idle = host.is_inspect_idle();
-                item.fallback_at = now.checked_add(offscreen::OFFSCREEN_FALLBACK_DELAY);
+            let mut ready = cond_matched && pending_item_settled(hosts, &item.window, &item.kind);
+            if !ready && item.fallback_at.is_some_and(|fb| now >= fb) {
+                let (rendered, can_offscreen) = run_inspect_offscreen_fallback(
+                    hosts,
+                    &item.window,
+                    cond_matched,
+                    &item.kind,
+                    &mut self.offscreen,
+                    now,
+                );
+                used_offscreen = rendered;
+                item.fallback_at = next_offscreen_fallback_at(can_offscreen, now);
+                if let Some(host) = find_host_by_key_mut(hosts, &item.window) {
+                    frame = host.presented_frame();
+                    idle = host.is_inspect_idle();
+                    cond_matched = item.condition.matches(host.app.rt(), frame, idle);
+                }
+                ready = cond_matched && pending_item_settled(hosts, &item.window, &item.kind);
             }
-            if item.condition.matches(host.app.rt(), frame, idle) {
+            if ready && let Some(host) = find_host_by_key_mut(hosts, &item.window) {
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
                         "frame": frame,
@@ -178,7 +198,7 @@ impl InspectBridge {
                         "matched": true,
                         "offscreen": used_offscreen,
                     })),
-                    PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
+                    PendingKind::InputAck { dispatched, .. } => item.reply.send_ok(json!({
                         "frame": frame,
                         "window": item.window,
                         "dispatched": dispatched,
@@ -315,29 +335,8 @@ impl InspectBridge {
                 let tree = tree_json_core(host.app.rt(), host.app.rt().clock);
                 reply.send_ok(json!({ "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree }));
             }
-            Method::TreeDiff(m) => {
-                let TreeDiffMethod { window, since_revision, allow_keys } = *m;
-                let Some((key, host)) = resolve_host_mut(hosts, window.as_deref(), self.default_window.as_deref()) else {
-                    send_window_not_found(reply, hosts, window.as_deref().or(self.default_window.as_deref()));
-                    return;
-                };
-                let frame = host.presented_frame();
-                let idle = host.is_inspect_idle();
-                let policy = if allow_keys.is_empty() {
-                    PrivacyPolicy::Strict
-                } else {
-                    PrivacyPolicy::Allowlist { keys: allow_keys }
-                };
-                let payload = host.inspect.semantic.diff_json(
-                    host.app.rt(),
-                    &key,
-                    frame,
-                    idle,
-                    since_revision,
-                    &policy,
-                );
-                reply.send_ok(payload);
-            }
+            Method::TreeDiff(m) => self.dispatch_tree_diff(hosts, *m, reply),
+            Method::A11yAudit(m) => self.dispatch_a11y_audit(hosts, *m, reply),
             Method::Find(m) => {
                 let FindMethod { window, query } = *m;
                 self.dispatch_find(hosts, window, query, reply);
@@ -374,9 +373,7 @@ impl InspectBridge {
                     custom_id.as_deref(),
                 ) {
                     Ok(()) => {
-                        if let Some(w) = &host.win {
-                            w.request_redraw();
-                        }
+                        request_inspect_host_redraw(host);
                         if await_frame {
                             let fallback = self.fallback_instant_for(host, now);
                             self.push_wait_with_fallback(
@@ -596,13 +593,18 @@ impl InspectBridge {
                     self.start_paced_input(hosts, key, events, await_frame, timeout, now, reply);
                     return;
                 }
-                match dispatch_inspect_window_batch(&mut HostWindowSet(hosts), initial_idx, &events) {
+                match dispatch_inspect_window_batch(
+                    &mut HostWindowSet { hosts, inspect_clipboard: &mut self.inspect_clipboard },
+                    initial_idx,
+                    &events,
+                ) {
                     Ok(out) if out.dispatched == 0 => {
                         let final_frame = host_ref_at(hosts, out.final_idx).presented_frame();
                         reply.send_ok(json!({ "frame": final_frame, "window": out.final_key, "dispatched": 0, "presented": true }));
                     }
                     Ok(out) => {
                         request_inspect_redraws(hosts, &out.touched, Some(out.final_idx), false);
+                        let touched_keys = touched_host_keys(hosts, &out.touched, out.final_idx);
                         let final_h = host_ref_at(hosts, out.final_idx);
                         let final_frame = final_h.presented_frame();
                         if await_frame && (final_h.shown_win().is_some() || final_h.can_offscreen_render()) {
@@ -613,7 +615,7 @@ impl InspectBridge {
                                 now,
                                 timeout,
                                 fallback,
-                                PendingKind::InputAck { dispatched: out.dispatched },
+                                PendingKind::InputAck { dispatched: out.dispatched, touched_keys },
                                 reply,
                             );
                         } else {
@@ -651,11 +653,7 @@ impl InspectBridge {
                         Some(json!({ "frame": frame, "window": key, "idle": idle })),
                     );
                 } else {
-                    let fallback = condition
-                        .frame
-                        .is_some()
-                        .then(|| self.fallback_instant_for(host, now))
-                        .flatten();
+                    let fallback = self.fallback_instant_for(host, now);
                     self.push_wait_with_fallback(key, condition, now, timeout, fallback, PendingKind::Wait, reply);
                 }
             }
@@ -669,11 +667,8 @@ impl InspectBridge {
                 if let Some(new_mode) = mode {
                     let virtual_on = new_mode == ClockMode::Virtual;
                     host.inspect.virtual_clock.set_enabled(virtual_on);
-                    if !virtual_on
-                        && host.app.rt().animating
-                        && let Some(w) = host.shown_win()
-                    {
-                        w.request_redraw();
+                    if !virtual_on && host.app.rt().animating && host.shown_win().is_some() {
+                        request_inspect_host_redraw(host);
                     }
                 }
                 if let Some(dt) = advance {
@@ -693,9 +688,7 @@ impl InspectBridge {
                         );
                         return;
                     }
-                    if let Some(w) = &host.win {
-                        w.request_redraw();
-                    }
+                    request_inspect_host_redraw(host);
                     if await_frame {
                         let fallback = self.fallback_instant_for(host, now);
                         self.push_wait_with_fallback(

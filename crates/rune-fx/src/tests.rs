@@ -332,27 +332,17 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
     use crate::pack::InstRaw;
     use crate::renderer::Globals;
     use crate::sim::SimUniform;
-    use wgpu::naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
+    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
 
     let check = |label: &str, source: &str, structs: &[StructLayout<'_>]| {
-        let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::default())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{label}: {e}"));
-        let mut layouter = Layouter::default();
-        layouter.update(module.to_ctx()).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let module = parse_and_validate(source).unwrap_or_else(|e| panic!("{label}: {e}"));
         for &(name, size, expected) in structs {
-            let (handle, ty) = module
-                .types
-                .iter()
-                .find(|(_, t)| t.name.as_deref() == Some(name))
+            let layout = struct_layout(&module, name)
                 .unwrap_or_else(|| panic!("{label}: WGSL struct {name} not found"));
-            assert_eq!(layouter[handle].size as usize, size, "{label} {name} size");
-            let TypeInner::Struct { members, span } = &ty.inner else { panic!("{label}: {name} is not a struct") };
-            assert_eq!(*span as usize, size, "{label} {name} span");
-            assert_eq!(members.len(), expected.len(), "{label} {name} member count");
-            for (member, &(field, offset)) in members.iter().zip(expected) {
-                assert_eq!(member.name.as_deref(), Some(field), "{label} {name}.{field} name");
+            assert_eq!(layout.size as usize, size, "{label} {name} size");
+            assert_eq!(layout.fields.len(), expected.len(), "{label} {name} member count");
+            for (member, &(field, offset)) in layout.fields.iter().zip(expected) {
+                assert_eq!(member.name.as_str(), field, "{label} {name}.{field} name");
                 assert_eq!(member.offset as usize, offset, "{label} {name}.{field} offset");
             }
         }
@@ -453,7 +443,7 @@ fn blur_weight_pool_shares_constant_and_repeated_weights_and_bounds_at_256() {
 #[test]
 fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
     use crate::renderer::blur_load;
-    let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+    let clear = rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT);
     let mut cleared = 0;
     // One layer's passes: down mips 0..=2, then up mips 1, 0.
     for a in [0, 1, 2, 17, 16] {
@@ -461,7 +451,7 @@ fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
     }
     // A second layer blurred before the first is drawn keeps what the first wrote.
     for a in [0, 1, 2, 3, 18, 17, 16] {
-        let want = if matches!(a, 3 | 18) { clear } else { wgpu::LoadOp::Load };
+        let want = if matches!(a, 3 | 18) { clear } else { rune_gpu::LoadOp::Load };
         assert_eq!(blur_load(&mut cleared, a), want, "attachment {a}");
     }
     // `prepare` resets the mask for the next frame.
@@ -470,31 +460,15 @@ fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
 }
 
 #[test]
-fn support_needs_vertex_and_fragment_storage_and_two_buffers() {
-    let full = wgpu::DownlevelCapabilities::default();
-    assert_eq!(fx_support(&full, &wgpu::Limits::default()), Ok(()));
-    assert_eq!(fx_support(&full, &wgpu::Limits::downlevel_defaults()), Ok(()));
-    // WebGL2 (matches wgpu-hal's GLES 3.0 adapter flags): no storage buffers in any stage.
-    let webgl2 = wgpu::DownlevelCapabilities {
-        flags: wgpu::DownlevelFlags::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
-            | wgpu::DownlevelFlags::COMPARISON_SAMPLERS
-            | wgpu::DownlevelFlags::SHADER_F16_IN_F32
-            | wgpu::DownlevelFlags::MSL2_1,
-        ..wgpu::DownlevelCapabilities::default()
-    };
-    assert_eq!(fx_support(&webgl2, &wgpu::Limits::downlevel_webgl2_defaults()), Err(FxUnsupported::VertexStorage));
-    let empty = wgpu::DownlevelCapabilities { flags: wgpu::DownlevelFlags::empty(), ..full.clone() };
-    assert_eq!(fx_support(&empty, &wgpu::Limits::downlevel_webgl2_defaults()), Err(FxUnsupported::VertexStorage));
+fn support_needs_two_storage_buffers() {
+    assert_eq!(fx_support(&rune_gpu::Limits::default()), Ok(()));
+    assert_eq!(fx_support(&rune_gpu::Limits::downlevel_defaults()), Ok(()));
     assert_eq!(
-        fx_support(&full, &wgpu::Limits::downlevel_webgl2_defaults()),
+        fx_support(&rune_gpu::Limits::downlevel_webgl2_defaults()),
         Err(FxUnsupported::StorageBuffers { needed: 2, allowed: 0 })
     );
-    let fragment_only = wgpu::DownlevelCapabilities { flags: wgpu::DownlevelFlags::all() - wgpu::DownlevelFlags::VERTEX_STORAGE, ..full.clone() };
-    assert_eq!(fx_support(&fragment_only, &wgpu::Limits::default()), Err(FxUnsupported::VertexStorage));
-    let vertex_only = wgpu::DownlevelCapabilities { flags: wgpu::DownlevelFlags::all() - wgpu::DownlevelFlags::FRAGMENT_STORAGE, ..full.clone() };
-    assert_eq!(fx_support(&vertex_only, &wgpu::Limits::default()), Err(FxUnsupported::FragmentStorage));
-    let one = wgpu::Limits { max_storage_buffers_per_shader_stage: 1, ..wgpu::Limits::default() };
-    assert_eq!(fx_support(&full, &one), Err(FxUnsupported::StorageBuffers { needed: 2, allowed: 1 }));
+    let one = rune_gpu::Limits { max_storage_buffers_per_shader_stage: 1, ..rune_gpu::Limits::default() };
+    assert_eq!(fx_support(&one), Err(FxUnsupported::StorageBuffers { needed: 2, allowed: 1 }));
 }
 
 #[test]
@@ -529,12 +503,12 @@ fn motion_blur_in_place_sample_update_packs_identically() {
     let (k_reused, mut i_reused, b_reused) = reused.pack().unwrap();
     let (k_fresh, mut i_fresh, b_fresh) = fresh.pack().unwrap();
     let (mut xf_reused, mut xf_fresh) = (Vec::new(), Vec::new());
-    reused.fill(&mut i_reused, &mut xf_reused);
-    fresh.fill(&mut i_fresh, &mut xf_fresh);
+    reused.fill(&mut i_reused, &mut xf_reused, &mut None);
+    fresh.fill(&mut i_fresh, &mut xf_fresh, &mut None);
 
     assert_eq!(k_reused, k_fresh);
     assert_eq!(b_reused, b_fresh);
-    assert_eq!(bytemuck::bytes_of(&i_reused), bytemuck::bytes_of(&i_fresh));
+    assert_eq!(i_reused.to_words(), i_fresh.to_words());
     assert_eq!(xf_reused, xf_fresh);
 }
 
@@ -625,4 +599,152 @@ fn src_includes_stay_within_crate_root() {
         "rune-fx source files must not include files outside the crate root:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn warm_mask_deduplicates_and_orders_pairs_across_both_words() {
+    use crate::pack::KINDS;
+    use crate::pipes::{BLENDS, WARM_SLOTS, WarmMask};
+
+    let mut mask = WarmMask::default();
+    assert!(mask.is_empty());
+    let mut out = [(0usize, 0usize); WARM_SLOTS];
+    assert_eq!(mask.write_pairs(&mut out), 0);
+
+    // Insert unsorted duplicates covering first and last valid slots.
+    let last_k = KINDS - 1;
+    let last_b = BLENDS - 1;
+    for &(k, b) in &[(last_k, last_b), (0, 1), (3, 0), (0, 1), (0, 0), (last_k, last_b), (3, 1)] {
+        mask.insert(k, b);
+    }
+    assert!(!mask.is_empty());
+    let n = mask.write_pairs(&mut out);
+    assert_eq!(&out[..n], &[(0, 0), (0, 1), (3, 0), (3, 1), (last_k, last_b)]);
+
+    // Cross-word bits (63 and 64) sit in distinct u64 words of the [u64; 2] bitset.
+    let cross = WarmMask::from_raw_bits([0, 63, 64, 127, 63]);
+    assert_eq!(cross.raw_words(), [1u64 | (1u64 << 63), 1u64 | (1u64 << 63)]);
+}
+
+#[test]
+fn blue_noise_tile_is_uploaded_once_per_frame_across_multiple_layers() {
+    let mut dither = DitherParams::bayer();
+    dither.pattern = DitherPattern::BlueNoise;
+    let mut data = Vec::new();
+    let mut blue_noise = None;
+
+    let layer_a = Fx::fill(dither.clone()).on(card()).at(0.25);
+    let layer_b = Fx::fill(dither.clone()).on(card()).at(0.75);
+    let layer_c = Fx::fill(dither).on(card()).at(1.25);
+
+    let (_, mut ia, _) = layer_a.pack().unwrap();
+    let (_, mut ib, _) = layer_b.pack().unwrap();
+    let (_, mut ic, _) = layer_c.pack().unwrap();
+
+    layer_a.fill(&mut ia, &mut data, &mut blue_noise);
+    let len_after_first = data.len();
+    let first_offset = blue_noise.expect("blue-noise tile appended");
+    assert_eq!(ia.xf[2], first_offset as f32);
+    assert_eq!(ia.xf[3], crate::cpu::BLUE_N as f32);
+
+    layer_b.fill(&mut ib, &mut data, &mut blue_noise);
+    let len_after_second = data.len();
+    layer_c.fill(&mut ic, &mut data, &mut blue_noise);
+    let len_after_third = data.len();
+
+    assert_eq!(ib.xf[2], first_offset as f32);
+    assert_eq!(ic.xf[2], first_offset as f32);
+    let tile_len = crate::cpu::blue_noise().len();
+    // Subsequent layers append only their own color stops, never another copy of the tile.
+    assert!(len_after_second - len_after_first < tile_len);
+    assert!(len_after_third - len_after_second < tile_len);
+    assert_eq!(&data[first_offset as usize..first_offset as usize + tile_len], crate::cpu::blue_noise());
+}
+
+#[test]
+fn plan_blur_weight_defers_pool_allocation_until_fractional_crossfade() {
+    use crate::renderer::{BLUR_STATIC_ONE_SLOT, BLUR_STATIC_ZERO_SLOT, BlurWeightPlan, plan_blur_weight};
+
+    let mut weights = Vec::new();
+    // Exact endpoints 0.0, -0.0, and 1.0 stay on the tiny static buffer without promoting.
+    assert_eq!(
+        plan_blur_weight(false, &mut weights, 1.0),
+        Some(BlurWeightPlan { slot: BLUR_STATIC_ONE_SLOT, upload: false, promote_pool: false })
+    );
+    assert_eq!(
+        plan_blur_weight(false, &mut weights, 0.0),
+        Some(BlurWeightPlan { slot: BLUR_STATIC_ZERO_SLOT, upload: false, promote_pool: false })
+    );
+    assert_eq!(
+        plan_blur_weight(false, &mut weights, -0.0),
+        Some(BlurWeightPlan { slot: BLUR_STATIC_ZERO_SLOT, upload: false, promote_pool: false })
+    );
+    assert!(weights.is_empty());
+
+    // First fractional weight requests promotion and allocates slot 1.
+    assert_eq!(
+        plan_blur_weight(false, &mut weights, 0.35),
+        Some(BlurWeightPlan { slot: 1, upload: true, promote_pool: true })
+    );
+    // Once promoted, repeated weights reuse their slot and 0.0 uses a dynamic slot in the pool.
+    assert_eq!(
+        plan_blur_weight(true, &mut weights, 0.35),
+        Some(BlurWeightPlan { slot: 1, upload: false, promote_pool: false })
+    );
+    assert_eq!(
+        plan_blur_weight(true, &mut weights, 0.0),
+        Some(BlurWeightPlan { slot: 2, upload: true, promote_pool: false })
+    );
+    assert_eq!(
+        plan_blur_weight(true, &mut weights, 1.0),
+        Some(BlurWeightPlan { slot: 0, upload: false, promote_pool: false })
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn blur_uniform_pool_is_allocated_lazily_on_first_fractional_crossfade() {
+    let Some(gpu) = rune::render::Gpu::test_headless() else { return };
+    let mut fx = FxRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8UnormSrgb, FxOptions::default());
+    assert!(!fx.has_blur_uniform_buffer(), "no blur buffer before first frosted layer");
+    assert!(!fx.has_blur_uniform_pool());
+
+    let bd = gpu
+        .device
+        .create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("fx-lazy-blur-bd"),
+            size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba8UnormSrgb,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+
+    let shape = Shape::rounded(8.0, 8.0, 48.0, 48.0, 8.0);
+    // blur_px = 2.0 -> frac = 0.0; blur_px = 4.0 -> frac = 1.0; blur_px = 6.0 -> frac ~ 0.585.
+    let layers = [
+        Fx::lens(LensParams { frost: 1.0, frost_sigma: 2.0, ..Default::default() }).on(shape),
+        Fx::lens(LensParams { frost: 1.0, frost_sigma: 4.0, ..Default::default() }).on(shape),
+        Fx::lens(LensParams { frost: 1.0, frost_sigma: 6.0, ..Default::default() }).on(shape),
+    ];
+    fx.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &FxFrame { viewport: [64, 64], scale: 1.0, layers: &layers, backdrop: None, sources: &[] },
+    );
+    assert!(fx.has_blur_uniform_buffer(), "static buffer created with pyramid");
+    assert!(!fx.has_blur_uniform_pool(), "prepare alone must not allocate 64 KiB pool");
+
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    assert!(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, &bd, 0));
+    assert!(!fx.has_blur_uniform_pool(), "frac == 0.0 must stay on static buffer");
+    assert!(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, &bd, 1));
+    assert!(!fx.has_blur_uniform_pool(), "frac == 1.0 must stay on static buffer");
+    assert!(fx.blur_backdrop(&gpu.device, &gpu.queue, &mut enc, &bd, 2));
+    assert!(fx.has_blur_uniform_pool(), "fractional crossfade promotes to 64 KiB pool");
+    gpu.queue.submit([enc.finish()]);
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }

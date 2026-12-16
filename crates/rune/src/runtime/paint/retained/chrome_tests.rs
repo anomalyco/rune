@@ -537,7 +537,7 @@ fn uncertifiable_scroll_chrome_routes_directly_to_passthrough_without_retry() {
         .position(|n| n.key.as_deref() == Some("vp"))
         .expect("vp node");
     assert_eq!(
-        rt.core().paint.keep.recs[vp_idx].capture_slot,
+        rt.core().paint.keep.recs[vp_idx].capture_slot(),
         super::keep::BASE_CAPTURE_SLOT,
         "passthrough scrollport must stay on BASE_CAPTURE_SLOT = 0"
     );

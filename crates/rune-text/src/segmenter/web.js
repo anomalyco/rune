@@ -3,6 +3,10 @@
 // made the first time a text in it is laid out.
 const segmenters = new Map();
 
+export function hasSegmenter() {
+    return typeof Intl.Segmenter === 'function';
+}
+
 // The word boundaries inside `text`, as UTF-16 offsets; none where the browser has no segmenter.
 export function wordBounds(text, language) {
     let segmenter = segmenters.get(language);

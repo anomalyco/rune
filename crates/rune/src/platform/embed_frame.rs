@@ -73,6 +73,8 @@ pub(crate) struct FrameSummary {
     pub(crate) drew: bool,
     pub(crate) animating: bool,
     pub(crate) wake_after_secs: Option<f64>,
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) wake_from_clock_secs: Option<f64>,
     pub(crate) cpu_us: u64,
 }
 
@@ -113,6 +115,9 @@ pub(crate) trait EmbedSurface {
     /// Whether the embedding host drains `rt.shell_request` and `rt.host.user_close_request`
     /// itself after the frame (Android page stack) instead of discarding them in `flush_requests`.
     fn preserve_shell_requests(&self) -> bool { false }
+    /// Returns `true` once when post-present GPU-loss recovery replaced the swapchain surface and
+    /// requires a replacement redraw on the next tick instead of treating this frame as presented.
+    fn take_post_present_redraw(&mut self) -> bool { false }
     /// Synchronizes lazy Metal `COPY_SRC` usage before acquiring a drawable.
     #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
     fn sync_copy_src_before_acquire(&mut self) -> bool { true }
@@ -174,6 +179,7 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
         let (_, rt) = self.surface.clock_and_rt_mut();
         let keep_ticking = info.animating
             || comp_animating
+            || rt.tooltip_fading()
             || rt.stale()
             || rt.has_pending_input()
             || rt.has_pending_frame_captures()
@@ -183,6 +189,7 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
             drew: false,
             animating: keep_ticking,
             wake_after_secs: wake_after_secs(rt),
+            wake_from_clock_secs: wake_from_clock_secs(rt),
             cpu_us: t0.elapsed().as_micros() as u64,
         };
     }
@@ -305,10 +312,16 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let t0 = self.t0.unwrap_or(submitted);
         self.surface.surface_health_mut().step(EmbedSurfaceEvent::Presented);
+        let needs_redraw = self.surface.take_post_present_redraw();
         #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
-        self.surface.settle_copy_src();
+        if !needs_redraw {
+            self.surface.settle_copy_src();
+        }
         let (_, rt) = self.surface.clock_and_rt_mut();
-        let mut summary = frame_summary_presented(rt, submitted, t0, info.animating);
+        let mut summary = frame_summary_presented(rt, submitted, t0, info.animating || needs_redraw);
+        if needs_redraw {
+            summary.drew = false;
+        }
         summary.cpu_us = summary.cpu_us.saturating_sub(self.acquire_us);
         self.summary = summary;
     }
@@ -439,8 +452,9 @@ pub(crate) fn missed_after_step(
 ) -> FrameSummary {
     FrameSummary {
         drew: false,
-        animating: retry_now || comp_animating || rt.animating || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
+        animating: retry_now || comp_animating || rt.animating || rt.tooltip_fading() || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready(),
         wake_after_secs: wake_after_secs(rt),
+        wake_from_clock_secs: wake_from_clock_secs(rt),
         cpu_us: t0.elapsed().as_micros() as u64,
     }
 }
@@ -454,11 +468,12 @@ fn frame_summary_presented(
     animating: bool,
 ) -> FrameSummary {
     let cpu_us = submitted.saturating_duration_since(t0).as_micros() as u64;
-    let keep_ticking = animating || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready();
+    let keep_ticking = animating || rt.tooltip_fading() || rt.stale() || rt.has_pending_input() || rt.has_pending_frame_captures() || rt.live_pending() || rt.text.async_fallbacks_ready();
     FrameSummary {
         drew: true,
         animating: keep_ticking,
         wake_after_secs: wake_after_secs(rt),
+        wake_from_clock_secs: wake_from_clock_secs(rt),
         cpu_us,
     }
 }
@@ -480,9 +495,14 @@ pub(crate) fn post_present(
 
 pub(crate) fn wake_after_secs(rt: &RuntimeCore) -> Option<f64> {
     rt.wake_deadline().and_then(|d| {
-        let elapsed = rt.wall_start?.elapsed().as_secs_f64();
+        let elapsed = rt.wall_clock()?;
         Some((d - elapsed).max(0.0))
     })
+}
+
+pub(crate) fn wake_from_clock_secs(rt: &RuntimeCore) -> Option<f64> {
+    rt.wake_deadline()
+        .and_then(|d| (d.is_finite() && rt.clock.is_finite()).then(|| (d - rt.clock).max(0.0)))
 }
 
 /// Sanitized embedded swapchain dimensions and display scale.
@@ -514,8 +534,8 @@ pub(crate) fn sanitize_embed_viewport(viewport: (f32, f32), scale: f32, max_dim:
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EmbedDamageTarget {
     pub(crate) size: (u32, u32),
-    pub(crate) format: wgpu::TextureFormat,
-    pub(crate) usage: wgpu::TextureUsages,
+    pub(crate) format: rune_gpu::TextureFormat,
+    pub(crate) usage: rune_gpu::TextureUsages,
     pub(crate) swap: u64,
     pub(crate) has_compositor: bool,
     pub(crate) has_alpha: bool,
@@ -526,8 +546,8 @@ impl EmbedDamageTarget {
     /// Builds target metadata directly from an attached swapchain `surface` and `config`.
     #[inline]
     pub(crate) fn for_surface(
-        surface: &wgpu::Surface<'_>,
-        config: &wgpu::SurfaceConfiguration,
+        surface: &rune_gpu::Surface<'_>,
+        config: &rune_gpu::SurfaceConfiguration,
         has_compositor: bool,
         has_alpha: bool,
     ) -> Self {
@@ -744,115 +764,6 @@ impl EmbedDamage {
     #[cfg(test)]
     pub(crate) fn last_drawn(&self) -> Option<Result<crate::render::KeptDraw, &'static str>> {
         self.last_drawn
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-pub(super) fn sync_embed_copy_src(
-    gpu: &crate::render::Gpu,
-    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
-    damage: &mut EmbedDamage,
-    instances: &[crate::render::Instance],
-    has_compositor: bool,
-    has_pending_captures: bool,
-) -> bool {
-    let Some((surface, config, copy_src)) = attached else { return true };
-    let size = (config.width, config.height);
-    match crate::window::sync_metal_copy_src_before_acquire(
-        surface,
-        gpu,
-        config,
-        copy_src,
-        || crate::window::frame_needs_drawable_copy_src(instances, size, has_compositor, has_pending_captures, false),
-        None,
-    ) {
-        Ok(reconfigured) => {
-            if reconfigured {
-                damage.reset();
-            }
-            true
-        }
-        Err(error) => {
-            let msg = format!("embedded layer surface refused COPY_SRC reconfiguration: {error}");
-            eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
-                None,
-                &msg,
-            );
-            false
-        }
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-pub(super) fn embed_needs_copy_src_upgrade(
-    gpu: &crate::render::Gpu,
-    attached: Option<(&wgpu::SurfaceConfiguration, crate::window::MetalCopySrc)>,
-    instances: &[crate::render::Instance],
-    has_compositor: bool,
-    has_pending_captures: bool,
-) -> bool {
-    let Some((config, copy_src)) = attached else { return false };
-    gpu.backend() == wgpu::Backend::Metal
-        && copy_src.needs_post_step_check()
-        && crate::window::frame_needs_drawable_copy_src(
-            instances,
-            (config.width, config.height),
-            has_compositor,
-            has_pending_captures,
-            false,
-        )
-}
-
-#[cfg(target_vendor = "apple")]
-pub(super) fn upgrade_embed_copy_src(
-    gpu: &crate::render::Gpu,
-    attached: Option<(&wgpu::Surface<'_>, &mut wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
-    damage: &mut EmbedDamage,
-) -> bool {
-    let Some((surface, config, copy_src)) = attached else { return false };
-    match crate::window::upgrade_metal_copy_src(surface, gpu, config, copy_src, None) {
-        Ok(reconfigured) => {
-            if reconfigured {
-                damage.reset();
-            }
-            true
-        }
-        Err(error) => {
-            let msg = format!("embedded layer surface refused COPY_SRC upgrade: {error}");
-            eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
-                None,
-                &msg,
-            );
-            false
-        }
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-pub(super) fn settle_embed_copy_src(
-    attached: Option<(&wgpu::SurfaceConfiguration, &mut crate::window::MetalCopySrc)>,
-    instances: &[crate::render::Instance],
-    has_compositor: bool,
-    had_pending_captures: bool,
-) {
-    let Some((config, copy_src)) = attached else { return };
-    if copy_src.tracks_presented() {
-        let used = crate::window::frame_needs_drawable_copy_src(
-            instances,
-            (config.width, config.height),
-            has_compositor,
-            had_pending_captures,
-            false,
-        );
-        copy_src.note_presented(used);
     }
 }
 

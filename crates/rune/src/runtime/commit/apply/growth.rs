@@ -18,7 +18,7 @@ impl RuntimeCore {
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
+        drew_nothing: &[bool],
         first: bool,
         concealing: bool,
         instant: bool,
@@ -33,7 +33,7 @@ impl RuntimeCore {
         for &c in growth_indices.iter().rev() {
             if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
             self.apply_growth_stack(
-                c, nodes, taffy, tx, scratch, held, unseen_ids,
+                c, nodes, taffy, tx, scratch, held, drew_nothing,
                 first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
             );
         }
@@ -48,7 +48,7 @@ impl RuntimeCore {
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
+        drew_nothing: &[bool],
         first: bool,
         concealing: bool,
         instant: bool,
@@ -147,10 +147,12 @@ impl RuntimeCore {
             stack.prev_gap = 0.0;
             stack.pinned_scale = scale;
         }
-        let pinned_budget = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
+        let sticky_viewport = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
             .filter(|&p| nodes[p].scroll.is_some_and(|sp| sp.stick_bottom))
-            .and_then(|p| self.scroll.scrolls.get(&nodes[p].id))
+            .map(|p| nodes[p].id);
+        let pinned_budget = sticky_viewport
+            .and_then(|id| self.scroll.scrolls.get(&id))
             .filter(|st| st.pinned())
             .and_then(|st| st.prev_layout_overflow);
         let track_pinned_causal = pinned_budget.is_some()
@@ -219,7 +221,18 @@ impl RuntimeCore {
             let old_g = self.motion.grows.get(&old).map(|g| {
                 ((f64::from(g.h) - prev_d).max(0.0) as f32, g.glide().is_some())
             });
-            if let Some((eff_h, has_glide)) = old_g.filter(|&(h, _)| h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !is_mounted_out_of_flow(old) && !(is_virtual && unseen_ids.contains(&old)) {
+            if let Some((eff_h, has_glide)) = old_g.filter(|&(h, _)| h > 0.01)
+                && existed
+                && (!cut || live_rows.is_some())
+                && !replaced
+                && !is_mounted_out_of_flow(old)
+                && !(is_virtual
+                    && !drew_nothing.is_empty()
+                    && scratch
+                        .old_finder
+                        .find(&self.tree.nodes, old)
+                        .is_some_and(|oi| drew_nothing.get(oi).copied().unwrap_or(false)))
+            {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
                 // An inked live tail keeps the faded row's visual on its parent so the hold has
@@ -433,7 +446,8 @@ impl RuntimeCore {
                     stack.pending_heights.insert(id, t);
                 } else {
                     stack.pending_heights.remove(&id);
-                    if (t - g.target).abs() > 1e-4 { g.duration = duration; g.linear_edge = live && !streaming; }
+                    let retarget = (t - g.target).abs() > 1e-4;
+                    if retarget { g.duration = duration; g.linear_edge = live && !streaming; }
                     let shutting = t < g.target - 1e-4;
                     // A fold opening again while its contents draw lifted, or opening from
                     // rest (not one mounting): `ride_from_end` grows it from its bottom where
@@ -452,7 +466,20 @@ impl RuntimeCore {
                         let idle_dt = ((self.clock - prev).max(0.0) * eff_k - post_commit).max(0.0) as f32;
                         g.advance_rest(idle_dt);
                     }
+                    if g.paced() {
+                        let clearance = nodes[j].vis.adaptive_stream.filter(|_| {
+                            !resized && !row_reading && nodes[c].growth.as_deref()
+                                .is_some_and(|s| s.edge.clip && !s.edge.overflow && s.edge.mask_max > 0.0)
+                        });
+                        let clock = if node_k != 1.0 { self.scene.store().node_time(id) } else { now };
+                        g.observe_text(clock, t, clearance);
+                    }
                     g.retarget(t);
+                    if retarget && !is_new && g.glide().is_some() && hidden.is_none()
+                        && let Some(st) = sticky_viewport.and_then(|vp| self.scroll.scrolls.get_mut(&vp))
+                    {
+                        st.retarget_fold_range(id, g);
+                    }
                     let shutting_fold = shutting && g.shutting_fold();
                     let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {
                         held_folds.push((id, before - g.h));

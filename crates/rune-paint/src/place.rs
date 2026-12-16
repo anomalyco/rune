@@ -2,6 +2,8 @@
 //! ([`Instance::translate`]) and hashing it against an origin ([`Instance::hash_relative`]) both
 //! read this one table, so a kind that keeps a point somewhere new is named once.
 
+#![forbid(unsafe_code)]
+
 use std::hash::Hasher;
 
 use crate::instance::{Instance, Kind, word};
