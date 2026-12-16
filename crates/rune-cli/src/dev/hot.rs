@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::IsTerminal;
+use std::ops::Bound;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -121,7 +122,7 @@ fn collect_nested_package_prefixes<'a>(
     let mut nested = Vec::new();
     for snapshot in [before, after] {
         for (key, _) in snapshot
-            .range::<str, _>(prefix..)
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(prefix))
         {
             if key.len() > min_len
@@ -171,7 +172,12 @@ pub fn classify_change(
         });
     }
 
-    let prefix = [crate_key.trim_end_matches('/'), "/"].concat();
+    let trimmed = crate_key.trim_end_matches('/');
+    let prefix = if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    };
     let nested_prefixes = collect_nested_package_prefixes(&prefix, before, after);
     let mut non_patchable: Vec<&str> = Vec::new();
     for key in &diff.modified {
@@ -223,7 +229,7 @@ pub fn classify_change(
     for (key, old_src, new_src) in &parsed_edits {
         let mut other_sources = Vec::new();
         for (other_key, bytes) in before
-            .range::<str, _>(prefix.as_str()..)
+            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
             .take_while(|(k, _)| k.starts_with(prefix.as_str()))
         {
             if other_key != *key

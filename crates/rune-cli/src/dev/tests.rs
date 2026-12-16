@@ -313,6 +313,36 @@ fn classify_change_excludes_nested_subcrates_under_root_app_crate() {
             Some(ChangeDecision::Restart { .. })
         ));
     }
+
+    let root = snap(&[
+        ("Cargo.toml", "[package]\nname = \"root-app\"\n"),
+        ("src/theme.rs", theme_before),
+        ("macros/Cargo.toml", "[package]\nname = \"macros\"\n"),
+        (
+            "macros/src/lib.rs",
+            "pub struct DepPin { pub raw: [u8; ACCENT_HEX] }",
+        ),
+    ]);
+    let mut root_theme = root.clone();
+    root_theme.insert(
+        "src/theme.rs".to_string(),
+        theme_before.replace("0x1264A3", "0x336699").into_bytes(),
+    );
+    assert_eq!(
+        classify_change("", &globs, &root, &root_theme),
+        Some(ChangeDecision::Patch {
+            files: svec(&["src/theme.rs"]),
+        })
+    );
+    let mut root_macro = root.clone();
+    root_macro.insert(
+        "macros/src/lib.rs".to_string(),
+        b"pub fn changed() -> u32 { 3 }".to_vec(),
+    );
+    assert!(matches!(
+        classify_change("", &globs, &root, &root_macro),
+        Some(ChangeDecision::Restart { .. })
+    ));
 }
 
 #[test]
