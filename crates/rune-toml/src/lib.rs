@@ -3,7 +3,8 @@
 //!
 //! # Architecture
 //!
-//! - [`parse`] and [`parse_with`] implement a strict TOML v1.0.0 parser with an
+//! - [`parse`] and [`parse_with`] implement a TOML v1.0.0 parser (with TOML v1.1
+//!   multiline inline tables, inline comments/newlines, and trailing commas) with an
 //!   iterative explicit-stack value parser, arena-backed table state tracking,
 //!   and configurable maximum nesting depth ([`DEFAULT_MAX_DEPTH`] = `128`).
 //! - [`Value`] is an owned, insertion-order-preserving representation backed by

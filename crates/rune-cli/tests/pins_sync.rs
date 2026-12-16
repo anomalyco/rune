@@ -94,8 +94,8 @@ fn sync_args(manifest: &Path, rune_manifest: &Path, rev: &str) -> SyncArgs {
     }
 }
 
-fn git_rev_in(table: Option<&dyn toml_edit::TableLike>, name: &str) -> Option<(String, String)> {
-    let spec = table?.get(name)?.as_table_like()?;
+fn git_rev_in(table: Option<&rune_toml::Value>, name: &str) -> Option<(String, String)> {
+    let spec = table?.get(name)?;
     Some((
         spec.get("git")?.as_str()?.to_string(),
         spec.get("rev")?.as_str()?.to_string(),
@@ -103,28 +103,18 @@ fn git_rev_in(table: Option<&dyn toml_edit::TableLike>, name: &str) -> Option<(S
 }
 
 fn dependency_git_rev(text: &str, name: &str) -> Option<(String, String)> {
-    let doc: toml_edit::DocumentMut = text.parse().ok()?;
+    let doc = rune_toml::parse(text).ok()?;
     let tables = [
-        doc.get("dependencies")
-            .and_then(toml_edit::Item::as_table_like),
-        doc.get("dev-dependencies")
-            .and_then(toml_edit::Item::as_table_like),
-        doc.get("workspace")
-            .and_then(toml_edit::Item::as_table_like)
-            .and_then(|workspace| workspace.get("dependencies"))
-            .and_then(toml_edit::Item::as_table_like),
+        doc.get("dependencies"),
+        doc.get("dev-dependencies"),
+        doc.get_path(&["workspace", "dependencies"]),
     ];
     tables.into_iter().find_map(|table| git_rev_in(table, name))
 }
 
 fn patch_git_rev(text: &str, source: &str, name: &str) -> Option<(String, String)> {
-    let doc: toml_edit::DocumentMut = text.parse().ok()?;
-    let table = doc
-        .get("patch")?
-        .as_table_like()?
-        .get(source)?
-        .as_table_like();
-    git_rev_in(table, name)
+    let doc = rune_toml::parse(text).ok()?;
+    git_rev_in(doc.get_path(&["patch", source]), name)
 }
 
 fn rune_at(rev: &str) -> Option<(String, String)> {

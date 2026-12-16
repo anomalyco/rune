@@ -312,7 +312,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    self.lex.skip_ws();
+                    self.lex.skip_ws_comment_newlines()?;
                     match self.lex.peek() {
                         Some(b'}') => {
                             let close_pos = self.lex.pos();
@@ -322,9 +322,6 @@ impl<'a> Parser<'a> {
                             }
                             self.arena.seal_pending(pending_base, TableKind::Inline);
                             (node_idx, Span::new(val_start, close_pos + 1))
-                        }
-                        Some(b'\n' | b'\r' | b'#') => {
-                            return Err(self.lex.err(TomlErrorKind::NewlineInInlineTable, self.lex.pos()));
                         }
                         _ => {
                             let entry = self.start_inline_entry(node_idx, span_idx, &table_path)?;
@@ -419,25 +416,22 @@ impl<'a> Parser<'a> {
                             });
                         }
 
-                        self.lex.skip_ws();
+                        self.lex.skip_ws_comment_newlines()?;
                         match self.lex.peek() {
                             Some(b',') => {
                                 self.lex.advance(1);
-                                self.lex.skip_ws();
-                                match self.lex.peek() {
-                                    Some(b'}') => {
-                                        return Err(self.lex.err(
-                                            TomlErrorKind::TrailingCommaInInlineTable,
-                                            self.lex.pos(),
-                                        ));
+                                self.lex.skip_ws_comment_newlines()?;
+                                if self.lex.peek() == Some(b'}') {
+                                    let close_pos = self.lex.pos();
+                                    self.lex.advance(1);
+                                    if let (Some(spans), Some(si)) = (&mut self.spans, s_idx) {
+                                        spans.inline_tables[si].close_brace = close_pos;
                                     }
-                                    Some(b'\n' | b'\r' | b'#') => {
-                                        return Err(self.lex.err(
-                                            TomlErrorKind::NewlineInInlineTable,
-                                            self.lex.pos(),
-                                        ));
-                                    }
-                                    _ => {}
+                                    self.arena.seal_pending(p_base, TableKind::Inline);
+                                    frames.pop();
+                                    val_node = tbl_node;
+                                    val_span = Span::new(tbl_start, close_pos + 1);
+                                    continue;
                                 }
                                 let new_entry = self.start_inline_entry(tbl_node, s_idx, path)?;
                                 next_depth = self.arena.table_depth(new_entry.target_table);
@@ -457,9 +451,6 @@ impl<'a> Parser<'a> {
                                 val_node = tbl_node;
                                 val_span = Span::new(tbl_start, close_pos + 1);
                                 continue;
-                            }
-                            Some(b'\n' | b'\r' | b'#') => {
-                                return Err(self.lex.err(TomlErrorKind::NewlineInInlineTable, self.lex.pos()));
                             }
                             None => return Err(self.lex.err(TomlErrorKind::UnexpectedEof, self.lex.pos())),
                             Some(_) => return Err(self.lex.err(TomlErrorKind::ExpectedCommaOrEnd, self.lex.pos())),

@@ -2,7 +2,7 @@
 //! `inotify` watch descriptor (for same-inode symlinks/hardlinks), recursive root repair,
 //! intra-tree subtree renames, and moved-out subtree retirement.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::RawFd;
@@ -27,6 +27,9 @@ const BASE_MASK: u32 = libc::IN_CREATE
 /// Mask for automatically discovered recursive subdirectories (never follows symlinks).
 const SUBDIR_MASK: u32 = BASE_MASK | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW;
 
+/// Mask for automatically discovered recursive subdirectories when following symlinks.
+const FOLLOW_SUBDIR_MASK: u32 = BASE_MASK | libc::IN_ONLYDIR;
+
 struct WatchAlias {
     path: PathBuf,
     recursive: bool,
@@ -43,16 +46,28 @@ pub(super) struct WatchTable {
     wds: HashMap<libc::c_int, WatchInfo>,
     path_to_wd: HashMap<PathBuf, libc::c_int>,
     next_generation: u64,
+    follow_symlinks: bool,
 }
 
 impl WatchTable {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(follow_symlinks: bool) -> Self {
         Self {
             roots: HashMap::new(),
             wds: HashMap::new(),
             path_to_wd: HashMap::new(),
             next_generation: 0,
+            follow_symlinks,
         }
+    }
+
+    #[inline]
+    pub(super) fn follow_symlinks(&self) -> bool {
+        self.follow_symlinks
+    }
+
+    #[inline]
+    pub(super) fn has_watch_path(&self, path: &Path) -> bool {
+        self.path_to_wd.contains_key(path)
     }
 
     #[inline]
@@ -111,23 +126,61 @@ impl WatchTable {
     }
 
     fn add_recursive_children(&mut self, inotify_fd: RawFd, root: &Path) -> Result<()> {
+        self.walk_recursive_children(inotify_fd, root, true)
+    }
+
+    fn walk_recursive_children(
+        &mut self,
+        inotify_fd: RawFd,
+        root: &Path,
+        stop_on_error: bool,
+    ) -> Result<()> {
         let Ok(children) = std::fs::read_dir(root) else {
             return Ok(());
         };
+        let mut visited = self.follow_symlinks.then(|| {
+            let mut set = HashSet::new();
+            if let Ok(canon) = std::fs::canonicalize(root) {
+                set.insert(canon);
+            }
+            set
+        });
         for child in children.flatten() {
             let Ok(ft) = child.file_type() else { continue };
-            if !ft.is_dir() || ft.is_symlink() {
+            let child_path = child.path();
+            let is_dir = if self.follow_symlinks && ft.is_symlink() {
+                std::fs::metadata(&child_path).is_ok_and(|m| m.is_dir())
+            } else {
+                ft.is_dir() && !ft.is_symlink()
+            };
+            if !is_dir {
                 continue;
             }
-            for entry in WalkDir::new(child.path()) {
-                let Ok(entry) = entry else { continue };
-                if !entry.file_type().is_dir() || entry.path_is_symlink() {
+            let mut iter = WalkDir::new(child_path)
+                .follow_links(self.follow_symlinks)
+                .into_iter();
+            while let Some(item) = iter.next() {
+                let Ok(entry) = item else { continue };
+                if !entry.file_type().is_dir()
+                    || (!self.follow_symlinks && entry.path_is_symlink())
+                {
                     continue;
                 }
-                if let Err(err) = self.add_watch_single(inotify_fd, entry.path(), true, false) {
-                    if !is_transient_vanish(&err) {
-                        return Err(err);
+                if let Some(seen) = visited.as_mut() {
+                    let Ok(canon) = std::fs::canonicalize(entry.path()) else {
+                        iter.skip_current_dir();
+                        continue;
+                    };
+                    if !seen.insert(canon) {
+                        iter.skip_current_dir();
+                        continue;
                     }
+                }
+                if let Err(err) = self.add_watch_single(inotify_fd, entry.path(), true, false)
+                    && stop_on_error
+                    && !is_ignorable_watch_error(&err, self.follow_symlinks)
+                {
+                    return Err(err);
                 }
             }
         }
@@ -155,7 +208,13 @@ impl WatchTable {
                 "path contains interior NUL byte",
             ))
         })?;
-        let mask = if is_root { BASE_MASK } else { SUBDIR_MASK };
+        let mask = if is_root {
+            BASE_MASK
+        } else if self.follow_symlinks {
+            FOLLOW_SUBDIR_MASK
+        } else {
+            SUBDIR_MASK
+        };
         // SAFETY: `inotify_fd` is a live inotify descriptor and `c_path` is a NUL-terminated path.
         let wd = unsafe { libc::inotify_add_watch(inotify_fd, c_path.as_ptr(), mask) };
         if wd < 0 {
@@ -213,15 +272,36 @@ impl WatchTable {
         events: &mut Vec<WatchEvent>,
     ) -> bool {
         let mut failed = false;
-        for item in WalkDir::new(dir) {
+        let mut visited: Option<HashSet<PathBuf>> = self.follow_symlinks.then(|| {
+            self.roots
+                .keys()
+                .filter_map(|root| std::fs::canonicalize(root).ok())
+                .collect()
+        });
+        let mut iter = WalkDir::new(dir)
+            .follow_links(self.follow_symlinks)
+            .into_iter();
+        while let Some(item) = iter.next() {
             match item {
                 Ok(entry) => {
-                    if entry.file_type().is_dir() && !entry.path_is_symlink() {
-                        if let Err(err) = self.add_watch_single(inotify_fd, entry.path(), true, false)
-                        {
-                            if !is_transient_vanish(&err) {
-                                failed = true;
+                    if entry.file_type().is_dir()
+                        && (self.follow_symlinks || !entry.path_is_symlink())
+                    {
+                        if let Some(seen) = visited.as_mut() {
+                            let Ok(canon) = std::fs::canonicalize(entry.path()) else {
+                                iter.skip_current_dir();
+                                continue;
+                            };
+                            if !seen.insert(canon) {
+                                iter.skip_current_dir();
+                                continue;
                             }
+                        }
+                        if let Err(err) =
+                            self.add_watch_single(inotify_fd, entry.path(), true, false)
+                            && !is_ignorable_watch_error(&err, self.follow_symlinks)
+                        {
+                            failed = true;
                         }
                     }
                     if entry.depth() > 0 {
@@ -229,7 +309,10 @@ impl WatchTable {
                     }
                 }
                 Err(err) => {
-                    if err.kind() != io::ErrorKind::NotFound {
+                    let is_cycle = self.follow_symlinks
+                        && err.kind() == io::ErrorKind::Other
+                        && err.raw_os_error().is_none();
+                    if err.kind() != io::ErrorKind::NotFound && !is_cycle {
                         failed = true;
                     }
                 }
@@ -244,26 +327,14 @@ impl WatchTable {
         let recursive_roots: Vec<PathBuf> = self
             .roots
             .iter()
-            .filter_map(|(path, &mode)| (mode == RecursiveMode::Recursive).then(|| path.clone()))
+            .filter(|&(_, &mode)| mode == RecursiveMode::Recursive)
+            .map(|(path, _)| path.clone())
             .collect();
         for root in recursive_roots {
             if self.add_watch_single(inotify_fd, &root, true, true).is_err() {
                 continue;
             }
-            let Ok(children) = std::fs::read_dir(&root) else {
-                continue;
-            };
-            for child in children.flatten() {
-                let Ok(ft) = child.file_type() else { continue };
-                if !ft.is_dir() || ft.is_symlink() {
-                    continue;
-                }
-                for entry in WalkDir::new(child.path()).into_iter().flatten() {
-                    if entry.file_type().is_dir() && !entry.path_is_symlink() {
-                        self.add_watch_single(inotify_fd, entry.path(), true, false).ok();
-                    }
-                }
-            }
+            self.walk_recursive_children(inotify_fd, &root, false).ok();
         }
     }
 
@@ -393,9 +464,15 @@ fn coverage(path: &Path, roots: &HashMap<PathBuf, RecursiveMode>) -> Option<bool
     covered.then_some(recursive)
 }
 
-fn is_transient_vanish(err: &Error) -> bool {
+fn is_ignorable_watch_error(err: &Error, follow_symlinks: bool) -> bool {
     let Some(io_err) = err.io_error() else {
         return false;
     };
-    matches!(io_err.raw_os_error(), Some(code) if code == libc::ENOENT || code == libc::ENOTDIR)
+    matches!(
+        io_err.raw_os_error(),
+        Some(code)
+            if code == libc::ENOENT
+                || code == libc::ENOTDIR
+                || (follow_symlinks && code == libc::ELOOP)
+    )
 }

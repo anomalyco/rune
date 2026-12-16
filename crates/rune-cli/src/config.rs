@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item, TableLike};
+use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::{DevArgs, DevMode, error_fmt};
@@ -112,16 +112,11 @@ pub fn find_workspace_root(crate_dir: &Path) -> Result<PathBuf, CliError> {
     })?;
     let doc = parse_toml(&text, &manifest_path)?;
 
-    if let Some(explicit) = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|t| t.get("workspace"))
-        .and_then(Item::as_str)
-    {
+    if let Some(explicit) = doc.get(&["package", "workspace"]).and_then(Value::as_str) {
         return canonical_or_self(&crate_dir.join(explicit));
     }
 
-    if doc.get("workspace").is_some() {
+    if doc.get_key("workspace").is_some() {
         return canonical_or_self(crate_dir);
     }
 
@@ -130,7 +125,7 @@ pub fn find_workspace_root(crate_dir: &Path) -> Result<PathBuf, CliError> {
         let candidate = dir.join("Cargo.toml");
         if let Ok(candidate_text) = fs::read_to_string(&candidate)
             && let Ok(candidate_doc) = candidate_text.parse::<DocumentMut>()
-            && candidate_doc.get("workspace").is_some()
+            && candidate_doc.get_key("workspace").is_some()
         {
             return canonical_or_self(&dir);
         }
@@ -155,8 +150,8 @@ pub fn load_crate_meta(manifest_path: &Path) -> Result<CrateMeta, CliError> {
     let doc = parse_toml(&text, &manifest_path)?;
 
     let package = doc
-        .get("package")
-        .and_then(Item::as_table_like)
+        .get_key("package")
+        .filter(|v| v.is_table())
         .ok_or_else(|| {
             error_fmt(format_args!(
                 "{} has no [package] table (pass --manifest-path to an app crate's Cargo.toml)",
@@ -166,7 +161,7 @@ pub fn load_crate_meta(manifest_path: &Path) -> Result<CrateMeta, CliError> {
 
     let package_name = package
         .get("name")
-        .and_then(Item::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| {
             error_fmt(format_args!(
                 "{} is missing [package].name",
@@ -188,23 +183,17 @@ pub fn load_crate_meta(manifest_path: &Path) -> Result<CrateMeta, CliError> {
     let package_version = resolve_version(package, ws_doc.as_ref().unwrap_or(&doc));
 
     let has_hot_feature = doc
-        .get("features")
-        .and_then(Item::as_table_like)
+        .get_key("features")
         .is_some_and(|t| t.contains_key("hot"));
 
     let profile_doc = ws_doc.as_ref().unwrap_or(&doc);
     let has_hot_profile = profile_doc
-        .get("profile")
-        .and_then(Item::as_table_like)
+        .get_key("profile")
         .is_some_and(|t| t.contains_key("rune-hot"));
 
     let metadata_dev = package
-        .get("metadata")
-        .and_then(Item::as_table_like)
-        .and_then(|m| m.get("rune"))
-        .and_then(Item::as_table_like)
-        .and_then(|r| r.get("dev"))
-        .and_then(Item::as_table_like)
+        .get_path(&["metadata", "rune", "dev"])
+        .filter(|v| v.is_table())
         .map(|tbl| parse_dev_table(tbl, &manifest_path))
         .transpose()?
         .unwrap_or_default();
@@ -259,8 +248,8 @@ pub fn load_rune_toml(
     };
     let doc = parse_toml(&text, &path)?;
     let dev = doc
-        .get("dev")
-        .and_then(Item::as_table_like)
+        .get_key("dev")
+        .filter(|v| v.is_table())
         .map(|tbl| parse_dev_table(tbl, &path))
         .transpose()?
         .unwrap_or_default();
@@ -374,30 +363,21 @@ fn default_jobs_from(rune_dev_jobs: Option<String>, cargo_build_jobs: Option<Str
         .unwrap_or(4)
 }
 
-fn resolve_version(package: &dyn TableLike, ws_doc: &DocumentMut) -> Option<String> {
+fn resolve_version(package: &Value, ws_doc: &DocumentMut) -> Option<String> {
     let ver_item = package.get("version")?;
     if let Some(s) = ver_item.as_str() {
         return Some(s.to_string());
     }
-    if ver_item
-        .as_table_like()
-        .and_then(|t| t.get("workspace"))
-        .and_then(Item::as_bool)
-        == Some(true)
-    {
+    if ver_item.get("workspace").and_then(Value::as_bool) == Some(true) {
         return ws_doc
-            .get("workspace")
-            .and_then(Item::as_table_like)
-            .and_then(|w| w.get("package"))
-            .and_then(Item::as_table_like)
-            .and_then(|p| p.get("version"))
-            .and_then(Item::as_str)
+            .get(&["workspace", "package", "version"])
+            .and_then(Value::as_str)
             .map(ToString::to_string);
     }
     None
 }
 
-fn parse_dev_table(table: &dyn TableLike, path: &Path) -> Result<FileDevConfig, CliError> {
+fn parse_dev_table(table: &Value, path: &Path) -> Result<FileDevConfig, CliError> {
     let mut cfg = FileDevConfig::default();
 
     if let Some(item) = table.get("patch") {
@@ -443,7 +423,7 @@ fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
     error_fmt(format_args!("{}: `{key}` {rule}", path.display()))
 }
 
-fn parse_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
+fn parse_string_array(item: &Value, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
     let arr = item
         .as_array()
         .ok_or_else(|| invalid_field(path, key, "must be an array of strings"))?;

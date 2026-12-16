@@ -95,6 +95,7 @@ struct Shared {
 pub struct PollWatcher {
     shared: Arc<Shared>,
     interval: Duration,
+    follow_symlinks: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -105,10 +106,14 @@ impl PollWatcher {
     where
         F: FnMut(Result<WatchEvent>) + Send + 'static,
     {
-        Self::new_inner(Box::new(handler), interval)
+        Self::new_inner(Box::new(handler), interval, false)
     }
 
-    pub(crate) fn new_inner(callback: EventCallback, interval: Duration) -> Result<Self> {
+    pub(crate) fn new_inner(
+        callback: EventCallback,
+        interval: Duration,
+        follow_symlinks: bool,
+    ) -> Result<Self> {
         let interval = interval.max(MIN_POLL_INTERVAL);
         let shared = Arc::new(Shared {
             state: Mutex::new(SharedState {
@@ -122,12 +127,13 @@ impl PollWatcher {
         let worker_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("rune-fs-poll".into())
-            .spawn(move || poll_loop(worker_shared, interval, callback))
+            .spawn(move || poll_loop(worker_shared, interval, follow_symlinks, callback))
             .map_err(Error::io)?;
 
         Ok(Self {
             shared,
             interval,
+            follow_symlinks,
             thread: Some(thread),
         })
     }
@@ -142,7 +148,7 @@ impl PollWatcher {
     pub fn watch(&mut self, path: &Path, mode: RecursiveMode) -> Result<()> {
         let key = normalize_path(path);
         fs::symlink_metadata(&key).map_err(Error::io)?;
-        let scan = scan_root(&key, mode);
+        let scan = scan_root(&key, mode, self.follow_symlinks);
         {
             let guard = self.shared.state.lock();
             let Ok(mut state) = guard else {
@@ -205,7 +211,12 @@ impl fmt::Debug for PollWatcher {
     }
 }
 
-fn poll_loop(shared: Arc<Shared>, interval: Duration, mut callback: EventCallback) {
+fn poll_loop(
+    shared: Arc<Shared>,
+    interval: Duration,
+    follow_symlinks: bool,
+    mut callback: EventCallback,
+) {
     let mut events = Vec::new();
     let mut targets = Vec::new();
 
@@ -263,7 +274,13 @@ fn poll_loop(shared: Arc<Shared>, interval: Duration, mut callback: EventCallbac
 
         let scanned: Vec<(PathBuf, u64, ScanResult)> = targets
             .iter()
-            .map(|(path, mode, generation)| (path.clone(), *generation, scan_root(path, *mode)))
+            .map(|(path, mode, generation)| {
+                (
+                    path.clone(),
+                    *generation,
+                    scan_root(path, *mode, follow_symlinks),
+                )
+            })
             .collect();
 
         {
@@ -306,8 +323,8 @@ fn poll_loop(shared: Arc<Shared>, interval: Duration, mut callback: EventCallbac
     }
 }
 
-fn scan_root(root: &Path, mode: RecursiveMode) -> ScanResult {
-    let mut walker = WalkDir::new(root);
+fn scan_root(root: &Path, mode: RecursiveMode, follow_symlinks: bool) -> ScanResult {
+    let mut walker = WalkDir::new(root).follow_links(follow_symlinks);
     if mode == RecursiveMode::NonRecursive {
         walker = walker.max_depth(1);
     }

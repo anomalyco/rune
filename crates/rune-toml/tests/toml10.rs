@@ -404,9 +404,23 @@ fn arrays_inline_tables_and_redefinition_rules() {
         Some(true)
     );
 
-    assert_err_kind("t = { a = 1, }", TomlErrorKind::TrailingCommaInInlineTable);
-    assert_err_kind("t = {\n a = 1 }", TomlErrorKind::NewlineInInlineTable);
-    assert_err_kind("t = { a = 1 # c\n}", TomlErrorKind::NewlineInInlineTable);
+    assert_eq!(
+        parse("t = { a = 1, }").unwrap().get_path(&["t", "a"]),
+        Some(&Value::Integer(1))
+    );
+    assert_eq!(
+        parse("t = {\n a = 1 }").unwrap().get_path(&["t", "a"]),
+        Some(&Value::Integer(1))
+    );
+    assert_eq!(
+        parse("t = { a = 1 # c\n}").unwrap().get_path(&["t", "a"]),
+        Some(&Value::Integer(1))
+    );
+    assert_err_kind("t = { , }", TomlErrorKind::ExpectedKey);
+    assert_err_kind("t = { a = 1, , b = 2 }", TomlErrorKind::ExpectedKey);
+    assert_err_kind("t = { a = 1\n b = 2 }", TomlErrorKind::ExpectedCommaOrEnd);
+    assert_err_kind("t = { a =\n 1 }", TomlErrorKind::NewlineInInlineTable);
+    assert_err_kind("t = { a = # c\n 1 }", TomlErrorKind::NewlineInInlineTable);
     assert_err_kind("t = { a = 1 }\nt.b = 2", TomlErrorKind::ImmutableInlineTable);
     assert_err_kind(
         "t = { a = 1 }\n[t.sub]\nx = 2",
@@ -797,5 +811,75 @@ fn parse_real_workspace_cargo_toml() {
         doc.get_path(&["profile", "dev", "package", "*", "debug"])
             .and_then(Value::as_bool),
         Some(false)
+    );
+}
+
+#[test]
+fn toml11_multiline_inline_tables_comments_and_trailing_commas() {
+    let src = "\
+[dependencies]
+empty = {
+    # intentionally empty
+}
+rune = {
+    # upstream pin
+    git = \"https://github.com/anomalyco/rune\",
+    branch = \"dev\", # replaced during pin sync
+    default-features = false,
+    features = [\"std\"],
+    meta = {
+        tier = 1,
+    },
+}
+";
+    let parsed = parse(src).unwrap();
+    assert_eq!(
+        parsed
+            .get_path(&["dependencies", "empty"])
+            .and_then(Value::as_table)
+            .map(<[(String, Value)]>::len),
+        Some(0)
+    );
+    assert_eq!(
+        parsed
+            .get_path(&["dependencies", "rune", "git"])
+            .and_then(Value::as_str),
+        Some("https://github.com/anomalyco/rune")
+    );
+    assert_eq!(
+        parsed
+            .get_path(&["dependencies", "rune", "meta", "tier"])
+            .and_then(Value::as_integer),
+        Some(1)
+    );
+
+    let crlf = "[deps]\r\na = {\r\n    x = 1, # comment\r\n    y = 2,\r\n}\r\n";
+    let crlf_doc = parse(crlf).unwrap();
+    assert_eq!(crlf_doc.get_path(&["deps", "a", "y"]), Some(&Value::Integer(2)));
+
+    let mut doc: DocumentMut = src.parse().unwrap();
+    assert!(
+        doc.set(&["dependencies", "rune", "rev"], Value::from("deadbeef"))
+            .unwrap()
+    );
+    assert_eq!(
+        doc.remove(&["dependencies", "rune", "branch"]).unwrap(),
+        Some(Value::from("dev"))
+    );
+    let updated = doc.as_str();
+    assert!(updated.contains("# upstream pin"));
+    let reparsed = parse(updated).unwrap();
+    assert_eq!(
+        reparsed
+            .get_path(&["dependencies", "rune", "rev"])
+            .and_then(Value::as_str),
+        Some("deadbeef")
+    );
+    assert!(reparsed.get_path(&["dependencies", "rune", "branch"]).is_none());
+    assert_eq!(
+        reparsed
+            .get_path(&["dependencies", "rune", "meta", "tier"])
+            .and_then(Value::as_integer),
+        Some(1)
     );
 }

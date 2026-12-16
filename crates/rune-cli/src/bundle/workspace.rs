@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, Item};
+use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -28,12 +28,7 @@ pub(crate) fn resolve_workspace_member_manifest(
         .parent()
         .ok_or_else(|| CliError::new("manifest path has no parent directory"))?;
 
-    if let Some(pkg_name) = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("name"))
-        .and_then(Item::as_str)
-    {
+    if let Some(pkg_name) = doc.get(&["package", "name"]).and_then(Value::as_str) {
         let Some(requested) = cli_package.filter(|p| *p != pkg_name) else {
             return Ok(Some(manifest_path.to_path_buf()));
         };
@@ -47,7 +42,7 @@ pub(crate) fn resolve_workspace_member_manifest(
                 ))
             })?;
             let ws_doc = parse_toml(&ws_text, &ws_manifest)?;
-            if ws_doc.get("workspace").is_some()
+            if ws_doc.get_key("workspace").is_some()
                 && let Some((_, path)) = collect_workspace_members(&ws_root, &ws_doc)?
                     .into_iter()
                     .find(|(name, _)| name == requested)
@@ -58,7 +53,7 @@ pub(crate) fn resolve_workspace_member_manifest(
         return Ok(Some(manifest_path.to_path_buf()));
     }
 
-    if doc.get("workspace").is_none() {
+    if doc.get_key("workspace").is_none() {
         return Ok(Some(manifest_path.to_path_buf()));
     }
 
@@ -106,7 +101,7 @@ fn collect_workspace_members(
     ws_root: &Path,
     ws_doc: &DocumentMut,
 ) -> Result<Vec<(String, PathBuf)>, CliError> {
-    let Some(ws) = ws_doc.get("workspace").and_then(Item::as_table_like) else {
+    let Some(ws) = ws_doc.get_key("workspace").filter(|v| v.is_table()) else {
         return Ok(Vec::new());
     };
     let ws_manifest = ws_root.join("Cargo.toml");
@@ -147,14 +142,11 @@ fn collect_workspace_members(
 
     let mut out = Vec::new();
     for path in manifests {
-        if let Ok(text) = fs::read_to_string(&path)
-            && let Ok(doc) = text.parse::<DocumentMut>()
-            && let Some(name) = doc
-                .get("package")
-                .and_then(Item::as_table_like)
-                .and_then(|p| p.get("name"))
-                .and_then(Item::as_str)
-        {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let doc = parse_toml(&text, &path)?;
+        if let Some(name) = doc.get(&["package", "name"]).and_then(Value::as_str) {
             out.push((name.to_string(), path));
         }
     }

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
+use rune_toml::{DocumentMut, TomlError, Value};
 
 use super::PeerRewrite;
 use crate::args::error_fmt;
@@ -20,6 +20,12 @@ pub struct ManifestRewrite {
     pub rune_deps: usize,
 }
 
+struct GitRevEdit {
+    path: Vec<String>,
+    canonical_git: Option<&'static str>,
+    rev: String,
+}
+
 /// Moves every Rune git entry in `text` to `rev` (and the peer's entries to its rev). At the
 /// workspace root, also reconciles `[patch.crates-io]` with `required_patches`.
 pub fn rewrite_manifest(
@@ -31,11 +37,11 @@ pub fn rewrite_manifest(
     path: &Path,
 ) -> Result<ManifestRewrite, CliError> {
     let mut doc = parse_toml(text, path)?;
-    let rune_deps = rewrite_git_deps(&mut doc, rev, peer);
+    let rune_deps = rewrite_git_deps(&mut doc, rev, peer, path)?;
     if is_workspace_root {
-        rewrite_patch_table(&mut doc, required_patches, rev)?;
+        rewrite_patch_table(&mut doc, required_patches, rev, path)?;
     }
-    let rewritten = doc.to_string();
+    let rewritten = doc.into_string();
     Ok(ManifestRewrite {
         changed: rewritten != text,
         text: rewritten,
@@ -46,66 +52,106 @@ pub fn rewrite_manifest(
 /// Rewrites git entries in every dependency table and every `[patch.<source>]` table, and
 /// returns how many Rune entries it found outside `[patch.crates-io]` (whose Rune entries the
 /// root reconciles against the required list).
-fn rewrite_git_deps(doc: &mut DocumentMut, rev: &str, peer: Option<&PeerRewrite>) -> usize {
-    let root = doc.as_table_mut();
+fn rewrite_git_deps(
+    doc: &mut DocumentMut,
+    rev: &str,
+    peer: Option<&PeerRewrite>,
+    path: &Path,
+) -> Result<usize, CliError> {
+    let mut edits = Vec::new();
     let mut found = 0;
-    for table_name in DEP_TABLES {
-        if let Some(table) = root.get_mut(table_name).and_then(Item::as_table_like_mut) {
-            found += rewrite_dep_table(table, rev, peer);
+    for &table_name in DEP_TABLES {
+        if let Some(table) = doc.get_key(table_name).and_then(Value::as_table) {
+            found += collect_dep_table_edits(&[table_name], table, rev, peer, &mut edits);
         }
     }
-    if let Some(workspace) = root.get_mut("workspace").and_then(Item::as_table_like_mut)
-        && let Some(table) = workspace
-            .get_mut("dependencies")
-            .and_then(Item::as_table_like_mut)
+    if let Some(table) = doc
+        .get(&["workspace", "dependencies"])
+        .and_then(Value::as_table)
     {
-        found += rewrite_dep_table(table, rev, peer);
+        found += collect_dep_table_edits(
+            &["workspace", "dependencies"],
+            table,
+            rev,
+            peer,
+            &mut edits,
+        );
     }
-    if let Some(targets) = root.get_mut("target").and_then(Item::as_table_like_mut) {
-        for (_, target_item) in targets.iter_mut() {
-            let Some(target_table) = target_item.as_table_like_mut() else {
+    if let Some(targets) = doc.get_key("target").and_then(Value::as_table) {
+        for (cfg, target_item) in targets {
+            if !target_item.is_table() {
                 continue;
-            };
-            for table_name in DEP_TABLES {
-                if let Some(table) = target_table
-                    .get_mut(table_name)
-                    .and_then(Item::as_table_like_mut)
-                {
-                    found += rewrite_dep_table(table, rev, peer);
+            }
+            for &table_name in DEP_TABLES {
+                if let Some(table) = target_item.get(table_name).and_then(Value::as_table) {
+                    found += collect_dep_table_edits(
+                        &["target", cfg.as_str(), table_name],
+                        table,
+                        rev,
+                        peer,
+                        &mut edits,
+                    );
                 }
             }
         }
     }
-    if let Some(patches) = root.get_mut("patch").and_then(Item::as_table_like_mut) {
-        for (source, item) in patches.iter_mut() {
-            let Some(table) = item.as_table_like_mut() else {
+    if let Some(patches) = doc.get_key("patch").and_then(Value::as_table) {
+        for (source, item) in patches {
+            let Some(table) = item.as_table() else {
                 continue;
             };
-            let moved = rewrite_dep_table(table, rev, peer);
-            if source.get() != "crates-io" {
+            let moved = collect_dep_table_edits(
+                &["patch", source.as_str()],
+                table,
+                rev,
+                peer,
+                &mut edits,
+            );
+            if source != "crates-io" {
                 found += moved;
             }
         }
     }
-    found
+    for edit in &edits {
+        let refs: Vec<&str> = edit.path.iter().map(String::as_str).collect();
+        set_git_rev(doc, &refs, edit.canonical_git, &edit.rev, path)?;
+    }
+    Ok(found)
 }
 
-fn rewrite_dep_table(table: &mut dyn TableLike, rev: &str, peer: Option<&PeerRewrite>) -> usize {
+fn collect_dep_table_edits(
+    prefix: &[&str],
+    table: &[(String, Value)],
+    rev: &str,
+    peer: Option<&PeerRewrite>,
+    edits: &mut Vec<GitRevEdit>,
+) -> usize {
     let mut rune = 0;
-    for (_, item) in table.iter_mut() {
-        let Some(spec) = item.as_table_like_mut() else {
+    for (key, item) in table {
+        let Some(git) = item.get("git").and_then(Value::as_str) else {
             continue;
         };
-        let Some(git) = spec.get("git").and_then(Item::as_str).map(str::to_string) else {
-            continue;
+        let entry_path = || {
+            let mut full = Vec::with_capacity(prefix.len() + 1);
+            full.extend(prefix.iter().map(|s| (*s).to_string()));
+            full.push(key.clone());
+            full
         };
-        if git_rev::is_upstream_rune_url(&git) {
-            set_git_rev(spec, Some(DEFAULT_REPO_URL), rev);
+        if git_rev::is_upstream_rune_url(git) {
+            edits.push(GitRevEdit {
+                path: entry_path(),
+                canonical_git: Some(DEFAULT_REPO_URL),
+                rev: rev.to_string(),
+            });
             rune += 1;
         } else if let Some(peer) = peer
-            && git_rev::same_repo_url(&git, &peer.url)
+            && git_rev::same_repo_url(git, &peer.url)
         {
-            set_git_rev(spec, None, &peer.rev);
+            edits.push(GitRevEdit {
+                path: entry_path(),
+                canonical_git: None,
+                rev: peer.rev.clone(),
+            });
         }
     }
     rune
@@ -113,112 +159,129 @@ fn rewrite_dep_table(table: &mut dyn TableLike, rev: &str, peer: Option<&PeerRew
 
 /// Points a git entry at `rev`. Rune entries also get the canonical `https` URL, so every
 /// Rune line agrees on one source (an `ssh://` or `git@` spelling becomes `https://`).
-fn set_git_rev(spec: &mut dyn TableLike, canonical_git: Option<&str>, rev: &str) {
+fn set_git_rev(
+    doc: &mut DocumentMut,
+    entry_path: &[&str],
+    canonical_git: Option<&str>,
+    rev: &str,
+    path: &Path,
+) -> Result<(), CliError> {
+    let mut field = Vec::with_capacity(entry_path.len() + 1);
+    field.extend_from_slice(entry_path);
+    field.push("");
+    let last = field.len() - 1;
     if let Some(git) = canonical_git {
-        spec.insert("git", Item::Value(Value::from(git)));
+        field[last] = "git";
+        doc.set(&field, Value::from(git))
+            .map_err(|err| edit_err(path, err))?;
     }
-    spec.insert("rev", Item::Value(Value::from(rev)));
-    spec.remove("branch");
-    spec.remove("tag");
+    field[last] = "rev";
+    doc.set(&field, Value::from(rev))
+        .map_err(|err| edit_err(path, err))?;
+    field[last] = "branch";
+    doc.remove(&field).map_err(|err| edit_err(path, err))?;
+    field[last] = "tag";
+    doc.remove(&field).map_err(|err| edit_err(path, err))?;
+    Ok(())
 }
 
 fn rewrite_patch_table(
     doc: &mut DocumentMut,
     required_patches: &[String],
     rev: &str,
+    path: &Path,
 ) -> Result<(), CliError> {
-    let root = doc.as_table_mut();
     if required_patches.is_empty() {
-        if let Some(table) = root
-            .get_mut("patch")
-            .and_then(Item::as_table_like_mut)
-            .and_then(|patch| patch.get_mut("crates-io"))
-            .and_then(Item::as_table_like_mut)
-        {
-            remove_stale_rune_patches(table, required_patches);
-        }
+        remove_stale_rune_patches(doc, required_patches, path)?;
         return Ok(());
     }
 
-    let patch_item = root
-        .entry("patch")
-        .or_insert_with(|| Item::Table(implicit_table()));
-    let patch = patch_item
-        .as_table_like_mut()
-        .ok_or_else(|| CliError::new("[patch] must be a table"))?;
-    let crates_io_item = patch
-        .entry("crates-io")
-        .or_insert_with(|| Item::Table(implicit_table()));
-    let crates_io = crates_io_item
-        .as_table_like_mut()
-        .ok_or_else(|| CliError::new("[patch.crates-io] must be a table"))?;
+    if let Some(patch) = doc.get_key("patch")
+        && !patch.is_table()
+    {
+        return Err(CliError::new("[patch] must be a table"));
+    }
+    if let Some(crates_io) = doc.get(&["patch", "crates-io"])
+        && !crates_io.is_table()
+    {
+        return Err(CliError::new("[patch.crates-io] must be a table"));
+    }
 
-    for name in required_patches {
-        if crates_io
-            .get(name)
-            .and_then(Item::as_table_like)
-            .is_some_and(|spec| spec.get("path").is_some())
-        {
-            return Err(error_fmt(format_args!(
-                "[patch.crates-io].{name} points at a local path; Rune requires its own fork at this rev"
-            )));
+    if let Some(crates_io) = doc.get(&["patch", "crates-io"]) {
+        for name in required_patches {
+            if crates_io
+                .get(name)
+                .is_some_and(|spec| spec.get("path").is_some())
+            {
+                return Err(error_fmt(format_args!(
+                    "[patch.crates-io].{name} points at a local path; Rune requires its own fork at this rev"
+                )));
+            }
         }
     }
-    remove_stale_rune_patches(crates_io, required_patches);
+    remove_stale_rune_patches(doc, required_patches, path)?;
     for name in required_patches {
-        upsert_rune_patch(crates_io, name, rev);
+        upsert_rune_patch(doc, name, rev, path)?;
     }
     Ok(())
 }
 
-fn remove_stale_rune_patches(table: &mut dyn TableLike, required_patches: &[String]) {
+fn remove_stale_rune_patches(
+    doc: &mut DocumentMut,
+    required_patches: &[String],
+    path: &Path,
+) -> Result<(), CliError> {
+    let Some(table) = doc.get(&["patch", "crates-io"]).and_then(Value::as_table) else {
+        return Ok(());
+    };
     let stale: Vec<String> = table
         .iter()
         .filter_map(|(key, item)| {
-            let spec = item.as_table_like()?;
-            let git = spec.get("git").and_then(Item::as_str)?;
+            let git = item.get("git").and_then(Value::as_str)?;
             let is_rune = git_rev::is_upstream_rune_url(git);
             let kept = required_patches.iter().any(|required| required == key);
-            (is_rune && !kept).then(|| key.to_string())
+            (is_rune && !kept).then(|| key.clone())
         })
         .collect();
     for key in stale {
-        table.remove(&key);
+        doc.remove(&["patch", "crates-io", &key])
+            .map_err(|err| edit_err(path, err))?;
     }
+    Ok(())
 }
 
-fn upsert_rune_patch(table: &mut dyn TableLike, name: &str, rev: &str) {
-    match table.get_mut(name) {
-        None => {
-            table.insert(name, Item::Value(Value::InlineTable(patch_inline(rev))));
-        }
-        Some(item) => {
-            let is_rune_git = item
-                .as_table_like()
-                .and_then(|spec| spec.get("git"))
-                .and_then(Item::as_str)
-                .is_some_and(git_rev::is_upstream_rune_url);
-            if is_rune_git {
-                if let Some(spec) = item.as_table_like_mut() {
-                    set_git_rev(spec, Some(DEFAULT_REPO_URL), rev);
-                    spec.remove("version");
-                }
-            } else {
-                *item = Item::Value(Value::InlineTable(patch_inline(rev)));
-            }
-        }
+fn upsert_rune_patch(
+    doc: &mut DocumentMut,
+    name: &str,
+    rev: &str,
+    path: &Path,
+) -> Result<(), CliError> {
+    let entry_path = ["patch", "crates-io", name];
+    let is_rune_git = doc
+        .get(&entry_path)
+        .and_then(|spec| spec.get("git"))
+        .and_then(Value::as_str)
+        .is_some_and(git_rev::is_upstream_rune_url);
+    if is_rune_git {
+        set_git_rev(doc, &entry_path, Some(DEFAULT_REPO_URL), rev, path)?;
+        doc.remove(&["patch", "crates-io", name, "version"])
+            .map_err(|err| edit_err(path, err))?;
+    } else {
+        doc.set_inline(&entry_path, patch_value(rev))
+            .map_err(|err| edit_err(path, err))?;
     }
+    Ok(())
 }
 
-fn patch_inline(rev: &str) -> InlineTable {
-    let mut table = InlineTable::new();
-    table.insert("git", Value::from(DEFAULT_REPO_URL));
-    table.insert("rev", Value::from(rev));
-    table
+fn patch_value(rev: &str) -> Value {
+    Value::Table(vec![
+        ("git".to_string(), Value::from(DEFAULT_REPO_URL)),
+        ("rev".to_string(), Value::from(rev)),
+    ])
 }
 
-fn implicit_table() -> Table {
-    let mut table = Table::new();
-    table.set_implicit(true);
-    table
+#[cold]
+#[inline(never)]
+fn edit_err(path: &Path, err: TomlError) -> CliError {
+    error_fmt(format_args!("failed to update {}: {err}", path.display()))
 }

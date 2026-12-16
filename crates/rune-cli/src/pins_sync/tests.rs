@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use toml_edit::DocumentMut;
+use rune_toml::DocumentMut;
 
 use super::members::{fallback_member_manifests, parse_metadata_members};
 use super::{ManifestUpdate, SyncPlan, apply_plan_with_cargo};

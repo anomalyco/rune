@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use toml_edit::{DocumentMut, Item, Value};
+use rune_toml::Value;
 
 use super::{norm_url, rev_matches, toml_err};
 
@@ -102,7 +102,7 @@ struct LockedPatchSources<'a> {
 }
 
 fn collect_locked_patch_sources<'a>(
-    doc: &'a DocumentMut,
+    doc: &'a Value,
     urls: &BTreeSet<String>,
     required_patches: &BTreeSet<&str>,
 ) -> LockedPatchSources<'a> {
@@ -110,14 +110,17 @@ fn collect_locked_patch_sources<'a>(
     let mut patched: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
     let mut unused: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
 
-    if let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) {
-        for pkg in packages.iter() {
-            let name = pkg.get("name").and_then(Item::as_str).unwrap_or("");
+    if let Some(packages) = doc.get("package").and_then(Value::as_array) {
+        for pkg in packages {
+            if !pkg.is_table() {
+                continue;
+            }
+            let name = pkg.get("name").and_then(Value::as_str).unwrap_or("");
             if name.is_empty() || !required_patches.contains(name) {
                 continue;
             }
-            let source = pkg.get("source").and_then(Item::as_str).unwrap_or("");
-            let version = pkg.get("version").and_then(Item::as_str).unwrap_or("");
+            let source = pkg.get("source").and_then(Value::as_str).unwrap_or("");
+            let version = pkg.get("version").and_then(Value::as_str).unwrap_or("");
             if is_crates_io_source(source) {
                 registry.entry(name).or_default().push(version);
             } else if is_rune_patch_source(source, urls) {
@@ -136,42 +139,26 @@ fn collect_locked_patch_sources<'a>(
 }
 
 fn collect_unused_patches<'a>(
-    doc: &'a DocumentMut,
+    doc: &'a Value,
     urls: &BTreeSet<String>,
     required_patches: &BTreeSet<&str>,
     unused_patch_versions: &mut BTreeMap<&'a str, Vec<&'a str>>,
 ) {
-    let Some(unused) = doc
-        .get("patch")
-        .and_then(Item::as_table_like)
-        .and_then(|patch| patch.get("unused"))
-    else {
+    let Some(unused) = doc.get_path(&["patch", "unused"]).and_then(Value::as_array) else {
         return;
     };
-    if let Some(tables) = unused.as_array_of_tables() {
-        for entry in tables.iter() {
-            record_unused_patch(
-                entry.get("name").and_then(Item::as_str).unwrap_or(""),
-                entry.get("version").and_then(Item::as_str).unwrap_or(""),
-                entry.get("source").and_then(Item::as_str).unwrap_or(""),
-                urls,
-                required_patches,
-                unused_patch_versions,
-            );
+    for entry in unused {
+        if !entry.is_table() {
+            continue;
         }
-    } else if let Some(array) = unused.as_array() {
-        for value in array.iter() {
-            if let Some(entry) = value.as_inline_table() {
-                record_unused_patch(
-                    entry.get("name").and_then(Value::as_str).unwrap_or(""),
-                    entry.get("version").and_then(Value::as_str).unwrap_or(""),
-                    entry.get("source").and_then(Value::as_str).unwrap_or(""),
-                    urls,
-                    required_patches,
-                    unused_patch_versions,
-                );
-            }
-        }
+        record_unused_patch(
+            entry.get("name").and_then(Value::as_str).unwrap_or(""),
+            entry.get("version").and_then(Value::as_str).unwrap_or(""),
+            entry.get("source").and_then(Value::as_str).unwrap_or(""),
+            urls,
+            required_patches,
+            unused_patch_versions,
+        );
     }
 }
 
@@ -190,9 +177,7 @@ pub(crate) fn find_unused_patch_leaks(
     if required_patches.is_empty() {
         return Ok(Vec::new());
     }
-    let doc = lock_text
-        .parse::<DocumentMut>()
-        .map_err(|err| toml_err("Cargo.lock", &err))?;
+    let doc = rune_toml::parse(lock_text).map_err(|err| toml_err("Cargo.lock", &err))?;
     let sources = collect_locked_patch_sources(&doc, urls, required_patches);
     let mut leaks = Vec::new();
 
@@ -255,22 +240,23 @@ pub(super) fn check_lock(
     required_patches: &BTreeSet<&str>,
     wasm_bindgen_cli: Option<&str>,
 ) -> Result<Vec<String>, String> {
-    let doc = lock_text
-        .parse::<DocumentMut>()
-        .map_err(|err| toml_err("Cargo.lock", &err))?;
+    let doc = rune_toml::parse(lock_text).map_err(|err| toml_err("Cargo.lock", &err))?;
     let mut problems = Vec::new();
     let mut commits: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut wasm_versions: BTreeSet<&str> = BTreeSet::new();
 
-    if let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) {
-        for pkg in packages.iter() {
-            let name = pkg.get("name").and_then(Item::as_str).unwrap_or("");
+    if let Some(packages) = doc.get("package").and_then(Value::as_array) {
+        for pkg in packages {
+            if !pkg.is_table() {
+                continue;
+            }
+            let name = pkg.get("name").and_then(Value::as_str).unwrap_or("");
             if name == "wasm-bindgen"
-                && let Some(ver) = pkg.get("version").and_then(Item::as_str)
+                && let Some(ver) = pkg.get("version").and_then(Value::as_str)
             {
                 wasm_versions.insert(ver);
             }
-            let source = pkg.get("source").and_then(Item::as_str).unwrap_or("");
+            let source = pkg.get("source").and_then(Value::as_str).unwrap_or("");
             if let Some(rest) = source.strip_prefix("git+")
                 && let Some((url_part, commit)) = rest.split_once('#')
             {

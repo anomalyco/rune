@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
+use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -341,13 +341,13 @@ pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result
         .parse::<DocumentMut>()
         .map_err(|err| error_fmt(format_args!("invalid workspace Cargo.toml: {err}")))?;
 
-    let Some(ws) = doc.get_mut("workspace").and_then(Item::as_table_like_mut) else {
+    let Some(ws) = doc.get_key("workspace").filter(|v| v.is_table()) else {
         return Ok(ws_toml.to_string());
     };
 
     let excluded: BTreeSet<String> = ws
         .get("exclude")
-        .and_then(Item::as_array)
+        .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
@@ -356,8 +356,9 @@ pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result
         })
         .unwrap_or_default();
 
+    let mut updates: Vec<(&str, Value)> = Vec::new();
     for key in ["default-members", "members"] {
-        let Some(patterns) = ws.get(key).and_then(Item::as_array).map(|arr| {
+        let Some(patterns) = ws.get(key).and_then(Value::as_array).map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(glob::normalize_rel)
@@ -374,11 +375,12 @@ pub fn prune_workspace_manifest(ws_toml: &str, staged_dirs: &[String]) -> Result
         kept.sort_unstable();
         kept.dedup();
 
-        let mut new_arr = Array::new();
-        for item in kept {
-            new_arr.push(item);
-        }
-        ws.insert(key, Item::Value(Value::Array(new_arr)));
+        updates.push((key, Value::Array(kept.into_iter().map(Value::String).collect())));
+    }
+
+    for (key, value) in updates {
+        doc.set(&["workspace", key], value)
+            .map_err(|err| error_fmt(format_args!("invalid workspace Cargo.toml: {err}")))?;
     }
 
     Ok(doc.to_string())
@@ -488,7 +490,7 @@ fn compute_workspace_overrides(
             continue;
         };
         if let Ok(text) = std::str::from_utf8(bytes)
-            && let Ok(doc) = text.parse::<DocumentMut>()
+            && let Ok(doc) = rune_toml::parse(text)
             && doc.get("package").is_some()
         {
             staged.push(glob::normalize_rel(pkg_rel));
@@ -509,7 +511,7 @@ fn find_staged_workspace_key(crate_key: &str, snapshot: &Snapshot) -> Option<Str
         let key = [cur, "/Cargo.toml"].concat();
         if let Some(bytes) = snapshot.get(&key)
             && let Ok(text) = std::str::from_utf8(bytes)
-            && let Ok(doc) = text.parse::<DocumentMut>()
+            && let Ok(doc) = rune_toml::parse(text)
             && doc.get("workspace").is_some()
         {
             return Some(key);
@@ -520,29 +522,32 @@ fn find_staged_workspace_key(crate_key: &str, snapshot: &Snapshot) -> Option<Str
 
 fn path_dependencies(doc: &DocumentMut, dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    collect_paths_from_table(doc.as_table(), dir, false, &mut found);
+    collect_paths_from_table(doc.as_value(), dir, false, &mut found);
     found
 }
 
 fn collect_paths_from_table(
-    tbl: &dyn TableLike,
+    tbl: &Value,
     dir: &Path,
     inside: bool,
     out: &mut Vec<PathBuf>,
 ) {
     if inside
-        && let Some(p) = tbl.get("path").and_then(Item::as_str)
+        && let Some(p) = tbl.get("path").and_then(Value::as_str)
         && let Ok(canon) = canonical_or_self(&dir.join(p))
     {
         out.push(canon);
     }
-    for (key, item) in tbl.iter() {
+    let Some(entries) = tbl.as_table() else {
+        return;
+    };
+    for (key, item) in entries {
         let child_inside = inside
             || key.ends_with("dependencies")
             || key == "patch"
             || key == "replace";
-        if let Some(sub) = item.as_table_like() {
-            collect_paths_from_table(sub, dir, child_inside, out);
+        if item.is_table() {
+            collect_paths_from_table(item, dir, child_inside, out);
         }
     }
 }

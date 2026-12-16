@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value as JsonValue;
-use toml_edit::{DocumentMut, Item};
+use rune_toml::{DocumentMut, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -108,7 +108,7 @@ pub(super) fn fallback_member_manifests(
     root: &Path,
     doc: &DocumentMut,
 ) -> Result<Vec<PathBuf>, CliError> {
-    let Some(workspace) = doc.get("workspace").and_then(Item::as_table_like) else {
+    let Some(workspace) = doc.get_key("workspace").filter(|v| v.is_table()) else {
         return Ok(Vec::new());
     };
     let members = string_array(workspace.get("members"), "workspace.members")?;
@@ -156,7 +156,7 @@ fn has_wildcard(part: &str) -> bool {
     part.contains(['*', '?', '['])
 }
 
-fn string_array(item: Option<&Item>, what: &str) -> Result<Vec<String>, CliError> {
+fn string_array(item: Option<&Value>, what: &str) -> Result<Vec<String>, CliError> {
     let Some(item) = item else {
         return Ok(Vec::new());
     };

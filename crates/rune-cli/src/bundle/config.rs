@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Item, TableLike};
+use rune_toml::Value;
 
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
@@ -616,14 +616,8 @@ fn load_cargo_bundle_metadata(manifest_path: &Path, crate_dir: &Path) -> Result<
         .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", manifest_path.display())))?;
     let doc = parse_toml(&text, manifest_path)?;
     let Some(table) = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("metadata"))
-        .and_then(Item::as_table_like)
-        .and_then(|m| m.get("rune"))
-        .and_then(Item::as_table_like)
-        .and_then(|r| r.get("bundle"))
-        .and_then(Item::as_table_like)
+        .get(&["package", "metadata", "rune", "bundle"])
+        .filter(|v| v.is_table())
     else {
         return Ok(FileBundleConfig::default());
     };
@@ -642,13 +636,14 @@ pub(crate) fn load_rune_toml_bundle(crate_dir: &Path, workspace_root: &Path) -> 
         return Ok(None);
     };
     let doc = parse_toml(&text, &path)?;
-    let Some(table) = doc.get("bundle").and_then(Item::as_table_like) else { return Ok(None); };
+    let Some(table) = doc.get_key("bundle").filter(|v| v.is_table()) else { return Ok(None); };
     parse_bundle_table(table, &path, base_dir).map(Some)
 }
 
-fn reject_secret_keys(table: &dyn TableLike, path: &Path, prefix: &str) -> Result<(), CliError> {
-    for (key, item) in table.iter() {
-        let full = if prefix.is_empty() { key.to_string() } else { format!("{prefix}.{key}") };
+fn reject_secret_keys(table: &Value, path: &Path, prefix: &str) -> Result<(), CliError> {
+    let Some(entries) = table.as_table() else { return Ok(()); };
+    for (key, item) in entries {
+        let full = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
         let lower = key.to_ascii_lowercase();
         if FORBIDDEN_SECRET_PATTERNS.iter().any(|pat| lower.contains(pat)) {
             return Err(error_fmt(format_args!(
@@ -656,14 +651,14 @@ fn reject_secret_keys(table: &dyn TableLike, path: &Path, prefix: &str) -> Resul
                 path.display()
             )));
         }
-        if let Some(sub) = item.as_table_like() {
-            reject_secret_keys(sub, path, &full)?;
+        if item.is_table() {
+            reject_secret_keys(item, path, &full)?;
         }
     }
     Ok(())
 }
 
-fn parse_bundle_table(table: &dyn TableLike, path: &Path, base_dir: &Path) -> Result<FileBundleConfig, CliError> {
+fn parse_bundle_table(table: &Value, path: &Path, base_dir: &Path) -> Result<FileBundleConfig, CliError> {
     reject_secret_keys(table, path, "bundle")?;
     let mut cfg = FileBundleConfig::default();
     let get_str = |k: &str| table.get(k).map(|i| expect_string(i, k, path)).transpose();
@@ -696,9 +691,9 @@ fn parse_bundle_table(table: &dyn TableLike, path: &Path, base_dir: &Path) -> Re
     cfg.min_macos = get_str("min_macos")?;
     cfg.entitlements = get_str("entitlements")?.map(|s| resolve_relative(base_dir, Path::new(&s)));
     if let Some(item) = table.get("usage") {
-        let sub = item.as_table_like().ok_or_else(|| invalid_field(path, "usage", "must be a table of KEY = \"DESC\""))?;
-        for (k, v) in sub.iter() {
-            cfg.usage_descriptions.insert(k.to_string(), expect_string(v, &format!("usage.{k}"), path)?);
+        let sub = item.as_table().ok_or_else(|| invalid_field(path, "usage", "must be a table of KEY = \"DESC\""))?;
+        for (k, v) in sub {
+            cfg.usage_descriptions.insert(k.clone(), expect_string(v, &format!("usage.{k}"), path)?);
         }
     }
     cfg.mic = get_bool("mic")?;
@@ -764,15 +759,15 @@ fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
     error_fmt(format_args!("{}: `{key}` {rule}", path.display()))
 }
 
-fn expect_string(item: &Item, key: &str, path: &Path) -> Result<String, CliError> {
+fn expect_string(item: &Value, key: &str, path: &Path) -> Result<String, CliError> {
     item.as_str().map(ToString::to_string).ok_or_else(|| invalid_field(path, key, "must be a string"))
 }
 
-fn expect_bool(item: &Item, key: &str, path: &Path) -> Result<bool, CliError> {
+fn expect_bool(item: &Value, key: &str, path: &Path) -> Result<bool, CliError> {
     item.as_bool().ok_or_else(|| invalid_field(path, key, "must be a boolean"))
 }
 
-pub(crate) fn expect_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
+pub(crate) fn expect_string_array(item: &Value, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
     let arr = item.as_array().ok_or_else(|| invalid_field(path, key, "must be an array of strings"))?;
     let mut values = Vec::with_capacity(arr.len());
     for elem in arr.iter() {
