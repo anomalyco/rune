@@ -41,6 +41,11 @@ use super::timings::GpuTimer;
 /// or export [`PassTimings`] as JSON.
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub struct HeadlessStepper<S: 'static> {
+    pub(in crate::tooling::headless) inner: Box<StepperInner<S>>,
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+pub(in crate::tooling::headless) struct StepperInner<S: 'static> {
     rt: Box<Runtime<S>>,
     shared: Arc<crate::app::Shared<S>>,
     wake: HeadlessWake,
@@ -52,8 +57,9 @@ pub struct HeadlessStepper<S: 'static> {
     reports: FrameReports,
     observability: HostObservability,
     stage_acc: Rc<RefCell<StageAccumulator>>,
+    /// Declared before `gpu` so renderer background workers join before `Gpu` drops.
+    pub(super) renderer: Box<Renderer>,
     pub(super) gpu: Arc<Gpu>,
-    pub(super) renderer: Renderer,
     pub(super) target: Offscreen,
     pub(super) alpha: Option<AlphaSurface>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -84,18 +90,12 @@ pub struct HeadlessStepper<S: 'static> {
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-impl<S: 'static> Drop for HeadlessStepper<S> {
+impl<S: 'static> Drop for StepperInner<S> {
     fn drop(&mut self) {
         core::drop_sinks_core(
-            self.sink_failed,
-            &mut self.gpu_sink,
-            &mut self.frame_sink,
-            self.frame_sink_used,
-            &self.gpu.device,
+            self.sink_failed, &mut self.gpu_sink, &mut self.frame_sink, self.frame_sink_used, &self.gpu.device,
         );
-        if let Some(mut comp) = self.comp.take() {
-            comp.release_gpu();
-        }
+        if let Some(mut comp) = self.comp.take() { comp.release_gpu(); }
     }
 }
 
@@ -117,6 +117,14 @@ impl<S: 'static> App<S> {
         HeadlessStepper::with_gpu(self, gpu, config)
     }
 }
+
+#[cfg(all(
+    target_pointer_width = "64",
+    any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test),
+))]
+const _: () = assert!(
+    std::mem::size_of::<HeadlessStepper<[u8; 65_536]>>() == std::mem::size_of::<usize>()
+);
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[path = "stepper/core.rs"]
@@ -173,7 +181,7 @@ impl<S: 'static> HeadlessStepper<S> {
     fn build(
         mut app: App<S>,
         gpu: Arc<Gpu>,
-        prebuilt_renderer: Option<Renderer>,
+        prebuilt_renderer: Option<Box<Renderer>>,
         gpu_sink: Option<GpuSinkDriver>,
         config: HeadlessStepperConfig,
     ) -> Result<Self, String> {
@@ -229,45 +237,47 @@ impl<S: 'static> HeadlessStepper<S> {
         )?;
 
         Ok(Self {
-            rt,
-            shared,
-            wake,
-            comp,
-            settle_ready,
-            window_key,
-            on_ready,
-            reports,
-            observability,
-            stage_acc,
-            gpu,
-            renderer: setup.renderer,
-            target: setup.target,
-            alpha: setup.alpha,
-            #[cfg(not(target_arch = "wasm32"))]
-            gpu_timer: setup.gpu_timer,
-            frame_sink,
-            frame_sink_used: false,
-            gpu_sink,
-            sink_failed: false,
-            sink_frame_index: 0,
-            config,
-            target_format: setup.target_format,
-            size,
-            wp,
-            hp,
-            frame_index: 0,
-            time_s: 0.0,
-            virtual_clock_s: 0.0,
-            shutter_accum: super::shutter::ShutterAccumulator::new(),
-            rendered_any: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            target_has_readback_frame: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            cached_raw_readback: None,
-            last_timings: None,
-            prev_layer_allocations: setup.prev_layer_allocations,
-            timings_history: Vec::new(),
-            record_history: false,
+            inner: Box::new(StepperInner {
+                rt,
+                shared,
+                wake,
+                comp,
+                settle_ready,
+                window_key,
+                on_ready,
+                reports,
+                observability,
+                stage_acc,
+                renderer: setup.renderer,
+                gpu,
+                target: setup.target,
+                alpha: setup.alpha,
+                #[cfg(not(target_arch = "wasm32"))]
+                gpu_timer: setup.gpu_timer,
+                frame_sink,
+                frame_sink_used: false,
+                gpu_sink,
+                sink_failed: false,
+                sink_frame_index: 0,
+                config,
+                target_format: setup.target_format,
+                size,
+                wp,
+                hp,
+                frame_index: 0,
+                time_s: 0.0,
+                virtual_clock_s: 0.0,
+                shutter_accum: super::shutter::ShutterAccumulator::new(),
+                rendered_any: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                target_has_readback_frame: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                cached_raw_readback: None,
+                last_timings: None,
+                prev_layer_allocations: setup.prev_layer_allocations,
+                timings_history: Vec::new(),
+                record_history: false,
+            }),
         })
     }
 
@@ -276,14 +286,14 @@ impl<S: 'static> HeadlessStepper<S> {
     /// work, renders synchronously to the offscreen GPU target, and returns [`PassTimings`].
     pub fn step_frame(&mut self) -> Result<PassTimings, String> {
         if let Some(shutter) = self.active_shutter() { return self.step_frame_shuttered(shutter); }
-        let (dt, next_index, next_time) = if !self.rendered_any {
+        let (dt, next_index, next_time) = if !self.inner.rendered_any {
             (0.0, 0, 0.0)
         } else {
-            let dt = 1.0 / self.config.fps;
-            let idx = self.frame_index.saturating_add(1);
+            let dt = 1.0 / self.inner.config.fps;
+            let idx = self.inner.frame_index.saturating_add(1);
             (dt, idx, idx as f64 * dt)
         };
-        self.execute_rendered_frame(dt, next_index, next_time, !self.rendered_any)
+        self.execute_rendered_frame(dt, next_index, next_time, !self.inner.rendered_any)
     }
 
     /// Advances the app by `count` consecutive deterministic frames, returning their timings in order.
@@ -304,15 +314,15 @@ impl<S: 'static> HeadlessStepper<S> {
         if let Some(shutter) = self.active_shutter() {
             return self.step_by_shuttered(shutter, dt);
         }
-        if !self.rendered_any {
+        if !self.inner.rendered_any {
             if dt <= 1e-12 {
                 return self.execute_rendered_frame(0.0, 0, 0.0, true);
             }
             self.step_intermediate(0.0, 0, 0.0, true)?;
             return self.execute_rendered_frame(dt, 1, dt, false);
         }
-        let next_index = self.frame_index.saturating_add(1);
-        let next_time = self.time_s + dt;
+        let next_index = self.inner.frame_index.saturating_add(1);
+        let next_time = self.inner.time_s + dt;
         self.execute_rendered_frame(dt, next_index, next_time, false)
     }
 
@@ -320,21 +330,21 @@ impl<S: 'static> HeadlessStepper<S> {
     /// `1.0 / fps` steps, settling pending work and rendering `target_frame` synchronously.
     /// Returns an error if `target_frame` is earlier than the current frame.
     pub fn seek_to_frame(&mut self, target_frame: u64) -> Result<PassTimings, String> {
-        if self.rendered_any && target_frame < self.frame_index {
-            return Err(seek_back_frame(self.frame_index, target_frame));
+        if self.inner.rendered_any && target_frame < self.inner.frame_index {
+            return Err(seek_back_frame(self.inner.frame_index, target_frame));
         }
-        let dt = 1.0 / self.config.fps;
+        let dt = 1.0 / self.inner.config.fps;
         if let Some(shutter) = self.active_shutter() { return self.seek_to_frame_shuttered(shutter, target_frame); }
-        if !self.rendered_any {
+        if !self.inner.rendered_any {
             if target_frame == 0 {
                 return self.execute_rendered_frame(0.0, 0, 0.0, true);
             }
             self.step_intermediate(0.0, 0, 0.0, true)?;
-        } else if target_frame == self.frame_index {
-            return self.execute_rendered_frame(0.0, self.frame_index, self.time_s, false);
+        } else if target_frame == self.inner.frame_index {
+            return self.execute_rendered_frame(0.0, self.inner.frame_index, self.inner.time_s, false);
         }
-        while self.frame_index + 1 < target_frame {
-            let next_idx = self.frame_index + 1;
+        while self.inner.frame_index + 1 < target_frame {
+            let next_idx = self.inner.frame_index + 1;
             self.step_intermediate(dt, next_idx, next_idx as f64 * dt, false)?;
         }
         self.execute_rendered_frame(dt, target_frame, target_frame as f64 * dt, false)
@@ -348,36 +358,36 @@ impl<S: 'static> HeadlessStepper<S> {
         if !target_time_s.is_finite() || target_time_s < 0.0 {
             return Err(bad_seek_time(target_time_s));
         }
-        if self.rendered_any && target_time_s + 1e-12 < self.time_s {
-            return Err(seek_back_time(self.time_s, target_time_s));
+        if self.inner.rendered_any && target_time_s + 1e-12 < self.inner.time_s {
+            return Err(seek_back_time(self.inner.time_s, target_time_s));
         }
         if let Some(shutter) = self.active_shutter() { return self.seek_to_time_shuttered(shutter, target_time_s); }
-        if !self.rendered_any && target_time_s <= 1e-12 {
+        if !self.inner.rendered_any && target_time_s <= 1e-12 {
             return self.execute_rendered_frame(0.0, 0, 0.0, true);
         }
-        if self.rendered_any && (target_time_s - self.time_s).abs() <= 1e-12 {
-            return self.execute_rendered_frame(0.0, self.frame_index, self.time_s, false);
+        if self.inner.rendered_any && (target_time_s - self.inner.time_s).abs() <= 1e-12 {
+            return self.execute_rendered_frame(0.0, self.inner.frame_index, self.inner.time_s, false);
         }
-        if !self.rendered_any {
+        if !self.inner.rendered_any {
             self.step_intermediate(0.0, 0, 0.0, true)?;
         }
-        let dt = 1.0 / self.config.fps;
-        let delta = (target_time_s - self.time_s).max(0.0);
+        let dt = 1.0 / self.inner.config.fps;
+        let delta = (target_time_s - self.inner.time_s).max(0.0);
         let full_steps = ((delta / dt) + 1e-9).floor() as u64;
-        let remainder = target_time_s - (self.time_s + full_steps as f64 * dt);
+        let remainder = target_time_s - (self.inner.time_s + full_steps as f64 * dt);
         let has_remainder = remainder > 1e-9;
         if full_steps == 0 {
-            let next_idx = self.frame_index.saturating_add(1);
+            let next_idx = self.inner.frame_index.saturating_add(1);
             return self.execute_rendered_frame(delta, next_idx, target_time_s, false);
         }
         let intermediate_steps = if has_remainder { full_steps } else { full_steps.saturating_sub(1) };
         for _ in 0..intermediate_steps {
-            let next_idx = self.frame_index.saturating_add(1);
-            let next_t = self.time_s + dt;
+            let next_idx = self.inner.frame_index.saturating_add(1);
+            let next_t = self.inner.time_s + dt;
             self.step_intermediate(dt, next_idx, next_t, false)?;
         }
         let final_dt = if has_remainder { remainder } else { dt };
-        let final_idx = self.frame_index.saturating_add(1);
+        let final_idx = self.inner.frame_index.saturating_add(1);
         self.execute_rendered_frame(final_dt, final_idx, target_time_s, false)
     }
 
@@ -387,7 +397,7 @@ impl<S: 'static> HeadlessStepper<S> {
     pub fn read_rgba_buffer(&mut self) -> Result<RgbaFrame, String> {
         if let Some(frame) = self.read_shutter_rgba() { return Ok(frame); }
         let (format, premultiplied, width, height) =
-            (self.target_format, self.alpha.is_none(), self.wp, self.hp);
+            (self.inner.target_format, self.inner.alpha.is_none(), self.inner.wp, self.inner.hp);
         let raw = self.read_raw_target_bytes()?;
         Ok(core::decode_rgba_frame_core(raw, format, premultiplied, width, height))
     }
@@ -397,7 +407,7 @@ impl<S: 'static> HeadlessStepper<S> {
     #[inline]
     pub fn read_linear_rgba_buffer(&mut self) -> Result<LinearRgbaFrame, String> {
         if let Some(frame) = self.read_shutter_linear() { return Ok(frame); }
-        let (format, width, height) = (self.target_format, self.wp, self.hp);
+        let (format, width, height) = (self.inner.target_format, self.inner.wp, self.inner.hp);
         let raw = self.read_raw_target_bytes()?;
         Ok(core::decode_linear_rgba_frame_core(raw, format, width, height))
     }
@@ -414,23 +424,23 @@ impl<S: 'static> HeadlessStepper<S> {
     pub fn resize(&mut self, size: (f32, f32), scale: f32) -> Result<(), String> {
         let shutter_active = self.active_shutter().is_some();
         core::resize_stepper_core(
-            self.rt.core_mut(),
-            &self.gpu,
-            &mut self.config,
-            &mut self.size,
-            &mut self.wp,
-            &mut self.hp,
-            &mut self.target,
-            &mut self.alpha,
-            self.target_format,
-            &mut self.gpu_sink,
-            self.frame_sink.is_some(),
-            &mut self.sink_failed,
-            &mut self.shutter_accum,
+            self.inner.rt.core_mut(),
+            &self.inner.gpu,
+            &mut self.inner.config,
+            &mut self.inner.size,
+            &mut self.inner.wp,
+            &mut self.inner.hp,
+            &mut self.inner.target,
+            &mut self.inner.alpha,
+            self.inner.target_format,
+            &mut self.inner.gpu_sink,
+            self.inner.frame_sink.is_some(),
+            &mut self.inner.sink_failed,
+            &mut self.inner.shutter_accum,
             #[cfg(not(target_arch = "wasm32"))]
-            &mut self.target_has_readback_frame,
+            &mut self.inner.target_has_readback_frame,
             #[cfg(not(target_arch = "wasm32"))]
-            &mut self.cached_raw_readback,
+            &mut self.inner.cached_raw_readback,
             shutter_active,
             size,
             scale,
@@ -445,76 +455,76 @@ impl<S: 'static> HeadlessStepper<S> {
     /// unfinished sinks while discarding finish errors.
     #[inline]
     pub fn finish(mut self) -> Result<(), String> {
-        let failed = self.sink_failed;
-        self.sink_failed = true;
-        let gpu_sink = self.gpu_sink.take();
-        let frame_sink = self.frame_sink.take();
-        core::finish_sinks_core(failed, gpu_sink, frame_sink, self.frame_sink_used, &self.gpu.device)
+        let failed = self.inner.sink_failed;
+        self.inner.sink_failed = true;
+        let gpu_sink = self.inner.gpu_sink.take();
+        let frame_sink = self.inner.frame_sink.take();
+        core::finish_sinks_core(failed, gpu_sink, frame_sink, self.inner.frame_sink_used, &self.inner.gpu.device)
     }
 
     /// Enables or disables accumulating every rendered frame's [`PassTimings`] into [`Self::timings_history`].
     #[inline]
-    pub fn set_record_history(&mut self, enabled: bool) { self.record_history = enabled; }
+    pub fn set_record_history(&mut self, enabled: bool) { self.inner.record_history = enabled; }
     /// Clears recorded [`Self::timings_history`].
     #[inline]
-    pub fn clear_timings_history(&mut self) { self.timings_history.clear(); }
+    pub fn clear_timings_history(&mut self) { self.inner.timings_history.clear(); }
     /// Returns the most recently rendered frame's [`PassTimings`], if any frame has been rendered.
     #[inline]
-    pub fn last_timings(&self) -> Option<&PassTimings> { self.last_timings.as_ref() }
+    pub fn last_timings(&self) -> Option<&PassTimings> { self.inner.last_timings.as_ref() }
     /// Returns all accumulated [`PassTimings`] recorded while [`Self::set_record_history`] was on.
     #[inline]
-    pub fn timings_history(&self) -> &[PassTimings] { &self.timings_history }
+    pub fn timings_history(&self) -> &[PassTimings] { &self.inner.timings_history }
 
     /// Exports recorded [`Self::timings_history`] (or the single [`Self::last_timings`] entry if
     /// history recording is off) as a JSON array string.
     #[inline]
     pub fn export_timings_json(&self) -> String {
-        core::export_timings_json_core(&self.timings_history, self.last_timings.as_ref())
+        core::export_timings_json_core(&self.inner.timings_history, self.inner.last_timings.as_ref())
     }
 
     /// Current zero-based frame index.
     #[inline]
-    pub const fn frame_index(&self) -> u64 { self.frame_index }
+    pub const fn frame_index(&self) -> u64 { self.inner.frame_index }
     /// Current virtual timeline timestamp in seconds.
     #[inline]
-    pub const fn time_s(&self) -> f64 { self.time_s }
+    pub const fn time_s(&self) -> f64 { self.inner.time_s }
     /// Current physical pixel dimensions `(width, height)`.
     #[inline]
-    pub const fn pixel_size(&self) -> (u32, u32) { (self.wp, self.hp) }
+    pub const fn pixel_size(&self) -> (u32, u32) { (self.inner.wp, self.inner.hp) }
     /// Current logical viewport size in points `(width, height)`.
     #[inline]
-    pub const fn logical_size(&self) -> (f32, f32) { self.size }
+    pub const fn logical_size(&self) -> (f32, f32) { self.inner.size }
     /// Current device scale factor.
     #[inline]
-    pub const fn scale(&self) -> f32 { self.config.scale }
+    pub const fn scale(&self) -> f32 { self.inner.config.scale }
     /// Configured virtual frame rate in frames per second.
     #[inline]
-    pub const fn fps(&self) -> f64 { self.config.fps }
+    pub const fn fps(&self) -> f64 { self.inner.config.fps }
     /// Borrows the underlying [`Runtime<S>`].
     #[inline]
-    pub fn runtime(&self) -> &Runtime<S> { &self.rt }
+    pub fn runtime(&self) -> &Runtime<S> { &self.inner.rt }
     /// Mutably borrows the underlying [`Runtime<S>`] (e.g. to inject input between stepped frames).
     #[inline]
-    pub fn runtime_mut(&mut self) -> &mut Runtime<S> { &mut self.rt }
+    pub fn runtime_mut(&mut self) -> &mut Runtime<S> { &mut self.inner.rt }
     /// Borrows the app's state `S`.
     #[inline]
-    pub fn state(&self) -> &S { &self.rt.state }
+    pub fn state(&self) -> &S { &self.inner.rt.state }
     /// Mutably borrows the app's state `S`.
     #[inline]
-    pub fn state_mut(&mut self) -> &mut S { &mut self.rt.state }
+    pub fn state_mut(&mut self) -> &mut S { &mut self.inner.rt.state }
     /// Runs a state update closure with [`Tx`] against the underlying runtime.
     #[inline]
-    pub fn update(&mut self, f: impl FnOnce(&mut S, &mut Tx)) { self.rt.update(f); }
+    pub fn update(&mut self, f: impl FnOnce(&mut S, &mut Tx)) { self.inner.rt.update(f); }
     /// Borrows the shared [`Gpu`] device.
     #[inline]
-    pub fn gpu(&self) -> &Arc<Gpu> { &self.gpu }
+    pub fn gpu(&self) -> &Arc<Gpu> { &self.inner.gpu }
     /// Borrows the offscreen [`Renderer`].
     #[inline]
-    pub fn renderer(&self) -> &Renderer { &self.renderer }
+    pub fn renderer(&self) -> &Renderer { &self.inner.renderer }
 
     #[inline]
     pub(super) fn gpu_encode(&self) -> CaptureEncode {
-        self.gpu_sink.as_ref().map_or(CaptureEncode::Native, GpuSinkDriver::encode)
+        self.inner.gpu_sink.as_ref().map_or(CaptureEncode::Native, GpuSinkDriver::encode)
     }
 
     #[inline]
@@ -526,11 +536,11 @@ impl<S: 'static> HeadlessStepper<S> {
     #[inline]
     fn read_raw_target_bytes(&mut self) -> Result<&[u8], String> {
         core::read_raw_target_bytes_core(
-            self.rendered_any,
-            self.target_has_readback_frame,
-            &self.target,
-            &self.gpu,
-            &mut self.cached_raw_readback,
+            self.inner.rendered_any,
+            self.inner.target_has_readback_frame,
+            &self.inner.target,
+            &self.inner.gpu,
+            &mut self.inner.cached_raw_readback,
         )
     }
 

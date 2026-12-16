@@ -21,37 +21,37 @@ const SETTLE_POLL_STEP: Duration = Duration::from_millis(2);
 
 impl<S: 'static> HeadlessStepper<S> {
     fn drain_shared_updates(&mut self) {
-        for update in self.shared.take_updates() {
-            let _ = self.rt.update_if(update);
+        for update in self.inner.shared.take_updates() {
+            let _ = self.inner.rt.update_if(update);
         }
     }
 
     fn run_settle_layout(&mut self) -> u32 {
-        if self.config.settle_passes == 0 {
+        if self.inner.config.settle_passes == 0 {
             return 0;
         }
         let (passes, _) = {
-            let (core, mut driver) = self.rt.split_mut();
-            core.settle_layout_passes(&mut driver, self.config.settle_passes)
+            let (core, mut driver) = self.inner.rt.split_mut();
+            core.settle_layout_passes(&mut driver, self.inner.config.settle_passes)
         };
         passes as u32
     }
 
     fn step_runtime_and_settle(&mut self, dt: f64, is_first_frame: bool) -> (u32, bool) {
         self.drain_shared_updates();
-        let _ = self.rt.frame(dt);
+        let _ = self.inner.rt.frame(dt);
         {
-            let (core, mut driver) = self.rt.split_mut();
+            let (core, mut driver) = self.inner.rt.split_mut();
             core.open_popup_headless(&mut driver);
         }
         let mut settle_passes = self.run_settle_layout();
         let mut settled = true;
-        if let Some((timeout, _)) = self.settle_ready.as_ref() {
+        if let Some((timeout, _)) = self.inner.settle_ready.as_ref() {
             let timeout = *timeout;
             let start = crate::time::now();
             let deadline = start.checked_add(timeout);
             loop {
-                let is_ready = self.settle_ready.as_mut().is_none_or(|(_, pred)| pred(&self.rt.state));
+                let is_ready = self.inner.settle_ready.as_mut().is_none_or(|(_, pred)| pred(&self.inner.rt.state));
                 if is_ready { break; }
                 if deadline.is_some_and(|d| crate::time::now() >= d) {
                     settled = false;
@@ -60,23 +60,23 @@ impl<S: 'static> HeadlessStepper<S> {
                 let wait = deadline.map_or(SETTLE_POLL_STEP, |d| {
                     d.saturating_duration_since(crate::time::now()).min(SETTLE_POLL_STEP)
                 });
-                let _ = self.wake.wait_timeout(wait);
+                let _ = self.inner.wake.wait_timeout(wait);
                 self.drain_shared_updates();
-                let ready_before = self.settle_ready.as_mut().is_none_or(|(_, pred)| pred(&self.rt.state));
-                let _ = self.rt.frame(0.0);
+                let ready_before = self.inner.settle_ready.as_mut().is_none_or(|(_, pred)| pred(&self.inner.rt.state));
+                let _ = self.inner.rt.frame(0.0);
                 settle_passes = settle_passes.saturating_add(self.run_settle_layout());
                 if ready_before { break; }
-                let ready_after = self.settle_ready.as_mut().is_none_or(|(_, pred)| pred(&self.rt.state));
+                let ready_after = self.inner.settle_ready.as_mut().is_none_or(|(_, pred)| pred(&self.inner.rt.state));
                 if ready_after {
                     self.drain_shared_updates();
-                    let _ = self.rt.frame(0.0);
+                    let _ = self.inner.rt.frame(0.0);
                     settle_passes = settle_passes.saturating_add(self.run_settle_layout());
                     break;
                 }
             }
         }
-        if is_first_frame && let Some(mut on_ready) = self.on_ready.take() {
-            let handle = crate::WindowHandle::new(&self.window_key);
+        if is_first_frame && let Some(mut on_ready) = self.inner.on_ready.take() {
+            let handle = crate::WindowHandle::new(&self.inner.window_key);
             on_ready(&handle);
         }
         (settle_passes, settled)
@@ -84,7 +84,7 @@ impl<S: 'static> HeadlessStepper<S> {
 
     #[inline]
     pub(in crate::tooling::headless) fn ensure_sinks_healthy(&self) -> Result<(), String> {
-        ensure_sinks_healthy_core(self.sink_failed)
+        ensure_sinks_healthy_core(self.inner.sink_failed)
     }
 
     fn fail_pending_captures(
@@ -92,7 +92,7 @@ impl<S: 'static> HeadlessStepper<S> {
         batch: Option<crate::frame::capture::GpuCaptureBatch>,
         reason: &str,
     ) {
-        let (core, mut driver) = self.rt.split_mut();
+        let (core, mut driver) = self.inner.rt.split_mut();
         fail_pending_captures_core(core, &mut driver, batch, reason);
     }
 
@@ -104,24 +104,24 @@ impl<S: 'static> HeadlessStepper<S> {
         is_first_frame: bool,
     ) -> Result<(), String> {
         self.ensure_sinks_healthy()?;
-        if self.comp.is_some()
-            || self.rt.core().has_pending_frame_captures()
-            || self.rt.core().has_pending_after_presented()
+        if self.inner.comp.is_some()
+            || self.inner.rt.core().has_pending_frame_captures()
+            || self.inner.rt.core().has_pending_after_presented()
         {
-            self.shutter_accum.clear();
+            self.inner.shutter_accum.clear();
             drop(self.execute_rendered_frame_inner(dt, frame_index, time_s, is_first_frame, true, false)?);
             return Ok(());
         }
         let _ = self.step_runtime_and_settle(dt, is_first_frame);
-        self.frame_index = frame_index;
-        self.time_s = time_s;
-        self.virtual_clock_s += dt;
-        self.shutter_accum.clear();
-        self.rendered_any = true;
+        self.inner.frame_index = frame_index;
+        self.inner.time_s = time_s;
+        self.inner.virtual_clock_s += dt;
+        self.inner.shutter_accum.clear();
+        self.inner.rendered_any = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.target_has_readback_frame = false;
-            self.cached_raw_readback = None;
+            self.inner.target_has_readback_frame = false;
+            self.inner.cached_raw_readback = None;
         }
         Ok(())
     }
@@ -134,7 +134,7 @@ impl<S: 'static> HeadlessStepper<S> {
         time_s: f64,
         is_first_frame: bool,
     ) -> Result<PassTimings, String> {
-        self.shutter_accum.clear();
+        self.inner.shutter_accum.clear();
         self.execute_rendered_frame_inner(dt, frame_index, time_s, is_first_frame, true, true)
     }
 
@@ -147,18 +147,18 @@ impl<S: 'static> HeadlessStepper<S> {
         record: bool,
         deliver_sinks: bool,
     ) -> Result<PassTimings, String> {
-        ensure_sinks_healthy_core(self.sink_failed)?;
-        if self.gpu.is_lost() {
+        ensure_sinks_healthy_core(self.inner.sink_failed)?;
+        if self.inner.gpu.is_lost() {
             return Err("GPU device was lost during headless stepping".into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.cached_raw_readback = None;
-            self.target_has_readback_frame = false;
+            self.inner.cached_raw_readback = None;
+            self.inner.target_has_readback_frame = false;
         }
-        self.stage_acc.borrow_mut().reset();
+        self.inner.stage_acc.borrow_mut().reset();
         let frame_start = crate::time::now();
-        let mut frame_scope = self.observability.enter_frame(&mut self.reports);
+        let mut frame_scope = self.inner.observability.enter_frame(&mut self.inner.reports);
         let saved_attempt = frame_scope.saved_attempt();
 
         let (settle_passes, settled) = {
@@ -167,110 +167,110 @@ impl<S: 'static> HeadlessStepper<S> {
         };
         let shutter_active = self.active_shutter().is_some();
         if let Err(err) = sync_blend_mode_core(
-            self.rt.core_mut(),
-            &self.gpu,
-            &mut self.renderer,
-            &mut self.target,
-            &mut self.alpha,
-            &mut self.target_format,
-            &mut self.gpu_sink,
-            self.frame_sink.is_some(),
-            &mut self.sink_failed,
-            self.config.pixel_format,
+            self.inner.rt.core_mut(),
+            &self.inner.gpu,
+            &mut self.inner.renderer,
+            &mut self.inner.target,
+            &mut self.inner.alpha,
+            &mut self.inner.target_format,
+            &mut self.inner.gpu_sink,
+            self.inner.frame_sink.is_some(),
+            &mut self.inner.sink_failed,
+            self.inner.config.pixel_format,
             shutter_active,
-            self.wp,
-            self.hp,
+            self.inner.wp,
+            self.inner.hp,
         ) {
             self.fail_pending_captures(None, &err);
             frame_scope.end();
-            self.reports.end_attempt(saved_attempt);
+            self.inner.reports.end_attempt(saved_attempt);
             return Err(err);
         }
         let update_ms = sanitize_ms(frame_start.elapsed().as_secs_f64() * 1000.0);
 
         let upload_ms = upload_gpu_resources_core(
-            &mut self.renderer,
-            &self.gpu,
-            self.rt.core_mut(),
-            (self.wp, self.hp),
+            &mut self.inner.renderer,
+            &self.inner.gpu,
+            self.inner.rt.core_mut(),
+            (self.inner.wp, self.inner.hp),
         );
 
         let hdr_encode = self.has_hdr_gpu_encode();
-        let want_cpu_sink = deliver_sinks && self.frame_sink.is_some();
-        let sink_index = self.sink_frame_index;
+        let want_cpu_sink = deliver_sinks && self.inner.frame_sink.is_some();
+        let sink_index = self.inner.sink_frame_index;
         let acquired = match acquire_gpu_sink_frame_core(
             deliver_sinks,
             want_cpu_sink,
-            self.rt.core().has_pending_frame_captures(),
-            self.rt.srgb_blend(),
-            self.renderer.srgb_blend(),
-            self.config.pixel_format,
-            self.config.scale,
-            (self.wp, self.hp),
+            self.inner.rt.core().has_pending_frame_captures(),
+            self.inner.rt.srgb_blend(),
+            self.inner.renderer.srgb_blend(),
+            self.inner.config.pixel_format,
+            self.inner.config.scale,
+            (self.inner.wp, self.inner.hp),
             sink_index,
             time_s,
-            &self.gpu,
-            &mut self.gpu_sink,
-            &mut self.sink_failed,
+            &self.inner.gpu,
+            &mut self.inner.gpu_sink,
+            &mut self.inner.sink_failed,
         ) {
             Ok(frame) => frame,
             Err(err) => {
                 self.fail_pending_captures(None, &err);
                 frame_scope.end();
-                self.reports.end_attempt(saved_attempt);
+                self.inner.reports.end_attempt(saved_attempt);
                 return Err(err);
             }
         };
 
         let encode_start = crate::time::now();
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let has_comp = self.comp.is_some();
+        let mut encoder = self.inner.gpu.device.create_command_encoder(&Default::default());
+        let has_comp = self.inner.comp.is_some();
         let draw_start = crate::time::now();
         #[cfg(not(target_arch = "wasm32"))]
         let mut recorded_gpu_timestamps = false;
         let (draw_ms, alpha_ms, capture_batch, copied_to_target) = {
             let (out_texture, out_view) = match acquired.as_ref() {
                 Some(gf) if !hdr_encode => (&gf.texture, &gf.view),
-                _ => (self.target.texture(), &self.target.view),
+                _ => (self.inner.target.texture(), &self.inner.target.view),
             };
-            let view = self.alpha.as_ref().map_or(out_view, |a| &a.view);
-            if let Some(comp) = self.comp.as_deref_mut() {
+            let view = self.inner.alpha.as_ref().map_or(out_view, |a| &a.view);
+            if let Some(comp) = self.inner.comp.as_deref_mut() {
                 let _encode = StageGuard::enter(FrameStage::Encode);
                 #[cfg(not(target_arch = "wasm32"))]
-                let bracketed = self
+                let bracketed = self.inner
                     .gpu_timer
                     .as_ref()
                     .is_some_and(|timer| timer.write_begin(&mut encoder));
                 let _ = crate::frame::compositor::render(
                     Some(comp),
-                    &mut self.rt,
+                    &mut self.inner.rt,
                     crate::frame::compositor::CompositorArgs {
-                        device: &self.gpu.device,
-                        queue: &self.gpu.queue,
+                        device: &self.inner.gpu.device,
+                        queue: &self.inner.gpu.queue,
                         encoder: &mut encoder,
                         target: view,
-                        format: self.target_format,
-                        size: (self.wp, self.hp),
+                        format: self.inner.target_format,
+                        size: (self.inner.wp, self.inner.hp),
                         dt,
                         update_ms,
-                        ui: &mut self.renderer,
+                        ui: &mut self.inner.renderer,
                     },
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                if bracketed && let Some(timer) = self.gpu_timer.as_ref() {
+                if bracketed && let Some(timer) = self.inner.gpu_timer.as_ref() {
                     timer.write_end(&mut encoder);
                     recorded_gpu_timestamps = true;
                 }
             } else {
                 let did_ts = encode_default_ui_pass_core(
-                    self.rt.core_mut(),
-                    &self.gpu,
-                    &mut self.renderer,
+                    self.inner.rt.core_mut(),
+                    &self.inner.gpu,
+                    &mut self.inner.renderer,
                     &mut encoder,
                     view,
-                    (self.wp, self.hp),
+                    (self.inner.wp, self.inner.hp),
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.gpu_timer.as_ref(),
+                    self.inner.gpu_timer.as_ref(),
                 );
                 #[cfg(not(target_arch = "wasm32"))]
                 { recorded_gpu_timestamps = did_ts; }
@@ -279,16 +279,16 @@ impl<S: 'static> HeadlessStepper<S> {
             }
             let draw_ms = sanitize_ms(draw_start.elapsed().as_secs_f64() * 1000.0);
             let (alpha_ms, capture_batch, copied_to_target) = post_draw_encode_core(
-                self.rt.core_mut(),
-                &self.gpu,
+                self.inner.rt.core_mut(),
+                &self.inner.gpu,
                 &mut encoder,
-                self.alpha.as_ref(),
-                &self.target,
+                self.inner.alpha.as_ref(),
+                &self.inner.target,
                 out_texture,
                 out_view,
-                self.target_format,
-                (self.wp, self.hp),
-                self.config.scale,
+                self.inner.target_format,
+                (self.inner.wp, self.inner.hp),
+                self.inner.config.scale,
                 acquired.is_some(),
                 hdr_encode,
                 want_cpu_sink,
@@ -297,25 +297,25 @@ impl<S: 'static> HeadlessStepper<S> {
         };
 
         let submit_out = match submit_and_deliver_core(
-            self.rt.core_mut(),
-            &self.gpu,
-            &mut self.renderer,
-            &self.target,
-            self.alpha.as_ref(),
+            self.inner.rt.core_mut(),
+            &self.inner.gpu,
+            &mut self.inner.renderer,
+            &self.inner.target,
+            self.inner.alpha.as_ref(),
             #[cfg(not(target_arch = "wasm32"))]
-            self.gpu_timer.as_mut(),
+            self.inner.gpu_timer.as_mut(),
             #[cfg(not(target_arch = "wasm32"))]
             recorded_gpu_timestamps,
-            &mut self.gpu_sink,
-            &mut self.frame_sink,
-            &mut self.frame_sink_used,
-            &mut self.sink_failed,
-            &mut self.sink_frame_index,
-            &mut self.reports,
+            &mut self.inner.gpu_sink,
+            &mut self.inner.frame_sink,
+            &mut self.inner.frame_sink_used,
+            &mut self.inner.sink_failed,
+            &mut self.inner.sink_frame_index,
+            &mut self.inner.reports,
             #[cfg(not(target_arch = "wasm32"))]
-            &mut self.target_has_readback_frame,
+            &mut self.inner.target_has_readback_frame,
             #[cfg(not(target_arch = "wasm32"))]
-            &mut self.cached_raw_readback,
+            &mut self.inner.cached_raw_readback,
             SubmitArgs {
                 encoder,
                 acquired,
@@ -324,13 +324,13 @@ impl<S: 'static> HeadlessStepper<S> {
                 deliver_sinks,
                 want_cpu_sink,
                 #[cfg(not(target_arch = "wasm32"))]
-                target_format: self.target_format,
+                target_format: self.inner.target_format,
                 #[cfg(not(target_arch = "wasm32"))]
-                wp: self.wp,
+                wp: self.inner.wp,
                 #[cfg(not(target_arch = "wasm32"))]
-                hp: self.hp,
+                hp: self.inner.hp,
                 #[cfg(not(target_arch = "wasm32"))]
-                scale: self.config.scale,
+                scale: self.inner.config.scale,
                 #[cfg(not(target_arch = "wasm32"))]
                 sink_index,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -345,25 +345,25 @@ impl<S: 'static> HeadlessStepper<S> {
                     self.fail_pending_captures(err.batch, &err.message);
                 }
                 frame_scope.end();
-                self.reports.end_attempt(saved_attempt);
+                self.inner.reports.end_attempt(saved_attempt);
                 return Err(err.message);
             }
         };
 
         frame_scope.end();
         Ok(finish_timings_core(
-            self.rt.core(),
-            &self.renderer,
-            &self.stage_acc,
-            &mut self.reports,
-            &mut self.prev_layer_allocations,
-            &mut self.frame_index,
-            &mut self.time_s,
-            &mut self.virtual_clock_s,
-            &mut self.rendered_any,
-            &mut self.last_timings,
-            &mut self.timings_history,
-            self.record_history,
+            self.inner.rt.core(),
+            &self.inner.renderer,
+            &self.inner.stage_acc,
+            &mut self.inner.reports,
+            &mut self.inner.prev_layer_allocations,
+            &mut self.inner.frame_index,
+            &mut self.inner.time_s,
+            &mut self.inner.virtual_clock_s,
+            &mut self.inner.rendered_any,
+            &mut self.inner.last_timings,
+            &mut self.inner.timings_history,
+            self.inner.record_history,
             FinishTimingsArgs {
                 saved_attempt,
                 encoded_stamp: submit_out.encoded_stamp,
@@ -393,20 +393,20 @@ impl<S: 'static> HeadlessStepper<S> {
         time_s: f64,
     ) -> Result<(), String> {
         deliver_shuttered_sinks_core(
-            self.rt.srgb_blend(),
-            &self.gpu,
-            &self.renderer,
-            &self.target,
-            self.alpha.is_none(),
-            self.target_format,
-            (self.wp, self.hp),
-            &self.config,
-            &self.shutter_accum,
-            &mut self.frame_sink,
-            &mut self.frame_sink_used,
-            &mut self.gpu_sink,
-            &mut self.sink_failed,
-            &mut self.sink_frame_index,
+            self.inner.rt.srgb_blend(),
+            &self.inner.gpu,
+            &self.inner.renderer,
+            &self.inner.target,
+            self.inner.alpha.is_none(),
+            self.inner.target_format,
+            (self.inner.wp, self.inner.hp),
+            &self.inner.config,
+            &self.inner.shutter_accum,
+            &mut self.inner.frame_sink,
+            &mut self.inner.frame_sink_used,
+            &mut self.inner.gpu_sink,
+            &mut self.inner.sink_failed,
+            &mut self.inner.sink_frame_index,
             time_s,
         )
     }

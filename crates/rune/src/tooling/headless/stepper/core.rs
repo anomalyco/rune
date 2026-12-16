@@ -37,7 +37,7 @@ pub(super) struct InitStepperCoreArgs<'a> {
 }
 
 pub(super) struct InitStepperGpu {
-    pub(super) renderer: Renderer,
+    pub(super) renderer: Box<Renderer>,
     pub(super) target: Offscreen,
     pub(super) alpha: Option<AlphaSurface>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -62,13 +62,69 @@ pub(super) fn validate_existing_gpu(config: &HeadlessStepperConfig, gpu: &Gpu) -
     Ok(())
 }
 
+/// Stack size for headless GPU and renderer initialization so callers on 1 MiB default main-thread
+/// stacks (such as Windows/MSVC debug builds) do not overflow during driver or shader setup.
+#[cfg(not(target_arch = "wasm32"))]
+const STEPPER_INIT_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn run_on_stepper_init_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    #[cfg(test)]
+    let (refuse_classic, refuse_windfoil) = (
+        crate::render::shader_check::refuse_classic(),
+        crate::render::shader_check::refuse_windfoil(),
+    );
+    let slot = std::sync::Mutex::new(Some(f));
+    let outcome = std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .name("rune-stepper-init".into())
+            .stack_size(STEPPER_INIT_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                let run = || {
+                    let Some(task) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                        return None;
+                    };
+                    #[cfg(target_vendor = "apple")]
+                    let out = rune_objc::autoreleasepool(task);
+                    #[cfg(not(target_vendor = "apple"))]
+                    let out = task();
+                    Some(out)
+                };
+                #[cfg(test)]
+                {
+                    crate::render::shader_check::with_classic_shader_refused(refuse_classic, || {
+                        crate::render::shader_check::with_windfoil_shader_refused(
+                            refuse_windfoil,
+                            run,
+                        )
+                    })
+                }
+                #[cfg(not(test))]
+                run()
+            });
+        match spawned {
+            Ok(handle) => Some(handle.join()),
+            Err(_) => None,
+        }
+    });
+    match outcome {
+        Some(Ok(Some(value))) => value,
+        Some(Err(payload)) => std::panic::resume_unwind(payload),
+        Some(Ok(None)) | None => match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(task) => task(),
+            None => unreachable!("stepper init task runs exactly once"),
+        },
+    }
+}
+
 #[inline(never)]
 pub(super) fn create_headless_gpu_and_renderer(
     gpu_sink: Option<&GpuSinkDriver>,
     config: &HeadlessStepperConfig,
     comp_features: rune_gpu::Features,
     has_comp: bool,
-) -> Result<(Arc<Gpu>, Renderer), String> {
+) -> Result<(Arc<Gpu>, Box<Renderer>), String> {
     let plan = resolve_stepper_capture_plan(gpu_sink, config.pixel_format, None);
     #[cfg(not(target_arch = "wasm32"))]
     let features = if config.gpu_timestamps && has_comp {
@@ -83,11 +139,47 @@ pub(super) fn create_headless_gpu_and_renderer(
         let _ = has_comp;
         comp_features
     };
-    Gpu::for_headless_setup(features, |gpu| {
-        Renderer::try_new_classified(&gpu.device, plan.render_format)
-            .map_err(crate::render::SurfaceSetupError::from_shader)
-    })
-    .map_err(|e| e.message)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let render_format = plan.render_format;
+        // `Renderer` is `Send` on all non-Apple native targets; on Apple targets it becomes `!Send`
+        // whenever `rune-render/media` is enabled (even without `rune/media` via Cargo feature
+        // unification, because `SurfaceImporter` holds `CfRef<CVMetalTextureCache>`). Build and box
+        // `Renderer` inside the 4 MiB thread off Apple so only `Box<Renderer>` crosses back; on
+        // Apple transfer `Box<WarmRenderer>` and attach via uninlined `Renderer::from_warm_boxed`.
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            run_on_stepper_init_stack(move || {
+                Gpu::for_headless_setup(features, |gpu| {
+                    Renderer::try_new_classified(&gpu.device, render_format)
+                        .map(Box::new)
+                        .map_err(crate::render::SurfaceSetupError::from_shader)
+                })
+            })
+            .map_err(|e| e.message)
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            let (gpu, warm) = run_on_stepper_init_stack(move || {
+                Gpu::for_headless_setup(features, |gpu| {
+                    Renderer::try_new_warm(&gpu.device, render_format)
+                        .map(Box::new)
+                        .map_err(crate::render::SurfaceSetupError::from_shader)
+                })
+            })
+            .map_err(|e| e.message)?;
+            Ok((gpu, Renderer::from_warm_boxed(warm)))
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Gpu::for_headless_setup(features, |gpu| {
+            Renderer::try_new_classified(&gpu.device, plan.render_format)
+                .map(Box::new)
+                .map_err(crate::render::SurfaceSetupError::from_shader)
+        })
+        .map_err(|e| e.message)
+    }
 }
 
 #[inline(never)]
@@ -139,7 +231,7 @@ pub(super) fn setup_observability_core(
 pub(super) fn init_gpu_stepper_core(
     rt_core: &mut RuntimeCore,
     gpu: &Gpu,
-    prebuilt_renderer: Option<Renderer>,
+    prebuilt_renderer: Option<Box<Renderer>>,
     gpu_sink: Option<&GpuSinkDriver>,
     has_frame_sink: bool,
     config: &HeadlessStepperConfig,
@@ -164,7 +256,34 @@ pub(super) fn init_gpu_stepper_core(
 
     let mut renderer = match prebuilt_renderer {
         Some(r) => r,
-        None => Renderer::try_new_classified(&gpu.device, target_format).map_err(|e| e.message)?,
+        None => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let device = &gpu.device;
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    run_on_stepper_init_stack(move || {
+                        Renderer::try_new_classified(device, target_format).map(Box::new)
+                    })
+                    .map_err(|e| e.message)?
+                }
+                #[cfg(target_vendor = "apple")]
+                {
+                    let warm = run_on_stepper_init_stack(move || {
+                        Renderer::try_new_warm(device, target_format).map(Box::new)
+                    })
+                    .map_err(|e| e.message)?;
+                    Renderer::from_warm_boxed(warm)
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Box::new(
+                    Renderer::try_new_classified(&gpu.device, target_format)
+                        .map_err(|e| e.message)?,
+                )
+            }
+        }
     };
     renderer.attach_gpu(gpu);
     renderer.set_srgb_blend(srgb_blend);
