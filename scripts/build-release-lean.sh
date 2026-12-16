@@ -20,11 +20,12 @@ with platform-appropriate unwind-table and linker size flags, and prints the
 exact stripped binary size in bytes and KiB.
 
 Options:
-  --keep-eh-frame   Keep unwind tables (`-C force-unwind-tables=no` is skipped)
-                    and preserve `.eh_frame`, `.eh_frame_hdr`, and `.comment` on
-                    Linux ELF targets (also omits `-Wl,--no-eh-frame-hdr`).
-                    Enabled automatically when `--test`, `--tests`, `--bench`,
-                    `--benches`, or `--all-targets` is passed.
+  --keep-eh-frame   Keep unwind tables (`-C force-unwind-tables=no` is skipped),
+                    preserve `.eh_frame`, `.eh_frame_hdr`, and `.comment` on
+                    Linux ELF targets (also omits `-Wl,--no-eh-frame-hdr`), and
+                    skip macOS `-Wl,-no_exported_symbols` / `-Wl,-x` symbol
+                    stripping. Enabled automatically when `--test`, `--tests`,
+                    `--bench`, `--benches`, or `--all-targets` is passed.
   --build-std       Rebuild `std` from source with
                     `-Z build-std=std,panic_abort`,
                     `-Z build-std-features=optimize_for_size`,
@@ -64,6 +65,16 @@ Notes:
          stripping those sections post-link with `objcopy` or `llvm-objcopy` via
          a staged copy (leaving the original untouched if stripping, permission
          restoration, or replacement fails, or if neither tool is installed).
+  - On Apple targets, passes `-Wl,-dead_strip`. On macOS (`*-apple-darwin*`,
+    excluding `*-apple-ios*` and other Apple OS targets), defaults `--target`
+    to the host triple when neither `--target` nor `CARGO_BUILD_TARGET` is set
+    so Cargo applies `CARGO_ENCODED_RUSTFLAGS` only to target crates and not
+    host build scripts or proc-macros (output lands under
+    `<target-dir>/<triple>/release-lean/`). Unless `--keep-eh-frame`, `--lib`,
+    the `hot` feature (`--features` / `-F`), or `--all-features` is passed,
+    probes and appends `-Wl,-no_exported_symbols` and `-Wl,-x` to reclaim
+    Mach-O `__LINKEDIT` size while keeping library exports and hot-reload
+    symbols intact.
   - Existing `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS` is preserved following
     Cargo precedence; when both are unset, `target.<triple>.rustflags` from
     `.cargo/config.toml` and `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` (or
@@ -92,9 +103,12 @@ has_message_format=0
 keep_eh_frame=0
 keep_eh_frame_explicit=0
 has_unwind_targets=0
+has_lib=0
+has_hot_feature=0
 use_build_std=0
 expect_target=0
 expect_target_dir=0
+expect_features=0
 after_dd=0
 
 set_target_triple() {
@@ -108,6 +122,22 @@ set_target_triple() {
     exit 2
   fi
   target_triple="$val"
+}
+
+feature_list_has_hot() {
+  local raw="$1"
+  local feats=()
+  local feat=""
+  IFS=$', \t\r\n' read -r -d '' -a feats < <(printf '%s' "$raw") || true
+  if [ "${#feats[@]}" -eq 0 ]; then
+    return 1
+  fi
+  for feat in "${feats[@]}"; do
+    if [ -n "$feat" ] && [ "${feat##*/}" = "hot" ]; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 for arg in "$@"; do
@@ -131,6 +161,14 @@ for arg in "$@"; do
     expect_target_dir=0
     continue
   fi
+  if [ "$expect_features" -eq 1 ]; then
+    if feature_list_has_hot "$arg"; then
+      has_hot_feature=1
+    fi
+    cargo_args+=("$arg")
+    expect_features=0
+    continue
+  fi
   case "$arg" in
     --)
       after_dd=1
@@ -149,6 +187,37 @@ for arg in "$@"; do
       ;;
     --test|--test=*|--tests|--bench|--bench=*|--benches|--all-targets)
       has_unwind_targets=1
+      cargo_args+=("$arg")
+      ;;
+    --lib)
+      has_lib=1
+      cargo_args+=("$arg")
+      ;;
+    --all-features)
+      # --all-features may activate a package's `hot` feature.
+      has_hot_feature=1
+      cargo_args+=("$arg")
+      ;;
+    --features|-F)
+      expect_features=1
+      cargo_args+=("$arg")
+      ;;
+    --features=*)
+      if feature_list_has_hot "${arg#--features=}"; then
+        has_hot_feature=1
+      fi
+      cargo_args+=("$arg")
+      ;;
+    -F=*)
+      if feature_list_has_hot "${arg#-F=}"; then
+        has_hot_feature=1
+      fi
+      cargo_args+=("$arg")
+      ;;
+    -F?*)
+      if feature_list_has_hot "${arg#-F}"; then
+        has_hot_feature=1
+      fi
       cargo_args+=("$arg")
       ;;
     --target)
@@ -189,6 +258,11 @@ fi
 
 if [ "$expect_target_dir" -eq 1 ]; then
   printf 'error: --target-dir requires a value\n' >&2
+  exit 2
+fi
+
+if [ "$expect_features" -eq 1 ]; then
+  printf 'error: --features/-F requires a value\n' >&2
   exit 2
 fi
 
@@ -275,13 +349,17 @@ fi
 
 platform_id="${effective_triple:-$(uname -s 2>/dev/null || printf 'unknown')}"
 is_linux_target=0
+is_macos_target=0
 case "$platform_id" in
   *-linux-*|Linux|linux)
     is_linux_target=1
     ;;
+  *-apple-darwin*|Darwin|darwin)
+    is_macos_target=1
+    ;;
 esac
 
-if [ "$is_linux_target" -eq 1 ] && [ "$keep_eh_frame" -eq 0 ]; then
+if { [ "$is_linux_target" -eq 1 ] && [ "$keep_eh_frame" -eq 0 ]; } || [ "$is_macos_target" -eq 1 ]; then
   ensure_explicit_target "isolate" || true
 fi
 
@@ -800,6 +878,14 @@ case "$platform_id" in
     ;;
   *-apple-*|Darwin|darwin)
     lean_flags+=(-C link-arg=-Wl,-dead_strip)
+    if [ "$is_macos_target" -eq 1 ] && [ "$keep_eh_frame" -eq 0 ] && [ "$has_lib" -eq 0 ] && [ "$has_hot_feature" -eq 0 ]; then
+      if rustc_supports_link_arg "-Wl,-no_exported_symbols"; then
+        lean_flags+=(-C link-arg=-Wl,-no_exported_symbols)
+      fi
+      if rustc_supports_link_arg "-Wl,-x"; then
+        lean_flags+=(-C link-arg=-Wl,-x)
+      fi
+    fi
     ;;
   *-windows-*|MINGW*|MSYS*|CYGWIN*|Windows_NT)
     ;;
