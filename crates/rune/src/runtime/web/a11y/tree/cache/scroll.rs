@@ -14,7 +14,7 @@ use super::buf::{
     CachedInline, CachedItem, CachedWebNode, F_CLEARS_FLOW, F_DESC_FORCE_DRAWN, F_DESC_RETAINED,
     F_DESC_SCROLLER, F_END_INLINE_MASK, F_END_INLINE_NONE, F_END_INLINE_SOME, F_NO_REUSE_MASK,
     INH_IN_CONTROL, INH_PAGE_SELECT, MirrorTreeCache, NONE, PrevGapItem, PrevMeta, ReusedItemSpan,
-    clone_cached_item, sum_shifts, u32_to_opt,
+    clone_cached_item, push_reused_span, sum_shifts, u32_to_opt,
 };
 use crate::el::{Flow, ScrollAxes};
 use crate::runtime::{Node, RuntimeCore};
@@ -110,6 +110,7 @@ pub(super) fn try_sync_scroll_only(
     let mut anc_scrollers: Vec<(usize, [f64; 2])> = Vec::new();
 
     for &si_u32 in &cur.scroller_nodes {
+        #[cfg(test)] { stats.probe_steps += 1; }
         let si = si_u32 as usize;
         let (n, prev_r) = (&nodes[si], cur.nodes[si]);
         let is_sx = prev_r.own_kind == OWN_SCROLL_X;
@@ -140,8 +141,11 @@ pub(super) fn try_sync_scroll_only(
     let mut sub_poses: Vec<MirrorPose> = Vec::new();
     let mut sub_nodes: Vec<(usize, [u32; 4], MirrorPose)> = Vec::new();
     let mut open_stack: Vec<(usize, usize)> = Vec::new();
+    let mut sub_moved_parents: Vec<usize> = Vec::new();
+    let mut moved_parent_children: Vec<usize> = Vec::new();
 
     for &sub_u32 in &cur.scroll_subtrees {
+        #[cfg(test)] { stats.probe_steps += 1; }
         let sub = sub_u32 as usize;
         let prev_r = cur.nodes[sub];
         if (prev_r.flags & (F_DESC_SCROLLER | F_NO_REUSE_MASK)) != 0 || prev_r.items_start == NONE {
@@ -218,7 +222,7 @@ pub(super) fn try_sync_scroll_only(
                 (nj, sink.aborted)
             };
             if aborted { return false; }
-            #[cfg(test)] { stats.nodes_visited += 1; }
+            #[cfg(test)] { stats.nodes_visited += 1; stats.probe_steps += 1; }
             j = next_j;
         }
         while let Some((_, host)) = open_stack.pop() {
@@ -240,12 +244,20 @@ pub(super) fn try_sync_scroll_only(
         } else if prev_inl_bits != F_END_INLINE_NONE {
             return false;
         }
+        sub_moved_parents.clear();
         for (k, ci) in sub_items.drain(..).enumerate() {
             let idx = old_is + k;
             let old_ci = &cur.items[idx];
             if ci.key != old_ci.key || ci.parent != old_ci.parent { return false; }
+            if ci.item.rect[0].to_bits() != old_ci.item.rect[0].to_bits()
+                || ci.item.rect[1].to_bits() != old_ci.item.rect[1].to_bits()
+            {
+                sub_moved_parents.push(idx);
+            }
             if *ci.item != *old_ci.item || ci.flow != old_ci.flow || ci.lang != old_ci.lang || ci.skip_len != old_ci.skip_len {
                 dirty_items.push((idx, ci));
+            } else if old_ci.parent.is_some_and(|p| sub_moved_parents.contains(&p)) {
+                moved_parent_children.push(idx);
             }
         }
         dirty_nodes.extend(sub_nodes.drain(..));
@@ -255,9 +267,12 @@ pub(super) fn try_sync_scroll_only(
         dirty_items.sort_unstable_by_key(|&(idx, _)| idx);
         if !dirty_items.windows(2).all(|w| w[0].0 < w[1].0) { return false; }
     }
+    if moved_parent_children.len() > 1 {
+        moved_parent_children.sort_unstable();
+    }
 
     let items_len = cache.cur.items.len();
-    let unchanged = dirty_items.is_empty();
+    let unchanged = dirty_items.is_empty() && moved_parent_children.is_empty();
     let rebuilt = dirty_items.len();
     cache.prev_meta = PrevMeta { build_id: prev_build_id, has_dup_keys: false, items_len };
     cache.prev_gaps.clear();
@@ -265,14 +280,10 @@ pub(super) fn try_sync_scroll_only(
     cache.old_spans_map.clear();
     cache.reused_old_sorted = true;
     let empty = Rc::clone(cache.empty_key.get_or_insert_with(|| Rc::from("")));
-    let mut pos = 0usize;
+    let (mut pos, mut mc_cur) = (0usize, 0usize);
     for &(idx, _) in &dirty_items {
         if idx > pos {
-            let op = cache.cur.items[pos].parent;
-            cache.reused_spans.push(ReusedItemSpan {
-                old_start: pos, new_start: pos, len: idx - pos,
-                old_outer_parent: op, new_outer_parent: op, parent_same: true,
-            });
+            emit_clean_range(&mut cache.reused_spans, &cache.cur.items, pos, idx, &moved_parent_children, &mut mc_cur);
         }
         let old_ci = &cache.cur.items[idx];
         let parent_key = old_ci.parent.map_or_else(|| Rc::clone(&empty), |p| Rc::clone(&cache.cur.items[p].key));
@@ -282,11 +293,7 @@ pub(super) fn try_sync_scroll_only(
         pos = idx + 1;
     }
     if pos < items_len {
-        let op = cache.cur.items[pos].parent;
-        cache.reused_spans.push(ReusedItemSpan {
-            old_start: pos, new_start: pos, len: items_len - pos,
-            old_outer_parent: op, new_outer_parent: op, parent_same: true,
-        });
+        emit_clean_range(&mut cache.reused_spans, &cache.cur.items, pos, items_len, &moved_parent_children, &mut mc_cur);
     }
     for (idx, ci) in dirty_items { cache.cur.items[idx] = ci; }
     for (si, sb) in dirty_scroll_bits { cache.cur.nodes[si].scroll_bits = sb; }
@@ -303,4 +310,34 @@ pub(super) fn try_sync_scroll_only(
         stats.unchanged = unchanged;
     }
     true
+}
+
+fn emit_clean_range(
+    out: &mut Vec<ReusedItemSpan>,
+    items: &[CachedItem],
+    mut pos: usize,
+    end: usize,
+    moved_children: &[usize],
+    mc_cur: &mut usize,
+) {
+    while *mc_cur < moved_children.len() && moved_children[*mc_cur] < pos {
+        *mc_cur += 1;
+    }
+    while pos < end {
+        if *mc_cur < moved_children.len() && moved_children[*mc_cur] < end {
+            let mc = moved_children[*mc_cur];
+            if mc > pos {
+                let op = items[pos].parent;
+                push_reused_span(out, pos, pos, mc - pos, op, op, true);
+            }
+            let op = items[mc].parent;
+            push_reused_span(out, mc, mc, 1, op, op, false);
+            pos = mc + 1;
+            *mc_cur += 1;
+        } else {
+            let op = items[pos].parent;
+            push_reused_span(out, pos, pos, end - pos, op, op, true);
+            break;
+        }
+    }
 }

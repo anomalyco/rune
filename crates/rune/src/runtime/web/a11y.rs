@@ -63,6 +63,8 @@ pub(crate) struct A11yMirror {
     loop_nodes: Vec<usize>,
     live_spatial_nodes: Vec<usize>,
     live_spatial_digest: u64,
+    #[cfg(test)]
+    pub(super) last_refresh_scanned: usize,
     /// Monotonic counter bumped when a direct spatial scene property (e.g. zero-spring
     /// `live_offset`, `live_rect`, `live_scale`) is touched.
     spatial_rev: u64,

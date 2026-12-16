@@ -9,9 +9,10 @@ use super::super::super::text::Inline;
 use super::super::OWN_NONE;
 use super::super::pose::MirrorPose;
 use super::buf::{
-    CachedWebNode, F_DESC_ALWAYS_BLOCK, F_DESC_CARET, F_DESC_REL, F_DESC_VIRTUAL,
-    F_HAS_RELATION, F_INLINE_CANDIDATE, F_NON_CONTIG, F_NO_REUSE_MASK, F_POSITIONED_TEXT,
-    F_SUBTREE_GONE, INH_PAGE_SELECT, NONE, WebInh,
+    CachedWebNode, F_CLEARS_FLOW, F_DESC_ALWAYS_BLOCK, F_DESC_CARET, F_DESC_NO_REUSE, F_DESC_REL,
+    F_DESC_VIRTUAL, F_END_INLINE_MASK, F_HAS_RELATION, F_INLINE_CANDIDATE, F_NON_CONTIG,
+    F_NO_REUSE_MASK, F_POSITIONED_TEXT, F_SUBTREE_GONE, F_VIRTUAL_LIST, INH_PAGE_SELECT, NONE,
+    OpenRec, WebInh,
 };
 use crate::runtime::memo_reuse::A11yReusedSpan;
 use crate::runtime::{HashMap, Node, RuntimeCore};
@@ -303,7 +304,12 @@ pub(super) fn try_skip_subtree(
     if !interior_ok || would_join_inline(core, n, prev_r.flags, entering, ctx.root_lang, inline, new_items_len) {
         return SkipVerdict::No;
     }
-    let prev_up_pose = if prev_r.up != 0 { prev_poses[o - prev_r.up as usize] } else { prev_root_pose };
+    let prev_up_pose = if prev_r.up != 0 {
+        let Some(op) = o.checked_sub(prev_r.up as usize) else { return SkipVerdict::No; };
+        prev_poses[op]
+    } else {
+        prev_root_pose
+    };
     let root_span_clean = root_sp.is_some_and(|sp| sp.box_clean && sp.local_xy_clean);
     let became_virtual = ctx.has_virtuals
         && ctx.tree_changed
@@ -333,4 +339,147 @@ pub(super) fn try_skip_subtree(
     } else {
         SkipVerdict::CheckRoot(len)
     }
+}
+
+/// Verified contiguous range of clean whole direct-child subtrees under one matched parent.
+#[derive(Clone, Copy)]
+pub(super) struct SiblingRunSkip {
+    pub(super) run_len: usize,
+    pub(super) old_p: usize,
+    pub(super) p: usize,
+    pub(super) old_is: usize,
+    pub(super) old_ie: usize,
+    pub(super) old_outer_u32: u32,
+    pub(super) last_sib: usize,
+    pub(super) last_r: CachedWebNode,
+    pub(super) child_desc: u32,
+    pub(super) clears_flow: bool,
+}
+
+/// Attempts to skip an entire contiguous `box_clean && local_xy_clean` span of whole direct-child
+/// subtrees `i..run_end` of `parent_rec` in `O(depth)` when `parent_rec`'s previous descendants
+/// carry no disqualifying `F_DESC_*` or `F_DESC_NO_REUSE` flags.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn try_skip_sibling_run(
+    core: &RuntimeCore,
+    nodes: &[Node],
+    prev_nodes: &[CachedWebNode],
+    prev_poses: &[MirrorPose],
+    prev_items_len: usize,
+    spatial_dirty: &[usize],
+    ctx: &SkipCtx,
+    parent_rec: &OpenRec,
+    i: usize,
+    o: usize,
+    sp: A11yReusedSpan,
+    entering: WebInh,
+    up_pose: MirrorPose,
+    parent_is_virtual_list: bool,
+    parent_is_growth: bool,
+    inline: Option<Inline>,
+    new_items_len: usize,
+) -> Option<SiblingRunSkip> {
+    let p = parent_rec.node;
+    if !ctx.strict_preorder
+        || ctx.layout_changed
+        || ctx.text_fill_changed
+        || ctx.all_spatial_dirty
+        || ctx.has_growth
+        || ctx.has_scale
+        || parent_is_growth
+        || !sp.box_clean
+        || !sp.local_xy_clean
+        || parent_rec.old_node == NONE
+        || nodes[p].elided.is_some()
+        || (core.tree.has_sticky && core.scroll.requests.has_keeps())
+    {
+        return None;
+    }
+    let old_p = parent_rec.old_node as usize;
+    let prev_pr = *prev_nodes.get(old_p)?;
+    let prev_p_end = prev_pr.end as usize;
+    if prev_pr.items_start == NONE
+        || (prev_pr.flags & F_NON_CONTIG) != 0
+        || (prev_pr.child_desc & (ctx.block_mask() | F_DESC_NO_REUSE)) != 0
+        || prev_poses[old_p] != up_pose
+        || (parent_is_virtual_list && (prev_pr.flags & F_VIRTUAL_LIST) == 0)
+    {
+        return None;
+    }
+    let run_end = ((sp.new_start + sp.len) as usize).min(parent_rec.end);
+    let run_len = run_end.saturating_sub(i);
+    if run_len < 2 || run_end > nodes.len() {
+        return None;
+    }
+    let old_end = o.checked_add(run_len)?;
+    if o <= old_p || old_end > prev_p_end || old_end > prev_nodes.len() {
+        return None;
+    }
+    // Verify start and end align strictly with whole direct-child subtrees in both old and new trees.
+    let first_r = prev_nodes[o];
+    if nodes[i].parent() != Some(p)
+        || first_r.up == 0
+        || o.checked_sub(first_r.up as usize) != Some(old_p)
+        || !is_descendant_of(nodes, run_end - 1, p)
+        || (run_end < parent_rec.end && nodes[run_end].parent() != Some(p))
+        || (old_end < prev_p_end
+            && (prev_nodes[old_end].up == 0 || old_end.checked_sub(prev_nodes[old_end].up as usize) != Some(old_p)))
+    {
+        return None;
+    }
+    if first_r.items_start == NONE
+        || first_r.inh != entering
+        || has_index_in_range(spatial_dirty, i, run_end)
+        || would_join_inline(core, &nodes[i], first_r.flags, entering, ctx.root_lang, inline, new_items_len)
+    {
+        return None;
+    }
+    let old_is = first_r.items_start as usize;
+    if (prev_pr.own_items_end as usize) > old_is {
+        return None;
+    }
+    let old_ie = if old_end == prev_p_end {
+        prev_pr.items_end as usize
+    } else {
+        let s = prev_nodes[old_end].items_start;
+        if s == NONE { return None; }
+        s as usize
+    };
+    if old_ie < old_is || old_ie > prev_items_len {
+        return None;
+    }
+    // Locate the final direct-child root inside `o..old_end` to recover trailing inline/flow state.
+    let mut last_sib = old_end - 1;
+    loop {
+        let up = prev_nodes[last_sib].up as usize;
+        if up == 0 { return None; }
+        let lp = last_sib.checked_sub(up)?;
+        if lp == old_p { break; }
+        if lp < o { return None; }
+        last_sib = lp;
+    }
+    let last_r = prev_nodes[last_sib];
+    if last_r.items_start == NONE
+        || (last_r.items_start as usize) < old_is
+        || ((last_r.flags & F_END_INLINE_MASK) == 0 && (prev_pr.flags & F_END_INLINE_MASK) != 0)
+    {
+        return None;
+    }
+    let clears_flow = (last_r.flags & F_CLEARS_FLOW) != 0;
+    if !clears_flow && (prev_pr.flags & F_CLEARS_FLOW) != 0 {
+        return None;
+    }
+    Some(SiblingRunSkip {
+        run_len,
+        old_p,
+        p,
+        old_is,
+        old_ie,
+        old_outer_u32: first_r.outer_parent,
+        last_sib,
+        last_r,
+        child_desc: prev_pr.child_desc,
+        clears_flow,
+    })
 }

@@ -11,9 +11,10 @@ use super::super::MirrorSink;
 use super::super::pose::MirrorPose;
 use super::buf::{
     CachedInline, CachedItem, CachedWebNode, F_CLEARS_FLOW, F_DESC_CARET, F_DESC_MASK,
-    F_END_INLINE_MASK, F_END_INLINE_NONE, F_END_INLINE_SOME, F_EXTENDED_BY_NEXT, MirrorTreeCache,
-    NONE, OVERSIZED_FLOOR, OpenRec, PrevMeta, ReusedItemSpan, clear_if_over, clone_cached_item,
-    opt_to_u32, push_prev_gaps, push_reused_span, remap_parent, restore_inline, u32_to_opt,
+    F_DESC_NO_REUSE, F_END_INLINE_MASK, F_END_INLINE_NONE, F_END_INLINE_SOME, F_EXTENDED_BY_NEXT,
+    F_NON_CONTIG, F_NO_REUSE_MASK, MirrorTreeCache, NONE, OVERSIZED_FLOOR, OpenRec, PrevMeta,
+    ReusedItemSpan, clear_if_over, clone_cached_item, opt_to_u32, push_prev_gaps, push_reused_span,
+    remap_parent, restore_inline, u32_to_opt,
 };
 use crate::runtime::HashMap;
 #[cfg(test)]
@@ -32,7 +33,15 @@ pub(super) enum ItemSeg {
 /// One staged slice of the next `cur.nodes` / `cur.poses` sequence.
 #[derive(Clone, Copy)]
 pub(super) enum NodeSeg {
-    Reused { old_start: u32, len: u32, item_delta: i32, old_outer: u32, new_outer: u32 },
+    Reused {
+        old_start: u32,
+        len: u32,
+        item_delta: i32,
+        old_outer: u32,
+        new_outer: u32,
+        old_parent: u32,
+        new_parent: u32,
+    },
     Fresh { len: u32 },
 }
 
@@ -168,22 +177,23 @@ impl StageBuf {
         idx
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn push_reused_nodes(
         &mut self, old_start: u32, len: u32, item_delta: i32, old_outer: u32, new_outer: u32,
+        old_parent: u32, new_parent: u32,
     ) {
         if len == 0 { return; }
         if let Some(NodeSeg::Reused {
             old_start: ls, len: ll, item_delta: ld, old_outer: loo, new_outer: lno,
+            old_parent: lop, new_parent: lnp,
         }) = self.node_segs.last_mut()
-            && *ls + *ll == old_start
-            && *ld == item_delta
-            && *loo == old_outer
-            && *lno == new_outer
+            && *ls + *ll == old_start && *ld == item_delta && *loo == old_outer && *lno == new_outer
+            && *lop == old_parent && *lnp == new_parent
         {
             *ll += len;
         } else {
-            self.node_segs.push(NodeSeg::Reused { old_start, len, item_delta, old_outer, new_outer });
+            self.node_segs.push(NodeSeg::Reused { old_start, len, item_delta, old_outer, new_outer, old_parent, new_parent });
         }
     }
 
@@ -366,8 +376,20 @@ impl MirrorTreeCache {
             self.cur.items[ii as usize].skip_len = sl;
         }
         for (ni, bits) in self.stage.staged_node_flags_or.drain(..) {
-            if (ni as usize) < self.cur.nodes.len() {
-                self.cur.nodes[ni as usize].flags |= bits;
+            let idx = ni as usize;
+            if idx < self.cur.nodes.len() {
+                self.cur.nodes[idx].flags |= bits;
+                if (bits & (F_NO_REUSE_MASK | F_NON_CONTIG)) != 0 {
+                    let mut cur_i = idx;
+                    while self.cur.nodes[cur_i].up != 0
+                        && let Some(p) = cur_i.checked_sub(self.cur.nodes[cur_i].up as usize)
+                    {
+                        if (self.cur.nodes[p].child_desc & F_DESC_NO_REUSE) != 0 { break; }
+                        self.cur.nodes[p].flags |= F_DESC_NO_REUSE;
+                        self.cur.nodes[p].child_desc |= F_DESC_NO_REUSE;
+                        cur_i = p;
+                    }
+                }
             }
         }
         std::mem::swap(&mut self.cur.scroller_nodes, &mut self.stage.next_scroller_nodes);
@@ -470,12 +492,19 @@ fn apply_item_segs(
     stage.item_tail_opt.clear();
 }
 
+#[inline]
+fn parent_up_changed(old_parent: u32, new_parent: u32, node_delta: i32) -> bool {
+    if old_parent == NONE || new_parent == NONE {
+        old_parent != new_parent
+    } else {
+        old_parent.wrapping_add_signed(node_delta) != new_parent
+    }
+}
+
 fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<MirrorPose>, stage: &mut StageBuf) {
     let (mut seg_i, mut prefix_end) = (0usize, 0usize);
-    while let Some(&NodeSeg::Reused { old_start, len, item_delta, old_outer, new_outer }) = stage.node_segs.get(seg_i)
-        && old_start as usize == prefix_end
-        && item_delta == 0
-        && old_outer == new_outer
+    while let Some(&NodeSeg::Reused { old_start, len, item_delta, old_outer, new_outer, old_parent, new_parent }) = stage.node_segs.get(seg_i)
+        && old_start as usize == prefix_end && item_delta == 0 && old_outer == new_outer && old_parent == new_parent
     {
         prefix_end += len as usize;
         seg_i += 1;
@@ -483,9 +512,9 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     let (mut all_in_place, mut all_ge_prefix, mut p) = (true, true, prefix_end);
     for &seg in &stage.node_segs[seg_i..] {
         match seg {
-            NodeSeg::Reused { old_start, len, item_delta, old_outer, new_outer } => {
+            NodeSeg::Reused { old_start, len, item_delta, old_outer, new_outer, old_parent, new_parent } => {
                 let os = old_start as usize;
-                if os != p || item_delta != 0 || old_outer != new_outer { all_in_place = false; }
+                if os != p || item_delta != 0 || old_outer != new_outer || old_parent != new_parent { all_in_place = false; }
                 if os < prefix_end { all_ge_prefix = false; }
                 p += len as usize;
             }
@@ -522,13 +551,17 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     let mut pd = stage.staged_poses.drain(..);
     for &seg in &stage.node_segs[seg_i..] {
         match seg {
-            NodeSeg::Reused { old_start, len, item_delta, old_outer, new_outer } => {
+            NodeSeg::Reused { old_start, len, item_delta, old_outer, new_outer, old_parent, new_parent } => {
                 let (old_s, new_s) = (old_start as usize, cur_nodes.len());
                 let node_delta = new_s as i32 - old_s as i32;
-                let need_remap = node_delta != 0 || item_delta != 0 || old_outer != new_outer;
+                let up_changed = parent_up_changed(old_parent, new_parent, node_delta);
+                let need_remap = node_delta != 0 || item_delta != 0 || old_outer != new_outer || up_changed;
                 for k in 0..len as usize {
                     let mut r = stage.node_tail[(old_s + k) - prefix_end];
                     if need_remap {
+                        if up_changed && (r.up == 0 || (r.up as usize) > k) {
+                            r.up = if new_parent == NONE { 0 } else { (new_s + k).saturating_sub(new_parent as usize) as u32 };
+                        }
                         if node_delta != 0 { r.end = r.end.wrapping_add_signed(node_delta); }
                         if r.items_start != NONE {
                             if item_delta != 0 {
@@ -596,8 +629,9 @@ pub(super) fn commit_skipped_subtree(
     let (item_len, new_is) = (old_ie - old_is, stage.new_items_len);
     let old_outer = u32_to_opt(prev_r.outer_parent);
     let parent_same = parents_match(prev_items, stage, old_outer, outer_parent);
+    let old_parent = if prev_r.up != 0 { o.checked_sub(prev_r.up as usize).map_or(NONE, |p| p as u32) } else { NONE };
     stage.push_reused_items(old_is as u32, item_len as u32, prev_r.outer_parent, opt_to_u32(outer_parent), i as i32 - o as i32);
-    stage.push_reused_nodes(o as u32, len as u32, new_is as i32 - old_is as i32, prev_r.outer_parent, opt_to_u32(outer_parent));
+    stage.push_reused_nodes(o as u32, len as u32, new_is as i32 - old_is as i32, prev_r.outer_parent, opt_to_u32(outer_parent), old_parent, opt_to_u32(node_parent));
     push_reused_span(reused_spans, old_is, new_is, item_len, old_outer, outer_parent, parent_same);
     fold_desc_flags(stage, parent_rec, (prev_r.flags | extra_desc) & F_DESC_MASK);
     if (prev_r.flags & F_CLEARS_FLOW) != 0 { *last_flow_parent = None; *flow_gen = flow_gen.wrapping_add(1); }
@@ -605,11 +639,40 @@ pub(super) fn commit_skipped_subtree(
     #[cfg(test)] { stats.subtrees_reused += 1; stats.items_reused += item_len; }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn commit_skipped_sibling_run(
+    prev_items: &[CachedItem], prev_inlines: &HashMap<NodeId, CachedInline>,
+    i: usize, o: usize, run_len: usize, old_p: usize, p: usize,
+    old_is: usize, old_ie: usize, old_outer_u32: u32, outer_parent: Option<usize>,
+    last_sib: usize, last_r: CachedWebNode, child_desc: u32, clears_flow: bool,
+    stage: &mut StageBuf, reused_spans: &mut Vec<ReusedItemSpan>, parent_rec: &OpenRec,
+    last_flow_parent: &mut Option<usize>, flow_gen: &mut u64,
+    inline: &mut Option<Inline>, inline_gen: &mut u64,
+    #[cfg(test)] stats: &mut MirrorWalkStats,
+) {
+    let (item_len, new_is) = (old_ie - old_is, stage.new_items_len);
+    let old_outer = u32_to_opt(old_outer_u32);
+    let parent_same = parents_match(prev_items, stage, old_outer, outer_parent);
+    stage.push_reused_items(old_is as u32, item_len as u32, old_outer_u32, opt_to_u32(outer_parent), i as i32 - o as i32);
+    stage.push_reused_nodes(o as u32, run_len as u32, new_is as i32 - old_is as i32, old_outer_u32, opt_to_u32(outer_parent), old_p as u32, p as u32);
+    push_reused_span(reused_spans, old_is, new_is, item_len, old_outer, outer_parent, parent_same);
+    fold_desc_flags(stage, Some(parent_rec), child_desc & F_DESC_MASK);
+    if clears_flow { *last_flow_parent = None; *flow_gen = flow_gen.wrapping_add(1); }
+    let new_last_is = new_is + (last_r.items_start as usize - old_is);
+    restore_inline(last_r.flags, last_r.id, prev_inlines, i + (last_sib - o), Some(p), new_last_is, inline, inline_gen);
+    #[cfg(test)] { stats.subtrees_reused += 1; stats.items_reused += item_len; }
+}
+
 #[inline]
 pub(super) fn fold_desc_flags(stage: &mut StageBuf, parent_rec: Option<&OpenRec>, desc_bits: u32) {
     if desc_bits == 0 { return; }
     if (desc_bits & F_DESC_CARET) != 0 { stage.saw_caret = true; }
-    if let Some(pr) = parent_rec { stage.staged_nodes[pr.staged_idx as usize].flags |= desc_bits; }
+    if let Some(pr) = parent_rec {
+        let slot = &mut stage.staged_nodes[pr.staged_idx as usize];
+        slot.flags |= desc_bits;
+        slot.child_desc |= desc_bits;
+    }
 }
 
 pub(super) fn close_web_node(
@@ -629,6 +692,7 @@ pub(super) fn close_web_node(
             rec.flags |= F_END_INLINE_NONE;
         }
     }
+    if (rec.flags & (F_NO_REUSE_MASK | F_NON_CONTIG)) != 0 { rec.flags |= F_DESC_NO_REUSE; }
     let desc = rec.flags & F_DESC_MASK;
     fold_desc_flags(stage, parent_rec, desc);
 }

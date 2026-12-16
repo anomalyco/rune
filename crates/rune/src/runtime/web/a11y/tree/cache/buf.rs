@@ -54,9 +54,10 @@ pub(super) const F_DESC_CARET: u32 = 1 << 23;
 pub(super) const F_DESC_VIRTUAL: u32 = 1 << 24;
 pub(super) const F_DESC_RETAINED: u32 = 1 << 25;
 pub(super) const F_DESC_GROWTH_OR_SCALE: u32 = 1 << 26;
+pub(super) const F_DESC_NO_REUSE: u32 = 1 << 27;
 pub(super) const F_DESC_MASK: u32 = F_DESC_SCROLLER | F_DESC_STICKY | F_DESC_FORCE_DRAWN
     | F_DESC_DYNAMIC | F_DESC_REL | F_DESC_CARET | F_DESC_VIRTUAL | F_DESC_RETAINED
-    | F_DESC_GROWTH_OR_SCALE;
+    | F_DESC_GROWTH_OR_SCALE | F_DESC_NO_REUSE;
 pub(super) const F_DESC_ALWAYS_BLOCK: u32 = F_DESC_SCROLLER | F_DESC_STICKY | F_DESC_FORCE_DRAWN
     | F_DESC_DYNAMIC | F_DESC_RETAINED | F_DESC_GROWTH_OR_SCALE;
 
@@ -80,6 +81,7 @@ pub(crate) struct MirrorWalkStats {
     pub(crate) items_reused: usize,
     pub(crate) subtrees_reused: usize,
     pub(crate) nodes_visited: usize,
+    pub(crate) probe_steps: usize,
     pub(crate) pose_steps: usize,
     pub(crate) geom_hashes: usize,
     pub(crate) items_cloned: usize,
@@ -227,6 +229,8 @@ pub(super) struct CachedWebNode {
     pub(super) up: u32,
     pub(super) end: u32,
     pub(super) flags: u32,
+    /// `F_DESC_*` bits folded strictly from descendants (excluding this node's own flags).
+    pub(super) child_desc: u32,
     pub(super) own_kind: u8,
     pub(super) own_role: Option<Role>,
     pub(super) rect_bits: [u32; 4],
@@ -247,7 +251,7 @@ impl CachedWebNode {
         rect_bits: [u32; 4], scroll_bits: [u32; 2], geom_hash: u64,
     ) -> Self {
         Self {
-            id, epoch, up, end, flags, own_kind: OWN_NONE, own_role: None,
+            id, epoch, up, end, flags, child_desc: 0, own_kind: OWN_NONE, own_role: None,
             rect_bits, scroll_bits, geom_hash, inh: WebInh::default(),
             items_start: NONE, items_end: 0, own_items_end: 0, outer_parent: NONE,
         }
@@ -258,6 +262,7 @@ impl CachedWebNode {
 pub(super) struct OpenRec {
     pub(super) end: usize,
     pub(super) node: usize,
+    pub(super) old_node: u32,
     pub(super) staged_idx: u32,
     pub(super) entry_inline_gen: u64,
     pub(super) entry_flow_gen: u64,
@@ -334,6 +339,7 @@ impl MirrorTreeCache {
     #[inline] pub(in super::super::super) fn reused_spans(&self) -> &[ReusedItemSpan] { &self.reused_spans }
     #[inline] pub(in super::super::super) fn last_sync_unchanged(&self) -> bool { self.unchanged }
     #[inline] pub(in super::super::super) fn content_id(&self) -> u64 { self.content_id }
+    #[inline] pub(in super::super::super) fn scratch_node_spans_mut(&mut self) -> &mut Vec<A11yReusedSpan> { &mut self.node_spans }
     #[cfg(test)] pub(crate) fn last_stats(&self) -> MirrorWalkStats { self.last_stats }
 
     /// Looks up `(key, rect_origin)` of old item index `old_idx` across `prev_gaps` and reused spans.

@@ -164,7 +164,8 @@ fn streaming_1000_block_chunked_and_flat_append_is_o_dirty() {
         let ws = cm.tree_cache.last_stats();
         let ps = cm.patch.last_stats();
         assert_eq!(ws.items_cloned, 0, "chunk-{step}: reused items must not clone: {ws:?}");
-        assert!(ws.nodes_visited < 80 && ws.pose_steps < 100 && ws.geom_hashes < 100, "chunk-{step}: {ws:?}");
+        assert!(ws.probe_steps <= 48 && ws.nodes_visited < 48 && ws.pose_steps < 64 && ws.geom_hashes < 64, "chunk-{step}: {ws:?}");
+        assert!(cm.last_refresh_scanned <= 48, "chunk-{step}: refresh scanned {}", cm.last_refresh_scanned);
         assert!(ws.items_rebuilt <= 64 && ps.sent_compared <= 64, "chunk-{step}: ws={ws:?} ps={ps:?}");
         assert!(ws.items_reused >= 992, "chunk-{step}: expected 31 chunks reused: {ws:?}");
     }
@@ -195,7 +196,8 @@ fn streaming_1000_block_chunked_and_flat_append_is_o_dirty() {
         let ps = fm.patch.last_stats();
         assert_eq!(ws.items_cloned, 0, "flat-{step}: {ws:?}");
         assert_eq!(ws.items_rebuilt, 1, "flat-{step}: {ws:?}");
-        assert!(ws.nodes_visited < 16 && ws.pose_steps < 16 && ws.geom_hashes < 16, "flat-{step}: {ws:?}");
+        assert!(ws.probe_steps <= 48 && ws.nodes_visited < 16 && ws.pose_steps < 16 && ws.geom_hashes < 16, "flat-{step}: {ws:?}");
+        assert!(fm.last_refresh_scanned <= 16, "flat-{step}: refresh scanned {}", fm.last_refresh_scanned);
         assert_eq!(ps.sent_compared, 1, "flat-{step}: {ps:?}");
         assert!(ws.items_reused >= 1_000, "flat-{step}: {ws:?}");
     }
@@ -322,4 +324,121 @@ fn scroll_only_1000_rows_plain_sticky_and_anchored_is_o_1_at_dpr_3() {
     assert_eq!((ws.same_topology, ws.items_cloned), (true, 0));
     assert!(ws.items_rebuilt <= 4 && ws.pose_steps <= 16 && ws.geom_hashes == 0, "anch: {ws:?}");
     assert_eq!((ps.tier, ps.orders_rebuilt), (2, 0));
+}
+
+#[test]
+fn removing_preceding_siblings_remaps_reused_parent_up_without_underflow() {
+    // 1. Mount 5 memo siblings, remove first, sync, then modify last and sync again.
+    struct SmallState { drop_first: bool, tail_rev: u64 }
+    fn view_small(s: &SmallState, _: &mut Cx<SmallState>) -> El {
+        let mut list = col().key("list").w_full();
+        let start = usize::from(s.drop_first);
+        for i in start..4usize {
+            list = list.child(memo(format!("s-{i}"), 0u64, move || {
+                text(format!("Sib {i}")).w_full().h(20.0)
+            }));
+        }
+        let rev = s.tail_rev;
+        list = list.child(memo("s-4", rev, move || text(format!("Tail v{rev}")).w_full().h(20.0)));
+        col().w_full().h_full().child(list)
+    }
+    let mut srt = Runtime::new(SmallState { drop_first: false, tail_rev: 0 }, view_small, (320.0, 240.0), Env::new(true, 1.0));
+    srt.frame(0.0);
+    let (mut sm, mut smod) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&srt, &mut sm, &mut smod, "small-init").is_some());
+    srt.update(|s, _| s.drop_first = true);
+    srt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&srt, &mut sm, &mut smod, "small-drop-first").is_some());
+    srt.update(|s, _| s.tail_rev = 1);
+    srt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&srt, &mut sm, &mut smod, "small-edit-last").is_some());
+
+    // 2. Remove 10 preceding siblings before a deep subtree and sync twice.
+    struct DeepState { prefix: usize, tail_rev: u64 }
+    fn view_deep(s: &DeepState, _: &mut Cx<DeepState>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in (10 - s.prefix)..10usize {
+            list = list.child(memo(format!("p-{i}"), 0u64, move || {
+                text(format!("Pre {i}")).w_full().h(16.0)
+            }));
+        }
+        list = list.child(memo("deep", 0u64, || {
+            col().key("d0").child(col().key("d1").child(col().key("d2").child(
+                col().key("d3").child(text("Deep leaf").key("leaf").w_full().h(20.0)),
+            )))
+        }));
+        let rev = s.tail_rev;
+        list = list.child(memo("after", rev, move || text(format!("After v{rev}")).w_full().h(20.0)));
+        col().w_full().h_full().child(list)
+    }
+    let mut drt = Runtime::new(DeepState { prefix: 10, tail_rev: 0 }, view_deep, (320.0, 400.0), Env::new(true, 1.0));
+    drt.frame(0.0);
+    let (mut dm, mut dmod) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&drt, &mut dm, &mut dmod, "deep-init").is_some());
+    drt.update(|s, _| s.prefix = 0);
+    drt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&drt, &mut dm, &mut dmod, "deep-drop-10").is_some());
+    drt.update(|s, _| s.tail_rev = 1);
+    drt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&drt, &mut dm, &mut dmod, "deep-sync-2").is_some());
+}
+
+#[test]
+fn sticky_header_scroll_updates_static_child_parent_relative_coords() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let hdr = row()
+            .key("hdr")
+            .role("region")
+            .label("Hdr")
+            .w_full()
+            .h(30.0)
+            .sticky_top(0.0)
+            .child(text("Section A").key("hdr-text").h(30.0))
+            .child(
+                el().key("pin")
+                    .above("row-anchor", 4.0)
+                    .size(80.0, 20.0)
+                    .child(text("Pinned").key("pin-text").size(80.0, 20.0)),
+            );
+        let mut list = col()
+            .key("list")
+            .w_full()
+            .child(hdr)
+            .child(el().w_full().h(170.0))
+            .child(text("Anchor").key("row-anchor").size(120.0, 24.0));
+        for i in 0..200usize {
+            list = list.child(text(format!("Row {i}")).key(format!("r{i}")).w_full().h(36.0));
+        }
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+
+    let find_y = |model: &MirrorModel, suffix: &str| -> f64 {
+        model.nodes.values()
+            .find(|v| v["p"].as_str().is_some_and(|p| p.ends_with(suffix)))
+            .unwrap_or_else(|| panic!("missing {suffix}"))["r"][1]
+            .as_f64()
+            .expect("numeric r[1]")
+    };
+
+    let mut rt = Runtime::new((), view, (360.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "sticky-child-init").is_some());
+    let hdr_y0 = find_y(&model, "/hdr");
+    let pin_y0 = find_y(&model, "/pin-text");
+
+    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 100.0));
+    rt.frame(0.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "sticky-child-scroll").is_some());
+    assert!(mirror.tree_cache.last_stats().same_topology);
+    let hdr_y1 = find_y(&model, "/hdr");
+    let pin_y1 = find_y(&model, "/pin-text");
+    assert!((hdr_y1 - hdr_y0 - 100.0).abs() <= 0.5, "hdr should counter-shift: {hdr_y0} -> {hdr_y1}");
+    assert!((pin_y1 - pin_y0 + 100.0).abs() <= 0.5, "static child parent-relative y must shift: {pin_y0} -> {pin_y1}");
+
+    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 0.0));
+    rt.frame(0.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "sticky-child-return").is_some());
 }

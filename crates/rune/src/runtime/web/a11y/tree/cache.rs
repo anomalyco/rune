@@ -32,9 +32,11 @@ use eval::{EvalEnv, stamp_buf_meta};
 use scroll::try_sync_scroll_only;
 use skip::{
     SkipCtx, SkipVerdict, can_scan_unclaimed_gaps, find_preorder_end, match_old_index,
-    try_skip_subtree,
+    try_skip_sibling_run, try_skip_subtree,
 };
-use stage::{StagedSink, close_web_node, commit_skipped_subtree, parents_match};
+use stage::{
+    StagedSink, close_web_node, commit_skipped_sibling_run, commit_skipped_subtree, parents_match,
+};
 
 impl RuntimeCore {
     /// Synchronizes `cache` with the current laid-out scene (disabling Stage 1 scroll-only digest
@@ -211,6 +213,7 @@ impl RuntimeCore {
         let (mut span_cursor, mut old_cursor, mut by_id_built) = (0usize, 0usize, false);
         let mut i = 0usize;
         while i < n_nodes {
+            #[cfg(test)] { stats.probe_steps += 1; }
             while open_stack.last().is_some_and(|&(oe, _)| i >= oe) {
                 let (_, host) = open_stack.pop().unwrap();
                 stage.staged_skip_patches.push((host as u32, (stage.new_items_len - host) as u32));
@@ -253,6 +256,30 @@ impl RuntimeCore {
             } else {
                 match_old_index(prev_nodes, node_spans, unclaimed_small, &mut span_cursor, &mut old_cursor, &mut by_id_built, by_id, i, n.id)
             };
+
+            if skip_allowed
+                && contiguous
+                && !cur_in_control
+                && let Some(o) = matched_o
+                && let Some(sp) = root_sp
+                && let Some(p) = parent
+                && let Some(parent_rec) = rec_stack.last().filter(|r| r.node == p)
+                && let Some(run) = try_skip_sibling_run(
+                    self, nodes, prev_nodes, prev_poses, prev_items_len, spatial_dirty,
+                    &skip_ctx, parent_rec, i, o, sp, entering, up_pose, parent_is_vl,
+                    parent_is_growth, inline, stage.new_items_len,
+                )
+            {
+                commit_skipped_sibling_run(
+                    prev_items, prev_inlines, i, o, run.run_len, run.old_p, run.p,
+                    run.old_is, run.old_ie, run.old_outer_u32, outer_parent, run.last_sib,
+                    run.last_r, run.child_desc, run.clears_flow, stage, reused_spans, parent_rec,
+                    &mut last_flow_parent, &mut flow_gen, &mut inline, &mut inline_gen,
+                    #[cfg(test)] &mut stats,
+                );
+                i += run.run_len;
+                continue;
+            }
 
             let verdict = if skip_allowed && contiguous && let Some(o) = matched_o {
                 try_skip_subtree(
@@ -362,7 +389,7 @@ impl RuntimeCore {
                     (base_rec.items_start, base_rec.own_items_end, base_rec.outer_parent, base_rec.inh, base_rec.own_kind, base_rec.own_role) =
                         (new_is as u32, (new_is + own_len) as u32, opt_to_u32(outer_parent), entering, prev_r.own_kind, prev_r.own_role);
                     let staged_idx = stage.push_fresh_node(base_rec, ev.child_pose);
-                    let open_rec = OpenRec { end, node: i, staged_idx, entry_inline_gen, entry_flow_gen };
+                    let open_rec = OpenRec { end, node: i, old_node: o as u32, staged_idx, entry_inline_gen, entry_flow_gen };
                     if i + 1 < end {
                         child_inh[i] = self.step_web_child_inh(n, entering, prev_r.own_role, true, root_lang);
                         rec_stack.push(open_rec);
@@ -378,7 +405,7 @@ impl RuntimeCore {
             #[cfg(test)] { stats.nodes_visited += 1; }
             let (items_start, open_before) = (stage.new_items_len, open_stack.len());
             let staged_idx = stage.push_fresh_node(base_rec, ev.child_pose);
-            let open_rec = OpenRec { end, node: i, staged_idx, entry_inline_gen: inline_gen, entry_flow_gen: flow_gen };
+            let open_rec = OpenRec { end, node: i, old_node: opt_to_u32(matched_o), staged_idx, entry_inline_gen: inline_gen, entry_flow_gen: flow_gen };
             let (next_i, own_kind, merged, inline_candidate) = {
                 let mut state = WalkState {
                     ends: &*ends, selects: &*selects, modal_mask: modal_mask.as_ref(),
