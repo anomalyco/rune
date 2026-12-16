@@ -2731,6 +2731,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-http"
+version = "0.1.0"
+
+[[package]]
 name = "rune-i18n"
 version = "0.1.0"
 dependencies = [

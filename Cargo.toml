@@ -16,6 +16,7 @@ members = [
     "crates/rune-font",
     "crates/rune-fs-watch",
     "crates/rune-gpu",
+    "crates/rune-http",
     "crates/rune-image",
     "crates/rune-jpeg",
     "crates/rune-json",
@@ -177,6 +178,7 @@ rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
+rune-http = { path = "crates/rune-http" }
 rune-image = { path = "crates/rune-image", default-features = false }
 rune-jpeg = { path = "crates/rune-jpeg" }
 rune-json = { path = "crates/rune-json" }
