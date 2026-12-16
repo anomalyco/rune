@@ -1,7 +1,7 @@
 //! Decoders: the process's decoder queue, the raster/SVG/AVIF decode paths, and the header and
 //! file reads an untrusted image goes through first.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::{Mutex, Weak};
 
@@ -79,16 +79,96 @@ pub(crate) fn reset_aging_if_empty_for_test() {
     d.reset_aging_if_empty();
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct DecodeHooks {
+    decode_later: fn(Job) -> bool,
+    publish_tail_later: fn(Weak<State>) -> bool,
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+struct DecodeHooks {
+    reload_gpu_only: fn(Arc<crate::GpuOnlyImage>, crate::image::Input),
+}
+
+/// Lazy dispatch table for the native decode worker queue and `wasm32` `gpu_only` reload entry
+/// point. Binaries that never construct an [`crate::ImageCache`], [`crate::GpuOnlyImage`], or
+/// deferred GPU tail leave `DECODE_HOOKS` unset so LTO and linker GC dead-strip `decode_jobs`,
+/// `DECODING`, and the reachable codec/header/KTX2/icon decode graph.
+static DECODE_HOOKS: OnceLock<DecodeHooks> = OnceLock::new();
+
+/// Registers [`DECODE_HOOKS`] once so `gpu_only` reloads and deferred GPU tail publication can
+/// dispatch work without statically rooting the decode subsystem from `Pixels`, `ImageAtlas`, or
+/// `gpu_upload`.
+#[inline]
+pub(crate) fn register_decode_hooks() {
+    if DECODE_HOOKS.get().is_some() {
+        return;
+    }
+    register_decode_hooks_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_decode_hooks_cold() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    DECODE_HOOKS
+        .set(DecodeHooks {
+            decode_later: decode_later_impl,
+            publish_tail_later: publish_tail_later_impl,
+        })
+        .ok();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    DECODE_HOOKS
+        .set(DecodeHooks { reload_gpu_only: crate::gpu_only::run_reload_wasm })
+        .ok();
+}
+
 /// Queues `job`, and starts a decoder for it while fewer than one per core (at most
-/// [`DECODERS`]) run. False when no decoder runs and none could start.
+/// [`DECODERS`]) run. False when [`DECODE_HOOKS`] is unregistered or no decoder runs and none
+/// could start.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn decode_later(job: Job) -> bool {
-    enqueue_work(DecodeWork::Job(job))
+    let Some(hooks) = DECODE_HOOKS.get() else {
+        debug_assert!(false, "decode_later called without register_decode_hooks()");
+        return false;
+    };
+    (hooks.decode_later)(job)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn decode_later_impl(job: Job) -> bool {
+    enqueue_work(DecodeWork::Job(job))
+}
+
+/// Queues deferred GPU tail publication for `state`. False when [`DECODE_HOOKS`] is unregistered
+/// or no decoder runs and none could start.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn publish_tail_later(state: Weak<State>) -> bool {
+    let Some(hooks) = DECODE_HOOKS.get() else {
+        debug_assert!(false, "publish_tail_later called without register_decode_hooks()");
+        return false;
+    };
+    (hooks.publish_tail_later)(state)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn publish_tail_later_impl(state: Weak<State>) -> bool {
     enqueue_work(DecodeWork::PublishTail(state))
+}
+
+/// Schedules an on-demand `wasm32` reload for a `with_gpu_only(true)` image through
+/// [`DECODE_HOOKS`]. Returns `false` when [`DECODE_HOOKS`] is unregistered.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn reload_gpu_only_later(
+    handle: Arc<crate::GpuOnlyImage>,
+    input: crate::image::Input,
+) -> bool {
+    let Some(hooks) = DECODE_HOOKS.get() else {
+        debug_assert!(false, "reload_gpu_only_later called without register_decode_hooks()");
+        return false;
+    };
+    (hooks.reload_gpu_only)(handle, input);
+    true
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

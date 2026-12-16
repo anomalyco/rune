@@ -233,6 +233,9 @@ fn park_pending_tail_no_flush(state: Weak<State>) -> bool {
     if state.strong_count() == 0 {
         return false;
     }
+    // Register before enqueueing (outside the mutex) so later flushes always find `DECODE_HOOKS`,
+    // including direct `finish_from_worker` / `run_publish_tail_job` callers without `ImageCache`.
+    crate::decode::register_decode_hooks();
     let mut pending = PENDING_PRE_DEVICE_TAILS.lock().unwrap_or_else(|e| e.into_inner());
     pending.retain(|w| w.strong_count() > 0);
     if state.strong_count() == 0 {
