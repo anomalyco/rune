@@ -18,6 +18,50 @@ use super::{VulkanError, check_same_device, state_for_layout};
 
 pub(crate) const MAX_BIND_GROUPS: usize = 8;
 
+/// Metadata for one dynamic uniform/storage buffer binding inside a `VulkanBindGroup`,
+/// sorted by ascending `binding` number to match Vulkan 1.3 §14.2.7 `pDynamicOffsets` order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DynamicBufferBinding {
+    pub(crate) binding: u32,
+    pub(crate) is_storage: bool,
+    pub(crate) base_offset: u64,
+    pub(crate) bound_size: u64,
+    pub(crate) buffer_size: u64,
+}
+
+/// Validates count, alignment, and `base_offset + dynamic_offset + bound_size <= buffer_size`
+/// for every dynamic buffer binding before `vkCmdBindDescriptorSets` is ever reached.
+pub(crate) fn validate_dynamic_buffer_offsets(
+    bindings: &[DynamicBufferBinding],
+    dynamic_offsets: &[u32],
+    min_uniform_align: u32,
+    min_storage_align: u32,
+) -> Result<(), VulkanError> {
+    if dynamic_offsets.len() != bindings.len() {
+        return Err(VulkanError::InvalidArgument(
+            "dynamic_offsets length does not match bind group layout",
+        ));
+    }
+    for (binding, &dyn_off) in bindings.iter().zip(dynamic_offsets) {
+        let align = if binding.is_storage { min_storage_align } else { min_uniform_align }.max(1);
+        if !dyn_off.is_multiple_of(align) {
+            return Err(VulkanError::InvalidArgument(
+                "dynamic offset is not aligned to device minimum buffer offset alignment",
+            ));
+        }
+        let end = binding
+            .base_offset
+            .checked_add(u64::from(dyn_off))
+            .and_then(|start| start.checked_add(binding.bound_size));
+        if end.is_none_or(|e| e > binding.buffer_size) {
+            return Err(VulkanError::InvalidArgument(
+                "dynamic offset plus binding range exceeds buffer size",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Trait abstracting a bind group handle so `PassBindState` can be exhaustively tested in pure
 /// Rust without a live Vulkan driver.
 pub(crate) trait BindGroupRef: Clone {
@@ -25,7 +69,7 @@ pub(crate) trait BindGroupRef: Clone {
     type Layout: PipelineLayoutRef<Group = Self>;
 
     fn set_id(&self) -> Self::SetId;
-    fn dynamic_offset_count(&self) -> u32;
+    fn validate_dynamic_offsets(&self, dynamic_offsets: &[u32]) -> Result<(), VulkanError>;
     fn is_compatible_with_slot(&self, layout: &Self::Layout, slot: usize) -> bool;
 }
 
@@ -48,8 +92,13 @@ impl BindGroupRef for VulkanBindGroup {
     }
 
     #[inline]
-    fn dynamic_offset_count(&self) -> u32 {
-        self.inner.layout.dynamic_offset_count
+    fn validate_dynamic_offsets(&self, dynamic_offsets: &[u32]) -> Result<(), VulkanError> {
+        validate_dynamic_buffer_offsets(
+            &self.inner.dynamic_bindings,
+            dynamic_offsets,
+            self.inner.shared.limits.min_uniform_buffer_offset_alignment,
+            self.inner.shared.limits.min_storage_buffer_offset_alignment,
+        )
     }
 
     #[inline]
@@ -175,11 +224,7 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
                 self.hw_bound[slot] = None;
             }
             Some(group) => {
-                if dynamic_offsets.len() != group.dynamic_offset_count() as usize {
-                    return Err(VulkanError::InvalidArgument(
-                        "dynamic_offsets length does not match bind group layout",
-                    ));
-                }
+                group.validate_dynamic_offsets(dynamic_offsets)?;
                 self.staged[slot] = SlotState::Bound {
                     group: group.clone(),
                     dynamic_offsets: dynamic_offsets.to_vec(),
@@ -202,12 +247,12 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
         }
     }
 
-    pub(crate) fn flush_with<F>(&mut self, mut bind: F) -> Result<(), VulkanError>
+    pub(crate) fn validate_active_with<C>(&self, mut check: C) -> Result<(), VulkanError>
     where
         L: PipelineLayoutRef<Group = G>,
-        F: FnMut(&L, u32, &G, &[u32]),
+        C: FnMut(&G) -> Result<(), VulkanError>,
     {
-        let Some(layout) = self.active_layout.clone() else {
+        let Some(layout) = self.active_layout.as_ref() else {
             return Err(VulkanError::InvalidArgument("pipeline must be bound before draw or dispatch"));
         };
         let set_count = layout.set_count();
@@ -223,15 +268,25 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
                     return Err(VulkanError::InvalidArgument("invalid bind group bound for active pipeline layout"));
                 }
                 SlotState::Bound { group, dynamic_offsets } => {
-                    if !group.is_compatible_with_slot(&layout, i) {
+                    if !group.is_compatible_with_slot(layout, i) {
                         return Err(VulkanError::InvalidArgument("bind group layout is incompatible with active pipeline"));
                     }
-                    if dynamic_offsets.len() != group.dynamic_offset_count() as usize {
-                        return Err(VulkanError::InvalidArgument("dynamic_offsets length does not match bind group layout"));
-                    }
+                    group.validate_dynamic_offsets(dynamic_offsets)?;
+                    check(group)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn flush_with<F>(&mut self, mut bind: F) -> Result<(), VulkanError>
+    where
+        L: PipelineLayoutRef<Group = G>,
+        F: FnMut(&L, u32, &G, &[u32]),
+    {
+        self.validate_active_with(|_| Ok(()))?;
+        let layout = self.active_layout.clone().expect("validated above");
+        let set_count = layout.set_count();
         for i in 0..set_count {
             let SlotState::Bound { group, dynamic_offsets } = &self.staged[i] else {
                 unreachable!("validated above");
@@ -283,39 +338,65 @@ impl VkPassBindState {
 
 pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), VulkanError> {
     let mut binds = core::mem::take(&mut encoder.pass_binds);
-    let res = binds.flush_with(|layout, slot, group, offsets| {
-        // SAFETY: `encoder.active` is recording inside an active render pass; `layout` and `group`
-        // belong to `encoder.shared` and are retained in `encoder.uses`.
-        unsafe {
-            encoder.shared.raw.cmd_bind_descriptor_sets(
-                encoder.active,
-                vk::PipelineBindPoint::GRAPHICS,
-                layout.raw(),
-                slot,
-                &[group.raw()],
-                offsets,
-            );
-        }
-        for (view, req_layout) in &group.inner.bound_view_layouts {
-            if let Some(tex) = view.texture() {
-                let (key, req) = (Arc::as_ptr(&tex.inner).addr(), state_for_layout(*req_layout));
-                for mip in view.inner.base_mip_level
-                    ..view.inner.base_mip_level.saturating_add(view.inner.mip_level_count)
-                {
-                    for layer in view.inner.base_array_layer
-                        ..view.inner.base_array_layer.saturating_add(view.inner.array_layer_count)
+    let res = binds
+        .validate_active_with(|group| {
+            for (view, req_layout) in &group.inner.bound_view_layouts {
+                if let Some(tex) = view.texture() {
+                    let key = Arc::as_ptr(&tex.inner).addr();
+                    for mip in view.inner.base_mip_level
+                        ..view.inner.base_mip_level.saturating_add(view.inner.mip_level_count)
                     {
-                        encoder
-                            .local_images
-                            .entry((key, mip, layer))
-                            .or_insert_with(|| (tex.clone(), req, req));
+                        for layer in view.inner.base_array_layer
+                            ..view.inner.base_array_layer.saturating_add(view.inner.array_layer_count)
+                        {
+                            if let Some((_, _, current)) = encoder.local_images.get(&(key, mip, layer)) {
+                                if current.layout != *req_layout {
+                                    return Err(VulkanError::InvalidArgument(
+                                        "bound texture subresource is in an incompatible layout for render pass",
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
-        encoder.uses.bind_groups.push(group.clone());
-        encoder.record_cmd(1);
-    });
+            Ok(())
+        })
+        .and_then(|()| {
+            binds.flush_with(|layout, slot, group, offsets| {
+                // SAFETY: `encoder.active` is recording inside an active render pass; `layout`
+                // and `group` belong to `encoder.shared` and are retained in `encoder.uses`.
+                unsafe {
+                    encoder.shared.raw.cmd_bind_descriptor_sets(
+                        encoder.active,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        layout.raw(),
+                        slot,
+                        &[group.raw()],
+                        offsets,
+                    );
+                }
+                for (view, req_layout) in &group.inner.bound_view_layouts {
+                    if let Some(tex) = view.texture() {
+                        let (key, req) = (Arc::as_ptr(&tex.inner).addr(), state_for_layout(*req_layout));
+                        for mip in view.inner.base_mip_level
+                            ..view.inner.base_mip_level.saturating_add(view.inner.mip_level_count)
+                        {
+                            for layer in view.inner.base_array_layer
+                                ..view.inner.base_array_layer.saturating_add(view.inner.array_layer_count)
+                            {
+                                encoder
+                                    .local_images
+                                    .entry((key, mip, layer))
+                                    .or_insert_with(|| (tex.clone(), req, req));
+                            }
+                        }
+                    }
+                }
+                encoder.uses.bind_groups.push(group.clone());
+                encoder.record_cmd(1);
+            })
+        });
     encoder.pass_binds = binds;
     res
 }

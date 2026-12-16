@@ -306,6 +306,7 @@ pub(crate) struct VulkanBindGroupInner {
     pub(crate) bound_views: Vec<VulkanTextureView>,
     pub(crate) bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)>,
     pub(crate) bound_samplers: Vec<VulkanSampler>,
+    pub(crate) dynamic_bindings: Vec<super::pass_state::DynamicBufferBinding>,
     pub(crate) last_used_serial: AtomicU64,
     _live: super::query::VkLive,
 }
@@ -355,6 +356,7 @@ impl VulkanBindGroup {
         let mut bound_views: Vec<VulkanTextureView> = Vec::new();
         let mut bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)> = Vec::new();
         let mut bound_samplers: Vec<VulkanSampler> = Vec::new();
+        let mut dynamic_bindings: Vec<super::pass_state::DynamicBufferBinding> = Vec::new();
 
         // Validate every binding's variant, array count, range bounds, and device identity BEFORE
         // allocating a descriptor set or issuing `vkUpdateDescriptorSets` (P0-4, P0-5).
@@ -371,7 +373,10 @@ impl VulkanBindGroup {
             let (desc_type, _) = binding_type_to_vk(&layout_entry.ty);
 
             match (&layout_entry.ty, &entry.resource) {
-                (BindingType::Buffer { .. }, VulkanBindResource::Buffer { buffer, offset, size }) => {
+                (
+                    BindingType::Buffer { ty, has_dynamic_offset, .. },
+                    VulkanBindResource::Buffer { buffer, offset, size },
+                ) => {
                     check_same_device(shared, &buffer.inner.shared)?;
                     if layout_entry.count.is_some() {
                         return Err(VulkanError::InvalidArgument("buffer binding arrays are unsupported"));
@@ -388,6 +393,15 @@ impl VulkanBindGroup {
                         }
                         None => buffer.size() - *offset,
                     };
+                    if *has_dynamic_offset {
+                        dynamic_bindings.push(super::pass_state::DynamicBufferBinding {
+                            binding: entry.binding,
+                            is_storage: matches!(ty, BufferBindingType::Storage { .. }),
+                            base_offset: *offset,
+                            bound_size: range,
+                            buffer_size: buffer.size(),
+                        });
+                    }
                     let start = buf_infos.len();
                     buf_infos.push(vk::DescriptorBufferInfo { buffer: buffer.raw(), offset: *offset, range });
                     write_specs.push((entry.binding, desc_type, start, 1, true));
@@ -519,6 +533,7 @@ impl VulkanBindGroup {
             // SAFETY: `raw` is a fresh descriptor set and every slice in `writes` is non-empty and live.
             unsafe { shared.raw.update_descriptor_sets(&writes, &[]) };
         }
+        dynamic_bindings.sort_unstable_by_key(|b| b.binding);
         let (pool_id, raw) = guard.disarm();
 
         Ok(Self {
@@ -531,6 +546,7 @@ impl VulkanBindGroup {
                 bound_views,
                 bound_view_layouts,
                 bound_samplers,
+                dynamic_bindings,
                 last_used_serial: AtomicU64::new(0),
                 _live: super::query::VkLive::new(&shared.counters.bind_groups),
             }),

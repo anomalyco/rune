@@ -384,6 +384,7 @@ impl VulkanCommandEncoder {
         self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
         // SAFETY: `src` transitioned to `TRANSFER_SRC_OPTIMAL`; both retained.
         unsafe { self.shared.raw.cmd_copy_image_to_buffer(self.active, src.raw(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.raw(), &[region]) };
+        if let Some(layout) = src.post_write_shader_layout() { self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(layout)); }
         self.emit_transfer_write_barrier();
         self.uses.textures.push(src.clone());
         self.uses.buffers.push(dst.clone());

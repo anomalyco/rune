@@ -370,6 +370,9 @@ impl VulkanCommandEncoder {
                 &[region],
             );
         }
+        if let Some(layout) = src.post_write_shader_layout() {
+            self.transition_subresources(src, src_mip, 1, src_base_layer, src_layer_count, state_for_layout(layout));
+        }
         if let Some(layout) = dst.post_write_shader_layout() {
             self.transition_subresources(dst, dst_mip, 1, dst_base_layer, dst_layer_count, state_for_layout(layout));
         } else {
