@@ -458,9 +458,12 @@ fn checked_texture_write_layout_handles_block_formats_and_padded_u32_overflow() 
         (bc1, bc1, 2, 0, 8, 4),
         (bc1, bc1, 0, 2, 8, 4),
         (bc1, bc1, 0, 0, 6, 4),
+        (bc1, bc1, 0, 0, 0, 4),
         (bc1, bc1, 0, 0, 8, 0),
         (bc1, bc1, 0, 0, 12, 4),
+        (bc1, bc1, 0, 0, 8, 12),
         (bc1, bc1, u32::MAX - 3, 0, 8, 4),
+        (bc1, bc1, 0, u32::MAX - 3, 8, 4),
         (bc1, TextureFormat::Rgba8Unorm, 0, 0, 8, 4),
     ] {
         assert!(
@@ -468,6 +471,8 @@ fn checked_texture_write_layout_handles_block_formats_and_padded_u32_overflow() 
             "expected invalid copy geometry ({src_fmt:?} -> {dst_fmt:?}, {src_y}, {dst_y}, {w}, {h})",
         );
     }
+    assert!(!checked_copy_texture_rows_geometry(bc1, bc1, 8, 4, 8, 8, 0, 0, 8, 8));
+    assert!(!checked_copy_texture_rows_geometry(bc1, bc1, 8, 8, 8, 4, 0, 0, 8, 8));
     assert!(checked_copy_texture_rows_geometry(bc1, bc1, 8, 8, 8, 8, 0, 0, 8, 4));
     assert!(checked_copy_texture_rows_geometry(
         bc1,
@@ -563,4 +568,41 @@ fn checked_texture_write_layout_handles_block_formats_and_padded_u32_overflow() 
     );
     #[cfg(target_pointer_width = "64")]
     assert_eq!(checked_texture_rows_height(TextureFormat::Bc1RgbaUnorm, 4, usize::MAX), None);
+}
+
+#[test]
+fn try_copy_texture_rows_rejects_zero_and_oversized_rows() {
+    let Some((device, queue)) = crate::tests::gpu() else { return };
+    let staging = Staging::new(&device, &queue);
+    let make_copyable = |height: u32| {
+        device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("try_copy_texture_rows bounds tex"),
+            size: rune_gpu::Extent3d { width: 64, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba8Unorm,
+            usage: rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    let short = make_copyable(2);
+    let tall = make_copyable(4);
+
+    assert!(!staging.try_copy_texture_rows(&short, &tall, 0));
+    assert!(!staging.try_copy_texture_rows(&short, &tall, 3));
+    assert!(!staging.try_copy_texture_rows(&tall, &short, 3));
+    assert!(!staging.try_copy_texture_rows(&short, &tall, u32::MAX));
+    assert!(!staging.busy());
+    assert!(staging.lock().pending.is_empty());
+    assert_eq!(staging.stats().submits, 0);
+
+    assert!(staging.try_copy_texture_rows(&short, &tall, 2));
+    assert!(staging.busy());
+    {
+        let s = staging.lock();
+        assert_eq!(s.pending.len(), 1);
+        assert!(matches!(&s.pending[0], Pending::CopyTexture { width: 64, height: 2, .. }));
+    }
+    crate::tests::flush_and_wait(&device, &queue, &staging);
 }

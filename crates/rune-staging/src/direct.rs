@@ -265,13 +265,13 @@ impl Staging {
 
     /// Copies rows `0..rows` from `src` into `dst`, preferring the registered in-place shared
     /// texture copier when available and falling back to a staged GPU-to-GPU copy when `src`
-    /// supports `COPY_SRC`. Returns `false` when the copy formats or block geometry are invalid,
-    /// or when neither path is supported, so callers can fall back safely without triggering
-    /// validation errors.
+    /// supports `COPY_SRC`. Returns `false` when the copy formats or geometry are invalid
+    /// (including zero dimensions, `rows` past either texture's height, or block-misaligned
+    /// extents), or when neither path is supported, so callers can fall back safely without
+    /// triggering validation errors.
     pub fn try_copy_texture_rows(&self, src: &rune_gpu::Texture, dst: &rune_gpu::Texture, rows: u32) -> bool {
         let width = src.width().min(dst.width());
-        let height = rows.min(src.height()).min(dst.height());
-        if width == 0 || height == 0 { return true; }
+        let height = rows;
         if !checked_copy_texture_rows_geometry(
             src.format(),
             dst.format(),
