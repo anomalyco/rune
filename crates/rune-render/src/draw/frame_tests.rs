@@ -352,20 +352,26 @@ mod gpu_tests {
             assert!(target.read(&device).chunks_exact(4).all(|px| px == expected));
         }
 
-        // Out-of-bounds empty/inverted/non-empty ranges and non-empty layer splits are rejected.
-        for bad_range in [5..5, 6..5, 0..5, 0..2] {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut enc = device.create_command_encoder(&Default::default());
-                renderer.draw_target_range_with(
-                    &mut enc,
-                    &target.view,
-                    OFFSCREEN_FORMAT,
-                    rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK),
-                    bad_range.clone(),
-                    &mut |_, _| {},
+        // Out-of-bounds empty/inverted/non-empty ranges and non-empty layer splits are rejected
+        // under both Clear and Load (bounds are checked before skipping preserving empty ranges).
+        for load in [rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), rune_gpu::LoadOp::Load] {
+            for bad_range in [5..5, 6..5, 5..4, 0..5, 0..2] {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    renderer.draw_target_range_with(
+                        &mut enc,
+                        &target.view,
+                        OFFSCREEN_FORMAT,
+                        load,
+                        bad_range.clone(),
+                        &mut |_, _| {},
+                    );
+                }));
+                assert!(
+                    res.is_err(),
+                    "expected draw_target_range_with({load:?}, {bad_range:?}) to panic",
                 );
-            }));
-            assert!(res.is_err(), "expected draw_target_range_with to reject {bad_range:?}");
+            }
         }
     }
 }

@@ -195,6 +195,11 @@ impl Renderer {
         owns_ring: bool,
         allow_cached_blur: bool,
     ) -> Option<u64> {
+        assert!(
+            range.start <= self.count && range.end <= self.count,
+            "draw_range {range:?} exceeds instance count {}",
+            self.count,
+        );
         let load_preserves = matches!(load, rune_gpu::LoadOp::Load);
         let (raw_range, empty_pass_only) = match plan_target_range(
             range,
@@ -204,15 +209,7 @@ impl Renderer {
             self.has_active_surfaces(),
         ) {
             TargetRangePlan::Skip => return None,
-            TargetRangePlan::EmptyPass { end } => {
-                let normalized = end..end;
-                assert!(
-                    end <= self.count,
-                    "draw_range {normalized:?} exceeds instance count {}",
-                    self.count,
-                );
-                (normalized, true)
-            }
+            TargetRangePlan::EmptyPass { end } => (end..end, true),
             TargetRangePlan::Draw { start, end } => {
                 let normalized = start..end;
                 self.validate_layer_range(&normalized);
