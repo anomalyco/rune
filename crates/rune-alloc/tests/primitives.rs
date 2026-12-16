@@ -822,3 +822,64 @@ fn bitflags_iter_names_overlap_and_cfg_forwarding() {
     let gated_names: Vec<&str> = Gated::all().iter_names().map(|(n, _)| n).collect();
     assert_eq!(gated_names, vec!["ON", "LEGACY"]);
 }
+
+#[test]
+fn bitflags_from_name_iter_and_numeric_fmt() {
+    use rune_alloc::{FlagsIter, FlagsIterNames};
+
+    bitflags! {
+        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+        struct Mode: u8 {
+            const ZERO = 0;
+            const A = 1 << 0;
+            const B = 1 << 1;
+            const C = 1 << 2;
+            const AB = Self::A.bits() | Self::B.bits();
+            #[cfg(any())]
+            const OFF = DOES_NOT_EXIST;
+        }
+    }
+
+    const FROM_B: Option<Mode> = Mode::from_name("B");
+    const FROM_ZERO: Option<Mode> = Mode::from_name("ZERO");
+    const FROM_AB: Option<Mode> = Mode::from_name("AB");
+    const FROM_EMPTY: Option<Mode> = Mode::from_name("");
+    const FROM_OFF: Option<Mode> = Mode::from_name("OFF");
+    const FROM_MISSING: Option<Mode> = Mode::from_name("D");
+    assert_eq!(FROM_B, Some(Mode::B));
+    assert_eq!(FROM_ZERO, Some(Mode::ZERO));
+    assert_eq!(FROM_AB, Some(Mode::AB));
+    assert_eq!(FROM_EMPTY, None);
+    assert_eq!(FROM_OFF, None);
+    assert_eq!(FROM_MISSING, None);
+
+    const MIXED: Mode = Mode::from_bits_retain(Mode::A.bits() | Mode::C.bits() | 0x80);
+    const CONST_NAMES: FlagsIterNames<Mode> = MIXED.iter_names();
+    const CONST_VALS: FlagsIter<Mode> = MIXED.iter();
+    const CONST_REM_BITS: u8 = MIXED.iter_names().remaining().bits();
+    assert_eq!(CONST_REM_BITS, MIXED.bits());
+
+    let mut names = CONST_NAMES;
+    assert_eq!(names.remaining(), &MIXED);
+    assert_eq!(names.next(), Some(("A", Mode::A)));
+    assert_eq!(names.remaining().bits(), Mode::C.bits() | 0x80);
+    assert_eq!(names.next(), Some(("C", Mode::C)));
+    assert_eq!(names.remaining().bits(), 0x80);
+    assert_eq!(names.next(), None);
+    assert_eq!(names.remaining().bits(), 0x80);
+
+    let vals: Vec<Mode> = CONST_VALS.collect();
+    assert_eq!(vals, vec![Mode::A, Mode::C, Mode::from_bits_retain(0x80)]);
+    let via_into: Vec<Mode> = MIXED.into_iter().collect();
+    assert_eq!(via_into, vals);
+    assert_eq!(via_into.into_iter().collect::<Mode>(), MIXED);
+    assert_eq!(Mode::empty().iter().next(), None);
+    assert_eq!(Mode::empty().into_iter().next(), None);
+    assert_eq!(Mode::empty().iter_names().next(), None);
+
+    assert_eq!(format!("{:b}", Mode::A | Mode::C), "101");
+    assert_eq!(format!("{:o}", Mode::all()), "7");
+    assert_eq!(format!("{:x}", Mode::from_bits_retain(0x2a)), "2a");
+    assert_eq!(format!("{:X}", Mode::from_bits_retain(0x2a)), "2A");
+    assert_eq!(format!("{:#04x}", Mode::A), "0x01");
+}

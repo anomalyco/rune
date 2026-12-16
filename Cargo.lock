@@ -2415,7 +2415,6 @@ dependencies = [
 name = "rune-gpu"
 version = "0.0.1"
 dependencies = [
- "bitflags 2.13.2",
  "bytemuck",
  "js-sys",
  "libc",
@@ -2427,6 +2426,7 @@ dependencies = [
  "objc2-quartz-core",
  "procwatch",
  "raw-window-handle",
+ "rune-alloc",
  "rune-core",
  "rune-staging",
  "rune-win32",
