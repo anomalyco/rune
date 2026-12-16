@@ -197,10 +197,20 @@ impl<'a> IosWalker<'a> {
     }
 }
 
+#[inline]
+fn sanitize_zoom(zoom: f32) -> f64 {
+    if zoom.is_finite() && zoom > 0.0 {
+        f64::from(zoom)
+    } else {
+        1.0
+    }
+}
+
 /// Live view of Rune's canonical [`SharedA11yTree`] converted into iOS [`IosElement`] descriptors.
 #[derive(Default)]
 pub(crate) struct IosTreeState {
     shared: Option<SharedA11yTree>,
+    last_zoom: Option<f64>,
     elements: Vec<IosElement>,
     default_scroll: Option<(NodeId, (bool, bool))>,
     had_modal: bool,
@@ -214,6 +224,7 @@ impl IosTreeState {
     /// Clears all retained iOS accessibility state (used on deactivation or teardown).
     pub(crate) fn clear(&mut self) {
         self.shared = None;
+        self.last_zoom = None;
         self.elements.clear();
         self.default_scroll = None;
         self.had_modal = false;
@@ -239,10 +250,23 @@ impl IosTreeState {
     }
 
     /// Rebuilds the iOS element list and UIKit notifications directly from `shared` (zero mirror
-    /// map, zero `TreeUpdate` `Vec`).
-    pub(crate) fn sync_shared(&mut self, shared: SharedA11yTree) -> IosUpdateOutcome {
+    /// map, zero `TreeUpdate` `Vec`), scaling view-point frames by `zoom` into UIKit points.
+    pub(crate) fn sync_shared(&mut self, shared: SharedA11yTree, zoom: f32) -> IosUpdateOutcome {
         self.shared = Some(shared);
+        self.last_zoom = Some(sanitize_zoom(zoom));
         self.rebuild_from_shared()
+    }
+
+    /// Rebuilds retained iOS elements when `zoom` changed since the last sync without a new tree
+    /// update from the runtime.
+    pub(crate) fn resync_zoom(&mut self, zoom: f32) -> Option<IosUpdateOutcome> {
+        self.shared.as_ref()?;
+        let next = sanitize_zoom(zoom);
+        if self.last_zoom.is_some_and(|prev| prev.to_bits() == next.to_bits()) {
+            return None;
+        }
+        self.last_zoom = Some(next);
+        Some(self.rebuild_from_shared())
     }
 
     /// Applies an incremental or full [`TreeUpdate`] in unit tests and returns the resulting
@@ -258,6 +282,7 @@ impl IosTreeState {
         } else {
             return IosUpdateOutcome::default();
         }
+        self.last_zoom = Some(1.0);
         self.rebuild_from_shared()
     }
 
@@ -272,9 +297,10 @@ impl IosTreeState {
         let root = tree.root_id();
         let focus = tree.focus_id();
 
+        let zoom = self.last_zoom.unwrap_or(1.0);
         let mut acc = WalkAcc::default();
         let ctx = WalkCtx {
-            transform: Affine::IDENTITY,
+            transform: Affine::scale(zoom),
             clip: None,
             scroll: None,
             in_modal: false,

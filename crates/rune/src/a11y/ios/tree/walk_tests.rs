@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
-use rune_a11y::{Action, Affine, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+use rune_a11y::{
+    A11yTree, Action, Affine, Node, NodeId, Rect, Role, SharedA11yTree, TreeId, TreeInfo,
+    TreeUpdate,
+};
 
-use crate::a11y::ios::{IosAdapter, IosFrame, IosTraits, IosTreeState};
+use crate::a11y::ios::{IosAdapter, IosFrame, IosNotification, IosTraits, IosTreeState};
 use crate::a11y::tree::ROOT;
 use crate::{Cx, El, Env, GrowthSpec, LiveRegion, Runtime, ScrollSpec, Waker, col, el, row, text};
 
@@ -447,4 +450,195 @@ fn nested_disjoint_clipping_containers_omit_unfocused_and_never_leak_raw_frame()
 
     let status_el = tree.element_by_node(status_id).expect("status present");
     assert_eq!(status_el.frame, IosFrame::new(0.0, 0.0, 300.0, 100.0));
+}
+
+#[test]
+fn cx_zoom_scales_ios_frames_and_scroll_clips_without_leaking_window_scale() {
+    fn view(zoom: &f32, cx: &mut Cx<f32>) -> El {
+        cx.zoom(*zoom);
+        let list = col()
+            .w(120.0)
+            .child(el().size(120.0, 40.0))
+            .child(
+                el().key("row-mid")
+                    .role("button")
+                    .label("Mid")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_press(|_: &mut f32| {}),
+            )
+            .child(
+                el().key("row-bottom")
+                    .role("button")
+                    .label("Bottom")
+                    .size(80.0, 40.0)
+                    .focusable(true)
+                    .on_press(|_: &mut f32| {}),
+            )
+            .child(el().size(120.0, 80.0));
+        col()
+            .w_full()
+            .h_full()
+            .pl(24.0)
+            .pt(32.0)
+            .child(
+                el().key("btn")
+                    .role("button")
+                    .label("Save")
+                    .size(80.0, 24.0)
+                    .focusable(true)
+                    .on_press(|_: &mut f32| {}),
+            )
+            .child(
+                col()
+                    .key("scroller")
+                    .size(120.0, 60.0)
+                    .scroll(ScrollSpec::default())
+                    .child(list),
+            )
+    }
+
+    let settle_zoom = |rt: &mut Runtime<f32>| {
+        rt.frame(0.0);
+        for _ in 0..32 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    };
+    let frame_of = |adapter: &IosAdapter, key: &str| {
+        adapter
+            .elements()
+            .iter()
+            .find(|e| e.identifier.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+            .frame
+    };
+
+    let mut rt = Runtime::new(1.0_f32, view, (400.0, 600.0), Env::new(true, 2.0));
+    settle_zoom(&mut rt);
+    rt.update(|_, tx| tx.scroll_to_instant("scroller", 0.0, 50.0));
+    settle_zoom(&mut rt);
+    assert_eq!(rt.zoom(), 1.0);
+    assert_eq!(rt.scroll_offset_f64("scroller"), Some((0.0, 50.0)));
+
+    // Scroller clip in view points is (24, 56, 120, 60) -> y in [56, 116].
+    // With scroll_y = 50:
+    //   row-mid:    y = [56 + 40 - 50, 56 + 80 - 50]  = [46, 86]  -> clipped [56, 86]  (h = 30)
+    //   row-bottom: y = [56 + 80 - 50, 56 + 120 - 50] = [86, 126] -> clipped [86, 116] (h = 30)
+    let mut adapter = IosAdapter::new(noop_waker());
+    let init = adapter.sync_immediate(rt.core_mut(), "Zoom");
+    assert!(init.changed);
+    assert_eq!(frame_of(&adapter, "btn"), IosFrame::new(24.0, 32.0, 80.0, 24.0));
+    assert_eq!(frame_of(&adapter, "row-mid"), IosFrame::new(24.0, 56.0, 80.0, 30.0));
+    assert_eq!(frame_of(&adapter, "row-bottom"), IosFrame::new(24.0, 86.0, 80.0, 30.0));
+
+    // Raising Cx::zoom to 1.5 with window_scale = 2.0 scales UIKit point frames by 1.5 (not 3.0).
+    rt.update(|z, _| *z = 1.5);
+    settle_zoom(&mut rt);
+    assert_eq!(rt.zoom(), 1.5);
+    assert_eq!(rt.scroll_offset_f64("scroller"), Some((0.0, 50.0)));
+
+    let zoomed = adapter.sync_on_frame(rt.core_mut(), crate::time::now());
+    assert!(zoomed.changed);
+    assert!(zoomed
+        .notifications
+        .iter()
+        .any(|n| matches!(n, IosNotification::LayoutChanged { .. })));
+    assert_eq!(frame_of(&adapter, "btn"), IosFrame::new(36.0, 48.0, 120.0, 36.0));
+    assert_eq!(frame_of(&adapter, "row-mid"), IosFrame::new(36.0, 84.0, 120.0, 45.0));
+    assert_eq!(frame_of(&adapter, "row-bottom"), IosFrame::new(36.0, 129.0, 120.0, 45.0));
+
+    // A fresh adapter activating via sync_immediate at zoom = 1.5 gets the same scaled frames.
+    let mut rt_zoomed = Runtime::new(1.5_f32, view, (400.0, 600.0), Env::new(true, 2.0));
+    settle_zoom(&mut rt_zoomed);
+    rt_zoomed.update(|_, tx| tx.scroll_to_instant("scroller", 0.0, 50.0));
+    settle_zoom(&mut rt_zoomed);
+    assert_eq!(rt_zoomed.zoom(), 1.5);
+    assert_eq!(rt_zoomed.scroll_offset_f64("scroller"), Some((0.0, 50.0)));
+
+    let mut fresh = IosAdapter::new(noop_waker());
+    let fresh_init = fresh.sync_immediate(rt_zoomed.core_mut(), "Zoom");
+    assert!(fresh_init.changed);
+    assert_eq!(frame_of(&fresh, "btn"), IosFrame::new(36.0, 48.0, 120.0, 36.0));
+    assert_eq!(frame_of(&fresh, "row-mid"), IosFrame::new(36.0, 84.0, 120.0, 45.0));
+    assert_eq!(frame_of(&fresh, "row-bottom"), IosFrame::new(36.0, 129.0, 120.0, 45.0));
+}
+
+#[test]
+fn non_positive_or_non_finite_zoom_falls_back_to_unit_scale() {
+    let btn_id = NodeId(42);
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 300.0, 400.0));
+    root.set_transform(Affine::scale(2.0));
+    root.set_children(vec![btn_id]);
+
+    let mut btn = Node::new(Role::Button);
+    btn.set_label("Go");
+    btn.set_bounds(Rect::new(10.0, 20.0, 90.0, 60.0));
+    btn.add_action(Action::Click);
+    btn.add_action(Action::Focus);
+
+    let update = TreeUpdate {
+        nodes: vec![(ROOT, root), (btn_id, btn)],
+        tree: Some(TreeInfo::new(ROOT)),
+        tree_id: TreeId::ROOT,
+        focus: ROOT,
+        kind: rune_a11y::UpdateKind::Full,
+    };
+    let shared = SharedA11yTree::new(A11yTree::new(update.clone(), true));
+
+    let mut tree = IosTreeState::default();
+    assert_eq!(tree.resync_zoom(1.5), None);
+
+    let init = tree.sync_shared(shared.clone(), 1.0);
+    assert!(init.changed);
+    assert_eq!(
+        tree.element_by_node(btn_id).expect("button present").frame,
+        IosFrame::new(10.0, 20.0, 80.0, 40.0)
+    );
+    assert_eq!(tree.resync_zoom(1.0), None);
+
+    let up = tree.resync_zoom(1.5).expect("zoom 1.0 -> 1.5 resyncs");
+    assert!(up.changed);
+    assert!(up
+        .notifications
+        .iter()
+        .any(|n| matches!(n, IosNotification::LayoutChanged { focus: None })));
+    assert_eq!(
+        tree.element_by_node(btn_id).expect("button present").frame,
+        IosFrame::new(15.0, 30.0, 120.0, 60.0)
+    );
+    assert_eq!(tree.resync_zoom(1.5), None);
+
+    for bad in [0.0, -0.0, -1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let _ = tree.sync_shared(shared.clone(), bad);
+        assert_eq!(
+            tree.element_by_node(btn_id).expect("button present").frame,
+            IosFrame::new(10.0, 20.0, 80.0, 40.0),
+            "sync_shared with invalid zoom {bad:?} must fall back to 1.0 without root scale"
+        );
+        assert!(tree.resync_zoom(1.5).is_some());
+        let reset = tree
+            .resync_zoom(bad)
+            .expect("resync_zoom from 1.5 to invalid zoom resets to 1.0");
+        assert!(reset.changed);
+        assert_eq!(
+            tree.element_by_node(btn_id).expect("button present").frame,
+            IosFrame::new(10.0, 20.0, 80.0, 40.0),
+            "resync_zoom with invalid zoom {bad:?} must fall back to 1.0 without root scale"
+        );
+        assert_eq!(tree.resync_zoom(1.0), None);
+    }
+
+    assert!(tree.resync_zoom(1.5).is_some());
+    let _ = tree.apply_update(&update);
+    assert_eq!(
+        tree.element_by_node(btn_id).expect("button present").frame,
+        IosFrame::new(10.0, 20.0, 80.0, 40.0)
+    );
+    assert_eq!(tree.resync_zoom(1.0), None);
+
+    tree.clear();
+    assert_eq!(tree.resync_zoom(1.5), None);
 }
