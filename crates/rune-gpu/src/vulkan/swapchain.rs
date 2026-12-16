@@ -18,7 +18,8 @@ use crate::types::{Extent3d, SurfaceConfiguration, SurfaceStatus, TextureFormat}
 mod policy;
 
 pub use self::policy::{
-    PresentRects, PresentRectsMode, clamp_present_rect, select_pre_transform, select_present_mode,
+    PresentRects, PresentRectsMode, clamp_present_rect, compute_swapchain_extent_for,
+    select_pre_transform, select_present_mode,
 };
 pub(crate) use self::policy::{compute_swapchain_extent, resolve_swapchain_view_formats};
 use self::policy::{normalize_suboptimal, plan_swapchain_create};

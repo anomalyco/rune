@@ -20,7 +20,9 @@ use rune_gpu::vk;
 use rune_gpu::vulkan::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
 use rune_gpu::vulkan::device::supports_dedicated_allocation;
 use rune_gpu::vulkan::pipeline::is_valid_pipeline_cache_blob;
-use rune_gpu::vulkan::swapchain::{select_pre_transform, select_present_mode};
+use rune_gpu::vulkan::swapchain::{
+    compute_swapchain_extent_for, select_pre_transform, select_present_mode,
+};
 use rune_gpu::vulkan::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
     DeviceDescriptor, Extent3d, InstanceFlags, LoadOp, MapMode, Operations, Origin3d, PollType,
@@ -268,6 +270,114 @@ fn select_pre_transform_prefers_identity_and_preserves_vuid_01279() {
     assert_eq!(picked_empty.as_raw().count_ones(), 1);
     let high_bit = T::from_raw(0x8000_0000);
     assert_eq!(select_pre_transform(high_bit, T::ROTATE_90), high_bit);
+}
+
+#[test]
+fn compute_swapchain_extent_for_honors_android_rotation_and_vuid_01274() {
+    let ext = |width, height| vk::Extent2D { width, height };
+    let portrait_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(1, 1),
+        max_image_extent: ext(4096, 4096),
+        ..Default::default()
+    };
+
+    // Android in-place portrait -> landscape over stale portrait `current_extent` (Adreno 750).
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_caps, true).unwrap(),
+        Some(ext(2670, 1200)),
+    );
+
+    // Android in-place landscape -> portrait over stale landscape `current_extent`.
+    let landscape_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(2670, 1200),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(1200, 2670, &landscape_caps, true).unwrap(),
+        Some(ext(1200, 2670)),
+    );
+
+    // Desktop (`honor_requested_extent = false`) keeps a fixed non-sentinel `current_extent`.
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_caps, false).unwrap(),
+        Some(ext(1200, 2670)),
+    );
+    let desktop_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(800, 600),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(1280, 720, &desktop_caps, false).unwrap(),
+        Some(ext(800, 600)),
+    );
+
+    // `VUID-VkSwapchainCreateInfoKHR-imageExtent-01274` clamping below min and above max.
+    let bounded_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(64, 32),
+        max_image_extent: ext(1920, 1080),
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(16, 4000, &bounded_caps, true).unwrap(),
+        Some(ext(64, 1080)),
+    );
+    let portrait_capped = vk::SurfaceCapabilitiesKHR {
+        max_image_extent: ext(1200, 2670),
+        ..portrait_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(2670, 1200, &portrait_capped, true).unwrap(),
+        Some(ext(1200, 1200)),
+    );
+    let sentinel_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(u32::MAX, u32::MAX),
+        ..bounded_caps
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(16, 4000, &sentinel_caps, false).unwrap(),
+        Some(ext(64, 1080)),
+    );
+
+    // Inverted `min_image_extent > max_image_extent` and zero `min_image_extent` never panic.
+    let inverted_caps = vk::SurfaceCapabilitiesKHR {
+        current_extent: ext(1200, 2670),
+        min_image_extent: ext(2048, 0),
+        max_image_extent: ext(1024, 512),
+        ..Default::default()
+    };
+    assert_eq!(
+        compute_swapchain_extent_for(500, 1, &inverted_caps, true).unwrap(),
+        Some(ext(1024, 1)),
+    );
+
+    // Zero `current_extent` or `max_image_extent` reports an occluded surface (`Ok(None)`).
+    for honor in [false, true] {
+        for occluded in [
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(0, 0), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(0, 2670), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { current_extent: ext(1200, 0), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { max_image_extent: ext(0, 2670), ..portrait_caps },
+            vk::SurfaceCapabilitiesKHR { max_image_extent: ext(1200, 0), ..portrait_caps },
+        ] {
+            assert_eq!(compute_swapchain_extent_for(2670, 1200, &occluded, honor).unwrap(), None);
+        }
+
+        // Zero requested dimensions are rejected with `InvalidArgument`.
+        assert!(matches!(
+            compute_swapchain_extent_for(0, 1200, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            compute_swapchain_extent_for(2670, 0, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+        assert!(matches!(
+            compute_swapchain_extent_for(0, 0, &portrait_caps, honor),
+            Err(VulkanError::InvalidArgument(_)),
+        ));
+    }
 }
 
 #[test]
