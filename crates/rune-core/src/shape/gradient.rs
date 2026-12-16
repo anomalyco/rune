@@ -355,7 +355,7 @@ impl Gradient {
                 GradientKind::Linear { start: s, end: e }
             }
             GradientKind::LinearAngle { angle } => {
-                let (sin_a, cos_a) = f64::from(angle).sin_cos();
+                let (sin_a, cos_a) = clean_sin_cos(angle);
                 let (dx, dy) = (sin_a, -cos_a);
                 let wx = a * dx + c * dy;
                 let wy = b * dx + d * dy;
@@ -372,7 +372,7 @@ impl Gradient {
             GradientKind::Radial { center, radius, rotation } => {
                 let ctr = xform(center);
                 let (rx0, ry0) = (f64::from(radius[0]), f64::from(radius[1]));
-                let (sin_r, cos_r) = f64::from(rotation).sin_cos();
+                let (sin_r, cos_r) = clean_sin_cos(rotation);
                 let (u0x, u0y) = (rx0 * cos_r, rx0 * sin_r);
                 let (v0x, v0y) = (-ry0 * sin_r, ry0 * cos_r);
                 let (ux, uy) = (a * u0x + c * u0y, b * u0x + d * u0y);
@@ -387,9 +387,9 @@ impl Gradient {
                 if !(det_j.is_finite() && trace.is_finite() && s_xy.is_finite() && det_j > 0.0) {
                     return empty();
                 }
-                // Match the 1e-6 axis-aligned rotation threshold so f32 quarter-turn rounding
-                // (`cos(FRAC_PI_2) ≈ -4.37e-8`) still lands on the `rotation == 0.0` fast path.
-                let (rx, ry, next_rot) = if s_xy.abs() <= 1e-6 * trace {
+                // `clean_sin_cos` already snaps f32 quarter-turn inputs to exact zeros, so keep the
+                // axis-aligned fast-path tolerance tight for highly anisotropic transforms.
+                let (rx, ry, next_rot) = if s_xy.abs() <= 1e-12 * trace {
                     (s_xx.sqrt() as f32, s_yy.sqrt() as f32, 0.0)
                 } else {
                     let diff = s_xx - s_yy;
@@ -413,6 +413,24 @@ impl Gradient {
             }
         };
         Gradient { kind, stops: self.stops.clone() }
+    }
+}
+
+/// Returns `(sin(rad), cos(rad))` in `f64`, snapping `f32` quarter-turn rounding
+/// (such as `PI` and `FRAC_PI_2`) to exact cardinal unit vectors.
+#[inline]
+fn clean_sin_cos(rad: f32) -> (f64, f64) {
+    let r = f64::from(rad);
+    let q = (r / core::f64::consts::FRAC_PI_2).round();
+    if q.is_finite() && q.abs() < 1e15 && (r - q * core::f64::consts::FRAC_PI_2).abs() <= 1e-6 {
+        match (q as i64).rem_euclid(4) {
+            0 => (0.0, 1.0),
+            1 => (1.0, 0.0),
+            2 => (0.0, -1.0),
+            _ => (-1.0, 0.0),
+        }
+    } else {
+        r.sin_cos()
     }
 }
 

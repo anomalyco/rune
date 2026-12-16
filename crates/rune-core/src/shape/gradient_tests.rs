@@ -420,7 +420,19 @@ fn gradient_transformed_handles_reflections_rotated_ellipses_shears_and_singular
     // Singular transforms that collapse a gradient's geometry return empty gradients.
     assert!(Gradient::linear([0.0, 0.0], [10.0, 0.0], stops).transformed([0.0, 0.0, 0.0, 1.0, 5.0, 2.0]).is_empty());
     assert!(Gradient::linear_angle(0.0, stops).transformed([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).is_empty());
+    assert!(vert.transformed([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).is_empty());
     assert!(vert.transformed([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).is_empty());
     assert!(Gradient::radial([0.0, 0.0], r0, stops).transformed([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]).is_empty());
     assert!(r45.transformed([3.0, 5.0, 6.0, 10.0, 0.0, 0.0]).is_empty());
+
+    // Highly anisotropic radial transforms must not snap onto the axis-aligned fast path.
+    let needle = Gradient::radial([0.0, 0.0], 1.0, stops).transformed([0.5, 1e6, 0.01, 0.0, 0.0, 0.0]);
+    assert!(!needle.is_empty());
+    match needle.kind() {
+        GradientKind::Radial { radius, .. } => {
+            let minor = radius[0].min(radius[1]);
+            assert!((minor - 0.01).abs() < 1e-4, "expected minor radius ~0.01, got {radius:?}");
+        }
+        other => panic!("expected Radial, got {other:?}"),
+    }
 }
