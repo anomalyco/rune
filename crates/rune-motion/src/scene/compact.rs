@@ -98,6 +98,7 @@ impl Scene {
         //    `reveals`, `anchors`, `ride_verticals`, `cold_tracks`, and `presented_extras` remap.
         let nodes_sparse = self.nodes.capacity() > node_floor
             || self.rests.capacity() > node_floor
+            || self.node_births.capacity() > node_floor
             || self.free.capacity() > 64
             || self.order.capacity() > node_floor
             || self.order_pos.capacity() > node_floor
@@ -108,7 +109,10 @@ impl Scene {
             let mut remap = vec![NONE; old_len];
             let mut new_nodes = Vec::with_capacity(active_live);
             let mut new_rests = Vec::with_capacity(active_live);
-            for (old_idx, (node, rest)) in self.nodes.drain(..).zip(self.rests.drain(..)).enumerate() {
+            let mut new_births = Vec::with_capacity(active_live);
+            for (old_idx, ((node, rest), birth)) in
+                self.nodes.drain(..).zip(self.rests.drain(..)).zip(self.node_births.drain(..)).enumerate()
+            {
                 if !node.is_alive() {
                     continue;
                 }
@@ -116,6 +120,7 @@ impl Scene {
                 remap[old_idx] = new_idx;
                 new_nodes.push(node);
                 new_rests.push(rest);
+                new_births.push(birth);
             }
             let map_slot = |slot: u32| -> u32 {
                 if slot == NONE { NONE } else { remap[slot as usize] }
@@ -155,6 +160,7 @@ impl Scene {
             self.root_tail = map_slot(self.root_tail);
             self.nodes = new_nodes;
             self.rests = new_rests;
+            self.node_births = new_births;
             self.index = new_index;
             self.free = Vec::new();
             self.remap_resting_active_parents(&remap);
@@ -430,6 +436,7 @@ impl Scene {
             self.store.estimated_bytes(),
             self.nodes.capacity().saturating_mul(size_of::<Node>()),
             self.rests.capacity().saturating_mul(size_of::<Rest>()),
+            self.node_births.capacity().saturating_mul(size_of::<u64>()),
             self.free.capacity().saturating_mul(size_of::<u32>()),
             self.index.estimated_bytes(),
             self.order.capacity().saturating_mul(size_of::<u32>()),

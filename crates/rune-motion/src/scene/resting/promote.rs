@@ -63,6 +63,7 @@ impl Scene {
         unlink_from_parent: bool,
     ) -> u32 {
         let rn = self.resting.nodes[rs as usize];
+        let birth = self.resting.births[rs as usize];
         let was_presented = self.resting.is_presented(&rn);
         if unlink_from_parent {
             self.unlink_resting_node(rs);
@@ -142,12 +143,14 @@ impl Scene {
             Some(slot) => {
                 self.nodes[slot as usize] = node;
                 self.rests[slot as usize] = rest;
+                self.node_births[slot as usize] = birth;
                 slot
             }
             None => {
                 let slot = self.nodes.len() as u32;
                 self.nodes.push(node);
                 self.rests.push(rest);
+                self.node_births.push(birth);
                 slot
             }
         };
@@ -164,6 +167,7 @@ impl Scene {
                 self.nodes[active_parent as usize].first_child = i;
             }
         } else {
+            self.active_order_unsorted |= birth < self.node_births[tail as usize];
             self.nodes[tail as usize].next_sibling = i;
         }
         if active_parent == NONE {
@@ -222,6 +226,7 @@ impl Scene {
         let mut c = first;
         while c != NONE {
             let rn = self.resting.nodes[c as usize];
+            let child_birth = self.resting.births[c as usize];
             let next_sib = rn.next_sibling;
             let had_pending = rn.has_pending_frame();
             let new_slot = self.promote_single_resting(
@@ -238,7 +243,7 @@ impl Scene {
             self.nodes[new_slot as usize].clear_present_dirty();
             let seq = *next_seq;
             *next_seq += 1;
-            promoted_active.push_back((next_depth, parent_key.with_seq(seq), new_slot as usize, had_pending));
+            promoted_active.push_back((next_depth, parent_key.child(child_birth, seq), new_slot as usize, had_pending));
             c = next_sib;
         }
     }
@@ -396,6 +401,9 @@ impl Scene {
             if self.resting.nodes.capacity() > 0 {
                 self.resting.nodes = Vec::new();
             }
+            if self.resting.births.capacity() > 0 {
+                self.resting.births = Vec::new();
+            }
             if self.resting.free.capacity() > 0 {
                 self.resting.free = Vec::new();
             }
@@ -416,19 +424,22 @@ impl Scene {
             live.saturating_mul(2).max(64)
         };
         let sparse = self.resting.nodes.capacity() > floor
+            || self.resting.births.capacity() > floor
             || self.resting.free.capacity() > 64
             || (!self.resting.free.is_empty() && live.saturating_mul(2) <= self.resting.nodes.len());
         if sparse {
             let old_len = self.resting.nodes.len();
             let mut remap = vec![NONE; old_len];
             let mut new_nodes = Vec::with_capacity(live);
-            for (old_idx, rn) in self.resting.nodes.drain(..).enumerate() {
+            let mut new_births = Vec::with_capacity(live);
+            for (old_idx, (rn, birth)) in self.resting.nodes.drain(..).zip(self.resting.births.drain(..)).enumerate() {
                 if !rn.is_alive() {
                     continue;
                 }
                 let new_idx = new_nodes.len() as u32;
                 remap[old_idx] = new_idx;
                 new_nodes.push(rn);
+                new_births.push(birth);
             }
             let map_rest = |s: u32| -> u32 {
                 if s == NONE { NONE } else { remap[s as usize] }
@@ -466,6 +477,7 @@ impl Scene {
                 self.resting.pending_frames = next_pending;
             }
             self.resting.nodes = new_nodes;
+            self.resting.births = new_births;
             self.resting.free = Vec::new();
             self.resting.slots_reordered = reordered;
         }

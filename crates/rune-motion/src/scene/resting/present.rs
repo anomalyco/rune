@@ -7,24 +7,33 @@ use std::collections::VecDeque;
 use super::*;
 
 /// Total-order BFS rank within one depth for merging active, promoted, seeded, and resting items.
+/// `branch_birth == 0` marks a pre-active node in `Scene::order`; otherwise it holds the insertion
+/// rank of the first rest-origin node beneath `anc` (or the resting root when `anc == NONE`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::scene) struct BfsKey {
     anc: u32,
     anc_depth: u32,
     seq: u32,
+    branch_birth: u64,
 }
 
 impl BfsKey {
     #[inline]
-    pub(in crate::scene) const fn active(slot: usize, depth: u32, seq: u32) -> Self {
-        Self { anc: slot as u32, anc_depth: depth, seq }
+    pub(in crate::scene) const fn active(slot: usize, depth: u32) -> Self {
+        Self { anc: slot as u32, anc_depth: depth, seq: 0, branch_birth: 0 }
     }
-
     #[inline]
-    pub(in crate::scene) const fn detached(seq: u32) -> Self {
-        Self { anc: NONE, anc_depth: u32::MAX, seq }
+    pub(in crate::scene) const fn resting(anc: usize, anc_depth: u32, branch_birth: u64, seq: u32) -> Self {
+        Self { anc: anc as u32, anc_depth, seq, branch_birth }
     }
-
+    #[inline]
+    pub(in crate::scene) const fn detached(branch_birth: u64, seq: u32) -> Self {
+        Self { anc: NONE, anc_depth: u32::MAX, seq, branch_birth }
+    }
+    #[inline]
+    pub(in crate::scene) const fn child(self, child_birth: u64, seq: u32) -> Self {
+        Self { branch_birth: if self.branch_birth == 0 { child_birth } else { self.branch_birth }, seq, ..self }
+    }
     #[inline]
     pub(in crate::scene) const fn with_seq(self, seq: u32) -> Self {
         Self { seq, ..self }
@@ -98,7 +107,7 @@ impl Scene {
         let mut next_seq = 0u32;
         if roots.len() == 1 {
             // Fast path 1: single maximal dirty resting root — direct single-queue BFS.
-            queue.push_back(RestingBfsItem::pending_root(0, roots[0], BfsKey::detached(0)));
+            queue.push_back(RestingBfsItem::pending_root(0, roots[0], BfsKey::detached(1, 0)));
             while let Some(item) = queue.pop_front() {
                 self.emit_or_traverse_resting_item(item, scale, false, &mut queue, &mut next_seq);
             }
@@ -115,7 +124,7 @@ impl Scene {
                         queue.reserve(roots.len());
                     }
                     for &r in &roots {
-                        queue.push_back(RestingBfsItem::pending_root(0, r, BfsKey::detached(0)));
+                        queue.push_back(RestingBfsItem::pending_root(0, r, BfsKey::detached(1, 0)));
                     }
                 } else {
                     let first = match decode_slot(p0) {
@@ -133,7 +142,7 @@ impl Scene {
                     let mut c = first;
                     while c != NONE {
                         if self.resting.nodes[c as usize].has_pending_frame() {
-                            queue.push_back(RestingBfsItem::pending_root(0, c, BfsKey::detached(0)));
+                            queue.push_back(RestingBfsItem::pending_root(0, c, BfsKey::detached(1, 0)));
                         }
                         c = self.resting.nodes[c as usize].next_sibling;
                     }
@@ -153,15 +162,15 @@ impl Scene {
                         (None, None) => break,
                         (Some(_), None) => true,
                         (None, Some(_)) => false,
-                        (Some(&(ds, ap, _)), Some(item)) => {
-                            let sk = BfsKey::active(ap as usize, ds - 1, seed_idx as u32);
+                        (Some(&(ds, ap, slot)), Some(item)) => {
+                            let sk = BfsKey::resting(ap as usize, ds - 1, self.resting.births[slot as usize], seed_idx as u32);
                             ds < item.depth || (ds == item.depth && self.cmp_bfs_key(sk, item.key).is_lt())
                         }
                     };
                     if take_seed {
                         let (depth, ap, slot) = active_seeds[seed_idx];
                         seed_idx += 1;
-                        let key = BfsKey::active(ap as usize, depth - 1, next_seq);
+                        let key = BfsKey::resting(ap as usize, depth - 1, self.resting.births[slot as usize], next_seq);
                         next_seq += 1;
                         self.emit_or_traverse_resting_item(
                             RestingBfsItem::pending_root(depth, slot, key),
@@ -209,7 +218,7 @@ impl Scene {
             while r != NONE {
                 let rn = &self.resting.nodes[r as usize];
                 if self.resting.is_presented(rn) {
-                    let mut item = RestingBfsItem::pending_root(0, r, BfsKey::detached(next_seq));
+                    let mut item = RestingBfsItem::pending_root(0, r, BfsKey::detached(self.resting.births[r as usize], next_seq));
                     item.cascading = true;
                     next_seq += 1;
                     resting_queue.push_back(item);
@@ -238,15 +247,15 @@ impl Scene {
             let next_a = if use_all { self.order.get(active_idx) } else { dirty_list.get(active_idx) }.copied();
             let mut best = next_a.map(|s| {
                 let d = self.active_depth(s as usize);
-                (d, BfsKey::active(s as usize, d, 0), 0u8)
+                (d, BfsKey::active(s as usize, d), 0u8)
             });
             if let Some(&(d, k, _, _)) = promoted_active.front()
                 && best.is_none_or(|(bd, bk, _)| d < bd || (d == bd && self.cmp_bfs_key(k, bk).is_lt()))
             {
                 best = Some((d, k, 1));
             }
-            if let Some(&(d, ap, _)) = active_seeds.get(seed_idx) {
-                let k = BfsKey::active(ap as usize, d - 1, seed_idx as u32);
+            if let Some(&(d, ap, slot)) = active_seeds.get(seed_idx) {
+                let k = BfsKey::resting(ap as usize, d - 1, self.resting.births[slot as usize], seed_idx as u32);
                 if best.is_none_or(|(bd, bk, _)| d < bd || (d == bd && self.cmp_bfs_key(k, bk).is_lt())) {
                     best = Some((d, k, 2));
                 }
@@ -285,7 +294,7 @@ impl Scene {
                     };
                     if own || parent_dirty {
                         self.present_active_in_bfs(
-                            i, depth, BfsKey::active(i, depth, 0), scale, reduced, own, parent_dirty, cascades,
+                            i, depth, BfsKey::active(i, depth), scale, reduced, own, parent_dirty, cascades,
                             &mut promoted_active, &mut resting_queue, &mut next_seq,
                         );
                     }
@@ -301,7 +310,7 @@ impl Scene {
                 2 => {
                     let (_, ap, slot) = active_seeds[seed_idx];
                     seed_idx += 1;
-                    let key = BfsKey::active(ap as usize, depth - 1, next_seq);
+                    let key = BfsKey::resting(ap as usize, depth - 1, self.resting.births[slot as usize], next_seq);
                     next_seq += 1;
                     self.emit_or_traverse_resting_item(
                         RestingBfsItem::pending_root(depth, slot, key),
@@ -336,29 +345,41 @@ impl Scene {
     #[inline]
     fn cmp_bfs_key(&self, a: BfsKey, b: BfsKey) -> core::cmp::Ordering {
         if a.anc == b.anc {
-            return a.seq.cmp(&b.seq);
+            return a.branch_birth.cmp(&b.branch_birth).then_with(|| a.seq.cmp(&b.seq));
         }
         if a.anc == NONE {
-            return core::cmp::Ordering::Greater;
+            return a.branch_birth.cmp(&self.active_root_birth(b.anc));
         }
         if b.anc == NONE {
-            return core::cmp::Ordering::Less;
+            return self.active_root_birth(a.anc).cmp(&b.branch_birth);
         }
-        let (mut ua, mut da) = (a.anc, a.anc_depth);
-        let (mut ub, mut db) = (b.anc, b.anc_depth);
+        let (mut ua, mut da, mut ca) = (a.anc, a.anc_depth, a.anc);
+        let (mut ub, mut db, mut cb) = (b.anc, b.anc_depth, b.anc);
         while da > db {
+            ca = ua;
             ua = self.nodes[ua as usize].parent;
             da -= 1;
         }
         while db > da {
+            cb = ub;
             ub = self.nodes[ub as usize].parent;
             db -= 1;
         }
-        if ua == ub {
-            b.anc_depth.cmp(&a.anc_depth)
-        } else {
+        if ua != ub {
             self.order_pos[ua as usize].cmp(&self.order_pos[ub as usize])
+        } else if a.anc_depth > b.anc_depth {
+            self.node_births[ca as usize].cmp(&b.branch_birth)
+        } else {
+            a.branch_birth.cmp(&self.node_births[cb as usize])
         }
+    }
+
+    #[inline]
+    fn active_root_birth(&self, mut slot: u32) -> u64 {
+        while self.nodes[slot as usize].parent != NONE {
+            slot = self.nodes[slot as usize].parent;
+        }
+        self.node_births[slot as usize]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -397,7 +418,7 @@ impl Scene {
                 *next_seq += 1;
                 resting_queue.push_back(RestingBfsItem {
                     depth: depth + 1,
-                    key: key.with_seq(seq),
+                    key: key.child(self.resting.births[ch as usize], seq),
                     slot: ch,
                     is_root: false,
                     cascading: true,
@@ -514,7 +535,7 @@ impl Scene {
             while r != NONE {
                 let rn = &self.resting.nodes[r as usize];
                 if rn.has_pending_frame() || rn.has_subtree_pending() {
-                    queue.push_back(RestingBfsItem::pending_root(0, r, BfsKey::detached(seq)));
+                    queue.push_back(RestingBfsItem::pending_root(0, r, BfsKey::detached(self.resting.births[r as usize], seq)));
                     seq += 1;
                 }
                 r = rn.next_sibling;

@@ -160,6 +160,7 @@ impl RestingNode {
 /// Side store owned by [`Scene`] holding all lazy resting nodes and their parent links.
 pub(super) struct RestingStore {
     pub(super) nodes: Vec<RestingNode>,
+    pub(super) births: Vec<u64>,
     pub(super) free: Vec<u32>,
     pub(super) root_head: u32,
     pub(super) root_tail: u32,
@@ -197,6 +198,7 @@ impl RestingStore {
     pub(super) fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            births: Vec::new(),
             free: Vec::new(),
             root_head: NONE,
             root_tail: NONE,
@@ -318,6 +320,7 @@ impl RestingStore {
         self.nodes
             .capacity()
             .saturating_mul(size_of::<RestingNode>())
+            .saturating_add(self.births.capacity().saturating_mul(size_of::<u64>()))
             .saturating_add(self.free.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(
                 self.active_children
@@ -402,6 +405,9 @@ impl Scene {
             self.resting
                 .nodes
                 .reserve_exact(need.saturating_sub(self.resting.nodes.len()));
+        }
+        if self.resting.births.capacity() < need {
+            self.resting.births.reserve_exact(need.saturating_sub(self.resting.births.len()));
         }
         let idx_need = self.index.len().saturating_add(additional);
         if self.index.capacity() < idx_need {
@@ -585,15 +591,19 @@ impl Scene {
                     unpresented_epoch: self.resting.current_epoch,
                     flags,
                 };
+                let birth = self.alloc_birth();
                 let r = match self.resting.free.pop() {
                     Some(slot) => {
                         self.resting.nodes[slot as usize] = rn;
+                        self.resting.births[slot as usize] = birth;
                         slot
                     }
                     None => {
                         let slot = self.resting.nodes.len() as u32;
                         arena::reserve_quarter_octave(&mut self.resting.nodes, 1);
+                        arena::reserve_quarter_octave(&mut self.resting.births, 1);
                         self.resting.nodes.push(rn);
+                        self.resting.births.push(birth);
                         slot
                     }
                 };

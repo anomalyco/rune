@@ -657,3 +657,169 @@ fn replaced_store_colliding_track_id_invalidates_cache_for_different_owner() {
     assert_eq!(s3.sync_node_track(a3, prop::OPACITY), None);
     assert!(s3.node_track(a3, prop::OPACITY.id).is_none());
 }
+
+#[test]
+fn mixed_sibling_and_root_promotion_preserves_eager_bfs_order() {
+    let r = Rect::new(4.3, 6.7, 80.0, 30.0);
+    let insert_pair = |lazy: &mut Scene, eager: &mut Scene, id: NodeId, parent: Option<NodeId>| {
+        lazy.insert_lazy_resting(id, parent, None, r, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0);
+        let mut spec = NodeSpec::new(r);
+        if let Some(pid) = parent {
+            spec = spec.parent(pid);
+        }
+        eager.insert(id, spec, Mount::Initial);
+    };
+
+    // 1. P with resting `a` then `b`: promote only `b`, then change pixel scale -> `[P, a, b]`.
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    let (p, a, b) = (NodeId(1), NodeId(2), NodeId(3));
+    insert_pair(&mut lazy, &mut eager, p, None);
+    insert_pair(&mut lazy, &mut eager, a, Some(p));
+    insert_pair(&mut lazy, &mut eager, b, Some(p));
+    let gen0 = lazy.mutation_gen();
+    assert_eq!(gen0, eager.mutation_gen());
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+
+    for scene in [&mut lazy, &mut eager] {
+        scene.animate(b, prop::SCALE, 1.2, Spring::SMOOTH);
+    }
+    assert_eq!(lazy.mutation_gen(), gen0);
+    assert!(lazy.is_resting(a) && !lazy.is_resting(b));
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+    assert_scene_eq(&lazy, &eager, &[p, a, b], "p-a-b-promote-b");
+
+    for scene in [&mut lazy, &mut eager] {
+        scene.set_pixel_scale(1.5);
+    }
+    lazy.frame_at(2.0 / 60.0);
+    eager.frame_at(2.0 / 60.0);
+    assert!(lazy.is_resting(a) && !lazy.is_resting(b));
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), [p, a, b]);
+    assert_eq!(lazy.paint_changed(), &[p, a, b]);
+    assert_scene_eq(&lazy, &eager, &[p, a, b], "p-a-b-scale");
+
+    // 2. Two-level tree: P -> [a -> a1, b -> b1, c -> c1] across scale, sparse, out-of-order,
+    //    and cascading promotions (plus rebuilt `order` on the following frame).
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    let (a1, b1, c, c1) = (NodeId(4), NodeId(5), NodeId(6), NodeId(7));
+    let all = [p, a, b, c, a1, b1, c1];
+    for (id, parent) in [
+        (p, None),
+        (a, Some(p)),
+        (a1, Some(a)),
+        (b, Some(p)),
+        (b1, Some(b)),
+        (c, Some(p)),
+        (c1, Some(c)),
+    ] {
+        insert_pair(&mut lazy, &mut eager, id, parent);
+    }
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+
+    for scene in [&mut lazy, &mut eager] {
+        scene.animate(b, prop::OPACITY, 0.9, Spring::SMOOTH);
+        scene.set_pixel_scale(1.25);
+    }
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+    assert!(lazy.is_resting(a) && lazy.is_resting(a1) && !lazy.is_resting(b) && lazy.is_resting(b1));
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), all);
+    assert_scene_eq(&lazy, &eager, &all, "tree-b-active-scale");
+
+    for scene in [&mut lazy, &mut eager] {
+        scene.set_frame(b1, Rect::new(8.0, 9.0, 70.0, 24.0), LayoutAnim::INSTANT);
+        scene.set_frame(a1, Rect::new(6.0, 7.0, 68.0, 24.0), LayoutAnim::INSTANT);
+    }
+    lazy.frame_at(2.0 / 60.0);
+    eager.frame_at(2.0 / 60.0);
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), [b, a1, b1]);
+    assert_scene_eq(&lazy, &eager, &all, "tree-mixed-sparse");
+
+    for scene in [&mut lazy, &mut eager] {
+        scene.animate(b1, prop::SCALE, 1.1, Spring::SMOOTH);
+        scene.animate(c, prop::OPACITY, 0.85, Spring::SMOOTH);
+        scene.set_pixel_scale(1.75);
+    }
+    lazy.frame_at(3.0 / 60.0);
+    eager.frame_at(3.0 / 60.0);
+    assert!(lazy.is_resting(a) && lazy.is_resting(a1) && !lazy.is_resting(b1) && !lazy.is_resting(c));
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), all);
+    assert_scene_eq(&lazy, &eager, &all, "tree-b1-c-promoted-scale");
+
+    for scene in [&mut lazy, &mut eager] {
+        scene.set_frame(p, Rect::new(20.0, 12.0, 80.0, 30.0), Spring::SMOOTH);
+    }
+    lazy.frame_at(4.0 / 60.0);
+    eager.frame_at(4.0 / 60.0);
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), all);
+    assert_scene_eq(&lazy, &eager, &all, "tree-cascade-promote");
+
+    for scene in [&mut lazy, &mut eager] {
+        scene.set_pixel_scale(2.0);
+    }
+    lazy.frame_at(5.0 / 60.0);
+    eager.frame_at(5.0 / 60.0);
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), all);
+    assert_scene_eq(&lazy, &eager, &all, "tree-post-rebuild-scale");
+
+    // 3. Mixed roots: resting `ra` -> `ra1`, promoted `rb` -> `rb1`, resting `rc` -> `rc1`,
+    //    resting-only pending merge, compaction, and out-of-order root promotion.
+    let mut lazy = Scene::new();
+    let mut eager = Scene::new();
+    let (ra, ra1, rb, rb1, rc, rc1) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6));
+    let roots_all = [ra, rb, rc, ra1, rb1, rc1];
+    for (id, parent) in [
+        (ra, None),
+        (ra1, Some(ra)),
+        (rb, None),
+        (rb1, Some(rb)),
+        (rc, None),
+        (rc1, Some(rc)),
+    ] {
+        insert_pair(&mut lazy, &mut eager, id, parent);
+    }
+    lazy.frame_at(0.0);
+    eager.frame_at(0.0);
+
+    for scene in [&mut lazy, &mut eager] {
+        scene.animate(rb, prop::SCALE, 1.15, Spring::SMOOTH);
+        scene.set_pixel_scale(1.5);
+    }
+    lazy.frame_at(1.0 / 60.0);
+    eager.frame_at(1.0 / 60.0);
+    assert!(lazy.is_resting(ra) && !lazy.is_resting(rb) && lazy.is_resting(rc));
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), roots_all);
+    assert_scene_eq(&lazy, &eager, &roots_all, "mixed-roots-scale");
+
+    lazy.frame_at(10.0);
+    eager.frame_at(10.0);
+    lazy.frame_at(10.1);
+    eager.frame_at(10.1);
+    for scene in [&mut lazy, &mut eager] {
+        scene.set_frame(rb1, Rect::new(12.0, 4.0, 50.0, 20.0), LayoutAnim::INSTANT);
+        scene.set_frame(ra1, Rect::new(9.0, 5.0, 52.0, 20.0), LayoutAnim::INSTANT);
+    }
+    lazy.frame_at(10.2);
+    eager.frame_at(10.2);
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), [ra1, rb1]);
+    assert_scene_eq(&lazy, &eager, &roots_all, "mixed-roots-pending-resting");
+
+    lazy.shrink_to_live();
+    let bytes = lazy.estimated_bytes();
+    lazy.shrink_to_live();
+    assert_eq!(lazy.estimated_bytes(), bytes);
+    for scene in [&mut lazy, &mut eager] {
+        scene.animate(ra, prop::OPACITY, 0.8, Spring::SMOOTH);
+        scene.set_pixel_scale(1.25);
+    }
+    lazy.frame_at(10.3);
+    eager.frame_at(10.3);
+    assert_eq!(lazy.changed().iter().map(|x| x.node).collect::<Vec<_>>(), roots_all);
+    assert_scene_eq(&lazy, &eager, &roots_all, "mixed-roots-out-of-order-promote");
+    assert_eq!(lazy.mutation_gen(), eager.mutation_gen());
+}

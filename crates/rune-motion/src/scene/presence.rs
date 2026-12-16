@@ -109,15 +109,18 @@ impl Scene {
                 if ride_trailing {
                     node.set_ride_trailing(true);
                 }
+                let birth = self.alloc_birth();
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.nodes[i as usize] = node;
                         self.rests[i as usize] = REST_ZERO;
+                        self.node_births[i as usize] = birth;
                         i
                     }
                     None => {
                         self.nodes.push(node);
                         self.rests.push(REST_ZERO);
+                        self.node_births.push(birth);
                         (self.nodes.len() - 1) as u32
                     }
                 };
@@ -353,15 +356,18 @@ impl Scene {
             origin: Vec2::ZERO,
             last: LastPose::NONE,
         };
+        let birth = self.alloc_birth();
         let i = match self.free.pop() {
             Some(i) => {
                 self.nodes[i as usize] = node;
                 self.rests[i as usize] = REST_ZERO;
+                self.node_births[i as usize] = birth;
                 i
             }
             None => {
                 self.nodes.push(node);
                 self.rests.push(REST_ZERO);
+                self.node_births.push(birth);
                 (self.nodes.len() - 1) as u32
             }
         };
