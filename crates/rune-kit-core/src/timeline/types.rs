@@ -698,11 +698,32 @@ pub fn format_frame_delta(delta: FrameDelta) -> String {
     }
 }
 
+/// Converts a frame rate to a positive whole [`Frame`] per second, falling back to `24` for
+/// non-finite or sub-1 values and saturating at `i64::MAX`.
+#[inline]
+pub(crate) fn sanitize_fps_rate(fps: f64) -> Frame {
+    if !fps.is_finite() || fps < 1.0 {
+        return 24;
+    }
+    let rounded = fps.round();
+    if rounded >= (i64::MAX as f64) {
+        i64::MAX
+    } else {
+        (rounded as Frame).max(1)
+    }
+}
+
+/// Clamps finite track lane heights to at least `16.0` and falls back to [`DEFAULT_TRACK_HEIGHT`]
+/// for non-finite values.
+#[inline]
+pub(crate) fn sanitize_track_height(height: f32) -> f32 {
+    if height.is_finite() { height.max(16.0) } else { DEFAULT_TRACK_HEIGHT }
+}
+
 /// Formats a non-negative whole frame as `HH:MM:SS:FF` at `fps` frames per second.
 pub fn format_timecode(frame: Frame, fps: f64) -> String {
     let f = frame.max(0);
-    let rate = if fps.is_finite() && fps >= 1.0 { fps.round() as i64 } else { 24 };
-    let rate = rate.max(1);
+    let rate = sanitize_fps_rate(fps);
     let ff = f % rate;
     let total_secs = f / rate;
     let ss = total_secs % 60;

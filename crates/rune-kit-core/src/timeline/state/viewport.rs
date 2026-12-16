@@ -10,7 +10,10 @@ use crate::timeline::math::{
     zoom_around_x,
 };
 use crate::timeline::paint::visible_track_bands;
-use crate::timeline::types::{ClipId, DEFAULT_PX_PER_FRAME, Frame, TimelineClip, TimelineViewport, TrackId};
+use crate::timeline::types::{
+    ClipId, DEFAULT_PX_PER_FRAME, Frame, TimelineClip, TimelineViewport, TrackId,
+    sanitize_track_height,
+};
 use crate::zoom_pan::{magnify_zoom_factor, wheel_zoom_factor};
 
 impl TimelineState {
@@ -42,10 +45,13 @@ impl TimelineState {
     pub fn set_scroll_frame(&mut self, frame: f64) {
         if frame.is_finite() {
             let next = frame.max(0.0);
-            if (next - self.scroll_frame).abs() > 1e-9 {
+            if !self.scroll_frame.is_finite() || (next - self.scroll_frame).abs() > 1e-9 {
                 self.scroll_frame = next;
                 self.sync_live_shapes();
             }
+        } else if !self.scroll_frame.is_finite() {
+            self.scroll_frame = 0.0;
+            self.sync_live_shapes();
         }
     }
 
@@ -59,25 +65,29 @@ impl TimelineState {
         if y.is_finite() {
             let max_y = self.max_scroll_y();
             let next = y.clamp(0.0, max_y);
-            if (next - self.scroll_y).abs() > 1e-4 {
+            if !self.scroll_y.is_finite() || (next - self.scroll_y).abs() > 1e-4 {
                 self.scroll_y = next;
                 self.sync_lanes_shape();
             }
+        } else if !self.scroll_y.is_finite() {
+            self.scroll_y = 0.0;
+            self.sync_lanes_shape();
         }
     }
 
     /// Total stacked height of all tracks in logical points.
     pub fn total_tracks_height(&self) -> f32 {
-        self.tracks.iter().map(|t| t.height.max(16.0)).sum()
+        self.tracks.iter().map(|t| sanitize_track_height(t.height)).sum()
     }
 
     pub(in crate::timeline) fn max_scroll_y(&self) -> f32 {
         let vh = self.cached_viewport.get()[1];
-        (self.total_tracks_height() - vh).max(0.0)
+        (self.total_tracks_height() - vh).clamp(0.0, f32::MAX)
     }
 
     pub(super) fn clamp_scroll_y(&mut self) {
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y());
+        let cur = if self.scroll_y.is_finite() { self.scroll_y } else { 0.0 };
+        self.scroll_y = cur.clamp(0.0, self.max_scroll_y());
     }
 
     /// Highest ending frame among all clips and markers (or `0` when empty).
@@ -170,18 +180,25 @@ impl TimelineState {
 
     /// Pans the timeline by `(dx, dy)` viewport points (positive moving content right/down).
     pub fn pan_by_px(&mut self, dx: f32, dy: f32) -> bool {
-        let next_scroll = if dx.is_finite() && self.px_per_frame > 0.0 {
-            (self.scroll_frame - f64::from(dx) / self.px_per_frame).max(0.0)
+        let cur_scroll = if self.scroll_frame.is_finite() { self.scroll_frame.max(0.0) } else { 0.0 };
+        let cur_y = if self.scroll_y.is_finite() { self.scroll_y.max(0.0) } else { 0.0 };
+        let next_scroll = if dx.is_finite() && self.px_per_frame.is_finite() && self.px_per_frame > 0.0 {
+            let candidate = cur_scroll - f64::from(dx) / self.px_per_frame;
+            if candidate.is_finite() { candidate.max(0.0) } else { 0.0 }
         } else {
-            self.scroll_frame
+            cur_scroll
         };
         let next_y = if dy.is_finite() {
-            (self.scroll_y - dy).clamp(0.0, self.max_scroll_y())
+            let candidate = cur_y - dy;
+            let finite = if candidate.is_finite() { candidate } else { 0.0 };
+            finite.clamp(0.0, self.max_scroll_y())
         } else {
-            self.scroll_y
+            cur_y
         };
-        let changed = (next_scroll - self.scroll_frame).abs() > 1e-9
-            || (next_y - self.scroll_y).abs() > 1e-4;
+        let changed = !self.scroll_frame.is_finite()
+            || !self.scroll_y.is_finite()
+            || (next_scroll - cur_scroll).abs() > 1e-9
+            || (next_y - cur_y).abs() > 1e-4;
         if changed {
             self.scroll_frame = next_scroll;
             self.scroll_y = next_y;

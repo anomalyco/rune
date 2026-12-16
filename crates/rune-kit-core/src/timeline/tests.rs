@@ -621,3 +621,323 @@ fn runtime_end_to_end_virtualized_surface_zoom_snap_alt_and_ripple_commit() {
     assert_eq!(rt.state.timeline.clip(&"t0-c1".into()).unwrap().start, 50);
     assert_eq!(rt.state.timeline.clip(&"t0-c14".into()).unwrap().start, 14 * 40 + 10);
 }
+
+#[test]
+fn extreme_fps_and_viewport_math_never_overflow_or_cull_visible_clips() {
+    use super::types::sanitize_fps_rate;
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -24.0, 0.0, 0.5] {
+        assert_eq!(sanitize_fps_rate(bad), 24);
+    }
+    assert_eq!(sanitize_fps_rate(1.0), 1);
+    assert_eq!(sanitize_fps_rate(29.97), 30);
+    assert_eq!(sanitize_fps_rate(i64::MAX as f64), i64::MAX);
+    assert_eq!(sanitize_fps_rate(f64::MAX), i64::MAX);
+
+    assert_eq!(format_timecode(0, f64::MAX), "00:00:00:00");
+    assert_eq!(format_timecode(12, f64::MAX), "00:00:00:12");
+    assert_eq!(format_timecode(i64::MAX, f64::MAX), "00:00:01:00");
+    assert_eq!(format_timecode(24, f64::NAN), "00:00:01:00");
+    assert_eq!(format_timecode(24, 0.0), "00:00:01:00");
+
+    assert_eq!(ruler_major_step_frames(1.0, f64::NAN), 120);
+    assert_eq!(ruler_major_step_frames(1.0, f64::MAX), i64::MAX / 2);
+    assert_eq!(ruler_major_step_frames(1e-300, f64::MAX), i64::MAX);
+    assert_eq!(ruler_major_step_frames(1e-308, f64::MAX), i64::MAX);
+    assert_eq!(ruler_major_step_frames(1e-300, 24.0), i64::MAX);
+    assert_eq!(ruler_major_step_frames(1e-18, 1e16), i64::MAX);
+
+    assert_eq!(x_to_frame_f64(40.0, f64::NAN, 8.0), 0.0);
+    assert_eq!(x_to_frame_f64(40.0, f64::INFINITY, 8.0), 0.0);
+    assert_eq!(x_to_frame_f64(40.0, f64::NEG_INFINITY, 8.0), 0.0);
+    assert_eq!(x_to_frame_f64(f32::NAN, 25.0, 8.0), 25.0);
+    assert_eq!(x_to_frame_f64(f32::NAN, -5.0, 8.0), 0.0);
+    assert_eq!(x_to_frame_f64(f32::NAN, f64::MAX, 8.0), i64::MAX as f64);
+    let overflow = x_to_frame_f64(100.0, 0.0, 1e-308);
+    assert!(overflow.is_finite());
+    assert_eq!(overflow, i64::MAX as f64);
+    assert_eq!(quantize_frame(overflow), i64::MAX);
+    assert_eq!(quantize_frame(f64::INFINITY), i64::MAX);
+    assert_eq!(x_to_frame_f64(-100.0, 0.0, 1e-308), 0.0);
+
+    // Computing `w + pad` in f64 avoids f32 saturation to infinity and keeps visible clips unculled.
+    assert_eq!(visible_frame_range(10.0, 1.0, f32::MAX, f32::MAX), (0, i64::MAX));
+    assert_eq!(visible_frame_range(0.0, 1e-300, 100.0, 10.0), (0, i64::MAX));
+    assert_eq!(visible_frame_range(f64::INFINITY, 1.0, 800.0, 16.0), (0, 0));
+
+    let mut state = TimelineState::new().with_fps(f64::MAX).with_px_per_frame(1.0);
+    state.set_viewport_size([f32::MAX, 200.0]);
+    state.set_scroll_frame(10.0);
+    state.add_track(TimelineTrack::new("v1", "Video 1"));
+    state.add_clip(TimelineClip::new("c1", "v1", 50, 30));
+    assert_eq!(state.visible_clip_ids(f32::MAX), vec![ClipId::from("c1")]);
+    assert!(state.visible_ruler_ticks().iter().all(|t| t.x.is_finite()));
+}
+
+#[test]
+fn non_finite_pan_events_and_track_heights_keep_viewport_and_hit_test_healthy() {
+    use super::paint::visible_track_bands;
+    use super::types::sanitize_track_height;
+    use rune::machine::Effects;
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(sanitize_track_height(bad), DEFAULT_TRACK_HEIGHT);
+    }
+    assert_eq!((sanitize_track_height(-10.0), sanitize_track_height(8.0), sanitize_track_height(60.0)), (16.0, 16.0, 60.0));
+
+    let mut state = TimelineState::new().with_px_per_frame(8.0);
+    state.set_viewport_size([400.0, 20.0]);
+    let mut t1 = TimelineTrack::new("t1", "Track 1");
+    t1.height = f32::NAN;
+    let mut t2 = TimelineTrack::new("t2", "Track 2");
+    t2.height = 4.0;
+    state.add_track(t1);
+    state.add_track(t2);
+    assert_eq!(state.track(&"t1".into()).unwrap().height, DEFAULT_TRACK_HEIGHT);
+    assert_eq!(state.track(&"t2".into()).unwrap().height, 16.0);
+
+    // Direct mutations via `track_mut` stay sanitized across height, hit test, and visible bands.
+    state.track_mut(&"t1".into()).unwrap().height = f32::INFINITY;
+    state.track_mut(&"t2".into()).unwrap().height = -5.0;
+    assert_eq!(state.total_tracks_height(), DEFAULT_TRACK_HEIGHT + 16.0);
+    assert_eq!(state.track_at_y(20.0).map(|t| t.id.as_str()), Some("t1"));
+    assert_eq!(state.track_at_y(DEFAULT_TRACK_HEIGHT + 4.0).map(|t| t.id.as_str()), Some("t2"));
+    assert!(state.track_at_y(f32::NAN).is_none());
+    let bands = visible_track_bands(state.tracks(), 0.0, 200.0);
+    assert_eq!((bands.len(), bands[0].height, bands[1].height), (2, DEFAULT_TRACK_HEIGHT, 16.0));
+
+    // `step_timeline_phase` sanitizes `BgDown` and rejects non-finite `BgMove` / `ClipMove`.
+    let mut phase = TimelinePhase::Idle;
+    let ev = TimelineEvent::BgDown { scroll_frame: f64::NAN, scroll_y: f32::INFINITY };
+    assert_eq!(step_timeline_phase(&mut phase, ev), Effects::none());
+    assert_eq!(
+        phase,
+        TimelinePhase::Panning { initial_scroll_frame: 0.0, initial_scroll_y: 0.0, travel: [0.0, 0.0], moved: false }
+    );
+    for travel in [[f32::NAN, 0.0], [0.0, f32::INFINITY], [f32::NEG_INFINITY, 10.0]] {
+        assert_eq!(step_timeline_phase(&mut phase, TimelineEvent::BgMove { travel }), Effects::none());
+        assert!(matches!(phase, TimelinePhase::Panning { moved: false, travel, .. } if travel == [0.0, 0.0]));
+    }
+
+    let move_kind = TimelineDragKind::Move { clip_id: "c1".into(), target_track_id: "t1".into() };
+    let begin_eff = step_timeline_phase(
+        &mut phase,
+        TimelineEvent::ClipDown { tx_id: 1, kind: move_kind.clone(), anchor_frame: 0, anchor_px: [0.0, 0.0], snapshot: Vec::new() },
+    );
+    assert_ne!(begin_eff, Effects::none());
+    for (travel_px, raw_delta_f64) in [
+        ([f32::NAN, 0.0], 10.0),
+        ([f32::INFINITY, 0.0], 10.0),
+        ([20.0, 0.0], f64::NAN),
+        ([20.0, 0.0], f64::INFINITY),
+    ] {
+        let ev = TimelineEvent::ClipMove { travel_px, raw_delta_f64, target_track_id: Some("t2".into()), alt_bypass: false };
+        assert_eq!(step_timeline_phase(&mut phase, ev), Effects::none());
+        assert!(matches!(&phase, TimelinePhase::DraggingClip { moved: false, kind, .. } if kind == &move_kind));
+    }
+
+    // Viewport setters, clamping, `pan_by_px`, `PanTo`, and `RestoreViewport` recover cleanly.
+    state.scroll_frame = f64::NAN;
+    state.scroll_y = f32::NAN;
+    state.set_scroll_frame(12.0);
+    state.set_scroll_y(10.0);
+    assert_eq!((state.scroll_frame(), state.scroll_y()), (12.0, 10.0));
+    state.set_scroll_frame(f64::NAN);
+    state.set_scroll_y(f32::NAN);
+    assert_eq!((state.scroll_frame(), state.scroll_y()), (12.0, 10.0));
+
+    state.scroll_frame = f64::INFINITY;
+    state.scroll_y = f32::INFINITY;
+    state.set_scroll_frame(f64::NAN);
+    state.set_scroll_y(f32::NAN);
+    assert_eq!((state.scroll_frame(), state.scroll_y()), (0.0, 0.0));
+
+    state.add_track(TimelineTrack::new("tmp", "Tmp"));
+    state.scroll_y = f32::NAN;
+    assert!(state.remove_track(&"tmp".into()).is_some());
+    assert_eq!(state.scroll_y(), 0.0);
+
+    state.scroll_frame = f64::NAN;
+    state.scroll_y = f32::INFINITY;
+    assert!(state.pan_by_px(f32::NAN, f32::INFINITY));
+    assert_eq!((state.scroll_frame(), state.scroll_y()), (0.0, 0.0));
+
+    let mut tx = Tx::default();
+    state.phase = TimelinePhase::Panning {
+        initial_scroll_frame: f64::NAN,
+        initial_scroll_y: f32::NAN,
+        travel: [0.0, 0.0],
+        moved: false,
+    };
+    let _ = state.step_interaction(TimelineEvent::BgMove { travel: [-16.0, -5.0] }, &mut tx, None);
+    assert_eq!((state.scroll_frame(), state.scroll_y()), (2.0, 5.0));
+
+    state.phase = TimelinePhase::Panning {
+        initial_scroll_frame: f64::NAN,
+        initial_scroll_y: f32::INFINITY,
+        travel: [0.0, 0.0],
+        moved: true,
+    };
+    let _ = state.step_interaction(TimelineEvent::BgCancel, &mut tx, None);
+    assert_eq!((state.scroll_frame(), state.scroll_y()), (0.0, 0.0));
+}
+
+#[test]
+fn mid_drag_mutations_revalidate_on_commit_clean_stuck_phase_and_escape_scrub_emits_playhead() {
+    use std::cell::Cell;
+
+    let mut state = TimelineState::new().with_px_per_frame(4.0);
+    state.set_snap_enabled(false);
+    state.add_track(TimelineTrack::new("v1", "V1"));
+    state.add_track(TimelineTrack::new("v2", "V2"));
+    state.add_clip(TimelineClip::new("c1", "v1", 0, 20));
+    state.add_clip(TimelineClip::new("other", "v1", 200, 20));
+    let mv = |dst: &str| TimelineDragKind::Move { clip_id: "c1".into(), target_track_id: dst.into() };
+
+    // Removing the dragged clip or its track resets the phase to Idle and clears the readout.
+    state.begin_drag(mv("v1"), 10).unwrap();
+    assert!(state.preview_drag(10.0, None, false, None).is_some());
+    assert!(state.remove_clip(&"c1".into()).is_some());
+    assert_eq!(state.phase(), &TimelinePhase::Idle);
+    assert_eq!(&*state.readout_text().get(), "");
+
+    state.add_clip(TimelineClip::new("c1", "v1", 0, 20));
+    state.begin_drag(mv("v1"), 10).unwrap();
+    assert!(state.preview_drag(10.0, None, false, None).is_some());
+    assert!(state.remove_track(&"v1".into()).is_some());
+    assert_eq!(state.phase(), &TimelinePhase::Idle);
+    assert_eq!(&*state.readout_text().get(), "");
+
+    // Removing an unrelated clip leaves the active drag intact.
+    state.add_track(TimelineTrack::new("v1", "V1"));
+    state.add_clip(TimelineClip::new("c1", "v1", 0, 20));
+    state.add_clip(TimelineClip::new("other", "v1", 200, 20));
+    state.begin_drag(mv("v1"), 10).unwrap();
+    assert!(state.preview_drag(10.0, None, false, None).is_some());
+    assert!(state.remove_clip(&"other".into()).is_some());
+    assert!(matches!(state.commit_drag(), Some(TimelineDragTransaction::Commit { delta: 10, .. })));
+    assert_eq!(state.clip(&"c1".into()).unwrap().start, 10);
+
+    // Post-preview overlap rejects with OverlapConflict and leaves committed clips untouched.
+    state.begin_drag(mv("v1"), 15).unwrap();
+    assert!(state.preview_drag(30.0, None, false, None).is_some());
+    state.add_clip(TimelineClip::new("blocker", "v1", 50, 20));
+    assert!(matches!(state.commit_drag(), Some(TimelineDragTransaction::Reject { reason: TimelineRejectReason::OverlapConflict { .. }, .. })));
+    assert_eq!(state.clip(&"c1".into()).unwrap().start, 10);
+    let _ = state.remove_clip(&"blocker".into());
+
+    // Post-preview target track removal rejects with TargetTrackMissing.
+    state.begin_drag(mv("v2"), 15).unwrap();
+    assert!(state.preview_drag(0.0, None, false, None).is_some());
+    let _ = state.remove_track(&"v2".into());
+    assert!(matches!(
+        state.commit_drag(),
+        Some(TimelineDragTransaction::Reject { reason: TimelineRejectReason::TargetTrackMissing { ref track_id }, .. })
+            if track_id == &TrackId::from("v2")
+    ));
+    assert_eq!(state.clip(&"c1".into()).unwrap().track_id, TrackId::from("v1"));
+
+    // Post-preview track lock rejects with TrackLocked.
+    state.begin_drag(mv("v1"), 15).unwrap();
+    assert!(state.preview_drag(5.0, None, false, None).is_some());
+    state.track_mut(&"v1".into()).unwrap().locked = true;
+    assert!(matches!(state.commit_drag(), Some(TimelineDragTransaction::Reject { reason: TimelineRejectReason::TrackLocked { .. }, .. })));
+    state.track_mut(&"v1".into()).unwrap().locked = false;
+
+    // Post-preview custom validator rejection runs on `ClipUp` in `step_interaction`.
+    let reject_now = Cell::new(false);
+    let validator = |_: &TimelineDragPreview| {
+        if reject_now.get() { Err("locked externally".into()) } else { Ok(()) }
+    };
+    let mut tx = Tx::default();
+    let kind = mv("v1");
+    let snapshot = state.capture_snapshot(&kind);
+    let _ = state.step_interaction(
+        TimelineEvent::ClipDown { tx_id: 99, kind, anchor_frame: 15, anchor_px: [0.0, 0.0], snapshot },
+        &mut tx,
+        Some(&validator),
+    );
+    let previews = state.step_interaction(
+        TimelineEvent::ClipMove { travel_px: [20.0, 0.0], raw_delta_f64: 5.0, target_track_id: None, alt_bypass: false },
+        &mut tx,
+        Some(&validator),
+    );
+    assert!(matches!(previews.as_slice(), [TimelineDragTransaction::Preview { preview, .. }] if preview.is_valid()));
+    reject_now.set(true);
+    let released = state.step_interaction(TimelineEvent::ClipUp, &mut tx, Some(&validator));
+    assert!(matches!(
+        released.as_slice(),
+        [TimelineDragTransaction::Reject { reason: TimelineRejectReason::Custom(msg), .. }]
+            if msg.as_str() == "locked externally"
+    ));
+    assert_eq!(state.clip(&"c1".into()).unwrap().start, 10);
+
+    // Post-preview diff drift after a custom-validated preview rejects `commit_drag()`.
+    let allow_all = |_: &TimelineDragPreview| -> Result<(), String> { Ok(()) };
+    state.begin_drag(mv("v1"), 15).unwrap();
+    let ok_prev = state.preview_drag(5.0, None, false, Some(&allow_all));
+    assert!(matches!(ok_prev, Some(TimelineDragTransaction::Preview { ref preview, .. }) if preview.is_valid()));
+    state.clip_mut(&"c1".into()).unwrap().start = 25;
+    assert!(matches!(state.commit_drag(), Some(TimelineDragTransaction::Reject { .. })));
+    assert_eq!(state.clip(&"c1".into()).unwrap().start, 25);
+
+    // Unchanged diffs after a custom-validated preview still commit via `commit_drag()`.
+    state.begin_drag(mv("v1"), 25).unwrap();
+    assert!(state.preview_drag(5.0, None, false, Some(&allow_all)).is_some());
+    assert!(matches!(state.commit_drag(), Some(TimelineDragTransaction::Commit { delta: 5, .. })));
+    assert_eq!(state.clip(&"c1".into()).unwrap().start, 30);
+
+    // Direct removal of the primary clip before commit rejects with ClipMissing.
+    state.begin_drag(mv("v1"), 15).unwrap();
+    assert!(state.preview_drag(5.0, None, false, None).is_some());
+    state.clips.clear();
+    assert!(matches!(
+        state.commit_drag(),
+        Some(TimelineDragTransaction::Reject { reason: TimelineRejectReason::ClipMissing { ref clip_id }, .. })
+            if clip_id == &ClipId::from("c1")
+    ));
+
+    // Pressing Escape while scrubbing restores the playhead and emits `on_playhead` when changed.
+    struct App {
+        timeline: TimelineState,
+        playheads: Vec<Frame>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        col().size(640.0, 240.0).child(
+            Timeline::new(|a: &mut App| &mut a.timeline)
+                .key("seq")
+                .on_playhead(|a, frame, _| a.playheads.push(frame))
+                .build(&s.timeline, [640.0, 240.0], &kit),
+        )
+    }
+    let mut rt = Runtime::new(
+        App { timeline: TimelineState::new(), playheads: Vec::new() },
+        view,
+        (640.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.timeline.set_playhead(12);
+        let _ = s.timeline.step_interaction(TimelineEvent::RulerDown { initial_frame: 12, target_frame: 60 }, tx, None);
+        tx.focus("seq", true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.timeline.playhead(), rt.state.playheads.is_empty()), (60, true));
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!((rt.state.timeline.playhead(), rt.state.timeline.phase()), (12, &TimelinePhase::Idle));
+    assert_eq!(rt.state.playheads, vec![12]);
+
+    rt.state.playheads.clear();
+    rt.update(|s, tx| {
+        let _ = s.timeline.step_interaction(TimelineEvent::RulerDown { initial_frame: 12, target_frame: 12 }, tx, None);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.timeline.phase(), &TimelinePhase::Idle);
+    assert!(rt.state.playheads.is_empty());
+}
