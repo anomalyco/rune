@@ -337,16 +337,20 @@ impl<'a> MslWriter<'a> {
         Ok(())
     }
 
+    fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize, wrap_ret: Option<&str>) {
+        let saved = self.locals.clone();
+        for s in stmts {
+            self.write_stmt(s, indent, wrap_ret);
+        }
+        self.locals = saved;
+    }
+
     fn write_stmt(&mut self, stmt: &Stmt, indent: usize, wrap_ret: Option<&str>) {
         let pad = "    ".repeat(indent);
         match stmt {
             Stmt::Block(stmts) => {
-                let saved = self.locals.clone();
                 writeln!(self.out, "{pad}{{").ok();
-                for s in stmts {
-                    self.write_stmt(s, indent + 1, wrap_ret);
-                }
-                self.locals = saved;
+                self.write_scoped_stmts(stmts, indent + 1, wrap_ret);
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
@@ -397,14 +401,10 @@ impl<'a> MslWriter<'a> {
             Stmt::If { cond, then_body, else_body, .. } => {
                 let c = self.emit_expr(cond);
                 writeln!(self.out, "{pad}if ({c}) {{").ok();
-                for s in then_body {
-                    self.write_stmt(s, indent + 1, wrap_ret);
-                }
+                self.write_scoped_stmts(then_body, indent + 1, wrap_ret);
                 if let Some(eb) = else_body {
                     writeln!(self.out, "{pad}}} else {{").ok();
-                    for s in eb {
-                        self.write_stmt(s, indent + 1, wrap_ret);
-                    }
+                    self.write_scoped_stmts(eb, indent + 1, wrap_ret);
                 }
                 writeln!(self.out, "{pad}}}").ok();
             }
@@ -415,9 +415,7 @@ impl<'a> MslWriter<'a> {
                 let upd_s = update.as_deref().map(|s| self.inline_simple_stmt(s)).unwrap_or_default();
                 writeln!(self.out, "{pad}for ({init_s}; {cond_s}; {upd_s}) {{").ok();
                 self.continuing_stack.push(LoopFrame::Plain);
-                for s in body {
-                    self.write_stmt(s, indent + 1, wrap_ret);
-                }
+                self.write_scoped_stmts(body, indent + 1, wrap_ret);
                 self.continuing_stack.pop();
                 self.locals = saved;
                 writeln!(self.out, "{pad}}}").ok();
@@ -426,9 +424,7 @@ impl<'a> MslWriter<'a> {
                 let c = self.emit_expr(cond);
                 writeln!(self.out, "{pad}while ({c}) {{").ok();
                 self.continuing_stack.push(LoopFrame::Plain);
-                for s in body {
-                    self.write_stmt(s, indent + 1, wrap_ret);
-                }
+                self.write_scoped_stmts(body, indent + 1, wrap_ret);
                 self.continuing_stack.pop();
                 writeln!(self.out, "{pad}}}").ok();
             }
@@ -438,23 +434,17 @@ impl<'a> MslWriter<'a> {
                     writeln!(self.out, "{pad}    bool _rune_cont = false;").ok();
                     writeln!(self.out, "{pad}    do {{").ok();
                     self.continuing_stack.push(LoopFrame::Continuing);
-                    for s in body {
-                        self.write_stmt(s, indent + 2, wrap_ret);
-                    }
+                    self.write_scoped_stmts(body, indent + 2, wrap_ret);
                     self.continuing_stack.pop();
                     writeln!(self.out, "{pad}        _rune_cont = true;").ok();
                     writeln!(self.out, "{pad}    }} while (false);").ok();
                     writeln!(self.out, "{pad}    if (!_rune_cont) {{ break; }}").ok();
                     self.continuing_stack.push(LoopFrame::Plain);
-                    for s in cont {
-                        self.write_stmt(s, indent + 1, wrap_ret);
-                    }
+                    self.write_scoped_stmts(cont, indent + 1, wrap_ret);
                     self.continuing_stack.pop();
                 } else {
                     self.continuing_stack.push(LoopFrame::Plain);
-                    for s in body {
-                        self.write_stmt(s, indent + 1, wrap_ret);
-                    }
+                    self.write_scoped_stmts(body, indent + 1, wrap_ret);
                     self.continuing_stack.pop();
                 }
                 writeln!(self.out, "{pad}}}").ok();
@@ -478,9 +468,7 @@ impl<'a> MslWriter<'a> {
                         writeln!(self.out, "{pad}    default:").ok();
                     }
                     writeln!(self.out, "{pad}    {{").ok();
-                    for st in &case.body {
-                        self.write_stmt(st, indent + 2, wrap_ret);
-                    }
+                    self.write_scoped_stmts(&case.body, indent + 2, wrap_ret);
                     writeln!(self.out, "{pad}        break;\n{pad}    }}").ok();
                 }
                 writeln!(self.out, "{pad}}}").ok();

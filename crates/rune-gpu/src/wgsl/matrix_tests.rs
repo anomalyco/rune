@@ -535,6 +535,10 @@ struct Shared { mats: array<mat3x2f, 2>, tail: f32 }
 @compute @workgroup_size(1)
 fn cs_main() {
     let copy = u;
+    if (u.tail > 0.0) { let copy = s; let _in = copy.mats[0u] * vec3f(1.0, 0.0, 0.0); } else { let copy = s; let _el = copy.mats[0u]; }
+    while (false) { let copy = s; let _w = copy.mats[0u]; }
+    for (var copy = s; false; ) { let _f = copy.mats[0u]; }
+    switch (0u) { default: { let copy = s; let _sw = copy.mats[0u]; } }
     var vcopy: Shared = u;
     let arr = u.mats;
     let m = u.mats[0u];
@@ -545,7 +549,10 @@ fn cs_main() {
 }
 "#;
     let cmsl = compile_to_msl(copy_src, &MslOptions::default()).expect("compile MSL local copies");
-    assert!(cmsl.source.contains("copy.mats[0u].v"), "MSL:\n{}", cmsl.source);
+    assert!(cmsl.source.contains("const auto _in = (copy.mats[0u] *"), "inner shadow must not emit .v:\n{}", cmsl.source);
+    assert!(cmsl.source.contains("const auto _el = copy.mats[0u];"), "else shadow must not emit .v:\n{}", cmsl.source);
+    assert!(cmsl.source.contains("const auto _sw = copy.mats[0u];"), "switch shadow must not emit .v:\n{}", cmsl.source);
+    assert!(cmsl.source.contains("copy.mats[0u].v"), "outer copy after branches must keep .v:\n{}", cmsl.source);
     assert!(cmsl.source.contains("_rune_u_Shared vcopy = u;"), "MSL:\n{}", cmsl.source);
     assert!(cmsl.source.contains("vcopy.mats[1u].v"), "MSL:\n{}", cmsl.source);
     assert!(cmsl.source.contains("arr[0u].v"), "MSL:\n{}", cmsl.source);
