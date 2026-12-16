@@ -251,7 +251,7 @@ pub(crate) struct Keyed {
     pub(crate) tracked_bytes: std::cell::Cell<u32>,
     pub(in crate::paragraphs) cache_key: u64,
     pub(in crate::paragraphs) lazy_meta: Option<Rc<LazyMeta>>,
-    pub(in crate::paragraphs) evict_clean: std::cell::Cell<Option<(u64, u32, u32, u64, u32)>>,
+    pub(in crate::paragraphs) evict_state: std::cell::Cell<Option<((u64, u32, u32, u64, u32), usize)>>,
 }
 
 /// Immutable style and wrap configuration retained on `Keyed` for deferrable inputs so
@@ -336,7 +336,7 @@ impl Keyed {
             tracked_bytes: std::cell::Cell::new(0),
             cache_key: 0,
             lazy_meta: None,
-            evict_clean: std::cell::Cell::new(None),
+            evict_state: std::cell::Cell::new(None),
         }
     }
 

@@ -543,12 +543,13 @@ impl RuntimeCore {
         }
 
         let mut evicted_any = false;
+        let mut evict_worked = false;
         if !evict_candidates.is_empty() {
             evict_candidates.sort_unstable_by_key(|&(i, _)| (Some(i) != focused, i));
             for &(i, rows) in &evict_candidates {
                 let rem_budget = if let Some(start) = started {
                     let elapsed = start.elapsed();
-                    if (shaped_any || evicted_any) && elapsed >= budget {
+                    if (shaped_any || evict_worked) && elapsed >= budget {
                         more = true;
                         break;
                     }
@@ -557,6 +558,7 @@ impl RuntimeCore {
                     std::time::Duration::MAX
                 };
                 evicted_any |= self.evict_node_offscreen(i, rows, EVICT_VIEWPORTS, rem_budget);
+                evict_worked = true;
                 let n = &self.tree.nodes[i];
                 if let Some(crate::text::TextLayout::Paragraphs(p)) = n.text_layout()
                     && node_evict_due(n, p, rows, EVICT_VIEWPORTS)
@@ -687,27 +689,25 @@ fn keep_rows_for(rows: (f32, f32), viewports: f32) -> (f32, f32) {
 fn collect_pinned_bytes(spec: &crate::el::TextSpec, inp: &crate::el::InputSpec, content: &str) -> Vec<(usize, usize)> {
     let len = content.len();
     let edit = &inp.edit;
+    let mlen = edit.text.len();
+    let dmap = edit.display_map_cow();
     let mut out = Vec::with_capacity(4);
     if let Some((pre, _)) = edit.preedit() {
         let ps = edit.display_preedit_start().min(len);
         out.push((ps, (ps + pre.len()).min(len)));
-    }
-    if edit.anchor == edit.focus {
         let c = crate::runtime::caret_index(edit, content).min(len);
         out.push((c, c));
-    } else {
-        let (da, db) = edit.display_selection_range(edit.anchor.min(edit.focus), edit.anchor.max(edit.focus));
-        out.push((da.min(len), db.min(len)));
     }
+    let mut push_model = |a: usize, b: usize| {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let da = dmap.model_to_display(lo.min(mlen)).min(len);
+        let db = dmap.model_to_display_end(hi.min(mlen)).min(len);
+        out.push((da.min(db), da.max(db)));
+    };
+    push_model(edit.anchor, edit.focus);
     if edit.has_extra_carets() {
         for (sa, sf, _) in edit.secondary_carets() {
-            if sa == sf {
-                let c = edit.display_index(sf).min(len);
-                out.push((c, c));
-            } else {
-                let (da, db) = edit.display_selection_range(sa.min(sf), sa.max(sf));
-                out.push((da.min(len), db.min(len)));
-            }
+            push_model(sa, sf);
         }
     }
     if let Some(rare) = spec.cold.get().and_then(|c| c.rare.get()) {

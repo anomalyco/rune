@@ -27,20 +27,26 @@ pub(super) fn split_run(
         return split_fixed_wrap_run(lazy, cfg, r, sh, rows);
     }
     let (r_start, r_end, r_y, mut line_offset) = r.resolved_coords(sh);
-    let (n, h) = (r.lines as usize, lazy.ascii.height);
+    let run_slice = lazy.content.slice(r_start..r_end);
+    let run_str: &str = &run_slice;
+    let src_n = keying::count_newlines(run_str.as_bytes()) + 1;
+    let (n, vis_n, h) = (src_n.max(1), (r.lines as usize).max(1), lazy.ascii.height);
     let base_y = f64::from(r_y) + f64::from(r.y_frac);
-    let pick = |y: f32| ((f64::from(y) - base_y) / f64::from(h)).floor().clamp(0.0, n as f64) as usize;
-    let (top, bottom) = (pick(rows.0), (pick(rows.1) + 1).min(n));
-    let room = SPLIT_LINES.saturating_sub(bottom.saturating_sub(top)).div_ceil(2);
-    let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
-    let b = (bottom + room).max(a + SPLIT_LINES).min(n);
+    let (a, b) = if vis_n > n {
+        // Wrapped run without fixed-wrap config: unpack every actual source line so none drop.
+        (0, n)
+    } else {
+        let pick = |y: f32| ((f64::from(y) - base_y) / f64::from(h)).floor().clamp(0.0, n as f64) as usize;
+        let (top, bottom) = (pick(rows.0), (pick(rows.1) + 1).min(n));
+        let room = SPLIT_LINES.saturating_sub(bottom.saturating_sub(top)).div_ceil(2);
+        let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
+        (a, (bottom + room).max(a + SPLIT_LINES).min(n))
+    };
     let mut out = Vec::with_capacity(b - a + 2);
     let mut flow = k.checked_sub(1).map_or(lazy.start_flow, |i| paragraphs[i].flow());
     let mut y = base_y;
     // The run gathered before `a` or after `b`: its first byte, its lines and its widest line's width.
     let mut run: Option<(usize, u32, f32)> = None;
-    let run_slice = lazy.content.slice(r_start..r_end);
-    let run_str: &str = &run_slice;
     let mut at = r_start;
     for (j, raw) in run_str.split('\n').enumerate() {
         let raw_len = raw.len();

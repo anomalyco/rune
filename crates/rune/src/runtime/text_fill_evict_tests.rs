@@ -336,7 +336,7 @@ fn pinning_preserves_caret_extra_selections_highlights_and_ime_across_trim_and_r
     rt_ime.frame(1.0 / 60.0);
     assert!(rt_ime.state.edit.preedit().is_some());
     let pre_disp = rt_ime.state.edit.display_preedit_start();
-    let unpinned_disp = rt_ime.state.edit.display_index(line_unpinned);
+    let unpinned_disp = rt_ime.state.edit.display_map_cow().model_to_display(line_unpinned);
     scroll_to(&mut rt_ime, "scroll", 200.0 * 18.0);
     scroll_to(&mut rt_ime, "scroll", 1_800.0 * 18.0);
     rt_ime.core_mut().trim_unused();
@@ -352,5 +352,102 @@ fn pinning_preserves_caret_extra_selections_highlights_and_ime_across_trim_and_r
         let flow = TextFlow::Paragraphs(&pl);
         assert!(flow.piece_at(pre_disp).shaped, "IME preedit must stay pinned after rest");
         assert!(!flow.piece_at(unpinned_disp).shaped, "unpinned line 200 must stay evicted after rest");
+    }
+}
+
+#[test]
+fn non_ascii_offscreen_paragraphs_settle_to_idle_in_bounded_frames() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let doc: String = (0..1_000)
+        .map(|i| format!("café résumé naïve 日本語 row {i:04} ineligible payload text padding"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(doc.len() >= AUTO_VIEWPORT_FILL_MIN_BYTES);
+
+    let mut rt = Runtime::with_text(
+        EditorApp { edit: TextEdit::new(&doc), override_fill: None, highlights: Vec::new(), editor_w: 360.0 },
+        editor_view,
+        (400.0, 120.0),
+        Env::new(true, 1.0),
+        embedded_text(),
+    );
+    rt.frame(0.0);
+    scroll_to(&mut rt, "scroll", 900.0 * 18.0);
+
+    // Even with zero-duration eviction budgets, the monotonic scan cursor must settle cleanly.
+    let mut zero_steps = 0usize;
+    while rt.core_mut().fill_text_within(Duration::ZERO, None, TextFillScope::All) {
+        zero_steps += 1;
+        assert!(zero_steps <= 64, "zero-budget eviction over 1,000 non-ASCII lines must not spin forever");
+    }
+    assert!(!rt.core().text_fill_due(), "text_fill_due must be false after cursor completes");
+    assert!(!rt.frame(1.0 / 60.0), "rt.frame must return false (idle) once eviction cursor finishes");
+}
+
+#[test]
+fn ime_preedit_with_extra_selection_pins_composition_shifted_secondary_row() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let (doc, starts) = make_doc(2_000, "secondary ime pin payload");
+    assert!(doc.len() >= AUTO_VIEWPORT_FILL_MIN_BYTES);
+
+    let line_primary = starts[20];
+    let line_extra = starts[100];
+    let line_unpinned = starts[200];
+
+    let mut edit = TextEdit::new(&doc);
+    edit.set_caret(line_primary);
+    assert!(edit.add_selection(line_extra, line_extra + 4));
+
+    let mut rt = Runtime::with_text(
+        EditorApp { edit, override_fill: None, highlights: Vec::new(), editor_w: 360.0 },
+        editor_view,
+        (400.0, 120.0),
+        Env::new(true, 1.0),
+        embedded_text(),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("editor", false));
+    rt.frame(1.0 / 60.0);
+
+    // Insert a long IME preedit (240 UTF-8 bytes, ~6 lines) so unshifted `display_index` would
+    // point several rows before the true secondary selection.
+    let pre = "あいうえお".repeat(16);
+    assert!(pre.len() >= 200);
+    let pre_len = pre.len();
+    rt.ime(Ime::Preedit(pre, Some((pre_len, pre_len)), Vec::new()));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.edit.preedit().is_some());
+    assert!(rt.state.edit.has_extra_carets());
+
+    let pre_disp = rt.state.edit.display_preedit_start();
+    let extra_disp = rt.state.edit.display_map_cow().model_to_display(line_extra);
+    let unpinned_disp = rt.state.edit.display_map_cow().model_to_display(line_unpinned);
+    assert!(extra_disp >= line_extra + pre_len, "secondary selection must be shifted by active preedit");
+
+    // Shape the composition-shifted extra selection and unpinned control row, then scroll far away.
+    {
+        let core = rt.core_mut();
+        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).unwrap();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.nodes[idx].take_text_layout() else {
+            panic!("missing layout");
+        };
+        for &b in &[pre_disp, extra_disp, unpinned_disp] {
+            core.text.prepare_byte(&mut p, b);
+        }
+        core.tree.nodes[idx].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+    }
+    scroll_to(&mut rt, "scroll", 1_800.0 * 18.0);
+
+    for phase in ["trim_unused", "rest"] {
+        if phase == "trim_unused" {
+            rt.core_mut().trim_unused();
+        } else {
+            rt.core_mut().rest();
+        }
+        let pl = editor_layout(&rt, "editor");
+        let flow = TextFlow::Paragraphs(&pl);
+        assert!(flow.piece_at(pre_disp).shaped, "{phase}: active IME preedit row must stay pinned");
+        assert!(flow.piece_at(extra_disp).shaped, "{phase}: preedit-shifted secondary selection must stay pinned");
+        assert!(!flow.piece_at(unpinned_disp).shaped, "{phase}: unpinned line 200 must be evicted");
     }
 }

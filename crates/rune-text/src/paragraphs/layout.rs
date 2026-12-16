@@ -388,7 +388,8 @@ impl TextSystem {
         // editable inputs keep `(EAGER_START, EAGER_END)` because `fill_visible_by_line` skips inputs.
         let (eager_s, eager_e) = if spec.by_line && !input { (0, 1) } else { (EAGER_START, EAGER_END) };
         let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
-        let fw_cfg = |m: &AsciiLine| (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
+        let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
+        let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
         let runs = ascii.as_ref().and_then(|a| a.as_deref()).map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw_cfg(m) });
         let mut mid: Vec<Found> = Vec::new();
         let tail_len: usize = match tail_first_start {
@@ -506,7 +507,7 @@ impl TextSystem {
                 let blocks: &[Block] = if block == Block::Paragraph { &[] } else { std::slice::from_ref(&block) };
                 // A waiting record kept at the same width stays as it was; a run found here waits.
                 let wait = match (kept_idx.map(|oi| &source.old_slice()[oi]), run) {
-                    (Some(o), _) if !o.is_shaped() && can_defer => ascii
+                    (Some(o), _) if !o.is_shaped() && can_defer && (!o.is_fixed_wrap() || can_fw_now) => ascii
                         .get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch))
                         .as_deref()
                         .map(|m| (m.height, o.height, o.widths, o.lines, o.layout.clone(), o.is_run(), o.is_fixed_wrap())),
@@ -674,7 +675,7 @@ impl TextSystem {
                 let waiting_rebreak = kept_idx.and_then(|oi| {
                     let old = source.old_slice();
                     let o = &old[oi];
-                    (!o.is_shaped() && rebreak).then(|| (o.is_run(), o.is_fixed_wrap(), o.height, o.widths[0], oi.checked_sub(1).map_or(start_flow, |i| old[i].flow())))
+                    (!o.is_shaped() && (rebreak || (o.is_fixed_wrap() && !can_fw_now))).then(|| (o.is_run(), o.is_fixed_wrap(), o.height, o.widths[0], oi.checked_sub(1).map_or(start_flow, |i| old[i].flow())))
                 });
                 if let Some((is_run, is_fixed_wrap, o_height, o_width, prev_from)) = waiting_rebreak {
                     let from = last_placed_flow;

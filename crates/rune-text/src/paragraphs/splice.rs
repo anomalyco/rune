@@ -91,8 +91,12 @@ impl TextSystem {
         let (head_len, mut tail_start, delta) = (bounds.head_len, bounds.tail_start, bounds.byte_delta);
         let mut entering = bounds.entering;
         let old_mid_all_shaped = ps[head_len..tail_start].iter().all(Paragraph::is_shaped);
+        let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         if let Some(pl) = prev_ref.lazy.as_deref() {
-            if !can_defer || !pl.has_config_parity(spec, scale, style_key, forced, start_flow) {
+            let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0);
+            if !can_defer || !pl.has_config_parity(spec, scale, style_key, forced, start_flow)
+                || (!can_fw_now && ps.iter().any(|p| !p.is_shaped() && p.is_fixed_wrap()))
+            {
                 return SpliceOutcome::Fallback;
             }
             if !old_mid_all_shaped
@@ -144,7 +148,6 @@ impl TextSystem {
             return SpliceOutcome::Fallback;
         };
         let (old_len, prev_lazy_meta) = (prev_keyed_ref.doc_len, prev_keyed_ref.lazy_meta.clone());
-        let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         let mut t_old = if tail_start < ps.len() { prev_ref.paragraph_start_byte(tail_start).expect("tail") } else { old_len };
         let mut verified_lazy_content = match prev_ref.lazy.as_deref() {
             Some(pl) => {

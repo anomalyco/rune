@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 
 use super::super::lazy::{FixedWrapCfg, Lazy};
 use super::super::{Affinity, Alignment, Paragraph, ParagraphLayout, Piece};
-use super::waiting::{WaitingLine, line_top, make_waiting_line, waiting_base_y};
+use super::waiting::{WaitingLine, make_waiting_line, waiting_base_y};
 
 fn for_each_line_inner<R>(
     pl: &ParagraphLayout,
@@ -23,7 +23,8 @@ fn for_each_line_inner<R>(
     let bytes = slice.as_bytes();
     let ascii = &lazy.ascii;
     let h = ascii.height;
-    let base_y = waiting_base_y(pl, p);
+    let mut y_f64 = waiting_base_y(pl, p);
+    let h_f64 = f64::from(h);
     let mut at = 0usize;
     let mut vis_idx = 0usize;
     for raw in bytes.split(|&c| c == b'\n') {
@@ -36,7 +37,7 @@ fn for_each_line_inner<R>(
         let src_doc_start = run_start + at;
         let has_tab = line_bytes.contains(&b'\t');
         cfg.for_each_visual_line(ascii, line_bytes, has_tab, |vl| {
-            let y = line_top(base_y, vis_idx, h);
+            let y = y_f64.round() as f32;
             let mut wl = make_waiting_line(
                 vis_idx,
                 src_doc_start + vl.start,
@@ -51,6 +52,7 @@ fn for_each_line_inner<R>(
             wl.line_adv = vl.advance;
             wl.hanging = vl.hanging;
             vis_idx += 1;
+            y_f64 += h_f64;
             f(wl, &line_bytes[vl.start..vl.end])
         })?;
         at += raw_len + 1;

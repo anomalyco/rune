@@ -399,3 +399,131 @@ fn display_scale_change_rekeys_wrapped_mono_runs_without_shaping_offscreen() {
     assert!((pl_frac.height - drained.height).abs() <= 1e-2);
     assert_eq!(pl_frac.total_visual_lines(), drained.total_visual_lines());
 }
+
+fn a11y_piece_coverage(pl: &ParagraphLayout, doc: &str, label: &str) -> usize {
+    let mut covered = 0usize;
+    let mut prev_end = 0usize;
+    for piece in TextFlow::Paragraphs(pl).pieces() {
+        if !piece.shaped {
+            let mut local_end = piece.start;
+            let handled = pl.for_each_waiting_a11y_line(&piece, |s, e, _, sw, _, _, _, _| {
+                assert_eq!(s, local_end, "{label}: gap inside waiting piece");
+                let br = if sw {
+                    0
+                } else if doc.as_bytes().get(e..e + 2) == Some(b"\r\n") {
+                    2
+                } else {
+                    usize::from(doc.as_bytes().get(e) == Some(&b'\n'))
+                };
+                covered += (e - s) + br;
+                local_end = e + br;
+                true
+            });
+            if !handled {
+                let mut at = piece.start;
+                for raw in doc.get(piece.start..piece.end).unwrap_or_default().split('\n') {
+                    let words = if at + raw.len() < piece.end { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
+                    let (ls, le) = (at, at + words.len());
+                    let br = if doc.as_bytes().get(le..le + 2) == Some(b"\r\n") { 2 } else { usize::from(doc.as_bytes().get(le) == Some(&b'\n')) };
+                    assert_eq!(ls, local_end, "{label}: gap inside plain waiting piece");
+                    covered += (le - ls) + br;
+                    local_end = le + br;
+                    at += raw.len() + 1;
+                }
+            }
+            prev_end = local_end;
+        } else {
+            let br = if doc.as_bytes().get(piece.end..piece.end + 2) == Some(b"\r\n") { 2 } else { usize::from(doc.as_bytes().get(piece.end) == Some(&b'\n')) };
+            assert_eq!(piece.start, prev_end, "{label}: gap before shaped piece");
+            covered += (piece.end - piece.start) + br;
+            prev_end = piece.end + br;
+        }
+    }
+    covered
+}
+
+#[test]
+fn adding_layout_span_disables_fixed_wrap_without_dropping_rows_or_a11y_coverage() {
+    let (doc, _) = make_wrapped_tab_doc(120, "\n");
+    let style = TextStyle::new(13.0, 400.0).mono().lh(18.0);
+    let max_w = Some(150.0);
+    let model = 42_077u64;
+    let hash = keying::fx_hash_bytes(doc.as_bytes());
+
+    for &owned in &[true, false] {
+        let label = if owned { "span-owned" } else { "span-borrowed" };
+        let mut ts = local_text_system();
+        ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, hash, None);
+        let spec0 = editor_input(&doc, style, 4, false);
+        let pl0 = unwrap_pl(ts.layout_text_owned(&spec0, true, 1.0, max_w, Alignment::Start, None));
+        assert!(pl0.waiting(), "{label}: initial doc must be waiting");
+        assert!(
+            pl0.paragraphs.iter().any(|p| !p.is_shaped() && p.is_fixed_wrap() && p.lines > 1),
+            "{label}: initial doc must contain packed fixed-wrap waiting run"
+        );
+
+        let spans = [Span::new(0, 5).size(18.0)];
+        let spec1 = TextInput { spans: &spans, ..spec0 };
+        let pl1 = if owned {
+            unwrap_pl(ts.layout_text_owned(&spec1, true, 1.0, max_w, Alignment::Start, Some(TextLayout::Paragraphs(pl0))))
+        } else {
+            let prev = TextLayout::Paragraphs(pl0);
+            unwrap_pl(ts.layout_text(&spec1, true, 1.0, max_w, Alignment::Start, Some(&prev)))
+        };
+        assert!(
+            pl1.paragraphs.iter().all(|p| !p.is_fixed_wrap()),
+            "{label}: adding a layout span must not retain stale fixed-wrap waiting runs"
+        );
+        assert_eq!(a11y_piece_coverage(&pl1, &doc, label), doc.len(), "{label}: pre-drain a11y coverage");
+
+        let mut partial = Rc::clone(&pl1);
+        let _ = ts.fill_paragraphs_in_place(&mut partial, Duration::MAX, (0.0, 200.0), 0.0);
+        let drained = drain_clone(&partial);
+        assert_eq!(drained.paragraphs.len(), 120, "{label}: zero rows may be dropped");
+        assert_eq!(a11y_piece_coverage(&drained, &doc, label), doc.len(), "{label}: drained a11y coverage");
+
+        let mut ts_cold = local_text_system();
+        let cold = drain_clone(&unwrap_pl(ts_cold.layout_text(&spec1, true, 1.0, max_w, Alignment::Start, None)));
+        assert_eq!(drained.height.to_bits(), cold.height.to_bits(), "{label}: height parity");
+        assert_eq!(drained.total_visual_lines(), cold.total_visual_lines(), "{label}: visual line parity");
+    }
+}
+
+#[test]
+fn eviction_cursor_settles_on_non_ascii_under_zero_budget_and_missing_ascii_line() {
+    let mut ts = local_text_system();
+    let style = TextStyle::new(13.0, 400.0).mono().lh(18.0);
+    let doc: String = (0..1_000).map(|i| format!("café résumé naïve 日本語 {i:04}")).collect::<Vec<_>>().join("\n");
+    let spec = editor_input(&doc, style, 4, false);
+    let mut pl = unwrap_pl(ts.layout_text_owned(&spec, true, 1.0, Some(360.0), Alignment::Start, None));
+    assert!(!pl.waiting(), "non-ASCII lines are shaped eagerly");
+
+    let keep_rows = (16_000.0, 16_200.0);
+    let mut calls = 0usize;
+    while ParagraphLayout::has_evictable_offscreen(&pl, keep_rows, &[]) {
+        let evicted = ts.evict_offscreen_paragraphs_in_place(&mut pl, &doc, keep_rows, &[], Duration::ZERO);
+        assert!(!evicted, "non-ASCII paragraphs must not be evicted");
+        calls += 1;
+        assert!(calls <= 32, "monotonic eviction cursor must finish 1,000 non-ASCII lines in <= 32 zero-budget calls");
+    }
+    assert!(calls >= 1 && calls <= 20, "expected bounded chunked scan (got {calls} calls)");
+    assert!(!ParagraphLayout::has_evictable_offscreen(&pl, keep_rows, &[]));
+}
+
+#[test]
+fn waiting_wrap_running_f64_cursor_matches_drained_across_500_wrapped_lines() {
+    let (doc, ranges) = make_wrapped_tab_doc(500, "\n");
+    let style = TextStyle::new(13.0, 400.0).mono().lh(18.0);
+    let scale = 1.333f32;
+    let max_w = Some(140.0 * scale);
+    let spec = editor_input(&doc, style, 4, false);
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text(&spec, true, scale, max_w, Alignment::Start, None));
+    let drained = drain_clone(&pl);
+    let (wf, df) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
+    for idx in [10usize, 120, 250, 400, 470] {
+        let at = ranges[idx].0;
+        assert_bb_close(wf.caret(at, Affinity::Downstream, 1.0), df.caret(at, Affinity::Downstream, 1.0), 0.05, 1e-2, &format!("row {idx}"));
+        assert_eq!(wf.visual_line(at, Affinity::Downstream), df.visual_line(at, Affinity::Downstream), "row {idx}");
+    }
+}

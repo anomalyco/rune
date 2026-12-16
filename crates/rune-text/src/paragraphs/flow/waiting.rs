@@ -46,7 +46,7 @@ pub(super) fn waiting_base_y(pl: &ParagraphLayout, p: &Piece<'_>) -> f64 {
 }
 
 #[inline]
-pub(super) fn line_top(base_y: f64, line: usize, h: f32) -> f32 {
+fn line_top(base_y: f64, line: usize, h: f32) -> f32 {
     lazy::advance_waiting_y(base_y, line as u32, h).round() as f32
 }
 
