@@ -1,6 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use rune_motion::{Easing, Spring, Transform as MotionTransform, Vec2};
+use rune_motion::{AnimPlayback, Easing, Spring, Transform as MotionTransform, Vec2};
 
 use crate::color::Color;
 use crate::shape::{Area, FillRule, Gradient as ShapeGradient, GradientKind, LineCap, Op, Path, Shape};
@@ -401,4 +401,146 @@ fn vector_scene_guards_recursion_depth_and_hidden_nodes() {
     assert!(hidden.is_static());
     assert_eq!(hidden.duration(), 0.0);
     assert!(hidden.sample_shape(1.5).is_empty());
+}
+
+#[test]
+fn reverse_activity_handles_same_timestamp_step_pairs_and_group_time_ranges() {
+    // Same-timestamp step pair between flat holds stays Changing at the jump instant in reverse.
+    let mid_step = Track::try_from_keys([
+        TrackKey::new(0.0, 0.0_f32),
+        TrackKey::new(0.5, 0.0),
+        TrackKey::new(0.5, 1.0),
+        TrackKey::new(1.0, 1.0),
+    ])
+    .expect("valid step keys");
+    assert_eq!(mid_step.activity_at(1.0, false), TrackActivity::HoldUntil(0.5));
+    assert_eq!(mid_step.activity_at(0.5, false), TrackActivity::Changing);
+    assert_eq!(mid_step.activity_at(0.5 - 1e-4, false), TrackActivity::Static);
+
+    // Leading step pair wakes when `t > 0.0`, while a cluster at `0.0` stays Static.
+    let lead_step = Track::try_from_keys([
+        TrackKey::new(0.5, 0.0_f32),
+        TrackKey::new(0.5, 1.0),
+        TrackKey::new(1.0, 1.0),
+    ])
+    .expect("valid leading step keys");
+    assert_eq!(lead_step.activity_at(0.75, false), TrackActivity::HoldUntil(0.5));
+    assert_eq!(lead_step.activity_at(0.5, false), TrackActivity::Changing);
+    assert_eq!(lead_step.activity_at(0.25, false), TrackActivity::Static);
+
+    let origin_step = Track::try_from_keys([
+        TrackKey::new(0.0, 0.0_f32),
+        TrackKey::new(0.0, 1.0),
+        TrackKey::new(1.0, 1.0),
+    ])
+    .expect("valid origin step keys");
+    assert_eq!(origin_step.activity_at(0.0, false), TrackActivity::Static);
+
+    // Trailing step pair and Hold-to-duplicate-key boundary both report Changing in reverse.
+    let end_step = Track::try_from_keys([
+        TrackKey::new(0.0, 0.0_f32),
+        TrackKey::new(1.0, 0.0),
+        TrackKey::new(1.0, 1.0),
+    ])
+    .expect("valid trailing step keys");
+    assert_eq!(end_step.activity_at(1.25, false), TrackActivity::HoldUntil(1.0));
+    assert_eq!(end_step.activity_at(1.0, false), TrackActivity::Changing);
+    assert_eq!(end_step.activity_at(0.75, false), TrackActivity::Static);
+
+    let hold_dup = Track::try_from_keys([
+        TrackKey::with_easing(0.0, 0.0_f32, TrackEasing::Hold),
+        TrackKey::new(0.5, 1.0),
+        TrackKey::new(0.5, 1.0),
+        TrackKey::new(1.0, 1.0),
+    ])
+    .expect("valid hold keys");
+    assert_eq!(hold_dup.activity_at(0.75, false), TrackActivity::HoldUntil(0.5));
+    assert_eq!(hold_dup.activity_at(0.5, false), TrackActivity::Changing);
+    assert_eq!(hold_dup.activity_at(0.25, false), TrackActivity::Static);
+
+    let step_scene = VectorScene::new(20.0, 20.0).shape(
+        VectorShape::rect([0.0, 0.0, 10.0, 10.0])
+            .fill_color(Color::WHITE)
+            .opacity(mid_step),
+    );
+    let mut step_player =
+        VectorPlayer::new(step_scene).with_playback(AnimPlayback::play().once().speed(-1.0));
+    let st0 = step_player.step(0.0, false, true);
+    assert!(st0.advancing && st0.next_wake_at == Some(0.5));
+    let st_jump = step_player.step(0.5, false, true);
+    assert!(st_jump.advancing && st_jump.next_wake_at == Some(0.5));
+    let st_after = step_player.step(0.75, false, true);
+    assert!(!st_after.advancing && st_after.next_wake_at.is_none());
+
+    // Half-open group `[0.25, 0.75)` wakes at both `end` (appearing) and `start` (disappearing).
+    let range_scene = VectorScene::new(20.0, 20.0).duration_secs(1.0).group(
+        VectorGroup::new()
+            .time_range(0.25, 0.75)
+            .shape(VectorShape::rect([0.0, 0.0, 10.0, 10.0]).fill_color(Color::WHITE)),
+    );
+    let mut player = VectorPlayer::new(range_scene).with_playback(AnimPlayback::progress(1.0));
+    assert!(!player.step(0.0, false, true).advancing);
+    player.set_playback(AnimPlayback::play().once().speed(-1.0));
+    let s0 = player.step(0.0, false, true);
+    assert!(s0.advancing && s0.next_wake_at == Some(0.25));
+    let s_end = player.step(0.25, false, true);
+    assert!(s_end.advancing && s_end.next_wake_at == Some(0.25));
+    assert!(player.sample_shape().is_empty());
+    let s_mid = player.step(0.5, false, true);
+    assert!(s_mid.advancing && s_mid.next_wake_at == Some(0.75));
+    assert!(!player.sample_shape().is_empty());
+    let s_start = player.step(0.75, false, true);
+    assert!(s_start.advancing && s_start.next_wake_at == Some(0.75));
+    assert!(!player.sample_shape().is_empty());
+    let s_before = player.step(0.875, false, true);
+    assert!(!s_before.advancing && s_before.next_wake_at.is_none());
+    assert!(player.sample_shape().is_empty());
+
+    let zero_start = VectorScene::new(20.0, 20.0).duration_secs(1.0).group(
+        VectorGroup::new()
+            .time_range(0.0, 0.75)
+            .shape(VectorShape::rect([0.0, 0.0, 10.0, 10.0]).fill_color(Color::WHITE)),
+    );
+    assert_eq!(zero_start.activity_at(0.75, false), TrackActivity::Changing);
+    assert_eq!(zero_start.activity_at(0.5, false), TrackActivity::Static);
+    assert_eq!(zero_start.activity_at(0.0, false), TrackActivity::Static);
+}
+
+#[test]
+fn color_vector_lerp_sanitizes_non_finite_channels_and_alpha() {
+    let finite_color = |c: Color| {
+        c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && (0.0..=1.0).contains(&c.a)
+    };
+    let dirty_a = Color { r: f32::NAN, g: f32::NEG_INFINITY, b: f32::INFINITY, a: f32::NAN };
+    let dirty_b = Color { r: f32::INFINITY, g: f32::NAN, b: f32::NEG_INFINITY, a: 2.5 };
+
+    assert_eq!(dirty_a.lerp(&Color::WHITE, 0.0), Color { r: 0.0, g: 0.0, b: 1.0, a: 0.0 });
+    assert_eq!(dirty_a.lerp(&Color::WHITE, f32::NAN), Color { r: 0.0, g: 0.0, b: 1.0, a: 0.0 });
+    assert_eq!(dirty_a.lerp(&dirty_a, 0.5), Color { r: 0.0, g: 0.0, b: 1.0, a: 0.0 });
+    assert_eq!(Color::BLACK.lerp(&dirty_b, 1.0), Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+    assert_eq!(
+        Color::BLACK.lerp(&Color { r: 0.5, g: 0.5, b: 0.5, a: -1.0 }, 1.5),
+        Color { r: 0.5, g: 0.5, b: 0.5, a: 0.0 }
+    );
+
+    let mid = dirty_a.lerp(&dirty_b, 0.5);
+    assert!(finite_color(mid) && approx(mid.a, 0.5, 1e-4), "got {mid:?}");
+
+    let opaque_a = Color { r: f32::NAN, g: f32::INFINITY, b: f32::NEG_INFINITY, a: f32::INFINITY };
+    let opaque_mid = opaque_a.lerp(&dirty_b, 0.5);
+    assert!(finite_color(opaque_mid) && approx(opaque_mid.a, 1.0, 1e-4), "got {opaque_mid:?}");
+
+    let faded = Color { r: 0.25, g: 0.5, b: 0.75, a: f32::NAN }.lerp(&Color::WHITE, 0.5);
+    assert!(finite_color(faded) && approx(faded.a, 0.5, 1e-4), "got {faded:?}");
+    assert!(faded.r > 0.99 && faded.g > 0.99 && faded.b > 0.99, "got {faded:?}");
+
+    assert_eq!(
+        dirty_a.lerp(&Color { r: 1.0, g: 0.0, b: 0.0, a: f32::NEG_INFINITY }, 0.5),
+        Color::TRANSPARENT
+    );
+
+    let p3_red = Color::p3(1.0, 0.0, 0.0);
+    let p3_mix = p3_red.lerp(&Color::WHITE, 0.05);
+    assert!(finite_color(p3_mix) && p3_mix.r > 1.0, "got {p3_mix:?}");
+    assert_eq!(p3_red.lerp(&Color::WHITE, 0.0), p3_red);
 }

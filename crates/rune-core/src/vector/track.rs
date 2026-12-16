@@ -37,6 +37,13 @@ fn in_srgb_unit(c: Color) -> bool {
     (0.0..=1.0).contains(&c.r) && (0.0..=1.0).contains(&c.g) && (0.0..=1.0).contains(&c.b)
 }
 
+#[inline]
+fn clean_lerp_color(c: Color) -> Color {
+    let channel = |x: f32| if x.is_finite() { x } else if x > 0.0 { 1.0 } else { 0.0 };
+    let a = if c.a.is_nan() { 0.0 } else { c.a.clamp(0.0, 1.0) };
+    Color { r: channel(c.r), g: channel(c.g), b: channel(c.b), a }
+}
+
 /// Linear interpolation trait for animated vector scene properties.
 ///
 /// `t` is nominally in `0.0..=1.0`, though overshoot easings and underdamped springs may pass
@@ -83,25 +90,27 @@ impl VectorLerp for Color {
     /// avoiding darkening toward black when fading to [`Color::TRANSPARENT`]. Wide-gamut (e.g.
     /// Display P3) colours remain unclamped when either endpoint lies outside sRGB `[0, 1]`.
     fn lerp(&self, other: &Self, t: f32) -> Self {
-        if !t.is_finite() || t <= 0.0 || self == other {
-            return *self;
+        let c0 = clean_lerp_color(*self);
+        let c1 = clean_lerp_color(*other);
+        if !t.is_finite() || t <= 0.0 || c0 == c1 {
+            return c0;
         }
         if t >= 1.0 {
-            return *other;
+            return c1;
         }
-        let a0 = self.a.clamp(0.0, 1.0);
-        let a1 = other.a.clamp(0.0, 1.0);
+        let a0 = c0.a;
+        let a1 = c1.a;
         let a = (a0 + (a1 - a0) * t).clamp(0.0, 1.0);
         if a <= 1e-6 {
             return Color::TRANSPARENT;
         }
-        let lab0 = self.to_oklab();
-        let lab1 = other.to_oklab();
+        let lab0 = c0.to_oklab();
+        let lab1 = c1.to_oklab();
         let inv_a = 1.0 / a;
         let l = (lab0[0] * a0 + (lab1[0] * a1 - lab0[0] * a0) * t) * inv_a;
         let ca = (lab0[1] * a0 + (lab1[1] * a1 - lab0[1] * a0) * t) * inv_a;
         let cb = (lab0[2] * a0 + (lab1[2] * a1 - lab0[2] * a0) * t) * inv_a;
-        if in_srgb_unit(*self) && in_srgb_unit(*other) {
+        if in_srgb_unit(c0) && in_srgb_unit(c1) {
             Color::from_oklab([l, ca, cb, a])
         } else {
             Color::from_oklab_unclamped([l, ca, cb, a])
@@ -588,40 +597,58 @@ impl<T: PartialEq> Track<T> {
             if t > last_t + f32_time_eps(last_t) {
                 return TrackActivity::HoldUntil(last_t);
             }
-            if t <= first_t + f32_time_eps(first_t) {
+            if t + f32_time_eps(first_t) <= first_t {
                 return TrackActivity::Static;
             }
-            // Locate the first segment `(seg, seg + 1)` with `k0.time < t <= k1.time`.
-            let mut seg = n - 2;
-            while seg > 0 {
-                if let Some(cur) = self.key_at(seg)
-                    && (cur.time as f64) >= t - f32_time_eps(cur.time as f64)
+            // Locate the last keyframe active at `t` using the same `<= t + f32_time_eps` rule as
+            // `Track::sample`, so reverse playback detects `Hold` and same-timestamp step jumps.
+            let mut hi = 0usize;
+            while hi + 1 < n {
+                if let Some(next_k) = self.key_at(hi + 1)
+                    && (next_k.time as f64) <= t + f32_time_eps(next_k.time as f64)
                 {
-                    seg -= 1;
+                    hi += 1;
                     continue;
                 }
                 break;
             }
-            let (Some(k0), Some(k1)) = (self.key_at(seg), self.key_at(seg + 1)) else {
+            let Some(k_hi) = self.key_at(hi) else {
                 return TrackActivity::Static;
             };
-            let t1 = k1.time as f64;
-            if k0.value != k1.value {
-                match k0.easing {
-                    TrackEasing::Hold => {
-                        // A Hold segment jumps at `t1`: moving backward from strictly inside
-                        // `(t0, t1)` holds `k0.value` until `t0`.
-                        if (t - t1).abs() <= f32_time_eps(t1) {
-                            return TrackActivity::Changing;
-                        }
-                        return self.scan_backward_change(seg, &k0.value);
-                    }
-                    TrackEasing::Linear | TrackEasing::Curve(_) | TrackEasing::Spring(_) => {
-                        return TrackActivity::Changing;
-                    }
+            let t_hi = k_hi.time as f64;
+            if (t - t_hi).abs() <= f32_time_eps(t_hi) {
+                if t_hi <= 0.0 || t <= 0.0 {
+                    return TrackActivity::Static;
                 }
+                let mut lo = hi;
+                while lo > 0 {
+                    if let Some(prev) = self.key_at(lo - 1) && prev.time == k_hi.time {
+                        lo -= 1;
+                        continue;
+                    }
+                    break;
+                }
+                let Some(k_lo) = self.key_at(lo) else {
+                    return TrackActivity::Static;
+                };
+                if k_lo.value != k_hi.value {
+                    return TrackActivity::Changing;
+                }
+                if lo > 0
+                    && let Some(prev) = self.key_at(lo - 1)
+                    && prev.value != k_hi.value
+                {
+                    return TrackActivity::Changing;
+                }
+                return self.scan_backward_change(lo, &k_hi.value);
             }
-            self.scan_backward_change(seg, &k0.value)
+            let Some(k_next) = self.key_at(hi + 1) else {
+                return TrackActivity::Static;
+            };
+            if k_hi.value != k_next.value && !matches!(k_hi.easing, TrackEasing::Hold) {
+                return TrackActivity::Changing;
+            }
+            self.scan_backward_change(hi, &k_hi.value)
         }
     }
 
