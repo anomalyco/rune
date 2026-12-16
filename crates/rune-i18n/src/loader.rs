@@ -3,13 +3,14 @@
 //! [`LocaleLoader`] ensures every missing locale in the target's BCP 47 fallback chain is fetched
 //! and validated into the [`Catalog`] before flipping [`I18n::set_locale`], so the UI never
 //! flashes a half-switched language. On browser `wasm32-unknown-unknown`, blobs are fetched via
-//! `globalThis.fetch` and `js_sys::Promise::then2` callbacks (zero extra crates); native
-//! apps and tests can plug in a custom [`LocaleFetcher`].
+//! `globalThis.fetch` (with `AbortController` cancellation) and `js_sys::Promise::then2` callbacks
+//! (zero extra crates); native apps and tests can plug in a custom [`LocaleFetcher`].
 
 #![forbid(unsafe_code)]
 
 use core::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::Waker;
 use rune_core::lazy::{Attempt, LazyCompleter, LazyOptions, LazySlot, LazyStep};
@@ -17,6 +18,19 @@ use rune_core::machine::Effects;
 
 use crate::catalog::Catalog;
 use crate::i18n::I18n;
+
+/// Globally unique monotonic cancel-group counter so multiple [`LocaleLoader`] instances never
+/// collide in the browser pending-promise registry.
+static NEXT_CANCEL_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_cancel_id() -> u64 {
+    let id = NEXT_CANCEL_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        NEXT_CANCEL_ID.fetch_add(1, Ordering::Relaxed)
+    } else {
+        id
+    }
+}
 
 /// One missing locale blob pair (`<id>.<hash>.txt` and `<id>.<hash>.spans`) to fetch for a
 /// [`LocaleLoader`] transition.
@@ -53,6 +67,7 @@ pub struct LocaleLoader {
     slot: LazySlot<usize, String>,
     base_url: String,
     pending_target: Option<usize>,
+    active_cancel_id: Option<u64>,
     fetcher: Option<LocaleFetcher>,
 }
 
@@ -64,6 +79,12 @@ impl Deref for LocaleLoader {
     }
 }
 
+impl Drop for LocaleLoader {
+    fn drop(&mut self) {
+        self.cancel_active();
+    }
+}
+
 impl LocaleLoader {
     /// Creates an idle loader bound to `i18n` with default [`LazyOptions`].
     pub fn new(i18n: &'static I18n) -> Self {
@@ -72,6 +93,7 @@ impl LocaleLoader {
             slot: LazySlot::default(),
             base_url: String::new(),
             pending_target: None,
+            active_cancel_id: None,
             fetcher: None,
         }
     }
@@ -120,19 +142,22 @@ impl LocaleLoader {
     ///
     /// - If every locale in `locale`'s BCP 47 fallback chain is already present in the catalog,
     ///   flips [`I18n::set_locale`] immediately and settles to `Ready(locale)`.
-    /// - Otherwise starts a fenced [`Attempt`] fetching every missing locale in the fallback chain
-    ///   and leaves the active locale untouched until [`Self::poll`] observes the winning attempt
-    ///   succeed with every fallback locale loaded.
+    /// - Otherwise cancels any superseded attempt, starts a fenced [`Attempt`] fetching every
+    ///   missing locale in the fallback chain, and leaves the active locale untouched until
+    ///   [`Self::poll`] observes the winning attempt succeed with every fallback locale loaded.
     pub fn switch_to(&mut self, locale: usize, now: f64) -> LazyStep {
         if locale >= self.i18n.locales().len() {
+            self.cancel_active();
             return self.fail_immediately(format!("no locale {locale}"), now, false);
         }
 
         let missing = self.i18n.catalog().missing_chain(locale);
         if missing.is_empty() {
+            self.cancel_active();
             return self.resolve_present(locale, now);
         }
 
+        self.cancel_active();
         self.pending_target = Some(locale);
         let step = self.slot.reload(now);
         if let Some(attempt) = step.started_attempt() {
@@ -146,12 +171,14 @@ impl LocaleLoader {
     /// Flips [`I18n::set_locale`] only when the active, non-superseded attempt transitions to
     /// `Ready(expected)` **and** every locale in `expected`'s BCP 47 fallback chain is now present
     /// in the catalog. If a custom fetcher resolves the wrong locale or leaves any parent missing,
-    /// the loader settles to `Failed` without switching the active locale.
+    /// the loader settles to `Failed` without switching the active locale. Any timed-out or failed
+    /// attempt's pending browser callbacks and `AbortController` are cancelled immediately.
     pub fn poll(&mut self, now: f64) -> LazyStep {
         let step = self.slot.poll(now);
         if step.changed
             && let Some(&resolved) = self.slot.value()
         {
+            self.cancel_active();
             let Some(expected) = self.pending_target else {
                 return step;
             };
@@ -179,6 +206,7 @@ impl LocaleLoader {
         if let Some(attempt) = step.started_attempt()
             && let Some(target) = self.pending_target
         {
+            self.cancel_active();
             let missing = self.i18n.catalog().missing_chain(target);
             if missing.is_empty() {
                 self.i18n.set_locale(target);
@@ -186,6 +214,10 @@ impl LocaleLoader {
                 return self.slot.resolve(attempt, target);
             }
             self.launch(attempt, target, missing);
+            return step;
+        }
+        if self.slot.active_attempt().is_none() {
+            self.cancel_active();
         }
         step
     }
@@ -196,6 +228,7 @@ impl LocaleLoader {
         let Some(target) = self.pending_target else {
             return LazyStep::default();
         };
+        self.cancel_active();
         let missing = self.i18n.catalog().missing_chain(target);
         if missing.is_empty() {
             return self.resolve_present(target, now);
@@ -207,11 +240,21 @@ impl LocaleLoader {
         step
     }
 
-    /// Resets the loader back to `Idle`, superseding any in-flight attempt without changing the
-    /// currently active locale.
+    /// Resets the loader back to `Idle`, superseding and cancelling any in-flight attempt without
+    /// changing the currently active locale.
     pub fn reset(&mut self) -> LazyStep {
+        self.cancel_active();
         self.pending_target = None;
         self.slot.reset()
+    }
+
+    fn cancel_active(&mut self) {
+        if let Some(cancel_id) = self.active_cancel_id.take() {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            web_fetch::cancel_pending_attempt(cancel_id);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let _ = cancel_id;
+        }
     }
 
     fn resolve_present(&mut self, locale: usize, now: f64) -> LazyStep {
@@ -252,7 +295,7 @@ impl LocaleLoader {
         start
     }
 
-    fn launch(&self, attempt: Attempt, target: usize, missing: Vec<usize>) {
+    fn launch(&mut self, attempt: Attempt, target: usize, missing: Vec<usize>) {
         let catalog = self.i18n.catalog();
         let completer = self.slot.completer(attempt);
         let requests = self.build_requests(catalog, &missing);
@@ -260,9 +303,11 @@ impl LocaleLoader {
             fetcher(catalog, target, requests, completer);
             return;
         }
+        let cancel_id = next_cancel_id();
+        self.active_cancel_id = Some(cancel_id);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            web_fetch::start_chain(catalog, target, requests, completer);
+            web_fetch::start_chain(catalog, target, requests, completer, cancel_id);
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
@@ -306,11 +351,12 @@ fn join_url(base: &str, rel: &str) -> String {
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web_fetch {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use std::panic::AssertUnwindSafe;
     use std::rc::Rc;
 
-    use js_sys::{Function, Promise, Reflect, Uint8Array};
+    use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
     use rune_core::lazy::LazyCompleter;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::{JsCast, JsValue};
@@ -319,22 +365,86 @@ mod web_fetch {
     use crate::catalog::Catalog;
 
     type SharedCompleter = Rc<RefCell<Option<LazyCompleter<usize, String>>>>;
+    type ClosurePair = (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>);
+
+    struct PendingPromise {
+        id: u64,
+        cancel_id: u64,
+        _pair: ClosurePair,
+    }
+
+    thread_local! {
+        static NEXT_PROMISE_ID: Cell<u64> = const { Cell::new(1) };
+        static PENDING_PROMISES: RefCell<Vec<PendingPromise>> = const { RefCell::new(Vec::new()) };
+        static ACTIVE_CONTROLLERS: RefCell<Vec<(u64, JsValue)>> = const { RefCell::new(Vec::new()) };
+    }
 
     pub(super) fn start_chain(
         catalog: &'static Catalog,
         target: usize,
         requests: Vec<LocaleFetchTarget>,
         completer: LazyCompleter<usize, String>,
+        cancel_id: u64,
     ) {
+        let signal = create_abort_controller().map(|(controller, signal)| {
+            ACTIVE_CONTROLLERS.with_borrow_mut(|list| list.push((cancel_id, controller)));
+            signal
+        });
         let shared = Rc::new(RefCell::new(Some(completer)));
-        fetch_next(catalog, target, VecDeque::from(requests), shared);
+        fetch_next(catalog, target, VecDeque::from(requests), shared, cancel_id, signal);
+    }
+
+    /// Cancels an in-flight browser fetch attempt: aborts its `AbortController` (if present) and
+    /// immediately removes and drops every pending promise callback registered under `cancel_id`
+    /// so never-settling promises cannot retain closures after superseding, timeout, or drop.
+    pub(super) fn cancel_pending_attempt(cancel_id: u64) {
+        let dropped: Vec<PendingPromise> = PENDING_PROMISES.with_borrow_mut(|list| {
+            let mut removed = Vec::new();
+            let mut i = 0;
+            while i < list.len() {
+                if list[i].cancel_id == cancel_id {
+                    removed.push(list.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            removed
+        });
+        drop(dropped);
+
+        if let Some(ctrl) = remove_controller(cancel_id)
+            && let Ok(abort_val) = Reflect::get(&ctrl, &JsValue::from_str("abort"))
+            && let Ok(abort_fn) = abort_val.dyn_into::<Function>()
+        {
+            drop(abort_fn.call0(&ctrl));
+        }
+    }
+
+    fn remove_controller(cancel_id: u64) -> Option<JsValue> {
+        ACTIVE_CONTROLLERS.with_borrow_mut(|list| {
+            list.iter()
+                .position(|(id, _)| *id == cancel_id)
+                .map(|idx| list.swap_remove(idx).1)
+        })
+    }
+
+    fn create_abort_controller() -> Option<(JsValue, JsValue)> {
+        let global = js_sys::global();
+        let ctor: Function = Reflect::get(&global, &JsValue::from_str("AbortController"))
+            .ok()?
+            .dyn_into()
+            .ok()?;
+        let controller = Reflect::construct(&ctor, &Array::new()).ok()?;
+        let signal = Reflect::get(&controller, &JsValue::from_str("signal")).ok()?;
+        (!signal.is_undefined() && !signal.is_null()).then_some((controller, signal))
     }
 
     fn is_current(shared: &SharedCompleter) -> bool {
         shared.borrow().as_ref().is_some_and(LazyCompleter::is_current)
     }
 
-    fn reject_shared(shared: &SharedCompleter, err: String) {
+    fn reject_shared(shared: &SharedCompleter, cancel_id: u64, err: String) {
+        drop(remove_controller(cancel_id));
         if let Some(c) = shared.borrow_mut().take() {
             c.reject(err);
         }
@@ -345,11 +455,15 @@ mod web_fetch {
         target: usize,
         mut remaining: VecDeque<LocaleFetchTarget>,
         shared: SharedCompleter,
+        cancel_id: u64,
+        signal: Option<JsValue>,
     ) {
         if !is_current(&shared) {
+            drop(remove_controller(cancel_id));
             return;
         }
         let Some(req) = remaining.pop_front() else {
+            drop(remove_controller(cancel_id));
             if let Some(c) = shared.borrow_mut().take() {
                 c.resolve(target);
             }
@@ -357,41 +471,62 @@ mod web_fetch {
         };
 
         let shared_for_text = Rc::clone(&shared);
-        fetch_text(req.text_url.clone(), move |text_res| {
+        let signal_for_spans = signal.clone();
+        fetch_text(req.text_url.clone(), cancel_id, signal, move |text_res| {
             if !is_current(&shared_for_text) {
+                drop(remove_controller(cancel_id));
                 return;
             }
             let text = match text_res {
                 Ok(t) => t,
                 Err(err) => {
-                    reject_shared(&shared_for_text, err);
+                    reject_shared(&shared_for_text, cancel_id, err);
                     return;
                 }
             };
             let shared_for_spans = Rc::clone(&shared_for_text);
-            fetch_bytes(req.spans_url.clone(), move |spans_res| {
-                if !is_current(&shared_for_spans) {
-                    return;
-                }
-                let spans = match spans_res {
-                    Ok(b) => b,
-                    Err(err) => {
-                        reject_shared(&shared_for_spans, err);
+            let signal_next = signal_for_spans.clone();
+            fetch_bytes(
+                req.spans_url.clone(),
+                cancel_id,
+                signal_for_spans,
+                move |spans_res| {
+                    if !is_current(&shared_for_spans) {
+                        drop(remove_controller(cancel_id));
                         return;
                     }
-                };
-                if let Err(err) = catalog.load_blob_owned(req.locale, text, spans) {
-                    reject_shared(&shared_for_spans, err);
-                    return;
-                }
-                fetch_next(catalog, target, remaining, shared_for_spans);
-            });
+                    let spans = match spans_res {
+                        Ok(b) => b,
+                        Err(err) => {
+                            reject_shared(&shared_for_spans, cancel_id, err);
+                            return;
+                        }
+                    };
+                    if let Err(err) = catalog.load_blob_owned(req.locale, text, spans) {
+                        reject_shared(&shared_for_spans, cancel_id, err);
+                        return;
+                    }
+                    fetch_next(
+                        catalog,
+                        target,
+                        remaining,
+                        shared_for_spans,
+                        cancel_id,
+                        signal_next,
+                    );
+                },
+            );
         });
     }
 
-    fn fetch_text(url: String, on_done: impl FnOnce(Result<String, String>) + 'static) {
+    fn fetch_text(
+        url: String,
+        cancel_id: u64,
+        signal: Option<JsValue>,
+        on_done: impl FnOnce(Result<String, String>) + 'static,
+    ) {
         let on_done = Rc::new(RefCell::new(Some(on_done)));
-        let promise = match call_global_fetch(&url) {
+        let promise = match call_global_fetch(&url, signal.as_ref()) {
             Ok(p) => p,
             Err(err) => {
                 finish(&on_done, Err(err));
@@ -403,6 +538,7 @@ mod web_fetch {
         let url_ok = url.clone();
         settle_promise(
             &promise,
+            cancel_id,
             move |resp| {
                 let body_p = match check_ok_and_call(&resp, &url_ok, "text") {
                     Ok(p) => p,
@@ -416,6 +552,7 @@ mod web_fetch {
                 let url_body = url_ok.clone();
                 settle_promise(
                     &body_p,
+                    cancel_id,
                     move |val| match val.as_string() {
                         Some(s) => finish(&done_body_ok, Ok(s)),
                         None => finish(
@@ -430,9 +567,14 @@ mod web_fetch {
         );
     }
 
-    fn fetch_bytes(url: String, on_done: impl FnOnce(Result<Vec<u8>, String>) + 'static) {
+    fn fetch_bytes(
+        url: String,
+        cancel_id: u64,
+        signal: Option<JsValue>,
+        on_done: impl FnOnce(Result<Vec<u8>, String>) + 'static,
+    ) {
         let on_done = Rc::new(RefCell::new(Some(on_done)));
-        let promise = match call_global_fetch(&url) {
+        let promise = match call_global_fetch(&url, signal.as_ref()) {
             Ok(p) => p,
             Err(err) => {
                 finish(&on_done, Err(err));
@@ -444,6 +586,7 @@ mod web_fetch {
         let url_ok = url.clone();
         settle_promise(
             &promise,
+            cancel_id,
             move |resp| {
                 let ab_p = match check_ok_and_call(&resp, &url_ok, "arrayBuffer") {
                     Ok(p) => p,
@@ -456,6 +599,7 @@ mod web_fetch {
                 let done_ab_err = Rc::clone(&done_ok);
                 settle_promise(
                     &ab_p,
+                    cancel_id,
                     move |ab| {
                         let arr = Uint8Array::new(&ab);
                         let mut out = vec![0u8; arr.length() as usize];
@@ -480,15 +624,23 @@ mod web_fetch {
         }
     }
 
-    fn call_global_fetch(url: &str) -> Result<Promise, String> {
+    fn call_global_fetch(url: &str, signal: Option<&JsValue>) -> Result<Promise, String> {
         let global = js_sys::global();
         let fetch_fn = Reflect::get(&global, &JsValue::from_str("fetch"))
             .ok()
             .and_then(|v| v.dyn_into::<Function>().ok())
             .ok_or_else(|| "globalThis.fetch is unavailable".to_owned())?;
-        fetch_fn
-            .call1(&global, &JsValue::from_str(url))
-            .map_err(|_| format!("fetch({url}) threw"))?
+        let ret = if let Some(sig) = signal {
+            let init = Object::new();
+            if Reflect::set(init.as_ref(), &JsValue::from_str("signal"), sig).is_ok() {
+                fetch_fn.call2(&global, &JsValue::from_str(url), init.as_ref())
+            } else {
+                fetch_fn.call1(&global, &JsValue::from_str(url))
+            }
+        } else {
+            fetch_fn.call1(&global, &JsValue::from_str(url))
+        };
+        ret.map_err(|_| format!("fetch({url}) threw"))?
             .dyn_into::<Promise>()
             .map_err(|_| format!("fetch({url}) did not return a Promise"))
     }
@@ -516,32 +668,24 @@ mod web_fetch {
             .map_err(|_| format!("Response.{method_name}({url}) did not return a Promise"))
     }
 
-    type ClosurePair = (Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>);
-
-    thread_local! {
-        static NEXT_PROMISE_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
-        static PENDING_PROMISES: RefCell<Vec<(u64, ClosurePair)>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn take_pending_promise(id: u64) -> Option<ClosurePair> {
+    fn take_pending_promise(id: u64) -> Option<PendingPromise> {
         PENDING_PROMISES.with_borrow_mut(|list| {
             list.iter()
-                .position(|(entry_id, _)| *entry_id == id)
-                .map(|idx| list.swap_remove(idx).1)
+                .position(|entry| entry.id == id)
+                .map(|idx| list.swap_remove(idx))
         })
     }
 
     /// Attaches one-shot resolve/reject callbacks to `promise` via `Promise::then2` backed by a
-    /// thread-local ID-indexed table: zero `Rc` cycles, zero `inline_js`/`new Function`, and
-    /// whichever callback settles first immediately removes and drops both closures (safe in
-    /// `wasm-bindgen`, which refcounts active invocations until the JS trampoline returns).
+    /// thread-local table tagged with `cancel_id`: zero `Rc` cycles, zero `inline_js`/`new
+    /// Function`, immediate cleanup on settlement, and deterministic cleanup on
+    /// [`cancel_pending_attempt`] (superseding `switch_to`, timeout/failure, or `Drop`).
     fn settle_promise(
         promise: &Promise,
+        cancel_id: u64,
         on_ok: impl FnOnce(JsValue) + 'static,
         on_err: impl FnOnce(JsValue) + 'static,
     ) {
-        use std::panic::AssertUnwindSafe;
-
         let id = NEXT_PROMISE_ID.with(|c| {
             let cur = c.get();
             c.set(cur.wrapping_add(1));
@@ -564,7 +708,13 @@ mod web_fetch {
             drop(held);
         });
         drop(promise.then2(&resolve, &reject));
-        PENDING_PROMISES.with_borrow_mut(|list| list.push((id, (resolve, reject))));
+        PENDING_PROMISES.with_borrow_mut(|list| {
+            list.push(PendingPromise {
+                id,
+                cancel_id,
+                _pair: (resolve, reject),
+            });
+        });
     }
 }
 
