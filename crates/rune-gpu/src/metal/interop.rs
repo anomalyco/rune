@@ -6,9 +6,11 @@
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLDevice;
 
+#[cfg(not(feature = "test-gpu-noop"))]
+use super::{Obj, Owner, exports};
 use super::{
-    EdrMetadata, MetalDevice, Obj, Owner, clear, encode, exports,
-    format, resource, shader, submit, surface, write_check,
+    EdrMetadata, MetalDevice, clear, encode, format, resource, shader, submit, surface,
+    write_check,
 };
 
 pub use super::builtin::{
@@ -25,14 +27,12 @@ pub use crate::MetalTimeoutReason;
 #[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_device(device: &crate::Device) -> Option<&MetalDevice> { Some(&device.0) }
 #[inline]
-#[inline]
 #[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_device(_device: &crate::Device) -> Option<&MetalDevice> { None }
 
 #[inline]
 #[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_texture(texture: &crate::Texture) -> Option<&resource::MetalTexture> { Some(&texture.raw) }
-#[inline]
 #[inline]
 #[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_texture(_texture: &crate::Texture) -> Option<&resource::MetalTexture> { None }
@@ -41,7 +41,6 @@ pub(super) fn as_metal_texture(_texture: &crate::Texture) -> Option<&resource::M
 #[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_buffer(buffer: &crate::Buffer) -> Option<&resource::MetalBuffer> { Some(&buffer.raw) }
 #[inline]
-#[inline]
 #[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_buffer(_buffer: &crate::Buffer) -> Option<&resource::MetalBuffer> { None }
 
@@ -49,14 +48,12 @@ pub(super) fn as_metal_buffer(_buffer: &crate::Buffer) -> Option<&resource::Meta
 #[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_surface<'s>(surface: &'s crate::Surface<'_>) -> Option<&'s surface::MetalSurface> { Some(&surface.raw) }
 #[inline]
-#[inline]
 #[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_surface<'s>(_surface: &'s crate::Surface<'_>) -> Option<&'s surface::MetalSurface> { None }
 
 #[inline]
 #[cfg(not(feature = "test-gpu-noop"))]
 pub(super) fn as_metal_encoder(encoder: &crate::CommandEncoder) -> Option<&encode::MetalEncoder> { Some(&encoder.raw) }
-#[inline]
 #[inline]
 #[cfg(feature = "test-gpu-noop")]
 pub(super) fn as_metal_encoder(_encoder: &crate::CommandEncoder) -> Option<&encode::MetalEncoder> { None }

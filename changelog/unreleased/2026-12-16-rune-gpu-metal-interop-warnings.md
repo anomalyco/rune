@@ -1,0 +1,1 @@
+- `rune-gpu`: remove duplicate `#[inline]` attributes and gate `Obj`, `Owner`, and `exports` imports behind `#[cfg(not(feature = "test-gpu-noop"))]` in `metal::interop` to eliminate 6 macOS warnings when `metal-backend` and `test-gpu-noop` are both enabled.
