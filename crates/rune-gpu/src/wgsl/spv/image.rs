@@ -9,8 +9,9 @@ use super::calls::parse_vec_ctor;
 use super::layout::MAX_COMPOSITE_CONSTITUENTS;
 use super::matrix::{OP_CONSTANT_NULL, resolve_array_len};
 use super::{
-    BI_FRAG_COORD, BI_FRONT_FACING, BI_GLOBAL_INVOCATION_ID, BI_INSTANCE_INDEX, BI_LOCAL_INVOCATION_ID,
-    BI_LOCAL_INVOCATION_INDEX, BI_POSITION, BI_VERTEX_INDEX, BI_WORKGROUP_ID, DEC_BUILTIN,
+    BI_FRAG_COORD, BI_FRAG_DEPTH, BI_FRONT_FACING, BI_GLOBAL_INVOCATION_ID, BI_INSTANCE_INDEX,
+    BI_LOCAL_INVOCATION_ID, BI_LOCAL_INVOCATION_INDEX, BI_POSITION, BI_VERTEX_INDEX,
+    BI_WORKGROUP_ID, DEC_BUILTIN,
     DEC_FLAT, DEC_INDEX, DEC_LOCATION, OP_CONSTANT_COMPOSITE, OP_DECORATE, OP_VARIABLE, SC_INPUT,
     SC_OUTPUT, SpvBuilder, SpvType, push_inst,
 };
@@ -107,6 +108,7 @@ pub(crate) fn spv_builtin_id(name: &str, stage: WgslStage) -> Option<u32> {
         "vertex_index" => Some(BI_VERTEX_INDEX),
         "instance_index" => Some(BI_INSTANCE_INDEX),
         "front_facing" => Some(BI_FRONT_FACING),
+        "frag_depth" if stage == WgslStage::Fragment => Some(BI_FRAG_DEPTH),
         "global_invocation_id" => Some(BI_GLOBAL_INVOCATION_ID),
         "local_invocation_id" => Some(BI_LOCAL_INVOCATION_ID),
         "workgroup_id" => Some(BI_WORKGROUP_ID),
@@ -154,6 +156,9 @@ fn resolve_ast_type_depth(
                 "vec4i" => Type::Vec(4, Scalar::I32),
                 "sampler" => Type::Sampler,
                 "sampler_comparison" => Type::SamplerComparison,
+                "texture_depth_2d" | "texture_depth_2d_array" | "texture_depth_multisampled_2d" => {
+                    Type::TextureDepth2d
+                }
                 other => {
                     if let Some((c, r, _)) = parse_mat_alias(other) {
                         Type::Mat(c, r, Scalar::F32)

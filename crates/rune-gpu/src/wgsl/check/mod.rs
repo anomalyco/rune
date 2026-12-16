@@ -650,9 +650,11 @@ impl CheckCtx {
                     "vec4h" => Type::Vec(4, Scalar::F16),
                     "sampler" => Type::Sampler,
                     "sampler_comparison" => Type::SamplerComparison,
-                    "texture_depth_2d" | "texture_depth_2d_array" | "texture_depth_cube" => {
-                        Type::TextureDepth2d
-                    }
+                    "texture_depth_2d"
+                    | "texture_depth_2d_array"
+                    | "texture_depth_cube"
+                    | "texture_depth_cube_array"
+                    | "texture_depth_multisampled_2d" => Type::TextureDepth2d,
                     "texture_external" => Type::TextureExternal,
                     other => {
                         if let Some((c, r, s)) = parse_mat_alias(other) {

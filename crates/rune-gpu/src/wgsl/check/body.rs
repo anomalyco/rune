@@ -27,11 +27,13 @@ pub(super) struct Binding {
     view: Option<(AddressSpace, AccessMode)>,
     const_val: Option<Option<ConstValue>>,
     abs_vec: (bool, bool),
+    is_ms_tex: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct FnSig {
     param_tys: Vec<Type>,
+    param_ms: Vec<bool>,
     ret_ty: Type,
 }
 
@@ -47,10 +49,12 @@ pub(super) fn validate_all_bodies(
             None => Type::Void,
         };
         let mut param_tys = Vec::with_capacity(f.params.len());
+        let mut param_ms = Vec::with_capacity(f.params.len());
         for p in &f.params {
             param_tys.push(ctx.resolve_type(&p.ty, p.span)?);
+            param_ms.push(tex_builtins::is_ast_multisampled_tex(ast, &p.ty));
         }
-        fn_sigs.insert(&f.name, FnSig { param_tys, ret_ty });
+        fn_sigs.insert(&f.name, FnSig { param_tys, param_ms, ret_ty });
     }
 
     let mut global_bindings: HashMap<&str, (usize, Binding)> = HashMap::with_capacity(globals.len());
@@ -63,7 +67,8 @@ pub(super) fn validate_all_bodies(
             AddressSpace::Uniform => Some((g.space, AccessMode::Read)),
             AddressSpace::Function | AddressSpace::Immediate | AddressSpace::Handle => None,
         };
-        global_bindings.insert(&g.name, (idx, Binding { ty: g.ty.clone(), view, const_val: None, abs_vec: (false, false) }));
+        let is_ms_tex = ast.globals.get(idx).and_then(|d| d.ty.as_ref()).is_some_and(|t| tex_builtins::is_ast_multisampled_tex(ast, t));
+        global_bindings.insert(&g.name, (idx, Binding { ty: g.ty.clone(), view, const_val: None, abs_vec: (false, false), is_ms_tex }));
     }
     let (abs_vecs, const_types) = tex_builtins::with_probe_abs_vecs(ast, ctx, || resolve_const_types(ast, ctx));
     let const_types = const_types?;
@@ -81,9 +86,9 @@ pub(super) fn validate_all_bodies(
         });
         let ret_ty = fn_sigs[f.name.as_str()].ret_ty.clone();
         let mut scope = HashMap::new();
-        for p in &f.params {
+        for (p, &is_ms_tex) in f.params.iter().zip(&fn_sigs[f.name.as_str()].param_ms) {
             let pt = ctx.resolve_type(&p.ty, p.span)?;
-            scope.insert(p.name.clone(), Binding { ty: pt, view: None, const_val: None, abs_vec: (false, false) });
+            scope.insert(p.name.clone(), Binding { ty: pt, view: None, const_val: None, abs_vec: (false, false), is_ms_tex });
         }
         let mut bc = BodyChecker {
             ctx,
@@ -180,6 +185,12 @@ impl<'a> BodyChecker<'a> {
         self.abs_vecs.map_or_else(|| tex_builtins::lookup_probe_abs_vec(name), |m| m.get(name).copied().unwrap_or((false, false)))
     }
 
+    fn expr_is_ms_tex(&self, expr: &Expr) -> bool {
+        let Expr::Ident(name) = expr else { return false };
+        if let Some(b) = self.scopes.iter().rev().find_map(|s| s.get(name)) { return b.is_ms_tex; }
+        self.globals.get(name.as_str()).is_some_and(|(_, b)| b.is_ms_tex)
+    }
+
     fn local_const_env(&self) -> (BTreeMap<String, ConstValue>, HashSet<String>) {
         let mut consts = self.ctx.consts.clone();
         let mut composites = self.ctx.composite_consts.clone();
@@ -215,14 +226,9 @@ impl<'a> BodyChecker<'a> {
             return Some(g.clone());
         }
         if let Some(ty) = self.const_types.get(name) {
-            let const_val = self
-                .ctx
-                .consts
-                .get(name)
-                .copied()
-                .map(Some)
+            let const_val = self.ctx.consts.get(name).copied().map(Some)
                 .or_else(|| self.ctx.composite_consts.contains(name).then_some(None));
-            return Some(Binding { ty: ty.clone(), view: None, const_val, abs_vec: (false, false) });
+            return Some(Binding { ty: ty.clone(), view: None, const_val, abs_vec: (false, false), is_ms_tex: false });
         }
         None
     }
@@ -283,7 +289,8 @@ impl<'a> BodyChecker<'a> {
                     None => init_ty,
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
-                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: None, abs_vec: (false, false) });
+                let is_ms_tex = self.expr_is_ms_tex(init);
+                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: None, abs_vec: (false, false), is_ms_tex });
                 Ok(())
             }
             Stmt::Const { name, ty, init, span } => {
@@ -312,7 +319,7 @@ impl<'a> BodyChecker<'a> {
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
                 let abs_vec = if ty.is_none() { ops::vec_abstractness(&|n| consts.get(n).copied(), &|n| self.lookup_abs_vec(n), init) } else { (false, false) };
-                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: Some(const_val), abs_vec });
+                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: Some(const_val), abs_vec, is_ms_tex: false });
                 Ok(())
             }
             Stmt::Var { name, ty, init, span } => {
@@ -342,14 +349,7 @@ impl<'a> BodyChecker<'a> {
                     }
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
-                self.insert_local(
-                    name.clone(),
-                    Binding {
-                        ty: final_ty,
-                        view: Some((AddressSpace::Function, AccessMode::ReadWrite)),
-                        const_val: None, abs_vec: (false, false),
-                    },
-                );
+                self.insert_local(name.clone(), Binding { ty: final_ty, view: Some((AddressSpace::Function, AccessMode::ReadWrite)), const_val: None, abs_vec: (false, false), is_ms_tex: false });
                 Ok(())
             }
             Stmt::Assign { lhs, op, rhs, span } => {
@@ -717,27 +717,17 @@ impl<'a> BodyChecker<'a> {
                 }
                 if let Some((&callee_name, sig)) = self.fn_sigs.get_key_value(callee.as_str()) {
                     if args.len() != sig.param_tys.len() {
-                        return Err(WgslError::at(
-                            span,
-                            format!(
-                                "function '{callee}' expects {} arguments, got {}",
-                                sig.param_tys.len(),
-                                args.len()
-                            ),
-                        ));
+                        return Err(WgslError::at(span, format!("function '{callee}' expects {} arguments, got {}", sig.param_tys.len(), args.len())));
                     }
                     let lookup = |n: &str| self.lookup_scalar_const(n);
-                    for (idx, ((param_ty, got_ty), arg_expr)) in
-                        sig.param_tys.iter().zip(&arg_tys).zip(args).enumerate()
-                    {
+                    for (idx, ((param_ty, got_ty), arg_expr)) in sig.param_tys.iter().zip(&arg_tys).zip(args).enumerate() {
                         if !ops::types_compatible_with_expr_in(param_ty, got_ty, arg_expr, &lookup) {
-                            return Err(WgslError::at(
-                                span,
-                                format!(
-                                    "argument {} of '{callee}' type mismatch: expected {param_ty:?}, got {got_ty:?}",
-                                    idx + 1
-                                ),
-                            ));
+                            return Err(WgslError::at(span, format!("argument {} of '{callee}' type mismatch: expected {param_ty:?}, got {got_ty:?}", idx + 1)));
+                        }
+                        let expected_ms = sig.param_ms[idx];
+                        if expected_ms != self.expr_is_ms_tex(arg_expr) {
+                            let kind = if expected_ms { "multisampled" } else { "non-multisampled" };
+                            return Err(WgslError::at(span, format!("argument {} of '{callee}' type mismatch: expected {kind} texture", idx + 1)));
                         }
                     }
                     let ret_ty = sig.ret_ty.clone();
@@ -772,6 +762,9 @@ impl<'a> BodyChecker<'a> {
             )? {
                 return Ok(Some(ty));
             }
+            if let Some(ty) = tex_builtins::resolve_texture_builtin_return(callee, args, arg_tys, &|e| self.expr_is_ms_tex(e), span)? {
+                return Ok(Some(ty));
+            }
             if let Some(ty) = ops::resolve_std_builtin_return(callee, args, arg_tys, &lookup, span)? {
                 return Ok(Some(ty));
             }
@@ -780,10 +773,7 @@ impl<'a> BodyChecker<'a> {
         if let Some(ty) = resolved {
             if tex_builtins::is_derivative_builtin(callee) {
                 if matches!(self.stage, Some(WgslStage::Vertex | WgslStage::Compute)) {
-                    return Err(WgslError::at(
-                        span,
-                        format!("`{callee}` is only valid in fragment shaders"),
-                    ));
+                    return Err(WgslError::at(span, format!("`{callee}` is only valid in fragment shaders")));
                 }
                 if self.stage.is_none() {
                     self.first_deriv.get_or_insert_with(|| (callee.to_owned(), span));
@@ -791,6 +781,6 @@ impl<'a> BodyChecker<'a> {
             }
             return Ok(Some(ty));
         }
-        Ok(tex_builtins::resolve_texture_builtin_return(callee, arg_tys))
+        Ok(None)
     }
 }

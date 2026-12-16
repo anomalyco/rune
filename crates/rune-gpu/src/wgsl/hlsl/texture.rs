@@ -189,6 +189,9 @@ impl<'a> HlslWriter<'a> {
                     HlslTexKind::TexCubeArray
                 }
                 Some(TypeExpr::Named(n)) if n == "texture_depth_cube" => HlslTexKind::TexCube,
+                Some(TypeExpr::Named(n)) if n == "texture_depth_multisampled_2d" => {
+                    HlslTexKind::Tex2dMs
+                }
                 _ => HlslTexKind::Tex2d,
             }),
             Type::TextureStorage2d { .. } => Some(HlslTexKind::Storage2d),
