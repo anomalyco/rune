@@ -43,17 +43,18 @@ pub(crate) fn validate_dynamic_buffer_offsets(
         ));
     }
     for (binding, &dyn_off) in bindings.iter().zip(dynamic_offsets) {
-        let align = if binding.is_storage { min_storage_align } else { min_uniform_align }.max(1);
-        if !dyn_off.is_multiple_of(align) {
+        let align = u64::from(if binding.is_storage { min_storage_align } else { min_uniform_align }).max(1);
+        let Some(effective) = binding.base_offset.checked_add(u64::from(dyn_off)) else {
+            return Err(VulkanError::InvalidArgument(
+                "dynamic offset plus binding range exceeds buffer size",
+            ));
+        };
+        if !u64::from(dyn_off).is_multiple_of(align) || !effective.is_multiple_of(align) {
             return Err(VulkanError::InvalidArgument(
                 "dynamic offset is not aligned to device minimum buffer offset alignment",
             ));
         }
-        let end = binding
-            .base_offset
-            .checked_add(u64::from(dyn_off))
-            .and_then(|start| start.checked_add(binding.bound_size));
-        if end.is_none_or(|e| e > binding.buffer_size) {
+        if effective.checked_add(binding.bound_size).is_none_or(|e| e > binding.buffer_size) {
             return Err(VulkanError::InvalidArgument(
                 "dynamic offset plus binding range exceeds buffer size",
             ));

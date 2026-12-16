@@ -236,20 +236,26 @@ fn flipped_viewport_valid_negative_origin_and_rejections() {
 #[test]
 fn dynamic_buffer_offset_alignment_and_bounds_validation() {
     let bindings = [
-        DynamicBufferBinding { binding: 0, is_storage: false, base_offset: 64, bound_size: 64, buffer_size: 640 },
+        DynamicBufferBinding { binding: 0, is_storage: false, base_offset: 256, bound_size: 64, buffer_size: 832 },
         DynamicBufferBinding { binding: 1, is_storage: true, base_offset: 32, bound_size: 32, buffer_size: 128 },
     ];
-    // Exact fit: uniform 64 + 512 + 64 == 640, storage 32 + 64 + 32 == 128.
+    // Exact fit: uniform 256 + 512 + 64 == 832, storage 32 + 64 + 32 == 128.
     assert!(validate_dynamic_buffer_offsets(&bindings, &[512, 64], 256, 32).is_ok());
     // Misaligned uniform offset (128 not multiple of 256) and misaligned storage offset (16 not multiple of 32).
     assert!(validate_dynamic_buffer_offsets(&bindings, &[128, 64], 256, 32).is_err());
     assert!(validate_dynamic_buffer_offsets(&bindings, &[256, 16], 256, 32).is_err());
-    // Out-of-bounds uniform (64 + 768 + 64 > 640) and out-of-bounds storage (32 + 96 + 32 > 128).
+    // Misaligned base offset (64 with 256-byte uniform alignment) fails combined alignment check.
+    let misaligned_base = [DynamicBufferBinding {
+        binding: 0, is_storage: false, base_offset: 64, bound_size: 64, buffer_size: 640,
+    }];
+    assert!(validate_dynamic_buffer_offsets(&misaligned_base, &[0], 256, 32).is_err());
+    assert!(validate_dynamic_buffer_offsets(&misaligned_base, &[256], 256, 32).is_err());
+    // Out-of-bounds uniform (256 + 768 + 64 > 832) and out-of-bounds storage (32 + 96 + 32 > 128).
     assert!(validate_dynamic_buffer_offsets(&bindings, &[768, 64], 256, 32).is_err());
     assert!(validate_dynamic_buffer_offsets(&bindings, &[256, 96], 256, 32).is_err());
     // Overflowing base_offset + dyn_off + bound_size is rejected cleanly.
     let overflow_b = [DynamicBufferBinding {
-        binding: 0, is_storage: false, base_offset: u64::MAX - 16, bound_size: 32, buffer_size: u64::MAX,
+        binding: 0, is_storage: false, base_offset: u64::MAX - 255, bound_size: 32, buffer_size: u64::MAX,
     }];
     assert!(validate_dynamic_buffer_offsets(&overflow_b, &[256], 256, 32).is_err());
 }

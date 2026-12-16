@@ -381,6 +381,16 @@ impl VulkanBindGroup {
                     if layout_entry.count.is_some() {
                         return Err(VulkanError::InvalidArgument("buffer binding arrays are unsupported"));
                     }
+                    let is_storage = matches!(ty, BufferBindingType::Storage { .. });
+                    let min_align = u64::from(if is_storage {
+                        shared.limits.min_storage_buffer_offset_alignment
+                    } else {
+                        shared.limits.min_uniform_buffer_offset_alignment
+                    })
+                    .max(1);
+                    if !offset.is_multiple_of(min_align) {
+                        return Err(VulkanError::InvalidArgument("buffer binding offset is not aligned"));
+                    }
                     if *offset >= buffer.size() {
                         return Err(VulkanError::InvalidArgument("buffer binding offset out of bounds"));
                     }
@@ -396,7 +406,7 @@ impl VulkanBindGroup {
                     if *has_dynamic_offset {
                         dynamic_bindings.push(super::pass_state::DynamicBufferBinding {
                             binding: entry.binding,
-                            is_storage: matches!(ty, BufferBindingType::Storage { .. }),
+                            is_storage,
                             base_offset: *offset,
                             bound_size: range,
                             buffer_size: buffer.size(),
