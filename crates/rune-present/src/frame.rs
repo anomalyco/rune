@@ -257,6 +257,7 @@ pub struct PresentCadenceStats {
     pub coalesced_property_updates: u64,
     pub fallback_layers: u64,
     pub scroll_clamps: u64,
+    pub history_evictions: u64,
     pub last_dirty_area: f32,
     pub last_sample_time_s: Option<f64>,
     cpu_ms: SampleWindow,

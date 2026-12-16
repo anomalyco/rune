@@ -417,6 +417,11 @@ impl PresentBridge {
     }
 
     #[inline]
+    pub fn frame(&self, frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        dispatch_exec!(&self.executor, p => p.frame(frame_id))
+    }
+
+    #[inline]
     pub fn frame_status(&self, frame_id: FrameId) -> Option<FrameStatus> {
         dispatch_exec!(&self.executor, p => p.frame_status(frame_id))
     }
@@ -424,6 +429,11 @@ impl PresentBridge {
     #[inline]
     pub fn frame_timing(&self, frame_id: FrameId) -> Option<FrameTiming> {
         dispatch_exec!(&self.executor, p => p.frame_timing(frame_id))
+    }
+
+    #[inline]
+    pub fn history_evictions(&self) -> u64 {
+        dispatch_exec!(&self.executor, p => p.history_evictions())
     }
 
     pub fn stats(&self) -> PresentCadenceStats {
