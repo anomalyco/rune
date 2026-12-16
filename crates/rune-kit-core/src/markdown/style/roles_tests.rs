@@ -179,11 +179,39 @@ fn style_builders_reject_or_clamp_non_finite_and_negative_floats() {
         assert_eq!(seed.clone().table_like(&ts).table_pad, [0.0, 0.0]);
     }
 
-    let mut ts_nan_lh = crate::TableStyle::from_kit(&kit);
-    ts_nan_lh.cell_pad = 12.0;
-    ts_nan_lh.row_height = 30.0;
-    ts_nan_lh.font.line_height = f32::NAN;
-    assert_eq!(seed.clone().table_like(&ts_nan_lh).table_pad, [12.0, 0.0]);
+    let expected_body_pad_y = ((30.0 - seed.body.line_height) / 2.0).max(0.0);
+    for bad_pos in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -5.0] {
+        let mut ts_bad = crate::TableStyle::from_kit(&kit);
+        ts_bad.cell_pad = 12.0;
+        ts_bad.row_height = 30.0;
+        ts_bad.font.line_height = bad_pos;
+        ts_bad.font.size = bad_pos;
+        ts_bad.font.weight = bad_pos;
+        ts_bad.font.tracking = f32::NAN;
+        let styled = seed.clone().table_like(&ts_bad);
+        let font = styled.table_font.expect("table_like sets table_font");
+        assert!(font.line_height.is_finite() && font.line_height > 0.0);
+        assert!(font.size.is_finite() && font.size > 0.0);
+        assert!(font.weight.is_finite() && font.weight > 0.0);
+        assert!(font.tracking.is_finite());
+        assert_eq!(font.line_height, seed.body.line_height);
+        assert_eq!(font.size, seed.body.size);
+        assert_eq!(font.weight, seed.body.weight);
+        assert!(font.line_px().is_finite() && font.line_px() > 0.0);
+        assert!(styled.table_pad[0].is_finite() && styled.table_pad[1].is_finite());
+        assert_eq!(styled.table_pad, [12.0, expected_body_pad_y]);
+    }
+
+    let prior_font = rune::TextStyle::new(14.0, 450.0).lh(20.0);
+    let mut ts_inf_lh = crate::TableStyle::from_kit(&kit);
+    ts_inf_lh.cell_pad = 12.0;
+    ts_inf_lh.row_height = 30.0;
+    ts_inf_lh.font.line_height = f32::INFINITY;
+    let with_prior = seed.clone().table_font(prior_font).table_like(&ts_inf_lh);
+    let kept = with_prior.table_font.expect("table_like sets table_font");
+    assert_eq!(kept.line_height, 20.0);
+    assert!(with_prior.table_pad[0].is_finite() && with_prior.table_pad[1].is_finite());
+    assert_eq!(with_prior.table_pad, [12.0, 5.0]);
 
     let mut ts_short = crate::TableStyle::from_kit(&kit);
     ts_short.cell_pad = 12.0;

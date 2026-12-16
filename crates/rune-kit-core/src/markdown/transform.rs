@@ -403,18 +403,6 @@ fn remap_block_map_in_place(
     }
 }
 
-fn push_gap(out_map: &mut SpanMap, src: Range<usize>, out: Range<usize>, last_was_edit: &mut bool) {
-    if src.start >= src.end || out.start >= out.end {
-        return;
-    }
-    if *last_was_edit {
-        out_map.push_raw(src, out);
-        *last_was_edit = false;
-    } else {
-        out_map.push(src, out);
-    }
-}
-
 fn remap_span_map(
     map: &SpanMap,
     edits: &[AppliedEdit],
@@ -425,7 +413,6 @@ fn remap_span_map(
     let mut out_map = SpanMap(Vec::with_capacity(map.0.len()), map.1.clone());
     let mut ei = 0usize;
     let mut prev_start = 0usize;
-    let mut last_was_edit = false;
     for entry in &map.0 {
         let (t_src, out) = (entry.src(), entry.out());
         let t0 = t_src.start.min(transformed_len);
@@ -447,13 +434,13 @@ fn remap_span_map(
         if t_src.len() != out.len() || t0 != t_src.start || t1 != t_src.end {
             let r0 = map_point_start(edits, t0, raw_len);
             let r1 = map_point_end(edits, t1, raw_len);
-            push_gap(&mut out_map, base_raw + r0..base_raw + r1, out.clone(), &mut last_was_edit);
+            out_map.push_raw(base_raw + r0..base_raw + r1, out);
             continue;
         }
 
-        // Linear 1:1 entry (`t1 - t0 == out.end - out.start`): split at edit boundaries so
-        // unchanged gaps keep exact byte-for-byte correspondence and replaced text maps strictly
-        // to its own raw edit range without merging into neighbouring unchanged spans.
+        // Linear 1:1 entry (`t1 - t0 == out.end - out.start`): split at edit boundaries and keep
+        // `push_raw` so unchanged gaps preserve exact byte-for-byte correspondence, isolated
+        // 1-byte newline normalizations stay separate, and replaced text never merges outward.
         let mut pos = t0;
         let mut cur_ei = ei;
         while pos < t1 {
@@ -462,7 +449,7 @@ fn remap_span_map(
                 let r1 = gap_raw(edits, cur_ei, t1).min(raw_len);
                 let o0 = out.start + (pos - t0);
                 let o1 = out.start + (t1 - t0);
-                push_gap(&mut out_map, base_raw + r0..base_raw + r1, o0..o1, &mut last_was_edit);
+                out_map.push_raw(base_raw + r0..base_raw + r1, o0..o1);
                 break;
             }
             let e = &edits[cur_ei];
@@ -471,7 +458,7 @@ fn remap_span_map(
                 let r1 = gap_raw(edits, cur_ei, e.out.start).min(raw_len);
                 let o0 = out.start + (pos - t0);
                 let o1 = out.start + (e.out.start - t0);
-                push_gap(&mut out_map, base_raw + r0..base_raw + r1, o0..o1, &mut last_was_edit);
+                out_map.push_raw(base_raw + r0..base_raw + r1, o0..o1);
                 pos = e.out.start;
             }
             let ov_end = t1.min(e.out.end);
@@ -480,7 +467,6 @@ fn remap_span_map(
                 let o1 = out.start + (ov_end - t0);
                 if e.raw.start < e.raw.end && o0 < o1 {
                     out_map.push_raw(base_raw + e.raw.start..base_raw + e.raw.end, o0..o1);
-                    last_was_edit = true;
                 }
                 pos = ov_end;
             }

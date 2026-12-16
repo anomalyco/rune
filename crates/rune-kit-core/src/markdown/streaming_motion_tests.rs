@@ -398,17 +398,17 @@ fn non_finite_reveal_durations_are_ignored_and_never_spin_infinite_animation() {
 
         for grapheme in [false, true] {
             let mut rt = Runtime::new(
-                "Hello".to_owned(),
-                move |s: &String, _| {
-                    let md = Markdown::new(s.as_str());
-                    let md = if grapheme { md.reveal_graphemes(bad) } else { md.reveal(bad) };
+                ("Hello".to_owned(), bad, grapheme),
+                |st: &(String, f32, bool), _| {
+                    let md = Markdown::new(st.0.as_str());
+                    let md = if st.2 { md.reveal_graphemes(st.1) } else { md.reveal(st.1) };
                     col().w(360.0).child(md.render(&MarkdownStyle::neutral(true)).key("md"))
                 },
                 (400.0, 200.0),
                 Env::new(true, 1.0),
             );
             rt.frame(0.0);
-            rt.update(|s, _| s.push_str(" world"));
+            rt.update(|st, _| st.0.push_str(" world"));
             let anim = rt.frame(1.0 / 60.0);
             assert!(!anim, "reveal({bad}, grapheme={grapheme}) must not spin an animation on append");
             assert_still(&rt, "non-finite reveal");

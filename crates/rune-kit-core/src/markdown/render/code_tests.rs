@@ -722,10 +722,9 @@ fn crlf_diff_fence_highlights_clamp_to_stripped_lines_and_skip_empty_cr_rows() {
     assert_eq!(&CRLF_DIFF[8..9], "\r");
     assert_eq!(&CRLF_DIFF[11..15], "beta");
 
-    let style = MarkdownStyle::neutral(true);
     let mut rt = Runtime::new(
-        (),
-        move |_: &(), _: &mut Cx<()>| {
+        MarkdownStyle::neutral(true),
+        |style: &MarkdownStyle, _: &mut Cx<MarkdownStyle>| {
             let mut map = SpanMap::default();
             map.push(0..CRLF_DIFF.len(), 0..CRLF_DIFF.len());
             let md = Markdown::new(CRLF_DIFF).highlights([
@@ -734,7 +733,7 @@ fn crlf_diff_fence_highlights_clamp_to_stripped_lines_and_skip_empty_cr_rows() {
                 (8..9, Highlight::new().key("blank-cr")),
                 (11..15, Highlight::new().key("beta")),
             ]);
-            let r = test_renderer(&md, &style, Rc::new(Vec::new()), Rc::new(Vec::new()));
+            let r = test_renderer(&md, style, Rc::new(Vec::new()), Rc::new(Vec::new()));
             col().w(360.0).child(r.diff(CRLF_DIFF, false, Some(&map)))
         },
         (400.0, 200.0),

@@ -762,9 +762,35 @@ fn equal_byte_length_replacements_map_submatches_to_full_raw_edit_range() {
     assert!(rendered.source_ranges(mb_raw, 0, vis.len()..vis.len() + 1).is_empty());
     assert!(rendered.source_ranges(mb_raw, 1, 0..1).is_empty());
 
-    // Coalesced soft breaks (`\n` -> ` `) stay linear so sub-matches do not expand to the whole line.
+    // Soft breaks (`\n` -> ` `) stay isolated so sub-matches do not expand to the whole line.
     let soft = "xform-eqlen-soft: first line\nsecond line";
     let hit = find(soft, "line second", Case::Sensitive);
     assert_eq!(hit.len(), 1);
     assert_eq!(&soft[hit[0][0].clone()], "line\nsecond");
+    assert_eq!(find("a\nb", "b", Case::Sensitive), vec![vec![2..3]]);
+    assert_eq!(find("a\nb", "a b", Case::Sensitive), vec![vec![0..3]]);
+    assert_eq!(find("a\r\nb", "b", Case::Sensitive), vec![vec![3..4]]);
+    assert_eq!(find("a\r\nb", "a b", Case::Sensitive), vec![vec![0..4]]);
+    assert_eq!(find("`one\ntwo`", "two", Case::Sensitive), vec![vec![5..8]]);
+
+    // Explicit multi-byte `InputEdit` replacing `"a\nb"` with `"a b"` must expand sub-matches to
+    // the full raw edit range rather than treating the newline-to-space substitution as linear.
+    let nl_t = InputTransform::new(|_| vec![InputEdit::new(0..3, "a b")]).key(75u64);
+    assert_eq!(find_with_transform("a\nb", "b", Case::Sensitive, dialect, &nl_t), vec![vec![0..3]]);
+    assert_eq!(find_with_transform("a\nb", "a", Case::Sensitive, dialect, &nl_t), vec![vec![0..3]]);
+    assert_eq!(Rendered::new_with_transform("a\nb", dialect, &nl_t).find("a\nb", "b", Case::Sensitive), vec![vec![0..3]]);
+
+    // A parser soft break in the same paragraph as an explicit newline-to-space edit stays exact.
+    let mixed = "pre a\nb mid\nend";
+    let mixed_t = InputTransform::new(|_| vec![InputEdit::new(4..7, "a b")]).key(76u64);
+    assert_eq!(find_with_transform(mixed, "b", Case::Sensitive, dialect, &mixed_t), vec![vec![4..7]]);
+    assert_eq!(find_with_transform(mixed, "mid end", Case::Sensitive, dialect, &mixed_t), vec![vec![8..15]]);
+    assert_eq!(find_with_transform(mixed, "end", Case::Sensitive, dialect, &mixed_t), vec![vec![12..15]]);
+
+    // Explicit `"a\rb"` -> `"a\nb"` under `hard_breaks(true)` also expands to the full raw edit.
+    let cr_t = InputTransform::new(|_| vec![InputEdit::new(0..3, "a\nb")]).key(77u64);
+    assert_eq!(
+        find_with_transform("a\rb", "b", Case::Sensitive, Dialect::new().hard_breaks(true), &cr_t),
+        vec![vec![0..3]],
+    );
 }

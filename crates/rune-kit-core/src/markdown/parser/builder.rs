@@ -398,7 +398,7 @@ impl Builder {
                 let source = if src.len() == out.len() {
                     src.start + (overlap.start - out.start)..src.start + (overlap.end - out.start)
                 } else { src };
-                alt_map.push(source, overlap.start - start..overlap.end - start);
+                alt_map.push_raw(source, overlap.start - start..overlap.end - start);
             }
         }
         let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);

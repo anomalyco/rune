@@ -240,19 +240,9 @@ struct Seg {
 }
 
 fn is_linear_seg(src: &str, vis: &str, s_seg: &Range<usize>, o_seg: &Range<usize>) -> bool {
-    if s_seg.len() != o_seg.len() {
-        return false;
-    }
-    if s_seg.len() == 1 {
-        return true;
-    }
-    let (Some(s), Some(v)) = (src.get(s_seg.clone()), vis.get(o_seg.clone())) else {
-        return false;
-    };
-    s == v
-        || s.bytes()
-            .zip(v.bytes())
-            .all(|(a, b)| a == b || (matches!(a, b'\r' | b'\n') && matches!(b, b' ' | b'\n')))
+    s_seg.len() == o_seg.len()
+        && (s_seg.len() == 1
+            || src.get(s_seg.clone()).is_some_and(|s| vis.get(o_seg.clone()) == Some(s)))
 }
 
 /// A text's visible characters and the segments mapping them to `src`: the text itself when its

@@ -238,7 +238,7 @@ fn push_text(b: &mut Builder, src: &str, r: Range<usize>) -> Range<usize> {
     let start = inl.1.text.len();
     inl.1.text.push_str(&src[r.clone()]);
     let end = inl.1.text.len();
-    inl.3.push(r, start..end);
+    inl.3.push_checked(r, start..end, src.as_bytes(), inl.1.text.as_bytes());
     start..end
 }
 

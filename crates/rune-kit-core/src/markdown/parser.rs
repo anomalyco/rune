@@ -360,9 +360,9 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 if let Some((code, _, map)) = &mut b.code {
                     let start = code.len();
                     code.push_str(t);
-                    map.push(range, start..code.len());
+                    map.push_checked(range, start..code.len(), src.as_bytes(), code.as_bytes());
                 } else {
-                    push_plain_inline_text(&mut b, t, range);
+                    push_plain_inline_text(&mut b, src, t, range);
                 }
             }
             Event::InlineHtml(t) if dialect.html_as_text => {
@@ -372,13 +372,13 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                     Some(cut) => (range.start + cut..range.end, &t[cut..]),
                 };
                 if b.code.is_none() {
-                    push_inline_html(&mut b, t, range, dialect.hard_breaks);
+                    push_inline_html(&mut b, src, t, range, dialect.hard_breaks);
                 }
             }
             Event::Html(t) if dialect.html_as_text => {
                 if b.code.is_none() {
                     let inl = b.inline();
-                    push_html_text(&mut inl.1.text, &mut inl.3, &t, range, '\n');
+                    push_html_text(src, &mut inl.1.text, &mut inl.3, &t, range, '\n');
                 }
             }
             Event::Code(t) => {
@@ -408,7 +408,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 }
                 let start = inl.1.text.len();
                 inl.1.text.push(' ');
-                inl.3.push(range, start..inl.1.text.len());
+                inl.3.push_checked(range, start..inl.1.text.len(), src.as_bytes(), inl.1.text.as_bytes());
             }
             Event::HardBreak | Event::SoftBreak => {
                 let inl = b.inline();
@@ -418,7 +418,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
                 }
                 let start = inl.1.text.len();
                 inl.1.text.push('\n');
-                inl.3.push(range, start..inl.1.text.len());
+                inl.3.push_checked(range, start..inl.1.text.len(), src.as_bytes(), inl.1.text.as_bytes());
             }
             Event::TaskListMarker(checked) => {
                 if let Some((Container::Item(idx), _, _)) = b.stack.last() {
