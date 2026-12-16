@@ -486,3 +486,164 @@ fn grid_auto_tracks_stretch_to_min_size_and_block_fr_uses_max_content() {
     approx(st3.box_layout(cols[0]).w, 15.0);
     approx(st3.box_layout(cols[1]).w, 25.0);
 }
+
+#[test]
+fn grid_auto_min_definite_width_honors_min_width_zero_issue_8669() {
+    let run_case = |tracks: [GridTrack; 2], set_min_zero: bool| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let child_style = || {
+            let mut s = LayoutStyle::rune_base(FlexDirection::Column);
+            if set_min_zero {
+                s.set_min_width(length(0.0));
+            }
+            s
+        };
+        let m0 = st.begin_children();
+        let (c00, _) = st.sync_node(2, 1, child_style(), Some(1), false, m0, false);
+        let m1 = st.begin_children();
+        let (c01, _) = st.sync_node(3, 2, child_style(), Some(1), false, m1, false);
+        let m2 = st.begin_children();
+        let (c10, _) = st.sync_node(4, 3, child_style(), Some(1), false, m2, false);
+        let rm = st.begin_children();
+        st.push_child(c00);
+        st.push_child(c01);
+        st.push_child(c10);
+        let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+        gs.set_width(length(470.0));
+        gs.set_grid_column_tracks(&tracks);
+        gs.set_gap(8.0, 12.0);
+        let (root, _) = st.sync_node(1, 0, gs, None, false, rm, false);
+        st.finish_flatten();
+
+        st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+            compute_leaf_layout(inp, s, |_, _| match ctx {
+                Some(1) => Size::new(150.0, 20.0),
+                Some(2) => Size::new(158.34, 20.0),
+                Some(3) => Size::new(427.98, 20.0),
+                _ => Size::ZERO,
+            })
+        });
+        (st.box_layout(c00), st.box_layout(c01), st.box_layout(c10))
+    };
+
+    // `1fr` (= `minmax(auto, 1fr)`) + `min_w(0.0)` shares `(470 - 8) / 2 = 231` equally.
+    let (c00, c01, c10) = run_case([GridTrack::fr(1.0), GridTrack::fr(1.0)], true);
+    approx(c00.w, 231.0);
+    approx(c01.w, 231.0);
+    approx(c01.x, 239.0);
+    approx(c10.w, 231.0);
+    approx(c10.y, 32.0);
+
+    // `1fr` + unset `min_width` keeps automatic content-based minimum (`427.98` / `158.34`).
+    let (c00, c01, c10) = run_case([GridTrack::fr(1.0), GridTrack::fr(1.0)], false);
+    approx(c00.w, 427.98);
+    approx(c01.w, 158.34);
+    approx(c10.w, 427.98);
+
+    // `minmax(0, 1fr)` without `min_w(0.0)` still shares `231` / `231`.
+    let zero_fr = minmax(GridTrack::fixed(0.0), GridTrack::fr(1.0));
+    let (c00, c01, c10) = run_case([zero_fr, zero_fr], false);
+    approx(c00.w, 231.0);
+    approx(c01.w, 231.0);
+    approx(c10.w, 231.0);
+
+    // `minmax(min-content, 1fr)` with `min_w(0.0)` still enforces `min-content` (`427.98` / `158.34`).
+    let min_fr = minmax(GridTrack::min_content(), GridTrack::fr(1.0));
+    let (c00, c01, c10) = run_case([min_fr, min_fr], true);
+    approx(c00.w, 427.98);
+    approx(c01.w, 158.34);
+    approx(c10.w, 427.98);
+}
+
+#[test]
+fn grid_auto_min_preferred_width_scroll_container_and_zero_fr_row() {
+    // Definite `w(120.0)` + `min_w(0.0)` keeps `120.0`; sibling gets `80.0` in a 200 pt 2-col grid.
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m0 = st.begin_children();
+    let mut s0 = LayoutStyle::rune_base(FlexDirection::Column);
+    s0.set_width(length(120.0));
+    s0.set_min_width(length(0.0));
+    s0.set_height(length(20.0));
+    let (c0, _) = st.sync_node(2, 1, s0, None, false, m0, false);
+    let m1 = st.begin_children();
+    let mut s1 = LayoutStyle::rune_base(FlexDirection::Column);
+    s1.set_min_width(length(0.0));
+    s1.set_height(length(20.0));
+    let (c1, _) = st.sync_node(3, 2, s1, Some(1), false, m1, false);
+    let rm = st.begin_children();
+    st.push_child(c0);
+    st.push_child(c1);
+    let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+    gs.set_width(length(200.0));
+    gs.set_equal_columns(2);
+    let (root, _) = st.sync_node(1, 0, gs, None, false, rm, false);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+        compute_leaf_layout(inp, s, |_, _| if ctx == Some(2) { Size::new(300.0, 20.0) } else { Size::ZERO })
+    });
+    approx(st.box_layout(c0).w, 120.0);
+    approx(st.box_layout(c1).w, 80.0);
+    approx(st.box_layout(c1).x, 120.0);
+
+    // Scroll container (`Overflow::Hidden`) has `0.0` automatic minimum under `Size::MIN_CONTENT`.
+    let mut st_sc = LayoutStore::new();
+    st_sc.begin_commit();
+    let ma = st_sc.begin_children();
+    let mut sa = LayoutStyle::rune_base(FlexDirection::Column);
+    sa.set_overflow(Overflow::Hidden, Overflow::Hidden);
+    let (ca, _) = st_sc.sync_node(2, 1, sa, Some(1), false, ma, false);
+    let mf = st_sc.begin_children();
+    let mut sf = LayoutStyle::rune_base(FlexDirection::Column);
+    sf.set_overflow(Overflow::Hidden, Overflow::Hidden);
+    let (cf, _) = st_sc.sync_node(3, 2, sf, Some(1), false, mf, false);
+    let rm_sc = st_sc.begin_children();
+    st_sc.push_child(ca);
+    st_sc.push_child(cf);
+    let mut g_sc = LayoutStyle::rune_base(FlexDirection::Row);
+    g_sc.set_grid_column_tracks(&[GridTrack::AUTO, GridTrack::fr(1.0)]);
+    let (r_sc, _) = st_sc.sync_node(1, 0, g_sc, None, false, rm_sc, false);
+    st_sc.finish_flatten();
+    st_sc.compute_layout(r_sc, Size::MIN_CONTENT, |inp, ctx, s| {
+        compute_leaf_layout(inp, s, |_, _| match ctx {
+            Some(1) => Size::new(180.0, 40.0),
+            Some(2) => Size::new(220.0, 40.0),
+            _ => Size::ZERO,
+        })
+    });
+    approx(st_sc.box_layout(r_sc).w, 0.0);
+    approx(st_sc.box_layout(ca).w, 0.0);
+    approx(st_sc.box_layout(cf).w, 0.0);
+
+    // `0fr` row collapses to `0.0` with `Overflow::Hidden` on `c_sc` and `min_height(0.0)` on `c_sib`.
+    let mut st_row = LayoutStore::new();
+    st_row.begin_commit();
+    let m_sc = st_row.begin_children();
+    let mut s_sc = LayoutStyle::rune_base(FlexDirection::Column);
+    s_sc.set_overflow(Overflow::Hidden, Overflow::Hidden);
+    let (c_sc, _) = st_row.sync_node(2, 1, s_sc, Some(1), false, m_sc, false);
+    let m_sib = st_row.begin_children();
+    let mut s_sib = LayoutStyle::rune_base(FlexDirection::Column);
+    s_sib.set_min_height(length(0.0));
+    let (c_sib, _) = st_row.sync_node(3, 2, s_sib, Some(1), false, m_sib, false);
+    let rm_row = st_row.begin_children();
+    st_row.push_child(c_sc);
+    st_row.push_child(c_sib);
+    let mut g_row = LayoutStyle::rune_base(FlexDirection::Row);
+    g_row.set_width(length(200.0));
+    g_row.set_equal_columns(2);
+    g_row.set_grid_row_tracks(&[GridTrack::fr(0.0)]);
+    let (r_row, _) = st_row.sync_node(1, 0, g_row, None, false, rm_row, false);
+    st_row.finish_flatten();
+    st_row.compute_layout(r_row, Size::MAX_CONTENT, |inp, ctx, s| {
+        compute_leaf_layout(inp, s, |_, _| match ctx {
+            Some(1) => Size::new(50.0, 90.0),
+            Some(2) => Size::new(50.0, 120.0),
+            _ => Size::ZERO,
+        })
+    });
+    approx(st_row.box_layout(r_row).h, 0.0);
+    approx(st_row.box_layout(c_sc).h, 0.0);
+    approx(st_row.box_layout(c_sib).h, 0.0);
+}
