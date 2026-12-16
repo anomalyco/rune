@@ -154,10 +154,15 @@ fn uniform_updates_apply_for_every_mutating_property_and_target_round_trip() {
     d.rect = [8.0, 0.0, 8.0, 4.0];
     renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
     let mut dropped_enc = gpu.device.create_command_encoder(&Default::default());
+    let was_staged = staging.busy();
     staging.flush(&mut dropped_enc);
     let lost_before = staging.lost();
     drop(dropped_enc);
-    assert!(staging.lost() > lost_before, "dropped unsubmitted encoder must increment staging.lost()");
+    // On UMA direct-write backends (e.g. Apple Silicon Metal), writes land directly in shared
+    // memory without queuing a staged blit chunk.
+    if was_staged {
+        assert!(staging.lost() > lost_before, "dropped unsubmitted encoder must increment staging.lost()");
+    }
 
     // Now render the exact same rect [8, 0, 8, 4]: the renderer must detect staging.lost()
     // and resend uniforms so the blue rect actually appears at [8, 0].

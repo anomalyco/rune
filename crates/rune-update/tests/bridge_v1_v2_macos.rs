@@ -466,7 +466,7 @@ fn macos_dogfood_parity_streaming_delta_chain_zip_fallback_locks_and_policies() 
         hooks::{ExternalOpen, UpdateHooks},
         machine::Target,
         macos::{MacPlatform, MacUpdateConfig, bundle::bundle_info},
-        model::PatchFormat,
+        model::{BuildChannel, PatchFormat},
         packaging::manifest::{
             DeltaArtifactInput, ManifestBuildInput, TargetArtifactInput, build_and_sign_manifest,
             generate_keypair, sha256_checksum,
@@ -681,6 +681,7 @@ fn macos_dogfood_parity_streaming_delta_chain_zip_fallback_locks_and_policies() 
 
     let make_cfg = |ver: &str, upd: &Path| {
         let mut c = UpdaterConfig::new("Dogfood", ver)
+            .with_channels(BuildChannel::Dev, "dev")
             .with_updates_dir(upd)
             .with_trust(TrustPolicy {
                 signature_mode: SignatureMode::Required,
