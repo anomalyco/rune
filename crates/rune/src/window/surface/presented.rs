@@ -161,6 +161,60 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
         && rt.images.all_shown_current()
 }
 
+/// Snapshot of a [`crate::NativeViewDraw`] stored by [`Presented`] so resting frames never retain
+/// a `NativeView` slot allocation while still detecting every geometry, occlusion, or state change.
+///
+/// Mirrors the `PartialEq` fields of [`crate::NativeViewDraw`] (excluding `weak` and `punch_at`)
+/// locally so `window::surface` stays decoupled from `crate::native_view` across all targets,
+/// including `wasm32`, `ios`, and `android` where `window::shell_hooks` is not compiled.
+struct NativeViewStamp {
+    id: rune_motion::NodeId,
+    view_id: crate::NativeViewId,
+    rect: [f32; 4],
+    clip: Option<[f32; 4]>,
+    radius: f32,
+    continuous: bool,
+    opacity: f32,
+    placement: crate::NativeViewPlacement,
+    inert: bool,
+    ignores_invert_colors: bool,
+    occluders: Vec<crate::Occluder>,
+}
+
+impl NativeViewStamp {
+    #[inline]
+    fn from_draw(draw: &crate::NativeViewDraw) -> Self {
+        Self {
+            id: draw.id,
+            view_id: draw.view_id,
+            rect: draw.rect,
+            clip: draw.clip,
+            radius: draw.radius,
+            continuous: draw.continuous,
+            opacity: draw.opacity,
+            placement: draw.placement,
+            inert: draw.inert,
+            ignores_invert_colors: draw.ignores_invert_colors,
+            occluders: draw.occluders.clone(),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, draw: &crate::NativeViewDraw) -> bool {
+        self.id == draw.id
+            && self.view_id == draw.view_id
+            && self.rect == draw.rect
+            && self.clip == draw.clip
+            && self.radius == draw.radius
+            && self.continuous == draw.continuous
+            && self.opacity == draw.opacity
+            && self.placement == draw.placement
+            && self.inert == draw.inert
+            && self.ignores_invert_colors == draw.ignores_invert_colors
+            && self.occluders == draw.occluders
+    }
+}
+
 /// What an idle window's last frame drew. A timer or resting producer-only app invalidation that
 /// wakes the window builds a frame before taking a drawable; when it would draw these same pixels
 /// into the same swap chain with no pending host side effects, nothing is acquired or presented.
@@ -182,8 +236,8 @@ pub(crate) struct Presented {
     digest_computations: std::cell::Cell<u64>,
     #[cfg(feature = "media")]
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
-    materials: Vec<crate::system_material::MaterialDraw>,
-    native_views: Vec<crate::native_view::NativeViewStamp>,
+    materials: Vec<crate::MaterialDraw>,
+    native_views: Vec<NativeViewStamp>,
     host_dot_cycles: Vec<crate::runtime::HostDotCycleDraw>,
     element_shaders: Vec<crate::render::ElementShaderDraw>,
     layer_masks: Vec<crate::render::LayerMaskDraw>,
@@ -594,11 +648,8 @@ impl Presented {
                     .map(crate::native_surface::SurfaceDraw::stamp),
             );
             p.materials.extend_from_slice(rt.system_materials());
-            p.native_views.extend(
-                rt.native_views()
-                    .iter()
-                    .map(crate::native_view::NativeViewDraw::stamp),
-            );
+            p.native_views
+                .extend(rt.native_views().iter().map(NativeViewStamp::from_draw));
             p.host_dot_cycles
                 .extend_from_slice(rt.paint.host_dot_cycles());
             p.element_shaders.extend_from_slice(rt.element_shaders());
@@ -772,7 +823,7 @@ impl Presented {
             && self.materials.as_slice() == rt.system_materials()
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
             && self.native_views.len() == rt.native_views().len()
-            && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
+            && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| shown.matches(draw))
             && {
                 #[cfg(feature = "media")]
                 { self.surfaces.len() == rt.surfaces.len() && self.surfaces.iter().zip(&rt.surfaces).all(|(s, d)| *s == d.stamp()) }

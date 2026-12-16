@@ -47,7 +47,7 @@ fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
     if let Key::Command(c) = ev.key
         && !c.is_ascii()
         && let winit::keyboard::PhysicalKey::Code(code) = physical
-        && let Some(us) = crate::shortcuts::us_char(code)
+        && let Some(us) = rune_el::shortcuts::us_char(code)
     {
         ev.key = Key::Command(us);
     }

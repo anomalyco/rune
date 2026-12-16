@@ -2,12 +2,12 @@
 //!
 //! Desktop window modules (`event_loop`, `handler`, `handler/lifecycle`, `app_events`,
 //! `app_events/exit`, `displays/watch`, `handle`, `startup`, `cpu_first/frame_host/setup`,
-//! `host/create`, `host/draw/reacquire`, `host/lifecycle/close`, `host/lifecycle/show`,
-//! `host/render/submit`, `macos`, `linux/cpu_frame`, and `win32/cpu_frame/backend`) call through
-//! [`WindowShellHooks`] instead of calling `tray`, `handoff`, `desktop_pointer`,
-//! `power::PowerWatch`, `open_url::instance`, `open_url::incoming`, `taskbar`, `system_material`,
-//! or `native_view` helpers directly. While `window` and those shell modules
-//! live in the same crate, the first call lazily invokes
+//! `host/any_host/turn`, `host/create`, `host/draw/reacquire`, `host/lifecycle/close`,
+//! `host/lifecycle/show`, `host/render/submit`, `session_lock`, `macos`, `linux/cpu_frame`, and
+//! `win32/cpu_frame/backend`) call through [`WindowShellHooks`] instead of calling `tray`,
+//! `handoff`, `desktop_pointer`, `power::PowerWatch`, `open_url::instance`, `open_url::incoming`,
+//! `session_lock`, `taskbar`, `system_material`, or `native_view` helpers directly. While
+//! `window` and those shell modules live in the same crate, the first call lazily invokes
 //! `crate::open_url::instance::ensure_window_shell_hooks()`; once `rune-shell` splits out above
 //! `rune-host`, the shell crate calls [`register`] directly (or leaves the table unregistered for
 //! lean builds).
@@ -27,6 +27,11 @@ use std::sync::{Arc, OnceLock};
 use crate::MaterialDraw;
 use crate::NativeViewDraw;
 use crate::runtime::RuntimeCore;
+// Temporary re-exports while these `pub(crate)` items remain in `crate::session_lock`;
+// move them here when `session_lock.rs` is lowered.
+pub(crate) use crate::session_lock::{HandleState, HubCommand, OnSessionLockEvent};
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+use crate::system_material::windows::EffectsPolicy;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use crate::window::taskbar_types::Taskbar;
 use crate::window::{AnyHost, WakeEvent};
@@ -155,6 +160,14 @@ pub(crate) struct WindowShellHooks {
 
     pub(crate) incoming_settle: fn(),
 
+    pub(crate) session_lock_connect: fn(Arc<dyn Fn() + Send + Sync>),
+
+    pub(crate) session_lock_set_supported: fn(bool),
+
+    pub(crate) session_lock_drain: fn() -> Vec<HubCommand>,
+
+    pub(crate) session_lock_disconnect: fn(),
+
     #[cfg(all(
         feature = "desktop-shell",
         any(target_os = "windows", target_os = "macos", target_os = "linux")
@@ -172,6 +185,9 @@ pub(crate) struct WindowShellHooks {
 
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     pub(crate) system_material_set_policy_waker: fn(crate::Waker),
+
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    pub(crate) system_material_windows_current_policy: fn() -> EffectsPolicy,
 
     #[cfg(target_os = "macos")]
     pub(crate) system_material_present_draws: fn(&RuntimeCore) -> (&[MaterialDraw], f32),
@@ -341,6 +357,35 @@ pub(crate) fn incoming_settle() {
     }
 }
 
+#[inline]
+pub(crate) fn session_lock_connect(wake: Arc<dyn Fn() + Send + Sync>) {
+    if let Some(hooks) = get() {
+        (hooks.session_lock_connect)(wake);
+    }
+}
+
+#[inline]
+pub(crate) fn session_lock_set_supported(supported: bool) {
+    if let Some(hooks) = get() {
+        (hooks.session_lock_set_supported)(supported);
+    }
+}
+
+#[inline]
+pub(crate) fn session_lock_drain() -> Vec<HubCommand> {
+    if let Some(hooks) = get() {
+        return (hooks.session_lock_drain)();
+    }
+    Vec::new()
+}
+
+#[inline]
+pub(crate) fn session_lock_disconnect() {
+    if let Some(hooks) = get() {
+        (hooks.session_lock_disconnect)();
+    }
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[inline]
 pub(crate) fn taskbar_apply_to_window(window: &winit::window::Window, state: Taskbar) {
@@ -379,6 +424,21 @@ pub(crate) fn taskbar_register_window_app_id(window_id: u64, app_id: &str) {
 pub(crate) fn system_material_set_policy_waker(waker: crate::Waker) {
     if let Some(hooks) = get() {
         (hooks.system_material_set_policy_waker)(waker);
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[inline]
+pub(crate) fn system_material_windows_current_policy() -> EffectsPolicy {
+    if let Some(hooks) = get() {
+        return (hooks.system_material_windows_current_policy)();
+    }
+    EffectsPolicy {
+        advanced_effects: false,
+        energy_saver: false,
+        composition_effects: false,
+        high_contrast: false,
+        remote_session: false,
     }
 }
 

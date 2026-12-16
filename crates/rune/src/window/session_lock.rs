@@ -6,8 +6,9 @@ use std::sync::Arc;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 
 use super::WakeEvent;
+use super::shell_hooks::{self, HandleState, HubCommand, OnSessionLockEvent};
+use crate::SessionLockEvent;
 use crate::platform::session_lock_machine::{self, Effect, Event, State};
-use crate::session_lock::{HandleState, HubCommand, OnSessionLockEvent, SessionLockEvent, hub};
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 use crate::platform::session_lock::{SessionLockWire, UNLOCK_SYNC_EXIT_TIMEOUT, WireOutcome};
@@ -32,7 +33,7 @@ impl SessionLockController {
     /// drains any lock requests queued before `App::run`.
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop, proxy: &EventLoopProxy<WakeEvent>) {
         let wake_proxy = proxy.clone();
-        hub().connect(Arc::new(move || {
+        shell_hooks::session_lock_connect(Arc::new(move || {
             wake_proxy.send_event(WakeEvent::SessionLock).ok();
         }));
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -47,19 +48,19 @@ impl SessionLockController {
                 }
             }
             let supported = self.wire.as_ref().is_some_and(SessionLockWire::is_supported);
-            hub().set_supported(supported);
+            shell_hooks::session_lock_set_supported(supported);
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         {
             let _ = event_loop;
-            hub().set_supported(false);
+            shell_hooks::session_lock_set_supported(false);
         }
         self.poll(event_loop);
     }
 
     /// Drains pending `lock_session` / `unlock_session` commands and dispatches Wayland events.
     pub(super) fn poll(&mut self, _event_loop: &ActiveEventLoop) {
-        self.poll_commands(hub().drain());
+        self.poll_commands(shell_hooks::session_lock_drain());
     }
 
     /// Dispatches Wayland events and processes `commands` in order.
@@ -164,7 +165,7 @@ impl SessionLockController {
                             | SessionLockEvent::Unsupported(_)
                     );
                     if matches!(event, SessionLockEvent::ConnectionLost) {
-                        hub().set_supported(false);
+                        shell_hooks::session_lock_set_supported(false);
                     }
                     if let Some((ref mut cb, ref handle)) = self.active {
                         match &event {
@@ -213,7 +214,7 @@ impl SessionLockController {
     /// leaving any still-locked session untouched on the wire (fail-closed).
     pub(super) fn exiting(&mut self) {
         // Drain any last-turn `unlock_session()` queued right before `quit()`.
-        for command in hub().drain() {
+        for command in shell_hooks::session_lock_drain() {
             if matches!(command, HubCommand::Unlock { .. }) {
                 self.handle_command(command);
             }
@@ -225,7 +226,7 @@ impl SessionLockController {
             let outcomes = wire.wait_for_unlock_sync(UNLOCK_SYNC_EXIT_TIMEOUT);
             self.deliver_wire_outcomes(outcomes, None);
         }
-        hub().disconnect();
+        shell_hooks::session_lock_disconnect();
     }
 
     /// Marks any attached Wayland `SessionLockWire` and its `Arc<SharedGlobals>` dead without
