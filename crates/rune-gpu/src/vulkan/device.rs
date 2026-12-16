@@ -628,12 +628,15 @@ impl VulkanDevice {
         }
         #[cfg(feature = "wgsl-compiler")]
         {
-            match crate::wgsl::compile_wgsl_to_spirv(wgsl, constants) {
-                Some(Ok(words)) => Ok(VulkanShaderModule::from_spv(&self.shared, &words)?),
-                Some(Err(err)) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),
-                None => Err(VulkanError::Unsupported(
+            let Some(table) = crate::wgsl::hooks::wgsl_hooks_or_lazy_for(crate::wgsl::hooks::HOOK_SPV) else {
+                return Err(VulkanError::Unsupported(
                     "WGSL source not found in precompiled builtin_spv archive",
-                )),
+                ));
+            };
+            let req = crate::wgsl::hooks::SpvEmitRequest { source: wgsl, constants, entry_point: None };
+            match (table.emit_spv)(&req) {
+                Ok(resp) => Ok(VulkanShaderModule::from_spv(&self.shared, &resp.words)?),
+                Err(err) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),
             }
         }
         #[cfg(not(feature = "wgsl-compiler"))]

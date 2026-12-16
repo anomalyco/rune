@@ -29,7 +29,7 @@ use super::{VulkanError, build_buf_img_copy, exports, vk_ffi as vk};
 
 fn open_test_device() -> Option<(exports::Device, exports::Queue)> {
     #[cfg(feature = "wgsl-compiler")]
-    crate::wgsl::register_runtime_hooks();
+    crate::register_wgsl_compiler();
     let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
     let adapter =
         rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default()))

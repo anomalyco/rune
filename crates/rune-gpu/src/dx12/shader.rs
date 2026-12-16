@@ -105,8 +105,8 @@ pub fn wgsl_compiler() -> Option<Dx12WgslCompilerHooks> {
         return Some(hooks);
     }
     #[cfg(feature = "wgsl-compiler")]
-    if rune_core::render_used::wgsl_compiler_used() {
-        register_builtin_wgsl_compiler_cold();
+    if crate::wgsl::hooks::wgsl_hooks_or_lazy_for(crate::wgsl::hooks::HOOK_HLSL).is_some() {
+        let _ = install_hook_bridge();
         return WGSL_HOOKS.get().copied();
     }
     None
@@ -115,8 +115,35 @@ pub fn wgsl_compiler() -> Option<Dx12WgslCompilerHooks> {
 #[cfg(feature = "wgsl-compiler")]
 #[cold]
 #[inline(never)]
-fn register_builtin_wgsl_compiler_cold() {
-    let _ = crate::wgsl::install_dx12_hook();
+pub(crate) fn install_hook_bridge() -> bool {
+    register_wgsl_compiler(Dx12WgslCompilerHooks { compile: compile_dx12_via_hooks })
+}
+
+#[cfg(feature = "wgsl-compiler")]
+fn compile_dx12_via_hooks(
+    source: &str,
+    entry_point: &str,
+    stage: ShaderStageKind,
+    bindings: &RootSignatureBindings,
+    constants: &[(&str, f64)],
+) -> Result<Vec<u8>, String> {
+    let table = crate::wgsl::hooks::wgsl_hooks_for(crate::wgsl::hooks::HOOK_HLSL)
+        .ok_or_else(|| ShaderError::NoWgslCompiler.to_string())?;
+    let req = crate::wgsl::hooks::HlslEmitRequest {
+        source,
+        entry_point: Some(entry_point),
+        resource_map: &bindings.resource_map,
+        sampler_index_buffers: &bindings.sampler_index_buffers,
+        immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
+        constants,
+    };
+    let hlsl = (table.emit_hlsl)(&req)?;
+    let profile = match stage {
+        ShaderStageKind::Vertex => "vs_5_1",
+        ShaderStageKind::Fragment => "ps_5_1",
+        ShaderStageKind::Compute => "cs_5_1",
+    };
+    compile_hlsl_fxc(&hlsl.source, entry_point, profile).map_err(|e| e.to_string())
 }
 
 /// Backing shader payload inside a [`Dx12ShaderModule`].

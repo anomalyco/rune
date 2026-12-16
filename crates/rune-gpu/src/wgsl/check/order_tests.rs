@@ -3,12 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::builtin_spv::SPIRV_MAGIC;
 use crate::wgsl::tests::{verify_hlsl_with_fxc, verify_msl_with_xcrun, verify_spirv_with_spirv_val};
 use crate::wgsl::{
     HlslOptions, MslOptions, SpvOptions, compile_to_hlsl, compile_to_msl, compile_to_spv,
     parse_and_validate,
 };
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
 
 fn assert_emitted_before(label: &str, src: &str, earlier: &str, later: &str) {
     let pos_earlier = src.find(earlier).unwrap_or_else(|| panic!("{label}: missing `{earlier}`:\n{src}"));

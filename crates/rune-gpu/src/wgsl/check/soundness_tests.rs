@@ -5,7 +5,6 @@
 use std::fmt::Write as _;
 
 use super::validate_module;
-use crate::builtin_spv::SPIRV_MAGIC;
 use crate::wgsl::ast::{BinOp, ConstDecl, Expr, FnDecl, Literal, Module, Stmt};
 use crate::wgsl::lexer::Span;
 use crate::wgsl::spv::{DEC_BINDING, OP_DECORATE, OP_ENTRY_POINT};
@@ -14,6 +13,8 @@ use crate::wgsl::{
     HlslOptions, SpvOptions, WgslCapabilities, WgslStage, compile_to_hlsl, compile_to_spv,
     parse_and_validate, parse_and_validate_with_caps,
 };
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
 
 fn assert_invalid(label: &str, src: &str) {
     assert!(parse_and_validate(src).is_err(), "{label}: expected validation error for:\n{src}");

@@ -13,7 +13,9 @@ use super::ast::{
 use super::lexer::{Span, TokenKind, tokenize};
 use super::parser::parse_module;
 use super::{SpvOptions, compile_to_spv};
-use crate::builtin_spv::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
+
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
 
 fn call(name: &str, template_args: Vec<TemplateArg>, args: Vec<Expr>) -> Expr {
     Expr::Call { callee: name.to_owned(), template_args, args }
