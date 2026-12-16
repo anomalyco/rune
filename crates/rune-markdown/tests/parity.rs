@@ -734,5 +734,5 @@ fn unclosed_html_tag_with_quoted_gt_does_not_suppress_inner_tags_autolinks_or_an
     assert!(inline_html(r#"<a title="<b <https://ex.com/x""#).is_empty());
 
     let adv = format!("<a x=\"{}>\"", "<b y=\"".repeat(4_000));
-    assert_eq!(Parser::new(&adv).filter(|e| matches!(e, Event::InlineHtml(_))).count(), 0);
+    assert_eq!(inline_html(&adv), vec![r#"<b y="<b y=">"#]);
 }
