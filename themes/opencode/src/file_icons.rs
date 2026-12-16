@@ -334,36 +334,56 @@ fn apply_file_pack(state: &mut DynamicFileIcons, pack: ParsedFilePack<'_>) -> Re
 /// tables into the JSON pack format accepted by [`register_file_icons_json`].
 #[cfg(not(feature = "slim-web-icons"))]
 pub fn export_extra_json() -> String {
-    use serde_json::Value;
+    let mut out = String::new();
+    write_extra_json(&mut out).expect("file icon pack JSON");
+    out
+}
 
-    let mut icons = serde_json::Map::new();
-    for &icon in catalog::ALL {
-        if matches!(icon.name, "document" | "folder" | "folder-open") {
-            continue;
-        }
-        icons.insert(icon.name.to_owned(), serde_json::json!({ "view": icon.view, "body": icon.body }));
-    }
-    let mut file_names = serde_json::Map::new();
-    for &(key, icon) in catalog::FILE_NAMES {
-        file_names.insert(key.to_owned(), Value::String(icon.name.to_owned()));
-    }
-    let mut extensions = serde_json::Map::new();
+#[cfg(not(feature = "slim-web-icons"))]
+fn write_extra_json(out: &mut String) -> Result<(), rune_json::JsonError> {
+    let mut extra_icons: Vec<&Icon> = catalog::ALL
+        .iter()
+        .copied()
+        .filter(|icon| !matches!(icon.name, "document" | "folder" | "folder-open"))
+        .collect();
+    extra_icons.sort_unstable_by_key(|icon| icon.name);
+
+    let mut w = rune_json::JsonWriter::compact(out);
+    w.begin_object()?;
+    w.key("fileExtensions")?;
+    w.begin_object()?;
     for &(key, icon) in catalog::EXTENSIONS {
-        extensions.insert(key.to_owned(), Value::String(icon.name.to_owned()));
+        w.field_str(key, icon.name)?;
     }
-    let mut folder_names = serde_json::Map::new();
+    w.end_object()?;
+    w.key("fileNames")?;
+    w.begin_object()?;
+    for &(key, icon) in catalog::FILE_NAMES {
+        w.field_str(key, icon.name)?;
+    }
+    w.end_object()?;
+    w.key("folderNames")?;
+    w.begin_object()?;
     for &(key, closed, open) in catalog::FOLDER_NAMES {
-        folder_names.insert(
-            key.to_owned(),
-            Value::Array(vec![Value::String(closed.name.to_owned()), Value::String(open.name.to_owned())]),
-        );
+        w.key(key)?;
+        w.begin_array()?;
+        w.str(closed.name)?;
+        w.str(open.name)?;
+        w.end_array()?;
     }
-    let mut root = serde_json::Map::new();
-    root.insert("icons".to_owned(), Value::Object(icons));
-    root.insert("fileNames".to_owned(), Value::Object(file_names));
-    root.insert("fileExtensions".to_owned(), Value::Object(extensions));
-    root.insert("folderNames".to_owned(), Value::Object(folder_names));
-    serde_json::to_string(&Value::Object(root)).expect("file icon pack JSON")
+    w.end_object()?;
+    w.key("icons")?;
+    w.begin_object()?;
+    for icon in extra_icons {
+        w.key(icon.name)?;
+        w.begin_object()?;
+        w.field_str("body", icon.body)?;
+        w.field_f64("view", f64::from(icon.view))?;
+        w.end_object()?;
+    }
+    w.end_object()?;
+    w.end_object()?;
+    w.finish()
 }
 
 fn parse_string_map<'a>(

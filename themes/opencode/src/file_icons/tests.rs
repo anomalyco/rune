@@ -1,3 +1,5 @@
+use rune_json::Value;
+
 use super::{DynamicFileIcons, all, file, folder, has_registered_pack, register_file_icons_json, register_into};
 use crate::pack::{
     MAX_BODY_BYTES, MAX_DYNAMIC_ICONS, MAX_DYNAMIC_MAPPINGS, MAX_LEAKED_BYTES, MAX_NAME_BYTES, MAX_PACK_JSON_BYTES,
@@ -124,47 +126,51 @@ fn register_file_icons_enforces_size_caps_and_idempotent_skips() {
     assert!(register_file_icons_json(&long_body_json).is_err());
 
     // Public API rejects a pack exceeding MAX_DYNAMIC_MAPPINGS atomically without mutating global state.
-    let mut over_map = serde_json::Map::new();
-    for i in 0..=MAX_DYNAMIC_MAPPINGS {
-        over_map.insert(format!("w3r5cap{i}"), serde_json::Value::String("document".to_owned()));
-    }
-    let over_map_json = serde_json::to_string(&serde_json::json!({ "fileExtensions": over_map })).unwrap();
+    let over_map: Vec<(String, Value)> =
+        (0..=MAX_DYNAMIC_MAPPINGS).map(|i| (format!("w3r5cap{i}"), Value::String("document".to_owned()))).collect();
+    let over_map_json =
+        rune_json::to_string(&Value::Object(vec![("fileExtensions".to_owned(), Value::Object(over_map))])).unwrap();
     assert!(register_file_icons_json(&over_map_json).is_err());
 
     // Isolated registry verifies cumulative multi-call mapping, icon, and leaked-byte caps.
     let mut state = DynamicFileIcons::new();
-    let mut m1 = serde_json::Map::new();
-    for i in 0..1200 {
-        m1.insert(format!("isoexta{i}"), serde_json::Value::String("document".to_owned()));
-    }
-    assert_eq!(register_into(&mut state, &serde_json::json!({ "fileExtensions": m1 }).to_string()).unwrap(), (0, 1200));
+    let m1: Vec<(String, Value)> =
+        (0..1200).map(|i| (format!("isoexta{i}"), Value::String("document".to_owned()))).collect();
+    let m1_json = rune_json::to_string(&Value::Object(vec![("fileExtensions".to_owned(), Value::Object(m1))])).unwrap();
+    assert_eq!(register_into(&mut state, &m1_json).unwrap(), (0, 1200));
     assert_eq!(state.total_mappings(), 1200);
 
     // Re-registering same keys with different case adds 0 mappings (idempotent skip).
-    let repeat = serde_json::json!({ "fileExtensions": { "ISOEXTA0": "folder" } });
-    assert_eq!(register_into(&mut state, &repeat.to_string()).unwrap(), (0, 0));
+    let repeat = r#"{"fileExtensions":{"ISOEXTA0":"folder"}}"#;
+    assert_eq!(register_into(&mut state, repeat).unwrap(), (0, 0));
     assert_eq!(state.extensions.get("isoexta0").unwrap().name, "document");
 
     // Exceeding MAX_DYNAMIC_MAPPINGS rolls back atomically.
-    let mut m2 = serde_json::Map::new();
-    for i in 0..900 {
-        m2.insert(format!("isoextb{i}"), serde_json::Value::String("document".to_owned()));
-    }
-    assert!(register_into(&mut state, &serde_json::json!({ "fileExtensions": m2 }).to_string()).is_err());
+    let m2: Vec<(String, Value)> =
+        (0..900).map(|i| (format!("isoextb{i}"), Value::String("document".to_owned()))).collect();
+    let m2_json = rune_json::to_string(&Value::Object(vec![("fileExtensions".to_owned(), Value::Object(m2))])).unwrap();
+    assert!(register_into(&mut state, &m2_json).is_err());
     assert_eq!(state.total_mappings(), 1200);
 
     // Exceeding MAX_DYNAMIC_ICONS rolls back atomically.
-    let mut many_icons = serde_json::Map::new();
-    for i in 0..=MAX_DYNAMIC_ICONS {
-        many_icons.insert(format!("iso-ic-{i}"), serde_json::json!({ "view": 16.0, "body": "<path d=\"M0 0h1\"/>" }));
-    }
-    assert!(register_into(&mut state, &serde_json::json!({ "icons": many_icons }).to_string()).is_err());
+    let many_icons: Vec<(String, Value)> = (0..=MAX_DYNAMIC_ICONS)
+        .map(|i| {
+            let entry = Value::Object(vec![
+                ("view".to_owned(), Value::Float(16.0)),
+                ("body".to_owned(), Value::String("<path d=\"M0 0h1\"/>".to_owned())),
+            ]);
+            (format!("iso-ic-{i}"), entry)
+        })
+        .collect();
+    let many_icons_json =
+        rune_json::to_string(&Value::Object(vec![("icons".to_owned(), Value::Object(many_icons))])).unwrap();
+    assert!(register_into(&mut state, &many_icons_json).is_err());
     assert_eq!(state.icons.len(), 0);
 
     // Cumulative leaked-bytes cap blocks insertion exceeding MAX_LEAKED_BYTES.
     state.leaked_bytes = MAX_LEAKED_BYTES - 16;
-    let one = serde_json::json!({ "icons": { "iso-bytes": { "view": 16.0, "body": "<path d=\"M0 0h1\"/>" } } });
-    assert!(register_into(&mut state, &one.to_string()).is_err());
+    let one = r#"{"icons":{"iso-bytes":{"view":16.0,"body":"<path d=\"M0 0h1\"/>"}}}"#;
+    assert!(register_into(&mut state, one).is_err());
     assert!(state.icons.is_empty());
 }
 
@@ -185,11 +191,11 @@ fn full_catalog_lookup_tables_are_sorted_and_export_roundtrips() {
     assert_eq!(folder("github", false).name, "folder-github");
 
     let exported = super::export_extra_json();
-    let parsed: serde_json::Value = serde_json::from_str(&exported).expect("valid exported JSON");
-    assert_eq!(parsed["icons"].as_object().unwrap().len(), 311);
-    assert_eq!(parsed["fileNames"].as_object().unwrap().len(), 106);
-    assert_eq!(parsed["fileExtensions"].as_object().unwrap().len(), 125);
-    assert_eq!(parsed["folderNames"].as_object().unwrap().len(), 174);
+    let parsed = rune_json::parse_owned(&exported).expect("valid exported JSON");
+    assert_eq!(parsed.get("icons").and_then(Value::as_object).unwrap().len(), 311);
+    assert_eq!(parsed.get("fileNames").and_then(Value::as_object).unwrap().len(), 106);
+    assert_eq!(parsed.get("fileExtensions").and_then(Value::as_object).unwrap().len(), 125);
+    assert_eq!(parsed.get("folderNames").and_then(Value::as_object).unwrap().len(), 174);
 
     // Every exported icon & mapping is already inline, so isolated registration adds (0, 0)
     // and leaves the lock-free fast path intact.

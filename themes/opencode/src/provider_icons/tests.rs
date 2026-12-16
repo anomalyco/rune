@@ -1,3 +1,5 @@
+use rune_json::Value;
+
 use super::{
     DynamicProviderIcons, FALLBACK, NAMES, has_registered_pack, named, register_into, register_provider_icons_json,
 };
@@ -112,12 +114,14 @@ fn register_provider_icons_json_rejects_cycles_invalid_svg_and_malformed_packs_a
     assert!(named("test-w3r5-atomic-cyc").is_none());
 
     // Chain exceeding MAX_ALIAS_DEPTH is rejected.
-    let mut deep = serde_json::Map::new();
-    for i in 0..=MAX_ALIAS_DEPTH {
-        let target = if i == MAX_ALIAS_DEPTH { "synthetic".to_owned() } else { format!("test-w3r5-deep-{}", i + 1) };
-        deep.insert(format!("test-w3r5-deep-{i}"), serde_json::Value::String(target));
-    }
-    let deep_json = serde_json::to_string(&serde_json::Value::Object(deep)).unwrap();
+    let deep: Vec<(String, Value)> = (0..=MAX_ALIAS_DEPTH)
+        .map(|i| {
+            let target =
+                if i == MAX_ALIAS_DEPTH { "synthetic".to_owned() } else { format!("test-w3r5-deep-{}", i + 1) };
+            (format!("test-w3r5-deep-{i}"), Value::String(target))
+        })
+        .collect();
+    let deep_json = rune_json::to_string(&Value::Object(deep)).unwrap();
     assert!(register_provider_icons_json(&deep_json).is_err());
 
     // Dangling alias rolls back valid sibling.
@@ -145,34 +149,31 @@ fn register_provider_icons_enforces_size_and_cumulative_caps_atomically() {
     assert!(register_provider_icons_json(&long_body_json).is_err());
 
     // Public API rejects a single pack exceeding MAX_DYNAMIC_ICONS atomically without polluting global state.
-    let mut over_cap = serde_json::Map::new();
-    for i in 0..=MAX_DYNAMIC_ICONS {
-        over_cap.insert(format!("test-w3r5-cap-{i}"), serde_json::Value::String("synthetic".to_owned()));
-    }
-    let over_cap_json = serde_json::to_string(&serde_json::Value::Object(over_cap)).unwrap();
+    let over_cap: Vec<(String, Value)> = (0..=MAX_DYNAMIC_ICONS)
+        .map(|i| (format!("test-w3r5-cap-{i}"), Value::String("synthetic".to_owned())))
+        .collect();
+    let over_cap_json = rune_json::to_string(&Value::Object(over_cap)).unwrap();
     assert!(register_provider_icons_json(&over_cap_json).is_err());
     assert!(named("test-w3r5-cap-0").is_none());
 
     // Isolated registry verifies cumulative multi-call icon count and leaked-byte caps.
     let mut state = DynamicProviderIcons::new();
-    let mut batch1 = serde_json::Map::new();
-    for i in 0..600 {
-        batch1.insert(format!("iso-a-{i}"), serde_json::Value::String("synthetic".to_owned()));
-    }
-    assert_eq!(register_into(&mut state, &serde_json::Value::Object(batch1).to_string()).unwrap(), 600);
+    let batch1: Vec<(String, Value)> =
+        (0..600).map(|i| (format!("iso-a-{i}"), Value::String("synthetic".to_owned()))).collect();
+    let batch1_json = rune_json::to_string(&Value::Object(batch1)).unwrap();
+    assert_eq!(register_into(&mut state, &batch1_json).unwrap(), 600);
     assert_eq!(state.icons.len(), 600);
 
-    let mut batch2 = serde_json::Map::new();
-    for i in 0..500 {
-        batch2.insert(format!("iso-b-{i}"), serde_json::Value::String("synthetic".to_owned()));
-    }
-    assert!(register_into(&mut state, &serde_json::Value::Object(batch2).to_string()).is_err());
+    let batch2: Vec<(String, Value)> =
+        (0..500).map(|i| (format!("iso-b-{i}"), Value::String("synthetic".to_owned()))).collect();
+    let batch2_json = rune_json::to_string(&Value::Object(batch2)).unwrap();
+    assert!(register_into(&mut state, &batch2_json).is_err());
     assert_eq!(state.icons.len(), 600);
 
     // Cumulative leaked-bytes cap blocks an insertion that would exceed MAX_LEAKED_BYTES.
     state.leaked_bytes = MAX_LEAKED_BYTES - 16;
-    let one = serde_json::json!({ "iso-over-bytes": { "view": 24.0, "body": "<path d=\"M0 0h1v1Z\"/>" } });
-    assert!(register_into(&mut state, &one.to_string()).is_err());
+    let one = r#"{"iso-over-bytes":{"view":24.0,"body":"<path d=\"M0 0h1v1Z\"/>"}}"#;
+    assert!(register_into(&mut state, one).is_err());
     assert!(!state.icons.contains_key("iso-over-bytes"));
 }
 
@@ -216,11 +217,10 @@ fn full_catalog_deduplicates_shared_bodies_and_exports_valid_json() {
     assert!(lucid.body.len() < 2048, "lucidquery body unexpectedly large: {} B", lucid.body.len());
 
     let exported = super::export_extra_json();
-    let parsed: serde_json::Value = serde_json::from_str(&exported).expect("valid exported JSON");
-    let obj = parsed.as_object().expect("JSON object");
-    assert_eq!(obj.len(), 88);
-    assert_eq!(obj.get("chutes").and_then(serde_json::Value::as_str), Some("synthetic"));
-    assert_eq!(obj.get("kimi-for-coding").and_then(serde_json::Value::as_str), Some("moonshotai"));
+    let parsed = rune_json::parse_owned(&exported).expect("valid exported JSON");
+    assert_eq!(parsed.as_object().expect("JSON object").len(), 88);
+    assert_eq!(parsed.get("chutes").and_then(Value::as_str), Some("synthetic"));
+    assert_eq!(parsed.get("kimi-for-coding").and_then(Value::as_str), Some("moonshotai"));
     assert_eq!(register_provider_icons_json(&exported).expect("round-trip"), 0);
 }
 
