@@ -411,6 +411,35 @@ fn heard_wait_and_drift_handle_zero_negative_and_nonfinite_rates_and_offsets() {
         assert!((w - 0.02).abs() < 1e-12, "bias={bias:?} w={w:?}");
     }
     assert_eq!(heard_wait(latency, u32::MAX, f64::MIN_POSITIVE, 0.0, 0, None, None), 0.0);
+    let tiny_rate = heard_wait(latency, 1, 1e-20, 0.0, 1, None, None);
+    assert!(tiny_rate.is_finite() && tiny_rate <= MAX_HEARD_WAIT_SECS, "tiny_rate={tiny_rate:?}");
+    assert_eq!(tiny_rate, MAX_HEARD_WAIT_SECS);
+    assert!(Duration::try_from_secs_f64(tiny_rate).is_ok());
+    let tiny_rate_clock = heard_wait(
+        latency,
+        1,
+        1e-20,
+        0.0,
+        1,
+        Some((0, 48_000, 1_000)),
+        Some((1_000, 10_000_000)),
+    );
+    assert_eq!(tiny_rate_clock, MAX_HEARD_WAIT_SECS);
+    assert!(Duration::try_from_secs_f64(tiny_rate_clock).is_ok());
+    let slack_capped = heard_wait(
+        Duration::from_secs(3_600),
+        0,
+        1_000.0,
+        0.0,
+        3_600_400,
+        Some((0, 1_000, 1_000)),
+        Some((1_000, 10_000_000)),
+    );
+    assert_eq!(slack_capped, MAX_HEARD_WAIT_SECS);
+    let huge_latency = heard_wait(Duration::from_secs(100_000), 0, 48_000.0, 0.0, 0, None, None);
+    assert_eq!(huge_latency, MAX_LATENCY_WAIT_SECS);
+    assert!(Duration::try_from_secs_f64(huge_latency).is_ok());
+    assert_eq!(heard_wait(Duration::MAX, 0, 0.0, 0.0, 0, None, None), MAX_LATENCY_WAIT_SECS);
 
     let mut drift = Drift::default();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

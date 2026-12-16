@@ -24,6 +24,11 @@ pub(super) const SMOOTH: f64 = 0.1;
 pub(super) const SETTLE: Duration = Duration::from_secs(1);
 /// The device clock's wait is trusted only this far past the buffer estimate.
 pub(super) const POSITION_SLACK: f64 = 0.5;
+/// Default upper bound (seconds) returned by [`heard_wait`] so `Duration::try_from_secs_f64` and
+/// `Instant::checked_add` always succeed even for tiny sample rates.
+pub(super) const MAX_HEARD_WAIT_SECS: f64 = 3_600.0;
+/// Hard ceiling (seconds) applied when reported device latency exceeds [`MAX_HEARD_WAIT_SECS`].
+pub(super) const MAX_LATENCY_WAIT_SECS: f64 = 86_400.0;
 /// Raised-cosine de-click ramp duration (~8 ms: 384 frames at 48 kHz).
 pub(super) const RAMP_DURATION: Duration = Duration::from_millis(8);
 
@@ -488,7 +493,8 @@ impl Drift {
 /// Seconds until the next sample written to the device buffer is heard. Running, computes
 /// `written / rate - position / frequency - age` from `IAudioClock::GetPosition`
 /// (`qpc_100ns` is in 100 ns units) and QPC; falls back to `(latency + padding / rate + bias).max(0)`
-/// when stopped, unavailable, or outside `[0, buffered + POSITION_SLACK]`.
+/// when stopped, unavailable, or outside `[0, buffered + POSITION_SLACK]`, clamped to a safe
+/// finite ceiling so `Duration::try_from_secs_f64` always succeeds.
 pub(super) fn heard_wait(
     latency: Duration,
     padding: u32,
@@ -498,12 +504,13 @@ pub(super) fn heard_wait(
     reading: Option<(u64, u64, u64)>,
     qpc: Option<(i64, i64)>,
 ) -> f64 {
+    let max_wait = MAX_HEARD_WAIT_SECS.max(latency.as_secs_f64().min(MAX_LATENCY_WAIT_SECS));
     if !rate.is_finite() || rate <= 0.0 {
-        return latency.as_secs_f64().max(0.0);
+        return latency.as_secs_f64().clamp(0.0, max_wait);
     }
     let bias = if bias.is_finite() { bias } else { 0.0 };
     let buffered = latency.as_secs_f64() + f64::from(padding) / rate + bias;
-    let buffered = if buffered.is_finite() && buffered > 0.0 { buffered } else { 0.0 };
+    let buffered = if buffered.is_finite() && buffered > 0.0 { buffered.min(max_wait) } else { 0.0 };
     let (Some((position, frequency, qpc_100ns)), Some((qpc_now, qpc_freq))) = (reading, qpc) else {
         return buffered;
     };
@@ -514,7 +521,7 @@ pub(super) fn heard_wait(
     let now_100ns = (i128::from(qpc_now) * 10_000_000) / i128::from(qpc_freq);
     let age = (now_100ns - i128::from(qpc_100ns)) as f64 / 1e7;
     let wait = written as f64 / rate - played - age;
-    if (0.0..=buffered + POSITION_SLACK).contains(&wait) { wait } else { buffered }
+    if (0.0..=buffered + POSITION_SLACK).contains(&wait) { wait.min(max_wait) } else { buffered }
 }
 
 #[cfg(test)]

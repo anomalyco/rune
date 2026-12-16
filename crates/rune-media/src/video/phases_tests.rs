@@ -819,7 +819,7 @@ fn observe_and_open_sanitize_nonfinite_negative_zero_and_infinite_durations() {
         c.open(Ok(Meta { duration: bad, size: Some((64, 36)), frame: Some(0.25), sound: false }));
         assert_eq!(c.duration, None, "bad={bad:?}");
         assert_eq!(c.time, 3.0, "bad={bad:?}");
-        assert_eq!(c.pending, Some(Pending::Seek(Seek::exact(3.0))), "bad={bad:?}");
+        assert_eq!(c.pending, Some(Pending::Seek(crate::video::Seek::exact(3.0))), "bad={bad:?}");
 
         let mut c_nan = Control::default();
         c_nan.time = f64::NAN;
@@ -849,7 +849,7 @@ fn observe_and_open_sanitize_nonfinite_negative_zero_and_infinite_durations() {
     step(&mut c, Event::Seek { to: f64::INFINITY, exact: true });
     assert_eq!(c.time, 0.0);
     c.poster_at = Some(0.5);
-    c.pending = Some(Pending::Seek(Seek::exact(1.5)));
+    c.pending = Some(Pending::Seek(crate::video::Seek::exact(1.5)));
     assert!(overtaken(&c));
 
     let mut live = Control::default();

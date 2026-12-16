@@ -776,3 +776,63 @@ fn step_after_exact_seek_in_second_half_moves_from_presented_frame_on_windows() 
     assert_eq!(rig.asked().0, None);
     assert!(!rig.player.is_seeking());
 }
+
+#[test]
+fn unknown_duration_live_time_and_eos_preserve_position_and_end_without_audio_endpoint() {
+    let player = Player::audio("missing.mp3");
+    let pipe = Pipe::new(Inbox::default());
+    let now = rune_core::time::now();
+    let meta = Meta { duration: 0.0, size: None, frame: None, sound: true };
+    player.shared.ctl.lock().unwrap().open(Ok(meta));
+    phases::step(&mut player.shared.ctl.lock().unwrap(), phases::Event::Play);
+    {
+        let mut native = player.shared.native.lock().unwrap();
+        native.pipe = Some(pipe.clone());
+        native.rate = 1.0;
+        native.playing = true;
+        native.clock.set(Some(Anchor { at: now, pos: 4.5, rate: 0.0 }));
+        native.phase = Phase::Playing { clock: Anchor { at: now, pos: 4.5, rate: 0.0 } };
+    }
+    assert_eq!(live_time(&player.shared, true), Some(4.5));
+    for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut native = player.shared.native.lock().unwrap();
+        native.facts = Some(Facts {
+            meta: Meta { duration: bad, size: None, frame: None, sound: true },
+            picture: None,
+            sound: Some(mf::Sound { channels: 2, rate: 48_000 }),
+            hardware: false,
+            gpu: false,
+        });
+        drop(native);
+        assert_eq!(live_time(&player.shared, true), Some(4.5), "bad={bad:?}");
+    }
+    for bad_pos in [-0.5, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        player.shared.native.lock().unwrap().clock.set(Some(Anchor { at: now, pos: bad_pos, rate: 0.0 }));
+        assert_eq!(live_time(&player.shared, true).map(f64::to_bits), Some(0.0_f64.to_bits()));
+    }
+    player.shared.native.lock().unwrap().clock.set(Some(Anchor { at: now, pos: 4.5, rate: 0.0 }));
+
+    let generation = player.shared.native.lock().unwrap().seeks.current().0;
+    step_eos(&mut pipe.lock().eos, EosEvent::ClipEnded { generation, audio_end: Some(8.0) });
+    drive(&player.shared);
+    assert!(matches!(player.shared.native.lock().unwrap().phase, Phase::Playing { .. }));
+
+    step_eos(&mut pipe.lock().eos, EosEvent::ClipEnded { generation, audio_end: None });
+    drive(&player.shared);
+    assert_eq!(player.shared.native.lock().unwrap().phase, Phase::Ended { at: 4.5 });
+    assert_eq!(player.state(), PlayerState::Ended);
+    assert_eq!(player.time(), 4.5);
+
+    let rig = rig();
+    rig.player.shared.ctl.lock().unwrap().duration = None;
+    rig.native().facts.as_mut().unwrap().meta.duration = 0.0;
+    let start = rune_core::time::now();
+    rig.plays_from_two(start);
+    rig.decodes(4.0);
+    rig.show(start + Duration::from_millis(2_000));
+    rig.decoder_ends();
+    rig.show(start + Duration::from_millis(2_100));
+    assert_eq!(rig.phase(), Phase::Ended { at: 4.0 });
+    assert_eq!(rig.player.state(), PlayerState::Ended);
+    assert!((rig.player.time() - 4.1).abs() < 1e-9, "time={}", rig.player.time());
+}

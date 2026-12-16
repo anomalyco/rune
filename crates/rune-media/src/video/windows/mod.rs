@@ -37,6 +37,7 @@ pub(super) use self::probe::probe_info;
 
 use super::*;
 use crate::lock::lock;
+use crate::video::phases::sanitize_non_neg;
 use decoder::{Facts, Job};
 use inbox::{Decoded, News, Pic, Pick, Pipe, SeekAsk};
 use machine::{Effect, Event, Phase};
@@ -143,16 +144,18 @@ pub(super) fn drive(shared: &Arc<Shared>) {
                 let inbox = p.lock();
                 (inbox.eos.is_ended(generation), inbox.eos.audio_end(generation))
             });
-            let duration = c.duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
-            let pos = clock.position(now);
-            let duration_end = (duration.is_finite() && duration > 0.0)
-                .then(|| (clock.pos / duration).floor() * duration + duration);
-            let end = match (duration_end, audio_end.filter(|_| native.sounding(&c))) {
+            let duration = known_duration(&c);
+            let pos = sanitize_non_neg(clock.position(now));
+            let duration_end = duration
+                .map(|d| (sanitize_non_neg(clock.pos) / d).floor() * d + d)
+                .filter(|e| e.is_finite());
+            let end = match (duration_end, audio_end.filter(|a| a.is_finite() && native.sounding(&c))) {
                 (Some(d), Some(a)) => Some(d.max(a)),
                 (a, b) => a.or(b),
             };
-            if ended && end.is_some_and(|end| pos >= end) {
-                native.end(shared, &mut c, duration, duration);
+            if ended && end.is_none_or(|e| pos >= e) {
+                let at = duration.unwrap_or(pos);
+                native.end(shared, &mut c, at, pos);
             }
         }
         _ => {}
@@ -469,9 +472,9 @@ impl Native {
             };
             self.follow_layer(presented);
             if let (true, Phase::Playing { clock }, Some(shown)) = (ended, self.phase, self.shown) {
-                let duration = c.duration.unwrap_or(0.0);
-                if clock.position(target) >= self.end_pos(c, shown, audio_end) {
-                    self.end(shared, c, shown, duration);
+                let pos = clock.position(target);
+                if pos >= self.end_pos(c, shown, audio_end) {
+                    self.end(shared, c, shown, pos);
                 }
             }
             return;
@@ -512,14 +515,13 @@ impl Native {
     /// Unwrapped media time at which playback ends once the clip's streams reached EOS.
     fn end_pos(&self, c: &Control, shown: f64, audio_end: Option<f64>) -> f64 {
         let frame = self.facts.map_or(DEFAULT_FRAME, |f| f.meta.frame_step());
-        let duration = c.duration.unwrap_or(0.0);
-        let end = if duration.is_finite() && duration > 0.0 {
-            (shown / duration).floor() * duration + duration
-        } else {
-            shown + frame
-        };
+        let shown = sanitize_non_neg(shown);
+        let end = known_duration(c)
+            .map(|d| (shown / d).floor() * d + d)
+            .filter(|e| e.is_finite())
+            .unwrap_or(shown + frame);
         let end = end.max(shown + frame);
-        match audio_end.filter(|_| self.sounding(c)) {
+        match audio_end.filter(|a| a.is_finite() && self.sounding(c)) {
             Some(a) => end.max(a),
             None => end,
         }
@@ -541,23 +543,22 @@ impl Native {
         if !empty {
             return;
         }
-        let duration = c.duration.unwrap_or(0.0);
         let clock = match self.phase {
             Phase::Playing { clock } => clock,
-            Phase::Buffering { at, play: true, .. } if ended => return self.end(shared, c, at, duration),
+            Phase::Buffering { at, play: true, .. } if ended => return self.end(shared, c, at, at),
             Phase::Buffering { at, play: false, .. } if ended => return self.event(shared, c, Event::Ended { at }),
             _ => return,
         };
+        let pos = clock.position(target);
         // Played from a hold with no picture: nothing is left to show.
         if ended && self.shown.is_none() {
-            return self.end(shared, c, clock.pos, duration);
+            return self.end(shared, c, clock.pos, pos);
         }
-        let pos = clock.position(target);
         let frame = self.facts.map_or(DEFAULT_FRAME, |f| f.meta.frame_step());
         let shown = self.shown.unwrap_or(clock.pos);
         if ended {
             if pos >= self.end_pos(c, shown, audio_end) {
-                self.end(shared, c, shown, duration);
+                self.end(shared, c, shown, pos);
             }
         } else if !video_ended && pos > shown + frame * 2.0 + 0.1 {
             self.event(shared, c, Event::Stalled { at: shown + frame });
@@ -565,9 +566,11 @@ impl Native {
     }
 
     /// The last picture showed (or the last sound played) and the decoder didn't loop. Looping
-    /// turned on since starts the clip again from zero.
-    fn end(&mut self, shared: &Arc<Shared>, c: &mut Control, at: f64, duration: f64) {
-        if c.observe(duration, true) {
+    /// turned on since starts the clip again from zero. When the clip's duration is unknown,
+    /// `fallback_time` preserves the sanitized playback position instead of resetting to `0.0`.
+    fn end(&mut self, shared: &Arc<Shared>, c: &mut Control, at: f64, fallback_time: f64) {
+        let observed = known_duration(c).unwrap_or_else(|| sanitize_non_neg(fallback_time));
+        if c.observe(observed, true) {
             c.pending = Some(Pending::Seek(Seek::exact(0.0)));
             return;
         }
@@ -648,6 +651,11 @@ impl Native {
         }
         (true, Some(clock.when(shown + frame).max(now)))
     }
+}
+
+/// Finite, strictly positive clip duration on `c`, or `None` when unknown.
+fn known_duration(c: &Control) -> Option<f64> {
+    c.duration.filter(|d| d.is_finite() && *d > 0.0)
 }
 
 /// Unwrapped seconds (counting on through loops) as the clip's own time.

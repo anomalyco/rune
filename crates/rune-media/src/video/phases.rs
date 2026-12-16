@@ -17,7 +17,7 @@ pub(super) const LOAD_PATIENCE: Duration = Duration::from_secs(30);
 
 /// Returns `t` when finite and strictly positive, otherwise `0.0`.
 #[inline]
-fn sanitize_non_neg(t: f64) -> f64 {
+pub(super) fn sanitize_non_neg(t: f64) -> f64 {
     if t.is_finite() && t > 0.0 { t } else { 0.0 }
 }
 
