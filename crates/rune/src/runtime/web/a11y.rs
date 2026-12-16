@@ -74,13 +74,15 @@ pub(crate) struct A11yMirror {
     built: bool,
     root_dir: Option<&'static str>,
     root_lang: Option<crate::text::Language>,
+    labels_epoch: u64,
     focused_path: String,
     json: String,
     patch: patch::PatchState,
     patch_json: String,
-    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, focus,
-    /// inline-link index, caret selection digest, and quantized CSS-pixel bounds bits it was read at.
-    focus_at: (u64, u64, String, Option<usize>, u64, [u32; 4]),
+    /// The focus proxy last sent (`web_a11y_focus`), and the commit, live-text generation, label
+    /// epoch, focus path, inline-link index, caret selection digest, and quantized CSS-pixel
+    /// bounds bits it was read at.
+    focus_at: (u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
     focus_json: String,
 }
 
@@ -430,3 +432,6 @@ mod positioned_tests;
 #[cfg(test)]
 #[path = "a11y/focus_tests.rs"]
 mod focus_tests;
+#[cfg(test)]
+#[path = "a11y/field_labels_tests.rs"]
+mod field_labels_tests;
