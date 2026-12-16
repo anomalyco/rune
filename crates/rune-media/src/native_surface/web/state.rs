@@ -338,8 +338,10 @@ pub struct WebExternalCpuDrawPlan {
 /// Computes the clipped 2D canvas transform for drawing a `frame_size` buffer into `draw_rect`
 /// (`[x, y, w, h]`) constrained by `draw_clip` (`[x0, y0, x1, y1]`).
 ///
-/// Returns `None` when the frame has invalid dimensions, the draw/clip intersection is empty, or
-/// opacity is non-positive.
+/// Returns `None` when the frame has invalid dimensions, `draw_rect` or `draw_clip` contains
+/// non-finite coordinates, the draw/clip intersection is empty, or the effective opacity
+/// magnitude (`opacity.abs()`, preserving the sign-bit invert flag set by
+/// `SurfaceDraw::with_invert_colors`) is non-finite or zero.
 #[allow(dead_code)]
 #[must_use]
 pub fn plan_cpu_draw(
@@ -356,17 +358,21 @@ pub fn plan_cpu_draw(
     if frame_size[0] == 0 || frame_size[1] == 0 || !orient.is_valid() {
         return None;
     }
-    if !opacity.is_finite() || opacity <= 0.0 {
+    let alpha = opacity.abs();
+    if !alpha.is_finite() || alpha <= 0.0 {
         return None;
     }
     let [rx, ry, rw, rh] = draw_rect;
     if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0 {
         return None;
     }
+    if !draw_clip.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let clip_x0 = f64::from(rx).max(f64::from(draw_clip[0]));
     let clip_y0 = f64::from(ry).max(f64::from(draw_clip[1]));
-    let clip_x1 = f64::from(rx + rw).min(f64::from(draw_clip[2]));
-    let clip_y1 = f64::from(ry + rh).min(f64::from(draw_clip[3]));
+    let clip_x1 = (f64::from(rx) + f64::from(rw)).min(f64::from(draw_clip[2]));
+    let clip_y1 = (f64::from(ry) + f64::from(rh)).min(f64::from(draw_clip[3]));
     let clip_w = clip_x1 - clip_x0;
     let clip_h = clip_y1 - clip_y0;
     if !clip_w.is_finite() || !clip_h.is_finite() || clip_w <= 0.0 || clip_h <= 0.0 {
@@ -404,7 +410,7 @@ pub fn plan_cpu_draw(
         clip: [clip_x0, clip_y0, clip_w, clip_h],
         transform: [a, b, c, d, e, f],
         src_size: [sw, sh],
-        alpha: f64::from(opacity.clamp(0.0, 1.0)),
+        alpha: f64::from(alpha.clamp(0.0, 1.0)),
         smoothing: matches!(filter, ImageFilter::Linear),
     })
 }

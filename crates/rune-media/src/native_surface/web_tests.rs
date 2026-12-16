@@ -410,3 +410,91 @@ fn native_surface_push_and_clear_wake_outside_lock_and_advance_revision() {
     assert_eq!(wakes.load(Ordering::SeqCst), 3);
     assert!(unlocked.load(Ordering::SeqCst));
 }
+
+#[test]
+fn plan_cpu_draw_preserves_negative_invert_opacity_and_rejects_nan_clip() {
+    let rect = [10.0, 20.0, 100.0, 100.0];
+    let clip = [0.0, 0.0, 200.0, 200.0];
+
+    // Negative opacity encodes the invert-colors sign bit; its magnitude is the draw alpha.
+    for (opacity, expected_alpha) in [(-1.0_f32, 1.0_f64), (-0.5, 0.5), (-2.5, 1.0)] {
+        let plan = plan_cpu_draw(
+            [100, 100],
+            rect,
+            clip,
+            SurfaceFit::Fit,
+            SurfacePlace::CENTRED,
+            opacity,
+            ImageFilter::Linear,
+            Orient::UP,
+            false,
+        )
+        .expect("inverted-opacity draw must remain visible");
+        assert!(
+            (plan.alpha - expected_alpha).abs() < 1e-6,
+            "opacity={opacity} alpha={} expected={expected_alpha}",
+            plan.alpha
+        );
+    }
+
+    // Zero (either sign) and non-finite opacity return None.
+    for opacity in [0.0_f32, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(
+            plan_cpu_draw(
+                [100, 100],
+                rect,
+                clip,
+                SurfaceFit::Fit,
+                SurfacePlace::CENTRED,
+                opacity,
+                ImageFilter::Linear,
+                Orient::UP,
+                false,
+            )
+            .is_none(),
+            "opacity={opacity} must be rejected"
+        );
+    }
+
+    // Any non-finite clip bound returns None instead of being absorbed by `max`/`min`.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for idx in 0..4 {
+            let mut bad_clip = clip;
+            bad_clip[idx] = bad;
+            assert!(
+                plan_cpu_draw(
+                    [100, 100],
+                    rect,
+                    bad_clip,
+                    SurfaceFit::Fit,
+                    SurfacePlace::CENTRED,
+                    1.0,
+                    ImageFilter::Linear,
+                    Orient::UP,
+                    false,
+                )
+                .is_none(),
+                "clip[{idx}]={bad} must be rejected"
+            );
+        }
+    }
+
+    // Computing right/bottom edges in `f64` preserves small extents at large `f32` origins
+    // where `rx + rw` would round back down to `rx` (2^30 has ULP 128 in `f32`).
+    let origin = 1_073_741_824.0_f32;
+    let extent = 32.0_f32;
+    let wide = plan_cpu_draw(
+        [32, 32],
+        [origin, origin, extent, extent],
+        [0.0, 0.0, 2_147_483_648.0_f32, 2_147_483_648.0_f32],
+        SurfaceFit::Stretch,
+        SurfacePlace::CENTRED,
+        1.0,
+        ImageFilter::Linear,
+        Orient::UP,
+        false,
+    )
+    .expect("f64 clip extent must preserve non-empty intersection");
+    assert_eq!(wide.clip[2], 32.0);
+    assert_eq!(wide.clip[3], 32.0);
+}

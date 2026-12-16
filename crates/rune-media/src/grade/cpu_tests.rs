@@ -195,3 +195,142 @@ fn pass_chain_ordering_and_identity_bypass() {
         Err(GradeError::UnsupportedOnCpu("custom WGSL stage"))
     );
 }
+
+#[test]
+fn rgba_image_f32_rejects_oversized_dimensions_and_guards_mutated_public_fields() {
+    let over = crate::frame::MAX_FRAME_DIMENSION + 1;
+    assert_eq!(RgbaImageF32::new(0, 4, Vec::new()), Err(GradeError::ZeroDimensions));
+    assert_eq!(RgbaImageF32::new(4, 0, Vec::new()), Err(GradeError::ZeroDimensions));
+    assert_eq!(RgbaImageF32::solid(0, 4, [0.0; 4]), Err(GradeError::ZeroDimensions));
+    assert!(matches!(
+        RgbaImageF32::new(over, 1, Vec::new()),
+        Err(GradeError::PoolBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        RgbaImageF32::new(1, over, Vec::new()),
+        Err(GradeError::PoolBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        RgbaImageF32::solid(over, 1, [0.0; 4]),
+        Err(GradeError::PoolBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        RgbaImageF32::new(u32::MAX, u32::MAX, Vec::new()),
+        Err(GradeError::PoolBudgetExceeded { .. })
+    ));
+    assert!(matches!(
+        RgbaImageF32::solid(u32::MAX, u32::MAX, [0.0; 4]),
+        Err(GradeError::PoolBudgetExceeded { .. })
+    ));
+
+    // Mutated public fields return `[0.0; 4]` from `pixel` instead of panicking or wrapping.
+    let zero = RgbaImageF32 { width: 0, height: 0, pixels: Vec::new() };
+    assert_eq!(zero.pixel(0, 0), [0.0; 4]);
+    let short = RgbaImageF32 { width: 4, height: 4, pixels: vec![[1.0, 0.0, 0.0, 1.0]] };
+    assert_eq!(short.pixel(0, 0), [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(short.pixel(3, 3), [0.0; 4]);
+    let huge = RgbaImageF32 { width: u32::MAX, height: u32::MAX, pixels: Vec::new() };
+    assert_eq!(huge.pixel(u32::MAX, u32::MAX), [0.0; 4]);
+
+    // `evaluate_chain` validates primary and secondary images before stepping stages.
+    let id = GradeChain::new();
+    assert_eq!(evaluate_chain(&zero, None, &id), Err(GradeError::ZeroDimensions));
+    assert!(matches!(evaluate_chain(&huge, None, &id), Err(GradeError::PoolBudgetExceeded { .. })));
+    assert_eq!(
+        evaluate_chain(&short, None, &id),
+        Err(GradeError::DimensionMismatch { expected: [4, 4], actual: [1, 1] })
+    );
+
+    let valid = RgbaImageF32::solid(2, 2, [0.5; 4]).expect("valid");
+    let wipe = GradeChain::new().with_wipe(WipeComposite::vertical(0.5));
+    assert_eq!(evaluate_chain(&valid, Some(&zero), &wipe), Err(GradeError::ZeroDimensions));
+    assert!(matches!(
+        evaluate_chain(&valid, Some(&huge), &wipe),
+        Err(GradeError::PoolBudgetExceeded { .. })
+    ));
+    let short_sec = RgbaImageF32 { width: 2, height: 2, pixels: vec![[0.5; 4]] };
+    assert_eq!(
+        evaluate_chain(&valid, Some(&short_sec), &wipe),
+        Err(GradeError::DimensionMismatch { expected: [2, 2], actual: [1, 1] })
+    );
+
+    // Non-identity stages sanitize non-finite inputs and outputs without producing `NaN`.
+    let weird = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    assert!(eval_primary(weird, &PrimaryGrade::identity())[0].is_nan());
+
+    let primary = eval_primary(
+        weird,
+        &PrimaryGrade::identity().with_exposure(1.0).with_saturation(0.5),
+    );
+    assert!(primary.iter().all(|v| v.is_finite()), "primary={primary:?}");
+
+    let cdl = eval_cdl(
+        weird,
+        &AscCdl::identity().with_slope([1.5, 1.0, 0.5]).with_saturation(0.5),
+    );
+    assert!(cdl.iter().all(|v| v.is_finite()), "cdl={cdl:?}");
+
+    let cdl_overflow = eval_cdl(
+        [f32::INFINITY; 3],
+        &AscCdl::identity().with_power([100.0; 3]).with_saturation(0.5),
+    );
+    assert!(cdl_overflow.iter().all(|v| v.is_finite()), "cdl_overflow={cdl_overflow:?}");
+
+    let lut = Arc::new(Lut3d::identity(3).expect("lut"));
+    let lut_out = eval_lut(weird, &LutStage::new(Arc::clone(&lut)).with_intensity(0.5));
+    assert!(lut_out.iter().all(|v| v.is_finite()), "lut_out={lut_out:?}");
+    let full_lut = LutStage::new(lut).with_intensity(1.0);
+    assert_eq!(eval_lut([f32::INFINITY; 3], &full_lut), [1.0, 1.0, 1.0]);
+    assert_eq!(eval_lut(weird, &full_lut), [0.0, 1.0, 0.0]);
+
+    let grain = eval_grain_pixel(weird, 3, 5, &FilmGrain::new(0.5, 7));
+    assert!(grain.iter().all(|v| v.is_finite()), "grain={grain:?}");
+
+    let wipe_blend = eval_wipe_pixel(
+        [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 1.0],
+        [f32::INFINITY, 1.0, f32::INFINITY, f32::NAN],
+        [0.5, 0.5],
+        &WipeComposite::blend(0.5),
+    );
+    assert!(wipe_blend.iter().all(|v| v.is_finite()), "wipe_blend={wipe_blend:?}");
+
+    let wipe_diff = eval_wipe_pixel(
+        [f32::INFINITY; 4],
+        [f32::INFINITY; 4],
+        [0.5, 0.5],
+        &WipeComposite::difference(2.0),
+    );
+    assert!(wipe_diff.iter().all(|v| v.is_finite()), "wipe_diff={wipe_diff:?}");
+
+    let wipe_uv = eval_wipe_pixel(
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [f32::NAN, f32::INFINITY],
+        &WipeComposite::vertical(0.5).with_feather(0.2),
+    );
+    assert!(wipe_uv.iter().all(|v| v.is_finite()), "wipe_uv={wipe_uv:?}");
+
+    // Endpoint mixes return `a` / `b` directly so sanitized `±1e16` values do not swallow small endpoints.
+    let dest = [0.25, 0.5, 0.75, 1.0];
+    assert_eq!(
+        eval_wipe_pixel([f32::INFINITY; 4], dest, [0.5, 0.5], &WipeComposite::blend(1.0)),
+        dest
+    );
+    assert_eq!(
+        eval_wipe_pixel([f32::INFINITY; 4], dest, [0.75, 0.5], &WipeComposite::vertical(0.5)),
+        dest
+    );
+    assert_eq!(
+        eval_wipe_pixel(dest, [f32::INFINITY; 4], [0.5, 0.5], &WipeComposite::blend(0.0)),
+        dest
+    );
+    assert_eq!(
+        eval_wipe_pixel(
+            [f32::INFINITY; 4],
+            [f32::INFINITY; 4],
+            [0.5, 0.5],
+            &WipeComposite::vertical(0.5).with_divider(0.04, [0.0, 1.0, 0.0, 1.0]),
+        ),
+        [0.0, 1.0, 0.0, 1.0]
+    );
+}

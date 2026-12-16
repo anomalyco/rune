@@ -135,16 +135,19 @@ pub(crate) fn bt2390_eetf_edr(e_edr: f32, content_edr: f32, target_edr: f32) -> 
 pub fn tone_map_bt2390(rgb: [f32; 3], content_peak_nits: f32, edr_headroom: f32) -> [f32; 3] {
     let target_edr = sanitize_headroom(edr_headroom);
     let content_edr = sanitize_peak_nits(content_peak_nits) / SDR_REFERENCE_WHITE_NITS;
-    let r = rgb[0].max(0.0);
-    let g = rgb[1].max(0.0);
-    let b = rgb[2].max(0.0);
+    let [r, g, b] = rgb.map(|c| if c.is_nan() || c <= 0.0 { 0.0 } else { c.min(f32::MAX) });
     let peak = r.max(g).max(b);
     if peak <= 0.0 {
         return [0.0; 3];
     }
     let mapped = bt2390_eetf_edr(peak, content_edr, target_edr);
-    let scale = mapped / peak;
-    [r * scale, g * scale, b * scale]
+    [(r / peak) * mapped, (g / peak) * mapped, (b / peak) * mapped]
+}
+
+/// Clamps `x` into `[0.0, 1.0]`, mapping `NaN` and negative non-finite values to `0.0`.
+#[inline]
+fn clamp_unit_clean(x: f32) -> f32 {
+    if x.is_nan() || x <= 0.0 { 0.0 } else { x.min(1.0) }
 }
 
 /// Packs `Uniforms.hdr = [content_edr, target_edr, src_max_pq, dst_max_pq]` for `video.wgsl`.
@@ -164,15 +167,26 @@ pub(crate) fn hdr_uniform(transfer: Transfer, peak_nits: Option<f32>, effective_
 
 /// Decodes source-gamut RGB according to `transfer` (without tone mapping).
 ///
-/// `Transfer::Linear` stays completely unclamped; `Transfer::Pq` and `Transfer::Hlg` clamp input
-/// signal codes to `[0, 1]` and return unclamped linear EDR (`1.0 == 203 cd/m²`).
+/// `Transfer::Linear` preserves all finite channels unclamped (including HDR `> 1.0` and
+/// negative wide-gamut values) while mapping `NaN` and `-Inf` to `0.0` and `+Inf` to
+/// `f32::MAX`. `Transfer::Pq`, `Transfer::Hlg`, `Transfer::Srgb`, and `Transfer::Bt709`
+/// clamp input signal codes to `[0, 1]` (mapping `NaN` to `0.0`); `Pq` and `Hlg` return
+/// unclamped linear EDR (`1.0 == 203 cd/m²`).
 #[inline]
 pub(crate) fn decode_rgb_linear(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut) -> [f32; 3] {
     match transfer {
-        Transfer::Linear => rgb,
-        Transfer::Hlg => hlg_to_linear_edr_rgb(rgb.map(|x| x.clamp(0.0, 1.0)), gamut),
-        Transfer::Pq => rgb.map(|x| pq_to_linear_edr(x.clamp(0.0, 1.0))),
-        Transfer::Srgb | Transfer::Bt709 => rgb.map(|x| super::linear(x.clamp(0.0, 1.0), transfer)),
+        Transfer::Linear => rgb.map(|c| {
+            if c.is_finite() {
+                c
+            } else if c > 0.0 {
+                f32::MAX
+            } else {
+                0.0
+            }
+        }),
+        Transfer::Hlg => hlg_to_linear_edr_rgb(rgb.map(clamp_unit_clean), gamut),
+        Transfer::Pq => rgb.map(|x| pq_to_linear_edr(clamp_unit_clean(x))),
+        Transfer::Srgb | Transfer::Bt709 => rgb.map(|x| super::linear(clamp_unit_clean(x), transfer)),
     }
 }
 
