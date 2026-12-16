@@ -1,6 +1,6 @@
 use super::{
     format_windows_version, from_android_release, from_apple_product_version, from_uname,
-    os_version, parse_dotted_version, parse_os_release,
+    os_version, parse_dotted_version, parse_os_release, parse_simulator_runtime_version,
 };
 
 #[test]
@@ -47,6 +47,58 @@ fn apple_product_version_formats_macos_and_ios() {
     assert_eq!(ios.to_string(), "iOS 27.0.1");
 
     assert_eq!(from_apple_product_version("macOS", "  "), None);
+}
+
+#[test]
+fn simulator_runtime_version_parses_valid_and_rejects_missing_or_invalid() {
+    let ios18 = parse_simulator_runtime_version("iOS", Some("18.2")).unwrap();
+    assert_eq!(ios18.name(), "iOS");
+    assert_eq!(ios18.version(), "18.2");
+    assert_eq!(ios18.major(), Some(18));
+    assert_eq!(ios18.minor(), Some(2));
+    assert_eq!(ios18.patch(), None);
+    assert_eq!(ios18.build(), None);
+    assert_eq!(ios18.to_string(), "iOS 18.2");
+
+    let ios18_patch = parse_simulator_runtime_version("iOS", Some("18.2.1")).unwrap();
+    assert_eq!(ios18_patch.version(), "18.2.1");
+    assert_eq!(ios18_patch.major(), Some(18));
+    assert_eq!(ios18_patch.minor(), Some(2));
+    assert_eq!(ios18_patch.patch(), Some(1));
+    assert_eq!(ios18_patch.to_string(), "iOS 18.2.1");
+
+    let trimmed = parse_simulator_runtime_version("iOS", Some("  17.5  ")).unwrap();
+    assert_eq!(trimmed.version(), "17.5");
+    assert_eq!(trimmed.major(), Some(17));
+    assert_eq!(trimmed.minor(), Some(5));
+    assert_eq!(trimmed.patch(), None);
+    assert_eq!(trimmed.to_string(), "iOS 17.5");
+
+    let major_only = parse_simulator_runtime_version("visionOS", Some("26\n")).unwrap();
+    assert_eq!(major_only.name(), "visionOS");
+    assert_eq!(major_only.version(), "26");
+    assert_eq!(major_only.major(), Some(26));
+    assert_eq!(major_only.minor(), None);
+    assert_eq!(major_only.patch(), None);
+    assert_eq!(major_only.to_string(), "visionOS 26");
+
+    assert_eq!(parse_simulator_runtime_version("iOS", None), None);
+    for invalid in [
+        "",
+        "   ",
+        "not-a-version",
+        "v18.2",
+        "18.bad",
+        "18.",
+        ".2",
+        "18..2",
+        "+18.2",
+        "-1.0",
+        "18.2-beta",
+        "99999999999999999999.1",
+    ] {
+        assert_eq!(parse_simulator_runtime_version("iOS", Some(invalid)), None, "input={invalid:?}");
+    }
 }
 
 #[test]

@@ -69,7 +69,10 @@ impl fmt::Display for OsVersion {
 ///
 /// Subsequent calls return the cached `&'static OsVersion` with zero syscalls and zero allocations.
 ///
-/// - macOS / iOS (and other Apple targets): `sysctlbyname("kern.osproductversion")`.
+/// - macOS / iOS (and other Apple targets): `sysctlbyname("kern.osproductversion")`, except on
+///   Apple simulators (`target_abi = "sim"`), which read `SIMULATOR_RUNTIME_VERSION` instead
+///   because simulators share the macOS host kernel (returning `None` if unset, empty, or
+///   unparseable rather than falling back to the host version).
 /// - Windows: `RtlGetVersion` from `ntdll.dll` (major, minor, and build number regardless of
 ///   application manifest).
 /// - Linux: `/etc/os-release` (falling back to `/usr/lib/os-release` and then `uname`).
@@ -257,7 +260,35 @@ const fn apple_os_name() -> &'static str {
     else { "Darwin" }
 }
 
-#[cfg(target_vendor = "apple")]
+/// Parses CoreSimulator's `SIMULATOR_RUNTIME_VERSION` value into an [`OsVersion`], returning
+/// `None` when absent, blank, or not a sequence of dot-separated unsigned integers.
+#[cfg(any(all(target_vendor = "apple", target_abi = "sim"), test))]
+pub(crate) fn parse_simulator_runtime_version(name: &str, val: Option<&str>) -> Option<OsVersion> {
+    let version = val?.trim();
+    let valid = version.split('.').all(|part| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<u32>().is_ok()
+    });
+    if !valid {
+        return None;
+    }
+    from_apple_product_version(name, version)
+}
+
+#[cfg(all(target_vendor = "apple", target_abi = "sim"))]
+fn query_os_version() -> Option<OsVersion> {
+    // Apple simulators share the macOS host kernel, so `sysctlbyname("kern.osproductversion")`
+    // reports the host macOS version (for example 15.x on macOS 15) instead of the simulated OS.
+    // CoreSimulator sets `SIMULATOR_RUNTIME_VERSION`; returning `None` when it is unset, empty,
+    // or unparseable avoids misreporting the host macOS version. `procwatch` has no Rune
+    // dependencies, so it reads the environment variable directly.
+    #[allow(clippy::disallowed_methods)]
+    let raw = std::env::var("SIMULATOR_RUNTIME_VERSION").ok();
+    parse_simulator_runtime_version(apple_os_name(), raw.as_deref())
+}
+
+#[cfg(all(target_vendor = "apple", not(target_abi = "sim")))]
 fn parse_apple_sysctl_bytes(slice: &[u8]) -> Option<OsVersion> {
     if slice.is_empty() {
         return None;
@@ -266,7 +297,7 @@ fn parse_apple_sysctl_bytes(slice: &[u8]) -> Option<OsVersion> {
     from_apple_product_version(apple_os_name(), std::str::from_utf8(slice).ok()?)
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", not(target_abi = "sim")))]
 #[allow(unsafe_code)]
 fn query_os_version() -> Option<OsVersion> {
     const MAX_LEN: usize = 1024;
