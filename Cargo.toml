@@ -13,6 +13,7 @@ members = [
     "crates/rune-font",
     "crates/rune-gpu",
     "crates/rune-image",
+    "crates/rune-jpeg",
     "crates/rune-json",
     "crates/rune-media",
     "crates/rune-paint",
@@ -164,6 +165,7 @@ rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-image = { path = "crates/rune-image", default-features = false }
+rune-jpeg = { path = "crates/rune-jpeg" }
 rune-json = { path = "crates/rune-json" }
 rune-kit-core = { path = "crates/rune-kit-core", default-features = false }
 rune-kit = { path = "crates/rune-kit", default-features = false }
