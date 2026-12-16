@@ -9,7 +9,7 @@ use rune_core::linux_x11::{
 };
 
 use crate::cursor::Cursor;
-use crate::dpi::{PhysicalPosition, PhysicalSize};
+use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::platform::x11::{
     X11_SEND_EVENT_MASK, X11MapOrVisibleAction, X11NetWmStateAtoms, X11NetWmStateTransport,
     build_initial_net_wm_state_atoms, should_defer_x11_fullscreen,
@@ -20,8 +20,11 @@ use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
 use super::events::{
     apply_configure_notify_state, apply_map_notify_state, apply_reparent_notify_state,
 };
-use super::window::inner::parse_net_wm_state_reply;
-use super::window::{Visibility, X11WindowInner, X11WindowState};
+use super::window::inner::{clamp_hint_size, parse_net_wm_state_reply};
+use super::window::{
+    Visibility, X11WindowInner, X11WindowState, clamp_x11_coord_i16, clamp_x11_dim_u16,
+    ime_spot_coords, outer_pos_from_extents, pack_net_wm_moveresize, window_center_point,
+};
 
 fn wire_configure_notify(ev: &ConfigureNotifyEvent) -> [u8; 32] {
     ev.serialize()
@@ -271,4 +274,77 @@ fn net_wm_state_reply_parser_and_unmapped_sync_guard_unrelated_atoms() {
     );
     assert_eq!(x11_net_wm_state_transport(Visibility::No), X11NetWmStateTransport::Property);
     assert_eq!(x11_net_wm_state_transport(Visibility::Yes), X11NetWmStateTransport::ClientMessage);
+}
+
+#[test]
+fn moveresize_sign_extends_negative_root_coords_and_window_coord_math_never_overflows() {
+    assert_eq!(pack_net_wm_moveresize(-1, -42, 8), [0xFFFF_FFFF, 0xFFFF_FFD6, 8, 1, 1]);
+    assert_eq!(pack_net_wm_moveresize(i16::MIN, i16::MAX, 4), [0xFFFF_8000, 0x0000_7FFF, 4, 1, 1]);
+    assert_eq!(pack_net_wm_moveresize(0, 120, 0), [0, 120, 0, 1, 1]);
+
+    assert_eq!(clamp_x11_coord_i16(i32::MIN), i16::MIN);
+    assert_eq!(clamp_x11_coord_i16(i32::MAX), i16::MAX);
+    assert_eq!(clamp_x11_coord_i16(-32_769), i16::MIN);
+    assert_eq!(clamp_x11_coord_i16(32_768), i16::MAX);
+    assert_eq!(clamp_x11_coord_i16(-123), -123);
+
+    assert_eq!(clamp_x11_dim_u16(0), 1);
+    assert_eq!(clamp_x11_dim_u16(1), 1);
+    assert_eq!(clamp_x11_dim_u16(1920), 1920);
+    assert_eq!(clamp_x11_dim_u16(u32::from(u16::MAX) + 1), u32::from(u16::MAX));
+    assert_eq!(clamp_x11_dim_u16(u32::MAX), u32::from(u16::MAX));
+
+    assert_eq!(
+        clamp_hint_size(Size::Physical(PhysicalSize::new(u32::MAX, 600))),
+        Size::Physical(PhysicalSize::new(i32::MAX as u32, 600))
+    );
+    assert_eq!(
+        clamp_hint_size(Size::Logical(LogicalSize::new(800.0, 600.0))),
+        Size::Logical(LogicalSize::new(800.0, 600.0))
+    );
+
+    let pos = PhysicalPosition::new(100, 200);
+    assert_eq!(outer_pos_from_extents(pos, &[8, 8, 32, 8]), PhysicalPosition::new(92, 168));
+    assert_eq!(outer_pos_from_extents(pos, &[8, 8, 32]), pos);
+    assert_eq!(
+        outer_pos_from_extents(pos, &[u32::MAX, 0, 0x8000_0000, 0]),
+        PhysicalPosition::new(100 - i32::MAX, 200 - i32::MAX)
+    );
+    assert_eq!(
+        outer_pos_from_extents(PhysicalPosition::new(-100, i32::MIN), &[u32::MAX, 0, 1, 0]),
+        PhysicalPosition::new(i32::MIN, i32::MIN)
+    );
+
+    assert_eq!(
+        ime_spot_coords(PhysicalPosition::new(50, 100), PhysicalSize::new(2, 20)),
+        (50, 120)
+    );
+    assert_eq!(
+        ime_spot_coords(PhysicalPosition::new(50, 100), PhysicalSize::new(2, -20)),
+        (50, 100)
+    );
+    assert_eq!(
+        ime_spot_coords(PhysicalPosition::new(i32::MAX, i32::MAX), PhysicalSize::new(0, 50)),
+        (i16::MAX, i16::MAX)
+    );
+    assert_eq!(
+        ime_spot_coords(PhysicalPosition::new(i32::MIN, i32::MIN), PhysicalSize::new(0, i32::MIN)),
+        (i16::MIN, i16::MIN)
+    );
+
+    assert_eq!(
+        window_center_point(PhysicalPosition::new(100, 200), PhysicalSize::new(800, 600)),
+        (500, 500)
+    );
+    assert_eq!(
+        window_center_point(
+            PhysicalPosition::new(i32::MAX, i32::MAX - 1),
+            PhysicalSize::new(u32::MAX, 10)
+        ),
+        (i32::MAX, i32::MAX)
+    );
+    assert_eq!(
+        window_center_point(PhysicalPosition::new(i32::MIN, -10), PhysicalSize::new(0, 20)),
+        (i32::MIN, 0)
+    );
 }

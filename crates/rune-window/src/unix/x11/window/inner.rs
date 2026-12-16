@@ -66,6 +66,7 @@ pub(crate) struct X11WindowState {
 pub(crate) struct X11WindowInner {
     pub(crate) xwindow: xproto::Window,
     pub(crate) visual_id: xproto::Visualid,
+    pub(crate) colormap: xproto::Colormap,
     pub(crate) xconn: Arc<XConnection>,
     pub(crate) cursor_cache: Arc<X11CursorCache>,
     pub(crate) state: Mutex<X11WindowState>,
@@ -97,6 +98,12 @@ impl X11WindowInner {
         xcb.create_colormap(xproto::ColormapAlloc::NONE, colormap, screen.root, visual_id)
             .map_err(|e| OsError::new(format!("X11 create_colormap failed: {e}")))?
             .ignore_error();
+        let free_cmap = || {
+            if let Ok(c) = xcb.free_colormap(colormap) {
+                c.ignore_error();
+            }
+            xcb.flush().ok();
+        };
 
         let phys_size = attrs
             .inner_size
@@ -112,9 +119,10 @@ impl X11WindowInner {
             })
             .unwrap_or((0, 0));
 
-        let xwindow = xcb
-            .generate_id()
-            .map_err(|e| OsError::new(format!("X11 window id failed: {e}")))?;
+        let xwindow = xcb.generate_id().map_err(|e| {
+            free_cmap();
+            OsError::new(format!("X11 window id failed: {e}"))
+        })?;
 
         let event_mask = EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
@@ -144,9 +152,15 @@ impl X11WindowInner {
             visual_id,
             &aux,
         )
-        .map_err(|e| OsError::new(format!("X11 create_window failed: {e}")))?
+        .map_err(|e| {
+            free_cmap();
+            OsError::new(format!("X11 create_window failed: {e}"))
+        })?
         .check()
-        .map_err(|e| OsError::new(format!("X11 create_window rejected: {e}")))?;
+        .map_err(|e| {
+            free_cmap();
+            OsError::new(format!("X11 create_window rejected: {e}"))
+        })?;
 
         // Select XI2 events on this window.
         let xi_mask = xinput::XIEventMask::BUTTON_PRESS
@@ -233,6 +247,7 @@ impl X11WindowInner {
         let inner = Arc::new(Self {
             xwindow,
             visual_id,
+            colormap,
             xconn: Arc::clone(&xconn),
             cursor_cache,
             state: Mutex::new(X11WindowState {
@@ -321,12 +336,14 @@ impl X11WindowInner {
     pub(crate) fn apply_normal_hints(&self) {
         let st = self.state.lock().unwrap();
         let mut hints = WmSizeHints::new();
+        let width = i32::try_from(st.inner_size.width).unwrap_or(i32::MAX);
+        let height = i32::try_from(st.inner_size.height).unwrap_or(i32::MAX);
         if st.resizable {
             let computed = dpi_normal_hints(
-                st.max_inner_size,
-                st.min_inner_size,
-                st.resize_increments,
-                st.base_size,
+                st.max_inner_size.map(clamp_hint_size),
+                st.min_inner_size.map(clamp_hint_size),
+                st.resize_increments.map(clamp_hint_size),
+                st.base_size.map(clamp_hint_size),
                 st.scale_factor,
             );
             hints.min_size = computed.min_size;
@@ -334,7 +351,7 @@ impl X11WindowInner {
             hints.size_increment = computed.size_increment;
             hints.base_size = computed.base_size;
         } else {
-            let sz = (st.inner_size.width as i32, st.inner_size.height as i32);
+            let sz = (width, height);
             hints.min_size = Some(sz);
             hints.max_size = Some(sz);
         }
@@ -342,11 +359,7 @@ impl X11WindowInner {
             let pair = AspectRatio { numerator, denominator };
             (pair, pair)
         });
-        hints.size = Some((
-            WmSizeHintsSpecification::ProgramSpecified,
-            st.inner_size.width as i32,
-            st.inner_size.height as i32,
-        ));
+        hints.size = Some((WmSizeHintsSpecification::ProgramSpecified, width, height));
         drop(st);
         hints.set_normal_hints(self.xconn.xcb(), self.xwindow).ok();
     }
@@ -357,6 +370,7 @@ impl X11WindowInner {
         let (new_w, new_h) = {
             let mut st = self.state.lock().unwrap();
             let (w, h) = adjust_size_for_dpi(old_scale, new_scale, st.inner_size.width, st.inner_size.height);
+            let (w, h) = (super::clamp_x11_dim_u16(w), super::clamp_x11_dim_u16(h));
             st.scale_factor = new_scale;
             st.inner_size = PhysicalSize::new(w, h);
             (w, h)
@@ -669,6 +683,19 @@ impl X11WindowInner {
 
     pub(crate) fn on_mapped_or_visible(&self) {
         self.finish_mapped_or_visible(Self::apply_mapped_or_visible_state(&self.state));
+    }
+}
+
+/// Clamps physical dimensions to `i32::MAX` so `hints::cast_size_to_hint` never wraps `u32` into
+/// negative `WM_NORMAL_HINTS` values.
+#[inline]
+pub(crate) fn clamp_hint_size(size: Size) -> Size {
+    match size {
+        Size::Physical(p) => Size::Physical(PhysicalSize::new(
+            p.width.min(i32::MAX as u32),
+            p.height.min(i32::MAX as u32),
+        )),
+        other => other,
     }
 }
 
