@@ -329,7 +329,7 @@ impl WaylandState {
         }
         let output_scales: Vec<(WlOutput, i32)> = {
             let monitors = self.monitors.lock().unwrap();
-            monitors.iter().map(|m| (m.wl_output.clone(), m.scale_factor)).collect()
+            monitors.iter().map(|m| (m.wl_output.clone(), m.committed_scale_factor)).collect()
         };
         let updates: Vec<(WindowId, f64)> = self
             .windows

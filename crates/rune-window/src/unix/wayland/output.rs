@@ -165,6 +165,7 @@ pub(crate) struct OutputInfo {
     pub(crate) position: PhysicalPosition<i32>,
     pub(crate) size: PhysicalSize<u32>,
     pub(crate) scale_factor: i32,
+    pub(crate) committed_scale_factor: i32,
     pub(crate) refresh_rate_millihertz: Option<u32>,
     pub(crate) video_modes: Vec<VideoModeInfo>,
     pub(crate) snapshot: OutputSnapshotState,
@@ -182,6 +183,7 @@ impl OutputInfo {
             position: PhysicalPosition::new(0, 0),
             size: PhysicalSize::new(0, 0),
             scale_factor: 1,
+            committed_scale_factor: 1,
             refresh_rate_millihertz: None,
             video_modes: Vec::new(),
             snapshot: OutputSnapshotState::new(global_name, wl_version, has_xdg),
@@ -344,6 +346,7 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
                 entry.scale_factor = factor.max(1);
                 committed = entry.snapshot.on_scale(factor);
                 if proxy.version() < 2 {
+                    entry.committed_scale_factor = entry.scale_factor;
                     resync_scale = true;
                 }
             }
@@ -353,6 +356,7 @@ impl Dispatch<WlOutput, OutputData> for WaylandState {
                 }
             }
             wl_output::Event::Done => {
+                entry.committed_scale_factor = entry.scale_factor;
                 committed = entry.snapshot.on_wl_done();
                 let snapshot = entry.clone();
                 upsert_monitor(&mut monitors, snapshot, same_output);
