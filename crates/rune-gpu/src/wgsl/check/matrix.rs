@@ -10,50 +10,80 @@ use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
 
-fn mark_resolved_structs(ty: &Type, structs: &HashMap<&str, &StructDecl>, aliases: &HashMap<String, Type>, out: &mut HashSet<String>) {
-    match ty {
-        Type::Struct(name) => {
-            if out.insert(name.clone()) && let Some(decl) = structs.get(name.as_str()) {
-                for f in &decl.fields {
-                    mark_type_expr_structs(&f.ty, structs, aliases, out);
-                }
-            }
-        }
-        Type::Array { elem, .. } => mark_resolved_structs(elem, structs, aliases, out),
-        _ => {}
-    }
-}
-
-fn mark_type_expr_structs(te: &TypeExpr, structs: &HashMap<&str, &StructDecl>, aliases: &HashMap<String, Type>, out: &mut HashSet<String>) {
+fn mark_type_expr_structs<'a>(
+    te: &'a TypeExpr,
+    structs: &HashMap<&'a str, &'a StructDecl>,
+    aliases: &HashMap<&'a str, &'a TypeExpr>,
+    visited_aliases: &mut HashSet<&'a str>,
+    visited_structs: &mut HashSet<&'a str>,
+    out: &mut HashSet<String>,
+) {
     match te {
         TypeExpr::Named(name) => {
-            if let Some(aliased) = aliases.get(name) {
-                mark_resolved_structs(aliased, structs, aliases, out);
-            } else if out.insert(name.clone()) && let Some(decl) = structs.get(name.as_str()) {
+            if let Some(&aliased) = aliases.get(name.as_str()) {
+                if visited_aliases.insert(name.as_str()) {
+                    mark_type_expr_structs(
+                        aliased,
+                        structs,
+                        aliases,
+                        visited_aliases,
+                        visited_structs,
+                        out,
+                    );
+                }
+            } else if let Some(&decl) = structs.get(name.as_str())
+                && visited_structs.insert(name.as_str())
+            {
+                out.insert(name.clone());
                 for f in &decl.fields {
-                    mark_type_expr_structs(&f.ty, structs, aliases, out);
+                    mark_type_expr_structs(
+                        &f.ty,
+                        structs,
+                        aliases,
+                        visited_aliases,
+                        visited_structs,
+                        out,
+                    );
                 }
             }
         }
-        TypeExpr::Template { name, args } if name == "array" => {
-            if let Some(TemplateArg::Type(elem)) = args.first() {
-                mark_type_expr_structs(elem, structs, aliases, out);
+        TypeExpr::Template { args, .. } => {
+            for arg in args {
+                if let TemplateArg::Type(inner) = arg {
+                    mark_type_expr_structs(
+                        inner,
+                        structs,
+                        aliases,
+                        visited_aliases,
+                        visited_structs,
+                        out,
+                    );
+                }
             }
         }
-        TypeExpr::Template { .. } => {}
     }
 }
 
-pub(super) fn collect_space_structs(
-    ast: &Module,
-    aliases: &HashMap<String, Type>,
-    space: AddressSpace,
-) -> HashSet<String> {
-    let structs: HashMap<&str, &StructDecl> = ast.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+pub(super) fn collect_space_structs(ast: &Module, space: AddressSpace) -> HashSet<String> {
+    let structs: HashMap<&str, &StructDecl> =
+        ast.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+    let aliases: HashMap<&str, &TypeExpr> =
+        ast.aliases.iter().map(|a| (a.name.as_str(), &a.ty)).collect();
+    let mut visited_aliases = HashSet::new();
+    let mut visited_structs = HashSet::new();
     let mut out = HashSet::new();
     for g in &ast.globals {
-        if g.space == space && let Some(te) = &g.ty {
-            mark_type_expr_structs(te, &structs, aliases, &mut out);
+        if g.space == space
+            && let Some(te) = &g.ty
+        {
+            mark_type_expr_structs(
+                te,
+                &structs,
+                &aliases,
+                &mut visited_aliases,
+                &mut visited_structs,
+                &mut out,
+            );
         }
     }
     out
@@ -200,7 +230,7 @@ pub(super) fn assign_to_bin(op: AssignOp) -> BinOp {
     }
 }
 
-fn collect_expr_idents<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+pub(super) fn collect_expr_idents<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     match expr {
         Expr::Ident(n) => out.push(n.as_str()),
         Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => collect_expr_idents(expr, out),

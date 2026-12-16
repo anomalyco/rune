@@ -10,6 +10,9 @@ mod body;
 mod eval;
 mod io;
 mod matrix;
+mod order;
+#[cfg(test)]
+mod order_tests;
 
 pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
 pub(crate) use io::is_integer_io_type;
@@ -273,7 +276,7 @@ pub fn checked_round_up(val: u32, align: u32) -> Result<u32, WgslError> {
 }
 
 pub fn validate_module(
-    ast: Module,
+    mut ast: Module,
     caps: WgslCapabilities,
 ) -> Result<ValidatedModule, WgslError> {
     let mut dual_enabled = false;
@@ -303,47 +306,9 @@ pub fn validate_module(
         dual_enabled,
     };
 
-    // 1. Evaluate top-level constants (multi-pass tolerant for forward references).
-    for c in &ast.consts {
-        if let Ok(val) = ctx.eval_const(&c.init, c.ty.as_ref()) {
-            ctx.consts.insert(c.name.clone(), val);
-        }
-    }
-    // Second pass in case of out-of-order const references.
-    for c in &ast.consts {
-        if !ctx.consts.contains_key(&c.name)
-            && let Ok(val) = ctx.eval_const(&c.init, c.ty.as_ref())
-        {
-            ctx.consts.insert(c.name.clone(), val);
-        }
-    }
-
-    // 2. Resolve type aliases and structs in declaration order (handling dependencies).
-    for a in &ast.aliases {
-        let ty = ctx.resolve_type(&a.ty, a.span)?;
-        ctx.aliases.insert(a.name.clone(), ty);
-    }
-
-    let uniform_names = matrix::collect_space_structs(&ast, &ctx.aliases, AddressSpace::Uniform);
-    let storage_names = matrix::collect_space_structs(&ast, &ctx.aliases, AddressSpace::Storage);
-    let mut seen_structs = HashSet::new();
-    for s in &ast.structs {
-        if !seen_structs.insert(s.name.clone()) {
-            return Err(WgslError::at(s.span, format!("duplicate struct '{}'", s.name)));
-        }
-        let in_u = uniform_names.contains(&s.name);
-        let in_s = storage_names.contains(&s.name);
-        if in_u {
-            let u_layout = ctx.layout_struct(s, true)?;
-            ctx.uniform_structs.insert(s.name.clone(), u_layout.clone());
-            if !in_s {
-                ctx.structs.insert(s.name.clone(), u_layout);
-                continue;
-            }
-        }
-        let layout = ctx.layout_struct(s, false)?;
-        ctx.structs.insert(s.name.clone(), layout);
-    }
+    // 1-2. Detect cycles/duplicates and resolve module-scope constants, aliases, and structs
+    // in topological dependency order (rewriting `ast` so downstream emitters see dependencies first).
+    order::resolve_module_declarations(&mut ast, &mut ctx)?;
 
     // 3. Evaluate overrides.
     for o in &ast.overrides {
@@ -469,7 +434,7 @@ pub fn validate_module(
 pub(super) struct CheckCtx {
     pub(super) aliases: HashMap<String, Type>,
     pub(super) structs: BTreeMap<String, StructLayout>,
-    uniform_structs: BTreeMap<String, StructLayout>,
+    pub(super) uniform_structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(super) dual_enabled: bool,
@@ -503,7 +468,7 @@ impl CheckCtx {
         None
     }
 
-    fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {
+    pub(super) fn layout_struct(&self, decl: &StructDecl, in_uniform: bool) -> Result<StructLayout, WgslError> {
         let mut fields = Vec::with_capacity(decl.fields.len());
         let mut offset = 0u32;
         let mut max_align = 1u32;
