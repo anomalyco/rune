@@ -576,19 +576,20 @@ pub(super) fn evict_shared_slru(
         collect_slru_items(paragraphs, g, max_age, &mut prot, &mut prob);
         Some(SlruPlan::build(&mut prot, &mut prob, entry_budget, Some(prob_cap)))
     };
-    let mut l_prob = ProbTracker::default();
     layouts.retain_evicting_with_ghost(shapes, recycle, recycle, |_, e| {
-        let keep = if e.used == g || e.value.is_pinned() {
+        if e.used == g || e.value.is_pinned() {
             true
         } else {
             let age = g.wrapping_sub(e.used);
             !is_over_age(e, age, max_age) && plan.as_mut().is_none_or(|p| p.keep(e, age))
-        };
-        if keep {
-            l_prob.record(e, g);
         }
-        keep
     });
+    // Record probationary totals after `retain_evicting_with_ghost` so Stage-1 ownership
+    // transfers credited to surviving siblings are not overwritten with pre-transfer costs.
+    let mut l_prob = ProbTracker::default();
+    for e in layouts.values() {
+        l_prob.record(e, g);
+    }
     l_prob.sync(layouts);
     let mut p_prob = ProbTracker::default();
     paragraphs.retain_evicting_with_ghost(layouts, recycle, recycle, |_, e| {

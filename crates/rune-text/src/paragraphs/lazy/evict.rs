@@ -600,8 +600,10 @@ impl TextSystem {
             let multi = shaped && p.has_multiple_visual_lines();
             let want_frac = if multi { (y - y.floor()) as f32 } else { 0.0 };
             if multi && (want_frac - p.y_frac).abs() > 1e-5 {
+                let old_id = crate::layout::id::of(&p.layout);
                 line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &content[ps..pe], &[], crate::CodeBlockLayout::DEFAULT, 0.0, pl.hanging_indent, &[], meta.style.size, pl.scale, pl.max_width, meta.wrap_anywhere, pl.align, f64::from(want_frac), &[]);
-                crate::layout::id::stamp(&p.layout);
+                let new_id = crate::layout::id::stamp(&p.layout);
+                if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }
                 (p.height, p.widths) = (p.layout.height(), [p.layout.width(), p.layout.full_width()]);
                 p.refresh_visual_lines();
             }

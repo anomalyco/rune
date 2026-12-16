@@ -653,9 +653,11 @@ impl TextSystem {
                     let want_frac = if multi { (y - y.floor()) as f32 } else { 0.0 };
                     if multi && (want_frac - p.y_frac).abs() > 1e-5 {
                         note_tail_layout_read();
+                        let old_id = crate::layout::id::of(&p.layout);
                         let words = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { &content[new_s..new_e] } else { "" };
                         line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, words, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &[]);
-                        crate::layout::id::stamp(&p.layout);
+                        let new_id = crate::layout::id::stamp(&p.layout);
+                        if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }
                         (p.height, p.widths) = (if p.is_blank() { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);
                         p.refresh_visual_lines();
                         exact_int_y &= p.height.fract() == 0.0;
