@@ -10,7 +10,7 @@ pub(super) use piece::{inside, move_line_columns, no_wrap_ranges_in, pills_in, s
 pub(crate) use pool::clear_paragraph_vec_pool;
 pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_paragraph_vec};
 pub use shifts::{ResolvedParagraph, ResolvedParagraphs};
-pub(super) use shifts::{ShiftCursor, ShiftDelta, ShiftTable, materialize_prefix};
+pub(super) use shifts::{SAFE_F32_MONO_LIMIT, ShiftCursor, ShiftDelta, ShiftTable, materialize_prefix};
 
 /// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
 /// by-paragraph field's stack of them.
@@ -603,6 +603,7 @@ impl Paragraph {
     const FLAG_SHAPED: u8 = 1 << 1;
     const FLAG_RUN: u8 = 1 << 2;
     const FLAG_BASE_CLEAN: u8 = 1 << 3;
+    const FLAG_FIXED_WRAP: u8 = 1 << 4;
     const VISUAL_LINES_OVERFLOW: u16 = u16::MAX;
 
     #[inline] fn sat_u32(n: usize) -> u32 { u32::try_from(n).unwrap_or(u32::MAX) }
@@ -618,6 +619,9 @@ impl Paragraph {
     }
     #[inline] pub(super) const fn is_base_clean(&self) -> bool { self.flags & Self::FLAG_BASE_CLEAN != 0 }
     #[inline] pub(super) fn set_base_clean(&mut self, clean: bool) { if clean { self.flags |= Self::FLAG_BASE_CLEAN; } else { self.flags &= !Self::FLAG_BASE_CLEAN; } }
+    #[inline] pub(super) const fn is_fixed_wrap(&self) -> bool { self.flags & Self::FLAG_FIXED_WRAP != 0 }
+    #[inline] pub(super) fn set_fixed_wrap(&mut self, wrapped: bool) { if wrapped { self.flags |= Self::FLAG_FIXED_WRAP; } else { self.flags &= !Self::FLAG_FIXED_WRAP; } }
+    #[inline] pub(super) fn with_waiting_meta(mut self, full_width: f32, fixed_wrap: bool) -> Self { self.widths[1] = full_width; self.set_fixed_wrap(fixed_wrap); self }
 
     #[inline]
     fn compute_visual_lines_cap(shaped: bool, is_blank: bool, layout_len: usize, lines: u32) -> u16 {
@@ -701,7 +705,7 @@ impl Paragraph {
     #[inline] pub const fn is_shaped(&self) -> bool { self.flags & Self::FLAG_SHAPED != 0 }
     #[inline] pub(super) fn set_shaped(&mut self, shaped: bool) { if shaped { self.flags |= Self::FLAG_SHAPED; } else { self.flags &= !Self::FLAG_SHAPED; } self.refresh_visual_lines(); }
     /// Whether this record is a compact waiting run of lines (`keying` / `lazy`).
-    #[inline] pub(super) const fn is_run(&self) -> bool { self.flags & Self::FLAG_RUN != 0 }
+    #[doc(hidden)] #[inline] pub const fn is_run(&self) -> bool { self.flags & Self::FLAG_RUN != 0 }
     #[cfg(test)] #[inline] pub(super) fn set_run(&mut self, run: bool) { if run { self.flags |= Self::FLAG_RUN; } else { self.flags &= !Self::FLAG_RUN; } }
     /// Its pills' labels, as bytes from `self.raw_start`, each shaped between FSI and PDI.
     #[inline] pub(super) fn isolates(&self) -> &[(u32, u32)] { self.extra.as_deref().map_or(&[], |e| &e.isolates) }

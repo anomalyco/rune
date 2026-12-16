@@ -62,6 +62,23 @@ pub(in crate::paragraphs) fn printable(s: &[u8]) -> bool {
     rem.iter().all(|b| (0x20..0x7f).contains(b))
 }
 
+/// Whether every byte of `s` is printable ASCII (`0x20..0x7f`) or `b'\t'`.
+#[inline]
+pub(in crate::paragraphs) fn printable_or_tab(s: &[u8]) -> bool {
+    s.iter().all(|&b| (0x20..0x7f).contains(&b) || b == b'\t')
+}
+
+/// Device-px advance of a single monospace `\t` widened to `fill` columns, matching
+/// `mono_tab_widening_for_keep` and `Prop::WordSpacing`.
+#[inline]
+pub(in crate::paragraphs) fn tab_advance(cell: f32, scale: f32, fill: u32) -> f32 {
+    if fill <= 1 || cell <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        cell
+    } else {
+        cell + ((fill - 1) as f32 * (cell / scale)) * scale
+    }
+}
+
 impl AsciiLine {
     /// Device-px advance of printable ASCII byte `b` followed by `next` in LTR order.
     #[inline]

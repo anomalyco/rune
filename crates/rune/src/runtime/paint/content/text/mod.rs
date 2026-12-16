@@ -269,7 +269,9 @@ impl RuntimeCore {
                     return None;
                 };
                 leaf.rows = crate::runtime::text_fill::visible_text_rows(spec, rest_origin[1], shown, tk, raster, s);
-                if let crate::text::TextLayout::Paragraphs(p) = laid && p.waiting() {
+                if let crate::text::TextLayout::Paragraphs(p) = laid
+                    && (p.waiting() || crate::runtime::text_fill::tracks_viewport_text_rows(n, (leaf.rows.start, leaf.rows.end)))
+                {
                     self.paint.text_rows.insert(n.id, (leaf.rows.start, leaf.rows.end));
                 }
             }

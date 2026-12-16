@@ -7,11 +7,14 @@ use super::*;
 
 mod ascii;
 mod content;
+mod evict;
+mod fixed_wrap;
 mod split;
 pub use ascii::AsciiLine;
 use ascii::AsciiKern;
-pub(super) use ascii::{advance_waiting_y, printable};
+pub(super) use ascii::{advance_waiting_y, printable, printable_or_tab, tab_advance};
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
+pub(super) use fixed_wrap::FixedWrapCfg;
 
 /// What shapes the paragraphs a long paste left waiting ([`TextSystem::fill_paragraphs`]). A
 /// waiting paragraph is plain printable ASCII that fits on one line, so its height is the
@@ -161,7 +164,7 @@ fn update_top2_for_replace(
 impl TextSystem {
     #[inline]
     fn waiting_row_center(laid: &ParagraphLayout, p: &Piece<'_>, byte: usize) -> f32 {
-        flow::waiting::line_at(laid, p, byte)
+        flow::waiting::line_at(laid, p, byte, crate::Affinity::Downstream)
             .map_or_else(|| p.y + 0.5 * p.height, |wl| wl.y + 0.5 * wl.height)
     }
 
@@ -484,7 +487,7 @@ impl TextSystem {
             if paragraphs[k].is_run() {
                 let old_para_len = paragraphs.len();
                 let old_widths = paragraphs[k].widths;
-                let lines = split::split_run(lazy, meta.max_width, paragraphs, k, shifts.delta_at(k), rows);
+                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows);
                 let added = lines.len();
                 debug_assert!(added >= 1);
                 update_top2_for_replace(&mut w_top2, old_widths[0], lines.iter().map(|q| q.widths[0]));
@@ -529,7 +532,7 @@ impl TextSystem {
             } else {
                 spans_in(&lazy.spans, ps, pe, &[], lazy.disjoint_spans).collect()
             };
-            let row_shareable = can_share_fill && para_indent == 0.0 && para_ll.is_empty() && ps < pe && pe - ps <= 256;
+            let row_shareable = can_share_fill && para_indent == 0.0 && para_ll.is_empty() && ps < pe && pe - ps <= 256 && p.lines == 1;
             let slot_idx = (p.key as usize) & 3;
             let hit = if row_shareable && spans.is_empty() {
                 reuse_slots[slot_idx]
@@ -553,7 +556,7 @@ impl TextSystem {
                 let new_height = l.height();
                 let new_widths = [l.width(), l.full_width()];
                 let single_line = l.len() <= 1;
-                all_single_line &= single_line;
+                all_single_line &= l.len().max(1) == p.lines as usize && (single_line || (prev_exact_int_y && p.y_frac == 0.0));
                 let base_clean = meta.primary_face.is_some_and(|pf| {
                     fallback_retain::is_paragraph_base_clean(&l, &words, pf, can_mark_clean && spans.is_empty())
                 });
@@ -579,7 +582,8 @@ impl TextSystem {
             if !base_clean {
                 unclean_added = unclean_added.saturating_add(1);
             }
-            (p.height, p.widths, p.layout, p.y_frac) = (new_height, new_widths, l, 0.0);
+            (p.height, p.widths, p.layout, p.y_frac, p.lines) = (new_height, new_widths, l, 0.0, 1);
+            p.set_fixed_wrap(false);
             p.set_shaped(true);
             p.set_base_clean(base_clean);
             if let Some(wr) = waiting_records {

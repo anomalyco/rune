@@ -68,6 +68,7 @@ fn switch_view(s: &SwitchState, cx: &mut Cx<SwitchState>) -> El {
                         .key("editor")
                         .w(360.0)
                         .wrap()
+                        .viewport_text_fill(false)
                         .on_edit(|st: &mut SwitchState| &mut st.edit),
                 );
             if s.animate_exit {
@@ -254,6 +255,7 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
                             .key("editor-a")
                             .w(360.0)
                             .wrap()
+                            .viewport_text_fill(false)
                             .on_edit(|st: &mut DualState| &mut st.edit),
                     ),
             );
@@ -269,6 +271,7 @@ fn shared_second_view_keeps_layout_pinned_until_last_viewer_closes() {
                             .key("editor-b")
                             .w(360.0)
                             .wrap()
+                            .viewport_text_fill(false)
                             .on_edit(|st: &mut DualState| &mut st.edit),
                     ),
             );

@@ -143,7 +143,8 @@ impl TextSystem {
         let Some(prev_keyed_ref) = prev_ref.keyed.as_ref() else {
             return SpliceOutcome::Fallback;
         };
-        let old_len = prev_keyed_ref.doc_len;
+        let (old_len, prev_lazy_meta) = (prev_keyed_ref.doc_len, prev_keyed_ref.lazy_meta.clone());
+        let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         let mut t_old = if tail_start < ps.len() { prev_ref.paragraph_start_byte(tail_start).expect("tail") } else { old_len };
         let mut verified_lazy_content = match prev_ref.lazy.as_deref() {
             Some(pl) => {
@@ -169,10 +170,8 @@ impl TextSystem {
             None
         };
         let probe_runs = probe_ascii.as_deref().map(|m| Runs {
-            ascii: m,
-            max_width,
-            edit: true,
-            eager: (EAGER_START, EAGER_END),
+            ascii: m, max_width, edit: true, eager: (EAGER_START, EAGER_END),
+            fixed_wrap: (allow_fw && layout_spans.is_empty()).then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten(),
         });
         let mut dirty_found = take_dirty_found();
         dirty_found.clear();
@@ -402,16 +401,16 @@ impl TextSystem {
         let mut new_mid_unclean = 0u32;
         let mut new_mid = take_dirty_paragraphs(dirty_len);
         for (idx, &(a, b, flow, key, _, run)) in dirty_found.iter().enumerate() {
-            if let Some((height, w, lines)) = run {
+            if let Some(r) = run {
                 let ascii = probe_ascii.as_deref().expect("waiting run requires probe_ascii");
                 let line_h = ascii.height;
-                new_w_top2.push(w);
-                new_fw_top2.push(w);
-                exact_int_y &= line_h.fract() == 0.0 && height.fract() == 0.0;
-                let para = Paragraph::waiting_record(a, b, y, height, w, key, None, ascii.empty.clone(), lines, line_offset, flow, true);
+                new_w_top2.push(r.widths[0]);
+                new_fw_top2.push(r.widths[1]);
+                exact_int_y &= line_h.fract() == 0.0 && r.height.fract() == 0.0;
+                let para = Paragraph::waiting_record(a, b, y, r.height, r.widths[0], key, None, ascii.empty.clone(), r.lines, line_offset, flow, true).with_waiting_meta(r.widths[1], r.fixed_wrap);
                 line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
                 new_mid.push(para);
-                y = lazy::advance_waiting_y(y, lines, line_h);
+                y = lazy::advance_waiting_y(y, r.lines, line_h);
                 continue;
             }
             let k = head_len + idx;
@@ -712,6 +711,7 @@ impl TextSystem {
             debug_assert_eq!(unclean_shaped, actual);
         }
         let mut keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y);
+        if input && can_defer { keyed.set_evict_meta(prev_lazy_meta.as_ref(), cache_key, spec, forced, allow_fw); }
         keyed.set_shifts(next_shifts);
         keyed.set_fallback_summary(final_primary, unclean_shaped);
         #[cfg(debug_assertions)]

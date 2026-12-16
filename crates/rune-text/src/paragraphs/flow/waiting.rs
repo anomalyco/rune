@@ -17,6 +17,10 @@ pub(in crate::paragraphs) struct WaitingLine {
     pub box_bottom: f32,
     pub caret_top: f32,
     pub caret_bottom: f32,
+    pub soft_wrap_end: bool,
+    pub start_col: u32,
+    pub line_adv: f32,
+    pub hanging: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -37,17 +41,17 @@ fn advance_range(ascii: &AsciiLine, line_bytes: &[u8], start: usize, end: usize)
 }
 
 #[inline]
-fn waiting_base_y(pl: &ParagraphLayout, p: &Piece<'_>) -> f64 {
+pub(super) fn waiting_base_y(pl: &ParagraphLayout, p: &Piece<'_>) -> f64 {
     f64::from(p.y) + f64::from(pl.paragraphs[p.index].y_frac)
 }
 
 #[inline]
-fn line_top(base_y: f64, line: usize, h: f32) -> f32 {
+pub(super) fn line_top(base_y: f64, line: usize, h: f32) -> f32 {
     lazy::advance_waiting_y(base_y, line as u32, h).round() as f32
 }
 
 #[inline]
-fn make_waiting_line(
+pub(super) fn make_waiting_line(
     line: usize,
     start: usize,
     end: usize,
@@ -66,15 +70,19 @@ fn make_waiting_line(
     } else {
         (y, y + height, y, y + height)
     };
-    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom }
+    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0 }
 }
 
-/// Resolves the waiting line holding document byte `at` inside unshaped piece `p`.
+/// Resolves the waiting line holding document byte `at` (with `side` affinity) inside unshaped piece `p`.
 pub(in crate::paragraphs) fn line_at(
     pl: &ParagraphLayout,
     p: &Piece<'_>,
     at: usize,
+    side: crate::Affinity,
 ) -> Option<WaitingLine> {
+    if pl.paragraphs[p.index].is_fixed_wrap() {
+        return super::waiting_wrap::line_at(pl, p, at, side);
+    }
     let lazy = pl.lazy.as_deref()?;
     let q = &pl.paragraphs[p.index];
     let ascii = &lazy.ascii;
@@ -113,6 +121,9 @@ pub(in crate::paragraphs) fn line_nth(
     p: &Piece<'_>,
     target: usize,
 ) -> Option<WaitingLine> {
+    if pl.paragraphs[p.index].is_fixed_wrap() {
+        return super::waiting_wrap::line_nth(pl, p, target);
+    }
     let lazy = pl.lazy.as_deref()?;
     let q = &pl.paragraphs[p.index];
     let ascii = &lazy.ascii;
@@ -407,6 +418,9 @@ fn line_x_at(
     wl: WaitingLine,
     at: usize,
 ) -> Option<f32> {
+    if pl.paragraphs[p.index].is_fixed_wrap() {
+        return super::waiting_wrap::line_x_at(pl, p, wl, at);
+    }
     let lazy = pl.lazy.as_deref()?;
     let slice = lazy.content.slice(wl.start..wl.end);
     let bytes = slice.as_bytes();
@@ -424,9 +438,10 @@ pub(super) fn caret(
     pl: &ParagraphLayout,
     p: &Piece<'_>,
     at: usize,
+    side: crate::Affinity,
     size: f32,
 ) -> Option<BoundingBox> {
-    let wl = line_at(pl, p, at)?;
+    let wl = line_at(pl, p, at, side)?;
     let x = line_x_at(pl, p, wl, at)?;
     Some(BoundingBox::new(x, wl.caret_top, x + size, wl.caret_bottom))
 }
@@ -435,8 +450,9 @@ pub(super) fn line_and_x(
     pl: &ParagraphLayout,
     p: &Piece<'_>,
     at: usize,
+    side: crate::Affinity,
 ) -> Option<(usize, f32)> {
-    let wl = line_at(pl, p, at)?;
+    let wl = line_at(pl, p, at, side)?;
     let x = line_x_at(pl, p, wl, at)?;
     Some((wl.line, x))
 }
@@ -447,6 +463,9 @@ fn hit_on_line(
     wl: WaitingLine,
     x: f32,
 ) -> Option<(usize, crate::Affinity, Option<usize>)> {
+    if pl.paragraphs[p.index].is_fixed_wrap() {
+        return super::waiting_wrap::hit_on_line(pl, p, wl, x);
+    }
     let lazy = pl.lazy.as_deref()?;
     let slice = lazy.content.slice(wl.start..wl.end);
     let bytes = slice.as_bytes();
@@ -523,7 +542,7 @@ pub(super) fn line_span(
         return None;
     }
     let n = (pl.paragraphs[p.index].lines as usize).max(1);
-    let mut first = line_at(pl, p, a)?;
+    let mut first = line_at(pl, p, a, crate::Affinity::Downstream)?;
     if first.end <= a {
         if first.line + 1 >= n {
             return None;
@@ -533,7 +552,7 @@ pub(super) fn line_span(
     if first.start >= b {
         return None;
     }
-    let mut last = line_at(pl, p, b - 1)?;
+    let mut last = line_at(pl, p, b - 1, crate::Affinity::Downstream)?;
     if last.start >= b {
         if last.line == 0 {
             return None;
@@ -551,6 +570,10 @@ fn for_each_waiting_line(
     p: &Piece<'_>,
     mut f: impl FnMut(WaitingLine, &[u8]),
 ) {
+    if pl.paragraphs[p.index].is_fixed_wrap() {
+        super::waiting_wrap::for_each_line(pl, p, f);
+        return;
+    }
     let Some(lazy) = pl.lazy.as_deref() else { return };
     let q = &pl.paragraphs[p.index];
     let n = (q.lines as usize).max(1);
@@ -628,7 +651,7 @@ pub(super) fn push_range_boxes(
         if wl.start >= b {
             return;
         }
-        let has_nl = (wl.line + 1 < n) || has_following_para;
+        let has_nl = !wl.soft_wrap_end && ((wl.line + 1 < n) || has_following_para);
         let nl_selected = has_nl && a <= wl.end && wl.end < b;
         let sa = a.max(wl.start);
         let sb = b.min(wl.end);
@@ -661,15 +684,17 @@ pub(super) fn push_range_boxes(
             }
             return;
         }
-        let line_adv = advance_range(ascii, line_bytes, 0, line_bytes.len());
-        let x0 = line_x_offset(pl, p, line_bytes, ascii, line_adv);
-        let (bx0, mut bx1) = if sa < sb {
-            (
-                x0 + advance_range(ascii, line_bytes, 0, sa - wl.start),
-                x0 + advance_range(ascii, line_bytes, 0, sb - wl.start),
-            )
+        let (bx0, mut bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
+            let Some((x0, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa.min(sb), sb, line_bytes) else { return };
+            if sa < sb { (xa, xb) } else { (x0 + wl.line_adv, x0 + wl.line_adv + pl.newline) }
         } else {
-            (x0 + line_adv, x0 + line_adv + pl.newline)
+            let line_adv = advance_range(ascii, line_bytes, 0, line_bytes.len());
+            let x0 = line_x_offset(pl, p, line_bytes, ascii, line_adv);
+            if sa < sb {
+                (x0 + advance_range(ascii, line_bytes, 0, sa - wl.start), x0 + advance_range(ascii, line_bytes, 0, sb - wl.start))
+            } else {
+                (x0 + line_adv, x0 + line_adv + pl.newline)
+            }
         };
         if sa < sb && nl_selected {
             bx1 += pl.newline;
@@ -719,10 +744,14 @@ pub(super) fn push_inline_boxes(
             }
             return;
         }
-        let line_adv = advance_range(ascii, line_bytes, 0, line_bytes.len());
-        let x0 = line_x_offset(pl, p, line_bytes, ascii, line_adv);
-        let bx0 = x0 + advance_range(ascii, line_bytes, 0, sa - wl.start);
-        let bx1 = x0 + advance_range(ascii, line_bytes, 0, sb - wl.start);
+        let (bx0, bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
+            let Some((_, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa, sb, line_bytes) else { return };
+            (xa, xb)
+        } else {
+            let line_adv = advance_range(ascii, line_bytes, 0, line_bytes.len());
+            let x0 = line_x_offset(pl, p, line_bytes, ascii, line_adv);
+            (x0 + advance_range(ascii, line_bytes, 0, sa - wl.start), x0 + advance_range(ascii, line_bytes, 0, sb - wl.start))
+        };
         if bx1 > bx0 {
             out.push(BoundingBox::new(bx0, y0, bx1, y1));
         }
