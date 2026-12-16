@@ -136,8 +136,15 @@ pub fn lookup1_values(entries: u32, dimensions: u32) -> u32 {
     lo as u32
 }
 
+/// Returns `true` if `base^exp <= limit` using checked integer arithmetic.
 #[inline]
-fn checked_pow_le(base: u64, exp: u32, limit: u64) -> bool {
+pub fn checked_pow_le(base: u64, exp: u32, limit: u64) -> bool {
+    if exp == 0 {
+        return 1 <= limit;
+    }
+    if base <= 1 {
+        return base <= limit;
+    }
     let mut acc = 1u64;
     for _ in 0..exp {
         match acc.checked_mul(base) {

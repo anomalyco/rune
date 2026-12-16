@@ -119,7 +119,11 @@ impl HuffmanTree {
             }
         }
 
-        if used > 1 {
+        if used == 1 {
+            // Per Xiph Vorbis errata 20150226, a single-entry tree consumes one bit and yields
+            // its sole symbol for either `0` or `1`.
+            nodes[0][1] = nodes[0][0];
+        } else {
             for (bits, &val) in marker.iter().enumerate().skip(1) {
                 if (val & ((1u64 << bits) - 1)) != 0 {
                     return Err(VorbisError::InvalidCodebook);
@@ -192,6 +196,7 @@ fn insert_codeword(
 #[derive(Clone, Debug)]
 pub struct Codebook {
     dimensions: usize,
+    entries: usize,
     tree: HuffmanTree,
     vq: VqLookup,
 }
@@ -299,6 +304,7 @@ impl Codebook {
 
         Ok(Self {
             dimensions,
+            entries,
             tree,
             vq,
         })
@@ -308,6 +314,12 @@ impl Codebook {
     #[inline]
     pub const fn dimensions(&self) -> usize {
         self.dimensions
+    }
+
+    /// Returns the total entry count declared by this codebook.
+    #[inline]
+    pub const fn entries(&self) -> usize {
+        self.entries
     }
 
     /// Returns `true` if the codebook carries a VQ lookup table (`lookup_type` 1 or 2).

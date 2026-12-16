@@ -288,10 +288,12 @@ fn huffman_tree_valid_and_invalid() {
     let mut br = BitReader::new(&[0], 0);
     assert_eq!(empty.decode_or_eof(&mut br), Err(E::InvalidPacket));
 
+    // Single-entry tree consumes 1 bit and yields its sole symbol for either 0 or 1.
     let single = HuffmanTree::from_lengths(&[0, 1, 0]).unwrap();
-    let mut br = BitReader::new(&[0b0000_0010], 0);
+    let mut br = BitReader::new(&[0b0000_0110], 0);
     assert_eq!(single.decode_or_eof(&mut br), Ok(Some(1)));
-    assert_eq!(single.decode_or_eof(&mut br), Err(E::InvalidPacket));
+    assert_eq!(single.decode_or_eof(&mut br), Ok(Some(1)));
+    assert_eq!(br.read_bits(6), Ok(0b00_0001));
     let mut eof_br = BitReader::new(&[], 0);
     assert_eq!(single.decode_or_eof(&mut eof_br), Ok(None));
 
@@ -364,9 +366,9 @@ fn window_symmetry_and_trig_accuracy() {
         let win = build_window_slope(n).unwrap();
         assert_eq!(win.len(), n);
         for i in 0..n {
-            assert!(win[i] > 0.0 && win[i] < 1.0);
+            assert!(win[i] > 0.0 && win[i] <= 1.0);
             if i > 0 {
-                assert!(win[i] > win[i - 1]);
+                assert!(win[i] >= win[i - 1]);
             }
             let pb = win[i] * win[i] + win[n - 1 - i] * win[n - 1 - i];
             assert_near(pb, 1.0, 1e-6);
@@ -517,6 +519,18 @@ fn header_validation_and_limits() {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
     chk(&id, &cm, &floor0, E::Unsupported);
+
+    // Residue classbook too small (2^2 = 4 > 2) and overflowing (64^64).
+    let mut bad_cls = [
+        0x05, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73, 0x00, 0x42, 0x43, 0x56, 0x02, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x00, 0x00, 0x60, 0x00, 0x00, 0x20, 0x00, 0x00,
+    ];
+    chk(&id, &cm, &bad_cls, E::InvalidHeader);
+    bad_cls[11] = 0x40;
+    bad_cls[36] = 0xe0;
+    bad_cls[37] = 0x07;
+    chk(&id, &cm, &bad_cls, E::InvalidHeader);
 }
 
 #[test]

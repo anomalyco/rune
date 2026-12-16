@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use super::VorbisError;
-use super::bits::{BitReader, reserve_exact};
+use super::bits::{BitReader, checked_pow_le, reserve_exact};
 use super::codebook::Codebook;
 
 /// Residue interleaving variant (Vorbis I §8.5).
@@ -56,7 +56,14 @@ impl Residue {
         let cb = codebooks
             .get(usize::from(classbook))
             .ok_or(VorbisError::InvalidHeader)?;
-        if cb.dimensions() == 0 {
+        // Vorbis I §8.2: `classifications ^ classbook.dimensions` must not exceed `entries`.
+        if cb.dimensions() == 0
+            || !checked_pow_le(
+                classifications as u64,
+                cb.dimensions() as u32,
+                cb.entries() as u64,
+            )
+        {
             return Err(VorbisError::InvalidHeader);
         }
 
