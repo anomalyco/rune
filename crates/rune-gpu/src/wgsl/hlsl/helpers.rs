@@ -523,8 +523,24 @@ impl<'a> HlslWriter<'a> {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
                         _ => "float".to_owned(),
                     },
+                    "atan2" => {
+                        let mut width = None;
+                        for arg in args {
+                            let t = self.infer_hlsl_expr_type(arg);
+                            if let Some(last) = t.bytes().last()
+                                && matches!(last, b'2' | b'3' | b'4')
+                            {
+                                width = Some(last as char);
+                                break;
+                            }
+                        }
+                        match width {
+                            Some(n) => format!("float{n}"),
+                            None => "float".to_owned(),
+                        }
+                    }
                     "select" | "mix" | "clamp" | "min" | "max" | "abs" | "sign" | "sin" | "cos"
-                    | "atan2" | "pow" | "floor" | "ceil" | "fract" | "sqrt" | "inverseSqrt"
+                    | "pow" | "floor" | "ceil" | "fract" | "sqrt" | "inverseSqrt"
                     | "exp" | "log" | "normalize" => {
                         args.first()
                             .map(|e| self.infer_hlsl_expr_type(e))

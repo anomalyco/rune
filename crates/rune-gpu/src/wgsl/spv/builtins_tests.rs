@@ -7,11 +7,13 @@ use std::collections::HashMap;
 
 use super::calls::{GLSL_ATAN2, GLSL_F_SIGN, GLSL_S_SIGN};
 use super::{
-    OP_ACCESS_CHAIN, OP_CONSTANT, OP_EXT_INST, OP_LOAD, OP_TYPE_FLOAT, OP_TYPE_INT,
-    OP_TYPE_VECTOR, SPIRV_MAGIC, SPIRV_VERSION_1_3, SpvOptions,
+    OP_ACCESS_CHAIN, OP_CONSTANT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_EXT_INST, OP_LOAD,
+    OP_TYPE_FLOAT, OP_TYPE_INT, OP_TYPE_VECTOR, SPIRV_MAGIC, SPIRV_VERSION_1_3, SpvOptions,
 };
 use crate::wgsl::tests::{verify_hlsl_with_fxc, verify_msl_with_xcrun, verify_spirv_with_spirv_val};
-use crate::wgsl::{HlslOptions, MslOptions, compile_to_hlsl, compile_to_msl, compile_to_spv};
+use crate::wgsl::{
+    HlslOptions, MslOptions, compile_to_hlsl, compile_to_msl, compile_to_spv, parse_and_validate,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecodedType {
@@ -34,6 +36,8 @@ struct SpvInspection {
     ext_insts: Vec<ExtInstInfo>,
     /// Maps an `OpLoad` SSA result ID back to the uniform struct member index it loaded.
     loaded_member_index: HashMap<u32, u32>,
+    /// All SPIR-V opcodes emitted in the module.
+    opcodes: Vec<u16>,
 }
 
 fn inspect_spv(words: &[u32]) -> SpvInspection {
@@ -48,6 +52,7 @@ fn inspect_spv(words: &[u32]) -> SpvInspection {
     let mut ptr_member: HashMap<u32, u32> = HashMap::new();
     let mut loaded_member_index: HashMap<u32, u32> = HashMap::new();
     let mut ext_insts = Vec::new();
+    let mut opcodes = Vec::new();
 
     let mut idx = 5usize;
     while idx < words.len() {
@@ -55,6 +60,7 @@ fn inspect_spv(words: &[u32]) -> SpvInspection {
         let op = (header & 0xFFFF) as u16;
         let wc = (header >> 16) as usize;
         assert!(wc >= 1 && idx + wc <= words.len(), "malformed SPIR-V instruction at word {idx}");
+        opcodes.push(op);
         let inst = &words[idx..idx + wc];
         match op {
             OP_TYPE_FLOAT if wc >= 3 && inst[2] == 32 => {
@@ -101,7 +107,7 @@ fn inspect_spv(words: &[u32]) -> SpvInspection {
         idx += wc;
     }
 
-    SpvInspection { ext_insts, loaded_member_index }
+    SpvInspection { ext_insts, loaded_member_index, opcodes }
 }
 
 const ATAN2_SHADER: &str = r#"
@@ -413,4 +419,99 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     verify_spirv_with_spirv_val("desktop_clip_and_egg", &spv);
     verify_msl_with_xcrun("desktop_clip_and_egg", &msl.source);
     verify_hlsl_with_fxc("desktop_clip_and_egg", &hlsl.source, &hlsl.entry_points);
+}
+
+#[test]
+fn sign_rejects_unsigned_scalar_and_vector_in_shared_validator() {
+    let scalar_u32 = r#"
+        @group(0) @binding(0) var<uniform> u: vec4<u32>;
+        @fragment fn fs() -> @location(0) vec4<f32> {
+            let bad = sign(u.x);
+            return vec4<f32>(f32(bad), 0.0, 0.0, 1.0);
+        }
+    "#;
+    let vec_u32 = r#"
+        @group(0) @binding(0) var<uniform> u: vec4<u32>;
+        @fragment fn fs() -> @location(0) vec4<f32> {
+            let bad = sign(u.xy);
+            return vec4<f32>(vec2<f32>(bad), 0.0, 1.0);
+        }
+    "#;
+
+    for (label, src) in [("scalar_u32", scalar_u32), ("vec_u32", vec_u32)] {
+        let err = match parse_and_validate(src) {
+            Err(e) => e,
+            Ok(_) => panic!("{label}: validator must reject unsigned sign()"),
+        };
+        assert!(
+            err.message.contains("sign()"),
+            "{label}: unexpected validator error: {err}"
+        );
+        assert!(compile_to_spv(src, &SpvOptions::default()).is_err());
+        assert!(compile_to_msl(src, &MslOptions::default()).is_err());
+        assert!(compile_to_hlsl(src, &HlslOptions::default()).is_err());
+    }
+}
+
+#[test]
+fn atan2_mixed_abstract_int_operands_coerce_directly_to_float_and_infer_hlsl_float() {
+    let src = r#"
+struct In {
+    x: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(0) var<uniform> u: In;
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vi & 1u), f32((vi >> 1u) & 1u), 0.0, 1.0);
+}
+
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    let a = atan2(1, u.x);
+    let b = atan2(vec2(1, 1), vec2f(0.5, 0.5));
+    return vec4<f32>(a, b.x, b.y, 1.0);
+}
+"#;
+
+    let spv = compile_to_spv(src, &SpvOptions::default())
+        .expect("mixed abstract-int atan2 shader must compile to SPIR-V");
+    let info = inspect_spv(&spv);
+    let atan2_types: Vec<Option<DecodedType>> = info
+        .ext_insts
+        .iter()
+        .filter(|e| e.ext_set == 1 && e.opcode == GLSL_ATAN2)
+        .map(|e| e.result_ty)
+        .collect();
+    assert_eq!(atan2_types, [Some(DecodedType::F32), Some(DecodedType::VecF32(2))]);
+    assert!(
+        !info.opcodes.contains(&OP_CONVERT_F_TO_S) && !info.opcodes.contains(&OP_CONVERT_F_TO_U),
+        "atan2(vec2(1, 1), vec2f(0.5, 0.5)) must coerce directly to float without truncating float RHS to int"
+    );
+
+    let msl = compile_to_msl(src, &MslOptions::default())
+        .expect("mixed abstract-int atan2 shader must compile to MSL");
+    assert!(msl.source.contains("atan2(1, u.x)"), "MSL:\n{}", msl.source);
+    assert!(msl.source.contains("atan2(float2(1, 1), float2(0.5f, 0.5f))"), "MSL:\n{}", msl.source);
+
+    let hlsl = compile_to_hlsl(src, &HlslOptions::default())
+        .expect("mixed abstract-int atan2 shader must compile to HLSL");
+    assert!(
+        hlsl.source.contains("const float a = atan2(1, u.x);"),
+        "HLSL must infer `float` (not `int`) for `let a = atan2(1, u.x)`:\n{}",
+        hlsl.source
+    );
+    assert!(
+        hlsl.source.contains("const float2 b = atan2(float2(1, 1), float2(0.5f, 0.5f));"),
+        "HLSL must infer `float2` for `let b = atan2(vec2(1, 1), vec2f(0.5, 0.5))`:\n{}",
+        hlsl.source
+    );
+
+    verify_spirv_with_spirv_val("atan2_mixed_abstract_int", &spv);
+    verify_msl_with_xcrun("atan2_mixed_abstract_int", &msl.source);
+    verify_hlsl_with_fxc("atan2_mixed_abstract_int", &hlsl.source, &hlsl.entry_points);
 }

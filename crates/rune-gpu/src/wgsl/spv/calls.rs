@@ -290,34 +290,42 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, inst, a.id]);
                 return Ok(Val { id, ty: a.ty });
             }
-            "min" | "max" | "pow" | "atan2" if args.len() == 2 => {
-                let float_hint =
-                    matches!(callee, "pow" | "atan2").then_some(Type::Scalar(Scalar::F32));
-                let a = self.emit_expr(&args[0], float_hint.as_ref())?;
+            "min" | "max" if args.len() == 2 => {
+                let a = self.emit_expr(&args[0], None)?;
                 let b = self.emit_expr(&args[1], Some(&a.ty))?;
-                let (mut a, mut b) = self.match_vec_pair(a, b)?;
-                if matches!(callee, "pow" | "atan2") && !is_float(&a.ty) {
-                    let target = match a.ty {
-                        Type::Vec(n, _) => Type::Vec(n, Scalar::F32),
-                        _ => Type::Scalar(Scalar::F32),
-                    };
-                    a = self.convert_value(a, &target)?;
-                    b = self.convert_value(b, &target)?;
-                }
+                let (a, b) = self.match_vec_pair(a, b)?;
                 let inst = match (callee, scalar_of(&a.ty)) {
                     ("min", Scalar::F32) => GLSL_F_MIN,
                     ("min", Scalar::U32) => GLSL_U_MIN,
                     ("min", _) => GLSL_S_MIN,
                     ("max", Scalar::F32) => GLSL_F_MAX,
                     ("max", Scalar::U32) => GLSL_U_MAX,
-                    ("max", _) => GLSL_S_MAX,
-                    ("atan2", _) => GLSL_ATAN2,
-                    _ => GLSL_POW,
+                    _ => GLSL_S_MAX,
                 };
                 let tid = self.b.intern_type(self.b.spv_type_for(&a.ty, false)?)?;
                 let id = self.b.alloc_id();
                 push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, inst, a.id, b.id]);
                 return Ok(Val { id, ty: a.ty });
+            }
+            "pow" | "atan2" if args.len() == 2 => {
+                let f32_ty = Type::Scalar(Scalar::F32);
+                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let b_hint = match a.ty {
+                    Type::Vec(n, _) => Type::Vec(n, Scalar::F32),
+                    _ => f32_ty.clone(),
+                };
+                let b = self.emit_expr(&args[1], Some(&b_hint))?;
+                let target = match (&a.ty, &b.ty) {
+                    (Type::Vec(n, _), _) | (_, Type::Vec(n, _)) => Type::Vec(*n, Scalar::F32),
+                    _ => f32_ty,
+                };
+                let a = self.splat_or_coerce(a, &target)?;
+                let b = self.splat_or_coerce(b, &target)?;
+                let inst = if callee == "atan2" { GLSL_ATAN2 } else { GLSL_POW };
+                let tid = self.b.intern_type(self.b.spv_type_for(&target, false)?)?;
+                let id = self.b.alloc_id();
+                push_inst(&mut self.body, OP_EXT_INST, &[tid, id, self.b.glsl_ext_id, inst, a.id, b.id]);
+                return Ok(Val { id, ty: target });
             }
             "clamp" | "mix" if args.len() == 3 => {
                 let a = self.emit_expr(&args[0], None)?;
