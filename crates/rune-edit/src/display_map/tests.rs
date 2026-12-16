@@ -60,11 +60,11 @@ fn canonicalize_sorts_merges_and_clamps_utf8_boundaries() {
         let m_start = map.display_to_model_start(d);
         assert_eq!(map.model_to_display(m_end), d, "trailing round-trip at d={d}");
         assert_eq!(map.model_to_display(m_start), d, "leading round-trip at d={d}");
-        assert_eq!(e.model_index(d), m_end);
-        assert_eq!(e.model_index_start(d), m_start);
+        assert_eq!(e.model_index(d), e.text.floor_char_boundary(m_end));
+        assert_eq!(e.model_index_start(d), e.text.floor_char_boundary(m_start));
     }
     for m in 0..=e.text.len() {
-        assert_eq!(e.display_index(m), map.model_to_display(m));
+        assert_eq!(e.display_index(m), map.model_to_display(e.text.floor_char_boundary(m)));
     }
 }
 
