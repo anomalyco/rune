@@ -34,6 +34,10 @@ pub(in crate::paragraphs) struct FixedWrapMetrics {
     pub(in crate::paragraphs) widths: [f32; 2],
     pub(in crate::paragraphs) lines: u32,
     pub(in crate::paragraphs) has_tab: bool,
+    /// Inclusive lower bound of the 0-ULP break-validity interval `[w_lo, w_hi)`.
+    pub(in crate::paragraphs) w_lo: f32,
+    /// Exclusive upper bound of the 0-ULP break-validity interval `[w_lo, w_hi)`.
+    pub(in crate::paragraphs) w_hi: f32,
 }
 
 /// One visual line emitted while breaking a single `\n`-free source line.
@@ -60,6 +64,7 @@ struct BreakPoint {
     col: u32,
     ws_start: usize,
     trailing_ws: f32,
+    fit_req_before: f32,
 }
 
 #[inline]
@@ -131,7 +136,7 @@ impl FixedWrapCfg {
         {
             return None;
         }
-        let proportional = if ascii.fixed_pitch && ascii.kern.is_none() {
+        let proportional = if ascii.fixed_pitch && ascii.kern.is_none() && ascii.all_positive {
             false
         } else if ascii.shape_plan.is_some() {
             true
@@ -250,20 +255,50 @@ impl FixedWrapCfg {
             }
             bytes.contains(&b'\t')
         };
+        if !self.proportional
+            && has_tab
+            && self.mono_style
+            && self.tab_columns > 1
+            && ascii.has_letter_spacing
+        {
+            return None;
+        }
+        Some(self.measure_validated_bytes(ascii, bytes, has_tab, pairs))
+    }
+
+    /// Measures a pre-validated printable-ASCII (plus `\t` when fixed-pitch) source line `bytes`
+    /// and computes its exact 0-ULP break-validity interval `[w_lo, w_hi)` (or `(INFINITY, 0.0)`
+    /// when fail-closed, such as overhanging trailing whitespace or non-positive advances).
+    pub(in crate::paragraphs) fn measure_validated_bytes(
+        self,
+        ascii: &AsciiLine,
+        bytes: &[u8],
+        has_tab: bool,
+        pairs: Option<&AsciiPairCache>,
+    ) -> FixedWrapMetrics {
+        if bytes.is_empty() {
+            return FixedWrapMetrics {
+                height: ascii.height,
+                widths: [0.0, 0.0],
+                lines: 1,
+                has_tab,
+                w_lo: f32::INFINITY,
+                w_hi: 0.0,
+            };
+        }
         let mut width = 0.0f32;
         let mut full_width = 0.0f32;
         let mut lines = 0u32;
-        if let ControlFlow::Continue(()) =
-            self.for_each_visual_line(ascii, bytes, has_tab, pairs, |vl| {
+        let (_, w_lo, w_hi) =
+            self.for_each_visual_line_inner::<true, ()>(ascii, bytes, has_tab, pairs, |vl| {
                 width = width.max(vl.advance - vl.hanging);
                 full_width = full_width.max(vl.advance);
                 lines = lines.saturating_add(1);
-                ControlFlow::<()>::Continue(())
-            })
-        {}
+                ControlFlow::Continue(())
+            });
         let lines = lines.max(1);
         let height = advance_waiting_y(0.0, lines, ascii.height) as f32;
-        Some(FixedWrapMetrics { height, widths: [width, full_width], lines, has_tab })
+        FixedWrapMetrics { height, widths: [width, full_width], lines, has_tab, w_lo, w_hi }
     }
 
     /// Streams each visual line of a validated printable-ASCII (plus `\t` when fixed-pitch) source
@@ -274,10 +309,21 @@ impl FixedWrapCfg {
         bytes: &[u8],
         has_tab: bool,
         pairs: Option<&AsciiPairCache>,
-        mut f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
+        f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
     ) -> ControlFlow<R> {
+        self.for_each_visual_line_inner::<false, R>(ascii, bytes, has_tab, pairs, f).0
+    }
+
+    fn for_each_visual_line_inner<const TRACK_BOUNDS: bool, R>(
+        self,
+        ascii: &AsciiLine,
+        bytes: &[u8],
+        has_tab: bool,
+        pairs: Option<&AsciiPairCache>,
+        mut f: impl FnMut(FixedVisualLine) -> ControlFlow<R>,
+    ) -> (ControlFlow<R>, f32, f32) {
         if bytes.is_empty() {
-            return f(FixedVisualLine {
+            let cf = f(FixedVisualLine {
                 start: 0,
                 end: 0,
                 start_col: 0,
@@ -285,15 +331,16 @@ impl FixedWrapCfg {
                 hanging: 0.0,
                 soft_wrap_end: false,
             });
+            return (cf, f32::INFINITY, 0.0);
         }
         let avail = self.max_width;
-        if !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
+        if !TRACK_BOUNDS && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
             let mut adv = 0.0f32;
             for &b in bytes {
                 adv += ascii.advance[(b - 0x20) as usize];
             }
             if adv <= avail {
-                return f(FixedVisualLine {
+                let cf = f(FixedVisualLine {
                     start: 0,
                     end: bytes.len(),
                     start_col: 0,
@@ -301,6 +348,7 @@ impl FixedWrapCfg {
                     hanging: 0.0,
                     soft_wrap_end: false,
                 });
+                return (cf, f32::INFINITY, 0.0);
             }
         }
         let prop = self.proportional;
@@ -334,29 +382,43 @@ impl FixedWrapCfg {
         let mut column = 0u32;
         let mut ws_start = 0usize;
         let mut trailing_ws = 0.0f32;
+        let step_byte = |idx: usize, col: &mut u32| -> f32 {
+            if has_tab {
+                self.byte_advance(ascii, bytes[idx], bytes.get(idx + 1).copied(), col)
+            } else {
+                *col = col.saturating_add(1);
+                adv_at(idx)
+            }
+        };
+        let mut w_lo = 0.0_f32;
+        let mut w_hi = f32::INFINITY;
+        let mut valid = TRACK_BOUNDS && ascii.all_positive && avail.is_finite() && avail > 0.0;
+        let mut has_break_opp = false;
+        let mut cur_fit_req = 0.0_f32;
         let mut soft_break: Option<BreakPoint> = None;
         let mut emerg_break: Option<BreakPoint> = None;
         while i < bytes.len() {
             let b = bytes[i];
             if cur_x != 0.0 {
                 if is_soft_wrap_before(bytes, i) {
-                    soft_break =
-                        Some(BreakPoint { idx: i, x: cur_x, col: column, ws_start, trailing_ws });
+                    soft_break = Some(BreakPoint { idx: i, x: cur_x, col: column, ws_start, trailing_ws, fit_req_before: cur_fit_req });
+                    has_break_opp = true;
                 } else if self.wrap_anywhere {
-                    emerg_break =
-                        Some(BreakPoint { idx: i, x: cur_x, col: column, ws_start, trailing_ws });
+                    emerg_break = Some(BreakPoint { idx: i, x: cur_x, col: column, ws_start, trailing_ws, fit_req_before: cur_fit_req });
+                    has_break_opp = true;
                 }
             }
             let mut next_col = column;
-            let adv = if has_tab {
-                self.byte_advance(ascii, b, bytes.get(i + 1).copied(), &mut next_col)
-            } else {
-                next_col = next_col.saturating_add(1);
-                adv_at(i)
-            };
+            let adv = step_byte(i, &mut next_col);
             let next_x = cur_x + adv;
+            if TRACK_BOUNDS && !next_x.is_finite() {
+                valid = false;
+            }
             let hangs_full = b == b' ' || b == b'\t';
             if next_x <= avail || hangs_full {
+                if TRACK_BOUNDS && !hangs_full && has_break_opp {
+                    cur_fit_req = cur_fit_req.max(next_x);
+                }
                 cur_x = next_x;
                 column = next_col;
                 if hangs_full {
@@ -369,17 +431,39 @@ impl FixedWrapCfg {
                 }
                 i += 1;
             } else if let Some(bp) = soft_break.take() {
+                if TRACK_BOUNDS {
+                    w_lo = w_lo.max(bp.fit_req_before);
+                    let mut look_x = next_x;
+                    let mut look_col = next_col;
+                    let mut word_max_x = next_x;
+                    let mut j = i + 1;
+                    while j < bytes.len() && !is_soft_wrap_before(bytes, j) {
+                        let bj = bytes[j];
+                        look_x += step_byte(j, &mut look_col);
+                        if !look_x.is_finite() {
+                            valid = false;
+                            break;
+                        }
+                        if bj != b' ' && bj != b'\t' {
+                            word_max_x = word_max_x.max(look_x);
+                        }
+                        j += 1;
+                    }
+                    w_hi = w_hi.min(word_max_x);
+                }
                 emerg_break = None;
                 let hanging =
                     if has_tab { bp.trailing_ws } else { sum_ws_rev(bp.ws_start, bp.idx) };
-                f(FixedVisualLine {
+                if let ControlFlow::Break(r) = f(FixedVisualLine {
                     start: line_start,
                     end: bp.idx,
                     start_col: line_start_col,
                     advance: bp.x,
                     hanging,
                     soft_wrap_end: true,
-                })?;
+                }) {
+                    return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+                }
                 line_start = bp.idx;
                 line_start_col = bp.col;
                 i = bp.idx;
@@ -387,17 +471,25 @@ impl FixedWrapCfg {
                 cur_x = 0.0;
                 ws_start = bp.idx;
                 trailing_ws = 0.0;
+                has_break_opp = false;
+                cur_fit_req = 0.0;
             } else if let Some(bp) = emerg_break.take() {
+                if TRACK_BOUNDS {
+                    w_lo = w_lo.max(bp.fit_req_before);
+                    w_hi = w_hi.min(next_x);
+                }
                 let hanging =
                     if has_tab { bp.trailing_ws } else { sum_ws_rev(bp.ws_start, bp.idx) };
-                f(FixedVisualLine {
+                if let ControlFlow::Break(r) = f(FixedVisualLine {
                     start: line_start,
                     end: bp.idx,
                     start_col: line_start_col,
                     advance: bp.x,
                     hanging,
                     soft_wrap_end: true,
-                })?;
+                }) {
+                    return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+                }
                 line_start = bp.idx;
                 line_start_col = bp.col;
                 i = bp.idx;
@@ -405,6 +497,8 @@ impl FixedWrapCfg {
                 cur_x = 0.0;
                 ws_start = bp.idx;
                 trailing_ws = 0.0;
+                has_break_opp = false;
+                cur_fit_req = 0.0;
             } else {
                 cur_x = next_x;
                 column = next_col;
@@ -427,16 +521,33 @@ impl FixedWrapCfg {
             } else {
                 Some(sum_ws_rev(ws_start, bytes.len()))
             };
+            if TRACK_BOUNDS {
+                w_lo = w_lo.max(cur_fit_req);
+                if ws_start < bytes.len() {
+                    if cur_x <= avail {
+                        w_lo = w_lo.max(cur_x);
+                    } else {
+                        valid = false;
+                    }
+                }
+            }
             let hanging = raw_hang.map_or(0.0, |ca| ca - (ca - ca.min(cur_x - avail).max(0.0)));
-            f(FixedVisualLine {
+            if let ControlFlow::Break(r) = f(FixedVisualLine {
                 start: line_start,
                 end: bytes.len(),
                 start_col: line_start_col,
                 advance: cur_x,
                 hanging,
                 soft_wrap_end: false,
-            })?;
+            }) {
+                return (ControlFlow::Break(r), f32::INFINITY, 0.0);
+            }
         }
-        ControlFlow::Continue(())
+        let (out_lo, out_hi) = if TRACK_BOUNDS && valid && avail >= w_lo && avail < w_hi {
+            (w_lo, w_hi)
+        } else {
+            (f32::INFINITY, 0.0)
+        };
+        (ControlFlow::Continue(()), out_lo, out_hi)
     }
 }

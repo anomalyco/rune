@@ -516,7 +516,7 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
     assert_eq!(staged_len, 1, "tail-edit-200 must stage only edited line 0");
     assert!(staged_cap <= 8, "tail-edit-200 staged cap ({staged_cap}) must stay <= 8");
-    assert_eq!(layout::take_rebreak_run_rescans(), 1, "tail-edit-200 must rescan only the 1 wrapped run and skip all fitting single-line runs");
+    assert_eq!(layout::take_rebreak_run_rescans(), 0, "tail-edit-200 must serve the wrapped run via wrap interval cache and skip all fitting single-line runs");
     let cold200 = cold_drained(&spec1, true, scale, Some(200.0), Alignment::Start);
     assert_full_parity(&drain_isolated(&pl4), &cold200, &samples1, "tail-edit-200");
 }

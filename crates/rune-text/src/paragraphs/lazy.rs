@@ -12,6 +12,9 @@ mod content;
 mod evict;
 mod fixed_wrap;
 mod split;
+mod wrap_cache;
+#[cfg(test)]
+mod wrap_cache_tests;
 pub use ascii::AsciiLine;
 pub(crate) use ascii::{AsciiFastBreak, scan_printable_or_tab, scan_printable_or_tab_mask};
 use ascii::{AsciiKern, AsciiShapePlan};
@@ -22,6 +25,16 @@ pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
 pub(crate) use fixed_wrap::FixedWrapCfg;
 #[cfg(test)]
 pub(super) use fixed_wrap::PROP_WRAP_MAX_BYTES;
+pub(super) use fixed_wrap::FixedWrapMetrics;
+pub(in crate::paragraphs) use wrap_cache::{
+    FixedWrapCache, WrapCacheCursor, WrapCacheStamp, WrapStage, finish_layout_wrap_cache,
+    finish_spliced_wrap_cache, try_rebreak_fixed_wrap_run,
+};
+#[cfg(test)]
+pub(in crate::paragraphs) use wrap_cache::{
+    take_wrap_cache_row_hits, take_wrap_cache_row_misses, take_wrap_cache_run_digest_hits,
+    take_wrap_cache_run_rehashes,
+};
 
 /// What shapes the paragraphs a long paste left waiting ([`TextSystem::fill_paragraphs`]). A
 /// waiting paragraph is plain printable ASCII that fits on one line, so its height is the
@@ -52,6 +65,8 @@ pub(crate) struct Lazy {
     /// `(owner_id, waiting_record_count)` for O(1) waiting-record tracking across splices and
     /// fills while `owner_id` matches the owning [`ParagraphLayout::id`].
     pub(super) waiting_stats: (types::ParagraphLayoutId, usize),
+    /// Per-row `[w_lo, w_hi)` break-validity interval cache for deferred `fixed_wrap` runs.
+    pub(super) wrap_cache: Option<Rc<std::cell::RefCell<wrap_cache::FixedWrapCache>>>,
 }
 
 impl Lazy {
@@ -64,6 +79,20 @@ impl Lazy {
             if rc { m.cost_stats.0 = new_id; }
             if rw { m.waiting_stats.0 = new_id; }
         }
+    }
+    #[inline]
+    pub(super) fn roll_shaped_epoch(lazy: &Option<Rc<Self>>, shaped_epoch: u64) {
+        if let Some(wc) = lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref())
+            && let Ok(mut cache) = wc.try_borrow_mut()
+        {
+            cache.set_shaped_epoch(shaped_epoch);
+        }
+    }
+    #[inline]
+    pub(super) fn trim_idle_wrap_cache(lazy: &Option<Rc<Self>>, unpinned: bool) -> bool {
+        let Some(wc) = lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()) else { return false };
+        if Rc::strong_count(wc) != 1 || Rc::weak_count(wc) != 0 { return false; }
+        wc.try_borrow_mut().is_ok_and(|mut cache| cache.trim_idle(unpinned))
     }
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -355,6 +384,8 @@ impl TextSystem {
                     shape_plan,
                     fast_break,
                     fixed_pitch,
+                    all_positive: narrowest > 0.0,
+                    has_letter_spacing: l.shaped.span_metrics.first().is_some_and(|sm| sm.letter_spacing != 0.0),
                     empty,
                 })
             })
@@ -574,7 +605,7 @@ impl TextSystem {
             if paragraphs[k].is_run() {
                 let old_para_len = paragraphs.len();
                 let old_widths = paragraphs[k].widths;
-                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows);
+                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.family_features_hash);
                 let added = lines.len();
                 debug_assert!(added >= 1);
                 update_top2_for_replace(&mut w_top2, old_widths[0], lines.iter().map(|q| q.widths[0]));

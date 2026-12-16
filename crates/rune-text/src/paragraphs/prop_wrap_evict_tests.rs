@@ -370,10 +370,10 @@ fn repeat_narrow_760_389_rebuilds_zero_offscreen_layouts_and_preserves_short_run
         }
     }
 
-    // Further narrow 389 -> 360 rescans only the 1 wrapped run (300..500); all short runs skip.
+    // Further narrow 389 -> 360 serves the wrapped run (300..500) from the per-row wrap interval cache with 0 rescans; all short runs skip.
     let _ = layout::take_rebreak_run_rescans();
     let pl3b = unwrap_pl(ts.layout_text_owned(&spec, true, 1.0, Some(360.0), Alignment::Start, Some(TextLayout::Paragraphs(pl3))));
-    assert_eq!(layout::take_rebreak_run_rescans(), 1, "only wrapped run 300..500 may rescan at 360px");
+    assert_eq!(layout::take_rebreak_run_rescans(), 0, "wrapped run 300..500 must rebreak from wrap interval cache with 0 rescans at 360px");
     assert_eq!(pl3b.keyed.as_ref().expect("keyed").recent_narrow_width.get(), Some(360.0));
     let drained_360 = drain_clone(&pl3b);
     assert_eq!(pl3b.height.to_bits(), drained_360.height.to_bits());
@@ -517,19 +517,19 @@ fn pair_cache_table_used_in_proportional_wrap_loop_with_zero_csr_lookups() {
     let spec = editor_input(&doc, style, false);
     let mut scan = None;
     let mut found_wide = Vec::new();
-    let wide_runs = Runs { ascii: &ascii, max_width: Some(4_000.0), edit: true, eager: (EAGER_START, EAGER_END), fixed_wrap: None, pairs: None };
+    let wide_runs = Runs { ascii: &ascii, max_width: Some(4_000.0), edit: true, eager: (EAGER_START, EAGER_END), fixed_wrap: None, pairs: None, wrap_stage: None };
     key_paragraphs(&spec, &[], 0x7351, true, 0, doc.len(), Flow::Ltr, None, Some(wide_runs), &mut scan, &mut found_wide);
     assert!(scan.is_some(), "wide pass must populate LineScan");
 
     let mut found_ref = Vec::new();
     let mut scan_ref = None;
-    let narrow_ref = Runs { ascii: &ascii, max_width: Some(180.0 * 1.333), edit: false, eager: (0, 0), fixed_wrap: Some(fw), pairs: None };
+    let narrow_ref = Runs { ascii: &ascii, max_width: Some(180.0 * 1.333), edit: false, eager: (0, 0), fixed_wrap: Some(fw), pairs: None, wrap_stage: None };
     key_paragraphs(&spec, &[], 0x7351, true, 0, doc.len(), Flow::Ltr, None, Some(narrow_ref), &mut scan_ref, &mut found_ref);
     assert!(scan_ref.is_none(), "edit=false without cache must not allocate LineScan");
 
     let pass_cache = lazy::AsciiPairCache::default();
     let mut found_tab = Vec::new();
-    let narrow_tab = Runs { pairs: Some(&pass_cache), ..narrow_ref };
+    let narrow_tab = Runs { ascii: &ascii, max_width: Some(180.0 * 1.333), edit: false, eager: (0, 0), fixed_wrap: Some(fw), pairs: Some(&pass_cache), wrap_stage: None };
     let _ = (lazy::take_pair_table_builds(), take_pair_delta_lookups());
     key_paragraphs(&spec, &[], 0x7351, true, 0, doc.len(), Flow::Ltr, None, Some(narrow_tab), &mut scan, &mut found_tab);
     assert!(scan.is_some(), "edit=false must preserve consumed LineScan cache");

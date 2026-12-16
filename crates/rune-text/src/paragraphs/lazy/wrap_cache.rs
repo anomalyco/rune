@@ -1,0 +1,553 @@
+//! Per-row `[w_lo, w_hi)` break-validity interval cache and span-free run-key digest table for
+//! deferred `fixed_wrap` waiting runs (`Part of #7351`).
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::layout::cache::CacheLease;
+
+use super::super::{Lazy, ParagraphLayout};
+use super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics};
+
+mod mutate;
+mod rebreak;
+
+pub(in crate::paragraphs) use mutate::{finish_layout_wrap_cache, finish_spliced_wrap_cache};
+pub(in crate::paragraphs) use rebreak::try_rebreak_fixed_wrap_run;
+#[cfg(test)]
+pub(in crate::paragraphs) use rebreak::{
+    take_wrap_cache_row_hits, take_wrap_cache_row_misses, take_wrap_cache_run_digest_hits,
+    take_wrap_cache_run_rehashes,
+};
+
+/// Maximum source-line byte length stored in a packed [`FixedWrapRow`] (`14` bits).
+pub(in crate::paragraphs) const FIXED_WRAP_ROW_MAX_BYTES: usize = (1 << 14) - 1;
+const FIXED_WRAP_ROW_MAX_LINES: u32 = (1 << 14) - 1;
+const ROW_LEN_MASK: u32 = (1 << 14) - 1;
+const ROW_LINES_SHIFT: u32 = 14;
+const ROW_HAS_TAB: u32 = 1 << 28;
+const ROW_HAS_LETTER: u32 = 1 << 29;
+const ROW_CRLF: u32 = 1 << 30;
+
+const MAX_WRAP_SHIFTS: usize = 32;
+const COW_MAX_BYTES: usize = 256 * 1024;
+
+/// Per-layout heap-byte cap for [`FixedWrapCache`] (8 MiB desktop, 2 MiB web/mobile).
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+pub(in crate::paragraphs) const FIXED_WRAP_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Per-layout heap-byte cap for [`FixedWrapCache`] (8 MiB desktop, 2 MiB web/mobile).
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(in crate::paragraphs) const FIXED_WRAP_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Cached break summary for one non-empty `\n`-free source row, valid for every wrap width `mw`
+/// satisfying `w_lo <= mw && mw < w_hi`.
+#[derive(Clone, Copy, Debug)]
+struct FixedWrapRow {
+    raw_start: u32,
+    packed: u32,
+    w_lo: f32,
+    w_hi: f32,
+    width: f32,
+    full_width: f32,
+}
+
+const _: () = assert!(size_of::<FixedWrapRow>() == 24);
+
+impl FixedWrapRow {
+    #[inline]
+    fn new(start: usize, byte_len: usize, m: FixedWrapMetrics, has_letter: bool, crlf: bool) -> Option<Self> {
+        if byte_len == 0
+            || byte_len > FIXED_WRAP_ROW_MAX_BYTES
+            || m.lines == 0
+            || m.lines > FIXED_WRAP_ROW_MAX_LINES
+        {
+            return None;
+        }
+        let raw_start = u32::try_from(start).ok()?;
+        let packed = (byte_len as u32)
+            | (m.lines << ROW_LINES_SHIFT)
+            | if m.has_tab { ROW_HAS_TAB } else { 0 }
+            | if has_letter { ROW_HAS_LETTER } else { 0 }
+            | if crlf { ROW_CRLF } else { 0 };
+        Some(Self { raw_start, packed, w_lo: m.w_lo, w_hi: m.w_hi, width: m.widths[0], full_width: m.widths[1] })
+    }
+
+    #[inline] const fn byte_len(self) -> usize { (self.packed & ROW_LEN_MASK) as usize }
+    #[inline] const fn lines(self) -> u32 { (self.packed >> ROW_LINES_SHIFT) & ROW_LEN_MASK }
+    #[inline] const fn has_tab(self) -> bool { self.packed & ROW_HAS_TAB != 0 }
+    #[inline] const fn has_letter(self) -> bool { self.packed & ROW_HAS_LETTER != 0 }
+    #[inline] const fn crlf(self) -> bool { self.packed & ROW_CRLF != 0 }
+    #[inline] const fn sep_len(self) -> usize { if self.crlf() { 2 } else { 1 } }
+    #[inline] fn hits(self, mw: f32) -> bool { self.w_lo <= mw && mw < self.w_hi }
+}
+
+/// Intermediate `KeyHasher` state captured right before hashing `(lines, "run")` for a span-free
+/// packed `fixed_wrap` run (`src_lines >= 2`).
+#[derive(Clone, Copy, Debug)]
+struct FixedWrapRunDigest {
+    raw_start: u32,
+    raw_end: u32,
+    pre_lines_hash: u64,
+}
+
+const _: () = assert!(size_of::<FixedWrapRunDigest>() == 16);
+
+/// Piecewise-constant cumulative byte shift starting at `(from_row, from_run)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WrapShiftSpan {
+    from_row: u32,
+    from_run: u32,
+    d_byte: i32,
+}
+
+const _: () = assert!(size_of::<WrapShiftSpan>() == 12);
+
+/// Value-based validity stamp guarding [`FixedWrapCache`] (never a raw `Rc` pointer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::paragraphs) struct WrapCacheStamp {
+    doc_len: usize,
+    style_key: u64,
+    scale_bits: u32,
+    shaped_epoch: u64,
+    family_features_hash: u64,
+    proportional: bool,
+    mono_style: bool,
+    tab_columns: u8,
+    wrap_anywhere: bool,
+}
+
+impl WrapCacheStamp {
+    #[inline]
+    pub(in crate::paragraphs) fn from_cfg(
+        doc_len: usize,
+        style_key: u64,
+        shaped_epoch: u64,
+        family_features_hash: u64,
+        cfg: FixedWrapCfg,
+    ) -> Self {
+        Self {
+            doc_len,
+            style_key,
+            scale_bits: cfg.scale.to_bits(),
+            shaped_epoch,
+            family_features_hash,
+            proportional: cfg.proportional,
+            mono_style: cfg.mono_style,
+            tab_columns: cfg.tab_columns,
+            wrap_anywhere: cfg.wrap_anywhere,
+        }
+    }
+}
+
+/// Pass-local staging buffer of newly measured [`FixedWrapRow`]s and [`FixedWrapRunDigest`]s in
+/// the *new* document's byte coordinates.
+#[derive(Default)]
+pub(in crate::paragraphs) struct WrapStage {
+    rows: Vec<FixedWrapRow>,
+    runs: Vec<FixedWrapRunDigest>,
+}
+
+impl WrapStage {
+    #[inline]
+    pub(in crate::paragraphs) fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.runs.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn push_row(
+        &mut self,
+        start: usize,
+        byte_len: usize,
+        m: FixedWrapMetrics,
+        has_letter: bool,
+        crlf: bool,
+    ) {
+        if let Some(row) = FixedWrapRow::new(start, byte_len, m, has_letter, crlf) {
+            self.rows.push(row);
+        }
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn push_run(&mut self, start: usize, end: usize, pre_lines_hash: u64) {
+        if start < end
+            && let (Ok(raw_start), Ok(raw_end)) = (u32::try_from(start), u32::try_from(end))
+        {
+            self.runs.push(FixedWrapRunDigest { raw_start, raw_end, pre_lines_hash });
+        }
+    }
+
+    fn normalize(&mut self) {
+        if self.rows.len() > 1 {
+            if !self.rows.is_sorted_by_key(|r| r.raw_start) {
+                self.rows.sort_by_key(|r| r.raw_start);
+            }
+            let mut w = 0usize;
+            for r in 0..self.rows.len() {
+                if r + 1 < self.rows.len() && self.rows[r].raw_start == self.rows[r + 1].raw_start {
+                    continue;
+                }
+                while w > 0
+                    && self.rows[w - 1].raw_start.saturating_add(self.rows[w - 1].byte_len() as u32)
+                        > self.rows[r].raw_start
+                {
+                    w -= 1;
+                }
+                self.rows[w] = self.rows[r];
+                w += 1;
+            }
+            self.rows.truncate(w);
+        }
+        if self.runs.len() > 1 {
+            if !self.runs.is_sorted_by_key(|d| d.raw_start) {
+                self.runs.sort_by_key(|d| d.raw_start);
+            }
+            let mut w = 0usize;
+            for r in 0..self.runs.len() {
+                while w > 0 && self.runs[w - 1].raw_end > self.runs[r].raw_start {
+                    w -= 1;
+                }
+                self.runs[w] = self.runs[r];
+                w += 1;
+            }
+            self.runs.truncate(w);
+        }
+    }
+
+    fn all_inside(&self, lo: usize, hi: usize) -> bool {
+        self.rows.iter().all(|r| {
+            let s = r.raw_start as usize;
+            s >= lo && s.saturating_add(r.byte_len()) <= hi
+        }) && self.runs.iter().all(|d| (d.raw_start as usize) >= lo && (d.raw_end as usize) <= hi)
+    }
+}
+
+/// Monotonic forward cursor over a [`FixedWrapCache`] (holds no borrow so `RefCell` borrows stay
+/// scoped to each query).
+#[derive(Clone, Copy, Default)]
+pub(in crate::paragraphs) struct WrapCacheCursor {
+    row_idx: usize,
+    row_shift_idx: usize,
+    row_shift: i32,
+    run_idx: usize,
+}
+
+impl WrapCacheCursor {
+    #[inline]
+    fn sync_shift(&mut self, shifts: &[WrapShiftSpan]) {
+        while self.row_shift_idx < shifts.len() && (shifts[self.row_shift_idx].from_row as usize) <= self.row_idx {
+            self.row_shift = shifts[self.row_shift_idx].d_byte;
+            self.row_shift_idx += 1;
+        }
+    }
+
+    #[inline]
+    fn reset_row(&mut self, cache: &FixedWrapCache, idx: usize) {
+        self.row_idx = idx;
+        if cache.shifts.is_empty() {
+            (self.row_shift_idx, self.row_shift) = (0, 0);
+        } else {
+            let p = cache.shifts.partition_point(|s| (s.from_row as usize) <= idx);
+            self.row_shift_idx = p;
+            self.row_shift = if p == 0 { 0 } else { cache.shifts[p - 1].d_byte };
+        }
+    }
+
+    #[inline]
+    fn seek_row(&mut self, cache: &FixedWrapCache, byte: usize) {
+        if self.row_idx < cache.rows.len() {
+            if !cache.shifts.is_empty() {
+                self.sync_shift(&cache.shifts);
+            }
+            if let Some(cur) = (cache.rows[self.row_idx].raw_start as usize).checked_add_signed(self.row_shift as isize) {
+                if cur == byte {
+                    return;
+                }
+                if cur < byte && cache.shifts.is_empty() {
+                    let b = u32::try_from(byte).unwrap_or(u32::MAX);
+                    self.row_idx += cache.rows[self.row_idx..].partition_point(|r| r.raw_start < b);
+                    return;
+                }
+            }
+        }
+        let idx = cache.row_lower_bound(byte);
+        self.reset_row(cache, idx);
+    }
+
+    #[inline]
+    fn current_row(&mut self, cache: &FixedWrapCache) -> Option<(usize, FixedWrapRow)> {
+        let &row = cache.rows.get(self.row_idx)?;
+        if !cache.shifts.is_empty() {
+            self.sync_shift(&cache.shifts);
+        }
+        let start = (row.raw_start as usize).checked_add_signed(self.row_shift as isize)?;
+        Some((start, row))
+    }
+
+    #[inline]
+    fn find_run_digest(&mut self, cache: &FixedWrapCache, start: usize, end: usize) -> Option<u64> {
+        if self.run_idx < cache.runs.len()
+            && cache.run_range_at(self.run_idx) == Some((start, end))
+        {
+            let h = cache.runs[self.run_idx].pre_lines_hash;
+            self.run_idx += 1;
+            return Some(h);
+        }
+        let idx = cache.run_lower_bound(start);
+        self.run_idx = idx;
+        if idx < cache.runs.len() && cache.run_range_at(idx) == Some((start, end)) {
+            let h = cache.runs[idx].pre_lines_hash;
+            self.run_idx = idx + 1;
+            Some(h)
+        } else {
+            None
+        }
+    }
+}
+
+/// Sorted, shift-indexed per-row `[w_lo, w_hi)` break-validity cache attached to [`Lazy`].
+pub(in crate::paragraphs) struct FixedWrapCache {
+    stamp: WrapCacheStamp,
+    rows: Vec<FixedWrapRow>,
+    runs: Vec<FixedWrapRunDigest>,
+    shifts: Vec<WrapShiftSpan>,
+    lease: CacheLease,
+}
+
+impl FixedWrapCache {
+    #[inline]
+    fn empty_with_stamp(stamp: WrapCacheStamp) -> Self {
+        Self { stamp, rows: Vec::new(), runs: Vec::new(), shifts: Vec::new(), lease: CacheLease::default() }
+    }
+
+    #[inline] fn is_empty(&self) -> bool { self.rows.is_empty() && self.runs.is_empty() }
+    #[inline] pub(super) fn matches_stamp(&self, stamp: &WrapCacheStamp) -> bool { self.stamp == *stamp }
+    #[inline] pub(super) fn set_shaped_epoch(&mut self, shaped_epoch: u64) { self.stamp.shaped_epoch = shaped_epoch; }
+
+    #[inline]
+    pub(in crate::paragraphs) fn heap_bytes(&self) -> usize {
+        if self.rows.capacity() == 0 && self.runs.capacity() == 0 && self.shifts.capacity() == 0 {
+            return 0;
+        }
+        (2 * size_of::<usize>())
+            .saturating_add(size_of::<RefCell<Self>>())
+            .saturating_add(self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>()))
+            .saturating_add(self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>()))
+            .saturating_add(self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>()))
+    }
+
+    #[inline] fn sync_gauge(&mut self) { self.lease.set(self.heap_bytes()); }
+
+    fn clear_all(&mut self) {
+        self.rows = Vec::new();
+        self.runs = Vec::new();
+        self.shifts = Vec::new();
+        self.sync_gauge();
+    }
+
+    fn clone_data(&self) -> Self {
+        Self {
+            stamp: self.stamp,
+            rows: self.rows.clone(),
+            runs: self.runs.clone(),
+            shifts: self.shifts.clone(),
+            lease: CacheLease::default(),
+        }
+    }
+
+    #[inline]
+    fn row_delta_at(&self, idx: usize) -> i32 {
+        if self.shifts.is_empty() { return 0; }
+        let p = self.shifts.partition_point(|s| (s.from_row as usize) <= idx);
+        if p == 0 { 0 } else { self.shifts[p - 1].d_byte }
+    }
+
+    #[inline]
+    fn run_delta_at(&self, idx: usize) -> i32 {
+        if self.shifts.is_empty() { return 0; }
+        let p = self.shifts.partition_point(|s| (s.from_run as usize) <= idx);
+        if p == 0 { 0 } else { self.shifts[p - 1].d_byte }
+    }
+
+    #[inline]
+    fn row_start_at(&self, idx: usize) -> Option<usize> {
+        (self.rows[idx].raw_start as usize).checked_add_signed(self.row_delta_at(idx) as isize)
+    }
+
+    #[inline]
+    fn run_range_at(&self, idx: usize) -> Option<(usize, usize)> {
+        let d = self.run_delta_at(idx) as isize;
+        let rec = &self.runs[idx];
+        Some((
+            (rec.raw_start as usize).checked_add_signed(d)?,
+            (rec.raw_end as usize).checked_add_signed(d)?,
+        ))
+    }
+
+    fn row_lower_bound(&self, byte: usize) -> usize {
+        if self.shifts.is_empty() {
+            let b = u32::try_from(byte).unwrap_or(u32::MAX);
+            return self.rows.partition_point(|r| r.raw_start < b);
+        }
+        let (mut lo, mut hi) = (0usize, self.rows.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.row_start_at(mid).is_some_and(|s| s < byte) { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    fn run_lower_bound(&self, byte: usize) -> usize {
+        if self.shifts.is_empty() {
+            let b = u32::try_from(byte).unwrap_or(u32::MAX);
+            return self.runs.partition_point(|d| d.raw_start < b);
+        }
+        let (mut lo, mut hi) = (0usize, self.runs.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.run_range_at(mid).is_some_and(|(s, _)| s < byte) { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    fn enforce_cap(&mut self, max_bytes: usize) {
+        if self.heap_bytes() <= max_bytes { return; }
+        self.rows.shrink_to_fit();
+        self.runs.shrink_to_fit();
+        self.shifts.shrink_to_fit();
+        if self.heap_bytes() <= max_bytes { return; }
+        if !self.materialize_shifts() { return; }
+        self.shifts = Vec::new();
+        let fixed = (2 * size_of::<usize>()).saturating_add(size_of::<RefCell<Self>>());
+        let Some(budget) = max_bytes.checked_sub(fixed) else {
+            self.clear_all();
+            return;
+        };
+        let max_runs = (budget / 8) / size_of::<FixedWrapRunDigest>();
+        if self.runs.len() > max_runs {
+            self.runs.truncate(max_runs);
+            self.runs.shrink_to_fit();
+        }
+        let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
+        let max_rows = budget.saturating_sub(run_bytes) / size_of::<FixedWrapRow>();
+        if self.rows.len() > max_rows {
+            self.rows.truncate(max_rows);
+            self.rows.shrink_to_fit();
+        }
+        if let Some(last) = self.rows.last() {
+            let limit = last.raw_start.saturating_add(last.byte_len() as u32);
+            let keep = self.runs.partition_point(|d| d.raw_end <= limit);
+            if keep < self.runs.len() {
+                self.runs.truncate(keep);
+                self.runs.shrink_to_fit();
+            }
+        } else {
+            self.runs = Vec::new();
+        }
+        if self.heap_bytes() > max_bytes {
+            self.clear_all();
+        }
+    }
+
+    pub(super) fn trim_idle(&mut self, _unpinned: bool) -> bool {
+        let before = self.heap_bytes();
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        if _unpinned {
+            self.clear_all();
+            return before != 0;
+        }
+        self.rows.shrink_to_fit();
+        self.runs.shrink_to_fit();
+        self.shifts.shrink_to_fit();
+        self.sync_gauge();
+        self.heap_bytes() != before
+    }
+
+    /// Looks up a single hitting row at `start..start + byte_len` for `mw` (used by eviction).
+    pub(super) fn lookup_hit(&self, stamp: &WrapCacheStamp, start: usize, byte_len: usize, mw: f32) -> Option<([f32; 2], u32)> {
+        if self.stamp != *stamp { return None; }
+        let idx = self.row_lower_bound(start);
+        let &row = self.rows.get(idx)?;
+        (self.row_start_at(idx) == Some(start) && row.byte_len() == byte_len && row.hits(mw))
+            .then_some(([row.width, row.full_width], row.lines()))
+    }
+
+    /// Looks up a cached `pre_lines_hash` digest for a span-free run `start..end`.
+    pub(super) fn lookup_run_digest(&self, stamp: &WrapCacheStamp, start: usize, end: usize) -> Option<u64> {
+        if self.stamp != *stamp { return None; }
+        let idx = self.run_lower_bound(start);
+        (idx < self.runs.len() && self.run_range_at(idx) == Some((start, end)))
+            .then(|| self.runs[idx].pre_lines_hash)
+    }
+
+    /// Populates `(start, end, widths, vlines, wrapped, vis_start)` for every row of a packed
+    /// `fixed_wrap` run `r_start..r_end` when every row is present and hits `mw` with no gaps.
+    pub(super) fn collect_run_rows(
+        &self,
+        r_start: usize,
+        r_end: usize,
+        mw: f32,
+        out: &mut Vec<(usize, usize, [f32; 2], u32, bool, usize)>,
+    ) -> bool {
+        if r_start >= r_end { return false; }
+        let mut cursor = WrapCacheCursor::default();
+        cursor.seek_row(self, r_start);
+        let (mut expect, mut vis) = (r_start, 0usize);
+        while expect < r_end {
+            let Some((s, row)) = cursor.current_row(self) else { return false };
+            if s != expect || !row.hits(mw) { return false; }
+            let Some(e) = s.checked_add(row.byte_len()) else { return false };
+            if e > r_end { return false; }
+            let vlines = row.lines();
+            let (widths, wrapped) = if vlines == 1 && !row.has_tab() && AsciiLine::fits_one_line(row.full_width, Some(mw)) {
+                ([row.full_width, row.full_width], false)
+            } else {
+                ([row.width, row.full_width], true)
+            };
+            out.push((s, e, widths, vlines, wrapped, vis));
+            vis += vlines as usize;
+            cursor.row_idx += 1;
+            if e == r_end { return true; }
+            expect = e + row.sep_len();
+        }
+        false
+    }
+
+    #[cfg(test)] pub(super) fn gauge_bytes(&self) -> usize { self.lease.bytes() }
+    #[cfg(test)] pub(super) fn row_count(&self) -> usize { self.rows.len() }
+    #[cfg(test)] pub(super) fn run_count(&self) -> usize { self.runs.len() }
+    #[cfg(test)] pub(super) fn shift_count(&self) -> usize { self.shifts.len() }
+    #[cfg(test)] pub(super) fn row_snapshot(&self) -> Vec<(usize, usize, u32)> {
+        (0..self.rows.len())
+            .filter_map(|i| self.row_start_at(i).map(|s| (s, self.rows[i].byte_len(), self.rows[i].lines())))
+            .collect()
+    }
+    #[cfg(test)] pub(super) fn reserve_slack_for_test(&mut self, extra_rows: usize) {
+        self.rows.reserve(extra_rows);
+        self.sync_gauge();
+    }
+    #[cfg(test)] pub(super) fn enforce_cap_for_test(&mut self, max_bytes: usize) {
+        self.enforce_cap(max_bytes);
+        self.sync_gauge();
+    }
+}
+
+impl ParagraphLayout {
+    #[inline]
+    pub(crate) fn has_wrap_cache(&self) -> bool {
+        self.lazy.as_deref().is_some_and(|lz| lz.wrap_cache.is_some())
+    }
+
+    #[inline]
+    pub(crate) fn wrap_cache_accounting(&self) -> Option<(usize, usize)> {
+        let wc = self.lazy.as_deref()?.wrap_cache.as_ref()?;
+        let bytes = wc.try_borrow().ok()?.heap_bytes();
+        Some((Rc::as_ptr(wc).addr(), bytes))
+    }
+
+    #[inline]
+    pub(crate) fn trim_idle_wrap_cache(&self, unpinned: bool) -> bool {
+        Lazy::trim_idle_wrap_cache(&self.lazy, unpinned)
+    }
+}

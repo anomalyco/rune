@@ -1,0 +1,447 @@
+//! Shift-table splicing, sorted staged merges, and CoW lifecycle transitions for
+//! [`FixedWrapCache`].
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::super::super::TextInput;
+use super::super::{AsciiLine, FixedWrapCfg};
+use super::{
+    COW_MAX_BYTES, FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, FixedWrapRow, FixedWrapRunDigest,
+    MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage,
+};
+
+impl FixedWrapCache {
+    fn row_head_end(&self, old_start: usize, old_doc_len: usize, delta: isize) -> usize {
+        let need_sep = old_start < old_doc_len || delta != 0;
+        let (mut lo, mut hi) = (0usize, self.rows.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let row = self.rows[mid];
+            let keep = self.row_start_at(mid).is_some_and(|s| {
+                let end = s.saturating_add(row.byte_len());
+                if need_sep { end.saturating_add(row.sep_len()) <= old_start } else { end <= old_start }
+            });
+            if keep { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    fn run_head_end(&self, old_start: usize, old_doc_len: usize, delta: isize) -> usize {
+        let allow_eq = old_start == old_doc_len && delta == 0;
+        let (mut lo, mut hi) = (0usize, self.runs.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let keep = self.run_range_at(mid).is_some_and(|(_, e)| e < old_start || (allow_eq && e == old_start));
+            if keep { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    pub(super) fn materialize_shifts(&mut self) -> bool {
+        if self.shifts.is_empty() {
+            return true;
+        }
+        let (mut si, mut cur) = (0usize, 0i32);
+        for (i, r) in self.rows.iter_mut().enumerate() {
+            while si < self.shifts.len() && (self.shifts[si].from_row as usize) <= i {
+                cur = self.shifts[si].d_byte;
+                si += 1;
+            }
+            if cur != 0 {
+                let Some(ns) = r.raw_start.checked_add_signed(cur) else {
+                    self.clear_all();
+                    return false;
+                };
+                r.raw_start = ns;
+            }
+        }
+        (si, cur) = (0, 0);
+        for (i, d) in self.runs.iter_mut().enumerate() {
+            while si < self.shifts.len() && (self.shifts[si].from_run as usize) <= i {
+                cur = self.shifts[si].d_byte;
+                si += 1;
+            }
+            if cur != 0 {
+                let (Some(ns), Some(ne)) = (d.raw_start.checked_add_signed(cur), d.raw_end.checked_add_signed(cur)) else {
+                    self.clear_all();
+                    return false;
+                };
+                (d.raw_start, d.raw_end) = (ns, ne);
+            }
+        }
+        self.shifts.clear();
+        true
+    }
+
+    /// Removes entries touching `old_start..old_end`, inserts already-normalized entries whose
+    /// coordinates lie strictly inside `old_start..new_end`, and shifts the surviving tail by
+    /// `new_end - old_end` in `O(log R)` when no rows or runs are removed or inserted.
+    fn apply_edit_and_insert(
+        &mut self,
+        old_start: usize,
+        old_end: usize,
+        new_end: usize,
+        new_rows: Vec<FixedWrapRow>,
+        new_runs: Vec<FixedWrapRunDigest>,
+    ) {
+        let old_doc_len = self.stamp.doc_len;
+        let Some(delta) = isize::try_from(new_end).ok().and_then(|n| n.checked_sub(isize::try_from(old_end).ok()?)) else {
+            self.clear_all();
+            return;
+        };
+        let Some(new_doc_len) = old_doc_len.checked_add_signed(delta) else {
+            self.clear_all();
+            return;
+        };
+        if self.is_empty() && new_rows.is_empty() && new_runs.is_empty() {
+            self.stamp.doc_len = new_doc_len;
+            return;
+        }
+        let r_lo = self.row_head_end(old_start, old_doc_len, delta);
+        let r_hi = self.row_lower_bound(old_end);
+        let d_lo = self.run_head_end(old_start, old_doc_len, delta);
+        let d_hi = self.run_lower_bound(old_end);
+        if r_lo > r_hi || d_lo > d_hi {
+            self.clear_all();
+            self.stamp.doc_len = new_doc_len;
+            return;
+        }
+        let can_lazy = old_doc_len <= i32::MAX as usize && new_doc_len <= i32::MAX as usize;
+        if can_lazy
+            && let Ok(delta_i32) = i32::try_from(delta)
+            && let Some(next_shifts) = try_splice_shifts(
+                &self.shifts,
+                self.rows.len(),
+                self.runs.len(),
+                r_lo,
+                r_hi,
+                new_rows.len(),
+                d_lo,
+                d_hi,
+                new_runs.len(),
+                delta_i32,
+            )
+        {
+            if r_lo != r_hi || !new_rows.is_empty() {
+                self.rows.splice(r_lo..r_hi, new_rows);
+            }
+            if d_lo != d_hi || !new_runs.is_empty() {
+                self.runs.splice(d_lo..d_hi, new_runs);
+            }
+            self.shifts = next_shifts;
+            self.stamp.doc_len = new_doc_len;
+            return;
+        }
+        if !self.materialize_shifts() {
+            self.stamp.doc_len = new_doc_len;
+            return;
+        }
+        if delta != 0 {
+            for r in &mut self.rows[r_hi..] {
+                let Some(ns) = (r.raw_start as usize).checked_add_signed(delta).and_then(|v| u32::try_from(v).ok()) else {
+                    self.clear_all();
+                    self.stamp.doc_len = new_doc_len;
+                    return;
+                };
+                r.raw_start = ns;
+            }
+            for d in &mut self.runs[d_hi..] {
+                let (Some(ns), Some(ne)) = (
+                    (d.raw_start as usize).checked_add_signed(delta).and_then(|v| u32::try_from(v).ok()),
+                    (d.raw_end as usize).checked_add_signed(delta).and_then(|v| u32::try_from(v).ok()),
+                ) else {
+                    self.clear_all();
+                    self.stamp.doc_len = new_doc_len;
+                    return;
+                };
+                (d.raw_start, d.raw_end) = (ns, ne);
+            }
+        }
+        if r_lo != r_hi || !new_rows.is_empty() {
+            self.rows.splice(r_lo..r_hi, new_rows);
+        }
+        if d_lo != d_hi || !new_runs.is_empty() {
+            self.runs.splice(d_lo..d_hi, new_runs);
+        }
+        self.stamp.doc_len = new_doc_len;
+    }
+
+    pub(in crate::paragraphs::lazy) fn merge_staged(&mut self, mut staged: WrapStage) {
+        if staged.is_empty() {
+            return;
+        }
+        staged.normalize();
+        if !staged.rows.is_empty() {
+            let mut replaced = false;
+            if !self.rows.is_empty() && staged.rows.len() <= self.rows.len() / 8 {
+                replaced = true;
+                for sr in &staged.rows {
+                    let target = sr.raw_start as usize;
+                    let idx = self.row_lower_bound(target);
+                    if idx < self.rows.len()
+                        && self.row_start_at(idx) == Some(target)
+                        && self.rows[idx].byte_len() == sr.byte_len()
+                    {
+                        self.rows[idx] = FixedWrapRow { raw_start: self.rows[idx].raw_start, ..*sr };
+                    } else {
+                        replaced = false;
+                        break;
+                    }
+                }
+            }
+            if !replaced {
+                if !self.materialize_shifts() {
+                    return;
+                }
+                let max_cap = FIXED_WRAP_CACHE_MAX_BYTES / size_of::<FixedWrapRow>();
+                let mut merged = Vec::with_capacity((self.rows.len() + staged.rows.len()).min(max_cap));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < self.rows.len() && j < staged.rows.len() {
+                    let (o, n) = (self.rows[i], staged.rows[j]);
+                    let o_end = o.raw_start.saturating_add(o.byte_len() as u32);
+                    let n_end = n.raw_start.saturating_add(n.byte_len() as u32);
+                    if o_end <= n.raw_start {
+                        merged.push(o);
+                        i += 1;
+                    } else if o.raw_start < n_end {
+                        i += 1;
+                    } else {
+                        merged.push(n);
+                        j += 1;
+                    }
+                }
+                merged.extend_from_slice(&self.rows[i..]);
+                merged.extend_from_slice(&staged.rows[j..]);
+                self.rows = merged;
+            }
+        }
+        if !staged.runs.is_empty() {
+            let mut replaced = false;
+            if !self.runs.is_empty() && staged.runs.len() <= self.runs.len() / 8 {
+                replaced = true;
+                for sd in &staged.runs {
+                    let target = (sd.raw_start as usize, sd.raw_end as usize);
+                    let idx = self.run_lower_bound(target.0);
+                    if idx < self.runs.len() && self.run_range_at(idx) == Some(target) {
+                        self.runs[idx].pre_lines_hash = sd.pre_lines_hash;
+                    } else {
+                        replaced = false;
+                        break;
+                    }
+                }
+            }
+            if !replaced {
+                if !self.materialize_shifts() {
+                    return;
+                }
+                let max_cap = FIXED_WRAP_CACHE_MAX_BYTES / size_of::<FixedWrapRunDigest>();
+                let mut merged = Vec::with_capacity((self.runs.len() + staged.runs.len()).min(max_cap));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < self.runs.len() && j < staged.runs.len() {
+                    let (o, n) = (self.runs[i], staged.runs[j]);
+                    if o.raw_end <= n.raw_start {
+                        merged.push(o);
+                        i += 1;
+                    } else if o.raw_start < n.raw_end {
+                        i += 1;
+                    } else {
+                        merged.push(n);
+                        j += 1;
+                    }
+                }
+                merged.extend_from_slice(&self.runs[i..]);
+                merged.extend_from_slice(&staged.runs[j..]);
+                self.runs = merged;
+            }
+        }
+        self.enforce_cap(FIXED_WRAP_CACHE_MAX_BYTES);
+        self.sync_gauge();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_splice_shifts(
+    shifts: &[WrapShiftSpan],
+    old_rows_len: usize,
+    old_runs_len: usize,
+    r_lo: usize,
+    r_hi: usize,
+    r_ins: usize,
+    d_lo: usize,
+    d_hi: usize,
+    d_ins: usize,
+    delta: i32,
+) -> Option<Vec<WrapShiftSpan>> {
+    if shifts.is_empty() && delta == 0 {
+        return Some(Vec::new());
+    }
+    let new_rows_len = old_rows_len - (r_hi - r_lo) + r_ins;
+    let new_runs_len = old_runs_len - (d_hi - d_lo) + d_ins;
+    let r_diff = isize::try_from(r_ins).ok()?.checked_sub(isize::try_from(r_hi - r_lo).ok()?)?;
+    let d_diff = isize::try_from(d_ins).ok()?.checked_sub(isize::try_from(d_hi - d_lo).ok()?)?;
+    let (r_lo_u, d_lo_u) = (u32::try_from(r_lo).ok()?, u32::try_from(d_lo).ok()?);
+    let (r_new_hi_u, d_new_hi_u) = (u32::try_from(r_lo + r_ins).ok()?, u32::try_from(d_lo + d_ins).ok()?);
+    let mut out = Vec::with_capacity(shifts.len() + 2);
+    let push = |out: &mut Vec<WrapShiftSpan>, fr: u32, fd: u32, db: i32| -> bool {
+        if let Some(last) = out.last_mut() {
+            if fr < last.from_row || fd < last.from_run {
+                return false;
+            }
+            if last.from_row == fr && last.from_run == fd {
+                last.d_byte = db;
+                if out.len() >= 2 && out[out.len() - 2].d_byte == db {
+                    out.pop();
+                }
+                return true;
+            }
+            if last.d_byte == db {
+                return true;
+            }
+        }
+        out.push(WrapShiftSpan { from_row: fr, from_run: fd, d_byte: db });
+        true
+    };
+    let mut d_base = 0i32;
+    for &s in shifts {
+        let (fr, fd) = (s.from_row as usize, s.from_run as usize);
+        if (fr < r_lo && fd > d_lo) || (fd < d_lo && fr > r_lo) {
+            return None;
+        }
+        if fr <= r_lo && fd <= d_lo && (fr < r_lo || fd < d_lo) && !push(&mut out, s.from_row, s.from_run, s.d_byte) {
+            return None;
+        }
+        if fr <= r_hi && fd <= d_hi {
+            d_base = s.d_byte;
+        }
+    }
+    if (r_ins > 0 || d_ins > 0) && !push(&mut out, r_lo_u, d_lo_u, 0) {
+        return None;
+    }
+    if !push(&mut out, r_new_hi_u, d_new_hi_u, d_base.checked_add(delta)?) {
+        return None;
+    }
+    for &s in shifts {
+        let (fr, fd) = (s.from_row as usize, s.from_run as usize);
+        if fr > r_hi || fd > d_hi {
+            if fr < r_hi || fd < d_hi {
+                return None;
+            }
+            let nfr = u32::try_from(fr.checked_add_signed(r_diff)?).ok()?;
+            let nfd = u32::try_from(fd.checked_add_signed(d_diff)?).ok()?;
+            let ndb = s.d_byte.checked_add(delta)?;
+            if !push(&mut out, nfr, nfd, ndb) {
+                return None;
+            }
+        }
+    }
+    while out.first().is_some_and(|s| s.d_byte == 0) {
+        out.remove(0);
+    }
+    while out.last().is_some_and(|s| (s.from_row as usize) >= new_rows_len && (s.from_run as usize) >= new_runs_len) {
+        out.pop();
+    }
+    (out.len() <= MAX_WRAP_SHIFTS).then_some(out)
+}
+
+fn fresh_from_staged(stamp: WrapCacheStamp, staged: WrapStage) -> Option<Rc<RefCell<FixedWrapCache>>> {
+    if staged.is_empty() {
+        return None;
+    }
+    let mut cache = FixedWrapCache::empty_with_stamp(stamp);
+    cache.merge_staged(staged);
+    (!cache.is_empty()).then(|| Rc::new(RefCell::new(cache)))
+}
+
+fn update_cache_in_place(
+    cache: &mut FixedWrapCache,
+    new_stamp: WrapCacheStamp,
+    edit: Option<(usize, usize, usize)>,
+    mut staged: WrapStage,
+) {
+    if let Some((at, t_old, t_new)) = edit {
+        if !staged.is_empty() {
+            staged.normalize();
+        }
+        if !staged.is_empty() && staged.all_inside(at, t_new) {
+            cache.apply_edit_and_insert(at, t_old, t_new, staged.rows, staged.runs);
+        } else {
+            cache.apply_edit_and_insert(at, t_old, t_new, Vec::new(), Vec::new());
+            cache.merge_staged(staged);
+        }
+    } else {
+        cache.merge_staged(staged);
+    }
+    cache.stamp = new_stamp;
+    cache.enforce_cap(FIXED_WRAP_CACHE_MAX_BYTES);
+    cache.sync_gauge();
+}
+
+/// Resolves the next [`FixedWrapCache`] after a layout, rebreak, or eviction pass.
+///
+/// Mutates `prev` in place only when `Rc::strong_count == 1 && Rc::weak_count == 0`; when shared
+/// and `heap_bytes <= 256 KiB` performs copy-on-write; otherwise builds fresh from `staged` (or
+/// shares `prev` verbatim when neither bytes nor staged entries changed).
+pub(in crate::paragraphs) fn finish_layout_wrap_cache(
+    prev: Option<Rc<RefCell<FixedWrapCache>>>,
+    stamps: Option<(WrapCacheStamp, WrapCacheStamp)>,
+    edit: Option<(usize, usize, usize)>,
+    staged: WrapStage,
+) -> Option<Rc<RefCell<FixedWrapCache>>> {
+    let (old_stamp, new_stamp) = stamps?;
+    let is_edit = edit.is_some_and(|(at, t_old, t_new)| t_old != t_new || at < old_stamp.doc_len || t_old < old_stamp.doc_len);
+    let active_edit = is_edit.then(|| edit.expect("checked is_some"));
+    if let Some(wc) = prev
+        && wc.try_borrow().is_ok_and(|c| c.matches_stamp(&old_stamp))
+    {
+        if !is_edit && staged.is_empty() {
+            return Some(wc);
+        }
+        if Rc::strong_count(&wc) == 1 && Rc::weak_count(&wc) == 0 {
+            let empty = {
+                let mut c = wc.borrow_mut();
+                update_cache_in_place(&mut c, new_stamp, active_edit, staged);
+                c.is_empty()
+            };
+            return (!empty).then_some(wc);
+        }
+        let cloned = {
+            let c = wc.borrow();
+            (c.heap_bytes() <= COW_MAX_BYTES).then(|| c.clone_data())
+        };
+        if let Some(mut next) = cloned {
+            update_cache_in_place(&mut next, new_stamp, active_edit, staged);
+            return (!next.is_empty()).then(|| Rc::new(RefCell::new(next)));
+        }
+        return fresh_from_staged(new_stamp, staged);
+    }
+    fresh_from_staged(new_stamp, staged)
+}
+
+/// Resolves the next [`FixedWrapCache`] across an incremental splice pass.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::paragraphs) fn finish_spliced_wrap_cache(
+    prev: Option<Rc<RefCell<FixedWrapCache>>>,
+    ascii: &AsciiLine,
+    spec: &TextInput<'_>,
+    scale: f32,
+    max_width: Option<f32>,
+    style_key: u64,
+    allow_fw_plain: bool,
+    old_len: usize,
+    edit: (usize, usize, usize),
+    epoch_start: u64,
+    stamped_epoch: u64,
+    family_features_hash: u64,
+    staged: WrapStage,
+) -> Option<Rc<RefCell<FixedWrapCache>>> {
+    if !allow_fw_plain || stamped_epoch != epoch_start {
+        return None;
+    }
+    let fw = FixedWrapCfg::from_ascii(ascii, spec.style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)?;
+    let old_stamp = WrapCacheStamp::from_cfg(old_len, style_key, epoch_start, family_features_hash, fw);
+    let new_stamp = WrapCacheStamp::from_cfg(spec.content.len(), style_key, stamped_epoch, family_features_hash, fw);
+    finish_layout_wrap_cache(prev, Some((old_stamp, new_stamp)), Some(edit), staged)
+}

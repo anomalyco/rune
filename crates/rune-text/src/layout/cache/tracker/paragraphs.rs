@@ -145,6 +145,9 @@ impl Cache<Rc<ParagraphLayout>> {
     /// (`strong_count == 1 && weak_count == 0` on both the outer `Rc` and `paragraphs`).
     pub(crate) fn trim_idle_unpinned(&mut self) {
         for entry in self.map.values_mut() {
+            if Rc::strong_count(&entry.value) == 1 && Rc::weak_count(&entry.value) == 0 {
+                entry.value.trim_idle_wrap_cache(true);
+            }
             let Some(target) = entry.value.idle_trim_target() else {
                 continue;
             };
@@ -184,9 +187,10 @@ impl Cache<Rc<ParagraphLayout>> {
         laid: &mut Rc<ParagraphLayout>,
         last_paragraphs: &mut Option<Rc<ParagraphLayout>>,
     ) -> bool {
-        let Some(target) = laid.idle_trim_target() else {
+        let target = laid.idle_trim_target();
+        if target.is_none() && !laid.has_wrap_cache() {
             return false;
-        };
+        }
         let cached_key = laid
             .cache_key_hint()
             .filter(|k| self.map.get(k).is_some_and(|e| Rc::ptr_eq(&e.value, laid)))
@@ -199,10 +203,13 @@ impl Cache<Rc<ParagraphLayout>> {
             .as_ref()
             .is_some_and(|l| Rc::ptr_eq(l, laid));
         let expected_strong = 1 + usize::from(cached_key.is_some()) + usize::from(in_last);
-        if Rc::strong_count(laid) != expected_strong
-            || Rc::weak_count(laid) != 0
-            || Rc::strong_count(&laid.paragraphs) != 1
-        {
+        if Rc::strong_count(laid) != expected_strong || Rc::weak_count(laid) != 0 {
+            return false;
+        }
+        let Some(target) = target else {
+            return laid.trim_idle_wrap_cache(false);
+        };
+        if Rc::strong_count(&laid.paragraphs) != 1 {
             return false;
         }
 
@@ -249,6 +256,7 @@ impl Cache<Rc<ParagraphLayout>> {
                     }
                     shrunk = true;
                 }
+                shrunk |= pl.trim_idle_wrap_cache(false);
             }
 
             self.map.insert(
@@ -288,6 +296,7 @@ impl Cache<Rc<ParagraphLayout>> {
                 update_tracked_bytes_after_shrink(pl, old_meta, new_meta);
                 shrunk = true;
             }
+            shrunk |= pl.trim_idle_wrap_cache(false);
         }
 
         if let Some(old_cost) = detached_cost {
@@ -306,6 +315,21 @@ impl Cache<Rc<ParagraphLayout>> {
             *last_paragraphs = Some(Rc::clone(laid));
         }
         shrunk
+    }
+
+    /// Total pointer-deduplicated Rust-heap bytes held by live `FixedWrapCache` instances across
+    /// cached [`ParagraphLayout`] entries.
+    pub(crate) fn wrap_cache_heap_bytes(&self) -> usize {
+        let mut seen: rune_core::fx::FxHashSet<usize> = rune_core::fx::FxHashSet::default();
+        let mut total = 0usize;
+        for entry in self.map.values() {
+            if let Some((addr, bytes)) = entry.value.wrap_cache_accounting()
+                && seen.insert(addr)
+            {
+                total = total.saturating_add(bytes);
+            }
+        }
+        total
     }
 }
 

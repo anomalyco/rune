@@ -16,6 +16,16 @@ use rune_core::tok::{OpticalSize, TextStyle};
 #[derive(Default)]
 pub(crate) struct KeyHasher(u64);
 
+impl KeyHasher {
+    /// Resumes hashing from a previously snapshotted [`Hasher::finish`] state.
+    ///
+    /// Safe because [`KeyHasher::finish`] returns `self.0` without a finalizer.
+    #[inline(always)]
+    pub(crate) const fn from_state(state: u64) -> Self {
+        Self(state)
+    }
+}
+
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
 const STYLE_K0: u64 = 0x9e37_79b9_7f4a_7c15;
 const STYLE_K1: u64 = 0xbf58_476d_1ce4_e5b9;
