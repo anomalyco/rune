@@ -384,3 +384,289 @@ fn segmented_control_keys_aria_disabled_no_focus_follows_and_look_across_modes()
     press_key(&mut rt, Key::Enter);
     assert_eq!(rt.state.aria_hits, 0);
 }
+#[test]
+fn segmented_control_icon_el_and_icon_with_resolve_ink_sizing_and_a11y() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use rune::{Color, el};
+
+    use crate::SegmentedLook;
+
+    const PUA: &str = "\u{e9b0}";
+    const PUA_FIXED: &str = "\u{e9b1}";
+    const ACT_INK: Color = Color { r: 0.96, g: 0.97, b: 1.0, a: 1.0 };
+    const INACT_INK: Color = Color { r: 0.50, g: 0.55, b: 0.62, a: 1.0 };
+    const SEG_ACT_INK: Color = Color { r: 0.20, g: 0.85, b: 0.45, a: 1.0 };
+    const FIXED_INK: Color = Color { r: 0.90, g: 0.25, b: 0.30, a: 1.0 };
+
+    fn make_look(k: &Kit) -> SegmentedLook {
+        SegmentedLook { active_ink: ACT_INK, inactive_ink: INACT_INK, ..SegmentedLook::kit(k) }
+    }
+
+    let k = Kit::neutral(true);
+    let look = make_look(&k);
+    let record = || {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&seen);
+        let cb = move |ink: Color| {
+            log.borrow_mut().push(ink);
+            text(PUA).key("glyph").color(ink)
+        };
+        (seen, cb)
+    };
+    let (sel_calls, sel_cb) = record();
+    let (live_calls, live_cb) = record();
+    let (dis_calls, dis_cb) = record();
+    let (aria_calls, aria_cb) = record();
+    let (hover_calls, hover_cb) = record();
+    let (oob_calls, oob_cb) = record();
+    let _built = SegmentedControl::new(&["A", "B", "C", "D", "E"], Some(0))
+        .look(look)
+        .segment_active_ink(0, SEG_ACT_INK)
+        .segment_state(2, State::Disabled)
+        .segment_aria_disabled(3, true)
+        .segment_state(4, State::Hover)
+        .icon_with(0, sel_cb)
+        .icon_with(1, live_cb)
+        .icon_with(2, dis_cb)
+        .icon_with(3, aria_cb)
+        .icon_with(4, hover_cb)
+        .icon_el(99, el())
+        .icon_with(99, oob_cb)
+        .on_pick(|_: &mut (), _, _| {})
+        .build(&k);
+    assert_eq!(*sel_calls.borrow(), vec![SEG_ACT_INK]);
+    assert_eq!(*live_calls.borrow(), vec![INACT_INK, ACT_INK]);
+    assert_eq!(*dis_calls.borrow(), vec![INACT_INK]);
+    assert_eq!(*aria_calls.borrow(), vec![INACT_INK]);
+    assert_eq!(*hover_calls.borrow(), vec![ACT_INK]);
+    assert!(oob_calls.borrow().is_empty(), "out-of-bounds icon_with must be a no-op");
+
+    let (static_calls, static_cb) = record();
+    let _built = SegmentedControl::new(&["A", "B"], Some(0)).look(look).icon_with(1, static_cb).build(&k);
+    assert_eq!(*static_calls.borrow(), vec![INACT_INK]);
+
+    let (same_calls, same_cb) = record();
+    let same_look = SegmentedLook { active_ink: ACT_INK, inactive_ink: ACT_INK, ..look };
+    let _built = SegmentedControl::new(&["A", "B"], Some(0))
+        .look(same_look)
+        .icon_with(1, same_cb)
+        .on_pick(|_: &mut (), _, _| {})
+        .build(&k);
+    assert_eq!(*same_calls.borrow(), vec![ACT_INK]);
+
+    // labels_fit treats icon_el and icon_with identically to vector Icons.
+    assert!(
+        SegmentedControl::new(&["Very long hidden label", "Another long label"], Some(0))
+            .icon_el(0, el().size(14.0, 14.0))
+            .icon_with(1, |ink| el().size(14.0, 14.0).fill(ink))
+            .icon_only(true)
+            .width(Some(54.0))
+            .labels_fit(&k),
+    );
+    assert!(SegmentedControl::new(&["", ""], Some(0)).width(Some(60.0)).labels_fit(&k));
+    assert!(
+        !SegmentedControl::new(&["", ""], Some(0))
+            .icon_el(0, el().size(14.0, 14.0))
+            .icon_with(1, |ink| el().size(14.0, 14.0).fill(ink))
+            .width(Some(60.0))
+            .labels_fit(&k),
+    );
+    assert!(
+        !SegmentedControl::new(&["Icon", "Fallback"], Some(0))
+            .icon_el(0, el().size(14.0, 14.0))
+            .icon_only(true)
+            .width(Some(40.0))
+            .labels_fit(&k),
+    );
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let look = make_look(&k);
+        col()
+            .gap(8.0)
+            .items_start()
+            .child(
+                row()
+                    .key("outer-row")
+                    .w(240.0)
+                    .h(32.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .hover_group()
+                    .child(text("Outside").key("outer-label").grow(1.0))
+                    .child(
+                        SegmentedControl::new(&["Preview", "Code", "Locked", "Pending"], Some(0))
+                            .key("live")
+                            .label("View mode")
+                            .segment_key(0, "live-sel")
+                            .segment_key(1, "live-hover")
+                            .segment_key(2, "live-dis")
+                            .segment_key(3, "live-aria")
+                            .icon_with(0, |ink| text(PUA).key("glyph").color(ink))
+                            .icon_with(1, |ink| text(PUA).key("glyph").color(ink))
+                            .icon_with(2, |ink| text(PUA).key("glyph").color(ink))
+                            .icon_with(3, |ink| text(PUA).key("glyph").color(ink))
+                            .icon_only(true)
+                            .icon_size(16.0)
+                            .segment_size(27.0, 28.0)
+                            .segment_active_ink(0, SEG_ACT_INK)
+                            .segment_state(2, State::Disabled)
+                            .segment_aria_disabled(3, true)
+                            .help(1, "Inspect code")
+                            .help(2, "")
+                            .no_focus_follows()
+                            .look(look)
+                            .on_pick(|_: &mut (), _, _| {})
+                            .build(&k),
+                    ),
+            )
+            .child(
+                SegmentedControl::new(&["Swatch", "Glyph"], Some(1))
+                    .key("compact")
+                    .label("Compact mode")
+                    .segment_key(0, "cmp-el")
+                    .segment_key(1, "cmp-with")
+                    .icon_el(0, el().key("fixed").size(10.0, 10.0).fill(FIXED_INK))
+                    .icon_with(1, |ink| text(PUA).key("glyph").color(ink))
+                    .icon_only(true)
+                    .look(look)
+                    .on_pick(|_: &mut (), _, _| {})
+                    .build(&k),
+            )
+            .child(
+                SegmentedControl::new(&["Icon", "Fallback"], Some(0))
+                    .key("mixed")
+                    .icon_el(0, text(PUA_FIXED).key("fixed-pua").color(FIXED_INK))
+                    .icon_only(true)
+                    .look(look)
+                    .build(&k),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (360.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let find_key = |rt: &Runtime<()>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let try_sub = |rt: &Runtime<()>, parent_key: &str, suffix: &str| {
+        let full = format!("{}/{suffix}", find_key(rt, parent_key).path);
+        rt.elements().into_iter().find(|e| e.path == full)
+    };
+    let find_sub = |rt: &Runtime<()>, parent_key: &str, suffix: &str| {
+        try_sub(rt, parent_key, suffix).unwrap_or_else(|| panic!("missing {parent_key}/{suffix}"))
+    };
+    let assert_centred = |inner: [f32; 4], outer: [f32; 4]| {
+        assert!(((inner[0] + inner[2] * 0.5) - (outer[0] + outer[2] * 0.5)).abs() < 0.05);
+        assert!(((inner[1] + inner[3] * 0.5) - (outer[1] + outer[3] * 0.5)).abs() < 0.05);
+    };
+
+    // Custom segment_size + icon_size, segment_active_ink, hover cross-fade layers, and tooltips.
+    assert_eq!((find_key(&rt, "live").rect[2], find_key(&rt, "live").rect[3]), (108.0, 28.0));
+    let sel = find_key(&rt, "live-sel");
+    let sel_ic = find_sub(&rt, "live-sel", "icon");
+    assert_eq!((sel.rect[2], sel.rect[3]), (27.0, 28.0));
+    assert_eq!((sel_ic.rect[2], sel_ic.rect[3]), (16.0, 16.0));
+    assert_centred(sel_ic.rect, sel.rect);
+    assert_eq!(find_sub(&rt, "live-sel", "icon/glyph").text_color, Some(SEG_ACT_INK));
+    assert!(try_sub(&rt, "live-sel", "icon/glyph-rest").is_none());
+    assert!(try_sub(&rt, "live-sel", "label").is_none());
+    assert_eq!(sel.help.as_deref(), Some("Preview"));
+    assert_eq!(find_key(&rt, "live-hover").help.as_deref(), Some("Inspect code"));
+    assert_eq!(find_key(&rt, "live-dis").help, None);
+
+    let hov_ic = find_sub(&rt, "live-hover", "icon").rect;
+    for layer in ["icon/glyph-rest", "icon/glyph-hover"] {
+        let lr = find_sub(&rt, "live-hover", layer).rect;
+        assert!((0..4).all(|i| (lr[i] - hov_ic[i]).abs() < 0.05), "{layer}: {lr:?} vs {hov_ic:?}");
+    }
+    let rest_g = find_sub(&rt, "live-hover", "icon/glyph-rest/glyph");
+    let hover_g = find_sub(&rt, "live-hover", "icon/glyph-hover/glyph");
+    assert_eq!((rest_g.text_color, rest_g.opacity), (Some(INACT_INK), 1.0));
+    assert_eq!((hover_g.text_color, hover_g.opacity), (Some(ACT_INK), 0.0));
+
+    // Disabled and aria-disabled segments dim and mount a single inactive glyph (no cross-fade).
+    let dis = find_key(&rt, "live-dis");
+    let aria = find_key(&rt, "live-aria");
+    assert_eq!((dis.layer_opacity, dis.focusable), (0.45, false));
+    assert_eq!((aria.layer_opacity, aria.focusable), (0.45, true));
+    for seg in ["live-dis", "live-aria"] {
+        assert_eq!(find_sub(&rt, seg, "icon/glyph").text_color, Some(INACT_INK));
+        assert!(try_sub(&rt, seg, "icon/glyph-rest").is_none());
+    }
+
+    // Compact square defaults (28x28) with default 14pt icon slots and fixed-colour icon_el.
+    assert_eq!((find_key(&rt, "compact").rect[2], find_key(&rt, "compact").rect[3]), (56.0, 28.0));
+    let cmp_el = find_key(&rt, "cmp-el");
+    let cmp_el_ic = find_sub(&rt, "cmp-el", "icon");
+    assert_eq!((cmp_el.rect[2], cmp_el.rect[3]), (28.0, 28.0));
+    assert_eq!((cmp_el_ic.rect[2], cmp_el_ic.rect[3]), (14.0, 14.0));
+    assert_centred(cmp_el_ic.rect, cmp_el.rect);
+    assert_eq!(find_sub(&rt, "cmp-el", "icon/fixed").fill, FIXED_INK);
+    assert!(try_sub(&rt, "cmp-el", "icon/glyph-rest").is_none());
+    assert_eq!(find_sub(&rt, "cmp-with", "icon/glyph").text_color, Some(ACT_INK));
+    assert!(try_sub(&rt, "cmp-with", "icon/glyph-rest").is_none());
+
+    // Missing glyph under icon_only(true) falls back to showing its visible label.
+    assert!(try_sub(&rt, "mixed", "segment0/icon/fixed-pua").is_some());
+    assert!(try_sub(&rt, "mixed", "segment0/label").is_none());
+    assert!(try_sub(&rt, "mixed", "segment1/icon").is_none());
+    assert_eq!(find_sub(&rt, "mixed", "segment1/label").text.as_deref(), Some("Fallback"));
+
+    // Accessibility JSON keeps segment names/states and leaks no glyph nodes or PUA code points.
+    let tree = rt.accessibility_json();
+    let raw = tree.to_string();
+    assert!(!raw.contains(PUA) && !raw.contains("\\ue9b0") && !raw.contains("\\uE9B0"));
+    assert!(!raw.contains(PUA_FIXED) && !raw.contains("\\ue9b1") && !raw.contains("\\uE9B1"));
+    let live_a11y = find_a11y(&tree, "live").unwrap();
+    assert_eq!(live_a11y["role"], "radio-group");
+    assert_eq!(find_a11y(live_a11y, "live-sel").unwrap()["name"], "Preview");
+    assert_eq!(find_a11y(live_a11y, "live-hover").unwrap()["name"], "Code");
+    assert!(states_of(find_a11y(live_a11y, "live-dis").unwrap()).contains(&"disabled"));
+    assert!(states_of(find_a11y(live_a11y, "live-aria").unwrap()).contains(&"disabled"));
+    for hidden in ["icon", "glyph-rest", "glyph-hover", "glyph", "fixed", "fixed-pua"] {
+        assert!(find_a11y(&tree, hidden).is_none(), "{hidden} leaked into a11y tree");
+    }
+
+    // Hover cross-fade tracks direct pointer hover only (no keyboard-focus or outer-row leak).
+    let step_settle = |rt: &mut Runtime<()>| {
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+    rt.update(|_, tx| tx.focus("live-sel", true));
+    step_settle(&mut rt);
+    press_key(&mut rt, Key::Right);
+    step_settle(&mut rt);
+    assert!(find_key(&rt, "live-hover").focused);
+    assert_eq!(find_sub(&rt, "live-hover", "icon/glyph-rest/glyph").opacity, 1.0);
+    assert_eq!(find_sub(&rt, "live-hover", "icon/glyph-hover/glyph").opacity, 0.0);
+
+    let (ox, oy) = rt.find("outer-label").unwrap();
+    rt.pointer_move(ox, oy);
+    step_settle(&mut rt);
+    assert_eq!(find_sub(&rt, "live-hover", "icon/glyph-rest/glyph").opacity, 1.0);
+    assert_eq!(find_sub(&rt, "live-hover", "icon/glyph-hover/glyph").opacity, 0.0);
+
+    let (hx, hy) = rt.find("live-hover").unwrap();
+    rt.pointer_move(hx, hy);
+    step_settle(&mut rt);
+    assert_eq!(find_sub(&rt, "live-hover", "icon/glyph-rest/glyph").opacity, 0.0);
+    assert_eq!(find_sub(&rt, "live-hover", "icon/glyph-hover/glyph").opacity, 1.0);
+
+    rt.pointer_move(ox, oy);
+    step_settle(&mut rt);
+    assert_eq!(find_sub(&rt, "live-hover", "icon/glyph-rest/glyph").opacity, 1.0);
+    assert_eq!(find_sub(&rt, "live-hover", "icon/glyph-hover/glyph").opacity, 0.0);
+
+    let (ex, ey) = rt.find("cmp-el").unwrap();
+    rt.pointer_move(ex, ey);
+    step_settle(&mut rt);
+    assert_eq!(find_sub(&rt, "cmp-el", "icon/fixed").fill, FIXED_INK);
+}

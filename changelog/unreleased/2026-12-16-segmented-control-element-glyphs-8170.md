@@ -1,0 +1,1 @@
+- Added `SegmentedControl::icon_el` and `SegmentedControl::icon_with` so segments can render custom element glyphs (such as icon-font glyphs) with ink resolution, pointer-only hover cross-fade, icon-only sizing, tooltips, and accessibility hiding matching `IconButton::from_el` / `from_el_with` (Closes #8170).

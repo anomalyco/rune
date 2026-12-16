@@ -3,7 +3,7 @@
 use rune::{Color, El, el, icon, row, text};
 
 use super::super::actions::{compose_help_with_shortcut, format_shortcut};
-use super::{ResolvedWidth, SegmentedControl};
+use super::{ResolvedWidth, SegmentGlyph, SegmentedControl};
 use crate::{Acts, Kit, SegmentedLook, State, headless};
 
 fn surface_ring(e: El, width: f32, color: Color, flat: bool) -> El {
@@ -135,7 +135,7 @@ impl SegmentedControl {
             let has_label = !l.trim().is_empty();
             // Hide text only when the segment actually has an icon, so icon_only(true) never
             // produces blank segments if an icon is missing.
-            let hide_label = self.icon_only && extra.icon.is_some();
+            let hide_label = self.icon_only && extra.glyph.is_some();
             let help_text = extra.help.as_deref().filter(|h| !h.is_empty());
             // In icon-only mode, each item's label doubles as its default hover tooltip unless
             // the caller explicitly set `.help(i, ...)` (including `""` to suppress it).
@@ -201,12 +201,35 @@ impl SegmentedControl {
             if let Some(t) = tip {
                 seg = seg.help(t);
             }
-            if let Some(ic) = extra.icon {
-                let mut glyph = icon(ic, r.icon_size).key("icon").color(ink).a11y_hidden();
-                if hovers {
-                    glyph = glyph.group_color(look.active_ink);
+            match extra.glyph {
+                Some(SegmentGlyph::Icon(ic)) => {
+                    let mut glyph = icon(ic, r.icon_size).key("icon").color(ink).a11y_hidden();
+                    if hovers {
+                        glyph = glyph.group_color(look.active_ink);
+                    }
+                    seg = seg.child(glyph);
                 }
-                seg = seg.child(glyph);
+                Some(SegmentGlyph::El(el)) => {
+                    seg = seg.child(
+                        row().key("icon").size(r.icon_size, r.icon_size).center().a11y_hidden().child(el.a11y_hidden()),
+                    );
+                }
+                Some(SegmentGlyph::ElWith(mut f)) => {
+                    let mut slot = row().key("icon").size(r.icon_size, r.icon_size).center().a11y_hidden();
+                    if hovers && ink != look.active_ink {
+                        seg = seg.hover_group_pointer();
+                        let pin_layer = |key, from, to, child: El| {
+                            row().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().group_opacity(from, to).a11y_hidden().child(child.a11y_hidden())
+                        };
+                        slot = slot
+                            .child(pin_layer("glyph-rest", 1.0, 0.0, f(ink)))
+                            .child(pin_layer("glyph-hover", 0.0, 1.0, f(look.active_ink)));
+                    } else {
+                        slot = slot.child(f(ink).a11y_hidden());
+                    }
+                    seg = seg.child(slot);
+                }
+                None => {}
             }
             if !hide_label && !l.is_empty() {
                 let mut label = text(l).key("label").font(font).color(ink).truncate().a11y_hidden();
