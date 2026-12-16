@@ -11,19 +11,16 @@
 #![allow(unsafe_code)]
 
 use crate::system_material::{BoundedMaskCache, FadeMaskKey, build_fade_mask_pixels};
-use objc2::AnyThread;
-use objc2::rc::Retained;
-use objc2_app_kit::{NSImage, NSImageResizingMode};
-use objc2_core_foundation::{CFData, CFRetained};
-use objc2_core_graphics::{
+use rune_objc::app_kit::{NSImage, NSImageResizingMode};
+use rune_objc::core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
     CGImageAlphaInfo, CGImageByteOrderInfo,
 };
-use objc2_foundation::{NSEdgeInsets, NSSize};
+use rune_objc::foundation::NSEdgeInsets;
+use rune_objc::{CFData, CFIndex, CfRef, NSSize, Retained};
 
-/// AppKit's `NSImageResizingModeStretch` (`0` on macOS where `!TARGET_ABI_USES_IOS_VALUES`;
-/// `objc2-app-kit 0.3.2` leaves the `NSImageResizingMode` constants empty because of the SDK
-/// `#if !TARGET_ABI_USES_IOS_VALUES` guard in `AppKit/NSImage.h`).
+/// Raw AppKit `NSImageResizingMode(0)` (`NSImageResizingModeStretch` where
+/// `!TARGET_ABI_USES_IOS_VALUES`), preserved verbatim to keep fade-mask resizing unchanged.
 const NS_IMAGE_RESIZING_MODE_STRETCH: NSImageResizingMode = NSImageResizingMode(0);
 
 /// Tiny non-zero cap inset along the ramp's primary axis so AppKit computes `contentsCenter ≈
@@ -33,7 +30,7 @@ const STRETCH_CAP_EPSILON: f64 = 1e-4;
 /// Per-window bounded cache of stretchable 16-bit `NSImage` fade masks (`<= 8` entries and
 /// `<= 256 KiB` of decoded mask pixels), reusing one cached `DeviceGray` `CGColorSpace`.
 pub(in crate::system_material) struct MaskCache {
-    color_space: Option<CFRetained<CGColorSpace>>,
+    color_space: Option<CfRef<CGColorSpace>>,
     entries: BoundedMaskCache<Retained<NSImage>>,
 }
 
@@ -74,11 +71,9 @@ fn build_mask_image(
 ) -> Option<(usize, Retained<NSImage>)> {
     let (width, height, pixels) = build_fade_mask_pixels(key);
     let byte_len = pixels.len();
-    let cf_len = isize::try_from(byte_len).ok()?;
-    // SAFETY: `pixels` is valid for `cf_len` bytes; `CFData::new` copies them into an owned
-    // CoreFoundation buffer.
-    let cf_data = unsafe { CFData::new(None, pixels.as_ptr(), cf_len) }?;
-    let provider = CGDataProvider::with_cf_data(Some(&cf_data))?;
+    let _ = CFIndex::try_from(byte_len).ok()?;
+    let cf_data = CFData::from_bytes(&pixels);
+    let provider = CGDataProvider::with_cf_data(&cf_data)?;
     // CoreGraphics rejects `kCGImageAlphaOnly` at 16 bpc; 16-bit premultiplied DeviceGray + alpha
     // (`gray == alpha`) is accepted across macOS releases and provides 16-bit alpha precision.
     let bitmap_info = CGBitmapInfo(
@@ -104,13 +99,13 @@ fn build_mask_image(
         )
     }?;
     let size = NSSize::new(width as f64, height as f64);
-    let ns_image = NSImage::initWithCGImage_size(NSImage::alloc(), &cg_image, size);
-    ns_image.setResizingMode(NS_IMAGE_RESIZING_MODE_STRETCH);
+    let ns_image = NSImage::with_cg_image(&cg_image, size);
+    ns_image.set_resizing_mode(NS_IMAGE_RESIZING_MODE_STRETCH);
     let insets = if width >= height {
         NSEdgeInsets { top: 0.0, left: STRETCH_CAP_EPSILON, bottom: 0.0, right: 0.0 }
     } else {
         NSEdgeInsets { top: STRETCH_CAP_EPSILON, left: 0.0, bottom: 0.0, right: 0.0 }
     };
-    ns_image.setCapInsets(insets);
+    ns_image.set_cap_insets(insets);
     Some((byte_len, ns_image))
 }

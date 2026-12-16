@@ -14,13 +14,13 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{msg_send, sel};
-use objc2_foundation::{NSNumber, NSString, ns_string};
+use rune_objc::foundation::NSNumber;
+use rune_objc::{
+    AnyObject, BOOL, CGPoint, CGRect, CGSize, Class, NSString, Retained, Sel, YES, autoreleasepool,
+    from_objc_bool, lookup_class, msg_send, objc_bool, sel,
+};
 
-use super::Slot;
-use super::views::rect;
+use super::{Slot, as_rune_obj, into_objc_retained};
 use crate::native_view::cutout::ClipMask;
 use crate::system_material::{
     BackdropColorMatrix, BackdropConfig, BackdropFilterSpec, SystemMaterial, backdrop_available,
@@ -29,19 +29,40 @@ use crate::system_material::{
 
 #[derive(Clone, Copy)]
 struct BackdropClasses {
-    backdrop_layer: &'static AnyClass,
-    filter: &'static AnyClass,
-    ns_value: &'static AnyClass,
-    mutable_array: &'static AnyClass,
+    backdrop_layer: &'static Class,
+    filter: &'static Class,
+    ns_value: &'static Class,
+    mutable_array: &'static Class,
     has_tone_filters: bool,
+}
+
+#[inline]
+fn class_instances_respond_to(cls: &'static Class, selector: Sel) -> bool {
+    // SAFETY: `cls` is a loaded `NSObject` subclass; `+instancesRespondToSelector:` returns `BOOL`.
+    let ok: BOOL = unsafe { msg_send![cls, instancesRespondToSelector: selector] };
+    from_objc_bool(ok)
+}
+
+#[inline]
+fn class_responds_to(cls: &'static Class, selector: Sel) -> bool {
+    // SAFETY: `cls` is a loaded `NSObject` subclass; `+respondsToSelector:` queries its metaclass.
+    let ok: BOOL = unsafe { msg_send![cls, respondsToSelector: selector] };
+    from_objc_bool(ok)
+}
+
+#[inline]
+unsafe fn obj_responds_to(obj: &AnyObject, selector: Sel) -> bool {
+    // SAFETY: caller guarantees `obj` is a live `NSObject` instance.
+    let ok: BOOL = unsafe { msg_send![obj, respondsToSelector: selector] };
+    from_objc_bool(ok)
 }
 
 /// Checks `+[CAFilter filterTypes]` when that selector is present.
 ///
 /// # Safety
 /// Must be called with the live `CAFilter` class object.
-unsafe fn filter_type_listed(filter_cls: &'static AnyClass, kind: &NSString) -> bool {
-    if !filter_cls.metaclass().responds_to(sel!(filterTypes)) {
+unsafe fn filter_type_listed(filter_cls: &'static Class, kind: &NSString) -> bool {
+    if !class_responds_to(filter_cls, sel!(filterTypes)) {
         return true;
     }
     // SAFETY: verified `+filterTypes` exists on `filter_cls`.
@@ -50,8 +71,8 @@ unsafe fn filter_type_listed(filter_cls: &'static AnyClass, kind: &NSString) -> 
         let Some(types) = types.as_ref() else {
             return false;
         };
-        let contains: Bool = msg_send![types, containsObject: kind];
-        contains.as_bool()
+        let contains: BOOL = msg_send![types, containsObject: kind.as_objc_ptr()];
+        from_objc_bool(contains)
     }
 }
 
@@ -62,8 +83,11 @@ unsafe fn filter_type_listed(filter_cls: &'static AnyClass, kind: &NSString) -> 
 /// # Safety
 /// Must be called with a live `CAFilter` instance.
 unsafe fn filter_accepts_key(filter: &AnyObject, key: &NSString) -> bool {
-    let cls = AnyObject::class(filter);
-    if !cls.responds_to(sel!(setValue:forKey:)) || !cls.responds_to(sel!(inputKeys)) {
+    // SAFETY: caller guarantees `filter` is a live `CAFilter` instance.
+    let responds = unsafe {
+        obj_responds_to(filter, sel!(setValue:forKey:)) && obj_responds_to(filter, sel!(inputKeys))
+    };
+    if !responds {
         return false;
     }
     // SAFETY: verified `-inputKeys` exists; returns `NSArray<NSString *> *` or `nil`.
@@ -72,8 +96,8 @@ unsafe fn filter_accepts_key(filter: &AnyObject, key: &NSString) -> bool {
         let Some(keys) = keys.as_ref() else {
             return false;
         };
-        let contains: Bool = msg_send![keys, containsObject: key];
-        contains.as_bool()
+        let contains: BOOL = msg_send![keys, containsObject: key.as_objc_ptr()];
+        from_objc_bool(contains)
     }
 }
 
@@ -94,7 +118,7 @@ unsafe fn set_filter_value(
         if !filter_accepts_key(filter, key) {
             return false;
         }
-        let _: () = msg_send![filter, setValue: value, forKey: key];
+        let (): () = msg_send![filter, setValue: value, forKey: key.as_objc_ptr()];
     }
     true
 }
@@ -103,21 +127,21 @@ unsafe fn set_filter_value(
 ///
 /// # Safety
 /// Must be called with a verified `CAFilter` class supporting `+filterWithType:`.
-unsafe fn probe_filter(
-    filter_cls: &'static AnyClass,
-    kind: &NSString,
-    required_keys: &[&NSString],
-) -> bool {
+unsafe fn probe_filter(filter_cls: &'static Class, kind: &str, required_keys: &[&str]) -> bool {
+    let kind = NSString::from_str(kind);
     // SAFETY: caller verified `filter_cls` supports `+filterWithType:`.
     unsafe {
-        if !filter_type_listed(filter_cls, kind) {
+        if !filter_type_listed(filter_cls, &kind) {
             return false;
         }
-        let filter: Option<Retained<AnyObject>> = msg_send![filter_cls, filterWithType: kind];
-        let Some(filter) = filter else {
+        let raw: *mut AnyObject = msg_send![filter_cls, filterWithType: kind.as_objc_ptr()];
+        let Some(filter) = Retained::retain_raw(raw) else {
             return false;
         };
-        required_keys.iter().all(|key| filter_accepts_key(&filter, key))
+        required_keys.iter().all(|key| {
+            let key = NSString::from_str(key);
+            filter_accepts_key(&filter, &key)
+        })
     }
 }
 
@@ -127,40 +151,40 @@ unsafe fn probe_filter(
 fn backdrop_classes() -> Option<BackdropClasses> {
     static CLASSES: OnceLock<Option<BackdropClasses>> = OnceLock::new();
     *CLASSES.get_or_init(|| {
-        let backdrop_layer = AnyClass::get(c"CABackdropLayer")?;
-        let filter = AnyClass::get(c"CAFilter")?;
-        let ns_value = AnyClass::get(c"NSValue")?;
-        let mutable_array = AnyClass::get(c"NSMutableArray")?;
+        autoreleasepool(|| {
+            let backdrop_layer = lookup_class(c"CABackdropLayer")?;
+            let filter = lookup_class(c"CAFilter")?;
+            let ns_value = lookup_class(c"NSValue")?;
+            let mutable_array = lookup_class(c"NSMutableArray")?;
 
-        if !backdrop_layer.responds_to(sel!(setWindowServerAware:))
-            || !backdrop_layer.responds_to(sel!(setFilters:))
-            || !backdrop_layer.responds_to(sel!(setMasksToBounds:))
-            || !filter.metaclass().responds_to(sel!(filterWithType:))
-            || !filter.responds_to(sel!(setValue:forKey:))
-        {
-            return None;
-        }
-
-        // SAFETY: selectors verified above; probes construct temporary `CAFilter` instances without
-        // mutating any window or view hierarchy.
-        unsafe {
-            let has_blur = probe_filter(filter, ns_string!("gaussianBlur"), &[ns_string!("inputRadius")]);
-            let has_matrix =
-                probe_filter(filter, ns_string!("colorMatrix"), &[ns_string!("inputColorMatrix")]);
-            if !has_blur || !has_matrix {
+            if !class_instances_respond_to(backdrop_layer, sel!(setWindowServerAware:))
+                || !class_instances_respond_to(backdrop_layer, sel!(setFilters:))
+                || !class_instances_respond_to(backdrop_layer, sel!(setMasksToBounds:))
+                || !class_responds_to(filter, sel!(filterWithType:))
+                || !class_instances_respond_to(filter, sel!(setValue:forKey:))
+            {
                 return None;
             }
-            let has_compress =
-                probe_filter(filter, ns_string!("compressLuminance"), &[ns_string!("inputAmount")]);
-            let has_invert = probe_filter(filter, ns_string!("colorInvert"), &[]);
-            Some(BackdropClasses {
-                backdrop_layer,
-                filter,
-                ns_value,
-                mutable_array,
-                has_tone_filters: has_compress && has_invert,
-            })
-        }
+
+            // SAFETY: selectors verified above; probes construct temporary `CAFilter` instances
+            // without mutating any window or view hierarchy.
+            unsafe {
+                let has_blur = probe_filter(filter, "gaussianBlur", &["inputRadius"]);
+                let has_matrix = probe_filter(filter, "colorMatrix", &["inputColorMatrix"]);
+                if !has_blur || !has_matrix {
+                    return None;
+                }
+                let has_compress = probe_filter(filter, "compressLuminance", &["inputAmount"]);
+                let has_invert = probe_filter(filter, "colorInvert", &[]);
+                Some(BackdropClasses {
+                    backdrop_layer,
+                    filter,
+                    ns_value,
+                    mutable_array,
+                    has_tone_filters: has_compress && has_invert,
+                })
+            }
+        })
     })
 }
 
@@ -178,11 +202,13 @@ pub(super) fn availability() -> (bool, bool) {
 ///
 /// # Safety
 /// Must be called on the AppKit main thread with a live `CAFilter`.
-unsafe fn set_filter_name(filter: &AnyObject, name: &NSString) {
-    if AnyObject::class(filter).responds_to(sel!(setName:)) {
+unsafe fn set_filter_name(filter: &AnyObject, name: &str) {
+    // SAFETY: caller guarantees `filter` is a live `CAFilter`.
+    if unsafe { obj_responds_to(filter, sel!(setName:)) } {
+        let name = NSString::from_str(name);
         // SAFETY: verified `-setName:` exists on `filter`.
         unsafe {
-            let _: () = msg_send![filter, setName: name];
+            let (): () = msg_send![filter, setName: name.as_objc_ptr()];
         }
     }
 }
@@ -195,21 +221,23 @@ unsafe fn make_color_matrix_filter(
     classes: BackdropClasses,
     matrix: BackdropColorMatrix,
 ) -> Option<Retained<AnyObject>> {
-    let kind = ns_string!("colorMatrix");
+    let kind = NSString::from_str("colorMatrix");
+    let key = NSString::from_str("inputColorMatrix");
     // SAFETY: `matrix` is a `#[repr(C)]` 20-float array matching `CAColorMatrix`; `NSValue` copies
     // the bytes immediately during `+valueWithBytes:objCType:`.
     unsafe {
-        let filter: Option<Retained<AnyObject>> = msg_send![classes.filter, filterWithType: kind];
-        let filter = filter?;
-        let bytes = (&matrix as *const BackdropColorMatrix).cast::<c_void>();
+        let filter_raw: *mut AnyObject =
+            msg_send![classes.filter, filterWithType: kind.as_objc_ptr()];
+        let filter = Retained::retain_raw(filter_raw)?;
+        let bytes = ptr::from_ref(&matrix).cast::<c_void>();
         let objc_type = c"{CAColorMatrix=ffffffffffffffffffff}".as_ptr();
-        let value: Option<Retained<AnyObject>> =
+        let value_raw: *mut AnyObject =
             msg_send![classes.ns_value, valueWithBytes: bytes, objCType: objc_type];
-        let value = value?;
-        if !set_filter_value(&filter, ns_string!("inputColorMatrix"), &*value as *const AnyObject) {
+        let value = Retained::retain_raw(value_raw)?;
+        if !set_filter_value(&filter, &key, value.as_ptr().cast_const()) {
             return None;
         }
-        set_filter_name(&filter, ns_string!("runeColorMatrix"));
+        set_filter_name(&filter, "runeColorMatrix");
         Some(filter)
     }
 }
@@ -227,23 +255,25 @@ unsafe fn build_filter(
     unsafe {
         match spec {
             BackdropFilterSpec::GaussianBlur { radius } => {
-                let filter: Option<Retained<AnyObject>> =
-                    msg_send![classes.filter, filterWithType: ns_string!("gaussianBlur")];
-                let filter = filter?;
+                let kind = NSString::from_str("gaussianBlur");
+                let raw: *mut AnyObject =
+                    msg_send![classes.filter, filterWithType: kind.as_objc_ptr()];
+                let filter = Retained::retain_raw(raw)?;
                 let num = NSNumber::new_f64(f64::from(radius));
-                if !set_filter_value(
-                    &filter,
-                    ns_string!("inputRadius"),
-                    (&*num as *const NSNumber).cast(),
-                ) {
+                let radius_key = NSString::from_str("inputRadius");
+                if !set_filter_value(&filter, &radius_key, num.as_objc_ptr().cast_const()) {
                     return None;
                 }
-                let norm_key = ns_string!("inputNormalizeEdges");
-                if filter_accepts_key(&filter, norm_key) {
+                let norm_key = NSString::from_str("inputNormalizeEdges");
+                if filter_accepts_key(&filter, &norm_key) {
                     let norm = NSNumber::new_bool(true);
-                    let _: () = msg_send![&*filter, setValue: &*norm, forKey: norm_key];
+                    let (): () = msg_send![
+                        &filter,
+                        setValue: norm.as_objc_ptr(),
+                        forKey: norm_key.as_objc_ptr()
+                    ];
                 }
-                set_filter_name(&filter, ns_string!("runeGaussianBlur"));
+                set_filter_name(&filter, "runeGaussianBlur");
                 Some(filter)
             }
             BackdropFilterSpec::ColorMatrix(mat) => make_color_matrix_filter(classes, mat),
@@ -251,28 +281,27 @@ unsafe fn build_filter(
                 if !classes.has_tone_filters {
                     return None;
                 }
-                let filter: Option<Retained<AnyObject>> =
-                    msg_send![classes.filter, filterWithType: ns_string!("compressLuminance")];
-                let filter = filter?;
+                let kind = NSString::from_str("compressLuminance");
+                let raw: *mut AnyObject =
+                    msg_send![classes.filter, filterWithType: kind.as_objc_ptr()];
+                let filter = Retained::retain_raw(raw)?;
                 let num = NSNumber::new_f64(f64::from(amount));
-                if !set_filter_value(
-                    &filter,
-                    ns_string!("inputAmount"),
-                    (&*num as *const NSNumber).cast(),
-                ) {
+                let amount_key = NSString::from_str("inputAmount");
+                if !set_filter_value(&filter, &amount_key, num.as_objc_ptr().cast_const()) {
                     return None;
                 }
-                set_filter_name(&filter, ns_string!("runeCompressLuminance"));
+                set_filter_name(&filter, "runeCompressLuminance");
                 Some(filter)
             }
             BackdropFilterSpec::ColorInvert => {
                 if !classes.has_tone_filters {
                     return None;
                 }
-                let filter: Option<Retained<AnyObject>> =
-                    msg_send![classes.filter, filterWithType: ns_string!("colorInvert")];
-                let filter = filter?;
-                set_filter_name(&filter, ns_string!("runeColorInvert"));
+                let kind = NSString::from_str("colorInvert");
+                let raw: *mut AnyObject =
+                    msg_send![classes.filter, filterWithType: kind.as_objc_ptr()];
+                let filter = Retained::retain_raw(raw)?;
+                set_filter_name(&filter, "runeColorInvert");
                 Some(filter)
             }
         }
@@ -288,73 +317,77 @@ unsafe fn build_filter(
 pub(super) unsafe fn apply_filters(view: &AnyObject, config: BackdropConfig) -> bool {
     let Some(classes) = backdrop_classes() else { return false };
     let specs = backdrop_filter_plan(config);
-    // SAFETY: caller guarantees main thread and live backdrop view.
-    unsafe {
-        let layer: *mut AnyObject = msg_send![view, layer];
-        let Some(layer) = layer.as_ref() else { return false };
+    autoreleasepool(|| {
+        // SAFETY: caller guarantees main thread and live backdrop view.
+        unsafe {
+            let layer: *mut AnyObject = msg_send![view, layer];
+            let Some(layer) = layer.as_ref() else { return false };
 
-        if specs.is_empty() {
-            let _: () = msg_send![layer, setFilters: ptr::null::<AnyObject>()];
-            return true;
-        }
+            if specs.is_empty() {
+                let (): () = msg_send![layer, setFilters: ptr::null::<AnyObject>()];
+                return true;
+            }
 
-        let mut filters: Vec<Retained<AnyObject>> = Vec::with_capacity(specs.len());
-        for spec in specs {
-            let Some(filter) = build_filter(classes, spec) else {
-                return false;
-            };
-            filters.push(filter);
-        }
+            let mut filters: Vec<Retained<AnyObject>> = Vec::with_capacity(specs.len());
+            for spec in specs {
+                let Some(filter) = build_filter(classes, spec) else {
+                    return false;
+                };
+                filters.push(filter);
+            }
 
-        let arr: Option<Retained<AnyObject>> =
-            msg_send![classes.mutable_array, arrayWithCapacity: filters.len()];
-        let Some(arr) = arr else { return false };
-        for filter in &filters {
-            let _: () = msg_send![&*arr, addObject: &**filter];
+            let arr_raw: *mut AnyObject =
+                msg_send![classes.mutable_array, arrayWithCapacity: filters.len()];
+            let Some(arr) = Retained::retain_raw(arr_raw) else { return false };
+            for filter in &filters {
+                let (): () = msg_send![&arr, addObject: filter.as_ptr()];
+            }
+            let (): () = msg_send![layer, setFilters: arr.as_ptr()];
+            true
         }
-        let _: () = msg_send![layer, setFilters: &*arr];
-        true
-    }
+    })
 }
 
 /// Creates a layer-hosting `NSView` backed by a `CABackdropLayer` (`windowServerAware = YES`),
 /// validates and installs the initial `CAFilter` chain for `config`, and only attaches the view
 /// to `host` once every requested filter succeeds. Returns `None` on any failure so callers fall
 /// back cleanly to `SystemMaterial::Popover`.
-pub(super) fn make_view(host: &AnyObject, config: BackdropConfig) -> Option<Slot> {
+// TODO(rune-objc): take `&AnyObject` once `system_material/macos/views.rs` migrates.
+pub(super) fn make_view(host: &objc2::runtime::AnyObject, config: BackdropConfig) -> Option<Slot> {
+    let host = as_rune_obj(host);
     let classes = backdrop_classes()?;
     if config.needs_tone_filters() && !classes.has_tone_filters {
         return None;
     }
-    let ns_view_cls = AnyClass::get(c"NSView")?;
+    let ns_view_cls = lookup_class(c"NSView")?;
+    let zero = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0));
     // SAFETY: AppKit and QuartzCore main-thread allocation and layer-hosting setup (`setLayer:`
     // before `setWantsLayer: YES`); `setWindowServerAware:` was verified in `backdrop_classes()`.
     unsafe {
         let layer_alloc: *mut AnyObject = msg_send![classes.backdrop_layer, alloc];
         let layer_raw: *mut AnyObject = msg_send![layer_alloc, init];
-        let layer = Retained::from_raw(layer_raw)?;
-        let _: () = msg_send![&*layer, setMasksToBounds: Bool::YES];
-        let _: () = msg_send![&*layer, setWindowServerAware: Bool::YES];
+        let layer = Retained::from_retained(layer_raw)?;
+        let (): () = msg_send![&layer, setMasksToBounds: YES];
+        let (): () = msg_send![&layer, setWindowServerAware: YES];
 
         let view_alloc: *mut AnyObject = msg_send![ns_view_cls, alloc];
-        let view_raw: *mut AnyObject =
-            msg_send![view_alloc, initWithFrame: rect(0.0, 0.0, 0.0, 0.0)];
-        let view = Retained::from_raw(view_raw)?;
+        let view_raw: *mut AnyObject = msg_send![view_alloc, initWithFrame: zero];
+        let view = Retained::from_retained(view_raw)?;
         // AppKit layer-hosting contract: set the custom layer BEFORE `setWantsLayer: YES`.
-        let _: () = msg_send![&*view, setLayer: &*layer];
-        let _: () = msg_send![&*view, setWantsLayer: Bool::YES];
+        let (): () = msg_send![&view, setLayer: layer.as_ptr()];
+        let (): () = msg_send![&view, setWantsLayer: YES];
 
         // Validate and install the full requested filter chain BEFORE attaching to `host`.
         if !apply_filters(&view, config) {
             return None;
         }
 
-        let _: () = msg_send![&*view, setAlphaValue: 0.0f64];
-        let _: () = msg_send![host, addSubview: &*view];
-        let _: () = msg_send![&*view, displayIfNeeded];
+        let (): () = msg_send![&view, setAlphaValue: 0.0f64];
+        let (): () = msg_send![host, addSubview: view.as_ptr()];
+        let (): () = msg_send![&view, displayIfNeeded];
 
         Some(Slot {
-            view,
+            view: into_objc_retained(view),
             material: SystemMaterial::Backdrop,
             glass: false,
             owner: None,
@@ -378,8 +411,8 @@ pub(super) unsafe fn set_enabled(view: &AnyObject, enabled: bool) {
     unsafe {
         let layer: *mut AnyObject = msg_send![view, layer];
         let Some(layer) = layer.as_ref() else { return };
-        if AnyObject::class(layer).responds_to(sel!(setEnabled:)) {
-            let _: () = msg_send![layer, setEnabled: Bool::new(enabled)];
+        if obj_responds_to(layer, sel!(setEnabled:)) {
+            let (): () = msg_send![layer, setEnabled: objc_bool(enabled)];
         }
     }
 }
@@ -393,7 +426,7 @@ pub(super) unsafe fn clear_cutout_mask(view: &AnyObject) {
     unsafe {
         let layer: *mut AnyObject = msg_send![view, layer];
         if let Some(layer) = layer.as_ref() {
-            let _: () = msg_send![layer, setMask: ptr::null::<AnyObject>()];
+            let (): () = msg_send![layer, setMask: ptr::null::<AnyObject>()];
         }
     }
 }

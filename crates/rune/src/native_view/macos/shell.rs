@@ -6,9 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[cfg(test)]
-use objc2::rc::Retained;
+use rune_objc::Retained;
 #[cfg(test)]
-use objc2_app_kit::NSView;
+use rune_objc::app_kit::NSView;
 
 use crate::system_material::PresentFlag;
 
@@ -335,6 +335,7 @@ impl NativeViews {
     }
 
     #[cfg(test)]
+    #[allow(unsafe_code)]
     pub(in crate::native_view) fn sync_into_view(
         &mut self,
         parent: &NSView,
@@ -346,23 +347,34 @@ impl NativeViews {
         let inner = slot.get_or_insert_with(|| {
             create_impl(Rc::clone(&self.flag), self.wake.borrow().clone())
         });
+        // TODO(rune-objc): pass `parent` directly once `native_view/macos/mod.rs` migrates.
+        // SAFETY: both `NSView` types are align-1 ZST opaque wrappers around `NSView`.
+        let parent = unsafe { &*std::ptr::from_ref(parent).cast::<objc2_app_kit::NSView>() };
         downcast_mut(inner.as_mut()).sync_into_view(parent, draws, scale);
     }
 
     #[cfg(test)]
+    #[allow(unsafe_code)]
     pub(in crate::native_view) fn host_view(&self) -> Option<Retained<NSView>> {
-        self.inner
-            .borrow()
-            .as_deref()
-            .and_then(|inner| downcast_ref(inner).host_view())
+        self.inner.borrow().as_deref().and_then(|inner| {
+            let view = downcast_ref(inner).host_view()?;
+            let raw = objc2::rc::Retained::into_raw(view).cast::<NSView>();
+            // TODO(rune-objc): return directly once `native_view/macos/mod.rs` migrates.
+            // SAFETY: transfers the `+1` retain count of a non-null `NSView` from `objc2`.
+            unsafe { Retained::from_retained(raw) }
+        })
     }
 
     #[cfg(test)]
+    #[allow(unsafe_code)]
     pub(in crate::native_view) fn under_host_view(&self) -> Option<Retained<NSView>> {
-        self.inner
-            .borrow()
-            .as_deref()
-            .and_then(|inner| downcast_ref(inner).under_host_view())
+        self.inner.borrow().as_deref().and_then(|inner| {
+            let view = downcast_ref(inner).under_host_view()?;
+            let raw = objc2::rc::Retained::into_raw(view).cast::<NSView>();
+            // TODO(rune-objc): return directly once `native_view/macos/mod.rs` migrates.
+            // SAFETY: transfers the `+1` retain count of a non-null `NSView` from `objc2`.
+            unsafe { Retained::from_retained(raw) }
+        })
     }
 
     #[cfg(test)]
