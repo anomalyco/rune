@@ -279,21 +279,24 @@ fn resolve_ndk_dir(
 
     let ndk_parent = sdk_dir.join("ndk");
     if ndk_parent.is_dir() {
-        let mut versions: Vec<(String, PathBuf)> = Vec::new();
+        let mut versions: Vec<(String, PathBuf, usize)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&ndk_parent) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir()
                     && let Some(name) = entry.file_name().to_str()
                 {
-                    versions.push((name.to_string(), path));
+                    let idx = versions.len();
+                    versions.push((name.to_string(), path, idx));
                 }
             }
         }
         rune_core::sort::small_sort_unstable_by(&mut versions, |a, b| {
-            cmp_version_str(&a.0, &b.0).is_lt()
+            cmp_version_str(&a.0, &b.0)
+                .then_with(|| a.2.cmp(&b.2))
+                .is_lt()
         });
-        if let Some((_, latest)) = versions.pop() {
+        if let Some((_, latest, _)) = versions.pop() {
             return Ok(latest);
         }
     }
@@ -373,14 +376,15 @@ struct DiscoveredBuildTools {
 
 fn resolve_build_tools(host: HostOs, sdk_dir: &Path) -> Result<DiscoveredBuildTools, CliError> {
     let bt_root = sdk_dir.join("build-tools");
-    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut dirs: Vec<(String, PathBuf, usize)> = Vec::new();
     if let Ok(entries) = fs::read_dir(&bt_root) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir()
                 && let Some(name) = entry.file_name().to_str()
             {
-                dirs.push((name.to_string(), path));
+                let idx = dirs.len();
+                dirs.push((name.to_string(), path, idx));
             }
         }
     }
@@ -392,7 +396,11 @@ fn resolve_build_tools(host: HostOs, sdk_dir: &Path) -> Result<DiscoveredBuildTo
         )));
     }
 
-    rune_core::sort::small_sort_unstable_by(&mut dirs, |a, b| cmp_version_str(&a.0, &b.0).is_lt());
+    rune_core::sort::small_sort_unstable_by(&mut dirs, |a, b| {
+        cmp_version_str(&a.0, &b.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .is_lt()
+    });
 
     let aapt2_names = host.exe_candidates("aapt2");
     let d8_names = host.script_candidates("d8");
@@ -400,7 +408,7 @@ fn resolve_build_tools(host: HostOs, sdk_dir: &Path) -> Result<DiscoveredBuildTo
     let apksigner_names = host.script_candidates("apksigner");
 
     let mut newest_missing: Option<(String, Vec<&'static str>)> = None;
-    for (version, dir) in dirs.into_iter().rev() {
+    for (version, dir, _) in dirs.into_iter().rev() {
         let aapt2 = find_tool_in_dir(&dir, &aapt2_names);
         let d8 = find_tool_in_dir(&dir, &d8_names);
         let zipalign = find_tool_in_dir(&dir, &zipalign_names);
