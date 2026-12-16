@@ -94,6 +94,10 @@ jobs:
     timeout-minutes: 120
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      # At opt-level=0 with 16 codegen units, compiling `rune` test targets OOMs standard runners;
+      # opt-level="s" below matches macos-tests.yml, while CARGO_BUILD_JOBS=2 and codegen-units=4
+      # are stricter than macOS's 4 jobs and default codegen-units to stay within runner RAM.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - name: Install Vulkan lavapipe, Linux link libraries, and mold
@@ -107,9 +111,12 @@ jobs:
         with:
           shared-key: linux-shard-2-rune-core
           cache-on-failure: true
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
       - name: Run unified rune unit, integration, and motion stability tests (lavapipe)
         run: >-
           cargo nextest run --profile ci --no-fail-fast
+          --config 'profile.test.package.rune.opt-level="s"'
+          --config 'profile.test.package.rune.codegen-units=4'
           -p rune
           --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
@@ -259,6 +266,11 @@ jobs:
     if: needs.changes.outputs.test == 'true'
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      # At opt-level=0 with 16 codegen units, compiling `rune` test targets OOMs standard runners;
+      # opt-level="s" below matches macos-tests.yml, while CARGO_BUILD_JOBS=2 and codegen-units=4
+      # are stricter than macOS's 4 jobs and default codegen-units to stay within runner RAM.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain
@@ -268,9 +280,14 @@ jobs:
         with:
           shared-key: windows-shard-2-rune-core
           cache-on-failure: true
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
+      # Use bash so single quotes preserve the inner TOML quotes around "s" identically to Linux/macOS.
       - name: Run unified rune unit, integration, and motion stability tests (WARP)
+        shell: bash
         run: >-
           cargo nextest run --profile ci --no-fail-fast
+          --config 'profile.test.package.rune.opt-level="s"'
+          --config 'profile.test.package.rune.codegen-units=4'
           -p rune
           --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
