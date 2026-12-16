@@ -93,6 +93,19 @@ pub(super) fn offscreen_still_hidden_xy(
 }
 
 #[inline(always)]
+fn inh_bits_eq(a: &Inh, b: &Inh) -> bool {
+    a.opacity.to_bits() == b.opacity.to_bits()
+        && a.dx.to_bits() == b.dx.to_bits()
+        && a.dy.to_bits() == b.dy.to_bits()
+        && a.rigid.map(f32::to_bits) == b.rigid.map(f32::to_bits)
+        && a.cold == b.cold
+        && a.mod_id == b.mod_id
+        && a.clip_id == b.clip_id
+        && a.scale_motion == b.scale_motion
+        && a.flags == b.flags
+}
+
+#[inline(always)]
 fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
     pcold.first_fade == 1.0
         && pcold.fade == [0.0; 4]
@@ -427,10 +440,15 @@ impl RuntimeCore {
             || !k.on
             || k.in_lifted
             || !k.last_same_topo
+            || parent >= n_nodes
             || k.prev.len() != n_nodes
             || k.prev_shift.len() != n_nodes
+            || k.inh.len() != n_nodes
+            || k.scan_flags.len() != n_nodes
             || k.drawn.len() != n_nodes
+            || (!k.drawn_scale.is_empty() && k.drawn_scale.len() != n_nodes)
             || self.paint.drawn.len() != n_nodes
+            || (!self.paint.drawn_scale.is_empty() && self.paint.drawn_scale.len() != n_nodes)
             || self.paint.inh_scratch.len() != n_nodes
             || self.paint.is_snapshot()
             || self.paint.is_capturing_retained()
@@ -493,27 +511,80 @@ impl RuntimeCore {
         }
         let origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
         let origin_bits = origin.map(f32::to_bits);
-        // Validate the maximal clean prefix of complete rows so a single dirty row near the end
-        // of the run still bulk-skips all preceding rows in O(N) total work without O(N^2) rescans.
+        let (inh_i, inh_base_i) = {
+            let k = &mut self.paint.keep;
+            scan::cached_inh_keys(
+                &mut k.base_cache,
+                &self.paint.inh_mods,
+                &self.paint.inh_cold,
+                &self.paint.pixel_snap,
+                &self.tree.nodes,
+                self.tree.has_sticky,
+                &k.sticky_frame,
+                i,
+                &pinh,
+                pinh_clips,
+                None,
+            )
+        };
+        let k = &self.paint.keep;
+        let prev_list_rec_inh = k.prev[run_start].inh;
+        let prev_list_inh_base = k.prev_shift[run_start].inh_base;
+        let same_parent_inh = prev_list_rec_inh == inh_i && prev_list_inh_base == inh_base_i;
+        let prev_parent_inh = k.inh[parent];
+        if !same_parent_inh
+            && (prev_list_inh_base != inh_base_i
+                || prev_parent_inh.opacity.to_bits() != 1.0_f32.to_bits()
+                || prev_parent_inh.flags != 0
+                || prev_parent_inh.mod_id != 0
+                || prev_parent_inh.scale_motion != ScaleMotion::Still)
+        {
+            return None;
+        }
+        // Validate the maximal clean prefix of complete rows so a single dirty row (or an
+        // `Inh`-modifying row when the parent's `Inh` changed) near the end of the run still
+        // bulk-skips all preceding rows in O(N) total work without O(N^2) rescans.
+        const INH_MOD_FLAGS: u16 = shift::INNER_CLIP
+            | shift::HAS_LAYER
+            | shift::INNER_HOVER
+            | shift::INNER_GROUP_HIDDEN;
         let nodes = &self.tree.nodes;
         let mut last_origin_id = u32::MAX;
         let mut valid_end = run_start;
         let mut failed = false;
         for j in run_start..run_end {
-            if j > run_start && nodes[j].parent() == Some(parent) {
+            let is_row_root = nodes[j].parent() == Some(parent);
+            if j > run_start && is_row_root {
                 valid_end = j;
             }
-            if (k.scan_flags[j] & SCAN_CLEAN) == 0 {
+            if (k.scan_flags[j] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP) {
                 failed = true;
                 break;
             }
             let pr = k.prev[j];
             let ps = k.prev_shift[j];
-            if !pr.inst_empty()
+            if !pr.keep()
+                || pr.capture_slot() != 0
+                || !pr.inst_empty()
                 || pr.range_mask != 0
                 || (ps.flags & shift::SHIFT_OFF) == 0
-                || (ps.flags & shift::INNER_ROUND) != 0
+                || (ps.flags & (shift::INNER_ROUND | shift::ANY_SEEN)) != 0
                 || ps.contain != 0
+            {
+                failed = true;
+                break;
+            }
+            if is_row_root
+                && (pr.inh != prev_list_rec_inh || ps.inh_base != prev_list_inh_base)
+            {
+                failed = true;
+                break;
+            }
+            if !same_parent_inh
+                && (pr.inh != prev_list_rec_inh
+                    || ps.inh_base != prev_list_inh_base
+                    || (ps.flags & INH_MOD_FLAGS) != 0
+                    || !inh_bits_eq(&k.inh[j], &prev_parent_inh))
             {
                 failed = true;
                 break;
@@ -537,42 +608,35 @@ impl RuntimeCore {
         if valid_end <= run_start {
             return None;
         }
-        let (inh_i, inh_base_i) = {
-            let k = &mut self.paint.keep;
-            scan::cached_inh_keys(
-                &mut k.base_cache,
-                &self.paint.inh_mods,
-                &self.paint.inh_cold,
-                &self.paint.pixel_snap,
-                &self.tree.nodes,
-                self.tree.has_sticky,
-                &k.sticky_frame,
-                i,
-                &pinh,
-                pinh_clips,
-                None,
-            )
-        };
         let inst_pos = self.instances.len() as u32;
         let len = valid_end - run_start;
         self.paint.drawn[run_start..valid_end]
             .copy_from_slice(&self.paint.keep.drawn[run_start..valid_end]);
-        self.paint.inh_scratch[run_start..valid_end].fill(pinh);
-        if !self.paint.drawn_scale.is_empty() {
-            self.paint.drawn_scale[run_start..valid_end].fill(1.0);
+        self.paint.copy_kept_drawn_scale(run_start, run_start, len);
+        if same_parent_inh {
+            self.paint.inh_scratch[run_start..valid_end]
+                .copy_from_slice(&self.paint.keep.inh[run_start..valid_end]);
+            self.remap_kept_inh_range(run_start, run_start, len);
+        } else {
+            self.paint.inh_scratch[run_start..valid_end].fill(pinh);
         }
         let k = &mut self.paint.keep;
         let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
         let nodes = &self.tree.nodes;
         for j in run_start..valid_end {
             let mut r = k.prev[j];
-            r.inh = inh_i;
             r.inst_start = inst_pos;
-            k.recs[j] = r;
             let mut sr = k.prev_shift[j];
-            sr.inh_base = inh_base_i;
             sr.origin_id = origin_id;
+            if !same_parent_inh {
+                r.inh = inh_i;
+                sr.inh_base = inh_base_i;
+            }
+            k.recs[j] = r;
             k.shift[j] = sr;
+            if r.has_marker() {
+                k.recs[parent].set_has_marker(true);
+            }
             if nodes[j].parent() == Some(parent) {
                 fold_child_rec(nodes, k, j, parent);
             }

@@ -569,6 +569,7 @@ fn fold_child_rec(nodes: &[Node], k: &mut PaintKeep, child: usize, parent: usize
     let closed = k.recs[child];
     if !closed.keep() { k.recs[parent].set_keep(false); }
     if !closed.layout_vis() { k.recs[parent].set_layout_vis(false); }
+    if closed.has_marker() { k.recs[parent].set_has_marker(true); }
     shift::fold_into_parent(nodes, &mut k.shift, closed, child, parent);
 }
 
