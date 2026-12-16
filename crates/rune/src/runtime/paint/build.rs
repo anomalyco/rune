@@ -13,7 +13,22 @@ mod primitives;
 pub(in crate::runtime) mod scaled;
 pub(super) mod scroll_pose;
 mod slow_paths;
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 pub(super) mod snapshot;
+#[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", test)))]
+#[path = "build/snapshot"]
+pub(super) mod snapshot {
+    #[path = "stub.rs"]
+    mod stub;
+    #[path = "types.rs"]
+    mod types;
+    pub use types::{
+        CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox,
+        SnapshotFrame, UnsupportedPaint,
+    };
+    pub(in crate::runtime::paint) use stub::SnapshotRecorder;
+    pub(super) use stub::open_turned_or_snapshot;
+}
 pub(in crate::runtime) mod subtree;
 
 impl RuntimeCore {

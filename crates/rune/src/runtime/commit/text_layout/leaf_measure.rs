@@ -46,6 +46,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(taffy: &mut LayoutEngine,
 /// Like [`compute_layout_with_trailing`], measuring every non-empty unmasked `.secure()` text leaf
 /// with the constant-length bullet mask (`MULTILINE_SECURE_MASK`) via uncached `Keep::Secret`
 /// Parley shaping strictly for [`Runtime::frame_snapshot`](crate::Runtime::frame_snapshot).
+#[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn compute_layout_with_trailing_masked(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
     compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true);

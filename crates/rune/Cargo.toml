@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -66,8 +66,15 @@ webgl = []
 # `rune-preview` from the dependency graph and compile out `playground`, `rewind`, `motion_gate`,
 # `tooling::inspect_socket`, and `tooling::preview`; debug builds with the default `json` feature
 # and test builds always compile `playground`, `rewind`, and `motion_gate`.
-devtools = ["dep:rune-preview", "dep:rustc-demangle", "json"]
-tooling = ["devtools"]
+# Pre-rasterization semantic frame snapshots (`Runtime::frame_snapshot`, `Runtime::step_headless`,
+# `runtime::paint::build::snapshot`) and static HTML/CSS export (`runtime::web::export`,
+# `Runtime::snapshot_static_html`). Enabled by `default` and implied by `devtools` and `tooling`.
+# Disable with `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) so
+# lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
+# backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
+headless = []
+devtools = ["dep:rune-preview", "dep:rustc-demangle", "headless", "json"]
+tooling = ["devtools", "headless"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.

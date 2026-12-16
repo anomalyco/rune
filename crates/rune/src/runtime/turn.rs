@@ -559,6 +559,7 @@ impl Turn {
     }
 
     /// Maps screen-space edges `r` back into this layer's upright device-pixel bounds.
+    #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", test)), allow(dead_code))]
     pub(super) fn inverse_bounds(self, r: [f32; 4]) -> Option<[f32; 4]> {
         if let Some(m) = self.as_affine() {
             invert_affine_2x3(m).map(|inv| affine_bounds(r, inv))
