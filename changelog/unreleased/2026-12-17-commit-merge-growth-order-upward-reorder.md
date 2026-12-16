@@ -1,0 +1,1 @@
+- Fix a `merge_growth_order` cursor overrun in `rune` when a row moves upward in the same commit that removes a later row. Skipping already-emitted row IDs keeps each closing row's slot in place above trailing rows and passes the true preceding row to `on_removed` instead of flushing the remaining tail ahead of it.
