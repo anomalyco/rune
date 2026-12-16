@@ -331,3 +331,43 @@ fn tab_strip_zero_drag_threshold_stationary_click_still_selects() {
     drag.update_drag(0.5, 0.0, None);
     assert!(drag.is_dragging(), "nonzero travel promotes immediately when slop == 0.0");
 }
+
+#[test]
+fn tab_strip_reorder_and_width_guards_handle_empty_and_extreme_inputs() {
+    // Empty pinned/unpinned partitions return `base_lo..base_lo` without inverting clamp bounds.
+    assert_eq!(partition_bounds(0, 0, 0, true, &[]), 0..0);
+    assert_eq!(partition_bounds(0, 0, 0, false, &[]), 0..0);
+    assert_eq!(partition_bounds(0, 3, 0, true, &[]), 0..0);
+    assert_eq!(partition_bounds(2, 3, 3, false, &[]), 3..3);
+    assert_eq!(partition_bounds(10, 3, 5, false, &[]), 3..3);
+
+    // Negative and non-finite pitches are treated as 0.0; NaN travel stays at `(index, 0.0)`.
+    let pitches = [-40.0, f32::NAN, 80.0, f32::INFINITY, 100.0, f32::NEG_INFINITY];
+    assert_eq!(lane_delta_bounds(&pitches, 2, 0, pitches.len()), (0.0, 100.0));
+    assert_eq!(lane_delta_bounds(&pitches, usize::MAX, 0, pitches.len()), (-180.0, 0.0));
+    let (to_nan, delta_nan) = resolve_reorder_slot(&pitches, 2, 0, pitches.len(), f32::NAN);
+    assert_eq!(to_nan, 2);
+    assert_eq!(delta_nan, 0.0);
+    assert_eq!(resolve_reorder_slot(&pitches, 2, 0, pitches.len(), 60.0), (4, 60.0));
+    assert_eq!(resolve_reorder_slot(&pitches, 4, 0, pitches.len(), -50.0), (2, -50.0));
+    assert_eq!(
+        resolve_reorder_slot(&pitches, usize::MAX, 0, pitches.len(), 10.0),
+        (usize::MAX, 0.0)
+    );
+
+    // Out-of-bounds indices or mismatched slice lengths keep `(range.start, group_index)`.
+    let ranges = [0..1, 1..3, 3..4];
+    let flags = [false, true];
+    let g = 1..3;
+    assert_eq!(group_reorder_destination(0, 2, 0, &g, &ranges, &flags), (1, 0));
+    assert_eq!(group_reorder_destination(2, 0, 1, &g, &ranges, &flags), (1, 1));
+    assert_eq!(group_reorder_destination(0, 0, 1, &g, &[], &[]), (1, 1));
+    let full_flags = [false, true, true];
+    assert_eq!(
+        group_reorder_destination(0, 2, usize::MAX, &(0..1), &ranges, &full_flags),
+        (3, usize::MAX)
+    );
+
+    // `shrink_tab_width` saturates `unpinned + pinned` and clamps cleanly.
+    assert_eq!(shrink_tab_width(100.0, usize::MAX, usize::MAX, 10.0, 28.0, 200.0, 4.0), 28.0);
+}

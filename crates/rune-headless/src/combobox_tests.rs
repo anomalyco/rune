@@ -533,3 +533,25 @@ fn combobox_multi_select_stays_open_toggles_aria_chips_and_backspace() {
     press(&mut rt, Key::Enter, Mods::default());
     assert!(!rt.state.combo.is_open());
 }
+
+#[test]
+fn combobox_active_index_and_hover_ignore_out_of_bounds_indices() {
+    let opts = vec![
+        ComboboxOption::new("dis", "Disabled").disabled(true),
+        ComboboxOption::new("ok", "Enabled"),
+    ];
+    let mut state = ComboboxState::default();
+    state.step(ComboboxEvent::Toggle { current: Some("ok") });
+
+    assert_eq!(state.active_index(&opts, &[99, usize::MAX, 0, 1]), Some(1));
+    assert_eq!(state.active_index(&opts, &[2, usize::MAX]), None);
+    state.step(ComboboxEvent::Highlight { id: "missing".into(), reveal: false });
+    assert_eq!(state.active_index(&opts, &[5, 0, 1]), Some(1));
+
+    on_combobox_option_hover(&mut state, &opts, &[1, 99], 5);
+    assert_eq!(state.active(), Some("missing"));
+    on_combobox_option_hover(&mut state, &opts, &[1, 99], 1);
+    assert_eq!(state.active(), Some("missing"));
+    on_combobox_option_hover(&mut state, &opts, &[1, 99], 0);
+    assert_eq!(state.active(), Some("ok"));
+}

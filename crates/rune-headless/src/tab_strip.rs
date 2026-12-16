@@ -127,6 +127,9 @@ pub fn partition_bounds(
 ) -> Range<usize> {
     let pinned = pinned.min(count);
     let (base_lo, base_hi) = if is_pinned { (0, pinned) } else { (pinned, count) };
+    if base_lo >= base_hi {
+        return base_lo..base_lo;
+    }
     let i = index.clamp(base_lo, base_hi.saturating_sub(1));
     let has_barrier = |j: usize| barriers.get(j).copied().unwrap_or(false);
     let lo = (base_lo..=i).rfind(|&j| has_barrier(j)).unwrap_or(base_lo);
@@ -154,17 +157,22 @@ pub fn normalize_group_ranges(ranges: &mut [Range<usize>], pinned: usize, count:
     }
 }
 
+fn sanitize_pitch(pitch: f32) -> f32 {
+    if pitch.is_finite() && pitch > 0.0 { pitch } else { 0.0 }
+}
+
 /// Clamped travel bounds `(min_delta, max_delta)` for dragging item `index` within `lo..hi`
 /// across variable-span items `pitches`.
 pub fn lane_delta_bounds(pitches: &[f32], index: usize, lo: usize, hi: usize) -> (f32, f32) {
     let len = pitches.len();
     let left_end = index.min(len);
     let left_start = lo.min(left_end);
-    let min_delta = -pitches[left_start..left_end].iter().sum::<f32>();
+    let left_sum: f32 = pitches[left_start..left_end].iter().copied().map(sanitize_pitch).sum();
+    let min_delta = if left_sum == 0.0 { 0.0 } else { -left_sum };
 
     let right_end = hi.min(len);
-    let right_start = (index + 1).min(right_end);
-    let max_delta = pitches[right_start..right_end].iter().sum::<f32>();
+    let right_start = index.saturating_add(1).min(right_end);
+    let max_delta: f32 = pitches[right_start..right_end].iter().copied().map(sanitize_pitch).sum();
     (min_delta, max_delta)
 }
 
@@ -184,6 +192,9 @@ pub fn resolve_reorder_slot(
     hi: usize,
     along: f32,
 ) -> (usize, f32) {
+    if along.is_nan() {
+        return (index, 0.0);
+    }
     let (min_d, max_d) = lane_delta_bounds(pitches, index, lo, hi);
     let delta = along.clamp(min_d.min(0.0), max_d.max(0.0));
     let mut to = index;
@@ -191,7 +202,10 @@ pub fn resolve_reorder_slot(
     if delta > 0.0 {
         let end = hi.min(len);
         let mut acc = 0.0;
-        for (j, &span) in pitches.iter().enumerate().take(end).skip((index + 1).min(end)) {
+        for (j, &raw_span) in
+            pitches.iter().enumerate().take(end).skip(index.saturating_add(1).min(end))
+        {
+            let span = sanitize_pitch(raw_span);
             if span == 0.0 {
                 continue;
             }
@@ -207,7 +221,7 @@ pub fn resolve_reorder_slot(
         let start = lo.min(end);
         let mut acc = 0.0;
         for j in (start..end).rev() {
-            let span = pitches[j];
+            let span = sanitize_pitch(pitches[j]);
             if span == 0.0 {
                 continue;
             }
@@ -233,15 +247,17 @@ pub fn group_reorder_destination(
     unit_ranges: &[Range<usize>],
     unit_is_group: &[bool],
 ) -> (usize, usize) {
-    if to_unit == unit_index {
-        (range.start, group_index)
-    } else if to_unit > unit_index {
+    let len = unit_ranges.len().min(unit_is_group.len());
+    if to_unit == unit_index || unit_index >= len || to_unit >= len {
+        return (range.start, group_index);
+    }
+    if to_unit > unit_index {
         let passed_groups = unit_is_group[(unit_index + 1)..=to_unit]
             .iter()
             .filter(|&&g| g)
             .count();
         let to_tab = unit_ranges[to_unit].end.saturating_sub(range.len());
-        (to_tab, group_index + passed_groups)
+        (to_tab, group_index.saturating_add(passed_groups))
     } else {
         let passed_groups = unit_is_group[to_unit..unit_index]
             .iter()
@@ -326,7 +342,7 @@ pub fn shrink_tab_width(
     if unpinned == 0 {
         return hi;
     }
-    let gaps = (unpinned + pinned).saturating_sub(1) as f32 * gap;
+    let gaps = unpinned.saturating_add(pinned).saturating_sub(1) as f32 * gap;
     ((available - pinned as f32 * pinned_width - gaps) / unpinned as f32)
         .max(min_width)
         .min(hi)

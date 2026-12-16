@@ -35,6 +35,14 @@ use layout::{any_dragged_in_locked_group, is_group_locked};
 /// Pointer travel in points required before a press transitions into an active drag.
 pub const SORTABLE_DRAG_SLOP: f32 = 4.0;
 
+fn is_finite_point(pointer: [f32; 2]) -> bool {
+    pointer[0].is_finite() && pointer[1].is_finite()
+}
+
+fn sanitize_scroll_offset(offset: f32) -> f32 {
+    if offset.is_finite() && offset > 0.0 { offset } else { 0.0 }
+}
+
 /// How keyboard reordering behaves on focused sortable items.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -454,8 +462,8 @@ impl SortableState {
             SortableEvent::PointerDown { item_ids, group, index, pointer, scroll_offset } => {
                 self.swallow_click = false;
                 self.last_scroll_clock = None;
-                self.scroll_offset = scroll_offset;
-                if item_ids.is_empty() {
+                self.scroll_offset = sanitize_scroll_offset(scroll_offset);
+                if item_ids.is_empty() || !is_finite_point(pointer) {
                     self.phase = SortablePhase::Idle;
                     return Effects::none();
                 }
@@ -463,12 +471,12 @@ impl SortableState {
                 Effects::none()
             }
             SortableEvent::PointerMove { pointer, items, scroll_offset } => {
-                self.scroll_offset = scroll_offset;
+                self.scroll_offset = sanitize_scroll_offset(scroll_offset);
                 self.handle_pointer_move(pointer, items, &[]);
                 Effects::none()
             }
             SortableEvent::PointerMoveInGroups { pointer, items, groups, scroll_offset } => {
-                self.scroll_offset = scroll_offset;
+                self.scroll_offset = sanitize_scroll_offset(scroll_offset);
                 self.handle_pointer_move(pointer, items, groups);
                 Effects::none()
             }
@@ -552,6 +560,9 @@ impl SortableState {
         items: &[SortableItemBounds],
         groups: &[SortableGroupBounds],
     ) -> Effects<SortableEffect> {
+        if !now.is_finite() {
+            return Effects::none();
+        }
         let pointer = match &mut self.phase {
             SortablePhase::PointerDragging {
                 item_ids,
@@ -597,7 +608,7 @@ impl SortableState {
             dt,
             self.auto_scroll,
         ) {
-            self.scroll_offset = step.next_offset;
+            self.scroll_offset = sanitize_scroll_offset(step.next_offset);
             self.handle_pointer_move(pointer, items, groups);
             return Effects::one(SortableEffect::ScrollTo(step.next_offset));
         }
@@ -610,6 +621,9 @@ impl SortableState {
         items: &[SortableItemBounds],
         groups: &[SortableGroupBounds],
     ) {
+        if !is_finite_point(pointer) {
+            return;
+        }
         let (axis, fraction, cancel_cross) =
             (self.axis, self.drop_onto_fraction, self.cancel_cross);
         let pred: Option<&dyn Fn(&str, &str) -> bool> =

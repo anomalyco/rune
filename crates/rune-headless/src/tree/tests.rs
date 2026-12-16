@@ -268,3 +268,43 @@ fn headless_virtualized_tree_builder_default_and_explicit_growth() {
         "tree-item"
     );
 }
+
+#[test]
+fn decode_tree_key_filters_out_of_bounds_cursor_and_parent_row() {
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
+    let never = |_: usize| -> TreeNodeState { panic!("node_at must not run for out-of-bounds cursor") };
+
+    assert_eq!(
+        decode_tree_key(&key(Key::Enter), 3, Some(3), 5, false, false, never),
+        TreeNavAction::Ignored
+    );
+    assert_eq!(
+        decode_tree_key(&key(Key::Right), 3, Some(usize::MAX), 5, false, false, never),
+        TreeNavAction::Move { row: 0, extend: false }
+    );
+    assert_eq!(
+        decode_tree_key(&key(Key::Left), 3, Some(3), 5, false, false, never),
+        TreeNavAction::Move { row: 0, extend: false }
+    );
+
+    let bad_parent = TreeNodeState {
+        is_branch: false,
+        expanded: false,
+        has_visible_children: false,
+        parent_row: Some(3),
+    };
+    assert_eq!(
+        decode_tree_key(&key(Key::Left), 3, Some(1), 5, false, false, |_| bad_parent),
+        TreeNavAction::Consume
+    );
+    let max_parent = TreeNodeState { parent_row: Some(usize::MAX), ..bad_parent };
+    assert_eq!(
+        decode_tree_key(&key(Key::Left), 3, Some(1), 5, false, false, |_| max_parent),
+        TreeNavAction::Consume
+    );
+    let valid_parent = TreeNodeState { parent_row: Some(0), ..bad_parent };
+    assert_eq!(
+        decode_tree_key(&key(Key::Left), 3, Some(1), 5, false, false, |_| valid_parent),
+        TreeNavAction::Move { row: 0, extend: false }
+    );
+}
