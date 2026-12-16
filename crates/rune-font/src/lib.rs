@@ -10,12 +10,16 @@
 //!   `CFF ` v1 including CID `FDArray`/`FDSelect` and variable `CFF2` `vsindex`/`blend` Type 2
 //!   CharStrings with bounded subroutine depth and operator caps) via [`OutlineSink`] and reusable
 //!   [`GlyphScratch`].
-//! - **Variable fonts** (`fvar`, `avar`, `HVAR`, `gvar` with IUP interpolation, `CFF2`
-//!   `ItemVariationStore`, `FeatureVariations`, and `GPOS` `VariationIndex` deltas).
-//! - **OpenType layout shaping** (`GDEF` v1.0–1.3, `GSUB` types 1–8 with expansion-bomb caps,
-//!   `GPOS` types 1–9, [`ShapePlan`], and reusable [`ShapeBuffer`] with RTL mirroring via
-//!   `rune-unicode` and cluster preservation).
-//! - **Color fonts** (`CPAL` v0/v1 BGRA-to-RGBA palettes and `COLR` v0/v1 layers and paint graphs).
+//! - **Variable fonts & style metadata** (`fvar`, `avar`, `HVAR`, `VVAR`, `MVAR`, `STAT` v1.0–1.2,
+//!   `gvar` with IUP interpolation, `CFF2` `ItemVariationStore`, `FeatureVariations`, and `GPOS`
+//!   `VariationIndex` deltas).
+//! - **OpenType layout & complex-script shaping** (`GDEF` v1.0–1.3, `GSUB` types 1–8 with
+//!   expansion-bomb caps, `GPOS` types 1–9, per-glyph feature masks on [`ShapeBuffer`], automatic
+//!   Arabic/Syriac joining, Hebrew mark ordering, Hangul Jamo composition/decomposition, and Indic
+//!   syllable reordering/masks via [`ComplexShaper`], plus [`ShapePlan`] and RTL mirroring).
+//! - **Color, bitmap & `SVG ` glyphs** (`CPAL` v0/v1, `COLR` v0/v1 paint graphs, `sbix` strikes
+//!   with bounded `'dupe'` resolution, `CBLC`/`CBDT` and `EBLC`/`EBDT` index formats 1–5 and image
+//!   formats 1/2/5/6/7/17/18/19, and `SVG ` document slices with gzip detection).
 //! - **Tier-0 ASCII/Latin flat fast-path shaper** ([`AsciiCache`] and [`LatinKern`]) backed by
 //!   `GPOS` `PairPos` (formats 1 & 2, including `ExtensionPos`) and legacy `kern` format 0.
 
@@ -25,6 +29,7 @@
 extern crate alloc;
 
 mod be;
+mod bitmap;
 mod cff;
 mod cmap;
 mod color;
@@ -40,8 +45,13 @@ mod ot;
 mod outline;
 mod sfnt;
 mod var;
+mod var_meta;
 
 pub use be::{F2Dot14, Fixed, GlyphId, Tag, tags};
+pub use bitmap::{
+    BitmapDataFormat, BitmapGlyph, BitmapMetrics, BitmapStrike, EmbeddedBitmaps,
+    MAX_SBIX_DUPE_DEPTH, Sbix, SbixGlyph, SbixStrike, Svg, SvgDocument, sbix_type,
+};
 pub use cff::{Cff, Cff2, MAX_CHARSTRING_OPS, MAX_SUBR_DEPTH};
 pub use cmap::{Cmap, CmapRecord, CmapRecordIter, VariationGlyph};
 pub use color::{
@@ -57,9 +67,11 @@ pub use latin::{AsciiCache, LatinKern, ShapedGlyph};
 pub use metrics::{Head, Hhea, Hmtx, Maxp, Os2, Post, Vhea, Vmtx};
 pub use name::{Name, NameRecord, NameRecordIter, name_id};
 pub use ot::{
-    DEFAULT_FEATURES, Direction, FeatureSetting, Gdef, GlyphClass, Gpos, Gsub,
-    MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_NESTING_DEPTH, ShapeBuffer, ShapePlan,
-    lookup_flag,
+    ComplexShaper, DEFAULT_FEATURES, Direction, FeatureSetting, Gdef, GlyphClass, Gpos, Gsub,
+    IndicCategory, IndicScript, JOINING_TABLE_BYTES, JoiningType, MAX_GSUB_EXPANSION_BASE,
+    MAX_GSUB_EXPANSION_FACTOR, MAX_NESTING_DEPTH, MAX_SYLLABLE_LEN, ShapeBuffer, ShapePlan,
+    compose_syllable, compute_joining_masks, decompose_syllable, glyph_mask,
+    hebrew_combining_class, indic_category, is_hangul_syllable, joining_type, lookup_flag,
 };
 pub use outline::{GlyphMetrics, OutlineSink, Rect, outline_glyph, outline_glyph_scaled};
 pub use sfnt::{
@@ -67,3 +79,6 @@ pub use sfnt::{
     face_count,
 };
 pub use var::{Avar, AxisRecord, Fvar, NamedInstanceRef, normalize_coords};
+pub use var_meta::{
+    AxisValue, AxisValuePair, AxisValuePairs, DesignAxisRecord, Mvar, Stat, Vvar, axis_value_flags,
+};

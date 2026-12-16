@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::be::{F2Dot14, GlyphId, Tag, slice_at, tags, u16_at, u32_at};
+use crate::bitmap::{EmbeddedBitmaps, Sbix, Svg};
 use crate::cff::{Cff, Cff2};
 use crate::cmap::Cmap;
 use crate::color::{Colr, Cpal};
@@ -16,6 +17,7 @@ use crate::name::Name;
 use crate::ot::{Gdef, Gpos, Gsub, ShapeBuffer, ShapePlan};
 use crate::outline::{GlyphMetrics, OutlineSink, outline_glyph, outline_glyph_scaled};
 use crate::var::{Avar, Fvar, normalize_coords};
+use crate::var_meta::{Mvar, Stat, Vvar};
 
 /// TrueType 1.0 SFNT signature (`0x00010000`).
 pub const SFNT_TRUETYPE: u32 = 0x0001_0000;
@@ -363,6 +365,43 @@ impl<'a> FontRef<'a> {
         }
     }
 
+    /// Parses the optional `sbix` bitmap strike table using `maxp.num_glyphs`.
+    pub fn sbix(&self) -> Result<Option<Sbix<'a>>, FontError> {
+        if self.table_record(tags::SBIX).is_none() {
+            return Ok(None);
+        }
+        Sbix::parse(self.expect_table(tags::SBIX)?, self.maxp()?.num_glyphs).map(Some)
+    }
+
+    /// Parses the optional `CBLC`/`CBDT` color bitmap table pair (version 3.0).
+    pub fn color_bitmaps(&self) -> Result<Option<EmbeddedBitmaps<'a>>, FontError> {
+        if self.table_record(tags::CBLC).is_none() || self.table_record(tags::CBDT).is_none() {
+            return Ok(None);
+        }
+        EmbeddedBitmaps::parse_color(self.expect_table(tags::CBLC)?, self.expect_table(tags::CBDT)?)
+            .map(Some)
+    }
+
+    /// Parses the optional `EBLC`/`EBDT` embedded bitmap table pair (version 2.0).
+    pub fn embedded_bitmaps(&self) -> Result<Option<EmbeddedBitmaps<'a>>, FontError> {
+        if self.table_record(tags::EBLC).is_none() || self.table_record(tags::EBDT).is_none() {
+            return Ok(None);
+        }
+        EmbeddedBitmaps::parse_embedded(
+            self.expect_table(tags::EBLC)?,
+            self.expect_table(tags::EBDT)?,
+        )
+        .map(Some)
+    }
+
+    /// Parses the optional `SVG ` glyph document table.
+    pub fn svg(&self) -> Result<Option<Svg<'a>>, FontError> {
+        match self.table_record(tags::SVG) {
+            None => Ok(None),
+            Some(_) => Svg::parse(self.expect_table(tags::SVG)?).map(Some),
+        }
+    }
+
     /// Shapes `text` in unscaled font units using `plan` into reusable `buf`.
     #[inline]
     pub fn shape(
@@ -406,6 +445,30 @@ impl<'a> FontRef<'a> {
         match self.table_record(tags::HVAR) {
             None => Ok(None),
             Some(_) => Hvar::parse(self.expect_table(tags::HVAR)?).map(Some),
+        }
+    }
+
+    /// Parses the `VVAR` vertical metrics variations table, if present.
+    pub fn vvar(&self) -> Result<Option<Vvar<'a>>, FontError> {
+        match self.table_record(tags::VVAR) {
+            None => Ok(None),
+            Some(_) => Vvar::parse(self.expect_table(tags::VVAR)?).map(Some),
+        }
+    }
+
+    /// Parses the `MVAR` metrics variations table, if present.
+    pub fn mvar(&self) -> Result<Option<Mvar<'a>>, FontError> {
+        match self.table_record(tags::MVAR) {
+            None => Ok(None),
+            Some(_) => Mvar::parse(self.expect_table(tags::MVAR)?).map(Some),
+        }
+    }
+
+    /// Parses the `STAT` style attributes table (versions 1.0–1.2), if present.
+    pub fn stat(&self) -> Result<Option<Stat<'a>>, FontError> {
+        match self.table_record(tags::STAT) {
+            None => Ok(None),
+            Some(_) => Stat::parse(self.expect_table(tags::STAT)?).map(Some),
         }
     }
 

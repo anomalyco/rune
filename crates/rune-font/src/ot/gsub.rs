@@ -50,6 +50,7 @@ impl<'a> Gsub<'a> {
         lookup_idx: u16,
         alt_value: u32,
         only_rtlm: bool,
+        lookup_mask: u32,
         gdef: Option<&Gdef<'_>>,
         glyphs: &mut Vec<GlyphInfo>,
         next_lig_id: &mut u16,
@@ -69,20 +70,15 @@ impl<'a> Gsub<'a> {
             let mut pos = glyphs.len();
             while pos > 0 {
                 pos -= 1;
-                if (only_rtlm && !glyphs[pos].allow_rtlm) || header.should_skip(gdef, glyphs[pos].gid) {
+                if (only_rtlm && !glyphs[pos].allow_rtlm)
+                    || (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
+                    || header.should_skip(gdef, glyphs[pos].gid)
+                {
                     continue;
                 }
                 let _ = self.apply_at(
-                    &header,
-                    alt_value,
-                    pos,
-                    glyphs.len(),
-                    gdef,
-                    glyphs,
-                    next_lig_id,
-                    max_len,
-                    budget,
-                    0,
+                    &header, alt_value, lookup_mask, pos, glyphs.len(),
+                    gdef, glyphs, next_lig_id, max_len, budget, 0,
                 )?;
             }
             return Ok(());
@@ -90,22 +86,17 @@ impl<'a> Gsub<'a> {
 
         let mut pos = 0usize;
         while pos < glyphs.len() {
-            if (only_rtlm && !glyphs[pos].allow_rtlm) || header.should_skip(gdef, glyphs[pos].gid) {
+            if (only_rtlm && !glyphs[pos].allow_rtlm)
+                || (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
+                || header.should_skip(gdef, glyphs[pos].gid)
+            {
                 pos += 1;
                 continue;
             }
             let limit = glyphs.len();
             if let Some(step) = self.apply_at(
-                &header,
-                alt_value,
-                pos,
-                limit,
-                gdef,
-                glyphs,
-                next_lig_id,
-                max_len,
-                budget,
-                0,
+                &header, alt_value, lookup_mask, pos, limit,
+                gdef, glyphs, next_lig_id, max_len, budget, 0,
             )? {
                 pos = step.next_pos;
             } else {
@@ -119,6 +110,7 @@ impl<'a> Gsub<'a> {
         &self,
         header: &LookupHeader<'a>,
         alt_value: u32,
+        lookup_mask: u32,
         pos: usize,
         limit: usize,
         gdef: Option<&Gdef<'_>>,
@@ -142,7 +134,7 @@ impl<'a> Gsub<'a> {
                 GSUB_SINGLE => apply_single(sub, glyphs, pos),
                 GSUB_MULTIPLE => apply_multiple(sub, glyphs, pos, max_len)?,
                 GSUB_ALTERNATE => apply_alternate(sub, glyphs, pos, alt_value),
-                GSUB_LIGATURE => apply_ligature(sub, glyphs, pos, limit, gdef, header, next_lig_id),
+                GSUB_LIGATURE => apply_ligature(sub, glyphs, pos, limit, lookup_mask, gdef, header, next_lig_id),
                 GSUB_CONTEXT => {
                     if let Some(m) = match_context(sub, glyphs, pos, limit, gdef, header) {
                         Some(self.apply_context_records(
@@ -225,6 +217,7 @@ impl<'a> Gsub<'a> {
             let _ = self.apply_at(
                 &inner,
                 alt_value,
+                0,
                 target,
                 span_end,
                 gdef,
@@ -362,6 +355,7 @@ fn apply_ligature(
     glyphs: &mut Vec<GlyphInfo>,
     pos: usize,
     limit: usize,
+    lookup_mask: u32,
     gdef: Option<&Gdef<'_>>,
     header: &LookupHeader<'_>,
     next_lig_id: &mut u16,
@@ -400,7 +394,10 @@ fn apply_ligature(
                 ok = false;
                 break;
             };
-            if u16_at(comps, (c - 1) * 2) != Some(glyphs[next].gid.0) {
+            if u16_at(comps, (c - 1) * 2) != Some(glyphs[next].gid.0)
+                || (lookup_mask != 0 && (glyphs[next].mask & lookup_mask) == 0)
+                || (glyphs[pos].syllable != 0 && glyphs[next].syllable != glyphs[pos].syllable)
+            {
                 ok = false;
                 break;
             }

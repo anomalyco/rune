@@ -49,6 +49,7 @@ impl<'a> Gpos<'a> {
     pub(crate) fn apply_lookup(
         &self,
         lookup_idx: u16,
+        lookup_mask: u32,
         direction: Direction,
         gdef: Option<&Gdef<'_>>,
         ivs: Option<ItemVariationStore<'_>>,
@@ -64,7 +65,9 @@ impl<'a> Gpos<'a> {
         }
         let mut pos = 0usize;
         while pos < glyphs.len() {
-            if header.should_skip(gdef, glyphs[pos].gid) {
+            if (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
+                || header.should_skip(gdef, glyphs[pos].gid)
+            {
                 pos += 1;
                 continue;
             }

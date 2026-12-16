@@ -23,7 +23,11 @@ pub struct DeltaSetIndexMap<'a> {
 impl<'a> DeltaSetIndexMap<'a> {
     /// Parses a `DeltaSetIndexMap` table from its start slice.
     pub fn parse(data: &'a [u8]) -> Result<Self, FontError> {
-        let err = FontError::InvalidTable(tags::HVAR);
+        Self::parse_with_tag(data, tags::HVAR)
+    }
+
+    pub(crate) fn parse_with_tag(data: &'a [u8], tag: Tag) -> Result<Self, FontError> {
+        let err = FontError::InvalidTable(tag);
         let format = u8_at(data, 0).ok_or(err)?;
         let entry_format = u8_at(data, 1).ok_or(err)?;
         let (map_count, header_len) = match format {
