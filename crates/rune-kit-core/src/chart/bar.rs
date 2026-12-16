@@ -28,7 +28,7 @@ pub struct BarChart {
     bars: Vec<(String, f32)>,
     horizontal: bool,
     range: Option<[f32; 2]>,
-    height: f32,
+    pub(super) height: f32,
     color: Option<Color>,
     format: Format,
     hovered: Option<usize>,
@@ -79,7 +79,9 @@ impl BarChart {
     /// Upright: the plot's height in points (160 by default). Horizontal: ignored, each row
     /// is a label line tall.
     pub fn height(mut self, h: f32) -> Self {
-        self.height = h.max(1.0);
+        if h.is_finite() {
+            self.height = h.max(1.0);
+        }
         self
     }
     /// The bars' colour; the theme's accent by default.
