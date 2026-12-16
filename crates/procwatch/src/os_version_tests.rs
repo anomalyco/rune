@@ -249,6 +249,22 @@ fn android_and_uname_fallbacks_parse_cleanly() {
 #[cfg(any(target_vendor = "apple", windows, all(unix, not(target_arch = "wasm32"))))]
 #[test]
 fn os_version_smoke_and_cached_zero_alloc() {
+    #[cfg(all(target_vendor = "apple", target_abi = "sim"))]
+    {
+        // `procwatch` has no Rune dependencies, so read the environment variable directly.
+        #[allow(clippy::disallowed_methods)]
+        let raw = std::env::var("SIMULATOR_RUNTIME_VERSION").ok();
+        if parse_simulator_runtime_version(super::apple_os_name(), raw.as_deref()).is_none() {
+            let first = os_version();
+            assert!(first.is_none(), "SIMULATOR_RUNTIME_VERSION={raw:?}, got {first:?}");
+            let allocs_before = crate::alloc::thread_allocations();
+            let second = os_version();
+            assert_eq!(crate::alloc::thread_allocations(), allocs_before);
+            assert!(second.is_none());
+            return;
+        }
+    }
+
     let first = os_version().expect("os_version should succeed on host target");
     assert!(!first.name().is_empty(), "{first:?}");
     assert!(!first.to_string().is_empty(), "{first:?}");
