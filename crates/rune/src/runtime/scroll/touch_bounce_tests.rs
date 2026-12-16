@@ -1,11 +1,17 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use rune_motion::NodeId;
+
+use super::{GlideTo, XMotion};
 use crate::runtime::TouchPhase;
-use crate::runtime::scroll::touch::rubber_band;
+use crate::runtime::scroll::touch::{
+    CATCH_MOMENTUM_VEL, CaughtScroll, RUBBER_DIM, StretchCurve, TouchEvent, TouchScroll,
+    inv_rubber_band, rubber_band, step,
+};
 use crate::{
-    Cx, El, Env, OverscrollBehavior, Runtime, ScrollPos, ScrollSource, ScrollSpec, WheelEvent, col,
-    el, memo, row,
+    Cx, El, Env, OverscrollBehavior, Runtime, ScrollPos, ScrollSnapAlign, ScrollSnapType,
+    ScrollSource, ScrollSpec, WheelEvent, col, el, memo, row,
 };
 
 const FRAME: f64 = 1.0 / 60.0;
@@ -457,4 +463,296 @@ fn mouse_wheel_over_mid_rebound_always_bounce_child_scrolls_parent() {
         "scroll_x_wheel parent must still scroll past mid-rebound zero-range child, got {}",
         rt_x.scroll.scrolls[&strip].x.offset
     );
+}
+
+#[test]
+fn rubber_band_and_stretch_curves_handle_negative_or_non_finite_bounds_and_inputs() {
+    for bad_max in [-50.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for sample in [-120.0, 0.0, 80.0] {
+            assert_eq!(rubber_band(sample, bad_max), rubber_band(sample, 0.0));
+            assert_eq!(inv_rubber_band(sample, bad_max), inv_rubber_band(sample, 0.0));
+            for curve in [StretchCurve::Touch, StretchCurve::HostTrackpad] {
+                assert_eq!(curve.stretch(sample, bad_max), curve.stretch(sample, 0.0));
+                assert_eq!(curve.inv_stretch(sample, bad_max), curve.inv_stretch(sample, 0.0));
+            }
+        }
+    }
+
+    for (max, hi) in [(200.0, 200.0), (0.0, 0.0), (-15.0, 0.0), (f64::NAN, 0.0)] {
+        assert_eq!(rubber_band(f64::NAN, max), 0.0);
+        assert_eq!(rubber_band(f64::INFINITY, max), hi + RUBBER_DIM);
+        assert_eq!(rubber_band(f64::NEG_INFINITY, max), -RUBBER_DIM);
+        assert_eq!(inv_rubber_band(f64::NAN, max), 0.0);
+        assert_eq!(inv_rubber_band(f64::INFINITY, max), hi);
+        assert_eq!(inv_rubber_band(f64::NEG_INFINITY, max), 0.0);
+
+        for curve in [StretchCurve::Touch, StretchCurve::HostTrackpad] {
+            assert_eq!(curve.stretch(f64::NAN, max), 0.0);
+            assert_eq!(curve.stretch(f64::INFINITY, max), hi + RUBBER_DIM);
+            assert_eq!(curve.stretch(f64::NEG_INFINITY, max), -RUBBER_DIM);
+            assert_eq!(curve.inv_stretch(f64::NAN, max), 0.0);
+            assert_eq!(curve.inv_stretch(f64::INFINITY, max), hi);
+            assert_eq!(curve.inv_stretch(f64::NEG_INFINITY, max), 0.0);
+        }
+    }
+
+    for curve in [StretchCurve::Touch, StretchCurve::HostTrackpad] {
+        for raw in [-60.0, 0.0, 90.0, 260.0] {
+            let stretched = curve.stretch(raw, 200.0);
+            assert!((curve.inv_stretch(stretched, 200.0) - raw).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn vertical_touch_pan_recovers_after_pending_stop_and_never_inherits_other_viewport_origin() {
+    let (page, other) = (NodeId(10), NodeId(20));
+
+    let mut state = None;
+    let _ = step(&mut state, TouchEvent::Pan { horizontal: false, across: None, vertical: Some((page, 42.0)) });
+    assert_eq!(
+        state,
+        Some(TouchScroll::Dragging { id: page, origin: 42.0, horizontal: false, curve: StretchCurve::Touch })
+    );
+
+    let mut state = Some(TouchScroll::Held { id: other, origin: 250.0, horizontal: false, curve: StretchCurve::Touch });
+    let _ = step(&mut state, TouchEvent::Pan { horizontal: false, across: None, vertical: Some((page, 42.0)) });
+    assert_eq!(
+        state,
+        Some(TouchScroll::Dragging { id: page, origin: 42.0, horizontal: false, curve: StretchCurve::Touch }),
+        "must never inherit another viewport's held origin"
+    );
+
+    let mut state = Some(TouchScroll::Held { id: page, origin: 18.0, horizontal: false, curve: StretchCurve::Touch });
+    let _ = step(&mut state, TouchEvent::Pan { horizontal: false, across: None, vertical: Some((page, 42.0)) });
+    assert_eq!(
+        state,
+        Some(TouchScroll::Dragging { id: page, origin: 18.0, horizontal: false, curve: StretchCurve::Touch })
+    );
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            row().size(300.0, 200.0)
+                .child(col().key("left").size(150.0, 200.0).scroll(ScrollSpec::default()).child(el().w_full().h(800.0)))
+                .child(col().key("right").size(150.0, 200.0).scroll(ScrollSpec::default()).child(el().w_full().h(800.0)))
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let left = node_id(&rt, "left");
+    let right = node_id(&rt, "right");
+
+    // Mid-slop stop_scroll clears touch_scroll; moving past slop still starts panning left.
+    rt.touch(1, TouchPhase::Started, 75.0, 150.0, 0.0);
+    rt.update(|_, tx| tx.stop_scroll("left"));
+    rt.frame(FRAME);
+    assert!(rt.pointer.touch_scroll().is_none());
+    rt.touch(1, TouchPhase::Moved, 75.0, 100.0, 0.02);
+    rt.frame(FRAME);
+    assert!((rt.scroll.scrolls[&left].offset - 50.0).abs() < 1e-3);
+    rt.touch(1, TouchPhase::Ended, 75.0, 100.0, 0.06);
+
+    // Superseding an overscrolled, coasting viewport with a touch on a second viewport clamps and halts it.
+    {
+        let st = rt.scroll.scrolls.get_mut(&left).unwrap();
+        st.offset = -24.0;
+        st.mode = st.mode.to_momentum(-300.0);
+    }
+    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting {
+        id: left,
+        horizontal: false,
+        touch_origin: true,
+        curve: StretchCurve::Touch,
+    });
+    assert_eq!(rt.touch_scroll_start(225.0, 100.0), Some(right));
+    assert_eq!(rt.scroll.scrolls[&left].offset, 0.0);
+    assert_eq!(rt.scroll.scrolls[&left].coast(), 0.0);
+}
+
+#[test]
+fn horizontal_mandatory_snap_carousel_catches_mid_glide_without_click_and_resnaps_on_lift() {
+    let mut rt = Runtime::new(
+        0usize,
+        |_: &usize, _: &mut Cx<usize>| {
+            let cards = (0..4).fold(row().h_full(), |r, i| {
+                r.child(
+                    el().key(format!("c{i}"))
+                        .size(300.0, 150.0)
+                        .scroll_snap_align(ScrollSnapAlign::Start)
+                        .on_press(|clicks: &mut usize| *clicks += 1),
+                )
+            });
+            col().key("page")
+                .size(300.0, 300.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col().key("strip")
+                        .size(300.0, 150.0)
+                        .scroll_x()
+                        .scroll_snap_type(ScrollSnapType::x_mandatory())
+                        .child(cards),
+                )
+                .child(el().w_full().h(800.0))
+        },
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let page = node_id(&rt, "page");
+    let strip = node_id(&rt, "strip");
+
+    // Flick the carousel into a fast mandatory snap glide.
+    rt.touch(1, TouchPhase::Started, 250.0, 75.0, 0.0);
+    for i in 1..=4 {
+        rt.touch(1, TouchPhase::Moved, 250.0 - 25.0 * i as f32, 75.0, i as f64 * 0.01);
+    }
+    rt.touch(1, TouchPhase::Ended, 150.0, 75.0, 0.045);
+    assert!(rt.pointer.touch_scroll().is_none(), "snap fling hands off to XMotion::Glide");
+    rt.frame(FRAME);
+    assert!(matches!(
+        rt.scroll.scrolls[&strip].x.motion,
+        XMotion::Glide { v, snap: true, .. } if v.abs() >= CATCH_MOMENTUM_VEL
+    ));
+
+    // Landing mid-glide catches and holds the carousel without clicking a card.
+    let caught_x = rt.scroll.scrolls[&strip].x.offset;
+    assert!((caught_x - (caught_x / 300.0).round() * 300.0).abs() > 10.0, "expected mid-card offset, got {caught_x}");
+    rt.touch(2, TouchPhase::Started, 150.0, 75.0, 0.10);
+    assert!(matches!(
+        rt.pointer.touch_scroll(),
+        Some(TouchScroll::Held { id, horizontal: true, .. }) if id == strip
+    ));
+    assert_eq!(rt.scroll.scrolls[&strip].x.motion, XMotion::Rest);
+    rt.frame(FRAME);
+    assert!((rt.scroll.scrolls[&strip].x.offset - caught_x).abs() < 1e-6);
+
+    // Lifting suppresses the click and re-snaps cleanly onto a card boundary.
+    rt.touch(2, TouchPhase::Ended, 150.0, 75.0, 0.14);
+    settle(&mut rt, 180);
+    assert_eq!(rt.state, 0);
+    let settled_x = rt.scroll.scrolls[&strip].x.offset;
+    assert!((settled_x - (settled_x / 300.0).round() * 300.0).abs() < 1e-3, "got {settled_x}");
+    assert!(rt.pointer.touch_scroll().is_none());
+
+    // Sub-threshold tap on a slow snap glide still clicks and re-snaps instead of freezing mid-card.
+    {
+        let st = rt.scroll.scrolls.get_mut(&strip).unwrap();
+        st.x.offset = 100.0;
+        st.x.motion = XMotion::Glide { v: 40.0, aim: 300.0, direct: false, snap: true };
+    }
+    rt.touch(3, TouchPhase::Started, 150.0, 75.0, 2.0);
+    rt.touch(3, TouchPhase::Ended, 150.0, 75.0, 2.02);
+    settle(&mut rt, 180);
+    assert_eq!(rt.state, 1);
+    assert_eq!(rt.scroll.scrolls[&strip].x.offset, 0.0);
+
+    // Vertical snap glide velocity is also reported by touch_scroll_start.
+    {
+        let st = rt.scroll.scrolls.get_mut(&page).unwrap();
+        st.offset = 100.0;
+        st.mode = st.mode.to_glide_with(500.0, GlideTo::Snap(600.0), false);
+    }
+    let start = rt.core_mut().touch_scroll_start(150.0, 220.0);
+    assert_eq!(start.caught, Some(CaughtScroll { id: page, horizontal: false, velocity: 500.0 }));
+}
+
+#[test]
+fn non_finite_touch_pan_and_fling_velocities_never_poison_scroll_state() {
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col().key("vp")
+                .size(300.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .overscroll_behavior(OverscrollBehavior::None)
+                .child(el().w_full().h(800.0))
+        },
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let vp = node_id(&rt, "vp");
+
+    let v = rt.touch_scroll_start(150.0, 100.0);
+    assert_eq!(rt.touch_scroll_pan(150.0, 100.0, false, v), (Some(vp), false));
+    rt.touch_scroll_move(vp, -100.0);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 100.0);
+
+    for bad_d in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        rt.touch_scroll_move(vp, bad_d);
+        assert_eq!(rt.scroll.scrolls[&vp].offset, 100.0);
+    }
+
+    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Dragging {
+        id: vp,
+        origin: f64::NAN,
+        horizontal: false,
+        curve: StretchCurve::Touch,
+    });
+    rt.touch_scroll_move(vp, -20.0);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 100.0);
+
+    for bad_v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Dragging {
+            id: vp,
+            origin: 100.0,
+            horizontal: false,
+            curve: StretchCurve::Touch,
+        });
+        rt.touch_scroll_end(Some(vp), bad_v);
+        assert_eq!(rt.scroll.scrolls[&vp].coast(), 0.0);
+        assert!(rt.scroll.scrolls[&vp].offset.is_finite());
+    }
+
+    // Fling against a negative max clamps max to 0.0 without panicking.
+    {
+        let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
+        st.offset = 0.0;
+        st.max = -5.0;
+    }
+    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Dragging {
+        id: vp,
+        origin: 0.0,
+        horizontal: false,
+        curve: StretchCurve::Touch,
+    });
+    rt.touch_scroll_end(Some(vp), -500.0);
+    assert!(rt.pointer.touch_scroll().is_none());
+
+    // Hold and Coast sanitize corrupted offsets, bounds, and velocities on both curves.
+    for curve in [StretchCurve::Touch, StretchCurve::HostTrackpad] {
+        {
+            let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
+            st.offset = f64::NAN;
+            st.max = f64::NAN;
+        }
+        *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Held {
+            id: vp,
+            origin: 0.0,
+            horizontal: false,
+            curve,
+        });
+        let _ = rt.core_mut().step_touch_scroll(vp, f64::INFINITY, 1.0 / 60.0, false);
+        assert_eq!(rt.scroll.scrolls[&vp].offset, 0.0);
+        assert_eq!(rt.scroll.scrolls[&vp].max, 0.0);
+
+        {
+            let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
+            st.offset = f64::INFINITY;
+            st.max = -10.0;
+            st.mode = st.mode.to_momentum(f32::NAN);
+        }
+        *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting {
+            id: vp,
+            horizontal: false,
+            touch_origin: true,
+            curve,
+        });
+        let _ = rt.core_mut().step_touch_scroll(vp, f64::NAN, 1.0 / 60.0, false);
+        assert!(rt.scroll.scrolls[&vp].offset.is_finite());
+        assert_eq!(rt.scroll.scrolls[&vp].max, 0.0);
+        assert!(rt.scroll.scrolls[&vp].coast().is_finite());
+    }
 }
