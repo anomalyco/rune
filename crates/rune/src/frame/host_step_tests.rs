@@ -917,6 +917,7 @@ fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
     use rune_render::ShaderSpec;
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
     let shader = ElementShaderDraw::new(

@@ -448,6 +448,7 @@ fn gpu_pending_hidden_broken_shader_falls_back_unshaded_once_settled() {
 #[test]
 fn gpu_build_renderer_and_overlay_prewarm_shaders_warm_shared_cache_for_first_frame() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    crate::runtime::hooks::register_shader();
     let reveal = ShaderSpec::new(REVEAL_WGSL);
     let specs = [reveal.clone()];
     let config = rune_gpu::SurfaceConfiguration {
