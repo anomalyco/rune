@@ -1,6 +1,6 @@
 use wgpu::util::DeviceExt;
 
-use super::bench::{clear, gpu};
+use super::custom_test::{clear, gpu};
 
 fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();

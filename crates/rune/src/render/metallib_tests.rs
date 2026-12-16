@@ -266,6 +266,12 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
     use super::super::{Gpu, OFFSCREEN_FORMAT, Renderer};
 
     let Some(gpu) = Gpu::test_headless_wgpu() else { return };
+    if crate::gpu::backend::native(&gpu.device) {
+        // Under direct Metal (`metal-backend`), `Gpu::wgpu_instance()` is Rune's native Metal
+        // backend, which loads `uber_native.metallib` without `PASSTHROUGH_SHADERS`
+        // (verified by `native_backend_loads_its_metallib_and_falls_back_cleanly`).
+        return;
+    }
     assert!(
         gpu.device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS),
         "Metal device must enable PASSTHROUGH_SHADERS"

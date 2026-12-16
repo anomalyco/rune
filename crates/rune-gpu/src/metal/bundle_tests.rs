@@ -12,7 +12,7 @@ use wgpu::{
 };
 
 use super::device::fault;
-use super::instance;
+use super::custom_test::instance;
 
 const W: u32 = 32;
 const H: u32 = 16;

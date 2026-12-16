@@ -1,6 +1,6 @@
 //! Native Metal depth/stencil and multisample resolve tests, compared against wgpu's Metal backend.
 
-use super::bench::gpu;
+use super::custom_test::gpu;
 use super::resource::MetalTexture;
 
 const W: u32 = 32;

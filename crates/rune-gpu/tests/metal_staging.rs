@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_gpu::metal::bench;
-use wgpu::TextureUsages as U;
+use rune_gpu::TextureUsages as U;
 
 const LOAD_WGSL: &str = r#"
 @group(0) @binding(0) var tex: texture_2d<f32>;
@@ -38,26 +38,26 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> { return textureSample(tex, samp, i.uv); }
 "#;
 
-fn make_rgba(device: &wgpu::Device, size: (u32, u32), usage: U) -> wgpu::Texture {
-    make_2d(device, size, wgpu::TextureFormat::Rgba8Unorm, usage)
+fn make_rgba(device: &rune_gpu::Device, size: (u32, u32), usage: U) -> rune_gpu::Texture {
+    make_2d(device, size, rune_gpu::TextureFormat::Rgba8Unorm, usage)
 }
 
 fn make_2d(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     (width, height): (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     usage: U,
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
+) -> rune_gpu::Texture {
+    device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("metal staging test"),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
         usage,
         view_formats: &[],
@@ -72,21 +72,21 @@ fn fill_rgba(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
     out
 }
 
-fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
+fn read_rgba(device: &rune_gpu::Device, queue: &rune_gpu::Queue, tex: &rune_gpu::Texture) -> Vec<u8> {
     let (w, h) = (tex.width(), tex.height());
-    let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let row = (w * 4).next_multiple_of(rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("readback"),
         size: u64::from(row) * u64::from(h),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
         tex.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
+        rune_gpu::TexelCopyBufferInfo {
             buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout {
+            layout: rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row),
                 rows_per_image: Some(h),
@@ -96,8 +96,8 @@ fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) ->
     );
     queue.submit([enc.finish()]);
     let slice = buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    slice.map_async(rune_gpu::MapMode::Read, |_| {});
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let mapped = slice.get_mapped_range().unwrap();
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h as usize {
@@ -110,44 +110,44 @@ fn read_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) ->
 }
 
 fn build_fullscreen_pipeline(
-    device: &wgpu::Device,
+    device: &rune_gpu::Device,
     wgsl: &str,
-    entries: &[wgpu::BindGroupLayoutEntry],
-) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    entries: &[rune_gpu::BindGroupLayoutEntry],
+) -> (rune_gpu::RenderPipeline, rune_gpu::BindGroupLayout) {
+    let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("harness"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),
     });
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
         label: None,
         entries,
     });
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: None,
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipeline = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("harness"),
         layout: Some(&pl),
-        vertex: wgpu::VertexState {
+        vertex: rune_gpu::VertexState {
             module: &module,
             entry_point: Some("vs"),
             compilation_options: Default::default(),
             buffers: &[],
         },
-        fragment: Some(wgpu::FragmentState {
+        fragment: Some(rune_gpu::FragmentState {
             module: &module,
             entry_point: Some("fs"),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
+            targets: &[Some(rune_gpu::ColorTargetState {
+                format: rune_gpu::TextureFormat::Rgba8Unorm,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
         }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
+        primitive: rune_gpu::PrimitiveState {
+            topology: rune_gpu::PrimitiveTopology::TriangleStrip,
             ..Default::default()
         },
         depth_stencil: None,
@@ -159,20 +159,20 @@ fn build_fullscreen_pipeline(
 }
 
 struct DrawHarness {
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    sampler: Option<wgpu::Sampler>,
+    pipeline: rune_gpu::RenderPipeline,
+    layout: rune_gpu::BindGroupLayout,
+    sampler: Option<rune_gpu::Sampler>,
 }
 
 impl DrawHarness {
-    fn load(device: &wgpu::Device) -> Self {
-        let entries = [wgpu::BindGroupLayoutEntry {
+    fn load(device: &rune_gpu::Device) -> Self {
+        let entries = [rune_gpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility: rune_gpu::ShaderStages::FRAGMENT,
             count: None,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
+            ty: rune_gpu::BindingType::Texture {
+                sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                view_dimension: rune_gpu::TextureViewDimension::D2,
                 multisampled: false,
             },
         }];
@@ -184,29 +184,29 @@ impl DrawHarness {
         }
     }
 
-    fn sample(device: &wgpu::Device) -> Self {
+    fn sample(device: &rune_gpu::Device) -> Self {
         let entries = [
-            wgpu::BindGroupLayoutEntry {
+            rune_gpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
                 count: None,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
             },
-            wgpu::BindGroupLayoutEntry {
+            rune_gpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
                 count: None,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                ty: rune_gpu::BindingType::Sampler(rune_gpu::SamplerBindingType::Filtering),
             },
         ];
         let (pipeline, layout) = build_fullscreen_pipeline(device, SAMPLE_WGSL, &entries);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+        let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
+            mag_filter: rune_gpu::FilterMode::Nearest,
+            min_filter: rune_gpu::FilterMode::Nearest,
             ..Default::default()
         });
         Self {
@@ -216,30 +216,30 @@ impl DrawHarness {
         }
     }
 
-    fn bind(&self, device: &wgpu::Device, tex: &wgpu::Texture) -> wgpu::BindGroup {
+    fn bind(&self, device: &rune_gpu::Device, tex: &rune_gpu::Texture) -> rune_gpu::BindGroup {
         let view = tex.create_view(&Default::default());
         if let Some(sampler) = &self.sampler {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+            device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.layout,
                 entries: &[
-                    wgpu::BindGroupEntry {
+                    rune_gpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
+                        resource: rune_gpu::BindingResource::TextureView(&view),
                     },
-                    wgpu::BindGroupEntry {
+                    rune_gpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
+                        resource: rune_gpu::BindingResource::Sampler(sampler),
                     },
                 ],
             })
         } else {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+            device.create_bind_group(&rune_gpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.layout,
-                entries: &[wgpu::BindGroupEntry {
+                entries: &[rune_gpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
+                    resource: rune_gpu::BindingResource::TextureView(&view),
                 }],
             })
         }
@@ -247,27 +247,27 @@ impl DrawHarness {
 
     fn draw_into(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        group: &wgpu::BindGroup,
+        encoder: &mut rune_gpu::CommandEncoder,
+        target: &rune_gpu::TextureView,
+        group: &rune_gpu::BindGroup,
         clear: bool,
         scissor: Option<(u32, u32, u32, u32)>,
         instances: u32,
     ) {
         let load = if clear {
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT)
         } else {
-            wgpu::LoadOp::Load
+            rune_gpu::LoadOp::Load
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: target,
                 resolve_target: None,
                 depth_slice: None,
-                ops: wgpu::Operations {
+                ops: rune_gpu::Operations {
                     load,
-                    store: wgpu::StoreOp::Store,
+                    store: rune_gpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
@@ -282,14 +282,14 @@ impl DrawHarness {
 
     fn submit_draw(
         &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        tex: &wgpu::Texture,
-    ) -> wgpu::Texture {
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        tex: &rune_gpu::Texture,
+    ) -> rune_gpu::Texture {
         let target = make_2d(
             device,
             (tex.width(), tex.height()),
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             U::RENDER_ATTACHMENT | U::COPY_SRC,
         );
         let (view, group) = (
@@ -302,26 +302,26 @@ impl DrawHarness {
         target
     }
 
-    fn submit_read(&self, d: &wgpu::Device, q: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
+    fn submit_read(&self, d: &rune_gpu::Device, q: &rune_gpu::Queue, tex: &rune_gpu::Texture) -> Vec<u8> {
         read_rgba(d, q, &self.submit_draw(d, q, tex))
     }
 }
 
 fn r8_pass(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    view: &wgpu::TextureView,
-    load: wgpu::LoadOp<wgpu::Color>,
-    store: wgpu::StoreOp,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    view: &rune_gpu::TextureView,
+    load: rune_gpu::LoadOp<rune_gpu::Color>,
+    store: rune_gpu::StoreOp,
 ) {
     let mut enc = device.create_command_encoder(&Default::default());
-    let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+    let _pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
         label: Some("r8"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations { load, store },
+            ops: rune_gpu::Operations { load, store },
         })],
         ..Default::default()
     });
@@ -336,7 +336,7 @@ struct Heard {
 }
 
 impl Heard {
-    fn on_done(queue: &wgpu::Queue) -> Self {
+    fn on_done(queue: &rune_gpu::Queue) -> Self {
         let h = Self {
             lock: Default::default(),
             ran: Default::default(),
@@ -399,14 +399,14 @@ fn windfoil_r8_render_target_uses_shared_storage_and_zero_blits() {
     let atlas = make_2d(
         &device,
         (64, 64),
-        wgpu::TextureFormat::R8Unorm,
+        rune_gpu::TextureFormat::R8Unorm,
         U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT,
     );
     assert!(bench::texture_is_shared_storage(&atlas));
     assert!(!bench::texture_is_lazy(&atlas));
 
     let view = atlas.create_view(&Default::default());
-    let fill = wgpu::Color {
+    let fill = rune_gpu::Color {
         r: 0.5,
         g: 0.0,
         b: 0.0,
@@ -416,8 +416,8 @@ fn windfoil_r8_render_target_uses_shared_storage_and_zero_blits() {
         &device,
         &queue,
         &view,
-        wgpu::LoadOp::Clear(fill),
-        wgpu::StoreOp::Store,
+        rune_gpu::LoadOp::Clear(fill),
+        rune_gpu::StoreOp::Store,
     );
 
     let staging = rune_staging::Staging::new(&device, &queue);
@@ -429,16 +429,16 @@ fn windfoil_r8_render_target_uses_shared_storage_and_zero_blits() {
         &device,
         &queue,
         &view,
-        wgpu::LoadOp::Load,
-        wgpu::StoreOp::Discard,
+        rune_gpu::LoadOp::Load,
+        rune_gpu::StoreOp::Discard,
     );
     assert!(bench::texture_has_uninit(&atlas));
     r8_pass(
         &device,
         &queue,
         &view,
-        wgpu::LoadOp::Load,
-        wgpu::StoreOp::Store,
+        rune_gpu::LoadOp::Load,
+        rune_gpu::StoreOp::Store,
     );
     assert!(!bench::texture_has_uninit(&atlas));
     assert_eq!(bench::blit_encoders(&device), blits_before);
@@ -477,7 +477,7 @@ fn full_first_write_skips_cpu_zeroing_and_preserves_exact_bytes() {
             255,
         ];
     }
-    let layout = wgpu::TexelCopyBufferLayout {
+    let layout = rune_gpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(w * 4),
         rows_per_image: None,
@@ -532,21 +532,21 @@ fn partial_first_write_zeroes_before_writing_rect() {
     let blits_before = bench::blit_encoders(&device);
     let tex = make_rgba(&device, (w, h), U::TEXTURE_BINDING | U::COPY_DST);
     bench::pollute_subresource(&tex, 0, 0, 0xCD);
-    let write_rect = |t: &wgpu::Texture, x, y, rw, rh, data: &[u8]| {
+    let write_rect = |t: &rune_gpu::Texture, x, y, rw, rh, data: &[u8]| {
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
+            rune_gpu::TexelCopyTextureInfo {
                 texture: t,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
+                origin: rune_gpu::Origin3d { x, y, z: 0 },
+                aspect: rune_gpu::TextureAspect::All,
             },
             data,
-            wgpu::TexelCopyBufferLayout {
+            rune_gpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(rw * 4),
                 rows_per_image: None,
             },
-            wgpu::Extent3d {
+            rune_gpu::Extent3d {
                 width: rw,
                 height: rh,
                 depth_or_array_layers: 1,
@@ -657,9 +657,9 @@ fn idle_shared_texture_writes_in_place_and_reads_exact_pixels() {
     assert_eq!(px(10, 10), [220, 40, 20, 255]);
     assert_eq!(px(10, 48), [20, 180, 240, 255]);
 
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     let bufs_before = bench::buffers_created(&device);
-    let layout = wgpu::TexelCopyBufferLayout {
+    let layout = rune_gpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(64 * 4),
         rows_per_image: None,
@@ -735,7 +735,7 @@ fn busy_shared_texture_falls_back_to_staged_blit_preserving_order() {
     staging.write_texture_rows(&tex, 0, &red);
     assert_eq!(staging.stats().direct, direct_before);
     drop(hold);
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(bench::texture_active_uses(&tex), 0);
 
     staging.write_texture_rows(&tex, 0, &blue);
@@ -752,7 +752,7 @@ fn busy_shared_texture_falls_back_to_staged_blit_preserving_order() {
     let mut enc5 = device.create_command_encoder(&Default::default());
     harness.draw_into(&mut enc5, &view1, &group, true, None, 1);
     let cb5 = enc5.finish();
-    let layout = wgpu::TexelCopyBufferLayout {
+    let layout = rune_gpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(32 * 4),
         rows_per_image: None,
@@ -854,7 +854,7 @@ fn texture_writes_reap_completed_work_without_running_its_callbacks() {
             if through_staging {
                 staging.write_texture_rows(&tex, 0, &pixels);
             } else {
-                let layout = wgpu::TexelCopyBufferLayout {
+                let layout = rune_gpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(32 * 4),
                     rows_per_image: None,
@@ -867,7 +867,7 @@ fn texture_writes_reap_completed_work_without_running_its_callbacks() {
         if through_staging {
             assert_eq!(staging.stats().direct, direct + 1);
         }
-        device.poll(wgpu::PollType::Poll).unwrap();
+        device.poll(rune_gpu::PollType::Poll).unwrap();
         assert_eq!(heard.ran(), 1);
         assert!(!heard.reentered());
         let mut enc = device.create_command_encoder(&Default::default());

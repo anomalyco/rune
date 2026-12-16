@@ -201,8 +201,11 @@ mod macos {
     #[cfg(feature = "metal-backend")]
     #[test]
     fn a_compositor_wanting_what_the_native_backend_lacks_draws_with_wgpu() {
-        if !crate::gpu::metal::enabled() || std::env::var_os("RUNE_GPU_BACKEND").is_some() {
-            return eprintln!("skipped: the native backend isn't the default here");
+        if !crate::gpu::metal::enabled()
+            || std::env::var_os("RUNE_GPU_BACKEND").is_some()
+            || !crate::gpu::backend::wgpu_for(rune_gpu::Features::POLYGON_MODE_LINE)
+        {
+            return eprintln!("skipped: the native backend isn't falling back to wgpu here");
         }
         let Some(early) = Gpu::test_headless() else { return };
         assert!(crate::gpu::metal::raw_device(&early.device).is_some());

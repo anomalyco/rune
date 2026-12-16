@@ -7,7 +7,7 @@
 use super::*;
 
 fn native_adapter() -> wgpu::Adapter {
-    rune_core::task::block_on(instance().request_adapter(&Default::default()))
+    rune_core::task::block_on(super::custom_test::instance().request_adapter(&Default::default()))
         .expect("native Metal adapter")
 }
 

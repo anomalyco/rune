@@ -61,7 +61,7 @@ mod builtin;
 #[cfg(test)]
 mod builtin_tests;
 mod bundle;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "wgpu-metal-fallback"))]
 mod bundle_tests;
 mod cache;
 #[cfg(test)]
@@ -76,12 +76,12 @@ mod compute;
 mod compressed_tests;
 #[cfg(test)]
 mod compute_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "wgpu-metal-fallback"))]
 mod core_formats_tests;
 mod derive;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos", feature = "wgpu-metal-fallback"))]
 mod depth_msaa_tests;
-#[cfg(all(test, feature = "metal-wgsl-compiler"))]
+#[cfg(all(test, feature = "metal-wgsl-compiler", feature = "wgpu-metal-fallback"))]
 mod derive_tests;
 mod device;
 mod encode;
@@ -105,7 +105,7 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 mod query;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "wgpu-metal-fallback"))]
 mod query_tests;
 mod queue;
 #[cfg(feature = "metal-ray-query")]
@@ -118,7 +118,7 @@ mod shader;
 mod shader_tests;
 #[cfg(all(test, wgpu_backend, target_os = "macos"))]
 mod shared_compressed_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "metal-wgsl-compiler"))]
 mod shared_lazy_tests;
 mod store;
 #[cfg(test)]
@@ -129,7 +129,7 @@ pub(crate) mod surface;
 mod surface_tests;
 #[cfg(all(test, wgpu_backend))]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "metal-wgsl-compiler"))]
 mod texture_tests;
 #[cfg(feature = "metal-wgsl-compiler")]
 mod wgsl_compiler;
@@ -142,7 +142,9 @@ mod write_check_tests;
 use std::future::ready;
 use std::pin::Pin;
 
-use objc2_metal::{MTLCopyAllDevices, MTLDevice};
+#[cfg(target_os = "macos")]
+use objc2_metal::MTLCopyAllDevices;
+use objc2_metal::MTLDevice;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use wgpu::custom::*;
@@ -248,42 +250,34 @@ impl MetalAdapter {
 }
 send_sync!(MetalAdapter);
 
-/// The Mac's GPUs, as wgpu-hal lists them. Not `MTLCreateSystemDefaultDevice`: to find the main
-/// display's GPU it connects to the window server, which costs a fresh process about 8 ms more
-/// (14 ms instead of 5.5 on an M-series Mac), on every headless run and on a launch's prewarm.
+/// The Mac's GPUs, as wgpu-hal lists them. Not `MTLCreateSystemDefaultDevice` on macOS: to find
+/// the main display's GPU it connects to the window server, which costs a fresh process about 8 ms
+/// more (14 ms instead of 5.5 on an M-series Mac), on every headless run and on a launch's prewarm.
 fn devices() -> Vec<Obj<dyn MTLDevice>> {
-    MTLCopyAllDevices().to_vec()
+    #[cfg(target_os = "macos")]
+    {
+        MTLCopyAllDevices().to_vec()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        objc2_metal::MTLCreateSystemDefaultDevice().into_iter().collect()
+    }
 }
 
-/// Candidate Metal devices in Rune's evaluation order (`MTLCopyAllDevices`).
+/// Candidate Metal devices in Rune's evaluation order (`MTLCopyAllDevices` on macOS,
+/// `MTLCreateSystemDefaultDevice` on iOS).
 pub fn adapter_infos() -> Vec<crate::AdapterInfo> {
     devices()
         .iter()
         .map(|device| {
             let w = info(device);
             #[cfg(wgpu_backend)]
-            { w }
+            {
+                w
+            }
             #[cfg(not(wgpu_backend))]
             {
-                crate::AdapterInfo {
-                    name: w.name,
-                    vendor: w.vendor,
-                    device: w.device,
-                    device_type: match w.device_type {
-                        wgpu::DeviceType::IntegratedGpu => crate::DeviceType::IntegratedGpu,
-                        wgpu::DeviceType::DiscreteGpu => crate::DeviceType::DiscreteGpu,
-                        wgpu::DeviceType::VirtualGpu => crate::DeviceType::VirtualGpu,
-                        wgpu::DeviceType::Cpu => crate::DeviceType::Cpu,
-                        _ => crate::DeviceType::Other,
-                    },
-                    driver: w.driver,
-                    driver_info: w.driver_info,
-                    backend: crate::Backend::Metal,
-                    device_pci_bus_id: w.device_pci_bus_id,
-                    subgroup_min_size: w.subgroup_min_size,
-                    subgroup_max_size: w.subgroup_max_size,
-                    transient_saves_memory: w.transient_saves_memory,
-                }
+                exports::convert::from_wgpu_adapter_info(w)
             }
         })
         .collect()
@@ -371,4 +365,36 @@ impl AdapterInterface for MetalAdapter {
     }
     fn get_presentation_timestamp(&self) -> wgpu::PresentationTimestamp { query::presentation_timestamp() }
     fn cooperative_matrix_properties(&self) -> Vec<wgpu::wgt::CooperativeMatrixProperties> { Vec::new() }
+}
+
+/// Internal `wgpu::custom` test harness shared by low-level Metal unit tests that exercise
+/// `MetalInstance` / `MetalDevice` through `wgpu::custom` even when `direct_metal` is active.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) mod custom_test {
+    pub(super) fn instance() -> wgpu::Instance {
+        super::init_direct_hooks();
+        wgpu::Instance::from_custom(super::MetalInstance)
+    }
+
+    pub(super) fn gpu() -> (wgpu::Device, wgpu::Queue) {
+        let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();
+        rune_core::task::block_on(adapter.request_device(&Default::default())).unwrap()
+    }
+
+    pub(super) fn clear<'e>(encoder: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hud"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.2, a: 0.4 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        })
+    }
 }

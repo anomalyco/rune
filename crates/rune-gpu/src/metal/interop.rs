@@ -208,11 +208,11 @@ pub fn wgsl_compiler_registered() -> bool { shader::wgsl_compiler_hooks().is_som
 /// that wants others draws with wgpu unless the app or `RUNE_GPU_BACKEND` asked for this
 /// backend (`backend::wgpu_for`).
 #[cfg(feature = "metal-ray-query")]
-#[cfg_attr(not(any(test, feature = "wgpu-metal-fallback")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(wgpu_backend, feature = "wgpu-metal-fallback"))), allow(dead_code))]
 pub(crate) const FEATURES: wgpu::Features = crate::features::METAL_FEATURES;
 
 #[cfg(not(feature = "metal-ray-query"))]
-#[cfg_attr(not(any(test, feature = "wgpu-metal-fallback")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(wgpu_backend, feature = "wgpu-metal-fallback"))), allow(dead_code))]
 pub(crate) const FEATURES: wgpu::Features =
     crate::features::METAL_FEATURES.difference(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
 

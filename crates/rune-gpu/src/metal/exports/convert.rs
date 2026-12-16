@@ -139,62 +139,80 @@ pub(crate) fn to_wgpu_features(f: types::Features) -> wgpu::Features {
     }
 }
 
+macro_rules! copy_limits {
+    ($dst:ident, $src:ident) => {
+        $dst.max_texture_dimension_1d = $src.max_texture_dimension_1d;
+        $dst.max_texture_dimension_2d = $src.max_texture_dimension_2d;
+        $dst.max_texture_dimension_3d = $src.max_texture_dimension_3d;
+        $dst.max_texture_array_layers = $src.max_texture_array_layers;
+        $dst.max_bind_groups = $src.max_bind_groups;
+        $dst.max_bind_groups_plus_vertex_buffers = $src.max_bind_groups_plus_vertex_buffers;
+        $dst.max_bindings_per_bind_group = $src.max_bindings_per_bind_group;
+        $dst.max_dynamic_uniform_buffers_per_pipeline_layout = $src.max_dynamic_uniform_buffers_per_pipeline_layout;
+        $dst.max_dynamic_storage_buffers_per_pipeline_layout = $src.max_dynamic_storage_buffers_per_pipeline_layout;
+        $dst.max_sampled_textures_per_shader_stage = $src.max_sampled_textures_per_shader_stage;
+        $dst.max_samplers_per_shader_stage = $src.max_samplers_per_shader_stage;
+        $dst.max_storage_buffers_per_shader_stage = $src.max_storage_buffers_per_shader_stage;
+        $dst.max_storage_textures_per_shader_stage = $src.max_storage_textures_per_shader_stage;
+        $dst.max_uniform_buffers_per_shader_stage = $src.max_uniform_buffers_per_shader_stage;
+        $dst.max_binding_array_elements_per_shader_stage = $src.max_binding_array_elements_per_shader_stage;
+        $dst.max_binding_array_acceleration_structure_elements_per_shader_stage =
+            $src.max_binding_array_acceleration_structure_elements_per_shader_stage;
+        $dst.max_binding_array_sampler_elements_per_shader_stage =
+            $src.max_binding_array_sampler_elements_per_shader_stage;
+        $dst.max_uniform_buffer_binding_size = $src.max_uniform_buffer_binding_size;
+        $dst.max_storage_buffer_binding_size = $src.max_storage_buffer_binding_size;
+        $dst.max_vertex_buffers = $src.max_vertex_buffers;
+        $dst.max_buffer_size = $src.max_buffer_size;
+        $dst.max_vertex_attributes = $src.max_vertex_attributes;
+        $dst.max_vertex_buffer_array_stride = $src.max_vertex_buffer_array_stride;
+        $dst.max_inter_stage_shader_variables = $src.max_inter_stage_shader_variables;
+        $dst.min_uniform_buffer_offset_alignment = $src.min_uniform_buffer_offset_alignment;
+        $dst.min_storage_buffer_offset_alignment = $src.min_storage_buffer_offset_alignment;
+        $dst.max_color_attachments = $src.max_color_attachments;
+        $dst.max_color_attachment_bytes_per_sample = $src.max_color_attachment_bytes_per_sample;
+        $dst.max_compute_workgroup_storage_size = $src.max_compute_workgroup_storage_size;
+        $dst.max_compute_invocations_per_workgroup = $src.max_compute_invocations_per_workgroup;
+        $dst.max_compute_workgroup_size_x = $src.max_compute_workgroup_size_x;
+        $dst.max_compute_workgroup_size_y = $src.max_compute_workgroup_size_y;
+        $dst.max_compute_workgroup_size_z = $src.max_compute_workgroup_size_z;
+        $dst.max_compute_workgroups_per_dimension = $src.max_compute_workgroups_per_dimension;
+        $dst.max_immediate_size = $src.max_immediate_size;
+        $dst.max_non_sampler_bindings = $src.max_non_sampler_bindings;
+        $dst.max_task_workgroup_total_count = $src.max_task_workgroup_total_count;
+        $dst.max_task_workgroups_per_dimension = $src.max_task_workgroups_per_dimension;
+        $dst.max_mesh_workgroup_total_count = $src.max_mesh_workgroup_total_count;
+        $dst.max_mesh_workgroups_per_dimension = $src.max_mesh_workgroups_per_dimension;
+        $dst.max_task_invocations_per_workgroup = $src.max_task_invocations_per_workgroup;
+        $dst.max_task_invocations_per_dimension = $src.max_task_invocations_per_dimension;
+        $dst.max_mesh_invocations_per_workgroup = $src.max_mesh_invocations_per_workgroup;
+        $dst.max_mesh_invocations_per_dimension = $src.max_mesh_invocations_per_dimension;
+        $dst.max_task_payload_size = $src.max_task_payload_size;
+        $dst.max_mesh_output_vertices = $src.max_mesh_output_vertices;
+        $dst.max_mesh_output_primitives = $src.max_mesh_output_primitives;
+        $dst.max_mesh_output_layers = $src.max_mesh_output_layers;
+        $dst.max_mesh_multiview_view_count = $src.max_mesh_multiview_view_count;
+        $dst.max_blas_primitive_count = $src.max_blas_primitive_count;
+        $dst.max_blas_geometry_count = $src.max_blas_geometry_count;
+        $dst.max_tlas_instance_count = $src.max_tlas_instance_count;
+        $dst.max_acceleration_structures_per_shader_stage = $src.max_acceleration_structures_per_shader_stage;
+        $dst.max_buffers_and_acceleration_structures_per_shader_stage =
+            $src.max_buffers_and_acceleration_structures_per_shader_stage;
+        $dst.max_multiview_view_count = $src.max_multiview_view_count;
+        $dst.max_ray_dispatch_count = $src.max_ray_dispatch_count;
+        $dst.max_ray_recursion_depth = $src.max_ray_recursion_depth;
+    };
+}
+
 pub(crate) fn from_wgpu_limits(l: &wgpu::Limits) -> types::Limits {
-    types::Limits {
-        max_texture_dimension_1d: l.max_texture_dimension_1d,
-        max_texture_dimension_2d: l.max_texture_dimension_2d,
-        max_texture_dimension_3d: l.max_texture_dimension_3d,
-        max_texture_array_layers: l.max_texture_array_layers,
-        max_bind_groups: l.max_bind_groups,
-        max_bind_groups_plus_vertex_buffers: l.max_bind_groups_plus_vertex_buffers,
-        max_bindings_per_bind_group: l.max_bindings_per_bind_group,
-        max_dynamic_uniform_buffers_per_pipeline_layout: l.max_dynamic_uniform_buffers_per_pipeline_layout,
-        max_dynamic_storage_buffers_per_pipeline_layout: l.max_dynamic_storage_buffers_per_pipeline_layout,
-        max_sampled_textures_per_shader_stage: l.max_sampled_textures_per_shader_stage,
-        max_samplers_per_shader_stage: l.max_samplers_per_shader_stage,
-        max_storage_buffers_per_shader_stage: l.max_storage_buffers_per_shader_stage,
-        max_storage_textures_per_shader_stage: l.max_storage_textures_per_shader_stage,
-        max_uniform_buffers_per_shader_stage: l.max_uniform_buffers_per_shader_stage,
-        max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size,
-        max_storage_buffer_binding_size: l.max_storage_buffer_binding_size,
-        min_uniform_buffer_offset_alignment: l.min_uniform_buffer_offset_alignment,
-        min_storage_buffer_offset_alignment: l.min_storage_buffer_offset_alignment,
-        max_vertex_buffers: l.max_vertex_buffers,
-        max_buffer_size: l.max_buffer_size,
-        max_vertex_attributes: l.max_vertex_attributes,
-        max_vertex_buffer_array_stride: l.max_vertex_buffer_array_stride,
-        max_inter_stage_shader_variables: l.max_inter_stage_shader_variables,
-        max_color_attachments: l.max_color_attachments,
-        max_color_attachment_bytes_per_sample: l.max_color_attachment_bytes_per_sample,
-        max_compute_workgroup_storage_size: l.max_compute_workgroup_storage_size,
-        max_compute_invocations_per_workgroup: l.max_compute_invocations_per_workgroup,
-        max_compute_workgroup_size_x: l.max_compute_workgroup_size_x,
-        max_compute_workgroup_size_y: l.max_compute_workgroup_size_y,
-        max_compute_workgroup_size_z: l.max_compute_workgroup_size_z,
-        max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dimension,
-        max_immediate_size: l.max_immediate_size,
-        max_binding_array_elements_per_shader_stage: l.max_binding_array_elements_per_shader_stage,
-        max_binding_array_sampler_elements_per_shader_stage: l.max_binding_array_sampler_elements_per_shader_stage,
-        ..types::Limits::defaults()
-    }
+    let mut out = types::Limits::defaults();
+    copy_limits!(out, l);
+    out
 }
 
 pub(crate) fn to_wgpu_limits(l: &types::Limits) -> wgpu::Limits {
     let mut out = wgpu::Limits::defaults();
-    out.max_texture_dimension_1d = l.max_texture_dimension_1d;
-    out.max_texture_dimension_2d = l.max_texture_dimension_2d;
-    out.max_texture_dimension_3d = l.max_texture_dimension_3d;
-    out.max_texture_array_layers = l.max_texture_array_layers;
-    out.max_bind_groups = l.max_bind_groups;
-    out.max_bindings_per_bind_group = l.max_bindings_per_bind_group;
-    out.max_buffer_size = l.max_buffer_size;
-    out.max_storage_buffer_binding_size = l.max_storage_buffer_binding_size;
-    out.max_uniform_buffer_binding_size = l.max_uniform_buffer_binding_size;
-    out.max_color_attachments = l.max_color_attachments;
-    out.max_color_attachment_bytes_per_sample = l.max_color_attachment_bytes_per_sample;
-    out.max_immediate_size = l.max_immediate_size;
-    out.max_binding_array_elements_per_shader_stage = l.max_binding_array_elements_per_shader_stage;
-    out.max_binding_array_sampler_elements_per_shader_stage = l.max_binding_array_sampler_elements_per_shader_stage;
+    copy_limits!(out, l);
     out
 }
 
@@ -210,8 +228,12 @@ pub(crate) fn from_wgpu_adapter_info(info: wgpu::AdapterInfo) -> types::AdapterI
     out.name = info.name;
     out.vendor = info.vendor;
     out.device = info.device;
+    out.device_pci_bus_id = info.device_pci_bus_id;
     out.driver = info.driver;
     out.driver_info = info.driver_info;
+    out.subgroup_min_size = info.subgroup_min_size;
+    out.subgroup_max_size = info.subgroup_max_size;
+    out.transient_saves_memory = info.transient_saves_memory;
     out
 }
 

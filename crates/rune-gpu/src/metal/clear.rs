@@ -536,7 +536,7 @@ pub(super) fn encode_generate_mipmaps(
     let Some(raw) = &tex.raw else {
         return Err(MipmapError::InvalidTexture);
     };
-    #[cfg(direct_metal)]
+    #[cfg(not(wgpu_backend))]
     validate_metal_blit(
         super::exports::convert::from_wgpu_texture_format(tex.format),
         super::exports::convert::from_wgpu_texture_dim(tex.dimension),
