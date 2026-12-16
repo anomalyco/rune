@@ -238,7 +238,7 @@ impl TextEdit {
                 ranges.push((a, b));
             }
         }
-        ranges.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| a < b);
         let joined =
             ranges.iter().map(|&(a, b)| b - a).sum::<usize>() + ranges.len().saturating_sub(1);
         let mut out = String::with_capacity(joined);

@@ -86,7 +86,7 @@ impl<'a> StripTracker<'a> {
 
     fn finish(mut self) -> StripRanges {
         for v in [&mut self.all, &mut self.bold] {
-            v.sort_unstable_by_key(|r| (r.start, r.end));
+            rune_core::sort::small_sort_unstable_by(v, |a, b| (a.start, a.end) < (b.start, b.end));
             let mut merged: Vec<Range<usize>> = Vec::with_capacity(v.len());
             for r in v.drain(..) {
                 if let Some(last) = merged.last_mut() && r.start <= last.end { last.end = last.end.max(r.end); }
@@ -299,7 +299,7 @@ impl TextEdit {
         for c in &self.secondary {
             out.push((false, c.range()));
         }
-        out.sort_unstable_by_key(|&(_, (a, b))| (a, b));
+        rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a.1 < b.1);
         out
     }
 
@@ -351,7 +351,9 @@ impl TextEdit {
                 (out_of_pill_in(&pills, a, false), out_of_pill_in(&pills, b, true))
             };
         }
-        edits.sort_unstable_by_key(|&(i, p, (a, b), _)| (a, b, !p, i));
+        rune_core::sort::small_sort_unstable_by(&mut edits, |x, y| {
+            (x.2, !x.1, x.0) < (y.2, !y.1, y.0)
+        });
         let mut merged: Vec<(bool, (usize, usize), String)> = Vec::with_capacity(edits.len());
         for (_, p, (a, b), s) in edits {
             if let Some(prev) = merged.last_mut() && ranges_overlap(prev.1, (a, b)) {

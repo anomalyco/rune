@@ -201,7 +201,7 @@ fn serialize_inline(
                 .filter(|om| !om.mark.is_pill() && om.start <= m.start && m.end <= om.end)
                 .filter_map(|om| mark_tag(&om.mark))
                 .collect();
-            outer.sort_unstable_by_key(|t| t.order);
+            rune_core::sort::small_sort_unstable_by(&mut outer, |a, b| a.order < b.order);
             for t in &outer {
                 open_mark_tag(t, out);
             }
@@ -288,7 +288,7 @@ fn serialize_marks(edit: &TextEdit, range: Range<usize>, out: &mut String) {
         bounds.push(m.start.clamp(range.start, range.end));
         bounds.push(m.end.clamp(range.start, range.end));
     }
-    bounds.sort_unstable();
+    rune_core::sort::sort_usize(&mut bounds);
     bounds.dedup();
 
     // `overlapping` is sorted by start (as `marks()` is): sweep it instead of rescanning.
@@ -311,7 +311,7 @@ fn serialize_marks(edit: &TextEdit, range: Range<usize>, out: &mut String) {
         active.extend(covering.iter().filter_map(|m| mark_tag(&m.mark)));
         // Canonical nesting order: Link, Color, Bold, Italic, Underline, Strike, Code.
         // Normalized marks never overlap within a kind, so `order` is unique per covering span.
-        active.sort_unstable_by_key(|t| t.order);
+        rune_core::sort::small_sort_unstable_by(&mut active, |a, b| a.order < b.order);
         for t in &active {
             open_mark_tag(t, out);
         }

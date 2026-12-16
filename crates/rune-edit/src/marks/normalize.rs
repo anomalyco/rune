@@ -153,13 +153,27 @@ impl TextEdit {
             }
             if kind_idx == 6 {
                 // `Mark::Pill`: whole objects on one line that never merge; the first of two
-                // overlapping pills wins.
-                list.sort_by_key(|m| (m.start, m.end));
+                // overlapping pills wins. Pair with original index so `(start, end)` stays stable
+                // on 64-bit offsets without pulling in `driftsort`.
                 let mut end = 0;
-                for m in list {
-                    if m.start >= end && !self.text.as_bytes()[m.start..m.end].contains(&b'\n') {
-                        end = m.end;
-                        merged.push(m);
+                let bytes = self.text.as_bytes();
+                if list.len() > 1 && !list.is_sorted_by_key(|m| (m.start, m.end)) {
+                    let mut keyed: Vec<(usize, MarkRange)> = list.into_iter().enumerate().collect();
+                    rune_core::sort::small_sort_unstable_by(&mut keyed, |a, b| {
+                        (a.1.start, a.1.end, a.0) < (b.1.start, b.1.end, b.0)
+                    });
+                    for (_, m) in keyed {
+                        if m.start >= end && !bytes[m.start..m.end].contains(&b'\n') {
+                            end = m.end;
+                            merged.push(m);
+                        }
+                    }
+                } else {
+                    for m in list {
+                        if m.start >= end && !bytes[m.start..m.end].contains(&b'\n') {
+                            end = m.end;
+                            merged.push(m);
+                        }
                     }
                 }
                 continue;
@@ -168,7 +182,7 @@ impl TextEdit {
                 // `Mark::Link` / `Mark::Color`: resolve overlaps so later entries overwrite earlier
                 // ones, then merge adjacent equal values.
                 let mut bounds: Vec<(usize, usize)> = list.iter().map(|m| (m.start, m.end)).collect();
-                bounds.sort_unstable();
+                rune_core::sort::small_sort_unstable_by(&mut bounds, |a, b| a < b);
                 if bounds.windows(2).any(|w| w[1].0 < w[0].1) {
                     let mut resolved: Vec<MarkRange> = Vec::with_capacity(list.len());
                     let mut scratch: Vec<MarkRange> = Vec::with_capacity(list.len());
@@ -195,7 +209,9 @@ impl TextEdit {
             }
             // Post-overlap Link/Color ranges are disjoint and boolean marks carry identical values,
             // so `(start, end)` is a deterministic total order.
-            list.sort_unstable_by_key(|m| (m.start, m.end));
+            rune_core::sort::small_sort_unstable_by(&mut list, |a, b| {
+                (a.start, a.end) < (b.start, b.end)
+            });
             let mut iter = list.into_iter();
             if let Some(mut cur) = iter.next() {
                 for m in iter {
@@ -210,7 +226,9 @@ impl TextEdit {
             }
         }
 
-        merged.sort_unstable_by_key(|m| (m.start, m.end, m.mark.kind_order()));
+        rune_core::sort::small_sort_unstable_by(&mut merged, |a, b| {
+            (a.start, a.end, a.mark.kind_order()) < (b.start, b.end, b.mark.kind_order())
+        });
         self.marks.replace_if_changed(merged);
     }
 }

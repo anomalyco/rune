@@ -52,7 +52,7 @@ impl TextEdit {
                 && self.soft_breaks.iter().all(valid);
             if !canonical {
                 let mut sb = self.soft_breaks.to_vec_cloned();
-                sb.sort_unstable();
+                rune_core::sort::sort_u32(&mut sb);
                 sb.dedup();
                 sb.retain(valid);
                 self.soft_breaks.replace_if_changed(sb);

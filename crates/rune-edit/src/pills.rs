@@ -102,7 +102,7 @@ impl TextEdit {
         if pills.is_empty() {
             return (a, b);
         }
-        pills.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut pills, |x, y| x < y);
         let bytes = self.text.as_bytes();
         let mut cur_byte = 0;
         let mut cur_line = 0;
