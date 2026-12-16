@@ -174,6 +174,100 @@ fn strip_ansi_and_parse_handle_bare_hunks_utf8_and_truncated_escapes() {
 }
 
 #[test]
+fn strip_ansi_and_parse_strip_osc_sequences_and_hyperlinks() {
+    // Inputs without ESC keep the zero-allocation Cow::Borrowed fast path even with `]`, BEL, or `\`.
+    let clean = "diff --git a/src/lib.rs b/src/lib.rs\n+8;;https://example.com/café]\x07\\\n";
+    assert!(matches!(
+        strip_ansi(clean),
+        Cow::Borrowed(s) if std::ptr::eq(s, clean)
+    ));
+
+    // OSC 8 hyperlinks terminated by BEL (0x07) and ST (ESC \), plus empty OSC payloads,
+    // interleaved with SGR and two-byte Fe escapes.
+    assert_eq!(
+        strip_ansi("\x1b]8;;https://example.com\x07src/lib.rs\x1b]8;;\x07"),
+        "src/lib.rs"
+    );
+    assert_eq!(
+        strip_ansi("\x1b]8;id=1;https://example.com/a\x1b\\src/lib.rs\x1b]8;;\x1b\\"),
+        "src/lib.rs"
+    );
+    assert_eq!(strip_ansi("a\x1b]\x07b\x1b]\x1b\\c"), "abc");
+    assert_eq!(
+        strip_ansi(
+            "\x1b[1m\x1b]8;;https://example.com\x07hi\x1bM\x1b[32m!\x1b[m\x1b]8;;\x1b\\\x1b[m"
+        ),
+        "hi!"
+    );
+
+    // Multi-byte UTF-8 inside OSC URLs and adjacent visible text stays on valid char boundaries.
+    assert_eq!(
+        strip_ansi("前\x1b]8;;https://example.com/café/日本語\x07中🎉\x1b]8;;\x1b\\後"),
+        "前中🎉後"
+    );
+
+    // Truncated OSC sequences at EOF are dropped without panicking.
+    assert_eq!(strip_ansi("\x1b]"), "");
+    assert_eq!(strip_ansi("ok\x1b]"), "ok");
+    assert_eq!(strip_ansi("\x1b]8;;https://example.com/café"), "");
+    assert_eq!(strip_ansi("ok\x1b]8;;https://example.com/café"), "ok");
+    assert_eq!(strip_ansi("\x1b]8;;x\x1b"), "");
+    assert_eq!(strip_ansi("ok\x1b]8;;x\x1b"), "ok");
+
+    // Aborted OSC sequences yield to the following ESC rather than swallowing subsequent escapes.
+    assert_eq!(strip_ansi("a\x1b]8;;x\x1b[32mb\x1b[mc"), "abc");
+    assert_eq!(strip_ansi("a\x1b]8;;x\x1b]0;title\x07b"), "ab");
+    assert_eq!(strip_ansi("a\x1b]8;;x\x1bzb"), "a\x1bzb");
+
+    // `parse` and `parse_folded` match plain patches when OSC 8 hyperlinks wrap headers/hunks/lines.
+    let plain = concat!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/lib.rs\n",
+        "+++ b/src/lib.rs\n",
+        "@@ -1,3 +1,3 @@ fn main()\n",
+        " fn main() {\n",
+        "-    let x = 1;\n",
+        "+    let x = 2;\n",
+        " }\n",
+    );
+    let linked = concat!(
+        "\x1b[1mdiff --git \x1b]8;;file:///repo/src/lib.rs\x07a/src/lib.rs\x1b]8;;\x07 ",
+        "\x1b]8;;file:///repo/src/lib.rs\x1b\\b/src/lib.rs\x1b]8;;\x1b\\\x1b[m\n",
+        "index 1111111..2222222 100644\n",
+        "--- \x1b]8;;file:///repo/src/lib.rs\x07a/src/lib.rs\x1b]8;;\x07\n",
+        "+++ \x1b]8;;file:///repo/src/lib.rs\x1b\\b/src/lib.rs\x1b]8;;\x1b\\\n",
+        "\x1b[36m@@ -1,3 +1,3 @@\x1b[m \x1b]8;;file:///repo/src/lib.rs#L1\x07fn main()\x1b]8;;\x07\n",
+        " fn main() {\n",
+        "\x1b[31m-    let \x1b]8;;https://example.com/café\x07x\x1b]8;;\x07 = 1;\x1b[m\n",
+        "\x1b[32m+    let \x1b]8;;https://example.com/café\x1b\\x\x1b]8;;\x1b\\ = 2;\x1b[m\n",
+        " }\n",
+    );
+
+    assert_eq!(strip_ansi(linked), plain);
+    let parsed_plain = parse(plain);
+    let parsed_linked = parse(linked);
+    assert_eq!(parsed_linked.len(), 1);
+    assert_eq!(parsed_linked[0].path(), "src/lib.rs");
+    assert_eq!(parsed_linked[0].hunks[0].section, "fn main()");
+    assert_eq!(parsed_linked, parsed_plain);
+
+    let folded_plain = parse_folded(plain, 3);
+    let folded_linked = parse_folded(linked, 3);
+    assert_eq!(folded_linked.len(), 1);
+    assert_eq!(folded_linked[0].backing(), DiffBacking::SourceBacked);
+    assert_eq!(folded_linked, folded_plain);
+
+    for files in [&parsed_linked, &folded_linked] {
+        for line in files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines) {
+            assert!(!line.text.as_bytes().contains(&0x1b));
+            assert!(!line.text.as_bytes().contains(&0x07));
+            assert!(!line.text.contains("8;;"));
+        }
+    }
+}
+
+#[test]
 fn file_diff_between_computes_hunks_and_unfolds_context_gaps() {
     let old: String = (1..=12).map(|i| format!("line {i}\n")).collect();
     let new: String = (1..=12)

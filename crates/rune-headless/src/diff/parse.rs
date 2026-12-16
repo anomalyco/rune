@@ -7,14 +7,16 @@ use std::fmt::{self, Write};
 use super::model::{FileDiff, FileStatus, Hunk, Line, LineKind, Side};
 use super::pairs;
 
-/// Strips ANSI CSI (`ESC [ ...`) and two-byte Fe (`ESC 0x40..=0x5f`) escape sequences from
-/// `patch`, returning [`Cow::Borrowed`] without allocating when no `ESC` (`0x1b`) byte is
-/// present.
+/// Strips 7-bit ANSI CSI (`ESC [ ...`), OSC (`ESC ] ...`, terminated by `BEL` or `ST` `ESC \`),
+/// and two-byte Fe (`ESC 0x40..=0x5f`) escape sequences from `patch`, returning [`Cow::Borrowed`]
+/// without allocating when no `ESC` (`0x1b`) byte is present.
 ///
-/// Truncated escapes (such as a trailing `ESC` or an unterminated CSI sequence at EOF) are
-/// dropped without panicking. A bare `ESC` followed by a non-Fe byte (neither `[` nor
-/// `0x40..=0x5f`) is preserved verbatim. Every skipped byte is ASCII (`< 0x80`), so slicing stays
-/// on valid UTF-8 character boundaries when escapes appear beside or inside multi-byte text.
+/// Truncated escapes (such as a trailing `ESC`, an unterminated CSI sequence, or an unterminated
+/// OSC sequence at EOF) are dropped without panicking; an unterminated OSC sequence followed by
+/// another `ESC` (other than `ESC \`) stops before that `ESC` so the next escape is handled
+/// normally. A bare `ESC` followed by a non-Fe byte (outside `0x40..=0x5f`) is preserved
+/// verbatim. Every slice boundary falls on an ASCII byte (`< 0x80`) or EOF, so slicing stays on
+/// valid UTF-8 character boundaries when escapes contain or sit beside multi-byte text.
 pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
     let bytes = patch.as_bytes();
     let Some(first) = bytes.iter().position(|&b| b == 0x1b) else {
@@ -38,6 +40,23 @@ pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
                     j += 1;
                 }
                 if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                j
+            }
+            Some(b']') => {
+                let mut j = i + 2;
+                while j < bytes.len() {
+                    if bytes[j] == 0x07 {
+                        j += 1;
+                        break;
+                    }
+                    if bytes[j] == 0x1b {
+                        if bytes.get(j + 1) == Some(&b'\\') {
+                            j += 2;
+                        }
+                        break;
+                    }
                     j += 1;
                 }
                 j
