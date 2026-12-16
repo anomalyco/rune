@@ -1,7 +1,7 @@
 //! Identify a streaming document's tail without building its blocks.
 
-use super::super::{Block, Dialect, Event, Options, Parser, Tag, TagEnd, interrupt, stream};
-use super::{MAX_TABLE_COLUMNS, ParsedDoc, Scope, Tail, parse_doc_tail};
+use super::super::{Block, Dialect, Event, Options, Tag, TagEnd, interrupt, stream};
+use super::{MAX_TABLE_COLUMNS, ParsedDoc, Scope, Tail, parse_doc_tail, parser_ext};
 
 /// Nesting ceiling below `MAX_ELEMENT_DEPTH` (511) and `MAX_UNGUARDED_LAYOUT_DEPTH` (770) where
 /// [`probe_doc_tail`] cannot hit quote/list flattening; deeper inputs fall back to [`parse_doc_tail`].
@@ -78,7 +78,7 @@ fn fallback_probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, O
 pub(in crate::markdown) fn probe_doc_tail(src: &str, dialect: Dialect) -> (Tail, bool, usize, Option<ParsedDoc>) {
     if super::super::renderers::may_have_inline_math(src) { return fallback_probe_doc_tail(src, dialect); }
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let parser = Parser::new_ext(src, opts);
+    let parser = parser_ext(src, opts);
     let has_ref_def = parser.reference_definitions().iter().next().is_some();
     let mut p = Probe {
         stack: Vec::new(), inline: None, image_dests: Vec::new(), root_last: RootLast::Other, in_code: false,

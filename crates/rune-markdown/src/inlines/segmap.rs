@@ -124,28 +124,23 @@ impl<'a> SegMap<'a> {
         let mut chunk_start = start;
         let mut i = start;
         while i < end {
-            if bytes[i] == b'\\' && i + 1 < end {
-                if bytes[i + 1] == b'|' {
-                    if chunk_start < i {
-                        let bs = buf.len();
-                        buf.push_str(&src[chunk_start..i]);
-                        segments.push(Segment {
-                            buf_start: bs,
-                            buf_end: buf.len(),
-                            src_start: chunk_start,
-                            src_end: i,
-                            identity: true,
-                        });
-                    }
-                    // Keep the `|` itself mapped 1-to-1 to `src[i + 1]`.
-                    chunk_start = i + 1;
-                    i += 2;
-                    continue;
+            if bytes[i] == b'\\' && i + 1 < end && bytes[i + 1] == b'|' {
+                if chunk_start < i {
+                    let bs = buf.len();
+                    buf.push_str(&src[chunk_start..i]);
+                    segments.push(Segment {
+                        buf_start: bs,
+                        buf_end: buf.len(),
+                        src_start: chunk_start,
+                        src_end: i,
+                        identity: true,
+                    });
                 }
-                if bytes[i + 1] == b'\\' {
-                    i += 2;
-                    continue;
-                }
+                // Keep the `|` itself mapped 1-to-1 to `src[i + 1]`, dropping only the
+                // immediately preceding `\` (even for `\\|`) to match `pulldown-cmark` 0.13.
+                chunk_start = i + 1;
+                i += 2;
+                continue;
             }
             i += 1;
         }

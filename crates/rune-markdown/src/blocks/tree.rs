@@ -106,6 +106,7 @@ pub(super) enum OpenKind {
 pub(super) struct BlockParser<'a> {
     pub(super) src: &'a str,
     pub(super) options: Options,
+    pub(super) max_block_depth: usize,
     pub(super) arena: Vec<Node<'a>>,
     pub(super) open: Vec<NodeId>,
     pub(super) refdefs: ReferenceDefinitions<'a>,
@@ -113,7 +114,7 @@ pub(super) struct BlockParser<'a> {
 }
 
 impl<'a> BlockParser<'a> {
-    pub(super) fn new(src: &'a str, options: Options) -> Self {
+    pub(super) fn new(src: &'a str, options: Options, max_block_depth: usize) -> Self {
         let root = Node {
             kind: NodeKind::Document,
             start: 0,
@@ -128,6 +129,7 @@ impl<'a> BlockParser<'a> {
         Self {
             src,
             options,
+            max_block_depth,
             arena,
             open: vec![0],
             refdefs: ReferenceDefinitions::default(),

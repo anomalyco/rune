@@ -44,9 +44,11 @@ use alloc::vec::IntoIter;
 use core::iter::FusedIterator;
 use core::ops::Range;
 
-/// Maximum nesting depth for block containers (blockquotes, lists, list items, and
-/// footnote definitions) and for inline containers (emphasis, strong, strikethrough,
-/// links, and images). Deeper delimiters are preserved as literal text.
+/// Default maximum nesting depth for block containers (blockquotes, lists, list items,
+/// and footnote definitions) and maximum nesting depth for inline containers (emphasis,
+/// strong, strikethrough, links, and images). Deeper delimiters are preserved as literal
+/// text. Callers needing deeper block nesting can override the block limit via
+/// [`Parser::new_ext_with_max_block_depth`].
 pub const MAX_NESTING_DEPTH: usize = 128;
 
 /// Markdown parser yielding [`Event`]s borrowed from the input slice.
@@ -66,7 +68,21 @@ impl<'a> Parser<'a> {
     /// Creates a parser for `text` with the requested extension [`Options`].
     #[must_use]
     pub fn new_ext(text: &'a str, options: Options) -> Self {
-        let (events, refdefs) = blocks::parse(text, options);
+        Self::new_ext_with_max_block_depth(text, options, MAX_NESTING_DEPTH)
+    }
+
+    /// Creates a parser for `text` with the requested extension [`Options`] and an
+    /// explicit block-container nesting limit (`max_block_depth`).
+    ///
+    /// Inline nesting remains capped at [`MAX_NESTING_DEPTH`]. Deeper block containers
+    /// are preserved as literal text without recursion.
+    #[must_use]
+    pub fn new_ext_with_max_block_depth(
+        text: &'a str,
+        options: Options,
+        max_block_depth: usize,
+    ) -> Self {
+        let (events, refdefs) = blocks::parse(text, options, max_block_depth);
         Self {
             events: events.into_iter(),
             refdefs,
