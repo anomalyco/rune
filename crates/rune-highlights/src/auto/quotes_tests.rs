@@ -25,7 +25,107 @@ fn pairs<'a>(h: &mut Highlighter, src: &'a str) -> Vec<(&'a str, &'static str)> 
     runs.into_iter().map(|(r, t)| (&src[r], t.name())).collect()
 }
 
+const STEP_BUDGET_BYTES: usize = 2_048;
+// Single-quoted test inputs contain no `#[...]` attribute (whose 512-byte scan cap produced the
+// looser `2_048 + 520 = 2_568` bound in `tests.rs`). At most one trailing `\u{12345678}` escape
+// plus closing `'` (+12 B) or char literal `'\u{12345678}'` (+13 B) crosses `STEP_BUDGET_BYTES`.
+const MAX_STEP_BYTES: usize = STEP_BUDGET_BYTES + 16;
+// Long-span probe/scan steps record at most 1 op per probed or scanned byte plus outer-loop
+// entry, phase-transition, and exit checks (exact peak: 2_051 ops, vs. `2_048 * 8 = 16_384`).
+const MAX_LONG_SPAN_STEP_OPS: usize = STEP_BUDGET_BYTES + 16;
+// Dense 4-byte `'a '` strings record 7 ops per 5 `(advanced + probe_bytes)` (peaking at 2_870 ops
+// per 2_048-byte step); dense 3-byte unclosed `'a ` tokens record 5 ops per 4 (peaking at 2_561).
+const MAX_SHORT_QUOTE_STEP_OPS: usize = (STEP_BUDGET_BYTES * 3) / 2;
+
+#[derive(Clone, Copy)]
+struct BudgetCase<'a> {
+    label: &'a str,
+    line: &'a str,
+    max_step_ops: usize,
+    max_passes: usize,
+    expect_probe_yield: bool,
+    expected_kind: Option<&'a str>,
+}
+
+fn assert_budgeted_single_quote(
+    oneshot: &mut Highlighter,
+    case: &BudgetCase<'_>,
+) -> (usize, usize) {
+    let BudgetCase { label, line, max_step_ops, max_passes, expect_probe_yield, expected_kind } =
+        *case;
+    let _ = take_scan_ops();
+    let want = oneshot.highlight(Lang::AUTO, line);
+    let oneshot_ops = take_scan_ops();
+    let oneshot_cap = line.len() * max_passes + 64;
+    assert!(
+        oneshot_ops <= oneshot_cap,
+        "{label}: oneshot ops {oneshot_ops} exceeded {oneshot_cap} (len={})",
+        line.len()
+    );
+    assert_valid_runs(line, &want);
+    match expected_kind {
+        Some(kind) => assert!(
+            want.iter().any(|(_, t)| t.name() == kind),
+            "{label}: missing {kind} run"
+        ),
+        None => assert!(
+            !want.iter().any(|(_, t)| t.name() == "string"),
+            "{label}: unexpected string run"
+        ),
+    }
+
+    let mut session = HighlightSession::with_config(
+        Lang::AUTO,
+        line,
+        SessionConfig::new().with_max_line_bytes(None),
+    );
+    let _ = take_scan_ops();
+    let mut session_ops = 0usize;
+    let mut total_bytes = 0usize;
+    let mut steps = 0usize;
+    let mut saw_probe_yield = false;
+    let max_steps = (line.len() * max_passes) / STEP_BUDGET_BYTES + 16;
+    while session.is_pending() {
+        let r = session.step(0..1, StepBudget::new(1, STEP_BUDGET_BYTES));
+        let step_ops = take_scan_ops();
+        assert!(
+            step_ops <= max_step_ops,
+            "{label}: step {steps} performed {step_ops} scan ops (> {max_step_ops})"
+        );
+        assert!(
+            r.bytes_processed <= MAX_STEP_BYTES,
+            "{label}: step {steps} processed {} bytes (> {MAX_STEP_BYTES})",
+            r.bytes_processed
+        );
+        if session.is_pending() && r.bytes_processed == 0 {
+            saw_probe_yield = true;
+        }
+        session_ops += step_ops;
+        total_bytes += r.bytes_processed;
+        steps += 1;
+        assert!(steps <= max_steps, "{label}: too many steps ({steps} > {max_steps})");
+    }
+    let session_cap = line.len() * max_passes + steps * 4 + 64;
+    assert!(
+        session_ops <= session_cap,
+        "{label}: session ops {session_ops} exceeded {session_cap} (len={})",
+        line.len()
+    );
+    let min_steps = line.len() / MAX_STEP_BYTES;
+    assert!(steps >= min_steps, "{label}: expected >= {min_steps} budgeted steps, got {steps}");
+    assert_eq!(total_bytes, line.len(), "{label}: bytes_processed sum mismatch");
+    if expect_probe_yield {
+        assert!(saw_probe_yield, "{label}: expected lookahead probe to yield mid-line");
+    }
+    assert_eq!(session.doc_tokens_in_lines(0..1), want, "{label}: budgeted parity");
+    (session_ops, steps)
+}
+
 fn assert_one_byte_parity(h: &mut Highlighter, src: &str) {
+    assert_one_byte_parity_bounded(h, src, None);
+}
+
+fn assert_one_byte_parity_bounded(h: &mut Highlighter, src: &str, max_step_ops: Option<usize>) {
     let want = h.highlight(Lang::AUTO, src);
     assert_valid_runs(src, &want);
     let mut session = HighlightSession::with_config(
@@ -33,10 +133,47 @@ fn assert_one_byte_parity(h: &mut Highlighter, src: &str) {
         src,
         SessionConfig::new().with_max_line_bytes(None),
     );
+    let _ = take_scan_ops();
+    let mut steps = 0usize;
+    let mut saw_mid_line = false;
     while session.is_pending() {
         let _ = session.step(0..session.line_count(), StepBudget::new(1, 1));
+        let step_ops = take_scan_ops();
+        if let Some(limit) = max_step_ops {
+            assert!(
+                step_ops <= limit,
+                "1-byte step {steps} performed {step_ops} ops (> {limit}, len={})",
+                src.len()
+            );
+        }
+        if matches!(session.phase(), SessionPhase::Pending { mid_line: true, .. }) {
+            saw_mid_line = true;
+        }
+        steps += 1;
     }
-    assert_eq!(session.doc_tokens_in_lines(0..session.line_count()), want, "1-byte parity: {src:?}");
+    if max_step_ops.is_some() && src.len() > STEP_BUDGET_BYTES {
+        assert!(saw_mid_line, "expected mid-line preemption on len={}", src.len());
+        // `CharTail` `FindQuote` + `Close` + `SingleLineSingleQuote` stays within 3 passes.
+        assert!(
+            steps <= src.len() * 3 + 16,
+            "1-byte stepping took {steps} steps for {} B",
+            src.len()
+        );
+    }
+    if src.len() <= 256 {
+        assert_eq!(
+            session.doc_tokens_in_lines(0..session.line_count()),
+            want,
+            "1-byte parity: {src:?}"
+        );
+    } else {
+        assert_eq!(
+            session.doc_tokens_in_lines(0..session.line_count()),
+            want,
+            "1-byte parity (len={})",
+            src.len()
+        );
+    }
 }
 
 #[test]
@@ -153,28 +290,31 @@ fn lifetimes_do_not_pair_with_comment_or_double_quoted_apostrophes() {
     assert!(mp.contains(&("'b '", "string")), "{mp:?}");
     assert_one_byte_parity(&mut h, mixed);
 
-    let adv = format!("{}{{ '", r"'a \'b ".repeat(14_000));
-    let _ = take_scan_ops();
-    let want = h.highlight(Lang::AUTO, &adv);
-    let oneshot_ops = take_scan_ops();
-    assert!(oneshot_ops <= adv.len() * 6, "oneshot ops={oneshot_ops} len={}", adv.len());
-    assert_valid_runs(&adv, &want);
-
-    let mut session = HighlightSession::with_config(
-        Lang::AUTO,
-        &adv,
-        SessionConfig::new().with_max_line_bytes(None),
-    );
-    let _ = take_scan_ops();
-    let mut session_ops = 0usize;
-    while session.is_pending() {
-        let _ = session.step(0..1, StepBudget::new(1, 2_048));
-        let step_ops = take_scan_ops();
-        assert!(step_ops <= 2_048 * 8, "adv step ops={step_ops} (> 16384)");
-        session_ops += step_ops;
-    }
-    assert!(session_ops <= adv.len() * 6, "session ops={session_ops} len={}", adv.len());
-    assert_eq!(session.doc_tokens_in_lines(0..1), want);
+    // Cached blocker lookup stays `O(n)` across 16 KiB, 32 KiB, and 98 KiB (an unbudgeted
+    // quadratic scan scales ~4x from 16 KiB to 32 KiB and ~9x from 32 KiB to 98 KiB).
+    let adv_16k = format!("{}{{ '", r"'a \'b ".repeat(2_341));
+    let adv_32k = format!("{}{{ '", r"'a \'b ".repeat(4_681));
+    let adv_98k = format!("{}{{ '", r"'a \'b ".repeat(14_000));
+    let mut run_adv = |label: &str, line: &str| {
+        assert_budgeted_single_quote(
+            &mut h,
+            &BudgetCase {
+                label,
+                line,
+                max_step_ops: MAX_LONG_SPAN_STEP_OPS,
+                max_passes: 2,
+                expect_probe_yield: true,
+                expected_kind: Some("label"),
+            },
+        )
+    };
+    let (ops_16k, steps_16k) = run_adv("adv_16k", &adv_16k);
+    let (ops_32k, steps_32k) = run_adv("adv_32k", &adv_32k);
+    let (ops_98k, steps_98k) = run_adv("adv_98k", &adv_98k);
+    assert!(ops_32k <= ops_16k * 3, "expected linear ops: 16k={ops_16k}, 32k={ops_32k}");
+    assert!(ops_98k <= ops_32k * 4, "expected linear ops: 32k={ops_32k}, 98k={ops_98k}");
+    assert!(steps_32k <= steps_16k * 3, "expected linear steps: 16k={steps_16k}, 32k={steps_32k}");
+    assert!(steps_98k <= steps_32k * 4, "expected linear steps: 32k={steps_32k}, 98k={steps_98k}");
 }
 
 #[test]
@@ -199,62 +339,135 @@ fn single_quoted_strings_preempt_within_step_byte_budget_and_match_oneshot() {
     assert_eq!(ScanState::SingleLineLabel { end: 10 }.finish_line(), LineState::Normal);
 
     let cases = [
-        ("ident_sq", format!("let a = '{}';", "a".repeat(100_000)), "string"),
-        ("multi_sq", format!("let b = 'hello {}';", "word ".repeat(20_000)), "string"),
-        ("non_ident_sq", format!("let c = '{}';", "1234\\n".repeat(16_500)), "string"),
-        ("escaped_ident_sq", format!("let d = 'prefix {}';", "a\\'".repeat(33_000)), "string"),
-        ("unclosed_long_ident", format!("let e = '{}", "a".repeat(100_000)), "label"),
-        ("char_tail_sq", format!("let f = 'a ','{}", " ".repeat(100_000)), "label"),
+        (
+            "ident_sq",
+            format!("let a = '{}';", "a".repeat(100_000)),
+            MAX_LONG_SPAN_STEP_OPS,
+            2,
+            true,
+            Some("string"),
+        ),
+        (
+            "multi_sq",
+            format!("let b = 'hello {}';", "word ".repeat(20_000)),
+            MAX_LONG_SPAN_STEP_OPS,
+            2,
+            true,
+            Some("string"),
+        ),
+        (
+            "non_ident_sq",
+            format!("let c = '{}';", "1234\\n".repeat(16_500)),
+            MAX_LONG_SPAN_STEP_OPS,
+            2,
+            true,
+            Some("string"),
+        ),
+        (
+            "escaped_ident_sq",
+            format!("let d = 'prefix {}';", "a\\'".repeat(33_000)),
+            MAX_LONG_SPAN_STEP_OPS,
+            2,
+            true,
+            Some("string"),
+        ),
+        (
+            "unicode_escape_sq",
+            format!("let u = 'prefix {}';", r"\u{12345678}".repeat(9_000)),
+            MAX_LONG_SPAN_STEP_OPS,
+            2,
+            true,
+            Some("string"),
+        ),
+        (
+            "unclosed_long_ident",
+            format!("let e = '{}", "a".repeat(100_000)),
+            MAX_LONG_SPAN_STEP_OPS,
+            2,
+            true,
+            Some("label"),
+        ),
+        (
+            "unclosed_non_ident",
+            format!("let g = ' {}", "x ".repeat(50_000)),
+            MAX_LONG_SPAN_STEP_OPS,
+            2,
+            true,
+            None,
+        ),
+        (
+            "char_tail_sq",
+            format!("let f = 'a ','{}", " ".repeat(100_000)),
+            MAX_LONG_SPAN_STEP_OPS,
+            2,
+            true,
+            Some("label"),
+        ),
+        // `CharTail` `FindQuote` scans the trailing `'111...'`, then `Close` and
+        // `SingleLineSingleQuote` scan it to emit the string (3 passes total).
+        (
+            "char_tail_find_quote",
+            format!("let h = 'a ',' '{}'", "1".repeat(100_000)),
+            MAX_LONG_SPAN_STEP_OPS,
+            3,
+            true,
+            Some("string"),
+        ),
+        (
+            "repeated_short_sq_32k",
+            "'a '".repeat(8_192),
+            MAX_SHORT_QUOTE_STEP_OPS,
+            2,
+            false,
+            Some("string"),
+        ),
     ];
 
     let mut oneshot = Highlighter::new();
-    for (label, line, expected_kind) in &cases {
-        let _ = take_scan_ops();
-        let want = oneshot.highlight(Lang::AUTO, line);
-        let oneshot_ops = take_scan_ops();
-        assert!(
-            oneshot_ops <= line.len() * 6,
-            "{label}: oneshot ops {oneshot_ops} exceeded 6 * {}",
-            line.len()
+    for (label, line, max_step_ops, max_passes, expect_probe_yield, expected_kind) in &cases {
+        assert_budgeted_single_quote(
+            &mut oneshot,
+            &BudgetCase {
+                label,
+                line,
+                max_step_ops: *max_step_ops,
+                max_passes: *max_passes,
+                expect_probe_yield: *expect_probe_yield,
+                expected_kind: *expected_kind,
+            },
         );
-        assert_valid_runs(line, &want);
-        assert!(
-            want.iter().any(|(_, t)| t.name() == *expected_kind),
-            "{label}: missing {expected_kind} run"
-        );
-
-        let mut session = HighlightSession::with_config(
-            Lang::AUTO,
-            line,
-            SessionConfig::new().with_max_line_bytes(None),
-        );
-        let _ = take_scan_ops();
-        let mut session_ops = 0usize;
-        let mut steps = 0usize;
-        while session.is_pending() {
-            let r = session.step(0..1, StepBudget::new(1, 2_048));
-            let step_ops = take_scan_ops();
-            assert!(
-                step_ops <= 2_048 * 8,
-                "{label}: step {steps} performed {step_ops} scan ops (> 16384)"
-            );
-            session_ops += step_ops;
-            assert!(
-                r.bytes_processed <= 2_048 + 520,
-                "{label}: step {steps} processed {} bytes (> budget)",
-                r.bytes_processed
-            );
-            steps += 1;
-            assert!(steps <= (line.len() / 1_024) + 8, "{label}: too many steps ({steps})");
-        }
-        assert!(
-            session_ops <= line.len() * 6,
-            "{label}: session ops {session_ops} exceeded 6 * {}",
-            line.len()
-        );
-        assert!(steps >= 40, "{label}: expected >= 40 budgeted steps, got {steps}");
-        assert_eq!(session.doc_tokens_in_lines(0..1), want, "{label}: budgeted parity");
     }
+
+    // Repeated unclosed `'ident` tokens also stay strictly linear between 16 KiB and 32 KiB.
+    let rep_16k = "'a ".repeat(5_462);
+    let rep_32k = "'a ".repeat(10_923);
+    let (rep_ops_16k, rep_steps_16k) = assert_budgeted_single_quote(
+        &mut oneshot,
+        &BudgetCase {
+            label: "repeated_unclosed_ident_16k",
+            line: &rep_16k,
+            max_step_ops: MAX_SHORT_QUOTE_STEP_OPS,
+            max_passes: 2,
+            expect_probe_yield: false,
+            expected_kind: Some("label"),
+        },
+    );
+    let (rep_ops_32k, rep_steps_32k) = assert_budgeted_single_quote(
+        &mut oneshot,
+        &BudgetCase {
+            label: "repeated_unclosed_ident_32k",
+            line: &rep_32k,
+            max_step_ops: MAX_SHORT_QUOTE_STEP_OPS,
+            max_passes: 2,
+            expect_probe_yield: false,
+            expected_kind: Some("label"),
+        },
+    );
+    assert!(rep_ops_32k <= rep_ops_16k * 3, "repeated ops: 16k={rep_ops_16k}, 32k={rep_ops_32k}");
+    assert!(
+        rep_steps_32k <= rep_steps_16k * 3,
+        "repeated steps: 16k={rep_steps_16k}, 32k={rep_steps_32k}"
+    );
 
     // 1-byte stepping across UTF-8 characters and escapes preserves exact char boundaries and runs.
     let utf8 = r"let s = 'héllo 🎉 \'world\' \u{1F389}\n'; let k = 'ident_only'; let n = '123\t456'; pub fn after() {}";
@@ -288,6 +501,28 @@ fn single_quoted_strings_preempt_within_step_byte_budget_and_match_oneshot() {
     runs.clear();
     let (end, st) = quotes::scan_single_quote("'abc'", 4, 4, 4, 4, Some(1), &mut Some(&mut runs));
     assert_eq!((end, st), (5, ScanState::Line(LineState::Normal)));
+}
+
+#[test]
+fn single_quoted_large_inputs_match_oneshot_under_one_byte_steps() {
+    let mut h = Highlighter::new();
+    let inputs = [
+        format!("let a = '{}';", "a".repeat(4_200)),
+        format!("let b = 'hello {}🎉 {}';", r"word \'é ".repeat(480), r"\u{1F389}"),
+        format!("let c = '{}", "a".repeat(4_200)),
+        format!("let d = ' {}", r"x \' ".repeat(840)),
+        format!("let e = 'a ',' '{}'", "1".repeat(4_200)),
+        "'a ".repeat(1_400),
+        format!("{}{{ '", r"'a \'b ".repeat(600)),
+    ];
+    for src in &inputs {
+        assert!(
+            src.len() > STEP_BUDGET_BYTES,
+            "expected > {STEP_BUDGET_BYTES} B, got {}",
+            src.len()
+        );
+        assert_one_byte_parity_bounded(&mut h, src, Some(16));
+    }
 }
 
 #[test]
