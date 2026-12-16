@@ -2219,10 +2219,10 @@ dependencies = [
  "rune-core",
  "rune-deflate",
  "rune-fs-watch",
+ "rune-json",
  "rune-preview",
  "rune-toml",
  "rune-update",
- "serde_json",
  "wasmparser",
 ]
 

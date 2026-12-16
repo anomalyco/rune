@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rune_core::blake3;
-use serde_json::{Value, json};
+use rune_json::{Node, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
+use crate::json::{json, sorted_object};
 use crate::split::abi::{
     MAIN_MODULE_NAME, SHARED_CHUNK_NAME, is_valid_blake3_hex, is_valid_build_id,
 };
@@ -75,24 +76,25 @@ impl SplitManifest {
             None => Value::Null,
         };
         let chunks_val: Vec<Value> = self.chunks.iter().map(chunk_to_json).collect();
-        let mut root_map = serde_json::Map::new();
-        root_map.insert("build_id".to_string(), json!(self.build_id));
+        let mut root_map = vec![
+            ("build_id".to_string(), json!(self.build_id)),
+            (
+                "main".to_string(),
+                json!({
+                    "file": self.main.file,
+                    "hash": self.main.hash,
+                    "raw_bytes": self.main.raw_bytes,
+                    "brotli_bytes": self.main.brotli_bytes,
+                }),
+            ),
+            ("shared".to_string(), shared_val),
+            ("chunks".to_string(), Value::Array(chunks_val)),
+        ];
         if let Some(tag) = &self.chunk_tag {
-            root_map.insert("chunk_tag".to_string(), json!(tag));
+            root_map.push(("chunk_tag".to_string(), json!(tag)));
         }
-        root_map.insert(
-            "main".to_string(),
-            json!({
-                "file": self.main.file,
-                "hash": self.main.hash,
-                "raw_bytes": self.main.raw_bytes,
-                "brotli_bytes": self.main.brotli_bytes,
-            }),
-        );
-        root_map.insert("shared".to_string(), shared_val);
-        root_map.insert("chunks".to_string(), Value::Array(chunks_val));
-        let root = Value::Object(root_map);
-        serde_json::to_string_pretty(&root)
+        let root = sorted_object(root_map);
+        rune_json::to_string_pretty(&root)
             .map(|mut s| {
                 s.push('\n');
                 s
@@ -102,11 +104,12 @@ impl SplitManifest {
 
     /// Parses a manifest JSON string written by `rune split` (pre-opt or finalized).
     pub fn from_json_str(text: &str) -> Result<Self, CliError> {
-        let root: Value = serde_json::from_str(text)
+        let doc = rune_json::parse(text)
             .map_err(|err| error_fmt(format_args!("invalid split manifest JSON: {err}")))?;
-        let obj = root
-            .as_object()
-            .ok_or_else(|| CliError::new("split manifest root must be a JSON object"))?;
+        let obj = doc.root();
+        if !obj.is_object() {
+            return Err(CliError::new("split manifest root must be a JSON object"));
+        }
 
         let build_id = require_str(obj, "build_id")?.to_string();
         if !is_valid_build_id(&build_id) {
@@ -115,19 +118,19 @@ impl SplitManifest {
             )));
         }
 
-        let chunk_tag = match obj.get("chunk_tag") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(validate_chunk_tag(s)?.to_string()),
-            Some(_) => {
-                return Err(CliError::new(
-                    "split manifest field `chunk_tag` must be a string or null",
-                ));
+        let chunk_tag = match obj.get("chunk_tag").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    CliError::new("split manifest field `chunk_tag` must be a string or null")
+                })?;
+                Some(validate_chunk_tag(s)?.to_string())
             }
         };
 
         let main_obj = obj
             .get("main")
-            .and_then(Value::as_object)
+            .filter(|v| v.is_object())
             .ok_or_else(|| CliError::new("split manifest is missing `main` object"))?;
         let main_hash = require_str(main_obj, "hash")?.to_string();
         if !is_valid_blake3_hex(&main_hash) {
@@ -142,14 +145,14 @@ impl SplitManifest {
             brotli_bytes: optional_u64(main_obj, "brotli_bytes")?,
         };
 
-        let shared = match obj.get("shared") {
-            None | Some(Value::Null) => None,
+        let shared = match obj.get("shared").filter(|v| !v.is_null()) {
+            None => None,
             Some(v) => Some(parse_chunk_value(v)?),
         };
 
         let chunks_arr = obj
             .get("chunks")
-            .and_then(Value::as_array)
+            .and_then(Node::iter_array)
             .ok_or_else(|| CliError::new("split manifest is missing `chunks` array"))?;
         let mut chunks = Vec::with_capacity(chunks_arr.len());
         for item in chunks_arr {
@@ -469,10 +472,10 @@ fn chunk_to_json(c: &ChunkArtifact) -> Value {
     })
 }
 
-fn parse_chunk_value(v: &Value) -> Result<ChunkArtifact, CliError> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| CliError::new("split manifest chunk entry must be a JSON object"))?;
+fn parse_chunk_value(obj: Node<'_>) -> Result<ChunkArtifact, CliError> {
+    if !obj.is_object() {
+        return Err(CliError::new("split manifest chunk entry must be a JSON object"));
+    }
     let name = require_str(obj, "name")?.to_string();
     let file = validate_relative_filename(require_str(obj, "file")?)?;
     let hash = require_str(obj, "hash")?.to_string();
@@ -488,38 +491,31 @@ fn parse_chunk_value(v: &Value) -> Result<ChunkArtifact, CliError> {
     Ok(ChunkArtifact { name, file, hash, raw_bytes, brotli_bytes, imports, split_points })
 }
 
-fn require_str<'a>(
-    obj: &'a serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<&'a str, CliError> {
+fn require_str<'a>(obj: Node<'a>, key: &str) -> Result<&'a str, CliError> {
     obj.get(key)
-        .and_then(Value::as_str)
+        .and_then(Node::as_str)
         .ok_or_else(|| error_fmt(format_args!("split manifest missing string field `{key}`")))
 }
 
-fn require_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u64, CliError> {
+fn require_u64(obj: Node<'_>, key: &str) -> Result<u64, CliError> {
     obj.get(key)
-        .and_then(Value::as_u64)
+        .and_then(Node::as_u64)
         .ok_or_else(|| error_fmt(format_args!("split manifest missing integer field `{key}`")))
 }
 
-fn optional_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>, CliError> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
+fn optional_u64(obj: Node<'_>, key: &str) -> Result<Option<u64>, CliError> {
+    match obj.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| {
             error_fmt(format_args!("split manifest field `{key}` must be an integer or null"))
         }),
     }
 }
 
-fn require_str_array(
-    obj: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<Vec<String>, CliError> {
+fn require_str_array(obj: Node<'_>, key: &str) -> Result<Vec<String>, CliError> {
     obj.get(key)
-        .and_then(Value::as_array)
+        .and_then(Node::iter_array)
         .ok_or_else(|| error_fmt(format_args!("split manifest missing `{key}` array")))?
-        .iter()
         .map(|item| {
             item.as_str()
                 .map(str::to_string)

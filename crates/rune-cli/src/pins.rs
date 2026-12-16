@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use serde_json::Value as JsonValue;
+use rune_json::Node;
 use rune_toml::{DocumentMut, Value};
 
 use crate::args::{CheckArgs, error_fmt};
@@ -80,13 +80,14 @@ impl RunePin {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        let value: JsonValue = serde_json::from_str(text).map_err(|err| pin_err(&err))?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| pin_field_err("must be a JSON object"))?;
+        let doc = rune_json::parse(text).map_err(|err| pin_err(&err))?;
+        let object = doc.root();
+        if !object.is_object() {
+            return Err(pin_field_err("must be a JSON object"));
+        }
         let repo = object
             .get("repo")
-            .and_then(JsonValue::as_str)
+            .and_then(Node::as_str)
             .ok_or_else(|| pin_field_err("is missing \"repo\""))?;
         if !git_rev::is_upstream_rune_url(repo) {
             return Err(invalid(format_args!(
@@ -95,7 +96,7 @@ impl RunePin {
         }
         let rev = object
             .get("rev")
-            .and_then(JsonValue::as_str)
+            .and_then(Node::as_str)
             .ok_or_else(|| pin_field_err("is missing \"rev\""))?;
         if !is_full_git_sha(rev) {
             return Err(invalid(format_args!(
@@ -104,7 +105,7 @@ impl RunePin {
         }
         let patches = object
             .get("required_patches")
-            .and_then(JsonValue::as_array)
+            .and_then(Node::iter_array)
             .ok_or_else(|| pin_field_err("is missing \"required_patches\""))?;
         let mut names = Vec::with_capacity(patches.len());
         for patch in patches {

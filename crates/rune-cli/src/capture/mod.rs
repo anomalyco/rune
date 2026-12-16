@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use rune_json::Value;
 
 mod analyze;
 mod parse;
@@ -32,6 +32,9 @@ pub use types::{
 use crate::CliError;
 use crate::args::{CaptureCommand, CaptureDiffArgs, CaptureInspectArgs, CaptureSaveArgs};
 use crate::inspect_mcp::send_inspect_rpc;
+use crate::json::{
+    DisplayValue, get_or_null, json, sorted_object, to_compact_lossy, write_pretty_stdout,
+};
 
 /// Eight-byte magic prefix matching `rune::rewind::capture::RUNECAP_MAGIC`.
 pub const RUNECAP_MAGIC: &[u8; 8] = b"RUNECAP\0";
@@ -300,11 +303,24 @@ pub fn read_file(path: &Path) -> Result<DecodedRunecap, CliError> {
 /// Encodes a test `.runecap` v1 binary buffer with valid counts and BLAKE3 checksum.
 #[cfg(test)]
 pub(crate) fn pack_for_test(payload: &Value, flags: u16) -> Vec<u8> {
-    let raw = serde_json::to_vec(payload).unwrap();
-    let fc = payload["timelineFrames"].as_array().map_or(0, Vec::len) as u32;
-    let ec = payload["timelineElements"].as_array().map_or(0, Vec::len) as u32;
-    let sc = payload["semantic"]["nodes"].as_array().map_or(0, Vec::len) as u32;
-    let dc = payload["semanticDeltas"].as_array().map_or(0, Vec::len) as u32;
+    let raw = rune_json::to_vec(payload).unwrap();
+    let fc = payload
+        .get("timelineFrames")
+        .and_then(Value::as_array)
+        .map_or(0, <[Value]>::len) as u32;
+    let ec = payload
+        .get("timelineElements")
+        .and_then(Value::as_array)
+        .map_or(0, <[Value]>::len) as u32;
+    let sc = payload
+        .get("semantic")
+        .and_then(|s| s.get("nodes"))
+        .and_then(Value::as_array)
+        .map_or(0, <[Value]>::len) as u32;
+    let dc = payload
+        .get("semanticDeltas")
+        .and_then(Value::as_array)
+        .map_or(0, <[Value]>::len) as u32;
     pack_raw_for_test(&raw, flags, fc, ec, sc, dc)
 }
 
@@ -390,7 +406,7 @@ pub fn format_inspect_summary(decoded: &DecodedRunecap) -> String {
         "  truncated: {} (budget={} bytes, reasons={})",
         decoded.header.is_truncated(),
         trunc.byte_budget,
-        escape_terminal_str(&json!(trunc.reasons).to_string())
+        escape_terminal_str(&to_compact_lossy(&json!(trunc.reasons)))
     )
     .ok();
     writeln!(
@@ -411,7 +427,7 @@ pub fn format_inspect_summary(decoded: &DecodedRunecap) -> String {
         Some(bad) => writeln!(
             out,
             "  first_bad_frame: {}",
-            escape_terminal_str(&bad.to_string())
+            escape_terminal_str(&to_compact_lossy(&bad))
         )
         .ok(),
         None => writeln!(out, "  first_bad_frame: none detected").ok(),
@@ -425,7 +441,7 @@ pub fn format_inspect_summary(decoded: &DecodedRunecap) -> String {
         writeln!(
             out,
             "  unsupported_features: {}",
-            escape_terminal_str(&Value::Array(uf_json).to_string())
+            escape_terminal_str(&to_compact_lossy(&Value::Array(uf_json)))
         )
         .ok();
     }
@@ -461,18 +477,6 @@ pub fn run(cmd: &CaptureCommand) -> Result<(), CliError> {
     }
 }
 
-fn write_json_pretty_stdout(value: &Value, err_prefix: &str) -> Result<(), CliError> {
-    use std::io::{self, BufWriter, Write};
-    let stdout = io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, value)
-        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))?;
-    writer
-        .write_all(b"\n")
-        .and_then(|()| writer.flush())
-        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))
-}
-
 fn run_inspect(opts: &CaptureInspectArgs) -> Result<(), CliError> {
     let decoded = read_file(&opts.path)?;
     let first_bad = find_first_bad_frame(&decoded.payload);
@@ -495,7 +499,7 @@ fn run_inspect(opts: &CaptureInspectArgs) -> Result<(), CliError> {
             "unsupportedFeatures": uf,
             "firstBadFrame": first_bad,
         });
-        write_json_pretty_stdout(&out, "failed to serialize summary")?;
+        write_pretty_stdout(&out, "failed to serialize summary")?;
     } else {
         print!("{}", format_inspect_summary(&decoded));
     }
@@ -513,7 +517,7 @@ fn run_diff(opts: &CaptureDiffArgs) -> Result<(), CliError> {
             "baseFirstBadFrame": find_first_bad_frame(&base.payload),
             "otherFirstBadFrame": find_first_bad_frame(&other.payload),
         });
-        write_json_pretty_stdout(&out, "failed to serialize diff")?;
+        write_pretty_stdout(&out, "failed to serialize diff")?;
     } else if let Some(d) = &diff {
         println!(
             "DIVERGED (expected rev {}, actual rev {}): {}",
@@ -533,41 +537,42 @@ fn run_diff(opts: &CaptureDiffArgs) -> Result<(), CliError> {
 
 fn run_save(opts: &CaptureSaveArgs) -> Result<(), CliError> {
     let abs_out = resolve_save_path(&opts.out)?;
-    let mut params = serde_json::Map::new();
-    params.insert("path".into(), json!(abs_out.to_string_lossy()));
+    let mut params = vec![("path".into(), json!(abs_out.to_string_lossy()))];
     if let Some(w) = &opts.window {
-        params.insert("window".into(), json!(w));
+        params.push(("window".into(), json!(w)));
     }
     if let Some(mb) = opts.max_bytes {
-        params.insert("maxBytes".into(), json!(mb));
+        params.push(("maxBytes".into(), json!(mb)));
     }
     if let Some(bid) = &opts.build_id {
-        params.insert("buildId".into(), json!(bid));
+        params.push(("buildId".into(), json!(bid)));
     }
     let req = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "capture.save",
-        "params": Value::Object(params),
+        "params": sorted_object(params),
     });
     let resp = send_inspect_rpc(&opts.socket, &req)?;
     if let Some(err) = resp.get("error") {
         return Err(CliError::new(format!(
             "capture.save failed ({}): {}",
-            err["code"],
-            err["message"].as_str().unwrap_or("unknown error")
+            DisplayValue(get_or_null(err, "code")),
+            err.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error")
         )));
     }
-    let result = &resp["result"];
+    let result = get_or_null(&resp, "result");
     if opts.json {
-        write_json_pretty_stdout(result, "serialize error")?;
+        write_pretty_stdout(result, "serialize error")?;
     } else {
         println!(
             "Saved .runecap to {} ({} bytes, truncated={}, frames={})",
-            result["path"].as_str().unwrap_or(""),
-            result["bytes"],
-            result["truncated"],
-            result["retainedFrames"]
+            result.get("path").and_then(Value::as_str).unwrap_or(""),
+            DisplayValue(get_or_null(result, "bytes")),
+            DisplayValue(get_or_null(result, "truncated")),
+            DisplayValue(get_or_null(result, "retainedFrames"))
         );
     }
     Ok(())

@@ -255,12 +255,18 @@ pub fn finalize_staged_metadata(
     generation: u64,
     staged: &Path,
 ) -> Result<(), CliError> {
-    let manifest = serde_json::json!({
-        "generation": generation,
-        "path": staged.to_string_lossy(),
-    });
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|err| error_fmt(format_args!("failed to serialize cdylib manifest: {err}")))?;
+    let mut manifest_bytes = Vec::new();
+    let mut writer = rune_json::JsonWriter::compact(&mut manifest_bytes);
+    let ser_err = |err: rune_json::JsonError| {
+        error_fmt(format_args!("failed to serialize cdylib manifest: {err}"))
+    };
+    writer.begin_object().map_err(ser_err)?;
+    writer.field_u64("generation", generation).map_err(ser_err)?;
+    writer
+        .field_str("path", &staged.to_string_lossy())
+        .map_err(ser_err)?;
+    writer.end_object().map_err(ser_err)?;
+    writer.finish().map_err(ser_err)?;
     atomic_write(&staging_dir.join("current.json"), &manifest_bytes)?;
     let _ = cleanup_stale_generations(staging_dir, KEEP_GENERATIONS);
     Ok(())

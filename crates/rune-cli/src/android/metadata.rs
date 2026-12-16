@@ -5,11 +5,12 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::Value as JsonValue;
+use rune_json::{ArrayIter, Node};
 
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::config::strip_windows_verbatim;
+use crate::json::parse_doc_slice;
 
 /// Relative path inside the `rune` crate pointing at its `dev.rune.*` Kotlin host sources.
 pub const RUNE_KOTLIN_REL_PATH: &str = "android/src/main/java/dev/rune";
@@ -69,33 +70,35 @@ pub fn parse_cargo_metadata(
     package: &str,
     resolve_rune_kotlin: bool,
 ) -> Result<CargoAndroidInfo, CliError> {
-    let value: JsonValue = serde_json::from_slice(stdout)
+    let doc = parse_doc_slice(stdout)
         .map_err(|err| error_fmt(format_args!("cargo metadata returned invalid JSON: {err}")))?;
+    let value = doc.root();
 
     let target_directory = value
         .get("target_directory")
-        .and_then(JsonValue::as_str)
+        .and_then(Node::as_str)
         .map(|s| strip_windows_verbatim(PathBuf::from(s)))
         .ok_or_else(|| CliError::new("cargo metadata output is missing `target_directory`"))?;
 
     let packages = value
         .get("packages")
-        .and_then(JsonValue::as_array)
+        .and_then(Node::iter_array)
         .ok_or_else(|| CliError::new("cargo metadata output is missing `packages`"))?;
 
-    let app_pkg = packages
-        .iter()
-        .find(|p| p.get("name").and_then(JsonValue::as_str) == Some(package))
-        .ok_or_else(|| {
-            error_fmt(format_args!(
-                "package `{package}` was not found in `cargo metadata`"
-            ))
-        })?;
+    let app_pkg = {
+        let mut iter = packages;
+        iter.find(|p| p.get("name").and_then(Node::as_str) == Some(package))
+    }
+    .ok_or_else(|| {
+        error_fmt(format_args!(
+            "package `{package}` was not found in `cargo metadata`"
+        ))
+    })?;
 
     let lib_stem = find_cdylib_stem(app_pkg, package)?;
 
     let rune_crate_dir = if resolve_rune_kotlin {
-        find_rune_crate_dir(&value, packages, app_pkg)
+        find_rune_crate_dir(value, packages, app_pkg)
     } else {
         None
     };
@@ -112,10 +115,10 @@ pub fn parse_cargo_metadata(
     })
 }
 
-fn find_cdylib_stem(app_pkg: &JsonValue, package: &str) -> Result<String, CliError> {
+fn find_cdylib_stem(app_pkg: Node<'_>, package: &str) -> Result<String, CliError> {
     let targets = app_pkg
         .get("targets")
-        .and_then(JsonValue::as_array)
+        .and_then(Node::iter_array)
         .ok_or_else(|| {
             error_fmt(format_args!(
                 "package `{package}` has no targets in cargo metadata"
@@ -125,10 +128,10 @@ fn find_cdylib_stem(app_pkg: &JsonValue, package: &str) -> Result<String, CliErr
     for target in targets {
         let is_cdylib = target
             .get("kind")
-            .and_then(JsonValue::as_array)
-            .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("cdylib")));
+            .and_then(Node::iter_array)
+            .is_some_and(|mut kinds| kinds.any(|k| k.as_str() == Some("cdylib")));
         if is_cdylib {
-            if let Some(name) = target.get("name").and_then(JsonValue::as_str) {
+            if let Some(name) = target.get("name").and_then(Node::as_str) {
                 return Ok(name.replace('-', "_"));
             }
         }
@@ -140,31 +143,31 @@ fn find_cdylib_stem(app_pkg: &JsonValue, package: &str) -> Result<String, CliErr
 }
 
 fn find_rune_crate_dir(
-    root: &JsonValue,
-    packages: &[JsonValue],
-    app_pkg: &JsonValue,
+    root: Node<'_>,
+    packages: ArrayIter<'_>,
+    app_pkg: Node<'_>,
 ) -> Option<PathBuf> {
-    let mut pkg_by_id: BTreeMap<&str, &JsonValue> = BTreeMap::new();
+    let mut pkg_by_id = BTreeMap::new();
     for pkg in packages {
-        if let Some(id) = pkg.get("id").and_then(JsonValue::as_str) {
+        if let Some(id) = pkg.get("id").and_then(Node::as_str) {
             pkg_by_id.insert(id, pkg);
         }
     }
 
     // Prefer the exact `rune` dependency reachable from `app_pkg` in `resolve.nodes`.
-    if let Some(app_id) = app_pkg.get("id").and_then(JsonValue::as_str)
+    if let Some(app_id) = app_pkg.get("id").and_then(Node::as_str)
         && let Some(nodes) = root
             .get("resolve")
             .and_then(|r| r.get("nodes"))
-            .and_then(JsonValue::as_array)
+            .and_then(Node::iter_array)
     {
-        let mut deps_by_id: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut deps_by_id = BTreeMap::new();
         for node in nodes {
-            let Some(id) = node.get("id").and_then(JsonValue::as_str) else {
+            let Some(id) = node.get("id").and_then(Node::as_str) else {
                 continue;
             };
             let mut dep_ids = Vec::new();
-            if let Some(deps) = node.get("dependencies").and_then(JsonValue::as_array) {
+            if let Some(deps) = node.get("dependencies").and_then(Node::iter_array) {
                 for dep in deps {
                     if let Some(dep_id) = dep.as_str() {
                         dep_ids.push(dep_id);
@@ -180,8 +183,8 @@ fn find_rune_crate_dir(
         visited.insert(app_id);
 
         while let Some(cur) = queue.pop_front() {
-            if let Some(pkg) = pkg_by_id.get(cur)
-                && pkg.get("name").and_then(JsonValue::as_str) == Some("rune")
+            if let Some(&pkg) = pkg_by_id.get(cur)
+                && pkg.get("name").and_then(Node::as_str) == Some("rune")
                 && let Some(dir) = rune_crate_dir_from_pkg(pkg)
             {
                 return Some(dir);
@@ -198,7 +201,7 @@ fn find_rune_crate_dir(
 
     // Fallback: any `rune` package present in metadata.
     for pkg in packages {
-        if pkg.get("name").and_then(JsonValue::as_str) == Some("rune")
+        if pkg.get("name").and_then(Node::as_str) == Some("rune")
             && let Some(dir) = rune_crate_dir_from_pkg(pkg)
         {
             return Some(dir);
@@ -208,8 +211,8 @@ fn find_rune_crate_dir(
     None
 }
 
-fn rune_crate_dir_from_pkg(pkg: &JsonValue) -> Option<PathBuf> {
-    let manifest = pkg.get("manifest_path").and_then(JsonValue::as_str)?;
+fn rune_crate_dir_from_pkg(pkg: Node<'_>) -> Option<PathBuf> {
+    let manifest = pkg.get("manifest_path").and_then(Node::as_str)?;
     let crate_dir = Path::new(manifest).parent()?;
     Some(strip_windows_verbatim(crate_dir.to_path_buf()))
 }

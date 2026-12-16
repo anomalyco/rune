@@ -14,9 +14,9 @@ path = "src/main.rs"
 rune-core = { workspace = true }
 rune-deflate = { workspace = true, default-features = false }
 rune-fs-watch = { workspace = true }
+rune-json = { workspace = true }
 rune-preview = { workspace = true }
 rune-toml = { workspace = true }
-serde_json = { workspace = true }
 wasmparser = { version = "0.239", default-features = false, features = ["std", "validate", "features", "simd"] }
 
 [target.'cfg(unix)'.dependencies]

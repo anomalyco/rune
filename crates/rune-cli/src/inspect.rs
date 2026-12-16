@@ -16,12 +16,15 @@ use std::ffi::OsStr;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value, json};
+use rune_json::{JsonError, Value};
 
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::capture::read_file_bounded;
 use crate::inspect_mcp::{forward_input_rpc, send_inspect_rpc};
+use crate::json::{
+    DisplayValue, get_or_null, json, obj_get, obj_set, parse_str, sorted_object, write_line,
+};
 
 pub use args::{
     InspectA11yAuditArgs, InspectActionArgs, InspectActionTarget, InspectCallArgs,
@@ -88,7 +91,7 @@ fn load_json_source<R: Read>(source: &InspectJsonSource, stdin: R) -> Result<Val
         }
         InspectJsonSource::Stdin => Cow::Owned(read_stream_bounded(stdin, "stdin")?),
     };
-    serde_json::from_str(&raw).map_err(|e| usage_fmt(format_args!("invalid JSON payload: {e}")))
+    parse_str(&raw).map_err(|e| usage_fmt(format_args!("invalid JSON payload: {e}")))
 }
 
 fn resolve_output_path(path: &Path, required_ext: Option<&str>) -> Result<PathBuf, CliError> {
@@ -120,21 +123,16 @@ fn resolve_output_path(path: &Path, required_ext: Option<&str>) -> Result<PathBu
 
 fn build_input_params(
     opts: &InspectInputArgs,
-    payload: Value,
+    mut payload: Value,
 ) -> Result<Value, CliError> {
-    let mut params = match payload {
-        Value::Array(events) => {
-            let mut m = Map::new();
-            m.insert("events".into(), Value::Array(events));
-            m
-        }
+    let mut params = match &mut payload {
+        Value::Array(events) => vec![("events".into(), Value::Array(std::mem::take(events)))],
         Value::Object(obj) => {
-            if obj.contains_key("events") || obj.contains_key("event") {
-                obj
+            let taken = std::mem::take(obj);
+            if obj_get(&taken, "events").is_some() || obj_get(&taken, "event").is_some() {
+                taken
             } else {
-                let mut m = Map::new();
-                m.insert("events".into(), Value::Array(vec![Value::Object(obj)]));
-                m
+                vec![("events".into(), Value::Array(vec![Value::Object(taken)]))]
             }
         }
         _ => {
@@ -144,15 +142,15 @@ fn build_input_params(
         }
     };
     if let Some(w) = &opts.window {
-        params.insert("window".into(), json!(w));
+        obj_set(&mut params, "window", json!(w));
     }
     if let Some(af) = opts.await_frame {
-        params.insert("awaitFrame".into(), json!(af));
+        obj_set(&mut params, "awaitFrame", json!(af));
     }
     if let Some(t) = opts.timeout {
-        params.insert("timeout".into(), json!(t));
+        obj_set(&mut params, "timeout", json!(t));
     }
-    Ok(Value::Object(params))
+    Ok(sorted_object(params))
 }
 
 /// Converts a non-`mcp` [`InspectCommand`] into its `(method, params, compact)` JSON-RPC tuple.
@@ -172,69 +170,70 @@ pub(crate) fn build_rpc_call_with_reader<R: Read>(
         InspectCommand::Hello(opts) => Ok(("hello".into(), json!({}), opts.compact)),
         InspectCommand::Windows(opts) => Ok(("windows".into(), json!({}), opts.compact)),
         InspectCommand::Tree(opts) => {
-            let mut params = Map::new();
+            let mut params = Vec::new();
             if let Some(w) = &opts.window {
-                params.insert("window".into(), json!(w));
+                params.push(("window".into(), json!(w)));
             }
-            Ok(("tree".into(), Value::Object(params), opts.compact))
+            Ok(("tree".into(), sorted_object(params), opts.compact))
         }
         InspectCommand::TreeDiff(opts) => {
-            let mut params = Map::new();
+            let mut params = Vec::new();
             if let Some(w) = &opts.window {
-                params.insert("window".into(), json!(w));
+                params.push(("window".into(), json!(w)));
             }
             if let Some(rev) = opts.since_revision {
-                params.insert("sinceRevision".into(), json!(rev));
+                params.push(("sinceRevision".into(), json!(rev)));
             }
             if !opts.allow_keys.is_empty() {
-                params.insert("allowKeys".into(), json!(opts.allow_keys));
+                params.push(("allowKeys".into(), json!(opts.allow_keys)));
             }
-            Ok(("tree.diff".into(), Value::Object(params), opts.compact))
+            Ok(("tree.diff".into(), sorted_object(params), opts.compact))
         }
         InspectCommand::A11yAudit(opts) => {
-            let mut params = Map::new();
+            let mut params = Vec::new();
             if let Some(w) = &opts.window {
-                params.insert("window".into(), json!(w));
+                params.push(("window".into(), json!(w)));
             }
             if opts.contrast {
-                params.insert("contrast".into(), json!(true));
+                params.push(("contrast".into(), json!(true)));
             }
             if let Some(min_target) = opts.min_target_size {
-                params.insert("minTargetSize".into(), json!(min_target));
+                params.push(("minTargetSize".into(), json!(min_target)));
             }
             if !opts.disable.is_empty() {
-                params.insert("disable".into(), json!(opts.disable));
+                params.push(("disable".into(), json!(opts.disable)));
             }
             if !opts.allow_keys.is_empty() {
-                params.insert("allowKeys".into(), json!(opts.allow_keys));
+                params.push(("allowKeys".into(), json!(opts.allow_keys)));
             }
-            Ok(("a11y.audit".into(), Value::Object(params), opts.compact))
+            Ok(("a11y.audit".into(), sorted_object(params), opts.compact))
         }
         InspectCommand::Action(opts) => {
-            let mut params = Map::new();
+            let mut params = vec![
+                ("revision".into(), json!(opts.revision)),
+                ("action".into(), json!(opts.action)),
+            ];
             if let Some(w) = &opts.window {
-                params.insert("window".into(), json!(w));
+                params.push(("window".into(), json!(w)));
             }
-            params.insert("revision".into(), json!(opts.revision));
             match &opts.target {
                 InspectActionTarget::NodeId(id) => {
-                    params.insert("nodeId".into(), json!(id));
+                    params.push(("nodeId".into(), json!(id)));
                 }
                 InspectActionTarget::Key(key) => {
-                    params.insert("key".into(), json!(key));
+                    params.push(("key".into(), json!(key)));
                 }
             }
-            params.insert("action".into(), json!(opts.action));
             if let Some(cid) = &opts.custom_id {
-                params.insert("customId".into(), json!(cid));
+                params.push(("customId".into(), json!(cid)));
             }
             if let Some(af) = opts.await_frame {
-                params.insert("awaitFrame".into(), json!(af));
+                params.push(("awaitFrame".into(), json!(af)));
             }
             if let Some(t) = opts.timeout {
-                params.insert("timeout".into(), json!(t));
+                params.push(("timeout".into(), json!(t)));
             }
-            Ok(("action".into(), Value::Object(params), opts.compact))
+            Ok(("action".into(), sorted_object(params), opts.compact))
         }
         InspectCommand::Input(opts) => {
             let payload = load_json_source(&opts.source, stdin)?;
@@ -243,74 +242,72 @@ pub(crate) fn build_rpc_call_with_reader<R: Read>(
         }
         InspectCommand::Snap(opts) => {
             let abs_out = resolve_output_path(&opts.out, None)?;
-            let mut params = Map::new();
-            params.insert("path".into(), json!(abs_out.to_string_lossy()));
+            let mut params = vec![("path".into(), json!(abs_out.to_string_lossy()))];
             if let Some(w) = &opts.window {
-                params.insert("window".into(), json!(w));
+                params.push(("window".into(), json!(w)));
             }
             if let Some(r) = opts.rect {
-                params.insert("rect".into(), json!(r));
+                params.push(("rect".into(), json!(r)));
             }
-            Ok(("snap".into(), Value::Object(params), opts.compact))
+            Ok(("snap".into(), sorted_object(params), opts.compact))
         }
         InspectCommand::CaptureSave(opts) => {
             let abs_out = resolve_output_path(&opts.out, Some("runecap"))?;
-            let mut params = Map::new();
-            params.insert("path".into(), json!(abs_out.to_string_lossy()));
+            let mut params = vec![("path".into(), json!(abs_out.to_string_lossy()))];
             if let Some(w) = &opts.window {
-                params.insert("window".into(), json!(w));
+                params.push(("window".into(), json!(w)));
             }
             if let Some(mb) = opts.max_bytes {
-                params.insert("maxBytes".into(), json!(mb));
+                params.push(("maxBytes".into(), json!(mb)));
             }
             if let Some(bid) = &opts.build_id {
-                params.insert("buildId".into(), json!(bid));
+                params.push(("buildId".into(), json!(bid)));
             }
             if !opts.allow_keys.is_empty() {
-                params.insert("allowKeys".into(), json!(opts.allow_keys));
+                params.push(("allowKeys".into(), json!(opts.allow_keys)));
             }
-            Ok(("capture.save".into(), Value::Object(params), opts.compact))
+            Ok(("capture.save".into(), sorted_object(params), opts.compact))
         }
         InspectCommand::Wait(opts) => {
-            let mut params = Map::new();
+            let mut params = Vec::new();
             if let Some(w) = &opts.window {
-                params.insert("window".into(), json!(w));
+                params.push(("window".into(), json!(w)));
             }
             if let Some(k) = &opts.key {
-                params.insert("key".into(), json!(k));
+                params.push(("key".into(), json!(k)));
             }
             if let Some(t) = &opts.text {
-                params.insert("text".into(), json!(t));
+                params.push(("text".into(), json!(t)));
             }
             if opts.idle {
-                params.insert("idle".into(), json!(true));
+                params.push(("idle".into(), json!(true)));
             }
             if let Some(f) = opts.frame {
-                params.insert("frame".into(), json!(f));
+                params.push(("frame".into(), json!(f)));
             }
             if let Some(to) = opts.timeout {
-                params.insert("timeout".into(), json!(to));
+                params.push(("timeout".into(), json!(to)));
             }
-            Ok(("wait".into(), Value::Object(params), opts.compact))
+            Ok(("wait".into(), sorted_object(params), opts.compact))
         }
         InspectCommand::Clock(opts) => {
-            let mut params = Map::new();
+            let mut params = Vec::new();
             if let Some(w) = &opts.window {
-                params.insert("window".into(), json!(w));
+                params.push(("window".into(), json!(w)));
             }
             if let Some(m) = &opts.mode {
-                params.insert("mode".into(), json!(m));
+                params.push(("mode".into(), json!(m)));
             }
             if let Some(adv) = opts.advance {
-                params.insert("advance".into(), json!(adv));
+                params.push(("advance".into(), json!(adv)));
             }
             if let Some(af) = opts.await_frame {
-                params.insert("awaitFrame".into(), json!(af));
+                params.push(("awaitFrame".into(), json!(af)));
             }
             if let Some(to) = opts.timeout {
-                params.insert("timeout".into(), json!(to));
+                params.push(("timeout".into(), json!(to)));
             }
-            Ok(("clock".into(), Value::Object(params), opts.compact))
+            Ok(("clock".into(), sorted_object(params), opts.compact))
         }
         InspectCommand::Call(opts) => {
             let params = match &opts.params {
@@ -333,9 +330,13 @@ pub(crate) fn build_rpc_call_with_reader<R: Read>(
 #[cold]
 #[inline(never)]
 fn format_rpc_error(method: &str, err: &Value) -> CliError {
-    let code = &err["code"];
-    let message = err["message"].as_str().unwrap_or("unknown error");
+    let code = DisplayValue(get_or_null(err, "code"));
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown error");
     if let Some(data) = err.get("data").filter(|d| !d.is_null()) {
+        let data = DisplayValue(data);
         CliError::new(format!("{method} failed ({code}): {message} ({data})"))
     } else {
         CliError::new(format!("{method} failed ({code}): {message}"))
@@ -382,33 +383,21 @@ pub(crate) fn execute_rpc_command_with_reader<R: Read>(
 /// Formats a JSON-RPC result value according to `--compact`.
 pub fn format_json_output(value: &Value, compact: bool) -> Result<String, CliError> {
     if compact {
-        serde_json::to_string(value)
+        rune_json::to_string(value)
     } else {
-        serde_json::to_string_pretty(value)
+        rune_json::to_string_pretty(value)
     }
     .map_err(serialize_reply_err)
 }
 
 #[cold]
 #[inline(never)]
-fn serialize_reply_err(e: serde_json::Error) -> CliError {
+fn serialize_reply_err(e: JsonError) -> CliError {
     CliError::new(format!("failed to serialize JSON reply: {e}"))
 }
 
-fn write_json_output<W: Write>(
-    mut writer: W,
-    value: &Value,
-    compact: bool,
-) -> Result<(), CliError> {
-    let res = if compact {
-        serde_json::to_writer(&mut writer, value)
-    } else {
-        serde_json::to_writer_pretty(&mut writer, value)
-    };
-    res.map_err(serialize_reply_err)?;
-    writer
-        .write_all(b"\n")
-        .and_then(|()| writer.flush())
+fn write_json_output<W: Write>(writer: W, value: &Value, compact: bool) -> Result<(), CliError> {
+    write_line(writer, value, !compact)
         .map_err(|e| error_fmt(format_args!("failed to write JSON reply: {e}")))
 }
 

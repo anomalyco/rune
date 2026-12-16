@@ -1,7 +1,7 @@
 //! Zero-DOM RFC 8259 streaming JSON cursor for bounded `.runecap` decoding.
 //!
 //! Parses typed `.runecap` v1 payloads directly from validated UTF-8 bytes without materializing
-//! a `serde_json::Value` tree, enforces a strict container nesting depth cap, and skips unknown
+//! a `rune_json::Value` tree, enforces a strict container nesting depth cap, and skips unknown
 //! keys with zero heap allocations.
 
 use std::borrow::Cow;

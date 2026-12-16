@@ -316,10 +316,10 @@ shortcut_basename = "Orbit From Cargo"
             ingested.targets[0].checksum.to_hex(),
             art.sha256.as_deref().unwrap()
         );
-        let receipt_json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&rpath).unwrap()).unwrap();
-        let art_obj = receipt_json["artifacts"][0].as_object().expect("artifact object");
-        assert!(!art_obj.contains_key("update_target"));
+        let receipt_json =
+            rune_json::parse_owned(&fs::read_to_string(&rpath).unwrap()).unwrap();
+        let art_obj = receipt_json.get("artifacts").and_then(|v| v.index(0)).expect("artifact object");
+        assert!(art_obj.is_object() && art_obj.get("update_target").is_none());
 
         // Verify unsigned overlay layout, 8-byte alignment, footer magic, SetupMeta, and ZIP contents.
         let setup_bytes = fs::read(&art.path).unwrap();
@@ -341,25 +341,21 @@ shortcut_basename = "Orbit From Cargo"
             (unsigned_launcher_len + 7) & !7,
             "pre-existing WIN_CERTIFICATE must be stripped from launcher base before overlay"
         );
-        assert_eq!(parsed.meta["name"].as_str(), Some("Orbit Studio"));
-        assert_eq!(parsed.meta["shortcut_basename"].as_str(), Some("Orbit Studio"));
-        assert_eq!(parsed.meta["app_id"].as_str(), Some("com.acme.orbit"));
-        assert_eq!(parsed.meta["version"].as_str(), Some("2.4.0"));
-        assert_eq!(parsed.meta["exe"].as_str(), Some("orbit.exe"));
-        assert_eq!(parsed.meta["publisher"].as_str(), Some("Acme Corp"));
-        assert_eq!(parsed.meta["scheme"].as_str(), Some("orbit"));
-        assert_eq!(parsed.meta["extra_schemes"], serde_json::json!(["orbit-beta"]));
-        assert_eq!(parsed.meta["payload_format"].as_str(), Some("zip"));
-        assert_eq!(parsed.meta["file_types"][0]["ext"].as_str(), Some("orb"));
-        assert_eq!(
-            parsed.meta["file_types"][0]["mime"].as_str(),
-            Some("application/x-orbit")
-        );
-        assert_eq!(
-            parsed.meta["file_types"][0]["prog_id"].as_str(),
-            Some("com.acme.orbit.doc")
-        );
-        assert_eq!(parsed.meta["file_types"][0]["role"].as_str(), Some("Editor"));
+        let meta_str = |k: &str| parsed.meta.get(k).and_then(rune_json::Value::as_str);
+        assert_eq!(meta_str("name"), Some("Orbit Studio"));
+        assert_eq!(meta_str("shortcut_basename"), Some("Orbit Studio"));
+        assert_eq!(meta_str("app_id"), Some("com.acme.orbit"));
+        assert_eq!(meta_str("version"), Some("2.4.0"));
+        assert_eq!(meta_str("exe"), Some("orbit.exe"));
+        assert_eq!(meta_str("publisher"), Some("Acme Corp"));
+        assert_eq!(meta_str("scheme"), Some("orbit"));
+        assert_eq!(parsed.meta.get("extra_schemes"), Some(&crate::json::json!(["orbit-beta"])));
+        assert_eq!(meta_str("payload_format"), Some("zip"));
+        let ft0 = parsed.meta.get("file_types").and_then(|v| v.index(0)).expect("file_types[0]");
+        assert_eq!(ft0.get("ext").and_then(rune_json::Value::as_str), Some("orb"));
+        assert_eq!(ft0.get("mime").and_then(rune_json::Value::as_str), Some("application/x-orbit"));
+        assert_eq!(ft0.get("prog_id").and_then(rune_json::Value::as_str), Some("com.acme.orbit.doc"));
+        assert_eq!(ft0.get("role").and_then(rune_json::Value::as_str), Some("Editor"));
 
         let payload_slice = &setup_bytes[parsed.footer.payload_offset as usize
             ..(parsed.footer.payload_offset + parsed.footer.payload_len) as usize];

@@ -8,10 +8,11 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value, json};
+use rune_json::{JsonError, Value};
 
 use crate::CliError;
 use crate::args::{InspectMcpArgs, error_fmt};
+use crate::json::{get_or_null, json, obj_get, obj_set, parse_str, sorted_object, write_line};
 
 pub use catalog::{map_mcp_tool_to_method, mcp_tool_catalog};
 
@@ -142,12 +143,12 @@ fn message_fmt(args: std::fmt::Arguments<'_>) -> String {
 /// Groups a multi-step `events` array into ordered timestamp buckets when `awaitFrame` is enabled
 /// and events carry at least two distinct finite `"t"` values. Returns `None` when the request
 /// should be forwarded as a single atomic `input` RPC call.
-fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Value>>> {
-    match params.get("awaitFrame") {
+fn split_paced_input_buckets(params: &[(String, Value)]) -> Option<Vec<Vec<Value>>> {
+    match obj_get(params, "awaitFrame") {
         None | Some(Value::Null) | Some(Value::Bool(true)) => {}
         _ => return None,
     }
-    if let Some(t) = params.get("timeout")
+    if let Some(t) = obj_get(params, "timeout")
         && !t.is_null()
         && !t
             .as_f64()
@@ -155,7 +156,7 @@ fn split_paced_input_buckets(params: &Map<String, Value>) -> Option<Vec<Vec<Valu
     {
         return None;
     }
-    let events = params.get("events")?.as_array()?;
+    let events = obj_get(params, "events")?.as_array()?;
     if events.len() < 2 {
         return None;
     }
@@ -206,8 +207,8 @@ pub fn forward_input_rpc(
         return forward(&inspect_rpc("input", params.clone()));
     };
 
-    let window = obj.get("window").cloned();
-    let total_timeout = obj.get("timeout").and_then(Value::as_f64);
+    let window = obj_get(obj, "window").cloned();
+    let total_timeout = obj_get(obj, "timeout").and_then(Value::as_f64);
     #[allow(clippy::disallowed_methods)] // rune-cli is native-only and intentionally avoids rune-core
     let started = Instant::now();
     let step_count = buckets.len();
@@ -215,17 +216,18 @@ pub fn forward_input_rpc(
     let mut last_resp: Option<Value> = None;
 
     for bucket in buckets {
-        let mut step_params = Map::new();
+        let mut step_params = vec![
+            ("events".into(), Value::Array(bucket)),
+            ("awaitFrame".into(), Value::Bool(true)),
+        ];
         if let Some(w) = &window {
-            step_params.insert("window".into(), w.clone());
+            step_params.push(("window".into(), w.clone()));
         }
-        step_params.insert("events".into(), Value::Array(bucket));
-        step_params.insert("awaitFrame".into(), Value::Bool(true));
         if let Some(limit) = total_timeout {
             let remaining = (limit - started.elapsed().as_secs_f64()).max(0.0);
-            step_params.insert("timeout".into(), json!(remaining));
+            step_params.push(("timeout".into(), json!(remaining)));
         }
-        let resp = forward(&inspect_rpc("input", Value::Object(step_params)))?;
+        let resp = forward(&inspect_rpc("input", sorted_object(step_params)))?;
         if resp.get("error").is_some() {
             return Ok(resp);
         }
@@ -240,8 +242,8 @@ pub fn forward_input_rpc(
 
     let mut final_resp = last_resp.unwrap_or_else(|| json!({ "jsonrpc": "2.0", "id": 1, "result": {} }));
     if let Some(res) = final_resp.get_mut("result").and_then(Value::as_object_mut) {
-        res.insert("dispatched".into(), json!(total_dispatched));
-        res.insert("steps".into(), json!(step_count));
+        obj_set(res, "dispatched", json!(total_dispatched));
+        obj_set(res, "steps", json!(step_count));
     }
     Ok(final_resp)
 }
@@ -304,14 +306,12 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
 }
 
 fn write_json_line<W: Write>(writer: &mut BufWriter<W>, value: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, value)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
+    write_line(&mut *writer, value, false)
 }
 
 #[cold]
 #[inline(never)]
-fn invalid_rpc_reply(e: serde_json::Error) -> CliError {
+fn invalid_rpc_reply(e: JsonError) -> CliError {
     CliError::new(format!("invalid JSON-RPC reply: {e}"))
 }
 
@@ -352,7 +352,7 @@ fn send_inspect_rpc_loopback_tcp(addr_str: &str, request: &Value) -> Result<Valu
     let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
         .map_err(|e| error_fmt(format_args!("failed to read reply from tcp://{addr}: {e}")))?
         .ok_or_else(|| CliError::new("inspector socket closed before replying"))?;
-    serde_json::from_str(&line).map_err(invalid_rpc_reply)
+    parse_str(&line).map_err(invalid_rpc_reply)
 }
 
 /// Sends one newline-delimited JSON-RPC 2.0 request to a local `rune-inspect` socket, Windows
@@ -385,7 +385,7 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
             .map_err(|e| error_fmt(format_args!("failed to read reply: {e}")))?
             .ok_or_else(|| CliError::new("inspector socket closed before replying"))?;
-        serde_json::from_str(&line).map_err(invalid_rpc_reply)
+        parse_str(&line).map_err(invalid_rpc_reply)
     }
 
     #[cfg(windows)]
@@ -436,7 +436,7 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
             .map_err(|e| error_fmt(format_args!("failed to read pipe reply: {e}")))?
             .ok_or_else(|| CliError::new("inspector pipe closed before replying"))?;
-        serde_json::from_str(&line).map_err(invalid_rpc_reply)
+        parse_str(&line).map_err(invalid_rpc_reply)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -479,7 +479,7 @@ pub fn handle_mcp_request(
         "ping" => Some(mcp_result(id_val, json!({}))),
         "tools/list" => Some(mcp_result(id_val, mcp_tool_catalog())),
         "tools/call" => {
-            let params = &req["params"];
+            let params = get_or_null(req, "params");
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 let message = "tools/call requires string \"name\"";
                 return Some(mcp_error(id_val, -32602, message));
@@ -504,11 +504,11 @@ pub fn handle_mcp_request(
                 Ok(resp) => {
                     let is_err = resp.get("error").is_some();
                     let body = if is_err {
-                        &resp["error"]
+                        get_or_null(&resp, "error")
                     } else {
-                        &resp["result"]
+                        get_or_null(&resp, "result")
                     };
-                    let text = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
+                    let text = rune_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
                     (text, is_err)
                 }
                 Err(err) => (err.message, true),
@@ -539,7 +539,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
         if trimmed.is_empty() {
             continue;
         }
-        let req: Value = match serde_json::from_str(trimmed) {
+        let req: Value = match parse_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
                 let resp = mcp_error_fmt(Value::Null, -32700, format_args!("parse error: {err}"));

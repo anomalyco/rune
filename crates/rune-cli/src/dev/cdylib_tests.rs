@@ -205,10 +205,10 @@ fn shadow_copy_filenames_and_stale_generation_cleanup_keep_last_two() {
     assert!(staging.join("notes.txt").exists());
     assert!(staging.join("current.json").is_file());
 
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
-    assert_eq!(manifest["generation"], 5);
-    assert!(manifest["path"].as_str().unwrap().ends_with("gen-5.dll"));
+    let manifest =
+        crate::json::parse_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
+    assert_eq!(manifest.get("generation").and_then(rune_json::Value::as_u64), Some(5));
+    assert!(manifest.get("path").and_then(rune_json::Value::as_str).unwrap().ends_with("gen-5.dll"));
 
     assert_eq!(cleanup_stale_generations(&staging, 1), 1);
     assert!(!staging.join("gen-4.dll").exists());
@@ -232,18 +232,18 @@ fn notify_callback_fires_after_atomic_rename_and_before_manifest_and_cleanup() {
         callback_ran = true;
         assert_eq!(dest, staging.join("gen-3.dll"));
         assert_eq!(fs::read(dest).unwrap(), b"v3");
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
-        assert_eq!(manifest["generation"], 2);
+        let manifest =
+            crate::json::parse_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
+        assert_eq!(manifest.get("generation").and_then(rune_json::Value::as_u64), Some(2));
         assert!(staging.join("gen-1.dll").exists());
     })
     .unwrap();
 
     assert!(callback_ran);
     assert_eq!(staged, staging.join("gen-3.dll"));
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
-    assert_eq!(manifest["generation"], 3);
+    let manifest =
+        crate::json::parse_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
+    assert_eq!(manifest.get("generation").and_then(rune_json::Value::as_u64), Some(3));
     assert!(!staging.join("gen-1.dll").exists());
     assert!(staging.join("gen-2.dll").exists());
     assert!(staging.join("gen-3.dll").exists());
