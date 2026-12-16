@@ -5,6 +5,7 @@
 
 use crate::popup::{
     PopupAnchorRect, PopupConstraintAdjustment, PopupPlacement, sanitize_scale_factor,
+    sanitize_shadow_insets,
 };
 
 /// Physical desktop or root-window rectangle in device pixels (`(x, y)` may be negative on
@@ -115,6 +116,112 @@ pub(crate) fn anchor_probe_point(
 pub(crate) fn physical_to_logical(px: i32, py: i32, scale_factor: f32) -> (f32, f32) {
     let scale = sanitize_scale_factor(scale_factor);
     (px as f32 / scale, py as f32 / scale)
+}
+
+/// Returns effective logical shadow insets: sanitized `requested` only when `translucent` is
+/// `true`, and `0.0` on opaque fallbacks so padding never draws an opaque rim.
+pub(crate) fn effective_shadow_insets(requested: f32, translucent: bool) -> f32 {
+    if translucent {
+        sanitize_shadow_insets(requested)
+    } else {
+        0.0
+    }
+}
+
+/// Converts logical `effective_bleed` into physical shadow-margin pixels at `scale_factor`.
+pub(crate) fn shadow_bleed_px(effective_bleed: f32, scale_factor: f32) -> u32 {
+    let bleed = sanitize_shadow_insets(effective_bleed);
+    if bleed > 0.0 {
+        let scale = sanitize_scale_factor(scale_factor);
+        (bleed * scale).round().max(0.0) as u32
+    } else {
+        0
+    }
+}
+
+/// Computes a single uniform physical shadow-margin pixel count and its exact matching logical
+/// inset (in points) that fits symmetrically on BOTH axes of a `(card_w, card_h)` card inside
+/// `max_dim` at `scale_factor`.
+///
+/// Both axes always clamp together to the same uniform `pad_px` so the physical surface,
+/// `PopupHost::effective_shadow_insets`, `PopupContent` viewport (`logical + 2 * effective_bleed`),
+/// and nested popup anchor origins remain strictly 1:1 even near texture-dimension limits.
+pub(crate) fn uniform_shadow_bleed(
+    card_w: u32,
+    card_h: u32,
+    requested_bleed: f32,
+    scale_factor: f32,
+    max_dim: u32,
+) -> (u32, f32) {
+    let scale = sanitize_scale_factor(scale_factor);
+    let requested_px = shadow_bleed_px(requested_bleed, scale);
+    if requested_px == 0 {
+        return (0, 0.0);
+    }
+    let max_dim = max_dim.max(1);
+    let max_pad_x = max_dim.saturating_sub(card_w) / 2;
+    let max_pad_y = max_dim.saturating_sub(card_h) / 2;
+    let pad_px = requested_px.min(max_pad_x).min(max_pad_y);
+    if pad_px == 0 {
+        (0, 0.0)
+    } else {
+        (pad_px, pad_px as f32 / scale)
+    }
+}
+
+/// Computes physical surface pixel dimensions for a popup whose logical card size is
+/// `(logical_w, logical_h)` with symmetric logical `effective_bleed`, matching
+/// [`expand_physical_rect_for_shadow`].
+#[cfg_attr(not(any(target_os = "windows", x11)), allow(dead_code))]
+pub(crate) fn surface_physical_size(
+    logical_w: f32,
+    logical_h: f32,
+    effective_bleed: f32,
+    scale_factor: f32,
+    max_dim: u32,
+) -> (u32, u32) {
+    let scale = sanitize_scale_factor(scale_factor);
+    let max_dim = max_dim.max(1);
+    let card_w = (logical_w.max(1.0) * scale)
+        .round()
+        .clamp(1.0, max_dim as f32) as u32;
+    let card_h = (logical_h.max(1.0) * scale)
+        .round()
+        .clamp(1.0, max_dim as f32) as u32;
+    let (pad_px, _) = uniform_shadow_bleed(card_w, card_h, effective_bleed, scale, max_dim);
+    let pad = pad_px.saturating_mul(2);
+    (
+        card_w.saturating_add(pad).max(1),
+        card_h.saturating_add(pad).max(1),
+    )
+}
+
+/// Expands a resolved logical-card `DesktopPhysicalRect` outward uniformly on all four sides by
+/// [`uniform_shadow_bleed`] without re-clamping against the monitor work area (so flip/slide
+/// thresholds stay anchored to the logical card), returning `(expanded_rect, effective_bleed)`.
+pub(crate) fn expand_physical_rect_for_shadow(
+    card_rect: DesktopPhysicalRect,
+    requested_bleed: f32,
+    scale_factor: f32,
+    max_dim: u32,
+) -> (DesktopPhysicalRect, f32) {
+    let (pad_px, effective_bleed) = uniform_shadow_bleed(
+        card_rect.width,
+        card_rect.height,
+        requested_bleed,
+        scale_factor,
+        max_dim,
+    );
+    if pad_px == 0 {
+        return (card_rect, 0.0);
+    }
+    let expanded = DesktopPhysicalRect::new(
+        card_rect.x.saturating_sub(pad_px as i32),
+        card_rect.y.saturating_sub(pad_px as i32),
+        card_rect.width.saturating_add(pad_px.saturating_mul(2)),
+        card_rect.height.saturating_add(pad_px.saturating_mul(2)),
+    );
+    (expanded, effective_bleed)
 }
 
 /// Clamps a physical interval `[pos, pos + len]` inside `[min_bound, max_bound]` when sliding,

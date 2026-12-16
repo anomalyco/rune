@@ -21,8 +21,9 @@
 //!   errors can never fire.
 
 use crate::popup::{
-    AxisSide, PopupAnchorEdge, PopupConstraintAdjustment, PopupFallbackReason, PopupGravity,
-    PopupPlacement, sanitize_scale_factor,
+    AxisSide, MAX_POPUP_SHADOW_INSETS, PopupAnchorEdge, PopupConstraintAdjustment,
+    PopupFallbackReason, PopupGravity, PopupPlacement, sanitize_scale_factor,
+    sanitize_shadow_insets,
 };
 
 /// Minimum `xdg_wm_base` / `xdg_positioner` / `xdg_popup` version that supports
@@ -162,6 +163,10 @@ pub(crate) struct PopupBufferLayout {
     pub logical_width: i32,
     /// Positive logical height sent to `xdg_surface.set_window_geometry` (`>= 1`).
     pub logical_height: i32,
+    /// Symmetric non-negative logical shadow inset (`0..=MAX_POPUP_SHADOW_INSETS`) passed as
+    /// `(x, y)` to `xdg_surface.set_window_geometry(bleed, bleed, logical_width, logical_height)`
+    /// while the `wl_surface` buffer expands to `(logical_width + 2*bleed, logical_height + 2*bleed)`.
+    pub shadow_insets: i32,
     /// Physical pixel width passed to `wgpu::Surface::configure` (`1..=max_dim`).
     pub buffer_width: u32,
     /// Physical pixel height passed to `wgpu::Surface::configure` (`1..=max_dim`).
@@ -218,6 +223,19 @@ pub(crate) fn requires_viewport_scale(scale_factor: f32) -> bool {
     (scale - scale.round()).abs() > 1e-4
 }
 
+/// Converts logical shadow insets (in points) into non-negative Wayland integer logical points
+/// (`0..=MAX_POPUP_SHADOW_INSETS`) for `xdg_surface.set_window_geometry` and buffer expansion.
+#[cfg_attr(
+    not(any(
+        test,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn wayland_shadow_insets_i32(shadow_insets: f32) -> i32 {
+    sanitize_shadow_insets(shadow_insets).ceil() as i32
+}
+
 /// Computes exact physical buffer dimensions and Wayland scale/viewport settings for a popup of
 /// logical size `(logical_w, logical_h)` at `scale_factor`.
 ///
@@ -232,6 +250,7 @@ pub(crate) fn requires_viewport_scale(scale_factor: f32) -> bool {
 ///   [`PopupFallbackReason::UnsupportedFractionalScale`], and rejects integer buffers that would
 ///   exceed `max_dim` (breaking `buffer_dim == logical_dim * buffer_scale`) with
 ///   [`PopupFallbackReason::InvalidPlacement`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_popup_buffer_layout(
     logical_w: f32,
     logical_h: f32,
@@ -240,12 +259,16 @@ pub(crate) fn compute_popup_buffer_layout(
     has_viewport: bool,
     surface_version: u32,
     max_dim: u32,
+    shadow_insets: i32,
 ) -> Result<PopupBufferLayout, PopupFallbackReason> {
     if !logical_w.is_finite() || !logical_h.is_finite() || logical_w <= 0.0 || logical_h <= 0.0 {
         return Err(PopupFallbackReason::InvalidPlacement);
     }
     let lw = round_positive_i32(logical_w);
     let lh = round_positive_i32(logical_h);
+    let bleed = shadow_insets.clamp(0, MAX_POPUP_SHADOW_INSETS as i32);
+    let sw = lw.saturating_add(bleed.saturating_mul(2));
+    let sh = lh.saturating_add(bleed.saturating_mul(2));
     let scale = sanitize_scale_factor(scale_factor);
     let max_u64 = u64::from(max_dim.max(1));
 
@@ -277,10 +300,11 @@ pub(crate) fn compute_popup_buffer_layout(
         return Ok(PopupBufferLayout {
             logical_width: lw,
             logical_height: lh,
-            buffer_width: scale_dim(lw),
-            buffer_height: scale_dim(lh),
+            shadow_insets: bleed,
+            buffer_width: scale_dim(sw),
+            buffer_height: scale_dim(sh),
             buffer_scale: 1,
-            viewport_destination: Some((lw, lh)),
+            viewport_destination: Some((sw, sh)),
         });
     }
 
@@ -292,14 +316,15 @@ pub(crate) fn compute_popup_buffer_layout(
         return Err(PopupFallbackReason::UnsupportedFractionalScale);
     }
     let f = u64::from(factor as u32);
-    let raw_w = (lw as u64).saturating_mul(f);
-    let raw_h = (lh as u64).saturating_mul(f);
+    let raw_w = (sw as u64).saturating_mul(f);
+    let raw_h = (sh as u64).saturating_mul(f);
     if raw_w == 0 || raw_h == 0 || raw_w > max_u64 || raw_h > max_u64 {
         return Err(PopupFallbackReason::InvalidPlacement);
     }
     Ok(PopupBufferLayout {
         logical_width: lw,
         logical_height: lh,
+        shadow_insets: bleed,
         buffer_width: raw_w as u32,
         buffer_height: raw_h as u32,
         buffer_scale: factor,

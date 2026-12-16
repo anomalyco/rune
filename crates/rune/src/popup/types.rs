@@ -20,6 +20,19 @@ pub const MAX_POPUPS_PER_HOST: usize = 32;
 /// Maximum buffered [`PopupNotification`] entries held by a single [`PopupHost`](super::PopupHost).
 pub const MAX_NOTIFICATIONS_PER_HOST: usize = 256;
 
+/// Maximum symmetric logical shadow-inset margin (in points) permitted on a [`PopupSpec`].
+pub const MAX_POPUP_SHADOW_INSETS: f32 = 128.0;
+
+/// Sanitizes a logical shadow-inset margin: non-finite or non-positive values clamp to `0.0`,
+/// and positive values clamp to [`MAX_POPUP_SHADOW_INSETS`].
+pub(crate) fn sanitize_shadow_insets(pts: f32) -> f32 {
+    if pts.is_finite() && pts > 0.0 {
+        pts.min(MAX_POPUP_SHADOW_INSETS)
+    } else {
+        0.0
+    }
+}
+
 /// Unique opaque identifier for a popup opened through a [`PopupHost`](super::PopupHost).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PopupId(u64);
@@ -478,6 +491,8 @@ pub struct PopupSpec {
     dismiss_on_escape: bool,
     dismiss_on_parent_deactivate: bool,
     passive: bool,
+    native_shadow: bool,
+    shadow_insets: f32,
     usable_area: Option<PopupAnchorRect>,
 }
 
@@ -494,6 +509,8 @@ impl PopupSpec {
             dismiss_on_escape: true,
             dismiss_on_parent_deactivate: true,
             passive: false,
+            native_shadow: true,
+            shadow_insets: 0.0,
             usable_area: None,
         }
     }
@@ -557,6 +574,31 @@ impl PopupSpec {
         self
     }
 
+    /// Controls whether the platform window manager draws a native OS drop shadow around the
+    /// popup surface (default `true`).
+    ///
+    /// Set to `false` when the popup draws its own client-side `.elevate(...)` shadow inside a
+    /// transparent surface expanded by [`Self::shadow_insets`], preventing double shadows or dark
+    /// WindowServer rims on macOS.
+    pub const fn native_shadow(mut self, enabled: bool) -> Self {
+        self.native_shadow = enabled;
+        self
+    }
+
+    /// Expands the popup's transparent backing surface outward by `pts` logical points on all
+    /// four sides so client-drawn shadows can bleed cleanly beyond the logical card bounds
+    /// without affecting anchor alignment or screen-edge flip/slide thresholds (default `0.0`).
+    ///
+    /// Non-finite or non-positive values clamp to `0.0`, and values above
+    /// [`MAX_POPUP_SHADOW_INSETS`] clamp to [`MAX_POPUP_SHADOW_INSETS`]. Backends on opaque WSI
+    /// fallbacks clamp effective insets to `0.0` at open time; query
+    /// [`PopupHost::popup_supports_transparency`](super::PopupHost::popup_supports_transparency)
+    /// or [`PopupHost::effective_shadow_insets`](super::PopupHost::effective_shadow_insets).
+    pub fn shadow_insets(mut self, pts: f32) -> Self {
+        self.shadow_insets = sanitize_shadow_insets(pts);
+        self
+    }
+
     /// Supplies an optional usable work-area hint (in parent-surface logical points) for in-window
     /// fallback positioning or host clamping.
     pub const fn usable_area(mut self, area: PopupAnchorRect) -> Self {
@@ -590,6 +632,12 @@ impl PopupSpec {
     }
     pub const fn is_passive(&self) -> bool {
         self.passive
+    }
+    pub const fn has_native_shadow(&self) -> bool {
+        self.native_shadow
+    }
+    pub const fn get_shadow_insets(&self) -> f32 {
+        self.shadow_insets
     }
     pub const fn get_usable_area(&self) -> Option<PopupAnchorRect> {
         self.usable_area

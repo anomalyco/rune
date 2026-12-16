@@ -9,7 +9,9 @@ use super::super::types::{
     PopupNotification, PopupParent,
 };
 use super::content::PopupContent;
-use super::{PendingFrameWait, PopupEntry, PopupHost, PresentOutcome, SubtreeFocus};
+use super::{
+    PendingFrameWait, PopupEntry, PopupHost, PresentOutcome, SubtreeFocus, expand_surface_rect,
+};
 
 /// Queues `id` once on `list` for a deferred present retry.
 fn defer(list: Option<&mut Vec<PopupId>>, id: PopupId) {
@@ -188,22 +190,24 @@ impl PopupHost {
             .get(&id)
             .is_some_and(|e| e.content.is_none() && need_runtime);
         let sender = should_alloc.then(|| self.ensure_action_queue().sender(id));
+        let bleed = self.effective_shadow_insets(id);
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
+        let surface_rect = expand_surface_rect(rect, bleed);
         if entry.content.is_none()
             && let Some(sender) = sender
         {
             entry.content = Some(Box::new(PopupContent::new_context(
                 sender,
-                (rect.width(), rect.height()),
+                (surface_rect.width(), surface_rect.height()),
                 scale_factor,
                 dark,
                 srgb,
             )));
         }
         if let Some(content) = entry.content.as_deref_mut() {
-            content.prepare(rect, scale_factor, dark, srgb, now);
+            content.prepare(surface_rect, scale_factor, dark, srgb, now);
         }
         true
     }
@@ -332,6 +336,25 @@ impl PopupHost {
                 }
             }
         }
+    }
+
+    /// True when open popup `id`'s native backing surface supports per-pixel alpha transparency
+    /// (macOS `NSPanel`, Wayland `wl_surface`, Win32 DirectComposition, or X11 32-bit ARGB visual),
+    /// or `false` when `id` is closed or backed by an opaque WSI fallback that clamped
+    /// `shadow_insets` to `0.0`.
+    pub fn popup_supports_transparency(&self, id: PopupId) -> bool {
+        self.entries.get(&id).is_some_and(|e| e.state.is_open())
+            && self.backend.as_ref().supports_transparency(id)
+    }
+
+    /// Effective symmetric logical shadow bleed (in points) active on open popup `id`'s backing
+    /// surface. Returns `0.0` when `id` is not open, when no insets were requested, or when an
+    /// opaque WSI fallback clamped requested insets to `0.0`.
+    pub fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
+            return 0.0;
+        }
+        self.backend.as_ref().effective_shadow_insets(id)
     }
 
     /// Latest committed rectangle translated into root parent-window content-local logical points

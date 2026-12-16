@@ -37,9 +37,11 @@ use crate::popup::{
 };
 use crate::runtime::RuntimeCore;
 
+use crate::popup::desktop_geometry::{shadow_bleed_px, surface_physical_size};
+
 use self::geometry::{
     MonitorWorkArea, ResolvedWin32Popup, anchor_probe_screen_point, dpi_to_scale,
-    rescale_popup_rect, resolve_popup_geometry,
+    rescale_popup_rect_with_shadow, resolve_popup_geometry_with_shadow,
 };
 use self::input::{PopupWindowData, Win32Event, Win32EventInbox};
 use self::machine::{
@@ -59,7 +61,19 @@ struct Win32PopupEntry {
     state: Win32PopupState,
     hwnd: HWND,
     parent_popup: Option<PopupId>,
+    translucent: bool,
+    requested_shadow_insets: f32,
+    effective_shadow_insets: f32,
     window_data: Rc<PopupWindowData>,
+}
+
+impl Win32PopupEntry {
+    fn max_dim(&self) -> u32 {
+        self.surface.as_ref().map_or_else(
+            surface::live_max_texture_dim,
+            Win32PopupSurface::max_texture_dim,
+        )
+    }
 }
 
 /// Native Win32 [`PopupBackend`] owned by [`crate::popup::PopupHost`] on Windows.
@@ -127,13 +141,20 @@ impl Win32PopupBackend {
                     .get(&parent_id)
                     .filter(|e| e.state.is_live())
                     .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
-                let origin = entry
+                let raw_origin = entry
                     .state
                     .physical_rect()
                     .map(|r| (r.x, r.y))
                     .or_else(|| query_client_origin(entry.hwnd))
                     .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
-                Ok((entry.hwnd, origin))
+                let pad = shadow_bleed_px(
+                    entry.effective_shadow_insets,
+                    entry.state.scale_factor().unwrap_or(1.0),
+                ) as i32;
+                Ok((
+                    entry.hwnd,
+                    (raw_origin.0.saturating_add(pad), raw_origin.1.saturating_add(pad)),
+                ))
             }
             None => {
                 let origin = query_client_origin(root_hwnd)
@@ -149,12 +170,20 @@ impl Win32PopupBackend {
         placement: &PopupPlacement,
         fallback_scale: f32,
         max_dim: u32,
-    ) -> ResolvedWin32Popup {
+        requested_bleed: f32,
+    ) -> (ResolvedWin32Popup, f32) {
         let scale = dpi_to_scale(query_window_dpi(owner_hwnd), fallback_scale);
         let probe = anchor_probe_screen_point(parent_origin, placement.anchor_rect(), scale);
         let work_area =
             query_monitor_work_area(owner_hwnd, probe).unwrap_or(MonitorWorkArea::new(0, 0, 0, 0));
-        resolve_popup_geometry(placement, parent_origin, work_area, scale, max_dim)
+        resolve_popup_geometry_with_shadow(
+            placement,
+            parent_origin,
+            work_area,
+            scale,
+            max_dim,
+            requested_bleed,
+        )
     }
 
     fn apply_geometry_effects(
@@ -192,8 +221,6 @@ impl Win32PopupBackend {
     ) -> Result<PresentOutcome, PopupFallbackReason> {
         let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
         let scale = sanitize_scale_factor(scale_factor);
-        let phys_w = (rect.width().max(1.0) * scale).round().max(1.0) as u32;
-        let phys_h = (rect.height().max(1.0) * scale).round().max(1.0) as u32;
 
         let (outcome, revealed_grab) = {
             let entry = self
@@ -204,6 +231,13 @@ impl Win32PopupBackend {
             if entry.window_data.is_destroyed() {
                 return Err(PopupFallbackReason::SurfaceCreationFailed);
             }
+            let (phys_w, phys_h) = surface_physical_size(
+                rect.width(),
+                rect.height(),
+                entry.effective_shadow_insets,
+                scale,
+                entry.max_dim(),
+            );
             entry.window_data.set_scale(scale);
             for effect in step_lifecycle(
                 &mut entry.state,
@@ -418,20 +452,22 @@ impl PopupBackend for Win32PopupBackend {
 
         let (owner_hwnd, parent_origin) =
             self.resolve_owner_and_origin(root_hwnd, req.parent_popup)?;
-        let resolved = Self::resolve_placement_for_owner(
-            owner_hwnd,
-            parent_origin,
-            req.placement,
-            req.scale_factor,
-            surface::live_max_texture_dim(),
-        );
-
         let use_dcomp = surface::prefers_direct_composition();
         let chrome = resolve_popup_window_chrome(
             dark_mode::windows_build(),
             use_dcomp,
             is_hwnd_topmost(owner_hwnd),
             req.passive,
+        );
+        let translucent = chrome.dwm.supports_transparency();
+        let requested_shadow_insets = chrome.dwm.effective_shadow_insets(req.shadow_insets);
+        let (resolved, effective_shadow_insets) = Self::resolve_placement_for_owner(
+            owner_hwnd,
+            parent_origin,
+            req.placement,
+            req.scale_factor,
+            surface::live_max_texture_dim(),
+            requested_shadow_insets,
         );
         let window_data = PopupWindowData::new(
             req.id,
@@ -479,6 +515,9 @@ impl PopupBackend for Win32PopupBackend {
                 state,
                 hwnd,
                 parent_popup: req.parent_popup,
+                translucent,
+                requested_shadow_insets,
+                effective_shadow_insets,
                 window_data,
             },
         );
@@ -540,27 +579,22 @@ impl PopupBackend for Win32PopupBackend {
         if !is_hwnd_on_current_thread(root_hwnd) {
             return Err(PopupFallbackReason::OffUiThread);
         }
-        let parent_popup = self
-            .popups
-            .get(&id)
-            .filter(|e| e.state.is_open())
-            .ok_or(PopupFallbackReason::ParentPopupNotMapped)?
-            .parent_popup;
+        let (parent_popup, max_dim, req_bleed) = {
+            let entry = self
+                .popups
+                .get(&id)
+                .filter(|e| e.state.is_open())
+                .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+            (entry.parent_popup, entry.max_dim(), entry.requested_shadow_insets)
+        };
         let (owner_hwnd, parent_origin) = self.resolve_owner_and_origin(root_hwnd, parent_popup)?;
-        let max_dim = self
-            .popups
-            .get(&id)
-            .and_then(|e| e.surface.as_ref())
-            .map_or_else(
-                surface::live_max_texture_dim,
-                Win32PopupSurface::max_texture_dim,
-            );
-        let resolved = Self::resolve_placement_for_owner(
+        let (resolved, effective_bleed) = Self::resolve_placement_for_owner(
             owner_hwnd,
             parent_origin,
             placement,
             scale_factor,
             max_dim,
+            req_bleed,
         );
         let configure_serial = self.alloc_configure_serial();
 
@@ -568,6 +602,7 @@ impl PopupBackend for Win32PopupBackend {
             .popups
             .get_mut(&id)
             .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+        entry.effective_shadow_insets = effective_bleed;
         entry.window_data.set_scale(resolved.scale_factor);
         let effects = step_lifecycle(
             &mut entry.state,
@@ -589,19 +624,12 @@ impl PopupBackend for Win32PopupBackend {
         scale_factor: f32,
     ) -> Result<(), PopupFallbackReason> {
         let new_scale = sanitize_scale_factor(scale_factor);
-        let Some((hwnd, cur_rect, cur_scale, parent_popup, max_dim)) =
-            self.popups.get(&id).and_then(|e| {
-                let rect = e.state.physical_rect()?;
-                let scale = e.state.scale_factor()?;
-                let max_dim = e.surface.as_ref().map_or_else(
-                    surface::live_max_texture_dim,
-                    Win32PopupSurface::max_texture_dim,
-                );
-                Some((e.hwnd, rect, scale, e.parent_popup, max_dim))
-            })
-        else {
-            return Ok(());
-        };
+        let Some((hwnd, cur_rect, cur_logical, cur_scale, parent_popup, max_dim, old_bleed, req_bleed)) =
+            self.popups.get(&id).and_then(|e| Some((
+                e.hwnd, e.state.physical_rect()?, e.state.logical_rect()?, e.state.scale_factor()?,
+                e.parent_popup, e.max_dim(), e.effective_shadow_insets, e.requested_shadow_insets,
+            )))
+        else { return Ok(()); };
         if (cur_scale - new_scale).abs() <= f32::EPSILON {
             return Ok(());
         }
@@ -610,23 +638,16 @@ impl PopupBackend for Win32PopupBackend {
             .parent_hwnd
             .and_then(|root| self.resolve_owner_and_origin(root, parent_popup).ok())
             .map_or((cur_rect.x, cur_rect.y), |(_, origin)| origin);
-        let logical_size = (
-            (cur_rect.width as f32 / cur_scale).max(1.0),
-            (cur_rect.height as f32 / cur_scale).max(1.0),
-        );
         let work_area = query_monitor_work_area(hwnd, (cur_rect.x, cur_rect.y))
             .unwrap_or(MonitorWorkArea::new(0, 0, 0, 0));
-        let (phys_rect, logical_rect) = rescale_popup_rect(
-            (cur_rect.x, cur_rect.y),
-            parent_origin,
-            logical_size,
-            work_area,
-            new_scale,
-            max_dim,
+        let (phys_rect, logical_rect, next_bleed) = rescale_popup_rect_with_shadow(
+            (cur_rect.x, cur_rect.y), parent_origin, (cur_logical.width(), cur_logical.height()),
+            work_area, cur_scale, new_scale, max_dim, old_bleed, req_bleed,
         );
         let configure_serial = self.alloc_configure_serial();
 
         if let Some(entry) = self.popups.get_mut(&id) {
+            entry.effective_shadow_insets = next_bleed;
             entry.window_data.set_scale(new_scale);
             let effects = step_lifecycle(
                 &mut entry.state,
@@ -640,6 +661,16 @@ impl PopupBackend for Win32PopupBackend {
             Self::apply_geometry_effects(id, entry, &self.inbox, effects);
         }
         Ok(())
+    }
+
+    fn supports_transparency(&self, id: PopupId) -> bool {
+        self.popups.get(&id).is_some_and(|e| e.translucent)
+    }
+
+    fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        self.popups
+            .get(&id)
+            .map_or(0.0, |e| e.effective_shadow_insets)
     }
 
     fn destroy(&mut self, id: PopupId) {

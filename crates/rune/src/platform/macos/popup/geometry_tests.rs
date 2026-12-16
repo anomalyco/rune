@@ -53,7 +53,7 @@ fn resolve_macos_popup_frame_flips_above_dock_and_preserves_gap_and_retina_size(
     let anchor = PopupAnchorRect::new(40.0, 690.0, 120.0, 30.0);
     let placement = PopupPlacement::below(anchor, (200.0, 140.0), 6.0);
 
-    let resolved = resolve_macos_popup_frame(&placement, (100.0, 100.0), screen, 8192)
+    let resolved = resolve_macos_popup_frame(&placement, (100.0, 100.0), screen, 8192, 0.0)
         .expect("resolved frame");
 
     assert!(resolved.flipped_y, "must flip above anchor to clear Dock");
@@ -87,7 +87,7 @@ fn resolve_macos_popup_frame_flips_below_menu_bar_and_slides_horizontally() {
     let placement = PopupPlacement::above(anchor, (180.0, 100.0), 4.0)
         .constraints(PopupConstraintAdjustment::FLIP_Y | PopupConstraintAdjustment::SLIDE_X);
 
-    let resolved = resolve_macos_popup_frame(&placement, (1200.0, 30.0), screen, 8192)
+    let resolved = resolve_macos_popup_frame(&placement, (1200.0, 30.0), screen, 8192, 0.0)
         .expect("resolved frame");
 
     assert!(
@@ -126,7 +126,7 @@ fn resolve_macos_popup_frame_resizes_when_taller_than_visible_area() {
         .constraints(PopupConstraintAdjustment::ALL);
 
     let resolved =
-        resolve_macos_popup_frame(&placement, (0.0, 25.0), screen, 8192).expect("resized");
+        resolve_macos_popup_frame(&placement, (0.0, 25.0), screen, 8192, 0.0).expect("resized");
     assert!(resolved.resized_y);
     assert_eq!(resolved.parent_local_rect.height(), 435.0);
     assert_eq!(resolved.physical_size, (300, 653));
@@ -154,7 +154,7 @@ fn resolve_macos_popup_frame_handles_nested_child_origin_and_secondary_display()
 
     let submenu = PopupPlacement::right_of(row, (200.0, 120.0), 4.0);
     let resolved =
-        resolve_macos_popup_frame(&submenu, parent_popup_origin, picked, 8192).expect("submenu");
+        resolve_macos_popup_frame(&submenu, parent_popup_origin, picked, 8192, 0.0).expect("submenu");
     assert!(
         resolved.flipped_x,
         "submenu must flip to left of parent menu"
@@ -217,7 +217,8 @@ fn point_conversions_and_invalid_inputs_are_guarded() {
             &PopupPlacement::at_point(10.0, 10.0, (100.0, 100.0)),
             (f32::NAN, 0.0),
             primary_retina_screen(),
-            8192
+            8192,
+            0.0,
         )
         .is_none()
     );
@@ -315,4 +316,61 @@ fn macos_wheel_input_handles_precise_notched_and_shift_routing() {
     assert_eq!(nan.dy, 0.0);
     assert!(nan.ticks.is_none() && nan.ticks_x.is_none());
     assert!(nan.cancelled);
+}
+
+#[test]
+fn resolve_macos_popup_frame_flips_on_logical_bounds_then_expands_appkit_frame_by_shadow_insets() {
+    let screen = primary_retina_screen();
+    // visibleFrame top-down Y range is [25, 830] (Dock occupies [830, 900]).
+    // Case 1: Logical card ends right at y = 826 (4 pt above Dock), while card + 16 pt bleed would
+    // cross y = 842 into the Dock. Flip MUST NOT trigger because the logical card still fits!
+    let anchor_fits = PopupAnchorRect::new(40.0, 592.0, 120.0, 28.0); // bottom = 620, screen = 720
+    let placement_fits = PopupPlacement::below(anchor_fits, (200.0, 100.0), 6.0);
+    let base_fits =
+        resolve_macos_popup_frame(&placement_fits, (100.0, 100.0), screen, 8192, 0.0).expect("base");
+    let bleed_fits =
+        resolve_macos_popup_frame(&placement_fits, (100.0, 100.0), screen, 8192, 16.0)
+            .expect("bleed");
+    assert!(!base_fits.flipped_y);
+    assert!(
+        !bleed_fits.flipped_y,
+        "shadow_insets must not shift the logical screen-edge flip threshold"
+    );
+    assert_eq!(bleed_fits.parent_local_rect, base_fits.parent_local_rect);
+    assert_eq!(bleed_fits.global_top_left, base_fits.global_top_left);
+    assert_eq!(
+        bleed_fits.appkit_frame,
+        AppKitRect::new(
+            base_fits.appkit_frame.x - 16.0,
+            base_fits.appkit_frame.y - 16.0,
+            base_fits.appkit_frame.width + 32.0,
+            base_fits.appkit_frame.height + 32.0,
+        )
+    );
+    // At 2x Retina: logical (200x100) + 2*16 = (232x132) -> (464x264) physical pixels.
+    assert_eq!(bleed_fits.physical_size, (464, 264));
+
+    // Case 2: Logical card itself overflows the Dock -> flips above based strictly on logical
+    // bounds, then expands the flipped appkit_frame outward by 16 pt on all four sides.
+    let anchor_overflow = PopupAnchorRect::new(40.0, 620.0, 120.0, 28.0);
+    let placement_overflow = PopupPlacement::below(anchor_overflow, (200.0, 160.0), 6.0);
+    let base_flip =
+        resolve_macos_popup_frame(&placement_overflow, (100.0, 100.0), screen, 8192, 0.0)
+            .expect("base flip");
+    let bleed_flip =
+        resolve_macos_popup_frame(&placement_overflow, (100.0, 100.0), screen, 8192, 16.0)
+            .expect("bleed flip");
+    assert!(base_flip.flipped_y && bleed_flip.flipped_y);
+    assert_eq!(bleed_flip.parent_local_rect, base_flip.parent_local_rect);
+    assert_eq!(bleed_flip.global_top_left, base_flip.global_top_left);
+    assert_eq!(
+        bleed_flip.appkit_frame,
+        AppKitRect::new(
+            base_flip.appkit_frame.x - 16.0,
+            base_flip.appkit_frame.y - 16.0,
+            base_flip.appkit_frame.width + 32.0,
+            base_flip.appkit_frame.height + 32.0,
+        )
+    );
+    assert_eq!(bleed_flip.physical_size, (464, 384));
 }

@@ -127,6 +127,7 @@ pub(crate) struct RawOpenParams<'a> {
     pub scale_factor: f32,
     pub grab: Option<WireGrabRequest>,
     pub passive: bool,
+    pub shadow_insets: f32,
 }
 
 fn invoke_wakers(wakers: Vec<Rc<dyn Fn()>>) {
@@ -313,7 +314,7 @@ pub(crate) fn drain_pending_and_wake(display_ptr: usize) {
 
 /// Opens a Wayland `xdg_popup` with a real Rune-owned [`surface::PopupSurface`] attached before
 /// `get_popup`, `xdg_popup.grab`, and initial `wl_surface.commit()`.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
 pub(crate) fn open_for_window(
     key: WirePopupKey,
     window: &Window,
@@ -322,6 +323,7 @@ pub(crate) fn open_for_window(
     scale_factor: f32,
     grab: Option<WireGrabRequest>,
     passive: bool,
+    shadow_insets: f32,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     let _display_ptr = check_wayland_window(window)?;
     if !surface::has_live_gpu() {
@@ -355,6 +357,7 @@ pub(crate) fn open_for_window(
                 scale_factor,
                 grab,
                 passive,
+                shadow_insets,
             },
             parent_surface_id,
             SurfaceMode::Wgpu,
@@ -511,6 +514,15 @@ pub(crate) fn is_frame_pending(display_ptr: usize, key: WirePopupKey) -> bool {
                 .is_some_and(|s| !s.frame_state.ready())
     })
     .unwrap_or(false)
+}
+
+/// Returns the effective logical shadow bleed (in points) for live popup `key`, or `None` when
+/// `key` is not tracked on `display_ptr`.
+pub(crate) fn effective_shadow_insets(display_ptr: usize, key: WirePopupKey) -> Option<f32> {
+    try_with_live_controller(display_ptr, |c| {
+        c.state.staged.get(&key).map(|s| s.shadow_insets as f32)
+    })
+    .flatten()
 }
 
 enum ParentEventKind {

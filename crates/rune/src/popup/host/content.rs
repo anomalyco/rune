@@ -385,14 +385,12 @@ impl PopupHost {
         let dark = self.system_dark;
         let srgb = self.srgb_blend;
         let default_scale = self.scale_factor;
+        let bleed = self.effective_shadow_insets(id);
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
         let scale = entry.effective_scale(default_scale);
-        let size = entry
-            .state
-            .rect()
-            .map_or(entry.initial_size, |r| (r.width(), r.height()));
+        let size = entry.surface_size(bleed);
         let slot = entry.content.get_or_insert_with(|| {
             Box::new(PopupContent::new_context(sender, size, scale, dark, srgb))
         });
@@ -421,12 +419,10 @@ impl PopupHost {
         let dark = self.system_dark;
         let srgb = self.srgb_blend;
         let default_scale = self.scale_factor;
+        let bleed = self.effective_shadow_insets(id);
         if let Some(entry) = self.entries.get_mut(&id) {
             let scale = entry.effective_scale(default_scale);
-            let size = entry
-                .state
-                .rect()
-                .map_or(entry.initial_size, |r| (r.width(), r.height()));
+            let size = entry.surface_size(bleed);
             entry.content = Some(Box::new(PopupContent::new_context(
                 sender, size, scale, dark, srgb,
             )));
@@ -518,12 +514,10 @@ impl PopupHost {
             let dark = self.system_dark;
             let srgb = self.srgb_blend;
             let default_scale = self.scale_factor;
+            let bleed = self.effective_shadow_insets(id);
             if let Some(entry) = self.entries.get_mut(&id) {
                 let scale = entry.effective_scale(default_scale);
-                let size = entry
-                    .state
-                    .rect()
-                    .map_or(entry.initial_size, |r| (r.width(), r.height()));
+                let size = entry.surface_size(bleed);
                 entry.content = Some(Box::new(PopupContent::new_stateful(
                     state, view, size, scale, dark, srgb,
                 )));

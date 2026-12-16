@@ -559,6 +559,7 @@ mod wire_tests {
                     scale_factor: 1.0,
                     grab: None,
                     passive: false,
+                    shadow_insets: 0.0,
                 },
             )
         };
@@ -588,6 +589,7 @@ mod wire_tests {
                         scale_factor: 1.0,
                         grab: None,
                         passive: false,
+                        shadow_insets: 0.0,
                     },
                 )
             }
@@ -609,6 +611,7 @@ mod wire_tests {
                     scale_factor: 1.0,
                     grab: None,
                     passive: false,
+                    shadow_insets: 0.0,
                 },
             )
         };
@@ -657,6 +660,7 @@ mod wire_tests {
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 555, required: true }),
                     passive: false,
+                    shadow_insets: 0.0,
                 },
             )
         }
@@ -701,6 +705,7 @@ mod wire_tests {
                     scale_factor: 2.0,
                     grab: None,
                     passive: false,
+                    shadow_insets: 0.0,
                 },
             )
         };
@@ -721,6 +726,7 @@ mod wire_tests {
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 556, required: true }),
                     passive: false,
+                    shadow_insets: 0.0,
                 },
             )
         };
@@ -790,6 +796,7 @@ mod wire_tests {
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 557, required: true }),
                     passive: false,
+                    shadow_insets: 0.0,
                 },
             )
         }
@@ -872,6 +879,7 @@ mod wire_tests {
                     scale_factor: 1.0,
                     grab: None,
                     passive: false,
+                    shadow_insets: 0.0,
                 },
             )
         }

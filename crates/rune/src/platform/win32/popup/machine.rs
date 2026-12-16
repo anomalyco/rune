@@ -76,6 +76,16 @@ impl Win32PopupState {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) const fn logical_rect(self) -> Option<PopupAnchorRect> {
+        match self {
+            Self::Opening { logical_rect, .. } | Self::Open { logical_rect, .. } => {
+                Some(logical_rect)
+            }
+            Self::Closed | Self::Closing { .. } => None,
+        }
+    }
+
     pub(crate) const fn scale_factor(self) -> Option<f32> {
         match self {
             Self::Opening { scale_factor, .. } | Self::Open { scale_factor, .. } => {
@@ -483,6 +493,22 @@ pub(crate) enum PopupDwmChrome {
     /// Opaque `DxgiFromHwnd` fallback on Windows 10 (build < 22000): use `CS_DROPSHADOW` class
     /// style without calling Win11-only DWM corner attributes.
     OpaqueWin10DropShadow,
+}
+
+impl PopupDwmChrome {
+    /// True when this Win32 popup uses DirectComposition per-pixel alpha transparency.
+    pub(crate) const fn supports_transparency(self) -> bool {
+        matches!(self, Self::TransparentDirectComposition)
+    }
+
+    /// Resolves effective logical shadow insets for this chrome policy (`0.0` on opaque fallbacks
+    /// so shadow bleed never renders as an opaque dark frame).
+    pub(crate) fn effective_shadow_insets(self, requested: f32) -> f32 {
+        crate::popup::desktop_geometry::effective_shadow_insets(
+            requested,
+            self.supports_transparency(),
+        )
+    }
 }
 
 /// Complete Win32 creation styles and DWM chrome policy for a floating popup window.

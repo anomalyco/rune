@@ -15,8 +15,11 @@ use crate::popup::{
 };
 use crate::runtime::{RuntimeCore, Waker};
 
+use crate::popup::desktop_geometry::{shadow_bleed_px, surface_physical_size};
+
 use super::geometry::{
-    anchor_probe_root_point, rescale_x11_popup_rect, resolve_x11_popup_geometry,
+    MAX_X11_WINDOW_DIM, anchor_probe_root_point, rescale_x11_popup_rect_with_shadow,
+    resolve_x11_popup_geometry_with_shadow,
 };
 use super::machine::{
     X11GrabEffect, X11GrabEvent, X11GrabState, X11HitWindow, X11PopupEffect, X11PopupEvent,
@@ -34,7 +37,19 @@ pub(super) struct X11PopupEntry {
     pub(super) state: X11PopupState,
     pub(super) xwindow: u32,
     pub(super) parent_popup: Option<PopupId>,
+    pub(super) translucent: bool,
+    pub(super) requested_shadow_insets: f32,
+    pub(super) effective_shadow_insets: f32,
     pub(super) dismiss_on_escape: bool,
+}
+
+impl X11PopupEntry {
+    fn max_dim(&self) -> u32 {
+        self.surface
+            .as_ref()
+            .map_or_else(live_max_texture_dim, X11PopupSurface::max_texture_dim)
+            .clamp(1, MAX_X11_WINDOW_DIM)
+    }
 }
 
 /// Non-blocking support probe for an X11 `winit::window::Window`.
@@ -207,12 +222,20 @@ impl X11PopupBackend {
                     .get(&parent_id)
                     .filter(|e| e.state.is_live())
                     .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
-                let origin = entry
+                let raw_origin = entry
                     .state
                     .physical_rect()
                     .map(|r| (r.x, r.y))
                     .or_else(|| conn.window_root_origin(entry.xwindow))
                     .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+                let pad = shadow_bleed_px(
+                    entry.effective_shadow_insets,
+                    entry.state.scale_factor().unwrap_or(1.0),
+                ) as i32;
+                let origin = (
+                    raw_origin.0.saturating_add(pad),
+                    raw_origin.1.saturating_add(pad),
+                );
                 Ok((entry.xwindow, origin))
             }
             None => {
@@ -222,6 +245,84 @@ impl X11PopupBackend {
                 Ok((root_xid, origin))
             }
         }
+    }
+
+    fn present_inner(
+        &mut self,
+        id: PopupId,
+        configure_serial: Option<u32>,
+        rect: PopupAnchorRect,
+        scale_factor: f32,
+        rt: Option<&mut RuntimeCore>,
+    ) -> Result<PresentOutcome, PopupFallbackReason> {
+        let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
+        if self.display_dead {
+            return Err(PopupFallbackReason::BackendError);
+        }
+        let translucent = self
+            .conn
+            .as_ref()
+            .ok_or(PopupFallbackReason::BackendError)?
+            .is_translucent();
+        let scale = sanitize_scale_factor(scale_factor);
+        let mut map_win: Option<(u32, bool)> = None;
+        let outcome = {
+            let entry = self
+                .popups
+                .get_mut(&id)
+                .filter(|e| e.state.is_live())
+                .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+            let (phys_w, phys_h) = surface_physical_size(
+                rect.width(),
+                rect.height(),
+                entry.effective_shadow_insets,
+                scale,
+                entry.max_dim(),
+            );
+            for effect in step_lifecycle(
+                &mut entry.state,
+                X11PopupEvent::SyncPhysicalSize {
+                    width: phys_w,
+                    height: phys_h,
+                },
+            ) {
+                if let X11PopupEffect::ConfigureGeometry { rect: phys } = effect
+                    && let Some(conn) = self.conn.as_ref()
+                {
+                    conn.configure_geometry(entry.xwindow, phys, entry.state.is_open());
+                }
+            }
+            let surf = entry
+                .surface
+                .as_mut()
+                .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
+            let outcome = surf.configure_and_present((phys_w, phys_h), translucent, rt)?;
+            if let Some(serial) = configure_serial
+                && outcome == PresentOutcome::Presented
+            {
+                for effect in step_lifecycle(
+                    &mut entry.state,
+                    X11PopupEvent::FramePresented {
+                        configure_serial: serial,
+                    },
+                ) {
+                    if matches!(effect, X11PopupEffect::MapAndRaise) {
+                        map_win = Some((entry.xwindow, entry.state.grab_attached()));
+                    }
+                }
+            }
+            outcome
+        };
+        if let Some((xwindow, wants_grab)) = map_win {
+            if let Some(conn) = self.conn.as_ref() {
+                conn.map_and_raise(xwindow);
+            }
+            if wants_grab {
+                self.apply_grab_event(X11GrabEvent::Acquire { id, window: xwindow });
+                self.wake_ui();
+            }
+        }
+        Ok(outcome)
     }
 
     pub(super) fn teardown_popup(&mut self, id: PopupId, external_destroy: bool) {
@@ -365,26 +466,27 @@ impl PopupBackend for X11PopupBackend {
             self.resolve_parent_xid_and_origin(root_xid, req.parent_popup)?;
         let scale = sanitize_scale_factor(req.scale_factor);
         let probe = anchor_probe_root_point(parent_origin, req.placement.anchor_rect(), scale);
-        let work_area = self
-            .conn
-            .as_ref()
-            .ok_or(PopupFallbackReason::BackendError)?
-            .work_area_for_probe(probe);
-        let resolved = resolve_x11_popup_geometry(
+        let (work_area, translucent) = {
+            let conn = self.conn.as_ref().ok_or(PopupFallbackReason::BackendError)?;
+            (conn.work_area_for_probe(probe), conn.is_translucent())
+        };
+        let (resolved, effective_shadow_insets) = resolve_x11_popup_geometry_with_shadow(
             req.placement,
             parent_origin,
             work_area,
             scale,
             live_max_texture_dim(),
+            req.shadow_insets,
+            translucent,
         )
         .ok_or(PopupFallbackReason::InvalidPlacement)?;
 
-        let (xwindow, raw_conn, screen_idx, translucent) = {
+        let (xwindow, raw_conn, screen_idx) = {
             let conn = self.conn.as_ref().ok_or(PopupFallbackReason::BackendError)?;
             let xid = conn
                 .create_popup_window(owner_xid, resolved.physical_rect, req.passive)
                 .ok_or(PopupFallbackReason::BackendError)?;
-            (xid, conn.raw_xcb_ptr(), conn.screen(), conn.is_translucent())
+            (xid, conn.raw_xcb_ptr(), conn.screen())
         };
 
         // SAFETY: `raw_conn` is our live owned `XCBConnection`, `xwindow` is our freshly
@@ -424,6 +526,9 @@ impl PopupBackend for X11PopupBackend {
                 state,
                 xwindow,
                 parent_popup: req.parent_popup,
+                translucent,
+                requested_shadow_insets: req.shadow_insets,
+                effective_shadow_insets,
                 dismiss_on_escape: req.dismiss_on_escape,
             },
         );
@@ -456,77 +561,7 @@ impl PopupBackend for X11PopupBackend {
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
-        if self.display_dead {
-            return Err(PopupFallbackReason::BackendError);
-        }
-        let translucent = self
-            .conn
-            .as_ref()
-            .ok_or(PopupFallbackReason::BackendError)?
-            .is_translucent();
-        let scale = sanitize_scale_factor(scale_factor);
-        let phys_w = (rect.width().max(1.0) * scale).round().max(1.0) as u32;
-        let phys_h = (rect.height().max(1.0) * scale).round().max(1.0) as u32;
-
-        let mut map_win: Option<(u32, bool)> = None;
-        let mut resize_win: Option<(u32, super::geometry::X11Rect, bool)> = None;
-
-        let outcome = {
-            let entry = self
-                .popups
-                .get_mut(&id)
-                .filter(|e| e.state.is_live())
-                .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
-            for effect in step_lifecycle(
-                &mut entry.state,
-                X11PopupEvent::SyncPhysicalSize {
-                    width: phys_w,
-                    height: phys_h,
-                },
-            ) {
-                if let X11PopupEffect::ConfigureGeometry { rect: phys } = effect {
-                    resize_win = Some((entry.xwindow, phys, entry.state.is_open()));
-                }
-            }
-            if let Some((xwin, phys, raise)) = resize_win
-                && let Some(conn) = self.conn.as_ref()
-            {
-                conn.configure_geometry(xwin, phys, raise);
-            }
-            let surf = entry
-                .surface
-                .as_mut()
-                .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
-            let outcome = surf.configure_and_present((phys_w, phys_h), translucent, rt)?;
-            if outcome == PresentOutcome::Presented {
-                for effect in step_lifecycle(
-                    &mut entry.state,
-                    X11PopupEvent::FramePresented {
-                        configure_serial: serial,
-                    },
-                ) {
-                    if matches!(effect, X11PopupEffect::MapAndRaise) {
-                        map_win = Some((entry.xwindow, entry.state.grab_attached()));
-                    }
-                }
-            }
-            outcome
-        };
-
-        if let Some((xwindow, wants_grab)) = map_win {
-            if let Some(conn) = self.conn.as_ref() {
-                conn.map_and_raise(xwindow);
-            }
-            if wants_grab {
-                self.apply_grab_event(X11GrabEvent::Acquire {
-                    id,
-                    window: xwindow,
-                });
-                self.wake_ui();
-            }
-        }
-        Ok(outcome)
+        self.present_inner(id, Some(serial), rect, scale_factor, rt)
     }
 
     fn present_frame(
@@ -536,42 +571,7 @@ impl PopupBackend for X11PopupBackend {
         scale_factor: f32,
         rt: Option<&mut RuntimeCore>,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
-        if self.display_dead {
-            return Err(PopupFallbackReason::BackendError);
-        }
-        let translucent = self
-            .conn
-            .as_ref()
-            .ok_or(PopupFallbackReason::BackendError)?
-            .is_translucent();
-        let scale = sanitize_scale_factor(scale_factor);
-        let phys_w = (rect.width().max(1.0) * scale).round().max(1.0) as u32;
-        let phys_h = (rect.height().max(1.0) * scale).round().max(1.0) as u32;
-
-        let entry = self
-            .popups
-            .get_mut(&id)
-            .filter(|e| e.state.is_live())
-            .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
-        for effect in step_lifecycle(
-            &mut entry.state,
-            X11PopupEvent::SyncPhysicalSize {
-                width: phys_w,
-                height: phys_h,
-            },
-        ) {
-            if let X11PopupEffect::ConfigureGeometry { rect: phys } = effect
-                && let Some(conn) = self.conn.as_ref()
-            {
-                conn.configure_geometry(entry.xwindow, phys, entry.state.is_open());
-            }
-        }
-        let surf = entry
-            .surface
-            .as_mut()
-            .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
-        surf.configure_and_present((phys_w, phys_h), translucent, rt)
+        self.present_inner(id, None, rect, scale_factor, rt)
     }
 
     fn reposition(
@@ -591,17 +591,18 @@ impl PopupBackend for X11PopupBackend {
             .map(|(xid, _)| xid)
             .or(self.parent_xid)
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
-        let (parent_popup, max_dim) = {
+        let (parent_popup, max_dim, req_bleed, translucent) = {
             let entry = self
                 .popups
                 .get(&id)
                 .filter(|e| e.state.is_open())
                 .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
-            let dim = entry
-                .surface
-                .as_ref()
-                .map_or_else(live_max_texture_dim, X11PopupSurface::max_texture_dim);
-            (entry.parent_popup, dim)
+            (
+                entry.parent_popup,
+                entry.max_dim(),
+                entry.requested_shadow_insets,
+                entry.translucent,
+            )
         };
 
         let (_, parent_origin) = self.resolve_parent_xid_and_origin(root_xid, parent_popup)?;
@@ -612,9 +613,16 @@ impl PopupBackend for X11PopupBackend {
             .as_ref()
             .ok_or(PopupFallbackReason::BackendError)?
             .work_area_for_probe(probe);
-        let resolved =
-            resolve_x11_popup_geometry(placement, parent_origin, work_area, scale, max_dim)
-                .ok_or(PopupFallbackReason::InvalidPlacement)?;
+        let (resolved, effective_bleed) = resolve_x11_popup_geometry_with_shadow(
+            placement,
+            parent_origin,
+            work_area,
+            scale,
+            max_dim,
+            req_bleed,
+            translucent,
+        )
+        .ok_or(PopupFallbackReason::InvalidPlacement)?;
 
         let configure_serial = self.alloc_configure_serial();
         let (xwindow, effects) = {
@@ -622,6 +630,7 @@ impl PopupBackend for X11PopupBackend {
                 .popups
                 .get_mut(&id)
                 .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+            entry.effective_shadow_insets = effective_bleed;
             let eff = step_lifecycle(
                 &mut entry.state,
                 X11PopupEvent::Reposition {
@@ -661,29 +670,44 @@ impl PopupBackend for X11PopupBackend {
         scale_factor: f32,
     ) -> Result<(), PopupFallbackReason> {
         let scale = sanitize_scale_factor(scale_factor);
-        let Some((xwindow, is_open, current_phys, logical_rect, max_dim)) =
-            self.popups.get(&id).and_then(|e| {
-                let phys = e.state.physical_rect()?;
-                let log = e.state.logical_rect()?;
-                let dim = e
-                    .surface
-                    .as_ref()
-                    .map_or_else(live_max_texture_dim, X11PopupSurface::max_texture_dim);
-                Some((e.xwindow, e.state.is_open(), phys, log, dim))
-            })
+        let Some((
+            xwindow,
+            is_open,
+            current_phys,
+            logical_rect,
+            old_scale,
+            max_dim,
+            old_bleed,
+            req_bleed,
+        )) = self.popups.get(&id).and_then(|e| {
+            Some((
+                e.xwindow,
+                e.state.is_open(),
+                e.state.physical_rect()?,
+                e.state.logical_rect()?,
+                e.state.scale_factor()?,
+                e.max_dim(),
+                e.effective_shadow_insets,
+                if e.translucent { e.requested_shadow_insets } else { 0.0 },
+            ))
+        })
         else {
             return Ok(());
         };
-        let new_phys = rescale_x11_popup_rect(
+        let (new_phys, next_bleed) = rescale_x11_popup_rect_with_shadow(
             current_phys,
             (logical_rect.width(), logical_rect.height()),
+            old_scale,
             scale,
             max_dim,
+            old_bleed,
+            req_bleed,
         );
         let effects = {
             let Some(entry) = self.popups.get_mut(&id) else {
                 return Ok(());
             };
+            entry.effective_shadow_insets = next_bleed;
             step_lifecycle(
                 &mut entry.state,
                 X11PopupEvent::ScaleChanged {
@@ -701,6 +725,16 @@ impl PopupBackend for X11PopupBackend {
             }
         }
         Ok(())
+    }
+
+    fn supports_transparency(&self, id: PopupId) -> bool {
+        self.popups.get(&id).is_some_and(|e| e.translucent)
+    }
+
+    fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        self.popups
+            .get(&id)
+            .map_or(0.0, |e| e.effective_shadow_insets)
     }
 
     fn destroy(&mut self, id: PopupId) {

@@ -168,13 +168,14 @@ pub(super) struct NativePopupPanel {
     view: Retained<NSView>,
     frame: AppKitRect,
     passive: bool,
+    native_shadow: bool,
 }
 
 impl NativePopupPanel {
     /// Creates a hidden borderless non-activating `NSPanel` configured for crisp Retina GPU
     /// rendering with zero focus or app-activation steal.
     #[allow(unsafe_code)]
-    pub(super) fn new(frame: AppKitRect, passive: bool) -> Option<Self> {
+    pub(super) fn new(frame: AppKitRect, passive: bool, native_shadow: bool) -> Option<Self> {
         let ns_frame = appkit_rect_to_ns(frame);
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         // SAFETY: Caller verified AppKit main thread; `RunePopupPanel` inherits from `NSPanel`,
@@ -211,7 +212,7 @@ impl NativePopupPanel {
         panel.set_floating_panel(true);
         panel.set_becomes_key_only_if_needed(true);
         panel.set_hides_on_deactivate(true);
-        panel.set_has_shadow(true);
+        panel.set_has_shadow(native_shadow);
         panel.set_opaque(false);
         panel.set_background_color(Some(&NSColor::clear_color()));
         panel.set_ignores_mouse_events(passive);
@@ -241,6 +242,7 @@ impl NativePopupPanel {
             view,
             frame,
             passive,
+            native_shadow,
         })
     }
 
@@ -277,11 +279,13 @@ impl NativePopupPanel {
             ];
         }
         self.panel.order_front(None);
-        self.panel.invalidate_shadow();
+        if self.native_shadow {
+            self.panel.invalidate_shadow();
+        }
     }
 
     /// Moves and/or resizes the panel atomically in AppKit screen coordinates and refreshes the
-    /// WindowServer drop shadow to match the new bounds.
+    /// WindowServer drop shadow to match the new bounds when `native_shadow` is enabled.
     pub(super) fn set_frame(&mut self, frame: AppKitRect) {
         if self.frame == frame {
             return;
@@ -291,7 +295,9 @@ impl NativePopupPanel {
         self.panel.set_frame(ns_rect, false);
         self.view
             .set_frame(NSRect::new(NSPoint::new(0.0, 0.0), ns_rect.size));
-        self.panel.invalidate_shadow();
+        if self.native_shadow {
+            self.panel.invalidate_shadow();
+        }
     }
 
     /// Detaches this panel from `parent` via `removeChildWindow:`.

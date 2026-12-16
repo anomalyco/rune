@@ -124,6 +124,30 @@ impl PopupEntry {
             ScaleAuthority::Parent => self.state.scale_factor().unwrap_or(fallback),
         }
     }
+
+    pub(super) fn surface_size(&self, effective_bleed: f32) -> (f32, f32) {
+        let (w, h) = self
+            .state
+            .rect()
+            .map_or(self.initial_size, |r| (r.width(), r.height()));
+        let pad = effective_bleed * 2.0;
+        (w + pad, h + pad)
+    }
+}
+
+pub(super) fn expand_surface_rect(
+    logical_rect: PopupAnchorRect,
+    effective_bleed: f32,
+) -> PopupAnchorRect {
+    if effective_bleed <= 0.0 {
+        return logical_rect;
+    }
+    PopupAnchorRect::new(
+        logical_rect.x() - effective_bleed,
+        logical_rect.y() - effective_bleed,
+        logical_rect.width() + effective_bleed * 2.0,
+        logical_rect.height() + effective_bleed * 2.0,
+    )
 }
 
 fn is_notification_evictable_first(n: &PopupNotification) -> bool {
@@ -437,6 +461,8 @@ impl PopupHost {
                 grab_required: spec.grab_policy() == PopupGrabPolicy::RequireGrab,
                 passive: spec.is_passive(),
                 dismiss_on_escape: spec.dismisses_on_escape(),
+                native_shadow: spec.has_native_shadow(),
+                shadow_insets: spec.get_shadow_insets(),
             },
         ) {
             Ok(attached) => attached,

@@ -16,7 +16,7 @@ use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporte
 use rune_core::linux_wayland::xdg::shell::client::xdg_surface::XdgSurface;
 use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
 
-use super::super::positioner::{ParentGeometry, XdgPositionerParams};
+use super::super::positioner::{ParentGeometry, XdgPositionerParams, wayland_shadow_insets_i32};
 use super::super::surface::PopupSurface;
 use super::dispatch::QueueState;
 use super::types::{
@@ -411,6 +411,7 @@ impl DisplayPopups {
                 grab_seat,
                 requested_width: params.width,
                 requested_height: params.height,
+                shadow_insets: wayland_shadow_insets_i32(req.shadow_insets),
                 phase: WirePopupPhase::PendingConfigure,
                 pending: StagedGeometry::None,
                 scale_state,

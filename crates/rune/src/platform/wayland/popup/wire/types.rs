@@ -359,6 +359,7 @@ pub(super) struct StagedConfigure {
     pub(super) grab_seat: Option<u32>,
     pub(super) requested_width: i32,
     pub(super) requested_height: i32,
+    pub(super) shadow_insets: i32,
     pub(super) phase: WirePopupPhase,
     pub(super) pending: StagedGeometry,
     pub(super) scale_state: WireScaleState,

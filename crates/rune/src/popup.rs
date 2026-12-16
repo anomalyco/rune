@@ -87,8 +87,15 @@ pub use retry::{
     all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
 ))]
 pub(crate) use types::AxisSide;
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
+))]
+pub(crate) use types::sanitize_shadow_insets;
 pub use types::{
-    MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUPS_PER_HOST, PopupAnchorEdge,
+    MAX_NOTIFICATIONS_PER_HOST, MAX_POPUP_DEPTH, MAX_POPUP_SHADOW_INSETS, MAX_POPUPS_PER_HOST,
+    PopupAnchorEdge,
     PopupAnchorRect, PopupConstraintAdjustment, PopupDismissReason, PopupFallbackReason,
     PopupGrabPolicy, PopupGravity, PopupHandle, PopupId, PopupInputKind, PopupNotification,
     PopupOutcome, PopupParent, PopupSerial, PopupSpec,

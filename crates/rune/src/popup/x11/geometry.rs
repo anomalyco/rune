@@ -11,7 +11,10 @@ pub(crate) use crate::popup::desktop_geometry::{
     ResolvedDesktopPopup as ResolvedX11Popup, anchor_probe_point as anchor_probe_root_point,
     physical_to_logical,
 };
-use crate::popup::desktop_geometry::{rescale_desktop_popup_rect, resolve_desktop_popup_geometry};
+use crate::popup::desktop_geometry::{
+    effective_shadow_insets, expand_physical_rect_for_shadow, rescale_desktop_popup_rect,
+    resolve_desktop_popup_geometry, shadow_bleed_px,
+};
 
 /// Maximum X11 protocol window width/height (`u16::MAX`).
 pub(crate) const MAX_X11_WINDOW_DIM: u32 = u16::MAX as u32;
@@ -138,6 +141,65 @@ pub(crate) fn rescale_x11_popup_rect(
         max_texture_dim.clamp(1, MAX_X11_WINDOW_DIM),
     )
     .0
+}
+
+/// Solves `placement` on logical card bounds inside `work_area`, then expands `physical_rect`
+/// outward by `shadow_insets` ONLY when `translucent` is `true` (32-bit ARGB visual); returns
+/// `effective_bleed == 0.0` on 24-bit opaque visuals so padding never draws an opaque rim.
+pub(crate) fn resolve_x11_popup_geometry_with_shadow(
+    placement: &PopupPlacement,
+    parent_root_origin: (i32, i32),
+    work_area: X11WorkArea,
+    scale_factor: f32,
+    max_texture_dim: u32,
+    shadow_insets: f32,
+    translucent: bool,
+) -> Option<(ResolvedX11Popup, f32)> {
+    let mut resolved = resolve_x11_popup_geometry(
+        placement,
+        parent_root_origin,
+        work_area,
+        scale_factor,
+        max_texture_dim,
+    )?;
+    let requested_bleed = effective_shadow_insets(shadow_insets, translucent);
+    let (expanded, effective_bleed) = expand_physical_rect_for_shadow(
+        resolved.physical_rect,
+        requested_bleed,
+        resolved.scale_factor,
+        max_texture_dim.clamp(1, MAX_X11_WINDOW_DIM),
+    );
+    resolved.physical_rect = expanded;
+    Some((resolved, effective_bleed))
+}
+
+/// Rescales an X11 popup across a scale change while preserving its logical card origin and
+/// re-applying uniform `requested_bleed` at `new_scale`, returning `(surface_rect, effective_bleed)`.
+#[cfg_attr(not(x11), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rescale_x11_popup_rect_with_shadow(
+    current_surface: X11Rect,
+    logical_size: (f32, f32),
+    old_scale: f32,
+    new_scale: f32,
+    max_texture_dim: u32,
+    old_effective_bleed: f32,
+    requested_bleed: f32,
+) -> (X11Rect, f32) {
+    let old_pad = shadow_bleed_px(old_effective_bleed, old_scale) as i32;
+    let card_origin = X11Rect::new(
+        current_surface.x.saturating_add(old_pad),
+        current_surface.y.saturating_add(old_pad),
+        current_surface.width,
+        current_surface.height,
+    );
+    let card_phys = rescale_x11_popup_rect(card_origin, logical_size, new_scale, max_texture_dim);
+    expand_physical_rect_for_shadow(
+        card_phys,
+        requested_bleed,
+        new_scale,
+        max_texture_dim.clamp(1, MAX_X11_WINDOW_DIM),
+    )
 }
 
 #[cfg(test)]

@@ -83,3 +83,62 @@ fn fractional_hidpi_scale_clamps_without_edge_spillover_and_validates_inputs() {
     );
     assert_eq!(physical_to_logical(150, 75, 1.5), (100.0, 50.0));
 }
+
+#[test]
+fn x11_shadow_insets_expand_only_on_32bit_argb_and_clamp_to_zero_on_24bit_opaque() {
+    let work = X11WorkArea::new(0, 32, 1920, 1040);
+    // Anchor positioned so logical card fits above bottom work-area edge without flipping,
+    // verifying shadow_insets does not shift flip threshold.
+    let anchor = PopupAnchorRect::new(100.0, 880.0, 120.0, 32.0);
+    let placement = PopupPlacement::below(anchor, (200.0, 120.0), 4.0);
+
+    let base = resolve_x11_popup_geometry(&placement, (0, 0), work, 1.0, 8192).expect("base");
+    let (argb, argb_bleed) =
+        resolve_x11_popup_geometry_with_shadow(&placement, (0, 0), work, 1.0, 8192, 16.0, true)
+            .expect("32-bit ARGB");
+    let (opaque, opaque_bleed) =
+        resolve_x11_popup_geometry_with_shadow(&placement, (0, 0), work, 1.0, 8192, 16.0, false)
+            .expect("24-bit opaque");
+
+    assert!(!base.flipped_y && !argb.flipped_y && !opaque.flipped_y);
+    assert_eq!(argb_bleed, 16.0);
+    assert_eq!(argb.logical_rect, base.logical_rect);
+    assert_eq!(
+        argb.physical_rect,
+        X11Rect::new(
+            base.physical_rect.x - 16,
+            base.physical_rect.y - 16,
+            base.physical_rect.width + 32,
+            base.physical_rect.height + 32,
+        )
+    );
+
+    assert_eq!(opaque_bleed, 0.0);
+    assert_eq!(opaque.logical_rect, base.logical_rect);
+    assert_eq!(opaque.physical_rect, base.physical_rect);
+
+    // Near max_texture_dim at 1.5x scale: logical (328x100) = 492x150 px against max_dim=512
+    // allows at most 10 px per side on X -> both axes clamp uniformly to 10 px (10/1.5 pt).
+    let wide = PopupPlacement::below(PopupAnchorRect::new(20.0, 40.0, 80.0, 24.0), (328.0, 100.0), 4.0);
+    let wide_base = resolve_x11_popup_geometry(&wide, (0, 0), work, 1.5, 512).expect("wide base");
+    let (wide_clamped, wide_bleed) =
+        resolve_x11_popup_geometry_with_shadow(&wide, (0, 0), work, 1.5, 512, 16.0, true)
+            .expect("wide clamped");
+    assert!((wide_bleed - (10.0 / 1.5)).abs() < 1e-4, "bleed={wide_bleed}");
+    assert_eq!(
+        wide_clamped.physical_rect,
+        X11Rect::new(
+            wide_base.physical_rect.x - 10,
+            wide_base.physical_rect.y - 10,
+            512,
+            170,
+        )
+    );
+    assert_eq!(
+        (
+            ((wide_clamped.logical_rect.width() + wide_bleed * 2.0) * 1.5).round() as u32,
+            ((wide_clamped.logical_rect.height() + wide_bleed * 2.0) * 1.5).round() as u32,
+        ),
+        (wide_clamped.physical_rect.width, wide_clamped.physical_rect.height)
+    );
+}

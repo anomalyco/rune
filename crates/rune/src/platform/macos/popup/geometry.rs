@@ -4,7 +4,9 @@
 //! Kept free of Objective-C imports so unit tests run natively on both Windows/Linux and macOS.
 
 use crate::input::host_events::{CompactOptF32, WheelInput};
-use crate::popup::{PopupAnchorRect, PopupPlacement, sanitize_scale_factor};
+use crate::popup::{
+    PopupAnchorRect, PopupPlacement, sanitize_scale_factor, sanitize_shadow_insets,
+};
 use crate::{GesturePhase, Mods};
 
 /// Default logical points scrolled per notched mouse-wheel line on macOS (matching Rune's
@@ -276,13 +278,14 @@ pub(crate) fn pick_screen_for_anchor(
 
 /// Resolves a Rune [`PopupPlacement`] anchored relative to `parent_content_origin` (in global
 /// top-down points) inside `screen.visible_frame`, applying Wayland-equivalent precedence
-/// (**Flip -> Slide -> Resize**) and converting the result into AppKit bottom-left coordinates
-/// and exact Retina physical pixel dimensions.
+/// (**Flip -> Slide -> Resize**) strictly on the logical card bounds before expanding
+/// `appkit_frame` and `physical_size` outward by `shadow_insets` on all four sides.
 pub(crate) fn resolve_macos_popup_frame(
     placement: &PopupPlacement,
     parent_content_origin: (f32, f32),
     screen: MacScreenMetrics,
     max_texture_dim: u32,
+    shadow_insets: f32,
 ) -> Option<ResolvedMacPopupFrame> {
     if !placement.is_valid()
         || !parent_content_origin.0.is_finite()
@@ -292,16 +295,27 @@ pub(crate) fn resolve_macos_popup_frame(
         return None;
     }
 
+    let bleed = sanitize_shadow_insets(shadow_insets);
     let scale_factor = sanitize_scale_factor(screen.backing_scale);
     let visible_top_left = appkit_to_top_left_rect(screen.primary_height, screen.visible_frame);
     let usable_area = screen_top_left_to_parent_local(parent_content_origin, visible_top_left);
     let resolved = placement.resolve_in_bounds(usable_area, scale_factor);
     let parent_local_rect = resolved.rect();
     let global_top_left = parent_local_to_screen_top_left(parent_content_origin, parent_local_rect);
-    let appkit_frame = top_left_to_appkit_rect(screen.primary_height, global_top_left);
+    let surface_top_left = if bleed > 0.0 {
+        PopupAnchorRect::new(
+            global_top_left.x() - bleed,
+            global_top_left.y() - bleed,
+            global_top_left.width() + bleed * 2.0,
+            global_top_left.height() + bleed * 2.0,
+        )
+    } else {
+        global_top_left
+    };
+    let appkit_frame = top_left_to_appkit_rect(screen.primary_height, surface_top_left);
     let physical_size = physical_drawable_size(
-        parent_local_rect.width(),
-        parent_local_rect.height(),
+        surface_top_left.width(),
+        surface_top_left.height(),
         scale_factor,
         max_texture_dim,
     )?;

@@ -1,8 +1,10 @@
 use crate::popup::{PopupAnchorRect, PopupConstraintAdjustment, PopupPlacement};
 
+use super::super::machine::{PopupDwmChrome, WIN11_CORNER_BUILD, resolve_popup_window_chrome};
 use super::{
     MonitorWorkArea, PhysicalRect, WIN32_DEFAULT_DPI, anchor_probe_screen_point, dpi_to_scale,
     physical_client_to_logical, rescale_popup_rect, resolve_popup_geometry,
+    resolve_popup_geometry_with_shadow,
 };
 
 #[test]
@@ -157,4 +159,131 @@ fn anchor_probe_point_and_rescale_handle_dpi_change_cleanly() {
     assert_eq!(log, PopupAnchorRect::new(-40.0, 0.0, 200.0, 120.0));
 
     assert_eq!(physical_client_to_logical(150, 75, 1.5), (100.0, 50.0));
+}
+
+#[test]
+fn win32_shadow_insets_expand_only_under_direct_composition_and_clamp_to_zero_on_opaque_fallbacks() {
+    let dcomp = resolve_popup_window_chrome(Some(WIN11_CORNER_BUILD), true, false, true);
+    let opaque_w11 = resolve_popup_window_chrome(Some(WIN11_CORNER_BUILD), false, false, true);
+    let opaque_w10 = resolve_popup_window_chrome(Some(19045), false, false, true);
+
+    assert_eq!(dcomp.dwm, PopupDwmChrome::TransparentDirectComposition);
+    assert!(dcomp.dwm.supports_transparency());
+    assert_eq!(dcomp.dwm.effective_shadow_insets(16.0), 16.0);
+    assert_eq!(dcomp.dwm.effective_shadow_insets(f32::NAN), 0.0);
+    assert_eq!(dcomp.dwm.effective_shadow_insets(-8.0), 0.0);
+
+    assert_eq!(opaque_w11.dwm, PopupDwmChrome::OpaqueWin11RoundSmall);
+    assert!(!opaque_w11.dwm.supports_transparency());
+    assert_eq!(opaque_w11.dwm.effective_shadow_insets(16.0), 0.0);
+
+    assert_eq!(opaque_w10.dwm, PopupDwmChrome::OpaqueWin10DropShadow);
+    assert!(!opaque_w10.dwm.supports_transparency());
+    assert_eq!(opaque_w10.dwm.effective_shadow_insets(16.0), 0.0);
+
+    // 1920x1040 work area at 1.5x DPI (144 DPI): 16 pt bleed = 24 physical px on each side.
+    let work = MonitorWorkArea::new(0, 0, 1920, 1040);
+    let anchor = PopupAnchorRect::new(40.0, 60.0, 120.0, 32.0);
+    let placement = PopupPlacement::below(anchor, (200.0, 100.0), 6.0);
+
+    let base = resolve_popup_geometry(&placement, (100, 100), work, 1.5, 8192);
+    let (dcomp_res, dcomp_bleed) = resolve_popup_geometry_with_shadow(
+        &placement,
+        (100, 100),
+        work,
+        1.5,
+        8192,
+        dcomp.dwm.effective_shadow_insets(16.0),
+    );
+    let (opaque_res, opaque_bleed) = resolve_popup_geometry_with_shadow(
+        &placement,
+        (100, 100),
+        work,
+        1.5,
+        8192,
+        opaque_w11.dwm.effective_shadow_insets(16.0),
+    );
+
+    // DComp expands physical_rect outward by 24 px on all 4 sides while keeping logical_rect exact.
+    assert_eq!(dcomp_bleed, 16.0);
+    assert_eq!(dcomp_res.logical_rect, base.logical_rect);
+    assert_eq!(
+        dcomp_res.physical_rect,
+        PhysicalRect::new(
+            base.physical_rect.x - 24,
+            base.physical_rect.y - 24,
+            base.physical_rect.width + 48,
+            base.physical_rect.height + 48,
+        )
+    );
+    // Opaque fallback keeps physical_rect identical to base (zero opaque shadow border).
+    assert_eq!(opaque_bleed, 0.0);
+    assert_eq!(opaque_res.logical_rect, base.logical_rect);
+    assert_eq!(opaque_res.physical_rect, base.physical_rect);
+}
+
+#[test]
+fn win32_shadow_insets_clamp_uniformly_across_both_axes_near_max_texture_dim() {
+    // Card width 500 is 12 px below max_dim=512 (so X can fit at most 6 px per side), while card
+    // height 120 has 196 px headroom per side. Both axes MUST clamp uniformly to 6 px (effective
+    // bleed 6.0) so physical surface, PopupContent viewport, and nested origins stay 1:1.
+    let work = MonitorWorkArea::new(0, 0, 1920, 1040);
+    let anchor = PopupAnchorRect::new(40.0, 60.0, 120.0, 32.0);
+    let placement = PopupPlacement::below(anchor, (500.0, 120.0), 6.0);
+
+    let base = resolve_popup_geometry(&placement, (100, 100), work, 1.0, 512);
+    let (clamped, eff_bleed) =
+        resolve_popup_geometry_with_shadow(&placement, (100, 100), work, 1.0, 512, 16.0);
+
+    assert_eq!(eff_bleed, 6.0);
+    assert_eq!(clamped.logical_rect, base.logical_rect);
+    assert_eq!(
+        clamped.physical_rect,
+        PhysicalRect::new(
+            base.physical_rect.x - 6,
+            base.physical_rect.y - 6,
+            512,
+            132,
+        )
+    );
+    // Exact 1:1 agreement with PopupContent viewport (logical + 2 * eff_bleed) at scale 1.0.
+    assert_eq!(
+        (
+            (clamped.logical_rect.width() + eff_bleed * 2.0).round() as u32,
+            (clamped.logical_rect.height() + eff_bleed * 2.0).round() as u32,
+        ),
+        (clamped.physical_rect.width, clamped.physical_rect.height)
+    );
+
+    // At exact max_dim on one axis (512x120), uniform bleed collapses to 0.0 on BOTH axes.
+    let full_width = PopupPlacement::below(anchor, (512.0, 120.0), 6.0);
+    let base_full = resolve_popup_geometry(&full_width, (100, 100), work, 1.0, 512);
+    let (zeroed, zero_bleed) =
+        resolve_popup_geometry_with_shadow(&full_width, (100, 100), work, 1.0, 512, 16.0);
+    assert_eq!(zero_bleed, 0.0);
+    assert_eq!(zeroed.physical_rect, base_full.physical_rect);
+
+    // At 1.5x fractional DPI, an unclamped 1.0 pt bleed rounds to 2 physical px per side;
+    // effective_bleed MUST report the exact physical-matched logical inset (2.0 / 1.5 pt).
+    let frac_card = PopupPlacement::below(anchor, (200.0, 100.0), 6.0);
+    let frac_base = resolve_popup_geometry(&frac_card, (100, 100), work, 1.5, 8192);
+    let (frac_res, frac_bleed) =
+        resolve_popup_geometry_with_shadow(&frac_card, (100, 100), work, 1.5, 8192, 1.0);
+    assert_eq!(frac_bleed, 2.0 / 1.5);
+    assert_eq!(
+        frac_res.physical_rect,
+        PhysicalRect::new(
+            frac_base.physical_rect.x - 2,
+            frac_base.physical_rect.y - 2,
+            frac_base.physical_rect.width + 4,
+            frac_base.physical_rect.height + 4,
+        )
+    );
+    assert_eq!(
+        (
+            ((frac_res.logical_rect.width() + frac_bleed * 2.0) * 1.5).round() as u32,
+            ((frac_res.logical_rect.height() + frac_bleed * 2.0) * 1.5).round() as u32,
+        ),
+        (frac_res.physical_rect.width, frac_res.physical_rect.height)
+    );
 }
