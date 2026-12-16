@@ -221,3 +221,16 @@ fn adjacent_fallback_and_explicit_span_sharing_a_run_never_scales_explicit_span(
         assert_eq!(fallback_bytes, fallback_range.len(), "expected full fallback span coverage");
     }
 }
+
+#[test]
+fn effective_fallback_scale_applies_himalaya_unit_sentinel_only() {
+    assert_eq!(effective_fallback_scale("Microsoft Himalaya", 1.0), Some(1.5));
+    assert_eq!(effective_fallback_scale("  microsoft himalaya ", 1.0), Some(1.5));
+    assert_eq!(effective_fallback_scale("Microsoft Himalaya", 1.25), Some(1.25));
+    assert_eq!(effective_fallback_scale("Microsoft Himalaya", 0.0), None);
+    assert_eq!(effective_fallback_scale("Microsoft Himalaya", -1.0), None);
+    assert_eq!(effective_fallback_scale("Microsoft Himalaya", f32::NAN), None);
+    assert_eq!(effective_fallback_scale("Microsoft Himalaya", f32::INFINITY), None);
+    assert_eq!(effective_fallback_scale("Arial", 1.0), None);
+    assert_eq!(effective_fallback_scale("Arial", 1.3), Some(1.3));
+}
