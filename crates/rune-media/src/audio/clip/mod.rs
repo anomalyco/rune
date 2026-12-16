@@ -9,6 +9,8 @@
 mod bounds;
 mod decode;
 mod gain;
+#[cfg(feature = "audio-decode")]
+mod native_decode;
 mod player;
 mod rate;
 mod trim;
