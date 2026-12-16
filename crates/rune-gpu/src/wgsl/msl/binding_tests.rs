@@ -604,6 +604,15 @@ fn missing_entry_point_and_cyclic_helpers_do_not_panic_or_loop() {
     assert!(!missing.source.contains("tex_a"), "MSL:\n{}", missing.source);
     assert!(!missing.source.contains("read_direct"), "MSL:\n{}", missing.source);
 
+    // `wgsl::check` rejects recursive WGSL functions, so validate an acyclic twin for reflected
+    // globals and swap in the parsed cyclic AST to exercise MSL reachability's cycle guard.
+    let acyclic_src = r#"
+@group(0) @binding(0) var<uniform> used: vec4<f32>;
+@group(0) @binding(1) var<uniform> unused: vec4<f32>;
+fn pong() -> vec4<f32> { return used; }
+fn ping() -> vec4<f32> { return pong(); }
+@fragment fn fs() -> @location(0) vec4<f32> { return ping(); }
+"#;
     let cyclic_src = r#"
 @group(0) @binding(0) var<uniform> used: vec4<f32>;
 @group(0) @binding(1) var<uniform> unused: vec4<f32>;
@@ -611,11 +620,19 @@ fn ping() -> vec4<f32> { return pong(); }
 fn pong() -> vec4<f32> { return ping() + used; }
 @fragment fn fs() -> @location(0) vec4<f32> { return ping(); }
 "#;
-    let cyclic = compile_to_msl(
-        cyclic_src,
-        &MslOptions { entry_point: Some("fs".to_owned()), ..Default::default() },
-    )
-    .expect("cyclic helper graph terminates");
+    let mut module =
+        crate::wgsl::parse_and_validate(acyclic_src).expect("acyclic helper fixture validates");
+    module.ast = crate::wgsl::parser::parse_module(cyclic_src).expect("cyclic helper graph parses");
+    let opts = MslOptions { entry_point: Some("fs".to_owned()), ..Default::default() };
+    let resolved = super::bindings::resolve_globals(&module, &opts)
+        .expect("cyclic helper reachability terminates");
+    let global_names: Vec<&str> = resolved.globals.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(global_names, ["used"]);
+    assert_eq!(
+        resolved.reachable_fns,
+        Some(HashSet::from(["fs".to_owned(), "ping".to_owned(), "pong".to_owned()])),
+    );
+    let cyclic = super::emit_msl(&module, &opts).expect("cyclic helper emission terminates");
     assert!(cyclic.source.contains("used [[buffer(0)]]"), "MSL:\n{}", cyclic.source);
     assert!(!cyclic.source.contains("unused"), "MSL:\n{}", cyclic.source);
 }
