@@ -396,3 +396,370 @@ fn synthetic_gpos_all_types_and_variation_index() {
     kplan.shape(&kfont, "ab", &[], &mut buf).unwrap();
     assert!(approx(buf.glyphs()[0].x_advance, 360.0));
 }
+
+fn wrap_layout(sl: &[u8], fl: &[u8], ll: &[u8], fv: Option<&[u8]>) -> Vec<u8> {
+    let hdr = if fv.is_some() { 14 } else { 10 };
+    let mut out = Vec::new();
+    pu16(&mut out, 1);
+    pu16(&mut out, u16::from(fv.is_some()));
+    pu16(&mut out, hdr as u16);
+    pu16(&mut out, (hdr + sl.len()) as u16);
+    pu16(&mut out, (hdr + sl.len() + fl.len()) as u16);
+    if fv.is_some() {
+        pu32(&mut out, (hdr + sl.len() + fl.len() + ll.len()) as u32);
+    }
+    out.extend_from_slice(sl);
+    out.extend_from_slice(fl);
+    out.extend_from_slice(ll);
+    if let Some(fv) = fv {
+        out.extend_from_slice(fv);
+    }
+    out
+}
+
+fn font_with_gsub(num_glyphs: u16, cmap: &[(char, u16)], gsub: Vec<u8>) -> Vec<u8> {
+    let advances = vec![500u16; num_glyphs as usize];
+    let mut tables = base_tables(num_glyphs, cmap, &advances);
+    tables.push((tags::GSUB, gsub));
+    build_sfnt(SFNT_TRUETYPE, tables)
+}
+
+fn build_lookup_list(lookups: &[Vec<u8>]) -> Vec<u8> {
+    let mut ll = Vec::new();
+    pu16(&mut ll, lookups.len() as u16);
+    let mut off = 2 + lookups.len() * 2;
+    for l in lookups {
+        pu16(&mut ll, off as u16);
+        off += l.len();
+    }
+    for l in lookups {
+        ll.extend_from_slice(l);
+    }
+    ll
+}
+
+fn build_dflt_script_list(req_idx: u16, feat_indices: &[u16]) -> Vec<u8> {
+    let mut sl = Vec::new();
+    pu16(&mut sl, 1);
+    sl.extend_from_slice(b"DFLT");
+    for v in [8u16, 4, 0, 0, req_idx, feat_indices.len() as u16] {
+        pu16(&mut sl, v);
+    }
+    for &fi in feat_indices {
+        pu16(&mut sl, fi);
+    }
+    sl
+}
+
+fn build_rev_chain(cov_gid: u16, back_count: u16, look_count: u16, repl: u16) -> Vec<u8> {
+    let cov_off = 12 + (back_count + look_count) * 2;
+    let mut s = Vec::new();
+    pu16(&mut s, 1);
+    pu16(&mut s, cov_off);
+    pu16(&mut s, back_count);
+    for _ in 0..back_count {
+        pu16(&mut s, cov_off);
+    }
+    pu16(&mut s, look_count);
+    for _ in 0..look_count {
+        pu16(&mut s, cov_off);
+    }
+    pu16(&mut s, 1);
+    pu16(&mut s, repl);
+    s.extend_from_slice(&cov1(&[cov_gid]));
+    s
+}
+
+fn build_chain_ctx3(back_count: u16, look_count: u16, target_lookup: u16) -> Vec<u8> {
+    let cov_off = 16 + (back_count + look_count) * 2;
+    let mut s = Vec::new();
+    pu16(&mut s, 3);
+    pu16(&mut s, back_count);
+    for _ in 0..back_count {
+        pu16(&mut s, cov_off);
+    }
+    pu16(&mut s, 1);
+    pu16(&mut s, cov_off);
+    pu16(&mut s, look_count);
+    for _ in 0..look_count {
+        pu16(&mut s, cov_off);
+    }
+    for v in [1u16, 0, target_lookup] {
+        pu16(&mut s, v);
+    }
+    s.extend_from_slice(&cov1(&[1]));
+    s
+}
+
+fn build_aliased_lookup(ltype: u16, sub_count: u16, sub: &[u8]) -> Vec<u8> {
+    let off = 6 + sub_count * 2;
+    let mut l = Vec::new();
+    for v in [ltype, 0, sub_count] {
+        pu16(&mut l, v);
+    }
+    for _ in 0..sub_count {
+        pu16(&mut l, off);
+    }
+    l.extend_from_slice(sub);
+    l
+}
+
+#[test]
+fn layout_repeated_and_aliased_features_do_not_explode_memory() {
+    let l0 = build_lookup(1, 0, None, &[&gsub_single2(&[1], &[2])]);
+    let l1 = build_lookup(1, 0, None, &[&gsub_single2(&[2], &[3])]);
+    let l2 = build_lookup(1, 0, None, &[&gsub_single2(&[3], &[4])]);
+    let ll = build_lookup_list(&[l0, l1, l2]);
+
+    // Heap bitset path (1200 > 1024): duplicate feature indices are skipped before burning
+    // `MAX_COLLECT_LINKS`, so feature 1 (`l1`) is still collected while feature 1199 (`l2`) is cut.
+    let feat_count = 1200usize;
+    let mut feat_indices = vec![0u16; 1000];
+    feat_indices.push(5000);
+    feat_indices.extend(1..feat_count as u16);
+    let sl = build_dflt_script_list(0, &feat_indices);
+
+    let shared_off = (2 + feat_count * 6) as u16;
+    let mid_off = shared_off + 4 + 500 * 2;
+    let tail_off = mid_off + 6;
+    let mut fl = Vec::new();
+    pu16(&mut fl, feat_count as u16);
+    for i in 0..feat_count {
+        fl.extend_from_slice(&tags::CCMP.to_bytes());
+        let off = match i {
+            1 => mid_off,
+            1199 => tail_off,
+            _ => shared_off,
+        };
+        pu16(&mut fl, off);
+    }
+    pu16(&mut fl, 0);
+    pu16(&mut fl, 500);
+    for _ in 0..499 {
+        pu16(&mut fl, 0);
+    }
+    pu16(&mut fl, 999);
+    for v in [0u16, 1, 1, 0, 1, 2] {
+        pu16(&mut fl, v);
+    }
+
+    let sfnt = font_with_gsub(5, &[('a', 1)], wrap_layout(&sl, &fl, &ll, None));
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let plan = ShapePlan::new(&font, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(plan.gsub_lookup_count(), 2);
+    let mut buf = ShapeBuffer::new();
+    plan.shape(&font, "a", &[], &mut buf).unwrap();
+    assert_eq!(buf.glyphs()[0].gid, GlyphId(3));
+
+    // Stack bitset path (1 <= 1024): `req_idx` runs first as required even when repeated later.
+    let sl_small = build_dflt_script_list(0, &[0u16; 256]);
+    let mut fl_small = Vec::new();
+    pu16(&mut fl_small, 1);
+    fl_small.extend_from_slice(b"ss01");
+    for v in [8u16, 0, 2, 0, 999] {
+        pu16(&mut fl_small, v);
+    }
+    let sfnt_small = font_with_gsub(5, &[('a', 1)], wrap_layout(&sl_small, &fl_small, &ll, None));
+    let font_small = FontRef::from_data(&sfnt_small).unwrap();
+    let plan_small =
+        ShapePlan::new(&font_small, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(plan_small.gsub_lookup_count(), 1);
+    plan_small.shape(&font_small, "a", &[], &mut buf).unwrap();
+    assert_eq!(buf.glyphs()[0].gid, GlyphId(2));
+}
+
+#[test]
+fn feature_variations_aliased_condition_sets_stay_bounded() {
+    let mut cond_set = Vec::new();
+    let cond_count = 500u16;
+    pu16(&mut cond_set, cond_count);
+    let pass_off = 2 + cond_count as u32 * 4;
+    let fail_off = pass_off + 8;
+    for _ in 0..cond_count - 1 {
+        pu32(&mut cond_set, pass_off);
+    }
+    pu32(&mut cond_set, fail_off);
+    pu16(&mut cond_set, 1); pu16(&mut cond_set, 0); pi16(&mut cond_set, -16384); pi16(&mut cond_set, 16384);
+    pu16(&mut cond_set, 1); pu16(&mut cond_set, 0); pi16(&mut cond_set, 8192); pi16(&mut cond_set, 16384);
+
+    let mut subst = Vec::new();
+    for v in [1u16, 0, 1, 0] {
+        pu16(&mut subst, v);
+    }
+    pu32(&mut subst, 12);
+    for v in [0u16, 1, 0] {
+        pu16(&mut subst, v);
+    }
+
+    let build_fv = |records: &[(u32, u32)], sets: &[&[u8]]| -> Vec<u8> {
+        let mut fv = Vec::new();
+        pu16(&mut fv, 1);
+        pu16(&mut fv, 0);
+        pu32(&mut fv, records.len() as u32);
+        for &(c, s) in records {
+            pu32(&mut fv, c);
+            pu32(&mut fv, s);
+        }
+        for s in sets {
+            fv.extend_from_slice(s);
+        }
+        fv.extend_from_slice(&subst);
+        fv
+    };
+
+    // 1,000 consecutive aliased failing sets hit the cache, so the trailing fallback still matches.
+    let cs_off = (8 + 1001 * 8) as u32;
+    let subst_off = cs_off + cond_set.len() as u32;
+    let mut recs = vec![(cs_off, 0u32); 1000];
+    recs.push((0, subst_off));
+    let fv_cached = build_fv(&recs, &[&cond_set]);
+    let l0 = build_lookup(1, 0, None, &[&gsub_single2(&[1], &[2])]);
+    let gsub_cached = build_layout(&[(tags::CCMP, &[])], &[l0.clone()], Some(&fv_cached));
+    let sfnt_cached = font_with_gsub(3, &[('a', 1)], gsub_cached);
+    let font_cached = FontRef::from_data(&sfnt_cached).unwrap();
+    let plan_cached =
+        ShapePlan::new(&font_cached, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(plan_cached.gsub_lookup_count(), 1);
+    let mut buf = ShapeBuffer::new();
+    plan_cached.shape(&font_cached, "a", &[], &mut buf).unwrap();
+    assert_eq!(buf.glyphs()[0].gid, GlyphId(2));
+
+    // Alternating distinct failing sets bypass the 1-slot cache and stop at `MAX_FEATURE_VAR_OPS`.
+    let cs_a = (8 + 201 * 8) as u32;
+    let cs_b = cs_a + cond_set.len() as u32;
+    let subst_alt = cs_b + cond_set.len() as u32;
+    let mut alt_recs = Vec::with_capacity(201);
+    for i in 0..200 {
+        alt_recs.push((if i % 2 == 0 { cs_a } else { cs_b }, 0));
+    }
+    alt_recs.push((0, subst_alt));
+    let fv_capped = build_fv(&alt_recs, &[&cond_set, &cond_set]);
+    let gsub_capped = build_layout(&[(tags::CCMP, &[])], &[l0], Some(&fv_capped));
+    let sfnt_capped = font_with_gsub(3, &[('a', 1)], gsub_capped);
+    let font_capped = FontRef::from_data(&sfnt_capped).unwrap();
+    let plan_capped =
+        ShapePlan::new(&font_capped, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(plan_capped.gsub_lookup_count(), 0);
+}
+
+#[test]
+fn gsub_heterogeneous_extension_reverse_chain_cannot_trap_forward_loop() {
+    // Heterogeneous Extension: SingleSubst (1->2) followed by mismatched ReverseChain (3->5).
+    let ext_single = build_ext(1, &gsub_single2(&[1], &[2]));
+    let ext_rev_trap = build_ext(8, &build_rev_chain(3, 0, 0, 5));
+    let l0 = build_lookup(7, 0, None, &[&ext_single, &ext_rev_trap]);
+    let l1 = build_lookup(1, 0, None, &[&gsub_single2(&[3], &[4])]);
+
+    // Extension whose subtable 0 is unreadable (OOB offset) and subtable 1 is ReverseChain.
+    let ext_rev_ok = build_ext(8, &build_rev_chain(6, 0, 1, 7));
+    let mut l2 = Vec::new();
+    for v in [7u16, 0, 2, 0xFFFF, 10] {
+        pu16(&mut l2, v);
+    }
+    l2.extend_from_slice(&ext_rev_ok);
+
+    // 1 -> 0 MultipleSubst deletion must still inspect consecutive shifted glyphs.
+    let l3 = build_lookup(2, 0, None, &[&gsub_multiple(8, &[])]);
+
+    let gsub = build_layout(&[(tags::CCMP, &[0, 1, 2, 3])], &[l0, l1, l2, l3], None);
+    let cmap = [('a', 1), ('b', 3), ('c', 6), ('d', 8), ('e', 9)];
+    let sfnt = font_with_gsub(10, &cmap, gsub);
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let plan = ShapePlan::new(&font, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+    let mut buf = ShapeBuffer::new();
+
+    plan.shape(&font, "ab", &[], &mut buf).unwrap();
+    assert_eq!(buf.glyphs().iter().map(|g| g.gid.0).collect::<Vec<_>>(), vec![2, 4]);
+
+    plan.shape(&font, "ccc", &[], &mut buf).unwrap();
+    assert_eq!(buf.glyphs().iter().map(|g| g.gid.0).collect::<Vec<_>>(), vec![6, 7, 6]);
+
+    plan.shape(&font, "dde", &[], &mut buf).unwrap();
+    assert_eq!(buf.glyphs().iter().map(|g| g.gid.0).collect::<Vec<_>>(), vec![9]);
+}
+
+#[test]
+fn gsub_aliased_subtables_rules_ligatures_and_overlong_lookahead_bounded() {
+    let l_after = build_lookup(1, 0, None, &[&gsub_single2(&[1], &[2])]);
+    let l_alt = build_lookup(1, 0, None, &[&gsub_single2(&[1], &[3])]);
+    let run_shape = |lookups: Vec<Vec<u8>>, active: &[u16], text: &str| -> Vec<u16> {
+        let gsub = build_layout(&[(tags::CCMP, active)], &lookups, None);
+        let sfnt = font_with_gsub(4, &[('a', 1)], gsub);
+        let font = FontRef::from_data(&sfnt).unwrap();
+        let plan = ShapePlan::new(&font, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+        let mut buf = ShapeBuffer::new();
+        plan.shape(&font, text, &[], &mut buf).unwrap();
+        buf.glyphs().iter().map(|g| g.gid.0).collect()
+    };
+
+    // Aliased non-matching subtables exhaust budget on 8 glyphs (80,000 > 73,728) but not on 1.
+    let miss_single = gsub_single2(&[99], &[2]);
+    let aliased_subs = build_aliased_lookup(1, 10_000, &miss_single);
+    assert_eq!(run_shape(vec![aliased_subs.clone(), l_after.clone()], &[0, 1], "a"), vec![2]);
+    assert_eq!(run_shape(vec![aliased_subs, l_after.clone()], &[0, 1], "aaaaaaaa"), vec![1; 8]);
+
+    // Aliased non-matching SequenceContext Format 1 rules exhaust budget on 8 glyphs.
+    let mut ctx_sub = Vec::new();
+    for v in [1u16, 8, 1, 14] {
+        pu16(&mut ctx_sub, v);
+    }
+    ctx_sub.extend_from_slice(&cov1(&[1]));
+    pu16(&mut ctx_sub, 10_000);
+    for _ in 0..10_000 {
+        pu16(&mut ctx_sub, 20_002);
+    }
+    for v in [2u16, 0, 99] {
+        pu16(&mut ctx_sub, v);
+    }
+    let aliased_ctx = build_lookup(5, 0, None, &[&ctx_sub]);
+    assert_eq!(run_shape(vec![aliased_ctx, l_after.clone()], &[0, 1], "aaaaaaaa"), vec![1; 8]);
+
+    // Aliased non-matching LigatureSubst candidates exhaust budget on 8 glyphs.
+    let mut lig_sub = Vec::new();
+    for v in [1u16, 8, 1, 14] {
+        pu16(&mut lig_sub, v);
+    }
+    lig_sub.extend_from_slice(&cov1(&[1]));
+    pu16(&mut lig_sub, 10_000);
+    for _ in 0..10_000 {
+        pu16(&mut lig_sub, 20_002);
+    }
+    for v in [2u16, 2, 99] {
+        pu16(&mut lig_sub, v);
+    }
+    let aliased_lig = build_lookup(4, 0, None, &[&lig_sub]);
+    assert_eq!(run_shape(vec![aliased_lig, l_after.clone()], &[0, 1], "aaaaaaaa"), vec![1; 8]);
+
+    // ChainedSequenceContext Format 3: 64-glyph lookahead matches; 65-glyph lookahead/backtrack do not.
+    let long = "a".repeat(66);
+    let ok64 = build_lookup(6, 0, None, &[&build_chain_ctx3(0, 64, 1)]);
+    assert_eq!(run_shape(vec![ok64, l_after.clone()], &[0], &long)[0], 2);
+    let bad_look = build_lookup(6, 0, None, &[&build_chain_ctx3(0, 65, 1)]);
+    assert_eq!(run_shape(vec![bad_look, l_after.clone()], &[0], &long)[0], 1);
+    let bad_back = build_lookup(6, 0, None, &[&build_chain_ctx3(65, 0, 1)]);
+    assert_eq!(run_shape(vec![bad_back, l_after.clone()], &[0], &long)[65], 1);
+
+    // ChainedSequenceContext Format 1: over-long rule (look_count = 65) is skipped; next rule runs.
+    let mut cc1 = Vec::new();
+    for v in [1u16, 8, 1, 14] {
+        pu16(&mut cc1, v);
+    }
+    cc1.extend_from_slice(&cov1(&[1]));
+    for v in [2u16, 6, 148, 0, 1, 65] {
+        pu16(&mut cc1, v);
+    }
+    for _ in 0..65 {
+        pu16(&mut cc1, 1);
+    }
+    for v in [1u16, 0, 2, 0, 1, 1, 1, 1, 0, 1] {
+        pu16(&mut cc1, v);
+    }
+    let cc1_lookup = build_lookup(6, 0, None, &[&cc1]);
+    assert_eq!(run_shape(vec![cc1_lookup, l_after, l_alt], &[0], &long)[0], 2);
+
+    // ReverseChainSingleSubst: 65-glyph lookahead and backtrack are rejected.
+    let rc_look = build_lookup(8, 0, None, &[&build_rev_chain(1, 0, 65, 2)]);
+    assert!(run_shape(vec![rc_look], &[0], &long).iter().all(|&g| g == 1));
+    let rc_back = build_lookup(8, 0, None, &[&build_rev_chain(1, 65, 0, 2)]);
+    assert!(run_shape(vec![rc_back], &[0], &long).iter().all(|&g| g == 1));
+}
