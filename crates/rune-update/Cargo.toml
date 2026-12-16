@@ -14,9 +14,9 @@ default = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"]
 runtime = ["dep:serde", "dep:serde_json", "dep:rune-sha"]
 in-app = ["runtime", "dep:rune-core", "local-tx"]
 net = ["runtime", "dep:ureq", "dep:libc", "dep:schannel", "dep:security-framework"]
-tar-zst = ["runtime", "dep:zstd"]
-delta = ["runtime", "dep:rune-patch", "dep:zstd"]
-diff = ["delta", "zstd?/zstdmt"]
+tar-zst = ["runtime", "dep:rune-zstd"]
+delta = ["runtime", "dep:rune-patch", "dep:rune-zstd"]
+diff = ["delta"]
 ed25519 = ["runtime", "dep:rune-base64"]
 ed25519-sign = ["ed25519", "dep:zeroize"]
 manifest-sign = ["ed25519-sign", "dep:rune-rand", "dep:zeroize"]
@@ -65,10 +65,10 @@ rune-deflate = { workspace = true, default-features = false, optional = true }
 rune-patch = { workspace = true, optional = true }
 rune-rand = { workspace = true, default-features = false, optional = true }
 rune-sha = { workspace = true, default-features = false, optional = true }
+rune-zstd = { workspace = true, optional = true }
 ureq = { version = "3", default-features = false, optional = true }
 winresource = { version = "0.1", default-features = false, optional = true }
 zeroize = { workspace = true, optional = true }
-zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(any(target_vendor = "apple", target_os = "android", target_os = "ios"))))'.dependencies]
 libc = { workspace = true, optional = true }

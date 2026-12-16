@@ -136,9 +136,13 @@ fn write_octal(field: &mut [u8], value: u64) {
 }
 
 fn compress_zst(tar_bytes: &[u8], level: i32, window_log: u32) -> Vec<u8> {
-    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), level).unwrap();
+    let mut enc = rune_zstd::Encoder::new(Vec::new(), level);
     enc.window_log(window_log).unwrap();
     enc.write_all(tar_bytes).unwrap();
+    // Flush before finishing so non-empty streams emit a streaming header with an explicit
+    // `Window_Descriptor` instead of eliding it into a single-segment header (matching libzstd
+    // without a pledged source size, as required by the `window_log = 24` bomb test).
+    enc.flush().unwrap();
     enc.finish().unwrap()
 }
 

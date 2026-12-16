@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -77,27 +78,16 @@ pub struct Hooks<'a> {
     pub on_progress: Option<&'a mut dyn FnMut(u64)>,
 }
 
-struct Counted<R> {
+struct Counted<'a, R> {
     inner: R,
-    read: u64,
+    read: &'a Cell<u64>,
 }
 
-impl<R: BufRead> Read for Counted<R> {
+impl<R: Read> Read for Counted<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.read += n as u64;
+        self.read.set(self.read.get() + n as u64);
         Ok(n)
-    }
-}
-
-impl<R: BufRead> BufRead for Counted<R> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        self.inner.fill_buf()
-    }
-
-    fn consume(&mut self, amt: usize) {
-        self.inner.consume(amt);
-        self.read += amt as u64;
     }
 }
 
@@ -176,11 +166,11 @@ pub fn unpack_with<R: BufRead>(
     if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
         return Err(Error::format("unpack destination is not a real directory"));
     }
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(Counted {
+    let compressed_read = Cell::new(0u64);
+    let mut decoder = rune_zstd::Decoder::new(Counted {
         inner: reader,
-        read: 0,
-    })
-    .map_err(|e| Error::memory(format!("could not initialize zstd decoder: {e}")))?;
+        read: &compressed_read,
+    });
     decoder
         .window_log_max(MAX_WINDOW_LOG)
         .map_err(|e| Error::format(format!("could not configure zstd window: {e}")))?;
@@ -276,7 +266,7 @@ pub fn unpack_with<R: BufRead>(
                         Error::write(format!("could not write {}", rel.display()), e)
                     })?;
                     if let Some(on_progress) = hooks.on_progress.as_deref_mut() {
-                        on_progress(decoder.get_ref().read);
+                        on_progress(compressed_read.get());
                     }
                     left -= n as u64;
                 }
@@ -587,7 +577,7 @@ pub(crate) fn create_error(path: &Path, kind: &str, source: io::Error) -> Error 
 #[inline(never)]
 fn classify_zstd_err(context: &str, err: io::Error) -> Error {
     let msg = format!("{context}: {err}");
-    if err.to_string().contains("Allocation") {
+    if err.kind() == io::ErrorKind::OutOfMemory || err.to_string().contains("Allocation") {
         Error::memory(msg)
     } else {
         Error::format(msg)
