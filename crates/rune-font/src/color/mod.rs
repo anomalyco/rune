@@ -1,7 +1,5 @@
-#[allow(dead_code)] // Re-exported from `lib.rs` in the follow-up integration PR.
 mod brush;
 mod paint;
-#[allow(dead_code)] // Re-exported from `lib.rs` in the follow-up integration PR.
 mod traverse;
 #[cfg(test)]
 mod traverse_tests;

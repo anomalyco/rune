@@ -53,42 +53,52 @@ mod var_meta;
 
 pub use be::{F2Dot14, Fixed, GlyphId, Tag, tags};
 pub use bitmap::{
-    BitmapDataFormat, BitmapGlyph, BitmapMetrics, BitmapStrike, EmbeddedBitmaps,
-    MAX_SBIX_DUPE_DEPTH, Sbix, SbixGlyph, SbixStrike, Svg, SvgDocument, sbix_type,
+    BitmapData, BitmapDataFormat, BitmapFormat, BitmapGlyph, BitmapMetrics, BitmapOrigin,
+    BitmapStrike, EmbeddedBitmaps, MAX_SBIX_DUPE_DEPTH, MaskData, Sbix, SbixGlyph, SbixStrike,
+    SelectedBitmap, Svg, SvgDocument, sbix_type, select_bitmap_glyph,
 };
 pub use cff::{Cff, Cff2, MAX_CHARSTRING_OPS, MAX_SUBR_DEPTH};
-pub use cmap::{Cmap, CmapRecord, CmapRecordIter, VariationGlyph};
+pub use cmap::{Cmap, CmapRecord, CmapRecordIter, PrimaryEncoding, VariationGlyph};
 pub use color::{
-    Affine2D, ClipBox, ColorLine, ColorStop, Colr, ColrLayer, ColrLayerIter, CompositeMode, Cpal,
-    Extend, FOREGROUND_PALETTE_INDEX, MAX_COLR_DEPTH, Paint, PaintRef, PaletteIter, Rgba8,
+    Affine2D, Brush, ClipBox, ColorLine, ColorPainter, ColorStop, Colr, ColrLayer, ColrLayerIter,
+    CompositeMode, Cpal, Extend, FOREGROUND_PALETTE_INDEX, MAX_COLR_DEPTH, MAX_COLR_NODES, Paint,
+    PaintRef, PaletteIter, Point2D, Rgba8,
 };
 pub use error::FontError;
 pub use glyf::{GlyphScratch, MAX_COMPOSITE_COMPONENTS, MAX_COMPOSITE_DEPTH};
 pub use gvar::Gvar;
 pub use hint::{
-    F26Dot6, Gasp, GaspRange, HintError, HintInstance, HintLimits, HintMode, HintProgram, Point26,
-    PointI32, RoundMode, RoundState, gasp_behavior, gasp_flags, has_hinting, outline_glyph_hinted,
+    AutoHintMetrics, BlueZone, F26Dot6, Gasp, GaspRange, HintError, HintInstance, HintLimits,
+    HintMode, HintProgram, MAX_BLUE_ZONES, Point26, PointI32, RoundMode, RoundState,
+    autohint_points, gasp_behavior, gasp_flags, has_hinting, outline_glyph_hinted,
 };
 pub use hvar::{DeltaSetIndexMap, Hvar, ItemVariationStore};
 pub use kern::{GposKern, Kern};
 pub use latin::{AsciiCache, LatinKern, ShapedGlyph};
-pub use metrics::{Head, Hhea, Hmtx, Maxp, Os2, Post, Vhea, Vmtx};
-pub use name::{Name, NameRecord, NameRecordIter, name_id};
+pub use metrics::{Decoration, Head, Hhea, Hmtx, Maxp, Os2, Post, ScaledMetrics, Vhea, Vmtx};
+pub use name::{
+    LocalizedChars, LocalizedString, LocalizedStrings, Name, NameRecord, NameRecordIter, name_id,
+};
 pub use ot::{
-    ComplexShaper, DEFAULT_FEATURES, Direction, FeatureSetting, Gdef, GlyphClass, Gpos, Gsub,
-    IndicCategory, IndicScript, JOINING_TABLE_BYTES, JoiningType, MAX_GSUB_EXPANSION_BASE,
-    MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS, MAX_NESTING_DEPTH, MAX_SYLLABLE_LEN, ShapeBuffer,
-    ShapePlan, USE_TABLE_BYTES, UseCategory, compose_syllable, compute_joining_masks,
-    decompose_syllable, glyph_mask, guess_script_direction, hebrew_combining_class, indic_category,
-    is_default_ignorable, is_hangul_syllable, joining_type, lookup_flag, thai_combining_class,
-    tibetan_combining_class, use_category,
+    BufferClusterLevel, ComplexShaper, DEFAULT_FEATURES, Direction, Feature, FeatureSetting, Gdef,
+    GlyphBuffer, GlyphClass, GlyphInfo, GlyphPosition, Gpos, Gsub, IndicCategory, IndicScript,
+    JOINING_TABLE_BYTES, JoiningType, LangTags, Language, LanguageParseError,
+    MAX_CONTEXT_CODEPOINTS, MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS,
+    MAX_NESTING_DEPTH, MAX_SYLLABLE_LEN, ShapeBuffer, ShapeOptions, ShapePlan, Shaper,
+    ShaperBuilder, ShaperData, ShaperInstance, USE_TABLE_BYTES, UnicodeBuffer, UseCategory,
+    Variation, aat, compose_syllable, compute_joining_masks, decompose_syllable, glyph_mask,
+    guess_script_direction, hebrew_combining_class, indic_category, is_default_ignorable,
+    is_hangul_syllable, joining_type, lookup_flag, thai_combining_class, tibetan_combining_class,
+    use_category,
 };
 pub use outline::{GlyphMetrics, OutlineSink, Rect, outline_glyph, outline_glyph_scaled};
 pub use sfnt::{
     FontRef, SFNT_OPENTYPE, SFNT_TRUE, SFNT_TRUETYPE, TTCF_TAG, TableRecord, TableRecordIter,
     face_count,
 };
-pub use var::{Avar, AxisRecord, Fvar, NamedInstanceRef, normalize_coords};
+pub use var::{
+    Avar, AxisRecord, Fvar, NamedInstanceRef, normalize_coords, normalize_coords_into_slice,
+};
 pub use var_meta::{
     AxisValue, AxisValuePair, AxisValuePairs, DesignAxisRecord, Mvar, Stat, Vvar, axis_value_flags,
 };
