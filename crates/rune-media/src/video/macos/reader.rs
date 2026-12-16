@@ -15,32 +15,24 @@ use crate::native_surface::macos::PixelBuffer;
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 use crate::video::virtual_plan::{DrawnCap, SampleStream, SequentialDecoder, TimedSample};
 use crate::video::{MediaSource, VirtualFrameRequest, VirtualPicture};
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
-use objc2_av_foundation::{
+use rune_objc::av_foundation::{
     AVAssetImageGenerator, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput,
     AVAssetTrack, AVMediaTypeVideo, AVURLAsset,
 };
-use objc2_core_foundation::{
-    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType,
-};
-use objc2_core_graphics::{
+use rune_objc::cf::{CFBoolean, CFData, CFDictionary, CFEqual, CFNumber, CfRef};
+use rune_objc::core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
-use objc2_core_media::CMTimeRange;
-#[cfg(target_os = "macos")]
-use objc2_core_video::CVImageBufferGetColorSpace;
-use objc2_core_video::{
-    CVAttachmentMode, CVImageBufferCreateColorSpaceFromAttachments,
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetHeight, CVPixelBufferGetIOSurface, CVPixelBufferGetWidth,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+use rune_objc::core_media::CMTimeRange;
+use rune_objc::core_video::{
+    CVAttachmentMode, CVImageBuffer, CVPixelBuffer, CVPixelBufferLockFlags,
     kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
     kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
     kCVPixelFormatType_32BGRA,
 };
-use objc2_foundation::{NSDictionary, NSString};
+use rune_objc::foundation::NSDictionary;
+use rune_objc::{Retained, autoreleasepool};
 
 /// Frame payload cached inside [`SequentialDecoder`] (a zero-copy `PixelBuffer` on the fast path,
 /// or CPU BGRA bytes if CoreVideo returned a non-IOSurface buffer).
@@ -90,9 +82,8 @@ struct AvReaderStream {
 
 impl Drop for AvReaderStream {
     fn drop(&mut self) {
-        autoreleasepool(|_| {
-            // SAFETY: `self.reader` is uniquely owned here and no `copyNextSampleBuffer` is running.
-            unsafe { self.reader.cancelReading() };
+        autoreleasepool(|| {
+            self.reader.cancel_reading();
         });
     }
 }
@@ -104,44 +95,35 @@ impl AvReaderStream {
         start: f64,
         scale_to: Option<(u32, u32)>,
     ) -> Result<Self, String> {
-        autoreleasepool(|_| {
-            // SAFETY: `asset` is a live `AVURLAsset` (subclass of `AVAsset`).
-            let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(asset) }
-                .map_err(|e| e.localizedDescription().to_string())?;
+        autoreleasepool(|| {
+            let reader = AVAssetReader::with_asset(asset).map_err(|e| {
+                e.map_or_else(|| "AVAssetReader failed".to_owned(), |e| e.localized_description().to_string())
+            })?;
             if start > 0.0 {
-                // SAFETY: `cm(start)` and `positive_infinity()` are valid epoch-0 `CMTime` values.
-                let range = unsafe { CMTimeRange::new(asset::cm(start), asset::positive_infinity()) };
-                // SAFETY: `reader` is in `AVAssetReaderStatus::Unknown` prior to `startReading`.
-                unsafe { reader.setTimeRange(range) };
+                let range = CMTimeRange::new(asset::cm(start), asset::positive_infinity());
+                // SAFETY: `reader` is in `AVAssetReaderStatus::Unknown` prior to `start_reading`.
+                unsafe { reader.set_time_range(range) };
             }
             let settings_cf = build_output_settings(scale_to);
             // SAFETY: `CFDictionary` and `NSDictionary` are toll-free bridged, and the reference
             // does not outlive `settings_cf`.
-            let settings = unsafe {
-                &*(CFRetained::as_ptr(&settings_cf).as_ptr()
-                    as *const NSDictionary<NSString, AnyObject>)
-            };
+            let settings = unsafe { &*settings_cf.as_ptr().cast::<NSDictionary>() };
             // SAFETY: `track` belongs to `asset` and `settings` is a valid pixel-buffer dictionary.
             let output = unsafe {
-                AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
-                    track,
-                    Some(settings),
-                )
+                AVAssetReaderTrackOutput::with_track_output_settings(track, Some(settings))
             };
             // SAFETY: `output` is not yet attached to a started reader; we never mutate samples in place.
-            unsafe { output.setAlwaysCopiesSampleData(false) };
-            // SAFETY: `reader` is in `AVAssetReaderStatus::Unknown` and `output` reads `asset`'s track.
-            if !unsafe { reader.canAddOutput(&output) } {
+            unsafe { output.set_always_copies_sample_data(false) };
+            if !reader.can_add_output(&output) {
                 return Err("AVAssetReader cannot add video track output".into());
             }
-            // SAFETY: verified by `canAddOutput` above before `startReading`.
-            unsafe { reader.addOutput(&output) };
+            // SAFETY: verified by `can_add_output` above before `start_reading`.
+            unsafe { reader.add_output(&output) };
             // SAFETY: `reader` is configured with `output` and has not started yet.
-            if !unsafe { reader.startReading() } {
-                // SAFETY: `reader` is live after `startReading` returned false.
-                let msg = unsafe { reader.error() }.map_or_else(
+            if !unsafe { reader.start_reading() } {
+                let msg = reader.error().map_or_else(
                     || "AVAssetReader failed to start reading".into(),
-                    |e| e.localizedDescription().to_string(),
+                    |e| e.localized_description().to_string(),
                 );
                 return Err(msg);
             }
@@ -152,39 +134,32 @@ impl AvReaderStream {
 
 impl SampleStream<ReaderFrame> for AvReaderStream {
     fn next_sample(&mut self) -> Result<Option<TimedSample<ReaderFrame>>, String> {
-        autoreleasepool(|_| loop {
+        autoreleasepool(|| loop {
             // SAFETY: `self.output` is attached to the started `self.reader` under `shared.native`.
-            let Some(sample) = (unsafe { self.output.copyNextSampleBuffer() }) else {
-                // SAFETY: `self.reader` is live.
-                let status = unsafe { self.reader.status() };
-                if status == AVAssetReaderStatus::Failed {
-                    // SAFETY: `self.reader` is live in `Failed` status.
-                    let msg = unsafe { self.reader.error() }.map_or_else(
+            let Some(sample) = (unsafe { self.output.copy_next_sample_buffer() }) else {
+                if self.reader.status() == AVAssetReaderStatus::Failed {
+                    let msg = self.reader.error().map_or_else(
                         || "AVAssetReader failed".into(),
-                        |e| e.localizedDescription().to_string(),
+                        |e| e.localized_description().to_string(),
                     );
                     return Err(msg);
                 }
                 return Ok(None);
             };
-            // Skip marker-only buffers (`num_samples == 0`) or buffers without a decoded image.
-            // SAFETY: `sample` is a live `CMSampleBuffer`.
-            if unsafe { sample.num_samples() } == 0 {
+            // Skip marker-only buffers (`num_samples == 0`) or buffers without a decoded pixel buffer.
+            if sample.num_samples() == 0 {
                 continue;
             }
-            // SAFETY: `sample` is a live `CMSampleBuffer`; `image_buffer` retains the `CVPixelBuffer`.
-            let Some(cv_buf) = (unsafe { sample.image_buffer() }) else {
+            let Some(cv_buf) = sample.pixel_buffer() else {
                 continue;
             };
-            // SAFETY: `sample` is a live `CMSampleBuffer`.
-            let pts_cm = unsafe { sample.presentation_time_stamp() };
+            let pts_cm = sample.presentation_time_stamp();
             let pts = if asset::is_numeric(pts_cm) {
                 asset::seconds(pts_cm).max(0.0)
             } else {
                 0.0
             };
-            // SAFETY: `sample` is a live `CMSampleBuffer`.
-            let dur_cm = unsafe { sample.duration() };
+            let dur_cm = sample.duration();
             let end = asset::is_numeric(dur_cm)
                 .then(|| asset::seconds(dur_cm))
                 .filter(|d| d.is_finite() && *d > 0.0)
@@ -213,20 +188,19 @@ pub(super) struct VirtualReader {
 }
 
 impl VirtualReader {
-    #[allow(deprecated)] // Synchronous track query matches `asset::meta` on headless runs.
     pub(super) fn new(stream_asset: StreamAsset, source: &MediaSource) -> Result<Self, String> {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             let (asset, stream) = stream_asset.into_parts();
-            // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation string constant.
-            let video = unsafe { AVMediaTypeVideo }.ok_or("AVMediaTypeVideo unavailable")?;
-            // SAFETY: `asset` is a live `AVURLAsset` and `video` is the static video media type.
-            let track = unsafe { asset.tracksWithMediaType(video) }
-                .firstObject()
+            // SAFETY: `AVMediaTypeVideo` is an immutable static AVFoundation `NSString *` constant.
+            let video = unsafe { AVMediaTypeVideo };
+            if video.is_null() {
+                return Err("AVMediaTypeVideo unavailable".into());
+            }
+            // SAFETY: `asset` is a live `AVURLAsset` and `video` is the non-null static video media type.
+            let track = unsafe { asset::first_track(&asset, video) }
                 .ok_or("no playable video track")?;
-            // SAFETY: `track` is a live `AVAssetTrack` retained from `tracksWithMediaType`.
-            let raw = unsafe { track.naturalSize() };
-            // SAFETY: `track` is a live `AVAssetTrack` retained from `tracksWithMediaType`.
-            let t = unsafe { track.preferredTransform() };
+            let raw = track.natural_size();
+            let t = track.preferred_transform();
             let raw_w = raw.width.abs().round();
             let raw_h = raw.height.abs().round();
             if raw_w < 1.0 || raw_h < 1.0 {
@@ -259,7 +233,7 @@ impl VirtualReader {
         &mut self,
         req: VirtualFrameRequest,
     ) -> Result<(VirtualPicture, f64), String> {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             if !self.reader_unsupported {
                 match self.decode_with_reader(req) {
                     Ok(decoded) => return Ok(decoded),
@@ -328,49 +302,50 @@ fn is_file_url(url: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"file:"))
 }
 
-fn build_output_settings(scale_to: Option<(u32, u32)>) -> CFRetained<CFDictionary<CFString, CFType>> {
-    let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-    let format = CFNumber::new_i32(kCVPixelFormatType_32BGRA as i32);
-    let metal = CFBoolean::new(true);
+fn build_output_settings(scale_to: Option<(u32, u32)>) -> CfRef<CFDictionary> {
+    // SAFETY: empty key/value slices contain no invalid CoreFoundation pointers.
+    let empty = unsafe { CFDictionary::from_pairs(&[], &[]) };
+    let format = CFNumber::from_i32(kCVPixelFormatType_32BGRA as i32);
+    let metal = CFBoolean::from_bool(true);
     match scale_to {
         Some((w, h)) => {
-            let width = CFNumber::new_i32(w as i32);
-            let height = CFNumber::new_i32(h as i32);
-            // SAFETY: all `kCVPixelBuffer*` keys are immutable static `CFString` constants and
-            // all values are live `CFType` objects for the duration of `from_slices`.
+            let width = CFNumber::from_i32(w as i32);
+            let height = CFNumber::from_i32(h as i32);
+            // SAFETY: all `kCVPixelBuffer*` keys are immutable static `CFStringRef` constants and
+            // all values are live CF objects for the duration of `from_pairs`.
             unsafe {
-                CFDictionary::<CFString, CFType>::from_slices(
+                CFDictionary::from_pairs(
                     &[
-                        kCVPixelBufferPixelFormatTypeKey,
-                        kCVPixelBufferWidthKey,
-                        kCVPixelBufferHeightKey,
-                        kCVPixelBufferIOSurfacePropertiesKey,
-                        kCVPixelBufferMetalCompatibilityKey,
+                        kCVPixelBufferPixelFormatTypeKey.cast(),
+                        kCVPixelBufferWidthKey.cast(),
+                        kCVPixelBufferHeightKey.cast(),
+                        kCVPixelBufferIOSurfacePropertiesKey.cast(),
+                        kCVPixelBufferMetalCompatibilityKey.cast(),
                     ],
                     &[
-                        format.as_ref(),
-                        width.as_ref(),
-                        height.as_ref(),
-                        AsRef::<CFType>::as_ref(&*empty),
-                        metal.as_ref(),
+                        format.as_type_ref(),
+                        width.as_type_ref(),
+                        height.as_type_ref(),
+                        empty.as_type_ref(),
+                        metal.as_type_ref(),
                     ],
                 )
             }
         }
         None => {
-            // SAFETY: all `kCVPixelBuffer*` keys are immutable static `CFString` constants and
-            // all values are live `CFType` objects for the duration of `from_slices`.
+            // SAFETY: all `kCVPixelBuffer*` keys are immutable static `CFStringRef` constants and
+            // all values are live CF objects for the duration of `from_pairs`.
             unsafe {
-                CFDictionary::<CFString, CFType>::from_slices(
+                CFDictionary::from_pairs(
                     &[
-                        kCVPixelBufferPixelFormatTypeKey,
-                        kCVPixelBufferIOSurfacePropertiesKey,
-                        kCVPixelBufferMetalCompatibilityKey,
+                        kCVPixelBufferPixelFormatTypeKey.cast(),
+                        kCVPixelBufferIOSurfacePropertiesKey.cast(),
+                        kCVPixelBufferMetalCompatibilityKey.cast(),
                     ],
                     &[
-                        format.as_ref(),
-                        AsRef::<CFType>::as_ref(&*empty),
-                        metal.as_ref(),
+                        format.as_type_ref(),
+                        empty.as_type_ref(),
+                        metal.as_type_ref(),
                     ],
                 )
             }
@@ -378,8 +353,8 @@ fn build_output_settings(scale_to: Option<(u32, u32)>) -> CFRetained<CFDictionar
     }
 }
 
-fn cv_buffer_to_frame(cv_buf: CFRetained<CVPixelBuffer>) -> Result<ReaderFrame, String> {
-    if CVPixelBufferGetIOSurface(Some(&cv_buf)).is_some() {
+fn cv_buffer_to_frame(cv_buf: CfRef<CVPixelBuffer>) -> Result<ReaderFrame, String> {
+    if cv_buf.iosurface().is_some() {
         return PixelBuffer::new(cv_buf).map(ReaderFrame::PixelBuffer);
     }
     copy_bgra_bytes(&cv_buf).map(ReaderFrame::Bytes)
@@ -391,22 +366,23 @@ impl Drop for ReadOnlyPixelLock<'_> {
     fn drop(&mut self) {
         // SAFETY: `self.0` was successfully locked with `ReadOnly` when `ReadOnlyPixelLock` was built.
         unsafe {
-            CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags::ReadOnly);
+            let _ = self.0.unlock_base_address(CVPixelBufferLockFlags::ReadOnly);
         }
     }
 }
 
 fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
     // SAFETY: `buf` is a live `CVPixelBuffer`; read-only lock is balanced by `ReadOnlyPixelLock`.
-    let status = unsafe { CVPixelBufferLockBaseAddress(buf, CVPixelBufferLockFlags::ReadOnly) };
+    let status = unsafe { buf.lock_base_address(CVPixelBufferLockFlags::ReadOnly) };
     if status != 0 {
         return Err(format!("CVPixelBufferLockBaseAddress failed ({status})"));
     }
     let lock = ReadOnlyPixelLock(buf);
-    let w = CVPixelBufferGetWidth(buf);
-    let h = CVPixelBufferGetHeight(buf);
-    let stride = CVPixelBufferGetBytesPerRow(buf);
-    let base = CVPixelBufferGetBaseAddress(buf);
+    let w = buf.width();
+    let h = buf.height();
+    let stride = buf.bytes_per_row();
+    // SAFETY: `buf` is currently locked via `lock_base_address` until `drop(lock)`.
+    let base = unsafe { buf.base_address() };
     let row_bytes = w.checked_mul(4).ok_or("BGRA row width overflow")?;
     if w == 0 || h == 0 || base.is_null() || stride < row_bytes {
         return Err("decoded an empty or invalid CVPixelBuffer".into());
@@ -439,21 +415,24 @@ fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
     })
 }
 
-fn buffer_color_space(buf: &CVPixelBuffer) -> Option<CFRetained<CGColorSpace>> {
+fn buffer_color_space(buf: &CVPixelBuffer) -> Option<CfRef<CGColorSpace>> {
     #[cfg(target_os = "macos")]
-    if let Some(space) = CVImageBufferGetColorSpace(buf) {
+    if let Some(space) = buf.color_space() {
         return Some(space);
     }
-    let attachments = buf.attachments(CVAttachmentMode::ShouldPropagate)?;
+    let attachments = buf.copy_attachments(CVAttachmentMode::ShouldPropagate)?;
     // SAFETY: `attachments` was obtained directly from `CVBufferCopyAttachments` on `buf`.
-    unsafe { CVImageBufferCreateColorSpaceFromAttachments(&attachments) }
+    unsafe { CVImageBuffer::create_color_space_from_attachments(&attachments) }
 }
 
 fn is_srgb_space(space: &CGColorSpace) -> bool {
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics `CFString` constant.
+    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics `CFStringRef` constant.
     let srgb_name = unsafe { kCGColorSpaceSRGB };
-    CGColorSpace::name(Some(space))
-        .is_some_and(|name| AsRef::<CFType>::as_ref(&*name) == AsRef::<CFType>::as_ref(srgb_name))
+    !srgb_name.is_null()
+        && space.name().is_some_and(|name| {
+            // SAFETY: both `name` and non-null `srgb_name` are valid `CFString` objects.
+            unsafe { CFEqual(name.as_type_ref(), srgb_name.cast()) != 0 }
+        })
 }
 
 fn convert_bgra_with_color_space(
@@ -463,11 +442,11 @@ fn convert_bgra_with_color_space(
     raw: &[u8],
     src_space: &CGColorSpace,
 ) -> Result<ByteFrame, String> {
-    let len = isize::try_from(raw.len()).map_err(|_| "BGRA buffer length overflow")?;
-    // SAFETY: `raw` is valid for `len` bytes; `CFData::new` copies them into an owned `CFData`.
-    let cf_data = unsafe { CFData::new(None, raw.as_ptr(), len) }
-        .ok_or("CFDataCreate failed for BGRA frame")?;
-    let provider = CGDataProvider::with_cf_data(Some(&cf_data))
+    if isize::try_from(raw.len()).is_err() {
+        return Err("BGRA buffer length overflow".into());
+    }
+    let cf_data = CFData::from_bytes(raw);
+    let provider = CGDataProvider::with_cf_data(&cf_data)
         .ok_or("CGDataProviderCreateWithCFData failed")?;
     let bitmap_info = CGBitmapInfo(
         CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,

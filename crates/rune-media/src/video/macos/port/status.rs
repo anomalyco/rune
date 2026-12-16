@@ -3,7 +3,7 @@ use super::super::playback::{self, PlaybackCheck, PlaybackFloor, StallAction, St
 use super::{Av, start_native_playback};
 use crate::video::Kind;
 use crate::video::turn::Port;
-use objc2_av_foundation::AVPlayerTimeControlStatus;
+use rune_objc::av_foundation::AVPlayerTimeControlStatus;
 use rune_core::time::Instant;
 use std::sync::atomic::Ordering;
 
@@ -39,15 +39,12 @@ impl Av<'_> {
         }
         let (waiting, paused, rate, ended, current, duration) = {
             let o = self.objects();
-            // SAFETY: `o.player` and `o.item` are live AVFoundation objects accessed on the main thread.
-            let (status, rate, current, duration) = unsafe {
-                (
-                    o.player.timeControlStatus(),
-                    o.player.rate(),
-                    asset::seconds(o.player.currentTime()),
-                    asset::seconds(o.item.duration()),
-                )
-            };
+            let (status, rate, current, duration) = (
+                o.player.time_control_status(),
+                o.player.rate(),
+                asset::seconds(o.player.current_time()),
+                asset::seconds(o.item.duration()),
+            );
             (
                 status == AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate,
                 status == AVPlayerTimeControlStatus::Paused,

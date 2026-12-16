@@ -594,8 +594,7 @@ mod macos_fence_tests {
     #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     use super::super::macos::PixelBuffer;
     use super::super::*;
-    use objc2::rc::Retained;
-    use objc2_foundation::NSObject;
+    use rune_objc::foundation::NSObject;
     #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     #[cfg(all(feature = "wgpu-metal-fallback", feature = "metal-backend"))]
@@ -620,7 +619,7 @@ mod macos_fence_tests {
         // SAFETY: null pointer is explicitly checked and rejected.
         assert!(unsafe { ProducerFence::from_metal_shared_event(std::ptr::null_mut(), 1) }.is_err());
         let wrong = NSObject::new();
-        let raw = Retained::as_ptr(&wrong).cast_mut().cast::<std::ffi::c_void>();
+        let raw = wrong.as_ptr().cast::<std::ffi::c_void>();
         // SAFETY: `wrong` is a live Objective-C `NSObject` safe to message `conformsToProtocol:`.
         let err = unsafe { ProducerFence::from_metal_shared_event(raw, 1) }.unwrap_err();
         assert!(err.contains("MTLSharedEvent"), "unexpected error: {err}");

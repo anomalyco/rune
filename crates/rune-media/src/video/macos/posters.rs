@@ -5,8 +5,8 @@ use crate::lock::lock;
 use crate::native_surface::ByteFrame;
 use crate::video::phases::Effect;
 use crate::video::{Kind, MediaSource, Meta, Shared};
-use objc2::rc::Retained;
-use objc2_av_foundation::AVAssetImageGenerator;
+use rune_objc::Retained;
+use rune_objc::av_foundation::AVAssetImageGenerator;
 use rune_core::machine::{Attempt, Effects};
 use rune_core::main_queue::on_main;
 use std::collections::VecDeque;
@@ -209,7 +209,7 @@ pub(super) fn run_poster_job(job: PosterJob) {
             break;
         }
         // AVFoundation autoreleases; this thread has no pool of its own.
-        let result = objc2::rc::autoreleasepool(|_| {
+        let result = rune_objc::autoreleasepool(|| {
             if opened.is_none() {
                 let (mut asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
                 let generator =
@@ -237,7 +237,7 @@ pub(super) fn run_poster_job(job: PosterJob) {
         notify_clip(clip, kind);
     }
     if opened.is_some() {
-        objc2::rc::autoreleasepool(|_| drop(opened));
+        rune_objc::autoreleasepool(|| drop(opened));
     }
 }
 

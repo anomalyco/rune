@@ -11,12 +11,14 @@ use super::{MicPermission, Options, RecordFormat, Recorder, Shared};
 
 pub(super) const IS_SUPPORTED: bool = true;
 use crate::lock::lock;
-use objc2::rc::{Allocated, Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{class, msg_send};
-use objc2_av_foundation::AVMediaTypeAudio;
-use objc2_foundation::{NSDictionary, NSError, NSString, NSURL};
 use rune_core::machine::Attempt;
+use rune_objc::av_foundation::{
+    AVAudioRecorder, AVAuthorizationStatus, AVCaptureDevice, AVEncoderAudioQualityKey,
+    AVFormatIDKey, AVLinearPCMBitDepthKey, AVLinearPCMIsBigEndianKey, AVLinearPCMIsFloatKey,
+    AVLinearPCMIsNonInterleaved, AVMediaTypeAudio, AVNumberOfChannelsKey, AVSampleRateKey,
+};
+use rune_objc::foundation::{NSBundle, NSDictionary, NSNumber, NSString, NSURL};
+use rune_objc::{AnyObject, BOOL, RcBlock, Retained, autoreleasepool, from_objc_bool, lookup_class, msg_send};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
@@ -26,19 +28,6 @@ use std::time::Duration;
 const DEVICE_CHECK_TICKS: u32 = 15;
 /// `stop` and `cancel` give up waiting on the recorder thread after this long.
 const REPLY_PATIENCE: Duration = Duration::from_secs(5);
-
-// AVAudioSettings keys (AVFAudio, re-exported by AVFoundation).
-#[link(name = "AVFoundation", kind = "framework")]
-unsafe extern "C" {
-    static AVFormatIDKey: &'static NSString;
-    static AVSampleRateKey: &'static NSString;
-    static AVNumberOfChannelsKey: &'static NSString;
-    static AVEncoderAudioQualityKey: &'static NSString;
-    static AVLinearPCMBitDepthKey: &'static NSString;
-    static AVLinearPCMIsFloatKey: &'static NSString;
-    static AVLinearPCMIsBigEndianKey: &'static NSString;
-    static AVLinearPCMIsNonInterleaved: &'static NSString;
-}
 
 #[repr(C)]
 struct PropertyAddress {
@@ -74,16 +63,18 @@ fn default_input() -> Option<u32> {
 }
 
 pub(super) fn permission() -> MicPermission {
-    // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation string constant.
-    let (Some(audio), Some(device)) = (unsafe { AVMediaTypeAudio }, AnyClass::get(c"AVCaptureDevice")) else {
+    if lookup_class(c"AVCaptureDevice").is_none() {
+        return MicPermission::Restricted;
+    }
+    // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation `NSString *` constant.
+    let Some(audio) = (unsafe { NSString::retain_ptr(AVMediaTypeAudio) }) else {
         return MicPermission::Restricted;
     };
-    // SAFETY: `device` is `AVCaptureDevice` and `+authorizationStatusForMediaType:` takes `AVMediaType` and returns `isize`.
-    let status: isize = unsafe { msg_send![device, authorizationStatusForMediaType: audio] };
-    match status {
-        3 => MicPermission::Granted,
-        2 => MicPermission::Denied,
-        1 => MicPermission::Restricted,
+    // SAFETY: `audio` is `AVMediaTypeAudio`.
+    match unsafe { AVCaptureDevice::authorization_status(&audio) } {
+        AVAuthorizationStatus::Authorized => MicPermission::Granted,
+        AVAuthorizationStatus::Denied => MicPermission::Denied,
+        AVAuthorizationStatus::Restricted => MicPermission::Restricted,
         _ => MicPermission::Undetermined,
     }
 }
@@ -96,21 +87,23 @@ pub(super) fn request_permission(callback: Box<dyn FnOnce(MicPermission) + Send>
         return callback(MicPermission::Denied);
     }
     let current = permission();
-    // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation string constant.
-    let (Some(audio), Some(device)) = (unsafe { AVMediaTypeAudio }, AnyClass::get(c"AVCaptureDevice")) else {
+    if lookup_class(c"AVCaptureDevice").is_none() {
+        return callback(current);
+    }
+    // SAFETY: `AVMediaTypeAudio` is an immutable static AVFoundation `NSString *` constant.
+    let Some(audio) = (unsafe { NSString::retain_ptr(AVMediaTypeAudio) }) else {
         return callback(current);
     };
     if current != MicPermission::Undetermined {
         return callback(current);
     }
     let callback = Mutex::new(Some(callback));
-    let block = block2::RcBlock::new(move |granted: Bool| {
-        invoke_permission_callback(&callback, granted.as_bool());
+    let block = RcBlock::new(move |granted: BOOL| {
+        invoke_permission_callback(&callback, from_objc_bool(granted));
     });
-    // SAFETY: `device` is `AVCaptureDevice`, `audio` is `AVMediaTypeAudio`, and `block` matches `void (^)(BOOL)`.
-    unsafe {
-        let _: () = msg_send![device, requestAccessForMediaType: audio, completionHandler: &*block];
-    }
+    // SAFETY: `audio` is `AVMediaTypeAudio`, and `block` captures only `'static` `Send + Sync`
+    // state copied by AVFoundation for `requestAccessForMediaType:completionHandler:`.
+    unsafe { AVCaptureDevice::request_access(&audio, &block) };
 }
 
 pub(super) type PermissionCallback = Box<dyn FnOnce(MicPermission) + Send>;
@@ -129,73 +122,67 @@ pub(super) fn invoke_permission_callback(
 /// macOS ends a bundled app that touches the microphone without a usage description; refuse
 /// instead. An unbundled binary is attributed to the terminal that ran it.
 pub(super) fn preflight() -> Result<(), String> {
-    // SAFETY: `NSBundle` class and instance selectors match their Foundation Objective-C signatures.
-    unsafe {
-        let bundle: Option<Retained<AnyObject>> = msg_send![class!(NSBundle), mainBundle];
-        let Some(bundle) = bundle else { return Ok(()) };
-        let path: Option<Retained<NSString>> = msg_send![&*bundle, bundlePath];
-        if !path.is_some_and(|p| p.to_string().ends_with(".app")) {
-            return Ok(());
-        }
-        let key = NSString::from_str("NSMicrophoneUsageDescription");
-        let value: Option<Retained<AnyObject>> = msg_send![&*bundle, objectForInfoDictionaryKey: &*key];
-        match value {
-            Some(_) => Ok(()),
-            None => Err("the app's Info.plist has no NSMicrophoneUsageDescription, so macOS won't let it record".into()),
-        }
+    let Some(bundle_cls) = lookup_class(c"NSBundle") else {
+        return Ok(());
+    };
+    // SAFETY: `+[NSBundle mainBundle]` returns a nullable `+0` `NSBundle *`.
+    let raw: *mut NSBundle = unsafe { msg_send![bundle_cls, mainBundle] };
+    // SAFETY: `raw` is null or the live `NSBundle` singleton.
+    let Some(bundle) = (unsafe { Retained::retain_raw(raw) }) else {
+        return Ok(());
+    };
+    if !bundle.bundle_path().to_string().ends_with(".app") {
+        return Ok(());
+    }
+    let key = NSString::from_str("NSMicrophoneUsageDescription");
+    match bundle.object_for_info_dictionary_key(&key) {
+        Some(_) => Ok(()),
+        None => Err("the app's Info.plist has no NSMicrophoneUsageDescription, so macOS won't let it record".into()),
     }
 }
 
-fn number_u32(value: u32) -> Retained<AnyObject> {
-    // SAFETY: `NSNumber`'s `+numberWithUnsignedInt:` takes a `u32` and returns a retained `NSNumber`.
-    unsafe { msg_send![class!(NSNumber), numberWithUnsignedInt: value] }
-}
-fn number_f64(value: f64) -> Retained<AnyObject> {
-    // SAFETY: `NSNumber`'s `+numberWithDouble:` takes an `f64` and returns a retained `NSNumber`.
-    unsafe { msg_send![class!(NSNumber), numberWithDouble: value] }
-}
-fn number_bool(value: bool) -> Retained<AnyObject> {
-    // SAFETY: `NSNumber`'s `+numberWithBool:` takes an ObjC `BOOL` and returns a retained `NSNumber`.
-    unsafe { msg_send![class!(NSNumber), numberWithBool: Bool::new(value)] }
-}
-
 /// An AVAudioRecorder for `path`, not yet prepared or recording: no file and no capture.
-pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AnyObject>, String> {
-    let class = AnyClass::get(c"AVAudioRecorder").ok_or("the system recorder (AVAudioRecorder) is unavailable")?;
+pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AVAudioRecorder>, String> {
+    if lookup_class(c"AVAudioRecorder").is_none() {
+        return Err("the system recorder (AVAudioRecorder) is unavailable".into());
+    }
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-    // SAFETY: `AVSampleRateKey` and `AVNumberOfChannelsKey` are immutable static `NSString` constants exported by AVFoundation.
-    let mut entries: Vec<(&NSString, Retained<AnyObject>)> = unsafe {
-        vec![(AVSampleRateKey, number_f64(opts.sample_rate as f64)), (AVNumberOfChannelsKey, number_u32(opts.channels as u32))]
+    let url = NSURL::file_url_with_path(&NSString::from_str(&path.to_string_lossy()));
+    // SAFETY: `AVSampleRateKey` and `AVNumberOfChannelsKey` are immutable static `NSString *` constants exported by AVFoundation.
+    let mut entries: Vec<(*const AnyObject, Retained<NSNumber>)> = unsafe {
+        vec![
+            (AVSampleRateKey, NSNumber::new_f64(opts.sample_rate as f64)),
+            (AVNumberOfChannelsKey, NSNumber::new_u32(opts.channels as u32)),
+        ]
     };
-    // SAFETY: `AVFormatIDKey`, `AVEncoderAudioQualityKey`, and `AVLinearPCM*` are immutable static `NSString` constants exported by AVFoundation.
+    // SAFETY: `AVFormatIDKey`, `AVEncoderAudioQualityKey`, and `AVLinearPCM*` are immutable static `NSString *` constants exported by AVFoundation.
     unsafe {
         match opts.format {
             RecordFormat::Aac => {
-                entries.push((AVFormatIDKey, number_u32(u32::from_be_bytes(*b"aac "))));
-                entries.push((AVEncoderAudioQualityKey, number_u32(0x60))); // AVAudioQualityHigh
+                entries.push((AVFormatIDKey, NSNumber::new_u32(u32::from_be_bytes(*b"aac "))));
+                entries.push((AVEncoderAudioQualityKey, NSNumber::new_u32(0x60))); // AVAudioQualityHigh
             }
             RecordFormat::Wav => {
-                entries.push((AVFormatIDKey, number_u32(u32::from_be_bytes(*b"lpcm"))));
-                entries.push((AVLinearPCMBitDepthKey, number_u32(16)));
-                entries.push((AVLinearPCMIsFloatKey, number_bool(false)));
-                entries.push((AVLinearPCMIsBigEndianKey, number_bool(false)));
-                entries.push((AVLinearPCMIsNonInterleaved, number_bool(false)));
+                entries.push((AVFormatIDKey, NSNumber::new_u32(u32::from_be_bytes(*b"lpcm"))));
+                entries.push((AVLinearPCMBitDepthKey, NSNumber::new_u32(16)));
+                entries.push((AVLinearPCMIsFloatKey, NSNumber::new_bool(false)));
+                entries.push((AVLinearPCMIsBigEndianKey, NSNumber::new_bool(false)));
+                entries.push((AVLinearPCMIsNonInterleaved, NSNumber::new_bool(false)));
             }
             RecordFormat::OpusWebM => {
                 return Err("Opus/WebM recording isn't supported by AVAudioRecorder on macOS yet; use RecordFormat::Aac or RecordFormat::Wav".into());
             }
         }
     }
-    let keys: Vec<&NSString> = entries.iter().map(|(k, _)| *k).collect();
-    let values: Vec<&AnyObject> = entries.iter().map(|(_, v)| &**v).collect();
-    let settings = NSDictionary::<NSString, AnyObject>::from_slices(&keys, &values);
-    // SAFETY: `class` is `AVAudioRecorder`, `url` and `settings` are live Foundation objects, and the initializer matches AVFoundation's signature.
-    unsafe {
-        let recorder: Allocated<AnyObject> = msg_send![class, alloc];
-        let recorder: Result<Retained<AnyObject>, Retained<NSError>> = msg_send![recorder, initWithURL: &*url, settings: &*settings, error: _];
-        recorder.map_err(|e| format!("couldn't record to {}: {}", path.display(), e.localizedDescription()))
-    }
+    let keys: Vec<*const AnyObject> = entries.iter().map(|(k, _)| *k).collect();
+    let values: Vec<*const AnyObject> = entries.iter().map(|(_, v)| v.as_objc_ptr().cast_const()).collect();
+    // SAFETY: every key is a static AVFoundation `NSString *` and every value is a live `NSNumber` owned by `entries`.
+    let settings = unsafe { NSDictionary::from_pairs(&keys, &values) };
+    // SAFETY: `url` is a live file `NSURL` and `settings` maps valid `AVAudioSettings` keys to matching `NSNumber` values.
+    unsafe { AVAudioRecorder::with_url_settings(&url, &settings) }.map_err(|e| {
+        let msg = e.map_or_else(|| "unknown error".to_owned(), |e| e.localized_description().to_string());
+        format!("couldn't record to {}: {msg}", path.display())
+    })
 }
 
 thread_local! {
@@ -272,7 +259,7 @@ pub(super) fn cancel(session: Session) {
 }
 
 /// Prepares and starts the recorder: (recorder, the input device it started on).
-fn open(path: &Path, opts: &Options) -> Result<(Retained<AnyObject>, Option<u32>), String> {
+fn open(path: &Path, opts: &Options) -> Result<(Retained<AVAudioRecorder>, Option<u32>), String> {
     let default = default_input().ok_or("no microphone is connected")?;
     let device = match opts.device_id.as_deref() {
         Some(uid) => {
@@ -288,25 +275,20 @@ fn open(path: &Path, opts: &Options) -> Result<(Retained<AnyObject>, Option<u32>
         None => default,
     };
     let recorder = make_recorder(path, opts)?;
-    // SAFETY: `recorder` is a live `AVAudioRecorder`; these selectors match their AVFoundation Objective-C signatures.
-    unsafe {
-        let _: () = msg_send![&*recorder, setMeteringEnabled: Bool::YES];
-        let prepared: Bool = msg_send![&*recorder, prepareToRecord];
-        if !prepared.as_bool() {
-            return Err(format!("couldn't create {}", path.display()));
-        }
-        let started: Bool = msg_send![&*recorder, record];
-        if !started.as_bool() {
-            let _: Bool = msg_send![&*recorder, deleteRecording];
-            return Err("couldn't start recording from the microphone".into());
-        }
+    recorder.set_metering_enabled(true);
+    if !recorder.prepare_to_record() {
+        return Err(format!("couldn't create {}", path.display()));
+    }
+    if !recorder.record() {
+        let _deleted = recorder.delete_recording();
+        return Err("couldn't start recording from the microphone".into());
     }
     Ok((recorder, Some(device)))
 }
 
 fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, commands: Receiver<Command>) {
     ON_RECORDER_THREAD.set(true);
-    let opened = autoreleasepool(|_| open(&path, &opts));
+    let opened = autoreleasepool(|| open(&path, &opts));
     let (recorder, device) = match opened {
         Ok(opened) => opened,
         Err(e) => {
@@ -320,32 +302,20 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
         shared.began(attempt);
     }
     let recorder = &*recorder;
-    let current_time = || -> f64 {
-        // SAFETY: `recorder` is a live `AVAudioRecorder` on this thread and `-currentTime` returns `NSTimeInterval` (`f64`).
-        unsafe { msg_send![recorder, currentTime] }
-    };
-    let stop = || {
-        // SAFETY: `recorder` is a live `AVAudioRecorder` on this thread and `-stop` takes no arguments and returns void.
-        unsafe {
-            let _: () = msg_send![recorder, stop];
-        }
-    };
+    let current_time = || -> f64 { recorder.current_time() };
+    let stop = || recorder.stop();
     let (mut meter, mut last, mut ticks, mut paused, mut recorded) = (Meter::default(), rune_core::time::now(), 0u32, false, 0f64);
     loop {
         let command = commands.recv_timeout(Recorder::METER_INTERVAL);
-        let done = autoreleasepool(|_| match command {
+        let done = autoreleasepool(|| match command {
             Ok(Command::Pause) => {
                 recorded = recorded.max(current_time());
-                // SAFETY: `recorder` is a live `AVAudioRecorder` on this thread and `-pause` takes no arguments and returns void.
-                unsafe {
-                    let _: () = msg_send![recorder, pause];
-                }
+                recorder.pause();
                 paused = true;
                 false
             }
             Ok(Command::Resume) => {
-                // SAFETY: `recorder` is a live `AVAudioRecorder` on this thread and `-record` returns `BOOL`.
-                let _: Bool = unsafe { msg_send![recorder, record] };
+                let _started = recorder.record();
                 (paused, last) = (false, rune_core::time::now());
                 false
             }
@@ -358,8 +328,7 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
             }
             Ok(Command::Cancel(reply)) => {
                 stop();
-                // SAFETY: `recorder` is a stopped `AVAudioRecorder` on this thread and `-deleteRecording` returns `BOOL`.
-                let _: Bool = unsafe { msg_send![recorder, deleteRecording] };
+                let _deleted = recorder.delete_recording();
                 reply.send(()).ok();
                 true
             }
@@ -369,18 +338,19 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
                     stop();
                     return true;
                 };
-                // SAFETY: `recorder` is a live `AVAudioRecorder` with metering enabled; channel 0 exists and selectors match AVFoundation.
-                let (peak, average, recording): (f32, f32, Bool) = unsafe {
-                    let _: () = msg_send![recorder, updateMeters];
-                    (msg_send![recorder, peakPowerForChannel: 0usize], msg_send![recorder, averagePowerForChannel: 0usize], msg_send![recorder, isRecording])
-                };
+                recorder.update_meters();
+                let (peak, average, recording) = (
+                    recorder.peak_power_for_channel(0),
+                    recorder.average_power_for_channel(0),
+                    recorder.is_recording(),
+                );
                 recorded = recorded.max(current_time());
                 let now = rune_core::time::now();
                 meter.push_db(peak, average, (now - last).as_secs_f64());
                 last = now;
                 shared.metered(attempt, meter.level());
                 ticks += 1;
-                let lost = if !recording.as_bool() {
+                let lost = if !recording {
                     Some("recording stopped: the input device went away")
                 } else if ticks % DEVICE_CHECK_TICKS == 0 && default_input() != device {
                     Some("the input device changed")
