@@ -156,7 +156,7 @@ impl Shortcut {
     fn key_label(&self) -> String {
         let name = self.key_name();
         if let Some(label) = crate::input::key_table::shortcut_named_label(name) { return label; }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
         if let Some(label) = super::macos::keycode(name)
             .and_then(|key| super::layout_macos::label(key, super::macos::carbon_mods(self))) {
             return crate::input::key_table::capital_keycap(&label);

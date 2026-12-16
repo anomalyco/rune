@@ -1,0 +1,186 @@
+//! Lean macOS `Materials` shim when `desktop-shell` is disabled.
+//!
+//! Omits `NSVisualEffectView`, `NSGlassEffectView`, and `CABackdropLayer` hosting while preserving
+//! `CAMetalLayer` Core Animation transaction synchronization (`PresentFlag`, launch, window move,
+//! live resize with `NSWindowDidEndLiveResizeNotification` teardown, and synchronous resize).
+
+#![allow(dead_code)]
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool};
+
+use crate::system_material::{MaterialDraw, PresentFlag, live};
+
+#[inline]
+fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
+    crate::gpu::with_layer(surface, objc2::Message::retain)
+}
+
+pub(crate) struct Materials {
+    flag: Rc<Cell<PresentFlag>>,
+    metal: Option<Retained<AnyObject>>,
+    live_end: Option<Retained<AnyObject>>,
+}
+
+impl Materials {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            flag: Rc::default(),
+            metal: None,
+            live_end: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn present_flag(&self) -> Rc<Cell<PresentFlag>> {
+        self.flag.clone()
+    }
+
+    #[inline(always)]
+    pub(crate) fn native(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn requires_sync(&self) -> bool {
+        self.flag.get().written()
+    }
+
+    #[inline(always)]
+    pub(crate) fn presents_with_transaction(&self) -> bool {
+        self.flag.get().written()
+    }
+
+    #[inline(always)]
+    pub(crate) fn presents_plainly(&self) -> bool {
+        !self.flag.get().written()
+    }
+
+    #[inline]
+    fn update_flag(&self, f: impl FnOnce(&mut PresentFlag) -> Option<bool>) -> Option<bool> {
+        let mut flag = self.flag.get();
+        let out = f(&mut flag);
+        self.flag.set(flag);
+        out
+    }
+
+    #[inline]
+    fn remember_metal(&mut self, surface: &rune_gpu::Surface<'_>) {
+        if let Some(metal) = metal_layer(surface) {
+            self.metal = Some(metal);
+        }
+    }
+
+    pub(crate) fn set_moving(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
+        self.remember_metal(surface);
+        if let Some(on) = self.update_flag(|f| f.moving(on)) {
+            crate::platform::macos::present_with_transaction(surface, on);
+        }
+    }
+
+    pub(crate) fn set_launch(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
+        self.remember_metal(surface);
+        if let Some(on) = self.update_flag(|f| f.launch(on)) {
+            crate::platform::macos::present_with_transaction(surface, on);
+        }
+    }
+
+    pub(crate) fn set_live(
+        &mut self,
+        window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+        on: bool,
+    ) {
+        self.remember_metal(surface);
+        if on
+            && self.live_end.is_none()
+            && let (Some(win), Some(metal)) =
+                (crate::platform::macos::ns_window(window), self.metal.as_ref())
+        {
+            self.live_end = live::watch_live_end(&win, metal, self.flag.clone());
+        }
+        if let Some(on) = self.update_flag(|f| f.live(on)) {
+            crate::platform::macos::present_with_transaction(surface, on);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn set_sync_resize(
+        &mut self,
+        surface: Option<&rune_gpu::Surface<'_>>,
+        on: bool,
+    ) {
+        let Some(write) = self.update_flag(|f| f.apply_sync_resize(surface.is_some(), on)) else {
+            return;
+        };
+        if let Some(surface) = surface {
+            self.remember_metal(surface);
+            crate::platform::macos::present_with_transaction(surface, write);
+        } else if let Some(metal) = self.metal.as_deref() {
+            // SAFETY: a live CAMetalLayer retained on the main thread.
+            unsafe {
+                let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(write)];
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update_cpu(
+        &mut self,
+        _transparent: bool,
+        _found: bool,
+        _window: &winit::window::Window,
+        _layer: &Retained<AnyObject>,
+    ) -> bool {
+        self.metal = None;
+        false
+    }
+
+    #[inline]
+    pub(crate) fn update(
+        &mut self,
+        _transparent: bool,
+        _found: bool,
+        _window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+    ) -> bool {
+        self.remember_metal(surface);
+        false
+    }
+
+    #[inline]
+    pub(crate) fn update_draws(
+        &mut self,
+        _transparent: bool,
+        _draws: &[MaterialDraw],
+        _scale: f32,
+        _window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+    ) -> bool {
+        self.remember_metal(surface);
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn present<R>(
+        &mut self,
+        _draws: &[MaterialDraw],
+        _scale: f32,
+        present: impl FnOnce() -> R,
+    ) -> R {
+        present()
+    }
+}
+
+impl Drop for Materials {
+    fn drop(&mut self) {
+        if let Some(token) = &self.live_end {
+            live::unwatch_live_end(token);
+        }
+    }
+}

@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "pdf-preview", "png", "spellcheck", "svg", "svg-raster", "text-edit", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -87,27 +87,36 @@ segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 frame-profile = ["tooling", "rune-render/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
 alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites"]
+# OS peripheral desktop-shell modules and platform backends: printing, login items, native message
+# dialogs, update-handoff helpers, jump lists, system tray, Spotlight, local path open/reveal,
+# taskbar/Dock badges, power/idle events, global desktop pointer observation, OS credential stores,
+# out-of-window anchored popups (and their platform hosts), plus native OS backends for hosted
+# native views, system backdrop materials, global shortcuts, native menus, popup menus, share
+# sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
+# `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
+# instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
+desktop-shell = []
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
-native-file-dialog = ["dbus"]
+native-file-dialog = ["desktop-shell", "dbus"]
 hot = ["dep:subsecond", "devtools"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
 # `[NSCursor set]` from a background app; this sets WindowServer's private per-connection
 # `SetsCursorInBackground` property, looked up at run time. Private API: App Store review may
 # reject an app built with it. Off, the lookup isn't compiled in, and a non-key overlay's
 # cursor shows only while its app is frontmost.
-macos-background-cursor = []
+macos-background-cursor = ["desktop-shell"]
 # macOS: opt-in tunable behind-window blur (`SystemMaterial::Backdrop`) via runtime-probed
 # QuartzCore `CABackdropLayer` and `CAFilter` classes for explicit blur radius, saturation,
 # brightness, lift, and highlight/shadow shaping. Private API: App Store review may reject an app
 # built with it. Off by default: no private QuartzCore class or selector names are compiled in, and
 # `SystemMaterial::Backdrop` falls back cleanly to `SystemMaterial::Popover`.
-macos-backdrop = []
+macos-backdrop = ["desktop-shell"]
 # Windows 11 Build 22000+: opt-in per-element behind-window blur for `El::system_material` on
 # transparent DirectComposition windows and overlays using documented `DWMWA_USE_HOSTBACKDROPBRUSH`
 # and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live
 # Windows 11 hardware checks confirm unfocused overlay blur and spring tracking; off, no
 # `Windows.UI.Composition` types or WinRT composition features are compiled in.
-windows-system-material = []
+windows-system-material = ["desktop-shell"]
 # Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
 # thumbnails (`probe_media`, `Thumbnails`), and zero-copy native surfaces (`NativeSurface`,
 # `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media`. On by default;
@@ -133,7 +142,7 @@ macos-media = ["media", "rune-media?/macos-media"]
 # and standard menus whenever they call `App::standard_menus`, `App::menu_item`, `MenuItem`,
 # `AppHandle::set_menu`, `AboutPanel::new`, `set_jump_list`, or `AppHandle::set_dock_icon(true)`.
 # No effect off macOS.
-macos-standard-menus = []
+macos-standard-menus = ["desktop-shell"]
 # Windows: video/audio playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), WASAPI audio output/input (`AudioOutput`, `AudioInputStream`), and microphone
 # recording (`Recorder`) via Media Foundation and WASAPI. Off (for example with
@@ -466,9 +475,13 @@ required-features = ["devtools"]
 name = "runecap_viewer"
 required-features = ["devtools"]
 
+[[example]]
+name = "popup_host"
+required-features = ["desktop-shell"]
+
 [[test]]
 name = "integration"
-required-features = ["devtools"]
+required-features = ["devtools", "desktop-shell"]
 
 [[test]]
 name = "pixel_stability"
@@ -509,6 +522,7 @@ name = "layer_hook_unregistered"
 [[test]]
 name = "macos_harness"
 harness = false
+required-features = ["desktop-shell"]
 
 [[test]]
 name = "gui_harness"

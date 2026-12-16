@@ -5,16 +5,23 @@
 //! else, in opaque windows and in headless renders, the element's fill (or a neutral tint) stands
 //! in.
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
+pub(crate) mod macos;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+#[path = "macos/live.rs"]
+#[allow(unsafe_code, dead_code)]
+mod live;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+#[path = "../desktop_shell_stubs/system_material.rs"]
 pub(crate) mod macos;
 mod params;
-#[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+#[cfg(all(feature = "desktop-shell", any(test, all(target_os = "windows", feature = "windows-system-material"))))]
 pub(crate) mod windows;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "desktop-shell", not(target_os = "macos"))))]
 mod cpu_tests;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "desktop-shell", not(target_os = "macos"))))]
 mod params_tests;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "desktop-shell", not(target_os = "macos"))))]
 mod tests;
 
 use crate::Color;

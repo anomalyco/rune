@@ -110,11 +110,11 @@ impl AboutPanel {
     ///   the panel), and
     /// - on every platform other than macOS, where there is no standard About panel.
     pub fn show(&self) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
         {
             macos::show(self)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(feature = "desktop-shell", target_os = "macos")))]
         {
             Err("AboutPanel::show is only supported on macOS".into())
         }

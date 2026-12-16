@@ -41,4 +41,40 @@ impl Backend {
     pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         Err(HandleError::Unavailable)
     }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn dcomp_visual(&self) -> Option<*mut std::ffi::c_void> {
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn dcomp_device(&self) -> Option<*mut std::ffi::c_void> {
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn dcomp_generation(&self) -> u64 {
+        0
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub(crate) fn html_element(&self) -> Option<web_sys::HtmlElement> {
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub(crate) fn attach_element(&self, _element: &web_sys::Element) -> bool {
+        false
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub(crate) fn detach_element(&self, _element: &web_sys::Element) -> bool {
+        false
+    }
 }

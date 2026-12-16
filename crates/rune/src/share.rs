@@ -14,10 +14,24 @@ use crate::popup_menu::PopupAnchor;
 use crate::runtime::Waker;
 
 pub(crate) mod incoming;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) mod macos;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+pub(crate) mod macos {
+    #[inline(always)]
+    pub(crate) fn forget(_sharing: &super::Sharing) {}
+}
+#[cfg(all(feature = "desktop-shell", target_arch = "wasm32"))]
 pub(crate) mod web;
+#[cfg(all(not(feature = "desktop-shell"), target_arch = "wasm32"))]
+pub(crate) mod web {
+    #[inline(always)]
+    pub(crate) fn show(shown: super::Shown) {
+        shown.reply.send(Err(super::ShareError::Unsupported(
+            "share sheet requires the `desktop-shell` feature".into(),
+        )));
+    }
+}
 
 pub use incoming::SharedContent;
 
@@ -466,7 +480,7 @@ pub(crate) fn show_in_window_impl(
     window: Option<&winit::window::Window>,
     wake: Waker,
 ) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     {
         if let Some(window) = window
             && let Some(shown) = rt.take_share(wake)
@@ -475,7 +489,7 @@ pub(crate) fn show_in_window_impl(
         }
         false
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(feature = "desktop-shell", target_os = "macos")))]
     {
         let _ = (window, wake);
         rt.refuse_share("this platform has no share sheet Rune can show");

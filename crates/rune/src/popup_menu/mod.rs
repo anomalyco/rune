@@ -39,9 +39,9 @@ pub use request::PopupMenuRequest;
 pub use selection::SelectionMenuContext;
 pub use style::PopupMenuStyle;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use macos as host;
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 pub(crate) fn will_suppress_left_mouse_down(event: &objc2_app_kit::NSEvent) -> bool {
@@ -49,15 +49,29 @@ pub(crate) fn will_suppress_left_mouse_down(event: &objc2_app_kit::NSEvent) -> b
         .get()
         .is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod win32;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 use win32 as host;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
+pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
+#[allow(dead_code)]
+mod win32 {
+    pub(crate) struct MenuLoopGuard;
+    pub(crate) struct Turns;
+    #[inline(always)]
+    pub(crate) fn enter_menu_loop() -> Option<MenuLoopGuard> { Some(MenuLoopGuard) }
+    #[inline(always)]
+    pub(crate) fn turns(_: rune_win32::Win32::Foundation::HWND) -> Turns { Turns }
+    #[inline(always)]
+    pub(crate) fn layout() -> rune_win32::Win32::UI::WindowsAndMessaging::TRACK_POPUP_MENU_FLAGS { 0 }
+}
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
 pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
 
 /// Platforms without native menus: nothing opens, so every request answers `None` at once.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows"))))]
 mod host {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     use super::{Arc, Rc, Session, Show, Waker, Window};
@@ -108,8 +122,10 @@ fn register_popup_menu_cold() {
     rune_render::layers::register_layer_effects(); POPUP_MENU_HOOK.register(PopupMenuHooks {
         start: host::start, answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
         cancel: Presenter::cancel_core_impl, stop: Presenter::stop_impl,
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
         will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
+        #[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+        will_suppress_left_mouse_down: |_| false,
     });
     if let Some(turn) = crate::sync::lock_unpoisoned(&PENDING_TURN).clone() { host::start(turn); }
 }
@@ -537,7 +553,7 @@ impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 pub(super) fn pending_turn() -> Option<Waker> {
     crate::sync::lock_unpoisoned(&PENDING_TURN).clone()
 }

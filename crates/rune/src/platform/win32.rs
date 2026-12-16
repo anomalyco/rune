@@ -18,6 +18,7 @@ pub(crate) mod drop_target;
 mod frame;
 mod hide_now;
 pub(crate) mod input_pane;
+#[cfg(feature = "desktop-shell")]
 pub(crate) mod jump_list;
 pub(crate) mod layered;
 mod minmaxinfo;
@@ -28,6 +29,7 @@ mod overlay_window;
 pub(crate) mod paint_wake;
 mod placement;
 pub(crate) mod pointer;
+#[cfg(feature = "desktop-shell")]
 pub(crate) mod popup;
 pub(crate) mod press_point;
 pub(crate) use rune_text::segmenter;

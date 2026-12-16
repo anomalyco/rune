@@ -14,7 +14,28 @@ pub(crate) use rune_transfer::pipe;
 #[allow(unused_imports)]
 pub(crate) use rune_transfer::pipe_write;
 pub(crate) mod pointer;
+#[cfg(feature = "desktop-shell")]
 pub(crate) mod popup;
+#[cfg(not(feature = "desktop-shell"))]
+pub(crate) mod popup {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[allow(dead_code)]
+    pub(crate) mod wire {
+        #[inline(always)]
+        pub(crate) fn register_display_thread(_display_ptr: usize) {}
+        #[inline(always)]
+        pub(crate) fn consumes_parent_window_event(
+            _window: &winit::window::Window,
+            _event: &winit::event::WindowEvent,
+        ) -> bool {
+            false
+        }
+        #[inline(always)]
+        pub(crate) fn mark_display_dead(_display_ptr: usize) {}
+        #[inline(always)]
+        pub(crate) fn shutdown() {}
+    }
+}
 pub(crate) mod presentation;
 pub(crate) mod primary_selection;
 pub(crate) mod serial;

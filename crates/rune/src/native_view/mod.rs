@@ -51,28 +51,44 @@
 //!   while layout, clipping, and [`Runtime::native_views`] remain identical so apps compile
 //!   without `#[cfg]` clutter.
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(feature = "desktop-shell", any(target_os = "macos", target_os = "ios")))]
 pub(crate) mod apple_mask;
 pub(crate) mod cutout;
 mod draw;
 pub(crate) mod focus;
-#[cfg(target_os = "ios")]
+#[cfg(all(feature = "desktop-shell", target_os = "ios"))]
 pub(crate) mod ios;
-#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))] pub(crate) mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+pub(crate) mod linux;
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+#[cfg(any(not(feature = "desktop-shell"), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))))]
 mod stub;
-#[cfg(any(test, target_arch = "wasm32"))] pub(crate) mod web;
-#[cfg(any(test, target_os = "windows"))] pub(crate) mod windows;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "../desktop_shell_stubs/native_view.rs"]
+mod stubs;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "ios"))]
+pub(crate) use stubs::ios;
+#[cfg(all(not(feature = "desktop-shell"), unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use stubs::linux;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+pub(crate) use stubs::macos;
+#[cfg(all(not(feature = "desktop-shell"), target_arch = "wasm32"))]
+pub(crate) use stubs::web;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
+pub(crate) use stubs::windows;
+#[cfg(all(feature = "desktop-shell", any(test, target_arch = "wasm32")))]
+pub(crate) mod web;
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "windows")))]
+pub(crate) mod windows;
 
 #[cfg(test)]
 mod focus_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 mod macos_occlusion_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 mod macos_tests;
-#[cfg(test)]
+#[cfg(all(feature = "desktop-shell", test))]
 mod occlusion_tests;
 #[cfg(test)]
 mod tests;
@@ -93,17 +109,17 @@ use self::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 
-#[cfg(target_os = "ios")]
+#[cfg(all(feature = "desktop-shell", target_os = "ios"))]
 use self::ios::Backend;
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(feature = "desktop-shell", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 use self::linux::Backend;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use self::macos::Backend;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "desktop-shell", target_arch = "wasm32"))]
 use self::web::Backend;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 use self::windows::Backend;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+#[cfg(any(not(feature = "desktop-shell"), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))))]
 use self::stub::Backend;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -238,12 +254,15 @@ impl NativeView {
     /// backing is always available.
     #[inline]
     pub const fn is_supported() -> bool {
-        cfg!(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows",
-            target_arch = "wasm32",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        cfg!(all(
+            feature = "desktop-shell",
+            any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "windows",
+                target_arch = "wasm32",
+                all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            )
         ))
     }
 
@@ -251,7 +270,7 @@ impl NativeView {
     /// [`El::native_view_under`](crate::El::native_view_under) (`true` on macOS and Windows).
     #[inline]
     pub const fn under_supported() -> bool {
-        cfg!(any(target_os = "macos", target_os = "windows"))
+        cfg!(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows")))
     }
 
     #[inline]
