@@ -390,6 +390,40 @@ fn trim_uncopied_in_and_with_trailing_space_if_stay_on_utf8_char_boundaries() {
     assert_eq!(super::trim_uncopied_in("abXcd", &[(1, 2), (0, 1), (3, 4), (4, 5)], (0, 5)), (2, 3));
     assert_eq!(super::trim_uncopied_in("café", &[(4, u32::MAX)], (0, 99)), (0, 3));
 
+    let mut wrapped = crate::el::TextSpec::new("éhelloé".into());
+    wrapped.cold.uncopied = vec![(0, 1), (8, 9)];
+    assert_eq!(super::copy_slice_aligned(&wrapped, 0, wrapped.content.len()).as_deref(), Some("hello"));
+    assert_eq!(super::copy_slice_aligned(&wrapped, 0, 2).as_deref(), Some(""));
+    assert_eq!(super::copy_slice_aligned(&wrapped, 2, 7).as_deref(), Some("hello"));
+    let mut mid = crate::el::TextSpec::new("aéb".into());
+    mid.cold.uncopied = vec![(1, 2)];
+    assert_eq!(super::copy_slice_aligned(&mid, 0, mid.content.len()).as_deref(), Some("ab"));
+    wrapped.redacted = true;
+    assert_eq!(super::copy_slice_aligned(&wrapped, 0, wrapped.content.len()), None);
+
+    let mut srt = crate::Runtime::new(
+        (),
+        |_: &(), _| {
+            crate::col().size(200.0, 40.0).child(
+                crate::text("éhelloé")
+                    .key("wrapped")
+                    .font(crate::TextStyle::new(14.0, 400.0))
+                    .selectable(true)
+                    .uncopied(0..1)
+                    .uncopied(8..9),
+            )
+        },
+        (200.0, 40.0),
+        crate::Env::new(true, 1.0),
+    );
+    srt.frame(0.0);
+    srt.update(|_, tx| tx.select_all_text("wrapped"));
+    srt.frame(0.016);
+    let sel = srt.selection().expect("selection");
+    assert!(sel.texts()[0].is_whole());
+    assert_eq!(sel.texts()[0].text(), "hello");
+    assert_eq!(sel.text(), "hello");
+
     let sample = "aé🦀";
     let span_sets: [&[(u32, u32)]; 4] = [&[], &[(0, 1), (4, 5)], &[(1, 2), (2, 3)], &[(0, 100)]];
     for spans in span_sets {

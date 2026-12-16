@@ -295,18 +295,24 @@ impl RuntimeCore {
             })
             .find_map(|i| {
                 let n = &self.tree.nodes[i];
-                let matches = |h: &crate::text::TextHighlight| {
-                    h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))
-                };
-                if !n.text().is_some_and(|t| t.cold.highlights.iter().any(matches)) {
-                    return None;
+                let highlights = &n.text()?.cold.highlights;
+                let mut layout = None;
+                for (k, h) in highlights.iter().enumerate() {
+                    if !h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk)) {
+                        continue;
+                    }
+                    let (rect, z) = *layout.get_or_insert_with(|| {
+                        (self.drawn_box(i), self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
+                    });
+                    if let Some((_, r)) = self
+                        .highlight_boxes_where(&self.tree.nodes, i, rect, z, |j, _| j == k)
+                        .into_iter()
+                        .next()
+                    {
+                        return Some((i, r));
+                    }
                 }
-                let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-                let (_, r) = self
-                    .highlight_boxes_where(&self.tree.nodes, i, self.drawn_box(i), z, |_, h| matches(h))
-                    .into_iter()
-                    .next()?;
-                Some((i, r))
+                None
             })
     }
 
