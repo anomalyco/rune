@@ -275,6 +275,8 @@ fn cache() -> &'static Mutex<MathCache> {
     CACHE.get_or_init(|| Mutex::new(MathCache::default()))
 }
 
+fn resume_from_rest() { if let Ok(mut g) = cache().lock() { g.finished.bump_all(); } notify_clients(); }
+
 #[derive(Default)]
 struct ClientState {
     waker: Mutex<Option<Waker>>,
@@ -291,11 +293,11 @@ impl Default for Client {
     fn default() -> Self {
         let state = Arc::new(ClientState::default());
         state.seen.store(GENERATION.load(Ordering::Acquire), Ordering::Relaxed);
-        if let Ok(mut list) = CLIENTS.lock() {
+        if CLIENTS.lock().is_ok_and(|mut list| {
             list.retain(|c| c.strong_count() > 0);
             list.push(Arc::downgrade(&state));
-            RESTING_ALL.store(false, Ordering::Release);
-        }
+            RESTING_ALL.swap(false, Ordering::AcqRel)
+        }) { resume_from_rest(); }
         Self(state)
     }
 }
@@ -320,7 +322,7 @@ impl Client {
     /// This window shows math again (after [`Client::rest`]).
     pub fn hold(&self) {
         self.0.resting.store(false, Ordering::Release);
-        if let Ok(_guard) = CLIENTS.lock() { RESTING_ALL.store(false, Ordering::Release); }
+        if CLIENTS.lock().is_ok_and(|_guard| RESTING_ALL.swap(false, Ordering::AcqRel)) { resume_from_rest(); }
     }
 
     /// This window shows no math now. Cached bitmaps go only once every window rests: another

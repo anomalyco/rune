@@ -338,6 +338,17 @@ impl Finished {
         }
     }
 
+    /// Advances the finish floor past every prior count and clears per-source entries so rows that
+    /// saw a deferred `Pending` miss while resting re-poll on resume without moving settled rows.
+    pub(super) fn bump_all(&mut self) {
+        self.count += 1;
+        self.floor = self.count;
+        self.by_src.clear();
+        self.order.order.clear();
+        self.order.tick = self.count;
+        self.bytes = 0;
+    }
+
     /// Keeps only the `(src, display)` keys `keep` says to.
     pub(super) fn retain(&mut self, keep: impl Fn(&MathSrcKey) -> bool) {
         let Finished { by_src, order, floor, bytes, .. } = self;

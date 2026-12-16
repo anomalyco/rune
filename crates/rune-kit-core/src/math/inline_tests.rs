@@ -274,3 +274,100 @@ fn polling_while_resting_does_not_let_late_finish_job_repopulate_cache() {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     assert_eq!(raster::font_store_bytes(), 0);
 }
+
+#[test]
+fn resuming_from_rest_advances_pending_row_version_and_schedules_miss() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    const ROW_HOLD: &str = "__test_rest_resume_hold_row__";
+    const ROW_SETTLED: &str = "__test_rest_resume_settled_row__";
+    const ROW_DEFAULT: &str = "__test_rest_resume_default_row__";
+    const HOLD_TEX: &str = "m_1 + 19";
+    const DEFAULT_TEX: &str = "m_2 + 23";
+    let hold_key = MathKey::new(HOLD_TEX, 14.0, Color::WHITE, 2.0);
+    let default_key = MathKey::new(DEFAULT_TEX, 14.0, Color::WHITE, 2.0);
+    let prior_fail_key = MathKey::new(HOLD_TEX, 14.0, Color::WHITE, 1.0);
+
+    // Retain a `Failed` sibling in `finished.by_src` across `rest()` so resume must invalidate
+    // sources whose `seen` count came from `by_src`, not only from `floor`.
+    let client = Client::default();
+    let wakes = Arc::new(AtomicU64::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    client.set_waker(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    }));
+    let _ = client.changed();
+    {
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove_entry(&hold_key);
+        guard.remove_entry(&default_key);
+        guard.insert(prior_fail_key.clone(), CacheEntry::Failed);
+        guard.finished.record(prior_fail_key.src_key());
+    }
+    client.rest();
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    hibernate_worker_for_test();
+    let wakes_before = wakes.load(Ordering::Relaxed);
+
+    collect(ROW_SETTLED, || ());
+    let settled_v0 = version(ROW_SETTLED);
+    assert!(matches!(
+        collect(ROW_HOLD, || poll_or_enqueue(HOLD_TEX, 14.0, Color::WHITE, 2.0)),
+        MathStatus::Pending,
+    ));
+    let hold_v0 = version(ROW_HOLD);
+    {
+        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.entries.contains_key(&hold_key), "resting miss must not insert a Pending entry");
+        assert!(!guard.waiting.iter().any(|w| w.key == hold_key), "resting miss must not queue work");
+    }
+
+    client.hold();
+    assert!(wakes.load(Ordering::Relaxed) > wakes_before, "hold() must wake client on resume");
+    assert!(client.changed(), "hold() must report changed() once on resume");
+    assert!(!client.changed());
+    client.hold();
+    assert!(!client.changed(), "hold() while already active must not spuriously notify");
+    let hold_v1 = version(ROW_HOLD);
+    assert_ne!(hold_v1, hold_v0, "hold() must advance version for rows awaiting a resting miss");
+    assert_eq!(version(ROW_HOLD), hold_v1, "version must advance only once until another event");
+    assert_eq!(version(ROW_SETTLED), settled_v0, "hold() must not invalidate settled rows");
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        assert!(matches!(
+            collect(ROW_HOLD, || poll_or_enqueue(HOLD_TEX, 14.0, Color::WHITE, 2.0)),
+            MathStatus::Pending,
+        ));
+        assert!(
+            cache().lock().unwrap_or_else(|e| e.into_inner()).entries.contains_key(&hold_key),
+            "re-poll after hold() must schedule the entry",
+        );
+        let deadline = rune::time::now() + std::time::Duration::from_secs(5);
+        while !is_rendered(HOLD_TEX) && rune::time::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(is_rendered(HOLD_TEX), "re-poll after hold() must resolve to a Ready bitmap");
+        assert_ne!(version(ROW_HOLD), hold_v1, "finishing the scheduled render must advance version");
+        assert!(matches!(poll_or_enqueue(HOLD_TEX, 14.0, Color::WHITE, 2.0), MathStatus::Ready(_)));
+        hibernate_worker_for_test();
+    }
+
+    drop(client);
+    assert!(matches!(
+        collect(ROW_DEFAULT, || poll_or_enqueue(DEFAULT_TEX, 14.0, Color::WHITE, 2.0)),
+        MathStatus::Pending,
+    ));
+    let def_v0 = version(ROW_DEFAULT);
+    assert!(!cache().lock().unwrap_or_else(|e| e.into_inner()).entries.contains_key(&default_key));
+    let next = Client::default();
+    assert!(next.changed(), "Client::default() resuming from rest must report changed() once");
+    assert!(!next.changed());
+    assert_ne!(version(ROW_DEFAULT), def_v0, "Client::default() must advance pending row version");
+
+    cache().lock().unwrap_or_else(|e| e.into_inner()).remove_entry(&prior_fail_key);
+    drop(next);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    assert_eq!(raster::font_store_bytes(), 0);
+}
