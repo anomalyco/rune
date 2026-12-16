@@ -50,7 +50,7 @@ const FILENAME_SAFE_ASCII: [bool; 256] = {
 pub(crate) fn sanitize_file_name(raw: &str) -> Option<String> {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
     if base.bytes().all(|b| FILENAME_SAFE_ASCII[b as usize]) {
-        let trimmed = base.trim().trim_matches('.');
+        let trimmed = base.trim_matches(|c: char| c.is_whitespace() || c == '.');
         if trimmed.is_empty() || trimmed.contains("..") {
             return None;
         }
@@ -67,7 +67,7 @@ pub(crate) fn sanitize_file_name(raw: &str) -> Option<String> {
             cleaned.push(c);
         }
     }
-    let trimmed = cleaned.trim().trim_matches('.');
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if trimmed.is_empty() || trimmed.contains("..") {
         return None;
     }
@@ -132,15 +132,22 @@ pub(crate) fn infer_image_ext(bytes: &[u8]) -> &'static str {
     if bytes.len() >= 4 && &bytes[..4] == b"icns" {
         return "icns";
     }
-    let prefix = &bytes[..bytes.len().min(1024)];
-    if let Ok(text) = std::str::from_utf8(prefix) {
-        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<svg") {
+    let cap = bytes.len().min(1024);
+    let prefix = &bytes[..cap];
+    let text = match std::str::from_utf8(prefix) {
+        Ok(text) => Some(text),
+        Err(e) if bytes.len() > cap && e.error_len().is_none() => {
+            std::str::from_utf8(&prefix[..e.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    };
+    if let Some(text) = text {
+        let trimmed = text.trim_start_matches('\u{feff}').trim_start().as_bytes();
+        if trimmed.get(..4).is_some_and(|head| head.eq_ignore_ascii_case(b"<svg")) {
             return "svg";
         }
-        if trimmed.len() >= 5
-            && trimmed[..5].eq_ignore_ascii_case("<?xml")
-            && text.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"))
+        if trimmed.get(..5).is_some_and(|head| head.eq_ignore_ascii_case(b"<?xml"))
+            && trimmed.windows(4).any(|w| w.eq_ignore_ascii_case(b"<svg"))
         {
             return "svg";
         }
@@ -209,3 +216,7 @@ pub(crate) fn save_filter(ext: &'static str) -> (&'static str, &'static [&'stati
         _ => ("Image", &["png"]),
     }
 }
+
+#[cfg(test)]
+#[path = "file_name_tests.rs"]
+mod tests;

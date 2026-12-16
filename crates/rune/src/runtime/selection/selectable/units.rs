@@ -60,10 +60,16 @@ fn word_ends(text: &str) -> impl Iterator<Item = usize> {
 /// Widens a double-click's word `(a, b)` over immediately following spaces and tabs when
 /// `enabled` is true; line breaks and whitespace-only words stay untouched.
 pub(crate) fn with_trailing_space_if(text: &str, (a, b): (usize, usize), enabled: bool) -> (usize, usize) {
-    if !enabled || b > text.len() || text[a..b].trim().is_empty() {
+    if !enabled {
         return (a, b);
     }
-    (a, text.len() - text[b..].trim_start_matches([' ', '\t']).len())
+    let (Some(word), Some(rest)) = (text.get(a..b), text.get(b..)) else {
+        return (a, b);
+    };
+    if word.trim().is_empty() {
+        return (a, b);
+    }
+    (a, text.len() - rest.trim_start_matches([' ', '\t']).len())
 }
 
 /// A double-click's word on Windows takes the spaces after it along, as Chromium's does there
