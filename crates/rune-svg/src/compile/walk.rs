@@ -11,7 +11,7 @@ use crate::xml::{NodeId, XmlDoc};
 
 use super::defs::{DefsTable, MaskType, ancestor_chain};
 use super::resources::{
-    OwnedDoc, ResourceGuard, build_clip_plan, parse_sub_svg_doc, prepare_mask_level, record_bbox,
+    OwnedDoc, PendingPattern, ResourceGuard, build_clip_plan, prepare_mask_level, record_bbox,
     union_bbox,
 };
 use super::shapes::transform_rect_aabb;
@@ -82,10 +82,49 @@ pub(super) enum WalkTask {
         color: [u8; 4],
         sub_depth: usize,
     },
+    StartPattern {
+        target_sink_idx: usize,
+        cmd_idx: usize,
+        is_stroke: bool,
+        doc_idx: usize,
+        pat: PendingPattern,
+        sub_depth: usize,
+    },
     FinishPattern {
         target_sink_idx: usize,
         cmd_idx: usize,
         is_stroke: bool,
+    },
+    StartMask {
+        target_sink_idx: usize,
+        push_cmd_idx: usize,
+        doc_idx: usize,
+        mask_id: Box<str>,
+        owner_ctm: Transform,
+        owner_bbox: Option<[f32; 4]>,
+        vp: [f32; 2],
+        font_size: f32,
+        current_color: [u8; 4],
+        sub_depth: usize,
+    },
+    StartFilterImages {
+        target_sink_idx: usize,
+        push_cmd_idx: usize,
+        doc_idx: usize,
+        filter_node: Option<NodeId>,
+        vp: [f32; 2],
+        current_color: [u8; 4],
+        sub_depth: usize,
+        pending_images: Vec<PendingFeImage>,
+    },
+    StartFeImage {
+        target_sink_idx: usize,
+        push_cmd_idx: usize,
+        doc_idx: usize,
+        vp: [f32; 2],
+        current_color: [u8; 4],
+        sub_depth: usize,
+        pending: PendingFeImage,
     },
     FinishMask {
         target_sink_idx: usize,
@@ -285,6 +324,11 @@ impl CompileEngine {
                         });
                     }
                 }
+                WalkTask::StartPattern {
+                    target_sink_idx, cmd_idx, is_stroke, doc_idx, pat, sub_depth,
+                } => {
+                    self.start_pattern(target_sink_idx, cmd_idx, is_stroke, doc_idx, pat, sub_depth, budget)?;
+                }
                 WalkTask::FinishPattern {
                     target_sink_idx,
                     cmd_idx,
@@ -304,6 +348,40 @@ impl CompileEngine {
                             pat.cmds = sub_sink.cmds;
                         }
                     }
+                }
+                WalkTask::StartMask {
+                    target_sink_idx, push_cmd_idx, doc_idx, mask_id, owner_ctm, owner_bbox,
+                    vp, font_size, current_color, sub_depth,
+                } => {
+                    self.enqueue_mask(
+                        target_sink_idx, push_cmd_idx, doc_idx, &mask_id, owner_ctm, owner_bbox,
+                        vp, font_size, current_color, sub_depth, 1, budget,
+                    )?;
+                }
+                WalkTask::StartFilterImages {
+                    target_sink_idx, push_cmd_idx, doc_idx, filter_node, vp, current_color,
+                    sub_depth, pending_images,
+                } => {
+                    if let Some(fnode) = filter_node {
+                        if !self.guard.enter(doc_idx, fnode, budget)? {
+                            continue;
+                        }
+                        self.tasks.push(WalkTask::PopResourceGuard);
+                    }
+                    for pending in pending_images.into_iter().rev() {
+                        self.tasks.push(WalkTask::StartFeImage {
+                            target_sink_idx, push_cmd_idx, doc_idx, vp, current_color,
+                            sub_depth, pending,
+                        });
+                    }
+                }
+                WalkTask::StartFeImage {
+                    target_sink_idx, push_cmd_idx, doc_idx, vp, current_color, sub_depth, pending,
+                } => {
+                    self.start_fe_image(
+                        target_sink_idx, push_cmd_idx, doc_idx, vp, current_color,
+                        sub_depth, pending, options, budget,
+                    )?;
                 }
                 WalkTask::FinishMask {
                     target_sink_idx,
@@ -479,6 +557,10 @@ impl CompileEngine {
             Some(pf) => (Some(pf.plan), pf.pending_images, pf.guarded_filter_node),
             None => (None, Vec::new(), None),
         };
+        // Release parse_filter_attr's temporary guard hold; StartFilterImages re-enters it on pop.
+        if guarded_filter.is_some() {
+            self.guard.exit();
+        }
 
         if let DrawCmd::PushLayer {
             clip: ref mut c_slot,
@@ -500,93 +582,32 @@ impl CompileEngine {
             union_bbox(&mut parent.bbox_root, child_b);
         }
 
-        // Schedule deferred `<feImage>` sub-scenes onto the explicit heap worklist.
-        if guarded_filter.is_some() {
-            self.tasks.push(WalkTask::PopResourceGuard);
+        // Defer filter <feImage> and <mask> guard entry until task pop so guards stay strictly LIFO.
+        if !pending_fe_imgs.is_empty() {
+            self.tasks.push(WalkTask::StartFilterImages {
+                target_sink_idx: sink_idx,
+                push_cmd_idx: layer.push_cmd_idx,
+                doc_idx: layer.doc_idx,
+                filter_node: guarded_filter,
+                vp: layer.vp,
+                current_color: layer.current_color,
+                sub_depth: layer.sub_depth,
+                pending_images: pending_fe_imgs,
+            });
         }
-        for pending in pending_fe_imgs.into_iter().rev() {
-            match pending {
-                PendingFeImage::ElementRef { prim_idx, target } => {
-                    if !self.guard.enter(layer.doc_idx, target, budget)? {
-                        continue;
-                    }
-                    self.sinks.push(CmdSink::new());
-                    let saved_anc = std::mem::replace(
-                        &mut self.ancestors,
-                        ancestor_chain(&self.docs[layer.doc_idx].doc, target),
-                    );
-                    self.ancestors.pop();
-                    let saved_use = std::mem::take(&mut self.use_cycle);
-                    self.tasks.push(WalkTask::RestoreContext {
-                        ancestors: saved_anc,
-                        use_cycle: saved_use,
-                    });
-                    self.tasks.push(WalkTask::FinishFeImage {
-                        target_sink_idx: sink_idx,
-                        push_cmd_idx: layer.push_cmd_idx,
-                        prim_idx,
-                        pop_guard: true,
-                    });
-                    self.tasks.push(WalkTask::Enter {
-                        doc_idx: layer.doc_idx,
-                        node: target,
-                        ctm: Transform::IDENTITY,
-                        vp: layer.vp,
-                        style: InheritedStyle::root(layer.current_color),
-                        parent_local: None,
-                        xml_depth: 1,
-                        sub_depth: layer.sub_depth,
-                        use_target: None,
-                        is_use_root: true,
-                    });
-                }
-                PendingFeImage::SubSvg { prim_idx, bytes } => {
-                    let (sub_doc, _intrinsic, sub_vb_tf, sub_vp) =
-                        parse_sub_svg_doc(&bytes, budget)?;
-                    let new_doc_idx = self.docs.len();
-                    let sub_root = sub_doc.doc.root;
-                    self.docs.push(sub_doc);
-                    self.sinks.push(CmdSink::new());
-                    let saved_anc = std::mem::replace(&mut self.ancestors, vec![sub_root]);
-                    let saved_use = std::mem::take(&mut self.use_cycle);
-                    self.tasks.push(WalkTask::RestoreContext {
-                        ancestors: saved_anc,
-                        use_cycle: saved_use,
-                    });
-                    self.tasks.push(WalkTask::FinishFeImage {
-                        target_sink_idx: sink_idx,
-                        push_cmd_idx: layer.push_cmd_idx,
-                        prim_idx,
-                        pop_guard: false,
-                    });
-                    self.enqueue_doc_root_children(
-                        new_doc_idx,
-                        sub_vb_tf,
-                        sub_vp,
-                        layer.sub_depth + 1,
-                        options,
-                        budget,
-                    )?;
-                }
-            }
-        }
-
-        // Schedule `<mask>` compilation onto the explicit heap worklist.
-        if let Some(mask_id) = layer.mask_id.as_deref() {
-            self.enqueue_mask(
-                sink_idx,
-                layer.push_cmd_idx,
-                layer.doc_idx,
+        if let Some(mask_id) = layer.mask_id {
+            self.tasks.push(WalkTask::StartMask {
+                target_sink_idx: sink_idx,
+                push_cmd_idx: layer.push_cmd_idx,
+                doc_idx: layer.doc_idx,
                 mask_id,
-                layer.owner_ctm,
-                layer.bbox_local,
-                layer.vp,
-                layer.font_size,
-                layer.current_color,
-                layer.sub_depth,
-                1,
-                budget,
-            )?;
+                owner_ctm: layer.owner_ctm,
+                owner_bbox: layer.bbox_local,
+                vp: layer.vp,
+                font_size: layer.font_size,
+                current_color: layer.current_color,
+                sub_depth: layer.sub_depth,
+            });
         }
         Ok(())
     }
