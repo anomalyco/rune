@@ -138,6 +138,45 @@ pub(super) fn scan_double_quote(
     (len, ScanState::Line(LineState::Normal))
 }
 
+pub(super) fn scan_single_quote(
+    line: &str,
+    mut seg_start: usize,
+    mut i: usize,
+    close: usize,
+    budget_origin: usize,
+    max_bytes: Option<usize>,
+    out: &mut Option<&mut Vec<AutoRun>>,
+) -> (usize, ScanState) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let end = close.min(len);
+    while i < end {
+        if let Some(limit) = max_bytes
+            && i > budget_origin
+            && i - budget_origin >= limit
+            && line.is_char_boundary(i)
+            && let Ok(close_u32) = u32::try_from(end)
+        {
+            push_run(out, seg_start, i, TOK_STRING);
+            return (i, ScanState::SingleLineSingleQuote { close: close_u32 });
+        }
+        match bytes[i] {
+            b'\\' => {
+                push_run(out, seg_start, i, TOK_STRING);
+                let esc_end = scan_escape(line, i).min(end);
+                push_run(out, i, esc_end, TOK_STRING_ESCAPE);
+                i = esc_end;
+                seg_start = i;
+            }
+            b if b < 0x80 => i += 1,
+            _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    let finish = if close < len { close + 1 } else { len };
+    push_run(out, seg_start, finish, TOK_STRING);
+    (finish, ScanState::Line(LineState::Normal))
+}
+
 fn scan_escape(line: &str, slash: usize) -> usize {
     let bytes = line.as_bytes();
     let Some(&next) = bytes.get(slash + 1) else {
@@ -178,7 +217,7 @@ fn consume_fixed_hex(bytes: &[u8], start: usize, count: usize) -> Option<usize> 
 }
 
 #[inline]
-fn char_literal_end_at(line: &str, at: usize) -> Option<usize> {
+pub(super) fn char_literal_end_at(line: &str, at: usize) -> Option<usize> {
     let bytes = line.as_bytes();
     if bytes.get(at) != Some(&b'\'') {
         return None;
@@ -193,7 +232,7 @@ fn char_literal_end_at(line: &str, at: usize) -> Option<usize> {
 }
 
 #[inline]
-fn is_word_char_before(line: &str, idx: usize) -> bool {
+pub(super) fn is_word_char_before(line: &str, idx: usize) -> bool {
     if idx == 0 {
         return false;
     }
@@ -286,8 +325,12 @@ fn cached_single_quote_close(line: &str, open: usize, ctx: &mut LexCtx) -> Optio
     match find_single_quote_close(line, open) {
         Some(close) => {
             let opens_char = can_open_char_literal_at(line, close);
-            ctx.sq_next_close = close as u32;
-            ctx.sq_close_opens_char = opens_char;
+            ctx.sq_blocker_checked = false;
+            ctx.sq_last_blocker = u32::MAX;
+            if let Ok(close_u32) = u32::try_from(close) {
+                ctx.sq_next_close = close_u32;
+                ctx.sq_close_opens_char = opens_char;
+            }
             Some((close, opens_char))
         }
         None => {
@@ -297,16 +340,81 @@ fn cached_single_quote_close(line: &str, open: usize, ctx: &mut LexCtx) -> Optio
     }
 }
 
+fn last_ident_single_quote_blocker(line: &str, ident_end: usize, close: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let limit = close.min(bytes.len());
+    let mut last = None;
+    let mut j = ident_end;
+    while j < limit {
+        #[cfg(test)]
+        super::record_scan_ops(1);
+        let b = bytes[j];
+        if b == b'\\' {
+            j = scan_escape(line, j).min(limit);
+            continue;
+        }
+        let preceded_by_ws = j > 0 && bytes[j - 1].is_ascii_whitespace();
+        let is_blocker = match b {
+            b'"' | b'`' | b'{' | b'}' | b';' => true,
+            b'/' => {
+                j + 1 < limit
+                    && (bytes[j + 1] == b'*' || (preceded_by_ws && bytes[j + 1] == b'/'))
+            }
+            b'-' => preceded_by_ws && j + 1 < limit && bytes[j + 1] == b'-',
+            b'#' => preceded_by_ws,
+            _ => false,
+        };
+        if is_blocker {
+            last = Some(j);
+        }
+        j += 1;
+    }
+    last
+}
+
+fn can_close_ident_single_quote(
+    line: &str,
+    ident_end: usize,
+    close: usize,
+    ctx: &mut LexCtx,
+) -> bool {
+    if ctx.sq_blocker_checked && ctx.sq_next_close as usize == close {
+        return ctx.sq_last_blocker == u32::MAX || (ctx.sq_last_blocker as usize) < ident_end;
+    }
+    let last = last_ident_single_quote_blocker(line, ident_end, close);
+    if let Ok(close_u32) = u32::try_from(close)
+        && ctx.sq_next_close == close_u32
+    {
+        ctx.sq_last_blocker = last.map_or(u32::MAX, |idx| idx as u32);
+        ctx.sq_blocker_checked = true;
+    }
+    last.is_none()
+}
+
+fn start_single_quoted_string(
+    line: &str,
+    open: usize,
+    close: usize,
+    out: &mut Option<&mut Vec<AutoRun>>,
+) -> (usize, ScanState) {
+    if let Ok(close_u32) = u32::try_from(close) {
+        push_run(out, open, open + 1, TOK_STRING);
+        (open + 1, ScanState::SingleLineSingleQuote { close: close_u32 })
+    } else {
+        scan_single_quote(line, open, open + 1, close, open, None, out)
+    }
+}
+
 pub(super) fn scan_single_quote_or_lifetime(
     line: &str,
     i: usize,
     ctx: &mut LexCtx,
     out: &mut Option<&mut Vec<AutoRun>>,
-) -> usize {
+) -> (usize, ScanState) {
     let bytes = line.as_bytes();
     if bytes.get(i + 1) == Some(&b'\'') {
         push_run(out, i, i + 2, TOK_STRING);
-        return i + 2;
+        return (i + 2, ScanState::Line(LineState::Normal));
     }
     if bytes.get(i + 1) == Some(&b'\\') {
         let esc_end = scan_escape(line, i + 1);
@@ -314,7 +422,7 @@ pub(super) fn scan_single_quote_or_lifetime(
             push_run(out, i, i + 1, TOK_STRING);
             push_run(out, i + 1, esc_end, TOK_STRING_ESCAPE);
             push_run(out, esc_end, esc_end + 1, TOK_STRING);
-            return esc_end + 1;
+            return (esc_end + 1, ScanState::Line(LineState::Normal));
         }
     }
     if let Some(ch) = line[i + 1..].chars().next()
@@ -324,59 +432,41 @@ pub(super) fn scan_single_quote_or_lifetime(
         let after_ch = i + 1 + ch.len_utf8();
         if bytes.get(after_ch) == Some(&b'\'') {
             push_run(out, i, after_ch + 1, TOK_STRING);
-            return after_ch + 1;
+            return (after_ch + 1, ScanState::Line(LineState::Normal));
         }
     }
     let ident_end = scan_strict_ident(line, i + 1);
     if ident_end > i + 1 {
         if bytes.get(ident_end) == Some(&b'\'') {
-            push_run(out, i, ident_end + 1, TOK_STRING);
-            return ident_end + 1;
+            return start_single_quoted_string(line, i, ident_end, out);
         }
         let is_label_colon =
             bytes.get(ident_end) == Some(&b':') && bytes.get(ident_end + 1) != Some(&b':');
-        let lifetime_prefix = matches!(ctx.prev_non_ws, b'&' | b'<');
+        let lifetime_prefix =
+            ctx.in_lifetime_params || matches!(ctx.prev_non_ws, b'&' | b'<');
         if is_label_colon || lifetime_prefix {
+            if ctx.prev_non_ws == b'<' {
+                ctx.in_lifetime_params = true;
+            }
             push_run(out, i, ident_end, TOK_LABEL);
-            return ident_end;
+            return (ident_end, ScanState::Line(LineState::Normal));
         }
         if let Some((close, opens_char)) = cached_single_quote_close(line, i, ctx) {
             let next_is_ident = scan_strict_ident(line, close + 1) > close + 1;
-            if !next_is_ident && !opens_char {
-                return emit_single_quoted_string(line, i, close, out);
+            if !next_is_ident
+                && !opens_char
+                && can_close_ident_single_quote(line, ident_end, close, ctx)
+            {
+                return start_single_quoted_string(line, i, close, out);
             }
         }
         push_run(out, i, ident_end, TOK_LABEL);
-        return ident_end;
+        return (ident_end, ScanState::Line(LineState::Normal));
     }
     if let Some((close, _)) = cached_single_quote_close(line, i, ctx) {
-        return emit_single_quoted_string(line, i, close, out);
+        return start_single_quoted_string(line, i, close, out);
     }
-    i + 1
-}
-
-fn emit_single_quoted_string(
-    line: &str,
-    open: usize,
-    close: usize,
-    out: &mut Option<&mut Vec<AutoRun>>,
-) -> usize {
-    let bytes = line.as_bytes();
-    let mut seg = open;
-    let mut j = open + 1;
-    while j < close {
-        if bytes[j] == b'\\' {
-            push_run(out, seg, j, TOK_STRING);
-            let esc_end = scan_escape(line, j).min(close);
-            push_run(out, j, esc_end, TOK_STRING_ESCAPE);
-            j = esc_end;
-            seg = j;
-        } else {
-            j += 1;
-        }
-    }
-    push_run(out, seg, close + 1, TOK_STRING);
-    close + 1
+    (i + 1, ScanState::Line(LineState::Normal))
 }
 
 pub(super) fn try_prefixed_literal(
@@ -427,8 +517,7 @@ pub(super) fn try_prefixed_literal(
             if prefix_len == 1 && bytes[i] == b'b' && char_literal_end_at(line, p_end).is_some() =>
         {
             push_run(out, i, p_end, TOK_STRING);
-            let end = scan_single_quote_or_lifetime(line, p_end, ctx, out);
-            Some((end, ScanState::Line(LineState::Normal)))
+            Some(scan_single_quote_or_lifetime(line, p_end, ctx, out))
         }
         _ => None,
     }

@@ -7,6 +7,8 @@
 //! sub-line byte budgets and early state convergence) produce bit-exact Zed capture tokens.
 
 mod quotes;
+#[cfg(test)]
+mod quotes_tests;
 mod scan;
 
 use std::num::NonZeroU8;
@@ -17,7 +19,7 @@ use crate::langs::TOKENS;
 use crate::session::LineEnding;
 
 use quotes::{
-    scan_double_quote, scan_multiline_string, scan_raw_double_quote,
+    scan_double_quote, scan_multiline_string, scan_raw_double_quote, scan_single_quote,
     scan_single_quote_or_lifetime, try_prefixed_literal,
 };
 use scan::{
@@ -100,12 +102,13 @@ pub(crate) enum LineState {
 
 const _: () = assert!(size_of::<LineState>() <= 2);
 
-/// Sub-line resumable scanner state (adds single-line `"..."` and line-comment preemption without
-/// spilling single-line constructs across line boundaries).
+/// Sub-line resumable scanner state (adds single-line `"..."`, `'...'`, and line-comment preemption
+/// without spilling single-line constructs across line boundaries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScanState {
     Line(LineState),
     SingleLineDoubleQuote,
+    SingleLineSingleQuote { close: u32 },
     SingleLineComment { doc: bool },
 }
 
@@ -120,7 +123,9 @@ impl ScanState {
     pub(crate) const fn finish_line(self) -> LineState {
         match self {
             Self::Line(s) => s,
-            Self::SingleLineDoubleQuote | Self::SingleLineComment { .. } => LineState::Normal,
+            Self::SingleLineDoubleQuote
+            | Self::SingleLineSingleQuote { .. }
+            | Self::SingleLineComment { .. } => LineState::Normal,
         }
     }
 }
@@ -130,11 +135,14 @@ impl ScanState {
 pub(crate) struct LexCtx {
     pub(super) after_fn_kw: bool,
     pub(super) after_dot: bool,
+    pub(super) in_lifetime_params: bool,
     pub(super) prev_non_ws: u8,
     pub(super) no_sq_close: bool,
     pub(super) sq_close_opens_char: bool,
+    pub(super) sq_blocker_checked: bool,
     pub(super) no_close_bracket_before: u32,
     pub(super) sq_next_close: u32,
+    pub(super) sq_last_blocker: u32,
 }
 
 impl LexCtx {
@@ -142,6 +150,9 @@ impl LexCtx {
     const fn advance(mut self, prev_non_ws: u8) -> Self {
         self.after_fn_kw = false;
         self.after_dot = false;
+        if matches!(prev_non_ws, b'>' | b';' | b'{' | b'}' | b'(' | b')') {
+            self.in_lifetime_params = false;
+        }
         self.prev_non_ws = prev_non_ws;
         self
     }
@@ -315,6 +326,15 @@ pub(crate) fn lex_line_slice(
                     ctx = ctx.advance(b'"');
                 }
             }
+            ScanState::SingleLineSingleQuote { close } => {
+                let (next_i, next_state) =
+                    scan_single_quote(line, i, i, close as usize, start_byte, max_bytes, &mut out);
+                i = next_i;
+                state = next_state;
+                if matches!(state, ScanState::Line(LineState::Normal)) {
+                    ctx = ctx.advance(b'\'');
+                }
+            }
             ScanState::SingleLineComment { doc } => {
                 let tok = if doc { TOK_COMMENT_DOC } else { TOK_COMMENT };
                 let end = match max_bytes {
@@ -378,7 +398,7 @@ pub(crate) fn lex_line_slice(
                 }
 
                 if b == b'#' {
-                    if let Some(attr_end) = try_hash_attribute(bytes, i, &mut ctx) {
+                    if let Some(attr_end) = try_hash_attribute(line, i, &mut ctx) {
                         push_run(&mut out, i, attr_end, TOK_ATTRIBUTE);
                         ctx = ctx.advance(bytes[attr_end - 1]);
                         i = attr_end;
@@ -453,9 +473,13 @@ pub(crate) fn lex_line_slice(
                         state = ScanState::Line(LineState::TripleSingleQuote);
                         continue;
                     }
-                    let next_i = scan_single_quote_or_lifetime(line, i, &mut ctx, &mut out);
-                    ctx = ctx.advance(bytes[next_i - 1]);
+                    let (next_i, next_state) =
+                        scan_single_quote_or_lifetime(line, i, &mut ctx, &mut out);
                     i = next_i;
+                    state = next_state;
+                    if matches!(state, ScanState::Line(LineState::Normal)) {
+                        ctx = ctx.advance(bytes[i - 1]);
+                    }
                     continue;
                 }
 
