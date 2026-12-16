@@ -158,7 +158,7 @@ fn wrap_resume_step(
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn resolve_normal_alignment(alignment: AlignItems) -> AlignItems {
     match alignment.keyword {
         AlignItemsKeyword::Normal => AlignItems::STRETCH,
@@ -166,7 +166,7 @@ pub(super) const fn resolve_normal_alignment(alignment: AlignItems) -> AlignItem
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn measure_input(
     known_dimensions: Size<Option<f32>>,
     parent_size: Size<Option<f32>>,

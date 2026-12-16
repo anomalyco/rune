@@ -10,6 +10,7 @@ use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::FamilyId;
 use crate::fonts::locale::Synthesis;
 
+use super::analyze::CharInfo;
 use super::spans::{SPAN_FLAG_OVERFLOW_WRAP, SPAN_FLAG_PRESERVE_WS, SPAN_FLAG_TEXT_WRAP, SpanStyleMetrics};
 use super::unicode::Whitespace;
 use super::{AlignmentBaseline, BaselineShift, BidiLevel, FontMetrics, InlineBox};
@@ -560,26 +561,117 @@ impl ShapedParagraphBuilder {
 
     /// Finalizes the builder, interleaving `inline_boxes` into `logical_items` in byte order.
     pub fn finish(self, inline_boxes: &[InlineBox]) -> Arc<ShapedParagraph> {
-        let sorted_storage: Vec<InlineBox>;
-        let ordered_boxes: &[InlineBox] =
-            if inline_boxes.windows(2).all(|w| w[0].index <= w[1].index) {
-                inline_boxes
+        let text_len = self.text_len as usize;
+        let clusters = &self.clusters;
+        let large_lens = &self.large_cluster_byte_lens;
+        let snap_box_index = |raw: usize| -> usize {
+            let clamped = raw.min(text_len);
+            if clamped == 0 || clamped == text_len || clusters.is_empty() {
+                return clamped;
+            }
+            let pos = clusters.partition_point(|c| (c.byte_start as usize) <= clamped);
+            if pos == 0 {
+                return 0;
+            }
+            let mut idx = pos - 1;
+            let c = clusters[idx];
+            let c_start = c.byte_start as usize;
+            let c_len = if c.byte_len < u16::MAX {
+                usize::from(c.byte_len)
             } else {
-                let mut v = inline_boxes.to_vec();
-                v.sort_by_key(|b| b.index);
-                sorted_storage = v;
-                &sorted_storage
+                large_lens
+                    .binary_search_by_key(&(idx as u32), |&(ci, _)| ci)
+                    .map_or(usize::from(c.byte_len), |p| large_lens[p].1 as usize)
             };
+            let c_end = c_start.saturating_add(c_len);
+            if clamped >= c_end {
+                return c_end;
+            }
+            while idx > 0 && !clusters[idx].is_grapheme_start() {
+                idx -= 1;
+            }
+            clusters[idx].byte_start as usize
+        };
+        if inline_boxes.is_empty()
+            || (inline_boxes.iter().all(|b| snap_box_index(b.index) == b.index)
+                && inline_boxes.windows(2).all(|w| w[0].index <= w[1].index))
+        {
+            self.finish_ordered(inline_boxes.iter().copied())
+        } else {
+            let mut v: Vec<InlineBox> = inline_boxes
+                .iter()
+                .copied()
+                .map(|mut b| {
+                    b.index = snap_box_index(b.index);
+                    b
+                })
+                .collect();
+            v.sort_by_key(|b| b.index);
+            self.finish_ordered(v.into_iter())
+        }
+    }
+
+    /// Finalizes the builder, snapping `inline_boxes` to UAX #29 grapheme starts in `text`
+    /// (matching `shaper::window::itemize_segments_into`) before stable-sorting and interleaving.
+    pub(super) fn finish_with_graphemes(
+        self,
+        text: &str,
+        infos: &[CharInfo],
+        inline_boxes: &[InlineBox],
+    ) -> Arc<ShapedParagraph> {
+        debug_assert_eq!(self.text_len as usize, text.len());
+        if inline_boxes.is_empty() {
+            return self.finish_ordered(inline_boxes.iter().copied());
+        }
+        let sorted = inline_boxes.windows(2).all(|w| w[0].index <= w[1].index);
+        if sorted
+            && snap_sorted_offsets(
+                text,
+                0,
+                infos,
+                inline_boxes,
+                |b| b.index,
+                |b, snapped| b.index == snapped,
+            )
+        {
+            return self.finish_ordered(inline_boxes.iter().copied());
+        }
+        let mut indexed: Vec<(usize, InlineBox)> =
+            inline_boxes.iter().copied().enumerate().collect();
+        if !sorted {
+            indexed.sort_unstable_by_key(|&(_, b)| b.index);
+        }
+        snap_sorted_offsets(
+            text,
+            0,
+            infos,
+            indexed.iter_mut(),
+            |(_, b)| b.index,
+            |(_, b), snapped| {
+                b.index = snapped;
+                true
+            },
+        );
+        if !sorted {
+            indexed.sort_unstable_by_key(|&(orig, b)| (b.index, orig));
+        }
+        self.finish_ordered(indexed.into_iter().map(|(_, b)| b))
+    }
+
+    fn finish_ordered(
+        self,
+        ordered_boxes: impl ExactSizeIterator<Item = InlineBox>,
+    ) -> Arc<ShapedParagraph> {
         let mut shaped_boxes = Vec::with_capacity(ordered_boxes.len());
         let mut logical_items = Vec::with_capacity(self.runs.len() + ordered_boxes.len());
 
         let has_runs = !self.runs.is_empty();
-        let mut box_iter = ordered_boxes.iter().enumerate().peekable();
+        let mut box_iter = ordered_boxes.enumerate().peekable();
         for (run_idx, run) in self.runs.iter().enumerate() {
             let prev_lvl = if run_idx > 0 { self.runs[run_idx - 1].bidi_level } else { self.base_level };
             while let Some(&(bi, ib)) = box_iter.peek() {
                 if ib.index <= run.byte_start as usize {
-                    shaped_boxes.push(place_inline_box(*ib, prev_lvl, 0, &self.span_metrics, self.quantize));
+                    shaped_boxes.push(place_inline_box(ib, prev_lvl, 0, &self.span_metrics, self.quantize));
                     if !has_runs || !ib.is_transparent_overlay() {
                         logical_items.push(LogicalItem::InlineBox(bi as u32));
                     }
@@ -592,7 +684,7 @@ impl ShapedParagraphBuilder {
         }
         let last_lvl = self.runs.last().map_or(self.base_level, |r| r.bidi_level);
         for (bi, ib) in box_iter {
-            shaped_boxes.push(place_inline_box(*ib, last_lvl, 0, &self.span_metrics, self.quantize));
+            shaped_boxes.push(place_inline_box(ib, last_lvl, 0, &self.span_metrics, self.quantize));
             if !has_runs || !ib.is_transparent_overlay() {
                 logical_items.push(LogicalItem::InlineBox(bi as u32));
             }
@@ -630,6 +722,50 @@ impl ShapedParagraphBuilder {
             logical_items: logical_items.into_boxed_slice(),
         })
     }
+}
+
+/// Snaps ascending byte offsets in `sorted` to the byte start of their owning UAX #29 grapheme
+/// cluster within `slice` (starting at `base_byte`, paired with one [`CharInfo`] per scalar).
+///
+/// Offsets `<= base_byte` clamp to `base_byte`; offsets `>= base_byte + slice.len()` clamp to
+/// `base_byte + slice.len()`. Stops early and returns `false` if `visit` returns `false`.
+pub(super) fn snap_sorted_offsets<T>(
+    slice: &str,
+    base_byte: usize,
+    infos: &[CharInfo],
+    sorted: impl IntoIterator<Item = T>,
+    mut offset_of: impl FnMut(&T) -> usize,
+    mut visit: impl FnMut(T, usize) -> bool,
+) -> bool {
+    let end_byte = base_byte + slice.len();
+    let mut iter = sorted.into_iter().peekable();
+    let mut cur_g_byte = base_byte;
+    for (ci, (rel_bi, _)) in slice.char_indices().enumerate() {
+        if iter.peek().is_none() {
+            return true;
+        }
+        let bi = base_byte + rel_bi;
+        while let Some(item) = iter.next_if(|item| offset_of(item) < bi) {
+            if !visit(item, cur_g_byte) {
+                return false;
+            }
+        }
+        if ci == 0 || infos[ci].is_grapheme_start() {
+            cur_g_byte = bi;
+        }
+        while let Some(item) = iter.next_if(|item| offset_of(item) == bi) {
+            if !visit(item, cur_g_byte) {
+                return false;
+            }
+        }
+    }
+    for item in iter {
+        let snapped = if offset_of(&item) >= end_byte { end_byte } else { cur_g_byte };
+        if !visit(item, snapped) {
+            return false;
+        }
+    }
+    true
 }
 
 fn place_inline_box(

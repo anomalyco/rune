@@ -25,17 +25,17 @@ pub(super) struct MeasureRequest {
 }
 
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn finite(v: Option<f32>) -> Option<f32> {
     v.filter(|x| x.is_finite())
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn finite_or_zero(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn finite_add(base: f32, extra: f32) -> f32 {
     let sum = base + extra;
     if sum.is_finite() { sum } else { base }

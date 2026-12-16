@@ -400,16 +400,19 @@ mod mac_fast_exit_tests {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!`
-    // and `platform::macos::appearance::existing_shared_app` migrate.
+    #[allow(unsafe_code)]
     fn order_out_own_windows_is_safe_off_main_and_without_nsapp_on_main(
-        mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         // Off the main thread: always a no-op (guarded by `MainThreadMarker::new()`).
         std::thread::spawn(super::super::mac::order_out_own_windows)
             .join()
             .expect("off-main order_out_own_windows must not panic");
 
+        // TODO(rune-objc): pass `MainThreadMarker` (or drop it) once
+        // `platform::macos::appearance::existing_shared_app` migrates off `objc2`.
+        // SAFETY: `MainThreadMarker` proves we are on the main thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
         // On the real main thread: must never initialize `NSApp` when nil.
         let had_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
         super::super::mac::order_out_own_windows();

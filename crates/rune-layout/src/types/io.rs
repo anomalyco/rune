@@ -48,7 +48,7 @@ pub struct Baselines {
 impl Baselines {
     pub const NONE: Self = Self { first: None, last: None };
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_first(first: Option<f32>) -> Self {
         Self { first, last: None }
     }
@@ -64,7 +64,7 @@ pub struct CollapsibleMarginSet {
 impl CollapsibleMarginSet {
     pub const ZERO: Self = Self { positive: 0.0, negative: 0.0 };
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn from_margin(margin: f32) -> Self {
         if margin.is_sign_positive() {
             Self { positive: margin, negative: 0.0 }
@@ -73,7 +73,7 @@ impl CollapsibleMarginSet {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn collapse_with_margin(mut self, margin: f32) -> Self {
         if margin.is_sign_positive() {
             self.positive = self.positive.max(margin);
@@ -83,7 +83,7 @@ impl CollapsibleMarginSet {
         self
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn collapse_with_set(self, other: Self) -> Self {
         Self {
             positive: self.positive.max(other.positive),
@@ -91,7 +91,7 @@ impl CollapsibleMarginSet {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn resolve(self) -> f32 {
         self.positive + self.negative
     }
@@ -116,7 +116,7 @@ pub struct AxisStaticAlign {
 }
 
 impl AxisStaticAlign {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_keyword(keyword: AxisStaticEdge) -> Self {
         Self { keyword, safety: AlignmentSafety::Default, fallback: keyword }
     }
@@ -145,32 +145,32 @@ pub struct OofCandidates(Option<Vec<OofCandidate>>);
 impl OofCandidates {
     pub const NONE: Self = Self(None);
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new() -> Self {
         Self(None)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn is_empty(&self) -> bool {
         self.0.as_ref().is_none_or(Vec::is_empty)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn len(&self) -> usize {
         self.0.as_ref().map_or(0, Vec::len)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.0.as_ref().map_or(0, |v| v.capacity() * core::mem::size_of::<OofCandidate>())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn as_slice(&self) -> &[OofCandidate] {
         self.0.as_deref().unwrap_or(&[])
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn as_mut_slice(&mut self) -> &mut [OofCandidate] {
         self.0.as_deref_mut().unwrap_or(&mut [])
     }
@@ -192,12 +192,12 @@ impl OofCandidates {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn take(&mut self) -> Self {
         Self(self.0.take())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn into_vec(self) -> Vec<OofCandidate> {
         self.0.unwrap_or_default()
     }
@@ -260,7 +260,7 @@ pub struct LayoutOutput {
 }
 
 impl Default for LayoutOutput {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn default() -> Self {
         Self::HIDDEN
     }
@@ -278,7 +278,7 @@ impl LayoutOutput {
         oof_positioning_area: None,
     };
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_outer_size(size: Size<f32>) -> Self {
         Self {
             size,
@@ -292,7 +292,7 @@ impl LayoutOutput {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_sizes(size: Size<f32>, content_size: Size<f32>) -> Self {
         Self {
             size,
@@ -311,7 +311,7 @@ impl LayoutOutput {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_sizes_and_baselines(
         size: Size<f32>,
         scrollable_overflow_rect: Rect<f32>,
@@ -344,7 +344,7 @@ pub struct Layout {
 }
 
 impl Layout {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new() -> Self {
         Self {
             order: 0,
@@ -358,7 +358,7 @@ impl Layout {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn with_order(order: u32) -> Self {
         Self { order, ..Self::new() }
     }

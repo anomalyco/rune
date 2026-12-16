@@ -11,12 +11,12 @@ const SIGN_BIT_2: u64 = 1u64 << 31;
 const BOTH_SIGN_BITS_MASK: u64 = SIGN_BIT_1 | SIGN_BIT_2;
 const NON_SIGN_BITS_MASK: u64 = !BOTH_SIGN_BITS_MASK;
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn normalize_zero(value: f32) -> f32 {
     if value == 0.0 { 0.0 } else { value }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn option_cache_key(input: Option<f32>) -> u32 {
     match input {
         Some(value) => normalize_zero(value).to_bits(),
@@ -24,12 +24,12 @@ fn option_cache_key(input: Option<f32>) -> u32 {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn size_option_cache_key(input: Size<Option<f32>>) -> u64 {
     ((option_cache_key(input.width) as u64) << 32) | (option_cache_key(input.height) as u64)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn available_space_cache_key(input: AvailableSpace) -> u32 {
     match input {
         // Normalize before negating so `Definite(±0.0)` both encode as `-0.0` (`0x8000_0000`),
@@ -40,7 +40,7 @@ fn available_space_cache_key(input: AvailableSpace) -> u32 {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn mixed_cache_key(kd: Option<f32>, avs: AvailableSpace) -> u32 {
     match kd {
         Some(value) => normalize_zero(value).to_bits(),
@@ -48,7 +48,7 @@ fn mixed_cache_key(kd: Option<f32>, avs: AvailableSpace) -> u32 {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 const fn axis_cache_slot(kd: Option<f32>, avs: AvailableSpace) -> usize {
     if kd.is_some() {
         0
@@ -70,12 +70,12 @@ const fn axis_cache_slot(kd: Option<f32>, avs: AvailableSpace) -> usize {
 /// place without evicting intrinsic probes, and prevents `(MinContent, MaxContent)` vs
 /// `(MinContent, MinContent)` (and `Definite` vs `MaxContent`/`MinContent`) from aliasing and
 /// thrashing to `O(N²)` on deeply nested alternating `Row`/`Column` flex trees.
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn compute_cache_slot(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> usize {
     (axis_cache_slot(kd.width, avs.width) << 2) | axis_cache_slot(kd.height, avs.height)
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn size_mixed_cache_key(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> u64 {
     ((mixed_cache_key(kd.width, avs.width) as u64) << 32)
         | (mixed_cache_key(kd.height, avs.height) as u64)
@@ -89,7 +89,7 @@ pub(super) struct CacheKey {
 }
 
 impl CacheKey {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn from_input_masked(
         input: &LayoutInput,
         ignore_parent_w: bool,
@@ -115,17 +115,17 @@ impl CacheKey {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn parent_size_values(parent_size: u64) -> u64 {
         parent_size & NON_SIGN_BITS_MASK
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn requested_axis_bits(parent_size: u64) -> u64 {
         parent_size & BOTH_SIGN_BITS_MASK
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(super) fn size_is_valid_for(entry_parent_size: u64, query_parent_size: u64) -> bool {
         let entry_axis = Self::requested_axis_bits(entry_parent_size);
         entry_axis == BOTH_SIGN_BITS_MASK
@@ -133,7 +133,7 @@ impl CacheKey {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) fn cache_mode(input: &LayoutInput) -> u8 {
     let inherent = matches!(input.sizing_mode, SizingMode::InherentSize) as u8;
     let c = input.vertical_margins_are_collapsible;

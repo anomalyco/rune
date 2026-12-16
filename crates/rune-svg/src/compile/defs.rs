@@ -1,6 +1,8 @@
 //! Pass 1: last-wins SVG `id` table (ignoring unknown non-SVG elements), gradient href chains,
 //! `<clipPath>`, `<mask>`, `<pattern>`, `<marker>`, and `<filter>` metadata extraction.
 
+use std::sync::Arc;
+
 use rune_core::HashMap as FxHashMap;
 use crate::geom::Transform;
 
@@ -66,7 +68,7 @@ pub(crate) struct LinearGradient {
     pub(crate) units: Units,
     pub(crate) transform: Transform,
     pub(crate) spread: SpreadMethod,
-    pub(crate) stops: Vec<GradientStop>,
+    pub(crate) stops: Arc<[GradientStop]>,
 }
 
 /// Resolved radial gradient definition.
@@ -81,7 +83,7 @@ pub(crate) struct RadialGradient {
     pub(crate) units: Units,
     pub(crate) transform: Transform,
     pub(crate) spread: SpreadMethod,
-    pub(crate) stops: Vec<GradientStop>,
+    pub(crate) stops: Arc<[GradientStop]>,
 }
 
 /// Resolved gradient paint server.
@@ -103,6 +105,8 @@ pub(crate) enum MaskType {
 pub(crate) struct DefsTable {
     /// Last-wins SVG-namespace `id` -> `NodeId` map (ignores non-SVG foreign tags).
     pub(crate) ids: FxHashMap<Box<str>, NodeId>,
+    /// Cached resolved stop slices keyed by `(gradient_node, current_color)`, including empty slices.
+    stops_cache: FxHashMap<(NodeId, [u8; 4]), Arc<[GradientStop]>>,
 }
 
 impl DefsTable {
@@ -122,7 +126,10 @@ impl DefsTable {
                 }
             }
         }
-        Self { ids }
+        Self {
+            ids,
+            stops_cache: FxHashMap::default(),
+        }
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<NodeId> {
@@ -163,7 +170,7 @@ impl DefsTable {
 
     /// Resolves a `<linearGradient>` or `<radialGradient>` node including its `href` inheritance chain.
     pub(crate) fn resolve_gradient(
-        &self,
+        &mut self,
         doc: &XmlDoc,
         sheet: &Stylesheet,
         node: NodeId,
@@ -180,7 +187,7 @@ impl DefsTable {
         let mut units = None;
         let mut spread = None;
         let mut transform = None;
-        let mut stops = Vec::new();
+        let mut stops: Option<Arc<[GradientStop]>> = None;
 
         // Linear attrs.
         let (mut x1, mut y1, mut x2, mut y2) = (None, None, None, None);
@@ -209,8 +216,19 @@ impl DefsTable {
                     transform = Some(parse_transform(tf));
                 }
             }
-            if stops.is_empty() {
-                stops = collect_stops(doc, sheet, nid, current_color, budget)?;
+            if stops.is_none() {
+                if let Some(hit) = self.stops_cache.get(&(nid, current_color)) {
+                    if !hit.is_empty() {
+                        stops = Some(Arc::clone(hit));
+                    }
+                } else {
+                    let collected: Arc<[GradientStop]> =
+                        collect_stops(doc, sheet, nid, current_color, budget)?.into();
+                    if !collected.is_empty() {
+                        stops = Some(Arc::clone(&collected));
+                    }
+                    self.stops_cache.insert((nid, current_color), collected);
+                }
             }
             if ntag == "linearGradient" {
                 if x1.is_none() {
@@ -247,9 +265,9 @@ impl DefsTable {
             }
         }
 
-        if stops.is_empty() {
+        let Some(stops) = stops else {
             return Ok(None);
-        }
+        };
         let units = units.unwrap_or(Units::ObjectBoundingBox);
         let spread = spread.unwrap_or(SpreadMethod::Pad);
         let transform = transform.unwrap_or(Transform::IDENTITY);
@@ -389,6 +407,7 @@ fn collect_stops(
         if !matches!(doc.element_tag(child), Some((NsKind::Svg, "stop"))) {
             continue;
         }
+        budget.charge_nodes(1)?;
         ancestors.push(child);
         let props = sheet.resolve_props(doc, &ancestors, budget)?;
         ancestors.pop();

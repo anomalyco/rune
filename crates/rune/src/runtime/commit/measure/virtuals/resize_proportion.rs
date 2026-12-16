@@ -368,59 +368,126 @@ impl ResizeProportions {
     }
 }
 
+/// Whether `nodes[idx]` or any ancestor within `nodes` is marked `hidden`.
+///
+/// Bounded by `nodes.len()` so non-preorder parent indices (`p > idx`) are still visited while
+/// preventing infinite loops on cyclic parent links.
+#[inline]
+fn is_hidden_in_tree(nodes: &[Node], mut idx: usize) -> bool {
+    for _ in 0..nodes.len() {
+        let Some(n) = nodes.get(idx) else {
+            return false;
+        };
+        if n.hidden() {
+            return true;
+        }
+        let Some(p) = n.parent() else {
+            return false;
+        };
+        if p == idx {
+            return false;
+        }
+        idx = p;
+    }
+    false
+}
+
 impl RuntimeCore {
     /// Snapshots each eligible `El::scroll_resize_proportion(true)` viewport's pre-commit size,
     /// offset, max overflow, and `offset / max` proportion before `measure_commit` runs.
+    ///
+    /// Looks up live scrollports through `node_index` in `O(|scrolls|)` when indexed (falling back
+    /// to scanning `0..present_len` otherwise), and excludes hidden and exiting subtrees so
+    /// revealing a hidden tab does not treat `0x0 -> restored` as a resize and exiting scrollports
+    /// do not populate stale entries.
     pub(in crate::runtime) fn capture_resize_proportions(&mut self, tx: &Tx) {
         self.commit.resize_proportions.entries.clear();
-        if !self.tree.built || self.tree.nodes.is_empty() {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        if !self.tree.built || present_len == 0 || self.scroll.scrolls.is_empty() {
             return;
         }
+        let present = &self.tree.nodes[..present_len];
+        let node_index = &self.tree.node_index;
+        let scrolls = &self.scroll.scrolls;
+        let requests = &self.scroll.requests;
         let touch = self.pointer.touch_scroll();
-        for n in &self.tree.nodes {
-            let Some(sp) = n.scroll else { continue };
-            if sp.stick_bottom
-                || !n.scroll_axes.y()
-                || !n.scroll_edges.resize_proportion
-                || n.scroll_edges.viewport_anchor()
-            {
-                continue;
-            }
-            if self.scroll.requests.owns(&n.path) {
-                continue;
-            }
-            if scroll_touch::TouchScroll::hold_for(touch, n.id, false)
-                != scroll_touch::TouchHold::None
-            {
-                continue;
-            }
-            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
-            if st.pinned() || st.glide().is_some() {
-                continue;
-            }
-            if !st.offset.is_finite() || !st.max.is_finite() || st.max < 0.0 {
-                continue;
-            }
-            if tx_targets_viewport_direct(tx, &n.path) {
-                continue;
-            }
-            let proportion = if st.max > 0.0 {
-                (st.offset / st.max).clamp(0.0, 1.0)
-            } else {
-                0.0
+        let indexed = node_index.len() >= present_len;
+        let mut staged: Vec<(usize, Entry)> = Vec::new();
+        {
+            let mut consider = |idx: usize, st: &ScrollState| {
+                let n = &present[idx];
+                let Some(sp) = n.scroll else { return };
+                if sp.stick_bottom
+                    || !n.scroll_axes.y()
+                    || !n.scroll_edges.resize_proportion
+                    || n.scroll_edges.viewport_anchor()
+                {
+                    return;
+                }
+                if is_hidden_in_tree(present, idx) || self.subtree_exiting(idx) {
+                    return;
+                }
+                if requests.owns(&n.path) {
+                    return;
+                }
+                if scroll_touch::TouchScroll::hold_for(touch, n.id, false)
+                    != scroll_touch::TouchHold::None
+                {
+                    return;
+                }
+                if st.pinned() || st.glide().is_some() {
+                    return;
+                }
+                if !st.offset.is_finite() || !st.max.is_finite() || st.max < 0.0 {
+                    return;
+                }
+                if tx_targets_viewport_direct(tx, &n.path) {
+                    return;
+                }
+                let proportion = if st.max > 0.0 {
+                    (st.offset / st.max).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                staged.push((
+                    idx,
+                    Entry {
+                        id: n.id,
+                        old_size: (n.local.w, n.local.h),
+                        old_offset: st.offset,
+                        old_max: st.max,
+                        proportion,
+                        predicted_anchor_delta: 0.0,
+                        anchor_shifted: 0.0,
+                        last_measured_max: None,
+                        phase: Phase::Captured,
+                    },
+                ));
             };
-            self.commit.resize_proportions.entries.push(Entry {
-                id: n.id,
-                old_size: (n.local.w, n.local.h),
-                old_offset: st.offset,
-                old_max: st.max,
-                proportion,
-                predicted_anchor_delta: 0.0,
-                anchor_shifted: 0.0,
-                last_measured_max: None,
-                phase: Phase::Captured,
-            });
+            if indexed {
+                for (&id, st) in scrolls {
+                    let Some(&idx) = node_index.get(&id) else { continue };
+                    if idx < present_len && present[idx].id == id {
+                        consider(idx, st);
+                    }
+                }
+            } else {
+                for (idx, n) in present.iter().enumerate() {
+                    let Some(st) = scrolls.get(&n.id) else { continue };
+                    consider(idx, st);
+                }
+            }
         }
+        if staged.is_empty() {
+            return;
+        }
+        if indexed && staged.len() > 1 {
+            staged.sort_unstable_by_key(|(idx, _)| *idx);
+        }
+        self.commit
+            .resize_proportions
+            .entries
+            .extend(staged.into_iter().map(|(_, entry)| entry));
     }
 
     /// Commits the net snap-phase and `ScrollSource::Programmatic` notification once per viewport

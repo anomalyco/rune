@@ -5,22 +5,23 @@
 use std::cell::{Cell, RefCell};
 use std::mem;
 use std::panic::AssertUnwindSafe;
+use std::ptr;
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
 use rune_core::time::{self, Instant};
-
-use objc2::rc::{Retained, Weak as ObjcWeak};
-use objc2::runtime::{AnyObject, Imp, Sel};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent,
-    NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSRunningApplication,
+use rune_objc::app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
+    NSMenu, NSMenuItem, NSRunningApplication, NSWindow,
 };
-use objc2_foundation::{
-    NSNotification, NSObject, NSObjectProtocol, NSProcessInfo, NSString, NSUInteger, ns_string,
+use rune_objc::foundation::{NSNotification, NSObject, NSProcessInfo};
+use rune_objc::runtime::object_getClass;
+use rune_objc::{
+    AnyObject, BOOL, Class, Imp, NSString, NSUInteger, Retained, Sel, Weak as ObjcWeak, class,
+    from_objc_bool, ivar_offset, msg_send, msg_send_super, objc_bool, register_once, sel,
 };
 
-use super::DEVICE_ID;
 use super::event_loop::{
     EventHandler, EventLoopWaker, PanicInfo, RunLoop, make_active_loop, notify_windows_of_exit,
     stop_app_immediately, stop_app_on_panic,
@@ -29,13 +30,19 @@ use super::hooks::{
     KeyEventMetadata, RestorationHandlerBlock, invoke_continue_user_activity_handler,
     invoke_dock_menu_provider, invoke_reopen_handler, invoke_should_terminate_handler,
 };
+use super::objc::{
+    ENC_BOOL_OBJ_BOOL, ENC_BOOL_OBJ_OBJ_BLK, ENC_OBJ_1, ENC_USIZE_OBJ, ENC_VOID_0, ENC_VOID_1,
+    IVAR_NAME, add_ivars_slot, add_m, add_protocol, drop_ivars_on_main, impl_objc_subclass,
+    read_ivars, take_ivars, write_ivars,
+};
 use super::view::RuneView;
 use super::window_delegate::RuneWindowDelegate;
+use super::{DEVICE_ID, MainThreadMarker, ffi};
 use crate::event::{DeviceEvent, ElementState, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents};
 use crate::window::WindowId;
 
-type SendEventFn = extern "C-unwind" fn(&NSApplication, Sel, &NSEvent);
+type SendEventFn = unsafe extern "C-unwind" fn(*mut NSApplication, Sel, *mut NSEvent);
 
 static ORIG_SEND_EVENT: AtomicUsize = AtomicUsize::new(0);
 
@@ -60,66 +67,205 @@ pub(crate) struct AppState {
     panic_info: Rc<PanicInfo>,
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RuneApplicationDelegate"]
-    #[ivars = AppState]
-    #[derive(Debug)]
-    pub(crate) struct RuneApplicationDelegate;
+impl_objc_subclass!(RuneApplicationDelegate => NSObject);
 
-    unsafe impl NSObjectProtocol for RuneApplicationDelegate {}
+static RAW_CLASS: OnceLock<&'static Class> = OnceLock::new();
+static CLASS_AND_OFFSET: OnceLock<(&'static Class, isize)> = OnceLock::new();
 
-    unsafe impl NSApplicationDelegate for RuneApplicationDelegate {
-        #[unsafe(method(applicationWillFinishLaunching:))]
-        fn app_will_finish_launching(&self, _notification: &NSNotification) {
-            self.will_finish_launching();
-        }
+#[inline]
+unsafe fn delegate_ref<'a>(this: *mut AnyObject) -> Option<&'a RuneApplicationDelegate> {
+    // SAFETY: Caller passes a live `RuneApplicationDelegate` receiver from `objc_msgSend`.
+    unsafe { this.cast::<RuneApplicationDelegate>().as_ref() }
+}
 
-        #[unsafe(method(applicationDidFinishLaunching:))]
-        fn app_did_finish_launching(&self, _notification: &NSNotification) {
-            self.did_finish_launching();
-        }
-
-        #[unsafe(method(applicationWillTerminate:))]
-        fn app_will_terminate(&self, _notification: &NSNotification) {
-            self.will_terminate();
-        }
+unsafe extern "C-unwind" fn imp_will_finish(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _n: *mut NSNotification,
+) {
+    // SAFETY: Valid `RuneApplicationDelegate` receiver on the main thread.
+    let del = unsafe { delegate_ref(this) };
+    if let Some(del) = del {
+        del.will_finish_launching();
     }
+}
 
-    impl RuneApplicationDelegate {
-        #[unsafe(method_id(applicationDockMenu:))]
-        fn app_dock_menu(&self, _app: &NSApplication) -> Option<Retained<NSMenu>> {
-            invoke_dock_menu_provider(MainThreadMarker::from(self))
-        }
-
-        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-        fn app_should_handle_reopen(
-            &self,
-            _app: &NSApplication,
-            has_visible_windows: bool,
-        ) -> bool {
-            invoke_reopen_handler(has_visible_windows)
-        }
-
-        #[unsafe(method(applicationShouldTerminate:))]
-        fn app_should_terminate(&self, _app: &NSApplication) -> NSUInteger {
-            invoke_should_terminate_handler()
-        }
-
-        #[unsafe(method(application:continueUserActivity:restorationHandler:))]
-        fn app_continue_user_activity(
-            &self,
-            _app: &NSApplication,
-            user_activity: Option<&AnyObject>,
-            _restoration_handler: Option<&RestorationHandlerBlock>,
-        ) -> bool {
-            user_activity.is_some_and(invoke_continue_user_activity_handler)
-        }
+unsafe extern "C-unwind" fn imp_did_finish(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _n: *mut NSNotification,
+) {
+    // SAFETY: Valid `RuneApplicationDelegate` receiver on the main thread.
+    let del = unsafe { delegate_ref(this) };
+    if let Some(del) = del {
+        del.did_finish_launching();
     }
-);
+}
+
+unsafe extern "C-unwind" fn imp_will_terminate(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _n: *mut NSNotification,
+) {
+    // SAFETY: Valid `RuneApplicationDelegate` receiver on the main thread.
+    let del = unsafe { delegate_ref(this) };
+    if let Some(del) = del {
+        del.will_terminate();
+    }
+}
+
+unsafe extern "C-unwind" fn imp_dock_menu(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _app: *mut NSApplication,
+) -> *mut NSMenu {
+    invoke_dock_menu_provider().map_or_else(ptr::null_mut, Retained::autorelease)
+}
+
+unsafe extern "C-unwind" fn imp_should_reopen(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _app: *mut NSApplication,
+    has_visible: BOOL,
+) -> BOOL {
+    objc_bool(invoke_reopen_handler(from_objc_bool(has_visible)))
+}
+
+unsafe extern "C-unwind" fn imp_should_terminate(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _app: *mut NSApplication,
+) -> NSUInteger {
+    invoke_should_terminate_handler()
+}
+
+unsafe extern "C-unwind" fn imp_continue_user_activity(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _app: *mut NSApplication,
+    user_activity: *const AnyObject,
+    _restoration_handler: *const RestorationHandlerBlock,
+) -> BOOL {
+    // SAFETY: `user_activity` is null or a live `NSUserActivity *` passed by AppKit.
+    let activity = unsafe { user_activity.as_ref() };
+    objc_bool(activity.is_some_and(invoke_continue_user_activity_handler))
+}
+
+unsafe extern "C-unwind" fn imp_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    if this.is_null() {
+        return;
+    }
+    let (_, offset) = RuneApplicationDelegate::class_and_offset();
+    // SAFETY: `_rune_ivars` holds a null or `Box<AppState>` pointer; swapping to null before
+    // `super dealloc` prevents use-after-free, and `drop_ivars_on_main` hops off-thread drops to
+    // the main queue because `AppState` holds non-atomic `Rc`/`RefCell` state.
+    unsafe {
+        let raw = take_ivars::<AppState>(this, offset);
+        if !raw.is_null() {
+            drop_ivars_on_main(raw);
+        }
+        let (): () = msg_send_super![this, class!(NSObject), dealloc];
+    }
+}
 
 impl RuneApplicationDelegate {
+    fn class_and_offset() -> (&'static Class, isize) {
+        *CLASS_AND_OFFSET.get_or_init(|| {
+            let cls =
+                register_once(&RAW_CLASS, class!(NSObject), c"RuneApplicationDelegate", |b| {
+                    add_ivars_slot(b);
+                    add_protocol(b, c"NSApplicationDelegate");
+                    // SAFETY: Every IMP signature matches its `NSApplicationDelegate` selector ABI
+                    // and type encoding (including `@?` for `restorationHandler:`).
+                    unsafe {
+                        add_m!(
+                            b,
+                            sel!(applicationWillFinishLaunching:),
+                            imp_will_finish,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSNotification),
+                            ENC_VOID_1
+                        );
+                        add_m!(
+                            b,
+                            sel!(applicationDidFinishLaunching:),
+                            imp_did_finish,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSNotification),
+                            ENC_VOID_1
+                        );
+                        add_m!(
+                            b,
+                            sel!(applicationWillTerminate:),
+                            imp_will_terminate,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSNotification),
+                            ENC_VOID_1
+                        );
+                        add_m!(
+                            b,
+                            sel!(applicationDockMenu:),
+                            imp_dock_menu,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSApplication) -> *mut NSMenu,
+                            ENC_OBJ_1
+                        );
+                        add_m!(
+                            b,
+                            sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+                            imp_should_reopen,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSApplication, BOOL) -> BOOL,
+                            ENC_BOOL_OBJ_BOOL
+                        );
+                        add_m!(
+                            b,
+                            sel!(applicationShouldTerminate:),
+                            imp_should_terminate,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSApplication) -> NSUInteger,
+                            ENC_USIZE_OBJ
+                        );
+                        add_m!(
+                            b,
+                            sel!(application:continueUserActivity:restorationHandler:),
+                            imp_continue_user_activity,
+                            unsafe extern "C-unwind" fn(
+                                *mut AnyObject,
+                                Sel,
+                                *mut NSApplication,
+                                *const AnyObject,
+                                *const RestorationHandlerBlock,
+                            ) -> BOOL,
+                            ENC_BOOL_OBJ_OBJ_BLK
+                        );
+                        add_m!(
+                            b,
+                            sel!(dealloc),
+                            imp_dealloc,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel),
+                            ENC_VOID_0
+                        );
+                    }
+                });
+            let offset = ivar_offset(cls, IVAR_NAME).expect("RuneApplicationDelegate _rune_ivars");
+            (cls, offset)
+        })
+    }
+
+    pub(crate) fn class() -> &'static Class {
+        Self::class_and_offset().0
+    }
+
+    #[inline]
+    fn ivars(&self) -> &AppState {
+        let (_, offset) = Self::class_and_offset();
+        // SAFETY: `RuneApplicationDelegate` is initialized with `AppState` in `new` and cleared
+        // only in `-dealloc`.
+        unsafe { read_ivars::<AppState>(self.as_objc_ptr(), offset) }
+            .expect("RuneApplicationDelegate ivars missing")
+    }
+
+    #[inline]
+    fn mtm(&self) -> MainThreadMarker {
+        // SAFETY: `RuneApplicationDelegate` methods are invoked exclusively on the main thread.
+        unsafe { MainThreadMarker::new_unchecked() }
+    }
+
     pub(crate) fn new(
         mtm: MainThreadMarker,
         activation_policy: Option<NSApplicationActivationPolicy>,
@@ -128,7 +274,8 @@ impl RuneApplicationDelegate {
         init_before_finish_launching: bool,
         panic_info: Rc<PanicInfo>,
     ) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(AppState {
+        let (cls, offset) = Self::class_and_offset();
+        let state = AppState {
             activation_policy,
             default_menu,
             activate_ignoring_other_apps,
@@ -146,30 +293,36 @@ impl RuneApplicationDelegate {
             pending_redraw: RefCell::new(Vec::new()),
             views: RefCell::new(Vec::new()),
             panic_info,
-        });
-        // SAFETY: Designated `-[NSObject init]` on freshly allocated `RuneApplicationDelegate`.
-        unsafe { msg_send![super(this), init] }
+        };
+        // SAFETY: `alloc` + writing `_rune_ivars` + designated `-[NSObject init]` returns a `+1`
+        // `RuneApplicationDelegate` (or releases `raw` on failure, firing `imp_dealloc`).
+        let inited: *mut Self = unsafe {
+            let raw: *mut AnyObject = msg_send![cls, alloc];
+            assert!(!raw.is_null(), "RuneApplicationDelegate alloc returned NULL");
+            write_ivars(raw, offset, state);
+            let obj: *mut AnyObject = msg_send![raw, init];
+            obj.cast::<Self>()
+        };
+        // SAFETY: `inited` is `+1` retained per the `init` method family.
+        unsafe { Retained::from_retained(inited) }.expect("RuneApplicationDelegate init failed")
     }
 
-    pub(crate) fn get(mtm: MainThreadMarker) -> Option<Retained<Self>> {
-        let app = NSApplication::sharedApplication(mtm);
+    pub(crate) fn get(_mtm: MainThreadMarker) -> Option<Retained<Self>> {
+        // SAFETY: `_mtm` proves main-thread execution.
+        let app = unsafe { NSApplication::shared_application() };
         let delegate = app.delegate()?;
-        if delegate.isKindOfClass(Self::class()) {
-            // SAFETY: Verified `isKindOfClass(RuneApplicationDelegate::class())` above.
-            Some(unsafe { Retained::cast_unchecked(delegate) })
-        } else {
-            None
-        }
+        Self::downcast_ref(&delegate).map(Self::retain)
     }
 
     fn will_finish_launching(&self) {
         if !self.ivars().init_before_finish_launching || self.ivars().activation_policy.is_some() {
             return;
         }
-        let mtm = MainThreadMarker::from(self);
-        let app = NSApplication::sharedApplication(mtm);
-        let is_bundled = NSRunningApplication::currentApplication().bundleIdentifier().is_some();
-        if !is_bundled && !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+        // SAFETY: AppKit invokes `applicationWillFinishLaunching:` on the main thread.
+        let app = unsafe { NSApplication::shared_application() };
+        let is_bundled =
+            NSRunningApplication::current_application().bundle_identifier().is_some();
+        if !is_bundled && !app.set_activation_policy(NSApplicationActivationPolicy::Regular) {
             return;
         }
         if self.ivars().default_menu {
@@ -183,23 +336,22 @@ impl RuneApplicationDelegate {
 
     fn did_finish_launching(&self) {
         self.ivars().is_launched.set(true);
-        let mtm = MainThreadMarker::from(self);
-        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: AppKit invokes `applicationDidFinishLaunching:` on the main thread.
+        let app = unsafe { NSApplication::shared_application() };
 
         if let Some(policy) = self.ivars().activation_policy {
-            app.setActivationPolicy(policy);
+            let _ = app.set_activation_policy(policy);
         } else if !self.ivars().init_dispatched.get() {
             let is_bundled =
-                NSRunningApplication::currentApplication().bundleIdentifier().is_some();
+                NSRunningApplication::current_application().bundle_identifier().is_some();
             if !is_bundled {
-                app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+                let _ = app.set_activation_policy(NSApplicationActivationPolicy::Regular);
             }
         }
 
         if self.ivars().activate_ignoring_other_apps {
             window_activation_hack(&app);
-            #[allow(deprecated)]
-            app.activateIgnoringOtherApps(true);
+            app.activate_ignoring_other_apps(true);
         }
 
         if !self.ivars().init_dispatched.get() {
@@ -213,8 +365,8 @@ impl RuneApplicationDelegate {
     }
 
     fn will_terminate(&self) {
-        let mtm = MainThreadMarker::from(self);
-        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: AppKit invokes `applicationWillTerminate:` on the main thread.
+        let app = unsafe { NSApplication::shared_application() };
         notify_windows_of_exit(&app);
         self.internal_exit();
     }
@@ -268,8 +420,9 @@ impl RuneApplicationDelegate {
 
     pub(crate) fn allows_device_events(&self) -> bool {
         device_events_allowed(self.ivars().device_events.get(), || {
-            let mtm = MainThreadMarker::from(self);
-            NSApplication::sharedApplication(mtm).keyWindow().is_some()
+            // SAFETY: `RuneApplicationDelegate` runs on the main thread.
+            let app = unsafe { NSApplication::shared_application() };
+            app.key_window().is_some()
         })
     }
 
@@ -362,8 +515,8 @@ impl RuneApplicationDelegate {
         if self.ivars().panic_info.is_panicking() {
             return;
         }
-        let mtm = MainThreadMarker::from(self);
-        let active = make_active_loop(self.retain());
+        let mtm = self.mtm();
+        let active = make_active_loop(self.retain(), mtm);
         let panic_info = Rc::downgrade(&self.ivars().panic_info);
         let event_handler = &self.ivars().event_handler;
         stop_app_on_panic(mtm, panic_info, AssertUnwindSafe(|| {
@@ -401,7 +554,6 @@ impl RuneApplicationDelegate {
     }
 
     pub(crate) fn cleared(&self, panic_info: Weak<PanicInfo>) {
-        let mtm = MainThreadMarker::from(self);
         let Some(panic_info) = panic_info.upgrade() else {
             return;
         };
@@ -422,7 +574,8 @@ impl RuneApplicationDelegate {
         self.handle_event(Event::AboutToWait);
 
         if self.exiting() {
-            let app = NSApplication::sharedApplication(mtm);
+            // SAFETY: `cleared` runs on the main thread from the main `CFRunLoop` observer.
+            let app = unsafe { NSApplication::shared_application() };
             stop_app_immediately(&app);
             notify_windows_of_exit(&app);
         }
@@ -470,67 +623,71 @@ pub(crate) fn clear_media_key_tracking(window_id: WindowId) {
 
 /// Hook registered for [`crate::platform::macos::install_default_menu`].
 pub(crate) fn install_default_menu_hook() {
-    if let Some(mtm) = MainThreadMarker::new() {
-        initialize_default_menu(&NSApplication::sharedApplication(mtm));
+    if MainThreadMarker::new().is_some() {
+        // SAFETY: `MainThreadMarker::new()` confirmed main-thread execution above.
+        let app = unsafe { NSApplication::shared_application() };
+        initialize_default_menu(&app);
     }
 }
 
 /// Installs the standard 8-item macOS Application menu (`About`, `Services`, `Hide`, `Hide Others`,
 /// `Show All`, `Quit`) on `app`.
 pub(crate) fn initialize_default_menu(app: &NSApplication) {
-    let mtm = MainThreadMarker::from(app);
-    let menubar = NSMenu::new(mtm);
-    let app_menu_item = NSMenuItem::new(mtm);
-    menubar.addItem(&app_menu_item);
+    // SAFETY: Caller runs on the AppKit main thread.
+    let (menubar, app_menu_item, app_menu, services_menu, sep_first, sep_second) = unsafe {
+        (
+            NSMenu::new(),
+            NSMenuItem::new(),
+            NSMenu::new(),
+            NSMenu::new(),
+            NSMenuItem::separator_item(),
+            NSMenuItem::separator_item(),
+        )
+    };
+    menubar.add_item(&app_menu_item);
 
-    let app_menu = NSMenu::new(mtm);
-    let process_name = NSProcessInfo::processInfo().processName();
-
-    let about_title = ns_string!("About ").stringByAppendingString(&process_name);
+    let process_name = NSProcessInfo::process_info().process_name();
+    let about_title = NSString::from_str("About ").string_by_appending(&process_name);
     let about_item =
-        make_menu_item(mtm, &about_title, Some(sel!(orderFrontStandardAboutPanel:)), "", None);
+        make_menu_item(&about_title, Some(sel!(orderFrontStandardAboutPanel:)), "", None);
 
-    let services_menu = NSMenu::new(mtm);
-    let services_item = make_menu_item(mtm, ns_string!("Services"), None, "", None);
-    services_item.setSubmenu(Some(&services_menu));
+    let services_title = NSString::from_str("Services");
+    let services_item = make_menu_item(&services_title, None, "", None);
+    services_item.set_submenu(Some(&services_menu));
 
-    let sep_first = NSMenuItem::separatorItem(mtm);
+    let hide_title = NSString::from_str("Hide ").string_by_appending(&process_name);
+    let hide_item = make_menu_item(&hide_title, Some(sel!(hide:)), "h", None);
 
-    let hide_title = ns_string!("Hide ").stringByAppendingString(&process_name);
-    let hide_item = make_menu_item(mtm, &hide_title, Some(sel!(hide:)), "h", None);
-
+    let hide_others_title = NSString::from_str("Hide Others");
     let hide_others_item = make_menu_item(
-        mtm,
-        ns_string!("Hide Others"),
+        &hide_others_title,
         Some(sel!(hideOtherApplications:)),
         "h",
         Some(NSEventModifierFlags::Option | NSEventModifierFlags::Command),
     );
 
+    let show_all_title = NSString::from_str("Show All");
     let show_all_item =
-        make_menu_item(mtm, ns_string!("Show All"), Some(sel!(unhideAllApplications:)), "", None);
+        make_menu_item(&show_all_title, Some(sel!(unhideAllApplications:)), "", None);
 
-    let sep_second = NSMenuItem::separatorItem(mtm);
+    let quit_title = NSString::from_str("Quit ").string_by_appending(&process_name);
+    let quit_item = make_menu_item(&quit_title, Some(sel!(terminate:)), "q", None);
 
-    let quit_title = ns_string!("Quit ").stringByAppendingString(&process_name);
-    let quit_item = make_menu_item(mtm, &quit_title, Some(sel!(terminate:)), "q", None);
+    app_menu.add_item(&about_item);
+    app_menu.add_item(&sep_first);
+    app_menu.add_item(&services_item);
+    app_menu.add_item(&hide_item);
+    app_menu.add_item(&hide_others_item);
+    app_menu.add_item(&show_all_item);
+    app_menu.add_item(&sep_second);
+    app_menu.add_item(&quit_item);
+    app_menu_item.set_submenu(Some(&app_menu));
 
-    app_menu.addItem(&about_item);
-    app_menu.addItem(&sep_first);
-    app_menu.addItem(&services_item);
-    app_menu.addItem(&hide_item);
-    app_menu.addItem(&hide_others_item);
-    app_menu.addItem(&show_all_item);
-    app_menu.addItem(&sep_second);
-    app_menu.addItem(&quit_item);
-    app_menu_item.setSubmenu(Some(&app_menu));
-
-    app.setServicesMenu(Some(&services_menu));
-    app.setMainMenu(Some(&menubar));
+    app.set_services_menu(Some(&services_menu));
+    app.set_main_menu(Some(&menubar));
 }
 
 fn make_menu_item(
-    mtm: MainThreadMarker,
     title: &NSString,
     selector: Option<Sel>,
     key: &str,
@@ -538,58 +695,68 @@ fn make_menu_item(
 ) -> Retained<NSMenuItem> {
     let key_ns = NSString::from_str(key);
     // SAFETY: `NSMenuItem` designated initializer on the main thread with valid title/key strings.
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), title, selector, &key_ns)
-    };
+    let item = unsafe { NSMenuItem::with_title_action_key_equivalent(title, selector, &key_ns) };
     if let Some(masks) = masks {
-        item.setKeyEquivalentModifierMask(masks);
+        item.set_key_equivalent_modifier_mask(masks);
     }
     item
 }
 
-extern "C-unwind" fn send_event(app: &NSApplication, sel: Sel, event: &NSEvent) {
-    let mtm = MainThreadMarker::from(app);
-    // Track Fn (Globe) key transitions at app dispatch so hosted native first responders
-    // cannot swallow `flagsChanged:` before `RuneView` sees it.
-    if event.r#type() == NSEventType::FlagsChanged
-        && event.keyCode() == 0x3f
-        && let Some(target_window) = event.window(mtm).or_else(|| app.keyWindow())
-        && let Some(content_view) = target_window.contentView()
-        && let Some(rune_view) = content_view.downcast_ref::<RuneView>()
+unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev_ptr: *mut NSEvent) {
+    if !app_ptr.is_null()
+        && !ev_ptr.is_null()
+        && let Some(mtm) = MainThreadMarker::new()
     {
-        rune_view.record_fn_flags_changed(event);
-    }
+        // SAFETY: Both `app_ptr` and `ev_ptr` are non-null live AppKit instances passed by `objc_msgSend`.
+        let (app, event) = unsafe { (&*app_ptr, &*ev_ptr) };
 
-    // Hardware media keys (`NSEventType::SystemDefined`) route to the active RuneView when armed.
-    if event.r#type() == NSEventType::SystemDefined
-        && let Some(key_window) = app.keyWindow()
-        && let Some(content_view) = key_window.contentView()
-        && let Some(rune_view) = content_view.downcast_ref::<RuneView>()
-        && rune_view.handle_system_defined_event(event)
-    {
-        return;
-    }
-
-    // AppKit suppresses `keyUp:` while Cmd is held; forward directly to the key window.
-    if event.r#type() == NSEventType::KeyUp
-        && event.modifierFlags().contains(NSEventModifierFlags::Command)
-    {
-        if let Some(key_window) = app.keyWindow() {
-            key_window.sendEvent(event);
+        // Track Fn (Globe) key transitions at app dispatch so hosted native first responders
+        // cannot swallow `flagsChanged:` before `RuneView` sees it.
+        if event.event_type() == NSEventType::FlagsChanged
+            && event.key_code() == 0x3f
+            && let Some(target_window) = event.window().or_else(|| app.key_window())
+            && let Some(content_view) = target_window.content_view()
+            && let Some(rune_view) = RuneView::downcast_ref(content_view.as_any_object())
+        {
+            rune_view.record_fn_flags_changed(event);
         }
-        return;
-    }
 
-    if let Some(delegate) = RuneApplicationDelegate::get(mtm) {
-        maybe_dispatch_device_event(&delegate, event);
+        // Hardware media keys (`NSEventType::SystemDefined`) route to the active RuneView when armed.
+        if event.event_type() == NSEventType::SystemDefined
+            && let Some(key_window) = app.key_window()
+            && let Some(content_view) = key_window.content_view()
+            && let Some(rune_view) = RuneView::downcast_ref(content_view.as_any_object())
+            && rune_view.handle_system_defined_event(event)
+        {
+            return;
+        }
+
+        // AppKit suppresses `keyUp:` while Cmd is held; forward directly to the key window.
+        if event.event_type() == NSEventType::KeyUp
+            && event.modifier_flags().contains(NSEventModifierFlags::Command)
+        {
+            if let Some(key_window) = app.key_window() {
+                // SAFETY: `key_window` and `event` are live AppKit objects on the main thread.
+                unsafe {
+                    let (): () = msg_send![&*key_window, sendEvent: ev_ptr];
+                }
+            }
+            return;
+        }
+
+        if let Some(delegate) = RuneApplicationDelegate::get(mtm) {
+            maybe_dispatch_device_event(&delegate, event);
+        }
     }
 
     let orig_addr = ORIG_SEND_EVENT.load(Ordering::Acquire);
     if orig_addr != 0 {
         // SAFETY: `ORIG_SEND_EVENT` was populated from `NSApplication`'s `sendEvent:` IMP before
         // installing `send_event`, sharing the exact `SendEventFn` ABI.
-        let original: SendEventFn = unsafe { mem::transmute(orig_addr) };
-        original(app, sel, event);
+        unsafe {
+            let original: SendEventFn = mem::transmute(orig_addr);
+            original(app_ptr, sel, ev_ptr);
+        }
     }
 }
 
@@ -599,14 +766,20 @@ pub(crate) fn override_send_event(global_app: &NSApplication) {
     if ORIG_SEND_EVENT.load(Ordering::Acquire) != 0 {
         return;
     }
-    let class = global_app.class();
-    let Some(method) = class.instance_method(sel!(sendEvent:)) else {
+    // SAFETY: `global_app` is the live `NSApplication` singleton.
+    let class = unsafe { object_getClass(global_app.as_objc_ptr()) };
+    if class.is_null() {
         return;
-    };
+    }
+    // SAFETY: `class` is a valid registered class descriptor.
+    let method = unsafe { ffi::class_getInstanceMethod(class, sel!(sendEvent:)) };
+    if method.is_null() {
+        return;
+    }
     // SAFETY: `send_event` matches `-[NSApplication sendEvent:]` ABI (`void (*)(id, SEL, id)`).
     let overridden = unsafe { mem::transmute::<SendEventFn, Imp>(send_event) };
     // SAFETY: Swapping `sendEvent:` on the main thread and recording the previous IMP atomically.
-    let original = unsafe { method.set_implementation(overridden) };
+    let original = unsafe { ffi::method_setImplementation(method, overridden) };
     ORIG_SEND_EVENT.store(original as usize, Ordering::Release);
 }
 
@@ -614,13 +787,14 @@ fn maybe_dispatch_device_event(delegate: &RuneApplicationDelegate, event: &NSEve
     if !delegate.allows_device_events() {
         return;
     }
-    match event.r#type() {
+    match event.event_type() {
         NSEventType::MouseMoved
         | NSEventType::LeftMouseDragged
         | NSEventType::OtherMouseDragged
         | NSEventType::RightMouseDragged => {
-            let delta_x = event.deltaX();
-            let delta_y = event.deltaY();
+            // SAFETY: `event` is a live mouse event; `deltaX`/`deltaY` return `CGFloat` (`f64`).
+            let (delta_x, delta_y): (f64, f64) =
+                unsafe { (msg_send![event, deltaX], msg_send![event, deltaY]) };
             if delta_x != 0.0 {
                 delegate.maybe_queue_device_event(DeviceEvent::Motion { axis: 0, value: delta_x });
             }
@@ -635,13 +809,13 @@ fn maybe_dispatch_device_event(delegate: &RuneApplicationDelegate, event: &NSEve
         }
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
             delegate.maybe_queue_device_event(DeviceEvent::Button {
-                button: event.buttonNumber() as u32,
+                button: event.button_number() as u32,
                 state: ElementState::Pressed,
             });
         }
         NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
             delegate.maybe_queue_device_event(DeviceEvent::Button {
-                button: event.buttonNumber() as u32,
+                button: event.button_number() as u32,
                 state: ElementState::Released,
             });
         }
@@ -669,22 +843,24 @@ pub(crate) fn should_activate_window_on_launch(
 }
 
 fn window_activation_hack(app: &NSApplication) {
-    for window in app.windows() {
-        let visible = window.isVisible();
-        let already_key = visible && window.isKeyWindow();
-        let can_become_key = visible && !already_key && window.canBecomeKeyWindow();
+    for obj in app.windows().to_vec() {
+        // SAFETY: Every element of `NSApplication.windows` is an `NSWindow`.
+        let window = unsafe { obj.cast::<NSWindow>() };
+        let visible = window.is_visible();
+        let already_key = visible && window.is_key_window();
+        let can_become_key = if visible && !already_key {
+            // SAFETY: `window` is a live `NSWindow`; `canBecomeKeyWindow` returns `BOOL`.
+            let ok: BOOL = unsafe { msg_send![&*window, canBecomeKeyWindow] };
+            from_objc_bool(ok)
+        } else {
+            false
+        };
         if !can_become_key {
             continue;
         }
         let wants_initial_activation = window.delegate().is_none_or(|delegate| {
-            if delegate.isKindOfClass(RuneWindowDelegate::class()) {
-                // SAFETY: Verified `isKindOfClass(RuneWindowDelegate::class())` above.
-                let delegate: Retained<RuneWindowDelegate> =
-                    unsafe { Retained::cast_unchecked(delegate) };
-                delegate.wants_initial_activation()
-            } else {
-                true
-            }
+            RuneWindowDelegate::downcast_ref(&delegate)
+                .is_none_or(RuneWindowDelegate::wants_initial_activation)
         });
         if should_activate_window_on_launch(
             visible,
@@ -692,7 +868,7 @@ fn window_activation_hack(app: &NSApplication) {
             can_become_key,
             wants_initial_activation,
         ) {
-            window.makeKeyAndOrderFront(None);
+            window.make_key_and_order_front(None);
         }
     }
 }

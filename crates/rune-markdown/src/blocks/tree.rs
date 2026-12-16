@@ -42,6 +42,7 @@ pub(crate) struct Node<'a> {
     pub(crate) last_child: Option<NodeId>,
     pub(crate) next_sibling: Option<NodeId>,
     pub(crate) last_line_blank: bool,
+    pub(crate) refdef_state: refdef::RefDefState,
 }
 
 pub(crate) enum NodeKind<'a> {
@@ -123,6 +124,7 @@ impl<'a> BlockParser<'a> {
             last_child: None,
             next_sibling: None,
             last_line_blank: false,
+            refdef_state: refdef::RefDefState::Pending,
         };
         let mut arena = Vec::with_capacity(16);
         arena.push(root);
@@ -196,6 +198,7 @@ impl<'a> BlockParser<'a> {
             last_child: None,
             next_sibling: None,
             last_line_blank: false,
+            refdef_state: refdef::RefDefState::Pending,
         });
         if let Some(prev) = self.arena[parent].last_child {
             self.arena[prev].next_sibling = Some(id);
@@ -234,7 +237,12 @@ impl<'a> BlockParser<'a> {
         let kind = mem::replace(&mut self.arena[id].kind, NodeKind::Removed);
         match kind {
             NodeKind::Paragraph { mut lines } => {
-                refdef::extract_refdefs(src, &mut lines, &mut self.refdefs);
+                refdef::extract_refdefs(
+                    src,
+                    &mut lines,
+                    &mut self.refdefs,
+                    &mut self.arena[id].refdef_state,
+                );
                 if lines.is_empty() {
                     self.arena[id].kind = NodeKind::Removed;
                 } else {
@@ -251,9 +259,7 @@ impl<'a> BlockParser<'a> {
                 info,
                 mut lines,
             } => {
-                while lines.last().is_some_and(|l| {
-                    l.virtual_spaces == 0 && is_blank_slice(&bytes[l.start..l.end])
-                }) {
+                while lines.last().is_some_and(|l| is_blank_slice(&bytes[l.start..l.end])) {
                     lines.pop();
                 }
                 if let Some(last) = lines.last() {
@@ -327,24 +333,51 @@ fn compute_list_tight(arena: &[Node<'_>], list_id: NodeId) -> bool {
             return false;
         }
         let mut sub_opt = arena[item_id].first_child;
+        let mut seen_live = false;
+        let mut blank_after_live = false;
         while let Some(sub_id) = sub_opt {
-            if !matches!(arena[sub_id].kind, NodeKind::Removed) {
-                let mut next_live = arena[sub_id].next_sibling;
-                while let Some(nid) = next_live {
-                    if !matches!(arena[nid].kind, NodeKind::Removed) {
-                        break;
-                    }
-                    next_live = arena[nid].next_sibling;
+            if matches!(arena[sub_id].kind, NodeKind::Removed) {
+                if seen_live && arena[sub_id].last_line_blank {
+                    blank_after_live = true;
                 }
-                if next_live.is_some() && ends_with_blank_line(arena, sub_id) {
+            } else {
+                if seen_live && blank_after_live {
                     return false;
                 }
+                seen_live = true;
+                blank_after_live = ends_with_blank_line(arena, sub_id);
             }
             sub_opt = arena[sub_id].next_sibling;
         }
         item_opt = arena[item_id].next_sibling;
     }
     true
+}
+
+/// Returns the last non-removed direct child of `parent`, along with whether any removed
+/// sibling after that child ended with a blank line.
+fn last_live_child(arena: &[Node<'_>], parent: NodeId) -> (Option<NodeId>, bool) {
+    let Some(last) = arena[parent].last_child else {
+        return (None, false);
+    };
+    if !matches!(arena[last].kind, NodeKind::Removed) {
+        return (Some(last), false);
+    }
+    let mut live = None;
+    let mut blank_after = false;
+    let mut child = arena[parent].first_child;
+    while let Some(id) = child {
+        if matches!(arena[id].kind, NodeKind::Removed) {
+            if live.is_some() && arena[id].last_line_blank {
+                blank_after = true;
+            }
+        } else {
+            live = Some(id);
+            blank_after = false;
+        }
+        child = arena[id].next_sibling;
+    }
+    (live, blank_after)
 }
 
 fn ends_with_blank_line(arena: &[Node<'_>], mut cur: NodeId) -> bool {
@@ -354,7 +387,11 @@ fn ends_with_blank_line(arena: &[Node<'_>], mut cur: NodeId) -> bool {
         }
         match arena[cur].kind {
             NodeKind::List { .. } | NodeKind::Item { .. } => {
-                if let Some(last) = arena[cur].last_child {
+                let (last, blank_after) = last_live_child(arena, cur);
+                if blank_after {
+                    return true;
+                }
+                if let Some(last) = last {
                     cur = last;
                 } else {
                     return false;

@@ -1,15 +1,13 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-// TODO(rune-objc): drop `objc2::MainThreadMarker` once `crate::testing::register_main_thread_tests!`
-// migrates off `objc2`.
-use objc2::MainThreadMarker;
 use rune_objc::Retained;
 use rune_objc::quartz_core::CAMetalLayer;
 
 use super::LayerHost;
 use crate::compose::{Compositor, Frame};
 use crate::render::KIND_EFFECT;
+use crate::testing::MainThreadMarker;
 use crate::tooling::AppSpec;
 use crate::{Cx, El, col, effect};
 

@@ -90,9 +90,8 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): Drop `MainThreadMarker` once `register_main_thread_tests!` migrates.
 fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     struct Restore {
         role: Option<i32>,

@@ -548,7 +548,7 @@ impl EngineScratch {
             );
         }
         spans::finalize_span_metrics(&flattened, collection, &mut builder, quantize);
-        builder.finish(inline_boxes)
+        builder.finish_with_graphemes(text, self.analysis.char_info(), inline_boxes)
     }
 
     /// Runs Stage 1: analyze + flatten spans + shape into an immutable [`Arc<ShapedParagraph>`].
@@ -643,6 +643,7 @@ impl EngineScratch {
         self.analysis.levels.shrink_to(0);
         self.analysis.para_levels.shrink_to(0);
         self.analysis.para_byte_levels.shrink_to(0);
+        self.span_scratch.clear_and_shrink();
         self.breaker_scratch.clear_and_shrink();
     }
 }

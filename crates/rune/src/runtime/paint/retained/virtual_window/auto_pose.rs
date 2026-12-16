@@ -149,7 +149,8 @@ impl RuntimeCore {
         vp_idx: usize,
     ) -> bool {
         let Some(n) = self.tree.nodes.get(vp_idx) else { return false };
-        if n.hidden()
+        if self.host.renderer_kind.is_cpu()
+            || n.hidden()
             || n.inert()
             || self.subtree_exiting(vp_idx)
             || n.vis_flags.cache()
@@ -233,7 +234,7 @@ impl RuntimeCore {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, false); }
             return;
         }
-        if self.commit.virtuals.is_empty() {
+        if self.commit.virtuals.is_empty() || self.host.renderer_kind.is_cpu() {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
             return;
         }
@@ -242,9 +243,7 @@ impl RuntimeCore {
         for v in self.commit.virtuals.values() {
             let Some(&vp_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
             let Some(&vi) = self.tree.node_index.get(&vp_id) else { continue };
-            if chosen.is_some_and(|(cid, _)| cid == vp_id) || !self.is_auto_pose_virtual_viewport(vi) {
-                continue;
-            }
+            if chosen.is_some_and(|(cid, _)| cid == vp_id) { continue; }
             let st_active = self.scroll.scrolls.get(&vp_id).is_some_and(|st| {
                 matches!(
                     st.mode,
@@ -263,7 +262,7 @@ impl RuntimeCore {
                     || self.paint.present.as_deref().is_some_and(|b| {
                         b.armed_pose_layer().is_some_and(|a| a.root_node == vp_id)
                     }));
-            if !(st_active || keep) { continue; }
+            if !(st_active || keep) || !self.is_auto_pose_virtual_viewport(vi) { continue; }
             if chosen.is_some() { chosen = None; break; }
             chosen = Some((vp_id, st_active));
         }

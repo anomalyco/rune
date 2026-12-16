@@ -479,14 +479,6 @@ fn handle_continue_user_activity(activity: &AnyObject) -> bool {
     .unwrap_or(false)
 }
 
-// TODO(rune-objc): pass `handle_continue_user_activity` directly once `rune-window` migrates.
-fn handle_continue_user_activity_objc2(activity: &objc2::runtime::AnyObject) -> bool {
-    // SAFETY: `objc2::runtime::AnyObject` and `rune_objc::AnyObject` are both align-1 ZST
-    // `#[repr(C)]` wrappers over `objc_object`; `activity` is a live borrowed `+0` `NSUserActivity`.
-    let activity = unsafe { &*ptr::from_ref(activity).cast::<AnyObject>() };
-    handle_continue_user_activity(activity)
-}
-
 /// Whether the current `NSApplication` delegate already implements
 /// `application:continueUserActivity:restorationHandler:` from outside Rune.
 pub(crate) fn delegate_handled_elsewhere() -> bool {
@@ -500,7 +492,7 @@ pub(crate) fn install_delegate() -> bool {
         return false;
     }
     if !winit::platform::macos::set_continue_user_activity_handler(Some(
-        handle_continue_user_activity_objc2,
+        handle_continue_user_activity,
     )) {
         return false;
     }

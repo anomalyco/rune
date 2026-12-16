@@ -101,7 +101,7 @@ impl Presenter {
     /// Queues the answer of a dialog that closed. True when one did.
     #[inline]
     pub(crate) fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
-        let Some(h) = FILE_DIALOG_HOOK.get() else {
+        let Some(h) = file_dialog_hooks() else {
             return false;
         };
         (h.answer)(self, rt)
@@ -135,7 +135,7 @@ impl Presenter {
         rt: &mut crate::runtime::RuntimeCore,
         window: Option<&winit::window::Window>,
     ) -> bool {
-        let Some(h) = FILE_DIALOG_HOOK.get() else {
+        let Some(h) = file_dialog_hooks() else {
             return false;
         };
         (h.open)(self, rt, window)
@@ -184,7 +184,7 @@ impl Presenter {
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
     ) -> bool {
-        let Some(h) = FILE_DIALOG_HOOK.get() else {
+        let Some(h) = file_dialog_hooks() else {
             return false;
         };
         (h.open_standalone)(self, rt)
@@ -226,7 +226,7 @@ impl Presenter {
         rt: &mut crate::runtime::RuntimeCore,
         app: &mut dyn crate::runtime::AppDriver,
     ) {
-        let Some(h) = FILE_DIALOG_HOOK.get() else {
+        let Some(h) = file_dialog_hooks() else {
             return;
         };
         (h.cancel)(self, rt, app);
@@ -256,7 +256,7 @@ impl Presenter {
         if !has_active {
             return;
         }
-        if let Some(h) = FILE_DIALOG_HOOK.get() {
+        if let Some(h) = file_dialog_hooks() {
             (h.stop)(self);
         }
     }
@@ -299,10 +299,8 @@ struct FileDialogHooks {
 static FILE_DIALOG_HOOK: crate::runtime::hooks::HookSlot<FileDialogHooks> =
     crate::runtime::hooks::HookSlot::new();
 
-/// Registers the native file dialog presentation hooks on first `FileDialogOptions`,
-/// `FileDialogs`, `PhotoPickerOptions`, or `Tx` file-dialog request.
 #[inline]
-pub(crate) fn register_file_dialog() {
+fn register_file_dialog() {
     if FILE_DIALOG_HOOK.get().is_some() {
         return;
     }
@@ -321,9 +319,21 @@ fn register_file_dialog_cold() {
     });
 }
 
+#[inline(always)]
+fn file_dialog_hooks() -> Option<&'static FileDialogHooks> {
+    if let Some(h) = FILE_DIALOG_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::file_dialog_used() {
+        register_file_dialog_cold();
+        return FILE_DIALOG_HOOK.get();
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) fn file_dialog_hook_registered() -> bool {
-    FILE_DIALOG_HOOK.get().is_some()
+    FILE_DIALOG_HOOK.get().is_some() || crate::el::used::file_dialog_used()
 }
 
 /// Focused X11 window id kept lightweight outside `portal.rs` (zero D-Bus/portal code rooted) so

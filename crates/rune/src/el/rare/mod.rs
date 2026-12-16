@@ -198,7 +198,7 @@ pub(crate) struct ElRare {
     /// `El::large_content`: iOS Large Content Viewer title and optional icon.
     pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
-    pub(crate) native_view: Option<crate::NativeView>,
+    pub(crate) native_view: Option<HostedNativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
     pub(crate) aspect_fit: f32,
     /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.

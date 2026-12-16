@@ -426,7 +426,8 @@ impl RuntimeCore {
             curve.retarget(st.max, scale);
         }
         curve.advance(f64::from(dt), false);
-        let raw = curve.value().clamp(0.0, st.max);
+        let (max_y, val) = (if st.max.is_finite() { st.max.max(0.0) } else { 0.0 }, curve.value());
+        let raw = if val.is_finite() { val.clamp(0.0, max_y) } else { 0.0 };
         let at_end = stick && curve.ends_at_end() && (st.max - raw) * scale <= 1.0 / 64.0;
         let next_y = if at_end {
             st.max

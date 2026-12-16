@@ -6,58 +6,6 @@ mod default_macos;
 #[path = "../../src/native_menu/standard.rs"]
 mod standard;
 
-// TODO(rune-objc): remove this bridge once `crates/rune/src/native_menu/default_macos.rs` migrates to `rune_objc`.
-#[allow(unsafe_code)]
-mod bridge {
-    use super::default_macos;
-    use rune_objc::Retained;
-    use rune_objc::app_kit::{NSApplication, NSMenu, NSMenuItem};
-
-    pub(super) const ABOUT_REPLACEMENT: isize = default_macos::ABOUT_REPLACEMENT;
-
-    fn objc2_app(app: &NSApplication) -> &objc2_app_kit::NSApplication {
-        // SAFETY: both wrappers are align-1 opaque Objective-C references to the same live `NSApplication`.
-        unsafe { &*app.as_ptr().cast::<objc2_app_kit::NSApplication>() }
-    }
-
-    fn objc2_menu(menu: &NSMenu) -> &objc2_app_kit::NSMenu {
-        // SAFETY: both wrappers are align-1 opaque Objective-C references to the same live `NSMenu`.
-        unsafe { &*menu.as_ptr().cast::<objc2_app_kit::NSMenu>() }
-    }
-
-    fn objc2_item(item: &NSMenuItem) -> &objc2_app_kit::NSMenuItem {
-        // SAFETY: both wrappers are align-1 opaque Objective-C references to the same live `NSMenuItem`.
-        unsafe { &*item.as_ptr().cast::<objc2_app_kit::NSMenuItem>() }
-    }
-
-    fn take_menu(menu: objc2::rc::Retained<objc2_app_kit::NSMenu>) -> Retained<NSMenu> {
-        let raw = objc2::rc::Retained::into_raw(menu).cast::<NSMenu>();
-        // SAFETY: transfers `+1` ownership from `objc2::rc::Retained` to `rune_objc::Retained` without altering the retain count.
-        unsafe { Retained::from_retained(raw) }.expect("objc2 Retained<NSMenu> was non-null")
-    }
-
-    fn take_item(item: objc2::rc::Retained<objc2_app_kit::NSMenuItem>) -> Retained<NSMenuItem> {
-        let raw = objc2::rc::Retained::into_raw(item).cast::<NSMenuItem>();
-        // SAFETY: transfers `+1` ownership from `objc2::rc::Retained` to `rune_objc::Retained` without altering the retain count.
-        unsafe { Retained::from_retained(raw) }.expect("objc2 Retained<NSMenuItem> was non-null")
-    }
-
-    pub(super) fn ensure(app: &NSApplication) -> Retained<NSMenu> { take_menu(default_macos::ensure(objc2_app(app))) }
-    pub(super) fn promote(app: &NSApplication) { default_macos::promote(objc2_app(app)); }
-    pub(super) fn relabel(app: &NSApplication) { default_macos::relabel(objc2_app(app)); }
-    pub(super) fn is_winit_default(app: &NSApplication) -> bool { default_macos::is_winit_default(objc2_app(app)) }
-    pub(super) fn add_standard(app: &NSApplication) { default_macos::add_standard(objc2_app(app)); }
-    pub(super) fn adding<R>(app: &NSApplication, add: impl FnOnce() -> R) -> R { default_macos::adding(objc2_app(app), add) }
-    pub(super) fn sync_standard(app: &NSApplication) { default_macos::sync_standard(objc2_app(app)); }
-    pub(super) fn add_top(root: &NSMenu, name: &str) -> (Retained<NSMenuItem>, Retained<NSMenu>) {
-        let mtm = objc2::MainThreadMarker::new().expect("main thread");
-        let (top, menu) = default_macos::add_top(mtm, objc2_menu(root), name);
-        (take_item(top), take_menu(menu))
-    }
-    pub(super) fn remove_top_if_empty(root: &NSMenu, top: &NSMenuItem) {
-        default_macos::remove_top_if_empty(objc2_menu(root), objc2_item(top));
-    }
-}
 
 #[allow(unsafe_code)]
 pub fn main() {
@@ -90,7 +38,7 @@ pub fn main() {
         };
 
         app.set_main_menu(None);
-        let root = bridge::ensure(&app);
+        let root = default_macos::ensure_objc(&app);
         let menu = root.item_at_index(0).unwrap().submenu().unwrap();
         let name = NSProcessInfo::process_info().process_name().to_string();
         let titles: Vec<_> = (0..menu.number_of_items()).map(|i| menu.item_at_index(i).unwrap().title().to_string()).collect();
@@ -119,7 +67,7 @@ pub fn main() {
         custom.set_title(&NSString::from_str("Custom action"));
         menu.insert_item_at_index(&custom, 0);
         for _ in 0..2 {
-            let current = bridge::ensure(&app);
+            let current = default_macos::ensure_objc(&app);
             assert!(std::ptr::eq(current.as_ptr(), root.as_ptr()));
             assert_eq!(menu.number_of_items(), 9);
             assert!(std::ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), custom.as_ptr()));
@@ -127,21 +75,21 @@ pub fn main() {
         // An app's preexisting menu always wins, including an intentionally empty one.
         let supplied: Retained<NSMenu> = NSMenu::new();
         app.set_main_menu(Some(&supplied));
-        assert!(std::ptr::eq(bridge::ensure(&app).as_ptr(), supplied.as_ptr()));
+        assert!(std::ptr::eq(default_macos::ensure_objc(&app).as_ptr(), supplied.as_ptr()));
         assert_eq!(supplied.number_of_items(), 0);
         let top = NSMenuItem::new();
         top.set_title(&NSString::from_str("App-owned menu"));
         supplied.add_item(&top);
-        assert!(std::ptr::eq(bridge::ensure(&app).as_ptr(), supplied.as_ptr()));
+        assert!(std::ptr::eq(default_macos::ensure_objc(&app).as_ptr(), supplied.as_ptr()));
         assert_eq!(supplied.number_of_items(), 1);
         assert!(std::ptr::eq(services_menu(&app).unwrap().as_ptr(), services.as_ptr()));
-        assert!(!bridge::is_winit_default(&app), "an app-owned menu bar gets no standard items");
+        assert!(!default_macos::is_winit_default_objc(&app), "an app-owned menu bar gets no standard items");
 
         // A regular app's default menu bar takes the standard Edit and Window items.
         app.set_main_menu(None);
-        let root = bridge::ensure(&app);
-        assert!(bridge::is_winit_default(&app));
-        bridge::add_standard(&app);
+        let root = default_macos::ensure_objc(&app);
+        assert!(default_macos::is_winit_default_objc(&app));
+        default_macos::add_standard_objc(&app);
         let s = |t: &str| t.to_owned();
         let tops = |root: &NSMenu| (0..root.number_of_items()).map(|i| root.item_at_index(i).unwrap().title().to_string()).collect::<Vec<_>>();
         let plan = |menu: &NSMenu| (0..menu.number_of_items()).map(|i| {
@@ -172,17 +120,17 @@ pub fn main() {
             (s("Bring All to Front"), Some(s("arrangeInFront:")), s(""), command, true),
         ]);
         assert_eq!(root.item_at_index(0).unwrap().submenu().unwrap().number_of_items(), 8, "the app menu is untouched");
-        bridge::add_standard(&app);
+        default_macos::add_standard_objc(&app);
         assert_eq!(tops(&root).len(), 3, "adding twice changes nothing");
         assert_eq!(root.item_at_index(2).unwrap().submenu().unwrap().number_of_items(), 5);
         // An app's own Edit item goes before the system items, which stay last as in AppKit's Edit menu.
         let edit_menu = root.item_at_index(1).unwrap().submenu().unwrap();
         let find = make_item("Find", Some(sel!(runeMenuAction:)), "f");
-        bridge::adding(&app, || edit_menu.add_item(&find));
+        default_macos::adding_objc(&app, || edit_menu.add_item(&find));
         let edit_titles: Vec<_> = plan(&edit_menu).into_iter().map(|e| e.0).collect();
         assert_eq!(&edit_titles[6..], ["Select All", "Find", "-", "Start Dictation…", "Emoji & Symbols"]);
         edit_menu.remove_item(&find);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
         // AppKit ends the launch of an app that has an Edit menu by then with a separator and
         // AutoFill at its end: AutoFill joins the system items where every Mac app has it, and
         // stays there when the app adds its own.
@@ -191,15 +139,15 @@ pub fn main() {
         let appkit_separator = NSMenuItem::separator_item();
         edit_menu.add_item(&appkit_separator);
         edit_menu.add_item(&autofill);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
         let edit_titles: Vec<_> = plan(&edit_menu).into_iter().map(|e| e.0).collect();
         assert_eq!(&edit_titles[6..], ["Select All", "-", "AutoFill", "Start Dictation…", "Emoji & Symbols"]);
-        bridge::adding(&app, || edit_menu.add_item(&find));
+        default_macos::adding_objc(&app, || edit_menu.add_item(&find));
         let edit_titles: Vec<_> = plan(&edit_menu).into_iter().map(|e| e.0).collect();
         assert_eq!(&edit_titles[6..], ["Select All", "Find", "-", "AutoFill", "Start Dictation…", "Emoji & Symbols"]);
         edit_menu.remove_item(&find);
         edit_menu.remove_item(&autofill);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
         assert_eq!(plan(&edit_menu).len(), 10, "the Edit menu is as it was");
 
         // An app's custom menus take the Mac order around the standard ones, and an item of
@@ -208,39 +156,39 @@ pub fn main() {
             let menu = (0..root.number_of_items()).filter_map(|i| root.item_at_index(i)).find(|i| i.title().to_string() == menu).unwrap().submenu().unwrap();
             (0..menu.number_of_items()).filter_map(|i| menu.item_at_index(i)).find(|i| i.title().to_string() == title).unwrap().key_equivalent().to_string()
         };
-        let (file_top, file) = bridge::add_top(&root, "File");
-        let (view_top, _) = bridge::add_top(&root, "View");
-        let (help_top, _) = bridge::add_top(&root, "Help");
+        let (file_top, file) = default_macos::add_top_objc(&root, "File");
+        let (view_top, _) = default_macos::add_top_objc(&root, "View");
+        let (help_top, _) = default_macos::add_top_objc(&root, "Help");
         assert_eq!(&tops(&root)[1..], ["File", "Edit", "View", "Window", "Help"]);
         let close_tab = make_item("Close Tab", Some(sel!(runeMenuAction:)), "w");
-        bridge::adding(&app, || file.add_item(&close_tab));
+        default_macos::adding_objc(&app, || file.add_item(&close_tab));
         assert_eq!(close_tab.key_equivalent().to_string(), "w", "AppKit keeps the custom item's ⌘W");
         assert_eq!(key_of(&root, "Window", "Close"), "", "Close Tab ⌘W wins");
         assert_eq!(key_of(&root, "Window", "Minimize"), "m");
         let paste_plain = make_item("Paste Plain", Some(sel!(runeMenuAction:)), "V");
         paste_plain.set_key_equivalent_modifier_mask(command | Flags::Option);
-        bridge::adding(&app, || file.add_item(&paste_plain));
+        default_macos::adding_objc(&app, || file.add_item(&paste_plain));
         assert_eq!(key_of(&root, "Edit", "Paste"), "v", "⌥⇧⌘V isn't ⌘V");
         file.remove_item(&close_tab);
         file.remove_item(&paste_plain);
-        for top in [&file_top, &view_top, &help_top] { bridge::remove_top_if_empty(&root, top); }
-        bridge::sync_standard(&app);
+        for top in [&file_top, &view_top, &help_top] { default_macos::remove_top_if_empty_objc(&root, top); }
+        default_macos::sync_standard_objc(&app);
         assert_eq!(&tops(&root)[1..], ["Edit", "Window"]);
         assert_eq!(key_of(&root, "Window", "Close"), "w", "Close gets ⌘W back");
         // Set before the standard items: the custom item still wins, and its menu, shared
         // with them, outlives it.
         app.set_main_menu(None);
-        let root = bridge::ensure(&app);
-        let (window_top, window) = bridge::add_top(&root, "Window");
+        let root = default_macos::ensure_objc(&app);
+        let (window_top, window) = default_macos::add_top_objc(&root, "Window");
         let close_all = make_item("Close All", Some(sel!(runeMenuAction:)), "w");
-        bridge::adding(&app, || window.add_item(&close_all));
-        bridge::add_standard(&app);
+        default_macos::adding_objc(&app, || window.add_item(&close_all));
+        default_macos::add_standard_objc(&app);
         assert_eq!(&tops(&root)[1..], ["Edit", "Window"]);
         assert_eq!(close_all.key_equivalent().to_string(), "w");
         assert_eq!(key_of(&root, "Window", "Close"), "");
         window.remove_item(&close_all);
-        bridge::remove_top_if_empty(&root, &window_top);
-        bridge::sync_standard(&app);
+        default_macos::remove_top_if_empty_objc(&root, &window_top);
+        default_macos::sync_standard_objc(&app);
         assert_eq!(&tops(&root)[1..], ["Edit", "Window"], "the shared menu stays for the standard items");
         assert_eq!(plan(&window).into_iter().map(|e| (e.0, e.2)).collect::<Vec<_>>(), [(s("Minimize"), s("m")), (s("Zoom"), s("")), (s("Close"), s("w")), (s("-"), s("")), (s("Bring All to Front"), s(""))]);
 
@@ -255,23 +203,23 @@ pub fn main() {
         edit_top.set_submenu(Some(&edit));
         supplied.add_item(&edit_top);
         app.set_main_menu(Some(&supplied));
-        bridge::add_standard(&app);
+        default_macos::add_standard_objc(&app);
         assert_eq!(tops(&supplied), ["Edit", "Window"]);
         let edit_titles: Vec<_> = plan(&edit).into_iter().map(|e| e.0).collect();
         assert_eq!(edit_titles, ["Copy Link", "Undo", "Redo", "-", "Cut", "Paste", "Select All", "-", "Start Dictation…", "Emoji & Symbols"]);
 
         // An accessory app's standard items wait without Quit until its Dock icon shows.
         app.set_main_menu(None);
-        bridge::add_standard(&app);
+        default_macos::add_standard_objc(&app);
         let root = app.main_menu().unwrap();
         let app_menu = root.item_at_index(0).unwrap().submenu().unwrap();
         assert_eq!(app_menu.number_of_items(), 0, "no Quit or terminate: for an accessory app");
-        assert!(!bridge::is_winit_default(&app));
+        assert!(!default_macos::is_winit_default_objc(&app));
         let terminate = |root: &NSMenu| (0..root.number_of_items()).filter_map(|i| root.item_at_index(i).unwrap().submenu())
             .any(|m| (0..m.number_of_items()).any(|i| item_action(&m.item_at_index(i).unwrap()) == Some(sel!(terminate:))));
         assert!(!terminate(&root));
         for _ in 0..2 {
-            bridge::promote(&app);
+            default_macos::promote_objc(&app);
             assert!(std::ptr::eq(app.main_menu().unwrap().as_ptr(), root.as_ptr()));
             assert_eq!(app_menu.number_of_items(), 8, "showing the Dock icon adds winit's app menu, once");
         }
@@ -286,17 +234,17 @@ pub fn main() {
             .find(|i| item_action(i) == Some(sel!(orderFrontStandardAboutPanel:))).unwrap();
         assert_eq!(quit_item(&app_menu).key_equivalent().to_string(), "q");
         let close_all_q = make_item("Close Windows", Some(sel!(runeMenuAction:)), "q");
-        bridge::adding(&app, || app_menu.insert_item_at_index(&close_all_q, 1));
+        default_macos::adding_objc(&app, || app_menu.insert_item_at_index(&close_all_q, 1));
         assert_eq!(close_all_q.key_equivalent().to_string(), "q", "custom ⌘Q keeps its key equivalent");
         assert_eq!(quit_item(&app_menu).key_equivalent().to_string(), "", "built-in Quit yields ⌘Q");
         app_menu.remove_item(&close_all_q);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
         assert_eq!(quit_item(&app_menu).key_equivalent().to_string(), "q", "built-in Quit restores ⌘Q");
         let shift_q = make_item("Force Close", Some(sel!(runeMenuAction:)), "Q");
-        bridge::adding(&app, || app_menu.insert_item_at_index(&shift_q, 1));
+        default_macos::adding_objc(&app, || app_menu.insert_item_at_index(&shift_q, 1));
         assert_eq!(quit_item(&app_menu).key_equivalent().to_string(), "q", "⇧⌘Q does not steal ⌘Q from Quit");
         app_menu.remove_item(&shift_q);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
 
         // Winit's untagged (tag == 0) nil-target terminate: in the app menu yields and restores ⌘Q too.
         app.set_main_menu(None);
@@ -309,45 +257,45 @@ pub fn main() {
         winit_root.add_item(&winit_top);
         app.set_main_menu(Some(&winit_root));
         let custom_q = make_item("Close", Some(sel!(runeMenuAction:)), "q");
-        bridge::adding(&app, || winit_app.insert_item_at_index(&custom_q, 0));
+        default_macos::adding_objc(&app, || winit_app.insert_item_at_index(&custom_q, 0));
         assert_eq!(custom_q.key_equivalent().to_string(), "q");
         assert_eq!(winit_quit.key_equivalent().to_string(), "", "winit's untagged Quit yields ⌘Q");
         winit_app.remove_item(&custom_q);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
         assert_eq!(winit_quit.key_equivalent().to_string(), "q", "winit's untagged Quit restores ⌘Q");
 
         // Custom About (ABOUT_REPLACEMENT) hides the standard About item and restores it on clear.
         app.set_main_menu(None);
-        let root = bridge::ensure(&app);
+        let root = default_macos::ensure_objc(&app);
         let app_menu = root.item_at_index(0).unwrap().submenu().unwrap();
         let std_about = about_item(&app_menu);
         assert!(!item_hidden(&std_about));
         let custom_about = make_item("About Custom", Some(sel!(runeMenuAction:)), "");
-        custom_about.set_tag(bridge::ABOUT_REPLACEMENT);
-        bridge::adding(&app, || app_menu.insert_item_at_index(&custom_about, 0));
+        custom_about.set_tag(default_macos::ABOUT_REPLACEMENT);
+        default_macos::adding_objc(&app, || app_menu.insert_item_at_index(&custom_about, 0));
         assert!(std::ptr::eq(app_menu.item_at_index(0).unwrap().as_ptr(), custom_about.as_ptr()), "custom About sits at index 0");
         assert!(item_hidden(&std_about), "standard About is hidden while custom About is installed");
         // Relabel leaves the custom About title untouched.
-        bridge::relabel(&app);
+        default_macos::relabel_objc(&app);
         assert_eq!(custom_about.title().to_string(), "About Custom");
         app_menu.remove_item(&custom_about);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
         assert!(!item_hidden(&std_about), "standard About is restored when custom About is cleared");
 
         // Accessory app with custom About and custom ⌘Q preserves both across Dock-icon promotion.
         app.set_main_menu(None);
-        bridge::add_standard(&app);
+        default_macos::add_standard_objc(&app);
         let root = app.main_menu().unwrap();
         let app_menu = root.item_at_index(0).unwrap().submenu().unwrap();
         let pre_about = make_item("About Accessory", Some(sel!(runeMenuAction:)), "");
-        pre_about.set_tag(bridge::ABOUT_REPLACEMENT);
+        pre_about.set_tag(default_macos::ABOUT_REPLACEMENT);
         let pre_q = make_item("Close Window", Some(sel!(runeMenuAction:)), "q");
-        bridge::adding(&app, || {
+        default_macos::adding_objc(&app, || {
             app_menu.insert_item_at_index(&pre_about, 0);
             app_menu.insert_item_at_index(&pre_q, 1);
         });
         for _ in 0..2 {
-            bridge::promote(&app);
+            default_macos::promote_objc(&app);
             assert_eq!(pre_q.key_equivalent().to_string(), "q", "custom ⌘Q survives Dock promotion");
             assert_eq!(quit_item(&app_menu).key_equivalent().to_string(), "", "promoted Quit yields ⌘Q");
             assert!(item_hidden(&about_item(&app_menu)), "promoted standard About is hidden behind custom About");
@@ -355,7 +303,7 @@ pub fn main() {
         }
         app_menu.remove_item(&pre_about);
         app_menu.remove_item(&pre_q);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
         assert_eq!(quit_item(&app_menu).key_equivalent().to_string(), "q", "promoted Quit restores ⌘Q after clear");
         assert!(!item_hidden(&about_item(&app_menu)), "promoted standard About restores after clear");
 
@@ -368,12 +316,12 @@ pub fn main() {
         let nested_top = NSMenuItem::new();
         nested_top.set_title(&NSString::from_str(&custom_sub_title));
         nested_top.set_submenu(Some(&nested_sub));
-        bridge::adding(&app, || app_menu.insert_item_at_index(&nested_top, 1));
+        default_macos::adding_objc(&app, || app_menu.insert_item_at_index(&nested_top, 1));
         assert_eq!(key_of(&root, "Window", "Close"), "", "nested submenu ⌘W wins over standard Close");
-        bridge::relabel(&app);
+        default_macos::relabel_objc(&app);
         assert_eq!(nested_top.title().to_string(), custom_sub_title, "relabel leaves custom app-menu submenu title intact");
         app_menu.remove_item(&nested_top);
-        bridge::sync_standard(&app);
+        default_macos::sync_standard_objc(&app);
         assert_eq!(key_of(&root, "Window", "Close"), "w", "standard Close restores ⌘W after nested submenu removal");
         app.set_main_menu(None);
     }

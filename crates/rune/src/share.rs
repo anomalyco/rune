@@ -188,14 +188,14 @@ impl Tx {
 
     /// Non-generic body of [`Self::share`], shared by every app state and anchor type.
     fn push_share(&mut self, share: Share, anchor: PopupAnchor, on_done: DoneFn) {
-        crate::runtime::hooks::register_share();
+        crate::el::used::mark_share();
         self.cold_mut().shares.push(Call(Rc::new(RefCell::new(Some(Request { share, anchor, on_done })))));
     }
 }
 
 impl Default for Share {
     fn default() -> Self {
-        crate::runtime::hooks::register_share();
+        crate::el::used::mark_share();
         Self {
             title: None,
             text: None,

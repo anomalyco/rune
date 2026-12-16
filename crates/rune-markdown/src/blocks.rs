@@ -21,7 +21,7 @@ use line::{
     match_code_fence_open, match_footnote_def, match_list_marker, match_setext_underline,
     match_thematic_break, split_lines,
 };
-use table::{parse_delimiter_row, split_table_row};
+use table::{parse_delimiter_row, split_table_row, split_table_row_counted};
 use tree::{BlockParser, CodeLine, NodeId, NodeKind, OpenKind};
 
 pub(crate) use tree::SpanLine;
@@ -109,37 +109,35 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 return;
             }
             OpenKind::IndentedCode => {
-                if cursor.indent(bytes) >= 4 {
+                let is_blank = cursor.is_blank(bytes);
+                if is_blank {
+                    if cursor.indent(bytes) >= 4 {
+                        cursor.skip_spaces_up_to(bytes, 4);
+                    } else {
+                        cursor.skip_all_spaces(bytes);
+                    }
+                } else if cursor.indent(bytes) >= 4 {
                     cursor.skip_spaces_up_to(bytes, 4);
-                    let cl = CodeLine {
-                        start: cursor.pos,
-                        end: raw.content_end,
-                        nl_end: raw.end,
-                        virtual_spaces: cursor.virtual_spaces(),
-                    };
-                    if let NodeKind::CodeBlock { lines, .. } = &mut bp.arena[id].kind {
-                        lines.push(cl);
-                    }
-                    bp.clear_open_blank();
-                    bp.extend_open_ends(raw.end);
-                    return;
+                } else {
+                    break;
                 }
-                if cursor.is_blank(bytes) {
-                    cursor.skip_all_spaces(bytes);
-                    let cl = CodeLine {
-                        start: cursor.pos,
-                        end: raw.content_end,
-                        nl_end: raw.end,
-                        virtual_spaces: 0,
-                    };
-                    if let NodeKind::CodeBlock { lines, .. } = &mut bp.arena[id].kind {
-                        lines.push(cl);
-                    }
+                let cl = CodeLine {
+                    start: cursor.pos,
+                    end: raw.content_end,
+                    nl_end: raw.end,
+                    virtual_spaces: cursor.virtual_spaces(),
+                };
+                if let NodeKind::CodeBlock { lines, .. } = &mut bp.arena[id].kind {
+                    lines.push(cl);
+                }
+                if is_blank {
                     bp.arena[id].last_line_blank = true;
                     bp.mark_ancestors_blank(idx);
-                    return;
+                } else {
+                    bp.clear_open_blank();
+                    bp.extend_open_ends(raw.end);
                 }
-                break;
+                return;
             }
             OpenKind::Html(kind) => {
                 if (kind == 6 || kind == 7) && cursor.is_blank(bytes) {
@@ -287,7 +285,12 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
             if let Some(level) = match_setext_underline(bytes, cursor) {
                 let prev = mem::replace(&mut bp.arena[tip].kind, NodeKind::Removed);
                 if let NodeKind::Paragraph { mut lines } = prev {
-                    refdef::extract_refdefs(src, &mut lines, &mut bp.refdefs);
+                    refdef::extract_refdefs(
+                        src,
+                        &mut lines,
+                        &mut bp.refdefs,
+                        &mut bp.arena[tip].refdef_state,
+                    );
                     if !lines.is_empty() {
                         bp.arena[tip].start = lines[0].start;
                         bp.arena[tip].end = raw.end;
@@ -304,17 +307,29 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
             }
         }
 
-        let in_para_now = matches!(bp.arena[tip].kind, NodeKind::Paragraph { .. });
-        if all_matched && in_para_now && bp.options.contains(Options::ENABLE_TABLES) {
-            if let Some(alignments) = parse_delimiter_row(&src[trimmed_c.pos..raw.content_end]) {
-                match try_upgrade_table(bp, src, tip, alignments, raw.end) {
-                    TableUpgrade::Upgraded => return,
-                    TableUpgrade::Cleared => {
-                        bp.open.pop();
-                        last_matched = bp.open.len() - 1;
-                        tip = bp.open[last_matched];
+        if all_matched && bp.options.contains(Options::ENABLE_TABLES) {
+            let can_upgrade_table = {
+                let node = &mut bp.arena[tip];
+                match &node.kind {
+                    NodeKind::Paragraph { lines } => {
+                        lines.len() == 1
+                            || refdef::can_retry_refdefs(src, lines, &mut node.refdef_state)
                     }
-                    TableUpgrade::Unchanged => {}
+                    _ => false,
+                }
+            };
+            if can_upgrade_table {
+                if let Some(alignments) = parse_delimiter_row(&src[trimmed_c.pos..raw.content_end])
+                {
+                    match try_upgrade_table(bp, src, tip, alignments, raw.end) {
+                        TableUpgrade::Upgraded => return,
+                        TableUpgrade::Cleared => {
+                            bp.open.pop();
+                            last_matched = bp.open.len() - 1;
+                            tip = bp.open[last_matched];
+                        }
+                        TableUpgrade::Unchanged => {}
+                    }
                 }
             }
         }
@@ -336,7 +351,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 cursor,
                 last_matched,
                 depth,
-                all_matched && matches!(bp.arena[tip].kind, NodeKind::Paragraph { .. }),
+                matches!(bp.arena[tip].kind, NodeKind::Paragraph { .. }),
             ) {
                 last_matched = bp.open.len() - 1;
                 all_matched = true;
@@ -384,6 +399,13 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 bp.arena[ct].last_line_blank = true;
             }
             let keep_upto = (last_matched + 1).min(bp.open.len());
+            // Record the blank line on the kept container's last direct child as well so
+            // already-closed blocks (headings, thematic breaks, closed fenced code,
+            // single-line HTML) and just-closed blockquotes do not lose it when a later
+            // sibling clears open-ancestor flags (CommonMark §5.3).
+            if let Some(last_child) = bp.arena[bp.open[keep_upto - 1]].last_child {
+                bp.arena[last_child].last_line_blank = true;
+            }
             bp.mark_ancestors_blank(keep_upto);
         }
         return;
@@ -486,12 +508,17 @@ fn try_upgrade_table<'a>(
         return TableUpgrade::Unchanged;
     };
     if lines.len() > 1 || lines.first().is_some_and(|l| src.as_bytes()[l.start] == b'[') {
-        refdef::extract_refdefs(src, &mut lines, &mut bp.refdefs);
+        refdef::extract_refdefs(
+            src,
+            &mut lines,
+            &mut bp.refdefs,
+            &mut bp.arena[tip].refdef_state,
+        );
     }
     if lines.len() == 1 {
         let hdr_line = lines[0];
-        let header = split_table_row(src, hdr_line.start, hdr_line.end);
-        if header.len() == alignments.len() {
+        let (header, header_cols) = split_table_row_counted(src, hdr_line.start, hdr_line.end);
+        if header_cols == alignments.len() {
             bp.arena[tip].start = hdr_line.start;
             bp.arena[tip].end = raw_end;
             bp.arena[tip].kind = NodeKind::Table {
@@ -533,9 +560,9 @@ fn try_open_list_item(
     let is_list = open_list.is_some();
     let same_list = open_list == Some((marker.ordered, marker.delimiter));
     // CommonMark §5.2/§5.3 (matching `pulldown-cmark` 0.13): the non-empty / start-at-1
-    // restriction applies only when interrupting a paragraph inside its own container
-    // (`all_matched`), not when opening a list at an enclosing list/container boundary.
-    if interrupts && !same_list && (marker.rest_blank || (marker.ordered && marker.start != 1)) {
+    // restriction applies whenever interrupting an open paragraph (including across a lazy
+    // container continuation), except at an enclosing list boundary (`is_list`).
+    if interrupts && !is_list && (marker.rest_blank || (marker.ordered && marker.start != 1)) {
         return None;
     }
     let needed = if is_list { 1 } else { 2 };

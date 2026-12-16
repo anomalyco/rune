@@ -2,12 +2,11 @@
 
 #![allow(unsafe_code)]
 
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
-use objc2::rc::Retained;
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType};
-use objc2_core_foundation::{CFData, CFRetained, CFType};
-use objc2_foundation::{NSCopying, NSPoint};
+use rune_objc::app_kit::{NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType};
+use rune_objc::cf::{CFData, CFDataGetBytePtr, CFType};
+use rune_objc::{AnyObject, CfRef, NSPoint, Retained, class, msg_send, objc_bool};
 
 use super::{ffi, run_on_main};
 use crate::event::{ElementState, KeyEvent, Modifiers};
@@ -48,11 +47,11 @@ impl ModLocationMask {
 }
 
 pub(crate) fn lalt_pressed(event: &NSEvent) -> bool {
-    event.modifierFlags().contains(NX_DEVICELALTKEYMASK)
+    event.modifier_flags().contains(NX_DEVICELALTKEYMASK)
 }
 
 pub(crate) fn ralt_pressed(event: &NSEvent) -> bool {
-    event.modifierFlags().contains(NX_DEVICERALTKEYMASK)
+    event.modifier_flags().contains(NX_DEVICERALTKEYMASK)
 }
 
 pub(crate) fn modifiers_from_flags(flags: NSEventModifierFlags) -> Modifiers {
@@ -81,29 +80,33 @@ pub(crate) fn modifiers_from_flags(flags: NSEventModifierFlags) -> Modifiers {
 }
 
 pub(crate) fn event_mods(event: &NSEvent) -> Modifiers {
-    modifiers_from_flags(event.modifierFlags())
+    modifiers_from_flags(event.modifier_flags())
 }
 
 /// Translates `scancode` with zero modifiers using Carbon's active `UCKeyboardLayout`.
 pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
     let mut string = [0u16; 16];
-    // SAFETY: `TISCopyCurrentKeyboardLayoutInputSource` returns a +1 CoreFoundation object or NULL.
-    let Some(input_source) = NonNull::new(unsafe { ffi::TISCopyCurrentKeyboardLayoutInputSource() })
-    else {
+    // SAFETY: `TISCopyCurrentKeyboardLayoutInputSource` returns a `+1` CoreFoundation object or null.
+    let raw_source = unsafe { ffi::TISCopyCurrentKeyboardLayoutInputSource() };
+    let Some(input_source) = NonNull::new(raw_source) else {
         return Key::Unidentified(NativeKey::MacOS(scancode));
     };
-    // SAFETY: Taking ownership of the +1 CoreFoundation object returned above.
-    let _input_source_guard: CFRetained<CFType> =
-        unsafe { CFRetained::from_raw(input_source.cast()) };
+    // SAFETY: Taking ownership of the `+1` CoreFoundation object returned above.
+    let _input_source_guard: Option<CfRef<CFType>> =
+        unsafe { CfRef::from_create_rule(input_source.as_ptr().cast_const().cast::<CFType>()) };
     // SAFETY: `input_source` is live and kept alive by `_input_source_guard`.
     let layout_data = unsafe {
         ffi::TISGetInputSourceProperty(input_source.as_ptr(), ffi::kTISPropertyUnicodeKeyLayoutData)
     };
-    let Some(layout_data) = NonNull::new(layout_data.cast::<CFData>()) else {
+    if layout_data.is_null() {
         return Key::Unidentified(NativeKey::MacOS(scancode));
-    };
+    }
     // SAFETY: `layout_data` is a `CFData` owned by `input_source`, kept alive by `_input_source_guard`.
-    let layout = unsafe { layout_data.as_ref().byte_ptr() }.cast::<ffi::UCKeyboardLayout>();
+    let layout = unsafe { CFDataGetBytePtr(layout_data.cast::<CFData>().cast_const()) }
+        .cast::<ffi::UCKeyboardLayout>();
+    if layout.is_null() {
+        return Key::Unidentified(NativeKey::MacOS(scancode));
+    }
     let keyboard_type = run_on_main(|_mtm| {
         // SAFETY: `LMGetKbdType` is safe on the main thread.
         unsafe { ffi::LMGetKbdType() }
@@ -120,9 +123,9 @@ pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
             0,
             u32::from(keyboard_type),
             ffi::K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
-            &mut dead_keys,
+            &raw mut dead_keys,
             string.len() as ffi::UniCharCount,
-            &mut result_len,
+            &raw mut result_len,
             string.as_mut_ptr(),
         )
     };
@@ -135,8 +138,8 @@ pub(crate) fn get_modifierless_char(scancode: u16) -> Key {
 
 fn get_logical_key_char(ns_event: &NSEvent, modifierless_chars: &str) -> Key {
     let string = ns_event
-        .charactersIgnoringModifiers()
-        .map(|s| s.to_string())
+        .characters_ignoring_modifiers()
+        .map(|s| s.to_string_utf8())
         .unwrap_or_default();
     if string.is_empty() {
         return Key::Dead(modifierless_chars.chars().next());
@@ -147,10 +150,10 @@ fn get_logical_key_char(ns_event: &NSEvent, modifierless_chars: &str) -> Key {
 /// Converts an AppKit key `NSEvent` into a [`KeyEvent`].
 pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bool) -> KeyEvent {
     let state = if is_press { ElementState::Pressed } else { ElementState::Released };
-    let scancode = ns_event.keyCode();
+    let scancode = ns_event.key_code();
     let mut physical_key = from_macos_scancode(u32::from(scancode));
 
-    let characters = ns_event.characters().map(|s| s.to_string()).unwrap_or_default();
+    let characters = ns_event.characters().map(|s| s.to_string_utf8()).unwrap_or_default();
     let text_with_all_modifiers = if characters.is_empty() {
         None
     } else {
@@ -163,7 +166,7 @@ pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bo
     let key_from_code = code_to_key(physical_key, scancode);
     let (logical_key, key_without_modifiers) = if matches!(key_from_code, Key::Unidentified(_)) {
         let key_without_modifiers = get_modifierless_char(scancode);
-        let modifiers = ns_event.modifierFlags();
+        let modifiers = ns_event.modifier_flags();
         let has_ctrl = modifiers.contains(NSEventModifierFlags::Control);
         let has_cmd = modifiers.contains(NSEventModifierFlags::Command);
 
@@ -205,33 +208,39 @@ pub(crate) fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Reta
     } && !ev_mods.control_key()
         && !ev_mods.super_key();
 
-    if ignore_alt
-        && let Some(ns_chars) = event.charactersIgnoringModifiers()
-        && let Some(rewritten) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            event.r#type(),
-            event.locationInWindow(),
-            event.modifierFlags(),
-            event.timestamp(),
-            event.windowNumber(),
-            None,
-            &ns_chars,
-            &ns_chars,
-            event.isARepeat(),
-            event.keyCode(),
-        )
-    {
-        rewritten
-    } else {
-        event.copy()
+    if ignore_alt && let Some(ns_chars) = event.characters_ignoring_modifiers() {
+        // SAFETY: All 10 arguments match `+[NSEvent keyEventWithType:...]` ABI; returns `+0` or null.
+        let raw: *mut NSEvent = unsafe {
+            msg_send![
+                class!(NSEvent),
+                keyEventWithType: event.event_type(),
+                location: event.location_in_window(),
+                modifierFlags: event.modifier_flags(),
+                timestamp: event.timestamp(),
+                windowNumber: event.window_number(),
+                context: ptr::null::<AnyObject>(),
+                characters: ns_chars.as_objc_ptr(),
+                charactersIgnoringModifiers: ns_chars.as_objc_ptr(),
+                isARepeat: objc_bool(event.is_a_repeat()),
+                keyCode: event.key_code(),
+            ]
+        };
+        // SAFETY: Retains the `+0` `NSEvent *` if non-null.
+        let rewritten = unsafe { Retained::retain_raw(raw) };
+        if let Some(rewritten) = rewritten {
+            return rewritten;
+        }
     }
+    // SAFETY: `NSEvent` conforms to `NSCopying` and `-copy` returns a `+1` `NSEvent`.
+    unsafe { event.copy().cast::<NSEvent>() }
 }
 
 /// Synthesizes a benign `ApplicationDefined` event used to unblock `-[NSApplication run]` on stop.
 pub(crate) fn dummy_event() -> Option<Retained<NSEvent>> {
-    NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+    NSEvent::other_event(
         NSEventType::ApplicationDefined,
         NSPoint::new(0.0, 0.0),
-        NSEventModifierFlags(0),
+        NSEventModifierFlags::empty(),
         0.0,
         0,
         None,
@@ -365,16 +374,17 @@ pub(crate) fn get_right_modifier_code(key: &Key) -> Option<KeyCode> {
         _ => None,
     }
 }
+
 /// Computes modifier key events (`KeyboardInput`) for a macOS `flagsChanged:` event.
 pub(crate) fn flags_changed_key_events(
     ns_event: &NSEvent,
     current: Modifiers,
     phys_mod_state: &mut std::collections::HashMap<Key, ModLocationMask>,
 ) -> Vec<crate::event::WindowEvent> {
-    if ns_event.keyCode() == 0 {
+    if ns_event.key_code() == 0 {
         return Vec::new();
     }
-    let scancode = ns_event.keyCode();
+    let scancode = ns_event.key_code();
     let physical_key = from_macos_scancode(u32::from(scancode));
     let logical_key = code_to_key(physical_key, scancode);
     let Some(event_modifier) = key_to_modifier(&logical_key) else {

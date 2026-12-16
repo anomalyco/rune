@@ -27,7 +27,7 @@ impl Scene {
                 (0.0, 0.0, 0.0, 0.0, 0)
             } else {
                 let pr = &self.rests[active_parent as usize];
-                let intent = self.nodes[active_parent as usize].last.parent_intent_bits();
+                let intent = self.nodes[active_parent as usize].last.cascaded_intent_bits();
                 (pr.origin_x, pr.origin_y, pr.rest_x, pr.rest_y, intent)
             };
             let new_slot = self.promote_single_resting(
@@ -63,6 +63,7 @@ impl Scene {
         unlink_from_parent: bool,
     ) -> u32 {
         let rn = self.resting.nodes[rs as usize];
+        let birth = self.resting.births[rs as usize];
         let was_presented = self.resting.is_presented(&rn);
         if unlink_from_parent {
             self.unlink_resting_node(rs);
@@ -88,7 +89,7 @@ impl Scene {
                     moving: rest_rect != shown,
                 },
                 {
-                    let fl = if rn.ancestor_presented() || parent_anc_intent != 0 {
+                    let fl = if rn.ancestor_presented() {
                         flags::ANCESTOR_ANIMATED | (parent_anc_intent << 16)
                     } else {
                         flags::ANIMATED
@@ -142,12 +143,14 @@ impl Scene {
             Some(slot) => {
                 self.nodes[slot as usize] = node;
                 self.rests[slot as usize] = rest;
+                self.node_births[slot as usize] = birth;
                 slot
             }
             None => {
                 let slot = self.nodes.len() as u32;
                 self.nodes.push(node);
                 self.rests.push(rest);
+                self.node_births.push(birth);
                 slot
             }
         };
@@ -164,6 +167,7 @@ impl Scene {
                 self.nodes[active_parent as usize].first_child = i;
             }
         } else {
+            self.active_order_unsorted |= birth < self.node_births[tail as usize];
             self.nodes[tail as usize].next_sibling = i;
         }
         if active_parent == NONE {
@@ -189,11 +193,15 @@ impl Scene {
         dead.prev_sibling = NONE;
         self.resting.free.push(rs);
         self.resting.live -= 1;
+        if self.resting.live == 0 {
+            self.resting.slots_reordered = false;
+        }
         self.index.insert(rn.id.0, i);
         self.order_dirty = true;
         if needs_dirty {
             self.mark_dirty(i as usize);
         }
+        self.bind_existing_store_tracks(i as usize);
         i
     }
 
@@ -206,7 +214,9 @@ impl Scene {
         active_parent: usize,
         prev: PrevActivePose,
         next_depth: u32,
-        promoted_active: &mut VecDeque<(u32, usize, bool)>,
+        parent_key: present::BfsKey,
+        promoted_active: &mut VecDeque<(u32, present::BfsKey, usize, bool)>,
+        next_seq: &mut u32,
     ) {
         let Some((first, _last)) = self.resting.active_children.remove(&(active_parent as u32)) else {
             self.nodes[active_parent].set_has_resting_children(false);
@@ -216,6 +226,7 @@ impl Scene {
         let mut c = first;
         while c != NONE {
             let rn = self.resting.nodes[c as usize];
+            let child_birth = self.resting.births[c as usize];
             let next_sib = rn.next_sibling;
             let had_pending = rn.has_pending_frame();
             let new_slot = self.promote_single_resting(
@@ -230,7 +241,9 @@ impl Scene {
                 false,
             );
             self.nodes[new_slot as usize].clear_present_dirty();
-            promoted_active.push_back((next_depth, new_slot as usize, had_pending));
+            let seq = *next_seq;
+            *next_seq += 1;
+            promoted_active.push_back((next_depth, parent_key.child(child_birth, seq), new_slot as usize, had_pending));
             c = next_sib;
         }
     }
@@ -282,17 +295,18 @@ impl Scene {
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
+            let child_intent = self.nodes[new_slot as usize].last.cascaded_intent_bits();
             let mut ch = child_first;
             while ch != NONE {
                 let next_sib = self.resting.nodes[ch as usize].next_sibling;
-                work.push_back((ch, new_slot, cox, coy, crx, cry, p_intent, child_pres));
+                work.push_back((ch, new_slot, cox, coy, crx, cry, child_intent, child_pres));
                 ch = next_sib;
             }
             promoted.push((new_slot as usize, had_pending));
         }
         for (slot, had_pending) in promoted {
             self.nodes[slot].clear_present_dirty();
-            self.present_node_inner(slot, scale, reduced, had_pending, true, false);
+            self.present_node_inner(slot, scale, reduced, had_pending, true, true, false);
         }
     }
 
@@ -312,7 +326,7 @@ impl Scene {
             self.nodes[ap as usize].set_has_resting_children(false);
             let an = &self.nodes[ap as usize];
             let p_pres = an.last.is_presented();
-            let p_intent = an.last.parent_intent_bits();
+            let p_intent = an.last.cascaded_intent_bits();
             let pr = self.rests[ap as usize];
             let mut c = last;
             while c != NONE {
@@ -343,10 +357,11 @@ impl Scene {
             } else {
                 (0.0, 0.0, 0.0, 0.0)
             };
+            let child_intent = self.nodes[new_slot as usize].last.cascaded_intent_bits();
             let mut ch = child_last;
             while ch != NONE {
                 let prev_sib = self.resting.nodes[ch as usize].prev_sibling;
-                work.push((ch, new_slot, cox, coy, crx, cry, p_intent, child_pres));
+                work.push((ch, new_slot, cox, coy, crx, cry, child_intent, child_pres));
                 ch = prev_sib;
             }
         }
@@ -386,6 +401,9 @@ impl Scene {
             if self.resting.nodes.capacity() > 0 {
                 self.resting.nodes = Vec::new();
             }
+            if self.resting.births.capacity() > 0 {
+                self.resting.births = Vec::new();
+            }
             if self.resting.free.capacity() > 0 {
                 self.resting.free = Vec::new();
             }
@@ -397,6 +415,7 @@ impl Scene {
             }
             self.resting.root_head = NONE;
             self.resting.root_tail = NONE;
+            self.resting.slots_reordered = false;
             return;
         }
         let floor = if self.resting.nodes.len() > live {
@@ -405,23 +424,27 @@ impl Scene {
             live.saturating_mul(2).max(64)
         };
         let sparse = self.resting.nodes.capacity() > floor
+            || self.resting.births.capacity() > floor
             || self.resting.free.capacity() > 64
             || (!self.resting.free.is_empty() && live.saturating_mul(2) <= self.resting.nodes.len());
         if sparse {
             let old_len = self.resting.nodes.len();
             let mut remap = vec![NONE; old_len];
             let mut new_nodes = Vec::with_capacity(live);
-            for (old_idx, rn) in self.resting.nodes.drain(..).enumerate() {
+            let mut new_births = Vec::with_capacity(live);
+            for (old_idx, (rn, birth)) in self.resting.nodes.drain(..).zip(self.resting.births.drain(..)).enumerate() {
                 if !rn.is_alive() {
                     continue;
                 }
                 let new_idx = new_nodes.len() as u32;
                 remap[old_idx] = new_idx;
                 new_nodes.push(rn);
+                new_births.push(birth);
             }
             let map_rest = |s: u32| -> u32 {
                 if s == NONE { NONE } else { remap[s as usize] }
             };
+            let mut reordered = false;
             for (i, rn) in new_nodes.iter_mut().enumerate() {
                 if let Some(SlotRef::Resting(pr)) = decode_slot(rn.parent) {
                     let mapped = remap[pr];
@@ -431,6 +454,7 @@ impl Scene {
                 rn.last_child = map_rest(rn.last_child);
                 rn.next_sibling = map_rest(rn.next_sibling);
                 rn.prev_sibling = map_rest(rn.prev_sibling);
+                reordered |= rn.next_sibling != NONE && rn.next_sibling <= i as u32;
                 self.index.insert(rn.id.0, encode_resting(i));
             }
             self.resting.root_head = map_rest(self.resting.root_head);
@@ -453,7 +477,9 @@ impl Scene {
                 self.resting.pending_frames = next_pending;
             }
             self.resting.nodes = new_nodes;
+            self.resting.births = new_births;
             self.resting.free = Vec::new();
+            self.resting.slots_reordered = reordered;
         }
         if self.resting.active_children.is_empty() {
             if self.resting.active_children.capacity() > 0 {
@@ -474,6 +500,34 @@ impl Scene {
             if self.resting.pending_frames.capacity() > pf_target.saturating_mul(2) {
                 self.resting.pending_frames.shrink_to(pf_target);
             }
+        }
+    }
+
+    /// Updates a resting node's transition, preserving its prior insertion look identically to
+    /// [`Scene::set_node_transition`]. Stays resting when the node has `LandedIdentity` or when
+    /// the new transition shares the same insertion effect; promotes to active when a
+    /// `LandedTransition` node replaces its insertion look with a different one.
+    pub(in crate::scene) fn set_resting_transition(&mut self, r: usize, transition: Transition) {
+        let rn = self.resting.nodes[r];
+        let id = rn.id;
+        let old_tid = rn.transition;
+        let old_trans = self.transitions.get(old_tid, id);
+        if old_trans == transition {
+            return;
+        }
+        if !rn.landed_identity() {
+            let old_fx = phase::fx_of(&old_trans.insertion.kit_rules(false));
+            let new_fx = phase::fx_of(&transition.insertion.kit_rules(false));
+            if !storage::fx_bits_eq(&old_fx, &new_fx) {
+                let i = self.promote_resting(r);
+                self.set_node_transition(i, transition);
+                return;
+            }
+        }
+        let new_tid = self.transitions.intern(id, transition);
+        if old_tid != new_tid {
+            self.transitions.release(old_tid, id);
+            self.resting.nodes[r].transition = new_tid;
         }
     }
 }

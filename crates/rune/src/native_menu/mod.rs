@@ -98,7 +98,7 @@ pub(crate) use hooks::{adopt_standard_view, promote_default_menu};
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use default_macos::set_layout_direction;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
-pub(crate) use key_equivalent::set_key_equivalent_objc as set_key_equivalent;
+pub(crate) use key_equivalent::set_key_equivalent;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use hooks::shutdown;
 

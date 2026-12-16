@@ -21,7 +21,7 @@ pub(crate) struct ContainerCtx {
 }
 
 impl ContainerCtx {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn new(inputs: &LayoutInput) -> Self {
         Self {
             known_dimensions: inputs.known_dimensions,
@@ -77,17 +77,17 @@ pub(crate) struct GridChildSizing {
     pub(crate) aspect_ratio: Option<f32>,
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn axis<T>(s: Size<T>, width: bool) -> T {
     if width { s.width } else { s.height }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn axis_mut<T>(s: &mut Size<T>, width: bool) -> &mut T {
     if width { &mut s.width } else { &mut s.height }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) fn round_dim(d: Dimension) -> Dimension {
     match d.expand() {
         ExpandedDimension::Length(h) => Dimension::length((h + 0.5).floor()),
@@ -95,7 +95,7 @@ pub(crate) fn round_dim(d: Dimension) -> Dimension {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(crate) fn round_lpa(d: LengthPercentageAuto) -> LengthPercentageAuto {
     match d.expand() {
         ExpandedLengthPercentageAuto::Length(h) => LengthPercentageAuto::length((h + 0.5).floor()),
@@ -103,7 +103,7 @@ pub(crate) fn round_lpa(d: LengthPercentageAuto) -> LengthPercentageAuto {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn round_if(v: f32, round: bool) -> f32 {
     if round { (v + 0.5).floor() } else { v }
 }

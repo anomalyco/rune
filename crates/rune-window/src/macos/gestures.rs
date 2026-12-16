@@ -1,13 +1,15 @@
 //! Pure-Rust macOS gesture, swipe, scroll-phase, and cursor-rect inset helpers.
 
+#![allow(unsafe_code)]
+
 use std::cell::Cell;
 
-use objc2::MainThreadMarker;
-use objc2_app_kit::{
+use rune_objc::app_kit::{
     NSApplication, NSEvent, NSEventPhase, NSEventType, NSTrackingAreaOptions, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use rune_objc::{NSPoint, NSRect, NSSize};
 
+use super::MainThreadMarker;
 use crate::dpi::PhysicalPosition;
 use crate::event::{MouseButton, TouchPhase};
 
@@ -123,25 +125,28 @@ pub(crate) fn gesture_phase(phase: NSEventPhase) -> Option<TouchPhase> {
         _ => None,
     }
 }
+
 thread_local! {
     /// Mouse-down event `(type, windowNumber, timestamp_bits)` accepted by `acceptsFirstMouse:`.
     static FIRST_MOUSE: Cell<Option<(NSEventType, isize, u64)>> = const { Cell::new(None) };
 }
 
 fn first_mouse_key(event: &NSEvent) -> Option<(NSEventType, isize, u64)> {
-    let ty = event.r#type();
+    let ty = event.event_type();
     matches!(
         ty,
         NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
     )
-    .then(|| (ty, event.windowNumber(), event.timestamp().to_bits()))
+    .then(|| (ty, event.window_number(), event.timestamp().to_bits()))
 }
 
 pub(crate) fn current_event_is_first_mouse() -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
+    if MainThreadMarker::new().is_none() {
         return false;
-    };
-    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
+    }
+    // SAFETY: `MainThreadMarker::new()` confirmed main-thread execution above.
+    let app = unsafe { NSApplication::shared_application() };
+    let Some(event) = app.current_event() else {
         return false;
     };
     let Some(key) = first_mouse_key(&event) else {

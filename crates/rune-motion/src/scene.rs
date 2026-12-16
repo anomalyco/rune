@@ -639,6 +639,7 @@ pub struct Scene {
     store: AnimationStore,
     nodes: Vec<Node>,
     rests: Vec<Rest>,
+    node_births: Vec<u64>,
     free: Vec<u32>,
     index: SceneIndex,
     root_head: u32,
@@ -646,6 +647,8 @@ pub struct Scene {
     order: Vec<u32>,
     order_pos: Vec<u32>,
     order_dirty: bool,
+    active_order_unsorted: bool,
+    next_birth: u64,
     dirty_slots: Vec<u32>,
     dirty_all: bool,
     #[cfg(test)]
@@ -717,6 +720,7 @@ impl Scene {
             store: AnimationStore::new(),
             nodes: Vec::new(),
             rests: Vec::new(),
+            node_births: Vec::new(),
             free: Vec::new(),
             index: SceneIndex::new(),
             root_head: NONE,
@@ -724,6 +728,8 @@ impl Scene {
             order: Vec::new(),
             order_pos: Vec::new(),
             order_dirty: false,
+            active_order_unsorted: false,
+            next_birth: 1,
             dirty_slots: Vec::new(),
             dirty_all: false,
             #[cfg(test)]

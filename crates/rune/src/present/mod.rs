@@ -130,7 +130,7 @@ pub(crate) use rune_present::composite::intersect_instance_clip;
 pub use rune_present::composite_isolated_premul;
 pub use rune_present::compute_pose_projection;
 pub use rune_present::compute_pose_projection_from_base;
-pub(crate) use rune_present::content::{MAX_OVERLAY_OCCLUDERS, glyph_pages_mask, hash_retained_content, instances_bytes_eq};
+pub(crate) use rune_present::content::{MAX_OVERLAY_OCCLUDERS, instances_bytes_eq}; #[cfg(any(feature = "retained-paint", test))] pub(crate) use rune_present::content::{glyph_pages_mask, hash_retained_content};
 pub use rune_present::normalize_outer_clip_checked;
 pub use rune_present::outer_clip_to_integer_scissor;
 pub use rune_present::sample_translation_px;

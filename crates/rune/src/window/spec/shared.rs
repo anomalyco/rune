@@ -506,16 +506,19 @@ impl<S: 'static> SharedWindowSpec<S> {
 
 type SharedWindowPayload = (Box<dyn std::any::Any>, WindowHandle);
 
-impl crate::el::SharedWindowRequest {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new<S: 'static>(spec: SharedWindowSpec<S>, handle: WindowHandle) -> Self {
-        let payload: SharedWindowPayload = (Box::new(spec), handle);
-        Self::from_any(Box::new(payload))
-    }
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_shared_window_request<S: 'static>(
+    spec: SharedWindowSpec<S>,
+    handle: WindowHandle,
+) -> crate::el::SharedWindowRequest {
+    let payload: SharedWindowPayload = (Box::new(spec), handle);
+    crate::el::SharedWindowRequest::from_any(Box::new(payload))
+}
 
-    pub(crate) fn take(&self) -> Option<(Box<dyn std::any::Any>, WindowHandle)> {
-        self.take_any()?.downcast::<SharedWindowPayload>().ok().map(|payload| *payload)
-    }
+pub(crate) fn take_shared_window_request(
+    req: &crate::el::SharedWindowRequest,
+) -> Option<(Box<dyn std::any::Any>, WindowHandle)> {
+    req.take_any()?.downcast::<SharedWindowPayload>().ok().map(|payload| *payload)
 }
 
 impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
@@ -524,7 +527,7 @@ impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
     fn into_shared_window_open(self) -> (WindowHandle, Option<crate::el::SharedWindowRequest>) {
         let handle = WindowHandle::new(&self.key);
         #[cfg(not(target_arch = "wasm32"))]
-        let request = Some(crate::el::SharedWindowRequest::new(self, handle.clone()));
+        let request = Some(new_shared_window_request(self, handle.clone()));
         #[cfg(target_arch = "wasm32")]
         let request = {
             let _ = self;

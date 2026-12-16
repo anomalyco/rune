@@ -15,7 +15,7 @@ use rune_objc::app_kit::{
 use rune_objc::foundation::{NSProcessInfo, NSThread};
 use rune_objc::{
     AnyObject, BOOL, NSPoint, NSString, Retained, Sel, class, from_objc_bool, lookup_class,
-    msg_send, objc_bool, register_sel,
+    msg_send, objc_bool,
 };
 
 thread_local! {
@@ -52,7 +52,7 @@ pub(crate) fn install(opt_in: bool) {
     INSTALLED.with(|i| i.set(true));
     default_macos::add_standard_objc(&app);
     SETTLES.with(|s| s.set(crate::platform::macos::launching()));
-    winit::platform::macos::set_standard_menu_action_handler(Some(handle_standard_action_bridge));
+    winit::platform::macos::set_standard_menu_action_handler(Some(handle_standard_action));
 }
 
 /// Each turn of the event loop. The standard items made while AppKit still launched the app
@@ -140,15 +140,6 @@ pub(super) fn defer_event(event: &NSEvent, run: Arc<dyn Fn() + Send + Sync>) -> 
 
 /// No-op: `RuneView` declares the standard responder selectors natively.
 pub(crate) fn adopt() {}
-
-// TODO(rune-objc): remove bridge once rune-window migrates
-fn handle_standard_action_bridge(view: &objc2_app_kit::NSView, selector: objc2::runtime::Sel) {
-    // SAFETY: `view` is a live `RuneView` borrowed for this main-thread callback (`+0`);
-    // `NSView` is an align-1 zero-sized opaque wrapper.
-    let view = unsafe { &*ptr::from_ref(view).cast::<NSView>() };
-    let selector = register_sel(selector.name());
-    handle_standard_action(view, selector);
-}
 
 fn handle_standard_action(view: &NSView, selector: Sel) {
     let Some(item) = selector.name().to_str().ok().and_then(standard::by_action) else { return };

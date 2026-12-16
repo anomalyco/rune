@@ -61,6 +61,19 @@ impl AnimationStore {
         let now = self.time_of(t);
         self.t_settle_at[t] <= now && self.t_next_due[t].is_finite()
     }
+
+    /// Applies any delayed pending segments on `id` that are due at its current clock time.
+    #[inline]
+    pub(crate) fn flush_due_track(&mut self, id: TrackId) {
+        if !self.contains(id) {
+            return;
+        }
+        let t = id.index as usize;
+        let now = self.time_of(t);
+        if self.t_next_due[t] <= now {
+            self.apply_due(t, now);
+        }
+    }
 }
 
 impl AnimationStore {
@@ -108,6 +121,39 @@ impl AnimationStore {
             let m = &self.t_meta[id.index as usize];
             (id, m.node, m.prop)
         })
+    }
+
+    /// True when `node` currently owns at least one live track in this store.
+    #[inline]
+    pub(crate) fn has_node_tracks(&self, node: NodeId) -> bool {
+        if self.node_head.is_empty() {
+            return false;
+        }
+        let mut t = self.node_head.get(&node.0).copied().unwrap_or(super::NONE);
+        while t != super::NONE {
+            let meta = &self.t_meta[t as usize];
+            if meta.is_alive() {
+                return true;
+            }
+            t = meta.node_next;
+        }
+        false
+    }
+
+    /// Visits every live `(prop, track_id)` currently linked to `node`.
+    pub(crate) fn for_each_node_track(&self, node: NodeId, mut f: impl FnMut(PropId, TrackId)) {
+        if self.node_head.is_empty() {
+            return;
+        }
+        let mut t = self.node_head.get(&node.0).copied().unwrap_or(super::NONE);
+        while t != super::NONE {
+            let idx = t as usize;
+            let meta = self.t_meta[idx];
+            if meta.is_alive() {
+                f(meta.prop, self.id_of(idx));
+            }
+            t = meta.node_next;
+        }
     }
 }
 

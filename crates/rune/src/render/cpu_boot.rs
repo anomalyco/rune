@@ -629,7 +629,7 @@ pub struct Target<'a> {
 impl<'a> Target<'a> {
     /// Tightly packed rows (`width * 4` bytes), as a top-down 32-bit DIB section lays them out.
     pub fn new(pixels: &'a mut [u8], width: u32, height: u32) -> Self {
-        Target { pixels, width, height, stride: width as usize * 4 }
+        Target { pixels, width, height, stride: (width as usize).saturating_mul(4) }
     }
 
     /// Rows `stride` bytes apart.
@@ -724,12 +724,15 @@ fn paint_impl(
     Ok(report)
 }
 
-/// Whether `target` is `scene`'s size, with rows at least a row of pixels apart.
+/// Whether `target` is `scene`'s size with non-overflowing strides and valid pixel/tile bounds.
 #[cfg(feature = "cpu-boot")]
 fn check_target(scene: &Scene<'_>, target: &Target<'_>) -> Result<(), NeedsGpu> {
     let (w, h) = scene.size;
-    let fits = target.width == w && target.height == h && target.stride >= w as usize * 4
-        && target.pixels.len() >= target.stride * h.saturating_sub(1) as usize + w as usize * 4;
+    let tiles = u64::from(w.div_ceil(bin::TILE_W)) * u64::from(h.div_ceil(bin::TILE_H));
+    let need = (w as usize).checked_mul(4).filter(|&r| target.stride >= r)
+        .and_then(|r| (h.saturating_sub(1) as usize).checked_mul(target.stride)?.checked_add(r));
+    let fits = target.width == w && target.height == h && w <= i32::MAX as u32 && h <= i32::MAX as u32
+        && tiles < u64::from(u32::MAX) && need.is_some_and(|n| target.pixels.len() >= n);
     if fits { Ok(()) } else { Err(NeedsGpu::Target) }
 }
 

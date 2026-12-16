@@ -211,7 +211,7 @@ impl RuntimeCore {
             return None;
         }
         let read_only = node_read_only_in(nodes, i);
-        let secure = inp.edit.is_secure();
+        let secure = inp.edit.is_secure() || crate::runtime::types::TreeState::node_is_secure_in(nodes, i);
         let (a, b) = inp.edit.range();
         if a == b && read_only {
             return None;

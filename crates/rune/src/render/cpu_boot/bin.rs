@@ -154,17 +154,23 @@ pub(in crate::render) struct Turn {
 
 /// How far from a multiple of 90° a turn may be and still count as one.
 const QUARTER_EPS: f32 = 1e-4;
+const RAD_EPS: f64 = QUARTER_EPS as f64 * std::f64::consts::FRAC_PI_2;
 
 /// The cosine, sine and pivot of layer record `i`'s turn, when this painter draws it: a multiple
 /// of 90° of a scope that is neither cached nor plus-lighter. Any other turn needs the GPU.
 pub(in crate::render) fn quarter(i: &Instance) -> Option<([f32; 2], [f32; 2])> {
     if i.is_affine_layer() || i.is_perspective_layer() { return None; }
-    let angle = i.border[1];
-    if angle == 0.0 || !angle.is_finite() || i.params[3] == 1.0 || i.layer_blend() == crate::render::Blend::PlusLighter { return None; }
-    let k = angle / std::f32::consts::FRAC_PI_2;
-    if (k - k.round()).abs() > QUARTER_EPS { return None; }
-    let cs = match (k.round() as i64).rem_euclid(4) { 0 => [1.0, 0.0], 1 => [0.0, 1.0], 2 => [-1.0, 0.0], _ => [0.0, -1.0] };
-    Some((cs, [i.border[2], i.border[3]]))
+    let (angle, pivot) = (i.border[1], [i.border[2], i.border[3]]);
+    if angle == 0.0 || !angle.is_finite() || !pivot[0].is_finite() || !pivot[1].is_finite()
+        || i.params[3] == 1.0 || i.layer_blend() == crate::render::Blend::PlusLighter
+    {
+        return None;
+    }
+    let (s, c) = f64::from(angle).sin_cos();
+    let cs = if s.abs() <= RAD_EPS { [if c >= 0.0 { 1.0 } else { -1.0 }, 0.0] }
+        else if c.abs() <= RAD_EPS { [0.0, if s >= 0.0 { 1.0 } else { -1.0 }] }
+        else { return None };
+    Some((cs, pivot))
 }
 
 /// The upright bounds of `r` (`[x0, y0, x1, y1]`) turned by `cs` about `p`, clockwise as
@@ -233,7 +239,7 @@ fn plan_layers_inner(
                 Some(p) if !p.free => [p.clip[0].max(p.limit[0]), p.clip[1].max(p.limit[1]), p.clip[2].min(p.limit[2]), p.clip[3].min(p.limit[3])],
                 _ => NO_CLIP,
             };
-            let opacity = i.fill[3].clamp(0.0, 1.0);
+            let opacity = if i.fill[3].is_nan() { 0.0 } else { i.fill[3].clamp(0.0, 1.0) };
             let hidden = opacity == 0.0
                 || !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1])
                 || i.layer_transform().is_some_and(crate::render::LayerTransform::is_singular)
@@ -279,6 +285,7 @@ fn plan_layers_inner(
                 l.end = index as u32;
                 if !(raw_t[2] > raw_t[0] && raw_t[3] > raw_t[1]) { l.show = Show::Hidden; continue; }
                 let t = [raw_t[0].floor(), raw_t[1].floor(), raw_t[2].ceil(), raw_t[3].ceil()];
+                if !t.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) { l.show = Show::Hidden; continue; }
                 let turned = turn_rect(t, cs, pivot);
                 let (c, raw_s) = if let Some(p) = open.last().filter(|p| p.free) {
                     let c = [o.clip[0].max(p.frame[0]), o.clip[1].max(p.frame[1]), o.clip[2].min(p.frame[2]), o.clip[3].min(p.frame[3])];
@@ -291,6 +298,7 @@ fn plan_layers_inner(
                     l.show = Show::Hidden; continue;
                 }
                 let shown = [raw_s[0].floor(), raw_s[1].floor(), raw_s[2].ceil(), raw_s[3].ceil()];
+                if !shown.iter().all(|v| v.is_finite() && v.abs() <= MAX_LAYER_COORD) { l.show = Show::Hidden; continue; }
                 l.bounds = [shown[0] as i32, shown[1] as i32, shown[2] as i32, shown[3] as i32];
                 l.turn = Some(Turn { cs, pivot, target: [t[0] as i32, t[1] as i32, t[2] as i32, t[3] as i32] });
                 let child_blends = !l.blend_mode.is_normal();

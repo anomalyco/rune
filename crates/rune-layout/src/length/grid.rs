@@ -39,7 +39,7 @@ pub type MinTrackSizingFunction = CompactLength;
 pub type MaxTrackSizingFunction = CompactLength;
 
 impl Default for GridTrack {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn default() -> Self {
         Self::AUTO
     }
@@ -65,22 +65,22 @@ impl GridTrack {
         max_tag: TrackTag::MaxContent,
     };
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fixed(px: f32) -> Self {
         Self { min_val: px, max_val: px, min_tag: TrackTag::Fixed, max_tag: TrackTag::Fixed }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn percent(pct: f32) -> Self {
         Self { min_val: pct, max_val: pct, min_tag: TrackTag::Percent, max_tag: TrackTag::Percent }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fr(share: f32) -> Self {
         Self { min_val: 0.0, max_val: share, min_tag: TrackTag::Auto, max_tag: TrackTag::Fr }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fit_content_px(px: f32) -> Self {
         Self {
             min_val: 0.0,
@@ -90,7 +90,7 @@ impl GridTrack {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fit_content_percent(pct: f32) -> Self {
         Self {
             min_val: 0.0,
@@ -100,7 +100,7 @@ impl GridTrack {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn from_min_share(min: f32, share: f32) -> Self {
         let min = if min.is_finite() && min > 0.0 { min } else { 0.0 };
         if share.is_finite() && share > 0.0 {
@@ -110,7 +110,7 @@ impl GridTrack {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn minmax(min: Self, max: Self) -> Self {
         let min_tag = match min.min_tag {
             TrackTag::Fixed | TrackTag::Percent | TrackTag::MinContent | TrackTag::MaxContent => {
@@ -125,7 +125,7 @@ impl GridTrack {
         Self { min_val, max_val: max.max_val, min_tag, max_tag: max.max_tag }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn min_raw(self) -> CompactLength {
         match self.min_tag {
             TrackTag::Fixed => CompactLength::length(self.min_val),
@@ -136,7 +136,7 @@ impl GridTrack {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn max_raw(self) -> CompactLength {
         match self.max_tag {
             TrackTag::Fixed => CompactLength::length(self.max_val),
@@ -150,7 +150,7 @@ impl GridTrack {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn fixed_length(self) -> Option<f32> {
         if matches!(self.min_tag, TrackTag::Fixed)
             && matches!(self.max_tag, TrackTag::Fixed)
@@ -166,7 +166,7 @@ impl GridTrack {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub const fn minmax(min: GridTrack, max: GridTrack) -> GridTrack {
     GridTrack::minmax(min, max)
 }
@@ -278,19 +278,19 @@ impl GridStyle {
 pub struct GridLine(pub i16);
 
 impl GridLine {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn new(v: i16) -> Self {
         Self(v)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub const fn as_i16(self) -> i16 {
         self.0
     }
 }
 
 impl From<i16> for GridLine {
-    #[inline(always)]
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
     fn from(v: i16) -> Self {
         Self(v)
     }
@@ -313,12 +313,12 @@ const _: () = assert!(core::mem::size_of::<GridPlacement>() == 4);
 pub const AUTO_GRID_LINE: Line<GridPlacement> =
     Line { start: GridPlacement::Auto, end: GridPlacement::Auto };
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub const fn line(index: i16) -> GridPlacement {
     GridPlacement::Line(GridLine(index))
 }
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub const fn span(count: u16) -> GridPlacement {
     GridPlacement::Span(count)
 }

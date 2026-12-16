@@ -58,7 +58,10 @@ fn mix_show(mut h: u64, bins: &Bins, show: Show) -> u64 {
 #[inline]
 fn base_hash(scene: &Scene<'_>) -> u64 {
     let clear = scene.clear.map(f32::to_bits);
-    mix(mix(0, u64::from(clear[0]) | u64::from(clear[1]) << 32), u64::from(clear[2]) | u64::from(clear[3]) << 32)
+    let stops = scene.fade_stops.map(f32::to_bits);
+    let h = mix(mix(0, u64::from(clear[0]) | u64::from(clear[1]) << 32), u64::from(clear[2]) | u64::from(clear[3]) << 32);
+    let h = mix(h, u64::from(stops[0]) | u64::from(stops[1]) << 32);
+    mix(h, u64::from(scene.lcd) | (u64::from(scene.srgb_blend) << 1))
 }
 
 /// Each tile's hash into `out`, from each instance's hash, made once into `each`.
@@ -224,6 +227,16 @@ fn instance_base(scene: &Scene<'_>, bins: &Bins, n: usize) -> u64 {
                     let b = r.map(f32::to_bits);
                     h = mix(mix(h, u64::from(b[0]) | (u64::from(b[1]) << 32)), u64::from(b[2]) | (u64::from(b[3]) << 32));
                 }
+            }
+        }
+        Some(Kind::BackdropBlur) if i.params[2] == crate::render::BACKDROP_FILTER_PARAM => {
+            if let Some(m) = scene.backdrop_filter_at(n as u32) {
+                h = mix(h, 1);
+                for pair in m.as_slice().chunks_exact(2) {
+                    h = mix(h, u64::from(pair[0].to_bits()) | (u64::from(pair[1].to_bits()) << 32));
+                }
+            } else {
+                h = mix(h, 0);
             }
         }
         Some(

@@ -14,7 +14,14 @@ pub(super) mod exit_mask;
 pub(super) mod grid;
 pub(super) mod helpers;
 pub(super) mod inh;
+#[cfg(any(feature = "retained-paint", test))]
 pub(super) mod keep;
+#[cfg(not(any(feature = "retained-paint", test)))]
+#[path = "paint/keep/stub.rs"]
+pub(super) mod keep;
+#[cfg(not(any(feature = "retained-paint", test)))]
+#[path = "paint/reclip/rest.rs"]
+mod keep_rest;
 pub(crate) use keep::cycle::dot_cycle::HostDotCycleDraw;
 pub(super) mod native_view;
 pub(super) mod pixel_snap;

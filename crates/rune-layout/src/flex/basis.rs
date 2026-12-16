@@ -13,7 +13,7 @@ use crate::types::{AlignItemsKeyword, AlignSelf, BoxSizing, LayoutOutput, Sizing
 
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
-#[inline(always)]
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn stretched_cross_size(
     c: &AlgoConstants,
     align_self: AlignSelf,

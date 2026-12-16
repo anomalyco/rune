@@ -8,12 +8,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
-use objc2::{ClassType, MainThreadMarker, msg_send};
-use objc2_app_kit::NSView;
-use objc2_foundation::{NSArray, NSObject, NSPoint};
+use rune_objc::app_kit::NSView;
+use rune_objc::foundation::{NSArray, NSObject};
+use rune_objc::{
+    AnyObject, BOOL, NSPoint, NSUInteger, Retained, class, from_objc_bool, msg_send,
+    msg_send_super,
+};
 
+use super::MainThreadMarker;
 use super::view::RuneView;
 use crate::platform::macos::{MacosA11yQuery, MacosA11yViewHandler};
 
@@ -49,22 +51,20 @@ impl Drop for NativeFocusGuard {
 /// Rejects `self` and its ancestors (such as the enclosing `NSWindow`) so unhit points fall
 /// through to Rune's tree while real hits on embedded native subviews (e.g. `WKWebView`) win.
 unsafe fn is_self_or_ancestor(view: &NSView, candidate: *const AnyObject) -> bool {
-    if ptr::eq(candidate, ptr::from_ref(view).cast::<AnyObject>()) {
+    if ptr::eq(candidate, view.as_objc_ptr().cast_const()) {
         return true;
     }
     if let Some(window) = view.window()
-        && ptr::eq(candidate, Retained::as_ptr(&window).cast::<AnyObject>())
+        && ptr::eq(candidate, window.as_objc_ptr().cast_const())
     {
         return true;
     }
-    // SAFETY: `view` is a live main-thread `NSView`.
-    let mut cur = unsafe { view.superview() };
+    let mut cur = view.superview();
     while let Some(sv) = cur {
-        if ptr::eq(candidate, Retained::as_ptr(&sv).cast::<AnyObject>()) {
+        if ptr::eq(candidate, sv.as_objc_ptr().cast_const()) {
             return true;
         }
-        // SAFETY: `sv` is a live ancestor `NSView`.
-        cur = unsafe { sv.superview() };
+        cur = sv.superview();
     }
     // SAFETY: `accessibilityParent` takes no arguments and returns an object pointer or nil.
     let parent: *const AnyObject = unsafe { msg_send![view, accessibilityParent] };
@@ -79,28 +79,29 @@ unsafe fn focused_native_subview(view: &NSView) -> Option<*mut NSObject> {
     }
     let _guard = NativeFocusGuard;
     let window = view.window()?;
-    let responder = window.firstResponder()?;
-    if ptr::eq(
-        Retained::as_ptr(&responder).cast::<AnyObject>(),
-        ptr::from_ref(view).cast::<AnyObject>(),
-    ) {
+    let responder = window.first_responder()?;
+    if ptr::eq(responder.as_objc_ptr(), view.as_objc_ptr()) {
         return None;
     }
-    // SAFETY: `responder` is a live `NSResponder`; `isKindOfClass:` returns a `Bool`.
-    let is_view: Bool = unsafe { msg_send![&*responder, isKindOfClass: NSView::class()] };
-    if !is_view.as_bool() {
+    if !responder.is_kind_of_class(class!(NSView)) {
         return None;
     }
-    // SAFETY: `isKindOfClass: NSView` returned true above.
-    let responder_view: &NSView = unsafe { &*(Retained::as_ptr(&responder).cast::<NSView>()) };
-    if !responder_view.isDescendantOf(view) {
+    // SAFETY: `is_kind_of_class(NSView)` returned true above.
+    let responder_view: &NSView = unsafe { &*responder.as_ptr().cast::<NSView>() };
+    // SAFETY: Both `responder_view` and `view` are live `NSView` instances on the main thread.
+    let is_desc: BOOL = unsafe { msg_send![responder_view, isDescendantOf: view.as_ptr()] };
+    if !from_objc_bool(is_desc) {
         return None;
     }
     // SAFETY: `responder_view` is a live descendant `NSView`.
     let focused: *mut NSObject =
         unsafe { msg_send![responder_view, accessibilityFocusedUIElement] };
-    // SAFETY: `view` is live and `focused` is a valid Objective-C object when non-null.
-    if focused.is_null() || unsafe { is_self_or_ancestor(view, focused.cast::<AnyObject>()) } {
+    if focused.is_null() {
+        return None;
+    }
+    // SAFETY: `view` is live and `focused` is a non-null Objective-C object.
+    let self_or_anc = unsafe { is_self_or_ancestor(view, focused.cast::<AnyObject>()) };
+    if self_or_anc {
         return None;
     }
     Some(focused)
@@ -112,7 +113,7 @@ pub(crate) fn clear_view_handler(view: &NSView, token: u64) {
     if MainThreadMarker::new().is_none() {
         return;
     }
-    if let Some(rune_view) = view.downcast_ref::<RuneView>() {
+    if let Some(rune_view) = RuneView::downcast_ref(view.as_any_object()) {
         rune_view.clear_a11y_handler_if_token(token);
     }
 }
@@ -162,33 +163,37 @@ impl RuneView {
             return is_elem;
         }
         // SAFETY: Forwarding `isAccessibilityElement` to `NSView`'s superclass implementation.
-        unsafe { msg_send![super(self), isAccessibilityElement] }
+        let ok: BOOL = unsafe { msg_send_super![self, class!(NSView), isAccessibilityElement] };
+        from_objc_bool(ok)
     }
 
-    pub(crate) fn a11y_children(&self) -> *mut NSArray<NSObject> {
+    pub(crate) fn a11y_children(&self) -> *mut NSArray {
         let Some(handler) = self.cloned_a11y_handler() else {
             // SAFETY: Forwarding `accessibilityChildren` to `NSView`'s superclass implementation.
-            return unsafe { msg_send![super(self), accessibilityChildren] };
+            return unsafe { msg_send_super![self, class!(NSView), accessibilityChildren] };
         };
         let ak_children =
             match catch_unwind(AssertUnwindSafe(|| handler.accessibility_children(self))) {
                 Ok(MacosA11yQuery::Handled(children)) => children,
                 Ok(MacosA11yQuery::FallbackToSuper) | Err(_) => {
                     // SAFETY: Handler declined or panicked; delegate to `NSView` superclass.
-                    return unsafe { msg_send![super(self), accessibilityChildren] };
+                    return unsafe {
+                        msg_send_super![self, class!(NSView), accessibilityChildren]
+                    };
                 }
             };
         // Append unignored native child views (e.g. `WKWebView`) with zero `RefCell` borrows held.
         // SAFETY: Forwarding `accessibilityChildren` to `NSView`'s superclass implementation.
-        let native_children: *mut NSArray<NSObject> =
-            unsafe { msg_send![super(self), accessibilityChildren] };
+        let native_children: *mut NSArray =
+            unsafe { msg_send_super![self, class!(NSView), accessibilityChildren] };
         if native_children.is_null() {
-            return ak_children.map_or_else(ptr::null_mut, Retained::autorelease_return);
+            return ak_children.map_or_else(ptr::null_mut, Retained::autorelease);
         }
         // SAFETY: `native_children` is a non-null `NSArray`.
-        let native_count: usize = unsafe { msg_send![native_children, count] };
+        let native_count: NSUInteger =
+            unsafe { msg_send![native_children.cast::<AnyObject>(), count] };
         if native_count == 0 {
-            return ak_children.map_or_else(ptr::null_mut, Retained::autorelease_return);
+            return ak_children.map_or_else(ptr::null_mut, Retained::autorelease);
         }
         let Some(ak_children) = ak_children else {
             return native_children;
@@ -201,21 +206,22 @@ impl RuneView {
     pub(crate) fn a11y_focused_ui_element(&self) -> *mut NSObject {
         let Some(handler) = self.cloned_a11y_handler() else {
             // SAFETY: Forwarding `accessibilityFocusedUIElement` to `NSView`'s superclass.
-            return unsafe { msg_send![super(self), accessibilityFocusedUIElement] };
+            return unsafe { msg_send_super![self, class!(NSView), accessibilityFocusedUIElement] };
         };
         // SAFETY: Main thread verified in `cloned_a11y_handler`; `self` is a live `NSView`.
-        if let Some(native_focus) = unsafe { focused_native_subview(self) } {
+        let native_focus = unsafe { focused_native_subview(self) };
+        if let Some(native_focus) = native_focus {
             return native_focus;
         }
         match catch_unwind(AssertUnwindSafe(|| {
             handler.accessibility_focused_ui_element(self)
         })) {
             Ok(MacosA11yQuery::Handled(focused)) => {
-                focused.map_or_else(ptr::null_mut, Retained::autorelease_return)
+                focused.map_or_else(ptr::null_mut, Retained::autorelease)
             }
             Ok(MacosA11yQuery::FallbackToSuper) | Err(_) => {
                 // SAFETY: Forwarding `accessibilityFocusedUIElement` to `NSView`'s superclass.
-                unsafe { msg_send![super(self), accessibilityFocusedUIElement] }
+                unsafe { msg_send_super![self, class!(NSView), accessibilityFocusedUIElement] }
             }
         }
     }
@@ -223,21 +229,22 @@ impl RuneView {
     pub(crate) fn a11y_hit_test(&self, point: NSPoint) -> *mut NSObject {
         let Some(handler) = self.cloned_a11y_handler() else {
             // SAFETY: Forwarding `accessibilityHitTest:` to `NSView`'s superclass.
-            return unsafe { msg_send![super(self), accessibilityHitTest: point] };
+            return unsafe { msg_send_super![self, class!(NSView), accessibilityHitTest: point] };
         };
         // Let AppKit hit-test visible native subviews first before consulting Rune's tree.
         // SAFETY: Forwarding `accessibilityHitTest:` to `NSView`'s superclass.
         let native_hit: *mut NSObject =
-            unsafe { msg_send![super(self), accessibilityHitTest: point] };
+            unsafe { msg_send_super![self, class!(NSView), accessibilityHitTest: point] };
         if !native_hit.is_null() {
             // SAFETY: `self` is live and `native_hit` is a non-null Objective-C object.
-            if !unsafe { is_self_or_ancestor(self, native_hit.cast::<AnyObject>()) } {
+            let self_or_anc = unsafe { is_self_or_ancestor(self, native_hit.cast::<AnyObject>()) };
+            if !self_or_anc {
                 return native_hit;
             }
         }
         match catch_unwind(AssertUnwindSafe(|| handler.accessibility_hit_test(self, point))) {
             Ok(MacosA11yQuery::Handled(hit)) => {
-                hit.map_or_else(ptr::null_mut, Retained::autorelease_return)
+                hit.map_or_else(ptr::null_mut, Retained::autorelease)
             }
             Ok(MacosA11yQuery::FallbackToSuper) | Err(_) => native_hit,
         }

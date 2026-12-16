@@ -288,9 +288,8 @@ fn perform_key_equivalent_gates_unfocused_inert_hidden_and_forwards_focused() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
 fn perform_key_equivalent_gates_unfocused_inert_hidden_and_forwards_focused_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     struct State {
         a: NativeView,
@@ -401,9 +400,8 @@ fn perform_key_equivalent_allows_focused_nstextfield_field_editor() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
 fn perform_key_equivalent_allows_focused_nstextfield_field_editor_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     // SAFETY: main-thread `NSView` allocation.
     let panel = unsafe {

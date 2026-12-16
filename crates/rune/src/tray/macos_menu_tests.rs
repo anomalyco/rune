@@ -57,9 +57,8 @@ fn macos_submenus_key_equivalents_dispatch_and_recursive_clear() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): remove MainThreadMarker parameter once testing::register_main_thread_tests migrates
 fn macos_submenus_key_equivalents_dispatch_and_recursive_clear_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let seen = events.clone();
@@ -170,7 +169,7 @@ fn macos_submenu_depth_is_bounded_at_max_submenu_depth() {
     crate::testing::on_main();
 }
 
-fn macos_submenu_depth_is_bounded_at_max_submenu_depth_on_main(_mtm: objc2::MainThreadMarker) {
+fn macos_submenu_depth_is_bounded_at_max_submenu_depth_on_main(_mtm: crate::testing::MainThreadMarker) {
     let mut current = TrayItem::action("deep", "Deep");
     for level in (0..(MAX_SUBMENU_DEPTH + 4)).rev() {
         current = TrayItem::submenu(format!("L{level}"), vec![current]);

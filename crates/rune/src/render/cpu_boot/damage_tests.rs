@@ -346,3 +346,220 @@ fn tile_gallop_matches_binary_search_with_disjoint_and_sparse_flats() {
         ),
     );
 }
+
+#[test]
+fn retained_painter_invalidates_tiles_when_fade_stops_lcd_or_backdrop_filter_matrix_changes() {
+    use super::base_hash;
+    use super::super::{CpuPainter, Target, paint};
+    use crate::color_matrix::ColorMatrix;
+    use crate::render::{BACKDROP_FILTER_PARAM, BackdropFilterDraw, KIND_BACKDROP_BLUR};
+
+    let size = (128u32, 64u32);
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let clear = [0.1, 0.2, 0.3, 1.0];
+    let insts = [
+        rect([0.0, 0.0, 128.0, 64.0], [0.8, 0.3, 0.2, 1.0]),
+        Instance {
+            rect: [16.0, 8.0, 48.0, 24.0],
+            fill: [0.0, 0.0, 0.0, 1.0],
+            params: [4.0, KIND_BACKDROP_BLUR, BACKDROP_FILTER_PARAM, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        },
+    ];
+    let base_scene = Scene::new(&insts[..1], &atlas, &images, size, clear).srgb_blend(true).lcd(false);
+    let h0 = base_hash(&base_scene);
+    assert_ne!(h0, base_hash(&Scene::new(&insts[..1], &atlas, &images, size, clear).srgb_blend(true).lcd(false).fade_stops([0.25, 0.75])));
+    assert_ne!(h0, base_hash(&Scene::new(&insts[..1], &atlas, &images, size, clear).srgb_blend(true).lcd(true)));
+    assert_ne!(h0, base_hash(&Scene::new(&insts[..1], &atlas, &images, size, clear).srgb_blend(false).lcd(false)));
+
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let ref_paint = |scene: &Scene<'_>| {
+        let mut out = vec![0u8; (size.0 * size.1 * 4) as usize];
+        paint(scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("reference paint");
+        out
+    };
+    let make = |stops: [f32; 2], lcd: bool| {
+        Scene::new(&insts, &atlas, &images, size, clear).srgb_blend(true).fade_stops(stops).lcd(lcd)
+    };
+    let f_a = [BackdropFilterDraw::new(1, ColorMatrix::sepia(0.9))];
+    let f_b = [BackdropFilterDraw::new(1, ColorMatrix::invert(1.0))];
+
+    let s_a = make([0.0, 0.0], false).backdrop_filters(&f_a);
+    assert_eq!(painter.paint(&s_a, &mut Target::new(&mut buf, size.0, size.1)).expect("p0").dirty_tiles, 4);
+    let ref_a = ref_paint(&s_a);
+    assert_eq!(buf, ref_a);
+
+    assert_eq!(painter.paint(&s_a, &mut Target::new(&mut buf, size.0, size.1)).expect("idle").dirty_tiles, 0);
+    assert_eq!(
+        painter.paint(&make([0.2, 0.8], false).backdrop_filters(&f_a), &mut Target::new(&mut buf, size.0, size.1)).expect("fade").dirty_tiles,
+        4,
+    );
+    assert_eq!(
+        painter.paint(&make([0.2, 0.8], true).backdrop_filters(&f_a), &mut Target::new(&mut buf, size.0, size.1)).expect("lcd").dirty_tiles,
+        4,
+    );
+
+    let s_b = make([0.2, 0.8], true).backdrop_filters(&f_b);
+    let p_b = painter.paint(&s_b, &mut Target::new(&mut buf, size.0, size.1)).expect("matrix");
+    assert!(p_b.dirty_tiles > 0, "backdrop filter matrix mutation must invalidate tiles");
+    let ref_b = ref_paint(&s_b);
+    assert_ne!(ref_b, ref_a, "distinct backdrop filter matrices must produce distinct pixels");
+    assert_eq!(buf, ref_b, "retained buffer must match updated backdrop filter matrix");
+
+    let s_none = make([0.2, 0.8], true).backdrop_filters(&[]);
+    let p_none = painter.paint(&s_none, &mut Target::new(&mut buf, size.0, size.1)).expect("remove");
+    assert!(p_none.dirty_tiles > 0, "removing backdrop filter must invalidate tiles");
+    assert_eq!(buf, ref_paint(&s_none), "retained buffer must match unfiltered backdrop");
+
+    let s_lin = Scene::new(&insts[..1], &atlas, &images, size, clear).degraded(true).srgb_blend(true);
+    painter.paint(&s_lin, &mut Target::new(&mut buf, size.0, size.1)).expect("degraded srgb");
+    let p_lin = painter.paint(&s_lin.srgb_blend(false), &mut Target::new(&mut buf, size.0, size.1)).expect("degraded linear");
+    assert_eq!(p_lin.dirty_tiles, 4, "srgb_blend toggle must invalidate all tiles");
+}
+
+#[test]
+fn scroll_disables_pixel_reuse_when_fade_stops_lcd_or_srgb_blend_changes() {
+    use super::super::scroll::{Prev, ScrollScratch, plan};
+    use super::super::{CpuPainter, Target, paint};
+    use crate::render::{KIND_GLYPH, STOP_FADE_BIAS, pack_fade};
+
+    fn make_scene<'a>(
+        insts: &'a [Instance],
+        assets: (&'a Atlas, &'a ImageAtlas, &'a [u8]),
+        stops: [f32; 2],
+        lcd: bool,
+        srgb: bool,
+        degraded: bool,
+    ) -> Scene<'a> {
+        let mut s = Scene::new(insts, assets.0, assets.1, (384, 320), [0.1, 0.14, 0.2, 1.0])
+            .fade_stops(stops)
+            .lcd(lcd)
+            .srgb_blend(srgb)
+            .degraded(degraded);
+        s.glyph_pages = std::iter::once(std::borrow::Cow::Borrowed(assets.2)).collect();
+        s
+    }
+
+    let (size, clip, total_tiles) = ((384u32, 320u32), [0.0, 0.0, 384.0, 320.0], 60usize);
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let side = crate::text::ATLAS_SIZE as usize;
+    let mut glyph_page = vec![0u8; side * 16];
+    for y in 0..12usize {
+        for x in 0..12usize {
+            glyph_page[y * side + x * 3] = 255;
+            glyph_page[y * side + x * 3 + 1] = 64;
+        }
+    }
+    let assets = (&atlas, &images, glyph_page.as_slice());
+    let pack_stops = |a: (u32, u32), b: (u32, u32), c: (u32, u32)| {
+        [(a.0 | (a.1 << 8) | (b.0 << 16)) as f32, (b.1 | (c.0 << 8) | (c.1 << 16)) as f32]
+    };
+    let stops_a = pack_stops((50, 10), (100, 20), (150, 30));
+    let stops_b = pack_stops((50, 170), (100, 184), (150, 196));
+
+    let build = |sy: f32| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(48);
+        for row in 0..24u32 {
+            let y = 8.0 + row as f32 * 24.0 + sy;
+            let rclip = [8.0, y, 376.0, y + 14.0];
+            let fill = [
+                0.15 + row as f32 * 0.035,
+                0.25 + ((row * 7) % 13) as f32 * 0.05,
+                0.85 - row as f32 * 0.03,
+                1.0,
+            ];
+            out.push(Instance {
+                clip: rclip,
+                fade: pack_fade([STOP_FADE_BIAS + 100.0, 0.0, 0.0, 0.0], rclip, rclip),
+                ..rect([8.0, y, 260.0, 14.0], fill)
+            });
+            out.push(Instance {
+                rect: [280.0, y + 1.0, 12.0, 12.0],
+                radii: [1.0, 0.0, 0.0, 0.0],
+                fill: [0.40 + row as f32 * 0.02, 0.85, 0.80, 1.0],
+                params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                clip,
+                ..Instance::zeroed()
+            });
+        }
+        out
+    };
+    let ref_paint = |scene: &Scene<'_>| {
+        let mut out = vec![0u8; (size.0 * size.1 * 4) as usize];
+        paint(scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("reference paint");
+        out
+    };
+
+    // Direct `scroll::plan` rejects raster-flag changes (including `-0.0` / `NaN` bit patterns).
+    let (f0, f1) = (build(0.0), build(-16.0));
+    let s0 = make_scene(&f0, assets, [0.0, 0.0], false, true, false);
+    let s1_same = make_scene(&f1, assets, [0.0, 0.0], false, true, false);
+    let prev = Prev {
+        bins: Bins::of(&s0),
+        flags: s0.flags(),
+        instances: f0,
+        image_hashes: Vec::new(),
+        atlas_resets: 0,
+    };
+    let stamps = ImageStamps::default();
+    let mut scratch = ScrollScratch::default();
+    assert!(plan(&prev, &s1_same, &Bins::of(&s1_same), &stamps, &Spawn(1), &mut scratch).is_some());
+    for (label, stops, lcd, srgb, degraded) in [
+        ("fade_stops", stops_b, false, true, false),
+        ("neg_zero", [-0.0, 0.0], false, true, false),
+        ("nan", [f32::NAN, 0.0], false, true, false),
+        ("lcd", [0.0, 0.0], true, true, false),
+        ("srgb_blend", [0.0, 0.0], false, false, true),
+    ] {
+        let sc = make_scene(&f1, assets, stops, lcd, srgb, degraded);
+        assert!(
+            plan(&prev, &sc, &Bins::of(&sc), &stamps, &Spawn(1), &mut scratch).is_none(),
+            "scroll::plan must reject {label} change",
+        );
+    }
+
+    // End-to-end retained `CpuPainter`: unchanged flags keep scroll reuse; changing `fade_stops`,
+    // `lcd`, or `srgb_blend` alongside `dy = -16` disables reuse and matches fresh `paint`.
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let p0_insts = build(0.0);
+    let p0_scene = make_scene(&p0_insts, assets, stops_a, false, true, false);
+    painter.paint(&p0_scene, &mut Target::new(&mut buf, size.0, size.1)).expect("frame 0");
+
+    let s_same = make_scene(&f1, assets, stops_a, false, true, false);
+    let p_same = painter.paint(&s_same, &mut Target::new(&mut buf, size.0, size.1)).expect("same flags scroll");
+    assert!(p_same.scrolled.is_some(), "unchanged flags must keep scroll reuse");
+    assert_eq!(buf, ref_paint(&s_same));
+
+    let f2 = build(-32.0);
+    let s_stops = make_scene(&f2, assets, stops_b, false, true, false);
+    let p_stops = painter.paint(&s_stops, &mut Target::new(&mut buf, size.0, size.1)).expect("fade_stops scroll");
+    let ref_stops = ref_paint(&s_stops);
+    assert_ne!(ref_stops, ref_paint(&make_scene(&f2, assets, stops_a, false, true, false)));
+    assert!(p_stops.scrolled.is_none(), "fade_stops change must disable scroll reuse");
+    assert!(painter.upload_plan(&p_stops, size).blit.is_none());
+    assert_eq!(p_stops.dirty_tiles, total_tiles);
+    assert_eq!(buf, ref_stops);
+
+    let f3 = build(-48.0);
+    let s_lcd = make_scene(&f3, assets, stops_b, true, true, false);
+    let p_lcd = painter.paint(&s_lcd, &mut Target::new(&mut buf, size.0, size.1)).expect("lcd scroll");
+    let ref_lcd = ref_paint(&s_lcd);
+    assert_ne!(ref_lcd, ref_paint(&make_scene(&f3, assets, stops_b, false, true, false)));
+    assert!(p_lcd.scrolled.is_none(), "lcd toggle must disable scroll reuse");
+    assert!(painter.upload_plan(&p_lcd, size).blit.is_none());
+    assert_eq!(p_lcd.dirty_tiles, total_tiles);
+    assert_eq!(buf, ref_lcd);
+
+    let f4 = build(-64.0);
+    painter.paint(&make_scene(&f4, assets, stops_b, true, true, true), &mut Target::new(&mut buf, size.0, size.1)).expect("degraded base");
+    let f5 = build(-80.0);
+    let s_srgb = make_scene(&f5, assets, stops_b, true, false, true);
+    let p_srgb = painter.paint(&s_srgb, &mut Target::new(&mut buf, size.0, size.1)).expect("srgb_blend scroll");
+    assert!(p_srgb.scrolled.is_none(), "srgb_blend toggle must disable scroll reuse");
+    assert!(painter.upload_plan(&p_srgb, size).blit.is_none());
+    assert_eq!(p_srgb.dirty_tiles, total_tiles);
+    assert_eq!(buf, ref_paint(&s_srgb));
+}

@@ -29,7 +29,7 @@ impl Scene {
         while c != NONE {
             let k = c as usize;
             if self.nodes[k].ride_trailing() {
-                let frame_track = self.node_track(k, prop::FRAME.id);
+                let frame_track = self.sync_node_track(k, prop::FRAME);
                 self.nodes[k].frame.x += dw;
                 if let Some(path) = self.node_path_mut(k) {
                     path.end_local.x += dw;
@@ -76,7 +76,7 @@ impl Scene {
             return;
         }
         if let Some(i) = self.active_or_promote(id) {
-            let frame_track = self.node_track(i, prop::FRAME.id);
+            let frame_track = self.sync_node_track(i, prop::FRAME);
             self.nodes[i].frame.y += dy;
             if let Some(path) = self.node_path_mut(i) {
                 path.end_local.y += dy;
@@ -108,7 +108,7 @@ impl Scene {
             let factor = self.node_ride_vertical(k);
             if factor != 0.0 {
                 let dy = dh * factor;
-                let frame_track = self.node_track(k, prop::FRAME.id);
+                let frame_track = self.sync_node_track(k, prop::FRAME);
                 self.nodes[k].frame.y += dy;
                 if let Some(path) = self.node_path_mut(k) {
                     path.end_local.y += dy;

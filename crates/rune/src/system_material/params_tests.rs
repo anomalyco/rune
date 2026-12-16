@@ -730,9 +730,8 @@ mod macos_live {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
     fn macos_visual_effect_updates_material_and_mask_in_place_preserving_corners_body(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Legacy);
@@ -834,9 +833,8 @@ mod macos_live {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
     fn macos_glass_slot_ignores_visual_effect_material_and_fade_safely_body(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
@@ -880,8 +878,7 @@ mod macos_live {
         crate::testing::on_main();
     }
 
-    // TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
-    fn macos_backdrop_material_live_and_fallback_body(_mtm: objc2::MainThreadMarker) {
+    fn macos_backdrop_material_live_and_fallback_body(_mtm: crate::testing::MainThreadMarker) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
         assert!(materials.update_cpu_for_view(true, true, &view, &layer));

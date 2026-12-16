@@ -259,14 +259,13 @@ fn macos_cursor_guard_covers_apply_cursor_core_and_preserves_teardown_paths() {
 
     let macos_cursor = read("src/platform/macos/cursor.rs");
     assert!(
-        macos_cursor.contains(
-            "winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other), mtm)"
-        ),
+        macos_cursor
+            .contains("winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other))"),
         "platform::macos::cursor must delegate standard icons to rune-window's ns_cursor_for_icon",
     );
     let rw_macos_platform = read("../rune-window/src/platform/macos.rs");
     assert!(
-        rw_macos_platform.contains("crate::macos::cursor::cursor_from_icon(icon, mtm)"),
+        rw_macos_platform.contains("crate::macos::cursor::cursor_from_icon(icon)"),
         "rune-window ns_cursor_for_icon must forward to cursor_from_icon",
     );
     let rw_macos_cursor = read("../rune-window/src/macos/cursor.rs");

@@ -74,6 +74,7 @@ pub(super) struct LastPose {
     pub(super) draw: f32,
     pub(super) flags: u32,
     bits: u8,
+    cascaded_intent: u8,
 }
 
 const _: () = assert!(core::mem::size_of::<LastPose>() == 28);
@@ -87,6 +88,7 @@ impl LastPose {
         draw: 1.0,
         flags: 0,
         bits: LAST_PHASE_NONE,
+        cascaded_intent: 0,
     };
 
     #[inline]
@@ -99,6 +101,7 @@ impl LastPose {
             draw: 1.0,
             flags,
             bits: LAST_PHASE_PRESENT | LAST_IN_FLOW,
+            cascaded_intent: (((flags >> 8) & 0xff) | ((flags >> 16) & 0xff)) as u8,
         }
     }
 
@@ -137,7 +140,12 @@ impl LastPose {
     }
 
     #[inline]
-    pub(super) fn from_presented(p: &Presented, has_extra: bool) -> Self {
+    pub(super) const fn cascaded_intent_bits(self) -> u32 {
+        if self.is_presented() { self.cascaded_intent as u32 } else { 0 }
+    }
+
+    #[inline]
+    pub(super) fn from_presented(p: &Presented, has_extra: bool, cascaded_intent: u8) -> Self {
         let phase_bits = match p.phase {
             Phase::Present => LAST_PHASE_PRESENT,
             Phase::Entering => LAST_PHASE_ENTERING,
@@ -158,6 +166,7 @@ impl LastPose {
             draw: p.draw,
             flags: p.flags,
             bits,
+            cascaded_intent,
         }
     }
 }
@@ -453,9 +462,10 @@ impl Scene {
         })
     }
 
-    pub(super) fn store_last_pose(&mut self, i: usize, p: &Presented) {
+    pub(super) fn store_last_pose(&mut self, i: usize, p: &Presented, cascaded: bool) {
         let (base_radius, base_fill) = self.node_visual(i);
-        let had_extra = self.nodes[i].last.has_extra();
+        let prev_last = self.nodes[i].last;
+        let had_extra = prev_last.has_extra();
         let exiting_gen = match p.phase {
             Phase::Exiting { generation } => Some(generation),
             Phase::Present | Phase::Entering => None,
@@ -476,7 +486,12 @@ impl Scene {
         } else if had_extra {
             self.presented_extras.remove(&(i as u32));
         }
-        self.nodes[i].last = LastPose::from_presented(p, needs_extra);
+        let cascaded_intent = if cascaded || !prev_last.is_presented() {
+            (((p.flags >> 8) & 0xff) | ((p.flags >> 16) & 0xff)) as u8
+        } else {
+            prev_last.cascaded_intent
+        };
+        self.nodes[i].last = LastPose::from_presented(p, needs_extra, cascaded_intent);
     }
 
     pub(super) fn snapshot_anchor_before_change(&mut self, i: usize, next_anchor: Vec2) {

@@ -41,14 +41,13 @@ impl ResourceGuard {
         }
     }
 
-    pub(crate) fn enter(
-        &mut self,
+    pub(crate) fn can_enter(
+        &self,
         doc_idx: usize,
         node: NodeId,
         budget: &CompileBudget,
     ) -> Result<bool, SvgError> {
-        let key = (doc_idx, node);
-        if self.active.contains(&key) {
+        if self.active.contains(&(doc_idx, node)) {
             return Ok(false);
         }
         if self.depth >= budget.max_resource_depth {
@@ -57,7 +56,19 @@ impl ResourceGuard {
                 budget.max_resource_depth
             )));
         }
-        self.active.push(key);
+        Ok(true)
+    }
+
+    pub(crate) fn enter(
+        &mut self,
+        doc_idx: usize,
+        node: NodeId,
+        budget: &CompileBudget,
+    ) -> Result<bool, SvgError> {
+        if !self.can_enter(doc_idx, node, budget)? {
+            return Ok(false);
+        }
+        self.active.push((doc_idx, node));
         self.depth += 1;
         Ok(true)
     }
@@ -140,13 +151,13 @@ pub(crate) fn parse_sub_svg_doc(
 pub(crate) fn resolve_paint_nonrecursive(
     pv: &PaintValue,
     doc_idx: usize,
-    owned: &OwnedDoc,
+    owned: &mut OwnedDoc,
     bbox: [f32; 4],
     current_color: [u8; 4],
     vp: [f32; 2],
     font_size: f32,
     budget: &mut CompileBudget,
-    guard: &mut ResourceGuard,
+    guard: &ResourceGuard,
 ) -> Result<(Option<Paint>, Option<PendingPattern>), SvgError> {
     match pv {
         PaintValue::None => Ok((None, None)),
@@ -175,26 +186,18 @@ pub(crate) fn resolve_paint_nonrecursive(
                 }
                 "pattern" => {
                     budget.charge_resource_ref(1)?;
-                    if !guard.enter(doc_idx, target, budget)? {
+                    if !guard.can_enter(doc_idx, target, budget)? {
                         return Ok((fallback.map(Paint::Solid), None));
                     }
-                    let meta = match owned.defs.resolve_pattern_meta(&owned.doc, target, budget) {
-                        Ok(Some(m)) => m,
-                        Ok(None) => {
-                            guard.exit();
-                            return Ok((fallback.map(Paint::Solid), None));
-                        }
-                        Err(e) => {
-                            guard.exit();
-                            return Err(e);
-                        }
+                    let Some(meta) = owned.defs.resolve_pattern_meta(&owned.doc, target, budget)?
+                    else {
+                        return Ok((fallback.map(Paint::Solid), None));
                     };
                     let bw = bbox[2] - bbox[0];
                     let bh = bbox[3] - bbox[1];
                     let (rx, ry, rw, rh) = match meta.units {
                         Units::ObjectBoundingBox => {
                             if bw <= 0.0 || bh <= 0.0 {
-                                guard.exit();
                                 return Ok((fallback.map(Paint::Solid), None));
                             }
                             (
@@ -212,7 +215,6 @@ pub(crate) fn resolve_paint_nonrecursive(
                         ),
                     };
                     if !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0 {
-                        guard.exit();
                         return Ok((fallback.map(Paint::Solid), None));
                     }
                     let content_tf = if let Some(vb) = meta.view_box {
@@ -261,6 +263,14 @@ pub(crate) fn build_clip_plan(
         ParentClip,
         ShapeChildClip { shape_idx: usize },
     }
+    enum ClipTask {
+        Node {
+            nid: NodeId,
+            cur_tf: Transform,
+            depth: usize,
+        },
+        PopUse,
+    }
     struct ClipBuildFrame {
         owner_ctm: Transform,
         owner_bbox: Option<[f32; 4]>,
@@ -268,7 +278,8 @@ pub(crate) fn build_clip_plan(
         clip_tf: Transform,
         content_base_ctm: Transform,
         shapes: Vec<ClipShape>,
-        pending_nodes: Vec<(NodeId, Transform, usize)>,
+        pending_nodes: Vec<ClipTask>,
+        use_cycle: Vec<NodeId>,
         parent_clip_id: Option<Box<str>>,
         parent_clip: Option<Box<ClipPlan>>,
         parent_done: bool,
@@ -306,7 +317,11 @@ pub(crate) fn build_clip_plan(
         let children: Vec<NodeId> = owned.doc.children(cnode).collect();
         let mut pending_nodes = Vec::with_capacity(children.len());
         for cid in children.into_iter().rev() {
-            pending_nodes.push((cid, Transform::IDENTITY, 0));
+            pending_nodes.push(ClipTask::Node {
+                nid: cid,
+                cur_tf: Transform::IDENTITY,
+                depth: 0,
+            });
         }
         let parent_clip_id = owned
             .doc
@@ -321,6 +336,7 @@ pub(crate) fn build_clip_plan(
             content_base_ctm,
             shapes: Vec::new(),
             pending_nodes,
+            use_cycle: Vec::new(),
             parent_clip_id,
             parent_clip: None,
             parent_done: false,
@@ -341,13 +357,30 @@ pub(crate) fn build_clip_plan(
     };
 
     while let Some(top) = frames.last_mut() {
-        if let Some((nid, cur_tf, depth)) = top.pending_nodes.pop() {
+        if let Some(task) = top.pending_nodes.pop() {
+            let (nid, cur_tf, depth) = match task {
+                ClipTask::PopUse => {
+                    top.use_cycle.pop();
+                    continue;
+                }
+                ClipTask::Node { nid, cur_tf, depth } => (nid, cur_tf, depth),
+            };
+            if let Err(e) = budget.charge_nodes(1) {
+                return unwind_err(&frames, guard, e);
+            }
             if depth > budget.max_xml_depth {
                 return unwind_err(&frames, guard, SvgError::new("SVG clipPath nesting is too deep"));
             }
             let Some((NsKind::Svg, tag)) = owned.doc.element_tag(nid) else {
                 continue;
             };
+            if owned
+                .doc
+                .attr(nid, "display")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+            {
+                continue;
+            }
             let mut ntf = cur_tf;
             if let Some(ts) = owned.doc.attr(nid, "transform") {
                 ntf = concat_tf(ntf, parse_transform(ts));
@@ -356,6 +389,7 @@ pub(crate) fn build_clip_plan(
                 if let Some(href) = owned.doc.href(nid)
                     && let Some(tid) = href.trim().strip_prefix('#')
                     && let Some(target) = owned.defs.get(tid)
+                    && !top.use_cycle.contains(&target)
                 {
                     let ux = owned
                         .doc
@@ -367,11 +401,13 @@ pub(crate) fn build_clip_plan(
                         .attr(nid, "y")
                         .and_then(Length::parse)
                         .map_or(0.0, |l| l.resolve(vp[1], font_size));
-                    top.pending_nodes.push((
-                        target,
-                        concat_tf(ntf, Transform::new(1.0, 0.0, 0.0, 1.0, ux, uy)),
-                        depth + 1,
-                    ));
+                    top.use_cycle.push(target);
+                    top.pending_nodes.push(ClipTask::PopUse);
+                    top.pending_nodes.push(ClipTask::Node {
+                        nid: target,
+                        cur_tf: concat_tf(ntf, Transform::new(1.0, 0.0, 0.0, 1.0, ux, uy)),
+                        depth: depth + 1,
+                    });
                 }
                 continue;
             }

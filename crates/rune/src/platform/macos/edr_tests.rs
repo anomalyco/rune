@@ -21,8 +21,7 @@ fn live_macos_nsscreen_edr_headroom_is_at_least_sdr() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): Drop `MainThreadMarker` once `register_main_thread_tests!` migrates.
-fn live_macos_nsscreen_edr_headroom_is_at_least_sdr_on_main(_mtm: objc2::MainThreadMarker) {
+fn live_macos_nsscreen_edr_headroom_is_at_least_sdr_on_main(_mtm: crate::testing::MainThreadMarker) {
     // SAFETY: `register_main_thread_tests!` runs on the AppKit main thread.
     let screens = unsafe { NSScreen::screens() };
     if screens.is_empty() {

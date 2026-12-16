@@ -361,9 +361,8 @@ fn root_view_receives_mouse_moved_while_swallowing_child_is_first_responder() {
     crate::testing::on_main();
 }
 
-// TODO(rune-objc): drop `MainThreadMarker` once `crate::testing` migrates.
 fn root_view_receives_mouse_moved_while_swallowing_child_is_first_responder_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     // Control: on a plain NSWindow, AppKit routes mouseMoved: only to the firstResponder
     // (SwallowingChildView), so the root view receives 0 calls.
