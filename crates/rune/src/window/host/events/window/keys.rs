@@ -205,7 +205,7 @@ impl Host {
                 .with_xkb_meta(false);
             rt.set_key_modifier_state(next_ext);
             // `window_focus` wrote the composition into its field: the input method drops its copy.
-            crate::runtime::hooks::ime_blur_cleanup(&l.window);
+            host_events::ime_blur_cleanup(&l.window);
             l.window.set_ime_allowed(false);
             self.ime.clear();
             // A minimized or occluded window skips redraw.
@@ -245,7 +245,7 @@ impl Host {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
         #[cfg(target_os = "windows")]
-        if crate::runtime::hooks::ime_take_layout_changed(&l.window) && !self.ime_waits {
+        if host_events::ime_take_layout_changed(&l.window) && !self.ime_waits {
             host_events::sync_ime(&l.window, app.rt_mut(), &mut self.ime, l.window.has_focus());
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -261,11 +261,11 @@ impl Host {
         );
         if pressed { crate::marks::input_arrived(true); }
         let key_commands = if pressed {
-            crate::runtime::hooks::ime_take_key_commands(&l.window)
+            host_events::ime_take_key_commands(&l.window)
         } else {
             Vec::new()
         };
-        if pressed && let Some(text) = crate::runtime::hooks::ime_take_direct_commit(&l.window) {
+        if pressed && let Some(text) = host_events::ime_take_direct_commit(&l.window) {
             let has_on_ime = app.has_on_ime();
             let mut redraw = host_events::ime(app.rt_mut(), has_on_ime, &l.window, &mut self.ime, winit::event::Ime::Commit(text)).redraw;
             // Multi-action `DefaultKeyBinding.dict` macros (such as `("insertText:", "()", "moveBackward:")`)

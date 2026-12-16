@@ -1,24 +1,20 @@
 //! Lazy `OnceLock` host hook tables decoupling `crate::runtime` from `crate::platform`,
-//! `crate::window`, `crate::frame::{profile, live_log, surface_stats}`, `rune_win32`,
-//! `crate::input::host_events`, and desktop-shell registration/dispatch entrypoints.
+//! `crate::window`, `crate::frame::{profile, live_log, surface_stats}`, `rune_win32`, and
+//! desktop-shell registration/dispatch entrypoints.
 //!
 //! While `runtime` still lives inside the `rune` crate, first access lazily registers the
 //! default callbacks through `runtime::host_hooks_bootstrap` via `OnceLock::get_or_init`. When
 //! `rune-runtime` extracts into its own crate, only `host_hooks_bootstrap.rs` moves into
 //! `crates/rune/src/lib.rs` (or into the host crate) to call [`register_platform`],
-//! [`register_window`], [`register_edit_host`], and [`register_share_host`] directly.
+//! [`register_window`], and [`register_share_host`] directly.
 //!
-//! [`EditHostHooks`] and [`ShareHostHooks`] stay in their own `OnceLock` slots initialized only
-//! from `hooks/edit.rs` and `hooks/shell.rs` on first edit/share use so apps without text
-//! fields or share sheets keep dead-stripping intact under Thin LTO.
+//! [`ShareHostHooks`] stays in its own `OnceLock` slot initialized only from `hooks/shell.rs`
+//! on first share-sheet use so apps without share sheets keep dead-stripping intact under Thin
+//! LTO.
 
 #![forbid(unsafe_code)]
 
-#[cfg(not(any(
-    target_os = "ios",
-    target_os = "android",
-    all(target_arch = "wasm32", not(feature = "text-edit")),
-)))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::any::Any;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -135,35 +131,6 @@ pub(crate) struct WindowRuntimeHooks {
     pub(crate) live_log_waker: fn(&'static std::panic::Location<'static>, std::time::Duration),
 }
 
-/// Lazy host IME callbacks with `&winit::window::Window` erased to `&dyn Any`.
-///
-/// Populated only when `runtime::hooks::edit` initializes `EDIT_HOOK`.
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-pub(crate) struct EditHostHooks {
-    pub(crate) host_ime: fn(
-        &mut RuntimeCore,
-        bool,
-        &dyn Any,
-        &mut crate::input::host_events::ImeSync,
-        winit::event::Ime,
-    ) -> crate::input::host_events::ImeOutcome,
-    pub(crate) sync_ime:
-        fn(&dyn Any, &mut RuntimeCore, &mut crate::input::host_events::ImeSync, bool),
-    #[cfg(target_os = "windows")]
-    pub(crate) prewarm_win32_ime:
-        fn(&dyn Any, &RuntimeCore, &mut crate::input::host_events::ImeSync),
-    #[cfg(target_os = "windows")]
-    pub(crate) ime_install: fn(&dyn Any) -> bool,
-    #[cfg(target_os = "windows")]
-    pub(crate) ime_take_layout_changed: fn(&dyn Any) -> bool,
-    pub(crate) ime_blur_cleanup: fn(&dyn Any),
-    pub(crate) ime_take_key_commands: fn(&dyn Any) -> Vec<String>,
-    pub(crate) ime_take_direct_commit: fn(&dyn Any) -> Option<String>,
-}
-
 /// Lazy host share-sheet callbacks with `&winit::window::Window` erased to `&dyn Any`.
 ///
 /// Populated only when `runtime::hooks::shell` initializes `SHARE_HOOK`.
@@ -176,11 +143,6 @@ pub(crate) struct ShareHostHooks {
 
 static PLATFORM: OnceLock<PlatformRuntimeHooks> = OnceLock::new();
 static WINDOW: OnceLock<WindowRuntimeHooks> = OnceLock::new();
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-static EDIT_HOST: OnceLock<EditHostHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST: OnceLock<ShareHostHooks> = OnceLock::new();
 
@@ -192,15 +154,6 @@ pub(crate) fn register_platform(hooks: PlatformRuntimeHooks) -> &'static Platfor
 /// Registers the window runtime hook table; the first registration wins.
 pub(crate) fn register_window(hooks: WindowRuntimeHooks) -> &'static WindowRuntimeHooks {
     WINDOW.get_or_init(|| hooks)
-}
-
-/// Registers the lazy IME host hook table; the first registration wins.
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-pub(crate) fn register_edit_host(hooks: EditHostHooks) -> &'static EditHostHooks {
-    EDIT_HOST.get_or_init(|| hooks)
 }
 
 /// Registers the lazy share-sheet host hook table; the first registration wins.
@@ -223,19 +176,6 @@ fn window() -> &'static WindowRuntimeHooks {
         return hooks;
     }
     super::host_hooks_bootstrap::ensure_window()
-}
-
-/// Returns the lazy IME host callbacks, populating them on first text-edit registration.
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-#[inline]
-pub(crate) fn edit_host() -> &'static EditHostHooks {
-    if let Some(hooks) = EDIT_HOST.get() {
-        return hooks;
-    }
-    super::host_hooks_bootstrap::ensure_edit_host()
 }
 
 /// Returns the lazy share-sheet host callbacks, populating them on first share registration.

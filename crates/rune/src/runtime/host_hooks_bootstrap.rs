@@ -2,23 +2,14 @@
 //!
 //! Isolated in this single file so extracting `crates/rune-runtime` only needs to move this
 //! module into `crates/rune/src/lib.rs` (calling `register_platform`, `register_window`,
-//! `register_edit_host`, and `register_share_host`).
+//! and `register_share_host`).
 
-#[cfg(not(any(
-    target_os = "ios",
-    target_os = "android",
-    all(target_arch = "wasm32", not(feature = "text-edit")),
-)))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::any::Any;
 use std::cell::RefCell;
 
 use rune_core::system_prefs::SystemScrollBars;
 
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-use super::host_hooks::EditHostHooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::host_hooks::ShareHostHooks;
 use super::host_hooks::{PlatformRuntimeHooks, WindowRuntimeHooks};
@@ -77,99 +68,12 @@ fn win32_wheel_scroll_chars(horizontal: bool) -> Option<u32> {
     (unsafe { SystemParametersInfoW(setting, 0, (&raw mut count).cast(), 0) } != 0).then_some(count)
 }
 
-#[cfg(not(any(
-    target_os = "ios",
-    target_os = "android",
-    all(target_arch = "wasm32", not(feature = "text-edit")),
-)))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline]
 fn downcast_window(window: &dyn Any) -> Option<&winit::window::Window> {
     let win = window.downcast_ref::<winit::window::Window>();
     debug_assert!(win.is_some(), "host_hooks expected &winit::window::Window");
     win
-}
-
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-fn host_ime(
-    rt: &mut crate::runtime::RuntimeCore,
-    has_on_ime: bool,
-    window: &dyn Any,
-    ime_state: &mut crate::input::host_events::ImeSync,
-    ime: winit::event::Ime,
-) -> crate::input::host_events::ImeOutcome {
-    let Some(window) = downcast_window(window) else {
-        return crate::input::host_events::ImeOutcome {
-            redraw: false,
-            sync_area: false,
-        };
-    };
-    crate::input::host_events::ime_impl(rt, has_on_ime, window, ime_state, ime)
-}
-
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-fn sync_ime(
-    window: &dyn Any,
-    rt: &mut crate::runtime::RuntimeCore,
-    ime_state: &mut crate::input::host_events::ImeSync,
-    focused: bool,
-) {
-    if let Some(window) = downcast_window(window) {
-        crate::input::host_events::sync_ime_impl(window, rt, ime_state, focused);
-    }
-}
-
-#[cfg(all(feature = "text-edit", target_os = "windows"))]
-fn prewarm_win32_ime(
-    window: &dyn Any,
-    rt: &crate::runtime::RuntimeCore,
-    ime_state: &mut crate::input::host_events::ImeSync,
-) {
-    if let Some(window) = downcast_window(window) {
-        crate::input::host_events::prewarm_win32_ime_impl(window, rt, ime_state);
-    }
-}
-
-#[cfg(all(feature = "text-edit", target_os = "windows"))]
-fn ime_install(window: &dyn Any) -> bool {
-    downcast_window(window).is_some_and(crate::platform::ime::install)
-}
-
-#[cfg(all(feature = "text-edit", target_os = "windows"))]
-fn ime_take_layout_changed(window: &dyn Any) -> bool {
-    downcast_window(window).is_some_and(crate::platform::ime::take_layout_changed)
-}
-
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-fn ime_blur_cleanup(window: &dyn Any) {
-    if let Some(window) = downcast_window(window) {
-        crate::platform::ime::cancel(window);
-        crate::platform::ime::sync_cursor_area(window, None);
-    }
-}
-
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-fn ime_take_key_commands(window: &dyn Any) -> Vec<String> {
-    downcast_window(window).map_or_else(Vec::new, crate::platform::ime::take_key_commands)
-}
-
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-fn ime_take_direct_commit(window: &dyn Any) -> Option<String> {
-    downcast_window(window).and_then(crate::platform::ime::take_direct_commit)
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -287,28 +191,6 @@ pub(super) fn ensure_window() -> &'static WindowRuntimeHooks {
         install_text_profile_hook: crate::frame::profile::install_text_hook,
         #[cfg(feature = "frame-profile")]
         live_log_waker: crate::frame::live_log::waker,
-    })
-}
-
-#[cfg(all(
-    feature = "text-edit",
-    not(any(target_os = "ios", target_os = "android"))
-))]
-#[cold]
-#[inline(never)]
-pub(super) fn ensure_edit_host() -> &'static EditHostHooks {
-    super::host_hooks::register_edit_host(EditHostHooks {
-        host_ime,
-        sync_ime,
-        #[cfg(target_os = "windows")]
-        prewarm_win32_ime,
-        #[cfg(target_os = "windows")]
-        ime_install,
-        #[cfg(target_os = "windows")]
-        ime_take_layout_changed,
-        ime_blur_cleanup,
-        ime_take_key_commands,
-        ime_take_direct_commit,
     })
 }
 

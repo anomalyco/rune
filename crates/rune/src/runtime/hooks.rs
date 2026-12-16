@@ -29,8 +29,6 @@ mod virtuals;
 
 pub(crate) use super::input::app_drag::global as app_drag_global;
 
-#[cfg(target_os = "windows")]
-pub(crate) use edit::{ime_install, ime_take_layout_changed, prewarm_win32_ime};
 #[cfg(target_os = "macos")]
 pub(crate) use edit::spell_refresh_user_replacements;
 #[cfg(test)]
@@ -48,8 +46,7 @@ pub(crate) use edit::{
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use edit::{
-    host_ime, ime_blur_cleanup, ime_take_direct_commit, ime_take_key_commands,
-    key_commands_from_macos_selectors, sync_ime,
+    ime_take_direct_commit, ime_take_key_commands, key_commands_from_macos_selectors,
 };
 pub(in crate::runtime) use edit::{
     input_prep_flags, placeholder_measure_key, prepare_secure_input_text, single_line_scroll,

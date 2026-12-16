@@ -205,7 +205,7 @@ pub(crate) fn ime(
     ime_state: &mut ImeSync,
     ime: WIme,
 ) -> ImeOutcome {
-    crate::runtime::hooks::host_ime(rt, has_on_ime, window, ime_state, ime)
+    super::super::ime_hooks::host_ime(rt, has_on_ime, window, ime_state, ime)
 }
 
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
