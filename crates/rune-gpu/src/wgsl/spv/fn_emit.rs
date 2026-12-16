@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 use super::calls::{is_float, is_handle_type};
+use super::texture::LocalConst;
 use crate::wgsl::check::{FieldBinding, Scalar, Type};
 use crate::wgsl::{WgslError, WgslStage};
 
@@ -13,6 +14,8 @@ use crate::wgsl::{WgslError, WgslStage};
 pub(super) enum LocalSlot {
     /// Immutable SSA value (`let` or function parameter).
     Value(Val),
+    /// Function-local `const` retaining its evaluated integer/offset value for shadowing checks.
+    Const { val: Val, cval: Option<LocalConst> },
     /// Mutable `OpVariable ... Function` pointer.
     Var { ptr_id: u32, ty: Type },
     /// `OpTypePointer UniformConstant` handle parameter (texture or sampler passed to helper fn).
@@ -273,8 +276,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
                 let hint = ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
+                let is_const = matches!(stmt, Stmt::Const { .. });
+                let cval = (is_const && matches!(hint, None | Some(Type::Scalar(Scalar::I32) | Type::Vec(2, Scalar::I32)))).then(|| self.eval_local_const(init)).transpose()?.flatten();
                 let v = self.emit_expr(init, hint.as_ref())?;
-                self.locals.insert(name.clone(), LocalSlot::Value(v));
+                let slot = if is_const { LocalSlot::Const { val: v, cval } } else { LocalSlot::Value(v) };
+                self.locals.insert(name.clone(), slot);
                 Ok(())
             }
             Stmt::Var { name, ty, init, .. } => {
@@ -615,7 +621,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             Expr::Ident(name) => {
                 if let Some(slot) = self.locals.get(name).cloned() {
                     return match slot {
-                        LocalSlot::Value(v) => Ok(v),
+                        LocalSlot::Value(v) | LocalSlot::Const { val: v, .. } => Ok(v),
                         LocalSlot::Var { ptr_id, ty } => self.load_from_ptr(ptr_id, &ty, SC_FUNCTION),
                         LocalSlot::HandlePtr { ptr_id, ty, ms } => {
                             let spv_ty = self.b.intern_type(self.b.handle_spv_type(&ty, ms)?)?;
