@@ -46,6 +46,7 @@ impl TextEdit {
             substitutions: TextSubstitutions::NONE,
             text_replacements: None,
             quote_style: None,
+            drag_anchor: amend::DragAnchorSlot::default(),
         }
     }
 
@@ -363,6 +364,7 @@ impl TextEdit {
         wipe(&mut self.text);
         self.text = text;
         self.content_rev.bump();
+        self.clear_drag_anchor();
         self.anchor = self.text.len();
         self.focus = self.anchor;
         self.secondary.clear();

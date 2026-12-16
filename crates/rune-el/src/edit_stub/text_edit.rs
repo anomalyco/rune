@@ -140,6 +140,16 @@ impl TextEdit {
     }
     pub fn amend_text(&mut self, text: impl Into<String>) { self.replace_text(text); }
     pub fn replace_text_recorded(&mut self, text: impl Into<String>) { self.replace_text(text); }
+    #[doc(hidden)]
+    pub fn set_drag_anchor(&mut self, _id: u64, _origin: (usize, usize), _additive_base: Option<Vec<SavedCaret>>) {}
+    #[doc(hidden)]
+    pub fn clear_drag_anchor(&mut self) {}
+    #[doc(hidden)]
+    pub fn has_drag_anchor(&mut self, _id: u64) -> bool { false }
+    #[doc(hidden)]
+    pub fn extend_drag_anchor(&mut self, _id: u64, _at: (usize, usize), _affinity: Affinity, _node_is_secure: bool) {}
+    #[doc(hidden)]
+    pub fn map_amend_range_from(&self, _old: &str, range: (usize, usize)) -> (usize, usize) { range }
     pub fn is_pristine(&self) -> bool { true }
     pub fn mark_edited(&mut self) {}
     pub fn has_history(&self) -> bool { false }

@@ -43,15 +43,12 @@ enum Capture {
 pub(in crate::runtime) struct InputClick {
     /// The run of non-Shift presses on inputs.
     pub(super) presses: press_run::PressRun,
-    /// What the press that started the current selection selects by, and the unit range it
-    /// began on, which a drag keeps whole. They outlive the press: drag steps it queued still
-    /// read them after the release.
+    /// What the press that started the current selection selects by, and the nonzero token
+    /// pairing it with the live `TextEdit`'s drag anchor. Both outlive the press so queued drag
+    /// steps still execute after release unless invalidated.
     pub(super) unit: Unit,
-    pub(super) origin: (usize, usize),
-    /// Existing carets snapshotted on an additive multi-caret press (`El::multi_caret_click`),
-    /// restored and merged on each drag move so dragging extends only the newly added caret and
-    /// dragging back off an earlier caret restores it losslessly.
-    pub(super) additive_base: Option<Vec<crate::edit::SavedCaret>>,
+    pub(super) gesture_id: u64,
+    next_gesture_id: u64,
     capture: Capture,
     /// Queued press/drag steps paired with `Action::Focus` entries in `Runtime::queue`.
     steps: VecDeque<(String, Step)>,
@@ -68,9 +65,16 @@ impl InputClick {
     /// The runtime's held press is an input-selection press.
     pub(in crate::runtime) fn captured(&self) -> bool { matches!(self.capture, Capture::Held { .. }) }
 
+    pub(super) fn begin_gesture(&mut self) -> u64 {
+        let id = self.next_gesture_id.wrapping_add(1).max(1);
+        self.next_gesture_id = id;
+        self.gesture_id = id;
+        id
+    }
+
     pub(in crate::runtime) fn clear(&mut self) {
         self.presses.clear();
-        self.additive_base = None;
+        self.gesture_id = 0;
         self.capture = Capture::Free;
         self.cancel_drag_steps();
     }
@@ -94,7 +98,7 @@ impl InputClick {
     /// The field stops following the press: queued drag steps do nothing, and the press keeps
     /// the pointer until it releases.
     pub(in crate::runtime) fn drop_drag(&mut self) {
-        self.additive_base = None;
+        self.gesture_id = 0;
         if let Capture::Held { dragging } = &mut self.capture { *dragging = None; }
         self.cancel_drag_steps();
     }
@@ -669,6 +673,9 @@ impl RuntimeCore {
                 }
             }
         }
+        if matches!(step, Step::Drag) {
+            return self.apply_input_drag_step(app, i, &path, x, y, one);
+        }
         let selection_change = self.tree.nodes[i].input.as_ref().and_then(|inp| inp.selection_change.clone());
         let Some(access) = self.tree.nodes[i].input.as_ref().and_then(|inp| inp.access.clone()) else {
             self.edit.drop_input_drag();
@@ -718,6 +725,7 @@ impl RuntimeCore {
                     e.break_history_group();
                     e.clear_typing_style();
                     if e.preedit().is_some() {
+                        e.clear_drag_anchor();
                         self.edit.clear_input_click();
                         one.commit = one.commit.instant();
                         return true;
@@ -736,7 +744,8 @@ impl RuntimeCore {
                                 },
                             );
                         } else {
-                            self.edit.input_click.additive_base = None;
+                            e.clear_drag_anchor();
+                            drop_drag = true;
                         }
                     }
                     e.carets() != before
@@ -750,40 +759,7 @@ impl RuntimeCore {
                 one.commit = one.commit.instant();
                 true
             }
-            Step::Drag => {
-                if self.kbd.focus.path() != Some(path.as_str()) {
-                    self.edit.drop_input_drag();
-                    return false;
-                }
-                let changed_sel = {
-                    let Some(e) = access(app.states()) else {
-                        self.edit.drop_input_drag();
-                        return false;
-                    };
-                    e.set_single_line(single);
-                    if e.preedit().is_some() {
-                        self.edit.clear_input_click();
-                        return false;
-                    }
-                    let before = e.carets();
-                    {
-                        let mut e = EditOverrideGuard::new(e, overrides);
-                        let Some(h) = super::field_lines::resolve_input_hit(&e, geometry.as_deref().zip(geom_point), layout.as_ref().zip(point), s, single) else { return false };
-                        super::additive::apply_drag_selection(&self.edit.input_click, &mut e, h, node_is_secure);
-                    }
-                    if e.carets() == before {
-                        return false;
-                    }
-                    e.break_history_group();
-                    true
-                };
-                if changed_sel && let Some(selection_change) = selection_change {
-                    selection_change(app.states(), one);
-                }
-                one.commit = one.commit.instant();
-                true
-            }
-            Step::Cancelled => false,
+            Step::Drag | Step::Cancelled => false,
         }
     }
 }

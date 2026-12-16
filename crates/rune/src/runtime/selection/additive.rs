@@ -1,6 +1,6 @@
 //! Additive multi-caret pointer clicks, collapsed-caret toggling, and single-caret additive drags
 //! (`El::multi_caret_click`).
-use super::selectable::{Unit, extend};
+use super::selectable::Unit;
 use super::*;
 
 /// Whether modifier state `mods` activates additive multi-caret pointer clicks for `mode` on
@@ -49,11 +49,11 @@ pub(super) fn apply_down_selection(
     args: DownSelectionArgs,
 ) -> bool {
     if args.mods.shift {
-        click.additive_base = None;
         let anchor = e.anchor;
         click.unit = Unit::Char;
-        click.origin = (anchor, anchor);
         e.set_selection(anchor, h.caret);
+        let id = click.begin_gesture();
+        e.set_drag_anchor(id, (anchor, anchor), None);
         return false;
     }
     let unit = match args.clicks {
@@ -83,44 +83,138 @@ pub(super) fn apply_down_selection(
             && e.remove_collapsed_caret_at(origin.0)
         {
             click.presses.clear();
-            click.additive_base = None;
+            click.gesture_id = 0;
+            e.clear_drag_anchor();
             return true;
         }
         let base = e.snapshot_carets();
         click.unit = unit;
-        click.origin = origin;
         e.set_primary_with_saved_carets(origin.0, origin.1, h.side, &base);
-        click.additive_base = Some(base);
+        let id = click.begin_gesture();
+        e.set_drag_anchor(id, origin, Some(base));
         return false;
     }
-    click.additive_base = None;
     click.unit = unit;
-    click.origin = origin;
     e.set_selection(origin.0, origin.1);
     // A caret put down where two runs meet stays on the side pressed.
     if origin == (h.caret, h.caret) {
         e.affinity = h.side;
     }
+    let id = click.begin_gesture();
+    e.set_drag_anchor(id, origin, None);
     false
 }
 
-/// Applies a `Step::Drag` selection update, extending only the newly added caret when an additive
-/// drag is active (`click.additive_base` is `Some`), or replacing the selection otherwise.
-pub(super) fn apply_drag_selection(
-    click: &super::click::InputClick,
-    e: &mut crate::edit::TextEdit,
-    h: super::click::Hit,
-    node_is_secure: bool,
-) {
-    let at = super::click::unit_at(e, h, click.unit);
-    let (anchor, focus) = extend(click.origin, at);
-    if !node_is_secure
-        && !e.is_secure()
-        && let Some(base) = click.additive_base.as_deref()
-    {
-        e.set_primary_with_saved_carets(anchor, focus, h.side, base);
-    } else {
-        e.set_selection(anchor, focus);
+impl RuntimeCore {
+    /// Applies a queued `Step::Drag` for focused input `i` using the drag anchor owned by the live
+    /// `TextEdit`, remapping a same-turn uncommitted `amend_text` hit from the drawn snapshot.
+    pub(super) fn apply_input_drag_step(
+        &mut self,
+        app: &mut dyn AppDriver,
+        i: usize,
+        path: &str,
+        x: f32,
+        y: f32,
+        one: &mut Tx,
+    ) -> bool {
+        if self.kbd.focus.path() != Some(path) {
+            self.edit.drop_input_drag();
+            return false;
+        }
+        let (selection_change, access, single, mut overrides, geometry) = {
+            let Some(inp) = self.tree.nodes[i].input.as_deref() else {
+                self.edit.drop_input_drag();
+                return false;
+            };
+            let Some(access) = inp.access.clone() else {
+                self.edit.drop_input_drag();
+                return false;
+            };
+            (
+                inp.selection_change.clone(),
+                access,
+                inp.single_line,
+                super::click::ViewEditOverrides::from_input(inp),
+                inp.geometry.clone(),
+            )
+        };
+        let geom_point = geometry.as_ref().and_then(|_| self.input_geometry_point(i, x, y));
+        let layout = self.tree.nodes[i].text_layout().cloned();
+        let point = self.input_text_point(i, x, y);
+        let s = self.env.scale;
+        let node_is_secure = self.tree.node_is_secure(i);
+        let gesture_id = self.edit.input_click.gesture_id;
+        let unit = self.edit.input_click.unit;
+        let changed_sel = {
+            let Some(e) = access(app.states()) else {
+                self.edit.drop_input_drag();
+                return false;
+            };
+            e.set_single_line(single);
+            if e.preedit().is_some() {
+                e.clear_drag_anchor();
+                self.edit.clear_input_click();
+                return false;
+            }
+            if !e.has_drag_anchor(gesture_id) {
+                self.edit.drop_input_drag();
+                return false;
+            }
+            let Some(committed) = self.tree.nodes[i].input.as_deref() else {
+                self.edit.drop_input_drag();
+                return false;
+            };
+            let drawn = &committed.edit;
+            let same_text = drawn.content_revision() == e.content_revision()
+                && drawn.text == e.text
+                && drawn.is_secure() == e.is_secure()
+                && drawn.is_revealed() == e.is_revealed();
+            let before = e.carets();
+            if same_text {
+                let mut e = super::click::EditOverrideGuard::new(e, overrides);
+                let Some(h) = super::field_lines::resolve_input_hit(
+                    &e,
+                    geometry.as_deref().zip(geom_point),
+                    layout.as_ref().zip(point),
+                    s,
+                    single,
+                ) else {
+                    return false;
+                };
+                let at = super::click::unit_at(&e, h, unit);
+                e.extend_drag_anchor(gesture_id, at, h.side, node_is_secure);
+            } else if drawn.same_model(e) {
+                let Some(h) = super::field_lines::resolve_input_hit(
+                    drawn,
+                    geometry.as_deref().zip(geom_point),
+                    layout.as_ref().zip(point),
+                    s,
+                    single,
+                ) else {
+                    return false;
+                };
+                let at_drawn = super::click::unit_at(drawn, h, unit);
+                let at = e.map_amend_range_from(&drawn.text, at_drawn);
+                overrides.concealed = None;
+                overrides.replacements = None;
+                let mut e = super::click::EditOverrideGuard::new(e, overrides);
+                e.extend_drag_anchor(gesture_id, at, h.side, node_is_secure);
+            } else {
+                e.clear_drag_anchor();
+                self.edit.drop_input_drag();
+                return false;
+            }
+            if e.carets() == before {
+                return false;
+            }
+            e.break_history_group();
+            true
+        };
+        if changed_sel && let Some(selection_change) = selection_change {
+            selection_change(app.states(), one);
+        }
+        one.commit = one.commit.instant();
+        true
     }
 }
 

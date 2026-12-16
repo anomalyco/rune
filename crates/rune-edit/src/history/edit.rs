@@ -58,6 +58,7 @@ impl TextEdit {
 
     /// Text bytes `at..at + len` become `with`, and the rest of the document `meta`.
     fn restore(&mut self, (at, len, with): (usize, usize, &str), meta: &Meta, shifts: &[TransformShift], reverse: bool) {
+        self.clear_drag_anchor();
         if &self.text[at..at + len] != with {
             let (prev_hash, new_hash) = crate::replace::fx_hash_splice_pair(
                 self.text.as_bytes(),

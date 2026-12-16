@@ -373,3 +373,160 @@ fn undo_group_and_history_json_round_trip_after_amend() {
     restored.redo();
     assert_eq!((restored.text.as_str(), restored.focus), ("ABİC", 5));
 }
+
+#[test]
+fn drag_anchor_remaps_across_amend_for_insert_delete_multibyte_and_additive() {
+    assert_eq!(std::mem::size_of::<DragAnchorSlot>(), std::mem::size_of::<usize>());
+
+    // Prefix insert shifts a character-drag anchor in lockstep with the selection.
+    let mut e = TextEdit::new("a\none two three four\nlast");
+    e.set_caret(7);
+    e.set_drag_anchor(7, (7, 7), None);
+    e.amend_text("abcdefg\none two three four\nlast");
+    assert!(e.has_drag_anchor(7));
+    e.extend_drag_anchor(7, (26, 26), Affinity::Downstream, false);
+    assert_eq!((e.anchor, e.focus), (13, 26));
+    assert_eq!(e.selected(), "wo three four");
+
+    // Word-drag anchor survives multibyte expansion (`i` -> `İ`) and backward reversal.
+    let mut w = TextEdit::new("i\none two three");
+    w.set_selection(6, 9);
+    w.set_drag_anchor(9, (6, 9), None);
+    w.amend_text("İ\none two three");
+    assert!(w.has_drag_anchor(9));
+    w.extend_drag_anchor(9, (3, 6), Affinity::Downstream, false);
+    assert_eq!((w.anchor, w.focus), (10, 3));
+    assert_eq!(w.selected(), "one two");
+
+    // Additive caret baseline remaps across prefix deletion, resets column/affinity, and restores
+    // the earlier caret after dragging across and back off it.
+    let mut a = TextEdit::new("abcdefg\none two three four");
+    a.set_caret(12);
+    let mut base = a.snapshot_carets();
+    base[0].column = Column::Kept(42.0);
+    base[0].affinity = Affinity::Upstream;
+    a.set_primary_with_saved_carets(22, 22, Affinity::Upstream, &base);
+    a.set_drag_anchor(3, (22, 22), Some(base));
+    a.amend_text("a\none two three four");
+    let remapped = a.drag_anchor.0.as_ref().unwrap().additive_base.as_ref().unwrap()[0];
+    assert_eq!((remapped.anchor, remapped.focus), (6, 6));
+    assert_eq!(remapped.column, Column::Free);
+    assert_eq!(remapped.affinity, Affinity::Downstream);
+    a.extend_drag_anchor(3, (2, 2), Affinity::Downstream, false);
+    assert_eq!(a.carets(), vec![Caret::selection(16, 2)]);
+    a.extend_drag_anchor(3, (10, 10), Affinity::Downstream, false);
+    assert_eq!(a.carets(), vec![Caret::selection(16, 10), Caret::caret(6)]);
+    // A secure node drops the additive baseline during extension.
+    a.extend_drag_anchor(3, (10, 10), Affinity::Downstream, true);
+    assert_eq!(a.carets(), vec![Caret::selection(16, 10)]);
+    // No-op amend keeps the live anchor valid.
+    a.amend_text("a\none two three four");
+    assert!(a.has_drag_anchor(3));
+
+    // map_amend_range_from mirrors amend_text's diff-based mapping for ASCII and multibyte edits.
+    let shifted = TextEdit::new("abcdefg one two");
+    assert_eq!(shifted.map_amend_range_from("a one two", (6, 9)), (12, 15));
+    let wide = TextEdit::new("İx");
+    assert_eq!(wide.map_amend_range_from("ix", (1, 2)), (2, 3));
+}
+
+#[test]
+fn drag_anchor_invalidation_security_and_snapshot_semantics() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let hash_of = |e: &TextEdit| {
+        let mut h = DefaultHasher::new();
+        e.hash(&mut h);
+        h.finish()
+    };
+
+    // Logical equality, Hash, and Debug ignore the active drag anchor.
+    let plain = TextEdit::new("hello");
+    let mut with_anchor = plain.clone();
+    with_anchor.set_drag_anchor(4, (1, 3), None);
+    assert_eq!(plain, with_anchor);
+    assert_eq!(hash_of(&plain), hash_of(&with_anchor));
+    assert_eq!(format!("{plain:?}"), format!("{with_anchor:?}"));
+
+    // Clone preserves the drag anchor across functional clone + amend_text; snapshots and pool
+    // resets clear it.
+    let mut cloned = with_anchor.clone();
+    cloned.amend_text("XXhello");
+    assert!(cloned.has_drag_anchor(4));
+    assert_eq!(cloned.drag_anchor.0.as_ref().unwrap().origin, (3, 5));
+
+    let mut snap = with_anchor.view_snapshot();
+    assert!(!snap.has_drag_anchor(4));
+    let mut dst = with_anchor.clone();
+    with_anchor.refresh_view_snapshot_into(&mut dst);
+    assert!(dst.drag_anchor.0.is_none());
+    let mut pooled = with_anchor.clone();
+    assert!(pooled.reset_for_non_secure_pool());
+    assert!(pooled.drag_anchor.0.is_none());
+
+    // Zero id and mismatched id clear the anchor.
+    let mut z = TextEdit::new("abc");
+    z.set_drag_anchor(1, (1, 1), None);
+    z.set_drag_anchor(0, (1, 1), None);
+    assert!(z.drag_anchor.0.is_none());
+    z.set_drag_anchor(1, (1, 1), None);
+    assert!(!z.has_drag_anchor(2));
+    assert!(!z.has_drag_anchor(1));
+
+    // insert, replace_text, and same-text replace_text_recorded invalidate.
+    let mut e = TextEdit::new("abc");
+    e.set_drag_anchor(1, (1, 1), None);
+    e.insert("d");
+    assert!(!e.has_drag_anchor(1));
+
+    e.set_drag_anchor(1, (1, 1), None);
+    e.replace_text("abcd");
+    assert!(e.drag_anchor.0.is_none());
+
+    e.set_drag_anchor(1, (1, 1), None);
+    e.replace_text_recorded("abcd");
+    assert!(e.drag_anchor.0.is_none());
+
+    // Undo/redo (including metadata-only undo that keeps content_revision unchanged) invalidate.
+    let mut rich = TextEdit::new("hello").rich();
+    rich.set_selection(0, 5);
+    rich.toggle_mark(Mark::Bold);
+    let rev = rich.content_revision();
+    rich.set_drag_anchor(1, (1, 1), None);
+    rich.undo();
+    assert_eq!(rich.content_revision(), rev);
+    assert!(rich.drag_anchor.0.is_none());
+    rich.set_drag_anchor(1, (1, 1), None);
+    rich.redo();
+    assert!(rich.drag_anchor.0.is_none());
+
+    // Direct same-length mutation invalidates both directly and before a no-op amend_text.
+    let mut raw = TextEdit::new("abc");
+    raw.set_drag_anchor(1, (1, 1), None);
+    raw.text = "xyz".into();
+    raw.amend_text("xyz");
+    assert!(raw.drag_anchor.0.is_none());
+    raw.text = "abc".into();
+    assert!(!raw.has_drag_anchor(1));
+
+    // Non-secure -> secure immediately drops any plaintext hash; secure amend remaps without
+    // storing a plaintext hash; set_revealed and set_secure(false) invalidate.
+    let mut sec = TextEdit::new("ab_cd");
+    sec.set_drag_anchor(2, (3, 3), None);
+    assert!(sec.drag_anchor.0.as_ref().unwrap().text_hash.is_some());
+    sec.set_secure(true);
+    assert!(sec.drag_anchor.0.is_none());
+    sec.set_drag_anchor(5, (3, 3), None);
+    assert!(sec.drag_anchor.0.as_ref().unwrap().text_hash.is_none());
+    sec.amend_text("aXXb_cd");
+    assert!(sec.drag_anchor.0.as_ref().unwrap().text_hash.is_none());
+    assert!(sec.has_drag_anchor(5));
+    sec.extend_drag_anchor(5, (7, 7), Affinity::Downstream, false);
+    assert_eq!((sec.anchor, sec.focus), (5, 7));
+    sec.set_revealed(true);
+    assert!(!sec.has_drag_anchor(5));
+    sec.set_drag_anchor(6, (1, 1), None);
+    sec.set_secure(false);
+    assert!(sec.drag_anchor.0.is_none());
+}

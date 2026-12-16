@@ -23,6 +23,83 @@ fn map_offset(old: &str, new: &str, pre: usize, old_mid: usize, new_mid: usize, 
     }
 }
 
+#[derive(Clone)]
+struct DragAnchor {
+    id: u64,
+    origin: (usize, usize),
+    additive_base: Option<Vec<SavedCaret>>,
+    rev: u64,
+    text_len: usize,
+    /// Non-secure FxHash of `text`; always `None` when `secure` so plaintext fingerprints are
+    /// never retained on secret fields.
+    text_hash: Option<u64>,
+}
+
+impl DragAnchor {
+    #[inline]
+    fn text_hash(text: &str, secure: bool) -> Option<u64> {
+        (!secure).then(|| secure::fx_hash_bytes(text.as_bytes()))
+    }
+
+    #[inline]
+    fn matches_live(&self, text: &str, secure: bool, rev: u64) -> bool {
+        self.rev == rev
+            && self.text_len == text.len()
+            && if secure {
+                self.text_hash.is_none()
+            } else {
+                self.text_hash == Some(secure::fx_hash_bytes(text.as_bytes()))
+            }
+    }
+
+    fn remap(
+        &mut self,
+        old: &str,
+        new: &str,
+        pre: usize,
+        old_mid: usize,
+        new_mid: usize,
+        secure: bool,
+        rev: u64,
+    ) {
+        self.origin.0 = map_offset(old, new, pre, old_mid, new_mid, self.origin.0);
+        self.origin.1 = map_offset(old, new, pre, old_mid, new_mid, self.origin.1);
+        if let Some(base) = &mut self.additive_base {
+            for c in base {
+                c.anchor = map_offset(old, new, pre, old_mid, new_mid, c.anchor);
+                c.focus = map_offset(old, new, pre, old_mid, new_mid, c.focus);
+                c.column = Column::Free;
+                c.affinity = Affinity::Downstream;
+            }
+        }
+        self.rev = rev;
+        self.text_len = new.len();
+        self.text_hash = Self::text_hash(new, secure);
+    }
+}
+
+/// Optional boxed active drag anchor kept inline as one pointer on [`TextEdit`].
+/// Preserved across [`Clone`] for functional `edit.clone()` + `amend_text` updates and excluded
+/// from logical equality, hashing, and view snapshots.
+#[derive(Clone, Default)]
+pub(crate) struct DragAnchorSlot(Option<Box<DragAnchor>>);
+
+impl DragAnchorSlot {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl PartialEq for DragAnchorSlot {
+    #[inline]
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DragAnchorSlot {}
+
 impl TextEdit {
     /// Replace `self.text` as part of the edit just made, for shaping or filtering user input
     /// inside `on_input_change` (such as locale-aware upper-casing or stripping disallowed
@@ -59,6 +136,14 @@ impl TextEdit {
     }
 
     fn amend_text_inner(&mut self, mut next: String) {
+        if self
+            .drag_anchor
+            .0
+            .as_deref()
+            .is_some_and(|g| !g.matches_live(&self.text, self.secure, self.content_rev.get()))
+        {
+            self.drag_anchor.clear();
+        }
         if next == self.text {
             if self.secure {
                 wipe(&mut next);
@@ -73,8 +158,11 @@ impl TextEdit {
             self.anchor = map_offset(&self.text, &next, pre, old_mid, new_mid, self.anchor);
             self.focus = map_offset(&self.text, &next, pre, old_mid, new_mid, self.focus);
             let mut old = std::mem::replace(&mut self.text, next);
-            wipe(&mut old);
             self.content_rev.bump();
+            if let Some(g) = self.drag_anchor.0.as_deref_mut() {
+                g.remap(&old, &self.text, pre, old_mid, new_mid, true, self.content_rev.get());
+            }
+            wipe(&mut old);
             self.column = Column::Free;
             self.affinity = Affinity::Downstream;
             self.sync_invariants();
@@ -96,6 +184,9 @@ impl TextEdit {
             c.focus = map_offset(&old, &self.text, pre, old_mid, new_mid, c.focus);
             c.column = Column::Free;
             c.affinity = Affinity::Downstream;
+        }
+        if let Some(g) = self.drag_anchor.0.as_deref_mut() {
+            g.remap(&old, &self.text, pre, old_mid, new_mid, false, self.content_rev.get());
         }
 
         // Remap inline marks; drop any pill whose own bytes were modified.
@@ -290,11 +381,100 @@ impl TextEdit {
         self.replace_text_recorded_inner(text.into());
     }
 
+    /// Records the active pointer-drag anchor and optional additive caret baseline so
+    /// [`Self::amend_text`] remaps them alongside the model's carets.
+    #[doc(hidden)]
+    pub fn set_drag_anchor(
+        &mut self,
+        id: u64,
+        origin: (usize, usize),
+        additive_base: Option<Vec<SavedCaret>>,
+    ) {
+        if id == 0 {
+            self.drag_anchor.clear();
+            return;
+        }
+        self.drag_anchor.0 = Some(Box::new(DragAnchor {
+            id,
+            origin,
+            additive_base: if self.secure { None } else { additive_base },
+            rev: self.content_rev.get(),
+            text_len: self.text.len(),
+            text_hash: DragAnchor::text_hash(&self.text, self.secure),
+        }));
+    }
+
+    /// Clears any active pointer-drag anchor recorded on this model.
+    #[doc(hidden)]
+    pub fn clear_drag_anchor(&mut self) {
+        self.drag_anchor.clear();
+    }
+
+    /// Returns `true` when this model holds a live drag anchor matching `id` and the current
+    /// document text, revision, and security mode; clears any stale anchor and returns `false`
+    /// otherwise.
+    #[doc(hidden)]
+    pub fn has_drag_anchor(&mut self, id: u64) -> bool {
+        let valid = id != 0
+            && self.drag_anchor.0.as_deref().is_some_and(|g| {
+                g.id == id && g.matches_live(&self.text, self.secure, self.content_rev.get())
+            });
+        if !valid {
+            self.drag_anchor.clear();
+        }
+        valid
+    }
+
+    /// Extends the selection from the active drag anchor matching `id` to unit range `at`,
+    /// restoring any additive caret baseline without cloning it.
+    #[doc(hidden)]
+    pub fn extend_drag_anchor(
+        &mut self,
+        id: u64,
+        at: (usize, usize),
+        affinity: Affinity,
+        node_is_secure: bool,
+    ) {
+        let Some(g) = self.drag_anchor.0.take() else {
+            return;
+        };
+        if id == 0 || g.id != id || !g.matches_live(&self.text, self.secure, self.content_rev.get())
+        {
+            return;
+        }
+        let (anchor, focus) = if at.0 < g.origin.0 {
+            (g.origin.1, at.0)
+        } else {
+            (g.origin.0, at.1.max(g.origin.1))
+        };
+        if !node_is_secure
+            && !self.secure
+            && let Some(base) = g.additive_base.as_deref()
+        {
+            self.set_primary_with_saved_carets(anchor, focus, affinity, base);
+        } else {
+            self.set_selection(anchor, focus);
+        }
+        self.drag_anchor.0 = Some(g);
+    }
+
+    /// Maps a byte range `(a, b)` from pre-amend text `old` onto `self.text` with the same
+    /// diff-based offset rule as [`Self::amend_text`].
+    #[doc(hidden)]
+    pub fn map_amend_range_from(&self, old: &str, (a, b): (usize, usize)) -> (usize, usize) {
+        let (pre, old_mid, new_mid) = diff(old, &self.text);
+        (
+            map_offset(old, &self.text, pre, old_mid, new_mid, a),
+            map_offset(old, &self.text, pre, old_mid, new_mid, b),
+        )
+    }
+
     fn replace_text_recorded_inner(&mut self, next: String) {
         if self.secure {
             self.replace_text(next);
             return;
         }
+        self.clear_drag_anchor();
         self.sync_invariants();
         self.break_history_group();
         let already_plain =

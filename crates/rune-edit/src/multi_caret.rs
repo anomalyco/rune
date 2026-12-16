@@ -85,10 +85,10 @@ impl CaretStamp {
 /// [`TextEdit::restore_carets`] or [`TextEdit::set_primary_with_saved_carets`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SavedCaret {
-    anchor: usize,
-    focus: usize,
-    column: Column,
-    affinity: Affinity,
+    pub(crate) anchor: usize,
+    pub(crate) focus: usize,
+    pub(crate) column: Column,
+    pub(crate) affinity: Affinity,
 }
 
 impl SavedCaret {
