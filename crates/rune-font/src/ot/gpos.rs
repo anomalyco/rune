@@ -3,7 +3,9 @@ use core::cmp::Ordering;
 use crate::be::{F2Dot14, slice_at, tags, tail_at, u16_at};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
-use crate::ot::context::{ContextMatch, match_chain_context, match_context, nth_non_ignored};
+use crate::ot::context::{
+    ContextFilter, ContextMatch, match_chain_context, match_context, nth_non_ignored,
+};
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::gsub::MAX_NESTING_DEPTH;
 use crate::ot::layout::{
@@ -49,6 +51,7 @@ impl<'a> Gpos<'a> {
     pub(crate) fn apply_lookup(
         &self,
         lookup_idx: u16,
+        lookup_mask: u32,
         direction: Direction,
         gdef: Option<&Gdef<'_>>,
         ivs: Option<ItemVariationStore<'_>>,
@@ -64,11 +67,14 @@ impl<'a> Gpos<'a> {
         }
         let mut pos = 0usize;
         while pos < glyphs.len() {
-            if header.should_skip(gdef, glyphs[pos].gid) {
+            if (lookup_mask != 0 && (glyphs[pos].mask & lookup_mask) == 0)
+                || header.should_skip(gdef, glyphs[pos].gid)
+            {
                 pos += 1;
                 continue;
             }
-            if let Some(next) = self.apply_at(&header, pos, glyphs.len(), direction, gdef, ivs, coords, glyphs, budget, 0) {
+            let filter = ContextFilter { mask: lookup_mask, syllable: glyphs[pos].syllable };
+            if let Some(next) = self.apply_at(&header, filter, pos, glyphs.len(), direction, gdef, ivs, coords, glyphs, budget, 0) {
                 pos = next.max(pos + 1);
             } else {
                 pos += 1;
@@ -79,6 +85,7 @@ impl<'a> Gpos<'a> {
     fn apply_at(
         &self,
         header: &LookupHeader<'a>,
+        filter: ContextFilter,
         pos: usize,
         limit: usize,
         direction: Direction,
@@ -92,6 +99,9 @@ impl<'a> Gpos<'a> {
         if depth >= MAX_NESTING_DEPTH || pos >= glyphs.len() || pos >= limit || *budget == 0 {
             return None;
         }
+        if !filter.matches(glyphs[pos]) {
+            return None;
+        }
         for s in 0..header.subtable_count as usize {
             let Some((kind, sub)) = header.subtable(s, GPOS_EXTENSION) else {
                 continue;
@@ -103,10 +113,10 @@ impl<'a> Gpos<'a> {
                 GPOS_MARK_TO_BASE => apply_mark_to_base(sub, pos, gdef, ivs, coords, glyphs),
                 GPOS_MARK_TO_LIG => apply_mark_to_lig(sub, pos, gdef, ivs, coords, glyphs),
                 GPOS_MARK_TO_MARK => apply_mark_to_mark(sub, pos, gdef, header, ivs, coords, glyphs),
-                GPOS_CONTEXT => match_context(sub, glyphs, pos, limit, gdef, header)
-                    .map(|m| self.apply_context(m, pos, direction, header, gdef, ivs, coords, glyphs, budget, depth)),
-                GPOS_CHAIN_CONTEXT => match_chain_context(sub, glyphs, pos, limit, gdef, header)
-                    .map(|m| self.apply_context(m, pos, direction, header, gdef, ivs, coords, glyphs, budget, depth)),
+                GPOS_CONTEXT => match_context(sub, glyphs, pos, limit, filter, gdef, header)
+                    .map(|m| self.apply_context(m, filter, pos, direction, header, gdef, ivs, coords, glyphs, budget, depth)),
+                GPOS_CHAIN_CONTEXT => match_chain_context(sub, glyphs, pos, limit, filter, gdef, header)
+                    .map(|m| self.apply_context(m, filter, pos, direction, header, gdef, ivs, coords, glyphs, budget, depth)),
                 _ => None,
             };
             if next.is_some() {
@@ -120,6 +130,7 @@ impl<'a> Gpos<'a> {
     fn apply_context(
         &self,
         matched: ContextMatch<'a>,
+        filter: ContextFilter,
         pos: usize,
         direction: Direction,
         outer: &LookupHeader<'a>,
@@ -143,11 +154,15 @@ impl<'a> Gpos<'a> {
             let Some(inner) = self.layout.lookup(lookup_idx) else {
                 continue;
             };
-            if target >= glyphs.len() || inner.should_skip(gdef, glyphs[target].gid) {
+            if target >= glyphs.len()
+                || !filter.matches(glyphs[target])
+                || inner.should_skip(gdef, glyphs[target].gid)
+            {
                 continue;
             }
             let _ = self.apply_at(
                 &inner,
+                filter,
                 target,
                 matched.match_end,
                 direction,

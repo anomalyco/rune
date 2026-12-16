@@ -25,6 +25,8 @@ pub(crate) const ATTACH_MARK: u8 = 2;
 pub(crate) struct GlyphInfo {
     pub gid: GlyphId,
     pub cluster: u32,
+    pub codepoint: char,
+    pub mask: u32,
     pub x_advance: f32,
     pub y_advance: f32,
     pub x_offset: f32,
@@ -32,17 +34,22 @@ pub(crate) struct GlyphInfo {
     pub lig_id: u16,
     pub lig_comp: u8,
     pub lig_num_comps: u8,
+    pub syllable: u8,
+    pub indic_cat: u8,
+    pub indic_pos: u8,
     pub allow_rtlm: bool,
     pub attach_type: u8,
     pub attach_chain: i32,
 }
 
-/// Active lookup index and its resolved OpenType feature parameter value.
+/// Active lookup index, feature value, optional per-glyph mask (`0` = global), and execution stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LookupEntry {
     pub index: u16,
     pub value: u32,
     pub only_rtlm: bool,
+    pub mask: u32,
+    pub stage: u8,
 }
 
 /// Shared zero-copy header for OpenType `GSUB` and `GPOS` tables (v1.0 and v1.1).
@@ -217,13 +224,7 @@ impl<'a> LayoutTable<'a> {
         if value == 0 {
             return Ok(false);
         }
-        let feat_table = subst_table
-            .and_then(|st| lookup_feature_subst(st, feature_idx))
-            .or_else(|| {
-                let off = u16_at(self.feature_list, base + 4)? as usize;
-                tail_at(self.feature_list, off)
-            });
-        let Some(feat) = feat_table else {
+        let Some(feat) = self.feature_table(feature_idx, subst_table) else {
             return Ok(false);
         };
         let lc = u16_at(feat, 2).unwrap_or(0) as usize;
@@ -231,13 +232,32 @@ impl<'a> LayoutTable<'a> {
         try_reserve(out, take)?;
         for i in 0..take {
             if let Some(li) = u16_at(feat, 4 + i * 2) {
-                out.push(LookupEntry { index: li, value, only_rtlm: tag == tags::RTLM });
+                out.push(LookupEntry {
+                    index: li,
+                    value,
+                    only_rtlm: tag == tags::RTLM,
+                    mask: 0,
+                    stage: 0,
+                });
             }
         }
         Ok(tag == tags::KERN && take > 0)
     }
 
-    fn matching_feature_subst(&self, coords: &[F2Dot14]) -> Option<&'a [u8]> {
+    pub(crate) fn feature_table(
+        &self,
+        feature_idx: u16,
+        subst_table: Option<&'a [u8]>,
+    ) -> Option<&'a [u8]> {
+        subst_table
+            .and_then(|st| lookup_feature_subst(st, feature_idx))
+            .or_else(|| {
+                let off = u16_at(self.feature_list, 2 + feature_idx as usize * 6 + 4)? as usize;
+                tail_at(self.feature_list, off)
+            })
+    }
+
+    pub(crate) fn matching_feature_subst(&self, coords: &[F2Dot14]) -> Option<&'a [u8]> {
         let fv = self.feature_variations?;
         if u16_at(fv, 0) != Some(1) {
             return None;
