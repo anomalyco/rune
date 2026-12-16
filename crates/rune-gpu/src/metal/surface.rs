@@ -22,8 +22,8 @@ use crate::surface_hdr::{
     validate_color_space,
 };
 
-use super::format::{compact_pixel_format, try_pixel_format};
-use super::resource::{MetalTexture, TextureRaw};
+use super::format::{compact_pixel_format, try_pixel_format, try_view_pixel_format};
+use super::resource::{MetalTexture, TextureRaw, copy_view_formats};
 use super::submit::{IN_FLIGHT, PaceWake};
 use super::{MetalDevice, Obj, Shared, send_sync};
 
@@ -43,6 +43,7 @@ struct ConfiguredSurface {
     format: crate::types::TextureFormat,
     compact: Option<crate::CompactWideColorFormat>,
     usage: crate::types::TextureUsages,
+    view_formats: Option<Arc<[crate::types::TextureFormat]>>,
     /// Maximum in-flight GPU frames for this surface (`1` for 2-drawable double buffering, `2`
     /// for 3-drawable triple buffering), matching `CAMetalLayer.maximumDrawableCount - 1`.
     max_in_flight: usize,
@@ -292,10 +293,12 @@ impl MetalSurface {
             );
             return;
         };
-        if let Some(&bad_view) = config.view_formats.iter().find(|&&vf| try_pixel_format(vf).is_none()) {
+        if let Some(&bad_view) = config.view_formats.iter().find(|&&vf| {
+            try_view_pixel_format(config.format, Some(vf), crate::types::TextureAspect::All).is_none()
+        }) {
             device.shared.report(
                 crate::types::ErrorFilter::Validation,
-                super::unsupported_message(format_args!("surface view format {bad_view:?}")),
+                super::unsupported_message(format_args!("surface view format {bad_view:?} for {:?}", config.format)),
             );
             return;
         }
@@ -389,6 +392,7 @@ impl MetalSurface {
                     format: config.format,
                     compact: compact.map(|(fmt, _)| fmt),
                     usage: config.usage,
+                    view_formats: copy_view_formats(&config.view_formats),
                     max_in_flight,
                     overridden_auto_colorspace: saved,
                 });
@@ -458,9 +462,9 @@ impl MetalSurface {
             drop(layer_guard);
             return none(crate::types::SurfaceStatus::Outdated, None);
         }
-        let (shared, format, usage, max_in_flight) = match self.configured.lock().as_ref() {
-            Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.max_in_flight),
-            None => (None, crate::types::TextureFormat::Bgra8Unorm, crate::types::TextureUsages::RENDER_ATTACHMENT, IN_FLIGHT),
+        let (shared, format, usage, view_formats, max_in_flight) = match self.configured.lock().as_ref() {
+            Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.view_formats.clone(), cfg.max_in_flight),
+            None => (None, crate::types::TextureFormat::Bgra8Unorm, crate::types::TextureUsages::RENDER_ATTACHMENT, None, IN_FLIGHT),
         };
         if self.is_occluded() {
             drop(layer_guard);
@@ -521,8 +525,8 @@ impl MetalSurface {
             shared.cancel_pace_wake(surface_id);
         }
         let raw = match &shared {
-            Some(s) => s.pool.make_drawable_texture(raw_texture, format, usage),
-            None => Arc::new(TextureRaw::drawable(raw_texture, format, usage)),
+            Some(s) => s.pool.make_drawable_texture(raw_texture, format, usage, view_formats),
+            None => Arc::new(TextureRaw::drawable(raw_texture, format, usage, view_formats)),
         };
         let texture = MetalTexture { raw, shared };
         (Some(texture), crate::types::SurfaceStatus::Good, output)

@@ -61,6 +61,7 @@ pub(crate) struct TextureRaw {
     /// Actual Metal pixel format backing `raw` (differs from `try_pixel_format(format)` for
     /// 4-byte extended-range `BGR10_XR` / `BGR10_XR_sRGB` drawables and compact targets).
     pub(super) mtl_format: MTLPixelFormat,
+    pub(super) view_formats: Option<Arc<[crate::types::TextureFormat]>>,
     pub(super) dimension: crate::types::TextureDimension,
     pub(super) raw_type: MTLTextureType,
     pub(super) sample_count: u32,
@@ -99,7 +100,7 @@ pub(crate) struct ViewRaw {
     pub(super) dimension: crate::types::TextureViewDimension,
     pub(super) sample_count: u32,
     pub(super) usage: crate::types::TextureUsages,
-    /// Logical `MetalDevice` identity (`Shared::device_id`), or `None` for `from_raw` / drawable.
+    /// Logical `MetalDevice` identity (`Shared::device_id`), or `None` for device-less `from_raw` / drawable.
     pub(super) device_id: Option<usize>,
     pub(super) drawable: bool,
     /// Its texture's in-flight usage counter, when the texture uses `MTLStorageMode::Shared`.
@@ -259,22 +260,40 @@ impl MetalBuffer {
 }
 
 
-fn texture_type(dimension: crate::types::TextureViewDimension, sample_count: u32) -> MTLTextureType {
+pub(super) fn copy_view_formats(formats: &[crate::types::TextureFormat]) -> Option<Arc<[crate::types::TextureFormat]>> {
+    (!formats.is_empty()).then(|| Arc::from(formats))
+}
+
+fn try_texture_type(dimension: crate::types::TextureViewDimension, sample_count: u32) -> Option<MTLTextureType> {
     use crate::types::TextureViewDimension as D;
     if sample_count > 1 {
         return match dimension {
-            D::D2 => MTLTextureType::Type2DMultisample,
-            D::D2Array => MTLTextureType::Type2DMultisampleArray,
-            other => super::unsupported!("multisampled {other:?} texture view"),
+            D::D2 => Some(MTLTextureType::Type2DMultisample),
+            D::D2Array => Some(MTLTextureType::Type2DMultisampleArray),
+            _ => None,
         };
     }
-    match dimension {
+    Some(match dimension {
         D::D1 => MTLTextureType::Type1D,
         D::D2 => MTLTextureType::Type2D,
         D::D2Array => MTLTextureType::Type2DArray,
         D::Cube => MTLTextureType::TypeCube,
         D::CubeArray => MTLTextureType::TypeCubeArray,
         D::D3 => MTLTextureType::Type3D,
+    })
+}
+
+fn valid_view_dimension(t: &TextureRaw, dimension: crate::types::TextureViewDimension, mips: u32, layers: u32) -> bool {
+    use crate::types::{TextureDimension as TD, TextureViewDimension as VD};
+    if t.sample_count > 1 {
+        return t.dimension == TD::D2 && dimension == VD::D2 && layers == 1 && mips == 1;
+    }
+    match (t.dimension, dimension) {
+        (TD::D1, VD::D1) | (TD::D3, VD::D3) | (TD::D2, VD::D2) => layers == 1,
+        (TD::D2, VD::D2Array) => true,
+        (TD::D2, VD::Cube) => layers == 6 && t.size.width == t.size.height,
+        (TD::D2, VD::CubeArray) => layers > 0 && layers % 6 == 0 && t.size.width == t.size.height,
+        _ => false,
     }
 }
 
@@ -300,10 +319,10 @@ fn texture_extent(raw: &Obj<dyn MTLTexture>, dimension: crate::types::TextureDim
 
 impl TextureRaw {
     /// A drawable's texture, which a surface hands out for one frame.
-    pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: crate::types::TextureFormat, usage: crate::types::TextureUsages) -> Self {
+    pub(super) fn drawable(raw: Obj<dyn MTLTexture>, format: crate::types::TextureFormat, usage: crate::types::TextureUsages, view_formats: Option<Arc<[crate::types::TextureFormat]>>) -> Self {
         let size = texture_extent(&raw, crate::types::TextureDimension::D2, 1);
         let mtl_format = raw.pixelFormat();
-        TextureRaw { raw: Some(raw), size, format, mtl_format, dimension: crate::types::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
+        TextureRaw { raw: Some(raw), size, format, mtl_format, view_formats, dimension: crate::types::TextureDimension::D2, raw_type: MTLTextureType::Type2D, sample_count: 1,
             layers: 1, mips: 1, usage, drawable: true, shared_storage: false, uses: None, lazy_init: None,
             zero_count: AtomicU64::new(0),
             owner: None, live: None }
@@ -367,7 +386,7 @@ impl MetalTexture {
             );
             return Self::invalid(shared, desc);
         };
-        if let Some(&bad_view) = desc.view_formats.iter().find(|&&vf| try_pixel_format(vf).is_none()) {
+        if let Some(&bad_view) = desc.view_formats.iter().find(|&&vf| try_view_pixel_format(desc.format, Some(vf), crate::types::TextureAspect::All).is_none()) {
             shared.report(
                 crate::types::ErrorFilter::Validation,
                 super::unsupported_message(format_args!("texture view format {bad_view:?}")),
@@ -405,7 +424,7 @@ impl MetalTexture {
         let uses = (is_shared && desc.usage.contains(crate::types::TextureUsages::COPY_DST)).then(|| Arc::new(TextureUses::new()));
         let lazy_init = (is_shared || lazy_clear_texture(desc, is_shared)).then(|| LazyInit::new(desc.mip_level_count, layers));
         let owner: Owner = Arc::new(OwnedTexturePurgeGuard { raw: mtl.clone(), uses: uses.clone() });
-        let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count, layers,
+        let raw = TextureRaw { raw: Some(mtl), size, format: desc.format, mtl_format, view_formats: copy_view_formats(desc.view_formats), dimension: desc.dimension, raw_type, sample_count, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: is_shared, uses, lazy_init,
             zero_count: AtomicU64::new(0),
             owner: Some(owner), live: Some(Live::new(&shared.textures)) };
@@ -440,7 +459,7 @@ impl MetalTexture {
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let mtl_format = try_pixel_format(desc.format).unwrap_or(MTLPixelFormat::Invalid);
         let raw = TextureRaw {
-            raw: None, size: desc.size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count, layers,
+            raw: None, size: desc.size, format: desc.format, mtl_format, view_formats: None, dimension: desc.dimension, raw_type, sample_count, layers,
             mips: desc.mip_level_count, usage: desc.usage, drawable: false, shared_storage: false, uses: None, lazy_init: None,
             zero_count: AtomicU64::new(0),
             owner: None, live: None,
@@ -449,20 +468,17 @@ impl MetalTexture {
     }
 
     /// Over `raw`, a texture made elsewhere that matches `desc`, kept valid by `owner`.
-    pub(crate) fn from_raw(raw: Obj<dyn MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner) -> Self {
+    pub(crate) fn from_raw(raw: Obj<dyn MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner, shared: Option<Arc<Shared>>) -> Self {
         let sample_count = desc.sample_count.max(1);
-        let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
+        let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1) };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
-        let stored_layers = desc.size.depth_or_array_layers.max(1);
-        let size = texture_extent(&raw, desc.dimension, stored_layers);
+        let size = texture_extent(&raw, desc.dimension, layers);
         let mtl_format = raw.pixelFormat();
         // At least one of each, as Metal's textures have: views count down from these.
-        let raw = TextureRaw { raw: Some(raw), size, format: desc.format, mtl_format, dimension: desc.dimension, raw_type, sample_count,
-            layers: stored_layers, mips: desc.mip_level_count.max(1), usage: desc.usage, drawable: false, shared_storage: false,
-            uses: None, lazy_init: None,
-            zero_count: AtomicU64::new(0),
-            owner: Some(owner), live: None };
-        MetalTexture { raw: Arc::new(raw), shared: None }
+        let raw = TextureRaw { raw: Some(raw), size, format: desc.format, mtl_format, view_formats: copy_view_formats(desc.view_formats),
+            dimension: desc.dimension, raw_type, sample_count, layers, mips: desc.mip_level_count.max(1), usage: desc.usage,
+            drawable: false, shared_storage: false, uses: None, lazy_init: None, zero_count: AtomicU64::new(0), owner: Some(owner), live: None };
+        MetalTexture { raw: Arc::new(raw), shared }
     }
 
     /// Creates a Metal texture view, validating usage/bounds/format and reusing the backing
@@ -521,8 +537,30 @@ impl MetalTexture {
             return make(None, t.mtl_format, safe_mips, safe_layers);
         }
         let (mips, layers) = (raw_mips, raw_layers);
+        if !valid_view_dimension(t, dimension, mips, layers) {
+            report(ErrorFilter::Validation, format!(
+                "texture view dimension {dimension:?} (mips {mips}, layers {layers}) is incompatible with {:?} texture ({}x{}, sample_count {})",
+                t.dimension, t.size.width, t.size.height, t.sample_count,
+            ));
+            return make(None, t.mtl_format, mips, layers);
+        }
+        let Some(raw_type) = try_texture_type(dimension, t.sample_count) else {
+            report(ErrorFilter::Validation, super::unsupported_message(format_args!("multisampled {dimension:?} texture view")));
+            return make(None, t.mtl_format, mips, layers);
+        };
+        let aspect_ok = match aspect {
+            crate::types::TextureAspect::All => true,
+            crate::types::TextureAspect::DepthOnly => t.format.has_depth_aspect(),
+            crate::types::TextureAspect::StencilOnly => t.format.has_stencil_aspect(),
+            _ => t.format.aspect_specific_format(aspect).is_some(),
+        };
+        if !aspect_ok {
+            report(ErrorFilter::Validation, format!("texture view aspect {aspect:?} is invalid for format {:?}", t.format));
+            return make(None, t.mtl_format, mips, layers);
+        }
         // Preserve compact wide-color (`BGR10_XR*`) and planar (`NV12`/`P010`) backing formats.
-        let view_format = if !t.format.is_combined_depth_stencil_format()
+        let view_format = if aspect == crate::types::TextureAspect::All
+            && !t.format.is_combined_depth_stencil_format()
             && (desc.format.is_none() || desc.format == Some(t.format))
         {
             Some(t.mtl_format)
@@ -533,7 +571,13 @@ impl MetalTexture {
             report(ErrorFilter::Validation, super::unsupported_message(format_args!("texture view format {format:?} (aspect {aspect:?})")));
             return make(None, t.mtl_format, mips, layers);
         };
-        let raw_type = texture_type(dimension, t.sample_count);
+        let needs_declared = aspect == crate::types::TextureAspect::All
+            && !t.format.is_depth_stencil_format()
+            && desc.format.is_some_and(|req| req != t.format);
+        if needs_declared && !t.view_formats.as_deref().is_some_and(|vfs| vfs.contains(&format)) {
+            report(ErrorFilter::Validation, format!("texture view format {format:?} was not declared in view_formats"));
+            return make(None, t.mtl_format, mips, layers);
+        }
         let whole = view_mtl_format == t.mtl_format && raw_type == t.raw_type
             && desc.base_mip_level == 0 && mips == t.mips
             && desc.base_array_layer == 0 && layers == t.layers;

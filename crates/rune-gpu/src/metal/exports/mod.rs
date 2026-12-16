@@ -322,7 +322,7 @@ impl Device {
         desc: &TextureDescriptor<'_>,
         owner: Owner,
     ) -> Texture {
-        Texture::new(MetalTexture::from_raw(raw, desc, owner))
+        Texture::new(MetalTexture::from_raw(raw, desc, owner, Some(self.0.shared.clone())))
     }
 
     /// Zero-copy `IOSurfaceRef` -> `MTLTexture` import via

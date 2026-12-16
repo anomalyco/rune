@@ -225,16 +225,21 @@ pub(crate) fn try_vertex_format(format: crate::types::VertexFormat) -> Option<MT
 }
 
 /// Metal pixel format for a texture view over a texture of `texture_format`, or `None` when the
-/// requested format or aspect is unsupported.
+/// requested format or aspect is unsupported or incompatible with `texture_format`.
 ///
-/// Combined depth-stencil formats use `X32_Stencil8` for stencil-only views and keep
-/// `Depth32Float_Stencil8` for depth-only views (Metal forbids aliasing combined depth-stencil
-/// textures to `Depth32Float`).
+/// Enforces WebGPU aspect-specific formats and sRGB-suffix-only view compatibility. Combined
+/// depth-stencil formats use `X32_Stencil8` for stencil-only views and keep `Depth32Float_Stencil8`
+/// for depth-only views (Metal forbids aliasing combined depth-stencil textures to `Depth32Float`).
 pub(super) fn try_view_pixel_format(
     texture_format: crate::types::TextureFormat,
     view_format: Option<crate::types::TextureFormat>,
     aspect: crate::types::TextureAspect,
 ) -> Option<MTLPixelFormat> {
+    let base = texture_format.aspect_specific_format(aspect)?;
+    let req = view_format.unwrap_or(base);
+    if req.remove_srgb_suffix() != base.remove_srgb_suffix() {
+        return None;
+    }
     if texture_format.is_combined_depth_stencil_format() {
         return match aspect {
             crate::types::TextureAspect::StencilOnly => Some(MTLPixelFormat::X32_Stencil8),
@@ -244,7 +249,7 @@ pub(super) fn try_view_pixel_format(
             _ => None,
         };
     }
-    try_pixel_format(view_format.unwrap_or(texture_format))
+    try_pixel_format(req)
 }
 
 #[cfg(test)]

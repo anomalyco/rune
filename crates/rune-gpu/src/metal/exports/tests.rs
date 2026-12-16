@@ -734,6 +734,9 @@ fragment float4 fs_stencil(texture2d<uint> tex [[texture(0)]]) {
 
 #[test]
 fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
+    use crate::types::{TextureAspect, TextureViewDimension};
+    use objc2_metal::{MTLDevice, MTLStorageMode, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage};
+
     let Some((device, _queue)) = open_metal() else { return };
     let expect_validation = |tex: &exports::Texture, desc: &TextureViewDescriptor<crate::types::Label<'_>>, why: &str| {
         let scope = device.push_error_scope(ErrorFilter::Validation);
@@ -785,6 +788,95 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     assert!(failed.raw.raw.raw.is_none());
     assert!(rune_core::task::block_on(oom_scope.pop()).is_some(), "expected OOM from injected TEXTURE_VIEW fault");
     assert!(aliasable.create_view(&TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() }).raw.raw.raw.is_some());
+
+    // Incompatible view_formats declared at texture creation are rejected.
+    let bad_vf_scope = device.push_error_scope(ErrorFilter::Validation);
+    let bad_vf_tex = device.create_texture(&exports::TextureDescriptor {
+        label: Some("bad_vf"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[TextureFormat::Bgra8Unorm],
+    });
+    assert!(bad_vf_tex.raw.raw.raw.is_none());
+    assert!(rune_core::task::block_on(bad_vf_scope.pop()).is_some());
+
+    // Dimension, cube, and multisample validation (must report Validation without panicking).
+    let d1 = device.create_texture(&exports::TextureDescriptor {
+        label: Some("d1"), size: Extent3d { width: 4, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D1,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    assert!(d1.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
+    expect_validation(&d1, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() }, "D1 as D2");
+    expect_validation(&d1, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "D1 as Cube");
+    expect_validation(&tex3d, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() }, "D3 as D2");
+    expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() }, "2-layer D2 without count=1");
+    expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "2-layer Cube");
+    expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::CubeArray), ..Default::default() }, "2-layer CubeArray");
+    let rect_cube = device.create_texture(&exports::TextureDescriptor {
+        label: Some("rect_cube"), size: Extent3d { width: 8, height: 4, depth_or_array_layers: 6 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    expect_validation(&rect_cube, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "non-square Cube");
+    expect_validation(&rect_cube, &TextureViewDescriptor { dimension: Some(TextureViewDimension::CubeArray), ..Default::default() }, "non-square CubeArray");
+    let sq_cube = device.create_texture(&exports::TextureDescriptor {
+        label: Some("sq_cube"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 6 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    assert!(sq_cube.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }).raw.raw.raw.is_some());
+    assert!(sq_cube.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::CubeArray), ..Default::default() }).raw.raw.raw.is_some());
+    let msaa = device.create_texture(&exports::TextureDescriptor {
+        label: Some("msaa"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 4, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    });
+    assert!(msaa.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
+    expect_validation(&msaa, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..Default::default() }, "MSAA as D2Array");
+    expect_validation(&msaa, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "MSAA as Cube");
+    expect_validation(&msaa, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D3), ..Default::default() }, "MSAA as D3");
+
+    // DepthOnly / StencilOnly / Plane0 rejected on color formats (even when format is None or Some(t.format)).
+    expect_validation(&no_alias, &TextureViewDescriptor { aspect: TextureAspect::StencilOnly, ..Default::default() }, "color StencilOnly");
+    expect_validation(&no_alias, &TextureViewDescriptor { aspect: TextureAspect::StencilOnly, format: Some(TextureFormat::Rgba8UnormSrgb), ..Default::default() }, "color StencilOnly same fmt");
+    expect_validation(&no_alias, &TextureViewDescriptor { aspect: TextureAspect::DepthOnly, ..Default::default() }, "color DepthOnly");
+    expect_validation(&no_alias, &TextureViewDescriptor { aspect: TextureAspect::Plane0, ..Default::default() }, "color Plane0");
+
+    // Incompatible format rejected even when PixelFormatView is already set via view_formats.
+    expect_validation(&aliasable, &TextureViewDescriptor { format: Some(TextureFormat::Bgra8Unorm), ..Default::default() }, "incompatible Bgra8Unorm alias");
+    expect_validation(&aliasable, &TextureViewDescriptor { format: Some(TextureFormat::Rgba8Uint), ..Default::default() }, "incompatible Rgba8Uint alias");
+
+    // Imported texture with PixelFormatView set still rejects undeclared format, and reports errors via device shared;
+    // imported 3D texture keeps layers == 1 and rejects base_array_layer >= 1.
+    let raw_2d_desc = MTLTextureDescriptor::new();
+    raw_2d_desc.setTextureType(MTLTextureType::Type2D);
+    raw_2d_desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm_sRGB);
+    raw_2d_desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
+    raw_2d_desc.setStorageMode(MTLStorageMode::Private);
+    // SAFETY: nonzero 2D dimensions within Metal limits.
+    unsafe { raw_2d_desc.setWidth(4); raw_2d_desc.setHeight(4); }
+    let raw_2d = device.raw_metal_device().newTextureWithDescriptor(&raw_2d_desc).expect("raw 2d");
+    let imported_2d = device.texture_from_metal(raw_2d, &exports::TextureDescriptor {
+        label: Some("imp_2d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[TextureFormat::Rgba8UnormSrgb],
+    }, Arc::new(()));
+    expect_validation(&imported_2d, &TextureViewDescriptor { format: Some(TextureFormat::Rgba8Unorm), ..Default::default() }, "undeclared alias with PixelFormatView");
+    let raw_3d_desc = MTLTextureDescriptor::new();
+    raw_3d_desc.setTextureType(MTLTextureType::Type3D);
+    raw_3d_desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+    raw_3d_desc.setUsage(MTLTextureUsage::ShaderRead);
+    raw_3d_desc.setStorageMode(MTLStorageMode::Private);
+    // SAFETY: nonzero 3D dimensions within Metal limits.
+    unsafe { raw_3d_desc.setWidth(4); raw_3d_desc.setHeight(4); raw_3d_desc.setDepth(4); }
+    let raw_3d = device.raw_metal_device().newTextureWithDescriptor(&raw_3d_desc).expect("raw 3d");
+    let imported_3d = device.texture_from_metal(raw_3d, &exports::TextureDescriptor {
+        label: Some("imp_3d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D3,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    }, Arc::new(()));
+    assert!(imported_3d.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
+    expect_validation(&imported_3d, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "imported 3D base_array_layer");
 
     // Invalid parent silently produces an invalid view without emitting errors.
     let bad_scope = device.push_error_scope(ErrorFilter::Validation);

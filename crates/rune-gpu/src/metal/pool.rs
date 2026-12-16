@@ -519,8 +519,9 @@ impl SubmitPool {
         raw: Obj<dyn MTLTexture>,
         format: crate::types::TextureFormat,
         usage: crate::types::TextureUsages,
+        view_formats: Option<Arc<[crate::types::TextureFormat]>>,
     ) -> Arc<TextureRaw> {
-        let fresh = TextureRaw::drawable(raw, format, usage);
+        let fresh = TextureRaw::drawable(raw, format, usage, view_formats);
         let recycled = {
             let mut inner = self.inner.lock();
             let slot = inner.drawable_textures.pop();
@@ -552,6 +553,7 @@ impl SubmitPool {
         inner.uses = None;
         inner.lazy_init = None;
         inner.live = None;
+        inner.view_formats = None;
         inner.drawable = false;
         drop(owner);
         let mut pool = self.inner.lock();
@@ -712,6 +714,7 @@ fn empty_texture_raw() -> Arc<TextureRaw> {
             size: crate::types::Extent3d::default(),
             format: crate::types::TextureFormat::Rgba8Unorm,
             mtl_format: MTLPixelFormat::Invalid,
+            view_formats: None,
             dimension: crate::types::TextureDimension::D2,
             raw_type: MTLTextureType::Type2D,
             sample_count: 1,
