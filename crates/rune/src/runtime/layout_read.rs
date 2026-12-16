@@ -36,8 +36,8 @@ mod resolve;
 #[path = "selection/rects.rs"]
 mod selection_rects;
 pub(crate) use selection_rects::{
-    FieldSelection, SELECTION, SelectedRange, boxes_moved, field_selection_key,
-    field_selection_of, field_selection_read_key,
+    FieldSelection, FieldSelectionCache, SELECTION, SelectedRange, boxes_moved,
+    field_selection_key, field_selection_of, field_selection_read_key,
 };
 pub(crate) use selection::touch_ui::{TOUCH_SELECTION, touch_selection_moved};
 
@@ -282,6 +282,8 @@ pub(crate) struct LayoutSeen {
     placement_retention: HashMap<String, LayoutKeyRetention>,
     settle_seq: u64,
     settled_env: Option<ColdLayoutEnv>,
+    /// Cached unclipped selection rectangles for the active watched text field (no layout `Rc` held).
+    pub(super) field_selection_cache: std::cell::RefCell<Option<FieldSelectionCache>>,
     /// Whether `rects` are the last launch's, for the first view (`layout_seed`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) seeded: super::layout_seed::Seeded,
@@ -495,3 +497,5 @@ impl RuntimeCore {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "text-edit", feature = "text-full"))]
+mod field_selection_cache_tests;

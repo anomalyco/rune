@@ -1,0 +1,1 @@
+- Cache watched text-field selection rectangles by monotonic non-owning layout identity, origin, scale, path, and displayed ranges with `O(1)` unchanged and sub-threshold comparison checks, eliminating repeated per-frame `range_boxes` rebuilds without retaining layout `Rc`/`Weak` handles (#8548).
