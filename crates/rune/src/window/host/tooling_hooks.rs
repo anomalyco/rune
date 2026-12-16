@@ -90,9 +90,7 @@ pub(crate) use super::inspect::{
     all(debug_assertions, feature = "json"),
     test
 ))]
-pub(crate) use super::inspect::{
-    InspectHostParts, OFFSCREEN_FALLBACK_DELAY, OffscreenFallbackCache,
-};
+pub(crate) use super::inspect::{OFFSCREEN_FALLBACK_DELAY, OffscreenFallbackCache};
 
 /// Matches `crate::tooling::inspect_socket::TOOLING_DISABLED_ERROR` so lean builds without
 /// `tooling` or registered hooks reject `--inspect-socket` with the exact same diagnostic.

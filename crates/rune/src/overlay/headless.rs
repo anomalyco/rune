@@ -372,12 +372,7 @@ impl HeadlessOverlay {
 
     /// Resolves and applies the overlay's global logical frame on `desktop` (or `virtual_area`
     /// when `--size` overrides the virtual display for a single-window overlay run).
-    #[inline]
-    pub(crate) fn resolve_frame(&mut self, desktop: &(impl HeadlessDesktop + ?Sized), scale: f32) {
-        self.resolve_frame_dyn(desktop, scale);
-    }
-
-    fn resolve_frame_dyn(&mut self, desktop: &dyn HeadlessDesktop, scale: f32) {
+    pub(crate) fn resolve_frame(&mut self, desktop: &dyn HeadlessDesktop, scale: f32) {
         let pinned = (!self.retarget_display
             && self.placed.is_some()
             && !self.host.core.options.follow_pointer
@@ -531,12 +526,7 @@ impl HeadlessOverlay {
 
     /// Drains all queued updates, visibility/fade transitions, placement/option changes,
     /// injected pointer events, and close requests at virtual time `t`.
-    #[inline]
-    pub(crate) fn drain(&mut self, desktop: &(impl HeadlessDesktop + ?Sized), t: f64) -> HeadlessOverlayChanges {
-        self.drain_dyn(desktop, t)
-    }
-
-    fn drain_dyn(&mut self, desktop: &dyn HeadlessDesktop, t: f64) -> HeadlessOverlayChanges {
+    pub(crate) fn drain(&mut self, desktop: &dyn HeadlessDesktop, t: f64) -> HeadlessOverlayChanges {
         self.virtual_t = t;
         let mut changes = HeadlessOverlayChanges::default();
         if self.host.core.closed { return changes; }
@@ -672,7 +662,7 @@ impl HeadlessOverlay {
             || self.host.core.options.placement.is_some_and(OverlayPlacement::is_follow_pointer);
         if self.placement_dirty || (follows && self.presence.drawing()) {
             let scale = self.host.app.rt().window_scale();
-            self.resolve_frame_dyn(desktop, scale);
+            self.resolve_frame(desktop, scale);
         }
         self.host.core.drain_injected_pointers(&mut *self.host.app);
         changes

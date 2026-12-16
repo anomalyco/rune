@@ -31,15 +31,15 @@ mod hosts;
 mod live;
 
 #[cfg(test)]
-pub(crate) use hosts::{overlay_inspect_dispatch_event, overlay_inspect_tree_payload};
+pub(crate) use hosts::overlay_inspect_dispatch_event;
+pub(crate) use hosts::overlay_inspect_tree_payload;
 use hosts::{
     HostWindowSet, attach_live_inspect_clipboard, check_batch_input_denied,
     dispatch_overlay_inspect_batch, enqueue_inspect_snap, find_host_by_key_mut,
     find_overlay_by_key_mut, find_overlay_by_key_ref, find_overlay_with_file_dialog_mut,
-    host_ref_at, is_file_dialog_only_batch, next_offscreen_fallback_at,
-    overlay_inspect_tree_payload, pending_item_settled, request_inspect_host_redraw,
-    request_inspect_redraws, resolve_host_index, resolve_host_mut, run_inspect_offscreen_fallback,
-    send_window_not_found, summarize_windows, touched_host_keys,
+    host_ref_at, is_file_dialog_only_batch, next_offscreen_fallback_at, pending_item_settled,
+    request_inspect_host_redraw, request_inspect_redraws, resolve_host_index, resolve_host_mut,
+    run_inspect_offscreen_fallback, send_window_not_found, summarize_windows, touched_host_keys,
 };
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
