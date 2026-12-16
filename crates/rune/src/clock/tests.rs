@@ -103,49 +103,49 @@ fn linux_android_and_web_clock_classifiers() {
 fn mac_clock_watch_observes_and_removes_on_drop() {
     use std::sync::{Arc, Mutex};
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::msg_send;
-    use objc2_foundation::NSString;
+    use rune_objc::foundation::NSNotificationCenter;
+    use rune_objc::{NSString, autoreleasepool};
 
-    let cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-    let default_center: Retained<AnyObject> = unsafe { msg_send![cls, new] };
-    let workspace_center: Retained<AnyObject> = unsafe { msg_send![cls, new] };
+    autoreleasepool(|| {
+        let default_center = NSNotificationCenter::new();
+        let workspace_center = NSNotificationCenter::new();
 
-    let events: Arc<Mutex<Vec<ClockChangeKind>>> = Arc::new(Mutex::new(Vec::new()));
-    let emit_events = events.clone();
-    let watch = macos::MacClockWatch::from_centers(
-        Some(default_center.clone()),
-        Some(workspace_center.clone()),
-        Arc::new(move |kind| emit_events.lock().unwrap().push(kind)),
-    )
-    .expect("MacClockWatch registers observers");
+        let events: Arc<Mutex<Vec<ClockChangeKind>>> = Arc::new(Mutex::new(Vec::new()));
+        let emit_events = events.clone();
+        let watch = macos::MacClockWatch::from_centers(
+            Some(default_center.clone()),
+            Some(workspace_center.clone()),
+            Arc::new(move |kind| emit_events.lock().unwrap().push(kind)),
+        )
+        .expect("MacClockWatch registers observers");
 
-    let post = |center: &AnyObject, name: &str| unsafe {
-        let ns_name = NSString::from_str(name);
-        let () = msg_send![
-            center,
-            postNotificationName: &*ns_name,
-            object: std::ptr::null::<AnyObject>()
-        ];
-    };
+        let post = |center: &NSNotificationCenter, name: &str| {
+            let ns_name = NSString::from_str(name);
+            // SAFETY: Posting on a private `NSNotificationCenter` with no `object` or `userInfo`.
+            unsafe { center.post_notification_name(&ns_name, None, None) };
+        };
 
-    post(&default_center, APPLE_TIME_ZONE_DID_CHANGE);
-    post(&default_center, APPLE_SYSTEM_CLOCK_DID_CHANGE);
-    post(&workspace_center, MAC_WORKSPACE_DID_WAKE);
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec![
-            ClockChangeKind::TimeZoneChanged,
-            ClockChangeKind::SystemClockAdjusted,
-            ClockChangeKind::SignificantTimeChange,
-        ],
-    );
+        post(&default_center, APPLE_TIME_ZONE_DID_CHANGE);
+        post(&default_center, APPLE_SYSTEM_CLOCK_DID_CHANGE);
+        post(&workspace_center, MAC_WORKSPACE_DID_WAKE);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ClockChangeKind::TimeZoneChanged,
+                ClockChangeKind::SystemClockAdjusted,
+                ClockChangeKind::SignificantTimeChange,
+            ],
+        );
 
-    drop(watch);
-    post(&default_center, APPLE_TIME_ZONE_DID_CHANGE);
-    post(&workspace_center, MAC_WORKSPACE_DID_WAKE);
-    assert_eq!(events.lock().unwrap().len(), 3, "observers must be removed on drop");
+        drop(watch);
+        post(&default_center, APPLE_TIME_ZONE_DID_CHANGE);
+        post(&workspace_center, MAC_WORKSPACE_DID_WAKE);
+        assert_eq!(
+            events.lock().unwrap().len(),
+            3,
+            "observers must be removed on drop"
+        );
+    });
 }
 
 #[cfg(target_os = "windows")]

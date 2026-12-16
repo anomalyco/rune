@@ -1939,6 +1939,7 @@ dependencies = [
  "rune-log",
  "rune-media",
  "rune-motion",
+ "rune-objc",
  "rune-paint",
  "rune-present",
  "rune-preview",
