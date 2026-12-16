@@ -194,17 +194,21 @@ pub(super) fn emit_layout_runs(
             if crate::text::is_hidden_size(run.font_size()) {
                 continue;
             }
-            // Group contiguous slices of one shaped run sharing a baseline so ligature
-            // continuations stay attached to their leading cluster's span when a style boundary
-            // (such as `Span::underline`) splits the run mid-ligature.
+            // Group contiguous slices of one shaped run sharing a baseline and bidi level so
+            // ligature continuations stay attached to their leading cluster's span when a style
+            // boundary (such as `Span::underline`) splits the run mid-ligature, without merging
+            // UAX #9 L1 trailing-whitespace slices across bidi levels.
             let raw_run = first_gr.raw_run_index();
             let baseline_raw = first_gr.baseline();
             let baseline_bits = baseline_raw.to_bits();
+            let bidi_level = first_gr.bidi_level();
             group_runs.clear();
             group_runs.push(first_gr);
             while let Some(next_gr) = items.peek().and_then(|it| match it {
                 crate::text::PositionedItem::GlyphRun(gr)
-                    if gr.raw_run_index() == raw_run && gr.baseline().to_bits() == baseline_bits =>
+                    if gr.raw_run_index() == raw_run
+                        && gr.baseline().to_bits() == baseline_bits
+                        && gr.bidi_level() == bidi_level =>
                 {
                     Some(*gr)
                 }

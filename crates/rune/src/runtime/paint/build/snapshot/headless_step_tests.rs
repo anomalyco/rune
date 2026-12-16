@@ -308,6 +308,9 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
     let mut fresh = Runtime::new(State { count: 0 }, view, (220.0, 120.0), Env::new(true, 1.0));
 
     assert!(!rt.frame(0.0));
+    // Prime `fresh` with the same initial `count = 0` frame so both runtimes share identical
+    // glyph-atlas allocation history before comparing rebuilt GPU instances for `count = 42`.
+    assert!(!fresh.frame(0.0));
     assert!(!rt.core().instances.is_empty());
     assert!(!rt.core().paint.keep.off_once);
     assert!(!rt.core().paint.fast.headless_geom_only);
@@ -334,7 +337,10 @@ fn gpu_paint_keep_preserved_across_quiet_step_headless_and_rebuilt_after_mutatio
         s.count = 42;
         tx.instant();
     });
-    fresh.update(|s, _| s.count = 42);
+    fresh.update(|s, tx| {
+        s.count = 42;
+        tx.instant();
+    });
     assert!(rt.step_headless(DT));
     assert!(rt.core().instances.is_empty());
     assert!(rt.core().paint.keep.off_once);
