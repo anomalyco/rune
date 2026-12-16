@@ -315,7 +315,7 @@ use surface::{SurfaceRetries, composing};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn frame_presented() {
     if crate::marks::presented() {
-        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        #[cfg(target_os = "windows")]
         crate::platform::win32::segmenter::first_frame_presented();
     }
 }

@@ -179,18 +179,16 @@ pub fn is_keyboard_symbol(ch: char) -> bool {
 /// Whether `ch` is an emoji or other pictograph (`Extended_Pictographic`), as ZWJ sequences
 /// join.
 pub fn is_pictographic(ch: char) -> bool {
-    use icu_properties::{CodePointSetData, props::ExtendedPictographic};
-    CodePointSetData::new::<ExtendedPictographic>().contains(ch)
+    rune_unicode::is_extended_pictographic(ch)
 }
 
 /// Whether grapheme `g` draws as an emoji: `U+FE0F`, a character emoji by default
 /// (`Emoji_Presentation`: ✅ ⚡ 🔥, not ☺ ✓ ©), a skin tone, a keycap, a flag or a tag
 /// sequence, unless `U+FE0E` asks for text.
 pub(crate) fn is_emoji(g: &str) -> bool {
-    use icu_properties::{CodePointSetData, props::EmojiPresentation};
     if g.contains('\u{FE0E}') { return false; }
     g.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
-        || g.chars().next().is_some_and(|c| CodePointSetData::new::<EmojiPresentation>().contains(c))
+        || g.chars().next().is_some_and(rune_unicode::is_emoji_presentation)
 }
 
 /// Returns the byte index of the first non-ASCII byte (`>= 0x80`) in `bytes[from..]`,

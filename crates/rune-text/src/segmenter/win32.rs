@@ -93,23 +93,23 @@ pub(crate) fn first_frame_presented() {
 /// first layout without baked ICU4X line dictionaries, falling back gracefully (leaving `out`
 /// untouched) when `icu.dll` is unavailable. CJK (`ja`) runs break lines by rule and keep the lazy
 /// background-warm path.
-pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) -> bool {
     if text.is_empty() {
-        return;
+        return true;
     }
     let Some(lang) = ComplexLang::from_language(language) else {
-        return;
+        return false;
     };
     let bounds = if is_sea_line_break_lang(lang) {
         sea_dictionary_bounds(text, lang)
     } else {
         if !ensure_ready(lang) {
-            return;
+            return false;
         }
         word_bounds(text, lang)
     };
     let Some(bounds) = bounds else {
-        return;
+        return false;
     };
     // ICU's word iterator can end a token where UAX #14 forbids a line break: after standalone
     // marks with no base letter (U+0E31 U+0308; LineBreakTest 17.0.0, case 14571), and before a
@@ -120,6 +120,7 @@ pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
             .into_iter()
             .filter(|&b| super::is_valid_dictionary_boundary(text, b)),
     );
+    true
 }
 
 /// `text`'s word boundaries as strictly ascending UTF-8 byte offsets past `0`, ending with

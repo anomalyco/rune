@@ -522,7 +522,7 @@ fn win32_lang_load_table_defers_warm_until_first_frame_presented() {
     assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::UseIcu);
 }
 
-#[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+#[cfg(target_os = "windows")]
 mod win32_live {
     use super::*;
     use std::time::Duration;
@@ -873,7 +873,6 @@ mod macos_live {
         }
     }
 
-    #[cfg(not(feature = "segmenter-dictionaries"))]
     #[test]
     fn dictionary_words_filters_uax14_no_break_cases() {
         let mut out = Vec::new();

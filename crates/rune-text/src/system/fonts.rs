@@ -34,10 +34,7 @@ impl TextSystem {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
         // Platform word/line dictionaries for complex scripts (Windows `icu.dll`, Apple `libicucore`, Linux `libicuuc`).
         #[cfg(any(
-            all(
-                any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-                not(feature = "segmenter-dictionaries"),
-            ),
+            any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"),
             all(target_arch = "wasm32", target_os = "unknown"),
         ))]
         crate::segmenter::install();

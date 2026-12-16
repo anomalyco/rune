@@ -1,14 +1,12 @@
-//! Constant `icu_properties` maps, 3-bit [`Whitespace`] classification, ISO 15924 script
-//! conversion, and compact UTS #51 emoji sequence DFA (replacing `parley_data` + `parley_emoji`).
+//! Zero-sized `rune-unicode` property facade, 3-bit [`Whitespace`] classification, ISO 15924
+//! script conversion, and compact UTS #51 emoji sequence DFA.
 
 #![forbid(unsafe_code)]
 
-use icu_properties::props::{
-    BidiClass, BidiMirroringGlyph, Emoji, EmojiModifier, EmojiModifierBase, EmojiPresentation,
-    ExtendedPictographic, GeneralCategory, GraphemeClusterBreak, RegionalIndicator,
-    Script as IcuScript, VariationSelector,
+use rune_unicode::{
+    BidiClass, BidiMirroringGlyph, GeneralCategory, GraphemeClusterBreak,
+    Script as UnicodeScript, bidi_mirroring_glyph, lookup,
 };
-use icu_properties::{CodePointMapData, CodePointSetData, PropertyNamesShort};
 
 use crate::fonts::locale::Script;
 
@@ -74,141 +72,95 @@ impl Whitespace {
     }
 }
 
-/// Zero-cost borrowed handle to compiled `icu_properties` tables.
-#[derive(Clone, Copy)]
-pub struct UnicodeData {
-    script: icu_properties::CodePointMapDataBorrowed<'static, IcuScript>,
-    gc: icu_properties::CodePointMapDataBorrowed<'static, GeneralCategory>,
-    bidi: icu_properties::CodePointMapDataBorrowed<'static, BidiClass>,
-    bracket: icu_properties::CodePointMapDataBorrowed<'static, BidiMirroringGlyph>,
-    gcb: icu_properties::CodePointMapDataBorrowed<'static, GraphemeClusterBreak>,
-    emoji: icu_properties::CodePointSetDataBorrowed<'static>,
-    emoji_pres: icu_properties::CodePointSetDataBorrowed<'static>,
-    emoji_mod: icu_properties::CodePointSetDataBorrowed<'static>,
-    emoji_mod_base: icu_properties::CodePointSetDataBorrowed<'static>,
-    ext_pict: icu_properties::CodePointSetDataBorrowed<'static>,
-    var_sel: icu_properties::CodePointSetDataBorrowed<'static>,
-    reg_ind: icu_properties::CodePointSetDataBorrowed<'static>,
-}
-
-impl Default for UnicodeData {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// Zero-sized handle delegating per-scalar lookups to `rune-unicode`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnicodeData;
 
 impl UnicodeData {
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            script: CodePointMapData::<IcuScript>::new(),
-            gc: CodePointMapData::<GeneralCategory>::new(),
-            bidi: CodePointMapData::<BidiClass>::new(),
-            bracket: CodePointMapData::<BidiMirroringGlyph>::new(),
-            gcb: CodePointMapData::<GraphemeClusterBreak>::new(),
-            emoji: CodePointSetData::new::<Emoji>(),
-            emoji_pres: CodePointSetData::new::<EmojiPresentation>(),
-            emoji_mod: CodePointSetData::new::<EmojiModifier>(),
-            emoji_mod_base: CodePointSetData::new::<EmojiModifierBase>(),
-            ext_pict: CodePointSetData::new::<ExtendedPictographic>(),
-            var_sel: CodePointSetData::new::<VariationSelector>(),
-            reg_ind: CodePointSetData::new::<RegionalIndicator>(),
-        }
+        Self
     }
 
     #[inline]
-    pub fn script(&self, ch: char) -> IcuScript {
-        self.script.get(ch)
+    pub const fn script(&self, ch: char) -> UnicodeScript {
+        lookup(ch).script()
     }
 
     #[inline]
-    pub fn general_category(&self, ch: char) -> GeneralCategory {
-        self.gc.get(ch)
+    pub const fn general_category(&self, ch: char) -> GeneralCategory {
+        lookup(ch).general_category()
     }
 
     #[inline]
-    pub fn bidi_class(&self, ch: char) -> BidiClass {
-        self.bidi.get(ch)
+    pub const fn bidi_class(&self, ch: char) -> BidiClass {
+        lookup(ch).bidi_class()
     }
 
     #[inline]
     pub fn bracket(&self, ch: char) -> BidiMirroringGlyph {
-        self.bracket.get(ch)
+        bidi_mirroring_glyph(ch)
     }
 
     #[inline]
-    pub fn grapheme_cluster_break(&self, ch: char) -> GraphemeClusterBreak {
-        self.gcb.get(ch)
+    pub const fn grapheme_cluster_break(&self, ch: char) -> GraphemeClusterBreak {
+        lookup(ch).grapheme_cluster_break()
     }
 
     #[inline]
-    pub fn is_emoji(&self, ch: char) -> bool {
-        self.emoji.contains(ch)
+    pub const fn is_emoji(&self, ch: char) -> bool {
+        lookup(ch).is_emoji()
     }
 
     #[inline]
-    pub fn is_emoji_presentation(&self, ch: char) -> bool {
-        self.emoji_pres.contains(ch)
+    pub const fn is_emoji_presentation(&self, ch: char) -> bool {
+        lookup(ch).is_emoji_presentation()
     }
 
     #[inline]
-    pub fn is_emoji_modifier(&self, ch: char) -> bool {
-        self.emoji_mod.contains(ch)
+    pub const fn is_emoji_modifier(&self, ch: char) -> bool {
+        lookup(ch).is_emoji_modifier()
     }
 
     #[inline]
-    pub fn is_emoji_modifier_base(&self, ch: char) -> bool {
-        self.emoji_mod_base.contains(ch)
+    pub const fn is_emoji_modifier_base(&self, ch: char) -> bool {
+        lookup(ch).is_emoji_modifier_base()
     }
 
     #[inline]
-    pub fn is_emoji_or_pictograph(&self, ch: char) -> bool {
-        self.emoji.contains(ch) || self.ext_pict.contains(ch)
+    pub const fn is_emoji_or_pictograph(&self, ch: char) -> bool {
+        let props = lookup(ch);
+        props.is_emoji() || props.is_extended_pictographic()
     }
 
     #[inline]
-    pub fn is_variation_selector(&self, ch: char) -> bool {
-        self.var_sel.contains(ch)
+    pub const fn is_variation_selector(&self, ch: char) -> bool {
+        lookup(ch).is_variation_selector()
     }
 
     #[inline]
-    pub fn is_region_indicator(&self, ch: char) -> bool {
-        self.reg_ind.contains(ch)
+    pub const fn is_region_indicator(&self, ch: char) -> bool {
+        lookup(ch).is_regional_indicator()
     }
 
     #[inline]
-    pub fn emoji_category(&self, ch: char) -> EmojiSegmentationCategory {
+    pub const fn emoji_category(&self, ch: char) -> EmojiSegmentationCategory {
+        let props = lookup(ch);
         EmojiSegmentationCategory::from_codepoint(
             ch as u32,
-            self.is_emoji(ch),
-            self.is_emoji_presentation(ch),
-            self.is_emoji_modifier(ch),
-            self.is_emoji_modifier_base(ch),
-            self.is_region_indicator(ch),
+            props.is_emoji(),
+            props.is_emoji_presentation(),
+            props.is_emoji_modifier(),
+            props.is_emoji_modifier_base(),
+            props.is_regional_indicator(),
         )
     }
 }
 
-/// Converts an `icu_properties::props::Script` to a 4-byte ISO 15924 [`Script`] tag.
+/// Converts a `rune_unicode::Script` to a 4-byte ISO 15924 [`Script`] tag.
 #[inline]
-pub fn script_to_iso15924(script: IcuScript) -> Script {
-    if script == IcuScript::Latin {
-        return Script::from_bytes(*b"Latn");
-    }
-    if script == IcuScript::Common {
-        return Script::from_bytes(*b"Zyyy");
-    }
-    if script == IcuScript::Inherited {
-        return Script::from_bytes(*b"Zinh");
-    }
-    let names = PropertyNamesShort::<IcuScript>::new();
-    if let Some(short) = names.get(script) {
-        let bytes = short.as_bytes();
-        if bytes.len() == 4 {
-            return Script::from_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        }
-    }
-    Script::from_bytes(*b"Zzzz")
+pub const fn script_to_iso15924(script: UnicodeScript) -> Script {
+    Script::from_bytes(script.iso15924_tag())
 }
 
 /// Converts an ISO 15924 [`Script`] to a `harfrust::Script`.
@@ -220,30 +172,23 @@ pub fn script_to_harfrust(script: Script) -> harfrust::Script {
 
 /// Whether `script` is Common (`Zyyy`), Inherited (`Zinh`), or Unknown (`Zzzz`).
 #[inline]
-pub const fn is_neutral_script(script: IcuScript) -> bool {
-    matches!(script, IcuScript::Common | IcuScript::Inherited | IcuScript::Unknown)
+pub const fn is_neutral_script(script: UnicodeScript) -> bool {
+    script.is_neutral()
 }
 
 /// Whether `script` is a CJK script (`Han`, `Hiragana`, `Katakana`, `Hangul`, or `Bopomofo`).
 #[inline]
-pub const fn is_cjk_script(script: IcuScript) -> bool {
-    matches!(
-        script,
-        IcuScript::Han
-            | IcuScript::Hiragana
-            | IcuScript::Katakana
-            | IcuScript::Hangul
-            | IcuScript::Bopomofo
-    )
+pub const fn is_cjk_script(script: UnicodeScript) -> bool {
+    script.is_cjk()
 }
 
 /// Whether `ch` is a Unicode `Common`-script CJK punctuation, symbol, or fullwidth character.
 ///
-/// Explicitly requires `IcuScript::Common` so `Inherited` combining marks (`U+302A..=U+302D`,
+/// Explicitly requires `UnicodeScript::Common` so `Inherited` combining marks (`U+302A..=U+302D`,
 /// `U+3099..=U+309A`) stay attached to their base script.
 #[inline]
-pub const fn is_cjk_common_char(ch: char, script: IcuScript) -> bool {
-    matches!(script, IcuScript::Common)
+pub const fn is_cjk_common_char(ch: char, script: UnicodeScript) -> bool {
+    matches!(script, UnicodeScript::Common)
         && matches!(
             ch as u32,
             0x2E80..=0x2FDF
@@ -261,7 +206,7 @@ pub const fn is_cjk_common_char(ch: char, script: IcuScript) -> bool {
 
 /// Whether a character contributes to font coverage / shaping (matching `parley_engine`).
 #[inline]
-pub const fn contributes_to_shaping(gc: GeneralCategory, script: IcuScript) -> bool {
+pub const fn contributes_to_shaping(gc: GeneralCategory, script: UnicodeScript) -> bool {
     !matches!(
         gc,
         GeneralCategory::Format
@@ -270,7 +215,7 @@ pub const fn contributes_to_shaping(gc: GeneralCategory, script: IcuScript) -> b
             | GeneralCategory::ParagraphSeparator
             | GeneralCategory::Surrogate
             | GeneralCategory::Unassigned
-    ) || matches!(script, IcuScript::Arabic | IcuScript::Syriac | IcuScript::Mongolian)
+    ) || matches!(script, UnicodeScript::Arabic | UnicodeScript::Syriac | UnicodeScript::Mongolian)
 }
 
 /// Whether a character should prefer composed normalization during cluster coverage matching.

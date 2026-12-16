@@ -36,12 +36,12 @@ pub(crate) fn install() {
 
 /// Appends the word boundaries strictly inside `text` (ascending UTF-8 byte offsets) for one
 /// dictionary language (`th`, `lo`, `km`, `my`, or `ja`).
-pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) -> bool {
     if text.is_empty() {
-        return;
+        return true;
     }
     let Some(bounds) = word_bounds(text, language) else {
-        return;
+        return false;
     };
     // ICU's word iterator can end a token where UAX #14 forbids a line break: after standalone
     // marks with no base letter (U+0E31 U+0308; LineBreakTest 17.0.0, case 14571), and before a
@@ -52,6 +52,7 @@ pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
             .into_iter()
             .filter(|&b| super::is_valid_dictionary_boundary(text, b)),
     );
+    true
 }
 
 /// `text`'s word boundaries as strictly ascending UTF-8 byte offsets past `0`, ending with

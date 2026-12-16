@@ -304,12 +304,10 @@ impl TextSystem {
     all(test, not(target_arch = "wasm32")),
 ))]
 pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
-    use icu_properties::{CodePointMapData, props::Script as UScript};
-    let script_map = CodePointMapData::<UScript>::new();
     let mut scripts: Vec<[u8; 4]> = Vec::new();
     for &ch in chars {
-        let script = script_map.get(ch);
-        if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
+        let script = rune_unicode::script(ch);
+        if script.is_neutral() {
             continue;
         }
         let Some(bytes) = crate::fonts::script_fonts::script_iso_tag(script) else {

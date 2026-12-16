@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use icu_properties::props::{BidiClass, BidiMirroringGlyph, BidiPairedBracketType};
+use rune_unicode::{BidiClass, BidiMirroringGlyph, BidiPairedBracketType};
 
 use super::{BaseDirection, BidiLevel};
 
@@ -538,7 +538,6 @@ const fn class_mask(t: BidiClass) -> u32 {
         BidiClass::RightToLeftOverride => 15, BidiClass::PopDirectionalFormat => 16, BidiClass::NonspacingMark => 17,
         BidiClass::BoundaryNeutral => 18, BidiClass::FirstStrongIsolate => 19, BidiClass::LeftToRightIsolate => 20,
         BidiClass::RightToLeftIsolate => 21, BidiClass::PopDirectionalIsolate => 22,
-        _ => return 0,
     };
     1 << bit
 }

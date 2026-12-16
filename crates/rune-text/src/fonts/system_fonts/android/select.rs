@@ -269,6 +269,5 @@ fn is_generic_lang_for_script(lang: &str, script: &str) -> bool {
 }
 
 fn char_script_is_common_or_inherited(ch: char) -> bool {
-    use icu_properties::{CodePointMapData, props::Script as UScript};
-    matches!(CodePointMapData::<UScript>::new().get(ch), UScript::Common | UScript::Inherited)
+    matches!(rune_unicode::script(ch), rune_unicode::Script::Common | rune_unicode::Script::Inherited)
 }

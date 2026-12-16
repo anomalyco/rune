@@ -1,6 +1,5 @@
-use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
+use rune_unicode::grapheme_boundaries;
 
-use super::grapheme::{local_grapheme_context_end, local_grapheme_context_start};
 use super::*;
 
 #[test]
@@ -38,10 +37,19 @@ fn grapheme_indices_and_graphemes_match_uax29_edge_cases() {
         assert_eq!(got, expected, "graphemes mismatch for {input:?}");
 
         let got_indices: Vec<(usize, &str)> = grapheme_indices(input).collect();
-        let ref_indices: Vec<(usize, &str)> = input.grapheme_indices(true).collect();
+        let mut offset = 0usize;
+        let expected_indices: Vec<(usize, &str)> = expected
+            .iter()
+            .map(|&s| {
+                let pair = (offset, s);
+                offset += s.len();
+                pair
+            })
+            .collect();
+        assert_eq!(offset, input.len(), "expected slices must span {input:?}");
         assert_eq!(
-            got_indices, ref_indices,
-            "grapheme_indices mismatch vs reference for {input:?}"
+            got_indices, expected_indices,
+            "grapheme_indices mismatch for {input:?}"
         );
     }
 }
@@ -69,11 +77,7 @@ fn prev_and_next_grapheme_boundary_round_trip() {
     ];
 
     for sample in samples {
-        let expected_bounds: Vec<usize> = sample
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .chain([sample.len()])
-            .collect();
+        let expected_bounds: Vec<usize> = grapheme_boundaries(sample).collect();
 
         // Forward walk via next_grapheme_boundary.
         let mut forward = vec![0];
@@ -116,54 +120,19 @@ fn prev_and_next_grapheme_boundary_round_trip() {
 
 fn ref_ceil(s: &str, at: usize) -> usize {
     let at = s.ceil_char_boundary(at.min(s.len()));
-    if at == 0 || at >= s.len() {
-        return at;
-    }
-    let mut cursor = GraphemeCursor::new(at, s.len(), true);
-    let is_b = loop {
-        match cursor.is_boundary(s, 0) {
-            Ok(b) => break b,
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => break true,
-        }
-    };
-    if is_b {
-        return at;
-    }
-    loop {
-        match cursor.next_boundary(s, 0) {
-            Ok(Some(n)) => return n,
-            Ok(None) => return s.len(),
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => return s.len(),
-        }
-    }
+    grapheme_boundaries(s).find(|&b| b >= at).unwrap_or(s.len())
 }
 
 fn ref_floor(s: &str, at: usize) -> usize {
     let at = s.floor_char_boundary(at.min(s.len()));
-    if at == 0 || at >= s.len() {
-        return at;
-    }
-    let mut cursor = GraphemeCursor::new(at, s.len(), true);
-    let is_b = loop {
-        match cursor.is_boundary(s, 0) {
-            Ok(b) => break b,
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => break true,
+    let mut prev = 0;
+    for b in grapheme_boundaries(s) {
+        if b > at {
+            break;
         }
-    };
-    if is_b {
-        return at;
+        prev = b;
     }
-    loop {
-        match cursor.prev_boundary(s, 0) {
-            Ok(Some(p)) => return p,
-            Ok(None) => return 0,
-            Err(GraphemeIncomplete::PreContext(n)) => cursor.provide_context(&s[..n], 0),
-            Err(_) => return 0,
-        }
-    }
+    prev
 }
 
 #[test]
@@ -225,11 +194,7 @@ fn next_and_prev_grapheme_boundary_match_whole_string_at_mid_cluster_offsets() {
     // Mid-cluster ZWJ family, Indic conjunct, and combining accent offsets match whole-string cuts.
     for sample in ["🇺🇸🇯🇵", "👨‍👩‍👧‍👦!", "नमस्ते!", "cafe\u{0301}!", "a\r\nb"]
     {
-        let bounds: Vec<usize> = sample
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .chain([sample.len()])
-            .collect();
+        let bounds: Vec<usize> = grapheme_boundaries(sample).collect();
         for byte in 0..=sample.len() {
             let expected_next = bounds
                 .iter()
@@ -259,61 +224,34 @@ fn next_and_prev_grapheme_boundary_match_whole_string_at_mid_cluster_offsets() {
 }
 
 #[test]
-fn unicode_safe_anchors_stay_o1_on_cjk_hangul_and_emoji_runs() {
+fn unicode_random_access_boundaries_on_long_cjk_hangul_and_emoji_runs() {
     let cjk = "日本語".repeat(1000);
-    let mid = cjk.len() / 2;
-    let mid = cjk.floor_char_boundary(mid);
-    // Anchor must land within 1 character of `mid`, never scanning back to 0 or forward to len.
-    let start = local_grapheme_context_start(&cjk, mid);
-    let end = local_grapheme_context_end(&cjk, mid);
-    assert!(
-        mid - start <= 4,
-        "CJK backward anchor scanned {} bytes",
-        mid - start
-    );
-    assert!(
-        end - mid <= 4,
-        "CJK forward anchor scanned {} bytes",
-        end - mid
-    );
+    let mid = cjk.floor_char_boundary(cjk.len() / 2);
+    assert_eq!(mid - prev_grapheme_boundary(&cjk, mid), 3);
+    assert_eq!(next_grapheme_boundary(&cjk, mid) - mid, 3);
 
     let hangul = "한글".repeat(1000);
     let h_mid = hangul.floor_char_boundary(hangul.len() / 2);
-    assert!(h_mid - local_grapheme_context_start(&hangul, h_mid) <= 4);
-    assert!(local_grapheme_context_end(&hangul, h_mid) - h_mid <= 4);
+    assert_eq!(h_mid - prev_grapheme_boundary(&hangul, h_mid), 3);
+    assert_eq!(next_grapheme_boundary(&hangul, h_mid) - h_mid, 3);
 
     let skin_emoji = "👍🏽".repeat(1000);
-    let e_mid = skin_emoji.floor_char_boundary(skin_emoji.len() / 2);
-    assert!(e_mid - local_grapheme_context_start(&skin_emoji, e_mid) <= 12);
-    assert!(local_grapheme_context_end(&skin_emoji, e_mid) - e_mid <= 12);
+    let e_mid = (skin_emoji.len() / 16) * 8;
+    assert_eq!(e_mid - prev_grapheme_boundary(&skin_emoji, e_mid), 8);
+    assert_eq!(next_grapheme_boundary(&skin_emoji, e_mid) - e_mid, 8);
+    assert_eq!(next_grapheme_boundary(&skin_emoji, e_mid + 4), e_mid + 8);
 
-    // Decomposed Hangul (L + V jamo pairs, 6 bytes per syllable): V ÷ L anchors in O(1).
+    // Decomposed Hangul (L + V jamo pairs, 6 bytes per syllable).
     let jamo = "가".repeat(1000);
-    let j_mid = jamo.floor_char_boundary(jamo.len() / 2);
-    assert!(
-        j_mid - local_grapheme_context_start(&jamo, j_mid) <= 12,
-        "decomposed Hangul backward anchor scanned {} bytes",
-        j_mid - local_grapheme_context_start(&jamo, j_mid)
-    );
-    assert!(
-        local_grapheme_context_end(&jamo, j_mid) - j_mid <= 12,
-        "decomposed Hangul forward anchor scanned {} bytes",
-        local_grapheme_context_end(&jamo, j_mid) - j_mid
-    );
+    let j_mid = (jamo.len() / 12) * 6;
+    assert_eq!(j_mid - prev_grapheme_boundary(&jamo, j_mid), 6);
+    assert_eq!(next_grapheme_boundary(&jamo, j_mid) - j_mid, 6);
 
-    // Ordinary Devanagari letters without virama: Other ÷ Other anchors in O(1) while preserving GB9c.
+    // Ordinary Devanagari letters without virama: 3 bytes per cluster.
     let deva = "कखगघ".repeat(500);
     let d_mid = deva.floor_char_boundary(deva.len() / 2);
-    assert!(
-        d_mid - local_grapheme_context_start(&deva, d_mid) <= 6,
-        "Devanagari backward anchor scanned {} bytes",
-        d_mid - local_grapheme_context_start(&deva, d_mid)
-    );
-    assert!(
-        local_grapheme_context_end(&deva, d_mid) - d_mid <= 6,
-        "Devanagari forward anchor scanned {} bytes",
-        local_grapheme_context_end(&deva, d_mid) - d_mid
-    );
+    assert_eq!(d_mid - prev_grapheme_boundary(&deva, d_mid), 3);
+    assert_eq!(next_grapheme_boundary(&deva, d_mid) - d_mid, 3);
     // Verify GB9c conjuncts embedded in Devanagari text stay completely intact at every byte.
     let conjunct = "कखनमस्तेगघ";
     for byte in 0..=conjunct.len() {
@@ -335,31 +273,37 @@ fn split_word_bound_indices_matches_uax29_including_cjk() {
         Vec::<(usize, &str)>::new()
     );
 
-    let samples = [
-        "hello world",
-        "can't stop, won't stop!",
-        "foo_bar 1,000.50 baz",
-        "café résumé naïve",
-        "🚀 hello world",
-        "👨‍👩‍👧‍👦 🇺🇸🇯🇵!",
-        "  leading and trailing  ",
-        "alpha\r\nbeta\ngamma",
-        // CJK ideographs segment per ideograph under pure UAX #29 WB999, matching unicode-segmentation.
-        "日本語",
-        "hello 世界 test",
-        "日本語、カタカナとひらがな！123円",
-        "שלום עולם \"בדיקה\" 'א'",
-        "a\u{0301}b\u{0301} c\u{200D}d",
-        "\u{200D}ℹa",
-        "foo.bar:baz 1.5 1,000",
+    let cases: &[(&str, &[&str])] = &[
+        ("hello world", &["hello", " ", "world"]),
+        ("can't stop, won't stop!", &["can't", " ", "stop", ",", " ", "won't", " ", "stop", "!"]),
+        ("foo_bar 1,000.50 baz", &["foo_bar", " ", "1,000.50", " ", "baz"]),
+        ("café résumé naïve", &["café", " ", "résumé", " ", "naïve"]),
+        ("🚀 hello world", &["🚀", " ", "hello", " ", "world"]),
+        ("👨‍👩‍👧‍👦 🇺🇸🇯🇵!", &["👨‍👩‍👧‍👦", " ", "🇺🇸", "🇯🇵", "!"]),
+        ("  leading and trailing  ", &["  ", "leading", " ", "and", " ", "trailing", "  "]),
+        ("alpha\r\nbeta\ngamma", &["alpha", "\r\n", "beta", "\n", "gamma"]),
+        // CJK ideographs segment per ideograph under pure UAX #29 WB999.
+        ("日本語", &["日", "本", "語"]),
+        ("hello 世界 test", &["hello", " ", "世", "界", " ", "test"]),
+        ("日本語、カタカナとひらがな！123円", &["日", "本", "語", "、", "カタカナ", "と", "ひ", "ら", "が", "な", "！", "123", "円"]),
+        ("שלום עולם \"בדיקה\" 'א'", &["שלום", " ", "עולם", " ", "\"", "בדיקה", "\"", " ", "'", "א'"]),
+        ("a\u{0301}b\u{0301} c\u{200D}d", &["a\u{0301}b\u{0301}", " ", "c\u{200D}d"]),
+        ("\u{200D}ℹa", &["\u{200D}ℹa"]),
+        ("foo.bar:baz 1.5 1,000", &["foo.bar:baz", " ", "1.5", " ", "1,000"]),
     ];
-    for sample in samples {
+    for &(sample, expected) in cases {
         let got: Vec<(usize, &str)> = split_word_bound_indices(sample).collect();
-        let expected: Vec<(usize, &str)> = sample.split_word_bound_indices().collect();
-        assert_eq!(
-            got, expected,
-            "split_word_bound_indices mismatch for {sample:?}"
-        );
+        let mut offset = 0usize;
+        let expected_indices: Vec<(usize, &str)> = expected
+            .iter()
+            .map(|&s| {
+                let pair = (offset, s);
+                offset += s.len();
+                pair
+            })
+            .collect();
+        assert_eq!(offset, sample.len());
+        assert_eq!(got, expected_indices, "split_word_bound_indices mismatch for {sample:?}");
     }
 
     // Explicit per-ideograph assertion for "日本語" and "hello 世界 test".

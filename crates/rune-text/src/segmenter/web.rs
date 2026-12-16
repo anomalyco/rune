@@ -7,6 +7,8 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(module = "/src/segmenter/web.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = hasSegmenter)]
+    fn has_segmenter() -> bool;
     #[wasm_bindgen(js_name = wordBounds)]
     fn word_bounds(text: &str, language: &str) -> Vec<u32>;
 }
@@ -16,8 +18,16 @@ pub(crate) fn install() {
 }
 
 /// The boundaries strictly inside `text` (byte offsets, ascending) for one dictionary language.
-pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) {
+/// Returns `false` when the host lacks `Intl.Segmenter`.
+pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    if !has_segmenter() {
+        return false;
+    }
     out.extend(bytes(text, &word_bounds(text, language)));
+    true
 }
 
 /// `text`'s word boundaries by the browser's rules and dictionaries, as byte offsets, ascending,

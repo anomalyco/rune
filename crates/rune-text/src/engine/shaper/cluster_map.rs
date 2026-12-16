@@ -1,4 +1,4 @@
-//! Grapheme-cluster font fallback selector (`icu_normalizer` NFC/NFD + UTS #51 presentation)
+//! Grapheme-cluster font fallback selector (`rune-unicode` NFC/NFD + UTS #51 presentation)
 //! over `&[FamilyId]` ([`FontCollection`]) and `harfrust` → [`ShapedCluster`] emitter.
 
 #![forbid(unsafe_code)]
@@ -6,9 +6,7 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use icu_normalizer::properties::{
-    CanonicalCompositionBorrowed, CanonicalDecompositionBorrowed, Decomposed,
-};
+use rune_unicode::{Decomposed, compose_canonical, decompose_canonical_one};
 
 use crate::fonts::collection::{Charmap, FaceInfo, FamilyId};
 use crate::fonts::locale::Synthesis;
@@ -18,7 +16,7 @@ use super::super::ascii_table::AsciiShapeTable;
 use super::super::shaped::{Glyph, L1_ENTRY_INDEX_MASK, L1_ENTRY_X9_BIT, RUN_FLAG_HAS_MULTI_SPAN, RUN_FLAG_IS_EMOJI, ShapedCluster, ShapedFace, ShapedParagraphBuilder, ShapedRun};
 use super::super::spans::SpanInput;
 use super::super::unicode::{
-    EmojiDFA, EmojiPresentationStyle, UnicodeData, Whitespace, contributes_to_shaping,
+    EmojiDFA, EmojiPresentationStyle, Whitespace, contributes_to_shaping,
     is_zero_width_format_control,
 };
 use super::super::BidiLevel;
@@ -139,7 +137,7 @@ impl GraphemeCluster {
     pub fn coverage(&self, charmap: &Charmap<'_>) -> Coverage {
         let map = |ch: char| charmap.map(ch).is_some_and(|g| g != 0);
         if self.force_normalize && self.chars.len() == 2 {
-            if let Some(comp) = CanonicalCompositionBorrowed::new().compose(self.chars[0].0, self.chars[1].0) {
+            if let Some(comp) = compose_canonical(self.chars[0].0, self.chars[1].0) {
                 if map(comp) {
                     return Coverage::COMPLETE;
                 }
@@ -159,7 +157,7 @@ impl GraphemeCluster {
         }
         // Try pairwise NFC composition (2 -> 1)
         if !self.force_normalize && self.chars.len() == 2 {
-            if let Some(comp) = CanonicalCompositionBorrowed::new().compose(self.chars[0].0, self.chars[1].0) {
+            if let Some(comp) = compose_canonical(self.chars[0].0, self.chars[1].0) {
                 let c = Coverage { covered: u8::from(map(comp)), total: 1, direct: true };
                 if c > best { best = c; }
                 if best.is_complete() { return best; }
@@ -167,12 +165,12 @@ impl GraphemeCluster {
         }
         // Try pairwise NFD decomposition (1 -> 2) as lower-priority fallback than direct cmap hits.
         if self.chars.len() == 1 {
-            if let Decomposed::Expansion(a, b) = CanonicalDecompositionBorrowed::new().decompose(self.chars[0].0) {
-                let data = UnicodeData::new();
+            if let Decomposed::Expansion(a, b) = decompose_canonical_one(self.chars[0].0) {
                 let mut dc = 0_u8;
                 let mut dt = 0_u8;
                 for ch in [a, b] {
-                    if contributes_to_shaping(data.general_category(ch), data.script(ch)) {
+                    let props = rune_unicode::lookup(ch);
+                    if contributes_to_shaping(props.general_category(), props.script()) {
                         dt += 1;
                         if map(ch) { dc += 1; }
                     }

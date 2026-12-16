@@ -7,71 +7,20 @@
 //! element, move a lone last word down with the one before it.
 
 use std::ops::Range;
-use std::sync::OnceLock;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use icu_segmenter::options::LineBreakOptions;
-use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use rune_core::fx::FxHashMap;
+use rune_unicode::{LineBreakOptions, line_break_boundaries};
 
 use crate::engine::{BreakReason, BrokenParagraph, InlineBoxKind, LineView, PositionedItem};
 
 static PRETTY: AtomicBool = AtomicBool::new(false);
-static LINE_SEGMENTER: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
-#[cfg(test)]
-static SEGMENTER_INITS: AtomicUsize = AtomicUsize::new(0);
-
-/// Returns the process-wide cached `LineSegmenterBorrowed<'static>` used by pretty wrapping.
-///
-/// Mirrors `engine::analyze`'s line segmenter: uses ICU4X's compiled Thai/Lao/Khmer/Burmese
-/// line dictionaries on every target where `rune-text` enables `segmenter-dictionaries` (Android,
-/// non-browser wasm32, other non-delegated targets, or `feature = "segmenter-dictionaries"`), and
-/// the rule-based non-complex segmenter on Windows, Apple (macOS/iOS), Linux, and browser wasm32
-/// without `segmenter-dictionaries`.
-fn line_segmenter() -> LineSegmenterBorrowed<'static> {
-    *LINE_SEGMENTER.get_or_init(|| {
-        #[cfg(test)]
-        SEGMENTER_INITS.fetch_add(1, Ordering::Relaxed);
-        build_line_segmenter()
-    })
-}
-
-#[cfg(any(
-    feature = "segmenter-dictionaries",
-    not(any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        target_vendor = "apple",
-        target_os = "windows",
-        target_os = "linux",
-    )),
-))]
-fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {
-    LineSegmenter::new_dictionary(LineBreakOptions::default())
-}
-
-#[cfg(all(
-    any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        target_vendor = "apple",
-        target_os = "windows",
-        target_os = "linux",
-    ),
-    not(feature = "segmenter-dictionaries"),
-))]
-fn build_line_segmenter() -> LineSegmenterBorrowed<'static> {
-    LineSegmenter::new_for_non_complex_scripts(LineBreakOptions::default())
-}
 
 /// Merges OS-delegated Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities
-/// into `breaks` on Windows (`icu.dll`), Apple (`libicucore.A.dylib`), and Linux (`libicuuc.so`)
-/// without linking ICU4X's compiled line dictionaries. ASCII and non-SEA spans return immediately
-/// with zero allocations.
-#[cfg(all(
-    any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-    not(feature = "segmenter-dictionaries"),
-))]
+/// into `breaks` on Windows (`icu.dll`), Apple (`libicucore.A.dylib`), Android (`libicu.so`),
+/// and Linux/BSD (`libicuuc.so`). ASCII and non-SEA spans return immediately with zero
+/// allocations.
+#[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
 fn merge_os_sea_line_breaks(
     slice: &str,
     span_start: usize,
@@ -125,30 +74,21 @@ fn merge_os_sea_line_breaks(
 
 /// Interior soft-break byte offsets in `text[span]`, excluding any inside `no_wrap_ranges`.
 ///
-/// On Windows, Apple (macOS/iOS), and Linux without `segmenter-dictionaries`, merges OS-delegated
-/// Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities into the rule-based
-/// break list so pretty wrapping retains full Thai/Lao/Khmer/Burmese parity with Parley without
-/// linking ICU4X's compiled line dictionaries.
+/// On Windows, Apple (macOS/iOS), Android, and Linux/BSD, merges OS-delegated Southeast Asian
+/// (`th`, `lo`, `km`, `my`) dictionary break opportunities into the rule-based break list.
 fn line_breaks(text: &str, span: Range<usize>, no_wrap_ranges: &[(usize, usize)]) -> Vec<usize> {
     let slice = &text[span.clone()];
-    let breaks: Vec<usize> = line_segmenter()
-        .segment_str(slice)
+    let breaks: Vec<usize> = line_break_boundaries(slice, LineBreakOptions::default())
         .map(|b| span.start + b)
         .filter(|&b| b > span.start && b < span.end && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e))
         .collect();
-    #[cfg(all(
-        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-        not(feature = "segmenter-dictionaries"),
-    ))]
+    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
     {
         let mut breaks = breaks;
         merge_os_sea_line_breaks(slice, span.start, span.end, no_wrap_ranges, &mut breaks);
         breaks
     }
-    #[cfg(not(all(
-        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-        not(feature = "segmenter-dictionaries"),
-    )))]
+    #[cfg(not(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
     breaks
 }
 

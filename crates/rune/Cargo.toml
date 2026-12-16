@@ -64,11 +64,9 @@ tooling = ["devtools"]
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
 keys-overlay = ["tooling"]
-# Windows: link ICU4X's word dictionaries (Chinese and Japanese words above all: 1,939,456 B of a
-# minimal release exe) instead of asking Windows' own ICU (`icu.dll`, Windows 10 1903 and later) for
-# the words a double-click and word movement take. For an app that runs where `icu.dll` isn't
-# (Server Core). Line breaks never need it: Thai, Lao, Khmer and Burmese keep their baked line
-# dictionaries either way. Other native platforms always link the word dictionaries.
+# Compatibility feature alias forwarded to `rune-text/segmenter-dictionaries`. Bundled ICU4X
+# word/line dictionaries have been retired in favour of `rune-unicode` plus OS system ICU /
+# browser `Intl.Segmenter` delegation.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
 frame-profile = ["tooling", "rune-render/frame-profile"]
@@ -236,7 +234,7 @@ speech = ["dep:rune-speech"]
 # `rune::split::{SplitError, SplitLoader, hook, loader}` stays available without this feature.
 split = ["dep:rune-split-macro"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
-# dictionaries via `spellbook` (MPL-2.0) and `icu_properties` (installed system dictionaries
+# dictionaries via `spellbook` (MPL-2.0) and `rune-unicode` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
 # `default-features = false` or a permissive-only licence policy), `spellbook` and the web
 # dictionary loader are not compiled and `El::spellcheck` falls back to a no-op on Linux and web.
@@ -395,8 +393,6 @@ serde_json = { workspace = true }
 # Experimental skrifa + rune-svg oracle in `examples/text_quality.rs`.
 rune-svg = { workspace = true }
 skrifa = { workspace = true }
-# Differential UAX #29 grapheme oracle in `line_clamp_tests.rs` and `truncate_tests.rs`.
-unicode-segmentation = { workspace = true }
 
 # Test fixtures and snapshot assertions when running `--no-default-features --tests`.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

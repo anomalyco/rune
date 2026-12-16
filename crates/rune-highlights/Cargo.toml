@@ -9,7 +9,7 @@ description = "Pierre's Highlights (the code highlighter OpenCode's desktop app 
 [dependencies]
 procwatch = { workspace = true }
 # Identifier characters for the lexers' `is_id_start` and `is_id_continue` imports.
-unicode-ident = "1"
+rune-unicode = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }

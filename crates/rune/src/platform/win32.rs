@@ -30,7 +30,6 @@ mod placement;
 pub(crate) mod pointer;
 pub(crate) mod popup;
 pub(crate) mod press_point;
-#[cfg(not(feature = "segmenter-dictionaries"))]
 pub(crate) use rune_text::segmenter;
 #[cfg(test)]
 mod maximize_no_activate_tests;
