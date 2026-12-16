@@ -281,12 +281,21 @@ fn rune_new_scaffolds_valid_pinned_project_and_passes_pin_checks() {
     assert!(manifest.contains("hot = [\"rune/hot\"]"));
     assert!(manifest.contains("[profile.rune-hot]"));
 
-    // Generated Cargo.toml must match Rune's root [patch.crates-io] exactly.
+    // Generated Cargo.toml must match Rune's root [patch.crates-io] exactly (which may be empty).
     let root_manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml")).unwrap();
     let required = required_patches_from_manifest(&root_manifest).unwrap();
-    assert!(!required.is_empty());
     let problems = check_pins(&manifest, &required, None, None).unwrap();
     assert!(problems.is_empty(), "unexpected pin problems: {problems:?}");
+
+    // Verify `required_patches_from_manifest` still parses non-empty `[patch.crates-io]` entries.
+    let patched_manifest = r#"[patch.crates-io]
+naga = { path = "vendor/naga" }
+wgpu-hal = { path = "vendor/wgpu-hal" }
+"#;
+    assert_eq!(
+        required_patches_from_manifest(patched_manifest).unwrap(),
+        svec(&["naga", "wgpu-hal"])
+    );
 
     // Re-running without --force must refuse non-empty directory.
     assert!(new::run(&NewArgs {
