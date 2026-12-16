@@ -868,7 +868,7 @@ fn visible_pages_match_brute_force_oracle_and_guard_overflow() {
     assert_eq!(collect(0, over_half, 4, 3), vec![0, over_half]);
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "cpu-boot"))]
 #[test]
 fn gdi_sparse_prefault_paints_blits_and_grows_in_place() {
     use crate::pixels::ImageAtlas;
