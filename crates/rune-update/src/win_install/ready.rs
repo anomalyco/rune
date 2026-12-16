@@ -427,11 +427,13 @@ pub fn should_retire_ready(
 }
 
 /// Selects the single highest comparable `bundle_version` dead-PID (or `self_pid`) `.ready-*`
-/// candidate newer than `running_version` (tie-breaking by newest mtime, then lexicographically
-/// greatest directory name).
+/// candidate with a regular non-reparse `exe` file that is strictly newer than `running_version`
+/// (and newer than `pinned` when supplied), tie-breaking by newest mtime then lexicographically
+/// greatest directory name.
 ///
-/// Used when no explicit `keep_ready` receipt pins a stage so sweep retains at most one unpinned
-/// newer dead-PID ready bundle and retires all older/duplicate `.ready-*` bundles.
+/// Used by sweep to bound unpinned dead-PID `.ready-*` retention to at most one valid candidate
+/// both when no receipt is pinned and when an older receipt is pinned.
+#[allow(clippy::too_many_arguments)]
 pub fn pick_highest_ready_candidate(
     entries: &[(String, PathBuf)],
     ready_prefix: &str,
@@ -439,11 +441,15 @@ pub fn pick_highest_ready_candidate(
     exe: &str,
     companion_dll: Option<&str>,
     self_pid: u32,
+    pinned: Option<(&str, &str)>,
 ) -> Option<(String, String)> {
     type CandidateRank = ([u32; 3], bool, String, u64, std::time::SystemTime, String);
 
     let mut best: Option<(CandidateRank, String, String)> = None;
     for (entry_name, path) in entries {
+        if pinned.is_some_and(|(pin_name, _)| pin_name.eq_ignore_ascii_case(entry_name)) {
+            continue;
+        }
         let Some(rest) = strip_prefix_ci(entry_name, ready_prefix) else {
             continue;
         };
@@ -459,10 +465,20 @@ pub fn pick_highest_ready_candidate(
         if is_reparse_or_symlink(&meta) || !meta.is_dir() || !dir_lock_free(path) {
             continue;
         }
+        // Require a regular non-reparse `<exe>` file so a DLL-only drained directory can never win
+        // retention ahead of complete bundles.
+        let Ok(exe_meta) = std::fs::symlink_metadata(path.join(exe)) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&exe_meta) || !exe_meta.is_file() {
+            continue;
+        }
         let Some(ver) = bundle_version(path, exe, companion_dll) else {
             continue;
         };
-        if is_superseded_version(&ver, running_version) {
+        if is_superseded_version(&ver, running_version)
+            || pinned.is_some_and(|(_, pin_ver)| is_superseded_version(&ver, pin_ver))
+        {
             continue;
         }
         let Some((core, pre)) = parse_comparable_version(&ver) else {

@@ -438,18 +438,53 @@ fn unwind_populate(journal: Vec<JournalEntry>) -> Result<(), String> {
     }
 }
 
-fn unwind_evac(evac: Vec<EvacEntry>, old_dir: &Path) -> Result<(), String> {
+fn is_root_exe_entry(path: &Path, root: &Path, exe_name: Option<&str>) -> bool {
+    let Some(exe) = exe_name else {
+        return false;
+    };
+    path.parent() == Some(root)
+        && path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(exe))
+}
+
+fn restore_evac_entry(to: &Path, from: &Path) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(crate::fault::FaultAction::Fail(msg)) =
+        crate::fault::check_site(&crate::fault::FaultSite::RollbackFail)
+    {
+        return Err(io::Error::other(msg));
+    }
+    retry_transient(
+        RESTORE_TRIES,
+        is_transient_restore_err,
+        || fs::rename(to, from),
+        std::thread::sleep,
+    )
+}
+
+fn unwind_evac(
+    evac: Vec<EvacEntry>,
+    root: &Path,
+    old_dir: &Path,
+    exe_name: Option<&str>,
+    prior_rb_err: bool,
+) -> Result<(), String> {
     let mut first_err: Option<String> = None;
     // Because `evacuate_dir` moved `exe_name` FIRST and `companion_dll` second, LIFO reverse order
     // restores all regular entries first, `companion_dll` second-to-last, and `exe_name` LAST.
+    // If ANY earlier rollback step failed (either `unwind_populate` or an earlier evacuated
+    // sibling), abort before restoring `exe_name` so `root\<exe_name>` stays absent and subsequent
+    // startup repair sees `!root_intact` instead of treating a half-restored root as healthy.
     for entry in evac.into_iter().rev() {
         let res = match entry {
-            EvacEntry::Moved { from, to } => retry_transient(
-                RESTORE_TRIES,
-                is_transient_restore_err,
-                || fs::rename(&to, &from),
-                std::thread::sleep,
-            ),
+            EvacEntry::Moved { from, to } => {
+                if (prior_rb_err || first_err.is_some()) && is_root_exe_entry(&from, root, exe_name)
+                {
+                    break;
+                }
+                restore_evac_entry(&to, &from)
+            }
             EvacEntry::CreatedShell { dst } => match fs::remove_dir(&dst) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -462,10 +497,39 @@ fn unwind_evac(evac: Vec<EvacEntry>, old_dir: &Path) -> Result<(), String> {
             first_err = Some(e.to_string());
         }
     }
-    fs::remove_dir(old_dir).ok();
+    if !prior_rb_err && first_err.is_none() {
+        fs::remove_dir(old_dir).ok();
+    }
     match first_err {
         None => Ok(()),
         Some(msg) => Err(msg),
+    }
+}
+
+/// Merges remaining `staged` entries into an existing partial `root` directory without discarding
+/// files already moved into `root`, placing `companion_dll` second-to-last and `exe_name` last.
+///
+/// Used by interrupted-swap recovery strictly when no intact `.old-*` backup is available.
+pub fn merge_into_dir(
+    staged: &Path,
+    root: &Path,
+    exe_name: Option<&str>,
+    companion_dll: Option<&str>,
+) -> Result<(), PublishError> {
+    verify_no_reparse_tree(root)?;
+    verify_no_reparse_tree(staged)?;
+    let mut journal = Vec::new();
+    match populate_dir(staged, root, exe_name, companion_dll, true, &mut journal) {
+        Ok(()) => {
+            fs::remove_dir_all(staged).ok();
+            Ok(())
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        Err(PopulateAbort::HardCrash(err)) => Err(err),
+        Err(PopulateAbort::Rollback(err)) => {
+            let _ = unwind_populate(journal);
+            Err(err)
+        }
     }
 }
 
@@ -534,7 +598,7 @@ pub fn publish_inplace(
         if copied_receipt {
             fs::remove_file(staged.join("install.json")).ok();
         }
-        return match unwind_evac(evac, old_dir) {
+        return match unwind_evac(evac, root, old_dir, exe_name, false) {
             Ok(()) => {
                 let status = if nothing_moved {
                     PublishFailure::Unchanged
@@ -565,7 +629,7 @@ pub fn publish_inplace(
             if copied_receipt {
                 fs::remove_file(staged.join("install.json")).ok();
             }
-            let evac_rb = unwind_evac(evac, old_dir);
+            let evac_rb = unwind_evac(evac, root, old_dir, exe_name, pop_rb.is_err());
             match (pop_rb, evac_rb) {
                 (Ok(()), Ok(())) => Err((err, PublishFailure::Restored)),
                 (Err(a), Err(b)) => Err((

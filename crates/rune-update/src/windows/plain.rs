@@ -13,11 +13,11 @@ use crate::handoff::windows::{PublishFailure, RepairAction, repair_plan};
 use crate::store::UpdateStore;
 pub use crate::tx::windows::{
     FAULT_SWAP_THREE_STEP_PLACE_NEW, FAULT_WIN_INPLACE_MID_POPULATE, PublishError,
-    is_dir_hold_error, os_has_txf_driver, publish_inplace,
+    is_dir_hold_error, merge_into_dir, os_has_txf_driver, publish_inplace,
     publish_plain_with_status as publish_plain, retire_dir_retrying, unlink_node,
 };
 
-use super::txf::{self, Mode, TransactedError};
+use super::txf::{self, Mode, TransactedError, TransactedPhase};
 use super::{SEQ, beside, bundle, receipt};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -38,7 +38,7 @@ pub fn publish(
         Err(TransactedError::Unsupported(_)) => {
             publish_plain(root, stage, previous).map(|()| Mode::Plain)
         }
-        Err(TransactedError::Failed(e)) => Err((e, PublishFailure::Unchanged)),
+        Err(TransactedError::Failed { err, .. }) => Err((err, PublishFailure::Unchanged)),
     }
 }
 
@@ -46,7 +46,8 @@ pub fn publish(
 /// `Mode::InPlace` fallback (`allow_inplace`) when `MoveOldAside` is blocked with a directory-hold
 /// error while `root` remains intact (`PublishFailure::Unchanged`).
 ///
-/// Never falls back to `Mode::InPlace` after `root` has already moved aside (`PlaceNew` failure).
+/// Never falls back to `Mode::InPlace` on KTM `Begin`, `PlaceNew`, or `Commit` failures, or after
+/// `root` has already moved aside during plain swap.
 pub fn publish_ext(
     root: &Path,
     stage: &Path,
@@ -62,13 +63,22 @@ pub fn publish_ext(
             Err(TransactedError::Unsupported(_)) => {
                 *try_txf = false;
             }
-            Err(TransactedError::Failed(e)) => {
-                if allow_inplace && root.exists() && is_dir_hold_error(&e) {
+            Err(TransactedError::Failed { phase, err }) => {
+                if allow_inplace
+                    && phase == TransactedPhase::MoveOldAside
+                    && root.exists()
+                    && is_dir_hold_error(&err)
+                {
                     return publish_inplace(root, stage, previous, exe_name, companion_dll)
                         .map(|()| Mode::InPlace);
                 }
+                let diag_phase = match phase {
+                    TransactedPhase::Begin | TransactedPhase::MoveOldAside => "move",
+                    TransactedPhase::PlaceNew => "place",
+                    TransactedPhase::Commit => "commit",
+                };
                 return Err((
-                    PublishError::new("move", root, e),
+                    PublishError::new(diag_phase, root, err),
                     PublishFailure::Unchanged,
                 ));
             }
@@ -106,7 +116,7 @@ pub fn retire(old: &Path, guard_exe: Option<&str>) -> io::Result<Mode> {
         Err(TransactedError::Unsupported(_)) => {
             unlink_node(None, old, guard_exe).map(|()| Mode::Plain)
         }
-        Err(TransactedError::Failed(e)) => Err(e),
+        Err(TransactedError::Failed { err, .. }) => Err(err),
     }
 }
 
@@ -195,6 +205,49 @@ pub fn repair_interrupted(
         )
         .then_some((staged_dir, st.version))
     });
+
+    // When `root` still exists as a directory without `exe_name`, an `InPlace` swap was
+    // interrupted mid-flight: a partially drained `staged` dir still contains `exe`+`dll` (placed
+    // last) so evacuating `root` to promote `staged` would discard already-moved v2 assets!
+    // Always restore an intact `dead_old` first (100% atomic v1), clearing/retiring the partially
+    // drained stage so it can never be promoted later. Only promote `staged` via in-place merge
+    // (preserving any already-moved v2 files in `root`) when no intact `dead_old` is present.
+    if root.is_dir() {
+        if let Some(old) = dead_old
+            && place_bundle_into_root(&old, root, exe_name, companion_dll)
+        {
+            if let Some((staged_dir, _)) = verified_stage
+                && staged_dir != old
+            {
+                if let Some(stage_name) = staged_dir.file_name().and_then(|n| n.to_str()) {
+                    if let Some(store) = store {
+                        receipt::clear_stage_if_dir(root, store, stage_name);
+                    } else {
+                        #[cfg(feature = "win-install")]
+                        crate::win_install::clear_stage_receipt(root, Some(stage_name));
+                    }
+                }
+                retire_retrying(&staged_dir, Some(exe_name)).ok();
+            }
+            super::log(&format!(
+                "updater: restored {} from {}",
+                root.display(),
+                old.display()
+            ));
+            return true;
+        }
+        if let Some((staged_dir, version)) = verified_stage
+            && merge_into_dir(&staged_dir, root, Some(exe_name), companion_dll).is_ok()
+            && root.join(exe_name).is_file()
+        {
+            super::log(&format!(
+                "updater: completed interrupted in-place swap of {version} into {}",
+                root.display()
+            ));
+            return true;
+        }
+        return false;
+    }
 
     match repair_plan(root_intact, verified_stage.is_some(), dead_old.is_some()) {
         RepairAction::NothingNeeded | RepairAction::Unrecoverable => false,

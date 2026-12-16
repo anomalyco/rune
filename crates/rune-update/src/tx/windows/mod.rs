@@ -48,7 +48,8 @@ use crate::model::UpdateError;
 
 pub use diag::{format_publish_error, win32_error_symbol};
 pub use inplace::{
-    FAULT_WIN_INPLACE_MID_POPULATE, PublishError, is_dir_hold_error, publish_inplace,
+    FAULT_WIN_INPLACE_MID_POPULATE, PublishError, is_dir_hold_error, merge_into_dir,
+    publish_inplace,
 };
 pub use unlink::{
     clear_readonly, handle_attrs, mark_delete, open_node, open_plain, remove_file_safe, unlink_node,
@@ -60,6 +61,9 @@ use super::SwapHandle;
 pub const FAULT_WIN_TXF_UNSUPPORTED: &str = "win_txf_unsupported";
 /// `FaultSite::Custom` key injecting a failure or crash at `PlainSwapEffect::PlaceNew`.
 pub const FAULT_SWAP_THREE_STEP_PLACE_NEW: &str = "swap_three_step_place_new";
+/// `FaultSite::Custom` key injecting a sharing violation at KTM TxF `PlaceNew` (`"place"`) or
+/// `Commit` (`"commit"`) to verify `Mode::InPlace` never triggers outside `MoveOldAside`.
+pub const FAULT_WIN_TXF_PHASE_FAIL: &str = "win_txf_phase_fail";
 
 static TX_SEQ: AtomicU64 = AtomicU64::new(1);
 static TXF_DRIVER_PRESENT: OnceLock<bool> = OnceLock::new();
@@ -166,16 +170,17 @@ pub fn tx_not_supported(err: &io::Error) -> bool {
 #[cfg(any(test, feature = "test-hooks"))]
 fn fault_txf_unsupported(at_create: bool) -> Option<io::Error> {
     let site = crate::fault::FaultSite::Custom(FAULT_WIN_TXF_UNSUPPORTED.to_owned());
-    let action = crate::fault::check_site(&site)?;
-    match action {
-        crate::fault::FaultAction::Fail(ref detail) if detail.eq_ignore_ascii_case("create") => {
-            at_create.then(|| io::Error::from_raw_os_error(ERROR_RM_NOT_ACTIVE as i32))
+    let plan = crate::fault::current_plan()?;
+    let matched_code = match plan.action_for(&site)? {
+        crate::fault::FaultAction::Fail(detail) if detail.eq_ignore_ascii_case("create") => {
+            at_create.then_some(ERROR_RM_NOT_ACTIVE as i32)
         }
-        crate::fault::FaultAction::Fail(_) => {
-            (!at_create).then(|| io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED as i32))
-        }
+        crate::fault::FaultAction::Fail(_) => (!at_create).then_some(ERROR_NOT_SUPPORTED as i32),
         _ => None,
-    }
+    }?;
+    // Record to the fault ledger strictly once when the matching KTM phase fires.
+    let _ = crate::fault::check_site(&site);
+    Some(io::Error::from_raw_os_error(matched_code))
 }
 
 #[cfg(not(any(test, feature = "test-hooks")))]

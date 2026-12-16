@@ -655,10 +655,11 @@ fn publish_error_diag_format_sanitizes_http_words_and_avoids_double_version_pref
     assert!(!lower.contains("timeout"), "diag: {diag}");
     assert!(!lower.contains("timed out"), "diag: {diag}");
 
-    // Ensure forbidden words inside OS messages are also scrubbed cleanly.
+    // Ensure forbidden words inside OS messages AND failing paths/leaves are scrubbed cleanly.
+    let nasty_path = root.join("timeout-refused-timed out.dll");
     let scrubbed = format_publish_error(
         "move",
-        &root,
+        &nasty_path,
         &root,
         "app.exe",
         None,
@@ -710,5 +711,210 @@ fn stage_with_channel_retires_displaced_self_pid_ready_dir() {
     assert!(!d1.exists(), "displaced self-PID ready dir must be retired");
     assert!(d2.is_dir(), "active staged ready dir must remain");
 
+    std::fs::remove_dir_all(&sandbox).ok();
+}
+
+#[test]
+fn repair_interrupted_partial_inplace_preserves_assets_with_and_without_old() {
+    use crate::store::MemoryUpdateStore;
+    use crate::tx::windows::{FAULT_WIN_INPLACE_MID_POPULATE, publish_inplace};
+    use crate::windows::{beside, plain, receipt};
+
+    let sandbox = temp_sandbox("inplace-asset-repair");
+
+    // 1. Mid-populate crash with intact dead_old AND partially drained staged (exe+dll still
+    //    present so store receipt matches): must restore 100% atomic v1 and retire partial stage.
+    let root1 = sandbox.join("AppWithOld");
+    let sha1 = "e".repeat(64);
+    let staged1 = beside(&root1, &format!("ready-{sha1}-{}-1", std::process::id()));
+    let old1 = beside(&root1, "old-999998");
+    std::fs::create_dir_all(root1.join("i18n")).unwrap();
+    std::fs::create_dir_all(staged1.join("i18n")).unwrap();
+    std::fs::write(root1.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(root1.join("app.dll"), b"v1-dll").unwrap();
+    std::fs::write(root1.join("i18n").join("en.txt"), b"v1-en").unwrap();
+    std::fs::write(staged1.join("app.exe"), b"v2-exe-new").unwrap();
+    std::fs::write(staged1.join("app.dll"), b"v2-dll-new").unwrap();
+    std::fs::write(staged1.join("i18n").join("en.txt"), b"v2-en-new").unwrap();
+
+    let store1 = MemoryUpdateStore::default();
+    receipt::stage(
+        &root1,
+        &staged1,
+        "app.exe",
+        Some("app.dll"),
+        "2.0.0",
+        &sha1,
+        &store1,
+    )
+    .expect("stage receipt v2");
+
+    let pin1 = pin_dir_handle(&root1);
+    let crash_plan = FaultPlan::default().with_rule(
+        FaultSite::Custom(FAULT_WIN_INPLACE_MID_POPULATE.to_owned()),
+        FaultAction::Crash(9),
+    );
+    let (_, st) = with_fault_plan(crash_plan, || {
+        publish_inplace(&root1, &staged1, &old1, Some("app.exe"), Some("app.dll"))
+    })
+    .unwrap_err();
+    assert_eq!(st, PublishFailure::Unrestored);
+    // `i18n/en.txt` moved to root1, while `staged1` still holds exe+dll (passing matches_id!).
+    assert!(root1.join("i18n").join("en.txt").is_file());
+    assert!(!staged1.join("i18n").join("en.txt").exists());
+    assert!(staged1.join("app.exe").is_file() && !root1.join("app.exe").is_file());
+
+    assert!(plain::repair_interrupted(
+        &root1,
+        "app.exe",
+        Some("app.dll"),
+        Some(&store1)
+    ));
+    assert_eq!(std::fs::read(root1.join("app.exe")).unwrap(), b"v1-exe");
+    assert_eq!(std::fs::read(root1.join("app.dll")).unwrap(), b"v1-dll");
+    assert_eq!(
+        std::fs::read(root1.join("i18n").join("en.txt")).unwrap(),
+        b"v1-en"
+    );
+    assert!(receipt::staged(&store1).is_none());
+    assert!(!staged1.exists());
+    drop(pin1);
+
+    // 2. Partial root WITHOUT dead_old: merge remaining staged entries preserving already-moved
+    //    v2 assets inside root (zero asset loss).
+    let root2 = sandbox.join("AppMergeOnly");
+    let sha2 = "f".repeat(64);
+    let staged2 = beside(&root2, &format!("ready-{sha2}-{}-2", std::process::id()));
+    std::fs::create_dir_all(root2.join("i18n")).unwrap();
+    std::fs::create_dir_all(&staged2).unwrap();
+    std::fs::write(root2.join("i18n").join("en.txt"), b"v2-already-moved").unwrap();
+    std::fs::write(staged2.join("app.exe"), b"v2-exe-only").unwrap();
+    std::fs::write(staged2.join("app.dll"), b"v2-dll-only").unwrap();
+
+    let store2 = MemoryUpdateStore::default();
+    receipt::stage(
+        &root2,
+        &staged2,
+        "app.exe",
+        Some("app.dll"),
+        "2.0.0",
+        &sha2,
+        &store2,
+    )
+    .expect("stage receipt merge");
+
+    let pin2 = pin_dir_handle(&root2);
+    assert!(plain::repair_interrupted(
+        &root2,
+        "app.exe",
+        Some("app.dll"),
+        Some(&store2)
+    ));
+    assert_eq!(
+        std::fs::read(root2.join("app.exe")).unwrap(),
+        b"v2-exe-only"
+    );
+    assert_eq!(
+        std::fs::read(root2.join("app.dll")).unwrap(),
+        b"v2-dll-only"
+    );
+    assert_eq!(
+        std::fs::read(root2.join("i18n").join("en.txt")).unwrap(),
+        b"v2-already-moved"
+    );
+    drop(pin2);
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}
+
+#[test]
+fn txf_place_new_and_commit_errors_never_trigger_inplace() {
+    use crate::tx::windows::{FAULT_WIN_TXF_PHASE_FAIL, os_has_txf_driver};
+    use crate::windows::{beside, plain};
+
+    if !os_has_txf_driver() {
+        return;
+    }
+    let sandbox = temp_sandbox("txf-phase-no-inplace");
+    let root = sandbox.join("TxfPhaseApp");
+    let staged = beside(&root, "ready-v2");
+    let prev = beside(&root, "old-1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(root.join("app.exe"), b"v1-live").unwrap();
+    std::fs::write(staged.join("app.exe"), b"v2-staged").unwrap();
+
+    for (phase_fault, expected_phase) in [("place", "place"), ("commit", "commit")] {
+        let plan = FaultPlan::default().with_rule(
+            FaultSite::Custom(FAULT_WIN_TXF_PHASE_FAIL.to_owned()),
+            FaultAction::Fail(phase_fault.to_owned()),
+        );
+        let mut try_txf = true;
+        let (err, status) = with_fault_plan(plan, || {
+            plain::publish_ext(
+                &root,
+                &staged,
+                &prev,
+                Some("app.exe"),
+                None,
+                &mut try_txf,
+                true,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(status, PublishFailure::Unchanged);
+        assert_eq!(err.phase, expected_phase);
+        assert_eq!(err.io.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        assert!(try_txf, "real TxF phase error must not latch off TxF");
+        assert_eq!(std::fs::read(root.join("app.exe")).unwrap(), b"v1-live");
+        assert_eq!(std::fs::read(staged.join("app.exe")).unwrap(), b"v2-staged");
+        assert!(!prev.exists());
+    }
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}
+
+#[test]
+fn inplace_incomplete_rollback_aborts_before_restoring_exe() {
+    use crate::tx::windows::{FAULT_WIN_INPLACE_MID_POPULATE, publish_inplace};
+    use crate::windows::beside;
+
+    let sandbox = temp_sandbox("inplace-incomplete-rb");
+    let root = sandbox.join("HalfRbApp");
+    let staged = beside(&root, "ready-v2");
+    let old_dir = beside(&root, "old-999997");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::write(root.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(root.join("asset.bin"), b"v1-asset").unwrap();
+    std::fs::write(staged.join("app.exe"), b"v2-exe").unwrap();
+    std::fs::write(staged.join("asset.bin"), b"v2-asset").unwrap();
+
+    let pin = pin_dir_handle(&root);
+    let plan = FaultPlan::default()
+        .with_rule(
+            FaultSite::Custom(FAULT_WIN_INPLACE_MID_POPULATE.to_owned()),
+            FaultAction::Fail("populate blocked".to_owned()),
+        )
+        .with_rule(
+            FaultSite::RollbackFail,
+            FaultAction::Fail("sibling restore blocked".to_owned()),
+        );
+    let (err, status) = with_fault_plan(plan, || {
+        publish_inplace(&root, &staged, &old_dir, Some("app.exe"), None)
+    })
+    .unwrap_err();
+    assert_eq!(status, PublishFailure::Unrestored);
+    assert!(err.io.to_string().contains("sibling restore blocked"));
+    assert!(
+        !root.join("app.exe").is_file(),
+        "incomplete rollback must NOT restore exe into a broken root"
+    );
+    assert!(
+        old_dir.join("app.exe").is_file(),
+        "exe must remain in old_dir for subsequent crash recovery"
+    );
+
+    drop(pin);
     std::fs::remove_dir_all(&sandbox).ok();
 }

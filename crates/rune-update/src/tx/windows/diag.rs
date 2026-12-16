@@ -124,12 +124,13 @@ pub fn format_publish_error(
     let holders = collect_holders(failing_path, root, exe_name, companion_dll);
     let holder_text = format_holders(&holders);
 
-    if let Some(code) = err.raw_os_error().and_then(|c| u32::try_from(c).ok()) {
+    let raw = if let Some(code) = err.raw_os_error().and_then(|c| u32::try_from(c).ok()) {
         let sym = win32_error_symbol(code);
         format!("{phase} '{target}' blocked: {os_words} [Win32 {code}: {sym}] ({holder_text})")
     } else {
         format!("{phase} '{target}' blocked: {os_words} ({holder_text})")
-    }
+    };
+    sanitize_http_keywords(&raw)
 }
 
 fn display_leaf_or_rel(failing_path: &Path, root: &Path) -> String {
@@ -187,10 +188,14 @@ fn replace_ascii_ci(input: &str, needle: &str, replacement: &str) -> String {
     out
 }
 
-fn sanitize_os_words(words: &str) -> String {
-    let s = replace_ascii_ci(words, "timed out", "stalled");
+fn sanitize_http_keywords(text: &str) -> String {
+    let s = replace_ascii_ci(text, "timed out", "stalled");
     let s = replace_ascii_ci(&s, "timeout", "stall");
-    let s = replace_ascii_ci(&s, "refused", "denied");
+    replace_ascii_ci(&s, "refused", "denied")
+}
+
+fn sanitize_os_words(words: &str) -> String {
+    let s = sanitize_http_keywords(words);
     let trimmed = s.trim();
     if trimmed.is_empty() {
         "operation blocked by OS".to_owned()

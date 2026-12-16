@@ -437,3 +437,77 @@ fn windows_ready_pileup_bounded_sweep_drained_shell_and_displaced_stage() {
 
     std::fs::remove_dir_all(&sandbox).ok();
 }
+
+#[test]
+fn windows_ready_sweep_rejects_dll_only_winner_and_caps_unpinned_with_pinned_receipt() {
+    let sandbox = support::unique_sandbox("win-ready-capped");
+    let root = sandbox.join("CapApp");
+    let updates = sandbox.join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    let (exe_name, dll_name) = ("cap-app.exe", "cap-app.dll");
+    create_thin_bundle(&root, exe_name, dll_name, "1.0.0");
+
+    let mut exited = spawn_quiet(probe_bin(), &["--version"]);
+    let dead_pid = exited.id();
+    assert!(exited.wait().expect("reap exited probe").success());
+    assert!(bundle::process_gone(dead_pid));
+
+    // Sub-case A: DLL-only drained dir at higher version (2.9.0) MUST NOT win over complete 2.2.0.
+    let r_dll_only = beside(&root, &format!("ready-{}-{dead_pid}-1", "1".repeat(64)));
+    let r_v21 = beside(&root, &format!("ready-{}-{dead_pid}-2", "2".repeat(64)));
+    let r_v22 = beside(&root, &format!("ready-{}-{dead_pid}-3", "3".repeat(64)));
+    create_thin_bundle(&r_dll_only, exe_name, dll_name, "2.9.0");
+    std::fs::remove_file(r_dll_only.join(exe_name)).unwrap();
+    create_thin_bundle(&r_v21, exe_name, dll_name, "2.1.0");
+    create_thin_bundle(&r_v22, exe_name, dll_name, "2.2.0");
+
+    let store = MemoryUpdateStore::default();
+    sweep::sweep(
+        &root,
+        &updates,
+        "1.0.0",
+        exe_name,
+        Some(dll_name),
+        &[],
+        Some(&store),
+        None,
+    );
+    #[cfg(feature = "win-install")]
+    {
+        assert!(
+            !r_dll_only.exists(),
+            "DLL-only drained directory must never win retention"
+        );
+        assert!(!r_v21.exists(), "older v2.1.0 must be retired");
+        assert!(r_v22.is_dir(), "complete highest v2.2.0 must survive");
+    }
+
+    // Sub-case B: Even with an older pinned stage (1.5.0), extra unpinned dead-PID bundles
+    // (2.0.0, 2.1.0) are retired while keeping pinned 1.5.0 + at most 1 highest valid unpinned (2.2.0).
+    let r_pinned = beside(&root, &format!("ready-{}-{dead_pid}-4", "4".repeat(64)));
+    let r_extra_a = beside(&root, &format!("ready-{}-{dead_pid}-5", "5".repeat(64)));
+    let r_extra_b = beside(&root, &format!("ready-{}-{dead_pid}-6", "6".repeat(64)));
+    create_thin_bundle(&r_pinned, exe_name, dll_name, "1.5.0");
+    create_thin_bundle(&r_extra_a, exe_name, dll_name, "2.0.0");
+    create_thin_bundle(&r_extra_b, exe_name, dll_name, "2.1.0");
+
+    sweep::sweep(
+        &root,
+        &updates,
+        "1.0.0",
+        exe_name,
+        Some(dll_name),
+        &[],
+        Some(&store),
+        Some((&r_pinned, "1.5.0")),
+    );
+    #[cfg(feature = "win-install")]
+    {
+        assert!(r_pinned.is_dir(), "pinned stage must survive");
+        assert!(r_v22.is_dir(), "single highest valid unpinned v2.2.0 must survive");
+        assert!(!r_extra_a.exists(), "extra unpinned v2.0.0 must be retired");
+        assert!(!r_extra_b.exists(), "extra unpinned v2.1.0 must be retired");
+    }
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}
