@@ -250,3 +250,86 @@ fn solo_overrides_mute_soft_clip_gain_ramp_and_track_removal() {
     ));
     assert!(mixer.track_handle(t2.id()).is_some());
 }
+
+#[test]
+fn unity_gain_no_limiter_sanitizes_overflowed_track_sums_and_caps_initial_event_alloc() {
+    let cfg = MixerConfig::new(48_000, 1)
+        .unwrap()
+        .limiter(OutputLimiter::None)
+        .master_gain(1.0)
+        .max_events(usize::MAX);
+    let mut mixer = MultiTrackMixer::new(cfg).unwrap();
+    assert_eq!(mixer.events.capacity(), DEFAULT_MAX_EVENTS);
+
+    // Runtime `max_events` enforcement remains unchanged for smaller and larger limits.
+    let small_cfg = MixerConfig::new(48_000, 1).unwrap().max_events(2);
+    let mut small = MultiTrackMixer::new(small_cfg).unwrap();
+    let small_t = small
+        .add_track(
+            const_clip(48_000, 1, 4, 0.25),
+            TrackConfig::new(TrackRole::Dialogue),
+        )
+        .unwrap();
+    small
+        .schedule_event(MixerEvent::new(0, small_t.id(), MixerEventKind::SetMute(false)))
+        .unwrap();
+    small
+        .schedule_event(MixerEvent::new(1, small_t.id(), MixerEventKind::SetMute(true)))
+        .unwrap();
+    assert!(matches!(
+        small.schedule_event(MixerEvent::new(2, small_t.id(), MixerEventKind::SetMute(false))),
+        Err(MixerError::EventQueueFull { capacity: 2 })
+    ));
+
+    let t_pos = mixer
+        .add_track(
+            const_clip(48_000, 1, 4, f32::MAX),
+            TrackConfig::new(TrackRole::Dialogue),
+        )
+        .unwrap();
+    for frame in 0..=DEFAULT_MAX_EVENTS as u64 {
+        mixer
+            .schedule_event(MixerEvent::new(
+                frame + 100,
+                t_pos.id(),
+                MixerEventKind::SetGain(1.0),
+            ))
+            .unwrap();
+    }
+    assert_eq!(mixer.pending_event_count(), DEFAULT_MAX_EVENTS + 1);
+    mixer.clear_scheduled_events();
+
+    // Two +f32::MAX tracks sum to +inf; unity gain with OutputLimiter::None sanitizes to 0.0.
+    let t_pos2 = mixer
+        .add_track(
+            const_clip(48_000, 1, 4, f32::MAX),
+            TrackConfig::new(TrackRole::Music),
+        )
+        .unwrap();
+    let mut out = vec![1.0f32; 4];
+    mixer.mix_block(0, &mut out).unwrap();
+    assert_eq!(out, vec![0.0; 4]);
+
+    // +inf + -inf = NaN at unity gain sanitizes to 0.0, while finite sums stay exact.
+    t_pos.set_gain(2.0);
+    t_pos2.set_muted(true);
+    let t_neg = mixer
+        .add_track(
+            const_clip(48_000, 1, 4, -f32::MAX),
+            TrackConfig::new(TrackRole::Reference).gain(2.0),
+        )
+        .unwrap();
+    mixer.mix_block(0, &mut out).unwrap();
+    assert_eq!(out, vec![0.0; 4]);
+
+    t_pos.set_muted(true);
+    t_neg.set_muted(true);
+    mixer
+        .add_track(
+            const_clip(48_000, 1, 4, 0.75),
+            TrackConfig::new(TrackRole::Dialogue),
+        )
+        .unwrap();
+    mixer.mix_block(0, &mut out).unwrap();
+    assert_eq!(out, vec![0.75; 4]);
+}

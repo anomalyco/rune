@@ -3,6 +3,9 @@
 use super::budget::{DecodePriority, FrameKey};
 use crate::clock::FrameIndex;
 
+/// Maximum lookahead or lookbehind frames planned on either side of the playhead.
+pub(super) const MAX_WARMUP_WINDOW_FRAMES: usize = 4_096;
+
 /// Scrubbing travel direction used to bias lookahead ordering around the playhead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ScrubDirection {
@@ -72,14 +75,23 @@ impl TimelineClip {
         if !self.contains(timeline_frame) {
             return None;
         }
-        let offset = timeline_frame.get().saturating_sub(self.timeline_start.get());
-        Some(self.source_start.saturating_add(offset))
+        let offset = timeline_frame.diff(self.timeline_start);
+        let source = (self.source_start.get() as i128) + offset;
+        let clamped = if source < i64::MIN as i128 {
+            i64::MIN
+        } else if source > i64::MAX as i128 {
+            i64::MAX
+        } else {
+            source as i64
+        };
+        Some(FrameIndex::new(clamped))
     }
 
     /// Number of timeline frames spanned by this clip.
     #[must_use]
     pub const fn len(&self) -> u64 {
-        self.timeline_end.get().saturating_sub(self.timeline_start.get()) as u64
+        let diff = self.timeline_end.diff(self.timeline_start);
+        if diff <= 0 { 0 } else { diff as u64 }
     }
 
     /// Always `false` for clips constructed with [`Self::new`].
@@ -163,6 +175,8 @@ pub fn build_warmup_plan(
         ScrubDirection::Backward => (-1, window.ahead, window.behind),
         ScrubDirection::Stationary => (1, window.ahead, window.behind),
     };
+    let lead_count = lead_count.min(MAX_WARMUP_WINDOW_FRAMES);
+    let trail_count = trail_count.min(MAX_WARMUP_WINDOW_FRAMES);
 
     let mut offsets: Vec<i64> = Vec::with_capacity(1 + lead_count + trail_count);
     offsets.push(0);
@@ -218,19 +232,19 @@ pub fn build_warmup_plan(
     // Also include immediately adjacent clips at cut boundaries (even if the frame window has not
     // yet crossed the cut) so decoders can pre-warm before the playhead reaches the edit point.
     if warm_streams.len() < window.max_warm_streams {
-        let mut next_clip: Option<(i64, u64)> = None;
-        let mut prev_clip: Option<(i64, u64)> = None;
+        let mut next_clip: Option<(i128, u64)> = None;
+        let mut prev_clip: Option<(i128, u64)> = None;
         for clip in clips {
             if clip.is_empty() {
                 continue;
             }
             if clip.timeline_start.get() > playhead.get() {
-                let dist = clip.timeline_start.get().saturating_sub(playhead.get());
+                let dist = clip.timeline_start.diff(playhead);
                 if next_clip.is_none_or(|(best, _)| dist < best) {
                     next_clip = Some((dist, clip.stream_id));
                 }
             } else if clip.timeline_end.get() <= playhead.get() {
-                let dist = playhead.get().saturating_sub(clip.timeline_end.get());
+                let dist = playhead.diff(clip.timeline_end);
                 if prev_clip.is_none_or(|(best, _)| dist < best) {
                     prev_clip = Some((dist, clip.stream_id));
                 }

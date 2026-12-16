@@ -270,7 +270,7 @@ impl MultiTrackMixer {
             channels: usize::from(config.channels),
             next_track_id: 1,
             tracks: Vec::new(),
-            events: Vec::with_capacity(config.max_events),
+            events: Vec::with_capacity(config.max_events.min(DEFAULT_MAX_EVENTS)),
             track_scratch: vec![0.0; scratch_len].into_boxed_slice(),
             master_gain_bits: Arc::new(AtomicU32::new(config.master_gain.to_bits())),
             master_muted: Arc::new(AtomicBool::new(false)),
@@ -578,10 +578,8 @@ impl MultiTrackMixer {
         let apply_gain = (master - 1.0).abs() > f32::EPSILON;
         match self.config.limiter {
             OutputLimiter::None => {
-                if apply_gain {
-                    for s in out.iter_mut() {
-                        *s = sanitize_sample(*s * master);
-                    }
+                for s in out.iter_mut() {
+                    *s = sanitize_sample(if apply_gain { *s * master } else { *s });
                 }
             }
             OutputLimiter::HardClip => {
