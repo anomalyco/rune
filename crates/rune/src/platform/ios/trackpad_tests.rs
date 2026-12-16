@@ -390,6 +390,7 @@ fn runtime_continuous_scroll_rubber_band_momentum_coast_catch_and_opt_out() {
         apply_raw(
             &mut rt,
             &mut tp,
+            &mut dp,
             cont(UI_GESTURE_STATE_CHANGED, 150.0, 150.0, 0.0, -40.0 * f64::from(step_i)),
             Mods::default(),
         );
@@ -430,6 +431,7 @@ fn runtime_continuous_scroll_rubber_band_momentum_coast_catch_and_opt_out() {
         apply_raw(
             &mut rt_off,
             &mut tp_off,
+            &mut dp_off,
             cont(UI_GESTURE_STATE_CHANGED, 150.0, 150.0, 0.0, -40.0 * f64::from(step_i)),
             Mods::default(),
         );
