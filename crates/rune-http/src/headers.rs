@@ -282,19 +282,23 @@ pub fn read_head(
                 max: max_header_bytes,
             });
         }
-        let spare = buf.capacity() - prev_len;
-        let to_read = if spare > 0 {
-            remaining.min(spare).min(scratch.len())
-        } else {
-            remaining.min(scratch.len())
-        };
-        reserve_exact_checked(&mut buf, to_read)?;
+        if buf.capacity() == prev_len {
+            let grow = prev_len.max(HEADER_READ_CHUNK).min(remaining);
+            reserve_exact_checked(&mut buf, grow)?;
+        }
+        let to_read = remaining.min(buf.capacity() - prev_len).min(scratch.len());
 
         let n = match reader.read(&mut scratch[..to_read]) {
             Ok(0) => {
                 return Err(Error::InvalidResponse(
                     "unexpected EOF while reading response headers".to_owned(),
                 ));
+            }
+            Ok(n) if n > to_read => {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("reader reported {n} bytes for a {to_read}-byte header buffer"),
+                )));
             }
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
