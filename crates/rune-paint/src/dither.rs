@@ -51,8 +51,13 @@ pub fn grain(local: [f32; 2]) -> f32 {
 }
 
 /// Smoothstep ramp from `0.0` to [`DITHER_ZERO_GATE`] for attenuating shadow-tail alpha dither.
+///
+/// Returns `0.0` for non-finite inputs (`NaN`, `±inf`).
 #[inline]
 pub fn zero_gate(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
     let t = (a / DITHER_ZERO_GATE).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -60,10 +65,11 @@ pub fn zero_gate(a: f32) -> f32 {
 /// Dithers a premultiplied gradient sample `col` interpolated between premultiplied stops `a` and
 /// `b` at element-local coordinates `local`.
 ///
-/// Leaves fully transparent, non-finite-alpha, and equal-stop (`a == b`) samples untouched. Keeps
-/// `alpha == 1.0` strictly when both stops are opaque (`a[3] >= 1.0 && b[3] >= 1.0`). When
-/// `srgb_blend` is `true`, straight RGB is dithered directly; otherwise it is round-tripped through
-/// [`srgb_encode`] and [`srgb_decode`] so noise amplitude stays uniform in 8-bit sRGB steps.
+/// Leaves fully transparent, non-finite-alpha, and equal-stop (`a == b`) samples untouched, and
+/// sanitizes non-finite RGB channels to `0.0`. Keeps `alpha == 1.0` strictly when both stops are
+/// opaque (`a[3] >= 1.0 && b[3] >= 1.0`). When `srgb_blend` is `true`, straight RGB is dithered
+/// directly; otherwise it is round-tripped through [`srgb_encode`] and [`srgb_decode`] so noise
+/// amplitude stays uniform in 8-bit sRGB steps.
 #[inline]
 pub fn dither_gradient(
     col: [f32; 4],
@@ -85,17 +91,22 @@ pub fn dither_gradient(
         return [0.0; 4];
     }
     let dither_ch = |premul: f32| {
+        if !premul.is_finite() {
+            return 0.0;
+        }
         let straight = (premul / col[3]).clamp(0.0, 1.0);
         let encoded = if srgb_blend { straight } else { srgb_encode(straight) };
         let nudged = (encoded + n * GRADIENT_RGB_DITHER).clamp(0.0, 1.0);
         let rgb = if srgb_blend { nudged } else { srgb_decode(nudged) };
-        (rgb * alpha).min(alpha)
+        let out = rgb * alpha;
+        if out.is_finite() { out.clamp(0.0, alpha) } else { 0.0 }
     };
     [dither_ch(col[0]), dither_ch(col[1]), dither_ch(col[2]), alpha]
 }
 
 /// Dithers the alpha channel of a premultiplied soft-shadow sample `col` at element-local
-/// coordinates `local`, scaling RGB proportionally and clamping to preserve `rgb <= a`.
+/// coordinates `local`, sanitizing non-finite RGB channels to `0.0`, scaling RGB proportionally,
+/// and clamping to preserve `rgb <= a`.
 #[inline]
 pub fn dither_alpha(col: [f32; 4], local: [f32; 2]) -> [f32; 4] {
     let a0 = col[3];
@@ -107,18 +118,19 @@ pub fn dither_alpha(col: [f32; 4], local: [f32; 2]) -> [f32; 4] {
         return [0.0; 4];
     }
     let scale = a / a0;
-    [
-        (col[0] * scale).clamp(0.0, a),
-        (col[1] * scale).clamp(0.0, a),
-        (col[2] * scale).clamp(0.0, a),
-        a,
-    ]
+    let scale_ch = |premul: f32| {
+        if premul.is_finite() { (premul * scale).clamp(0.0, a) } else { 0.0 }
+    };
+    [scale_ch(col[0]), scale_ch(col[1]), scale_ch(col[2]), a]
 }
 
-/// Returns `true` when premultiplied `c` is guaranteed to round to zero on an 8-bit target even
-/// after adding the maximum positive [`dither_alpha`] perturbation.
+/// Returns `true` when premultiplied `c` is all-finite and guaranteed to round to zero on an 8-bit
+/// target even after adding the maximum positive [`dither_alpha`] perturbation.
 #[inline]
 pub fn can_skip_dithered_alpha_8bit(c: [f32; 4]) -> bool {
+    if !c.iter().all(|v| v.is_finite()) {
+        return false;
+    }
     let m = c[0].max(c[1]).max(c[2]).max(c[3]);
     (m + SHADOW_ALPHA_DITHER * zero_gate(c[3])) * 255.0 <= 0.5
 }

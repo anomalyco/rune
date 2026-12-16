@@ -86,11 +86,12 @@ pub fn unturn_point_3x3(h: [f32; 9], [qx, qy]: [f32; 2]) -> Option<[f32; 2]> {
 /// Computes the upright axis-aligned bounding box `[x0, y0, x1, y1]` of rectangle edges `r` under
 /// `f64` row-major 3×3 homography `h`, clipping the quad against `w(x, y) >= PERSPECTIVE_W_EPS`
 /// via Sutherland–Hodgman half-space clipping so corners behind the camera never wrap or emit
-/// `NaN`/`Inf`. Returns `None` if all corners lie behind the camera or inputs are non-finite.
+/// `NaN`/`Inf`. Returns `None` if `r` is strictly inverted, all corners lie behind the camera,
+/// or inputs or homogeneous `w` values are non-finite.
 #[cold]
 #[inline(never)]
 pub fn homography_bounds_f64(r: [f32; 4], h: [f64; 9]) -> Option<[f32; 4]> {
-    if !r.iter().all(|v| v.is_finite()) || !h.iter().all(|v| v.is_finite()) {
+    if !r.iter().all(|v| v.is_finite()) || !h.iter().all(|v| v.is_finite()) || r[2] < r[0] || r[3] < r[1] {
         return None;
     }
     let poly = [
@@ -99,26 +100,36 @@ pub fn homography_bounds_f64(r: [f32; 4], h: [f64; 9]) -> Option<[f32; 4]> {
         [f64::from(r[2]), f64::from(r[3])],
         [f64::from(r[0]), f64::from(r[3])],
     ];
-    let ws = poly.map(|[x, y]| h[6] * x + h[7] * y + h[8]);
-    let mut clipped = [[0.0f64; 2]; 5];
+    let verts = poly.map(|[x, y]| [x, y, h[6] * x + h[7] * y + h[8]]);
+    if !verts.iter().all(|v| v[2].is_finite()) {
+        return None;
+    }
+    let mut clipped = [[0.0f64; 3]; 5];
     let mut count = 0usize;
 
-    if ws.iter().all(|&w| w >= PERSPECTIVE_W_EPS) {
-        clipped[..4].copy_from_slice(&poly);
+    if verts.iter().all(|v| v[2] >= PERSPECTIVE_W_EPS) {
+        clipped[..4].copy_from_slice(&verts);
         count = 4;
-    } else if ws.iter().any(|&w| w >= PERSPECTIVE_W_EPS) {
-        let mut prev = poly[3];
-        let mut prev_w = ws[3];
-        let mut prev_in = prev_w >= PERSPECTIVE_W_EPS;
-        for (cur, cur_w) in poly.into_iter().zip(ws) {
-            let cur_in = cur_w >= PERSPECTIVE_W_EPS;
+    } else if verts.iter().any(|v| v[2] >= PERSPECTIVE_W_EPS) {
+        let mut prev = verts[3];
+        let mut prev_in = prev[2] >= PERSPECTIVE_W_EPS;
+        for cur in verts {
+            let cur_in = cur[2] >= PERSPECTIVE_W_EPS;
             if cur_in != prev_in {
-                let denom = cur_w - prev_w;
+                let (prev_w, cur_w) = (prev[2], cur[2]);
+                let raw_num = PERSPECTIVE_W_EPS - prev_w;
+                let raw_denom = cur_w - prev_w;
+                let (num, denom) = if raw_num.is_finite() && raw_denom.is_finite() {
+                    (raw_num, raw_denom)
+                } else {
+                    (0.5 * PERSPECTIVE_W_EPS - 0.5 * prev_w, 0.5 * cur_w - 0.5 * prev_w)
+                };
                 if denom.abs() > 0.0 {
-                    let t = ((PERSPECTIVE_W_EPS - prev_w) / denom).clamp(0.0, 1.0);
+                    let t = (num / denom).clamp(0.0, 1.0);
                     clipped[count] = [
                         prev[0] + (cur[0] - prev[0]) * t,
                         prev[1] + (cur[1] - prev[1]) * t,
+                        PERSPECTIVE_W_EPS,
                     ];
                     count += 1;
                 }
@@ -128,7 +139,6 @@ pub fn homography_bounds_f64(r: [f32; 4], h: [f64; 9]) -> Option<[f32; 4]> {
                 count += 1;
             }
             prev = cur;
-            prev_w = cur_w;
             prev_in = cur_in;
         }
     }
@@ -140,8 +150,7 @@ pub fn homography_bounds_f64(r: [f32; 4], h: [f64; 9]) -> Option<[f32; 4]> {
     let mut y0 = f64::INFINITY;
     let mut x1 = f64::NEG_INFINITY;
     let mut y1 = f64::NEG_INFINITY;
-    for &[x, y] in &clipped[..count] {
-        let w = (h[6] * x + h[7] * y + h[8]).max(PERSPECTIVE_W_EPS);
+    for &[x, y, w] in &clipped[..count] {
         let qx = ((h[0] * x + h[1] * y + h[2]) / w).clamp(-MAX_PROJECTED_COORD, MAX_PROJECTED_COORD);
         let qy = ((h[3] * x + h[4] * y + h[5]) / w).clamp(-MAX_PROJECTED_COORD, MAX_PROJECTED_COORD);
         if !qx.is_finite() || !qy.is_finite() {
@@ -209,6 +218,9 @@ pub fn translate_homography_3x3(h: [f32; 9], dx: f32, dy: f32) -> [f32; 9] {
 /// mapping differential displacement vectors (such as scroll offsets) into window space.
 /// Reduces identically to `[h00, h01, h10, h11]` when `h` is affine (`h20 = h21 = 0, h22 = 1`).
 pub fn homography_jacobian_2x2(h: [f32; 9], [px, py]: [f32; 2]) -> [f64; 4] {
+    if !h.iter().all(|v| v.is_finite()) || !px.is_finite() || !py.is_finite() {
+        return [0.0; 4];
+    }
     let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = h.map(f64::from);
     if h20 == 0.0 && h21 == 0.0 && h22 == 1.0 {
         return [h00, h01, h10, h11];
@@ -221,12 +233,13 @@ pub fn homography_jacobian_2x2(h: [f32; 9], [px, py]: [f32; 2]) -> [f64; 4] {
     let sx = (h00 * x + h01 * y + h02) / w;
     let sy = (h10 * x + h11 * y + h12) / w;
     let inv_w = 1.0 / w;
-    [
+    let out = [
         (h00 - sx * h20) * inv_w,
         (h01 - sx * h21) * inv_w,
         (h10 - sy * h20) * inv_w,
         (h11 - sy * h21) * inv_w,
-    ]
+    ];
+    if out.iter().all(|v| v.is_finite()) { out } else { [0.0; 4] }
 }
 
 /// First-order 2×3 affine approximation of row-major 3×3 homography `h` at its normalized origin,
