@@ -9,12 +9,12 @@ use std::rc::Rc;
 use super::super::super::TextInput;
 use super::super::{AsciiLine, FixedWrapCfg};
 use super::{
-    COW_MAX_BYTES, FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, FixedWrapRow, FixedWrapRunDigest,
+    FIXED_WRAP_CACHE_MAX_BYTES, FixedWrapCache, FixedWrapRow, FixedWrapRunDigest,
     MAX_WRAP_SHIFTS, WrapCacheStamp, WrapShiftSpan, WrapStage, payload_budget,
 };
 
 #[inline]
-fn splice_exact<T>(vec: &mut Vec<T>, lo: usize, hi: usize, insert: Vec<T>) {
+pub(super) fn splice_exact<T>(vec: &mut Vec<T>, lo: usize, hi: usize, insert: Vec<T>) {
     if lo == hi && insert.is_empty() {
         return;
     }
@@ -31,8 +31,7 @@ impl FixedWrapCache {
         let (mut lo, mut hi) = (0usize, self.rows.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let row = self.rows[mid];
-            let keep = self.row_start_at(mid).is_some_and(|s| {
+            let keep = self.rows.get(mid).zip(self.row_start_at(mid)).is_some_and(|(row, s)| {
                 let end = s.saturating_add(row.byte_len());
                 if need_sep { end.saturating_add(row.sep_len()) <= old_start } else { end <= old_start }
             });
@@ -56,21 +55,11 @@ impl FixedWrapCache {
         if self.shifts.is_empty() {
             return true;
         }
-        let (mut si, mut cur) = (0usize, 0i32);
-        for (i, r) in self.rows.iter_mut().enumerate() {
-            while si < self.shifts.len() && (self.shifts[si].from_row as usize) <= i {
-                cur = self.shifts[si].d_byte;
-                si += 1;
-            }
-            if cur != 0 {
-                let Some(ns) = r.raw_start.checked_add_signed(cur) else {
-                    self.clear_all();
-                    return false;
-                };
-                r.raw_start = ns;
-            }
+        if !self.rows.apply_shifts(&self.shifts) {
+            self.clear_all();
+            return false;
         }
-        (si, cur) = (0, 0);
+        let (mut si, mut cur) = (0usize, 0i32);
         for (i, d) in self.runs.iter_mut().enumerate() {
             while si < self.shifts.len() && (self.shifts[si].from_run as usize) <= i {
                 cur = self.shifts[si].d_byte;
@@ -123,7 +112,7 @@ impl FixedWrapCache {
             return;
         }
         let budget = payload_budget(max_bytes);
-        let row_cap_bytes = self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>());
+        let row_cap_bytes = self.rows.allocated_bytes();
         let run_cap_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
         let shift_cap_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
         let want_shift_bytes = self.shifts.capacity()
@@ -139,11 +128,13 @@ impl FixedWrapCache {
         let next_run_bytes = run_cap_bytes.max(
             kept_runs.saturating_add(new_runs.len()).saturating_mul(size_of::<FixedWrapRunDigest>()),
         );
-        let max_rows = data_budget.saturating_sub(next_run_bytes) / size_of::<FixedWrapRow>();
-        new_rows.truncate(max_rows.saturating_sub(kept_rows));
-        let next_row_bytes = row_cap_bytes.max(
-            kept_rows.saturating_add(new_rows.len()).saturating_mul(size_of::<FixedWrapRow>()),
+        let (allowed_rows, next_row_bytes) = self.rows.plan_splice_budget(
+            kept_rows,
+            new_rows.len(),
+            data_budget.saturating_sub(next_run_bytes),
+            max_bytes,
         );
+        new_rows.truncate(allowed_rows);
         let shift_remaining = budget
             .saturating_sub(next_row_bytes)
             .saturating_sub(next_run_bytes)
@@ -168,7 +159,7 @@ impl FixedWrapCache {
                 max_shift_cap,
             )
         {
-            splice_exact(&mut self.rows, r_lo, r_hi, new_rows);
+            self.rows.splice_rows(r_lo, r_hi, new_rows, max_bytes);
             splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
             self.stamp.doc_len = new_doc_len;
             return;
@@ -178,13 +169,10 @@ impl FixedWrapCache {
             return;
         }
         if delta != 0 {
-            for r in &mut self.rows[r_hi..] {
-                let Some(ns) = (r.raw_start as usize).checked_add_signed(delta).and_then(|v| u32::try_from(v).ok()) else {
-                    self.clear_all();
-                    self.stamp.doc_len = new_doc_len;
-                    return;
-                };
-                r.raw_start = ns;
+            if !self.rows.add_delta_from(r_hi, delta) {
+                self.clear_all();
+                self.stamp.doc_len = new_doc_len;
+                return;
             }
             for d in &mut self.runs[d_hi..] {
                 let (Some(ns), Some(ne)) = (
@@ -198,7 +186,7 @@ impl FixedWrapCache {
                 (d.raw_start, d.raw_end) = (ns, ne);
             }
         }
-        splice_exact(&mut self.rows, r_lo, r_hi, new_rows);
+        self.rows.splice_rows(r_lo, r_hi, new_rows, max_bytes);
         splice_exact(&mut self.runs, d_lo, d_hi, new_runs);
         self.stamp.doc_len = new_doc_len;
     }
@@ -234,7 +222,7 @@ impl FixedWrapCache {
                     return;
                 }
                 let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
-                let row_bytes = self.rows.capacity().saturating_mul(size_of::<FixedWrapRow>());
+                let row_bytes = self.rows.allocated_bytes();
                 let max_runs = (budget / 8)
                     .min(budget.saturating_sub(shift_bytes).saturating_sub(row_bytes))
                     / size_of::<FixedWrapRunDigest>();
@@ -242,7 +230,7 @@ impl FixedWrapCache {
                     self.runs = Vec::new();
                 } else if self.runs.is_empty() {
                     staged.runs.truncate(max_runs);
-                    if staged.runs.capacity() > max_runs {
+                    if staged.runs.capacity() > staged.runs.len() {
                         staged.runs.shrink_to_fit();
                     }
                     self.runs = staged.runs;
@@ -285,11 +273,11 @@ impl FixedWrapCache {
                 for sr in &staged.rows {
                     let target = sr.raw_start as usize;
                     let idx = self.row_lower_bound(target);
-                    if idx < self.rows.len()
+                    if let Some(existing) = self.rows.get(idx)
                         && self.row_start_at(idx) == Some(target)
-                        && self.rows[idx].byte_len() == sr.byte_len()
+                        && existing.byte_len() == sr.byte_len()
                     {
-                        self.rows[idx] = FixedWrapRow { raw_start: self.rows[idx].raw_start, ..*sr };
+                        self.rows.set(idx, FixedWrapRow { raw_start: existing.raw_start, ..*sr });
                     } else {
                         replaced = false;
                         break;
@@ -302,47 +290,8 @@ impl FixedWrapCache {
                 }
                 let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
                 let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
-                let max_rows = budget.saturating_sub(shift_bytes).saturating_sub(run_bytes) / size_of::<FixedWrapRow>();
-                if max_rows == 0 {
-                    self.rows = Vec::new();
-                } else if self.rows.is_empty() {
-                    staged.rows.truncate(max_rows);
-                    if staged.rows.capacity() > max_rows {
-                        staged.rows.shrink_to_fit();
-                    }
-                    self.rows = staged.rows;
-                } else {
-                    let target = self.rows.len().saturating_add(staged.rows.len()).min(max_rows);
-                    let mut merged = Vec::new();
-                    merged.reserve_exact(target);
-                    let (mut i, mut j) = (0usize, 0usize);
-                    while merged.len() < target && i < self.rows.len() && j < staged.rows.len() {
-                        let (o, n) = (self.rows[i], staged.rows[j]);
-                        let o_end = o.raw_start.saturating_add(o.byte_len() as u32);
-                        let n_end = n.raw_start.saturating_add(n.byte_len() as u32);
-                        if o_end <= n.raw_start {
-                            merged.push(o);
-                            i += 1;
-                        } else if o.raw_start < n_end {
-                            i += 1;
-                        } else {
-                            merged.push(n);
-                            j += 1;
-                        }
-                    }
-                    if merged.len() < target && i < self.rows.len() {
-                        let take = (target - merged.len()).min(self.rows.len() - i);
-                        merged.extend_from_slice(&self.rows[i..i + take]);
-                    }
-                    if merged.len() < target && j < staged.rows.len() {
-                        let take = (target - merged.len()).min(staged.rows.len() - j);
-                        merged.extend_from_slice(&staged.rows[j..j + take]);
-                    }
-                    if merged.capacity() > merged.len() {
-                        merged.shrink_to_fit();
-                    }
-                    self.rows = merged;
-                }
+                let row_budget = budget.saturating_sub(shift_bytes).saturating_sub(run_bytes);
+                self.rows.merge_sorted(staged.rows, row_budget, max_bytes);
             }
         }
         self.prune_trailing_runs();
@@ -531,8 +480,9 @@ fn update_cache_in_place(
 /// Resolves the next [`FixedWrapCache`] after a layout, rebreak, or eviction pass.
 ///
 /// Mutates `prev` in place only when `Rc::strong_count == 1 && Rc::weak_count == 0`; when shared
-/// and `heap_bytes <= 256 KiB` performs copy-on-write; otherwise builds fresh from `staged` (or
-/// shares `prev` verbatim when neither bytes nor staged entries changed).
+/// performs copy-on-write (sharing unchanged 16-row chunks above 512 rows under `>= 64 KiB`
+/// budgets) or shares `prev` verbatim when neither bytes nor staged entries changed; falls back to
+/// building fresh from `staged` only if `prev` is currently borrowed mutably.
 pub(in crate::paragraphs) fn finish_layout_wrap_cache(
     prev: Option<Rc<RefCell<FixedWrapCache>>>,
     stamps: Option<(WrapCacheStamp, WrapCacheStamp)>,
@@ -556,11 +506,9 @@ pub(in crate::paragraphs) fn finish_layout_wrap_cache(
             };
             return (!empty).then_some(wc);
         }
-        let cloned = {
-            let c = wc.borrow();
-            (c.heap_bytes() <= COW_MAX_BYTES).then(|| c.clone_data())
-        };
-        if let Some(mut next) = cloned {
+        if let Ok(c) = wc.try_borrow() {
+            let mut next = c.clone_cow();
+            drop(c);
             update_cache_in_place(&mut next, new_stamp, active_edit, staged);
             return (!next.is_empty()).then(|| Rc::new(RefCell::new(next)));
         }
