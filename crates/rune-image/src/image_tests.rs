@@ -361,3 +361,218 @@ fn deferred_tail_sync_flush_drops_state_before_invoking_waker() {
     proceed.set();
     worker.join().unwrap();
 }
+
+#[test]
+fn deferred_follower_guards_survive_uploader_registration_between_subscribers() {
+    const DEV_KEY: u64 = 0x8312_0002;
+    let (mut guard, epoch) = BudgetResetGuard::enter(&[DEV_KEY]);
+    let uploader = Arc::new(ClearBudgetOnTail(DEV_KEY));
+    guard.set_device(DEV_KEY);
+    crate::ImageCache::set_gpu_budget(Some(crate::GpuBudget {
+        resident: 1024 * 1024,
+        volatile: 0,
+    }));
+
+    let ready = Signal::new();
+    let ready_w = Arc::clone(&ready);
+    let ready_waker: rune_core::Waker = Arc::new(move || ready_w.set());
+    let canonical_state = Arc::new(
+        crate::State::new_with_reload_and_waker(
+            [0xB4; 32],
+            crate::Pixels::new(),
+            None,
+            Some(ready_waker),
+        )
+        .with_test_gpu_epoch(epoch),
+    );
+    let f1_state = Arc::new(
+        crate::State::new([0xB5; 32], crate::Pixels::new()).with_test_gpu_epoch(epoch),
+    );
+    let f2_state = Arc::new(
+        crate::State::new([0xB6; 32], crate::Pixels::new()).with_test_gpu_epoch(epoch),
+    );
+    if let crate::Followers::Decoding(list) = &mut *canonical_state.followers.lock().unwrap() {
+        list.push((Arc::downgrade(&f1_state), Arc::new(|| {})));
+        list.push((Arc::downgrade(&f2_state), Arc::new(|| {})));
+    } else {
+        panic!("expected Followers::Decoding");
+    }
+
+    let canonical = Image::new(Arc::clone(&canonical_state));
+    let f1 = Image::new(Arc::clone(&f1_state));
+    let f2 = Image::new(f2_state);
+
+    let uploader_weak =
+        Arc::downgrade(&uploader) as std::sync::Weak<dyn crate::gpu_upload::GpuImageUploader>;
+    let f1_wake = rune_core::live::Wake::new(Arc::new(move || {
+        crate::gpu_upload::register_gpu_uploader(uploader_weak.clone());
+    }));
+    let _f1_sub = f1.pixels().source.subscribe(&f1_wake);
+
+    let f2_seen = Arc::new(Mutex::new(None));
+    let (f2_seen_s, f1_state_c, f1_c, canonical_c) =
+        (Arc::clone(&f2_seen), Arc::clone(&f1_state), f1.clone(), canonical.clone());
+    let f2_wake = rune_core::live::Wake::new(Arc::new(move || {
+        *f2_seen_s.lock().unwrap() = Some((
+            f1_state_c.has_any_live_uploader(),
+            f1_c.wait().map_err(|e| e.to_string()),
+            canonical_c.wait().map_err(|e| e.to_string()),
+        ));
+    }));
+    let _f2_sub = f2.pixels().source.subscribe(&f2_wake);
+
+    let done = Signal::new();
+    let done_w = Arc::clone(&done);
+    let worker_canonical = Image::new(canonical_state);
+    let noop_waker: rune_core::Waker = Arc::new(|| {});
+    let decoded = crate::mips::mip_chain_with_options(
+        2,
+        2,
+        &[255; 16],
+        None,
+        crate::ColorGamut::Srgb,
+        true,
+    );
+    let worker = std::thread::spawn(move || {
+        worker_canonical.finish_from_worker(decoded, &noop_waker);
+        done_w.set();
+    });
+    assert!(
+        done.wait_timeout(),
+        "later deferred subscriber waiting on earlier follower must not deadlock after uploader registration",
+    );
+    worker.join().unwrap();
+    assert_eq!(*f2_seen.lock().unwrap(), Some((true, Ok([2, 2]), Ok([2, 2]))));
+    assert!(ready.wait_timeout(), "deferred tail publication must finish after uploader registration");
+    assert!(canonical.is_ready() && f1.is_ready() && f2.is_ready());
+    drop(uploader);
+    drop(guard);
+}
+
+#[test]
+fn deferred_followers_populate_transitively_before_pixel_subscribers() {
+    let (_guard, epoch) = BudgetResetGuard::enter(&[]);
+    crate::ImageCache::set_gpu_budget(Some(crate::GpuBudget {
+        resident: 1024 * 1024,
+        volatile: 0,
+    }));
+
+    // 1. finish_from_worker deferred chain: A -> B -> C.
+    let a_state = Arc::new(
+        crate::State::new([0xB7; 32], crate::Pixels::new()).with_test_gpu_epoch(epoch),
+    );
+    let b_state = Arc::new(
+        crate::State::new([0xB8; 32], crate::Pixels::new()).with_test_gpu_epoch(epoch),
+    );
+    let c_state = Arc::new(
+        crate::State::new([0xB9; 32], crate::Pixels::new()).with_test_gpu_epoch(epoch),
+    );
+    if let crate::Followers::Decoding(list) = &mut *a_state.followers.lock().unwrap() {
+        list.push((Arc::downgrade(&b_state), Arc::new(|| {})));
+    } else {
+        panic!("expected Followers::Decoding");
+    }
+    if let crate::Followers::Decoding(list) = &mut *b_state.followers.lock().unwrap() {
+        list.push((Arc::downgrade(&c_state), Arc::new(|| {})));
+    } else {
+        panic!("expected Followers::Decoding");
+    }
+
+    let _a = Image::new(Arc::clone(&a_state));
+    let b = Image::new(Arc::clone(&b_state));
+    let c = Image::new(c_state);
+
+    let b_seen = Arc::new(Mutex::new(None));
+    let (b_seen_s, b_state_c, c_for_b) = (Arc::clone(&b_seen), Arc::clone(&b_state), c.clone());
+    let b_wake = rune_core::live::Wake::new(Arc::new(move || {
+        let awaiting = matches!(
+            &*b_state_c.followers.lock().unwrap(),
+            crate::Followers::AwaitingTail(_)
+        );
+        *b_seen_s.lock().unwrap() = Some((
+            c_for_b.decoded().is_some(),
+            c_for_b.wait().map_err(|e| e.to_string()),
+            awaiting,
+        ));
+    }));
+    let _b_sub = b.pixels().source.subscribe(&b_wake);
+
+    let c_notified = Signal::new();
+    let c_notified_s = Arc::clone(&c_notified);
+    let c_wake = rune_core::live::Wake::new(Arc::new(move || c_notified_s.set()));
+    let _c_sub = c.pixels().source.subscribe(&c_wake);
+
+    let done = Signal::new();
+    let done_w = Arc::clone(&done);
+    let worker_a = Image::new(a_state);
+    let noop_waker: rune_core::Waker = Arc::new(|| {});
+    let decoded = crate::mips::mip_chain_with_options(
+        2,
+        2,
+        &[255; 16],
+        None,
+        crate::ColorGamut::Srgb,
+        true,
+    );
+    let worker = std::thread::spawn(move || {
+        worker_a.finish_from_worker(decoded, &noop_waker);
+        done_w.set();
+    });
+    assert!(done.wait_timeout(), "transitive deferred followers must not deadlock");
+    worker.join().unwrap();
+    assert_eq!(*b_seen.lock().unwrap(), Some((true, Ok([2, 2]), true)));
+    assert!(c_notified.wait_timeout(), "transitive deferred follower must notify pixel subscriber");
+    assert!(!b.is_ready() && !c.is_ready());
+
+    // 2. Late attach to AwaitingTail via populate_decoded_from_canonical_deferred: X -> Y -> Z.
+    let x_state = Arc::new(
+        crate::State::new([0xBA; 32], crate::Pixels::new()).with_test_gpu_epoch(epoch),
+    );
+    let decoded_x = crate::mips::mip_chain_with_options(
+        2,
+        2,
+        &[255; 16],
+        None,
+        crate::ColorGamut::Srgb,
+        true,
+    )
+    .unwrap();
+    assert!(x_state.decoded.set(Ok(crate::DecodedSlot::Retained(Arc::new(decoded_x)))).is_ok());
+    let y_state = Arc::new(
+        crate::State::new([0xBB; 32], crate::Pixels::new()).with_test_gpu_epoch(epoch),
+    );
+    let z_state = Arc::new(
+        crate::State::new([0xBC; 32], crate::Pixels::new()).with_test_gpu_epoch(epoch),
+    );
+    if let crate::Followers::Decoding(list) = &mut *y_state.followers.lock().unwrap() {
+        list.push((Arc::downgrade(&z_state), Arc::new(|| {})));
+    } else {
+        panic!("expected Followers::Decoding");
+    }
+
+    let y = Image::new(Arc::clone(&y_state));
+    let z = Image::new(z_state);
+
+    let y_seen = Arc::new(Mutex::new(None));
+    let (y_seen_s, z_for_y) = (Arc::clone(&y_seen), z.clone());
+    let y_wake = rune_core::live::Wake::new(Arc::new(move || {
+        *y_seen_s.lock().unwrap() = Some((
+            z_for_y.decoded().is_some(),
+            z_for_y.wait().map_err(|e| e.to_string()),
+        ));
+    }));
+    let _y_sub = y.pixels().source.subscribe(&y_wake);
+
+    let z_notified = Signal::new();
+    let z_notified_s = Arc::clone(&z_notified);
+    let z_wake = rune_core::live::Wake::new(Arc::new(move || z_notified_s.set()));
+    let _z_sub = z.pixels().source.subscribe(&z_wake);
+
+    let pending = y.populate_decoded_from_canonical_deferred(&x_state);
+    drop(x_state);
+    pending.complete();
+    assert_eq!(*y_seen.lock().unwrap(), Some((true, Ok([2, 2]))));
+    assert!(z_notified.wait_timeout(), "late-attached transitive deferred follower must notify");
+    assert!(matches!(&*y_state.followers.lock().unwrap(), crate::Followers::AwaitingTail(_)));
+    assert!(!y.is_ready() && !z.is_ready());
+}
