@@ -896,7 +896,7 @@ fn streaming_decoder_latches_fatal_errors_and_guards_overreading_readers() {
     assert_eq!(zerr_of(&latched), None);
     assert_eq!(io_calls.get(), 3);
 
-    // Over-reading Read implementations fail with ErrorKind::Other and latch in fill_magic,
+    // Over-reading Read implementations fail with ErrorKind::InvalidData and latch in fill_magic,
     // fill_exact, and skip_some without overflowing or panicking.
     struct OverreadReader<'a> {
         prefix: &'a [u8],
@@ -929,10 +929,10 @@ fn streaming_decoder_latches_fatal_errors_and_guards_overreading_readers() {
         });
         let first = dec.read(&mut buf).unwrap_err();
         let calls_after_first = calls.get();
-        assert_eq!(first.kind(), ErrorKind::Other);
+        assert_eq!(first.kind(), ErrorKind::InvalidData);
         assert_eq!(zerr_of(&first), None);
         let second = dec.read(&mut buf).unwrap_err();
-        assert_eq!(second.kind(), ErrorKind::Other);
+        assert_eq!(second.kind(), ErrorKind::InvalidData);
         assert_eq!(zerr_of(&second), None);
         assert_eq!(calls.get(), calls_after_first);
     }

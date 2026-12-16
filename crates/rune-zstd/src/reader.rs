@@ -90,7 +90,7 @@ fn is_transient(err: &io::Error) -> bool {
 
 #[inline]
 fn overread_err() -> io::Error {
-    io::Error::other("underlying reader returned more bytes than requested")
+    io::Error::new(io::ErrorKind::InvalidData, "reader returned more bytes than requested")
 }
 
 fn fill_exact<R: Read>(reader: &mut R, buf: &mut [u8], filled: &mut usize) -> io::Result<()> {
