@@ -22,7 +22,7 @@ use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{ResizeEdge, Xdg
 
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
-use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
+use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::icon::Icon;
 use crate::monitor::{MonitorHandle, MonitorNativeId};
@@ -35,7 +35,9 @@ use crate::window::{
 use super::output::OutputInfo;
 use super::state::ActivationTokenData;
 use super::{logical_to_physical_rounded, make_window_id};
-use self::configure::{XdgWindowStates, position_within_surface};
+use self::configure::{
+    XdgSizeConstraints, XdgWindowStates, accept_requested_inner_size, position_within_surface,
+};
 
 static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -60,6 +62,9 @@ pub struct WaylandWindow {
     pub(crate) closed: Arc<AtomicBool>,
     pub(crate) redraw_requested: Arc<AtomicBool>,
     pub(crate) wake_pipe: Arc<WakePipe>,
+    /// Last normalized `(min, max)` pair marshalled to `xdg_toplevel`. Always lock only while
+    /// holding `self.state` to preserve a strict lock order.
+    pub(crate) sent_size_constraints: Mutex<XdgSizeConstraints>,
 }
 
 impl WaylandWindow {
@@ -71,8 +76,27 @@ impl WaylandWindow {
         redraw_requested: Arc<AtomicBool>,
         wake_pipe: Arc<WakePipe>,
     ) -> Self {
-        let window_id = make_window_id(&state.lock().unwrap().wl_surface);
-        Self { window_id, state, conn, monitors, closed, redraw_requested, wake_pipe }
+        let (window_id, initial_constraints) = {
+            let guard = state.lock().unwrap();
+            (make_window_id(&guard.wl_surface), guard.resolved_size_constraints())
+        };
+        Self {
+            window_id,
+            state,
+            conn,
+            monitors,
+            closed,
+            redraw_requested,
+            wake_pipe,
+            sent_size_constraints: Mutex::new(initial_constraints),
+        }
+    }
+
+    fn sync_size_constraints(&self, st: &WaylandWindowState) -> bool {
+        let mut sent = self.sent_size_constraints.lock().unwrap();
+        let (next, changed) = st.apply_size_constraints_from(Some(*sent));
+        *sent = next;
+        changed
     }
 
     pub(crate) fn wayland_display_ptr(&self) -> Option<NonNull<c_void>> {
@@ -185,10 +209,24 @@ impl WindowBackend for WaylandWindow {
 
     fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         let mut st = self.state.lock().unwrap();
-        let logical = size.to_logical::<u32>(st.scale_factor);
-        let logical = LogicalSize::new(logical.width.max(1), logical.height.max(1));
+        let Some(logical) = accept_requested_inner_size(
+            size.to_logical::<u32>(st.scale_factor),
+            st.initial_configure_done,
+            st.last_configure,
+            st.configured_resize_size,
+        ) else {
+            return Some(logical_to_physical_rounded(st.size, st.scale_factor));
+        };
         st.size = logical;
-        st.xdg_surface.set_window_geometry(0, 0, logical.width as i32, logical.height as i32);
+        if !st.resizable {
+            self.sync_size_constraints(&st);
+        }
+        if !st.initial_configure_done {
+            st.reload_opaque_region();
+            st.conn.flush().ok();
+            return None;
+        }
+        st.apply_window_geometry();
         st.apply_viewport();
         st.reload_opaque_region();
         let phys = logical_to_physical_rounded(logical, st.scale_factor);
@@ -205,15 +243,17 @@ impl WindowBackend for WaylandWindow {
     fn set_min_inner_size(&self, min_size: Option<Size>) {
         let mut st = self.state.lock().unwrap();
         st.min_inner_size = min_size.map(|s| s.to_logical::<u32>(st.scale_factor));
-        st.apply_size_constraints();
-        st.conn.flush().ok();
+        if self.sync_size_constraints(&st) {
+            st.conn.flush().ok();
+        }
     }
 
     fn set_max_inner_size(&self, max_size: Option<Size>) {
         let mut st = self.state.lock().unwrap();
         st.max_inner_size = max_size.map(|s| s.to_logical::<u32>(st.scale_factor));
-        st.apply_size_constraints();
-        st.conn.flush().ok();
+        if self.sync_size_constraints(&st) {
+            st.conn.flush().ok();
+        }
     }
 
     fn set_title(&self, title: &str) {
@@ -246,8 +286,9 @@ impl WindowBackend for WaylandWindow {
         let mut st = self.state.lock().unwrap();
         if st.resizable != resizable {
             st.resizable = resizable;
-            st.apply_size_constraints();
-            st.conn.flush().ok();
+            if self.sync_size_constraints(&st) {
+                st.conn.flush().ok();
+            }
         }
     }
 
