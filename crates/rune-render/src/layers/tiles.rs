@@ -238,9 +238,16 @@ pub struct RetainedTile {
     pub target: Target,
 }
 
+impl ActiveTiledLayer {
+    #[inline]
+    pub(crate) fn has_confirmed_tiles(&self) -> bool {
+        self.complete && self.tiles.iter().any(|t| t.target.encode_sync.is_confirmed())
+    }
+}
+
 impl RetainedTile {
     #[inline]
-    fn is_confirmed(&self) -> bool {
+    pub(crate) fn is_confirmed(&self) -> bool {
         self.target.encode_sync.is_confirmed()
     }
 }
@@ -438,14 +445,7 @@ impl TiledLayers {
             }
             return;
         }
-        let layer_ready = |al: &ActiveTiledLayer| {
-            al.complete
-                && al
-                    .tiles
-                    .iter()
-                    .all(|t| t.needs_render || t.target.encode_sync.is_confirmed())
-        };
-        let is_incomplete = |node: u64| active.iter().any(|al| al.node == node && !layer_ready(al));
+        let is_incomplete = |node: u64| active.iter().any(|al| al.node == node && !al.complete);
         // Clear surviving entries in place and recycle stale entries into `pool` before inserting
         // so replacement nodes reuse freed `Vec<u64>` capacity in the same frame.
         if !out.is_empty() {
@@ -453,7 +453,7 @@ impl TiledLayers {
                 coords.clear();
                 let keep = active
                     .iter()
-                    .any(|al| al.node == node && layer_ready(al) && !al.tiles.is_empty())
+                    .any(|al| al.node == node && al.has_confirmed_tiles())
                     || (!is_incomplete(node)
                         && retained
                             .iter()
@@ -465,7 +465,15 @@ impl TiledLayers {
             });
         }
         for al in active.iter() {
-            if !layer_ready(al) || al.tiles.is_empty() {
+            if !al.complete {
+                continue;
+            }
+            let confirmed_len = al
+                .tiles
+                .iter()
+                .filter(|t| t.target.encode_sync.is_confirmed())
+                .count();
+            if confirmed_len == 0 {
                 continue;
             }
             let entry = match out.entry(al.node) {
@@ -479,13 +487,15 @@ impl TiledLayers {
                     entry
                 }
                 Entry::Vacant(e) => {
-                    let coords = take_coord_buf(pool, al.tiles.len());
+                    let coords = take_coord_buf(pool, confirmed_len);
                     e.insert((al.sig, al.tile_size, al.layer_size, coords))
                 }
             };
-            entry.3.reserve(al.tiles.len());
+            entry.3.reserve(confirmed_len);
             for tile in &al.tiles {
-                entry.3.push(pack_tile_coord(tile.key.col, tile.key.row));
+                if tile.target.encode_sync.is_confirmed() {
+                    entry.3.push(pack_tile_coord(tile.key.col, tile.key.row));
+                }
             }
         }
         for rt in retained.iter() {

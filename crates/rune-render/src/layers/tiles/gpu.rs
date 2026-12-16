@@ -703,6 +703,25 @@ impl Renderer {
         }
     }
 
+    /// Registers read dependencies on every active tiled cache target with a bound composite quad
+    /// so later frames allocate a fresh target instead of recycling it while `encoder` remains
+    /// unsubmitted.
+    pub(crate) fn record_tiled_layer_reads(&self, encoder: &mut rune_gpu::CommandEncoder) {
+        let count: usize = self.layers.tiled.active.iter().map(|al| al.tiles.len()).sum();
+        if count == 0 {
+            return;
+        }
+        let mut readers = Vec::with_capacity(count);
+        for al in &self.layers.tiled.active {
+            for tile in &al.tiles {
+                if self.layers.slabs.quad_slice(tile.target.slab_slot.index()).is_some() {
+                    readers.push(std::sync::Arc::clone(&tile.target.encode_sync));
+                }
+            }
+        }
+        self.layers.encode_tracker.record_readers(encoder, readers);
+    }
+
     /// Synchronizes per-tile GPU cache residency into `Atlas::resident_cache_tiles`, reusing
     /// existing and pooled `Vec<u64>` coordinate buffers across frames.
     pub fn sync_resident_cache_tiles(&mut self, out: &mut HashMap<u64, ResidentTileEntry>) {

@@ -657,13 +657,13 @@ impl Renderer {
             }
         }
         for al in &self.layers.tiled.active {
-            if al.complete {
+            if al.has_confirmed_tiles() {
                 out.insert(al.node, al.sig);
             }
         }
         for rt in &self.layers.tiled.retained {
             let incomplete = self.layers.tiled.active.iter().any(|al| al.node == rt.key.node && !al.complete);
-            if !incomplete {
+            if rt.is_confirmed() && !incomplete {
                 out.entry(rt.key.node).or_insert(rt.key.sig);
             }
         }

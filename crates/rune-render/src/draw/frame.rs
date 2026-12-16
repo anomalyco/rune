@@ -226,9 +226,11 @@ impl Renderer {
             .with_root_clear_bits(root_clear_bits)
             .with_cached_blur_epoch(cached_blur_epoch);
         self.draw_layer_range(&mut active, format, range, None, hook);
-        let (reused_epoch, reused_blur) = (active.cached_blur_epoch(), active.reused_blur());
+        let (reused_epoch, reused_blur, read_tiled) =
+            (active.cached_blur_epoch(), active.reused_blur(), active.read_tiled());
         drop(active);
         if reused_blur { self.record_backdrop_blur_read(encoder); }
+        if read_tiled { self.record_tiled_layer_reads(encoder); }
         reused_epoch
     }
 
@@ -315,6 +317,10 @@ impl Renderer {
             self.validate_layer_range(&range);
             let mut active = ActivePass::borrowed(&mut pass).with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
+            let read_tiled = active.read_tiled();
+            drop(active);
+            drop(pass);
+            if read_tiled { self.record_tiled_layer_reads(encoder); }
             return None;
         }
         // Backdrop blurs split the frame pass, which needs it owned along with the encoder.
@@ -327,9 +333,11 @@ impl Renderer {
             .with_root_clear_bits(root_clear_bits)
             .with_cached_blur_epoch(cached_blur_epoch);
         self.draw_layer_range(&mut active, self.format, range, None, &mut |_, _| {});
-        let (reused_epoch, reused_blur) = (active.cached_blur_epoch(), active.reused_blur());
+        let (reused_epoch, reused_blur, read_tiled) =
+            (active.cached_blur_epoch(), active.reused_blur(), active.read_tiled());
         drop(active);
         if reused_blur { self.record_backdrop_blur_read(encoder); }
+        if read_tiled { self.record_tiled_layer_reads(encoder); }
         reused_epoch
     }
 }

@@ -3,6 +3,17 @@
 pub use rune_render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 
 impl super::Renderer {
+    /// Publishes newly confirmed tiled `El::cache` residency into `atlas` immediately after
+    /// submitting a frame that encoded dirty tiles, without advertising unsubmitted tiles during
+    /// `prepare`.
+    #[inline]
+    pub(crate) fn sync_confirmed_tiled_residency(&mut self, atlas: &mut crate::text::Atlas) {
+        if self.core.layers.tiled.has_pending_renders() {
+            self.core.sync_resident_caches(&mut atlas.resident_caches);
+            self.core.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+        }
+    }
+
     #[inline(always)]
     pub fn render_runtime_to_offscreen<S: 'static>(
         &mut self,
@@ -68,6 +79,7 @@ impl super::Renderer {
         );
         target.copy(&mut encoder);
         let _ = self.submit(queue, encoder);
+        self.sync_confirmed_tiled_residency(&mut core.text.atlas);
         if !self.is_pose_armed() {
             return Err(crate::present::PoseRejectReason::SubmitFailed);
         }
@@ -181,6 +193,7 @@ impl super::Renderer {
         );
         before_submit(&mut encoder);
         let submission = self.submit(queue, encoder);
+        self.sync_confirmed_tiled_residency(&mut rt.text.atlas);
         if let Some(batch) = capture_batch {
             for (id, res) in batch.finish_blocking(device) {
                 rt.answer_frame_capture(id, res);

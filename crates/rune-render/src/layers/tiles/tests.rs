@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use bytemuck::Zeroable;
@@ -16,7 +18,7 @@ use super::{
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::plan::Disposition;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
+use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
 
 #[test]
 fn saturate_tile_scissor_clamps_bounds_and_rejects_empty_or_oob() {
@@ -362,4 +364,186 @@ fn sync_resident_cache_tiles_reuses_vec_capacity_across_160hz_frames() {
     assert!(renderer.layers.tiled.resident_coords_pool[0].is_empty());
     assert_eq!(renderer.layers.tiled.resident_coords_pool[0].as_ptr(), ptr_a);
     assert_eq!(renderer.layers.tiled.resident_coords_pool[0].capacity(), cap_a);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sync_resident_cache_tiles_omits_unsubmitted_tiles_until_confirmed() {
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_cache_budget(16 * 1024 * 1024);
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (640, 320);
+    let rect = [0.0, 0.0, 5000.0, 5000.0];
+    let scene_one = cached_scene(77, 1, rect, [0.0, 0.0, 256.0, 256.0], true);
+    let scene_two = cached_scene(77, 1, rect, [0.0, 0.0, 600.0, 256.0], true);
+
+    // Prepare-only frame must not advertise unconfirmed tiles in either residency map.
+    renderer.prepare(&device, &queue, &mut atlas, &scene_one, vp);
+    assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Tiled { .. }));
+    assert!(!atlas.resident_cache_tiles.contains_key(&77));
+    assert!(!atlas.resident_caches.contains_key(&77));
+
+    let mut tiles_out = HashMap::new();
+    let mut caches_out = HashMap::new();
+    renderer.sync_resident_cache_tiles(&mut tiles_out);
+    renderer.sync_resident_caches(&mut caches_out);
+    assert!(tiles_out.is_empty());
+    assert!(caches_out.is_empty());
+
+    // Encoded-but-unsubmitted tile must remain omitted until submitted.
+    let mut enc_unsubmitted = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_unsubmitted);
+    assert!(renderer.layers.tiled.active[0].tiles[0].target.encode_sync.has_unsubmitted());
+    assert!(!renderer.layers.tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
+    renderer.sync_resident_cache_tiles(&mut tiles_out);
+    renderer.sync_resident_caches(&mut caches_out);
+    assert!(tiles_out.is_empty());
+    assert!(caches_out.is_empty());
+
+    // A subsequent prepare while the encoder is still held or after it drops also stays omitted.
+    renderer.prepare(&device, &queue, &mut atlas, &scene_one, vp);
+    assert!(!atlas.resident_cache_tiles.contains_key(&77));
+    assert!(!atlas.resident_caches.contains_key(&77));
+    drop(enc_unsubmitted);
+    renderer.sync_resident_cache_tiles(&mut tiles_out);
+    assert!(tiles_out.is_empty());
+
+    let mut enc_ok = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_ok);
+    renderer.sync_resident_cache_tiles(&mut tiles_out);
+    assert!(tiles_out.is_empty());
+    renderer.submit(&queue, enc_ok);
+    renderer.sync_resident_cache_tiles(&mut tiles_out);
+    renderer.sync_resident_caches(&mut caches_out);
+    assert_eq!(tiles_out[&77].3, [pack_tile_coord(0, 0)]);
+    assert_eq!(caches_out.get(&77), Some(&1));
+
+    // When a second visible tile (1, 0) is encoded but unsubmitted, only confirmed (0, 0) is
+    // reported until the new encoder submits.
+    renderer.prepare(&device, &queue, &mut atlas, &scene_two, vp);
+    let mut enc_part = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_part);
+    renderer.sync_resident_cache_tiles(&mut tiles_out);
+    assert_eq!(tiles_out[&77].3, [pack_tile_coord(0, 0)]);
+
+    renderer.submit(&queue, enc_part);
+    renderer.sync_resident_cache_tiles(&mut tiles_out);
+    assert_eq!(tiles_out[&77].3, [pack_tile_coord(0, 0), pack_tile_coord(1, 0)]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unsubmitted_tile_reader_blocks_slot_recycling_until_submitted_or_dropped() {
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_cache_budget(16 * 1024 * 1024);
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (320, 320);
+    let target = Offscreen::new(&device, vp.0, vp.1);
+    let rect = [0.0, 0.0, 5000.0, 5000.0];
+    let clip = [0.0, 0.0, 256.0, 256.0];
+    let s1 = cached_scene(77, 1, rect, clip, true);
+    let s2 = cached_scene(77, 2, rect, clip, true);
+    let s3 = cached_scene(77, 3, rect, clip, true);
+    let s4 = cached_scene(77, 4, rect, clip, true);
+
+    // Warm and confirm tile `id1` for signature 1.
+    renderer.prepare(&device, &queue, &mut atlas, &s1, vp);
+    let mut enc1 = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc1);
+    renderer.submit(&queue, enc1);
+    let id1 = renderer.layers.tiled.active[0].tiles[0].target.identity;
+    let sync1 = Arc::clone(&renderer.layers.tiled.active[0].tiles[0].target.encode_sync);
+    assert!(sync1.is_confirmed());
+    assert!(!sync1.has_unsubmitted());
+    assert!(!sync1.has_unsubmitted_readers());
+
+    // Compositing the warm tile via `draw` records an unsubmitted reader on `enc_read`.
+    renderer.prepare(&device, &queue, &mut atlas, &s1, vp);
+    assert!(!renderer.layers.tiled.active[0].tiles[0].needs_render);
+    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, id1);
+    let mut enc_read = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_read, &target.view, [0.0; 4]);
+    assert!(!sync1.has_unsubmitted());
+    assert!(sync1.has_unsubmitted_readers());
+
+    // Another warm hit with the same signature may still read `id1` concurrently.
+    renderer.prepare(&device, &queue, &mut atlas, &s1, vp);
+    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, id1);
+
+    // Invalidating signature 1 -> 2 while `enc_read` is held must allocate a fresh target instead
+    // of recycling `id1` (or parking it in `spare`).
+    renderer.prepare(&device, &queue, &mut atlas, &s2, vp);
+    let id2 = renderer.layers.tiled.active[0].tiles[0].target.identity;
+    assert_ne!(id2, id1);
+    assert_eq!(renderer.spare_layers(), 0);
+    drop(enc_read);
+    assert!(!sync1.has_unsubmitted_readers());
+
+    // Once a reader encoder is submitted, the tile slot becomes recyclable again.
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc2);
+    renderer.submit(&queue, enc2);
+    let sync2 = Arc::clone(&renderer.layers.tiled.active[0].tiles[0].target.encode_sync);
+    renderer.prepare(&device, &queue, &mut atlas, &s2, vp);
+    let mut enc_read2 = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc_read2, &target.view, [0.0; 4]);
+    assert!(sync2.has_unsubmitted_readers());
+    renderer.submit(&queue, enc_read2);
+    assert!(!sync2.has_unsubmitted_readers());
+
+    renderer.prepare(&device, &queue, &mut atlas, &s3, vp);
+    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, id2);
+
+    // `draw_target_range_with` (`ActivePass::Owned`) tracks readers and releases them on drop.
+    let mut enc3 = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc3);
+    renderer.submit(&queue, enc3);
+    renderer.prepare(&device, &queue, &mut atlas, &s3, vp);
+    let mut enc_owned = device.create_command_encoder(&Default::default());
+    renderer.draw_target_range_with(
+        &mut enc_owned,
+        &target.view,
+        OFFSCREEN_FORMAT,
+        rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+        0..s3.len() as u32,
+        &mut |_, _| {},
+    );
+    assert!(sync2.has_unsubmitted_readers());
+    drop(enc_owned);
+    assert!(!sync2.has_unsubmitted_readers());
+
+    renderer.prepare(&device, &queue, &mut atlas, &s4, vp);
+    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, id2);
+
+    // `encode_layers` + caller-owned `draw_range` also tracks warm tiles on `encoder`.
+    let mut enc4 = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc4);
+    renderer.submit(&queue, enc4);
+    renderer.prepare(&device, &queue, &mut atlas, &s4, vp);
+    let mut enc_range = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_range);
+    {
+        let mut pass = enc_range.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: Some("tile reader range"),
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                    store: rune_gpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        renderer.draw_range(&mut pass, OFFSCREEN_FORMAT, 0..s4.len() as u32);
+    }
+    assert!(sync2.has_unsubmitted_readers());
+    renderer.submit(&queue, enc_range);
+    assert!(!sync2.has_unsubmitted_readers());
 }

@@ -357,6 +357,7 @@ impl Renderer {
             let opaque = clear[3] == 1.0 && !(slots && self.effects.iter().any(|(_, i)| i.kind() != Some(Kind::BackdropBlur)));
             let mut open_layers = Vec::new();
             let mut reused_blur = false;
+            let mut read_tiled = false;
             for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
                 let [x, y, w, h] = rect;
                 pass.set_scissor_rect(x, y, w, h);
@@ -382,10 +383,14 @@ impl Renderer {
                     None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, hook),
                 }
                 reused_blur |= active.reused_blur();
+                read_tiled |= active.read_tiled();
             }
             drop(pass);
             if reused_blur {
                 self.record_backdrop_blur_read(encoder);
+            }
+            if read_tiled {
+                self.record_tiled_layer_reads(encoder);
             }
         } else {
             // Behind: this frame draws whole, into the kept frame (a compositor's as its `draw_with` would).

@@ -93,6 +93,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         let _submit = StageGuard::enter(FrameStage::Submit);
         renderer.core.submit_tracked(&gpu.queue, encoder)
     };
+    renderer.sync_confirmed_tiled_residency(&mut host.app.rt_mut().text.atlas);
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
     // either `Terminal` or `Recover`.
