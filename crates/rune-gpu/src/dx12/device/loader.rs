@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::Foundation::{FALSE, HMODULE};
 use windows_sys::core::BOOL;
@@ -83,28 +83,6 @@ pub(super) type CreateDXGIFactory2Fn = unsafe extern "system" fn(
     pp_factory: *mut *mut c_void,
 ) -> HResult;
 
-/// Process-wide lifecycle state for `ID3D12Debug::EnableDebugLayer`.
-///
-/// Enabling the D3D12 debug layer after a device exists resets active devices with
-/// `DXGI_ERROR_DEVICE_REMOVED`, so it may run at most once before the first device is created.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DebugLayerState {
-    #[default]
-    Unattempted,
-    Attempted,
-    DeviceCreated,
-}
-
-/// Claims the single process-wide chance to invoke `ID3D12Debug::EnableDebugLayer`.
-pub(crate) fn claim_debug_layer_enable(state: &mut DebugLayerState) -> bool {
-    if *state == DebugLayerState::Unattempted {
-        *state = DebugLayerState::Attempted;
-        true
-    } else {
-        false
-    }
-}
-
 /// Creates a DXGI factory via `call(flags)`, requesting `DXGI_CREATE_FACTORY_DEBUG` when `debug`
 /// is `true` and the debug flag has not already failed in this process.
 ///
@@ -136,14 +114,13 @@ pub struct D3d12Lib {
     serialize_root_sig_fn: D3D12SerializeRootSignatureFn,
     pub(super) create_factory2_fn: CreateDXGIFactory2Fn,
     dxgi_debug_unavailable: AtomicBool,
-    debug_layer: Mutex<DebugLayerState>,
 }
 
 // SAFETY: `HMODULE` and resolved function pointers are immutable process-lifetime handles;
-// `dxgi_debug_unavailable` and `debug_layer` are synchronized and `Send + Sync`.
+// `dxgi_debug_unavailable` is atomic and `Send + Sync`.
 unsafe impl Send for D3d12Lib {}
 // SAFETY: `HMODULE` and resolved function pointers are immutable process-lifetime handles;
-// `dxgi_debug_unavailable` and `debug_layer` are synchronized and `Send + Sync`.
+// `dxgi_debug_unavailable` is atomic and `Send + Sync`.
 unsafe impl Sync for D3d12Lib {}
 
 impl D3d12Lib {
@@ -169,7 +146,6 @@ impl D3d12Lib {
                     serialize_root_sig_fn: std::mem::transmute_copy(&s_rs),
                     create_factory2_fn: std::mem::transmute_copy(&c_fac),
                     dxgi_debug_unavailable: AtomicBool::new(false),
-                    debug_layer: Mutex::new(DebugLayerState::Unattempted),
                 }))
             }
         })
@@ -178,23 +154,21 @@ impl D3d12Lib {
     }
 
     pub fn enable_debug_layer(&self) {
-        let mut state = self.debug_layer.lock().unwrap_or_else(|e| e.into_inner());
-        if !claim_debug_layer_enable(&mut state) {
-            return;
-        }
-        // SAFETY: optional debug interface queried strictly once before any D3D12 device exists.
-        unsafe {
-            if let Some(sym) =
-                GetProcAddress(self.d3d12_mod, c"D3D12GetDebugInterface".as_ptr().cast())
-            {
-                let func: D3D12GetDebugInterfaceFn = std::mem::transmute_copy(&sym);
-                let mut raw: *mut c_void = ptr::null_mut();
-                if func(&ID3D12Debug::IID, &mut raw).is_ok() && !raw.is_null() {
-                    let debug = ID3D12Debug::from_raw(raw);
-                    debug.EnableDebugLayer();
+        try_enable_debug_layer_once(|| {
+            // SAFETY: optional debug interface queried strictly once before any D3D12 device exists.
+            unsafe {
+                if let Some(sym) =
+                    GetProcAddress(self.d3d12_mod, c"D3D12GetDebugInterface".as_ptr().cast())
+                {
+                    let func: D3D12GetDebugInterfaceFn = std::mem::transmute_copy(&sym);
+                    let mut raw: *mut c_void = ptr::null_mut();
+                    if func(&ID3D12Debug::IID, &mut raw).is_ok() && !raw.is_null() {
+                        let debug = ID3D12Debug::from_raw(raw);
+                        debug.EnableDebugLayer();
+                    }
                 }
             }
-        }
+        });
     }
 
     pub fn create_factory4(&self, debug: bool) -> Result<IDXGIFactory4, Dx12Error> {
@@ -212,25 +186,23 @@ impl D3d12Lib {
         adapter: &IDXGIAdapter1,
         level: D3D_FEATURE_LEVEL,
     ) -> Result<ID3D12Device, Dx12Error> {
-        // Serialize against `enable_debug_layer` so `EnableDebugLayer` cannot race with or follow
-        // `D3D12CreateDevice` and trigger `DXGI_ERROR_DEVICE_REMOVED`.
-        let mut state = self.debug_layer.lock().unwrap_or_else(|e| e.into_inner());
-        let mut raw: *mut c_void = ptr::null_mut();
-        // SAFETY: `adapter` is a live `IDXGIAdapter1`; `D3D12CreateDevice` writes an owned `ID3D12Device`.
-        let hr = unsafe {
-            (self.create_device_fn)(adapter.as_raw(), level, &ID3D12Device::IID, &mut raw)
-        };
-        if hr.is_ok() && !raw.is_null() {
-            *state = DebugLayerState::DeviceCreated;
-            drop(state);
-            // SAFETY: non-null owned `ID3D12Device` returned by `D3D12CreateDevice`.
-            return Ok(unsafe { ID3D12Device::from_raw(raw) });
+        let (hr, raw) = with_device_creation_guard(
+            || {
+                let mut raw: *mut c_void = ptr::null_mut();
+                // SAFETY: `adapter` is a live `IDXGIAdapter1`; `D3D12CreateDevice` writes an owned `ID3D12Device`.
+                let hr = unsafe {
+                    (self.create_device_fn)(adapter.as_raw(), level, &ID3D12Device::IID, &mut raw)
+                };
+                (hr, raw)
+            },
+            |&(hr, raw)| hr.is_ok() && !raw.is_null(),
+        );
+        hr.ok().map_err(|e| Dx12Error::from_win("D3D12CreateDevice", &e))?;
+        if raw.is_null() {
+            return Err(Dx12Error::OutOfMemory("D3D12CreateDevice returned null".into()));
         }
-        drop(state);
-        if hr.is_err() {
-            return Err(Dx12Error::from_win("D3D12CreateDevice", &hr));
-        }
-        Err(Dx12Error::OutOfMemory("D3D12CreateDevice returned null".into()))
+        // SAFETY: non-null owned `ID3D12Device` returned by `D3D12CreateDevice`.
+        Ok(unsafe { ID3D12Device::from_raw(raw) })
     }
 
     /// Serializes a D3D12 v1.0 root signature descriptor.

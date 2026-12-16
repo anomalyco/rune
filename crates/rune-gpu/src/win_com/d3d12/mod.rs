@@ -20,6 +20,7 @@ pub use vtbl::*;
 use core::ffi::c_void;
 use core::mem::size_of;
 use core::ptr;
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HANDLE, LUID};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -300,7 +301,75 @@ impl ID3D12Debug {
     pub unsafe fn EnableDebugLayer(&self) { unsafe { (self.vtbl().EnableDebugLayer)(self.as_raw()) }; }
 }
 
+/// Process-wide lifecycle state for `ID3D12Debug::EnableDebugLayer`.
+///
+/// Enabling the D3D12 debug layer after a device exists resets active devices with
+/// `DXGI_ERROR_DEVICE_REMOVED`, so it may run at most once before the first device is created.
+/// Shared across `D3D12CreateDevice` and `dx12::device::D3d12Lib`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DebugLayerState {
+    #[default]
+    Unattempted,
+    Attempted,
+    DeviceCreated,
+}
+
+static DEBUG_LAYER_STATE: Mutex<DebugLayerState> = Mutex::new(DebugLayerState::Unattempted);
+
+/// Claims the single process-wide chance to invoke `ID3D12Debug::EnableDebugLayer`.
+pub(crate) fn claim_debug_layer_enable(state: &mut DebugLayerState) -> bool {
+    if *state == DebugLayerState::Unattempted {
+        *state = DebugLayerState::Attempted;
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn try_enable_debug_layer_once_in(
+    lock: &Mutex<DebugLayerState>,
+    enable: impl FnOnce(),
+) -> bool {
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !claim_debug_layer_enable(&mut state) {
+        return false;
+    }
+    enable();
+    true
+}
+
+/// Runs `enable` at most once per process while holding the shared `DebugLayerState` lock,
+/// strictly before any D3D12 device has been created.
+pub(crate) fn try_enable_debug_layer_once(enable: impl FnOnce()) {
+    let _ = try_enable_debug_layer_once_in(&DEBUG_LAYER_STATE, enable);
+}
+
+pub(crate) fn with_device_creation_guard_in<T>(
+    lock: &Mutex<DebugLayerState>,
+    create: impl FnOnce() -> T,
+    created: impl FnOnce(&T) -> bool,
+) -> T {
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let result = create();
+    if created(&result) {
+        *state = DebugLayerState::DeviceCreated;
+    }
+    result
+}
+
+/// Serializes a `D3D12CreateDevice` call against `try_enable_debug_layer_once` and records
+/// `DebugLayerState::DeviceCreated` only when `created` reports a real device was returned.
+pub(crate) fn with_device_creation_guard<T>(
+    create: impl FnOnce() -> T,
+    created: impl FnOnce(&T) -> bool,
+) -> T {
+    with_device_creation_guard_in(&DEBUG_LAYER_STATE, create, created)
+}
+
 /// Calls System32 `d3d12.dll!D3D12CreateDevice` without adding a static DLL import.
+///
+/// Serializes against `D3d12Lib::enable_debug_layer` via the process-wide debug-layer lifecycle
+/// lock and marks a device created only when the call succeeds with a non-null device pointer.
 pub unsafe fn D3D12CreateDevice<T: DxWrapper>(
     adapter: Option<&impl DxWrapper>,
     min_level: D3D_FEATURE_LEVEL,
@@ -310,8 +379,19 @@ pub unsafe fn D3D12CreateDevice<T: DxWrapper>(
     let d3d12 = load_system_dll("d3d12.dll").ok_or(HResult::E_FAIL)?;
     let sym = unsafe { GetProcAddress(d3d12, c"D3D12CreateDevice".as_ptr().cast()) }.ok_or(HResult::E_FAIL)?;
     let func: FnTy = unsafe { core::mem::transmute_copy(&sym) };
-    let mut raw = ptr::null_mut();
-    unsafe { func(adapter.map_or(ptr::null_mut(), DxWrapper::as_raw), min_level, &T::IID, &mut raw) }.ok()?;
+    let (hr, raw) = with_device_creation_guard(
+        || {
+            let mut raw = ptr::null_mut();
+            // SAFETY: caller upholds `adapter` validity; `D3D12CreateDevice` writes an owned `T` or null.
+            let hr = unsafe {
+                func(adapter.map_or(ptr::null_mut(), DxWrapper::as_raw), min_level, &T::IID, &mut raw)
+            };
+            (hr, raw)
+        },
+        |&(hr, raw)| hr.is_ok() && !raw.is_null(),
+    );
+    hr.ok()?;
+    // SAFETY: `D3D12CreateDevice` succeeded, so `raw` is either null or an owned `T`.
     *out = unsafe { T::from_raw_opt(raw) };
     Ok(())
 }
