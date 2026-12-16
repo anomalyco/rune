@@ -1,6 +1,5 @@
 mod cbdt;
 mod sbix;
-#[allow(dead_code)] // Re-exported from `lib.rs` in the follow-up integration PR.
 mod strike_select;
 #[cfg(test)]
 mod strike_select_tests;

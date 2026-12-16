@@ -260,8 +260,6 @@ impl ShapePlan {
 
     /// Compiles a shaping plan for a borrowed [`Shaper`], resolving BCP-47 `language` candidates,
     /// ranged `features`, and pre-computed `FeatureVariations` indices.
-    // `Shaper`, `Language`, and `Feature` are re-exported from `lib.rs` in PR 5.
-    #[allow(private_interfaces)]
     pub fn for_shaper(
         shaper: &Shaper<'_>,
         direction: Direction,
