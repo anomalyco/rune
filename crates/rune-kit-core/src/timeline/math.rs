@@ -1,7 +1,7 @@
 //! Pure frame quantization, cursor-anchored horizontal zoom math, adaptive ruler tick generation,
 //! and zoom-invariant screen-space snapping.
 
-use super::types::{Frame, FrameDelta, SnapMatch, SnapSource};
+use super::types::{Frame, FrameDelta, SnapMatch, SnapSource, sanitize_fps_rate};
 
 /// Minimum pixel spacing between adjacent minor ruler ticks.
 const MIN_MINOR_TICK_PX: f64 = 10.0;
@@ -55,7 +55,7 @@ pub fn frame_to_x(frame: f64, scroll_frame: f64, px_per_frame: f64) -> f32 {
 #[inline]
 pub fn x_to_frame_f64(x: f32, scroll_frame: f64, px_per_frame: f64) -> f64 {
     if !x.is_finite() || !scroll_frame.is_finite() || !px_per_frame.is_finite() || px_per_frame <= 0.0 {
-        return scroll_frame.max(0.0);
+        return if scroll_frame.is_finite() { scroll_frame.max(0.0) } else { 0.0 };
     }
     scroll_frame + f64::from(x) / px_per_frame
 }
@@ -74,15 +74,25 @@ pub fn visible_frame_range(
     viewport_width: f32,
     overscan_px: f32,
 ) -> (Frame, Frame) {
-    if !px_per_frame.is_finite() || px_per_frame <= 0.0 || !viewport_width.is_finite() {
+    if !scroll_frame.is_finite()
+        || !px_per_frame.is_finite()
+        || px_per_frame <= 0.0
+        || !viewport_width.is_finite()
+    {
         return (0, 0);
     }
-    let w = viewport_width.max(0.0);
-    let pad = if overscan_px.is_finite() { overscan_px.max(0.0) } else { 0.0 };
-    let left_f = (x_to_frame_f64(-pad, scroll_frame, px_per_frame)).floor();
-    let right_f = (x_to_frame_f64(w + pad, scroll_frame, px_per_frame)).ceil();
-    let start = if left_f <= 0.0 || !left_f.is_finite() { 0 } else { left_f as Frame };
-    let end = if right_f <= 0.0 || !right_f.is_finite() {
+    let w = f64::from(viewport_width.max(0.0));
+    let pad = if overscan_px.is_finite() { f64::from(overscan_px.max(0.0)) } else { 0.0 };
+    let left_f = (scroll_frame - pad / px_per_frame).floor();
+    let right_f = (scroll_frame + (w + pad) / px_per_frame).ceil();
+    let start = if left_f.is_nan() || left_f <= 0.0 {
+        0
+    } else if left_f >= (i64::MAX as f64) {
+        i64::MAX
+    } else {
+        left_f as Frame
+    };
+    let end = if right_f.is_nan() || right_f <= 0.0 {
         start
     } else if right_f >= (i64::MAX as f64) {
         i64::MAX
@@ -143,7 +153,7 @@ pub fn ruler_major_step_frames(px_per_frame: f64, fps: f64) -> Frame {
     if !px_per_frame.is_finite() || px_per_frame <= 0.0 {
         return 1;
     }
-    let rate = if fps.is_finite() && fps >= 1.0 { fps.round() as Frame } else { 24 }.max(1);
+    let rate = sanitize_fps_rate(fps);
     let candidates: [Frame; 18] = [
         1,
         2,
@@ -151,18 +161,18 @@ pub fn ruler_major_step_frames(px_per_frame: f64, fps: f64) -> Frame {
         10,
         rate / 2,
         rate,
-        rate * 2,
-        rate * 5,
-        rate * 10,
-        rate * 15,
-        rate * 30,
-        rate * 60,
-        rate * 120,
-        rate * 300,
-        rate * 600,
-        rate * 1800,
-        rate * 3600,
-        rate * 7200,
+        rate.saturating_mul(2),
+        rate.saturating_mul(5),
+        rate.saturating_mul(10),
+        rate.saturating_mul(15),
+        rate.saturating_mul(30),
+        rate.saturating_mul(60),
+        rate.saturating_mul(120),
+        rate.saturating_mul(300),
+        rate.saturating_mul(600),
+        rate.saturating_mul(1800),
+        rate.saturating_mul(3600),
+        rate.saturating_mul(7200),
     ];
     for step in candidates {
         let step = step.max(1);
@@ -171,9 +181,14 @@ pub fn ruler_major_step_frames(px_per_frame: f64, fps: f64) -> Frame {
         }
     }
     let needed = (MIN_MAJOR_TICK_PX / px_per_frame).ceil().max(1.0);
-    let base = (rate * 3600).max(1) as f64;
+    let base = rate.saturating_mul(3600).max(1) as f64;
     let mult = (needed / base).ceil().max(1.0);
-    (mult * base).min(i64::MAX as f64) as Frame
+    let product = mult * base;
+    if !product.is_finite() || product >= (i64::MAX as f64) {
+        i64::MAX
+    } else {
+        (product as Frame).max(1)
+    }
 }
 
 /// Chooses a clean whole-frame minor tick stride dividing `major_step` where possible.
