@@ -575,8 +575,8 @@ impl GutterCaches {
         let width_bits = wrap_width.map(|w| if w == 0.0 { 0u32 } else { w.to_bits() });
         let wrap_anywhere = wrap_width.is_some() && wrap_anywhere;
         let font_epoch = rune::text::font_epoch();
-        let config_key = crate::syntax::hash_of((style, width_bits, wrap_anywhere, font_epoch));
-        self.wrap_rows.peek(&config_key).is_some()
+        let config_key = crate::syntax::hash_of((style, wrap_anywhere, font_epoch));
+        self.wrap_rows.peek(&config_key).is_some_and(|b| b.has_width(style, wrap_anywhere, font_epoch, width_bits))
     }
 }
 

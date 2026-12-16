@@ -152,6 +152,52 @@ impl VisualRowCounts {
         }
     }
 
+    #[inline]
+    pub(super) fn shares_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::UniformOne { .. }, Self::UniformOne { .. }) => true,
+            (Self::Sparse { non_one: a, .. }, Self::Sparse { non_one: b, .. }) => Rc::ptr_eq(a, b),
+            (Self::Packed { packed: pa, overflow: oa, .. }, Self::Packed { packed: pb, overflow: ob, .. }) => {
+                Rc::ptr_eq(pa, pb) && Rc::ptr_eq(oa, ob)
+            }
+            _ => false,
+        }
+    }
+
+    /// Appends sorted, non-overlapping half-open spans `[lo, hi)` of logical lines with `> 1` rows.
+    pub(super) fn push_wrapped_spans(&self, out: &mut Vec<(usize, usize)>) {
+        match self {
+            Self::UniformOne { .. } => {}
+            Self::Sparse { non_one, .. } => {
+                for &(idx_u32, _) in non_one.iter() {
+                    let idx = idx_u32 as usize;
+                    if let Some(last) = out.last_mut()
+                        && last.1 == idx
+                    {
+                        last.1 = idx + 1;
+                    } else {
+                        out.push((idx, idx + 1));
+                    }
+                }
+            }
+            Self::Packed { packed, .. } => {
+                let mut i = 0usize;
+                while i < packed.len() {
+                    if packed[i] > 1 {
+                        let lo = i;
+                        i += 1;
+                        while i < packed.len() && packed[i] > 1 {
+                            i += 1;
+                        }
+                        out.push((lo, i));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn same_counts(&self, other: &Self) -> bool {
         if self.line_count() != other.line_count() || self.total_rows() != other.total_rows() {
             return false;
@@ -325,6 +371,29 @@ pub(super) enum DocFingerprints {
 }
 
 impl DocFingerprints {
+    #[inline]
+    pub(super) fn shares_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PerLine { hashes: a, byte_lens: al }, Self::PerLine { hashes: b, byte_lens: bl }) => {
+                Rc::ptr_eq(a, b) && Rc::ptr_eq(al, bl)
+            }
+            (
+                Self::Grouped { block_lines: ab, hashes: a, byte_lens: al, superblocks: asb },
+                Self::Grouped { block_lines: bb, hashes: b, byte_lens: bl, superblocks: bsb },
+            ) => {
+                ab == bb
+                    && Rc::ptr_eq(a, b)
+                    && Rc::ptr_eq(al, bl)
+                    && match (asb, bsb) {
+                        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn estimated_bytes(&self) -> usize {
         match self {
             Self::PerLine { hashes, .. } => hashes.len().saturating_mul(size_of::<u64>() + size_of::<u32>()),

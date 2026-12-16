@@ -159,7 +159,7 @@ pub(super) fn superblock_digest_bytes(bytes: &[u8]) -> (u64, u32) {
 }
 
 #[inline]
-fn find_next_newline(bytes: &[u8], mut pos: usize) -> Option<usize> {
+pub(super) fn find_next_newline(bytes: &[u8], mut pos: usize) -> Option<usize> {
     let len = bytes.len();
     while pos + 8 <= len {
         let b = &bytes[pos..pos + 8];
@@ -181,7 +181,7 @@ fn find_next_newline(bytes: &[u8], mut pos: usize) -> Option<usize> {
 }
 
 #[inline]
-fn strip_line_ending(bytes: &[u8], start: usize, raw_end: usize) -> usize {
+pub(super) fn strip_line_ending(bytes: &[u8], start: usize, raw_end: usize) -> usize {
     let mut e = raw_end.max(start);
     if e > start && bytes[e - 1] == b'\n' {
         e -= 1;
