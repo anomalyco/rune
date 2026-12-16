@@ -8,33 +8,47 @@
 //! dead-strips the `#[cold] #[inline(never)]` `*_cold` bodies and downstream presenter code without
 //! feature flags.
 
+#[cfg(any(feature = "retained-layers", test))]
 use rune_core::time::Instant;
+#[cfg(any(feature = "retained-layers", test))]
 use rune_motion::Vec2;
+#[cfg(any(feature = "retained-layers", test))]
 use rune_paint::Instance;
 
 use super::PresentBridge;
+#[cfg(any(feature = "retained-layers", test))]
 use crate::geom::PresentRect;
-use crate::pose::{
-    ArmedPoseLayer, PoseFastPathEffect, PoseFastPathState, PosePlan, PoseRejectReason, PoseSubmit,
-};
+use crate::pose::PoseFastPathState;
+#[cfg(any(feature = "retained-layers", test))]
+use crate::pose::{ArmedPoseLayer, PoseFastPathEffect, PosePlan, PoseRejectReason, PoseSubmit};
+#[cfg(any(feature = "retained-layers", test))]
 use crate::types::{FrameId, RetainedLayerId};
 
-static FULL_POSE_STATE: PoseFastPathState = PoseFastPathState::Full;
+pub(super) static FULL_POSE_STATE: PoseFastPathState = PoseFastPathState::Full;
 
+#[cfg(any(feature = "retained-layers", test))]
 #[inline(always)]
 pub(super) fn used() -> bool {
     rune_core::render_used::retained_layer_used()
 }
 
+#[cfg(not(any(feature = "retained-layers", test)))]
+#[inline(always)]
+pub(super) const fn used() -> bool {
+    false
+}
+
 impl Drop for PresentBridge {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(any(feature = "retained-layers", test))]
         if used() {
             self.shutdown_cold();
         }
     }
 }
 
+#[cfg(any(feature = "retained-layers", test))]
 impl PresentBridge {
     /// Creates a new lazy bridge. In headless mode (`virtual_clock == true`), default predicted
     /// scanout lead is `0.0` s so frame-0 hits at the same virtual timestamp resolve immediately

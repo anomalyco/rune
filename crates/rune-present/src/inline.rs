@@ -15,7 +15,10 @@ use super::frame::{
 use super::geom::PresentRect;
 use super::machine::PresentState;
 use super::patch::{PatchApplyError, ScenePatch, SceneSnapshot};
-use super::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
+use super::query::{HitOutcome, HitQuery};
+#[cfg(any(feature = "retained-layers", test))]
+use super::query::{HitRejectReason, HitTimestampTrust};
+#[cfg(any(feature = "retained-layers", test))]
 use super::registry::TargetRegistry;
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
@@ -183,6 +186,7 @@ impl InlinePresenter {
         fn hit_test(&self, query: &HitQuery) -> HitOutcome => hit_test;
     }
 
+    #[cfg(any(feature = "retained-layers", test))]
     pub(crate) fn select_frame_for_query(
         &self,
         query: &HitQuery,

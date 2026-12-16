@@ -4,46 +4,64 @@
 //! When a window contains zero opt-in retained layers, `PaintState::present` stays `None`:
 //! 0 heap allocations, 0 background threads, 0 wakeups, and 0 frame-time cost.
 
+#[cfg(any(feature = "retained-layers", test))]
 use std::collections::VecDeque;
+#[cfg(any(not(target_arch = "wasm32"), feature = "retained-layers", test))]
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicBool;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "retained-layers", test)))]
+use std::sync::{Mutex, atomic::AtomicBool};
 
+#[cfg(any(feature = "retained-layers", test))]
+use rune_core::{fx::FxHashMap, time::Instant};
 use rune_motion::{NodeId, Vec2};
+#[cfg(any(feature = "retained-layers", test))]
 use rune_paint::Instance;
-use rune_core::fx::FxHashMap;
 
-use super::composite::CompositeShifts;
-use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
-use super::feedback::PresenterFeedback;
+use super::content::{RetainedLayerContent, RetainedLayerSpec};
 use super::geom::{PopulatedRange, PresentRect};
-use super::inline::InlinePresenter;
-use super::pose::{PoseFastPathState, PoseTelemetry};
 use super::registry::TargetRegistry;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "retained-layers", test)))]
 use super::threaded::ThreadedPresenter;
-use super::types::{
-    DeviceGeneration, FallbackReason, FrameId, HitRegion, LayerTraits, ResourceFence,
-    RetainedLayerId, SceneGeneration, ScrollConfig, SurfaceGeneration, TargetGeneration, TargetId,
-    sanitize_scale,
+use super::types::{FallbackReason, LayerTraits, RetainedLayerId};
+#[cfg(any(feature = "retained-layers", test))]
+use super::{
+    composite::CompositeShifts,
+    content::LayerContentKey,
+    feedback::PresenterFeedback,
+    inline::InlinePresenter,
+    pose::{PoseFastPathState, PoseTelemetry},
+    types::{
+        DeviceGeneration, FrameId, HitRegion, ResourceFence, SceneGeneration, ScrollConfig,
+        SurfaceGeneration, TargetGeneration, TargetId, sanitize_scale,
+    },
 };
-use rune_core::time::Instant;
 
+#[cfg(any(feature = "retained-layers", test))]
 mod base_sync;
+#[cfg(any(feature = "retained-layers", test))]
 mod commit;
+#[cfg(any(feature = "retained-layers", test))]
 mod executor;
+#[cfg(any(feature = "retained-layers", test))]
 pub(crate) mod host_hit;
 mod latch;
+#[cfg(any(feature = "retained-layers", test))]
 mod pool;
+#[cfg(any(feature = "retained-layers", test))]
 use latch::used;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(any(feature = "retained-layers", test))]
 mod pose;
+#[cfg(any(feature = "retained-layers", test))]
 pub use pose::{ArmAttemptEvent, ArmAttemptState, step_arm_attempt};
+#[cfg(not(any(feature = "retained-layers", test)))]
+mod stub;
+#[cfg(not(any(feature = "retained-layers", test)))]
+pub use stub::{ArmAttemptEvent, ArmAttemptState, PresentBridge, step_arm_attempt};
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
+#[cfg(any(feature = "retained-layers", test))]
 const MAX_PENDING_HOST_FRAMES: usize = 64;
 
 /// Native callback invoked on the `ThreadedPresenter` worker thread (with zero internal presenter
@@ -53,16 +71,20 @@ const MAX_PENDING_HOST_FRAMES: usize = 64;
 pub type BridgeFrameHook =
     Arc<dyn Fn(&super::frame::PresentedFrame) -> bool + Send + Sync + 'static>;
 
+#[cfg(any(feature = "retained-layers", test))]
 static BRIDGE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.present.bridge");
 
+#[cfg(any(feature = "retained-layers", test))]
 struct BridgeGauge(procwatch::Lease);
 
+#[cfg(any(feature = "retained-layers", test))]
 impl Default for BridgeGauge {
     fn default() -> Self {
         Self(procwatch::Lease::empty(&BRIDGE_GAUGE))
     }
 }
 
+#[cfg(any(feature = "retained-layers", test))]
 impl BridgeGauge {
     #[inline]
     fn set(&mut self, bytes: usize) {
@@ -73,6 +95,7 @@ impl BridgeGauge {
 }
 
 /// Active presenter executor selected lazily on first retained layer (explicit state machine).
+#[cfg(any(feature = "retained-layers", test))]
 enum Executor {
     Inline(Box<InlinePresenter>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -92,6 +115,7 @@ pub struct FallbackPose {
 
 /// Snapshot of the last committed per-layer properties used to emit minimal incremental patches
 /// without restarting active springs on unrelated view rebuilds or layout bounds changes.
+#[cfg(any(feature = "retained-layers", test))]
 #[derive(Clone, Debug)]
 struct CommittedLayerMeta {
     generation: TargetGeneration,
@@ -150,6 +174,7 @@ pub struct OpenRetainedCapture {
 
 /// In-flight correlation between a host `FrameEncoded`/`FramePresented` submission and a
 /// presenter [`FrameId`].
+#[cfg(any(feature = "retained-layers", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingHostFrame {
     frame_seq: Option<u64>,
@@ -194,6 +219,7 @@ impl AsRef<TargetRegistry> for SelectedTargets<'_> {
 
 /// Lazy per-window controller connecting Rune's paint stream, window host scanout feedback, and
 /// pointer hit-testing to `InlinePresenter` or native `ThreadedPresenter`.
+#[cfg(any(feature = "retained-layers", test))]
 pub struct PresentBridge {
     executor: Executor,
     epoch: Instant,
@@ -336,6 +362,7 @@ pub struct PresentBridge {
     gauge: BridgeGauge,
 }
 
+#[cfg(any(feature = "retained-layers", test))]
 impl PresentBridge {
     #[cold]
     #[inline(never)]

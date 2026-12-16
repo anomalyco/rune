@@ -5,6 +5,15 @@ edition.workspace = true
 license.workspace = true
 description = "Zero-GPU, zero-windowing independent presentation engine, retained-layer composition bridge, and frame-timing/pacing state machines for Rune."
 
+[features]
+default = ["retained-layers"]
+# Compile the full `PresentBridge` retained-layer capture, diff/commit, recycle-pool,
+# composition-splice, host-feedback, and GPU pose fast-path implementation. Enabled by default (and
+# under `cfg(test)`) so existing consumers stay unchanged; disabling via `default-features = false`
+# keeps every public `bridge` type, field, and method signature intact as inert no-op stubs so lean
+# builds omit `PresentBridge` without editing downstream crates.
+retained-layers = []
+
 [dependencies]
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
