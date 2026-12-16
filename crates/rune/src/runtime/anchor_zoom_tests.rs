@@ -411,3 +411,147 @@ fn scaled_paint_helpers_handle_non_positive_and_overflowing_scale_ratios() {
     assert_eq!(k, MAX_ZOOM);
     assert_finite_inh(&pinh, &pcold, "anchored_inh_scaled f32::MAX fallback");
 }
+
+#[test]
+fn compensating_ancestor_scales_accumulate_in_f64_before_clamping() {
+    fn view((outer, inner): &(f32, f32), _: &mut Cx<(f32, f32)>) -> El {
+        let inner_el = col()
+            .key("inner")
+            .size(200.0, 200.0)
+            .scale(*inner)
+            .origin(0.0, 0.0)
+            .child(el().key("target").absolute(10.0, 10.0).size(40.0, 20.0));
+        let outer_el = col().key("outer").size(400.0, 300.0).scale(*outer).origin(0.0, 0.0).child(inner_el);
+        let pop = el().key("pop").size(60.0, 20.0).anchored("target", Side::Bottom, Align::Start, 4.0);
+        col().size(400.0, 300.0).child(outer_el).child(pop)
+    }
+
+    for (outer, inner, expected) in [
+        (1e-8_f32, 1e8_f32, 1.0_f32),
+        (1e8_f32, 1e-8_f32, 1.0_f32),
+        (1e-4_f32, 1e-4_f32, MIN_ZOOM),
+        (1e25_f32, 1e25_f32, MAX_ZOOM),
+    ] {
+        let mut rt = Runtime::new((outer, inner), view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let pop_i = node_idx(&rt, "pop");
+        let k = inherited_zoom(&rt.core().tree.nodes, pop_i, &|m: &Node| m.static_scale);
+        assert_eq!(k, expected, "outer={outer} inner={inner}");
+    }
+
+    let mut rt = Runtime::new((1.0_f32, 1.0_f32), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let pop_i = node_idx(&rt, "pop");
+    let nodes = &rt.core().tree.nodes;
+    assert_eq!(inherited_zoom(nodes, pop_i, &|_: &Node| -2.0), 1.0);
+    assert_eq!(
+        inherited_zoom(nodes, pop_i, &|m: &Node| match m.key.as_deref() {
+            Some("inner") => 1e38_f32,
+            Some("outer") => 0.0_f32,
+            _ => 1.0,
+        }),
+        0.0,
+    );
+}
+
+#[test]
+fn clear_and_store_resolved_anchor_reject_non_finite_dimensions_and_overflow() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let pop_inline = el()
+            .key("pop-inline")
+            .size(10.0, 10.0)
+            .anchored_rect([0.0, 0.0, 2e38, 20.0], Side::Right, Align::Start, 2e38);
+        let pop_deferred = el()
+            .key("pop-deferred")
+            .size(10.0, 10.0)
+            .anchored_rect([0.0, 0.0, 2e38, 20.0], Side::Right, Align::Start, 2e38)
+            .anchored_in("late-bound");
+        let late_bound = el().key("late-bound").absolute(20.0, 20.0).size(200.0, 100.0);
+        col().size(800.0, 600.0).child(pop_inline).child(pop_deferred).child(late_bound)
+    }
+
+    let mut rt = Runtime::new((), view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for key in ["pop-inline", "pop-deferred"] {
+        let idx = node_idx(&rt, key);
+        let n = &rt.tree.nodes[idx];
+        assert_eq!((n.local.x, n.local.y, n.local.w, n.local.h), (0.0, 0.0, 10.0, 10.0), "{key}");
+        assert_eq!(n.target, [0.0; 4], "{key}");
+        assert!(n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.resolved_anchor).is_none(), "{key}");
+    }
+
+    let idx = node_idx(&rt, "pop-inline");
+    let n = &mut rt.core_mut().tree.nodes[idx];
+    n.local = MRect::new(12.0, 34.0, f32::NAN, f32::INFINITY);
+    n.target = [1.0, 2.0, 3.0, 4.0];
+    n.cold_mut().rare_mut().resolved_anchor = Some((Side::Bottom, Align::Start));
+    layout::clear_resolved_anchor(n);
+    assert_eq!((n.local.x, n.local.y, n.local.w, n.local.h), (0.0, 0.0, 0.0, 0.0));
+    assert_eq!(n.target, [0.0; 4]);
+    assert!(n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.resolved_anchor).is_none());
+
+    n.local = MRect::new(5.0, 6.0, 120.0, 60.0);
+    layout::clear_resolved_anchor(n);
+    assert_eq!((n.local.x, n.local.y, n.local.w, n.local.h), (0.0, 0.0, 120.0, 60.0));
+
+    for (pos, parent, size) in [
+        ((2e38_f32, 10.0), (0.0, 0.0), (2e38, 60.0)),
+        ((10.0, 2e38), (0.0, 0.0), (60.0, 2e38)),
+        ((2e38, 10.0), (-2e38, 0.0), (10.0, 10.0)),
+        ((10.0, 2e38), (0.0, -2e38), (10.0, 10.0)),
+    ] {
+        n.cold_mut().rare_mut().resolved_anchor = Some((Side::Right, Align::Start));
+        assert!(!layout::store_resolved_anchor(n, pos, parent, size, (Side::Right, Align::Start)));
+        assert_eq!((n.local.x, n.local.y), (0.0, 0.0));
+        assert_eq!(n.target, [0.0; 4]);
+        assert!(n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.resolved_anchor).is_none());
+    }
+
+    assert!(layout::store_resolved_anchor(n, (30.0, 40.0), (10.0, 15.0), (120.0, 60.0), (Side::Bottom, Align::End)));
+    assert_eq!((n.local.x, n.local.y), (20.0, 25.0));
+    assert_eq!(n.target, [30.0, 40.0, 150.0, 100.0]);
+    assert_eq!(
+        n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.resolved_anchor),
+        Some((Side::Bottom, Align::End)),
+    );
+}
+
+#[test]
+fn chained_anchored_target_sanitizes_gap_and_backdrop_viewport() {
+    fn view(gap: &f32, _: &mut Cx<f32>) -> El {
+        let root_a = el().key("root-a").absolute(100.0, 100.0).size(80.0, 20.0);
+        let mid = col()
+            .key("mid")
+            .size(60.0, 30.0)
+            .child(el().key("inner-a").size(20.0, 10.0))
+            .anchored("root-a", Side::Bottom, Align::Start, *gap);
+        let scrim = col()
+            .key("scrim")
+            .size(60.0, 30.0)
+            .child(el().key("scrim-a").size(20.0, 10.0))
+            .anchored_backdrop("root-a");
+        col().size(800.0, 600.0).child(root_a).child(mid).child(scrim)
+    }
+
+    let win = [0.0, 0.0, 800.0, 600.0];
+    let mut rt0 = Runtime::new(0.0_f32, view, (800.0, 600.0), Env::new(true, 1.0));
+    rt0.frame(0.0);
+    let inner0 = node_idx(&rt0, "inner-a");
+    let c0 = rt0.core();
+    let want = sticky::anchored_target(&c0.tree.nodes, &c0.tree.tables, &c0.scroll.scrolls, &c0.commit.virtuals, inner0, (800.0, 600.0), win);
+
+    for bad_gap in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut rt_bad = Runtime::new(bad_gap, view, (800.0, 600.0), Env::new(true, 1.0));
+        rt_bad.frame(0.0);
+        let inner_b = node_idx(&rt_bad, "inner-a");
+        let cb = rt_bad.core();
+        let got = sticky::anchored_target(&cb.tree.nodes, &cb.tree.tables, &cb.scroll.scrolls, &cb.commit.virtuals, inner_b, (800.0, 600.0), win);
+        assert_eq!(got, want, "bad_gap={bad_gap}");
+    }
+
+    let scrim_i = node_idx(&rt0, "scrim-a");
+    for bad_vp in [(-100.0, f32::NAN), (f32::INFINITY, -50.0), (f32::NEG_INFINITY, f32::NAN)] {
+        let got = sticky::anchored_target(&c0.tree.nodes, &c0.tree.tables, &c0.scroll.scrolls, &c0.commit.virtuals, scrim_i, bad_vp, [0.0; 4]);
+        assert!(rect_all_finite(got), "bad_vp={bad_vp:?} got={got:?}");
+    }
+}

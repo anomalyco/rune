@@ -132,16 +132,20 @@ pub(in crate::runtime) fn anchored_target_inner(
         };
         if let Some(at) = target {
             let b = crate::runtime::anchor::boundary_index(nodes, anc);
-            let anc_win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { win };
+            let anc_win = if a.backdrop { crate::runtime::anchor::clean_viewport_bounds(viewport) } else { win };
             let bounds = if a.rect.is_some() {
                 crate::runtime::anchor::anchor_bounds_zoomed_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1)
             } else {
                 crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1)
             };
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
-            let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
-            dx += ax - nodes[anc].target[0];
-            dy += ay - nodes[anc].target[1];
+            if crate::runtime::anchor::rect_all_finite(at) && crate::runtime::anchor::rect_all_finite(bounds) && w.is_finite() && h.is_finite() {
+                let clean_a;
+                let a_base = if a.gap.is_finite() { a } else { clean_a = crate::runtime::anchor::zoomed_gap(a, 1.0); &clean_a };
+                let (ax, ay, _, _) = super::anchor_position(a_base, at, (w, h), bounds);
+                dx += ax - nodes[anc].target[0];
+                dy += ay - nodes[anc].target[1];
+            }
         }
     }
     t[0] += dx;

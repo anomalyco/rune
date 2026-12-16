@@ -54,6 +54,12 @@ pub(crate) use crate::el::anchor::anchor_position;
 pub(super) fn clear_resolved_anchor(n: &mut Node) {
     n.local.x = 0.0;
     n.local.y = 0.0;
+    if !n.local.w.is_finite() {
+        n.local.w = 0.0;
+    }
+    if !n.local.h.is_finite() {
+        n.local.h = 0.0;
+    }
     n.target = [0.0; 4];
     if let Some(rare) = n
         .cold
@@ -63,6 +69,28 @@ pub(super) fn clear_resolved_anchor(n: &mut Node) {
     {
         rare.resolved_anchor = None;
     }
+}
+
+/// Stores a resolved anchored placement when its local offsets and all four target edges are
+/// finite; otherwise clears the overlay via [`clear_resolved_anchor`] and returns `false`.
+pub(super) fn store_resolved_anchor(
+    n: &mut Node,
+    (x, y): (f32, f32),
+    (px, py): (f32, f32),
+    (w, h): (f32, f32),
+    placement: (Side, Align),
+) -> bool {
+    let (lx, ly) = (x - px, y - py);
+    let target = [x, y, x + w, y + h];
+    if !lx.is_finite() || !ly.is_finite() || !rect_all_finite(target) {
+        clear_resolved_anchor(n);
+        return false;
+    }
+    n.local.x = lx;
+    n.local.y = ly;
+    n.target = target;
+    n.cold_mut().rare_mut().resolved_anchor = Some(placement);
+    true
 }
 
 /// Computes the usable window bounds `[x0, y0, x1, y1]` in view points for non-backdrop anchored
@@ -244,9 +272,8 @@ impl Measurement<'_> {
             }
             nodes[i].local = MRect::new(l.x, l.y, l.w, l.h);
             let (px, py) = nodes[i].parent().map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-            let mut x = px + l.x;
-            let mut y = py + l.y;
-            let mut resolved = true;
+            let (x, y) = (px + l.x, py + l.y);
+            let mut deferred_anchor = false;
             if let Some(a) = &nodes[i].above {
                 has_above_fit |= a.fit;
                 if a.rect.is_some() {
@@ -258,23 +285,19 @@ impl Measurement<'_> {
                             let bounds = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                             if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
                                 clear_resolved_anchor(&mut nodes[i]);
-                                resolved = false;
                             } else {
                                 let clean_a;
                                 let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
                                 let (ax, ay, side, align) = anchor_position(a_base, target, (l.w, l.h), bounds);
-                                (x, y) = (ax, ay);
-                                nodes[i].local.x = x - px;
-                                nodes[i].local.y = y - py;
-                                nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
+                                store_resolved_anchor(&mut nodes[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
                             }
                         } else {
                             deferred.push((i, None, b));
+                            deferred_anchor = true;
                         }
                     } else {
                         // Never leave an invalid explicit-rect overlay at (0, 0) of the window.
                         clear_resolved_anchor(&mut nodes[i]);
-                        resolved = false;
                     }
                 } else if let Some(j) = anchor_index(nodes, i, a) {
                     let b = boundary_index(nodes, i);
@@ -286,7 +309,6 @@ impl Measurement<'_> {
                         let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                         if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
                             clear_resolved_anchor(&mut nodes[i]);
-                            resolved = false;
                         } else {
                             let clean_a;
                             let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
@@ -305,21 +327,23 @@ impl Measurement<'_> {
                                     (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
                                 }
                             }
-                            (x, y) = (ax, ay);
-                            nodes[i].local.x = x - px;
-                            nodes[i].local.y = y - py;
-                            nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
+                            store_resolved_anchor(&mut nodes[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
                         }
                     } else {
                         deferred.push((i, Some(j), b));
+                        deferred_anchor = true;
                     }
                 } else {
                     // Never leave an unresolved anchored overlay at (0, 0) of the window.
                     clear_resolved_anchor(&mut nodes[i]);
-                    resolved = false;
                 }
             }
-            nodes[i].target = if resolved { [x, y, x + l.w, y + l.h] } else { [0.0; 4] };
+            if nodes[i].above.is_none() {
+                nodes[i].target = [x, y, x + l.w, y + l.h];
+            } else if deferred_anchor {
+                let target = [x, y, x + l.w, y + l.h];
+                nodes[i].target = if rect_all_finite(target) { target } else { [0.0; 4] };
+            }
             self.tables.set_node_inset(&mut nodes[i], l.inset);
             if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
                 span_y.push(i);

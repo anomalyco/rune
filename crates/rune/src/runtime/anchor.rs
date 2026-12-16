@@ -408,6 +408,17 @@ pub(super) fn inherited_zoom(nodes: &[Node], i: usize, own: &impl Fn(&Node) -> f
 }
 
 fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &impl Fn(&Node) -> f32, depth: usize) -> f32 {
+    let k = inherited_zoom_f64(nodes, index, i, own, depth);
+    if k == 0.0 {
+        0.0
+    } else if k.is_nan() {
+        1.0
+    } else {
+        k.clamp(f64::from(MIN_ZOOM), f64::from(MAX_ZOOM)) as f32
+    }
+}
+
+fn inherited_zoom_f64(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &impl Fn(&Node) -> f32, depth: usize) -> f64 {
     if depth >= MAX_ANCHOR_CHAIN { return 1.0; }
     let n = &nodes[i];
     let Some(a) = n.above.as_ref().filter(|a| !a.unscaled && a.rect.is_none()) else { return 1.0 };
@@ -415,16 +426,28 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
         return 1.0;
     }
     let Some(j) = anchor_index_in(nodes, index, i, a) else { return 1.0 };
-    let mut k = 1.0f32;
+    let mut k = 1.0_f64;
     let mut at = nodes[j].parent();
     while let Some(p) = at {
         let s = own(&nodes[p]);
-        if s.is_finite() {
-            k = (k * s.max(0.0)).min(MAX_ZOOM);
+        if s == 0.0 {
+            return 0.0;
+        }
+        if s.is_finite() && s > 0.0 {
+            k *= f64::from(s);
         }
         if nodes[p].above.is_some() {
-            let parent_k = inherited_zoom_inner(nodes, index, p, own, depth + 1);
-            return if parent_k.is_finite() { (k * parent_k.max(0.0)).min(MAX_ZOOM) } else { k };
+            if k == 0.0 {
+                return 0.0;
+            }
+            let parent_k = inherited_zoom_f64(nodes, index, p, own, depth + 1);
+            if parent_k == 0.0 {
+                return 0.0;
+            }
+            if parent_k > 0.0 {
+                k *= parent_k;
+            }
+            return k;
         }
         at = nodes[p].parent();
     }

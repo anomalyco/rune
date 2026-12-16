@@ -3,7 +3,7 @@
 use super::{
     MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_position,
     clean_viewport_bounds, clear_resolved_anchor, in_subtree, inherited_zoom, rect_all_finite,
-    sanitize_zoom, sticky, zoomed_gap, zoomed_rect,
+    sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap, zoomed_rect,
 };
 use crate::runtime::memo_reuse::ReusedSpan;
 
@@ -222,10 +222,10 @@ impl Measurement<'_> {
                 let (px, py) = nodes[i]
                     .parent()
                     .map_or((0.0, 0.0), |p| (nodes[p].target[0], nodes[p].target[1]));
-                nodes[i].local.x = x - px;
-                nodes[i].local.y = y - py;
-                nodes[i].target = [x, y, x + w, y + h];
-                nodes[i].cold_mut().rare_mut().resolved_anchor = Some((side, align));
+                if !store_resolved_anchor(&mut nodes[i], (x, y), (px, py), (w, h), (side, align)) {
+                    progressed = true;
+                    continue;
+                }
                 for c in i + 1..nodes.len() {
                     let Some(p) = nodes[c].parent() else { break };
                     if p < i {
