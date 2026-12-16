@@ -269,13 +269,15 @@ pub(crate) unsafe fn write_wasapi_f32_buffer(
 /// (`audio::windows`) and audio input (`audio::input::windows`).
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod win {
-    use ::windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
-    use ::windows::Win32::Media::Audio::{
+    use crate::win_com::wasapi::{IAudioCaptureClient, IAudioRenderClient};
+    use crate::win_com::{ComResult, HResult, create_event, hr_message};
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
+    use windows_sys::Win32::Media::Audio::{
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioRenderClient,
-        WAVEFORMATEX,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
     };
-    use ::windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     /// Shared-mode WASAPI stream flags for event-driven auto-converted PCM streams.
     pub(crate) const SHARED_STREAM_FLAGS: u32 = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -303,22 +305,23 @@ mod win {
         }
     }
 
-    /// Per-thread COM MTA lifetime guard held by dedicated WASAPI worker threads.
+    /// Thread-affine (`!Send + !Sync`) COM MTA lifetime guard held by dedicated WASAPI workers.
     pub(crate) struct ComGuard {
         should_uninit: bool,
+        _not_send: core::marker::PhantomData<*const ()>,
     }
 
     impl ComGuard {
         pub(crate) fn init() -> Result<Self, String> {
-            // SAFETY: Initializes COM for this thread; balanced in `Drop` only when this call
-            // succeeded (not when already initialized in another apartment mode).
-            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            // SAFETY: Initializes COM for this thread; `PhantomData<*const ()>` keeps this guard
+            // `!Send` so `CoUninitialize` always runs on the same thread (never on `RPC_E_CHANGED_MODE`).
+            let hr = HResult(unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) });
             if hr.is_ok() {
-                Ok(Self { should_uninit: true })
-            } else if hr == RPC_E_CHANGED_MODE {
-                Ok(Self { should_uninit: false })
+                Ok(Self { should_uninit: true, _not_send: core::marker::PhantomData })
+            } else if hr.0 == RPC_E_CHANGED_MODE {
+                Ok(Self { should_uninit: false, _not_send: core::marker::PhantomData })
             } else {
-                Err(format!("COM initialization failed: {}", hr.message()))
+                Err(format!("COM initialization failed: {}", hr_message(hr)))
             }
         }
     }
@@ -335,6 +338,12 @@ mod win {
     /// RAII wrapper around a Win32 event `HANDLE` created by `CreateEventW`.
     pub(crate) struct OwnedEvent(pub(crate) HANDLE);
 
+    impl OwnedEvent {
+        pub(crate) fn create(manual_reset: bool, initial_state: bool) -> ComResult<Self> {
+            create_event(manual_reset, initial_state).map(Self)
+        }
+    }
+
     // SAFETY: Win32 event `HANDLE`s are kernel handles safe to signal or close from another thread.
     unsafe impl Send for OwnedEvent {}
     // SAFETY: Signaling an event via `SetEvent` is thread-safe in Win32.
@@ -343,7 +352,9 @@ mod win {
     impl Drop for OwnedEvent {
         fn drop(&mut self) {
             // SAFETY: `self.0` was created by `CreateEventW` and is closed exactly once here.
-            unsafe { CloseHandle(self.0).ok() };
+            unsafe {
+                CloseHandle(self.0);
+            }
         }
     }
 
@@ -360,7 +371,7 @@ mod win {
             Self { render, released: false }
         }
 
-        pub(crate) fn release(mut self, frames: u32, flags: u32) -> ::windows::core::Result<()> {
+        pub(crate) fn release(mut self, frames: u32, flags: u32) -> ComResult<()> {
             self.released = true;
             // SAFETY: Pairs with the `IAudioRenderClient::GetBuffer` call that created this guard.
             unsafe { self.render.ReleaseBuffer(frames, flags) }
@@ -391,7 +402,7 @@ mod win {
             Self { capture, frames, released: false }
         }
 
-        pub(crate) fn release(mut self) -> ::windows::core::Result<()> {
+        pub(crate) fn release(mut self) -> ComResult<()> {
             self.released = true;
             // SAFETY: Pairs with the `IAudioCaptureClient::GetBuffer` call that created this guard.
             unsafe { self.capture.ReleaseBuffer(self.frames) }

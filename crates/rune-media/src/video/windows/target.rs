@@ -2,13 +2,15 @@
 //! network or filesystem.
 
 use super::super::{MediaSource, MediaStream};
+use crate::win_com::{wide_nul, wide_os_nul};
 use std::path::{Component, Path, PathBuf, Prefix};
-use windows::core::HSTRING;
 
 /// Validated media target before Media Foundation loads or touches the network/filesystem.
 pub(super) enum Target {
-    Local { path: HSTRING, ext: String },
-    Remote(HSTRING),
+    /// NUL-terminated UTF-16 absolute local path and lowercase container extension.
+    Local { path: Vec<u16>, ext: String },
+    /// NUL-terminated UTF-16 HTTP(S) URL.
+    Remote(Vec<u16>),
     Stream { stream: MediaStream, ext: String },
 }
 
@@ -24,7 +26,7 @@ impl Target {
                 let (path, ext) = validate_local_file(&path)?;
                 Ok(Self::Local { path, ext })
             }
-            MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => Ok(Self::Remote(HSTRING::from(url.as_str()))),
+            MediaSource::Url(url) if url.starts_with("http://") || url.starts_with("https://") => Ok(Self::Remote(wide_nul(url.as_str()))),
             MediaSource::Url(url) => Err(url_err_cold("unsupported URL", url)),
             MediaSource::Stream(stream) => {
                 // Validate the borrowed extension first; lowercase it into an owned `String` once.
@@ -42,7 +44,7 @@ impl Target {
 /// before touching disk or Media Foundation. Refuses UNC shares, Win32/NT device namespaces,
 /// embedded URL schemes, NTFS alternate data streams, reserved DOS device names, trailing
 /// dots/spaces, and shortcut/playlist redirectors (`.url`, `.lnk`, `.asx`, `.m3u8`, etc.).
-fn validate_local_file(path: &Path) -> Result<(HSTRING, String), String> {
+fn validate_local_file(path: &Path) -> Result<(Vec<u16>, String), String> {
     let raw = path.to_str().ok_or_else(|| path_err_cold("unsupported local path", path))?;
     if raw.is_empty() || raw.chars().any(char::is_control) || raw.contains(['?', '*']) {
         return Err(path_err_cold("unsupported local path", path));
@@ -85,7 +87,7 @@ fn validate_local_file(path: &Path) -> Result<(HSTRING, String), String> {
     if !meta.is_file() {
         return Err(path_err_cold("not a file", path));
     }
-    Ok((HSTRING::from(abs.as_os_str()), ext))
+    Ok((wide_os_nul(abs.as_os_str()), ext))
 }
 
 /// `{what}: {path}` rejection messages, outlined off the validation fast path.

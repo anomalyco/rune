@@ -12,19 +12,20 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY, WAIT_OBJECT_0};
-use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, eCapture,
-    eConsole,
+use crate::win_com::wasapi::{
+    IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMEndpoint,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{GUID, Interface, PCWSTR, PWSTR};
+use crate::win_com::{DxWrapper, Guid, hr_message, pwstr_to_string_and_free, wide_nul};
+use windows_sys::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY, WAIT_OBJECT_0};
+use windows_sys::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, eCapture, eConsole,
+};
+use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree, STGM_READ};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 /// `PKEY_Device_FriendlyName` (`{a45c254e-df1c-4efd-8020-67d146a850e0}, 14`).
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
-    fmtid: GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
+    fmtid: Guid::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0).to_sys(),
     pid: 14,
 };
 
@@ -47,31 +48,22 @@ impl PlatformHandle {
     }
 }
 
-fn pwstr_to_string_and_free(raw: PWSTR) -> String {
-    if raw.is_null() {
-        return String::new();
-    }
-    // SAFETY: `raw` is a NUL-terminated UTF-16 string allocated by COM (`CoTaskMemAlloc`).
-    let text = unsafe { raw.to_string() }.unwrap_or_default();
-    // SAFETY: Frees the COM-allocated string buffer once.
-    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
-    text
-}
-
 fn device_id_string(device: &IMMDevice) -> Option<String> {
-    // SAFETY: `device` is a live COM `IMMDevice` interface on this thread.
+    // SAFETY: `device` is a live COM `IMMDevice` interface on this thread; `GetId` allocates a
+    // NUL-terminated UTF-16 string via `CoTaskMemAlloc`.
     let raw = unsafe { device.GetId() }.ok()?;
-    let id = pwstr_to_string_and_free(raw);
+    // SAFETY: `raw` was returned by `IMMDevice::GetId` and is owned uniquely here.
+    let id = unsafe { pwstr_to_string_and_free(raw) };
     (!id.is_empty()).then_some(id)
 }
 
 fn device_friendly_name(device: &IMMDevice) -> Option<String> {
     // SAFETY: `device` is a live `IMMDevice`; `OpenPropertyStore` and `GetValue` read a
-    // standard read-only property whose `PROPVARIANT` frees itself on drop.
+    // standard read-only property whose `PropVariant` clears itself on drop.
     unsafe {
         let store = device.OpenPropertyStore(STGM_READ).ok()?;
         let prop = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
-        let name = prop.to_string();
+        let name = prop.as_wide_string()?;
         (!name.trim().is_empty()).then_some(name)
     }
 }
@@ -91,7 +83,7 @@ fn device_mix_format(device: &IMMDevice) -> (u16, u32) {
         }
         let channels = (*fmt_ptr).nChannels;
         let sample_rate = (*fmt_ptr).nSamplesPerSec;
-        CoTaskMemFree(Some(fmt_ptr.cast()));
+        CoTaskMemFree(fmt_ptr.cast());
         (channels, sample_rate)
     }
 }
@@ -101,9 +93,9 @@ pub(super) fn list_devices() -> Vec<AudioInputDevice> {
         return Vec::new();
     };
     // SAFETY: COM is initialized on this thread; all returned COM interfaces are managed by
-    // `windows` smart wrappers.
+    // RAII `ComPtr` wrappers.
     unsafe {
-        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        let Ok(enumerator) = IMMDeviceEnumerator::create() else {
             return Vec::new();
         };
         let default_id = enumerator
@@ -196,13 +188,13 @@ fn open_capture(
 ) -> Result<(CaptureSession, Option<String>), AudioInputError> {
     // SAFETY: COM is initialized on the worker thread and all COM pointers stay thread-local.
     unsafe {
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            .map_err(|e| AudioInputError::OpenFailed(e.message()))?;
+        let enumerator = IMMDeviceEnumerator::create()
+            .map_err(|e| AudioInputError::OpenFailed(hr_message(e)))?;
         let device = match device_id {
             Some(id) => {
-                let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                let wide = wide_nul(id);
                 let dev = enumerator
-                    .GetDevice(PCWSTR(wide.as_ptr()))
+                    .GetDevice(wide.as_ptr())
                     .map_err(|_| AudioInputError::DeviceNotFound(id.to_owned()))?;
                 if let Ok(endpoint) = dev.cast::<IMMEndpoint>()
                     && endpoint.GetDataFlow().ok() != Some(eCapture)
@@ -221,7 +213,7 @@ fn open_capture(
         let resolved_id = device_id_string(&device);
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
-            .map_err(|e| AudioInputError::OpenFailed(e.message()))?;
+            .map_err(|e| AudioInputError::OpenFailed(hr_message(e)))?;
 
         if sample_rate == 0 {
             return Err(AudioInputError::OpenFailed("invalid audio sample rate".to_owned()));
@@ -250,24 +242,22 @@ fn open_capture(
             None,
         ) {
             if err.code() == E_ACCESSDENIED {
-                return Err(AudioInputError::PermissionDenied(err.message()));
+                return Err(AudioInputError::PermissionDenied(hr_message(err)));
             }
-            return Err(AudioInputError::OpenFailed(err.message()));
+            return Err(AudioInputError::OpenFailed(hr_message(err)));
         }
 
-        let event = OwnedEvent(
-            CreateEventW(None, false, false, None)
-                .map_err(|e| AudioInputError::OpenFailed(e.message()))?,
-        );
+        let event = OwnedEvent::create(false, false)
+            .map_err(|e| AudioInputError::OpenFailed(hr_message(e)))?;
         client
             .SetEventHandle(event.0)
-            .map_err(|e| AudioInputError::OpenFailed(e.message()))?;
+            .map_err(|e| AudioInputError::OpenFailed(hr_message(e)))?;
         let capture: IAudioCaptureClient = client
             .GetService()
-            .map_err(|e| AudioInputError::OpenFailed(e.message()))?;
+            .map_err(|e| AudioInputError::OpenFailed(hr_message(e)))?;
         client
             .Start()
-            .map_err(|e| AudioInputError::OpenFailed(e.message()))?;
+            .map_err(|e| AudioInputError::OpenFailed(hr_message(e)))?;
         Ok((CaptureSession { client, capture, event }, resolved_id))
     }
 }
@@ -294,7 +284,7 @@ impl CaptureSession {
     fn drain_packets(&self, shared: &SharedInput, channels: usize, scratch: &mut Vec<f32>) -> Result<(), String> {
         while !shared.is_stopped() {
             // SAFETY: Reads queued packet size from this thread's active capture client.
-            let packet_frames = unsafe { self.capture.GetNextPacketSize() }.map_err(|e| e.message())?;
+            let packet_frames = unsafe { self.capture.GetNextPacketSize() }.map_err(hr_message)?;
             if packet_frames == 0 {
                 break;
             }
@@ -305,14 +295,14 @@ impl CaptureSession {
             unsafe {
                 self.capture
                     .GetBuffer(&mut data_ptr, &mut frames_available, &mut flags, None, None)
-                    .map_err(|e| e.message())?;
+                    .map_err(hr_message)?;
             }
             let buf_guard = CaptureBufferGuard::new(&self.capture, frames_available);
             let sample_count = if frames_available > 0 {
                 let layout = checked_f32_buffer_layout(frames_available as usize, channels)
                     .map_err(|_| "WASAPI capture packet size overflow".to_owned())?;
                 let is_silent =
-                    (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+                    (flags & AUDCLNT_BUFFERFLAGS_SILENT as u32) != 0 || data_ptr.is_null();
                 if is_silent {
                     scratch.clear();
                     scratch.resize(layout.samples, 0.0);
@@ -331,7 +321,7 @@ impl CaptureSession {
             if sample_count > 0 && !shared.is_stopped() {
                 shared.push_captured(&scratch[..sample_count.min(scratch.len())]);
             }
-            release_res.map_err(|e| e.message())?;
+            release_res.map_err(hr_message)?;
         }
         Ok(())
     }

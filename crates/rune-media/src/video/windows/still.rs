@@ -5,14 +5,20 @@ use super::super::thumbnails::{DecodedFrame, ThumbnailPrecision};
 use super::super::{Kind, MediaSource, Meta, nv12};
 use super::mf::{self, Decode, Picture};
 use crate::native_surface::ByteFrame;
-use windows::Win32::Media::MediaFoundation::{MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use crate::win_com::mf::{MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR};
+use crate::win_com::{HResult, hr_message};
+use core::marker::PhantomData;
+use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 /// Consecutive sample-less `ReadSample` iterations (stream ticks, format notices) before giving up.
 const MAX_EMPTY_READS: usize = 64;
 
+/// Synchronous headless reader. Intentionally does **not** hold a thread-affine [`ComGuard`]:
+/// `Still` lives inside `Native` (`Send`) and may be dropped on another thread, so every entry
+/// point and `Drop` binds a scoped local `ComGuard` on the calling thread instead.
 pub(crate) struct Still {
-    reader: mf::Reader,
+    reader: Option<mf::Reader>,
     video: u32,
     picture: Picture,
     /// The last picture read at or before the time asked, and the one read after it: a later
@@ -21,29 +27,40 @@ pub(crate) struct Still {
     next: Option<(f64, ByteFrame)>,
 }
 
+impl Drop for Still {
+    fn drop(&mut self) {
+        let _com = ComGuard::enter();
+        self.reader = None;
+    }
+}
+
 /// Opens `source` and reads its facts; for video, a reader for its pictures too.
-#[allow(unsafe_code)]
 pub(super) fn open(source: &MediaSource, kind: Kind) -> Result<(Option<Still>, Meta), String> {
     let target = mf::Target::from_source(source)?;
-    // SAFETY: COM on this thread for the reader; left initialised, as the thread may open more.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let _com = ComGuard::init_mta()?;
     let lib = mf::library()?;
     let opened = mf::open(lib, lib.resolve(&target)?, kind, Decode::Cpu, false)?;
     let meta = Meta { duration: opened.duration, size: opened.picture.map(|p| p.natural), frame: opened.picture.and_then(|p| p.frame_duration), sound: opened.has_sound };
     let still = match (opened.video, opened.picture) {
-        (Some(video), Some(picture)) => Some(Still { reader: opened.reader, video, picture, current: None, next: None }),
+        (Some(video), Some(picture)) => Some(Still { reader: Some(opened.reader), video, picture, current: None, next: None }),
         _ => None,
     };
     Ok((still, meta))
 }
 
 impl Still {
+    #[inline]
+    fn reader_mut(&mut self) -> &mut mf::Reader {
+        self.reader.as_mut().expect("live reader")
+    }
+
     /// The picture showing at clip second `at` and its presentation timestamp.
     pub(super) fn frame(&mut self, at: f64) -> Result<(ByteFrame, f64), String> {
+        let _com = ComGuard::init_mta()?;
         let shows = |t: f64| t <= at + 1e-6;
         let reads_on = self.current.as_ref().is_some_and(|(t, _)| shows(*t) && at - t < 1.0);
         if !reads_on {
-            mf::seek(&mut self.reader, at)?;
+            mf::seek(self.reader_mut(), at)?;
             (self.current, self.next) = (None, None);
         }
         if let Some((t, _)) = &self.next {
@@ -57,10 +74,12 @@ impl Still {
     }
 
     fn scan_until(&mut self, max_time: f64) -> Result<(), String> {
+        let _com = ComGuard::init_mta()?;
         let shows = |t: f64| t <= max_time + 1e-6;
+        let video = self.video;
         let mut empty_reads = 0usize;
         loop {
-            let read = mf::read(&mut self.reader, self.video)?;
+            let read = mf::read(self.reader_mut(), video)?;
             if read.flags & MF_SOURCE_READERF_ERROR.0 != 0 {
                 return Err("the decoder stopped with an error".into());
             }
@@ -93,15 +112,30 @@ fn copy(f: &ByteFrame) -> ByteFrame {
 }
 
 
-/// Balances `CoInitializeEx` on a thumbnail worker thread after COM objects drop.
+/// Thread-affine (`!Send + !Sync`) RAII guard balancing `CoInitializeEx(COINIT_MULTITHREADED)`
+/// on the exact thread that created it.
 #[allow(unsafe_code)]
-pub(super) struct ComGuard(bool);
+pub(super) struct ComGuard(bool, PhantomData<*const ()>);
 
 #[allow(unsafe_code)]
 impl ComGuard {
+    /// Initializes MTA COM on the calling thread, balancing `S_OK` / `S_FALSE` with
+    /// `CoUninitialize` on drop and leaving pre-existing STA threads (`RPC_E_CHANGED_MODE`) alone.
+    pub(super) fn init_mta() -> Result<Self, String> {
+        // SAFETY: initializes COM for the calling thread; `PhantomData<*const ()>` keeps this
+        // guard `!Send` so `CoUninitialize` always runs on the same thread.
+        let hr = HResult(unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) });
+        if hr.is_ok() {
+            Ok(Self(true, PhantomData))
+        } else if hr.0 == RPC_E_CHANGED_MODE {
+            Ok(Self(false, PhantomData))
+        } else {
+            Err(format!("COM initialization failed: {}", hr_message(hr)))
+        }
+    }
+
     pub(super) fn enter() -> Self {
-        // SAFETY: initialize MTA COM for this worker thread; matched in `Drop` when `is_ok()`.
-        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+        Self::init_mta().unwrap_or(Self(false, PhantomData))
     }
 }
 
@@ -132,13 +166,13 @@ pub(in crate::video) fn open_thumbnails(
         return Err("request headers aren't supported for clips on Windows yet".into());
     }
     let target = mf::Target::from_source(source)?;
-    let com = ComGuard::enter();
+    let com = ComGuard::init_mta()?;
     let lib = mf::library()?;
     let opened = mf::open(lib, lib.resolve(&target)?, Kind::Video, Decode::Cpu, false)?;
     let (Some(video), Some(picture)) = (opened.video, opened.picture) else {
         return Err("no playable video track".into());
     };
-    let still = Still { reader: opened.reader, video, picture, current: None, next: None };
+    let still = Still { reader: Some(opened.reader), video, picture, current: None, next: None };
     Ok(ThumbnailDecoder { still, duration: opened.duration, _com: com })
 }
 
@@ -196,7 +230,7 @@ impl ThumbnailDecoder {
     }
 
     fn seek_and_scan_last(&mut self, seek_to: f64, max_time: f64) -> Result<Option<(ByteFrame, f64)>, String> {
-        mf::seek(&mut self.still.reader, seek_to)?;
+        mf::seek(self.still.reader_mut(), seek_to)?;
         (self.still.current, self.still.next) = (None, None);
         self.still.scan_until(max_time)?;
         Ok(self.still.current.as_ref().map(|(t, f)| (copy(f), *t)))
@@ -228,10 +262,11 @@ impl ThumbnailDecoder {
     }
 
     fn read_first_after_seek(&mut self, seek_to: f64) -> Result<Option<(ByteFrame, f64)>, String> {
-        mf::seek(&mut self.still.reader, seek_to)?;
+        mf::seek(self.still.reader_mut(), seek_to)?;
+        let video = self.still.video;
         let mut empty_reads = 0usize;
         loop {
-            let read = mf::read(&mut self.still.reader, self.still.video)?;
+            let read = mf::read(self.still.reader_mut(), video)?;
             if read.flags & MF_SOURCE_READERF_ERROR.0 != 0 {
                 return Err("the decoder stopped with an error".into());
             }
