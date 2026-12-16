@@ -18,6 +18,7 @@ pub(crate) const FLAT_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "974b1b252772c7c72398eb3559b45e68:vs_glyph_compact_unfaded", byte_offset: 9476, byte_len: 3524 },
 ];
 
+#[cfg(any(feature = "uber-shaders", test))]
 #[rustfmt::skip]
 pub(crate) const UBER_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "0736692a40f86a76244d61f3c6d5f2ad:fs_glyph_compact_lcd", byte_offset: 0, byte_len: 14708 },

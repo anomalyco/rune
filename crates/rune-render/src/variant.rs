@@ -152,6 +152,7 @@ const _: () = {
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
 pub fn image_fast_wgsl() -> &'static str {
+    #[cfg(any(feature = "uber-shaders", test))]
     rune_gpu::register_uber_shader_library();
     super::uber_wgsl::IMAGE_FAST
 }
@@ -159,6 +160,7 @@ pub fn image_fast_wgsl() -> &'static str {
 /// Write-only flat opaque `Kind::Rect` WGSL (`src/shaders/rect_opaque.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
 pub fn rect_opaque_wgsl() -> &'static str {
+    #[cfg(any(feature = "uber-shaders", test))]
     rune_gpu::register_uber_shader_library();
     super::uber_wgsl::RECT_OPAQUE
 }
@@ -271,6 +273,8 @@ pub enum Uber {
     Windfoil { source: Source, outlines: rune_staging::OwnedTexture, fill: fill::FillPass },
     /// Windfoil was asked for and couldn't be built: Classic from now on.
     Unavailable,
+    /// Flat-core `rect_fast` + `glyph_compact_unfaded` only (when `uber-shaders` is disabled).
+    FlatCore,
 }
 
 #[allow(clippy::large_enum_variant, reason = "one-shot: made, matched and dropped when Windfoil is built")]
@@ -311,7 +315,7 @@ impl Uber {
     pub fn outlines(&self) -> Option<&rune_gpu::Texture> {
         match self {
             Uber::Windfoil { outlines, .. } => Some(outlines),
-            Uber::Classic | Uber::Unavailable => None,
+            Uber::Classic | Uber::Unavailable | Uber::FlatCore => None,
         }
     }
 
@@ -320,7 +324,7 @@ impl Uber {
         match self {
             Uber::Classic => rune_paint::atlas::OutlineSupport::Untried,
             Uber::Windfoil { .. } => rune_paint::atlas::OutlineSupport::Drawn,
-            Uber::Unavailable => rune_paint::atlas::OutlineSupport::Unavailable,
+            Uber::Unavailable | Uber::FlatCore => rune_paint::atlas::OutlineSupport::Unavailable,
         }
     }
 }
@@ -411,6 +415,7 @@ impl Renderer {
             Uber::Windfoil { source: Source::Precompiled, .. } => "windfoil (precompiled)",
             Uber::Windfoil { source: Source::Compiled, .. } => "windfoil (compiled)",
             Uber::Unavailable => "unavailable",
+            Uber::FlatCore => "flat-core",
         }
     }
 
@@ -617,10 +622,10 @@ impl Renderer {
 
     /// A new renderer's shader machine, asked for Windfoil at once.
     pub fn start_windfoil(device: &rune_gpu::Device, cx: &BuildContext<'_>) -> (Uber, Option<Built>) {
-        register_windfoil_render();
-        let mut state = Uber::Classic;
-        let built = Self::run(device, cx, &mut state, Event::OutlinesWanted);
-        (state, built)
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        { let _ = (device, cx); (Uber::FlatCore, None) }
+        #[cfg(any(feature = "uber-shaders", test))]
+        { register_windfoil_render(); let mut state = Uber::Classic; let built = Self::run(device, cx, &mut state, Event::OutlinesWanted); (state, built) }
     }
 
     /// Steps this renderer's shader machine on `event`, adopting any Windfoil pipeline it builds
@@ -644,25 +649,18 @@ impl Renderer {
     /// Adopts Windfoil when `atlas` carries outline records, replaces the final surviving atlas
     /// page set first, bumps secondary glyph versions, runs one [`Self::rebind_all`] sweep, and
     /// invalidates `atlas`. Returns `(adopted, glyph_dropped_or_replaced, atlas_changed)`.
-    pub(crate) fn adopt_windfoil_for_atlas(
-        &mut self,
-        device: &rune_gpu::Device,
-        atlas: &mut dyn GlyphAtlas,
-    ) -> (bool, bool, bool) {
-        #[cfg(target_os = "android")]
-        if matches!(self.uber, Uber::Classic) {
-            if self.first_frame_submitted() && self.has_cached_windfoil_ready() {
-                return self.try_adopt_warmed_windfoil(device, atlas);
+    pub(crate) fn adopt_windfoil_for_atlas(&mut self, device: &rune_gpu::Device, atlas: &mut dyn GlyphAtlas) -> (bool, bool, bool) {
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        { let _ = (device, atlas); (false, false, false) }
+        #[cfg(any(feature = "uber-shaders", test))]
+        {
+            #[cfg(target_os = "android")]
+            if matches!(self.uber, Uber::Classic) {
+                return if self.first_frame_submitted() && self.has_cached_windfoil_ready() { self.try_adopt_warmed_windfoil(device, atlas) } else { (false, false, false) };
             }
-            return (false, false, false);
-        }
-        if !atlas.outlines().has_records() {
-            return (false, false, false);
-        }
-        register_windfoil_render();
-        match super::outlines::windfoil_hooks() {
-            Some(h) => (h.adopt_windfoil_for_atlas)(self, device, atlas),
-            None => (false, false, false),
+            if !atlas.outlines().has_records() { return (false, false, false); }
+            register_windfoil_render();
+            super::outlines::windfoil_hooks().map_or((false, false, false), |h| (h.adopt_windfoil_for_atlas)(self, device, atlas))
         }
     }
 
@@ -677,14 +675,14 @@ impl Renderer {
     /// Steps this renderer's shader machine on `event`, taking any Windfoil pipeline it builds;
     /// whether it took one (the caller then makes its atlas pages ones the GPU can fill).
     pub fn select(&mut self, device: &rune_gpu::Device, event: Event) -> bool {
-        if matches!(event, Event::OutlinesWanted) {
-            register_windfoil_render();
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        { let _ = (device, event); false }
+        #[cfg(any(feature = "uber-shaders", test))]
+        {
+            if matches!(event, Event::OutlinesWanted) { register_windfoil_render(); }
+            if self.select_without_rebind(device, event) { self.rebind_all(device); return true; }
+            false
         }
-        if self.select_without_rebind(device, event) {
-            self.rebind_all(device);
-            return true;
-        }
-        false
     }
 
     /// Windfoil's layouts, shader and pipeline for `format`, from the shipped bytecode where it
@@ -692,8 +690,10 @@ impl Renderer {
     /// that shader and layout (the atlas fill pass's pipeline) while the pipeline is made
     /// ([`beside`]); it runs again for each shader tried.
     pub fn build_windfoil(device: &rune_gpu::Device, format: rune_gpu::TextureFormat, vertex_entry: &'static str, with: &With<'_>) -> Result<Built, String> {
-        register_windfoil_render();
-        Self::build_windfoil_with(device, format, vertex_entry, Some(with))
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        { let _ = (device, format, vertex_entry, with); Err("uber shaders disabled; enable `uber-shaders`".into()) }
+        #[cfg(any(feature = "uber-shaders", test))]
+        { register_windfoil_render(); Self::build_windfoil_with(device, format, vertex_entry, Some(with)) }
     }
 
     pub(super) fn build_windfoil_only(device: &rune_gpu::Device, format: rune_gpu::TextureFormat, vertex_entry: &'static str) -> Result<Built, String> {
@@ -788,12 +788,11 @@ fn compile(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dx
 
 /// Like [`compile`], without registering `uber_*` archives (for `FLAT_CORE_ARCHIVE` shaders
 /// such as `rect_fast.wgsl`).
-#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
-fn compile_flat(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::Shaders) -> rune_gpu::RenderPipeline) -> Result<(dxbc::Shaders, rune_gpu::RenderPipeline), String> {
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", not(any(feature = "uber-shaders", test))))]
+pub(crate) fn compile_flat(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::Shaders) -> rune_gpu::RenderPipeline) -> Result<(dxbc::Shaders, rune_gpu::RenderPipeline), super::shader_check::ShaderError> {
     super::shader_check::checked_sync(device, || {
         let shader = dxbc::Shaders::from_flat_wgsl(device, Some("rect fast"), wgsl);
         let pipeline = make_pipeline(&shader);
         (shader, pipeline)
     })
-    .map_err(Into::into)
 }

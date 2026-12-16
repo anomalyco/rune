@@ -16,6 +16,7 @@ pub(crate) const FLAT_ENTRIES: &[BuiltinSpvEntry] = &[
     BuiltinSpvEntry { key: "974b1b252772c7c72398eb3559b45e68", word_offset: 2957, word_len: 2103 },
 ];
 
+#[cfg(any(feature = "uber-shaders", test))]
 #[rustfmt::skip]
 pub(crate) const UBER_ENTRIES: &[BuiltinSpvEntry] = &[
     BuiltinSpvEntry { key: "0736692a40f86a76244d61f3c6d5f2ad", word_offset: 0, word_len: 6848 },

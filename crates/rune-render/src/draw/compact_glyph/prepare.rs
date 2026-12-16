@@ -75,6 +75,11 @@ impl Renderer {
         self.vertex_entry == "vs" && !self.compact_glyphs.is_unsupported()
     }
 
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    #[inline]
+    pub(crate) fn compact_lcd_wanted(&self) -> bool { let _ = self; false }
+
+    #[cfg(any(feature = "uber-shaders", test))]
     #[inline]
     pub(crate) fn compact_lcd_wanted(&self) -> bool {
         #[cfg(feature = "frame-profile")]
@@ -380,11 +385,8 @@ impl Renderer {
             cg.plan = plan;
             cg.plan.pack_with_lcd(instances, want_lcd && cg.can_draw_lcd(self.format));
             cg.finalize_lcd_plan(device, self.uber_key, &self.bind_layout, &self.extra, instances, want_lcd);
-            if !cg.plan.matches_sync_basis(want_lcd, cg.can_draw_lcd(self.format))
-                && let Some(wake) = &self.frame_wake
-            {
-                wake.notify();
-            }
+            #[cfg(any(feature = "uber-shaders", test))]
+            if !cg.plan.matches_sync_basis(want_lcd, cg.can_draw_lcd(self.format)) && let Some(w) = &self.frame_wake { w.notify(); }
             let (uploaded_glyphs, uploaded_style_bytes) = cg.upload_delta_from(device, staging, 0);
             self.apply_compact_lifecycle(CompactLifecycleEvent::Activated(Box::new(cg)));
             return CompactPrepareOutcome {
@@ -454,6 +456,7 @@ impl Renderer {
                     device, staging, self.uber_key, &self.bind_layout, &self.extra,
                     instances, first_dirty, want_lcd, allow_lcd,
                 );
+                #[cfg(any(feature = "uber-shaders", test))]
                 if !cg.plan.matches_sync_basis(want_lcd, cg.can_draw_lcd(self.format))
                     && let Some(wake) = &self.frame_wake
                 {
@@ -502,6 +505,8 @@ impl Renderer {
     ) -> CompactPrepareOutcome {
         #[cfg(not(target_arch = "wasm32"))]
         self.compact_glyph_draining.reap_finished();
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        self.compact_glyphs.sync_flat_shadows(device, staging, instances);
         if !allow_compact || !self.compact_glyphs_allowed() {
             if let Some(cg) = self.compact_glyphs.active_mut() {
                 cg.clear_plan_preserving_skipped();
@@ -574,7 +579,7 @@ impl Renderer {
                 }
             };
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "uber-shaders", test)))]
         let defer_bg = self.is_host_lost_or_terminal_failed() || !self.first_frame_submitted();
         enum InactiveStep {
             Stay,
@@ -616,7 +621,7 @@ impl Renderer {
                         uploaded_style_bytes,
                     })
                 } else {
-                    #[cfg(target_arch = "wasm32")]
+                    #[cfg(any(target_arch = "wasm32", not(any(feature = "uber-shaders", test))))]
                     {
                         if let Some(mut cg) = CompactGlyphGpu::try_new(
                             device,
@@ -639,7 +644,7 @@ impl Renderer {
                             Some(InactiveStep::Event(CompactLifecycleEvent::Failed))
                         }
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(all(not(target_arch = "wasm32"), any(feature = "uber-shaders", test)))]
                     {
                         if defer_bg {
                             scratch.clear();
@@ -690,10 +695,10 @@ impl Renderer {
                 }
             };
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "uber-shaders", test)))]
         let mut start_active_build = None;
         let active_outcome = if let CompactGlyphState::Active(cg) = &mut self.compact_glyphs {
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", not(any(feature = "uber-shaders", test))))]
             if !cg.try_reconcile_extra_cached(device, self.uber_key, self.format, &self.extra)
                 && !cg.reconcile_extra_formats(
                     device,
@@ -711,7 +716,7 @@ impl Renderer {
                 };
             }
             let need_lcd = want_lcd && has_compact_lcd_candidate(instances);
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "uber-shaders", test)))]
             if !cg.try_reconcile_extra_cached(device, self.uber_key, self.format, &self.extra) {
                 cg.clear_plan_preserving_skipped();
                 let deferred_event = if defer_bg {
@@ -742,7 +747,7 @@ impl Renderer {
                 && cg.lcd_needs_build(true)
                 && !cg.try_ensure_lcd_cached(device, self.uber_key, self.format)
             {
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(any(target_arch = "wasm32", not(any(feature = "uber-shaders", test))))]
                 {
                     let _ = cg.ensure_lcd_format(
                         device,
@@ -751,7 +756,7 @@ impl Renderer {
                         self.format,
                     );
                 }
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(all(not(target_arch = "wasm32"), any(feature = "uber-shaders", test)))]
                 if !defer_bg {
                     let extra_formats = collect_extra_formats(self.format, &self.extra, None);
                     match spawn_compact_glyph_build(
@@ -782,7 +787,7 @@ impl Renderer {
             None
         };
         if let Some(outcome) = active_outcome {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "uber-shaders", test)))]
             if let Some(job) = start_active_build {
                 self.apply_compact_lifecycle(CompactLifecycleEvent::FormatBuildStarted(job));
             }

@@ -257,28 +257,40 @@ pub fn try_classic_uber<T>(
 
 pub fn uber_shader_and_pipeline(
     device: &rune_gpu::Device,
+    #[cfg_attr(not(any(feature = "uber-shaders", test)), allow(unused_mut))]
     mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> rune_gpu::RenderPipeline,
 ) -> Result<(super::dxbc::Shaders, rune_gpu::RenderPipeline), super::shader_check::ShaderError> {
-    #[cfg(any(test, feature = "test-hooks"))]
-    let refuse_classic = super::shader_check::refuse_classic();
-    #[cfg(all(not(any(test, feature = "test-hooks")), target_os = "macos"))]
-    let refuse_classic = false;
-    #[cfg(target_os = "macos")]
-    if !refuse_classic
-        && let Some(pair) = try_classic_uber(device, &mut make_pipeline)
+    #[cfg(not(any(feature = "uber-shaders", test)))]
     {
-        return Ok(pair);
+        let _ = (device, &mut make_pipeline);
+        Err(super::shader_check::ShaderError {
+            kind: super::shader_check::ShaderErrorKind::Rejected,
+            message: "uber shaders disabled; enable `uber-shaders`".into(),
+        })
     }
-    #[cfg(any(test, feature = "test-hooks"))]
-    let wgsl = if refuse_classic { super::shader_check::INVALID_WGSL } else { uber_wgsl() };
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    let wgsl = uber_wgsl();
-    // Windows ships bytecode for Windfoil alone (render/dxbc.rs): Classic compiles its WGSL there.
-    super::shader_check::checked_sync(device, || {
-        let shaders = super::dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
-        let pipeline = make_pipeline(&shaders);
-        (shaders, pipeline)
-    })
+    #[cfg(any(feature = "uber-shaders", test))]
+    {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let refuse_classic = super::shader_check::refuse_classic();
+        #[cfg(all(not(any(test, feature = "test-hooks")), target_os = "macos"))]
+        let refuse_classic = false;
+        #[cfg(target_os = "macos")]
+        if !refuse_classic
+            && let Some(pair) = try_classic_uber(device, &mut make_pipeline)
+        {
+            return Ok(pair);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        let wgsl = if refuse_classic { super::shader_check::INVALID_WGSL } else { uber_wgsl() };
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let wgsl = uber_wgsl();
+        // Windows ships bytecode for Windfoil alone (render/dxbc.rs): Classic compiles its WGSL there.
+        super::shader_check::checked_sync(device, || {
+            let shaders = super::dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
+            let pipeline = make_pipeline(&shaders);
+            (shaders, pipeline)
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -307,6 +307,35 @@ impl CompactGlyphState {
         matches!(self, Self::Unsupported)
     }
 
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    #[inline]
+    pub(crate) fn flat_shadows(&self) -> Option<&crate::draw::flat_shadows::FlatShadows> {
+        match self {
+            Self::Inactive(p) => p.flat_shadows.as_ref(),
+            Self::Active(cg) => cg.plan.flat_shadows.as_ref(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Building(job) => job.plan.flat_shadows.as_ref(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ActiveBuilding { gpu, .. } => gpu.plan.flat_shadows.as_ref(),
+            Self::Unsupported => None,
+        }
+    }
+
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    #[inline]
+    pub(crate) fn sync_flat_shadows(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, instances: &[crate::Instance]) {
+        let slot = match self {
+            Self::Inactive(p) => &mut p.flat_shadows,
+            Self::Active(cg) => &mut cg.plan.flat_shadows,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Building(job) => &mut job.plan.flat_shadows,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ActiveBuilding { gpu, .. } => &mut gpu.plan.flat_shadows,
+            Self::Unsupported => return,
+        };
+        crate::draw::flat_shadows::sync_slot(slot, device, staging, instances);
+    }
+
     /// Pure lifecycle transition function enforcing single-state invariants, non-blocking worker
     /// retirement, and wide-repair effects whenever active `wide_skipped` ranges are torn down.
     pub fn step(&mut self, event: CompactLifecycleEvent) -> Effects<CompactLifecycleEffect> {

@@ -247,6 +247,10 @@ impl CompactGlyphGpu {
                 self.prev_glyphs.clear();
                 self.prev_styles.clear();
                 self.plan.clear();
+                #[cfg(not(any(feature = "uber-shaders", test)))]
+                if let Some(fs) = self.plan.flat_shadows.as_mut() {
+                    fs.mark_dirty(self.force_recreate);
+                }
             }
         }
     }
