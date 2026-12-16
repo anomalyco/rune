@@ -27,19 +27,24 @@ pub(super) fn horiz_dist(x0: f32, x1: f32, x: f32) -> f32 {
 /// `apply_isolates` wraps around each pill), matching `TextEdit`'s atomic pill chips.
 pub(super) fn pill_ranges(spec: &crate::el::TextSpec) -> Vec<(usize, usize)> {
     let s = spec.content_str();
+    let len = s.len();
     spec.cold
         .pills
         .iter()
         .filter(|p| p.bare.is_none() && p.start < p.end)
-        .map(|p| {
-            let (mut a, mut b) = (p.start as usize, p.end as usize);
+        .filter_map(|p| {
+            let mut a = s.floor_char_boundary((p.start as usize).min(len));
+            let mut b = s.floor_char_boundary((p.end as usize).min(len));
+            if a >= b {
+                return None;
+            }
             if a >= 3 && s.get(..a).is_some_and(|pre| pre.ends_with(['\u{2066}', '\u{2067}', '\u{2068}'])) {
                 a -= 3;
             }
             if s.get(b..).is_some_and(|suf| suf.starts_with('\u{2069}')) {
                 b += 3;
             }
-            (a, b)
+            Some((a, b))
         })
         .collect()
 }
