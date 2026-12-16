@@ -20,6 +20,8 @@ pub mod spv;
 #[cfg(test)]
 mod compositor_tests;
 #[cfg(test)]
+mod hlsl_interp_tests;
+#[cfg(test)]
 mod matrix_tests;
 #[cfg(test)]
 mod tests;
@@ -28,8 +30,8 @@ use std::fmt;
 use std::sync::OnceLock;
 
 pub use check::{
-    ConstValue, EntryPointInfo, FieldBinding, FieldLayout, GlobalBindingInfo, Scalar, StructLayout,
-    Type, ValidatedModule,
+    ConstValue, EntryPointInfo, EntryPointIo, FieldBinding, FieldLayout, GlobalBindingInfo,
+    InterpolationSampling, InterpolationType, Scalar, StructLayout, Type, ValidatedModule,
 };
 pub use hlsl::{HlslOptions, HlslOutput};
 pub use lexer::Span;
@@ -200,6 +202,44 @@ pub fn compile_wgsl_to_spirv(
     Some((hooks.to_spv)(source, &opts).map_err(|e| e.to_string()))
 }
 
+/// Builds [`HlslOptions`] seeded from a DX12 [`crate::dx12::shader::RootSignatureBindings`]
+/// snapshot, optional single `entry_point`, and optional pipeline override `constants`.
+#[cfg(target_os = "windows")]
+pub fn hlsl_options_from_bindings(
+    entry_point: Option<&str>,
+    bindings: &crate::dx12::shader::RootSignatureBindings,
+    constants: &[(&str, f64)],
+) -> HlslOptions {
+    let mut opts = HlslOptions {
+        entry_point: entry_point.map(str::to_owned),
+        immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
+        ..Default::default()
+    };
+    for &(k, v) in constants {
+        opts.overrides.insert(k.to_owned(), v);
+    }
+    for &(gb, sr) in &bindings.resource_map {
+        opts.resource_map.insert(gb, sr);
+    }
+    for &(g, sr) in &bindings.sampler_index_buffers {
+        opts.sampler_index_buffers.insert(g, sr);
+    }
+    opts
+}
+
+/// Translates WGSL `source` to HLSL SM 5.1 seeded from a DX12
+/// [`crate::dx12::shader::RootSignatureBindings`] snapshot and optional override `constants`.
+#[cfg(target_os = "windows")]
+pub fn compile_to_hlsl_with_bindings(
+    source: &str,
+    entry_point: Option<&str>,
+    bindings: &crate::dx12::shader::RootSignatureBindings,
+    constants: &[(&str, f64)],
+) -> Result<HlslOutput, WgslError> {
+    let opts = hlsl_options_from_bindings(entry_point, bindings, constants);
+    compile_to_hlsl(source, &opts)
+}
+
 /// Installs `rune_gpu::wgsl` (`WGSL -> HLSL SM 5.1 -> System32 d3dcompiler_47.dll`) as the
 /// runtime WGSL compiler hook on the direct DX12 backend.
 #[cfg(target_os = "windows")]
@@ -216,21 +256,8 @@ pub fn install_dx12_hook() -> bool {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
     ) -> Result<Vec<u8>, String> {
-        let mut opts = HlslOptions {
-            entry_point: Some(entry_point.to_owned()),
-            immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
-            ..Default::default()
-        };
-        for &(k, v) in constants {
-            opts.overrides.insert(k.to_owned(), v);
-        }
-        for &(gb, sr) in &bindings.resource_map {
-            opts.resource_map.insert(gb, sr);
-        }
-        for &(g, sr) in &bindings.sampler_index_buffers {
-            opts.sampler_index_buffers.insert(g, sr);
-        }
-        let hlsl = compile_to_hlsl(source, &opts).map_err(|e| e.to_string())?;
+        let hlsl = compile_to_hlsl_with_bindings(source, Some(entry_point), bindings, constants)
+            .map_err(|e| e.to_string())?;
         let profile = match stage {
             ShaderStageKind::Vertex => "vs_5_1",
             ShaderStageKind::Fragment => "ps_5_1",

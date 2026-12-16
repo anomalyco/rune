@@ -11,11 +11,13 @@ use super::ast::*;
 use super::check::{Type, ValidatedModule};
 mod bindings;
 mod helpers;
+mod io;
 mod matrix;
 #[cfg(test)]
 mod binding_tests;
 use bindings::{Reachability, collect_reachability, collect_stmt_local_names};
 use helpers::*;
+use io::{hlsl_param_io, hlsl_return_io};
 use matrix::*;
 use super::{WgslError, WgslStage};
 
@@ -268,8 +270,9 @@ impl<'a> HlslWriter<'a> {
             self.reserved_names.insert(hlsl_ident(&p.name));
         }
         collect_stmt_local_names(&f.body, &mut self.reserved_names);
+        let ep = if stage.is_some() { self.module.entry_point(&f.name) } else { None };
         if stage == Some(WgslStage::Compute)
-            && let Some(ep) = self.module.entry_point(&f.name)
+            && let Some(ep) = ep
         {
             let [x, y, z] = ep.workgroup_size;
             writeln!(self.out, "[numthreads({x}, {y}, {z})]").ok();
@@ -279,24 +282,24 @@ impl<'a> HlslWriter<'a> {
             .as_ref()
             .map(|t| self.hlsl_type_expr(t))
             .unwrap_or_else(|| "void".to_owned());
-        let ret_sem = if let Some(st) = stage {
-            hlsl_return_semantic(&f.return_attrs, st)
+        let (ret_mod, ret_sem) = if let Some(st) = stage {
+            hlsl_return_io(ep.and_then(|e| e.output.as_ref()), &f.return_attrs, st)
         } else {
-            String::new()
+            ("", String::new())
         };
-        write!(self.out, "{ret_ty} {}(", f.name).ok();
+        write!(self.out, "{ret_mod}{ret_ty} {}(", f.name).ok();
         for (idx, p) in f.params.iter().enumerate() {
             if idx > 0 {
                 self.out.push_str(", ");
             }
             let ty = self.hlsl_type_expr(&p.ty);
             self.locals.insert(p.name.clone(), ty.clone());
-            let sem = if let Some(st) = stage {
-                hlsl_param_semantic(&p.attrs, st)
+            let (mods, sem) = if let Some(st) = stage {
+                hlsl_param_io(ep.and_then(|e| e.inputs.get(idx)), &p.attrs, st)
             } else {
-                String::new()
+                ("", String::new())
             };
-            write!(self.out, "{ty} {}{sem}", hlsl_ident(&p.name)).ok();
+            write!(self.out, "{mods}{ty} {}{sem}", hlsl_ident(&p.name)).ok();
         }
         writeln!(self.out, "){ret_sem} {{").ok();
         for stmt in &f.body {
