@@ -342,7 +342,17 @@ impl RuntimeCore {
     /// After a frame's scroll and layout settle: an active autoscroll that stopped at a
     /// viewport's end resumes once content or scroll gives it room to scroll toward the pointer
     /// again (for instance, infinite scroll prepending older rows while waiting at the top).
+    #[inline]
     pub(in crate::runtime) fn laid_autoscroll(&mut self) {
+        if !matches!(self.pointer.autoscroll.state, State::Active { attempt: None, .. }) {
+            return;
+        }
+        self.laid_autoscroll_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn laid_autoscroll_cold(&mut self) {
         let State::Active { views, origin, at, attempt: None, .. } = self.pointer.autoscroll.state else { return };
         if [views.0, views.1].into_iter().flatten().all(|id| !self.autoscroll_has_viewport(id)) {
             self.pointer.autoscroll_cancel();

@@ -65,9 +65,16 @@ impl RuntimeCore {
 
     /// Runs post-step scroll-snap settlement: deferred post-wheel/post-rebound glides, snap-glide
     /// resize tracking, and synchronous layout/resize re-snapping. Returns `(animating, moved)`.
+    #[inline]
     pub(in crate::runtime) fn settle_scroll_snaps(&mut self) -> (bool, bool) {
+        if self.node_lists().scroll_snaps.is_empty() { return (false, false); }
+        self.settle_scroll_snaps_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_scroll_snaps_cold(&mut self) -> (bool, bool) {
         let lists = self.node_lists();
-        if lists.scroll_snaps.is_empty() { return (false, false); }
         let (commit, touch, instant) = (self.commit.commit_gen(), self.pointer.touch_scroll(), self.reduced_motion || self.settled);
         let (mut animating, mut moved) = (false, false);
 
@@ -267,9 +274,16 @@ impl RuntimeCore {
 
     /// Queues `Action::ScrollSnap` for each settled scroll-snap viewport whose snapped child key
     /// changed (and once after initial layout). Zero allocations when unchanged.
+    #[inline]
     pub(in crate::runtime) fn report_scroll_snap(&mut self) -> bool {
+        if self.node_lists().scroll_snaps.is_empty() { return false; }
+        self.report_scroll_snap_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_scroll_snap_cold(&mut self) -> bool {
         let lists = self.node_lists();
-        if lists.scroll_snaps.is_empty() { return false; }
         let touch = self.pointer.touch_scroll();
         let mut queued = false;
         for &i in &lists.scroll_snaps {

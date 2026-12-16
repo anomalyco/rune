@@ -598,5 +598,118 @@ class WasmSizeReportPyTests(unittest.TestCase):
         )
 
 
+    def test_max_fn_bytes_gate_passes_fails_and_validates_args(self) -> None:
+        def build_wasm(entries: list[tuple[int, str]]) -> bytes:
+            code = bytearray(encode_u32(len(entries)))
+            names: list[tuple[int, str]] = []
+            for idx, (size, name) in enumerate(entries):
+                code += encode_u32(size) + bytes([0x01]) * size
+                names.append((idx, name))
+            return HEADER + encode_section(10, bytes(code)) + encode_name_section(names)
+
+        main_wasm = build_wasm([
+            (120, "rune[a1b2c3d4]::runtime::paint::build"),
+            (40, "rune[a1b2c3d4]::runtime::frame::step_motion"),
+        ])
+        webgl_wasm = build_wasm([
+            (200, "rune[a1b2c3d4]::runtime::paint::build_webgl_huge"),
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main_path = Path(tmp) / "app.wasm"
+            webgl_path = Path(tmp) / "app_webgl.wasm"
+            main_path.write_bytes(main_wasm)
+            webgl_path.write_bytes(webgl_wasm)
+
+            # Pass when largest function body (size + 1-byte LEB prefix = 121 B) fits limit.
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = mod.main([
+                    "--wasm", str(main_path), "--max-fn-bytes", "150", "--json", "--no-twiggy",
+                ])
+            self.assertEqual(rc, 0, err.getvalue())
+            rep = json.loads(out.getvalue())
+            self.assertEqual(rep["max_fn_bytes_limit"], 150)
+            self.assertEqual(rep["oversized_functions"], [])
+            self.assertGreater(rep["max_function_bytes"], 100)
+
+            # Fail when main wasm exceeds limit (both JSON and text output).
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = mod.main([
+                    "--wasm", str(main_path), "--max-fn-bytes", "100", "--json", "--no-twiggy",
+                ])
+            self.assertEqual(rc, 1)
+            rep = json.loads(out.getvalue())
+            self.assertEqual(len(rep["oversized_functions"]), 1)
+            self.assertEqual(rep["oversized_functions"][0]["name"], "rune::runtime::paint::build")
+            self.assertIn("rune::runtime::paint::build", err.getvalue())
+
+            # Fail when only --webgl-wasm exceeds limit.
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = mod.main([
+                    "--wasm", str(main_path),
+                    "--webgl-wasm", str(webgl_path),
+                    "--max-fn-bytes", "150",
+                    "--no-twiggy",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("rune::runtime::paint::build_webgl_huge", err.getvalue())
+
+            # --max-fn-bytes must enforce shipped WASM body sizes even when --named has smaller bodies.
+            shipped_big_stripped = mod.strip_name_section(build_wasm([
+                (240, "rune[a1b2c3d4]::runtime::paint::build"),
+                (40, "rune[a1b2c3d4]::runtime::frame::step_motion"),
+            ]))
+            named_small = build_wasm([
+                (60, "rune[a1b2c3d4]::runtime::paint::build"),
+                (40, "rune[a1b2c3d4]::runtime::frame::step_motion"),
+            ])
+            shipped_big_path = Path(tmp) / "shipped_big.wasm"
+            named_small_path = Path(tmp) / "named_small.wasm"
+            shipped_big_path.write_bytes(shipped_big_stripped)
+            named_small_path.write_bytes(named_small)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = mod.main([
+                    "--wasm", str(shipped_big_path),
+                    "--named", str(named_small_path),
+                    "--max-fn-bytes", "150",
+                    "--json",
+                    "--no-twiggy",
+                ])
+            self.assertEqual(rc, 1)
+            rep = json.loads(out.getvalue())
+            self.assertGreater(rep["max_function_bytes"], 200)
+            self.assertEqual(len(rep["oversized_functions"]), 1)
+            self.assertEqual(rep["oversized_functions"][0]["name"], "rune::runtime::paint::build")
+            self.assertGreater(rep["oversized_functions"][0]["bytes"], 200)
+            self.assertIn("rune::runtime::paint::build", err.getvalue())
+
+            # --named function-count mismatch fails cleanly under --max-fn-bytes.
+            named_mismatch_path = Path(tmp) / "named_mismatch.wasm"
+            named_mismatch_path.write_bytes(build_wasm([
+                (60, "rune[a1b2c3d4]::runtime::paint::build"),
+            ]))
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = mod.main([
+                    "--wasm", str(shipped_big_path),
+                    "--named", str(named_mismatch_path),
+                    "--max-fn-bytes", "500",
+                    "--no-twiggy",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertIn("mismatch", err.getvalue())
+
+            # Invalid --max-fn-bytes values return exit code 2.
+            for bad in ("0", "-10", "abc"):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = mod.main(["--wasm", str(main_path), "--max-fn-bytes", bad])
+                self.assertEqual(rc, 2, f"expected rc=2 for {bad}")
+
+
 if __name__ == "__main__":
     unittest.main()

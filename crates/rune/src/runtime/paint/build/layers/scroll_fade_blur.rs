@@ -42,6 +42,8 @@ pub(in crate::runtime::paint::build) fn maybe_isolate_flight_fade_stops(
 
 /// Applies a deferred `MixedMaskFade` split and/or per-flight stop-curve isolation onto enclosing
 /// `Kind::Layer` marker(s) before nested rounded clips and own-node isolation run.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn isolate_mixed_and_flight_fade(
     i: usize,

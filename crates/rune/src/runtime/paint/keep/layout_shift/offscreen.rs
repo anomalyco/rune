@@ -131,8 +131,30 @@ impl RuntimeCore {
     /// Fast-skips a dirty `SCAN_KEEP` subtree `i..end` strictly outside `intersect(vis_clip, vp)`
     /// by `> 2.0 px`, including scroll-clipped offscreen overscan rows inside virtual and settled
     /// growth lists while preserving exact `Inh`, `PaintRec`, and `ShiftRec` state.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint) fn try_skip_offscreen_subtree(
+        &mut self,
+        i: usize,
+        pinh: &Inh,
+        pinh_clips: ([f32; 4], [f32; 4]),
+        pcold_buf: Option<&InhCold>,
+        parent_cold: u32,
+        parent_clip_id: u16,
+        vp: [f32; 4],
+        s: f32,
+        tree_order: bool,
+    ) -> Option<usize> {
+        let k = &self.paint.keep;
+        if tree_order || !k.recording || !k.on || k.in_lifted || !k.recs[i].keep() {
+            return None;
+        }
+        self.try_skip_offscreen_subtree_active(i, pinh, pinh_clips, pcold_buf, parent_cold, parent_clip_id, vp, s, tree_order)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_skip_offscreen_subtree_active(
         &mut self,
         i: usize,
         pinh: &Inh,
@@ -382,6 +404,8 @@ impl RuntimeCore {
     /// empty offscreen previous records strictly outside `intersect(vis_clip, vp)`, and scroll
     /// origin is unchanged. Copies `prev` records/shifts/drawn in one sequential pass and folds
     /// each row root into `list_idx`, avoiding thousands of per-row `keep_open` + `Scene` lookups.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint) fn try_skip_deferred_cull_run(
         &mut self,

@@ -15,6 +15,8 @@ impl RuntimeCore {
     /// Captures node `i`'s unsnapped exact rect, snapped box rect, and emitted `KIND_GLYPH`
     /// device-pixel bounds + per-glyph origins when `motion_gate` recording (`paint_rank`) is
     /// enabled.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn record_pixel_probe(
         &mut self,
         i: usize,

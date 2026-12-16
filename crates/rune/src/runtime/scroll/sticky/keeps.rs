@@ -249,8 +249,15 @@ impl RuntimeCore {
 
     /// Compensate this frame's drawn displacement, in viewport coordinates. Sticky
     /// clamping may absorb part of a correction; the caller permits a bounded repaint.
+    #[inline]
     pub(in crate::runtime) fn follow_keeps(&mut self) -> bool {
         if self.scroll.requests.is_empty() { return false; }
+        self.follow_keeps_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn follow_keeps_cold(&mut self) -> bool {
         self.end_takes_over();
         let mut moved = false;
         for k in self.scroll.requests.keeps() {
@@ -432,10 +439,17 @@ impl RuntimeCore {
     }
 
     /// Colour, hover or decorative motion must not extend the anchor's lifetime.
+    #[inline]
     pub(in crate::runtime) fn finish_keeps(&mut self) {
         if self.scroll.requests.is_empty() {
             return;
         }
+        self.finish_keeps_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_keeps_cold(&mut self) {
         let mut requests = std::mem::take(&mut self.scroll.requests);
         let store = self.scene.store();
         let nodes = &self.tree.nodes;

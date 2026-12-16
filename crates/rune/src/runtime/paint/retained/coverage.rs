@@ -227,6 +227,25 @@ impl RuntimeCore {
         node_index: usize,
         layers_len: usize,
     ) {
+        if !self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|p| p.open_capture.as_ref())
+            .is_some_and(|c| c.node_index == node_index && !c.children_active)
+        {
+            return;
+        }
+        self.activate_retained_viewport_children_cold(node_index, layers_len);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn activate_retained_viewport_children_cold(
+        &mut self,
+        node_index: usize,
+        layers_len: usize,
+    ) {
         let open_meta = self
             .paint
             .present

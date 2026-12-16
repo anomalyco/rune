@@ -72,6 +72,8 @@ impl RuntimeCore {
     /// Neutralizes any earlier root-pass [`NativeViewPlacement::Under`] hole punch for the same
     /// slot (matching last-wins deduplication across platform hosts), then punches a transparent
     /// hole at this element's paint-order position when `placement == NativeViewPlacement::Under`.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_native_view_draw(
         &mut self,
@@ -269,6 +271,7 @@ impl RuntimeCore {
     /// full paint order, `El::help` tooltips, and active in-app drag preview have finished.
     ///
     /// Returns immediately in O(1) when the frame contains no native views.
+    #[inline]
     pub(super) fn resolve_native_view_occluders(&mut self) {
         if self.paint.native_views().is_empty() {
             return;
@@ -280,6 +283,8 @@ impl RuntimeCore {
         (h.resolve_occluders)(self);
     }
 
+    #[cold]
+    #[inline(never)]
     fn resolve_native_view_occluders_impl(&mut self) {
         let len = self.paint.native_views().len();
         if len == 0 {

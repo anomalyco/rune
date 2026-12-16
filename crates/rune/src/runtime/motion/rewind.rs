@@ -151,7 +151,23 @@ impl tracks::MotionState {
         (c.hits, c.rebuilds, c.unchanged_fast_frames, c.delta_fast_frames)
     }
 
+    #[inline]
     pub(crate) fn record_rewind(
+        &self,
+        clock: f64,
+        viewport: (f32, f32),
+        nodes: &[Node],
+        paint: &paint_state::PaintState,
+    ) {
+        if self.rewind.is_none() {
+            return;
+        }
+        self.record_rewind_cold(clock, viewport, nodes, paint);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_rewind_cold(
         &self,
         clock: f64,
         viewport: (f32, f32),

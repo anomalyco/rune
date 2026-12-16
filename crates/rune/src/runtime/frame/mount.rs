@@ -117,6 +117,7 @@ impl RuntimeCore {
     /// state changes in the same frame before scrolling and painting, bounded to `max_rounds`
     /// (at most [`MAX_MOUNT_ROUNDS`] across a frame). Returns the number of rounds used and
     /// whether any non-local-only change committed.
+    #[inline]
     pub(in crate::runtime) fn deliver_mounts(
         &mut self,
         app: &mut dyn AppDriver,
@@ -129,14 +130,23 @@ impl RuntimeCore {
             || (!self.tree.has_mount
                 && self.commit.mounted_seen_empty()
                 && !self.commit.has_pending_unmounts())
+            || (self.commit.mounted_gen() == self.commit.commit_gen()
+                && !self.commit.has_pending_unmounts())
         {
             return (0, false);
         }
-        if self.commit.mounted_gen() == self.commit.commit_gen()
-            && !self.commit.has_pending_unmounts()
-        {
-            return (0, false);
-        }
+        self.deliver_mounts_active(app, tx, commits0, end_of_frame, max_rounds)
+    }
+
+    #[inline(never)]
+    fn deliver_mounts_active(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        commits0: u64,
+        end_of_frame: &mut super::EndOfFrameRequests,
+        max_rounds: usize,
+    ) -> (usize, bool) {
         let mut rounds_used = 0usize;
         let mut any_shared = false;
         for _ in 0..max_rounds {

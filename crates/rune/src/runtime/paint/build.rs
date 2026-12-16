@@ -535,7 +535,7 @@ impl RuntimeCore {
                 )
             };
             let pc_growth_bottom = pcold_snap.growth_bottom;
-            if snaps && unscaled && !snap_disabled && snap_layer == 0 && !is_flight && n.above.is_none()
+            if row_h >= 0.0 && snaps && unscaled && !snap_disabled && snap_layer == 0 && !is_flight && n.above.is_none()
                 && size_frac[1].is_none() && !press_gliding && frac_rest_edges.is_none()
                 && let Some(b) = self.growth_row_snapped_bottom_for(
                     i, masked_pose.map(|mp| mp.exact), rest, presented_y, r_paint_exact[3],
@@ -754,3 +754,7 @@ pub(in crate::runtime) fn transform_ime_px(r: [f32; 4], node_turn: Option<Turn>,
 #[cfg(test)]
 #[path = "build/frame_perf_tests.rs"]
 mod frame_perf_tests;
+
+#[cfg(test)]
+#[path = "build/outline_parity_tests.rs"]
+mod outline_parity_tests;

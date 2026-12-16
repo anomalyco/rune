@@ -217,6 +217,8 @@ impl RuntimeCore {
         (reports, uncovered_eager)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn report_visible_rows_impl(&mut self) -> bool {
         let quiet = !self.layout_feedback_open() && !self.scrolling();
         let (reports, uncovered_eager) = self.take_visible_row_reports(quiet);

@@ -184,17 +184,32 @@ impl NodeCache {
 }
 
 impl RuntimeCore {
+    #[inline]
     pub(in crate::runtime) fn prepare_cache_layers(
         &mut self,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
         default_ring: Option<usize>,
     ) -> u64 {
-        let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
         self.paint.cache_live_scratch.clear();
         self.paint.cache_check_scratch.clear();
         self.paint.cache_paint_scratch.clear();
         self.paint.cache_inside_scratch.clear();
+        if !self.tree.has_cache {
+            return 0;
+        }
+        self.prepare_cache_layers_cold(sel_ranges, mark_ranges, default_ring)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_cache_layers_cold(
+        &mut self,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+        default_ring: Option<usize>,
+    ) -> u64 {
+        let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
         let mut paint_state_hash = 0u64;
         if self.tree.has_cache {
             let mut h = rune_motion::Fx::default();

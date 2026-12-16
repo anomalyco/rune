@@ -255,19 +255,36 @@ impl RuntimeCore {
         PaintKeepMissReason::ScrollShiftBlocked
     }
 
+    #[cold]
+    #[inline(never)]
+    fn record_unfit_miss_cold(&mut self, i: usize) {
+        let reason = if self.paint.keep.in_lifted { PaintKeepMissReason::EffectOrLayer } else { scan::classify_unfit_node(&self.tree.nodes[i]) };
+        self.paint.keep.bump_pass_miss_reason(reason);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_unclean_miss_cold(&mut self, i: usize) {
+        let reason = if !self.paint.keep.on { self.paint.keep.global_miss_reason.unwrap_or(PaintKeepMissReason::Other) } else { self.classify_unclean_node(i) };
+        self.paint.keep.bump_pass_miss_reason(reason);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_keep_layout_shifted_cold(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>> {
+        self.try_keep_layout_shifted(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+    }
+
     /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
     /// paint, and returns how many nodes it holds.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         // Only a node that can be copied needs what it inherits.
         if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep() {
             if self.paint.keep.track_reasons && self.paint.keep.recording {
-                let reason = if self.paint.keep.in_lifted {
-                    PaintKeepMissReason::EffectOrLayer
-                } else {
-                    scan::classify_unfit_node(&self.tree.nodes[i])
-                };
-                self.paint.keep.bump_pass_miss_reason(reason);
+                self.record_unfit_miss_cold(i);
             }
             return None;
         }
@@ -288,21 +305,22 @@ impl RuntimeCore {
         let k = &self.paint.keep;
         if !k.on || !k.scan_flag(i, SCAN_CLEAN) {
             if k.on && k.scan_flag(i, SCAN_LAYOUT_CAND)
-                && let Some(res) = self.try_keep_layout_shifted(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+                && let Some(res) = self.try_keep_layout_shifted_cold(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
             {
                 return res;
             }
-            let k = &self.paint.keep;
-            if k.track_reasons {
-                let reason = if !k.on {
-                    k.global_miss_reason.unwrap_or(PaintKeepMissReason::Other)
-                } else {
-                    self.classify_unclean_node(i)
-                };
-                self.paint.keep.bump_pass_miss_reason(reason);
+            if self.paint.keep.track_reasons {
+                self.record_unclean_miss_cold(i);
             }
             return None;
         }
+        self.keep_replay_clean(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count, tree_order)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
+        let k = &self.paint.keep;
         let o = k.old[i] as usize;
         let r = k.prev[o];
         let end = k.end[i] as usize;
@@ -566,6 +584,7 @@ impl RuntimeCore {
 
     /// Greedily extends an unshifted base-stream `same_topo` copy across immediately following
     /// contiguous clean siblings under the same parent to emit one bulk slice copy per run.
+    #[inline(never)]
     fn keep_copy_siblings(&mut self, i: usize, first_end: usize, inh: u64, glyph_count: &mut usize) -> usize {
         let n = self.tree.nodes.len();
         let parent = self.tree.nodes[i].parent().expect("checked by can_coalesce_keep_siblings");
@@ -700,6 +719,7 @@ impl RuntimeCore {
         end
     }
 
+    #[inline(never)]
     fn keep_copy(&mut self, i: usize, o: usize, end: usize, glyph_count: &mut usize) {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);

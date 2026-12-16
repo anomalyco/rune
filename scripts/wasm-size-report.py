@@ -641,6 +641,7 @@ def main(argv: list[str]) -> int:
     auto_manifest = True
     as_json = False
     use_twiggy = True
+    max_fn_bytes: int | None = None
     i = 0
     while i < len(argv):
         if argv[i] == "--wasm" and i + 1 < len(argv):
@@ -661,11 +662,21 @@ def main(argv: list[str]) -> int:
             as_json = True; i += 1
         elif argv[i] == "--no-twiggy":
             use_twiggy = False; i += 1
+        elif argv[i] == "--max-fn-bytes" and i + 1 < len(argv):
+            try:
+                max_fn_bytes = int(argv[i + 1])
+            except ValueError:
+                sys.stderr.write(f"invalid --max-fn-bytes value: {argv[i + 1]}\n")
+                return 2
+            if max_fn_bytes <= 0:
+                sys.stderr.write(f"--max-fn-bytes must be > 0, got {max_fn_bytes}\n")
+                return 2
+            i += 2
         else:
             sys.stderr.write(f"unknown option: {argv[i]}\n")
             return 2
     if not wasm_path:
-        sys.stderr.write("usage: wasm-size-report.py --wasm FILE [--named FILE] [--manifest FILE] [--webgl-wasm FILE] [--webgl-manifest FILE] [--json] [--no-twiggy]\n")
+        sys.stderr.write("usage: wasm-size-report.py --wasm FILE [--named FILE] [--manifest FILE] [--webgl-wasm FILE] [--webgl-manifest FILE] [--max-fn-bytes N] [--json] [--no-twiggy]\n")
         return 2
 
     def build_variant_report(v_wasm: str, v_named: str | None, v_manifest: str | None, default_manifest_name: str):
@@ -699,7 +710,29 @@ def main(argv: list[str]) -> int:
             c[0] += sz
             c[1] += 1
         crates = sorted(((k, v[0], v[1]) for k, v in cmap.items()), key=lambda x: (-x[1], x[0]))
-        topf = sorted(funcs, key=lambda x: (-x[3], x[0]))[:15]
+        sorted_funcs = sorted(funcs, key=lambda x: (-x[3], x[0]))
+        topf = sorted_funcs[:15]
+        named_indices_match = (
+            len(named["bodies"]) == len(shipped["bodies"])
+            and named["imported"] == shipped["imported"]
+        )
+        if max_fn_bytes is not None and named is not shipped and not named_indices_match:
+            raise ValueError(
+                f"--named function table mismatch for {v_wasm}: "
+                f"shipped has {len(shipped['bodies'])} defined + {shipped['imported']} imported, "
+                f"--named has {len(named['bodies'])} defined + {named['imported']} imported"
+            )
+        shipped_funcs = []
+        for local_i, sz in shipped["bodies"]:
+            idx = shipped["imported"] + local_i
+            raw = shipped["func_names"].get(idx)
+            if raw is None and named_indices_match:
+                raw = named["func_names"].get(idx)
+            nm = demangle(raw) if raw else f"<unnamed#{idx}>"
+            cr = crate_of(raw) if raw else "<unnamed>"
+            shipped_funcs.append((idx, nm, cr, sz))
+        shipped_sorted = sorted(shipped_funcs, key=lambda x: (-x[3], x[0]))
+        max_fn = shipped_sorted[0][3] if shipped_sorted else 0
         rep = {
             "file": v_wasm,
             "sizes": {"raw": len(sb), "gzip": gz, "brotli": br},
@@ -707,12 +740,21 @@ def main(argv: list[str]) -> int:
             "code_bytes": shipped["code_bytes"],
             "function_code_bytes": fcode,
             "function_count": len(named["bodies"]),
+            "max_function_bytes": max_fn,
             "imported_function_count": named["imported"],
             "has_name_section": named["has_name"],
             "sections": sections,
             "crates": [{"crate": k, "bytes": b, "share": b / fcode if fcode else 0, "functions": f} for k, b, f in crates[:20]],
             "top_functions": [{"index": idx, "name": nm, "crate": cr, "bytes": b, "share": b / fcode if fcode else 0} for idx, nm, cr, b in topf],
         }
+        if max_fn_bytes is not None:
+            oversized = [
+                {"index": idx, "name": nm, "crate": cr, "bytes": b}
+                for idx, nm, cr, b in shipped_sorted
+                if b > max_fn_bytes
+            ]
+            rep["max_fn_bytes_limit"] = max_fn_bytes
+            rep["oversized_functions"] = oversized
         eff_man = v_manifest
         if not eff_man and auto_manifest:
             sibling = pathlib.Path(v_wasm).parent / default_manifest_name
@@ -775,14 +817,29 @@ def main(argv: list[str]) -> int:
         sys.stderr.write(f"error: {err}\n")
         return 1
 
+    violations: list[tuple[str, dict]] = []
+    if max_fn_bytes is not None:
+        for fn in report.get("oversized_functions", []):
+            violations.append((report["file"], fn))
+        if "webgl" in report:
+            for fn in report["webgl"].get("oversized_functions", []):
+                violations.append((report["webgl"]["file"], fn))
+
     if as_json:
         print(json.dumps(report, indent=2))
-        return 0
+    else:
+        print_text_report(report, eff_named, use_twiggy)
+        if "webgl" in report:
+            print()
+            print_text_report(report["webgl"], None, False)
 
-    print_text_report(report, eff_named, use_twiggy)
-    if "webgl" in report:
-        print()
-        print_text_report(report["webgl"], None, False)
+    if violations:
+        sys.stderr.write(
+            f"error: {len(violations)} function(s) exceed --max-fn-bytes={max_fn_bytes}:\n"
+        )
+        for vfile, fn in violations[:10]:
+            sys.stderr.write(f"  {fn['bytes']:,} B  {fn['name']} ({vfile})\n")
+        return 1
     return 0
 
 

@@ -11,6 +11,8 @@ impl RuntimeCore {
         self.paint.web_images()
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_web_image(
         &mut self,

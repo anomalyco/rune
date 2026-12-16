@@ -312,10 +312,17 @@ impl RuntimeCore {
     /// Mounts virtual rows and refines `offset` when a `stick_bottom_stop_at` guard fired on this
     /// frame in a tree containing virtual lists, so the guarded descendant paints aligned at
     /// exact `top_offset` on the very same frame with zero intermediate over-scroll.
+    #[inline]
     pub(in crate::runtime) fn settle_stick_bottom_stops(&mut self, app: &mut dyn AppDriver) {
         if self.scroll.stop_reanchor.is_empty() {
             return;
         }
+        self.settle_stick_bottom_stops_cold(app);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_stick_bottom_stops_cold(&mut self, app: &mut dyn AppDriver) {
         let mut pending = std::mem::take(&mut self.scroll.stop_reanchor);
         if !self.commit.virtuals.is_empty() {
             pending.retain(|&(id, expected)| {

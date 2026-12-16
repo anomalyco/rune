@@ -8,6 +8,8 @@ use super::*;
 use super::super::*;
 
 impl RuntimeCore {
+    #[cold]
+    #[inline(never)]
     pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
             i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, _, shape_size),

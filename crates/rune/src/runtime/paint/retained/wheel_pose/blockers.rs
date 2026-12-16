@@ -577,6 +577,8 @@ impl RuntimeCore {
     /// Synchronizes scroll threshold and visible-row observers ahead of `build()` when scroll
     /// moved in `step_motion`, so `VirtualWindowCertificate` certifies on the very first frame and
     /// `self.frame.queue` stays empty for `maybe_stage_arm_retained_pose`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn sync_scroll_observers_before_build(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,

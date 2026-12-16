@@ -501,6 +501,8 @@ impl RuntimeCore {
 
     /// Paints the active in-app drag preview above the entire tree at the current pointer
     /// position, without registering hits or touching `PaintKeep`.
+    #[cold]
+    #[inline(never)]
     pub(super) fn paint_app_drag_preview(&mut self) {
         let Some(active) = crate::app_drag::peek_global() else { self.pointer.app_drag.preview.clear_drawn(); return; };
         let Some((px, py)) = self.app_drag_window_pointer() else { self.pointer.app_drag.preview.clear_drawn(); return; };

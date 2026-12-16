@@ -178,7 +178,17 @@ pub(in crate::runtime) fn set_group_rest(
 }
 
 /// Drops the rest track of each dropped group opacity whose fade to full landed this frame.
+#[inline]
 pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node], node_index: &NodeIndex) {
+    if scene.store().events().is_empty() {
+        return;
+    }
+    land_group_fades_cold(scene, nodes, node_index);
+}
+
+#[cold]
+#[inline(never)]
+fn land_group_fades_cold(scene: &mut Scene, nodes: &mut [Node], node_index: &NodeIndex) {
     let landed: Vec<usize> = scene.store().events().iter()
         .filter_map(|e| match *e {
             rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node).copied(),
@@ -195,6 +205,7 @@ pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node]
 /// Drops retreating shadows whose colour fade to transparent has settled (or whose node left
 /// the tree), removing their scene tracks and returning the node ids that changed so paint keep
 /// repaints them clean.
+#[inline]
 pub(in crate::runtime) fn land_shadow_fades(
     scene: &mut Scene,
     retreating: &mut HashMap<NodeId, Vec<super::tracks::RetreatingShadow>>,
@@ -203,6 +214,16 @@ pub(in crate::runtime) fn land_shadow_fades(
     if retreating.is_empty() {
         return Vec::new();
     }
+    land_shadow_fades_cold(scene, retreating, node_index)
+}
+
+#[cold]
+#[inline(never)]
+fn land_shadow_fades_cold(
+    scene: &mut Scene,
+    retreating: &mut HashMap<NodeId, Vec<super::tracks::RetreatingShadow>>,
+    node_index: &NodeIndex,
+) -> Vec<NodeId> {
     let mut changed = Vec::new();
     retreating.retain(|&id, list| {
         if !node_index.contains_key(&id) {

@@ -122,6 +122,7 @@ pub(in crate::runtime) fn drain_turn<C>(
 impl RuntimeCore {
     /// Runs a batch of queued actions inside `frame_step`, preserving split-commit routing
     /// boundaries and tracking whether any non-`live_only`, non-layout-observer handler ran.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_action_queue(
         &mut self,
@@ -137,10 +138,32 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
-        let mut pending_actions = queue.into_deque();
-        if pending_actions.is_empty() {
+        if queue.is_empty() {
             return;
         }
+        self.run_action_queue_active(
+            app, queue, tx, ran, ran_shared, ran_layout, why, pointer_hover, handler_ran, drag_cancelled,
+            #[cfg(debug_assertions)] ran_other,
+        );
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_action_queue_active(
+        &mut self,
+        app: &mut dyn AppDriver,
+        queue: ActionQueue,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        ran_layout: &mut bool,
+        why: &mut u16,
+        pointer_hover: &mut bool,
+        handler_ran: &mut bool,
+        drag_cancelled: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) {
+        let mut pending_actions = queue.into_deque();
         let _input_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Input);
         while let Some(queued) = pending_actions.pop_front() {

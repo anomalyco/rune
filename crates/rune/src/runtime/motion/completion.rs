@@ -258,12 +258,19 @@ impl RuntimeCore {
     /// for [`Self::take_motion_events`], and queues `Action::AnimComplete` for any matching
     /// `Tx::on_anim_complete` or live `El::on_anim_complete` handler. Returns `true` when at
     /// least one callback action was queued for the next frame.
+    #[inline]
     pub(in crate::runtime) fn drain_motion_completions(&mut self) -> bool {
-        let Self { scene, motion, tree, frame, .. } = self;
-        let store_events = scene.store().events();
-        if store_events.is_empty() {
+        if self.scene.store().events().is_empty() {
             return false;
         }
+        self.drain_motion_completions_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_motion_completions_cold(&mut self) -> bool {
+        let Self { scene, motion, tree, frame, .. } = self;
+        let store_events = scene.store().events();
         let mut queued = false;
         for &ev in store_events {
             let MotionEvent::Completed { token, node, finished, .. } = ev else { continue };

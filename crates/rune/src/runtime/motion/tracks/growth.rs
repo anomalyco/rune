@@ -39,10 +39,17 @@ impl MotionState {
 }
 
 impl RuntimeCore {
+    #[inline]
     pub(in crate::runtime) fn step_growth(&mut self, dt: f32) -> bool {
         if self.motion.stacks.is_empty() {
             return false;
         }
+        self.step_growth_cold(dt)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_growth_cold(&mut self, dt: f32) -> bool {
         // Frame time, stepped in whole substeps and the rest (`growth::substeps`).
         let steps = crate::growth::substeps(dt);
         let now = self.t;
