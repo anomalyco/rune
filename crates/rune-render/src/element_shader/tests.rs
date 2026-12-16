@@ -227,6 +227,188 @@ fn wait_for_taking_wake_preserves_demand_wake_when_queued_job_stolen_for_local_c
     assert_eq!(*rune_core::sync::lock_unpoisoned(&compiled), vec![1, 5, 4]);
 }
 
+#[test]
+fn select_eviction_index_prefers_oldest_broken_then_working_then_checking() {
+    use super::{MAX_SHADER_PIPELINES, SlotKind, select_eviction_index};
+
+    assert_eq!(select_eviction_index([]), None);
+    assert_eq!(
+        select_eviction_index([
+            (SlotKind::Working, 1),
+            (SlotKind::Checking, 0),
+            (SlotKind::Broken, 20),
+            (SlotKind::Broken, 10),
+        ]),
+        Some(3),
+    );
+    assert_eq!(
+        select_eviction_index([(SlotKind::Working, 1), (SlotKind::Checking, 0), (SlotKind::Broken, 20)]),
+        Some(2),
+    );
+    assert_eq!(
+        select_eviction_index([(SlotKind::Checking, 0), (SlotKind::Working, 50), (SlotKind::Working, 20)]),
+        Some(2),
+    );
+    assert_eq!(
+        select_eviction_index([(SlotKind::Checking, 30), (SlotKind::Checking, 5), (SlotKind::Checking, 12)]),
+        Some(1),
+    );
+
+    let mut full: Vec<(SlotKind, u64)> =
+        (0..MAX_SHADER_PIPELINES as u64).map(|s| (SlotKind::Working, s + 1)).collect();
+    full[0] = (SlotKind::Checking, 0);
+    full[MAX_SHADER_PIPELINES - 1] = (SlotKind::Broken, 999);
+    assert_eq!(select_eviction_index(full), Some(MAX_SHADER_PIPELINES - 1));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn should_skip_prewarm_local_insert_respects_cap_broken_hash_and_device_cache() {
+    use super::{MAX_SHADER_PIPELINES, SlotKind, should_skip_prewarm_local_insert};
+
+    let mut entries: Vec<(u64, SlotKind)> =
+        (1..=MAX_SHADER_PIPELINES as u64).map(|h| (h, SlotKind::Working)).collect();
+    entries[0].1 = SlotKind::Checking;
+
+    // Full table of 64 live non-Broken slots skips cached prewarm hits (success or failure).
+    assert!(should_skip_prewarm_local_insert(entries.iter().copied(), 999, true));
+    // Uncached outcomes still insert locally so compilation results are not lost.
+    assert!(!should_skip_prewarm_local_insert(entries.iter().copied(), 999, false));
+    // Existing matching hash (Checking or Working) updates in place without evicting.
+    assert!(!should_skip_prewarm_local_insert(entries.iter().copied(), 1, true));
+    assert!(!should_skip_prewarm_local_insert(entries.iter().copied(), 2, true));
+    // Over-cap live tables also skip cached prewarm inserts.
+    let mut over = entries.clone();
+    over.push((700, SlotKind::Working));
+    assert!(should_skip_prewarm_local_insert(over.iter().copied(), 999, true));
+    // A Broken slot allows insertion because eviction reclaims it first.
+    let mut with_broken = entries.clone();
+    with_broken[10].1 = SlotKind::Broken;
+    assert!(!should_skip_prewarm_local_insert(with_broken.iter().copied(), 999, true));
+    // Below capacity (0 or 63 entries) always inserts.
+    assert!(!should_skip_prewarm_local_insert(entries[..MAX_SHADER_PIPELINES - 1].iter().copied(), 999, true));
+    assert!(!should_skip_prewarm_local_insert(std::iter::empty(), 999, true));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn settle_worker_job_skips_cached_prewarm_failures_and_reports_fresh_errors_once() {
+    use super::worker::{CACHED_DEVICE_FAILURE, CompletedJob, Priority};
+    use super::{MAX_SHADER_PIPELINES, ShaderStatus, SlotKind, settle_worker_job};
+    use crate::pipelines::cache::ElementShaderPipelineKey;
+
+    let mut full: Vec<(u64, SlotKind)> =
+        (1..=MAX_SHADER_PIPELINES as u64).map(|h| (h, SlotKind::Working)).collect();
+    full[0].1 = SlotKind::Checking;
+    let job = |content_hash, priority, outcome| CompletedJob::<u32> {
+        key: ElementShaderPipelineKey { content_hash, format: rune_gpu::TextureFormat::Rgba8UnormSrgb },
+        priority,
+        outcome,
+    };
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&seen);
+    let _tap = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            rune_core::sync::lock_unpoisoned(&sink).push(diag.message().to_owned());
+        }
+    });
+    let take_msgs = || std::mem::take(&mut *rune_core::sync::lock_unpoisoned(&seen));
+
+    // Fresh Prewarm failure already stored in device cache: skip local insert, report error once.
+    assert_eq!(
+        settle_worker_job(job(900, Priority::Prewarm, Err("fresh prewarm fail".into())), full.iter().copied(), |s| {
+            assert_eq!(s, ShaderStatus::Failed);
+            true
+        }),
+        None,
+    );
+    let msgs = take_msgs();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].contains("fresh prewarm fail"));
+
+    // Cached Prewarm failure already in device cache: skip local insert, suppress duplicate diagnostic.
+    assert_eq!(
+        settle_worker_job(
+            job(901, Priority::Prewarm, Err(CACHED_DEVICE_FAILURE.into())),
+            full.iter().copied(),
+            |s| {
+                assert_eq!(s, ShaderStatus::Failed);
+                true
+            },
+        ),
+        None,
+    );
+    assert!(take_msgs().is_empty());
+
+    // Prewarm failures absent from device cache (or evicted) still insert locally.
+    assert_eq!(
+        settle_worker_job(job(902, Priority::Prewarm, Err("uncached fail".into())), full.iter().copied(), |s| {
+            assert_eq!(s, ShaderStatus::Failed);
+            false
+        }),
+        Some(Err(())),
+    );
+    assert_eq!(take_msgs().len(), 1);
+    assert_eq!(
+        settle_worker_job(
+            job(903, Priority::Prewarm, Err(CACHED_DEVICE_FAILURE.into())),
+            full.iter().copied(),
+            |_| false,
+        ),
+        Some(Err(())),
+    );
+    assert!(take_msgs().is_empty());
+
+    // Prewarm successes skip only when present as Ready in the device cache.
+    assert_eq!(
+        settle_worker_job(job(904, Priority::Prewarm, Ok(7)), full.iter().copied(), |s| {
+            assert_eq!(s, ShaderStatus::Ready);
+            true
+        }),
+        None,
+    );
+    assert_eq!(settle_worker_job(job(904, Priority::Prewarm, Ok(7)), full.iter().copied(), |_| false), Some(Ok(7)));
+
+    // Prewarm inserts without querying device cache when under cap, Broken slot exists, or hash matches.
+    let no_query = |_: ShaderStatus| -> bool { panic!("device cache should not be queried") };
+    assert_eq!(
+        settle_worker_job(
+            job(905, Priority::Prewarm, Err(CACHED_DEVICE_FAILURE.into())),
+            full[..MAX_SHADER_PIPELINES - 1].iter().copied(),
+            no_query,
+        ),
+        Some(Err(())),
+    );
+    let mut with_broken = full.clone();
+    with_broken[5].1 = SlotKind::Broken;
+    assert_eq!(
+        settle_worker_job(
+            job(906, Priority::Prewarm, Err(CACHED_DEVICE_FAILURE.into())),
+            with_broken.iter().copied(),
+            no_query,
+        ),
+        Some(Err(())),
+    );
+    assert_eq!(
+        settle_worker_job(
+            job(1, Priority::Prewarm, Err(CACHED_DEVICE_FAILURE.into())),
+            full.iter().copied(),
+            no_query,
+        ),
+        Some(Err(())),
+    );
+
+    // Demand completions always insert locally even when full.
+    assert_eq!(settle_worker_job(job(907, Priority::Demand, Ok(9)), full.iter().copied(), no_query), Some(Ok(9)));
+    assert_eq!(
+        settle_worker_job(job(908, Priority::Demand, Err("demand fail".into())), full.iter().copied(), no_query),
+        Some(Err(())),
+    );
+    assert_eq!(take_msgs().len(), 1);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn test_adapter_and_device() -> Option<(rune_gpu::Adapter, rune_gpu::Device, rune_gpu::Queue)> {
     let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
@@ -317,7 +499,58 @@ fn upsert_local_evicts_broken_entries_before_working_and_suppresses_cached_failu
         assert!(cache.pipeline(2000).is_none());
         assert!(cache.pipeline(100).is_some());
 
-        // A Prewarm completion still replaces a Broken slot when one is present.
+        // `prewarm_pipeline` device-cache hits (success & failure) also skip eviction when full.
+        let cached_ok_spec = ShaderSpec::new(
+            "@fragment fn fs_main(_in: RuneShaderIn) -> @location(0) vec4<f32> { return vec4<f32>(0.25); }",
+        );
+        let cached_fail_spec = ShaderSpec::new(
+            "@fragment fn fs_main(_in: RuneShaderIn) -> @location(0) vec4<f32> { return vec4<f32>(0.75); }",
+        );
+        device_cache.put_element_shader_pipeline(
+            ElementShaderPipelineKey { content_hash: cached_ok_spec.content_hash(), format },
+            pipeline.clone(),
+        );
+        device_cache.put_element_shader_failed(ElementShaderPipelineKey {
+            content_hash: cached_fail_spec.content_hash(),
+            format,
+        });
+        cache.prewarm_pipeline(&device, &cached_ok_spec, &mut worker, None);
+        cache.prewarm_pipeline(&device, &cached_fail_spec, &mut worker, None);
+        assert!(cache.pipeline(cached_ok_spec.content_hash()).is_none());
+        assert!(!cache.is_broken(cached_fail_spec.content_hash()));
+        assert!(cache.pipeline(100).is_some());
+
+        // Published Prewarm failures skip local insertion when full while reporting fresh errors once.
+        let key_pw_fail = ElementShaderPipelineKey { content_hash: 2001, format };
+        device_cache.put_element_shader_failed(key_pw_fail);
+        {
+            let tid = std::thread::current().id();
+            let pw_seen = Arc::new(Mutex::new(0usize));
+            let pw_sink = Arc::clone(&pw_seen);
+            let _pw_tap = tap_diagnostics(move |_| {
+                if std::thread::current().id() == tid {
+                    *rune_core::sync::lock_unpoisoned(&pw_sink) += 1;
+                }
+            });
+            let mut state = rune_core::sync::lock_unpoisoned(&worker.core.shared.state);
+            state.completed.push(CompletedJob {
+                key: key_pw_fail,
+                priority: Priority::Prewarm,
+                outcome: Err("prewarm compile error".into()),
+            });
+            state.completed.push(CompletedJob {
+                key: key_pw_fail,
+                priority: Priority::Prewarm,
+                outcome: Err(CACHED_DEVICE_FAILURE.into()),
+            });
+            drop(state);
+            assert!(cache.poll_worker(&mut worker));
+            assert_eq!(*rune_core::sync::lock_unpoisoned(&pw_seen), 1);
+        }
+        assert!(!cache.is_broken(2001));
+        assert!(cache.pipeline(100).is_some());
+
+        // Prewarm completions and cache hits still replace a Broken slot when one is present.
         cache.upsert_local(100, 250, CompileState::Broken);
         rune_core::sync::lock_unpoisoned(&worker.core.shared.state).completed.push(CompletedJob {
             key: key_prewarm,
@@ -327,6 +560,11 @@ fn upsert_local_evicts_broken_entries_before_working_and_suppresses_cached_failu
         assert!(cache.poll_worker(&mut worker));
         assert!(cache.pipeline(2000).is_some());
         assert!(!cache.is_broken(100));
+
+        cache.upsert_local(101, 251, CompileState::Broken);
+        cache.prewarm_pipeline(&device, &cached_ok_spec, &mut worker, None);
+        assert!(cache.pipeline(cached_ok_spec.content_hash()).is_some());
+        assert!(!cache.is_broken(101));
     }
 
     // Cached device failures mark the entry Broken without re-emitting a compile diagnostic.

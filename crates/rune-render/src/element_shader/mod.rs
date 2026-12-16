@@ -144,18 +144,17 @@ impl Cache {
             existing.state = state;
             return;
         }
-        if self.entries.len() >= MAX_SHADER_PIPELINES {
-            let victim = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| (match e.state { CompileState::Broken => 0u8, CompileState::Working(_) => 1, _ => 2 }, e.last_used))
-                .map(|(i, _)| i);
-            if let Some(oldest) = victim {
-                self.entries.swap_remove(oldest);
-            }
+        if self.entries.len() >= MAX_SHADER_PIPELINES
+            && let Some(oldest) = select_eviction_index(self.entries.iter().map(|e| (slot_kind(&e.state), e.last_used)))
+        {
+            self.entries.swap_remove(oldest);
         }
         self.entries.push(CacheEntry { hash, last_used: stamp, state });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn should_skip_prewarm_insert(&self, hash: u64, in_device_cache: bool) -> bool {
+        should_skip_prewarm_local_insert(self.entries.iter().map(|e| (e.hash, slot_kind(&e.state))), hash, in_device_cache)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -422,17 +421,15 @@ impl Cache {
             content_hash: hash,
             format: self.format,
         };
-        if let Some(pipeline) = device_cache
-            .as_ref()
-            .and_then(|c| c.get_element_shader_pipeline(key))
-        {
-            self.stamp = self.stamp.wrapping_add(1);
-            self.upsert_local(hash, self.stamp, CompileState::Working(pipeline));
-            return;
-        }
-        if device_cache.as_ref().is_some_and(|c| c.is_element_shader_failed(key)) {
-            self.stamp = self.stamp.wrapping_add(1);
-            self.upsert_local(hash, self.stamp, CompileState::Broken);
+        if let Some(state) = device_cache.as_ref().and_then(|c| {
+            c.get_element_shader_pipeline(key)
+                .map(CompileState::Working)
+                .or_else(|| c.is_element_shader_failed(key).then_some(CompileState::Broken))
+        }) {
+            if !self.should_skip_prewarm_insert(hash, true) {
+                self.stamp = self.stamp.wrapping_add(1);
+                self.upsert_local(hash, self.stamp, state);
+            }
             return;
         }
         let weak_cache = device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade);
@@ -464,24 +461,18 @@ impl Cache {
             {
                 continue;
             }
-            self.stamp = self.stamp.wrapping_add(1);
-            let stamp = self.stamp;
-            match job.outcome {
-                Ok(pipeline) => {
-                    let skip_local = job.priority == worker::Priority::Prewarm
-                        && self.entries.len() >= MAX_SHADER_PIPELINES
-                        && !self.entries.iter().any(|e| e.hash == hash || matches!(e.state, CompileState::Broken))
-                        && self.device_cache.as_ref().and_then(super::pipelines::cache::WeakCache::upgrade)
-                            .is_some_and(|c| c.element_shader_status(job.key) == ShaderStatus::Ready);
-                    if !skip_local { self.upsert_local(hash, stamp, CompileState::Working(pipeline)); }
-                    settled = true;
-                }
-                Err(why) => {
-                    if why != worker::CACHED_DEVICE_FAILURE { report_compile_error(&why); }
-                    self.upsert_local(hash, stamp, CompileState::Broken);
-                    settled = true;
-                }
+            let key = job.key;
+            let settled_res = settle_worker_job(job, self.entries.iter().map(|e| (e.hash, slot_kind(&e.state))), |expected| {
+                self.device_cache
+                    .as_ref()
+                    .and_then(super::pipelines::cache::WeakCache::upgrade)
+                    .is_some_and(|c| c.element_shader_status(key) == expected)
+            });
+            if let Some(res) = settled_res {
+                self.stamp = self.stamp.wrapping_add(1);
+                self.upsert_local(hash, self.stamp, res.map_or(CompileState::Broken, CompileState::Working));
             }
+            settled = true;
         }
         settled
     }
@@ -574,16 +565,38 @@ impl Cache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SlotKind { Broken, Working, Checking }
+
 #[inline]
-fn is_checking_state(state: &CompileState) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        matches!(state, CompileState::Checking(_))
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        matches!(state, CompileState::Checking)
-    }
+fn slot_kind(state: &CompileState) -> SlotKind {
+    match state { CompileState::Broken => SlotKind::Broken, CompileState::Working(_) => SlotKind::Working, _ => SlotKind::Checking }
+}
+
+#[inline]
+fn is_checking_state(state: &CompileState) -> bool { slot_kind(state) == SlotKind::Checking }
+
+fn select_eviction_index(slots: impl IntoIterator<Item = (SlotKind, u64)>) -> Option<usize> {
+    slots.into_iter().enumerate().min_by_key(|(_, k)| *k).map(|(i, _)| i)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn should_skip_prewarm_local_insert(mut entries: impl ExactSizeIterator<Item = (u64, SlotKind)>, hash: u64, in_device_cache: bool) -> bool {
+    in_device_cache && entries.len() >= MAX_SHADER_PIPELINES && !entries.any(|(h, k)| h == hash || k == SlotKind::Broken)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn settle_worker_job<P>(
+    job: worker::CompletedJob<P>, entries: impl ExactSizeIterator<Item = (u64, SlotKind)>, in_cache: impl FnOnce(ShaderStatus) -> bool,
+) -> Option<Result<P, ()>> {
+    let (expected, value) = match job.outcome {
+        Ok(pipeline) => (ShaderStatus::Ready, Ok(pipeline)),
+        Err(why) => { if why != worker::CACHED_DEVICE_FAILURE { report_compile_error(&why); } (ShaderStatus::Failed, Err(())) }
+    };
+    let skip = job.priority == worker::Priority::Prewarm
+        && should_skip_prewarm_local_insert(entries, job.key.content_hash, true)
+        && in_cache(expected);
+    (!skip).then_some(value)
 }
 
 #[inline]
