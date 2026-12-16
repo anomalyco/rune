@@ -12,6 +12,16 @@ const X11_MOD_MOD2: u16 = 1 << 4;
 const X11_MOD_MOD4: u16 = 1 << 6;
 const X11_MOD_MOD5: u16 = 1 << 7;
 
+// Per-side modifier tracking bits for core X11 `KeyButMask` (which collapses left/right pairs).
+const HELD_SHIFT_L: u8 = 1 << 0;
+const HELD_SHIFT_R: u8 = 1 << 1;
+const HELD_CTRL_L: u8 = 1 << 2;
+const HELD_CTRL_R: u8 = 1 << 3;
+const HELD_ALT_L: u8 = 1 << 4;
+const HELD_ALT_R: u8 = 1 << 5;
+const HELD_SUPER_L: u8 = 1 << 6;
+const HELD_SUPER_R: u8 = 1 << 7;
+
 // Standard X11 FocusOut `NotifyMode` / `NotifyDetail` protocol values.
 const X11_NOTIFY_MODE_NORMAL: u8 = 0;
 const X11_NOTIFY_MODE_WHILE_GRABBED: u8 = 3;
@@ -19,6 +29,89 @@ const X11_NOTIFY_DETAIL_INFERIOR: u8 = 2;
 const X11_NOTIFY_DETAIL_POINTER: u8 = 5;
 const X11_NOTIFY_DETAIL_POINTER_ROOT: u8 = 6;
 const X11_NOTIFY_DETAIL_NONE: u8 = 7;
+
+const fn x11_modifier_key_bits(
+    physical: Option<PhysicalKeyCode>,
+    logical_modifier: Option<Modifier>,
+) -> Option<(u16, u8, u8)> {
+    match logical_modifier {
+        Some(Modifier::ShiftLeft) => Some((X11_MOD_SHIFT, HELD_SHIFT_L, HELD_SHIFT_R)),
+        Some(Modifier::ShiftRight) => Some((X11_MOD_SHIFT, HELD_SHIFT_R, HELD_SHIFT_L)),
+        Some(Modifier::ControlLeft) => Some((X11_MOD_CONTROL, HELD_CTRL_L, HELD_CTRL_R)),
+        Some(Modifier::ControlRight) => Some((X11_MOD_CONTROL, HELD_CTRL_R, HELD_CTRL_L)),
+        Some(Modifier::AltLeft) => Some((X11_MOD_MOD1, HELD_ALT_L, HELD_ALT_R)),
+        Some(Modifier::AltRight) => Some((X11_MOD_MOD1, HELD_ALT_R, HELD_ALT_L)),
+        Some(Modifier::SuperLeft) => Some((X11_MOD_MOD4, HELD_SUPER_L, HELD_SUPER_R)),
+        Some(Modifier::SuperRight) => Some((X11_MOD_MOD4, HELD_SUPER_R, HELD_SUPER_L)),
+        Some(Modifier::AltGraph) => Some((X11_MOD_MOD5, 0, 0)),
+        _ => match physical {
+            Some(PhysicalKeyCode::ShiftLeft) => Some((X11_MOD_SHIFT, HELD_SHIFT_L, HELD_SHIFT_R)),
+            Some(PhysicalKeyCode::ShiftRight) => Some((X11_MOD_SHIFT, HELD_SHIFT_R, HELD_SHIFT_L)),
+            Some(PhysicalKeyCode::ControlLeft) => {
+                Some((X11_MOD_CONTROL, HELD_CTRL_L, HELD_CTRL_R))
+            }
+            Some(PhysicalKeyCode::ControlRight) => {
+                Some((X11_MOD_CONTROL, HELD_CTRL_R, HELD_CTRL_L))
+            }
+            Some(PhysicalKeyCode::AltLeft) => Some((X11_MOD_MOD1, HELD_ALT_L, HELD_ALT_R)),
+            Some(PhysicalKeyCode::AltRight) => Some((X11_MOD_MOD1, HELD_ALT_R, HELD_ALT_L)),
+            Some(PhysicalKeyCode::SuperLeft) => Some((X11_MOD_MOD4, HELD_SUPER_L, HELD_SUPER_R)),
+            Some(PhysicalKeyCode::SuperRight) => Some((X11_MOD_MOD4, HELD_SUPER_R, HELD_SUPER_L)),
+            _ => None,
+        },
+    }
+}
+
+/// Clears both side bits of any tracked modifier group whose core X11 `KeyButMask` bit is
+/// already `0`, preventing stale state if a `KeyRelease` was missed outside the popup grab.
+pub(super) fn reconcile_x11_held_mod_sides(held_mod_sides: &mut u8, mask_bits: u16) {
+    if (mask_bits & X11_MOD_SHIFT) == 0 {
+        *held_mod_sides &= !(HELD_SHIFT_L | HELD_SHIFT_R);
+    }
+    if (mask_bits & X11_MOD_CONTROL) == 0 {
+        *held_mod_sides &= !(HELD_CTRL_L | HELD_CTRL_R);
+    }
+    if (mask_bits & X11_MOD_MOD1) == 0 {
+        *held_mod_sides &= !(HELD_ALT_L | HELD_ALT_R);
+    }
+    if (mask_bits & X11_MOD_MOD4) == 0 {
+        *held_mod_sides &= !(HELD_SUPER_L | HELD_SUPER_R);
+    }
+}
+
+/// Applies a modifier key's own press or release transition to a core X11 `KeyButMask` bitfield.
+///
+/// Core X11 `KeyPress` and `KeyRelease` events report the modifier state *before* the key
+/// transition (pressing Shift carries `0`; releasing Shift still carries `SHIFT`). Callers keep
+/// the raw pre-transition mask for `lookup_x11_keysym` and decode Rune's reported
+/// `(Mods, KeyModifierState)` from this post-transition mask so modifiers do not lag or stick.
+///
+/// `held_mod_sides` tracks individual left/right modifier keys so releasing one side (such as
+/// `ShiftLeft` while `ShiftRight` is still held) keeps the group bit set until the peer releases,
+/// while reconciling against `mask_bits` so missed releases outside the grab cannot drift state.
+pub(super) fn post_transition_x11_mask(
+    mask_bits: u16,
+    physical: Option<PhysicalKeyCode>,
+    logical_modifier: Option<Modifier>,
+    pressed: bool,
+    held_mod_sides: &mut u8,
+) -> u16 {
+    reconcile_x11_held_mod_sides(held_mod_sides, mask_bits);
+    let Some((bit, side, peer)) = x11_modifier_key_bits(physical, logical_modifier) else {
+        return mask_bits;
+    };
+    if pressed {
+        *held_mod_sides |= side;
+        mask_bits | bit
+    } else {
+        *held_mod_sides &= !side;
+        if peer != 0 && (*held_mod_sides & peer) != 0 {
+            mask_bits | bit
+        } else {
+            mask_bits & !bit
+        }
+    }
+}
 
 /// Decodes X11 `KeyButMask` bits into Rune `(Mods, KeyModifierState)`.
 pub(crate) fn decode_x11_modifiers(mask_bits: u16) -> (Mods, KeyModifierState) {
@@ -270,17 +363,21 @@ fn keysym_to_char(sym: u32) -> Option<char> {
     }
 }
 
-/// Translates one X11 `KeyPress` / `KeyRelease` event into a [`TranslatedX11Key`].
+/// Translates one X11 `KeyPress` / `KeyRelease` event into a [`TranslatedX11Key`], updating
+/// `held_mod_sides` to track simultaneous left/right modifier keys.
 pub(crate) fn translate_x11_key(
     x11_keycode: u8,
     effective_keysym: Option<u32>,
     base_keysym: Option<u32>,
     mask_bits: u16,
     pressed: bool,
+    held_mod_sides: &mut u8,
 ) -> TranslatedX11Key {
-    let (mods, modifier_state) = decode_x11_modifiers(mask_bits);
     let physical = x11_keycode_to_physical(x11_keycode);
     let logical_modifier = effective_keysym.and_then(modifier_x11_keysym);
+    let post_mask =
+        post_transition_x11_mask(mask_bits, physical, logical_modifier, pressed, held_mod_sides);
+    let (mods, modifier_state) = decode_x11_modifiers(post_mask);
 
     if let Some(sym) = effective_keysym
         && let Some(named) = named_x11_keysym(sym)

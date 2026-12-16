@@ -9,7 +9,7 @@
 use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::machine::Effects;
 use crate::popup::{PopupAnchorRect, PopupId};
-use crate::{GesturePhase, Mods, PointerButton};
+use crate::{GesturePhase, KeyModifierState, Mods, PointerButton};
 
 use super::geometry::{X11Rect, physical_to_logical};
 
@@ -32,7 +32,7 @@ pub(crate) enum X11TeardownPhase {
 }
 
 /// Explicit lifecycle state of a single native X11 `override_redirect` popup window.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum X11PopupState {
     /// No X11 window or GPU surface exists.
     #[default]
@@ -55,6 +55,8 @@ pub(crate) enum X11PopupState {
         configure_serial: u32,
         grab_attached: bool,
         passive: bool,
+        /// Pointer buttons currently pressed while targeting this popup.
+        captured_buttons: X11CapturedButtons,
     },
     /// Ordered teardown in progress; prevents rendering or `DestroyWindow` prior to GPU surface
     /// teardown.
@@ -62,52 +64,81 @@ pub(crate) enum X11PopupState {
 }
 
 impl X11PopupState {
-    pub(crate) const fn is_live(self) -> bool {
+    pub(crate) const fn is_live(&self) -> bool {
         matches!(self, Self::Opening { .. } | Self::Open { .. })
     }
 
-    pub(crate) const fn is_open(self) -> bool {
+    pub(crate) const fn is_open(&self) -> bool {
         matches!(self, Self::Open { .. })
     }
 
-    pub(crate) const fn physical_rect(self) -> Option<X11Rect> {
+    pub(crate) const fn physical_rect(&self) -> Option<X11Rect> {
         match self {
             Self::Opening { physical_rect, .. } | Self::Open { physical_rect, .. } => {
-                Some(physical_rect)
+                Some(*physical_rect)
             }
             Self::Closed | Self::Closing { .. } => None,
         }
     }
 
-    pub(crate) const fn logical_rect(self) -> Option<PopupAnchorRect> {
+    pub(crate) const fn logical_rect(&self) -> Option<PopupAnchorRect> {
         match self {
             Self::Opening { logical_rect, .. } | Self::Open { logical_rect, .. } => {
-                Some(logical_rect)
+                Some(*logical_rect)
             }
             Self::Closed | Self::Closing { .. } => None,
         }
     }
 
-    pub(crate) const fn scale_factor(self) -> Option<f32> {
+    pub(crate) const fn scale_factor(&self) -> Option<f32> {
         match self {
             Self::Opening { scale_factor, .. } | Self::Open { scale_factor, .. } => {
-                Some(scale_factor)
+                Some(*scale_factor)
             }
             Self::Closed | Self::Closing { .. } => None,
         }
     }
 
-    pub(crate) const fn grab_attached(self) -> bool {
+    pub(crate) const fn grab_attached(&self) -> bool {
         match self {
-            Self::Opening { grab_attached, .. } | Self::Open { grab_attached, .. } => grab_attached,
+            Self::Opening { grab_attached, .. } | Self::Open { grab_attached, .. } => {
+                *grab_attached
+            }
             Self::Closed | Self::Closing { .. } => false,
         }
     }
 
-    pub(crate) const fn is_passive(self) -> bool {
+    pub(crate) const fn is_passive(&self) -> bool {
         match self {
-            Self::Opening { passive, .. } | Self::Open { passive, .. } => passive,
+            Self::Opening { passive, .. } | Self::Open { passive, .. } => *passive,
             Self::Closed | Self::Closing { .. } => false,
+        }
+    }
+
+    pub(crate) fn captured_buttons(&self) -> &X11CapturedButtons {
+        match self {
+            Self::Open {
+                captured_buttons, ..
+            } => captured_buttons,
+            Self::Closed | Self::Opening { .. } | Self::Closing { .. } => &EMPTY_CAPTURED_BUTTONS,
+        }
+    }
+
+    pub(crate) fn set_captured_buttons(&mut self, buttons: X11CapturedButtons) {
+        if let Self::Open {
+            captured_buttons, ..
+        } = self
+        {
+            *captured_buttons = buttons;
+        }
+    }
+
+    pub(crate) fn clear_captured_buttons(&mut self) {
+        if let Self::Open {
+            captured_buttons, ..
+        } = self
+        {
+            captured_buttons.clear();
         }
     }
 }
@@ -167,6 +198,8 @@ pub(crate) enum X11GrabState {
     Grabbed {
         owner: PopupId,
         window: u32,
+        last_modifiers: Option<(Mods, KeyModifierState)>,
+        held_mod_sides: u8,
     },
 }
 
@@ -178,6 +211,34 @@ impl X11GrabState {
         }
     }
 
+    /// Returns the grab-scoped left/right modifier side bitmask while a popup owns the grab.
+    pub(crate) fn held_mod_sides_mut(&mut self) -> Option<&mut u8> {
+        match self {
+            Self::Ungrabbed => None,
+            Self::Grabbed { held_mod_sides, .. } => Some(held_mod_sides),
+        }
+    }
+
+    /// Records the latest modifier snapshot delivered to `id` and returns `true` when a
+    /// `BackendEvent::KeyboardModifiers` update should be emitted ahead of the event.
+    pub(crate) fn update_modifiers(
+        &mut self,
+        id: PopupId,
+        next: (Mods, KeyModifierState),
+    ) -> bool {
+        match self {
+            Self::Grabbed {
+                owner,
+                last_modifiers,
+                ..
+            } if *owner == id => {
+                let changed = *last_modifiers != Some(next);
+                *last_modifiers = Some(next);
+                changed
+            }
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,17 +268,31 @@ pub(crate) fn step_grab(
 ) -> Effects<X11GrabEffect> {
     match (*state, event) {
         (X11GrabState::Ungrabbed, X11GrabEvent::Acquire { id, window }) => {
-            *state = X11GrabState::Grabbed { owner: id, window };
+            *state = X11GrabState::Grabbed {
+                owner: id,
+                window,
+                last_modifiers: Some((Mods::default(), KeyModifierState::default())),
+                held_mod_sides: 0,
+            };
             Effects::two(
                 X11GrabEffect::GrabInput { window },
                 X11GrabEffect::EmitKeyboardFocus { id, focused: true },
             )
         }
         (
-            X11GrabState::Grabbed { owner, .. },
+            X11GrabState::Grabbed {
+                owner,
+                held_mod_sides,
+                ..
+            },
             X11GrabEvent::Acquire { id, window },
         ) if owner != id => {
-            *state = X11GrabState::Grabbed { owner: id, window };
+            *state = X11GrabState::Grabbed {
+                owner: id,
+                window,
+                last_modifiers: Some((Mods::default(), KeyModifierState::default())),
+                held_mod_sides,
+            };
             let mut out = Effects::two(
                 X11GrabEffect::EmitKeyboardFocus {
                     id: owner,
@@ -229,7 +304,11 @@ pub(crate) fn step_grab(
             out
         }
         (
-            X11GrabState::Grabbed { owner, .. },
+            X11GrabState::Grabbed {
+                owner,
+                held_mod_sides,
+                ..
+            },
             X11GrabEvent::ReleaseForPopup {
                 id,
                 next_grab: Some((next_id, next_win)),
@@ -238,6 +317,9 @@ pub(crate) fn step_grab(
             *state = X11GrabState::Grabbed {
                 owner: next_id,
                 window: next_win,
+                // Clear so the restored popup resyncs once on its next key event after focus loss.
+                last_modifiers: None,
+                held_mod_sides,
             };
             // Omit redundant blur on the closing popup so `PopupHost` preserves parent focus
             // restore semantics when the root eventually closes.
@@ -293,6 +375,125 @@ pub(crate) enum X11PointerHit {
     OutsideAllPopups,
 }
 
+/// Set of pointer buttons captured by an open X11 popup without collisions across `Other(u16)`.
+///
+/// The five standard buttons fit in one byte (`standard`) with zero heap allocation; extra
+/// [`PointerButton::Other`] codes stay sorted and deduplicated in `extra`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct X11CapturedButtons {
+    standard: u8,
+    extra: Vec<u16>,
+}
+
+static EMPTY_CAPTURED_BUTTONS: X11CapturedButtons = X11CapturedButtons::EMPTY;
+
+impl X11CapturedButtons {
+    pub(crate) const EMPTY: Self = Self { standard: 0, extra: Vec::new() };
+
+    pub(crate) fn single(button: PointerButton) -> Self {
+        let mut set = Self::EMPTY;
+        set.insert(button);
+        set
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.standard == 0 && self.extra.is_empty()
+    }
+
+    pub(crate) fn insert(&mut self, button: PointerButton) -> bool {
+        match button {
+            PointerButton::Other(code) => match self.extra.binary_search(&code) {
+                Ok(_) => false,
+                Err(idx) => { self.extra.insert(idx, code); true }
+            },
+            other => {
+                let bit = standard_button_bit(other);
+                let added = (self.standard & bit) == 0;
+                self.standard |= bit;
+                added
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, button: PointerButton) -> bool {
+        match button {
+            PointerButton::Other(code) => {
+                let Ok(idx) = self.extra.binary_search(&code) else {
+                    return false;
+                };
+                self.extra.remove(idx);
+                true
+            }
+            other => {
+                let bit = standard_button_bit(other);
+                let removed = (self.standard & bit) != 0;
+                self.standard &= !bit;
+                removed
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.standard = 0;
+        self.extra.clear();
+    }
+}
+
+const fn standard_button_bit(button: PointerButton) -> u8 {
+    match button {
+        PointerButton::Primary => 1 << 0,
+        PointerButton::Secondary => 1 << 1,
+        PointerButton::Middle => 1 << 2,
+        PointerButton::Back => 1 << 3,
+        PointerButton::Forward => 1 << 4,
+        PointerButton::Other(_) => 0,
+    }
+}
+
+/// Active pointer-button capture owner and its pressed-button set.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct X11PointerCapture {
+    pub window: X11HitWindow,
+    pub buttons: X11CapturedButtons,
+}
+
+/// Ordered pointer-routing side effects emitted by [`route_x11_pointer_motion`] and
+/// [`route_x11_pointer_button`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum X11PointerEffect {
+    Enter { id: PopupId, x: f32, y: f32 },
+    Motion { id: PopupId, x: f32, y: f32 },
+    Leave { id: PopupId },
+    SetCapture { id: PopupId, buttons: X11CapturedButtons },
+    Button { id: PopupId, button: PointerButton, pressed: bool, x: f32, y: f32 },
+    Wheel { id: PopupId, x: f32, y: f32, wheel: WheelInput },
+    OutsidePress,
+}
+
+/// Projects root-window pixel `(root_x, root_y)` into a popup's logical coordinate space,
+/// preserving negative and out-of-bounds offsets during off-popup pointer drags.
+///
+/// Non-positive or non-finite `scale` values fall back to `1.0` so results never become `NaN` or
+/// infinite.
+pub(crate) fn project_root_to_popup(
+    root_x: i32,
+    root_y: i32,
+    rect: X11Rect,
+    scale: f32,
+) -> (f32, f32) {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (x, y) = physical_to_logical(
+        root_x.saturating_sub(rect.x),
+        root_y.saturating_sub(rect.y),
+        safe_scale,
+    );
+    (clean_zero(x), clean_zero(y))
+}
+
 /// Hit-tests root-window pixel `(root_x, root_y)` against `windows_bottom_to_top` in reverse
 /// (topmost-first) z-order, skipping passive (click-through) popups.
 pub(crate) fn hit_test_root_point(
@@ -305,8 +506,7 @@ pub(crate) fn hit_test_root_point(
             continue;
         }
         if entry.rect.contains_point(root_x, root_y) {
-            let (local_x, local_y) =
-                physical_to_logical(root_x - entry.rect.x, root_y - entry.rect.y, entry.scale);
+            let (local_x, local_y) = project_root_to_popup(root_x, root_y, entry.rect, entry.scale);
             return X11PointerHit::InsidePopup {
                 id: entry.id,
                 local_x,
@@ -315,6 +515,220 @@ pub(crate) fn hit_test_root_point(
         }
     }
     X11PointerHit::OutsideAllPopups
+}
+
+fn move_hover_to(
+    id: PopupId,
+    x: f32,
+    y: f32,
+    hovered: &mut Option<PopupId>,
+    out: &mut Effects<X11PointerEffect>,
+) {
+    if let Some(prev) = hovered.replace(id) {
+        out.push(X11PointerEffect::Leave { id: prev });
+    }
+    out.push(X11PointerEffect::Enter { id, x, y });
+}
+
+/// Clears captured pointer buttons on all `states`, emitting `Leave` for `hovered` if any popup
+/// held an active capture whose `LeaveNotify` may have been suppressed while grabbed.
+pub(crate) fn clear_x11_pointer_capture<'a>(
+    states: impl IntoIterator<Item = &'a mut X11PopupState>,
+    hovered: &mut Option<PopupId>,
+) -> Effects<X11PointerEffect> {
+    let mut had_capture = false;
+    for state in states {
+        if !state.captured_buttons().is_empty() {
+            state.clear_captured_buttons();
+            had_capture = true;
+        }
+    }
+    if had_capture
+        && let Some(id) = hovered.take()
+    {
+        Effects::one(X11PointerEffect::Leave { id })
+    } else {
+        Effects::none()
+    }
+}
+
+/// Routes an X11 `MotionNotify` at root-window pixel `(root_x, root_y)`.
+///
+/// While an open popup holds non-empty `capture.buttons`, motion stays projected into that popup
+/// and `hovered` remains pinned until all captured buttons release.
+pub(crate) fn route_x11_pointer_motion(
+    root_x: i32,
+    root_y: i32,
+    windows_bottom_to_top: &[X11HitWindow],
+    capture: Option<&X11PointerCapture>,
+    hovered: &mut Option<PopupId>,
+) -> Effects<X11PointerEffect> {
+    if let Some(cap) = capture
+        && !cap.buttons.is_empty()
+    {
+        let (x, y) = project_root_to_popup(root_x, root_y, cap.window.rect, cap.window.scale);
+        return Effects::one(X11PointerEffect::Motion {
+            id: cap.window.id,
+            x,
+            y,
+        });
+    }
+    match hit_test_root_point(root_x, root_y, windows_bottom_to_top) {
+        X11PointerHit::InsidePopup {
+            id,
+            local_x,
+            local_y,
+        } => {
+            if *hovered != Some(id) {
+                let mut out = Effects::none();
+                move_hover_to(id, local_x, local_y, hovered, &mut out);
+                out
+            } else {
+                Effects::one(X11PointerEffect::Motion {
+                    id,
+                    x: local_x,
+                    y: local_y,
+                })
+            }
+        }
+        X11PointerHit::OutsideAllPopups => hovered
+            .take()
+            .map_or_else(Effects::none, |id| Effects::one(X11PointerEffect::Leave { id })),
+    }
+}
+
+fn reconcile_hover_after_release(
+    owner: PopupId,
+    root_x: i32,
+    root_y: i32,
+    windows_bottom_to_top: &[X11HitWindow],
+    hovered: &mut Option<PopupId>,
+    out: &mut Effects<X11PointerEffect>,
+) {
+    match hit_test_root_point(root_x, root_y, windows_bottom_to_top) {
+        X11PointerHit::InsidePopup {
+            id: hit_id,
+            local_x,
+            local_y,
+        } => {
+            *hovered = Some(hit_id);
+            if hit_id != owner {
+                out.push(X11PointerEffect::Leave { id: owner });
+                out.push(X11PointerEffect::Enter {
+                    id: hit_id,
+                    x: local_x,
+                    y: local_y,
+                });
+            }
+        }
+        X11PointerHit::OutsideAllPopups => {
+            *hovered = None;
+            out.push(X11PointerEffect::Leave { id: owner });
+        }
+    }
+}
+
+/// Routes a decoded X11 `ButtonPress` or `ButtonRelease` action at root-window pixel
+/// `(root_x, root_y)`.
+///
+/// While `capture` holds non-empty `buttons`, pointer button presses (chording) and releases
+/// remain routed to that owner so two popups never capture simultaneously. When the final captured
+/// button releases, `hovered` is reconciled against the live hit-test at `(root_x, root_y)` after
+/// the release effect. An uncaptured release over another popup reconciles `hovered` before
+/// emitting `Button` so backend hover stays synchronized with `PopupHost`.
+pub(crate) fn route_x11_pointer_button(
+    action: X11ButtonAction,
+    pressed: bool,
+    root_x: i32,
+    root_y: i32,
+    windows_bottom_to_top: &[X11HitWindow],
+    capture: Option<&X11PointerCapture>,
+    hovered: &mut Option<PopupId>,
+) -> Effects<X11PointerEffect> {
+    if let X11ButtonAction::Pointer(button) = action
+        && let Some(cap) = capture
+        && !cap.buttons.is_empty()
+    {
+        let owner = cap.window.id;
+        let (x, y) = project_root_to_popup(root_x, root_y, cap.window.rect, cap.window.scale);
+        let mut next_buttons = cap.buttons.clone();
+        let changed = if pressed {
+            next_buttons.insert(button)
+        } else {
+            next_buttons.remove(button)
+        };
+        let cleared = next_buttons.is_empty();
+        let mut out = Effects::none();
+        if changed {
+            out.push(X11PointerEffect::SetCapture {
+                id: owner,
+                buttons: next_buttons,
+            });
+        }
+        out.push(X11PointerEffect::Button {
+            id: owner,
+            button,
+            pressed,
+            x,
+            y,
+        });
+        if !pressed && cleared {
+            reconcile_hover_after_release(
+                owner,
+                root_x,
+                root_y,
+                windows_bottom_to_top,
+                hovered,
+                &mut out,
+            );
+        } else {
+            *hovered = Some(owner);
+        }
+        return out;
+    }
+
+    match hit_test_root_point(root_x, root_y, windows_bottom_to_top) {
+        X11PointerHit::InsidePopup {
+            id,
+            local_x,
+            local_y,
+        } => match action {
+            X11ButtonAction::Pointer(button) => {
+                let mut out = Effects::none();
+                if pressed {
+                    *hovered = Some(id);
+                    out.push(X11PointerEffect::SetCapture {
+                        id,
+                        buttons: X11CapturedButtons::single(button),
+                    });
+                } else if *hovered != Some(id) {
+                    move_hover_to(id, local_x, local_y, hovered, &mut out);
+                }
+                out.push(X11PointerEffect::Button {
+                    id,
+                    button,
+                    pressed,
+                    x: local_x,
+                    y: local_y,
+                });
+                out
+            }
+            X11ButtonAction::Wheel(wheel) if pressed => Effects::one(X11PointerEffect::Wheel {
+                id,
+                x: local_x,
+                y: local_y,
+                wheel,
+            }),
+            X11ButtonAction::Wheel(_) => Effects::none(),
+        },
+        X11PointerHit::OutsideAllPopups => {
+            if pressed && matches!(action, X11ButtonAction::Pointer(_)) {
+                Effects::one(X11PointerEffect::OutsidePress)
+            } else {
+                Effects::none()
+            }
+        }
+    }
 }
 
 /// Decoded X11 `ButtonPress` / `ButtonRelease` action: either a pointer button or scroll wheel.
