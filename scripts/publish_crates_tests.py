@@ -31,6 +31,7 @@ EXPECTED_CRATES = [
     ("crates/rune-unicode", "rune-unicode", "rune-ui-unicode", "rune_ui_unicode", "MIT AND Unicode-3.0"),
     ("crates/rune-win32", "rune-win32", "rune-ui-win32", "rune_ui_win32", "MIT"),
     ("crates/rune-alloc", "rune-alloc", "rune-ui-alloc", "rune_ui_alloc", "MIT"),
+    ("crates/rune-time", "rune-time", "rune-ui-time", "rune_ui_time", "MIT"),
     ("crates/rune-core", "rune-core", "rune-ui-core", "rune_ui_core", "MIT"),
     ("crates/rune-dbus", "rune-dbus", "rune-ui-dbus", "rune_ui_dbus", "MIT"),
     ("crates/rune-svg", "rune-svg", "rune-ui-svg", "rune_ui_svg", "MIT AND BSD-3-Clause"),
@@ -68,7 +69,7 @@ EXPECTED_CRATES = [
     ("crates/rune-kit", "rune-kit", "rune-ui-kit", "rune_kit", "MIT"),
 ]
 
-COMPANIONS = EXPECTED_CRATES[36:]
+COMPANIONS = EXPECTED_CRATES[37:]
 
 FAKE_CARGO_PY = """\
 import io
@@ -190,10 +191,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_42_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_43_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 42)
+        self.assertEqual(len(expected_dirs), 43)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 

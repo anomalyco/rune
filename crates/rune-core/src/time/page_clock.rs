@@ -1,7 +1,7 @@
 //! The browser's [`Instant`]: `performance.now()` read off the page's current `performance`
 //! object on every live call via a single wasm->JS crossing (`js_namespace = performance`). A
 //! test harness that swaps in a fake clock after the app has started (Playwright's
-//! `clock.install`) then drives Rune's frames too; `web_time` keeps the object it found first. A
+//! `clock.install`) then drives Rune's frames too, instead of caching the first object found. A
 //! clock that jumps back (a fake clock starting at 0) continues from the last reading instead, so
 //! instants stay monotonic.
 //!
@@ -67,15 +67,6 @@ impl Instant {
     pub fn elapsed(&self) -> Duration { Instant::now().saturating_duration_since(*self) }
     pub fn checked_add(&self, duration: Duration) -> Option<Instant> { self.0.checked_add(duration).map(Instant) }
     pub fn checked_sub(&self, duration: Duration) -> Option<Instant> { self.0.checked_sub(duration).map(Instant) }
-
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub(crate) fn to_web_time(self) -> web_time::Instant {
-        let now = Instant::now();
-        match self.checked_duration_since(now) {
-            Some(ahead) => web_time::Instant::now() + ahead,
-            None => web_time::Instant::now().checked_sub(now.0 - self.0).unwrap_or_else(web_time::Instant::now),
-        }
-    }
 }
 
 /// RAII guard for a single browser event-loop turn's cached clock reading. Dropping restores the
@@ -172,6 +163,67 @@ impl Monotonic {
     }
 }
 
+/// Shifts a worker's `performance.now()` sample onto the shared `base` `performance.timeOrigin`,
+/// preserving non-finite `now` readings for `rune_time::MonotonicClock` and clamping finite
+/// outputs to `0.0..=f64::MAX`.
+#[cfg(any(test, target_feature = "atomics"))]
+#[inline]
+pub(crate) fn normalize_worker_ms(origin: f64, base: f64, now: f64) -> f64 {
+    if !now.is_finite() || !origin.is_finite() || !base.is_finite() {
+        return now;
+    }
+    let shifted = (origin - base) + now;
+    if shifted.is_finite() {
+        shifted.max(0.0)
+    } else if shifted.is_infinite() && shifted.is_sign_positive() {
+        f64::MAX
+    } else {
+        0.0
+    }
+}
+
+/// Raw `performance.now()` reading in milliseconds for `rune_time::set_clock_hooks`.
+///
+/// Under threaded Wasm (`target_feature = "atomics"`), each worker has its own
+/// `performance.timeOrigin`; shift each sample onto the first observed `timeOrigin` so
+/// alternating reads across threads share one timeline inside `rune_time`'s `MonotonicClock`.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[inline]
+pub(super) fn performance_now_ms() -> f64 {
+    #[cfg(target_feature = "atomics")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // `u64::MAX` is a quiet NaN payload, never emitted by a finite `f64::to_bits`, so `0.0`
+        // is stored cleanly without a lock or main-thread-blocking `OnceLock`.
+        const UNSET: u64 = u64::MAX;
+        static BASE_ORIGIN_BITS: AtomicU64 = AtomicU64::new(UNSET);
+
+        let now = js::performance_now();
+        let Some(origin) = js::performance_time_origin().filter(|v| v.is_finite()) else {
+            return now;
+        };
+        let raw = BASE_ORIGIN_BITS.load(Ordering::Acquire);
+        let base = if raw != UNSET {
+            f64::from_bits(raw)
+        } else {
+            match BASE_ORIGIN_BITS.compare_exchange(
+                UNSET,
+                origin.to_bits(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => origin,
+                Err(prev) => f64::from_bits(prev),
+            }
+        };
+        normalize_worker_ms(origin, base, now)
+    }
+    #[cfg(not(target_feature = "atomics"))]
+    {
+        js::performance_now()
+    }
+}
+
 /// How long the page has existed: `performance.now()` counts from the start of its navigation
 /// (`performance.timeOrigin`). Read raw, not kept monotonic as [`Instant`] is. `None` for a reading
 /// that isn't a finite, non-negative time.
@@ -190,6 +242,13 @@ mod js {
 
     #[inline]
     pub(super) fn performance_now() -> f64 { performance_now_js() }
+
+    #[cfg(target_feature = "atomics")]
+    #[inline]
+    pub(super) fn performance_time_origin() -> Option<f64> {
+        let perf = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance")).ok()?;
+        js_sys::Reflect::get(&perf, &JsValue::from_str("timeOrigin")).ok()?.as_f64()
+    }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
