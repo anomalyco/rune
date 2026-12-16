@@ -590,6 +590,7 @@ impl RuntimeCore {
             if self.instances.len() < before {
                 self.paint.shift_selection_rect_indices_signed(outer_start + 1, -1);
                 crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.paint.effect_backdrops, outer_start);
+                crate::runtime::paint::slots::shift_backdrop_filters_folded(&mut self.paint.backdrop_filters, &self.instances, outer_start);
             }
         }
 

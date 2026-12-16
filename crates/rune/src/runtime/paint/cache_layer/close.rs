@@ -46,6 +46,7 @@ impl state::PaintState {
         if instances.len() == start + 1 && surfaces.len() == surface_start {
             instances.pop();
             if track_marks { marks.truncate(instances.len()); }
+            self.truncate_effect_draws_from(start);
             self.evict_cache(text, ac.node_id);
             return;
         }
@@ -92,6 +93,7 @@ impl state::PaintState {
                 self.keep.cycles.layer_folded(start, primitives, opacity);
                 self.shift_selection_rect_indices_signed(start + 1, -1);
                 crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.effect_backdrops, start);
+                crate::runtime::paint::slots::shift_backdrop_filters_folded(&mut self.backdrop_filters, instances, start);
             }
             return;
         }
@@ -124,8 +126,23 @@ impl state::PaintState {
         if is_resident && surfaces.len() == surface_start {
             instances.truncate(start + 1);
             self.truncate_selection_rects(start + 1);
+            self.truncate_effect_draws_from(start + 1);
         }
         Self::seal_cache_marker(instances, marks, track_marks, start, [b0, b1, bw, bh], ac.node_id, sig);
+    }
+
+    /// Drops effect side-table entries targeting instance indices `>= from` when a cached layer
+    /// drops its empty marker or truncates its body back to a resident raster.
+    #[inline]
+    fn truncate_effect_draws_from(&mut self, from: usize) {
+        let Ok(cut) = u32::try_from(from) else { return };
+        self.element_shaders.retain(|d| d.layer_instance < cut);
+        self.layer_masks.retain(|d| d.layer_instance < cut);
+        self.layer_motion_blurs.retain(|d| d.layer_instance < cut);
+        self.layer_scroll_fade_blurs.retain(|d| d.layer_instance < cut);
+        self.layer_drop_shadows.retain(|d| d.layer_instance < cut);
+        self.backdrop_filters.retain(|d| d.instance < cut);
+        self.effect_backdrops.retain(|d| d.at < cut);
     }
 
     /// Finishes a cached layer's marker at `rect`, naming its cache entry and signature, and
