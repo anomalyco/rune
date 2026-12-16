@@ -431,6 +431,7 @@ pub use tree::TreeItem;
 pub use tree::TreeKey;
 pub use tree::TreeModel;
 pub use tree::TreeRow;
+pub use tree::TreeSelectCause;
 pub use tree::TreeStyle;
 pub use tree::file_icon;
 pub use tree::natural_cmp;

@@ -4,6 +4,7 @@
 //! `Home`/`End`/`PageUp`/`PageDown`), and WAI-ARIA `tree` / `treeitem` wiring.
 
 mod builder;
+mod edit;
 mod nav;
 
 #[cfg(test)]
@@ -53,12 +54,13 @@ pub struct TreeRow<'a> {
     /// A filter matched this row (`false` when no filter is active).
     pub matched: bool,
     multi: bool,
+    editing: bool,
 }
 
 impl<'a> TreeRow<'a> {
     /// Creates a row state snapshot for drawing a tree item outside a [`TreeState`].
     pub fn new(id: &'a str, depth: u32) -> TreeRow<'a> {
-        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false }
+        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false, editing: false }
     }
     /// Sets the branch disclosure state (`Some(open)` for a branch, `None` for a leaf).
     pub fn expanded(mut self, open: Option<bool>) -> Self { self.expanded = open; self }
@@ -68,6 +70,10 @@ impl<'a> TreeRow<'a> {
     pub fn multi(mut self, on: bool) -> Self { self.multi = on; self }
     /// Whether this row belongs to a multi-select tree (e.g. for drawing a separate cursor ring).
     pub const fn is_multi(&self) -> bool { self.multi }
+    /// Sets whether this row is currently being renamed inline.
+    pub fn editing(mut self, on: bool) -> Self { self.editing = on; self }
+    /// Whether this row is currently being renamed inline.
+    pub const fn is_editing(&self) -> bool { self.editing }
 }
 
 struct NodeMeta {
@@ -100,6 +106,7 @@ pub struct TreeState {
     filter: Option<Filter>,
     visible: RefCell<Option<Visible>>,
     type_ahead: TypeAhead,
+    edit: Option<edit::TreeEdit>,
     key: String,
     viewport: f32,
     row_height: f32,
@@ -116,7 +123,7 @@ impl TreeState {
         Self {
             nodes: Vec::new(), index: HashMap::new(), roots: Vec::new(),
             cursor: None, anchor: None, multi: false, filter: None,
-            visible: RefCell::new(None), type_ahead: TypeAhead::Idle,
+            visible: RefCell::new(None), type_ahead: TypeAhead::Idle, edit: None,
             key: "tree".into(), viewport: 0.0, row_height: 24.0, rtl: false,
         }
     }
@@ -180,7 +187,7 @@ impl TreeState {
         true
     }
 
-    /// Removes all nodes, selection, cursor, and filter while keeping key, multi, and viewport metrics.
+    /// Removes all nodes, selection, cursor, filter, and inline edit state while keeping key, multi, and viewport metrics.
     pub fn clear(&mut self) {
         *self = Self {
             key: std::mem::take(&mut self.key), multi: self.multi,
@@ -336,13 +343,23 @@ impl TreeState {
         true
     }
 
-    pub fn click_row(&mut self, id: &str, openable: bool, mods: Mods) -> Option<bool> {
+    /// Applies a click on `id` with `mods` held and returns `(plain_click, toggled_expanded)`.
+    /// `plain_click` is `true` for an unmodified click on an existing node (neither Shift-range nor
+    /// Cmd-toggle in a multi-select tree); `toggled_expanded` is `Some(new_open)` when an
+    /// `openable` branch toggled.
+    pub fn click_row_outcome(&mut self, id: &str, openable: bool, mods: Mods) -> (bool, Option<bool>) {
         let plain = self.click(id, mods);
-        if openable && plain {
+        let toggled = if openable && plain {
             self.toggle(id);
-            return Some(self.is_expanded(id));
-        }
-        None
+            Some(self.is_expanded(id))
+        } else {
+            None
+        };
+        (plain, toggled)
+    }
+
+    pub fn click_row(&mut self, id: &str, openable: bool, mods: Mods) -> Option<bool> {
+        self.click_row_outcome(id, openable, mods).1
     }
 
     pub fn reveal(&mut self, id: &str, tx: &mut Tx) -> bool {
@@ -441,6 +458,7 @@ impl TreeState {
             selected: n.selected, cursor: self.cursor == Some(i),
             matched: self.filter.as_ref().is_some_and(|f| f.shown[i] == Shown::Match),
             multi: self.multi,
+            editing: self.is_editing(&n.id),
         }))
     }
 

@@ -86,3 +86,117 @@ fn aria_tree_and_tree_item_wire_level_expanded_selected_and_set_pos() {
     let lib = find_a11y(&tree, "lib").expect("lib item");
     assert_eq!(lib["level"], 2);
 }
+
+#[test]
+fn inline_edit_stem_selection_handles_files_dotfiles_multidot_unicode_and_branches() {
+    let mut st = TreeState::new();
+    assert!(st.insert(None, "src".into(), true));
+    assert!(st.insert(None, "v1.0".into(), true));
+    assert!(st.insert(Some("src"), "src/main.rs".into(), false));
+    assert!(st.insert(Some("src"), "src/archive.tar.gz".into(), false));
+    assert!(st.insert(Some("src"), "src/.gitignore".into(), false));
+    assert!(st.insert(Some("src"), "src/.env.local".into(), false));
+    assert!(st.insert(Some("src"), "src/Makefile".into(), false));
+    assert!(st.insert(Some("src"), "src/café.rs".into(), false));
+
+    // Missing node returns false and does not open editing.
+    assert!(!st.begin_edit("missing", "missing.rs"));
+    assert!(!st.begin_edit_stem("missing", "missing.rs"));
+    assert_eq!(st.editing(), None);
+
+    // Leaf file with extension selects stem only.
+    assert!(st.begin_edit_stem("src/main.rs", "main.rs"));
+    assert_eq!(st.editing(), Some("src/main.rs"));
+    assert!(st.is_editing("src/main.rs"));
+    assert!(!st.is_editing("src"));
+    assert_eq!(st.editor().unwrap().selected(), "main");
+
+    // Multi-dot file selects up to the last dot.
+    assert!(st.begin_edit_stem("src/archive.tar.gz", "archive.tar.gz"));
+    assert_eq!(st.editor().unwrap().selected(), "archive.tar");
+
+    // Leading-dot dotfile selects full name; dotfile with secondary extension selects stem.
+    assert!(st.begin_edit_stem("src/.gitignore", ".gitignore"));
+    assert_eq!(st.editor().unwrap().selected(), ".gitignore");
+    assert!(st.begin_edit_stem("src/.env.local", ".env.local"));
+    assert_eq!(st.editor().unwrap().selected(), ".env");
+
+    // Extensionless and Unicode filenames select cleanly on char boundaries.
+    assert!(st.begin_edit_stem("src/Makefile", "Makefile"));
+    assert_eq!(st.editor().unwrap().selected(), "Makefile");
+    assert!(st.begin_edit_stem("src/café.rs", "café.rs"));
+    assert_eq!(st.editor().unwrap().selected(), "café");
+
+    // Branches (folders, even dotted empty branches) select their full name.
+    assert!(st.begin_edit_stem("v1.0", "v1.0"));
+    assert_eq!(st.editor().unwrap().selected(), "v1.0");
+
+    // begin_edit on a leaf selects the full name including extension.
+    assert!(st.begin_edit("src/main.rs", "main.rs"));
+    assert_eq!(st.editor().unwrap().selected(), "main.rs");
+
+    // A failed begin_edit on a missing node leaves the active edit untouched.
+    assert!(!st.begin_edit("nope", "nope"));
+    assert_eq!(st.editing(), Some("src/main.rs"));
+}
+
+#[test]
+fn inline_edit_lifecycle_focus_request_row_flag_and_clear() {
+    let mut st = TreeState::new();
+    st.insert(None, "a".into(), false);
+    st.insert(None, "b".into(), false);
+
+    assert!(!st.take_edit_focus_request());
+    assert!(st.begin_edit("a", "alpha.rs"));
+    assert!(st.take_edit_focus_request(), "one-shot focus request consumed once");
+    assert!(!st.take_edit_focus_request(), "second call returns false");
+
+    // TreeRow snapshot reflects editing state only on the edited row.
+    assert!(st.row(0).unwrap().1.is_editing());
+    assert!(!st.row(1).unwrap().1.is_editing());
+    assert!(TreeRow::new("custom", 0).editing(true).is_editing());
+    assert!(!TreeRow::new("custom", 0).is_editing());
+
+    // editor_mut updates the draft and take_edit returns (id, draft) and clears state.
+    st.editor_mut().unwrap().text = "renamed.rs".into();
+    assert_eq!(st.take_edit(), Some(("a".into(), "renamed.rs".into())));
+    assert_eq!(st.editing(), None);
+    assert!(st.editor().is_none());
+    assert_eq!(st.take_edit(), None);
+
+    // cancel_edit returns the cancelled id and clears state.
+    assert!(st.begin_edit("b", "beta.rs"));
+    assert_eq!(st.cancel_edit(), Some("b".into()));
+    assert_eq!(st.editing(), None);
+    assert_eq!(st.cancel_edit(), None);
+
+    // TreeState::clear clears active edit state along with nodes.
+    assert!(st.begin_edit("a", "alpha.rs"));
+    st.clear();
+    assert_eq!(st.editing(), None);
+    assert!(st.editor().is_none());
+    assert!(!st.take_edit_focus_request());
+}
+
+#[test]
+fn click_row_outcome_distinguishes_plain_branch_and_multi_select_clicks() {
+    let mut st = TreeState::new();
+    st.set_multi(true);
+    st.insert(None, "dir".into(), true);
+    st.insert(Some("dir"), "dir/a.rs".into(), false);
+    st.insert(None, "b.rs".into(), false);
+
+    assert_eq!(st.click_row_outcome("missing", false, Mods::NONE), (false, None));
+    assert_eq!(st.click_row_outcome("dir", true, Mods::NONE), (true, Some(true)));
+    assert_eq!(st.click_row_outcome("dir/a.rs", false, Mods::NONE), (true, None));
+    assert_eq!(
+        st.click_row_outcome("b.rs", false, Mods { shift: true, ..Mods::NONE }),
+        (false, None),
+    );
+    assert_eq!(
+        st.click_row_outcome("dir", true, Mods { cmd: true, ..Mods::NONE }),
+        (false, None),
+    );
+    assert!(st.is_expanded("dir"), "Cmd-click in multi-select does not collapse branch");
+    assert_eq!(st.click_row_outcome("dir", true, Mods::NONE), (true, Some(false)));
+}
