@@ -10,7 +10,7 @@ const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<super::Gpu>();
     assert_send::<WarmRenderer>();
-    #[cfg(not(all(feature = "media", target_vendor = "apple")))]
+    #[cfg(not(target_vendor = "apple"))]
     assert_send::<Renderer>();
 };
 
@@ -25,11 +25,11 @@ impl Renderer {
         }
     }
 
-    /// Attaches a boxed `WarmRenderer` inside its own uninlined frame so Apple builds with
-    /// `media`—where `Renderer` is `!Send` because `SurfaceImporter` holds
-    /// `CfRef<CVMetalTextureCache>`—keep `WarmRenderer` and `Renderer` temporaries out of the
-    /// caller's stack frame after transferring `Box<WarmRenderer>` from a scoped init thread.
-    #[cfg(all(not(target_arch = "wasm32"), feature = "media", target_vendor = "apple"))]
+    /// Attaches a boxed `WarmRenderer` inside its own uninlined frame on Apple targets, where
+    /// `Renderer` is `!Send` whenever `rune-render/media` is enabled (even without `rune/media`
+    /// via feature unification, because `SurfaceImporter` holds `CfRef<CVMetalTextureCache>`),
+    /// keeping `WarmRenderer` and `Renderer` temporaries off the caller's stack frame.
+    #[cfg(all(not(target_arch = "wasm32"), target_vendor = "apple"))]
     #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code))]
     #[allow(clippy::boxed_local)]
     #[inline(never)]

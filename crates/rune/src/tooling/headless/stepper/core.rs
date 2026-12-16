@@ -142,12 +142,12 @@ pub(super) fn create_headless_gpu_and_renderer(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let render_format = plan.render_format;
-        // `Renderer` is `Send` on all native targets except Apple builds with `media` (where
-        // `SurfaceImporter` holds `!Send` `CfRef<CVMetalTextureCache>`). Build and box the full
-        // `Renderer` inside the 4 MiB scoped thread so only `Box<Renderer>` (8 B on 64-bit)
-        // crosses back to the caller's stack; Apple+`media` transfers `Box<WarmRenderer>` and
-        // attaches inside the uninlined `Renderer::from_warm_boxed` helper.
-        #[cfg(not(all(feature = "media", target_vendor = "apple")))]
+        // `Renderer` is `Send` on all non-Apple native targets; on Apple targets it becomes `!Send`
+        // whenever `rune-render/media` is enabled (even without `rune/media` via Cargo feature
+        // unification, because `SurfaceImporter` holds `CfRef<CVMetalTextureCache>`). Build and box
+        // `Renderer` inside the 4 MiB thread off Apple so only `Box<Renderer>` crosses back; on
+        // Apple transfer `Box<WarmRenderer>` and attach via uninlined `Renderer::from_warm_boxed`.
+        #[cfg(not(target_vendor = "apple"))]
         {
             run_on_stepper_init_stack(move || {
                 Gpu::for_headless_setup(features, |gpu| {
@@ -158,7 +158,7 @@ pub(super) fn create_headless_gpu_and_renderer(
             })
             .map_err(|e| e.message)
         }
-        #[cfg(all(feature = "media", target_vendor = "apple"))]
+        #[cfg(target_vendor = "apple")]
         {
             let (gpu, warm) = run_on_stepper_init_stack(move || {
                 Gpu::for_headless_setup(features, |gpu| {
@@ -260,14 +260,14 @@ pub(super) fn init_gpu_stepper_core(
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let device = &gpu.device;
-                #[cfg(not(all(feature = "media", target_vendor = "apple")))]
+                #[cfg(not(target_vendor = "apple"))]
                 {
                     run_on_stepper_init_stack(move || {
                         Renderer::try_new_classified(device, target_format).map(Box::new)
                     })
                     .map_err(|e| e.message)?
                 }
-                #[cfg(all(feature = "media", target_vendor = "apple"))]
+                #[cfg(target_vendor = "apple")]
                 {
                     let warm = run_on_stepper_init_stack(move || {
                         Renderer::try_new_warm(device, target_format).map(Box::new)
