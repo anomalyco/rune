@@ -269,7 +269,7 @@ fn every_sequence_of_jobs_and_waits_runs_as_the_old_worker_did() {
         }
     });
     let mut failures = failures.into_inner().unwrap();
-    failures.sort_by_key(|&(i, _)| i);
+    failures.sort_unstable_by_key(|&(i, _)| i);
     if let Some((i, why)) = failures.first() {
         panic!("sequence {i} {:?}: {why}", seqs[*i]);
     }

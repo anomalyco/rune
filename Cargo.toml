@@ -235,6 +235,10 @@ codegen-units = 32
 debug = false
 codegen-units = 16
 
+[profile.dev.build-override]
+opt-level = 0
+debug = 0
+
 # Tests keep debug assertions and overflow checks from dev, compile optimised (dependencies
 # included, as exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised), and drop
 # debuginfo with 16 codegen units (matching CI's CARGO_PROFILE_TEST_DEBUG=0 / STRIP=debuginfo
@@ -247,8 +251,12 @@ debug = 0
 strip = "debuginfo"
 codegen-units = 16
 
-[profile.test.package."*"]
-opt-level = 2
+# Keep build scripts, proc-macros, and their dependencies unoptimized without debuginfo.
+# [profile.test] already sets `opt-level = 2` for normal dependencies; omit `package."*"`
+# here so it cannot override `build-override` for external host crates.
+[profile.test.build-override]
+opt-level = 0
+debug = 0
 
 # Compile large test-harness crates unoptimised so test builds stay fast and within CI runner RAM,
 # while dependencies and leaf compute crates (rune-motion, rune-paint, rune-taffy, rune-svg,
@@ -363,6 +371,52 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.rune-svg]
 opt-level = 3
+
+# Minimum-size release profile (used by `scripts/build-release-lean.sh`).
+# Resets the parallel `codegen-units` and `-O3` per-package overrides inherited from `release`
+# so every listed crate compiles at single-unit `-Oz` with fat LTO.
+[profile.release-lean]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release-lean.build-override]
+opt-level = 0
+debug = 0
+
+[profile.release-lean.package.rune]
+codegen-units = 1
+[profile.release-lean.package.rune-text]
+codegen-units = 1
+[profile.release-lean.package.rune-render]
+codegen-units = 1
+[profile.release-lean.package.rune-image]
+codegen-units = 1
+[profile.release-lean.package.rune-core]
+codegen-units = 1
+[profile.release-lean.package.rune-gpu]
+codegen-units = 1
+[profile.release-lean.package.rune-window]
+codegen-units = 1
+[profile.release-lean.package.rune-present]
+codegen-units = 1
+[profile.release-lean.package.harfrust]
+codegen-units = 1
+[profile.release-lean.package.skrifa]
+codegen-units = 1
+[profile.release-lean.package.read-fonts]
+codegen-units = 1
+[profile.release-lean.package.rune-motion]
+opt-level = "z"
+[profile.release-lean.package.rune-paint]
+opt-level = "z"
+[profile.release-lean.package.rune-taffy]
+opt-level = "z"
+[profile.release-lean.package.rune-svg]
+opt-level = "z"
 
 # Benchmarks and perf numbers. Same codegen as release, keeping symbols for profiling and
 # pinned flags for comparable timings. The runtime bench scripts refuse binaries built with any other profile.

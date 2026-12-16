@@ -333,8 +333,9 @@ impl VulkanInstance {
         if let Some(surface) = compatible_surface {
             candidates.retain(|a| surface.is_adapter_supported(a));
         }
-        candidates.sort_by_key(|a| adapter_rank(a.info.device_type, power));
-        Ok(candidates.into_iter().next())
+        // `min_by_key` returns the first minimum, preserving driver enumeration order on ties
+        // without instantiating a full sort over `VulkanAdapter`.
+        Ok(candidates.into_iter().min_by_key(|a| adapter_rank(a.info.device_type, power)))
     }
 }
 
