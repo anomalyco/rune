@@ -200,3 +200,44 @@ fn click_row_outcome_distinguishes_plain_branch_and_multi_select_clicks() {
     assert!(st.is_expanded("dir"), "Cmd-click in multi-select does not collapse branch");
     assert_eq!(st.click_row_outcome("dir", true, Mods::NONE), (true, Some(false)));
 }
+
+#[test]
+fn inline_edit_rejects_filtered_out_nodes_and_clears_when_hidden_by_filter_or_collapse() {
+    let mut st = TreeState::new();
+    st.insert(None, "src".into(), true);
+    st.insert(Some("src"), "src/main.rs".into(), false);
+    st.insert(Some("src"), "src/lib.rs".into(), false);
+    st.insert(None, "readme".into(), false);
+
+    let ids = ["src", "src/main.rs", "src/lib.rs", "readme"];
+
+    // Filter down to `readme` only: editing filtered-out nodes must fail without unhiding them.
+    st.filter(&|i| ids[i] == "readme");
+    assert!(!st.begin_edit("src/main.rs", "main.rs"));
+    assert!(!st.begin_edit_stem("src/lib.rs", "lib.rs"));
+    assert_eq!(st.editing(), None);
+    assert_eq!(st.visible_row("src/main.rs"), None, "failed begin_edit must not unhide filtered node");
+
+    // Editing a visible filtered node succeeds, and refiltering it away clears edit state.
+    assert!(st.begin_edit("readme", "readme"));
+    assert_eq!(st.editing(), Some("readme"));
+    st.filter(&|i| ids[i] == "src/main.rs");
+    assert_eq!(st.editing(), None, "filtering out the edited node clears edit state");
+
+    // Clearing a filter when the edited node's parent was closed clears edit state.
+    assert!(st.begin_edit("src/main.rs", "main.rs"));
+    assert_eq!(st.editing(), Some("src/main.rs"));
+    st.clear_filter();
+    assert_eq!(st.editing(), None, "clear_filter hiding edited node under closed parent clears edit state");
+
+    // Collapsing a parent folder (or collapse_all) clears edit on a descendant.
+    assert!(st.begin_edit_stem("src/main.rs", "main.rs"));
+    assert!(st.is_expanded("src"), "begin_edit expands collapsed parent so row is visible");
+    assert!(st.visible_row("src/main.rs").is_some());
+    st.set_expanded("src", false);
+    assert_eq!(st.editing(), None, "collapsing parent clears descendant edit state");
+
+    assert!(st.begin_edit_stem("src/lib.rs", "lib.rs"));
+    st.collapse_all();
+    assert_eq!(st.editing(), None, "collapse_all clears descendant edit state");
+}

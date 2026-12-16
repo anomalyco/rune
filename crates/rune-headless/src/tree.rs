@@ -250,6 +250,9 @@ impl TreeState {
                 if !self.multi && self.nodes[c].selected { self.select_only(i); } else { self.cursor = Some(i); }
             }
             if let Some(a) = self.anchor && self.is_under(a, i) { self.anchor = Some(i); }
+            if self.edit.as_ref().is_some_and(|e| self.index.get(&e.id).is_some_and(|&ei| self.is_under(ei, i))) {
+                self.edit = None;
+            }
         }
         self.dirty();
     }
@@ -386,18 +389,27 @@ impl TreeState {
         }
         self.filter = Some(Filter { shown, closed: vec![false; n] });
         self.dirty();
-        let (hide_cursor, hide_anchor) = {
+        let (hide_cursor, hide_anchor, hide_edit) = {
             let vis = self.rows();
             (
                 self.cursor.is_some_and(|c| vis.row_of[c] == usize::MAX),
                 self.anchor.is_some_and(|a| vis.row_of[a] == usize::MAX),
+                self.edit.as_ref().is_some_and(|e| self.index.get(&e.id).is_none_or(|&i| vis.row_of[i] == usize::MAX)),
             )
         };
         if hide_cursor { self.cursor = None; }
         if hide_anchor { self.anchor = self.cursor; }
+        if hide_edit { self.edit = None; }
     }
 
-    pub fn clear_filter(&mut self) { if self.filter.take().is_some() { self.dirty(); } }
+    pub fn clear_filter(&mut self) {
+        if self.filter.take().is_some() {
+            self.dirty();
+            if self.edit.as_ref().is_some_and(|e| self.visible_row(&e.id).is_none()) {
+                self.edit = None;
+            }
+        }
+    }
 
     pub fn is_match(&self, id: &str) -> bool {
         self.index.get(id).is_some_and(|&i| self.filter.as_ref().is_none_or(|f| f.shown[i] == Shown::Match))

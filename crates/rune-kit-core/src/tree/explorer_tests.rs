@@ -667,3 +667,90 @@ fn background_menu_isolates_rows_scrollbar_empty_tree_and_inert() {
         assert!(rt.state.bg_menus.is_empty(), "inert tree must never fire background menu (empty={empty})");
     }
 }
+
+#[test]
+fn filtered_folder_without_matching_children_never_opens_as_file() {
+    let mut files = FileTree::new()
+        .dir("assets")
+        .build([("assets/logo.png", ()), ("src/main.rs", ())]);
+    // Matching only the folder name `assets` leaves it visible with `expanded == None` (no shown children).
+    files.filter(|n| n.name == "assets");
+    assert_eq!(files.visible_len(), 1);
+    assert!(files.is_branch("assets"));
+    assert_eq!(files.row(0).unwrap().1.expanded, None);
+
+    // 1. With `open_on_click(true)`: clicking the filtered folder selects it and NEVER calls `on_open`.
+    let mut rt = Runtime::new(
+        OpenApp {
+            files,
+            open_on_click: true,
+            selects: Vec::new(),
+            legacy_selects: Vec::new(),
+            opened: Vec::new(),
+            toggled: Vec::new(),
+        },
+        open_view,
+        (280.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (ax, ay) = center(row_rect(&rt, "assets"));
+    click(&mut rt, ax, ay, 0.01);
+    assert_eq!(rt.state.selects, [("assets".into(), TreeSelectCause::Pointer)]);
+    assert!(rt.state.opened.is_empty(), "filtered folder click with open_on_click(true) must not call on_open");
+
+    // 2. With `open_on_click(false)`: double-clicking the filtered folder also NEVER calls `on_open`.
+    rt.update(|s, _| s.open_on_click = false);
+    rt.frame(0.2);
+    click(&mut rt, ax, ay, 0.21);
+    click(&mut rt, ax, ay, 0.25);
+    assert!(rt.state.opened.is_empty(), "double-clicking filtered folder must not call on_open");
+}
+
+#[test]
+fn filtered_out_begin_edit_returns_false_and_keeps_keyboard_navigation_responsive() {
+    let mut rt = make_rename_rt(false);
+    rt.update(|s, _| s.files.filter(|n| n.name == "README.md" || n.name == "lib.rs"));
+    rt.frame(0.01);
+
+    // Filtered-out node `src/main.rs` refuses inline edit and stays unmounted.
+    rt.update(|s, _| {
+        assert!(!s.files.begin_edit_stem("src/main.rs", "main.rs"));
+        assert!(!s.files.begin_edit("src/main.rs", "main.rs"));
+    });
+    rt.frame(0.02);
+    assert_eq!(rt.state.files.editing(), None);
+    assert!(find_key(&rt, "files-edit").is_none());
+
+    // Root tree keyboard navigation stays completely responsive.
+    rt.key(key(Key::Tab));
+    rt.frame(0.03);
+    assert_eq!(focused_key(&rt).as_deref(), Some("files"));
+    rt.key(key(Key::Down));
+    rt.frame(0.04);
+    assert_eq!(rt.state.files.cursor(), Some("src"));
+    rt.key(key(Key::Down));
+    rt.frame(0.05);
+    assert_eq!(rt.state.files.cursor(), Some("src/lib.rs"));
+    rt.key(key(Key::Down));
+    rt.frame(0.06);
+    assert_eq!(rt.state.files.cursor(), Some("README.md"));
+
+    // Starting edit on a visible row then filtering it away also clears edit and keeps keys responsive.
+    rt.update(|s, _| {
+        s.files.select("src/lib.rs");
+        assert!(s.files.begin_edit_stem("src/lib.rs", "lib.rs"));
+    });
+    rt.frame(0.07);
+    rt.frame(0.08);
+    assert_eq!(rt.state.files.editing(), Some("src/lib.rs"));
+    rt.update(|s, _| s.files.filter(|n| n.name == "README.md"));
+    rt.frame(0.09);
+    assert_eq!(rt.state.files.editing(), None);
+    assert_eq!(rt.state.files.cursor(), None);
+    rt.update(|_, tx| tx.focus("files", true));
+    rt.frame(0.10);
+    rt.key(key(Key::Down));
+    rt.frame(0.11);
+    assert_eq!(rt.state.files.cursor(), Some("README.md"));
+}

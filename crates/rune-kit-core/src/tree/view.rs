@@ -98,6 +98,7 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             };
             let id = r.id.to_owned();
             let openable = r.expanded.is_some();
+            let is_branch = m.is_branch(&id);
             let check_state = if let Some((get_chk, set_chk)) = &checkboxes {
                 let state = get_chk(s, &id);
                 let (pick, get_chk, set_chk) = (id.clone(), get_chk.clone(), set_chk.clone());
@@ -155,13 +156,13 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
                     if let Some(f) = &sel { f(s, &pick, tx); }
                     if let Some(f) = &sel_with { f(s, &pick, TreeSelectCause::Pointer, tx); }
                     if let (Some(f), Some(open)) = (&toggle, toggled) { f(s, &pick, open, tx); }
-                    if open_on_click && plain && !openable
+                    if open_on_click && plain && !is_branch
                         && let Some(f) = &open_cb
                     {
                         f(s, &pick, tx);
                     }
                 });
-                if !openable && !open_on_click && let Some(f) = open.clone() {
+                if !is_branch && !open_on_click && let Some(f) = open.clone() {
                     let target = id.clone();
                     e = e.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &target, tx));
                 }
@@ -218,7 +219,11 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             self.checkboxes.clone(),
         );
         root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            if get(s).editing().is_some() {
+            let editing_visible = {
+                let m = get(s);
+                m.editing().is_some_and(|id| m.visible_row(id).is_some())
+            };
+            if editing_visible {
                 return false;
             }
             if let Some((get_chk, set_chk)) = &checkboxes
