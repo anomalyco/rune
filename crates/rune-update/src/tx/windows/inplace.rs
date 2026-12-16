@@ -659,6 +659,28 @@ pub fn publish_inplace(
         };
     }
 
+    // If `staged` itself carries `EVACUATION_COMPLETE_MARKER` (Phase-2 restore from `.old-*`),
+    // remove and verify removal STRICTLY AFTER Step 1 cleaned `root` and BEFORE Step 2 moves the
+    // first file out of `staged`. On a double crash mid-restore, the missing marker guarantees the
+    // next startup repair performs a non-destructive merge instead of discarding restored files.
+    let staged_marker = staged.join(EVACUATION_COMPLETE_MARKER);
+    if fs::symlink_metadata(&staged_marker).is_ok()
+        && let Err(e) = fs::remove_file(&staged_marker)
+    {
+        let err = PublishError::new("populate", &staged_marker, e);
+        if copied_receipt {
+            fs::remove_file(staged.join("install.json")).ok();
+        }
+        fs::remove_file(&evac_marker).ok();
+        return match unwind_evac(evac, root, old_dir, exe_name, false) {
+            Ok(()) => Err((err, PublishFailure::Restored)),
+            Err(rb) => Err((
+                append_rollback_detail(err, &rb, old_dir),
+                PublishFailure::Unrestored,
+            )),
+        };
+    }
+
     // Step 2: populate `root` from `staged` (`companion_dll` second-to-last, `exe_name` LAST).
     let mut journal = Vec::new();
     match populate_dir(staged, root, exe_name, companion_dll, true, &mut journal) {

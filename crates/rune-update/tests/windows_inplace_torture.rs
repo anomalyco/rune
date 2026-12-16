@@ -569,3 +569,92 @@ fn windows_ready_sweep_total_order_retires_incomparable_cross_channel_prerelease
 
     std::fs::remove_dir_all(&sandbox).ok();
 }
+
+#[test]
+fn windows_double_crash_phase2_restore_and_intact_unrelated_stage_preserved() {
+    use rune_update::fault::{FaultAction, FaultPlan, FaultSite, with_fault_plan};
+    use rune_update::tx::windows::{EVACUATION_COMPLETE_MARKER, FAULT_WIN_INPLACE_MID_POPULATE};
+    use rune_update::windows::plain;
+
+    let sandbox = support::unique_sandbox("win-double-crash");
+
+    // 1. Double-crash mid-Phase-2 restore: marker is removed BEFORE draining old_dc so a second
+    //    crash falls back to non-destructive merge and preserves already-restored v1 files!
+    let root_dc = sandbox.join("DoubleCrashApp");
+    let old_dc = beside(&root_dc, "old-999995");
+    std::fs::create_dir_all(&root_dc).unwrap();
+    std::fs::create_dir_all(&old_dc).unwrap();
+    std::fs::write(root_dc.join("v2-junk.dat"), b"partial-v2").unwrap();
+    std::fs::write(old_dc.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(old_dc.join("assets.dat"), b"v1-assets").unwrap();
+    std::fs::write(old_dc.join(EVACUATION_COMPLETE_MARKER), b"").unwrap();
+
+    let pin_dc = pin_directory(&root_dc);
+    let crash_plan = FaultPlan::default().with_rule(
+        FaultSite::Custom(FAULT_WIN_INPLACE_MID_POPULATE.to_owned()),
+        FaultAction::Crash(9),
+    );
+    assert!(!with_fault_plan(crash_plan, || {
+        plain::repair_interrupted(&root_dc, "app.exe", None, None)
+    }));
+    // Marker MUST already be gone before the first file moved out of old_dc!
+    assert!(!old_dc.join(EVACUATION_COMPLETE_MARKER).exists());
+    assert!(root_dc.join("assets.dat").is_file());
+    assert!(old_dc.join("app.exe").is_file() && !root_dc.join("app.exe").is_file());
+    assert!(!root_dc.join("v2-junk.dat").exists());
+
+    // Second startup repair merges remaining old_dc into root_dc with zero data loss!
+    assert!(plain::repair_interrupted(&root_dc, "app.exe", None, None));
+    assert_eq!(std::fs::read(root_dc.join("app.exe")).unwrap(), b"v1-exe");
+    assert_eq!(
+        std::fs::read(root_dc.join("assets.dat")).unwrap(),
+        b"v1-assets"
+    );
+    assert!(!old_dc.exists());
+    drop(pin_dc);
+
+    // 2. Phase-2 restore must NEVER retire/clear a valid, intact unrelated staged bundle!
+    let root_u = sandbox.join("UnrelatedStageApp");
+    let old_u = beside(&root_u, "old-999994");
+    let sha_u = "a".repeat(64);
+    let intact_stage = beside(&root_u, &format!("ready-{sha_u}-{}-1", std::process::id()));
+    std::fs::create_dir_all(&root_u).unwrap();
+    std::fs::create_dir_all(&old_u).unwrap();
+    std::fs::create_dir_all(&intact_stage).unwrap();
+    std::fs::write(root_u.join("v2-junk.dat"), b"partial-v2").unwrap();
+    std::fs::write(old_u.join("app.exe"), b"v1-exe").unwrap();
+    std::fs::write(old_u.join(EVACUATION_COMPLETE_MARKER), b"").unwrap();
+    std::fs::write(intact_stage.join("app.exe"), b"v3-unrelated-intact").unwrap();
+
+    let store_u = MemoryUpdateStore::default();
+    receipt::stage(
+        &root_u,
+        &intact_stage,
+        "app.exe",
+        None,
+        "3.0.0",
+        &sha_u,
+        &store_u,
+    )
+    .expect("stage intact v3");
+
+    let pin_u = pin_directory(&root_u);
+    assert!(plain::repair_interrupted(
+        &root_u,
+        "app.exe",
+        None,
+        Some(&store_u)
+    ));
+    assert_eq!(std::fs::read(root_u.join("app.exe")).unwrap(), b"v1-exe");
+    assert!(
+        intact_stage.join("app.exe").is_file(),
+        "intact unrelated staged bundle must be preserved"
+    );
+    assert!(
+        receipt::staged(&store_u).is_some(),
+        "intact unrelated staged receipt must be preserved"
+    );
+    drop(pin_u);
+
+    std::fs::remove_dir_all(&sandbox).ok();
+}

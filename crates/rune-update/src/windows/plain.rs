@@ -129,26 +129,34 @@ fn retire_interrupted_stage(
     root: &Path,
     restored_old: &Path,
     exe_name: &str,
+    companion_dll: Option<&str>,
     store: Option<&dyn UpdateStore>,
 ) {
-    let staged_dir = store
-        .and_then(receipt::staged)
-        .map(|st| st.staged_path(root))
-        .or_else(|| {
-            #[cfg(feature = "win-install")]
-            {
-                let disk = crate::win_install::read_stage_receipt(root)?;
-                Some(root.parent()?.join(disk.dir))
-            }
-            #[cfg(not(feature = "win-install"))]
-            {
-                None
-            }
-        });
-    let Some(dir) = staged_dir else {
-        return;
+    let store_rel = store.and_then(receipt::staged);
+    let (dir, is_broken) = if let Some(ref st) = store_rel {
+        let path = st.staged_path(root);
+        let intact = path.join(exe_name).is_file()
+            && bundle::matches_id_for_version(&path, exe_name, companion_dll, &st.bundle, &st.version);
+        (path, !intact)
+    } else {
+        #[cfg(feature = "win-install")]
+        {
+            let Some(path) = crate::win_install::read_stage_receipt(root)
+                .and_then(|disk| root.parent().map(|p| p.join(disk.dir)))
+            else {
+                return;
+            };
+            let needs_dll = companion_dll.is_some_and(|d| root.join(d).is_file());
+            let dll_ok = !needs_dll || companion_dll.is_none_or(|d| path.join(d).is_file());
+            let intact = path.join(exe_name).is_file() && dll_ok;
+            (path, !intact)
+        }
+        #[cfg(not(feature = "win-install"))]
+        {
+            return;
+        }
     };
-    if dir == restored_old || dir == root {
+    if !is_broken || dir == restored_old || dir == root {
         return;
     }
     if let Some(stage_name) = dir.file_name().and_then(|n| n.to_str()) {
@@ -264,7 +272,7 @@ pub fn repair_interrupted(
             if restored {
                 std::fs::remove_file(root.join(EVACUATION_COMPLETE_MARKER)).ok();
                 if evac_complete {
-                    retire_interrupted_stage(root, &old, exe_name, store);
+                    retire_interrupted_stage(root, &old, exe_name, companion_dll, store);
                 }
                 super::log(&format!(
                     "updater: restored {} from {}",
