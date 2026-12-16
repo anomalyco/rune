@@ -141,6 +141,7 @@ const _: () = {
             && variant::PINNED[1] == Kind::Shadow.as_u32()
             && variant::PINNED[2] == Kind::Glyph.as_u32()
     );
+    assert!(MAX_RUNS <= MAX_IMAGE_SPAN_RUNS);
 };
 
 /// Whether `inst` is a clamped, premultiplied, linear-filtered sRGB `Kind::Image` with
@@ -280,7 +281,7 @@ pub(crate) fn resolve_glyph_bind<'a>(
     if let Some(bind) = bound {
         Some(bind)
     } else if has_glyph {
-        debug_assert!(false, "missing glyph atlas bind group for page {}", page + 1);
+        debug_assert!(false, "missing glyph atlas bind group for page {}", page.saturating_add(1));
         None
     } else {
         Some(base)
@@ -607,8 +608,12 @@ pub fn few_pipeline_runs(
     lcd_pass: bool,
     policy: SpanRunPolicy,
 ) -> bool {
+    if span.is_empty() {
+        return true;
+    }
     let len = span.len();
-    let (start, end) = ((span.start as usize).min(kinds.len()), (span.end as usize).min(kinds.len()));
+    let end = (span.end as usize).min(kinds.len());
+    let start = (span.start as usize).min(end);
     match policy {
         SpanRunPolicy::Standard => {
             let runs = coalesced_pipeline_runs(kinds, span, pinned, lcd_pass)
@@ -656,7 +661,7 @@ pub fn few_pipeline_runs(
 enum HybridTier { Full, LongGlyphs, FillHeavy, ImagesOnly }
 
 #[allow(clippy::too_many_arguments)]
-fn for_each_hybrid_run(
+fn try_collect_hybrid_runs(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
     pinned: [bool; variant::PINNED_SLOTS],
@@ -664,17 +669,40 @@ fn for_each_hybrid_run(
     policy: SpanRunPolicy,
     fallback: RunPipeline,
     tier: HybridTier,
-    mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
-) {
+    max_draws: usize,
+    out: &mut [(std::ops::Range<u32>, RunPipeline); MAX_IMAGE_SPAN_RUNS],
+) -> Result<usize, bool> {
+    let limit = max_draws.min(out.len());
     let glyph_min = if policy == SpanRunPolicy::VulkanWide && pinned[variant::PINNED_SLOT_GLYPH_ATLAS] {
         MIN_VULKAN_RUN
     } else {
         MIN_RUN
     };
+    let mut len = 0usize;
+    let mut any_non_fallback = false;
+    let mut push = |r: std::ops::Range<u32>, s: RunPipeline, solo: Option<RunPipeline>| -> Result<usize, bool> {
+        if len >= limit {
+            return Err(true);
+        }
+        let chosen = match solo {
+            Some(slot) => slot,
+            // Merged fallback sub-spans without LCD/unknown/OOB glyphs downgrade to single-source General.
+            None if s == RunPipeline::Lcd => span_fallback(kinds, r.clone(), lcd_pass),
+            None => s,
+        };
+        if chosen != fallback {
+            any_non_fallback = true;
+        }
+        out[len] = (r, chosen);
+        len += 1;
+        Ok(len)
+    };
     // Unmerged solo runs keep their original specialized slot instead of `fallback` (zero extra draws).
     let mut open: Option<(std::ops::Range<u32>, RunPipeline, Option<RunPipeline>)> = None;
     for (run, slot) in coalesced_pipeline_runs(kinds, span, pinned, lcd_pass) {
-        let slice = &kinds[(run.start as usize).min(kinds.len())..(run.end as usize).min(kinds.len())];
+        let end = (run.end as usize).min(kinds.len());
+        let start = (run.start as usize).min(end);
+        let slice = &kinds[start..end];
         let promoted = match (tier, slot) {
             (_, RunPipeline::PinnedImageFast | RunPipeline::PinnedImage) => slice.iter().any(|k| k.is_large_pinned_tile(pinned, false)),
             (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedRectOpaque) => true,
@@ -691,10 +719,18 @@ fn for_each_hybrid_run(
         let solo = (!promoted && slot != fallback).then_some(slot);
         match &mut open {
             Some((r, s, o_solo)) if *s == eff => { r.end = run.end; *o_solo = None; }
-            _ => if let Some((r, s, o_solo)) = open.replace((run, eff, solo)) { emit(r, o_solo.unwrap_or(s)); },
+            _ => {
+                if let Some((r, s, o_solo)) = open.replace((run, eff, solo)) {
+                    if push(r, s, o_solo)? >= limit {
+                        return Err(true);
+                    }
+                }
+            }
         }
     }
-    if let Some((r, s, o_solo)) = open { emit(r, o_solo.unwrap_or(s)); }
+    if let Some((r, s, o_solo)) = open { push(r, s, o_solo)?; }
+    if !any_non_fallback { return Err(false); }
+    Ok(len)
 }
 
 /// Visits the exact `(instance_range, pipeline_slot)` draws for `span` in painter order.
@@ -728,21 +764,21 @@ pub fn emit_span_draws(
         SpanRunPolicy::VulkanWide => MAX_IMAGE_SPAN_RUNS,
     };
     let fallback = span_fallback(kinds, span.clone(), lcd_pass);
+    let mut buf: [(std::ops::Range<u32>, RunPipeline); MAX_IMAGE_SPAN_RUNS] =
+        std::array::from_fn(|_| (0..0, RunPipeline::General));
     for tier in [HybridTier::Full, HybridTier::LongGlyphs, HybridTier::FillHeavy, HybridTier::ImagesOnly] {
         if matches!(tier, HybridTier::LongGlyphs)
             && !(policy == SpanRunPolicy::VulkanWide && ready[variant::PINNED_SLOT_GLYPH_ATLAS])
         {
             continue;
         }
-        let (mut draws, mut promoted) = (0usize, 0usize);
-        for_each_hybrid_run(kinds, span.clone(), ready, lcd_pass, policy, fallback, tier, |_, s| {
-            draws += 1;
-            if s != fallback { promoted += 1; }
-        });
-        if promoted == 0 { break; }
-        if draws <= max_draws {
-            for_each_hybrid_run(kinds, span, ready, lcd_pass, policy, fallback, tier, emit);
-            return true;
+        match try_collect_hybrid_runs(kinds, span.clone(), ready, lcd_pass, policy, fallback, tier, max_draws, &mut buf) {
+            Ok(count) => {
+                for (run, slot) in &buf[..count] { emit(run.clone(), *slot); }
+                return true;
+            }
+            Err(true) => continue,
+            Err(false) => break,
         }
     }
     emit(span, fallback);
@@ -750,149 +786,5 @@ pub fn emit_span_draws(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mask_with_glyph_atlas() -> [bool; variant::PINNED_SLOTS] {
-        let mut mask = [false; variant::PINNED_SLOTS];
-        mask[variant::PINNED_SLOT_RECT] = true;
-        mask[variant::PINNED_SLOT_SHADOW] = true;
-        mask[variant::PINNED_SLOT_GLYPH] = true;
-        mask[variant::PINNED_SLOT_IMAGE] = true;
-        mask[variant::PINNED_SLOT_IMAGE_FAST] = true;
-        mask[variant::PINNED_SLOT_GLYPH_ATLAS] = true;
-        mask[variant::PINNED_SLOT_RECT_FAST] = true;
-        mask[variant::PINNED_SLOT_RECT_OPAQUE] = true;
-        mask
-    }
-
-    fn collect(
-        kinds: &[RunKind],
-        pinned: [bool; variant::PINNED_SLOTS],
-        policy: SpanRunPolicy,
-    ) -> (bool, Vec<(std::ops::Range<u32>, RunPipeline)>) {
-        let span = 0..kinds.len() as u32;
-        let mut out = Vec::new();
-        let split = emit_span_draws(kinds, span.clone(), Some(pinned), false, false, policy, |r, p| {
-            out.push((r, p));
-        });
-        assert_eq!(out.first().map(|(r, _)| r.start), Some(span.start));
-        assert_eq!(out.last().map(|(r, _)| r.end), Some(span.end));
-        for pair in out.windows(2) {
-            assert_eq!(pair[0].0.end, pair[1].0.start);
-            assert!(!pair[0].0.is_empty() && !pair[1].0.is_empty());
-        }
-        (split, out)
-    }
-
-    #[test]
-    fn span_run_policy_selects_vulkan_wide_only_for_vulkan() {
-        assert_eq!(SpanRunPolicy::default(), SpanRunPolicy::Standard);
-        assert_eq!(
-            SpanRunPolicy::for_backend(rune_gpu::Backend::Vulkan),
-            SpanRunPolicy::VulkanWide
-        );
-        for backend in [
-            rune_gpu::Backend::Dx12,
-            rune_gpu::Backend::Metal,
-            rune_gpu::Backend::Gl,
-            rune_gpu::Backend::BrowserWebGpu,
-            rune_gpu::Backend::Noop,
-        ] {
-            assert_eq!(
-                SpanRunPolicy::for_backend(backend),
-                SpanRunPolicy::Standard,
-                "backend {backend:?} must use SpanRunPolicy::Standard"
-            );
-        }
-    }
-
-    #[test]
-    fn standard_policy_enforces_max_runs_and_min_run_even_with_glyph_atlas_pinned() {
-        let mask = mask_with_glyph_atlas();
-
-        // 1. 30 floating chips ([Rect, AtlasGlyph*3] * 30 = 60 runs <= MAX_RUNS, 120 instances):
-        //    average 2 instances/run satisfies VulkanWide (MIN_VULKAN_RUN = 2) but fails
-        //    Standard (MIN_RUN = 8 -> 60 * 8 = 480 > 120), even with PINNED_SLOT_GLYPH_ATLAS ready.
-        let mut chips = Vec::new();
-        for _ in 0..30 {
-            chips.push(RunKind::Rect);
-            chips.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 3));
-        }
-        let chips_span = 0..chips.len() as u32;
-        assert!(!few_pipeline_runs(&chips, chips_span.clone(), mask, false, SpanRunPolicy::Standard));
-        assert!(few_pipeline_runs(&chips, chips_span, mask, false, SpanRunPolicy::VulkanWide));
-        let (std_chips_split, std_chips_draws) = collect(&chips, mask, SpanRunPolicy::Standard);
-        assert!(!std_chips_split);
-        assert_eq!(std_chips_draws, vec![(0..chips.len() as u32, RunPipeline::General)]);
-        let (vk_chips_split, vk_chips_draws) = collect(&chips, mask, SpanRunPolicy::VulkanWide);
-        assert!(vk_chips_split);
-        assert_eq!(vk_chips_draws.len(), 60);
-
-        // 2. HybridTier::Full with 32 short 3-glyph labels + large card + dense tiny tail:
-        //    Standard enforces MIN_RUN (8) so 3-glyph runs are NOT promoted onto PinnedGlyphAtlas,
-        //    whereas VulkanWide enforces MIN_VULKAN_RUN (2) and promotes all 32 3-glyph runs
-        //    (1 + 31*2 + 1 + 1 = 65 draws > MAX_RUNS).
-        let mut hybrid_short = vec![RunKind::RectLarge];
-        for _ in 0..32 {
-            hybrid_short.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 3));
-            hybrid_short.push(RunKind::Rect);
-        }
-        for _ in 0..200 {
-            hybrid_short.push(RunKind::Rect);
-            hybrid_short.push(RunKind::AtlasGlyph);
-        }
-        let (std_hs_split, std_hs_draws) = collect(&hybrid_short, mask, SpanRunPolicy::Standard);
-        assert!(std_hs_split);
-        assert!(std_hs_draws.len() <= MAX_RUNS);
-        assert_eq!(
-            std_hs_draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedGlyphAtlas).count(),
-            0,
-            "Standard HybridTier::Full must require MIN_RUN (8), not MIN_VULKAN_RUN (2)"
-        );
-        assert_eq!(
-            std_hs_draws,
-            vec![
-                (0..1, RunPipeline::PinnedRect),
-                (1..hybrid_short.len() as u32, RunPipeline::General),
-            ]
-        );
-        let (vk_hs_split, vk_hs_draws) = collect(&hybrid_short, mask, SpanRunPolicy::VulkanWide);
-        assert!(vk_hs_split);
-        assert_eq!(vk_hs_draws.len(), 65);
-        assert!(vk_hs_draws.len() > MAX_RUNS && vk_hs_draws.len() <= MAX_IMAGE_SPAN_RUNS);
-        assert_eq!(
-            vk_hs_draws.iter().filter(|(_, p)| *p == RunPipeline::PinnedGlyphAtlas).count(),
-            32
-        );
-
-        // 3. Code-diff workload: 1 large background + 50 alternating [Rect, AtlasGlyph*10] rows.
-        //    The leading RectLarge and first Rect coalesce into (0..2, PinnedRect), leaving 100
-        //    coalesced runs (> MAX_RUNS (64), <= MAX_IMAGE_SPAN_RUNS (256), each glyph run >= 8).
-        //    Standard rejects both few_pipeline_runs and HybridTier::Full at MAX_RUNS (64) and
-        //    falls back to FillHeavy (2 draws: 0..2 PinnedRect + 2..551 General); VulkanWide
-        //    splits all 100 runs (<= 256).
-        let mut diff_rows = vec![RunKind::RectLarge];
-        for _ in 0..50 {
-            diff_rows.push(RunKind::Rect);
-            diff_rows.extend(std::iter::repeat_n(RunKind::AtlasGlyph, 10));
-        }
-        let diff_span = 0..diff_rows.len() as u32;
-        assert!(!few_pipeline_runs(&diff_rows, diff_span.clone(), mask, false, SpanRunPolicy::Standard));
-        assert!(few_pipeline_runs(&diff_rows, diff_span, mask, false, SpanRunPolicy::VulkanWide));
-        let (std_diff_split, std_diff_draws) = collect(&diff_rows, mask, SpanRunPolicy::Standard);
-        assert!(std_diff_split);
-        assert!(std_diff_draws.len() <= MAX_RUNS);
-        assert_eq!(
-            std_diff_draws,
-            vec![
-                (0..2, RunPipeline::PinnedRect),
-                (2..diff_rows.len() as u32, RunPipeline::General),
-            ]
-        );
-        let (vk_diff_split, vk_diff_draws) = collect(&diff_rows, mask, SpanRunPolicy::VulkanWide);
-        assert!(vk_diff_split);
-        assert_eq!(vk_diff_draws.len(), 100);
-        assert!(vk_diff_draws.len() <= MAX_IMAGE_SPAN_RUNS);
-    }
-}
+#[path = "runs_tests.rs"]
+mod tests;

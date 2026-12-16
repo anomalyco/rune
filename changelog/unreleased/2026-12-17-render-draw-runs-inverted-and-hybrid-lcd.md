@@ -1,0 +1,1 @@
+- Guard empty and inverted spans in `rune-render`'s `few_pipeline_runs`, saturate `page` in `resolve_glyph_bind`'s missing-atlas diagnostic, and collect hybrid draw-run tiers in a single stack-bounded pass (`try_collect_hybrid_runs`) that aborts immediately past the draw cap and downgrades LCD-free merged fallback sub-spans from dual-source `Lcd` to single-source `General`.
