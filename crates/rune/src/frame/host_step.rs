@@ -378,9 +378,10 @@ pub(crate) enum EncoderPoll {
 /// `direct_vulkan` and `direct_dx12` retire completed submissions via explicit fence polling:
 /// live Vulkan polls *after* `create_command_encoder` (bounding Mesa ANV's binding-table pool
 /// without NVIDIA Vulkan churn), while live D3D12 polls *before* `create_command_encoder` on
-/// every frame for all vendors (including Intel `0x8086`) so completed command buffers, upload
-/// slabs, and callbacks are reaped continuously outside internal locks instead of accumulating
-/// into a deferred batch stall. Metal, GL, WebGPU, Noop, and lost devices skip polling.
+/// every frame for all vendors (including Intel `0x8086`) so completed command buffers and
+/// upload slabs are retired continuously under `reap_lock` (with completion callbacks running
+/// outside `reap_lock`) instead of accumulating into a deferred batch stall. Metal, GL, WebGPU,
+/// Noop, and lost devices skip polling.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) const fn encoder_poll_order(backend: rune_gpu::Backend, _vendor: u32, lost: bool) -> EncoderPoll {
