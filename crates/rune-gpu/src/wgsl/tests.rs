@@ -337,6 +337,7 @@ fn runtime_hooks_register_idempotently() {
         constants: &[],
         bindings: &[],
         immediates_buffer: None,
+        sizes_buffer: None,
     };
     let msl = (table.emit_msl)(&parsed, &msl_req).expect("hook emit_msl");
     assert!(!msl.source.is_empty() && !msl.function.is_empty() && msl.workgroup == [4, 1, 1]);

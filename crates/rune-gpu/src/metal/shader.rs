@@ -639,6 +639,7 @@ fn translate_raw_builtin(
             buffer: v.buffer,
             texture: v.texture,
             sampler: v.sampler.map(|BindSamplerTarget::Resource(s)| s),
+            external_texture: v.external_texture.map(|e| (e.planes, e.params)),
             mutable: v.mutable,
         })
         .collect();
@@ -648,14 +649,20 @@ fn translate_raw_builtin(
         constants: point.constants,
         bindings: &bindings,
         immediates_buffer: resources.immediates_buffer,
+        sizes_buffer: resources.sizes_buffer,
     };
     let out = (table.emit_msl)(parsed, &req)?;
+    let sized = out
+        .sized_bindings
+        .into_iter()
+        .map(|(group, binding)| (ResourceBinding { group, binding }, 0))
+        .collect();
     Ok(Msl {
         source: out.source,
         function: out.function,
-        sized: Vec::new(),
+        sized,
         workgroup: out.workgroup,
-        workgroup_memory: Vec::new(),
+        workgroup_memory: out.workgroup_memory,
     })
 }
 

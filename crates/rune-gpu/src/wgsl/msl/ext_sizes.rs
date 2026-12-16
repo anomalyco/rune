@@ -1,0 +1,719 @@
+//! MSL lowering for untyped `vecN` constructor inference, `texture_external` and
+//! `textureSampleBaseClampToEdge`, `_mslBufferSizes` / `arrayLength`, and `var<workgroup>` sizing
+//! and zero-initialization.
+
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+
+use super::bindings::{alloc_helper_name, collect_module_names};
+use super::helpers::{
+    bin_op_str, builtin_attr_name, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar,
+    msl_type_from_resolved,
+};
+use super::stage_in::StageInPlan;
+use super::MslWriter;
+use crate::wgsl::ast::*;
+use crate::wgsl::check::{
+    ConstValue, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims,
+};
+
+/// Collision-free identifiers for synthesized module-scope MSL types, parameters, and helpers.
+pub(super) struct MslHelperNames {
+    pub(super) mat_mul_assign: String,
+    pub(super) tex_dims2: String,
+    pub(super) tex_dims3: String,
+    pub(super) ext_transfer: String,
+    pub(super) ext_params: String,
+    pub(super) ext_convert: String,
+    pub(super) ext_dims: String,
+    pub(super) ext_sample: String,
+    pub(super) ext_load: String,
+    pub(super) sample2d_clamp: String,
+    pub(super) sizes_struct: String,
+    pub(super) sizes_param: String,
+}
+
+impl MslHelperNames {
+    pub(super) fn allocate(module: &ValidatedModule) -> Self {
+        let mut used = collect_module_names(module);
+        Self {
+            mat_mul_assign: alloc_helper_name(&mut used, "_rune_mat_mul_assign"),
+            tex_dims2: alloc_helper_name(&mut used, "_rune_tex_dims2"),
+            tex_dims3: alloc_helper_name(&mut used, "_rune_tex_dims3"),
+            ext_transfer: alloc_helper_name(&mut used, "_RuneExtTexTransfer"),
+            ext_params: alloc_helper_name(&mut used, "_RuneExtTexParams"),
+            ext_convert: alloc_helper_name(&mut used, "_rune_ext_convert"),
+            ext_dims: alloc_helper_name(&mut used, "_rune_ext_dims"),
+            ext_sample: alloc_helper_name(&mut used, "_rune_ext_sample_clamp_to_edge"),
+            ext_load: alloc_helper_name(&mut used, "_rune_ext_load"),
+            sample2d_clamp: alloc_helper_name(&mut used, "_rune_sample2d_clamp_to_edge"),
+            sizes_struct: alloc_helper_name(&mut used, "_mslBufferSizes"),
+            sizes_param: alloc_helper_name(&mut used, "_buffer_sizes"),
+        }
+    }
+}
+
+/// Emits `struct _mslBufferSizes { uint size0; ... };`.
+pub(super) fn write_sizes_struct(out: &mut String, struct_name: &str, count: usize) {
+    writeln!(out, "struct {struct_name} {{").ok();
+    for i in 0..count {
+        writeln!(out, "    uint size{i};").ok();
+    }
+    out.push_str("};\n\n");
+}
+
+/// Returns the raw MSL byte size of a `var<workgroup>` global (unrounded; Metal rounds up to 16B).
+pub(super) fn msl_workgroup_type_size(ty: &Type, module: &ValidatedModule) -> u32 {
+    match ty {
+        Type::Scalar(s) | Type::Atomic(s) => s.size(),
+        Type::Vec(3, s) => s.size().saturating_mul(4),
+        Type::Vec(n, s) => s.size().saturating_mul(u32::from(*n)),
+        Type::Mat(c, r, s) => {
+            let col = if *r == 3 { s.size() * 4 } else { s.size() * u32::from(*r) };
+            col.saturating_mul(u32::from(*c))
+        }
+        Type::Array { len: Some(n), stride, .. } => stride.saturating_mul(*n),
+        Type::Struct(sn) => module.struct_layout(sn).map_or(0, |sl| sl.size),
+        _ => 0,
+    }
+}
+
+/// Returns the emitted MSL parameter name if `f` already binds `@builtin(local_invocation_index)`.
+pub(super) fn existing_local_idx_param(
+    f: &FnDecl,
+    stage_in: Option<&StageInPlan>,
+) -> Option<String> {
+    if let Some(plan) = stage_in {
+        return plan.extra_params.iter().find_map(|ep| {
+            ep.strip_suffix(" [[thread_index_in_threadgroup]]")?
+                .rsplit_once(' ')
+                .map(|(_, name)| name.to_owned())
+        });
+    }
+    f.params
+        .iter()
+        .find(|p| builtin_attr_name(&p.attrs) == Some("local_invocation_index"))
+        .map(|p| msl_ident(&p.name))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarClass {
+    Concrete(Scalar),
+    AbstractFloat,
+    AbstractInt,
+    Unknown,
+}
+
+pub(super) fn scalar_of_type(ty: &Type) -> Option<Scalar> {
+    match ty {
+        Type::Scalar(s) | Type::Atomic(s) | Type::Vec(_, s) | Type::Mat(_, _, s) => Some(*s),
+        Type::Ptr { inner, .. } => scalar_of_type(inner),
+        _ => None,
+    }
+}
+
+fn resolved_scalar_class(ty: Option<Type>) -> ScalarClass {
+    ty.as_ref().and_then(scalar_of_type).map_or(ScalarClass::Unknown, ScalarClass::Concrete)
+}
+
+fn merge_scalar_class(a: ScalarClass, b: ScalarClass) -> ScalarClass {
+    match (a, b) {
+        (ScalarClass::Concrete(s), _) | (_, ScalarClass::Concrete(s)) => ScalarClass::Concrete(s),
+        (ScalarClass::AbstractFloat, _) | (_, ScalarClass::AbstractFloat) => {
+            ScalarClass::AbstractFloat
+        }
+        (ScalarClass::AbstractInt, _) | (_, ScalarClass::AbstractInt) => ScalarClass::AbstractInt,
+        (ScalarClass::Unknown, ScalarClass::Unknown) => ScalarClass::Unknown,
+    }
+}
+
+fn preferred_scalar(cls: ScalarClass, expected: Option<Scalar>) -> Option<Scalar> {
+    match cls {
+        ScalarClass::Concrete(s) => Some(s),
+        ScalarClass::AbstractFloat => {
+            Some(if expected == Some(Scalar::F16) { Scalar::F16 } else { Scalar::F32 })
+        }
+        ScalarClass::AbstractInt | ScalarClass::Unknown => expected,
+    }
+}
+
+fn resolve_vec_scalar(cls: ScalarClass, expected: Option<Scalar>) -> Scalar {
+    match cls {
+        ScalarClass::Concrete(s) => s,
+        ScalarClass::AbstractFloat => {
+            if expected == Some(Scalar::F16) { Scalar::F16 } else { Scalar::F32 }
+        }
+        ScalarClass::AbstractInt => expected.unwrap_or(Scalar::I32),
+        ScalarClass::Unknown => expected.unwrap_or(Scalar::F32),
+    }
+}
+
+fn is_float_only_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "acos" | "acosh" | "asin" | "asinh" | "atan" | "atan2" | "atanh" | "ceil" | "cos"
+            | "cosh" | "cross" | "degrees" | "distance" | "dpdx" | "dpdxCoarse" | "dpdxFine"
+            | "dpdy" | "dpdyCoarse" | "dpdyFine" | "exp" | "exp2" | "faceForward" | "floor"
+            | "fma" | "fract" | "fwidth" | "fwidthCoarse" | "fwidthFine" | "inverseSqrt"
+            | "length" | "log" | "log2" | "mix" | "modf" | "normalize" | "pow" | "quantizeToF16"
+            | "radians" | "reflect" | "refract" | "round" | "saturate" | "sin" | "sinh"
+            | "smoothstep" | "sqrt" | "step" | "tan" | "tanh" | "trunc"
+    )
+}
+
+fn unwrap_addr_of(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Unary { op: UnOp::AddrOf, expr } => expr,
+        other => other,
+    }
+}
+
+fn combine_binary_types(op: BinOp, lt: Option<Type>, rt: Option<Type>) -> Option<Type> {
+    if op == BinOp::Mul {
+        match (lt, rt) {
+            (Some(Type::Mat(_, r, ms)), Some(Type::Vec(..))) => return Some(Type::Vec(r, ms)),
+            (Some(Type::Vec(..)), Some(Type::Mat(c, _, ms))) => return Some(Type::Vec(c, ms)),
+            (Some(Type::Mat(_, r, ms)), Some(Type::Mat(c, _, _))) => {
+                return Some(Type::Mat(c, r, ms));
+            }
+            (l, r) => return combine_binary_types(BinOp::Add, l, r),
+        }
+    }
+    match (lt, rt) {
+        (Some(m @ Type::Mat(..)), _) | (_, Some(m @ Type::Mat(..))) => Some(m),
+        (Some(v @ Type::Vec(..)), _) | (_, Some(v @ Type::Vec(..))) => Some(v),
+        (l, r) => l.or(r),
+    }
+}
+
+impl<'a> MslWriter<'a> {
+    pub(super) fn write_workgroup_zero_init(&mut self, li_name: &str) {
+        writeln!(self.out, "    if ({li_name} == 0u) {{").ok();
+        let globals = self.workgroup_globals.clone();
+        for (name, ty) in &globals {
+            self.write_zero_init_target(name, ty, 2);
+        }
+        writeln!(self.out, "    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);").ok();
+    }
+
+    fn write_zero_init_target(&mut self, target: &str, ty: &Type, indent: usize) {
+        let pad = "    ".repeat(indent);
+        match ty {
+            Type::Atomic(s) => {
+                let z = if *s == Scalar::I32 { "0" } else { "0u" };
+                writeln!(self.out, "{pad}atomic_store_explicit(&({target}), {z}, memory_order_relaxed);").ok();
+            }
+            Type::Scalar(s) => {
+                let z = match s {
+                    Scalar::Bool => "false",
+                    Scalar::I32 => "0",
+                    Scalar::U32 => "0u",
+                    Scalar::F16 => "0.0h",
+                    Scalar::F32 => "0.0f",
+                };
+                writeln!(self.out, "{pad}{target} = {z};").ok();
+            }
+            Type::Vec(n, Scalar::Bool) => {
+                writeln!(self.out, "{pad}{target} = bool{n}(false);").ok();
+            }
+            Type::Vec(n, s) => {
+                writeln!(self.out, "{pad}{target} = {}{n}(0);", msl_scalar(*s)).ok();
+            }
+            Type::Mat(c, r, s) => {
+                let z = if *s == Scalar::F16 { "0.0h" } else { "0.0f" };
+                writeln!(self.out, "{pad}{target} = {}{c}x{r}({z});", msl_scalar(*s)).ok();
+            }
+            Type::Array { elem, len: Some(n), .. } => {
+                let idx = self.alloc_numbered("_rune_zi");
+                writeln!(self.out, "{pad}for (uint {idx} = 0u; {idx} < {n}u; {idx}++) {{").ok();
+                self.write_zero_init_target(&format!("{target}[{idx}]"), elem, indent + 1);
+                writeln!(self.out, "{pad}}}").ok();
+            }
+            Type::Struct(sn) => {
+                let Some(fields) = self.module.struct_layout(sn).map(|sl| {
+                    sl.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect::<Vec<_>>()
+                }) else {
+                    return;
+                };
+                for (fname, fty) in &fields {
+                    self.write_zero_init_target(&format!("{target}.{}", msl_ident(fname)), fty, indent);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn try_emit_array_length(&self, arg: &Expr) -> Option<String> {
+        self.sizes_buffer?;
+        let sizes = &self.names.sizes_param;
+        let (idx, offset, elem) = match unwrap_addr_of(arg) {
+            Expr::Ident(name) => {
+                let &idx = self.sized_indices.get(name)?;
+                let g = self.globals.iter().find(|g| g.name == *name)?;
+                let Type::Array { elem, len: None, .. } = &g.ty else { return None };
+                (idx, 0u32, elem)
+            }
+            Expr::Member { base, field } => {
+                let root = match base.as_ref() {
+                    Expr::Unary { op: UnOp::Deref, expr } => expr.as_ref(),
+                    other => other,
+                };
+                let Expr::Ident(name) = root else { return None };
+                let &idx = self.sized_indices.get(name)?;
+                let g = self.globals.iter().find(|g| g.name == *name)?;
+                let Type::Struct(sn) = &g.ty else { return None };
+                let fl = self.module.struct_layout(sn)?.fields.iter().find(|f| f.name == *field)?;
+                let Type::Array { elem, len: None, .. } = &fl.ty else { return None };
+                (idx, fl.offset, elem)
+            }
+            _ => return None,
+        };
+        let elem_ty = msl_type_from_resolved(elem);
+        if offset == 0 {
+            Some(format!("uint({sizes}.size{idx} / sizeof({elem_ty}))"))
+        } else {
+            Some(format!("uint(({sizes}.size{idx} - {offset}u) / sizeof({elem_ty}))"))
+        }
+    }
+
+    fn args_scalar_class(&self, args: &[Expr]) -> ScalarClass {
+        args.iter().fold(ScalarClass::Unknown, |acc, a| {
+            merge_scalar_class(acc, self.msl_expr_scalar_class(a))
+        })
+    }
+
+    fn float_builtin_scalar(&self, args: &[Expr], expected: Option<Scalar>) -> Scalar {
+        let has_f16 = expected == Some(Scalar::F16)
+            || args.iter().any(|a| self.msl_expr_scalar_class(a) == ScalarClass::Concrete(Scalar::F16));
+        if has_f16 { Scalar::F16 } else { Scalar::F32 }
+    }
+
+    fn msl_expr_scalar_class(&self, expr: &Expr) -> ScalarClass {
+        match expr {
+            Expr::Lit(Literal::Bool(_)) => ScalarClass::Concrete(Scalar::Bool),
+            Expr::Lit(Literal::Int(_, Some('u'))) => ScalarClass::Concrete(Scalar::U32),
+            Expr::Lit(Literal::Int(_, Some('i'))) => ScalarClass::Concrete(Scalar::I32),
+            Expr::Lit(Literal::Int(_, _)) => ScalarClass::AbstractInt,
+            Expr::Lit(Literal::Float(_, Some('h'))) => ScalarClass::Concrete(Scalar::F16),
+            Expr::Lit(Literal::Float(_, Some('f'))) => ScalarClass::Concrete(Scalar::F32),
+            Expr::Lit(Literal::Float(_, _)) => ScalarClass::AbstractFloat,
+            Expr::Ident(name) => {
+                if let Some(ty) = self.local_tys.get(name) {
+                    return scalar_of_type(ty).map_or(ScalarClass::Unknown, ScalarClass::Concrete);
+                }
+                if self.locals.contains_key(name) {
+                    return ScalarClass::Unknown;
+                }
+                if let Some(cv) = self.module.const_value(name) {
+                    return match cv {
+                        ConstValue::AbstractInt(_) => ScalarClass::AbstractInt,
+                        ConstValue::AbstractFloat(_) => ScalarClass::AbstractFloat,
+                        ConstValue::I32(_) => ScalarClass::Concrete(Scalar::I32),
+                        ConstValue::U32(_) => ScalarClass::Concrete(Scalar::U32),
+                        ConstValue::F32(_) => ScalarClass::Concrete(Scalar::F32),
+                        ConstValue::Bool(_) => ScalarClass::Concrete(Scalar::Bool),
+                    };
+                }
+                resolved_scalar_class(self.resolve_expr_type(expr))
+            }
+            Expr::Unary { op: UnOp::Not, .. } => ScalarClass::Concrete(Scalar::Bool),
+            Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => self.msl_expr_scalar_class(expr),
+            Expr::Unary { expr: inner, .. } => {
+                resolved_scalar_class(self.resolve_msl_expr_type(inner, None))
+            }
+            Expr::Binary { op, left, right } => match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                | BinOp::LogAnd | BinOp::LogOr => ScalarClass::Concrete(Scalar::Bool),
+                BinOp::Shl | BinOp::Shr => self.msl_expr_scalar_class(left),
+                _ => merge_scalar_class(
+                    self.msl_expr_scalar_class(left),
+                    self.msl_expr_scalar_class(right),
+                ),
+            },
+            Expr::Member { base, field } => {
+                let is_swizzle = matches!(field.len(), 1..=4)
+                    && field.bytes().all(|b| b"xyzwrgba".contains(&b));
+                if is_swizzle
+                    && matches!(
+                        base.as_ref(),
+                        Expr::Call { callee, .. } if matches!(callee.as_str(), "vec2" | "vec3" | "vec4")
+                    )
+                {
+                    return self.msl_expr_scalar_class(base);
+                }
+                resolved_scalar_class(self.resolve_msl_expr_type(expr, None))
+            }
+            Expr::Call { callee, template_args, args }
+                if matches!(callee.as_str(), "vec2" | "vec3" | "vec4")
+                    && template_args.is_empty() =>
+            {
+                self.args_scalar_class(args)
+            }
+            Expr::Call { callee, args, .. } if is_float_only_builtin(callee) => {
+                ScalarClass::Concrete(self.float_builtin_scalar(args, None))
+            }
+            _ => resolved_scalar_class(self.resolve_msl_expr_type(expr, None)),
+        }
+    }
+
+    fn shared_binary_scalar(&self, left: &Expr, right: &Expr, expected: Option<Scalar>) -> Option<Scalar> {
+        let cls = merge_scalar_class(self.msl_expr_scalar_class(left), self.msl_expr_scalar_class(right));
+        preferred_scalar(cls, expected)
+    }
+
+    pub(super) fn resolve_msl_expr_type(&self, expr: &Expr, expected: Option<Scalar>) -> Option<Type> {
+        match expr {
+            Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => {
+                self.resolve_msl_expr_type(expr, expected)
+            }
+            Expr::Unary { op: UnOp::Deref, expr } => match self.resolve_msl_expr_type(expr, None)? {
+                Type::Ptr { inner, .. } => Some(*inner),
+                other => Some(other),
+            },
+            Expr::Member { base, field } => {
+                let base_ty = match self.resolve_msl_expr_type(base, None)? {
+                    Type::Ptr { inner, .. } => *inner,
+                    other => other,
+                };
+                match base_ty {
+                    Type::Struct(sn) => self
+                        .module
+                        .struct_layout(&sn)?
+                        .fields
+                        .iter()
+                        .find(|f| f.name == *field)
+                        .map(|f| f.ty.clone()),
+                    Type::Vec(_, s) => match field.len() {
+                        1 => Some(Type::Scalar(s)),
+                        2..=4 => Some(Type::Vec(field.len() as u8, s)),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            Expr::Binary { op, left, right } => match op {
+                BinOp::LogAnd | BinOp::LogOr | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le
+                | BinOp::Gt | BinOp::Ge => self.resolve_expr_type(expr),
+                BinOp::Shl | BinOp::Shr => self.resolve_msl_expr_type(left, expected),
+                _ => {
+                    let s = self.shared_binary_scalar(left, right, expected);
+                    let lt = self.resolve_msl_expr_type(left, s);
+                    let rt = self.resolve_msl_expr_type(right, s);
+                    combine_binary_types(*op, lt, rt)
+                }
+            },
+            Expr::Call { callee, template_args, args } => match callee.as_str() {
+                "vec2" | "vec3" | "vec4" if template_args.is_empty() => Some(Type::Vec(
+                    callee.as_bytes()[3] - b'0',
+                    resolve_vec_scalar(self.args_scalar_class(args), expected),
+                )),
+                "arrayLength" | "textureNumLayers" | "textureNumLevels" | "textureNumSamples"
+                | "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm"
+                | "pack4x8unorm" => Some(Type::Scalar(Scalar::U32)),
+                "textureDimensions" => {
+                    Some(Type::Vec(if self.is_texture_3d(args.first()) { 3 } else { 2 }, Scalar::U32))
+                }
+                "length" | "distance" | "textureSampleCompare" | "textureSampleCompareLevel" => {
+                    Some(Type::Scalar(self.float_builtin_scalar(args, expected)))
+                }
+                "dot" => Some(Type::Scalar(resolve_vec_scalar(self.args_scalar_class(args), expected))),
+                "any" | "all" => Some(Type::Scalar(Scalar::Bool)),
+                "select" if args.len() == 3 => {
+                    let s = preferred_scalar(self.args_scalar_class(&args[..2]), expected);
+                    self.resolve_msl_expr_type(&args[0], s)
+                        .or_else(|| self.resolve_msl_expr_type(&args[1], s))
+                }
+                "min" | "max" | "clamp" | "abs" | "sign" => {
+                    let s = preferred_scalar(self.args_scalar_class(args), expected);
+                    let width = args.iter().find_map(|a| match self.resolve_msl_expr_type(a, s) {
+                        Some(Type::Vec(n, _)) => Some(n),
+                        _ => None,
+                    });
+                    let scalar = s.or_else(|| {
+                        args.iter()
+                            .find_map(|a| self.resolve_msl_expr_type(a, None))
+                            .as_ref()
+                            .and_then(scalar_of_type)
+                    })?;
+                    Some(width.map_or(Type::Scalar(scalar), |n| Type::Vec(n, scalar)))
+                }
+                c if is_float_only_builtin(c) => {
+                    let s = self.float_builtin_scalar(args, expected);
+                    let width = args.iter().find_map(|a| match self.resolve_msl_expr_type(a, Some(s)) {
+                        Some(Type::Vec(n, _)) => Some(n),
+                        _ => None,
+                    });
+                    Some(width.map_or(Type::Scalar(s), |n| Type::Vec(n, s)))
+                }
+                "textureSampleBaseClampToEdge" | "textureGatherCompare" => {
+                    Some(Type::Vec(4, Scalar::F32))
+                }
+                "textureSample" | "textureSampleLevel" | "textureSampleBias"
+                | "textureSampleGrad" | "textureLoad" => {
+                    Some(Type::Vec(4, self.texture_read_scalar(args.first()).unwrap_or(Scalar::F32)))
+                }
+                "atomicLoad" | "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin"
+                | "atomicAnd" | "atomicOr" | "atomicXor" | "atomicExchange" => {
+                    let s = args
+                        .first()
+                        .and_then(|a| self.resolve_expr_type(unwrap_addr_of(a)))
+                        .as_ref()
+                        .and_then(scalar_of_type)
+                        .unwrap_or(Scalar::U32);
+                    Some(Type::Scalar(s))
+                }
+                _ => self.resolve_expr_type(expr),
+            },
+            _ => self.resolve_expr_type(expr),
+        }
+    }
+
+    fn ctor_expected_scalar(&self, callee: &str, template_args: &[TemplateArg]) -> Option<Scalar> {
+        let tpl = || match template_args.first() {
+            Some(TemplateArg::Type(t)) => self.resolve_type_expr(t).as_ref().and_then(scalar_of_type),
+            _ => None,
+        };
+        match callee {
+            "f32" | "vec2f" | "vec3f" | "vec4f" => Some(Scalar::F32),
+            "f16" | "vec2h" | "vec3h" | "vec4h" => Some(Scalar::F16),
+            "i32" | "vec2i" | "vec3i" | "vec4i" => Some(Scalar::I32),
+            "u32" | "vec2u" | "vec3u" | "vec4u" => Some(Scalar::U32),
+            "bool" => Some(Scalar::Bool),
+            "vec2" | "vec3" | "vec4" => tpl(),
+            other => parse_mat_alias(other)
+                .map(|(_, _, s)| s)
+                .or_else(|| parse_mat_dims(other).map(|_| tpl().unwrap_or(Scalar::F32)))
+                .or_else(|| self.module.aliases.get(other).and_then(scalar_of_type)),
+        }
+    }
+
+    fn call_arg_expected(
+        &self,
+        callee: &str,
+        template_args: &[TemplateArg],
+        args: &[Expr],
+        idx: usize,
+        expected: Option<Scalar>,
+    ) -> Option<Scalar> {
+        match callee {
+            "bitcast" => None,
+            "select" if idx == 2 => Some(Scalar::Bool),
+            "select" => preferred_scalar(self.args_scalar_class(&args[..args.len().min(2)]), expected),
+            "min" | "max" | "clamp" | "abs" | "sign" | "dot" => {
+                preferred_scalar(self.args_scalar_class(args), expected)
+            }
+            "ldexp" => Some(if idx == 1 { Scalar::I32 } else { self.float_builtin_scalar(args, expected) }),
+            c if is_float_only_builtin(c) => Some(self.float_builtin_scalar(args, expected)),
+            "textureSample" | "textureSampleLevel" | "textureSampleBias" | "textureSampleGrad"
+            | "textureSampleCompare" | "textureSampleCompareLevel"
+            | "textureSampleBaseClampToEdge" | "textureGatherCompare" => {
+                (idx == 2).then_some(Scalar::F32)
+            }
+            "textureGather" => {
+                (idx == if self.is_texture_expr(args.first()) { 2 } else { 3 }).then_some(Scalar::F32)
+            }
+            "textureLoad" | "textureStore" => (idx == 1).then_some(Scalar::I32),
+            _ => {
+                let struct_name = if self.struct_names.contains(callee) {
+                    Some(callee)
+                } else if let Some(Type::Struct(sn)) = self.module.aliases.get(callee) {
+                    Some(sn.as_str())
+                } else {
+                    None
+                };
+                if let Some(sn) = struct_name {
+                    return self
+                        .module
+                        .struct_layout(sn)
+                        .and_then(|sl| sl.fields.get(idx))
+                        .and_then(|f| scalar_of_type(&f.ty));
+                }
+                self.ctor_expected_scalar(callee, template_args).or_else(|| {
+                    self.module
+                        .ast
+                        .functions
+                        .iter()
+                        .find(|f| f.name == callee)
+                        .and_then(|f| f.params.get(idx))
+                        .and_then(|p| self.resolve_type_expr(&p.ty))
+                        .as_ref()
+                        .and_then(scalar_of_type)
+                })
+            }
+        }
+    }
+
+    pub(super) fn emit_expr_with_expected(&self, expr: &Expr, expected: Option<Scalar>) -> String {
+        match expr {
+            Expr::Lit(Literal::Bool(b)) => if *b { "true" } else { "false" }.to_owned(),
+            Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
+            Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
+            Expr::Lit(Literal::Float(v, sfx)) => format_msl_float(*v, *sfx),
+            Expr::Ident(name) => self.renames.get(name).cloned().unwrap_or_else(|| msl_ident(name)),
+            Expr::Unary { op, expr } => {
+                if *op == UnOp::Neg
+                    && let Some(Type::Mat(_, _, s)) = self.resolve_msl_expr_type(expr, expected)
+                {
+                    let one = if s == Scalar::F16 { "-1.0h" } else { "-1.0f" };
+                    return format!("({} * {one})", self.emit_expr_with_expected(expr, Some(s)));
+                }
+                let (op_s, sub_exp) = match op {
+                    UnOp::Neg => ("-", expected),
+                    UnOp::Not => ("!", Some(Scalar::Bool)),
+                    UnOp::BitNot => ("~", expected),
+                    UnOp::AddrOf => ("&", None),
+                    UnOp::Deref => ("*", expected),
+                };
+                format!("({op_s}{})", self.emit_expr_with_expected(expr, sub_exp))
+            }
+            Expr::Binary { op, left, right } => {
+                let (le, re) = match op {
+                    BinOp::LogAnd | BinOp::LogOr => (Some(Scalar::Bool), Some(Scalar::Bool)),
+                    BinOp::Shl | BinOp::Shr => (expected, Some(Scalar::U32)),
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let s = self.shared_binary_scalar(left, right, None);
+                        (s, s)
+                    }
+                    _ => {
+                        let s = self.shared_binary_scalar(left, right, expected);
+                        (s, s)
+                    }
+                };
+                format!(
+                    "({} {} {})",
+                    self.emit_expr_with_expected(left, le),
+                    bin_op_str(*op),
+                    self.emit_expr_with_expected(right, re),
+                )
+            }
+            Expr::Member { base, field } => {
+                format!("{}.{}", self.emit_expr_with_expected(base, None), msl_ident(field))
+            }
+            Expr::Index { base, index } => {
+                let suffix = if self.is_wrapped_msl_uniform_array(base) { ".v" } else { "" };
+                format!(
+                    "{}[{}]{suffix}",
+                    self.emit_expr_with_expected(base, None),
+                    self.emit_expr_with_expected(index, None),
+                )
+            }
+            Expr::Call { callee, template_args, args } => {
+                self.emit_call_with_expected(callee, template_args, args, expected)
+            }
+        }
+    }
+
+    fn emit_call_with_expected(
+        &self,
+        callee: &str,
+        template_args: &[TemplateArg],
+        args: &[Expr],
+        expected: Option<Scalar>,
+    ) -> String {
+        if matches!(callee, "vec2" | "vec3" | "vec4") && template_args.is_empty() {
+            let scalar = resolve_vec_scalar(self.args_scalar_class(args), expected);
+            let emitted: Vec<String> =
+                args.iter().map(|e| self.emit_expr_with_expected(e, Some(scalar))).collect();
+            return format!("{}{}({})", msl_scalar(scalar), &callee[3..4], emitted.join(", "));
+        }
+        if callee == "arrayLength"
+            && args.len() == 1
+            && let Some(expr) = self.try_emit_array_length(&args[0])
+        {
+            return expr;
+        }
+        if callee == "array" {
+            let elem_exp = match template_args.first() {
+                Some(TemplateArg::Type(t)) => self.resolve_type_expr(t).as_ref().and_then(scalar_of_type),
+                _ => preferred_scalar(self.args_scalar_class(args), expected),
+            };
+            let emitted: Vec<String> =
+                args.iter().map(|e| self.emit_expr_with_expected(e, elem_exp)).collect();
+            let elem_ty = match template_args.first() {
+                Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                _ => args
+                    .first()
+                    .and_then(|e| self.resolve_msl_expr_type(e, elem_exp))
+                    .map(|t| msl_type_from_resolved(&t))
+                    .unwrap_or_else(|| infer_msl_elem_type(args.first())),
+            };
+            return format!("metal::array<{elem_ty}, {}>{{{}}}", emitted.len(), emitted.join(", "));
+        }
+        let a: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let exp = self.call_arg_expected(callee, template_args, args, i, expected);
+                self.emit_expr_with_expected(e, exp)
+            })
+            .collect();
+        if let Some(tex) = self.emit_msl_texture_call(callee, args, &a) {
+            return tex;
+        }
+        match callee {
+            "bitcast" if a.len() == 1 => {
+                let target = match template_args.first() {
+                    Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                    _ => "float".to_owned(),
+                };
+                format!("as_type<{target}>({})", a[0])
+            }
+            "dpdx" if a.len() == 1 => format!("dfdx({})", a[0]),
+            "dpdy" if a.len() == 1 => format!("dfdy({})", a[0]),
+            "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
+            "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
+            "workgroupBarrier" => "threadgroup_barrier(mem_flags::mem_threadgroup)".to_owned(),
+            "storageBarrier" => "threadgroup_barrier(mem_flags::mem_device)".to_owned(),
+            "atomicLoad" if a.len() == 1 => format!("atomic_load_explicit({}, memory_order_relaxed)", a[0]),
+            "atomicStore" if a.len() == 2 => format!("atomic_store_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicAdd" if a.len() == 2 => format!("atomic_fetch_add_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicSub" if a.len() == 2 => format!("atomic_fetch_sub_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicMax" if a.len() == 2 => format!("atomic_fetch_max_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicMin" if a.len() == 2 => format!("atomic_fetch_min_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicAnd" if a.len() == 2 => format!("atomic_fetch_and_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicOr" if a.len() == 2 => format!("atomic_fetch_or_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicXor" if a.len() == 2 => format!("atomic_fetch_xor_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "atomicExchange" if a.len() == 2 => format!("atomic_exchange_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
+            "select" if a.len() == 3 => format!("metal::select({}, {}, {})", a[0], a[1], a[2]),
+            _ if self.struct_names.contains(callee) => format!("{callee}{{{}}}", a.join(", ")),
+            _ => {
+                if let Some(msl_ty) = self.msl_ctor_name(callee, template_args) {
+                    return if self.struct_names.contains(&msl_ty) {
+                        format!("{msl_ty}{{{}}}", a.join(", "))
+                    } else {
+                        format!("{msl_ty}({})", a.join(", "))
+                    };
+                }
+                let pass_sizes = self.sizes_buffer.is_some() && self.array_len_fns.contains(callee);
+                if self.helper_names.contains(callee)
+                    && (!self.globals.is_empty() || !self.private_globals.is_empty() || pass_sizes)
+                {
+                    let mut full = a;
+                    for g in &self.globals {
+                        if g.ty == Type::TextureExternal {
+                            for sfx in ["p0", "p1", "p2", "params"] {
+                                full.push(format!("{}_{sfx}", g.name));
+                            }
+                        } else {
+                            full.push(g.name.clone());
+                        }
+                    }
+                    for pg in &self.private_globals {
+                        let arg = self
+                            .private_arg_names
+                            .get(&pg.name)
+                            .cloned()
+                            .unwrap_or_else(|| msl_ident(&pg.name));
+                        full.push(arg);
+                    }
+                    if pass_sizes {
+                        full.push(self.names.sizes_param.clone());
+                    }
+                    return format!("{callee}({})", full.join(", "));
+                }
+                format!("{callee}({})", a.join(", "))
+            }
+        }
+    }
+}
