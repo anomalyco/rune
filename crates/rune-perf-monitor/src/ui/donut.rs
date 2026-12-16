@@ -52,7 +52,26 @@ pub fn extract_stage_slices(
             ms: pacing_ms,
         });
     }
-    slices.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    if !slices.is_sorted_by(|a, b| b.ms.total_cmp(&a.ms).is_le()) {
+        let mut order: [usize; STAGE_DEFS.len() + 1] = core::array::from_fn(|i| i);
+        let order = &mut order[..slices.len()];
+        order.sort_unstable_by(|&a, &b| {
+            slices[b]
+                .ms
+                .total_cmp(&slices[a].ms)
+                .then_with(|| a.cmp(&b))
+        });
+        for start in 0..order.len() {
+            let mut cur = start;
+            while order[cur] != start {
+                let next = order[cur];
+                order[cur] = cur;
+                slices.swap(cur, next);
+                cur = next;
+            }
+            order[cur] = cur;
+        }
+    }
 
     let measured_sum = known_sum + pacing_ms + explicit_other;
     let mut total = known_sum + pacing_ms;

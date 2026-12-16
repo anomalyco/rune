@@ -234,8 +234,11 @@ impl TreeState {
     }
 
     pub fn sort_by(&mut self, cmp: &mut dyn FnMut(usize, usize) -> Ordering) {
-        for n in &mut self.nodes { n.children.sort_by(|&a, &b| cmp(a, b)); }
-        self.roots.sort_by(|&a, &b| cmp(a, b));
+        let mut scratch = Vec::new();
+        for n in &mut self.nodes {
+            sort_indices_stable(&mut n.children, &mut scratch, cmp);
+        }
+        sort_indices_stable(&mut self.roots, &mut scratch, cmp);
         self.dirty();
     }
 
@@ -592,6 +595,22 @@ pub fn aria_tree_item(el: El, item: TreeItemAria<'_>) -> El {
     if let Some(open) = item.expanded { e = e.expanded(open); }
     if let Some((pos, size)) = item.pos_in_set { e = e.position_in_set(pos, size); }
     e
+}
+
+fn sort_indices_stable(
+    slice: &mut [usize],
+    scratch: &mut Vec<(usize, usize)>,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
+) {
+    if slice.is_sorted_by(|&a, &b| cmp(a, b).is_le()) {
+        return;
+    }
+    scratch.clear();
+    scratch.extend(slice.iter().enumerate().map(|(pos, &id)| (id, pos)));
+    scratch.sort_unstable_by(|&(a, pa), &(b, pb)| cmp(a, b).then_with(|| pa.cmp(&pb)));
+    for (dst, &(id, _)) in slice.iter_mut().zip(scratch.iter()) {
+        *dst = id;
+    }
 }
 
 #[cfg(test)]

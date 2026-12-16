@@ -129,7 +129,7 @@ impl PreparedGroups {
             g.range = start..end;
             g.header_length = g.header_length.max(0.0);
         }
-        groups.sort_by_key(|g| (g.range.start, g.range.end));
+        stable_sort_by_key(&mut groups, |g| (g.range.start, g.range.end));
         let mut ranges: Vec<Range<usize>> = groups.iter().map(|g| g.range.clone()).collect();
         rune_headless::tab_strip::normalize_group_ranges(&mut ranges, pinned, count);
         for (g, r) in groups.iter_mut().zip(ranges) {
@@ -470,4 +470,25 @@ pub(super) fn build_ghost(
         float.scale(1.03).scale_motion(rune_motion::motion::MORPH).motion_intent(MotionIntent::OVERSHOOT),
         &k.elevation.floating,
     )
+}
+
+/// Sorts `slice` stably by `key` without instantiating `driftsort`: already-sorted slices exit
+/// with zero allocation; unsorted slices sort original indices via `sort_unstable_by` with an
+/// index tie-breaker and apply the resulting permutation in place.
+pub(super) fn stable_sort_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
+    if slice.is_sorted_by_key(&mut key) {
+        return;
+    }
+    let mut order: Vec<usize> = (0..slice.len()).collect();
+    order.sort_unstable_by(|&a, &b| key(&slice[a]).cmp(&key(&slice[b])).then_with(|| a.cmp(&b)));
+    for start in 0..order.len() {
+        let mut cur = start;
+        while order[cur] != start {
+            let next = order[cur];
+            order[cur] = cur;
+            slice.swap(cur, next);
+            cur = next;
+        }
+        order[cur] = cur;
+    }
 }

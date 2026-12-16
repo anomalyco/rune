@@ -320,7 +320,11 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     };
     let mut title_boxes = Vec::with_capacity(clusters.len());
     let mut order: Vec<usize> = (0..clusters.len()).collect();
-    order.sort_by_key(|&i| depth_of(Some(i)));
+    order.sort_unstable_by(|&a, &b| {
+        depth_of(Some(a))
+            .cmp(&depth_of(Some(b)))
+            .then_with(|| a.cmp(&b))
+    });
     for i in order {
         let b = placed.clusters[i];
         if b == [0.0; 4] {

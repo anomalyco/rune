@@ -53,7 +53,26 @@ pub(super) fn link_inline(
         if found.is_empty() {
             return;
         }
-        found.sort_by_key(|l| l.range.start);
+        if !found.is_sorted_by_key(|l| l.range.start) {
+            let mut order: Vec<usize> = (0..found.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                found[a]
+                    .range
+                    .start
+                    .cmp(&found[b].range.start)
+                    .then_with(|| a.cmp(&b))
+            });
+            for start in 0..order.len() {
+                let mut cur = start;
+                while order[cur] != start {
+                    let next = order[cur];
+                    order[cur] = cur;
+                    found.swap(cur, next);
+                    cur = next;
+                }
+                order[cur] = cur;
+            }
+        }
         let mut last_end = 0usize;
         for l in found {
             if l.range.start < last_end {

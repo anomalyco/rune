@@ -181,7 +181,26 @@ fn apply_edits(raw: &str, mut edits: Vec<InputEdit>) -> Transformed {
     if edits.is_empty() {
         return Transformed::Identity;
     }
-    edits.sort_by_key(|e| e.range.start);
+    if !edits.is_sorted_by_key(|e| e.range.start) {
+        let mut order: Vec<usize> = (0..edits.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            edits[a]
+                .range
+                .start
+                .cmp(&edits[b].range.start)
+                .then_with(|| a.cmp(&b))
+        });
+        for start in 0..order.len() {
+            let mut cur = start;
+            while order[cur] != start {
+                let next = order[cur];
+                order[cur] = cur;
+                edits.swap(cur, next);
+                cur = next;
+            }
+            order[cur] = cur;
+        }
+    }
 
     let mut text = String::with_capacity(raw.len());
     let mut applied: Vec<AppliedEdit> = Vec::with_capacity(edits.len());

@@ -96,7 +96,22 @@ pub(super) fn resolve_spans(
                     let (a, b) = (s.start as usize, s.end as usize);
                     a < b && b <= code.len() && code.is_char_boundary(a) && code.is_char_boundary(b)
                 });
-                raw.sort_by_key(|s| s.start);
+                if !raw.is_sorted_by_key(|s| s.start) {
+                    let mut order: Vec<usize> = (0..raw.len()).collect();
+                    order.sort_unstable_by(|&a, &b| {
+                        raw[a].start.cmp(&raw[b].start).then_with(|| a.cmp(&b))
+                    });
+                    for start in 0..order.len() {
+                        let mut cur = start;
+                        while order[cur] != start {
+                            let next = order[cur];
+                            order[cur] = cur;
+                            raw.swap(cur, next);
+                            cur = next;
+                        }
+                        order[cur] = cur;
+                    }
+                }
                 (SharedSource::new(code), raw.into(), false)
             });
         }

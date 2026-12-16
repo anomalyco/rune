@@ -58,7 +58,22 @@ pub(super) fn collect_binding_names<'a>(pat: &BindingPattern<'a>, out: &mut Vec<
 pub(super) fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
     // Zero-width inserts at `pos` sort BEFORE non-empty edits starting at `pos` so
     // trailing `; exports.a = a;` on statement A is never skipped by adjacent statement B.
-    edits.sort_by_key(|e| (e.start, e.start != e.end, Reverse(e.end)));
+    let key = |e: &Edit| (e.start, e.start != e.end, Reverse(e.end));
+    if !edits.is_sorted_by_key(key) {
+        let mut order: Vec<usize> = (0..edits.len()).collect();
+        order
+            .sort_unstable_by(|&a, &b| key(&edits[a]).cmp(&key(&edits[b])).then_with(|| a.cmp(&b)));
+        for start in 0..order.len() {
+            let mut cur = start;
+            while order[cur] != start {
+                let next = order[cur];
+                order[cur] = cur;
+                edits.swap(cur, next);
+                cur = next;
+            }
+            order[cur] = cur;
+        }
+    }
     let mut out = String::with_capacity(source.len() + 128);
     let mut cursor = 0usize;
     for Edit { start, end, text } in edits {
