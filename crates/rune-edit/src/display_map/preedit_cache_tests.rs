@@ -328,8 +328,9 @@ fn preedit_overlapping_replacement_keeps_display_preedit_start_and_link_spans_on
         MarkRange { start: 0, end: 5, mark: Mark::Link("https://example.com".into()) },
     ]);
     e.set_caret(3);
-    e.set_replacements([(1..4, "R")]);
     e.ime(&Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+    e.set_replacements([(1..4, "R")]);
+    assert_eq!(e.range(), (3, 3));
 
     let (disp, pre) = e.display();
     assert_eq!(disp, "aéかcd");
@@ -353,9 +354,10 @@ fn preedit_overlapping_replacement_keeps_display_preedit_start_and_link_spans_on
         MarkRange { start: 0, end: 10, mark: Mark::Link("https://example.org".into()) },
     ]);
     sel.set_selection(5, 7);
+    sel.ime(&Ime::Preedit("日本語".into(), Some((0, 9)), Vec::new()));
     sel.set_concealed([0..2, 8..10]);
     sel.set_replacements([(2..8, "TOK")]);
-    sel.ime(&Ime::Preedit("日本語".into(), Some((0, 9)), Vec::new()));
+    assert_eq!(sel.range(), (5, 7));
 
     let (disp, pre) = sel.display();
     assert_eq!(disp, "[α日本語]");
@@ -381,8 +383,9 @@ fn preedit_overlapping_replacement_keeps_display_preedit_start_and_link_spans_on
 
     let mut in_concealed = TextEdit::new("abécd");
     in_concealed.set_caret(2);
-    in_concealed.set_concealed([1..4]);
     in_concealed.ime(&Ime::Preedit("か".into(), None, Vec::new()));
+    in_concealed.set_concealed([1..4]);
+    assert_eq!(in_concealed.range(), (2, 2));
     let (disp, pre) = in_concealed.display();
     assert_eq!(disp, "aかcd");
     assert_eq!(pre, Some((1, 4)));
