@@ -116,16 +116,9 @@ impl Instance {
         if p.uv_xy { pair(&mut self.uv, 0); }
         if self.kind() == Some(Kind::Layer) && (dx != 0.0 || dy != 0.0) {
             if self.is_affine_layer() {
-                let [a, b, c, d] = self.border.map(f64::from);
-                let (dx, dy) = (f64::from(dx), f64::from(dy));
-                let delta_x = dx - (a * dx + b * dy);
-                let delta_y = dy - (c * dx + d * dy);
-                if delta_x != 0.0 {
-                    self.uv[0] = (f64::from(self.uv[0]) + delta_x) as f32;
-                }
-                if delta_y != 0.0 {
-                    self.uv[1] = (f64::from(self.uv[1]) + delta_y) as f32;
-                }
+                let [delta_x, delta_y] = affine_translation_delta(self.border, [dx, dy]);
+                nudge(&mut self.uv[0], delta_x);
+                nudge(&mut self.uv[1], delta_y);
             } else if self.is_perspective_layer() {
                 let h = [
                     self.border[0], self.border[1], self.uv[0],
@@ -205,10 +198,9 @@ impl Instance {
             field(h, self.params, false, false);
             if self.is_affine_layer() {
                 let q64 = |v: f64| (v * 64.0).round() as i64;
-                let [a, b, c, d] = self.border.map(f64::from);
-                let [ox, oy] = origin.map(f64::from);
-                h.write_i64(q64(f64::from(self.uv[0]) + (a * ox + b * oy - ox)));
-                h.write_i64(q64(f64::from(self.uv[1]) + (c * ox + d * oy - oy)));
+                let [delta_x, delta_y] = affine_translation_delta(self.border, origin);
+                h.write_i64(q64(f64::from(self.uv[0]) - f64::from(delta_x)));
+                h.write_i64(q64(f64::from(self.uv[1]) - f64::from(delta_y)));
                 h.write_u32(self.uv[2].to_bits());
                 h.write_u32(self.uv[3].to_bits());
             } else {
@@ -226,6 +218,17 @@ impl Instance {
             h.write_u32(word);
         }
     }
+}
+
+/// Conjugation translation delta `[dx - (a * dx + b * dy), dy - (c * dx + d * dy)]` for
+/// `T(dx, dy) * A * T(-dx, -dy)`, evaluated in `f64` to avoid near-identity cancellation and
+/// rounded once to `f32` (`Instance::uv` storage precision) so `Instance::translate_geometry` and
+/// `Instance::hash_relative` cancel the exact same rounded delta.
+#[inline(always)]
+fn affine_translation_delta([a, b, c, d]: [f32; 4], [dx, dy]: [f32; 2]) -> [f32; 2] {
+    let (a, b, c, d) = (f64::from(a), f64::from(b), f64::from(c), f64::from(d));
+    let (dx, dy) = (f64::from(dx), f64::from(dy));
+    [(dx - (a * dx + b * dy)) as f32, (dy - (c * dx + d * dy)) as f32]
 }
 
 #[inline(always)]

@@ -100,35 +100,36 @@ pub fn homography_bounds_f64(r: [f32; 4], h: [f64; 9]) -> Option<[f32; 4]> {
         [f64::from(r[2]), f64::from(r[3])],
         [f64::from(r[0]), f64::from(r[3])],
     ];
-    let ws = poly.map(|[x, y]| h[6] * x + h[7] * y + h[8]);
-    if !ws.iter().all(|w| w.is_finite()) {
+    let verts = poly.map(|[x, y]| [x, y, h[6] * x + h[7] * y + h[8]]);
+    if !verts.iter().all(|v| v[2].is_finite()) {
         return None;
     }
-    let mut clipped = [[0.0f64; 2]; 5];
+    let mut clipped = [[0.0f64; 3]; 5];
     let mut count = 0usize;
 
-    if ws.iter().all(|&w| w >= PERSPECTIVE_W_EPS) {
-        clipped[..4].copy_from_slice(&poly);
+    if verts.iter().all(|v| v[2] >= PERSPECTIVE_W_EPS) {
+        clipped[..4].copy_from_slice(&verts);
         count = 4;
-    } else if ws.iter().any(|&w| w >= PERSPECTIVE_W_EPS) {
-        let mut prev = poly[3];
-        let mut prev_w = ws[3];
-        let mut prev_in = prev_w >= PERSPECTIVE_W_EPS;
-        for (cur, cur_w) in poly.into_iter().zip(ws) {
-            let cur_in = cur_w >= PERSPECTIVE_W_EPS;
+    } else if verts.iter().any(|v| v[2] >= PERSPECTIVE_W_EPS) {
+        let mut prev = verts[3];
+        let mut prev_in = prev[2] >= PERSPECTIVE_W_EPS;
+        for cur in verts {
+            let cur_in = cur[2] >= PERSPECTIVE_W_EPS;
             if cur_in != prev_in {
-                let denom = cur_w - prev_w;
-                let (num, denom) = if denom.is_finite() {
-                    (PERSPECTIVE_W_EPS - prev_w, denom)
+                let (prev_w, cur_w) = (prev[2], cur[2]);
+                let raw_num = PERSPECTIVE_W_EPS - prev_w;
+                let raw_denom = cur_w - prev_w;
+                let (num, denom) = if raw_num.is_finite() && raw_denom.is_finite() {
+                    (raw_num, raw_denom)
                 } else {
-                    let half_denom = 0.5 * cur_w - 0.5 * prev_w;
-                    (0.5 * PERSPECTIVE_W_EPS - 0.5 * prev_w, half_denom)
+                    (0.5 * PERSPECTIVE_W_EPS - 0.5 * prev_w, 0.5 * cur_w - 0.5 * prev_w)
                 };
                 if denom.abs() > 0.0 {
                     let t = (num / denom).clamp(0.0, 1.0);
                     clipped[count] = [
                         prev[0] + (cur[0] - prev[0]) * t,
                         prev[1] + (cur[1] - prev[1]) * t,
+                        PERSPECTIVE_W_EPS,
                     ];
                     count += 1;
                 }
@@ -138,7 +139,6 @@ pub fn homography_bounds_f64(r: [f32; 4], h: [f64; 9]) -> Option<[f32; 4]> {
                 count += 1;
             }
             prev = cur;
-            prev_w = cur_w;
             prev_in = cur_in;
         }
     }
@@ -150,8 +150,7 @@ pub fn homography_bounds_f64(r: [f32; 4], h: [f64; 9]) -> Option<[f32; 4]> {
     let mut y0 = f64::INFINITY;
     let mut x1 = f64::NEG_INFINITY;
     let mut y1 = f64::NEG_INFINITY;
-    for &[x, y] in &clipped[..count] {
-        let w = (h[6] * x + h[7] * y + h[8]).max(PERSPECTIVE_W_EPS);
+    for &[x, y, w] in &clipped[..count] {
         let qx = ((h[0] * x + h[1] * y + h[2]) / w).clamp(-MAX_PROJECTED_COORD, MAX_PROJECTED_COORD);
         let qy = ((h[3] * x + h[4] * y + h[5]) / w).clamp(-MAX_PROJECTED_COORD, MAX_PROJECTED_COORD);
         if !qx.is_finite() || !qy.is_finite() {

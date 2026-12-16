@@ -518,6 +518,14 @@ fn homography_bounds_and_jacobian_guard_inverted_non_finite_and_overflow() {
     let overflow_asym = [1.0e-6, 0.0, 0.0, 0.0, 0.0, 0.0, base, 0.0, -0.5 * base];
     assert_eq!(homography_bounds_f64([-1.0, -1.0, 1.0, 1.0], overflow_asym), Some([0.0, 0.0, 0.5, 0.0]));
 
+    // Preserving `w = PERSPECTIVE_W_EPS` on clipped intersections avoids recomputing `w` from
+    // rounded `(x, y)`, which otherwise loses precision and collapses when `h[6]` is near `f64::MAX`.
+    let clip_plane_huge_w = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0e308, 0.0, 1.0e307];
+    assert_eq!(
+        homography_bounds_f64([-1.0, -1.0, 1.0, 1.0], clip_plane_huge_w),
+        Some([-100_000.0, -1_000_000.0, 0.0, 1_000_000.0]),
+    );
+
     // `homography_jacobian_2x2` validates `h`, `p`, `w`, and finite output on both fast and general paths.
     let id32 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     assert_eq!(homography_jacobian_2x2(id32, [2.0, 3.0]), [1.0, 0.0, 0.0, 1.0]);
@@ -552,8 +560,8 @@ fn affine_translate_and_hash_relative_stay_invariant_at_deep_scroll() {
     let h0 = hash_at(&inst, origin);
 
     inst.translate_geometry(dx, dy);
-    let expected_tx = (5.0_f64 + (f64::from(dx) - f64::from(s) * f64::from(dx))) as f32;
-    let expected_ty = (-4.0_f64 + (f64::from(dy) - f64::from(s) * f64::from(dy))) as f32;
+    let expected_tx = 5.0_f32 + (f64::from(dx) - f64::from(s) * f64::from(dx)) as f32;
+    let expected_ty = -4.0_f32 + (f64::from(dy) - f64::from(s) * f64::from(dy)) as f32;
     assert_eq!(inst.uv[0].to_bits(), expected_tx.to_bits());
     assert_eq!(inst.uv[1].to_bits(), expected_ty.to_bits());
     assert_eq!(hash_at(&inst, [origin[0] + dx, origin[1] + dy]), h0);
@@ -562,6 +570,19 @@ fn affine_translate_and_hash_relative_stay_invariant_at_deep_scroll() {
     assert_eq!(inst.uv[0], 5.0);
     assert_eq!(inst.uv[1], -4.0);
     assert_eq!(hash_at(&inst, origin), h0);
+
+    // Matching `f32` rounding of the `f64` conjugation delta keeps quantized relative translation
+    // invariant even when `|dx - s * dx|` is large enough for `f32` ULP to exceed `1/64` px.
+    let big_dx = 999_900.0_f32;
+    let mut scaled = Instance::begin_layer([0.0, 0.0, 40.0, 20.0], NO_CLIP, LayerSpec::default())
+        .affine([1.3_f32, 0.0, 0.0, 1.3_f32, 0.0, 0.0]);
+    let scaled_h0 = hash_at(&scaled, [0.0, 0.0]);
+    scaled.translate_geometry(big_dx, 0.0);
+    assert_eq!(hash_at(&scaled, [big_dx, 0.0]), scaled_h0);
+    scaled.translate_geometry(-big_dx, 0.0);
+    assert_eq!(scaled.uv[0], 0.0);
+    assert_eq!(scaled.uv[1], 0.0);
+    assert_eq!(hash_at(&scaled, [0.0, 0.0]), scaled_h0);
 
     // Pure identity linear part produces zero conjugation delta and preserves `-0.0` bits.
     let mut id = Instance::begin_layer([0.0, 0.0, 10.0, 10.0], NO_CLIP, LayerSpec::default())
