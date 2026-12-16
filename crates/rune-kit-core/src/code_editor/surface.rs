@@ -157,7 +157,7 @@ impl CodeSurfaceOpts {
     pub(crate) fn resolve_wrap_width(
         &self,
         wrap: bool,
-        gutter_slot: Option<&Rc<RefCell<GutterCaches>>>,
+        gutter_slot: Option<&(Rc<RefCell<GutterCaches>>, Rc<()>)>,
         site_key: u64,
         call_site_key: u64,
         line_count: usize,
@@ -184,12 +184,12 @@ impl CodeSurfaceOpts {
         if let Some(w) = self.wrap_width {
             return ResolvedWrapWidth { wrap_width: Some(w), confirmed: false, expected_gutter_w, pad_x2 };
         }
-        if let Some(slot) = gutter_slot {
+        if let Some((slot, pass)) = gutter_slot {
             let layout_site = self.layout_site_key();
             let model_site = self.model_id.map(|id| hash_of((layout_site, id)));
             let _ = call_site_key;
             let mut caches = slot.borrow_mut();
-            caches.bind_layout_site(site_key, layout_site, model_site);
+            caches.bind_layout_site(site_key, layout_site, model_site, pass);
             if let Some(w) = caches.wrap_width_for_chrome_with_fallback(
                 site_key,
                 layout_site,

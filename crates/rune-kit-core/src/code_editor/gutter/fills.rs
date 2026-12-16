@@ -2,7 +2,7 @@
 //! [`LineNumberGutter`](super::LineNumberGutter), [`CodeEditor`](crate::code_editor::CodeEditor),
 //! and [`CodeView`](crate::code_editor::CodeView).
 
-use rune::{Align, Color, Direction, El, LineFill, MotionIntent, Span, Spring, TextEdit, TextStyle, el, text};
+use rune::{Align, Color, Direction, El, LineFill, MotionIntent, Span, Spring, TextEdit, TextStyle, Transition, el, text};
 
 use super::GutterPlan;
 use super::plan::AlignedGutterLine;
@@ -264,6 +264,7 @@ fn pinned_bg_band(key: String, top: f32, height: f32, color: Color) -> El {
         .a11y_hidden()
         .motion(Spring::NONE)
         .motion_intent(MotionIntent::STEP)
+        .transition(Transition::none())
 }
 
 #[inline]
@@ -277,6 +278,7 @@ fn pinned_left_bar(key: String, top: f32, width: f32, height: f32, color: Color)
         .a11y_hidden()
         .motion(Spring::NONE)
         .motion_intent(MotionIntent::STEP)
+        .transition(Transition::none())
 }
 
 /// Builds full-bleed background bands (and outer-edge `left_bar`s when `include_left_bar` is true,
@@ -380,7 +382,8 @@ pub(in crate::code_editor) fn build_gutter_fills(
                     .inert()
                     .a11y_hidden()
                     .motion(Spring::NONE)
-                    .motion_intent(MotionIntent::STEP),
+                    .motion_intent(MotionIntent::STEP)
+                    .transition(Transition::none()),
             );
             dot_idx += 1;
         }

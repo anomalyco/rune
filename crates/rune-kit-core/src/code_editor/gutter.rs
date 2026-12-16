@@ -481,8 +481,22 @@ pub(super) fn build_gutter(
         gutter = gutter.child(band);
     }
 
-    for fill_el in build_gutter_fills(&plan, row_fills, gutter_fills, pad_l, pad_y) {
-        gutter = gutter.child(fill_el);
+    let gutter_fill_els = build_gutter_fills(&plan, row_fills, gutter_fills, pad_l, pad_y);
+    if !gutter_fill_els.is_empty() {
+        // Non-framing overlay clears `gutter`'s `snap_parent` so vertically centered row fills
+        // pixel-snap identically to `code-pane`'s fills at fractional DPI (such as 1.25x).
+        let mut fill_layer = el()
+            .key("gutter-fills-layer")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .inert()
+            .a11y_hidden()
+            .motion(Spring::NONE)
+            .motion_intent(MotionIntent::STEP)
+            .transition(rune::Transition::none());
+        for fill_el in gutter_fill_els {
+            fill_layer = fill_layer.child(fill_el);
+        }
+        gutter = gutter.child(fill_layer);
     }
 
     gutter = gutter.child(numbers);
