@@ -106,13 +106,7 @@ impl<X: 'static> Trigger<X> {
     }
 }
 
-/// Runs `view`, through the hot-patch table in a hot build, unless the frame is rebuilding from
-/// the startup code after a patched view panicked.
-pub(crate) fn call<X: 'static>(view: fn(&X, &mut Cx<X>) -> El, state: &X, cx: &mut Cx<X>) -> El {
-    #[cfg(feature = "hot")]
-    if !crate::hot::originals_only() { return subsecond::HotFn::current(view).call((state, cx)); }
-    view(state, cx)
-}
+pub(crate) use crate::runtime::driver::call;
 
 /// `view` as the playground keeps it: called through the hot-patch table in a hot build when
 /// it's a fn or a zero-sized closure with no drop glue, as [`call`] does. A closure that captures
