@@ -6,7 +6,8 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
 
 use rune_win32::Win32::Foundation::{LPARAM, WPARAM};
 use rune_win32::Win32::System::SystemServices::{
@@ -25,8 +26,8 @@ use super::pointer::{
     should_release_capture,
 };
 use super::state::cursor_sync::{
-    ClipOwnerRegistry, OsCursorOps, adjust_hide_counter, reconcile_os_cursor,
-    release_for_destroy_with_ops, set_cursor_flags_with_ops,
+    ClipOwnerRegistry, OsCursorOps, adjust_current_thread_hide, adjust_hide_counter,
+    reconcile_os_cursor, release_for_destroy_with_ops, set_cursor_flags_with_ops,
 };
 use super::state::{
     CursorFlags, MouseProperties, OsCursorSyncPlan, WindowFlags, WindowState, plan_os_cursor_sync,
@@ -391,6 +392,7 @@ struct MockCursorState {
     get_clip_calls: usize,
     hide_count: Cell<usize>,
     show_cursor_calls: Vec<bool>,
+    on_get_clip: Option<Box<dyn FnOnce(&MockCursorOps)>>,
     on_set_clip: Option<Box<dyn FnOnce(&MockCursorOps)>>,
     reenter_before_apply: bool,
 }
@@ -414,6 +416,7 @@ impl MockCursorOps {
                 get_clip_calls: 0,
                 hide_count: Cell::new(0),
                 show_cursor_calls: Vec::new(),
+                on_get_clip: None,
                 on_set_clip: None,
                 reenter_before_apply: false,
             }),
@@ -437,12 +440,19 @@ impl OsCursorOps for MockCursorOps {
     }
 
     fn get_cursor_clip(&self) -> io::Result<super::state::RectTuple> {
-        let mut s = self.inner.borrow_mut();
-        s.get_clip_calls += 1;
-        if let Some(kind) = s.get_clip_err {
-            return Err(io::Error::from(kind));
+        let (hook, result) = {
+            let mut s = self.inner.borrow_mut();
+            s.get_clip_calls += 1;
+            let result = match s.get_clip_err {
+                Some(kind) => Err(io::Error::from(kind)),
+                None => Ok(s.os_clip.unwrap_or((-32000, -32000, 32000, 32000))),
+            };
+            (s.on_get_clip.take(), result)
+        };
+        if let Some(cb) = hook {
+            cb(self);
         }
-        Ok(s.os_clip.unwrap_or((-32000, -32000, 32000, 32000)))
+        result
     }
 
     fn set_cursor_clip(&self, rect: Option<super::state::RectTuple>) -> io::Result<()> {
@@ -671,4 +681,143 @@ fn os_cursor_sync_reentrant_destroy_during_clip_reconciles_without_leak() {
     assert_eq!(ops.registry.owner(), 0);
     assert_eq!(ops.inner.borrow().os_clip, None);
     assert_eq!(win.lock().unwrap().mouse.os_clip_rect, None);
+}
+
+#[test]
+fn os_cursor_sync_reentrant_acquire_during_release_preserves_new_owner() {
+    let rect_a = (0, 0, 200, 200);
+    let rect_b_other = (300, 300, 600, 600);
+
+    // Window B acquiring during A's `get_cursor_clip` skips A's `ClipCursor(None)` entirely, even
+    // when B picks the exact same rect or `get_cursor_clip` fails.
+    for rect_b in [rect_a, rect_b_other] {
+        for get_clip_err in [None, Some(io::ErrorKind::PermissionDenied)] {
+            let ops = MockCursorOps::new(rect_a);
+            let win_a = focused_visible_state();
+            let win_b = Rc::new(focused_visible_state());
+            let id_b = win_b.lock().unwrap().mouse.os_clip_owner_id;
+            set_cursor_flags_with_ops(&win_a, &ops.registry, &ops, |f| {
+                f.insert(CursorFlags::GRABBED);
+            })
+            .unwrap();
+
+            let win_b_hook = Rc::clone(&win_b);
+            let calls_before = {
+                let mut s = ops.inner.borrow_mut();
+                s.get_clip_err = get_clip_err;
+                s.on_get_clip = Some(Box::new(move |hook_ops| {
+                    hook_ops.inner.borrow_mut().client_rect = Ok(rect_b);
+                    set_cursor_flags_with_ops(&win_b_hook, &hook_ops.registry, hook_ops, |f| {
+                        f.insert(CursorFlags::GRABBED);
+                    })
+                    .unwrap();
+                }));
+                s.set_clip_calls.len()
+            };
+            set_cursor_flags_with_ops(&win_a, &ops.registry, &ops, |f| {
+                f.remove(CursorFlags::GRABBED);
+            })
+            .unwrap();
+
+            assert_eq!(ops.registry.owner(), id_b);
+            assert_eq!(ops.inner.borrow().os_clip, Some(rect_b));
+            assert_eq!(ops.inner.borrow().set_clip_calls[calls_before..], [Some(rect_b)]);
+            assert_eq!(win_a.lock().unwrap().mouse.os_clip_rect, None);
+            assert_eq!(win_b.lock().unwrap().mouse.os_clip_rect, Some(rect_b));
+        }
+    }
+
+    // Window B acquiring during A's `set_cursor_clip(None)` is restored even when A's `None`
+    // takes effect after B's acquire (`reenter_before_apply = true`).
+    for reenter_before_apply in [false, true] {
+        let ops = MockCursorOps::new(rect_a);
+        let win_a = focused_visible_state();
+        let win_b = Rc::new(focused_visible_state());
+        let id_b = win_b.lock().unwrap().mouse.os_clip_owner_id;
+        set_cursor_flags_with_ops(&win_a, &ops.registry, &ops, |f| f.insert(CursorFlags::GRABBED))
+            .unwrap();
+
+        let win_b_hook = Rc::clone(&win_b);
+        {
+            let mut s = ops.inner.borrow_mut();
+            s.reenter_before_apply = reenter_before_apply;
+            s.on_set_clip = Some(Box::new(move |hook_ops| {
+                hook_ops.inner.borrow_mut().client_rect = Ok(rect_b_other);
+                set_cursor_flags_with_ops(&win_b_hook, &hook_ops.registry, hook_ops, |f| {
+                    f.insert(CursorFlags::GRABBED);
+                })
+                .unwrap();
+            }));
+        }
+        set_cursor_flags_with_ops(&win_a, &ops.registry, &ops, |f| f.remove(CursorFlags::GRABBED))
+            .unwrap();
+
+        assert_eq!(ops.registry.owner(), id_b);
+        assert_eq!(ops.inner.borrow().os_clip, Some(rect_b_other));
+        assert_eq!(win_a.lock().unwrap().mouse.os_clip_rect, None);
+        assert_eq!(win_b.lock().unwrap().mouse.os_clip_rect, Some(rect_b_other));
+    }
+
+    // Window A re-acquiring during its own `set_cursor_clip(None)` keeps A's newer clip active.
+    let rect_a2 = (20, 30, 220, 230);
+    let ops = MockCursorOps::new(rect_a);
+    let win_a = Rc::new(focused_visible_state());
+    let id_a = win_a.lock().unwrap().mouse.os_clip_owner_id;
+    set_cursor_flags_with_ops(&win_a, &ops.registry, &ops, |f| f.insert(CursorFlags::GRABBED))
+        .unwrap();
+    let win_a_hook = Rc::clone(&win_a);
+    {
+        let mut s = ops.inner.borrow_mut();
+        s.reenter_before_apply = true;
+        s.on_set_clip = Some(Box::new(move |hook_ops| {
+            hook_ops.inner.borrow_mut().client_rect = Ok(rect_a2);
+            set_cursor_flags_with_ops(&win_a_hook, &hook_ops.registry, hook_ops, |f| {
+                f.insert(CursorFlags::GRABBED);
+            })
+            .unwrap();
+        }));
+    }
+    set_cursor_flags_with_ops(&win_a, &ops.registry, &ops, |f| f.remove(CursorFlags::GRABBED))
+        .unwrap();
+    assert_eq!(ops.registry.owner(), id_a);
+    assert_eq!(ops.inner.borrow().os_clip, Some(rect_a2));
+    assert_eq!(win_a.lock().unwrap().mouse.os_clip_rect, Some(rect_a2));
+}
+
+#[test]
+fn os_cursor_sync_thread_hide_refcount_is_independent_across_threads() {
+    let b1 = Arc::new(Barrier::new(2));
+    let b2 = Arc::new(Barrier::new(2));
+    let b3 = Arc::new(Barrier::new(2));
+    let log = Arc::new(Mutex::new(Vec::new()));
+
+    let (b1_a, b2_a, b3_a, log_a) =
+        (Arc::clone(&b1), Arc::clone(&b2), Arc::clone(&b3), Arc::clone(&log));
+    let t1 = thread::spawn(move || {
+        let mut record = |hidden| log_a.lock().unwrap().push((1u8, hidden));
+        adjust_current_thread_hide(1, &mut record);
+        adjust_current_thread_hide(1, &mut record);
+        b1_a.wait();
+        b2_a.wait();
+        adjust_current_thread_hide(-1, &mut record);
+        adjust_current_thread_hide(-1, &mut record);
+        b3_a.wait();
+        thread::current().id()
+    });
+
+    let log_b = Arc::clone(&log);
+    let t2 = thread::spawn(move || {
+        let mut record = |hidden| log_b.lock().unwrap().push((2u8, hidden));
+        b1.wait();
+        adjust_current_thread_hide(1, &mut record);
+        adjust_current_thread_hide(1, &mut record);
+        b2.wait();
+        b3.wait();
+        adjust_current_thread_hide(-1, &mut record);
+        adjust_current_thread_hide(-1, &mut record);
+        thread::current().id()
+    });
+
+    assert_ne!(t1.join().unwrap(), t2.join().unwrap());
+    assert_eq!(*log.lock().unwrap(), vec![(1, true), (2, true), (1, false), (2, false)]);
 }
