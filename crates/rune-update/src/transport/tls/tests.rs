@@ -5,7 +5,7 @@
 #[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
 use std::io::{Read as _, Write as _};
 #[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 #[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
 use std::sync::mpsc;
 #[cfg(any(windows, target_os = "macos", all(unix, not(target_vendor = "apple"))))]
@@ -21,16 +21,25 @@ use crate::transport::{HttpRequest, Transport as _, TransportError, UreqTranspor
 fn https_rejects_plain_http_peer_as_tls_error() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     let port = listener.local_addr().expect("listener addr").port();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
             let mut record_header = [0u8; 5];
-            stream.read_exact(&mut record_header).ok();
+            if stream.read_exact(&mut record_header).is_ok() && record_header[0] == 0x16 {
+                let body_len =
+                    usize::from(u16::from_be_bytes([record_header[3], record_header[4]]));
+                let mut client_hello = vec![0u8; body_len];
+                stream.read_exact(&mut client_hello).ok();
+            }
             stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnot-tls",
                 )
                 .ok();
+            stream.flush().ok();
+            stream.shutdown(Shutdown::Write).ok();
+            let _waited = release_rx.recv_timeout(Duration::from_secs(5));
         }
     });
 
@@ -43,6 +52,7 @@ fn https_rejects_plain_http_peer_as_tls_error() {
         })
         .err()
         .expect("plain HTTP response on https:// must fail");
+    let _sent = release_tx.send(());
     assert!(
         matches!(err, TransportError::Tls(_)),
         "expected TransportError::Tls for plain HTTP on https://, got {err:?}"
