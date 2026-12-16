@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::be::{Tag, tags, try_reserve};
 use crate::cmap::Cmap;
 use crate::error::FontError;
-use crate::ot::complex::glyph_mask;
+use crate::ot::complex::{INSERTION_SORT_LIMIT, glyph_mask, sort_by_indic_pos};
 use crate::ot::layout::GlyphInfo;
 use rune_unicode::Decomposed;
 
@@ -184,7 +184,7 @@ pub(crate) fn preprocess(
             }
             g.indic_pos = POS_BASE_C;
         }
-        initial_reorder_syllable(&mut glyphs[i..end], script, is_v2, has_rphf);
+        initial_reorder_syllable(&mut glyphs[i..end], scratch, script, is_v2, has_rphf)?;
         i = end;
     }
     Ok(())
@@ -291,10 +291,16 @@ fn scan_syllable(glyphs: &[GlyphInfo], start: usize, script: IndicScript) -> usi
     i.max(start + 1)
 }
 
-fn initial_reorder_syllable(syl: &mut [GlyphInfo], script: IndicScript, is_v2: bool, has_rphf: bool) {
+fn initial_reorder_syllable(
+    syl: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+    script: IndicScript,
+    is_v2: bool,
+    has_rphf: bool,
+) -> Result<(), FontError> {
     let len = syl.len();
     if len == 0 {
-        return;
+        return Ok(());
     }
     let cfg = cfg_of(script);
     let global_syl = glyph_mask::NUKT | glyph_mask::AKHN | glyph_mask::RKRF | glyph_mask::VATU
@@ -320,7 +326,7 @@ fn initial_reorder_syllable(syl: &mut [GlyphInfo], script: IndicScript, is_v2: b
     }
 
     let Some(base) = find_base(syl, reph_end, cfg.base_pos, script) else {
-        return;
+        return Ok(());
     };
 
     for i in reph_end..len {
@@ -378,19 +384,11 @@ fn initial_reorder_syllable(syl: &mut [GlyphInfo], script: IndicScript, is_v2: b
         p += 1;
     }
 
-    for a in 1..len {
-        let key = syl[a];
-        let mut b = a;
-        while b > 0 && syl[b - 1].indic_pos > key.indic_pos {
-            syl[b] = syl[b - 1];
-            b -= 1;
-            moved = true;
-        }
-        syl[b] = key;
-    }
+    moved |= sort_by_indic_pos(syl, scratch)?;
     if moved {
         merge_clusters(syl);
     }
+    Ok(())
 }
 
 fn subjoined_pos(syl: &[GlyphInfo], i: usize, script: IndicScript) -> u8 {
@@ -455,7 +453,12 @@ fn find_base(syl: &[GlyphInfo], start: usize, base_pos: BasePos, script: IndicSc
 
 /// Performs post-basic-GSUB Indic reordering (pre-base matra placement around explicit halants
 /// and `Reph` relocation to the script's target anchor position) for every syllable in `glyphs`.
-pub(crate) fn final_reorder(glyphs: &mut [GlyphInfo], script: IndicScript, has_rphf: bool) {
+pub(crate) fn final_reorder(
+    glyphs: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+    script: IndicScript,
+    has_rphf: bool,
+) -> Result<(), FontError> {
     let n = glyphs.len();
     let mut start = 0usize;
     while start < n {
@@ -464,15 +467,21 @@ pub(crate) fn final_reorder(glyphs: &mut [GlyphInfo], script: IndicScript, has_r
         while end < n && glyphs[end].syllable == id {
             end += 1;
         }
-        final_reorder_syllable(&mut glyphs[start..end], script, has_rphf);
+        final_reorder_syllable(&mut glyphs[start..end], scratch, script, has_rphf)?;
         start = end;
     }
+    Ok(())
 }
 
-fn final_reorder_syllable(syl: &mut [GlyphInfo], script: IndicScript, has_rphf: bool) {
+fn final_reorder_syllable(
+    syl: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+    script: IndicScript,
+    has_rphf: bool,
+) -> Result<(), FontError> {
     let len = syl.len();
     if len < 2 {
-        return;
+        return Ok(());
     }
     let cfg = cfg_of(script);
     let mut changed = false;
@@ -481,22 +490,54 @@ fn final_reorder_syllable(syl: &mut [GlyphInfo], script: IndicScript, has_rphf: 
         .find(|&i| syl[i].indic_pos == POS_BASE_C && is_cons(cat_of(syl[i])))
         .or_else(|| (0..len).find(|&i| syl[i].indic_pos == POS_BASE_C));
     if let Some(base) = base_idx {
-        let mut m = 0usize;
-        while m < base {
-            if syl[m].indic_pos == POS_PRE_M {
-                if let Some(last_h) = ((m + 1)..base).rev().find(|&k| cat_of(syl[k]) == IndicCategory::Halant) {
-                    let mut target = last_h + 1;
-                    if target < base && cat_of(syl[target]) == IndicCategory::Zwnj {
-                        target += 1;
-                    }
-                    if target > m + 1 && target <= base {
-                        syl[m..target].rotate_left(1);
-                        changed = true;
-                        continue;
+        if base <= INSERTION_SORT_LIMIT {
+            let mut m = 0usize;
+            while m < base {
+                if syl[m].indic_pos == POS_PRE_M {
+                    if let Some(last_h) = ((m + 1)..base).rev().find(|&k| cat_of(syl[k]) == IndicCategory::Halant) {
+                        let mut target = last_h + 1;
+                        if target < base && cat_of(syl[target]) == IndicCategory::Zwnj {
+                            target += 1;
+                        }
+                        if target > m + 1 && target <= base {
+                            syl[m..target].rotate_left(1);
+                            changed = true;
+                            continue;
+                        }
                     }
                 }
+                m += 1;
             }
-            m += 1;
+        } else if let Some(last_h) = (0..base).rev().find(|&k| cat_of(syl[k]) == IndicCategory::Halant)
+            && syl[..last_h].iter().any(|g| g.indic_pos == POS_PRE_M)
+        {
+            let mut target = last_h + 1;
+            if target < base && cat_of(syl[target]) == IndicCategory::Zwnj {
+                target += 1;
+            }
+            scratch.clear();
+            try_reserve(scratch, target)?;
+            scratch.extend_from_slice(&syl[..target]);
+            let mut write = 0usize;
+            for &g in &scratch[..last_h] {
+                if g.indic_pos != POS_PRE_M {
+                    syl[write] = g;
+                    write += 1;
+                }
+            }
+            for &g in &scratch[last_h..target] {
+                syl[write] = g;
+                write += 1;
+            }
+            for &g in scratch[..last_h].iter().rev() {
+                if g.indic_pos == POS_PRE_M {
+                    syl[write] = g;
+                    write += 1;
+                }
+            }
+            debug_assert_eq!(write, target);
+            scratch.clear();
+            changed = true;
         }
     }
 
@@ -523,6 +564,7 @@ fn final_reorder_syllable(syl: &mut [GlyphInfo], script: IndicScript, has_rphf: 
     if changed {
         merge_clusters(syl);
     }
+    Ok(())
 }
 
 fn merge_clusters(syl: &mut [GlyphInfo]) {

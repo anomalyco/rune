@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::be::{Tag, tags};
 use crate::error::FontError;
-use crate::ot::complex::{MAX_SYLLABLE_LEN, merge_clusters, sort_marks_by_class};
+use crate::ot::complex::{MAX_SYLLABLE_LEN, merge_clusters, sort_by_indic_pos, sort_marks_by_class};
 use crate::ot::layout::GlyphInfo;
 
 /// First `GSUB` stage executed after `mym2` reordering (`rphf`/`pref`/`blwf`/`pstf`).
@@ -374,7 +374,10 @@ pub(crate) fn preprocess(
 
 /// Reorders each `mym2` syllable (`VPre`, medial
 /// `RA`, `kinzi` after base, anusvara before below-base vowels) after `locl`/`ccmp`.
-pub(crate) fn reorder(glyphs: &mut [GlyphInfo]) {
+pub(crate) fn reorder(
+    glyphs: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+) -> Result<(), FontError> {
     let n = glyphs.len();
     let mut start = 0usize;
     while start < n {
@@ -384,16 +387,20 @@ pub(crate) fn reorder(glyphs: &mut [GlyphInfo]) {
             end += 1;
         }
         if (glyphs[start].indic_cat & CAT_NON_MYANMAR) == 0 {
-            reorder_consonant_syllable(&mut glyphs[start..end]);
+            reorder_consonant_syllable(&mut glyphs[start..end], scratch)?;
         }
         start = end;
     }
+    Ok(())
 }
 
-fn reorder_consonant_syllable(syl: &mut [GlyphInfo]) {
+fn reorder_consonant_syllable(
+    syl: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+) -> Result<(), FontError> {
     let len = syl.len();
     if len == 0 {
-        return;
+        return Ok(());
     }
     let has_reph = len >= 3
         && cat_of(syl[0]) == MyanmarCat::Ra
@@ -445,17 +452,7 @@ fn reorder_consonant_syllable(syl: &mut [GlyphInfo]) {
         }
     }
 
-    let mut moved = false;
-    for a in 1..len {
-        let key = syl[a];
-        let mut b = a;
-        while b > 0 && syl[b - 1].indic_pos > key.indic_pos {
-            syl[b] = syl[b - 1];
-            b -= 1;
-            moved = true;
-        }
-        syl[b] = key;
-    }
+    let mut moved = sort_by_indic_pos(syl, scratch)?;
 
     // Flip multi-left-matra sequences (matching HarfBuzz issue #3863), preserving attached VS order.
     let mut first_left = len;
@@ -482,6 +479,7 @@ fn reorder_consonant_syllable(syl: &mut [GlyphInfo]) {
     if moved {
         merge_clusters(syl);
     }
+    Ok(())
 }
 
 /// Returns `Some((stage, mask))` for a default-enabled Myanmar `GSUB` feature tag.
