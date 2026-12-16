@@ -355,10 +355,7 @@ impl LayoutCache {
         hkl: HKL,
     ) -> ToUnicodeResult {
         let mut buf = [0u16; 8];
-        // Windows 10 Anniversary Update (build 14393) added `wFlags` bit 2 (`0x4`) so probing
-        // does not mutate the calling thread's kernel dead-key state.
-        let preserve_state =
-            crate::win32::dark_mode::win10_build_version().is_some_and(|b| b >= 14393);
+        let preserve_state = preserves_dead_key_state();
         let flags = if preserve_state { 0x0000_0004 } else { 0 };
         // SAFETY: `key_state` is 256 bytes and `buf` is an 8-element writable UTF-16 slice.
         let mut len = unsafe {
@@ -404,6 +401,23 @@ pub(super) fn decode_dead_key(buf: &[u16], len: i32) -> ToUnicodeResult {
     let count = (len.unsigned_abs() as usize).min(buf.len());
     let ch = char::decode_utf16(buf[..count].iter().copied()).next().and_then(Result::ok);
     ToUnicodeResult::Dead(ch)
+}
+
+/// Returns whether `ToUnicodeEx` honors `wFlags` bit 2 (`0x4`) without mutating the calling
+/// thread's kernel dead-key state.
+///
+/// Windows 10 Anniversary Update (build 14393) introduced `0x4`; Wine reports build 14393+ while
+/// not reliably honoring bit 2, so fall back to the dead-key-clearing path under Wine.
+#[inline]
+pub(super) fn preserves_dead_key_state_for(build: Option<u32>, is_wine: bool) -> bool {
+    build.is_some_and(|b| b >= 14393) && !is_wine
+}
+
+pub(super) fn preserves_dead_key_state() -> bool {
+    preserves_dead_key_state_for(
+        crate::win32::dark_mode::win10_build_version(),
+        crate::win32::dll::is_wine(),
+    )
 }
 
 fn is_numpad_specific(vk: VIRTUAL_KEY) -> bool {

@@ -2,15 +2,17 @@
 //! synthetic focus modifier ordering, AltGr effective-Control handling, and `ToUnicodeEx` dead-key
 //! decoding with `wFlags = 0x4`.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayoutList, HKL, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC_EX,
     MapVirtualKeyExW, ToUnicodeEx, UnloadKeyboardLayout, VK_A, VK_B, VK_BACK, VK_CAPITAL,
-    VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_OEM_7, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_SHIFT, VK_SPACE,
+    VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_7, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
@@ -19,15 +21,34 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 
 use crate::event::ElementState;
 use crate::keyboard::scancode::from_win32_scancode;
-use crate::keyboard::{Key, KeyCode, NativeKeyCode, PhysicalKey, SmolStr};
+use crate::keyboard::{Key, KeyCode, NamedKey, NativeKeyCode, PhysicalKey, SmolStr};
 
-use super::layout::{LayoutCache, ToUnicodeResult, WindowsModifiers, decode_dead_key, hkl_from_u64};
-use super::super::dark_mode::win10_build_version;
+use super::layout::{
+    Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, decode_dead_key, hkl_from_u64,
+    preserves_dead_key_state, preserves_dead_key_state_for,
+};
 use super::super::encode_wide;
 use super::super::hooks::{create_standalone_hwnd, destroy_standalone_hwnd};
 use super::super::ignore;
 use super::super::wndproc::ProcResult;
 use super::{KeyEventBuilder, effective_ctrl};
+
+fn synthetic_layout(hkl: u64, has_alt_graph: bool) -> Arc<Layout> {
+    let mut plain = HashMap::new();
+    plain.insert(KeyCode::KeyA, Key::Character(SmolStr::new("a")));
+    let mut ctrl_alt = HashMap::new();
+    ctrl_alt.insert(KeyCode::KeyA, Key::Character(SmolStr::new("x")));
+    let mut keys = HashMap::new();
+    keys.insert(WindowsModifiers::empty(), plain);
+    keys.insert(WindowsModifiers::CONTROL | WindowsModifiers::ALT, ctrl_alt);
+    Arc::new(Layout {
+        hkl,
+        numlock_on_keys: HashMap::new(),
+        numlock_off_keys: HashMap::new(),
+        keys,
+        has_alt_graph,
+    })
+}
 
 struct StandaloneHwnd(isize);
 
@@ -110,21 +131,50 @@ fn killfocus_and_subsequent_keydown_clear_stale_event_info() {
     assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_none());
 
     // Stale `event_info` is also cleared before `is_fake` can return early on `Ctrl` + `AltGr`.
-    stash_pending_a();
+    // Use synthetic `Layout`s so both `has_alt_graph = true` and `false` run unconditionally.
+    let hkl = LayoutCache::current_layout().hkl;
+    let empty_kbd = [0u8; 256];
     let down_ralt: isize = 0x0138_0001;
     let down_lctrl: isize = 0x001D_0001;
+
+    let altgr_layout = synthetic_layout(hkl, true);
+    stash_pending_a();
     // SAFETY: queues a scalar extended `VK_RMENU` `WM_KEYDOWN` on this thread's test HWND.
     let posted = unsafe { PostMessageW(hwnd, WM_KEYDOWN, usize::from(VK_RMENU), down_ralt) };
     assert_ne!(posted, 0);
-    ignore(builder.process_message(
+    let fake_events = builder.process_message_with(
         hwnd,
         WM_KEYDOWN,
         usize::from(VK_LCONTROL),
         down_lctrl,
         false,
         &mut result,
-    ));
+        || Arc::clone(&altgr_layout),
+        || empty_kbd,
+    );
     win.drain_key_messages();
+    assert!(fake_events.is_empty(), "synthetic Ctrl before AltGr must be suppressed");
+    assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+    let plain_layout = synthetic_layout(hkl, false);
+    stash_pending_a();
+    // SAFETY: queues a scalar extended `VK_RMENU` `WM_KEYDOWN` on this thread's test HWND.
+    let posted = unsafe { PostMessageW(hwnd, WM_KEYDOWN, usize::from(VK_RMENU), down_ralt) };
+    assert_ne!(posted, 0);
+    let ctrl_events = builder.process_message_with(
+        hwnd,
+        WM_KEYDOWN,
+        usize::from(VK_LCONTROL),
+        down_lctrl,
+        false,
+        &mut result,
+        || Arc::clone(&plain_layout),
+        || empty_kbd,
+    );
+    win.drain_key_messages();
+    assert_eq!(ctrl_events.len(), 1, "Ctrl before Right Alt must pass through without AltGr");
+    assert_eq!(ctrl_events[0].event.physical_key, PhysicalKey::Code(KeyCode::ControlLeft));
+    assert_eq!(ctrl_events[0].event.logical_key, Key::Named(NamedKey::Control));
     assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_none());
 }
 
@@ -151,6 +201,8 @@ fn synthesize_kbd_state_orders_modifiers_and_deduplicates() {
         VK_RCONTROL,
         VK_LMENU,
         VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
     ] {
         kbd[usize::from(vk)] = 0x80;
     }
@@ -165,13 +217,29 @@ fn synthesize_kbd_state_orders_modifiers_and_deduplicates() {
             PhysicalKey::Code(KeyCode::ControlLeft),
             PhysicalKey::Code(KeyCode::ShiftLeft),
             PhysicalKey::Code(KeyCode::AltLeft),
+            PhysicalKey::Code(KeyCode::SuperLeft),
             PhysicalKey::Code(KeyCode::ControlRight),
             PhysicalKey::Code(KeyCode::ShiftRight),
             PhysicalKey::Code(KeyCode::AltRight),
+            PhysicalKey::Code(KeyCode::SuperRight),
             PhysicalKey::Code(KeyCode::Backspace),
             key_a,
         ]
     );
+
+    let mut result = ProcResult::DefWindowProc(0);
+    let killfocus = KeyEventBuilder::default().process_message_with(
+        ptr::null_mut(),
+        WM_KILLFOCUS,
+        0,
+        0,
+        false,
+        &mut result,
+        LayoutCache::current_layout,
+        || kbd,
+    );
+    let killfocus_keys: Vec<PhysicalKey> = killfocus.iter().map(|e| e.event.physical_key).collect();
+    assert_eq!(killfocus_keys, released_keys);
 
     let pressed = KeyEventBuilder::synthesize_kbd_state(ElementState::Pressed, &kbd);
     assert!(pressed.iter().all(|e| e.is_synthetic && e.event.state == ElementState::Pressed));
@@ -185,9 +253,11 @@ fn synthesize_kbd_state_orders_modifiers_and_deduplicates() {
             PhysicalKey::Code(KeyCode::ControlLeft),
             PhysicalKey::Code(KeyCode::ShiftLeft),
             PhysicalKey::Code(KeyCode::AltLeft),
+            PhysicalKey::Code(KeyCode::SuperLeft),
             PhysicalKey::Code(KeyCode::ControlRight),
             PhysicalKey::Code(KeyCode::ShiftRight),
             PhysicalKey::Code(KeyCode::AltRight),
+            PhysicalKey::Code(KeyCode::SuperRight),
         ]
     );
 
@@ -212,6 +282,49 @@ fn effective_ctrl_ignores_alt_graph_ctrl_alt_pair() {
     assert!(effective_ctrl(ctrl, true));
     assert!(effective_ctrl(ctrl_alt, false));
     assert!(!effective_ctrl(ctrl_alt, true));
+
+    // Exercise `ctrl_on` across `PartialKeyEventInfo` and `WM_CHAR` with synthetic `Layout`s.
+    let win = StandaloneHwnd::new();
+    let hwnd = win.raw();
+    let hkl = LayoutCache::current_layout().hkl;
+    let down_a: isize = 0x001E_0001;
+    let mut ctrl_alt_kbd = [0u8; 256];
+    ctrl_alt_kbd[usize::from(VK_LCONTROL)] = 0x80;
+    ctrl_alt_kbd[usize::from(VK_RMENU)] = 0x80;
+
+    for (has_alt_graph, expected) in [(true, "\u{20AC}"), (false, "x")] {
+        let layout = synthetic_layout(hkl, has_alt_graph);
+        let builder = KeyEventBuilder::default();
+        let mut result = ProcResult::DefWindowProc(0);
+        // SAFETY: queues a scalar `WM_CHAR` on this thread's test HWND so `WM_KEYDOWN` peeks it.
+        let posted = unsafe { PostMessageW(hwnd, WM_CHAR, '\u{20AC}' as usize, down_a) };
+        assert_ne!(posted, 0);
+        let down_events = builder.process_message_with(
+            hwnd,
+            WM_KEYDOWN,
+            usize::from(VK_A),
+            down_a,
+            false,
+            &mut result,
+            || Arc::clone(&layout),
+            || ctrl_alt_kbd,
+        );
+        assert!(down_events.is_empty());
+        win.drain_key_messages();
+        let char_events = builder.process_message_with(
+            hwnd,
+            WM_CHAR,
+            '\u{20AC}' as usize,
+            down_a,
+            false,
+            &mut result,
+            || Arc::clone(&layout),
+            || ctrl_alt_kbd,
+        );
+        assert_eq!(char_events.len(), 1);
+        assert_eq!(char_events[0].event.text.as_deref(), Some(expected));
+        assert_eq!(char_events[0].event.logical_key, Key::Character(SmolStr::new(expected)));
+    }
 }
 
 #[test]
@@ -221,8 +334,13 @@ fn decode_dead_key_and_live_to_unicode_preserve_state() {
     assert_eq!(decode_dead_key(&[0xD83D, 0xDE00], -1), ToUnicodeResult::Dead(None));
     assert_eq!(decode_dead_key(&[], -1), ToUnicodeResult::Dead(None));
     assert_eq!(decode_dead_key(&[0x00B4, 0], i32::MIN), ToUnicodeResult::Dead(Some('\u{00B4}')));
+    assert!(preserves_dead_key_state_for(Some(14393), false));
+    assert!(preserves_dead_key_state_for(Some(22621), false));
+    assert!(!preserves_dead_key_state_for(Some(14393), true));
+    assert!(!preserves_dead_key_state_for(Some(14392), false));
+    assert!(!preserves_dead_key_state_for(None, false));
 
-    if !win10_build_version().is_some_and(|b| b >= 14393) {
+    if !preserves_dead_key_state() {
         return;
     }
 

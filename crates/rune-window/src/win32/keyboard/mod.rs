@@ -7,7 +7,7 @@ mod tests;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use rune_core::time::now;
 
 use rune_win32::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -65,6 +65,29 @@ impl KeyEventBuilder {
         ime_composing: bool,
         result: &mut ProcResult,
     ) -> Vec<MessageAsKeyEvent> {
+        self.process_message_with(
+            hwnd,
+            msg_kind,
+            wparam,
+            lparam,
+            ime_composing,
+            result,
+            LayoutCache::current_layout,
+            get_kbd_state,
+        )
+    }
+
+    fn process_message_with(
+        &self,
+        hwnd: HWND,
+        msg_kind: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        ime_composing: bool,
+        result: &mut ProcResult,
+        get_layout: impl Fn() -> Arc<Layout>,
+        read_kbd_state: impl Fn() -> [u8; 256],
+    ) -> Vec<MessageAsKeyEvent> {
         enum MatchResult {
             Nothing,
             TokenToRemove(PendingMessageToken),
@@ -82,7 +105,7 @@ impl KeyEventBuilder {
                 *self.building.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.surrogates.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.translated.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                let kbd_state = get_kbd_state();
+                let kbd_state = read_kbd_state();
                 let events = Self::synthesize_kbd_state(ElementState::Released, &kbd_state);
                 MatchResult::MessagesToDispatch(self.pending.complete_multi(events))
             }
@@ -104,12 +127,14 @@ impl KeyEventBuilder {
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
 
-                let layout = LayoutCache::current_layout();
+                let layout = get_layout();
+                let kbd_state = read_kbd_state();
                 let event_info = PartialKeyEventInfo::from_message(
                     wparam,
                     lparam,
                     ElementState::Pressed,
                     &layout,
+                    &kbd_state,
                 );
                 let is_fake = next_kbd_msg(hwnd)
                     .is_some_and(|m| is_current_fake(&event_info, m, layout.has_alt_graph));
@@ -237,8 +262,8 @@ impl KeyEventBuilder {
                     if !paired && ev_info.vkey == VK_PACKET {
                         return self.pending.remove_pending(token);
                     }
-                    let layout = LayoutCache::current_layout();
-                    let kbd_state = get_kbd_state();
+                    let layout = get_layout();
+                    let kbd_state = read_kbd_state();
                     let mod_state = WindowsModifiers::active_modifiers(&kbd_state);
                     let ctrl_on = effective_ctrl(mod_state, layout.has_alt_graph);
                     if !ctrl_on || ev_info.vkey == VK_PACKET {
@@ -277,12 +302,14 @@ impl KeyEventBuilder {
             WM_KEYUP | WM_SYSKEYUP => {
                 let token = self.pending.add_pending();
                 *result = ProcResult::Value(0);
-                let layout = LayoutCache::current_layout();
+                let layout = get_layout();
+                let kbd_state = read_kbd_state();
                 let ev_info = PartialKeyEventInfo::from_message(
                     wparam,
                     lparam,
                     ElementState::Released,
                     &layout,
+                    &kbd_state,
                 );
                 let is_fake = next_kbd_msg(hwnd)
                     .is_some_and(|m| is_current_fake(&ev_info, m, layout.has_alt_graph));
@@ -307,8 +334,9 @@ impl KeyEventBuilder {
     }
 
     fn synthesize_kbd_state(state: ElementState, key_state: &[u8; 256]) -> Vec<MessageAsKeyEvent> {
-        const MODIFIER_VKS: [VIRTUAL_KEY; 6] =
-            [VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_RCONTROL, VK_RSHIFT, VK_RMENU];
+        const MODIFIER_VKS: [VIRTUAL_KEY; 8] = [
+            VK_LCONTROL, VK_LSHIFT, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RSHIFT, VK_RMENU, VK_RWIN,
+        ];
 
         let mut events = Vec::new();
         let layout = LayoutCache::current_layout();
@@ -419,6 +447,7 @@ impl PartialKeyEventInfo {
         lparam: LPARAM,
         state: ElementState,
         layout: &Layout,
+        kbd_state: &[u8; 256],
     ) -> Self {
         let hkl = hkl_from_u64(layout.hkl);
         let lp = destructure_key_lparam(lparam);
@@ -436,8 +465,7 @@ impl PartialKeyEventInfo {
         };
         let location = get_location(scancode, hkl);
 
-        let kbd_state = get_kbd_state();
-        let mods = WindowsModifiers::active_modifiers(&kbd_state);
+        let mods = WindowsModifiers::active_modifiers(kbd_state);
         let mods_without_ctrl = mods.remove_only_ctrl();
         let num_lock_on = (kbd_state[usize::from(VK_NUMLOCK)] & 1) != 0;
 
