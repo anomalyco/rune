@@ -2,13 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::matrix::{HlslShape, infer_hlsl_binary_type, is_hlsl_matrix, parse_hlsl_shape};
-use super::texture::hlsl_storage_tex_elem;
+use std::collections::HashSet;
+
 use super::HlslWriter;
+use super::matrix::{HlslShape, infer_hlsl_binary_type, parse_hlsl_shape};
+use super::texture::hlsl_storage_tex_elem;
 use crate::wgsl::WgslStage;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
-use std::collections::HashSet;
 
 /// Overloaded `sign` helpers for HLSL SM 5.1: intrinsic `sign(floatN)` returns `intN`, so
 /// explicit float overloads preserve WGSL's float return type while signed-int overloads keep `intN`.
@@ -22,7 +23,11 @@ int2 _rune_sign(int2 x) { return sign(x); }\n\
 int3 _rune_sign(int3 x) { return sign(x); }\n\
 int4 _rune_sign(int4 x) { return sign(x); }\n\n";
 
-pub(super) fn collect_hlsl_buffer_structs(ty: &Type, module: &ValidatedModule, out: &mut HashSet<String>) {
+pub(super) fn collect_hlsl_buffer_structs(
+    ty: &Type,
+    module: &ValidatedModule,
+    out: &mut HashSet<String>,
+) {
     match ty {
         Type::Struct(name) => {
             if out.insert(name.clone())
@@ -41,8 +46,12 @@ pub(super) fn collect_hlsl_buffer_structs(ty: &Type, module: &ValidatedModule, o
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HlslLoopFrame {
     Plain,
-    Continuing,
-    SwitchInContinuing,
+    Continuing(usize),
+    SwitchInContinuing(usize),
+}
+
+pub(super) fn continuing_flag_name(depth: usize) -> String {
+    if depth == 0 { "_rune_cont".to_owned() } else { format!("_rune_cont_{depth}") }
 }
 
 /// Actual emitted HLSL byte size of `ty` (independent of any WGSL `@size(N)` attribute).
@@ -58,63 +67,34 @@ pub(super) fn hlsl_emitted_type_size(ty: &Type, module: &ValidatedModule) -> u32
             }
         }
         Type::Array { elem, len: Some(n), stride } => {
-            if let Type::Mat(c, 2, s) = **elem && *n > 0 {
-                let elem_size = u32::from(c) * 2 * s.size();
-                let elem_stride = (elem_size + 15) & !15;
-                (*n - 1).saturating_mul(elem_stride).saturating_add(elem_size)
-            } else {
+            if *n == 0 {
+                0
+            } else if matches!(**elem, Type::Struct(_) | Type::Mat(_, 2, _)) {
                 stride.saturating_mul(*n)
+            } else {
+                (*n - 1)
+                    .saturating_mul(*stride)
+                    .saturating_add(hlsl_emitted_type_size(elem, module))
             }
         }
-        Type::Struct(name) => module.struct_layout_for(name, true).map_or(0, |s| s.size),
+        Type::Struct(name) => {
+            module.struct_layout_for(name, true).map_or(0, |s| s.size.saturating_add(15) & !15)
+        }
         _ => 0,
     }
 }
 
-pub(super) fn raw_load_expr(buf_expr: &str, off_expr: &str, ty: &Type, is_rw: bool) -> String {
-    match ty {
-        Type::Scalar(Scalar::U32) => format!("{buf_expr}.Load({off_expr})"),
-        Type::Scalar(Scalar::I32) => format!("asint({buf_expr}.Load({off_expr}))"),
-        Type::Scalar(Scalar::F32) => format!("asfloat({buf_expr}.Load({off_expr}))"),
-        Type::Vec(n, Scalar::U32) => format!("{buf_expr}.Load{n}({off_expr})"),
-        Type::Vec(n, Scalar::I32) => format!("asint({buf_expr}.Load{n}({off_expr}))"),
-        Type::Vec(n, Scalar::F32) => format!("asfloat({buf_expr}.Load{n}({off_expr}))"),
-        Type::Mat(c, r, Scalar::F32) => {
-            let col_stride = if *r == 2 { 8u32 } else { 16u32 };
-            let cols: Vec<String> = (0..*c)
-                .map(|i| {
-                    format!(
-                        "asfloat({buf_expr}.Load{r}(({off_expr}) + {}u))",
-                        u32::from(i) * col_stride
-                    )
-                })
-                .collect();
-            format!("float{c}x{r}({})", cols.join(", "))
-        }
-        Type::Struct(sn) => {
-            let tag = if is_rw { "rw" } else { "ro" };
-            format!("_rune_load_{tag}_{sn}({buf_expr}, {off_expr})")
-        }
-        _ => format!("{buf_expr}.Load({off_expr})"),
-    }
-}
-
-pub(super) fn raw_store_stmt(buf_expr: &str, off_expr: &str, ty: &Type, val: &str) -> String {
-    match ty {
-        Type::Scalar(Scalar::U32) => format!("{buf_expr}.Store({off_expr}, (uint)({val}))"),
-        Type::Scalar(Scalar::I32 | Scalar::F32) => format!("{buf_expr}.Store({off_expr}, asuint({val}))"),
-        Type::Vec(n, Scalar::U32) => format!("{buf_expr}.Store{n}({off_expr}, {val})"),
-        Type::Vec(n, Scalar::I32 | Scalar::F32) => format!("{buf_expr}.Store{n}({off_expr}, asuint({val}))"),
-        Type::Mat(c, r, Scalar::F32) => format!("_rune_store_mat{c}x{r}({buf_expr}, {off_expr}, {val})"),
-        Type::Struct(sn) => format!("_rune_store_{sn}({buf_expr}, {off_expr}, {val})"),
-        _ => format!("{buf_expr}.Store({off_expr}, asuint({val}))"),
-    }
-}
 pub(super) fn hlsl_ident(name: &str) -> String {
     match name {
         "in" | "out" | "inout" | "sample" | "linear" | "centroid" | "point" | "line"
         | "half" | "matrix" | "vector" | "register" | "stateblock" | "pass" | "technique"
-        | "string" | "dword" | "min16float" => format!("_r_{name}"),
+        | "string" | "dword" | "min16float" | "cbuffer" | "tbuffer" | "groupshared"
+        | "nointerpolation" | "noperspective" | "precise" | "shared" | "static" | "uniform"
+        | "volatile" | "row_major" | "column_major" | "packoffset" | "globallycoherent"
+        | "snorm" | "unorm" | "double" | "texture" | "triangle" | "triangleadj" | "lineadj"
+        | "compile" | "export" | "extern" | "fxgroup" | "inline" | "namespace" | "typedef"
+        | "unsigned" | "class" | "operator" | "min16int" | "min16uint" | "min12int"
+        | "min10float" => format!("_r_{name}"),
         _ => name.to_owned(),
     }
 }
@@ -170,29 +150,34 @@ pub(super) fn hlsl_type_from_resolved(ty: &Type) -> String {
     }
 }
 
-pub(super) fn assign_bin_op_str(op: AssignOp) -> &'static str {
+pub(super) fn assign_to_bin_op(op: AssignOp) -> BinOp {
     match op {
-        AssignOp::Add => "+",
-        AssignOp::Sub => "-",
-        AssignOp::Mul => "*",
-        AssignOp::Div => "/",
-        AssignOp::Mod => "%",
-        AssignOp::BitAnd => "&",
-        AssignOp::BitOr => "|",
-        AssignOp::BitXor => "^",
-        AssignOp::Shl => "<<",
-        AssignOp::Shr => ">>",
+        AssignOp::Add => BinOp::Add,
+        AssignOp::Sub => BinOp::Sub,
+        AssignOp::Mul => BinOp::Mul,
+        AssignOp::Div => BinOp::Div,
+        AssignOp::Mod => BinOp::Mod,
+        AssignOp::BitAnd => BinOp::BitAnd,
+        AssignOp::BitOr => BinOp::BitOr,
+        AssignOp::BitXor => BinOp::BitXor,
+        AssignOp::Shl => BinOp::Shl,
+        AssignOp::Shr => BinOp::Shr,
         AssignOp::Assign => unreachable!(),
     }
 }
 
 pub(super) fn format_hlsl_f32(v: f64) -> String {
-    let s = format!("{v}");
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        s
-    } else {
-        format!("{s}.0")
+    if !v.is_finite() {
+        return if v.is_nan() {
+            "0.0".to_owned()
+        } else if v.is_sign_positive() {
+            "1.#INF".to_owned()
+        } else {
+            "-1.#INF".to_owned()
+        };
     }
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') { s } else { format!("{s}.0") }
 }
 
 pub(super) fn bin_op_str(op: BinOp) -> &'static str {
@@ -234,13 +219,21 @@ pub(super) fn assign_op_str(op: AssignOp) -> &'static str {
     }
 }
 
-fn is_abstract_literal(expr: &Expr) -> bool {
+pub(super) fn is_abstract_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Lit(Literal::Int(_, None) | Literal::Float(_, None)) => true,
         Expr::Unary { op: UnOp::Neg | UnOp::BitNot, expr } => is_abstract_literal(expr),
         Expr::Binary {
-            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
-                | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            op: BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr,
             left,
             right,
         } => is_abstract_literal(left) && is_abstract_literal(right),
@@ -251,10 +244,18 @@ fn is_abstract_literal(expr: &Expr) -> bool {
 impl<'a> HlslWriter<'a> {
     fn infer_hlsl_ctor_scalar(&self, args: &[Expr], float_only: bool) -> String {
         for arg in args {
-            if is_abstract_literal(arg) { continue; }
+            if is_abstract_literal(arg) {
+                continue;
+            }
             let ty = self.infer_hlsl_expr_type(arg);
-            let (HlslShape::Scalar(s) | HlslShape::Vec(s, _) | HlslShape::Mat(s, _, _)) = parse_hlsl_shape(&ty) else { continue };
-            if !float_only || matches!(s, "half" | "float") { return s.to_owned(); }
+            let (HlslShape::Scalar(s) | HlslShape::Vec(s, _) | HlslShape::Mat(s, _, _)) =
+                parse_hlsl_shape(&ty)
+            else {
+                continue;
+            };
+            if !float_only || matches!(s, "half" | "float") {
+                return s.to_owned();
+            }
         }
         "float".to_owned()
     }
@@ -268,16 +269,25 @@ impl<'a> HlslWriter<'a> {
     }
 
     fn const_array_spec(&self, name: &str) -> Option<(String, u32)> {
-        let c = self.module.ast.consts.iter().find(|c| c.name == name)?;
-        if !self.const_visiting.borrow_mut().insert(name.to_owned()) { return None; }
+        let c = *self.const_map.get(name)?;
+        let entered = self.const_visiting.borrow_mut().insert(name.to_owned());
+        if !entered {
+            return None;
+        }
         let spec = self.resolve_hlsl_array_spec(c.ty.as_ref(), Some(&c.init));
         self.const_visiting.borrow_mut().remove(name);
         spec
     }
 
-    fn resolve_hlsl_array_spec(&self, ty: Option<&TypeExpr>, init: Option<&Expr>) -> Option<(String, u32)> {
+    pub(super) fn resolve_hlsl_array_spec(
+        &self,
+        ty: Option<&TypeExpr>,
+        init: Option<&Expr>,
+    ) -> Option<(String, u32)> {
         let init_call = match init {
-            Some(Expr::Call { callee, template_args, args }) if callee == "array" => Some((template_args.as_slice(), args.as_slice())),
+            Some(Expr::Call { callee, template_args, args }) if callee == "array" => {
+                Some((template_args.as_slice(), args.as_slice()))
+            }
             _ => None,
         };
         match ty {
@@ -286,7 +296,8 @@ impl<'a> HlslWriter<'a> {
                     Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
                     _ => "float".to_owned(),
                 };
-                let len = self.eval_array_len_arg(args.get(1))
+                let len = self
+                    .eval_array_len_arg(args.get(1))
                     .or_else(|| init_call.filter(|(_, a)| !a.is_empty()).map(|(_, a)| a.len() as u32))?;
                 return Some((elem_ty, len));
             }
@@ -300,18 +311,32 @@ impl<'a> HlslWriter<'a> {
         if let Some((targs, args)) = init_call {
             let elem_ty = match targs.first() {
                 Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
-                _ => args.first().map(|e| self.infer_hlsl_expr_type(e)).unwrap_or_else(|| "float".to_owned()),
+                _ => args
+                    .first()
+                    .map(|e| self.infer_hlsl_expr_type(e))
+                    .unwrap_or_else(|| "float".to_owned()),
             };
-            let len = if !args.is_empty() { args.len() as u32 } else { self.eval_array_len_arg(targs.get(1))? };
+            let len = if !args.is_empty() {
+                args.len() as u32
+            } else {
+                self.eval_array_len_arg(targs.get(1))?
+            };
             return Some((elem_ty, len));
         }
-        if let Some(Expr::Ident(n)) = init && !self.locals.contains_key(n) && !self.local_array_elems.contains_key(n) {
+        if let Some(Expr::Ident(n)) = init
+            && !self.locals.contains_key(n)
+            && !self.local_array_elems.contains_key(n)
+        {
             return self.const_array_spec(n);
         }
         None
     }
 
-    pub(super) fn try_format_array_init(&self, ty: Option<&TypeExpr>, init: Option<&Expr>) -> Option<(String, u32, String)> {
+    pub(super) fn try_format_array_init(
+        &self,
+        ty: Option<&TypeExpr>,
+        init: Option<&Expr>,
+    ) -> Option<(String, u32, String)> {
         let (elem_ty, len) = self.resolve_hlsl_array_spec(ty, init)?;
         let rhs = match init {
             Some(Expr::Call { callee, args, .. }) if callee == "array" && !args.is_empty() => {
@@ -335,7 +360,12 @@ impl<'a> HlslWriter<'a> {
             || matches!(init, Some(Expr::Call { callee, .. }) if callee == "array")
     }
 
-    pub(super) fn hlsl_ctor_name(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> Option<String> {
+    pub(super) fn hlsl_ctor_name(
+        &self,
+        callee: &str,
+        template_args: &[TemplateArg],
+        args: &[Expr],
+    ) -> Option<String> {
         match callee {
             "f32" => Some("float".to_owned()),
             "f16" => Some("half".to_owned()),
@@ -396,11 +426,14 @@ impl<'a> HlslWriter<'a> {
         match ty {
             TypeExpr::Named(n) => {
                 if let Some(aliased) = self.module.aliases.get(n) {
-                    if matches!(aliased, Type::Texture2d(_) | Type::TextureDepth2d | Type::TextureCube(_))
-                        && let Some(a) = self.module.ast.aliases.iter().find(|a| a.name == *n)
+                    if matches!(
+                        aliased,
+                        Type::Texture2d(_) | Type::TextureDepth2d | Type::TextureCube(_)
+                    ) && let Some(a) = self.module.ast.aliases.iter().find(|a| a.name == *n)
                     {
                         let r = self.resolve_ast_type_expr(&a.ty);
-                        if !matches!(r, TypeExpr::Named(rn) if self.module.aliases.contains_key(rn)) {
+                        if !matches!(r, TypeExpr::Named(rn) if self.module.aliases.contains_key(rn))
+                        {
                             return self.hlsl_type_expr(r);
                         }
                     }
@@ -430,8 +463,10 @@ impl<'a> HlslWriter<'a> {
                     "texture_depth_2d_array" => "Texture2DArray<float>".to_owned(),
                     "texture_depth_cube" => "TextureCube<float>".to_owned(),
                     "texture_depth_cube_array" => "TextureCubeArray<float>".to_owned(),
-                    other => parse_mat_alias(other)
-                        .map_or_else(|| other.to_owned(), |(c, r, s)| format!("{}{c}x{r}", hlsl_scalar(s))),
+                    other => parse_mat_alias(other).map_or_else(
+                        || other.to_owned(),
+                        |(c, r, s)| format!("{}{c}x{r}", hlsl_scalar(s)),
+                    ),
                 }
             }
             TypeExpr::Template { name, args } => match name.as_str() {
@@ -442,6 +477,10 @@ impl<'a> HlslWriter<'a> {
                     };
                     format!("{s}{}", &name[3..4])
                 }
+                "atomic" => match args.first() {
+                    Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
+                    _ => "uint".to_owned(),
+                },
                 _ if parse_mat_dims(name).is_some() => {
                     let s = match args.first() {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
@@ -481,168 +520,6 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    pub(super) fn write_raw_storage_struct_helpers(&mut self) {
-        use std::fmt::Write as _;
-        let mut needed = HashSet::new();
-        for ty in self.raw_storage.values() {
-            collect_hlsl_buffer_structs(ty, self.module, &mut needed);
-        }
-        if needed.is_empty() {
-            return;
-        }
-        for s in &self.module.ast.structs {
-            if !needed.contains(&s.name) {
-                continue;
-            }
-            let Some(sl) = self.module.struct_layout_for(&s.name, false) else { continue };
-            let is_buf = self.buffer_structs.contains(&s.name);
-            for (tag, buf_ty, is_rw) in [("ro", "ByteAddressBuffer", false), ("rw", "RWByteAddressBuffer", true)] {
-                writeln!(self.out, "{} _rune_load_{tag}_{}({buf_ty} _b, uint _off) {{", s.name, s.name).ok();
-                writeln!(self.out, "    {} _r = ({})0;", s.name, s.name).ok();
-                for fl in &sl.fields {
-                    let fid = hlsl_ident(&fl.name);
-                    if is_buf && let Type::Mat(c, 2, Scalar::F32) = fl.ty {
-                        for i in 0..c {
-                            writeln!(self.out, "    _r.{fid}_col{i} = asfloat(_b.Load2(_off + {}u));", fl.offset + u32::from(i) * 8).ok();
-                        }
-                    } else if let Type::Array { elem, len, stride } = &fl.ty {
-                        if let Some(n) = len {
-                            let st = (*stride).max(4);
-                            if is_buf && let Type::Mat(c, 2, Scalar::F32) = **elem {
-                                writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{").ok();
-                                for k in 0..c {
-                                    writeln!(self.out, "        _r.{fid}[_i].col{k} = asfloat(_b.Load2(_off + {}u + _i * {st}u + {}u));", fl.offset, u32::from(k) * 8).ok();
-                                }
-                                self.out.push_str("    }\n");
-                            } else {
-                                let eoff = format!("(_off + {}u + _i * {st}u)", fl.offset);
-                                let load = raw_load_expr("_b", &eoff, elem, is_rw);
-                                writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{ _r.{fid}[_i] = {load}; }}").ok();
-                            }
-                        }
-                    } else {
-                        let foff = format!("(_off + {}u)", fl.offset);
-                        let load = raw_load_expr("_b", &foff, &fl.ty, is_rw);
-                        writeln!(self.out, "    _r.{fid} = {load};").ok();
-                    }
-                }
-                self.out.push_str("    return _r;\n}\n");
-            }
-            writeln!(self.out, "void _rune_store_{}(RWByteAddressBuffer _b, uint _off, {} _v) {{", s.name, s.name).ok();
-            for fl in &sl.fields {
-                let fid = hlsl_ident(&fl.name);
-                if is_buf && let Type::Mat(c, 2, Scalar::F32) = fl.ty {
-                    for i in 0..c {
-                        writeln!(self.out, "    _b.Store2(_off + {}u, asuint(_v.{fid}_col{i}));", fl.offset + u32::from(i) * 8).ok();
-                    }
-                } else if let Type::Array { elem, len, stride } = &fl.ty {
-                    if let Some(n) = len {
-                        let step = (*stride).max(4);
-                        if is_buf && let Type::Mat(c, 2, Scalar::F32) = **elem {
-                            writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{").ok();
-                            for k in 0..c {
-                                writeln!(self.out, "        _b.Store2(_off + {}u + _i * {step}u + {}u, asuint(_v.{fid}[_i].col{k}));", fl.offset, u32::from(k) * 8).ok();
-                            }
-                            self.out.push_str("    }\n");
-                        } else {
-                            let eoff = format!("(_off + {}u + _i * {step}u)", fl.offset);
-                            let st = raw_store_stmt("_b", &eoff, elem, &format!("_v.{fid}[_i]"));
-                            writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{ {st}; }}").ok();
-                        }
-                    }
-                } else {
-                    let foff = format!("(_off + {}u)", fl.offset);
-                    let fval = format!("_v.{fid}");
-                    let st = raw_store_stmt("_b", &foff, &fl.ty, &fval);
-                    writeln!(self.out, "    {st};").ok();
-                }
-            }
-            self.out.push_str("}\n\n");
-        }
-    }
-
-    fn is_rw_storage(&self, name: &str) -> bool {
-        self.module
-            .globals()
-            .iter()
-            .find(|g| g.name == name)
-            .is_some_and(|g| g.access == Some(AccessMode::ReadWrite))
-    }
-
-    fn resolve_raw_storage_place(&self, expr: &Expr) -> Option<(String, bool, String, Type)> {
-        match expr {
-            Expr::Ident(name)
-                if !self.locals.contains_key(name) && !self.local_array_elems.contains_key(name) =>
-            {
-                let ty = self.raw_storage.get(name)?;
-                Some((hlsl_ident(name), self.is_rw_storage(name), "0u".to_owned(), ty.clone()))
-            }
-            Expr::Member { base, field } => {
-                let (buf, is_rw, base_off, base_ty) = self.resolve_raw_storage_place(base)?;
-                let Type::Struct(sn) = base_ty else { return None };
-                let sl = self.module.struct_layout_for(&sn, false)?;
-                let fl = sl.fields.iter().find(|f| f.name == *field)?;
-                let off = if base_off == "0u" {
-                    format!("{}u", fl.offset)
-                } else {
-                    format!("({base_off} + {}u)", fl.offset)
-                };
-                Some((buf, is_rw, off, fl.ty.clone()))
-            }
-            Expr::Index { base, index } => {
-                let (buf, is_rw, base_off, base_ty) = self.resolve_raw_storage_place(base)?;
-                let (step_stride, elem_ty) = match base_ty {
-                    Type::Array { elem, stride, .. } => (stride.max(4), *elem),
-                    Type::Mat(_, r, Scalar::F32) => {
-                        (if r == 2 { 8 } else { 16 }, Type::Vec(r, Scalar::F32))
-                    }
-                    _ => return None,
-                };
-                let idx = self.emit_expr(index);
-                let step = format!("((uint)({idx}) * {step_stride}u)");
-                let off = if base_off == "0u" { step } else { format!("({base_off} + {step})") };
-                Some((buf, is_rw, off, elem_ty))
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn try_emit_raw_storage_ident_load(&self, name: &str) -> Option<String> {
-        if self.locals.contains_key(name) || self.local_array_elems.contains_key(name) {
-            return None;
-        }
-        let ty = self.raw_storage.get(name)?;
-        if !matches!(ty, Type::Mat(_, _, Scalar::F32)) {
-            return None;
-        }
-        Some(raw_load_expr(&hlsl_ident(name), "0u", ty, self.is_rw_storage(name)))
-    }
-
-    pub(super) fn try_emit_raw_storage_place_load(&self, expr: &Expr) -> Option<String> {
-        let (buf, is_rw, off, ty) = self.resolve_raw_storage_place(expr)?;
-        if matches!(ty, Type::Array { .. }) {
-            return None;
-        }
-        Some(raw_load_expr(&buf, &off, &ty, is_rw))
-    }
-
-    pub(super) fn try_emit_raw_storage_store(&self, lhs: &Expr, op: AssignOp, rhs: &Expr) -> Option<String> {
-        let (buf, _, off, elem_ty) = self.resolve_raw_storage_place(lhs)?;
-        if matches!(elem_ty, Type::Array { .. }) {
-            return None;
-        }
-        let cur_load = raw_load_expr(&buf, &off, &elem_ty, true);
-        let rhs_s = self.emit_expr(rhs);
-        let val = if op == AssignOp::Assign {
-            rhs_s
-        } else if op == AssignOp::Mul && is_hlsl_matrix(&self.infer_hlsl_expr_type(rhs)) {
-            format!("mul({rhs_s}, {cur_load})")
-        } else {
-            format!("({cur_load} {} {rhs_s})", assign_bin_op_str(op))
-        };
-        Some(raw_store_stmt(&buf, &off, &elem_ty, &val))
-    }
-
     pub(super) fn infer_hlsl_expr_type(&self, expr: &Expr) -> String {
         match expr {
             Expr::Lit(Literal::Bool(_)) => "bool".to_owned(),
@@ -655,22 +532,32 @@ impl<'a> HlslWriter<'a> {
                     return lt.clone();
                 }
                 if let Some(g) = self.module.globals().iter().find(|g| g.name == *n) {
-                    if matches!(g.ty, Type::Texture2d(_) | Type::TextureDepth2d | Type::TextureCube(_))
-                        && let Some(te) = self.global_ast_type(n)
+                    if matches!(
+                        g.ty,
+                        Type::Texture2d(_) | Type::TextureDepth2d | Type::TextureCube(_)
+                    ) && let Some(te) = self.global_ast_type(n)
                     {
                         return self.hlsl_type_expr(te);
                     }
                     return hlsl_type_from_resolved(&g.ty);
                 }
-                if let Some(c) = self.module.ast.consts.iter().find(|c| c.name == *n) {
-                    if let Some(t) = &c.ty {
-                        return self.hlsl_type_expr(t);
+                if let Some(&c) = self.const_map.get(n.as_str()) {
+                    let cached = self.const_types_cache.borrow().get(n.as_str()).cloned();
+                    if let Some(ty) = cached {
+                        return ty;
                     }
-                    if !self.const_visiting.borrow_mut().insert(n.clone()) {
-                        return "float".to_owned();
-                    }
-                    let ty = self.infer_hlsl_expr_type(&c.init);
-                    self.const_visiting.borrow_mut().remove(n);
+                    let ty = if let Some(t) = &c.ty {
+                        self.hlsl_type_expr(t)
+                    } else {
+                        let entered = self.const_visiting.borrow_mut().insert(n.clone());
+                        if !entered {
+                            return "float".to_owned();
+                        }
+                        let inferred = self.infer_hlsl_expr_type(&c.init);
+                        self.const_visiting.borrow_mut().remove(n);
+                        inferred
+                    };
+                    self.const_types_cache.borrow_mut().insert(n.clone(), ty.clone());
                     return ty;
                 }
                 if let Some((ty, _)) = self.module.overrides.get(n) {
@@ -695,15 +582,23 @@ impl<'a> HlslWriter<'a> {
                 }
                 "float".to_owned()
             }
-            Expr::Unary { op: UnOp::Not, expr } => match parse_hlsl_shape(&self.infer_hlsl_expr_type(expr)) {
-                HlslShape::Vec(_, n) => format!("bool{n}"),
-                _ => "bool".to_owned(),
-            },
+            Expr::Unary { op: UnOp::Not, expr } => {
+                match parse_hlsl_shape(&self.infer_hlsl_expr_type(expr)) {
+                    HlslShape::Vec(_, n) => format!("bool{n}"),
+                    _ => "bool".to_owned(),
+                }
+            }
             Expr::Unary { expr, .. } => self.infer_hlsl_expr_type(expr),
             Expr::Binary { op, left, right } => {
                 let lt = self.infer_hlsl_expr_type(left);
                 let rt = self.infer_hlsl_expr_type(right);
-                infer_hlsl_binary_type(*op, &lt, &rt)
+                infer_hlsl_binary_type(
+                    *op,
+                    &lt,
+                    &rt,
+                    is_abstract_literal(left),
+                    is_abstract_literal(right),
+                )
             }
             Expr::Call { callee, template_args, args } => {
                 if self.struct_names.contains(callee) {
@@ -736,6 +631,9 @@ impl<'a> HlslWriter<'a> {
                         return elem.clone();
                     }
                     if !self.locals.contains_key(name) {
+                        if let Some(elem) = self.global_array_elems.get(name) {
+                            return elem.clone();
+                        }
                         if let Some(Type::Array { elem, .. }) = self.raw_storage.get(name) {
                             return hlsl_type_from_resolved(elem);
                         }

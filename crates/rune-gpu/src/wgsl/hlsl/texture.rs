@@ -1,10 +1,15 @@
-//! HLSL SM 5.1 texture classification, element-type lookup, and builtin call lowering.
+//! HLSL SM 5.1 texture classification, element-type lookup, dimension query helpers, and builtin
+//! call lowering.
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
+
 use super::HlslWriter;
-use crate::wgsl::ast::{Expr, TypeExpr};
+use crate::wgsl::ast::{Expr, TypeExpr, module_calls_builtin};
 use crate::wgsl::check::{Scalar, Type};
+
+const TEX_ELEMS: &[&str] = &["float4", "uint4", "int4", "float"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HlslTexKind {
@@ -99,6 +104,62 @@ fn fmt_hlsl_tex_op(
 }
 
 impl<'a> HlslWriter<'a> {
+    pub(super) fn write_texture_dim_helpers(&mut self) {
+        let ast = &self.module.ast;
+        let dims = module_calls_builtin(ast, "textureDimensions");
+        let layers = module_calls_builtin(ast, "textureNumLayers");
+        let levels = module_calls_builtin(ast, "textureNumLevels");
+        let samples = module_calls_builtin(ast, "textureNumSamples");
+        if !(dims || layers || levels || samples) {
+            return;
+        }
+        if dims {
+            for e in TEX_ELEMS {
+                for k in ["Texture2D", "TextureCube", "RWTexture2D"] {
+                    writeln!(self.out, "uint2 _rune_tex_dims_2d({k}<{e}> t) {{ uint w, h; t.GetDimensions(w, h); return uint2(w, h); }}").ok();
+                }
+                for k in ["Texture2DArray", "TextureCubeArray", "Texture2DMS"] {
+                    writeln!(self.out, "uint2 _rune_tex_dims_2d({k}<{e}> t) {{ uint w, h, n; t.GetDimensions(w, h, n); return uint2(w, h); }}").ok();
+                }
+                for k in ["Texture2D", "TextureCube"] {
+                    writeln!(self.out, "uint2 _rune_tex_dims_2d_lod({k}<{e}> t, uint l) {{ uint w, h, n; t.GetDimensions(l, w, h, n); return uint2(w, h); }}").ok();
+                }
+                for k in ["Texture2DArray", "TextureCubeArray"] {
+                    writeln!(self.out, "uint2 _rune_tex_dims_2d_lod({k}<{e}> t, uint l) {{ uint w, h, c, n; t.GetDimensions(l, w, h, c, n); return uint2(w, h); }}").ok();
+                }
+                writeln!(self.out, "uint3 _rune_tex_dims_3d(Texture3D<{e}> t) {{ uint w, h, d; t.GetDimensions(w, h, d); return uint3(w, h, d); }}").ok();
+                writeln!(self.out, "uint3 _rune_tex_dims_3d_lod(Texture3D<{e}> t, uint l) {{ uint w, h, d, n; t.GetDimensions(l, w, h, d, n); return uint3(w, h, d); }}").ok();
+            }
+        }
+        if layers {
+            for e in TEX_ELEMS {
+                for k in ["Texture2DArray", "TextureCubeArray"] {
+                    writeln!(self.out, "uint _rune_tex_num_layers({k}<{e}> t) {{ uint w, h, n; t.GetDimensions(w, h, n); return n; }}").ok();
+                }
+            }
+        }
+        if levels {
+            for e in TEX_ELEMS {
+                for k in ["Texture2D", "TextureCube"] {
+                    writeln!(self.out, "uint _rune_tex_num_levels({k}<{e}> t) {{ uint w, h, n; t.GetDimensions(0u, w, h, n); return n; }}").ok();
+                }
+                for k in ["Texture2DArray", "TextureCubeArray", "Texture3D"] {
+                    writeln!(self.out, "uint _rune_tex_num_levels({k}<{e}> t) {{ uint w, h, c, n; t.GetDimensions(0u, w, h, c, n); return n; }}").ok();
+                }
+            }
+        }
+        if samples {
+            for e in TEX_ELEMS {
+                writeln!(self.out, "uint _rune_tex_num_samples(Texture2DMS<{e}> t) {{ uint w, h, n; t.GetDimensions(w, h, n); return n; }}").ok();
+            }
+        }
+        self.out.push('\n');
+    }
+
+    pub(super) fn is_hlsl_texture_3d(&self, expr: Option<&Expr>) -> bool {
+        matches!(self.hlsl_texture_kind(expr), Some(HlslTexKind::Tex3d))
+    }
+
     fn hlsl_texture_kind(&self, expr: Option<&Expr>) -> Option<HlslTexKind> {
         let Expr::Ident(name) = expr? else { return None };
         if let Some(lt) = self.locals.get(name) {
@@ -169,6 +230,25 @@ impl<'a> HlslWriter<'a> {
             fmt_hlsl_tex_op(method, &a[0], &a[1], &a[2..], self.hlsl_texture_kind(args.first()), extra)
         };
         match callee {
+            "textureDimensions" if a.len() >= 2 => {
+                let fn_name = if self.is_hlsl_texture_3d(args.first()) {
+                    "_rune_tex_dims_3d_lod"
+                } else {
+                    "_rune_tex_dims_2d_lod"
+                };
+                Some(format!("{fn_name}({}, (uint)({}))", a[0], a[1]))
+            }
+            "textureDimensions" if !a.is_empty() => {
+                let fn_name = if self.is_hlsl_texture_3d(args.first()) {
+                    "_rune_tex_dims_3d"
+                } else {
+                    "_rune_tex_dims_2d"
+                };
+                Some(format!("{fn_name}({})", a[0]))
+            }
+            "textureNumLayers" if !a.is_empty() => Some(format!("_rune_tex_num_layers({})", a[0])),
+            "textureNumLevels" if !a.is_empty() => Some(format!("_rune_tex_num_levels({})", a[0])),
+            "textureNumSamples" if !a.is_empty() => Some(format!("_rune_tex_num_samples({})", a[0])),
             "textureSample" => sample("Sample", 0),
             "textureSampleBias" => sample("SampleBias", 1),
             "textureSampleLevel" => sample("SampleLevel", 1),

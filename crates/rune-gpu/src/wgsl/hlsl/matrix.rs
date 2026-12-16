@@ -8,13 +8,11 @@ use std::fmt::Write as _;
 
 use super::HlslWriter;
 use super::helpers::{
-    assign_bin_op_str, assign_op_str, bin_op_str, hlsl_emitted_type_size, hlsl_ident, hlsl_scalar,
-    hlsl_type_from_resolved,
+    assign_op_str, assign_to_bin_op, bin_op_str, hlsl_emitted_type_size, hlsl_ident, hlsl_scalar,
+    hlsl_type_from_resolved, is_abstract_literal,
 };
 use super::io::hlsl_field_io;
-use crate::wgsl::ast::{
-    AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl, module_calls_builtin,
-};
+use crate::wgsl::ast::{AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +61,13 @@ pub(super) fn needs_hlsl_mul(op: BinOp, lt: &str, rt: &str) -> bool {
         )
 }
 
-pub(super) fn infer_hlsl_binary_type(op: BinOp, lt: &str, rt: &str) -> String {
+pub(super) fn infer_hlsl_binary_type(
+    op: BinOp,
+    lt: &str,
+    rt: &str,
+    l_abstract: bool,
+    r_abstract: bool,
+) -> String {
     let (ls, rs) = (parse_hlsl_shape(lt), parse_hlsl_shape(rt));
     if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
         return match (ls, rs) {
@@ -83,14 +87,27 @@ pub(super) fn infer_hlsl_binary_type(op: BinOp, lt: &str, rt: &str) -> String {
             | (HlslShape::Scalar(_), HlslShape::Mat(s, c, r)) => format!("{s}{c}x{r}"),
             (HlslShape::Vec(..), _) => lt.to_owned(),
             (_, HlslShape::Vec(..)) => rt.to_owned(),
+            (HlslShape::Scalar(_), HlslShape::Scalar(_)) if l_abstract && !r_abstract => {
+                rt.to_owned()
+            }
+            (HlslShape::Scalar("int"), HlslShape::Scalar("float")) if l_abstract => {
+                "float".to_owned()
+            }
             _ => lt.to_owned(),
         };
     }
+    let is_shift = matches!(op, BinOp::Shl | BinOp::Shr);
     match (ls, rs) {
         (HlslShape::Mat(..), _) => lt.to_owned(),
         (_, HlslShape::Mat(..)) => rt.to_owned(),
         (HlslShape::Vec(..), _) => lt.to_owned(),
         (_, HlslShape::Vec(..)) => rt.to_owned(),
+        (HlslShape::Scalar(_), HlslShape::Scalar(_)) if !is_shift && l_abstract && !r_abstract => {
+            rt.to_owned()
+        }
+        (HlslShape::Scalar("int"), HlslShape::Scalar("float")) if !is_shift && l_abstract => {
+            "float".to_owned()
+        }
         _ => lt.to_owned(),
     }
 }
@@ -167,26 +184,32 @@ pub(super) fn topo_sorted_consts(consts: &[ConstDecl]) -> Vec<&ConstDecl> {
     let by_name: HashMap<&str, &ConstDecl> = consts.iter().map(|c| (c.name.as_str(), c)).collect();
     let mut visited: HashSet<&str> = HashSet::with_capacity(consts.len());
     let mut order: Vec<&ConstDecl> = Vec::with_capacity(consts.len());
-    fn visit<'a>(
-        c: &'a ConstDecl,
-        by_name: &HashMap<&'a str, &'a ConstDecl>,
-        visited: &mut HashSet<&'a str>,
-        order: &mut Vec<&'a ConstDecl>,
-    ) {
-        if !visited.insert(c.name.as_str()) {
-            return;
+    let mut stack: Vec<(&ConstDecl, bool)> = Vec::new();
+    let mut refs: Vec<&str> = Vec::new();
+    for c in consts {
+        if visited.contains(c.name.as_str()) {
+            continue;
         }
-        let mut refs = Vec::new();
-        collect_const_refs(&c.init, &mut refs);
-        for name in refs {
-            if let Some(&dep) = by_name.get(name) {
-                visit(dep, by_name, visited, order);
+        stack.push((c, false));
+        while let Some((cur, done)) = stack.pop() {
+            if done {
+                order.push(cur);
+                continue;
+            }
+            if !visited.insert(cur.name.as_str()) {
+                continue;
+            }
+            stack.push((cur, true));
+            refs.clear();
+            collect_const_refs(&cur.init, &mut refs);
+            for &name in refs.iter().rev() {
+                if let Some(&dep) = by_name.get(name)
+                    && !visited.contains(name)
+                {
+                    stack.push((dep, false));
+                }
             }
         }
-        order.push(c);
-    }
-    for c in consts {
-        visit(c, &by_name, &mut visited, &mut order);
     }
     order
 }
@@ -215,77 +238,14 @@ pub(super) fn emit_cbuffer_global(
             .ok();
         }
         _ => {
+            let ident = hlsl_ident(name);
             let hlsl_ty = hlsl_type_from_resolved(ty);
-            writeln!(out, "cbuffer {prefix}_{name} : register(b{reg}, space{sp}) {{ {hlsl_ty} {name}; }};")
-                .ok();
+            writeln!(
+                out,
+                "cbuffer {prefix}_{ident} : register(b{reg}, space{sp}) {{ {hlsl_ty} {ident}; }};"
+            )
+            .ok();
         }
-    }
-}
-
-const HLSL_UNPACK_HELPERS: &[(&str, &str)] = &[
-    (
-        "unpack2x16float",
-        "float2 _rune_unpack2x16float(uint x) { return float2(f16tof32(x & 0xffffu), f16tof32(x >> 16u)); }\n",
-    ),
-    (
-        "unpack2x16unorm",
-        "float2 _rune_unpack2x16unorm(uint x) { return float2(x & 0xffffu, x >> 16u) / 65535.0; }\n",
-    ),
-    (
-        "unpack2x16snorm",
-        "float2 _rune_unpack2x16snorm(uint x) { return clamp(float2(asint(x << 16u) >> 16, asint(x) >> 16) / 32767.0, -1.0, 1.0); }\n",
-    ),
-    (
-        "unpack4x8unorm",
-        "float4 _rune_unpack4x8unorm(uint x) { return float4(x & 0xffu, (x >> 8u) & 0xffu, (x >> 16u) & 0xffu, (x >> 24u) & 0xffu) / 255.0; }\n",
-    ),
-    (
-        "unpack4x8snorm",
-        "float4 _rune_unpack4x8snorm(uint x) { return clamp(float4(asint(x << 24u) >> 24, asint(x << 16u) >> 24, asint(x << 8u) >> 24, asint(x) >> 24) / 127.0, -1.0, 1.0); }\n",
-    ),
-];
-
-impl<'a> HlslWriter<'a> {
-    pub(super) fn emit_hlsl_builtin_call(
-        &self,
-        callee: &str,
-        args: &[Expr],
-        a: &[String],
-    ) -> Option<String> {
-        if let Some(tex) = self.emit_hlsl_texture_call(callee, args, a) {
-            return Some(tex);
-        }
-        Some(match callee {
-            "textureStore" if a.len() >= 3 => format!("{}[{}] = {}", a[0], a[1], a[2]),
-            "textureDimensions" if a.len() >= 2 => {
-                format!("_rune_tex_dims_2d_lod({}, (uint)({}))", a[0], a[1])
-            }
-            "textureDimensions" if !a.is_empty() => format!("_rune_tex_dims_2d({})", a[0]),
-            "select" if a.len() == 3 => format!("(({}) ? ({}) : ({}))", a[2], a[1], a[0]),
-            "mix" if a.len() == 3 => format!("lerp({}, {}, {})", a[0], a[1], a[2]),
-            "fma" if a.len() == 3 => format!("mad({}, {}, {})", a[0], a[1], a[2]),
-            "faceForward" if a.len() == 3 => format!("faceforward({}, {}, {})", a[0], a[1], a[2]),
-            "fract" if a.len() == 1 => format!("frac({})", a[0]),
-            "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
-            "quantizeToF16" if a.len() == 1 => format!("f16tof32(f32tof16({}))", a[0]),
-            "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
-            "dpdx" if a.len() == 1 => format!("ddx({})", a[0]),
-            "dpdxCoarse" if a.len() == 1 => format!("ddx_coarse({})", a[0]),
-            "dpdxFine" if a.len() == 1 => format!("ddx_fine({})", a[0]),
-            "dpdy" if a.len() == 1 => format!("ddy({})", a[0]),
-            "dpdyCoarse" if a.len() == 1 => format!("ddy_coarse({})", a[0]),
-            "dpdyFine" if a.len() == 1 => format!("ddy_fine({})", a[0]),
-            "countOneBits" if a.len() == 1 => format!("countbits({})", a[0]),
-            "reverseBits" if a.len() == 1 => format!("reversebits({})", a[0]),
-            "unpack2x16float" if a.len() == 1 => format!("_rune_unpack2x16float({})", a[0]),
-            "unpack2x16unorm" if a.len() == 1 => format!("_rune_unpack2x16unorm({})", a[0]),
-            "unpack2x16snorm" if a.len() == 1 => format!("_rune_unpack2x16snorm({})", a[0]),
-            "unpack4x8unorm" if a.len() == 1 => format!("_rune_unpack4x8unorm({})", a[0]),
-            "unpack4x8snorm" if a.len() == 1 => format!("_rune_unpack4x8snorm({})", a[0]),
-            "workgroupBarrier" => "GroupMemoryBarrierWithGroupSync()".to_owned(),
-            "storageBarrier" => "DeviceMemoryBarrierWithGroupSync()".to_owned(),
-            _ => return None,
-        })
     }
 }
 
@@ -302,19 +262,6 @@ fn record_array_mat_cx2(ty: &Type, needed: &mut BTreeSet<(u8, bool)>) {
 }
 
 impl<'a> HlslWriter<'a> {
-    pub(super) fn write_unpack_helpers(&mut self) {
-        let mut any = false;
-        for &(name, def) in HLSL_UNPACK_HELPERS {
-            if module_calls_builtin(&self.module.ast, name) {
-                self.out.push_str(def);
-                any = true;
-            }
-        }
-        if any {
-            self.out.push('\n');
-        }
-    }
-
     pub(super) fn write_cbuffer_mat_elem_helpers(&mut self) {
         let mut needed: BTreeSet<(u8, bool)> = BTreeSet::new();
         for sn in &self.buffer_structs {
@@ -373,6 +320,10 @@ impl<'a> HlslWriter<'a> {
         let io_kind = self.io_struct_kinds.get(&s.name).copied();
         let is_buf = self.buffer_structs.contains(&s.name);
         let layout = self.module.struct_layout_for(&s.name, is_buf);
+        if layout.is_some_and(|sl| sl.fields.iter().any(|fl| matches!(fl.ty, Type::Array { len: None, .. })))
+        {
+            return;
+        }
         let mut has_array_field = false;
         let mut split_mats: Vec<(String, u8, Scalar)> = Vec::new();
         writeln!(self.out, "struct {} {{", s.name).ok();
@@ -457,26 +408,132 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
+    fn rhs_needs_short_circuit(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call { .. } | Expr::Index { .. } => true,
+            Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                self.rhs_needs_short_circuit(expr)
+            }
+            Expr::Binary { op, left, right } => {
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    let lt = self.infer_hlsl_expr_type(left);
+                    let rt = self.infer_hlsl_expr_type(right);
+                    let res = infer_hlsl_binary_type(
+                        *op,
+                        &lt,
+                        &rt,
+                        is_abstract_literal(left),
+                        is_abstract_literal(right),
+                    );
+                    if matches!(
+                        parse_hlsl_shape(&res),
+                        HlslShape::Scalar("int" | "uint") | HlslShape::Vec("int" | "uint", _)
+                    ) {
+                        return true;
+                    }
+                }
+                self.rhs_needs_short_circuit(left) || self.rhs_needs_short_circuit(right)
+            }
+            Expr::Lit(_) | Expr::Ident(_) => false,
+        }
+    }
+
+    pub(super) fn format_binary_op(
+        &self,
+        op: BinOp,
+        l: &str,
+        lt: &str,
+        l_abs: bool,
+        r: &str,
+        rt: &str,
+        r_abs: bool,
+    ) -> String {
+        if op == BinOp::Mul && needs_hlsl_mul(op, lt, rt) {
+            return format!("mul({r}, {l})");
+        }
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            return format!("({l} {} (({r}) & 31u))", bin_op_str(op));
+        }
+        let res_ty = infer_hlsl_binary_type(op, lt, rt, l_abs, r_abs);
+        let scalar = match parse_hlsl_shape(&res_ty) {
+            HlslShape::Scalar(s) | HlslShape::Vec(s, _) | HlslShape::Mat(s, ..) => Some(s),
+            HlslShape::Other => None,
+        };
+        if op == BinOp::Mod && matches!(scalar, Some("float" | "half")) {
+            return format!("fmod({l}, {r})");
+        }
+        if self.in_function_body && matches!(op, BinOp::Div | BinOp::Mod) {
+            let helper = match (op, scalar) {
+                (BinOp::Div, Some("int")) => Some("_rune_div_int"),
+                (BinOp::Div, Some("uint")) => Some("_rune_div_uint"),
+                (BinOp::Mod, Some("int")) => Some("_rune_mod_int"),
+                (BinOp::Mod, Some("uint")) => Some("_rune_mod_uint"),
+                _ => None,
+            };
+            if let Some(h) = helper {
+                let lc = if !l_abs && lt == res_ty { l.to_owned() } else { format!("({res_ty})({l})") };
+                let rc = if !r_abs && rt == res_ty { r.to_owned() } else { format!("({res_ty})({r})") };
+                return format!("{h}({lc}, {rc})");
+            }
+        }
+        format!("({l} {} {r})", bin_op_str(op))
+    }
+
     pub(super) fn emit_binary(&self, op: BinOp, left: &Expr, right: &Expr) -> String {
+        if self.in_function_body
+            && matches!(op, BinOp::LogAnd | BinOp::LogOr)
+            && self.rhs_needs_short_circuit(right)
+        {
+            let l = self.emit_expr(left);
+            let tmp = self.alloc_temp("_rune_sc");
+            let outer = std::mem::take(&mut *self.hoisted_stmts.borrow_mut());
+            let r = self.emit_expr(right);
+            let rhs_hoisted = std::mem::replace(&mut *self.hoisted_stmts.borrow_mut(), outer);
+            let mut body = rhs_hoisted.join(" ");
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            write!(body, "{tmp} = {r};").ok();
+            let guard = if op == BinOp::LogAnd { tmp.clone() } else { format!("!{tmp}") };
+            self.hoisted_stmts
+                .borrow_mut()
+                .push(format!("bool {tmp} = {l}; if ({guard}) {{ {body} }}"));
+            return tmp;
+        }
         let l = self.emit_expr(left);
         let r = self.emit_expr(right);
-        if op == BinOp::Mul
-            && needs_hlsl_mul(op, &self.infer_hlsl_expr_type(left), &self.infer_hlsl_expr_type(right))
-        {
-            format!("mul({r}, {l})")
-        } else {
-            format!("({l} {} {r})", bin_op_str(op))
-        }
+        let lt = self.infer_hlsl_expr_type(left);
+        let rt = self.infer_hlsl_expr_type(right);
+        self.format_binary_op(op, &l, &lt, is_abstract_literal(left), &r, &rt, is_abstract_literal(right))
     }
 
     pub(super) fn emit_assign_expr(&self, lhs: &Expr, op: AssignOp, rhs: &Expr) -> String {
         let l = self.emit_expr(lhs);
         let r = self.emit_expr(rhs);
-        if op == AssignOp::Mul && is_hlsl_matrix(&self.infer_hlsl_expr_type(rhs)) {
-            format!("{l} = mul({r}, {l})")
-        } else {
-            format!("{l} {} {r}", assign_op_str(op))
+        if op == AssignOp::Assign {
+            return format!("{l} = {r}");
         }
+        let lt = self.infer_hlsl_expr_type(lhs);
+        let rt = self.infer_hlsl_expr_type(rhs);
+        if op == AssignOp::Mul && is_hlsl_matrix(&rt) {
+            return format!("{l} = mul({r}, {l})");
+        }
+        if matches!(op, AssignOp::Shl | AssignOp::Shr) {
+            return format!("{l} {} (({r}) & 31u)", assign_op_str(op));
+        }
+        if op == AssignOp::Mod || (self.in_function_body && op == AssignOp::Div) {
+            let bop = assign_to_bin_op(op);
+            let r_abs = is_abstract_literal(rhs);
+            let res_ty = infer_hlsl_binary_type(bop, &lt, &rt, false, r_abs);
+            let is_int = matches!(
+                parse_hlsl_shape(&res_ty),
+                HlslShape::Scalar("int" | "uint") | HlslShape::Vec("int" | "uint", _)
+            );
+            if op == AssignOp::Mod || is_int {
+                return format!("{l} = {}", self.format_binary_op(bop, &l, &lt, false, &r, &rt, r_abs));
+            }
+        }
+        format!("{l} {} {r}", assign_op_str(op))
     }
 
     pub(super) fn try_emit_split_mat_member_read(&self, base: &Expr, field: &str) -> Option<String> {
@@ -507,15 +564,23 @@ impl<'a> HlslWriter<'a> {
         let b = self.emit_expr(base);
         let fid = hlsl_ident(field);
         let r = self.emit_expr(rhs);
+        let mat_ty = format!("{}{c}x2", hlsl_scalar(sc));
         let cur = format!("_rune_mat_{base_ty}_{fid}({b})");
         let val = if op == AssignOp::Assign {
             r
-        } else if op == AssignOp::Mul && is_hlsl_matrix(&self.infer_hlsl_expr_type(rhs)) {
-            format!("mul({r}, {cur})")
         } else {
-            format!("({cur} {} {r})", assign_bin_op_str(op))
+            let rt = self.infer_hlsl_expr_type(rhs);
+            self.format_binary_op(
+                assign_to_bin_op(op),
+                &cur,
+                &mat_ty,
+                false,
+                &r,
+                &rt,
+                is_abstract_literal(rhs),
+            )
         };
-        let mut out = format!("{{ {}{c}x2 _rm = {val}; ", hlsl_scalar(sc));
+        let mut out = format!("{{ {mat_ty} _rm = {val}; ");
         for i in 0..c {
             write!(out, "{b}.{fid}_col{i} = _rm[{i}]; ").ok();
         }
@@ -584,7 +649,23 @@ impl<'a> HlslWriter<'a> {
             | "unpack4x8snorm"
             | "unpack4x8unorm" => Some("float4".to_owned()),
             "unpack2x16float" | "unpack2x16snorm" | "unpack2x16unorm" => Some("float2".to_owned()),
-            "textureDimensions" => Some("uint2".to_owned()),
+            "textureDimensions" => Some(
+                if self.is_hlsl_texture_3d(args.first()) { "uint3" } else { "uint2" }.to_owned(),
+            ),
+            "textureNumLayers"
+            | "textureNumLevels"
+            | "textureNumSamples"
+            | "arrayLength"
+            | "pack2x16float"
+            | "pack2x16snorm"
+            | "pack2x16unorm"
+            | "pack4x8snorm"
+            | "pack4x8unorm" => Some("uint".to_owned()),
+            "atomicLoad" | "atomicAdd" | "atomicSub" | "atomicMax" | "atomicMin" | "atomicAnd"
+            | "atomicOr" | "atomicXor" | "atomicExchange" => Some(
+                if self.atomic_arg_is_signed(args.first()) { "int" } else { "uint" }.to_owned(),
+            ),
+            "atomicStore" => Some("void".to_owned()),
             "length"
             | "dot"
             | "distance"
