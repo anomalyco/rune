@@ -304,7 +304,7 @@ pub(crate) fn show_in_window(
     window: Option<&winit::window::Window>,
     wake: impl FnOnce() -> Waker,
 ) -> bool {
-    crate::runtime::hooks::share_show_in_window(rt, window, wake)
+    crate::runtime::hooks::share_show_in_window(rt, window.map(|w| w as &dyn std::any::Any), wake)
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

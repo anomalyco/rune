@@ -638,8 +638,8 @@ mod prefix_layout_tests;
 #[cfg(test)]
 mod tests;
 
-#[cfg_attr(all(not(test), any(target_arch = "wasm32", target_os = "macos")), allow(dead_code))]
-pub(crate) use cx::edr_headroom::from_display_hdr_info as cx_edr_from_display_hdr_info;
+#[cfg(any(not(any(target_os = "ios", target_os = "android")), test))]
+pub(crate) use scroll::x::WheelScrollDelta;
 
 #[path = "runtime/selection/rects.rs"]
 #[allow(dead_code, unused_imports)]

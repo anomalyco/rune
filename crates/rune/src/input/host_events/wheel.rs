@@ -81,9 +81,19 @@ struct DeltaConfig {
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[inline]
+pub(crate) fn to_wheel_scroll_delta(delta: MouseScrollDelta) -> crate::runtime::WheelScrollDelta {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => crate::runtime::WheelScrollDelta::Line(x, y),
+        MouseScrollDelta::PixelDelta(p) => crate::runtime::WheelScrollDelta::Pixel(p.x, p.y),
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, cancelled: bool, cfg: DeltaConfig) -> WheelInput {
     let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
-    let (dx, dy, shifted_dy) = crate::runtime::wheel_delta_routed(delta, cfg.scale, cfg.shift, cfg.points);
+    let (dx, dy, shifted_dy) =
+        crate::runtime::wheel_delta_routed(to_wheel_scroll_delta(delta), cfg.scale, cfg.shift, cfg.points);
     let unrouted_dy = shifted_dy.and_then(|d| {
         let v = match delta {
             MouseScrollDelta::LineDelta(_, y) => y * cfg.vertical_points,
@@ -366,7 +376,7 @@ pub(crate) fn wheel_from_delta_with_cancel(
     #[cfg(target_os = "windows")]
     let (points, vertical_points, page) = match rt.wheel_line() {
         Some(line) => (line, line, false),
-        None => rt.windows_wheel_points(delta, shift),
+        None => rt.windows_wheel_points(to_wheel_scroll_delta(delta), shift),
     };
     #[cfg(not(target_os = "windows"))]
     let (points, vertical_points, page) = {
@@ -412,7 +422,7 @@ pub(crate) fn windows_wheel_from_delta_with_count(
     let shift = mods.shift && !mods.ctrl && !precise;
     let (points, vertical_points, page) = match rt.wheel_line() {
         Some(line) => (line, line, false),
-        None => rt.resolve_windows_wheel_points(delta, spi_count, shift),
+        None => rt.resolve_windows_wheel_points(to_wheel_scroll_delta(delta), spi_count, shift),
     };
     let input = wheel_input_from_delta(
         delta,

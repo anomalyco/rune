@@ -19,6 +19,14 @@ use crate::machine::Attempt;
 use lock::{GestureKind, MOMENTUM_GAP, PHASED_IDLE, WHEEL_IDLE, WheelPhase, WheelRun};
 pub(in crate::runtime) use lock::{WheelLock, WheelOwner};
 
+/// Host-neutral wheel or trackpad scroll delta in lines or physical pixels.
+#[cfg(any(not(any(target_os = "ios", target_os = "android")), test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum WheelScrollDelta {
+    Line(f32, f32),
+    Pixel(f64, f64),
+}
+
 /// A wheel event's routed `(dx, dy, unrouted_dy)` in points, positive moving content right and
 /// down. With Shift, a delta with no horizontal part turns horizontal (returning the pre-shift
 /// vertical delta when non-zero), as browsers and Windows and Linux apps do for a mouse wheel.
@@ -26,14 +34,14 @@ pub(in crate::runtime) use lock::{WheelLock, WheelOwner};
 /// was turned by the system or comes from a trackpad.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn wheel_delta_routed(
-    delta: rune_window::event::MouseScrollDelta,
+    delta: WheelScrollDelta,
     scale: f32,
     shift: bool,
     line_points: f32,
 ) -> (f32, f32, Option<f32>) {
     let (dx, dy) = match delta {
-        rune_window::event::MouseScrollDelta::PixelDelta(p) => (p.x as f32 / scale, p.y as f32 / scale),
-        rune_window::event::MouseScrollDelta::LineDelta(x, y) => (x * line_points, y * line_points),
+        WheelScrollDelta::Pixel(x, y) => (x as f32 / scale, y as f32 / scale),
+        WheelScrollDelta::Line(x, y) => (x * line_points, y * line_points),
     };
     if shift && dx == 0.0 {
         (dy, 0.0, (dy != 0.0).then_some(dy))
@@ -44,7 +52,7 @@ pub(crate) fn wheel_delta_routed(
 
 #[cfg(test)]
 pub(crate) fn wheel_delta(
-    delta: rune_window::event::MouseScrollDelta,
+    delta: WheelScrollDelta,
     scale: f32,
     shift: bool,
     line_points: f32,
@@ -134,11 +142,11 @@ impl RuntimeCore {
     /// `SPI_GETWHEELSCROLLCHARS` `count`: `(routed_points, vertical_points, page)`.
     pub(crate) fn resolve_windows_wheel_points(
         &self,
-        delta: rune_window::event::MouseScrollDelta,
+        delta: WheelScrollDelta,
         count: u32,
         shift: bool,
     ) -> (f32, f32, bool) {
-        let rune_window::event::MouseScrollDelta::LineDelta(x, y) = delta else {
+        let WheelScrollDelta::Line(x, y) = delta else {
             return (0.0, 0.0, false);
         };
         let horizontal = x != 0.0;
@@ -183,10 +191,10 @@ impl RuntimeCore {
 impl RuntimeCore {
     pub(crate) fn windows_wheel_points(
         &self,
-        delta: rune_window::event::MouseScrollDelta,
+        delta: WheelScrollDelta,
         shift: bool,
     ) -> (f32, f32, bool) {
-        let rune_window::event::MouseScrollDelta::LineDelta(x, _) = delta else {
+        let WheelScrollDelta::Line(x, _) = delta else {
             return (0.0, 0.0, false);
         };
         let horizontal = x != 0.0;
