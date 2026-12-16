@@ -610,7 +610,7 @@ fn display_watch_stays_wired_on_windows_without_user_callbacks_for_revalidation(
     {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_DISPLAYCHANGE};
+        use rune_win32::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_DISPLAYCHANGE};
 
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);

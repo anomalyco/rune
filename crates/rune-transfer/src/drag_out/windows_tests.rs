@@ -1,9 +1,9 @@
 use super::*;
 use rune_core::com::IUnknown;
 use rune_core::com::ole::IEnumFORMATETC;
-use windows_sys::Win32::Foundation::FALSE;
-use windows_sys::Win32::System::Com::DATADIR_GET;
-use windows_sys::Win32::System::Ole::ReleaseStgMedium;
+use rune_win32::Win32::Foundation::FALSE;
+use rune_win32::Win32::System::Com::DATADIR_GET;
+use rune_win32::Win32::System::Ole::ReleaseStgMedium;
 
 #[test]
 fn format_cache_reuses_entries_and_caps_at_256() {
@@ -76,7 +76,7 @@ fn drag_image_hotspot_sets_shdragimage_offset() {
     let shdi = drag_image(&img, &start, 1.0).expect("SHDRAGIMAGE");
     assert_eq!((shdi.ptOffset.x, shdi.ptOffset.y), (12, 18));
     // SAFETY: `shdi.hbmpDragImage` was created by `CreateDIBSection` above and is not handed to the shell.
-    unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage); }
+    unsafe { rune_win32::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage); }
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn query_continue_drag_records_escape_and_release_separately() {
 fn drop_source_com_identity_refcount_and_clsid_match_contract() {
     assert_eq!(
         CLSID_DRAG_DROP_HELPER,
-        Guid::from_sys(windows_sys::Win32::UI::Shell::CLSID_DragDropHelper),
+        Guid::from_sys(rune_win32::Win32::UI::Shell::CLSID_DragDropHelper),
     );
     let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
     let source = DropSourceCom::create(Arc::clone(&end));
@@ -194,11 +194,11 @@ unsafe fn read_data_object_format(data: &ComPtr<IDataObject>, fmt: u16) -> Vec<u
         assert_eq!(hr, HResult::S_OK, "GetData failed: {hr:?}");
         assert_eq!(stg.tymed, TYMED_HGLOBAL as u32);
         let h = stg.u.hGlobal;
-        let size = windows_sys::Win32::System::Memory::GlobalSize(h);
-        let ptr = windows_sys::Win32::System::Memory::GlobalLock(h);
+        let size = rune_win32::Win32::System::Memory::GlobalSize(h);
+        let ptr = rune_win32::Win32::System::Memory::GlobalLock(h);
         assert!(!ptr.is_null());
         let got = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
-        windows_sys::Win32::System::Memory::GlobalUnlock(h);
+        rune_win32::Win32::System::Memory::GlobalUnlock(h);
         ReleaseStgMedium(&mut stg);
         got
     }
@@ -247,10 +247,10 @@ fn populate_data_object_maps_html_rtf_and_plain_to_native_formats() {
         let custom_fmt = custom_format("application/x-rune-custom-drag").expect("custom format");
         assert!(formats.contains(&custom_fmt), "missing custom format in {formats:?}");
 
-        let raw_html_mime = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+        let raw_html_mime = rune_win32::Win32::System::DataExchange::RegisterClipboardFormatW(
             wide("text/html; charset=utf-8").as_ptr(),
         ) as u16;
-        let raw_rtf_mime = windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+        let raw_rtf_mime = rune_win32::Win32::System::DataExchange::RegisterClipboardFormatW(
             wide("text/rtf").as_ptr(),
         ) as u16;
         assert!(!formats.contains(&raw_html_mime), "must not expose raw text/html MIME format");

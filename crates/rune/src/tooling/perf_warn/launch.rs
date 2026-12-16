@@ -431,7 +431,7 @@ fn system_process_age() -> Option<std::time::Duration> {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+        use rune_win32::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
         let mut created = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut exited, mut kernel, mut user) = (created, created, created);
         // SAFETY: the current-process pseudo-handle is valid and all four outputs are live,

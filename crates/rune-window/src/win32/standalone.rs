@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, SendMessageW,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_PASTE, WM_XBUTTONDBLCLK,
     WS_CAPTION, WS_MAXIMIZE, WS_VISIBLE,

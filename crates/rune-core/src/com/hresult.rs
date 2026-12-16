@@ -5,7 +5,7 @@
 use core::fmt;
 use core::mem::{align_of, size_of};
 use core::ptr;
-use windows_sys::Win32::System::Diagnostics::Debug::{
+use rune_win32::Win32::System::Diagnostics::Debug::{
     FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
 };
 
@@ -20,8 +20,8 @@ pub struct Guid {
 }
 
 const _: () = {
-    assert!(size_of::<Guid>() == size_of::<windows_sys::core::GUID>());
-    assert!(align_of::<Guid>() == align_of::<windows_sys::core::GUID>());
+    assert!(size_of::<Guid>() == size_of::<rune_win32::core::GUID>());
+    assert!(align_of::<Guid>() == align_of::<rune_win32::core::GUID>());
 };
 
 impl Guid {
@@ -51,10 +51,10 @@ impl Guid {
             | (u64::from_be_bytes(self.data4) as u128)
     }
 
-    /// Converts to `windows_sys::core::GUID`.
+    /// Converts to `rune_win32::core::GUID`.
     #[inline]
-    pub const fn to_sys(self) -> windows_sys::core::GUID {
-        windows_sys::core::GUID {
+    pub const fn to_sys(self) -> rune_win32::core::GUID {
+        rune_win32::core::GUID {
             data1: self.data1,
             data2: self.data2,
             data3: self.data3,
@@ -62,9 +62,9 @@ impl Guid {
         }
     }
 
-    /// Converts from `windows_sys::core::GUID`.
+    /// Converts from `rune_win32::core::GUID`.
     #[inline]
-    pub const fn from_sys(guid: windows_sys::core::GUID) -> Self {
+    pub const fn from_sys(guid: rune_win32::core::GUID) -> Self {
         Self {
             data1: guid.data1,
             data2: guid.data2,

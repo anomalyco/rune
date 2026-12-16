@@ -41,7 +41,7 @@ fn fault_txf_phase(want_phase: &str) -> Option<io::Error> {
         crate::fault::FaultAction::Fail(phase) if phase.eq_ignore_ascii_case(want_phase) => {
             let _ = crate::fault::check_site(&site);
             Some(io::Error::from_raw_os_error(
-                windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
+                rune_win32::Win32::Foundation::ERROR_SHARING_VIOLATION as i32,
             ))
         }
         _ => None,

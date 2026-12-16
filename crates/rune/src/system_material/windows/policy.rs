@@ -247,18 +247,18 @@ mod imp {
     }
 
     fn is_remote_session() -> bool {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        use rune_win32::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
         // SAFETY: GetSystemMetrics is a pure Win32 query taking a documented metric constant.
         unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
     }
 
     fn query_system_power_saving() -> Option<bool> {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use rune_win32::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
         type GetSystemPowerStatusFn = unsafe extern "system" fn(*mut SystemPowerStatus) -> i32;
         // SAFETY: kernel32.dll is loaded in every Win32 process; GetSystemPowerStatus fills the
         // documented 12-byte SYSTEM_POWER_STATUS struct (`winbase.h`).
         unsafe {
-            let kernel32 = GetModuleHandleW(windows_sys::core::w!("kernel32.dll"));
+            let kernel32 = GetModuleHandleW(rune_win32::core::w!("kernel32.dll"));
             if kernel32.is_null() {
                 return None;
             }
@@ -290,11 +290,11 @@ mod imp {
             if lib.is_null() {
                 return (0, 0);
             }
-            let Some(proc) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            let Some(proc) = rune_win32::Win32::System::LibraryLoader::GetProcAddress(
                 lib,
                 c"PowerSettingRegisterNotification".as_ptr().cast(),
             ) else {
-                windows_sys::Win32::Foundation::FreeLibrary(lib);
+                rune_win32::Win32::Foundation::FreeLibrary(lib);
                 return (0, 0);
             };
             let register: RegisterFn = std::mem::transmute(proc);
@@ -314,7 +314,7 @@ mod imp {
             // Keep `powrprof.dll` (and its `umpdc.dll` WNF trampoline) loaded for the process
             // when either subscription succeeded; release it if both failed.
             if power_saving == 0 && energy_saver == 0 {
-                windows_sys::Win32::Foundation::FreeLibrary(lib);
+                rune_win32::Win32::Foundation::FreeLibrary(lib);
             }
             (power_saving, energy_saver)
         }

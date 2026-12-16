@@ -284,7 +284,7 @@ fn surface_importer_imports_windows_shared_texture_and_signals_fence() {
         D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC, ID3D12Fence,
         ID3D12Resource, wide_nul,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+    use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 
     let Some(gpu) = Gpu::headless_wgpu() else { return };
     #[allow(unsafe_code)]

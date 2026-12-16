@@ -21,9 +21,9 @@ use std::ffi::CStr;
 use std::ptr;
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, GENERIC_ALL, HMODULE, LUID};
+use rune_win32::Win32::Foundation::{CloseHandle, FreeLibrary, GENERIC_ALL, HMODULE, LUID};
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 #[cfg(target_os = "windows")]

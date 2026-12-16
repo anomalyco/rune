@@ -12,7 +12,7 @@ use rune_gpu::win_com::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, DxWrapper, ID3D12Device, ID3D12Fence, ID3D12Resource,
     wide_nul,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 #[cfg(test)]
 use std::sync::atomic::Ordering;

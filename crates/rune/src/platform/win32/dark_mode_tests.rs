@@ -321,7 +321,7 @@ fn real_uxtheme_system_theme_query_bypasses_forced_menu_mode() {
 #[test]
 fn color_policy_lparam_reads_null_empty_matching_and_bounded_long_areas() {
     fn refresh(units: &[u16]) -> bool {
-        let lparam = units.as_ptr().expose_provenance() as windows_sys::Win32::Foundation::LPARAM;
+        let lparam = units.as_ptr().expose_provenance() as rune_win32::Win32::Foundation::LPARAM;
         should_refresh_color_policy(lparam)
     }
     fn nul(s: &str) -> Vec<u16> {

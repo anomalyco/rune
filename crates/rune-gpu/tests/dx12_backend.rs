@@ -29,7 +29,7 @@ use rune_gpu::dx12::{
     Dx12VertexState, ensure_factory_has_adapter_luid, map_surface_color_space,
     supports_d3d12_placed_suballocation, swapchain_flags,
 };
-use windows_sys::Win32::Foundation::LUID;
+use rune_win32::Win32::Foundation::LUID;
 use rune_gpu::win_com::{
     D3D12_RESOURCE_HEAP_TIER_1, D3D12_RESOURCE_HEAP_TIER_2, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_PRESENT, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,

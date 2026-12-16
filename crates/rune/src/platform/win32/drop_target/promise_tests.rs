@@ -8,14 +8,14 @@ use std::ptr;
 
 use rune_core::com::ole::IDataObject;
 use rune_core::com::{ComInterface, ComPtr, Guid};
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINTL, WPARAM};
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINTL, WPARAM};
+use rune_win32::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows_sys::Win32::System::Ole::{
+use rune_win32::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, OleInitialize,
 };
-use windows_sys::Win32::UI::Shell::{
+use rune_win32::Win32::UI::Shell::{
     BHID_DataObject, FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW,
 };
 
@@ -24,12 +24,12 @@ use crate::platform::win32::win_com::shell::{
     data_set_data,
 };
 use crate::platform::win32::win_com::take_out_ptr;
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
+use rune_win32::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, RegisterClassW, WNDCLASSW,
 };
 

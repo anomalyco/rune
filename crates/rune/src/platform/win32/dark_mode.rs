@@ -8,9 +8,9 @@
 
 use std::sync::{Mutex, Once, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED};
+use rune_win32::Win32::Foundation::{HWND, LPARAM};
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::UI::WindowsAndMessaging::{WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED};
 
 /// `PreferredAppMode`: follow the system's app mode, or force one.
 const ALLOW_DARK: i32 = 1;

@@ -273,8 +273,8 @@ mod raw {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{GetLastError, HMODULE};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use rune_win32::Win32::Foundation::{GetLastError, HMODULE};
+    use rune_win32::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     use super::HotLibraryError;
 

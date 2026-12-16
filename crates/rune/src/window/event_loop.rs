@@ -317,7 +317,7 @@ fn run_configured(
     #[cfg(target_os = "windows")]
     {
         // SAFETY: no arguments; this thread runs the loop.
-        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let thread = unsafe { rune_win32::Win32::System::Threading::GetCurrentThreadId() };
         std::thread::Builder::new().name("rune-keyboard-layout".into()).spawn(move || winit::platform::windows::warm_keyboard_layout(thread)).ok();
     }
     event_loop.set_control_flow(ControlFlow::Wait);

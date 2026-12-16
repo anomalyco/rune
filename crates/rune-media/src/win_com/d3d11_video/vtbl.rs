@@ -3,8 +3,8 @@
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use rune_gpu::win_com::{DXGI_COLOR_SPACE_TYPE, ID3D11DeviceChildVtbl, ID3D11ViewVtbl};
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::core::BOOL;
+use rune_win32::Win32::Foundation::RECT;
+use rune_win32::core::BOOL;
 
 use super::{
     D3D11_VIDEO_FRAME_FORMAT, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,

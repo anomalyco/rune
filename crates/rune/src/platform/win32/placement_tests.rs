@@ -1,5 +1,5 @@
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::RECT;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
 };
 
@@ -142,7 +142,7 @@ fn plan_outer_frame_converts_logical_points_and_sets_swp_flags_atomically() {
 #[test]
 fn plan_win32_restore_preserves_maximized_and_normal_placements() {
     use super::{Win32RestoreAction, placement_restores_to_maximized, plan_win32_restore};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WPF_RESTORETOMAXIMIZED, WPF_SETMINPOSITION};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{WPF_RESTORETOMAXIMIZED, WPF_SETMINPOSITION};
 
     // Placement flag check requires both iconic state and WPF_RESTORETOMAXIMIZED.
     assert!(placement_restores_to_maximized(true, WPF_RESTORETOMAXIMIZED));
@@ -174,9 +174,9 @@ fn create_hidden_test_hwnd(
     y: i32,
     width: i32,
     height: i32,
-    owner: windows_sys::Win32::Foundation::HWND,
-) -> windows_sys::Win32::Foundation::HWND {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, IsWindowVisible};
+    owner: rune_win32::Win32::Foundation::HWND,
+) -> rune_win32::Win32::Foundation::HWND {
+    use rune_win32::Win32::UI::WindowsAndMessaging::{CreateWindowExW, IsWindowVisible};
     let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
     // SAFETY: system STATIC class with no WS_VISIBLE; never shown and destroyed by the test on
     // the same thread.
@@ -207,7 +207,7 @@ fn create_hidden_test_hwnd(
 fn destroyed_and_null_hwnd_placement_rects_return_none_without_panicking() {
     use super::hwnd_placement_rects;
     use super::super::is_live_hwnd;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, WS_OVERLAPPEDWINDOW, WS_POPUP,
     };
 
@@ -315,7 +315,7 @@ fn plan_window_pos_with_origin_moves_and_resizes_atomically_and_clamps_to_work_a
 #[test]
 fn unmaximize_helpers_strip_only_ws_maximize_and_add_framechanged() {
     use super::{pack_wm_size_lparam, strip_maximize_style, swp_flags_for_unmaximize};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         SWP_FRAMECHANGED, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
@@ -351,10 +351,10 @@ fn unmaximize_helpers_strip_only_ws_maximize_and_add_framechanged() {
 mod zoomed_hwnd_tests {
     use std::cell::{Cell, RefCell};
 
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::Foundation::{HWND, RECT};
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+    use rune_win32::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, GetClientRect, GetWindowRect, IsWindowVisible, IsZoomed, SIZE_RESTORED,
         SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
         SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WA_INACTIVE,

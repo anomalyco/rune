@@ -9,8 +9,8 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::{LPARAM, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
+use rune_win32::Win32::Foundation::{LPARAM, RECT};
+use rune_win32::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
 
 /// The `NCCALCSIZE_PARAMS` of one `WM_NCCALCSIZE` message, held only as a raw pointer so no Rust
 /// reference to the OS buffer exists while the message is forwarded. `rgrc[0]` is the proposed

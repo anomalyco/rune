@@ -215,9 +215,9 @@ fn platform_primary_display_scale() -> Option<f32> {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn platform_primary_display_scale() -> Option<f32> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-    use windows_sys::Win32::UI::HiDpi::{
+    use rune_win32::Win32::Foundation::POINT;
+    use rune_win32::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    use rune_win32::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForSystem,
         MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
     };

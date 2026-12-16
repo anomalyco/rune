@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::ptr;
 
 use rune_core::com::ComPtr;
-use windows_sys::Win32::Foundation::RECT;
+use rune_win32::Win32::Foundation::RECT;
 
 use super::win32_com::{
     CachedFace, CollectState, DWRITE_FONT_STYLE_ITALIC, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,

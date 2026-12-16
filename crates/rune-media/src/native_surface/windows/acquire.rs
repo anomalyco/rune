@@ -5,8 +5,8 @@
 use crate::native_surface::fence::{PollStatus, WaitStep};
 use core::ptr;
 use rune_gpu::win_com::{HResult, ID3D12Device, ID3D12Fence};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use rune_win32::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
+use rune_win32::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
 /// Separates cached acquire and release fences for the same surface so they never evict each other.

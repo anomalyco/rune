@@ -154,7 +154,7 @@ fn mac_clock_watch_observes_and_removes_on_drop() {
 fn win32_clock_watch_receives_time_tz_and_resume_messages() {
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicI32, Ordering};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    use rune_win32::Win32::UI::WindowsAndMessaging::SendMessageW;
 
     static TEST_TZ_OFFSET: AtomicI32 = AtomicI32::new(0);
     fn test_tz_probe() -> (i32, i32) {

@@ -3,9 +3,9 @@
 
 use rune_core::com::ole::IDataObject;
 use rune_core::com::{ComPtr, HResult};
-use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use rune_win32::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+use rune_win32::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use rune_win32::Win32::System::Ole::CF_UNICODETEXT;
 
 use crate::platform::win32::win_com::OleMediumGuard;
 use crate::platform::win32::win_com::shell::{data_get_data, data_query_get_data};

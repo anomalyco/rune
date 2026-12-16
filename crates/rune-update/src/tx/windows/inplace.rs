@@ -22,11 +22,11 @@ use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ENVVAR_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_OPERATION_ABORTED,
     ERROR_SHARING_VIOLATION,
 };
-use windows_sys::Win32::Storage::FileSystem::{
+use rune_win32::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
 };
 

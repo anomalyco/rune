@@ -6,16 +6,16 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::ScreenToClient;
+use rune_win32::Win32::UI::Controls::WM_MOUSELEAVE;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
     VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
 
     DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HTTRANSPARENT, MA_NOACTIVATE,
     SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SetWindowLongPtrW, SystemParametersInfoW,

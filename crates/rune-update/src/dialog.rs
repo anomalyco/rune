@@ -80,12 +80,12 @@ fn status(bin: &std::path::Path, args: &[&str]) -> Option<std::process::ExitStat
 
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::S_OK;
-    use windows_sys::Win32::UI::Controls::{
+    use rune_win32::Win32::Foundation::S_OK;
+    use rune_win32::Win32::UI::Controls::{
         TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TD_ERROR_ICON, TD_INFORMATION_ICON, TDCBF_OK_BUTTON,
         TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::IDCANCEL;
+    use rune_win32::Win32::UI::WindowsAndMessaging::IDCANCEL;
 
     use super::Kind;
 

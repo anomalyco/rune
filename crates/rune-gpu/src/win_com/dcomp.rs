@@ -7,8 +7,8 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::ptr;
 
-use windows_sys::Win32::Foundation::{HANDLE, HWND};
-use windows_sys::core::BOOL;
+use rune_win32::Win32::Foundation::{HANDLE, HWND};
+use rune_win32::core::BOOL;
 
 use super::dxgi::DXGI_RATIONAL;
 use super::{ComArg, ComResult, ComUnknown, DxWrapper, HResult, IUnknownVtbl};

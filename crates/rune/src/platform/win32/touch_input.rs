@@ -13,8 +13,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GetMessageExtraInfo, GetSystemMetrics, NID_EXTERNAL_TOUCH, NID_INTEGRATED_TOUCH, NID_READY,
     POINTER_INPUT_TYPE, SM_CONVERTIBLESLATEMODE, SM_DIGITIZER, SM_MAXIMUMTOUCHES, SM_MOUSEPRESENT,
 };
@@ -238,7 +238,7 @@ pub(crate) fn touch_info_to_telemetry(
 }
 
 fn load_user32_proc(name: &std::ffi::CStr) -> Option<unsafe extern "system" fn() -> isize> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use rune_win32::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     const USER32: [u16; 11] = [
         b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16,
         b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,

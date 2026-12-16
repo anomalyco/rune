@@ -11,7 +11,7 @@ use rune_core::com::{
     BStr, ComInterface, ComPtr, ComServer, Guid, HResult, IUnknown, SafeArray, Variant as ComVariant,
     iunknown_vtbl_for_slot,
 };
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     System::{
         Com::SAFEARRAY,
         Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayPutElement},
@@ -19,7 +19,7 @@ use windows_sys::Win32::{
     },
     UI::Accessibility::*,
 };
-use windows_sys::core::{BOOL, BSTR};
+use rune_win32::core::{BOOL, BSTR};
 
 use super::com::{
     IRawElementProviderSimple, ITextProvider, ITextRangeProvider, ITextRangeProviderVtbl,

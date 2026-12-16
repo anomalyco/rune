@@ -12,8 +12,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::Graphics::Gdi::InvalidateRect;
 
 use super::{Blit, Dib, PresentOutcome, damage, free_later, sync};
 use crate::frame::present_worker::PresentWorker;

@@ -825,7 +825,7 @@ fn v1_to_v2_thin_launcher_auto_infers_companion_dll_and_sweeps_superseded_and_re
 fn v1_sim_visible_window_child() {
     #[allow(unsafe_code)]
     fn show() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
+        use rune_win32::Win32::UI::WindowsAndMessaging::{
             CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
             PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WS_OVERLAPPEDWINDOW,
             WS_VISIBLE,

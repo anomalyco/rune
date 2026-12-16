@@ -9,20 +9,20 @@
 use std::sync::OnceLock;
 
 use rune_core::com::{ComPtr, co_create};
-use windows_sys::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use rune_win32::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
     CoUninitialize,
 };
 
 use super::win_com::shell::{CLSID_TASKBAR_LIST, ITaskbarList};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 #[cfg(test)]
-use windows_sys::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_NCDESTROY};
+use rune_win32::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_NCDESTROY};
 use winit::platform::windows::{WindowExtWindows, set_hwnd_skip_taskbar_reapply};
 
 /// Computes the updated `GWL_EXSTYLE` mask for `no_activate` and `tool_window`.
@@ -245,14 +245,14 @@ pub(crate) fn classify_skip_taskbar_message(
 pub(crate) fn taskbar_created_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
     // SAFETY: `w!` produces a static NUL-terminated UTF-16 string.
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")) })
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(rune_win32::core::w!("TaskbarCreated")) })
 }
 
 #[cfg(test)]
 pub(crate) fn taskbar_button_created_msg() -> u32 {
     static MSG: OnceLock<u32> = OnceLock::new();
     // SAFETY: `w!` produces a static NUL-terminated UTF-16 string.
-    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarButtonCreated")) })
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(rune_win32::core::w!("TaskbarButtonCreated")) })
 }
 
 /// Applies `skip_taskbar` to `hwnd` via COM `ITaskbarList::DeleteTab` (`true`) or `AddTab`

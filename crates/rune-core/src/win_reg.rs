@@ -1,14 +1,14 @@
-//! Safe RAII wrapper around `windows_sys::Win32::System::Registry` replacing `windows-registry`.
+//! Safe RAII wrapper around `rune_win32::Win32::System::Registry` replacing `windows-registry`.
 
 #![allow(unsafe_code)]
 
 use crate::com::HResult;
 use core::ptr;
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
     ERROR_SUCCESS,
 };
-use windows_sys::Win32::System::Registry::{
+use rune_win32::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER,
     HKEY_CURRENT_USER_LOCAL_SETTINGS, HKEY_DYN_DATA, HKEY_LOCAL_MACHINE, HKEY_PERFORMANCE_DATA,
     HKEY_PERFORMANCE_NLSTEXT, HKEY_PERFORMANCE_TEXT, HKEY_USERS, KEY_READ, KEY_WRITE,

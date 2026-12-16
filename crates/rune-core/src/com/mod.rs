@@ -1,4 +1,4 @@
-//! Minimal first-party Windows COM, OLE, and WinRT primitives built directly on `windows-sys`.
+//! Minimal first-party Windows COM, OLE, and WinRT primitives built directly on `rune-win32`.
 //!
 //! Keeps Rune crates off the heavyweight `windows` / `windows-core` proc-macro crates while
 //! preserving exact Win32/MSVC COM vtable layout, COM identity semantics, atomic reference
@@ -23,7 +23,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ptr::{self, NonNull};
-use windows_sys::Win32::System::Com::{CLSCTX, CoCreateInstance};
+use rune_win32::Win32::System::Com::{CLSCTX, CoCreateInstance};
 
 /// Standard 3-slot COM `IUnknown` virtual method table.
 #[repr(C)]

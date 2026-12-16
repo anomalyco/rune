@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune_core::com::{ComPtr, HResult};
 use rune_core::time::{Instant, now};
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
         Accessibility::{

@@ -12,8 +12,8 @@ use std::sync::{Mutex, OnceLock};
 
 use rune_core::com::{ComInterface, ComPtr, ComResult, Guid, PropVariant, co_create};
 use rune_core::text::encode_wide_nul;
-use windows_sys::Win32::Foundation::PROPERTYKEY;
-use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use rune_win32::Win32::Foundation::PROPERTYKEY;
+use rune_win32::Win32::System::Com::CLSCTX_INPROC_SERVER;
 
 use super::win_com::shell::{
     CLSID_DESTINATION_LIST, CLSID_ENUMERABLE_OBJECT_COLLECTION, CLSID_SHELL_LINK,

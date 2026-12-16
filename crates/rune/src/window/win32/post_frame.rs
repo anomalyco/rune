@@ -34,7 +34,7 @@ pub(in crate::window) enum Chores {
 /// tool, a test). winit's own wakes are posted messages outside those ranges, and they keep
 /// coming while the app starts, so they don't count. Sent messages aren't dispatched here.
 pub(in crate::window) fn input_waiting() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_QS_INPUT, PM_QS_POSTMESSAGE, PeekMessageW, WM_KEYFIRST, WM_KEYLAST, WM_MOUSEFIRST, WM_MOUSELAST};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_QS_INPUT, PM_QS_POSTMESSAGE, PeekMessageW, WM_KEYFIRST, WM_KEYLAST, WM_MOUSEFIRST, WM_MOUSELAST};
     [(WM_KEYFIRST, WM_KEYLAST), (WM_MOUSEFIRST, WM_MOUSELAST)].into_iter().any(|(first, last)| {
         // SAFETY: `msg` is written only; PM_NOREMOVE leaves the message in the queue, and the
         // PM_QS_* flags keep sent messages from being dispatched.

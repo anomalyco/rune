@@ -359,7 +359,7 @@ pub type With<'a> = dyn Fn(&rune_gpu::PipelineLayout, &rune_gpu::BindGroupLayout
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn beside<T>(other: impl FnOnce() + Send, make: impl FnOnce() -> T) -> T {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    use rune_win32::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
     static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // A slot the thread empties: when it can't start, `other` is still here to run.
     let other = std::sync::Mutex::new(Some(other));

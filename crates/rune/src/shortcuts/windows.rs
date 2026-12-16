@@ -15,7 +15,7 @@ use super::{
 };
 use std::{cell::RefCell, collections::HashMap, ptr};
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     Foundation::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},

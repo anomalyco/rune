@@ -1,6 +1,6 @@
 //! First-party Windows COM vtables and `#[repr(C)]` ABI types for Media Foundation, WASAPI, and
 //! D3D11 video processing, built directly over `rune_core::com`, `rune_gpu::win_com`, and
-//! `windows-sys`.
+//! `rune-win32`.
 //!
 //! Keeps `rune-media` off the heavyweight `windows` and `windows-core` proc-macro crates while
 //! preserving exact Win32/MSVC COM vtable layouts, compile-time `size_of`/`offset_of!` slot locks,
@@ -24,10 +24,10 @@ use core::slice;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
-use windows_sys::Win32::System::Com::{CoCreateFreeThreadedMarshaler, CoTaskMemFree};
-use windows_sys::Win32::System::Threading::CreateEventW;
-use windows_sys::core::PWSTR;
+use rune_win32::Win32::Foundation::{GetLastError, HANDLE};
+use rune_win32::Win32::System::Com::{CoCreateFreeThreadedMarshaler, CoTaskMemFree};
+use rune_win32::Win32::System::Threading::CreateEventW;
+use rune_win32::core::PWSTR;
 
 pub(crate) use rune_core::com::{
     ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, IUnknownVtbl, PropVariant,

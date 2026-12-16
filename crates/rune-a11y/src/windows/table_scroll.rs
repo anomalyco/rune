@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use rune_core::com::{ComPtr, ComResult, IUnknown};
-use windows_sys::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
+use rune_win32::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
 
 use crate::{Action, NodeId, NodeRef, Role, ScrollUnit, common_filter as filter};
 

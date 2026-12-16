@@ -20,23 +20,23 @@ use rune_core::com::{
     ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, ffi_guard_or,
     iunknown_vtbl_for_slot,
 };
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     DV_E_DVASPECT, DV_E_LINDEX, DV_E_TYMED, FALSE, HGLOBAL,
 };
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::System::Com::{
     CoTaskMemFree, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGM_READ, STGM_SHARE_DENY_WRITE,
     STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
-use windows_sys::Win32::UI::Shell::{
+use rune_win32::Win32::UI::Shell::{
     FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW, SHCreateStdEnumFmtEtc,
     SHCreateStreamOnFileEx,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use super::ole_com::{IDataObjectAsyncCapability, IDataObjectAsyncCapabilityVtbl, ffi_guard_hr};
 use super::promise::{PromisedFile, create_staging_dir, unique_promise_names};
 
-const FILE_ATTR_NORMAL: u32 = windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+const FILE_ATTR_NORMAL: u32 = rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 
 pub fn file_descriptor_format() -> u16 {
     crate::clipboard::windows::formats::file_descriptor_format()

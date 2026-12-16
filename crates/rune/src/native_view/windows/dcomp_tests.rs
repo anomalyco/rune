@@ -9,9 +9,9 @@
 
 use std::ptr;
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GWL_STYLE, IsWindow, WS_CHILD, WS_CLIPCHILDREN, WS_POPUP,
     WS_VISIBLE,
 };

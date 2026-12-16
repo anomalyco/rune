@@ -8,9 +8,9 @@
 
 use std::ffi::c_void;
 
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
-use windows_sys::Win32::System::Threading::{
+use rune_win32::Win32::Foundation::HANDLE;
+use rune_win32::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+use rune_win32::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadPriority,
     THREAD_PRIORITY_BELOW_NORMAL,
 };

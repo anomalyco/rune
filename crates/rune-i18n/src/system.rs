@@ -40,7 +40,7 @@ fn windows_profile_languages() -> Option<Vec<String>> {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn windows_ui_languages() -> Vec<String> {
-    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    use rune_win32::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 
     let (mut count, mut len) = (0u32, 0u32);
     // SAFETY: the first call only writes the count and the buffer length it needs.

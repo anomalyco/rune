@@ -7,7 +7,7 @@
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 
-use windows_sys::Win32::Foundation::RECT;
+use rune_win32::Win32::Foundation::RECT;
 use crate::win_com::d3d12::*;
 use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
 

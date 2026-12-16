@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use rune_core::com::{BStr, ComPtr, HResult, IUnknown};
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     System::{
         Com::SAFEARRAY,
         Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound},

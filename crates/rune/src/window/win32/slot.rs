@@ -20,9 +20,9 @@ use std::sync::atomic::Ordering;
 use crate::time::Instant;
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::HANDLE;
+use rune_win32::Win32::Foundation::HANDLE;
 #[cfg(all(test, target_os = "windows"))]
-use windows_sys::Win32::System::Threading::PTP_WAIT;
+use rune_win32::Win32::System::Threading::PTP_WAIT;
 
 #[cfg(target_os = "windows")]
 mod poll;

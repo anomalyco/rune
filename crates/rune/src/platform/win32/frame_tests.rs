@@ -1,5 +1,5 @@
-use windows_sys::Win32::Foundation::{POINT, RECT, WPARAM};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{POINT, RECT, WPARAM};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     WM_ERASEBKGND, WM_GETOBJECT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
 };
@@ -365,7 +365,7 @@ fn unframed_fullscreen_subclass_still_suppresses_erase_and_ncactivate_while_forw
 
 #[test]
 fn standard_frame_borders_include_menu_bar_height_when_attached() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW};
 
     for dpi in [96u32, 144u32] {
         let without = super::borders_for_styles(WS_OVERLAPPEDWINDOW, WS_EX_APPWINDOW, false, dpi);
@@ -509,10 +509,10 @@ mod live_hwnd_tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use windows_sys::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, LRESULT, RECT};
-    use windows_sys::Win32::UI::Accessibility::UiaRootObjectId;
-    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, LRESULT, RECT};
+    use rune_win32::Win32::UI::Accessibility::UiaRootObjectId;
+    use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, IsZoomed,
         NCCALCSIZE_PARAMS, OBJID_CLIENT, OBJID_TITLEBAR, SendMessageW, SetWindowLongPtrW,
         WINDOWPOS, WM_GETOBJECT, WM_NCCALCSIZE, WS_CAPTION, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW,

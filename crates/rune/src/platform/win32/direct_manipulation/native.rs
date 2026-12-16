@@ -16,12 +16,12 @@ use rune_core::com::{
     ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, co_create, ffi_guard,
     iunknown_vtbl_for_slot,
 };
-use windows_sys::Win32::Foundation::{HWND, RECT, RPC_E_CHANGED_MODE};
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{HWND, RECT, RPC_E_CHANGED_MODE};
+use rune_win32::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
     CoUninitialize,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, PT_TOUCHPAD};
+use rune_win32::Win32::UI::WindowsAndMessaging::{GetClientRect, PT_TOUCHPAD};
 use winit::platform::windows::{
     Win32DirectManipulationHook, Win32HookOutcome, WindowExtWindows,
     set_hwnd_direct_manipulation_hook,

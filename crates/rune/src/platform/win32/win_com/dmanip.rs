@@ -7,8 +7,8 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 
 use rune_core::com::{ComInterface, Guid, HResult, IUnknownVtbl};
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::core::BOOL;
+use rune_win32::Win32::Foundation::{HWND, RECT};
+use rune_win32::core::BOOL;
 
 type RawFn = *const c_void;
 

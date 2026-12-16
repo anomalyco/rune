@@ -9,8 +9,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 use winit::platform::windows::{Win32WtsSessionHook, WindowExtWindows};
 /// `WTS_CONSOLE_CONNECT`.
 const CONSOLE_CONNECT: usize = 0x1;

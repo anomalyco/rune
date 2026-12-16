@@ -274,8 +274,8 @@ fn windows_open_verb_is_explicit_open() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_shell_execute_info_uses_explicit_open_and_no_ui() {
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use rune_win32::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let wide: Vec<u16> = "C:\\docs\\report.pdf".encode_utf16().chain([0]).collect();
     let info = build_shell_execute_info(&wide);

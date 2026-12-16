@@ -1,6 +1,7 @@
 //! Bindings extracted from `windows-sys` 0.61.2.
 
 crate::link::link!("kernel32.dll" "system" {
+    pub fn GetSystemTimeAsFileTime(lpsystemtimeasfiletime: *mut crate::Win32::Foundation::FILETIME);
     pub fn GetTickCount() -> u32;
 });
 

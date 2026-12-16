@@ -7,7 +7,7 @@
 //! - Exact type and value equality for every constant (scalars, pointers, floats, GUIDs).
 //! - `Default` availability matching `windows-sys`.
 //! - `core` primitives, `GUID::from_u128`, base COM vtables, and `s!` / `w!` macros.
-//! - Live link-time and load-time PE import verification for 428 of 429 `raw-dylib` Win32
+//! - Live link-time and load-time PE import verification for 440 of 441 `raw-dylib` Win32
 //!   functions; the remaining function (`comctl32.dll!TaskDialogIndirect`) receives exact
 //!   `unsafe extern "system" fn` signature-only verification (matching `windows_sys`) because
 //!   this unmanifested test executable lacks a ComCtl32 v6.0 WinSxS manifest.

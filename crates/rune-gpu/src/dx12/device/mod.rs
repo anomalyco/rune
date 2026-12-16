@@ -11,7 +11,7 @@ use std::ptr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LUID};
+use rune_win32::Win32::Foundation::{HWND, LUID};
 
 use crate::win_com::d3d12::*;
 use crate::win_com::dxgi::*;

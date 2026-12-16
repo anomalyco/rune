@@ -7,10 +7,10 @@ use super::{ComPtr, ComResult, Guid, HResult, IUnknown};
 use core::mem::size_of;
 use core::ptr;
 use core::slice;
-use windows_sys::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
-use windows_sys::Win32::System::Com::CoTaskMemAlloc;
-use windows_sys::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
-use windows_sys::Win32::System::Variant::{
+use rune_win32::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
+use rune_win32::Win32::System::Com::CoTaskMemAlloc;
+use rune_win32::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+use rune_win32::Win32::System::Variant::{
     VARENUM, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_CLSID, VT_I4, VT_I8, VT_LPWSTR,
     VT_R8, VT_TYPEMASK, VT_UI4, VT_UI8, VT_UNKNOWN, VT_VECTOR, VariantClear, VariantInit,
 };
@@ -209,8 +209,8 @@ impl PropVariant {
     /// Allocates a `VT_CLSID` `PROPVARIANT` backed by `CoTaskMemAlloc`.
     pub fn from_clsid(guid: &Guid) -> ComResult<Self> {
         // SAFETY: Requesting space for one `GUID` from the COM task allocator.
-        let buf = unsafe { CoTaskMemAlloc(size_of::<windows_sys::core::GUID>()) }
-            .cast::<windows_sys::core::GUID>();
+        let buf = unsafe { CoTaskMemAlloc(size_of::<rune_win32::core::GUID>()) }
+            .cast::<rune_win32::core::GUID>();
         if buf.is_null() {
             return Err(HResult::E_OUTOFMEMORY);
         }

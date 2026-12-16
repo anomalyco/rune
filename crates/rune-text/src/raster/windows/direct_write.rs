@@ -14,7 +14,7 @@ use rune_core::HashMap;
 use rune_core::com::{ComPtr, IUnknown};
 use skrifa::instance::NormalizedCoord;
 use skrifa::{FontRef, MetadataProvider, Tag};
-use windows_sys::Win32::Foundation::RECT;
+use rune_win32::Win32::Foundation::RECT;
 
 use super::{owner, skia_gamma};
 use crate::dwrite_com::*;

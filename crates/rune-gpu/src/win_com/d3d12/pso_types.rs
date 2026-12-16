@@ -5,7 +5,7 @@
 use core::mem::ManuallyDrop;
 use core::ptr;
 
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use super::consts::*;
 use super::ID3D12RootSignature;

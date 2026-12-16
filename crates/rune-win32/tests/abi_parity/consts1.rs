@@ -277,4 +277,47 @@ fn consts1() {
     check_val!(Win32::UI::WindowsAndMessaging::WS_THICKFRAME);
     check_val!(Win32::UI::WindowsAndMessaging::WS_VISIBLE);
     check_val!(Win32::UI::WindowsAndMessaging::WVR_VALIDRECTS);
+    check_val!(Win32::Foundation::DV_E_FORMATETC);
+    check_val!(Win32::Foundation::ERROR_CANCELLED);
+    check_val!(Win32::System::Com::APTTYPE_MTA);
+    check_val!(Win32::System::Com::APTTYPEQUALIFIER_IMPLICIT_MTA);
+    check_val!(Win32::System::Com::CLSCTX_INPROC_HANDLER);
+    check_val!(Win32::System::Com::CLSCTX_LOCAL_SERVER);
+    check_val!(Win32::System::Com::REGCLS_MULTIPLEUSE);
+    check_val!(Win32::System::SystemServices::MK_CONTROL);
+    check_val!(Win32::System::SystemServices::MK_MBUTTON);
+    check_val!(Win32::System::SystemServices::MK_RBUTTON);
+    check_val!(Win32::System::SystemServices::MK_SHIFT);
+    check_val!(Win32::System::SystemServices::MK_XBUTTON1);
+    check_val!(Win32::System::SystemServices::MK_XBUTTON2);
+    check_guid!(Win32::UI::Shell::BHID_DataObject);
+    check_val!(Win32::UI::Shell::DROPIMAGE_COPY);
+    check_val!(Win32::UI::Shell::DROPIMAGE_INVALID);
+    check_val!(Win32::UI::Shell::DROPIMAGE_LABEL);
+    check_val!(Win32::UI::Shell::DROPIMAGE_LINK);
+    check_val!(Win32::UI::Shell::DROPIMAGE_MOVE);
+    check_val!(Win32::UI::Shell::DROPIMAGE_NONE);
+    check_val!(Win32::UI::Shell::DROPIMAGE_WARNING);
+    check_val!(Win32::UI::Shell::FOS_ALLOWMULTISELECT);
+    check_val!(Win32::UI::Shell::FOS_DONTADDTORECENT);
+    check_val!(Win32::UI::Shell::FOS_FILEMUSTEXIST);
+    check_val!(Win32::UI::Shell::FOS_FORCEFILESYSTEM);
+    check_val!(Win32::UI::Shell::FOS_NOCHANGEDIR);
+    check_val!(Win32::UI::Shell::FOS_OVERWRITEPROMPT);
+    check_val!(Win32::UI::Shell::FOS_PATHMUSTEXIST);
+    check_val!(Win32::UI::Shell::FOS_PICKFOLDERS);
+    check_val!(Win32::UI::Shell::SEE_MASK_FLAG_NO_UI);
+    check_val!(Win32::UI::Shell::SEE_MASK_NOASYNC);
+    check_val!(Win32::UI::Shell::SIGDN_FILESYSPATH);
+    check_val!(Win32::UI::Shell::TBPF_ERROR);
+    check_val!(Win32::UI::Shell::TBPF_INDETERMINATE);
+    check_val!(Win32::UI::Shell::TBPF_NOPROGRESS);
+    check_val!(Win32::UI::Shell::TBPF_PAUSED);
+    // SAFETY: Both constants expand via `w!` to NUL-terminated static UTF-16 literals.
+    unsafe {
+        assert_eq!(
+            crate::read_wstr(rune_win32::Win32::UI::Shell::CFSTR_DROPDESCRIPTION),
+            crate::read_wstr(windows_sys::Win32::UI::Shell::CFSTR_DROPDESCRIPTION),
+        );
+    }
 }

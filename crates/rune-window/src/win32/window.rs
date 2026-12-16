@@ -13,23 +13,23 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, Win32WindowHandle,
     WindowHandle, WindowsDisplayHandle,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, POINTS, RECT};
-use windows_sys::Win32::Graphics::Dwm::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, POINTS, RECT};
+use rune_win32::Win32::Graphics::Dwm::{
     DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TEXT_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWINDOWATTRIBUTE, DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
 };
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, DeleteObject, InvalidateRgn, RDW_INTERNALPAINT, RedrawWindow,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::System::Threading::GetCurrentProcessId;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetActiveWindow, GetCapture, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture,
     ToUnicode,
     VK_SPACE,
 };
-use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     EnableMenuItem, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO,
     FlashWindowEx, GWLP_HINSTANCE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu,

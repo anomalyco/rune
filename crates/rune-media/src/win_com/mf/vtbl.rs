@@ -2,8 +2,8 @@
 
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use windows_sys::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows_sys::core::{BOOL, PCWSTR};
+use rune_win32::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use rune_win32::core::{BOOL, PCWSTR};
 
 use super::{MF2DBuffer_LockFlags, MFBYTESTREAM_SEEK_ORIGIN, MF_OBJECT_TYPE};
 use crate::win_com::{Guid, HResult, IUnknownVtbl};

@@ -133,7 +133,7 @@ pub(super) mod live {
 
     fn read_status_for_id(id: &str) -> LoginItemStatus {
         use rune_core::win_reg::CURRENT_USER;
-        use windows_sys::Win32::System::Registry::REG_BINARY;
+        use rune_win32::Win32::System::Registry::REG_BINARY;
         let run_value = CURRENT_USER
             .open(RUN_KEY)
             .and_then(|key| key.get_string(id))

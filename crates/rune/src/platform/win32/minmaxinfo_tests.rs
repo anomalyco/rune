@@ -1,5 +1,5 @@
-use windows_sys::Win32::Foundation::{LPARAM, POINT};
-use windows_sys::Win32::UI::WindowsAndMessaging::MINMAXINFO;
+use rune_win32::Win32::Foundation::{LPARAM, POINT};
+use rune_win32::Win32::UI::WindowsAndMessaging::MINMAXINFO;
 
 use super::MinMaxInfo;
 

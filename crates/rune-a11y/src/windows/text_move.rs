@@ -3,8 +3,8 @@
 #![allow(non_upper_case_globals)]
 
 use rune_core::com::{ComPtr, ComResult, IUnknown};
-use windows_sys::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
-use windows_sys::core::BOOL;
+use rune_win32::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
+use rune_win32::core::BOOL;
 
 use crate::long_text::Unit;
 use crate::text::{TextPosition as Position, TextRange as Range, WeakRange};

@@ -98,7 +98,7 @@ pub(crate) fn reduced_motion() -> bool {
 
 #[cfg(target_os = "windows")]
 pub(crate) fn reduced_motion() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
     let mut animations: i32 = 1;
     // SAFETY: this SPI writes one BOOL to a valid, aligned local variable.
     unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut animations as *mut i32).cast(), 0) != 0 && animations == 0 }
@@ -169,7 +169,7 @@ pub(crate) fn double_click_interval() -> f64 {
 #[cfg(target_os = "windows")]
 pub(crate) fn double_click_interval() -> f64 {
     // SAFETY: `GetDoubleClickTime` takes no arguments and reads the system setting.
-    let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    let ms = unsafe { rune_win32::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
     sanitize_double_click_interval(f64::from(ms) / 1000.0)
 }
 
@@ -435,9 +435,9 @@ pub(crate) fn contrast() -> Option<SystemContrast> {
     #[cfg(test)]
     if let Some(v) = test_overrides::contrast() { return v; }
     if let Some(preset) = contrast_preset() { return Some(preset); }
-    use windows_sys::Win32::Graphics::Gdi::GetSysColor;
-    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+    use rune_win32::Win32::Graphics::Gdi::GetSysColor;
+    use rune_win32::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
     let mut hc = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, dwFlags: 0, lpszDefaultScheme: std::ptr::null_mut() };
     // SAFETY: SPI_GETHIGHCONTRAST fills a HIGHCONTRASTW whose size it is told.
     let read = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&mut hc as *mut HIGHCONTRASTW).cast(), 0) } != 0;

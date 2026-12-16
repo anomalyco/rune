@@ -402,8 +402,8 @@ fn dx12_swapchain_flags_with_waitable_respects_all_policies() {
 #[test]
 fn dx12_wait_for_frame_latency_never_blocks_under_dont_wait_and_consumes_under_wait() {
     use core::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::{CreateSemaphoreW, ReleaseSemaphore};
+    use rune_win32::Win32::Foundation::{CloseHandle, HANDLE};
+    use rune_win32::Win32::System::Threading::{CreateSemaphoreW, ReleaseSemaphore};
     use crate::win_com::is_invalid_handle;
 
     use crate::types::{
@@ -656,7 +656,7 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
     use core::ffi::c_void;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::HWND;
+    use rune_win32::Win32::Foundation::HWND;
 
     use super::super::device::Dx12Instance;
     use super::super::sync::{PendingMapCallback, PendingWorkCallback};

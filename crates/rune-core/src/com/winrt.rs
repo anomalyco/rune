@@ -12,7 +12,7 @@ use core::mem::transmute;
 use core::ptr;
 use core::slice;
 use std::sync::OnceLock;
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 

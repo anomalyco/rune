@@ -98,7 +98,7 @@ mod vulkan_stubs {
 
 #[cfg(target_os = "windows")]
 mod dx12_stubs {
-    use windows_sys::Win32::Foundation::{HANDLE, LUID, RECT};
+    use rune_win32::Win32::Foundation::{HANDLE, LUID, RECT};
     use crate::win_com::{
         D3D12_RESOURCE_STATES, DXGI_FRAME_STATISTICS, ID3D12Device, ID3D12Fence, ID3D12Resource,
         IDXGIAdapter1, IDXGIFactory4, IDXGISwapChain3,

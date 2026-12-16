@@ -108,10 +108,10 @@ pub(crate) fn app_icon_decoded(
 #[cfg(target_os = "windows")]
 fn windows_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), DecodeFailure> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Graphics::Gdi::{
+    use rune_win32::Win32::Graphics::Gdi::{
         BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW};
     let err = |what: &str| DecodeFailure::from(ImageError(format!("{what}: {}", path.display())));
     // PrivateExtractIconsW reads a fixed MAX_PATH buffer.
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();

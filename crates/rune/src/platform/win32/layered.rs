@@ -40,8 +40,8 @@ const SHRINK_THRESHOLD_BYTES: usize = 1024 * 1024;
 
 #[cfg(target_os = "windows")]
 const _: () = {
-    use windows_sys::Win32::Graphics::Gdi as gdi;
-    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    use rune_win32::Win32::Graphics::Gdi as gdi;
+    use rune_win32::Win32::UI::WindowsAndMessaging as wm;
     assert!(BI_RGB == gdi::BI_RGB);
     assert!(AC_SRC_OVER == gdi::AC_SRC_OVER as u8);
     assert!(AC_SRC_ALPHA == gdi::AC_SRC_ALPHA as u8);
@@ -484,9 +484,9 @@ impl LayeredSeam for RealLayeredSeam {
         surface: &Self::Surface,
         update: LayeredUpdate,
     ) -> Result<(), String> {
-        use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
-        use windows_sys::Win32::Graphics::Gdi::BLENDFUNCTION;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
+        use rune_win32::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+        use rune_win32::Win32::Graphics::Gdi::BLENDFUNCTION;
+        use rune_win32::Win32::UI::WindowsAndMessaging::{
             UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
         };
 

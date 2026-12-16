@@ -8,16 +8,16 @@ use std::ptr;
 
 use rune_core::com::ole::IDataObject;
 use rune_core::com::{ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, co_create, iunknown_vtbl_for_slot};
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM};
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM};
+use rune_win32::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows_sys::Win32::System::Ole::{
+use rune_win32::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
     OleInitialize, ReleaseStgMedium,
 };
-use windows_sys::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
-use windows_sys::Win32::UI::Shell::{
+use rune_win32::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+use rune_win32::Win32::UI::Shell::{
     DROPDESCRIPTION, DROPIMAGE_COPY, DROPIMAGE_INVALID, DROPIMAGE_MOVE,
     DSH_ALLOWDROPDESCRIPTIONTEXT,
 };
@@ -26,11 +26,11 @@ use crate::platform::win32::win_com::shell::{
     CLSID_DRAG_DROP_HELPER, DropTargetTestExt, IDragSourceHelper, IDragSourceHelper2, IDropTarget,
     IDropTargetHelper, IDropTargetHelperVtbl, create_empty_data_object, data_get_data, data_set_data,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, RegisterClassW, WNDCLASSW,
 };
 
@@ -210,7 +210,7 @@ impl MockHelper {
         HResult::S_OK
     }
 
-    unsafe extern "system" fn show(_this: *mut c_void, _fshow: windows_sys::core::BOOL) -> HResult {
+    unsafe extern "system" fn show(_this: *mut c_void, _fshow: rune_win32::core::BOOL) -> HResult {
         HResult::S_OK
     }
 }
@@ -674,7 +674,7 @@ fn drop_target_com_methods_contain_panics_and_write_dropeffect_none() {
 
 #[test]
 fn unicode_text_and_dual_file_text_ole_drags_enqueue_expected_steps() {
-    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    use rune_win32::Win32::System::Ole::CF_UNICODETEXT;
 
     fn attach_text(data: &ComPtr<IDataObject>, text: &str) {
         let mut bytes = Vec::with_capacity((text.len() + 1) * 2);

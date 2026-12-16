@@ -5,8 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::ptr;
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{POINTS, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{POINTS, RECT};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_COMMAND, WM_ENTERMENULOOP,
     WM_EXITMENULOOP, WM_GETOBJECT, WM_SIZING, WM_USER, WM_WTSSESSION_CHANGE,
     WMSZ_RIGHT, WS_OVERLAPPEDWINDOW,
@@ -34,7 +34,7 @@ use super::window::pack_points;
 
 #[test]
 fn window_flags_no_activate_and_tool_window_and_word_extractors() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 

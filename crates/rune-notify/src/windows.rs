@@ -41,21 +41,21 @@ use std::sync::mpsc::Sender;
 use rune_core::com::winrt::{RO_INIT_MULTITHREADED, RoGuard, ro_initialize};
 use rune_core::com::{ComPtr, HResult};
 use rune_core::win_reg::CURRENT_USER;
-use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{ERROR_NOT_FOUND, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use rune_win32::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject,
     CoUninitialize, REGCLS_MULTIPLEUSE,
 };
-use windows_sys::Win32::System::Threading::{
+use rune_win32::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
-use windows_sys::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
     GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
     SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
 };
-use windows_sys::core::{BOOL, PCWSTR, w};
+use rune_win32::core::{BOOL, PCWSTR, w};
 
 use super::windows_format::{self, ApartmentGuard, MtaDispatcher, MtaTask};
 use super::{Click, Identity, Permission};

@@ -27,7 +27,7 @@ text-full = [
     "dep:rune-svg",
     "dep:rune-unicode",
     "dep:skrifa",
-    "dep:windows-sys",
+    "dep:rune-win32",
     "dep:zeroize",
 ]
 # Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`):
@@ -43,7 +43,7 @@ text-system = [
     "dep:objc2-core-graphics",
     "dep:objc2-core-text",
     "dep:rune-core",
-    "dep:windows-sys",
+    "dep:rune-win32",
 ]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
 # `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
@@ -144,7 +144,7 @@ objc2-core-text = { version = "0.3.2", default-features = false, optional = true
 objc2 = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
+rune-win32 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }

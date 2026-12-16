@@ -32,25 +32,25 @@ use rune_core::com::{
     ComInterface, ComPtr, ComServer, Guid, HResult, base_from_slot, co_create,
     iunknown_vtbl_for_slot,
 };
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, TRUE,
 };
 #[cfg(feature = "png")]
-use windows_sys::Win32::Foundation::{POINT, SIZE};
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{POINT, SIZE};
+use rune_win32::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows_sys::Win32::System::Ole::{
+use rune_win32::Win32::System::Ole::{
     CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
     DROPEFFECT_NONE, DoDragDrop, OleInitialize, OleUninitialize,
 };
-use windows_sys::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows_sys::Win32::UI::Shell::{
+use rune_win32::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use rune_win32::Win32::UI::Shell::Common::ITEMIDLIST;
+use rune_win32::Win32::UI::Shell::{
     DSH_ALLOWDROPDESCRIPTIONTEXT, ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent,
     ILRemoveLastID, SHDRAGIMAGE,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use super::ole_com::{
     CLSID_DRAG_DROP_HELPER, IDragSourceHelper, IDragSourceHelper2, IDropSource, IDropSourceVtbl,
@@ -200,7 +200,7 @@ fn session(p: &Pending) -> Option<DragOutcome> {
                         data.as_raw(),
                     );
                     if hr.is_err() {
-                        windows_sys::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage);
+                        rune_win32::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage);
                     }
                 }
                 // The shell's own picture of the files, under the pointer.
@@ -415,8 +415,8 @@ fn drop_files(item: &DragItem) -> Option<HGLOBAL> {
 }
 
 pub(super) fn hglobal(bytes: &[u8]) -> Option<HGLOBAL> {
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use rune_win32::Win32::Foundation::GlobalFree;
+    use rune_win32::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
     // SAFETY: a new zeroed movable block of at least 1 byte (Windows refuses to lock a 0-byte
     // GMEM_MOVEABLE handle), filled while locked and freed if locking fails.
     unsafe {
@@ -453,7 +453,7 @@ unsafe fn set(data: &ComPtr<IDataObject>, format: u16, medium: HGLOBAL) {
     // SAFETY: a valid format and an HGLOBAL medium the call takes ownership of on success.
     if unsafe { (data.vtbl().SetData)(data.as_raw(), &format, &stg, TRUE) }.is_err() {
         // SAFETY: `SetData` failed, so ownership of `medium` remained with the caller.
-        unsafe { windows_sys::Win32::Foundation::GlobalFree(medium); }
+        unsafe { rune_win32::Win32::Foundation::GlobalFree(medium); }
     }
 }
 
@@ -468,7 +468,7 @@ fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<S
         x: (((start.press.0 - fx) / fw.max(1.0)) * w as f32).round().clamp(0.0, w as f32) as i32,
         y: (((start.press.1 - fy) / fh.max(1.0)) * h as f32).round().clamp(0.0, h as f32) as i32,
     };
-    use windows_sys::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS};
+    use rune_win32::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS};
     // SAFETY: a plain C struct, all zeroes valid.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };

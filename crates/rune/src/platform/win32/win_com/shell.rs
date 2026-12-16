@@ -9,15 +9,15 @@ use core::ptr;
 
 use rune_core::com::ole::{IDataObject, IStream};
 use rune_core::com::{ComInterface, ComPtr, ComResult, Guid, HResult, IUnknownVtbl};
-use windows_sys::Win32::Foundation::{HWND, POINT, POINTL, PROPERTYKEY, RECT};
-use windows_sys::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows_sys::Win32::System::Com::{FORMATETC, STGMEDIUM};
-use windows_sys::Win32::System::Ole::DROPEFFECT;
-use windows_sys::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows_sys::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows_sys::Win32::UI::Shell::{FILEOPENDIALOGOPTIONS, SIGDN, TBPFLAG};
-use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
-use windows_sys::core::{BOOL, PCWSTR, PWSTR};
+use rune_win32::Win32::Foundation::{HWND, POINT, POINTL, PROPERTYKEY, RECT};
+use rune_win32::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use rune_win32::Win32::System::Com::{FORMATETC, STGMEDIUM};
+use rune_win32::Win32::System::Ole::DROPEFFECT;
+use rune_win32::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use rune_win32::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use rune_win32::Win32::UI::Shell::{FILEOPENDIALOGOPTIONS, SIGDN, TBPFLAG};
+use rune_win32::Win32::UI::WindowsAndMessaging::HICON;
+use rune_win32::core::{BOOL, PCWSTR, PWSTR};
 
 use super::take_out_ptr;
 
@@ -428,7 +428,7 @@ pub(crate) unsafe fn create_shell_item_from_path(wide_nul: &[u16]) -> ComResult<
     let iid = IShellItem::IID.to_sys();
     let mut out = ptr::null_mut();
     let hr = HResult(unsafe {
-        windows_sys::Win32::UI::Shell::SHCreateItemFromParsingName(
+        rune_win32::Win32::UI::Shell::SHCreateItemFromParsingName(
             wide_nul.as_ptr(),
             ptr::null_mut(),
             &iid,
@@ -468,7 +468,7 @@ pub(crate) unsafe fn create_empty_data_object() -> ComResult<ComPtr<IDataObject>
     let iid = IDataObject::IID.to_sys();
     let mut out = ptr::null_mut();
     let hr = HResult(unsafe {
-        windows_sys::Win32::UI::Shell::SHCreateDataObject(
+        rune_win32::Win32::UI::Shell::SHCreateDataObject(
             ptr::null(),
             0,
             ptr::null(),

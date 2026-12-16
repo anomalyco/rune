@@ -1,6 +1,6 @@
 use super::{CURRENT_USER, LOCAL_MACHINE};
 use core::sync::atomic::{AtomicU64, Ordering};
-use windows_sys::Win32::System::Registry::{REG_BINARY, REG_MULTI_SZ};
+use rune_win32::Win32::System::Registry::{REG_BINARY, REG_MULTI_SZ};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

@@ -1,5 +1,5 @@
-use windows_sys::Win32::Foundation::{LPARAM, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{NCCALCSIZE_PARAMS, WINDOWPOS};
+use rune_win32::Win32::Foundation::{LPARAM, RECT};
+use rune_win32::Win32::UI::WindowsAndMessaging::{NCCALCSIZE_PARAMS, WINDOWPOS};
 
 use super::{NcCalcRect, NcCalcSize, valid_rects};
 

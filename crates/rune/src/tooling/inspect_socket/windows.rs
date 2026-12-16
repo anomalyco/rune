@@ -25,24 +25,24 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
 use serde_json::Value;
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
-use windows_sys::Win32::Security::{
+use rune_win32::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation,
     InitializeAcl, InitializeSecurityDescriptor, IsValidAcl, IsValidSecurityDescriptor, PSID,
     SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
     SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::{
+use rune_win32::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
-use windows_sys::Win32::System::Pipes::{
+use rune_win32::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use rune_win32::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 mod io;
 use io::{ConnectedPipe, OwnedHandle, PipeReader, PipeWriter, StopEvent, overlapped_io, wait_backoff};
@@ -505,7 +505,7 @@ fn accept_loop(
 pub(super) fn verify_owner_only_dacl(
     raw_handle: std::os::windows::io::RawHandle,
 ) -> Result<(u32, bool), u32> {
-    use windows_sys::Win32::Security::{
+    use rune_win32::Win32::Security::{
         ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
         GetAclInformation, GetKernelObjectSecurity, GetSecurityDescriptorDacl,
     };

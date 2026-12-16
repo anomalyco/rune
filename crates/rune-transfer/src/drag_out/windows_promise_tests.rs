@@ -3,8 +3,8 @@ use super::super::ole_com::{IDropSource, create_shell_data_object};
 use rune_core::com::IUnknown;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use windows_sys::Win32::Foundation::TRUE;
-use windows_sys::Win32::System::Ole::{OleInitialize, ReleaseStgMedium};
+use rune_win32::Win32::Foundation::TRUE;
+use rune_win32::Win32::System::Ole::{OleInitialize, ReleaseStgMedium};
 
 fn read_stream(stream: &ComPtr<IStream>) -> Vec<u8> {
     let mut out = Vec::new();
@@ -112,7 +112,7 @@ fn promised_data_object_advertises_descriptors_lazily_and_skips_writer_on_cancel
 
         let mut stg = get_data(&data, &desc_query).expect("FileGroupDescriptorW");
         let h = stg.u.hGlobal;
-        let ptr = windows_sys::Win32::System::Memory::GlobalLock(h).cast::<u8>();
+        let ptr = rune_win32::Win32::System::Memory::GlobalLock(h).cast::<u8>();
         assert!(!ptr.is_null());
         let count = u32::from_le_bytes(*(ptr.cast::<[u8; 4]>()));
         assert_eq!(count, 2);
@@ -128,7 +128,7 @@ fn promised_data_object_advertises_descriptors_lazily_and_skips_writer_on_cancel
             (&raw mut fd1).cast::<u8>(),
             size_of::<FILEDESCRIPTORW>(),
         );
-        windows_sys::Win32::System::Memory::GlobalUnlock(h);
+        rune_win32::Win32::System::Memory::GlobalUnlock(h);
         ReleaseStgMedium(&mut stg);
 
         let flags0 = { fd0.dwFlags };

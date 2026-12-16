@@ -7,21 +7,21 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use rune_core::com::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl, co_create};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, RECT};
+use rune_win32::Win32::Graphics::Gdi::{
     CDS_FULLSCREEN, ChangeDisplaySettingsExW, InvalidateRgn, MONITOR_DEFAULTTONULL,
     MonitorFromRect,
 };
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetWindowPlacement, GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST,
     HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
     SetWindowLongW, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT, WINDOWPOS,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use crate::monitor::MonitorNativeId;
 use crate::window::Fullscreen;

@@ -4,9 +4,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::{Win32Next, Win32OverlayHook, WindowExtWindows, set_hwnd_overlay_hook};
 
 use super::{
@@ -41,7 +41,7 @@ impl Input {
     #[allow(unsafe_code)]
     fn local(&self, mut point: POINT) -> (f32, f32) {
         // SAFETY: `self.hwnd` is a live window owned by this thread and `point` is a valid local `POINT`.
-        unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut point); }
+        unsafe { rune_win32::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut point); }
         (point.x as f32 / self.scale.get(), point.y as f32 / self.scale.get())
     }
     fn hit(&self, point: (f32, f32)) -> bool {
@@ -272,7 +272,7 @@ impl OverlayWindow {
         let mut cloaked = 0u32;
         // SAFETY: DWMWA_CLOAKED writes one u32 into `cloaked`.
         let read = unsafe {
-            windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(hwnd, windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4)
+            rune_win32::Win32::Graphics::Dwm::DwmGetWindowAttribute(hwnd, rune_win32::Win32::Graphics::Dwm::DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4)
         };
         if read >= 0 && cloaked != 0 { return Err(format!("Windows cloaked the overlay window (DWMWA_CLOAKED {cloaked:#x})")); }
         self.input.visible.set(true);

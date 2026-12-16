@@ -126,7 +126,7 @@ pub fn rename_replace(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        use rune_win32::Win32::Foundation::ERROR_SHARING_VIOLATION;
         // On Windows, renaming over an existing file fails transiently with ERROR_ACCESS_DENIED
         // while a concurrent rename's replaced target is delete-pending or another reader holds the
         // file, and with ERROR_SHARING_VIOLATION when another handle lacks delete sharing. Retry a

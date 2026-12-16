@@ -9,8 +9,8 @@ use vtbl::*;
 use core::ffi::c_void;
 use core::ptr;
 use rune_gpu::win_com::{DXGI_COLOR_SPACE_TYPE, DXGI_RATIONAL, DxWrapper};
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::core::BOOL;
+use rune_win32::Win32::Foundation::RECT;
+use rune_win32::core::BOOL;
 
 use crate::win_com::{ComResult, HResult};
 

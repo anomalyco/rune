@@ -1,6 +1,6 @@
 //! Shared first-party Windows COM and WinRT helpers and vtable definitions for `crates/rune`.
 //!
-//! Built directly on `rune_core::com` and `windows-sys` with zero `windows` / `windows-core` /
+//! Built directly on `rune_core::com` and `rune-win32` with zero `windows` / `windows-core` /
 //! `windows-implement` dependencies.
 
 #![allow(
@@ -31,12 +31,12 @@ use rune_core::com::{
     ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, IUnknown, IUnknownVtbl,
     base_from_slot, ffi_guard, iunknown_vtbl_for_slot,
 };
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
     CoCreateFreeThreadedMarshaler, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGMEDIUM,
 };
-use windows_sys::Win32::System::Ole::ReleaseStgMedium;
-use windows_sys::core::{PCWSTR, PWSTR};
+use rune_win32::Win32::System::Ole::ReleaseStgMedium;
+use rune_win32::core::{PCWSTR, PWSTR};
 
 /// `IAgileObject` marker IID signaling STA/MTA free-threaded agility.
 pub(crate) const IID_IAGILE_OBJECT: Guid =
@@ -156,7 +156,7 @@ pub(crate) fn read_u32_lossless(key: &rune_core::win_reg::RegKey, name: &str) ->
         return Some(v);
     }
     let val = key.get_value(name).ok()?;
-    if val.ty() == windows_sys::Win32::System::Registry::REG_QWORD {
+    if val.ty() == rune_win32::Win32::System::Registry::REG_QWORD {
         let bytes: [u8; 8] = val.as_bytes().try_into().ok()?;
         return u32::try_from(u64::from_le_bytes(bytes)).ok();
     }

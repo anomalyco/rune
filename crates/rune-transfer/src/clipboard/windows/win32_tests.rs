@@ -1,10 +1,10 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 
-use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
-use windows_sys::Win32::System::DataExchange::{
+use rune_win32::Win32::Foundation::{GetLastError, SetLastError};
+use rune_win32::Win32::System::DataExchange::{
     GetClipboardOwner, GetClipboardSequenceNumber, GetOpenClipboardWindow,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetWindowThreadProcessId, IsWindow,
 };
 

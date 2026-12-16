@@ -245,7 +245,7 @@ fn gdi_dib_new_rejects_oversized_dimensions_and_agrees_on_valid_buffer() {
 #[cfg(target_os = "windows")]
 #[test]
 fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
+    use rune_win32::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
 
     let (w, h) = (128u32, 64u32);
     let mut src = super::Dib::new(w, h).expect("src DIB");
@@ -306,7 +306,7 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
 #[cfg(target_os = "windows")]
 #[test]
 fn gdi_try_clipped_blit_distinguishes_clip_setup_fallback_from_bitblt_failure() {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetClipRgn};
+    use rune_win32::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetClipRgn};
 
     let (w, h) = (64u32, 32u32);
     let src = super::Dib::new(w, h).expect("src DIB");
@@ -697,7 +697,7 @@ fn upload_plan_sync_front_matches_real_cpu_painter_multi_frame_scroll() {
 #[cfg(target_os = "windows")]
 #[test]
 fn gdi_clip_rgn_cache_reuses_persistent_handles_across_frames() {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
+    use rune_win32::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
 
     let (w, h) = (128u32, 64u32);
     let mut src = super::Dib::new(w, h).expect("src DIB");
@@ -764,7 +764,7 @@ fn gdi_clip_rgn_cache_reuses_persistent_handles_across_frames() {
 #[cfg(target_os = "windows")]
 #[test]
 fn gdi_detached_front_dib_lazily_binds_dc_and_copies_pixels() {
-    use windows_sys::Win32::Graphics::Gdi::GdiFlush;
+    use rune_win32::Win32::Graphics::Gdi::GdiFlush;
 
     let (w, h) = (64u32, 32u32);
     let mut front = super::Dib::new_detached(w, h).expect("detached front DIB");
@@ -875,7 +875,7 @@ fn gdi_sparse_prefault_paints_blits_and_grows_in_place() {
     use crate::render::cpu_boot::{CpuPainter, Scene, Target};
     use crate::render::{Instance, KIND_RECT, NO_CLIP};
     use crate::text::Atlas;
-    use windows_sys::Win32::Graphics::Gdi::GdiFlush;
+    use rune_win32::Win32::Graphics::Gdi::GdiFlush;
 
     let rect_inst = |rect: [f32; 4], fill: [f32; 4]| Instance {
         rect,

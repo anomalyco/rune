@@ -9,7 +9,7 @@ use super::*;
 #[allow(unsafe_code)]
 pub(super) fn raise_priority(thread: &std::thread::JoinHandle<()>) {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    use rune_win32::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
     // SAFETY: the GPU thread's own handle, open as long as `thread` is.
     unsafe { SetThreadPriority(thread.as_raw_handle(), THREAD_PRIORITY_NORMAL) };
 }
@@ -268,7 +268,7 @@ pub(super) fn count_drift(gpu: Arc<Gpu>, readback: Readback, mut dib: Dib) {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(crate) fn warm_gpu_cache() -> Result<(), String> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
     // `"STATIC\0"` as UTF-16, a `static` so it needs no allocation and outlives the call.
     static CLASS: [u16; 7] = [b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'C' as u16, 0];
     let class = &CLASS;
@@ -295,7 +295,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(super) fn lower_priority() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    use rune_win32::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: this thread's pseudo-handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }

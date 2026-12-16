@@ -1,7 +1,7 @@
 //! Slim `#[repr(C)]` Windows COM vtables for OLE drag-out and shell drag-image interop.
 //!
 //! Pairs with [`rune_core::com::ole`] (`IDataObject`, `IEnumFORMATETC`, `ISequentialStream`,
-//! `IStream`) so `rune-transfer` talks directly to OLE and Shell32 over `windows-sys` without
+//! `IStream`) so `rune-transfer` talks directly to OLE and Shell32 over `rune-win32` without
 //! depending on the `windows` / `windows-core` proc-macro crates.
 
 #![allow(unsafe_code)]
@@ -11,12 +11,12 @@ use core::mem::size_of;
 use core::ptr;
 use rune_core::com::ole::IDataObject;
 use rune_core::com::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl, ffi_guard_or};
-use windows_sys::Win32::Foundation::{HWND, POINT};
-use windows_sys::Win32::System::Ole::DROPEFFECT;
-use windows_sys::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows_sys::Win32::UI::Shell::{SHCreateDataObject, SHDRAGIMAGE};
-use windows_sys::core::BOOL;
+use rune_win32::Win32::Foundation::{HWND, POINT};
+use rune_win32::Win32::System::Ole::DROPEFFECT;
+use rune_win32::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use rune_win32::Win32::UI::Shell::Common::ITEMIDLIST;
+use rune_win32::Win32::UI::Shell::{SHCreateDataObject, SHDRAGIMAGE};
+use rune_win32::core::BOOL;
 
 /// `CLSID_DragDropHelper` (`{4657278a-411b-11d2-839a-00c04fd918d0}`).
 pub(super) const CLSID_DRAG_DROP_HELPER: Guid =

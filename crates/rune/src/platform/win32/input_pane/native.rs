@@ -16,15 +16,15 @@ use rune_core::com::{
     ComInterface, ComPtr, ComServer, Guid, HResult, IUnknownVtbl, base_from_slot, co_create,
     ffi_guard, iunknown_vtbl_for_slot,
 };
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT, RPC_E_CHANGED_MODE};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{HWND, POINT, RECT, RPC_E_CHANGED_MODE};
+use rune_win32::Win32::Graphics::Gdi::ClientToScreen;
+use rune_win32::Win32::System::Com::{
     CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
     COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindow};
-use windows_sys::core::BOOL;
+use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindow};
+use rune_win32::core::BOOL;
 
 use super::{
     ComApartmentState, ComInit, Effect, Event, RPC_E_CHANGED_MODE_HR, ScreenRect, State,

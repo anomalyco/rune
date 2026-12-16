@@ -4,7 +4,7 @@
 use core::fmt;
 use std::sync::{Arc, Mutex};
 
-use windows_sys::Win32::Foundation::{HANDLE, RECT};
+use rune_win32::Win32::Foundation::{HANDLE, RECT};
 use crate::win_com::{DXGI_FRAME_STATISTICS, ID3D12Fence, IDXGISwapChain3};
 
 use crate::types::{

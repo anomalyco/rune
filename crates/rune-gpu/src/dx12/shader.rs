@@ -12,8 +12,8 @@ use std::fmt;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::Foundation::HMODULE;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::win_com::{DxWrapper, HResult, ID3DBlob};
 

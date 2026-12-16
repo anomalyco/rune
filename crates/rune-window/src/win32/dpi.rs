@@ -4,16 +4,16 @@ use std::mem;
 use std::ptr;
 use std::sync::{Arc, Mutex, Once};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, S_OK, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT, S_OK, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, GetMonitorInfoW, HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
     MONITORINFO, MonitorFromRect, MonitorFromWindow, ReleaseDC,
 };
-use windows_sys::Win32::UI::HiDpi::{
+use rune_win32::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI, PROCESS_PER_MONITOR_DPI_AWARE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, IsProcessDPIAware, IsZoomed,
     MINMAXINFO, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetWindowPos, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,

@@ -322,9 +322,9 @@ impl Renderer {
                                 // 150 ms compile, which mustn't compete with the first input.
                                 // SAFETY: this thread's pseudo-handle.
                                 unsafe {
-                                    windows_sys::Win32::System::Threading::SetThreadPriority(
-                                        windows_sys::Win32::System::Threading::GetCurrentThread(),
-                                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                                    rune_win32::Win32::System::Threading::SetThreadPriority(
+                                        rune_win32::Win32::System::Threading::GetCurrentThread(),
+                                        rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
                                     )
                                 };
                                 make_pinned(&device_w, &layout_w, format, cancel)
@@ -364,9 +364,9 @@ impl Renderer {
                     // 150 ms compile, which mustn't compete with the first input.
                     // SAFETY: this thread's pseudo-handle.
                     unsafe {
-                        windows_sys::Win32::System::Threading::SetThreadPriority(
-                            windows_sys::Win32::System::Threading::GetCurrentThread(),
-                            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                        rune_win32::Win32::System::Threading::SetThreadPriority(
+                            rune_win32::Win32::System::Threading::GetCurrentThread(),
+                            rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
                         )
                     };
                     let Some(pinned) = make_pinned(&device, &layout, format, &cancel) else { return; };

@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 use winit::platform::windows::{
     create_standalone_hwnd, destroy_standalone_hwnd, send_standalone_wm_paste,
 };

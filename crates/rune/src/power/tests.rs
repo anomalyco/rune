@@ -201,7 +201,7 @@ fn linux_logind_prepare_for_sleep_and_locked_hint_map_cleanly() {
 #[allow(unsafe_code)]
 fn win32_power_watch_receives_power_broadcast_and_session_lock_messages() {
     use std::sync::{Arc, Mutex};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         SendMessageW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
     };
 

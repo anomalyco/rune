@@ -17,16 +17,16 @@ use std::time::Duration;
 
 use rune_core::com::ole::{IDataObject, IStream};
 use rune_core::com::{ComPtr, HResult};
-use windows_sys::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX};
-use windows_sys::Win32::System::Com::{
+use rune_win32::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX};
+use rune_win32::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
-use windows_sys::Win32::UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW};
+use rune_win32::Win32::UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW};
 
 use crate::platform::win32::win_com::OleMediumGuard as MediumGuard;
 use crate::platform::win32::win_com::shell::{data_get_data, data_query_get_data, stream_read};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use rune_win32::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
 use crate::drag_out::promise::{
     sanitize_promise_name, sweep_stale_staging_dirs_in, unique_sanitized_names,

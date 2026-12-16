@@ -231,7 +231,7 @@ fn windows_message_box_fallback_mapping() {
 #[allow(unsafe_code)]
 fn windows_task_dialog_config_struct_construction() {
     use std::ptr::null_mut;
-    use windows_sys::Win32::UI::Controls::{
+    use rune_win32::Win32::UI::Controls::{
         TASKDIALOGCONFIG, TD_ERROR_ICON, TDF_ALLOW_DIALOG_CANCELLATION,
     };
 

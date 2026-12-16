@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use rune_core::com::{BStr, ComPtr, HResult};
 use rune_core::time::now;
-use windows_sys::Win32::{
+use rune_win32::Win32::{
     Foundation::SysStringLen,
     UI::{Accessibility::*, WindowsAndMessaging::OBJID_CLIENT},
 };
@@ -667,7 +667,7 @@ fn root_only_probe_deactivates_at_2s_while_traversed_client_stays_active() {
 
 #[test]
 fn disconnect_quiesces_cache_evicted_text_parent_not_recached_and_controller_for_grows() {
-    use windows_sys::Win32::System::Variant::{VT_ARRAY, VT_UNKNOWN};
+    use rune_win32::Win32::System::Variant::{VT_ARRAY, VT_UNKNOWN};
     use super::util::element_not_available;
 
     // 1. Removing a TextInput + its child TextRun must evict the parent and never recache it.

@@ -5,24 +5,24 @@ use std::ffi::c_void;
 use std::mem;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::System::SystemServices::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::ScreenToClient;
+use rune_win32::Win32::System::SystemServices::{
     MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_XBUTTON1, MK_XBUTTON2,
 };
-use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
-use windows_sys::Win32::UI::Input::Pointer::{
+use rune_win32::Win32::UI::Input::Pointer::{
     POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP,
     POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
-use windows_sys::Win32::UI::Input::Touch::{
+use rune_win32::Win32::UI::Input::Touch::{
     CloseTouchInputHandle, GetTouchInputInfo, TOUCHEVENTF_DOWN, TOUCHEVENTF_MOVE,
     TOUCHEVENTF_UP, TOUCHINPUT,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GetClientRect, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WHEEL_DELTA, WM_CAPTURECHANGED,
     WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,

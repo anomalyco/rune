@@ -10,11 +10,11 @@ use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use rune_win32::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_FOCUS, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetWindow, IsChild,
     IsWindowVisible, OBJID_CLIENT, PostMessageW, RegisterWindowMessageW, WINEVENT_OUTOFCONTEXT,
     WM_DESTROY, WM_KILLFOCUS, WM_SETFOCUS, WS_TABSTOP,

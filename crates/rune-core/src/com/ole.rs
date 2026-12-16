@@ -7,8 +7,8 @@
 use super::{ComInterface, Guid, HResult, IUnknownVtbl};
 use core::ffi::c_void;
 use core::mem::size_of;
-use windows_sys::Win32::System::Com::{FORMATETC, STATSTG, STGMEDIUM, STREAM_SEEK};
-use windows_sys::core::BOOL;
+use rune_win32::Win32::System::Com::{FORMATETC, STATSTG, STGMEDIUM, STREAM_SEEK};
+use rune_win32::core::BOOL;
 
 /// 12-slot `IDataObject` vtable (`IUnknown` + 9 OLE data-transfer methods).
 #[repr(C)]

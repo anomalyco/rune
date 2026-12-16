@@ -20,7 +20,7 @@ mod wrapper;
 
 pub use adapter::{Adapter, QueuedEvents};
 pub use context::PartialScrollOffset;
-pub use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+pub use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 #[cfg(test)]
 mod adapter_tests;

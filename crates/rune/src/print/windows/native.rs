@@ -7,15 +7,15 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows_sys::Win32::Foundation::{FreeLibrary, HGLOBAL, HINSTANCE, HWND, LPARAM};
-use windows_sys::Win32::Graphics::Gdi::HDC;
-use windows_sys::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::{FreeLibrary, HGLOBAL, HINSTANCE, HWND, LPARAM};
+use rune_win32::Win32::Graphics::Gdi::HDC;
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows_sys::core::{BOOL, PCWSTR};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use rune_win32::Win32::UI::Shell::ShellExecuteW;
+use rune_win32::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use rune_win32::core::{BOOL, PCWSTR};
 
 use super::{encode_wide, sanitize_temp_stem};
 use crate::print::{PreparedSource, PrintError, PrintOptions, PrintOutcome, PrintResult};

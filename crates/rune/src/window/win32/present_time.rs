@@ -31,7 +31,7 @@ use rune_gpu::win_com::{
     DXGI_ERROR_FRAME_STATISTICS_DISJOINT, DXGI_ERROR_UNSUPPORTED, DXGI_FRAME_STATISTICS,
     DXGI_FRAME_STATISTICS_MEDIA, DxWrapper, IDXGISwapChain3, IDXGISwapChainMedia,
 };
-use windows_sys::Win32::System::Performance::{
+use rune_win32::Win32::System::Performance::{
     QueryPerformanceCounter, QueryPerformanceFrequency,
 };
 

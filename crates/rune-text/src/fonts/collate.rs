@@ -40,7 +40,7 @@ pub fn compare_names(a: &str, b: &str) -> Ordering {
 fn collate(a: &str, b: &str) -> Ordering {
     use std::cell::RefCell;
 
-    use windows_sys::Win32::Globalization::{CompareStringEx, LINGUISTIC_IGNORECASE, NORM_LINGUISTIC_CASING, SORT_DIGITSASNUMBERS};
+    use rune_win32::Win32::Globalization::{CompareStringEx, LINGUISTIC_IGNORECASE, NORM_LINGUISTIC_CASING, SORT_DIGITSASNUMBERS};
 
     type CollateState = (u64, Vec<u16>, Vec<u16>, Vec<u16>);
 

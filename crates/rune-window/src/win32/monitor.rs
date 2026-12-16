@@ -3,15 +3,15 @@
 use std::collections::BTreeSet;
 use std::{io, mem, ptr};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use rune_win32::Win32::Graphics::Gdi::{
     DEVMODEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
     ENUM_CURRENT_SETTINGS,
     EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
     MonitorFromPoint, MonitorFromWindow,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo};

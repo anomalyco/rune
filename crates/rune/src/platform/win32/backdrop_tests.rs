@@ -133,7 +133,7 @@ fn dwm_backdrop_value_matches_microsoft_docs() {
     assert_eq!(dwm_backdrop_value(WindowBackdrop::MicaAlt), 4);
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Graphics::Dwm::{
+        use rune_win32::Win32::Graphics::Dwm::{
             DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
         };
         assert_eq!(dwm_backdrop_value(WindowBackdrop::None), DWMSBT_NONE);
@@ -351,7 +351,7 @@ fn dwm_nc_rendering_policy_values_match_microsoft_docs() {
     assert_eq!(NcRenderingPolicy::Disabled.dwm_value(), 1);
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Graphics::Dwm::{
+        use rune_win32::Win32::Graphics::Dwm::{
             DWMNCRP_DISABLED as SYS_DISABLED,
             DWMNCRP_USEWINDOWSTYLE as SYS_USEWINDOWSTYLE,
             DWMWA_NCRENDERING_POLICY,

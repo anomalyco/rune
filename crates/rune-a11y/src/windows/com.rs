@@ -1,7 +1,7 @@
 //! First-party `#[repr(C)]` COM interface definitions and vtable layouts for the 20 Windows UI
 //! Automation server and pattern interfaces implemented by `rune-a11y`.
 //!
-//! Built directly on `rune_core::com` and `windows-sys` with compile-time vtable slot-count locks.
+//! Built directly on `rune_core::com` and `rune-win32` with compile-time vtable slot-count locks.
 
 #![allow(non_snake_case)]
 
@@ -9,20 +9,20 @@ use core::ffi::c_void;
 use core::mem::size_of;
 
 use rune_core::com::{ComInterface, Guid, HResult, IUnknownVtbl};
-use windows_sys::Win32::System::Com::SAFEARRAY;
-use windows_sys::Win32::System::Variant::VARIANT;
-use windows_sys::Win32::UI::Accessibility::{
+use rune_win32::Win32::System::Com::SAFEARRAY;
+use rune_win32::Win32::System::Variant::VARIANT;
+use rune_win32::Win32::UI::Accessibility::{
     ExpandCollapseState, NavigateDirection, ProviderOptions, RowOrColumnMajor, ScrollAmount,
     SupportedTextSelection, TextPatternRangeEndpoint, TextUnit, ToggleState, UIA_PATTERN_ID,
     UIA_PROPERTY_ID, UIA_TEXTATTRIBUTE_ID, UiaPoint, UiaRect, WindowInteractionState,
     WindowVisualState,
 };
-use windows_sys::core::{BOOL, BSTR, PCWSTR};
+use rune_win32::core::{BOOL, BSTR, PCWSTR};
 
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use rune_core::com::{ComServer, base_from_slot, ffi_guard, iunknown_vtbl_for_slot};
-use windows_sys::Win32::System::Com::CoCreateFreeThreadedMarshaler;
+use rune_win32::Win32::System::Com::CoCreateFreeThreadedMarshaler;
 
 /// `IAgileObject` zero-method marker IID signaling STA/MTA free-threaded agility.
 pub(crate) const IID_IAGILE_OBJECT: Guid =

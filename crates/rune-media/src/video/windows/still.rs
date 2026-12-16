@@ -8,8 +8,8 @@ use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient};
 use crate::win_com::mf::{MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR};
 use crate::win_com::{HResult, hr_message};
 use core::marker::PhantomData;
-use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
-use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use rune_win32::Win32::Foundation::RPC_E_CHANGED_MODE;
+use rune_win32::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 /// Consecutive sample-less `ReadSample` iterations (stream ticks, format notices) before giving up.
 const MAX_EMPTY_READS: usize = 64;

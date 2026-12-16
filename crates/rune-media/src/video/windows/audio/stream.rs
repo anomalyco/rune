@@ -18,16 +18,16 @@ use crate::win_com::wasapi::{
     IMMDeviceEnumerator, IMMNotificationClient, NotificationHandler, notification_client,
 };
 use crate::win_com::{ComResult, HResult, hr_message, pwstr_to_string_and_free};
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::Media::Audio::{
+use rune_win32::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use rune_win32::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, eConsole,
     eMultimedia, eRender,
 };
-use windows_sys::Win32::System::Com::CLSCTX_ALL;
-use windows_sys::Win32::System::Threading::{
+use rune_win32::Win32::System::Com::CLSCTX_ALL;
+use rune_win32::Win32::System::Threading::{
     SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
-use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use rune_win32::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 /// The device's buffer: long enough to ride out a busy decoder, short enough to react.
 const BUFFER: Duration = Duration::from_millis(100);

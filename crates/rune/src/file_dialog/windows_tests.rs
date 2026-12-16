@@ -2,7 +2,7 @@ use super::*;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Wake;
-use windows_sys::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST};
+use rune_win32::Win32::UI::Shell::{FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST};
 
 #[test]
 fn dialog_options_default_omits_dont_add_to_recent_and_preserves_base_flags() {

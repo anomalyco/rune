@@ -623,7 +623,7 @@ fn pick_quiet_defers_diagnostic_and_pick_with_propagates_ordinary_request_errors
 #[test]
 #[allow(unsafe_code)]
 fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
-    use windows_sys::Win32::Foundation::LUID;
+    use rune_win32::Win32::Foundation::LUID;
     use crate::win_com::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
 
     let mut desc = crate::InstanceDescriptor::new_without_display_handle();

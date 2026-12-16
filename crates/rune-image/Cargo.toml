@@ -131,7 +131,7 @@ objc2-foundation = { workspace = true, features = ["std", "NSGeometry", "NSObjec
 rune-codecs = { workspace = true, default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+rune-win32 = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }

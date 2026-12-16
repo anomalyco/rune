@@ -8,9 +8,9 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use windows_sys::Win32::Foundation::{FALSE, HMODULE};
-use windows_sys::core::BOOL;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::Foundation::{FALSE, HMODULE};
+use rune_win32::core::BOOL;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
 
 use crate::win_com::d3d12::*;
 use crate::win_com::dxgi::*;

@@ -187,7 +187,7 @@ impl RuntimeCore {
         delta: rune_window::event::MouseScrollDelta,
         shift: bool,
     ) -> (f32, f32, bool) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
+        use rune_win32::Win32::UI::WindowsAndMessaging::{
             SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
         };
         let rune_window::event::MouseScrollDelta::LineDelta(x, _) = delta else {

@@ -1,12 +1,12 @@
 use super::super::super::playout::{Playout, ramp_frames};
 use super::*;
 use crate::audio::wasapi::WasapiSampleFormat;
-use windows_sys::Win32::Foundation::{E_FAIL, WAIT_OBJECT_0};
-use windows_sys::Win32::Media::Audio::{
+use rune_win32::Win32::Foundation::{E_FAIL, WAIT_OBJECT_0};
+use rune_win32::Win32::Media::Audio::{
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED,
     AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
 };
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use rune_win32::Win32::System::Threading::WaitForSingleObject;
 
 const SOUND: Sound = Sound { channels: 1, rate: 1000 };
 

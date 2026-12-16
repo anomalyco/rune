@@ -11,10 +11,10 @@ use crate::native_surface::ByteFrame;
 use crate::win_com::mf::*;
 use crate::win_com::{ComUnknown, DxWrapper, Guid, HResult, PropVariant, hr_message, wide_nul};
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-use windows_sys::Win32::System::Variant::VT_UI8;
-use windows_sys::core::PCWSTR;
+use rune_win32::Win32::Foundation::HMODULE;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::System::Variant::VT_UI8;
+use rune_win32::core::PCWSTR;
 
 mod error;
 mod format;

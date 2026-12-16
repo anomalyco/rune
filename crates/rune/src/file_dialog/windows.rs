@@ -23,17 +23,17 @@ use std::ptr;
 
 use rune_core::com::{ComPtr, HResult, co_create};
 use rune_core::text::encode_wide_nul;
-use windows_sys::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM};
-use windows_sys::Win32::System::Com::CLSCTX_INPROC_SERVER;
-use windows_sys::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows_sys::Win32::UI::Shell::{
+use rune_win32::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM};
+use rune_win32::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use rune_win32::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use rune_win32::Win32::UI::Shell::{
     FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM,
     FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
-use windows_sys::core::BOOL;
+use rune_win32::core::BOOL;
 
 use crate::platform::win32::win_com::shell::{
     CLSID_FILE_OPEN_DIALOG, CLSID_FILE_SAVE_DIALOG, IFileDialog, IFileDialogCustomize,
@@ -452,7 +452,7 @@ impl Drop for ThreadIdGuard<'_> {
 #[cfg_attr(not(feature = "native-file-dialog"), allow(dead_code))]
 fn register_dialog_thread(slot: &Mutex<Slot>) -> Option<ThreadIdGuard<'_>> {
     // SAFETY: `GetCurrentThreadId` has no preconditions.
-    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let tid = unsafe { rune_win32::Win32::System::Threading::GetCurrentThreadId() };
     let mut guard = crate::sync::lock_unpoisoned(slot);
     if guard.cancelled {
         return None;

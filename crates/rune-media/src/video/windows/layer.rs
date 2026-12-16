@@ -35,7 +35,7 @@ use rune_gpu::win_com::{
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, RECT};
 
 type CreateSurfaceHandle = unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut HANDLE) -> HResult;
 

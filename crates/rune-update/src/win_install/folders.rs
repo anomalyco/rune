@@ -3,14 +3,14 @@
 use std::path::PathBuf;
 use std::ptr;
 
-use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::UI::Shell::{
+use rune_win32::Win32::System::Com::CoTaskMemFree;
+use rune_win32::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
     FOLDERID_Profile, FOLDERID_ProgramFiles, FOLDERID_Programs, FOLDERID_RoamingAppData,
     FOLDERID_UserProgramFiles, FOLDERID_Windows, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY,
     KNOWN_FOLDER_FLAG, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHGetKnownFolderPath,
 };
-use windows_sys::core::{GUID, PWSTR};
+use rune_win32::core::{GUID, PWSTR};
 
 #[allow(unsafe_code)]
 fn known_with(id: &GUID, flags: KNOWN_FOLDER_FLAG) -> Option<PathBuf> {

@@ -15,7 +15,7 @@ use rune_core::com::{
     ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, IInspectable, IInspectableVtbl,
     IUnknownVtbl, base_from_slot, ffi_guard, iunknown_vtbl_for_slot,
 };
-use windows_sys::core::{GUID, PCWSTR};
+use rune_win32::core::{GUID, PCWSTR};
 
 use super::{take_out_ptr, wide_from_raw};
 

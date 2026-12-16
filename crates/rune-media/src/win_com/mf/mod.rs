@@ -11,7 +11,7 @@ pub(crate) use vtbl::IMFByteStreamVtbl;
 use core::ffi::c_void;
 use core::ptr;
 use vtbl::*;
-use windows_sys::core::PCWSTR;
+use rune_win32::core::PCWSTR;
 
 use crate::win_com::{ComArg, ComResult, ComUnknown, DxWrapper, Guid, HResult, PropVariant};
 
