@@ -113,14 +113,22 @@ impl ProbeTarget {
             }
         };
         let inner = (inner_w, inner_h);
-        let document_view_css = self.document.then(|| {
-            web_math::viewport_keyboard::resolve_document_view_css(
+        let (document_view_css, document_skirt) = if self.document {
+            let (_, band) = web_math::viewport_keyboard::resolve_document_band_css(
                 large_viewport(),
                 live_inner_css.map(|(_, ih)| ih),
+                None,
                 self.fallback_inner_size.1,
                 fallback_scale,
-            )
-        });
+                self.known_size.is_some(),
+                scale,
+                SKIRT,
+                max_dim,
+            );
+            (Some(band), 0.0)
+        } else {
+            (None, SKIRT)
+        };
         let known_physical = self.known_size.map(|ks| {
             web_math::viewport_keyboard::rescale_physical_size(ks, fallback_scale, scale)
         });
@@ -134,7 +142,7 @@ impl ProbeTarget {
             scale,
             fit_height: self.fit_height,
             document_view_css,
-            document_skirt: SKIRT,
+            document_skirt,
             max_dim,
         })
     }
@@ -226,12 +234,19 @@ impl Running {
         self.input.device_scale = base_scale;
         let max_dim = self.max_dim();
         let doc_band = self.document.then(|| {
+            let rt = self.app.rt();
+            let pw = rt.page_window().1;
+            let last_view = (pw.is_finite()
+                && pw > 0.0
+                && pw < rt.window_viewport().1 - 0.5
+                && (pw - rt.viewport.1).abs() > 0.5)
+                .then_some(pw);
             let view_fallback_scale = if window.inner_size().height == self.size.1 {
                 prev_device_scale
             } else {
                 base_scale
             };
-            band_css_for_scale(window, base_scale, view_fallback_scale, max_dim)
+            band_css_for_scale(window, base_scale, view_fallback_scale, last_view, true, max_dim)
         });
         let raw_css_rect = window.html_canvas().map(|c| {
             let r = c.get_bounding_client_rect();
@@ -711,27 +726,33 @@ fn live_window_inner_css() -> Option<(f32, f32)> {
     })
 }
 
-fn document_view_css(window: &Window, fallback_scale: f32) -> f32 {
-    web_math::viewport_keyboard::resolve_document_view_css(
-        large_viewport(),
-        live_window_inner_css().map(|(_, ih)| ih),
-        window.inner_size().height,
-        fallback_scale,
-    )
-}
-
 /// A page's band in CSS points: `view`, how much of the document the window shows at once, and
 /// `band`, the canvas that covers it. The view height is the *largest* viewport (`100lvh`), so a
 /// phone's toolbar coming and going never changes the band. The skirt is clamped so the texture
 /// stays inside the device's limit; a viewport already at the limit has no skirt.
 pub(super) fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) {
-    band_css_for_scale(window, scale, scale, max_dim)
+    band_css_for_scale(window, scale, scale, None, false, max_dim)
 }
 
-fn band_css_for_scale(window: &Window, scale: f32, fallback_scale: f32, max_dim: u32) -> (f32, f32) {
-    let scale = web_math::viewport_keyboard::sanitize_device_scale(scale);
-    let view = document_view_css(window, fallback_scale);
-    web_math::startup::band_css_for_view(view, scale, SKIRT, max_dim.max(1))
+fn band_css_for_scale(
+    window: &Window,
+    scale: f32,
+    fallback_scale: f32,
+    last_view_css: Option<f32>,
+    canvas_is_band: bool,
+    max_dim: u32,
+) -> (f32, f32) {
+    web_math::viewport_keyboard::resolve_document_band_css(
+        large_viewport(),
+        live_window_inner_css().map(|(_, ih)| ih),
+        last_view_css,
+        window.inner_size().height,
+        fallback_scale,
+        canvas_is_band,
+        scale,
+        SKIRT,
+        max_dim,
+    )
 }
 
 /// The canvas's CSS height is its band, in points.

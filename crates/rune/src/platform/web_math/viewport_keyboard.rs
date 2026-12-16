@@ -636,23 +636,46 @@ pub(crate) fn rescale_physical_size(size: (u32, u32), from_scale: f32, to_scale:
     (axis(size.0), axis(size.1))
 }
 
-/// Resolves an `App::web_document` layout viewport height in CSS points: prefers `large_viewport`
-/// (`100lvh`), then `live_window_inner_h` (`window.innerHeight`, avoiding the canvas's own
-/// overscan-inflated height), falling back to `fallback_inner_h / fallback_scale`.
+/// Resolves an `App::web_document` `(view, band)` in CSS points without compounding overscan
+/// skirts across repeated fallback resizes.
+///
+/// Prefers finite positive `large_viewport` (`100lvh`), then `live_window_inner_h`
+/// (`window.innerHeight`), then `last_view_css` (prior un-skirted viewport height). When none are
+/// available, falls back to `fallback_inner_h / fallback_scale`; if `canvas_is_band` is `true`,
+/// keeps that height directly as `band` without adding another `2 * skirt` (and reports `view =
+/// 0.0` so later fallback calls remain idempotent).
 #[inline]
-pub(crate) fn resolve_document_view_css(
+pub(crate) fn resolve_document_band_css(
     large_viewport: f32,
     live_window_inner_h: Option<f32>,
+    last_view_css: Option<f32>,
     fallback_inner_h: u32,
     fallback_scale: f32,
-) -> f32 {
-    if large_viewport.is_finite() && large_viewport > 0.0 { return large_viewport; }
-    if let Some(ih) = live_window_inner_h && ih.is_finite() && ih > 0.0 { return ih; }
-    if fallback_inner_h == 0 { 0.0 } else { fallback_inner_h as f32 / sanitize_device_scale(fallback_scale) }
+    canvas_is_band: bool,
+    scale: f32,
+    skirt: f32,
+    max_dim: u32,
+) -> (f32, f32) {
+    let (scale, limit) = (sanitize_device_scale(scale), max_dim.max(1));
+    if let Some(view) = [Some(large_viewport), live_window_inner_h, last_view_css]
+        .into_iter()
+        .flatten()
+        .find(|v| v.is_finite() && *v > 0.0)
+    {
+        return super::startup::band_css_for_view(view, scale, skirt, limit);
+    }
+    let fallback = if fallback_inner_h == 0 {
+        0.0
+    } else {
+        fallback_inner_h as f32 / sanitize_device_scale(fallback_scale)
+    };
+    if canvas_is_band { (0.0, fallback) } else { super::startup::band_css_for_view(fallback, scale, skirt, limit) }
 }
 
-/// Replaces stale pre-DPR axes in a host-reported physical `inner_size` when DPR changes from
-/// `prev_device_scale` to `device_scale` (e.g. a DOM `"dpr"` event preceding `ResizeObserver`).
+/// Replaces a host-reported physical `inner_size` when DPR changes from `prev_device_scale` to
+/// `device_scale` (e.g. a DOM `"dpr"` event preceding `ResizeObserver`). Leaves `reported`
+/// untouched when DPR is unchanged so browser sub-pixel grid rounding stays intact; when DPR
+/// changed and `css_rect` is valid and positive, uses exact `(css * next).round()`.
 pub(crate) fn normalize_reported_physical_for_dpr(
     reported: (u32, u32),
     css_rect: Option<(f32, f32)>,
@@ -664,12 +687,8 @@ pub(crate) fn normalize_reported_physical_for_dpr(
     if (next - prev).abs() <= 1e-6 { return reported; }
     match css_rect {
         Some((w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
-            let fix = |got: u32, side: f32| {
-                let want_prev = (side as f64 * prev as f64).round().clamp(1.0, u32::MAX as f64);
-                let want_next = (side as f64 * next as f64).round().clamp(1.0, u32::MAX as f64);
-                if (got as f64 - want_prev).abs() < (got as f64 - want_next).abs() { want_next as u32 } else { got }
-            };
-            (fix(reported.0, w), fix(reported.1, h))
+            let want = |side: f32| (side as f64 * next as f64).round().clamp(1.0, u32::MAX as f64) as u32;
+            (want(w), want(h))
         }
         None if reported == prev_physical && reported.0 > 0 && reported.1 > 0 => {
             rescale_physical_size(reported, prev, next)

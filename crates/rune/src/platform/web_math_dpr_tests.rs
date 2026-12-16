@@ -485,25 +485,45 @@ fn pinch_pixel_budget_rounding_overshoot_and_native_max_dim_aspect_ratio_and_qua
 }
 
 #[test]
-fn web_document_view_css_prefers_large_viewport_then_inner_height_then_pre_dpr_fallback() {
-    use super::viewport_keyboard::resolve_document_view_css;
+fn web_document_band_css_prefers_live_viewports_and_never_compounds_fallback_skirt() {
+    use super::viewport_keyboard::resolve_document_band_css;
 
-    // 100lvh wins over window.innerHeight and the canvas's own overscan-inflated physical height.
-    assert_eq!(resolve_document_view_css(900.0, Some(844.0), 2824, 2.0), 900.0);
-    // Without 100lvh (0, negative, or non-finite), live window.innerHeight wins over canvas height.
-    assert_eq!(resolve_document_view_css(0.0, Some(844.0), 2824, 2.0), 844.0);
-    assert_eq!(resolve_document_view_css(-10.0, Some(844.0), 2824, 2.0), 844.0);
-    assert_eq!(resolve_document_view_css(f32::NAN, Some(844.0), 2824, 2.0), 844.0);
-    assert_eq!(resolve_document_view_css(f32::INFINITY, Some(844.0), 2824, 2.0), 844.0);
-    // When both viewport heights are absent, divide by the pre-DPR fallback scale (not new DPR).
-    assert_eq!(resolve_document_view_css(0.0, None, 900, 1.0), 900.0);
-    assert_eq!(resolve_document_view_css(0.0, Some(0.0), 1800, 2.0), 900.0);
-    assert_eq!(resolve_document_view_css(0.0, Some(f32::INFINITY), 900, 1.0), 900.0);
-    // Zero fallback stays zero; invalid fallback scales default safely to 1.0.
-    assert_eq!(resolve_document_view_css(0.0, None, 0, 2.0), 0.0);
-    for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(resolve_document_view_css(0.0, None, 900, bad), 900.0);
+    const S: f32 = 256.0;
+    // 100lvh wins over window.innerHeight, cached view, and the canvas's own overscan height.
+    assert_eq!(resolve_document_band_css(900.0, Some(844.0), Some(700.0), 2824, 2.0, true, 1.0, S, 8192), (900.0, 1412.0));
+    // Without 100lvh (0, negative, or non-finite), live window.innerHeight wins.
+    for bad in [0.0_f32, -10.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(resolve_document_band_css(bad, Some(844.0), Some(700.0), 2824, 2.0, true, 1.0, S, 8192), (844.0, 1356.0));
     }
+    // Initial un-skirted fallback adds one skirt; invalid fallback scales default safely to 1.0.
+    let (mut view, mut band) = resolve_document_band_css(0.0, None, None, 900, 1.0, false, 1.0, S, 8192);
+    assert_eq!((view, band), (900.0, 1412.0));
+    assert_eq!(resolve_document_band_css(0.0, Some(0.0), None, 1800, 2.0, false, 1.0, S, 8192), (900.0, 1412.0));
+    assert_eq!(resolve_document_band_css(0.0, Some(f32::INFINITY), None, 900, 1.0, false, 1.0, S, 8192), (900.0, 1412.0));
+    for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(resolve_document_band_css(0.0, None, None, 900, bad, false, bad, S, 8192), (900.0, 1412.0));
+    }
+    // Repeated fallback calls with a cached un-skirted view stay idempotent without compounding.
+    for _ in 0..5 {
+        let next = resolve_document_band_css(0.0, None, Some(view), band as u32, 1.0, true, 1.0, S, 8192);
+        assert_eq!(next, (900.0, 1412.0));
+        (view, band) = next;
+    }
+    // Repeated fallback calls on an already-skirted canvas without a cached view (including after
+    // a 0-height startup band) never add another skirt and preserve the pre-DPR fallback scale.
+    for start in [(0.0_f32, 1412.0_f32), (0.0, 512.0)] {
+        let (mut v, mut b) = start;
+        for _ in 0..5 {
+            let last = (v > 0.0).then_some(v);
+            let next = resolve_document_band_css(0.0, None, last, b as u32, 1.0, true, 1.0, S, 8192);
+            assert_eq!(next, start);
+            (v, b) = next;
+        }
+    }
+    assert_eq!(resolve_document_band_css(0.0, None, Some(0.0), 1412, 1.0, true, 2.0, S, 8192), (0.0, 1412.0));
+    assert_eq!(resolve_document_band_css(0.0, None, None, 0, 2.0, true, 2.0, S, 8192), (0.0, 0.0));
+    // Once a live viewport returns, normal skirted sizing resumes.
+    assert_eq!(resolve_document_band_css(0.0, Some(800.0), None, 1412, 1.0, true, 1.0, S, 8192), (800.0, 1312.0));
 }
 
 #[test]
@@ -671,11 +691,17 @@ fn dpr_change_recomputes_physical_size_without_stale_pre_dpr_inner_size() {
     let g_zoom = resolve_dpr((1200, 900), Some((800.0, 600.0)), (1200, 900), 1.0, 1.5).unwrap();
     assert_eq!((g_zoom.physical, g_zoom.viewport, g_zoom.scale), ((1200, 900), (800.0, 600.0), 1.5));
 
-    // Concurrent resize + DPR change (1.0 -> 2.0) with either fresh or stale reported inner_size.
+    // Concurrent resize + DPR change (1.0 -> 2.0) with either fresh or stale reported inner_size,
+    // including a small CSS resize (401x301) whose exact target (802x602) falls within the
+    // `base.ceil() + 1` tolerance of stale 800x600.
     let g_fresh = resolve_dpr((1000, 800), Some((500.0, 400.0)), (800, 600), 1.0, 2.0).unwrap();
     assert_eq!((g_fresh.physical, g_fresh.viewport), ((1000, 800), (500.0, 400.0)));
     let g_stale = resolve_dpr((800, 600), Some((500.0, 400.0)), (800, 600), 1.0, 2.0).unwrap();
     assert_eq!((g_stale.physical, g_stale.viewport), ((1000, 800), (500.0, 400.0)));
+    let g_near = resolve_dpr((800, 600), Some((401.0, 301.0)), (800, 600), 1.0, 2.0).unwrap();
+    assert_eq!((g_near.physical, g_near.viewport, g_near.scale), ((802, 602), (401.0, 301.0), 2.0));
+    // When DPR is unchanged, `reported` is left untouched for browser sub-pixel grid rounding.
+    assert_eq!(normalize_reported_physical_for_dpr((800, 600), Some((401.0, 301.0)), (800, 600), 2.0, 2.0), (800, 600));
 
     // Absent CSS rect: stale reported matching prev_physical rescales; already-updated size does not.
     let g_none_stale = resolve_dpr((800, 600), None, (800, 600), 1.0, 2.0).unwrap();
