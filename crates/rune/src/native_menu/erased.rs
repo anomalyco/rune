@@ -41,7 +41,7 @@ impl MenuActionHandler {
     /// state type mismatch. Use [`Self::try_new`] to silently skip instead.
     #[inline]
     pub fn new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         Self(Arc::new(move |s, tx| f(s.downcast::<S>(), tx)))
     }
 
@@ -49,7 +49,7 @@ impl MenuActionHandler {
     /// silently skipping when no reachable state slot holds an `S`.
     #[inline]
     pub fn try_new<S: 'static>(f: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         Self(Arc::new(move |s, tx| {
             if let Some(s) = s.cast::<S>() {
                 f(s, tx);
@@ -60,14 +60,14 @@ impl MenuActionHandler {
     /// Creates a state-independent `MenuActionHandler` that works in any app.
     #[inline]
     pub fn any(f: impl Fn(&mut Tx) + Send + Sync + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         Self(Arc::new(move |_, tx| f(tx)))
     }
 
     /// Creates a `MenuActionHandler` operating directly on [`StateAccess`].
     #[inline]
     pub fn from_erased(f: impl Fn(StateAccess<'_>, &mut Tx) + Send + Sync + 'static) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         Self(Arc::new(f))
     }
 
@@ -335,7 +335,7 @@ impl<S: 'static> MenuItem<S> {
     /// enabled and unchecked, with its title as id. Works identically on typed [`MenuItem<S>`]
     /// and non-generic [`ErasedMenuItem`].
     pub fn with_handler(title: impl Into<String>, handler: MenuActionHandler) -> Self {
-        rune_render::layers::register_layer_effects();
+        rune_render::layers::register_layer_isolation();
         Self {
             meta: ItemMeta::new(title.into()),
             kind: ItemKind::Action(MenuAction::erased(handler)),

@@ -265,16 +265,16 @@ impl<S: 'static> SharedWindowSpec<S> {
 
     spec_setters! { @opt_hook
         /// Handles keys not consumed by the focused control in this window.
-        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key; rune_render::layers::register_layer_effects;
+        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key; rune_render::layers::register_layer_isolation;
         /// Intercepts keys before the focused control in this window.
-        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture; rune_render::layers::register_layer_effects;
+        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture; rune_render::layers::register_layer_isolation;
         /// Observes or intercepts key releases in this window before element dispatch, regardless of
         /// active modal scope.
-        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture; rune_render::layers::register_layer_effects;
+        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture; rune_render::layers::register_layer_isolation;
         /// Runs on focus transitions of this window.
-        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus; rune_render::layers::register_layer_effects;
+        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus; rune_render::layers::register_layer_isolation;
         /// Runs when modifier keys change while this window has focus.
-        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods; rune_render::layers::register_layer_effects;
+        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods; rune_render::layers::register_layer_isolation;
     }
 
     spec_setters! { @opt
@@ -297,9 +297,9 @@ impl<S: 'static> SharedWindowSpec<S> {
 
     spec_setters! { @opt_hook
         /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).
-        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture; rune_render::layers::register_layer_effects;
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture; rune_render::layers::register_layer_isolation;
         /// Intercepts user-initiated close requests on this window.
-        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_render::layers::register_layer_effects;
+        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_render::layers::register_layer_isolation;
     }
 
     spec_setters! { @opt
