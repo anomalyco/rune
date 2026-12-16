@@ -253,7 +253,12 @@ fn autohint_snaps_baseline_cap_stems_and_preserves_x() {
         (4.0, 0.5),
         (4.0, 0.25),
     ];
-    autohint_points(&fb, &mut stk, &[], &[(0, 4), (4, 8)]);
+    autohint_points(
+        &AutoHintMetrics::from_units_per_em(1000, 3.0),
+        &mut stk,
+        &[],
+        &[(0, 4), (4, 8)],
+    );
     assert!(
         (stk[1].1 - 1.0).abs() < 1e-4 && (stk[5].1 - 2.0).abs() < 1e-4,
         "{stk:?}"
@@ -428,6 +433,7 @@ fn kern_subtables_format0_format2_flags_and_fail_closed() {
         &[0, 1, 0, 22, 0x0201, 2, 14, 18, 22, 0, 0, 0, 0],
         &[0, 1, 0, 26, 0x0201, 2, 14, 18, 24, 0, 0, 1, 1, 2, 0],
         &[0, 1, 0, 28, 0x0201, 4, 14, 20, 24, 1, 1, 26, 0, 0, 0, 0],
+        &[0, 1, 0, 28, 0x0201, 4, 14, 20, 24, 1, 1, 0, 0, 0, 0, 0],
     ] {
         let raw = u16s(bad);
         let sub = Kern::parse(&raw)
@@ -463,6 +469,7 @@ fn audit_gdef_gsub_gpos_and_truncations() {
     assert!(Gdef::parse(&gd_bytes[..10]).is_err());
     assert!(Gdef::parse(&u16s(&[1, 2, 0, 0, 0, 0])).is_err());
     assert!(Gdef::parse(&u16s(&[1, 2, 0, 0, 0, 0, 14])).is_err());
+    assert!(Gdef::parse(&with_tail(&[1, 2, 0, 0, 0, 0, 14, 1, 1, 0, 8], &[&[0]])).is_err());
     assert!(ClassDef::parse(&u16s(&[9, 0])).is_err());
     assert!(ClassDef::parse(&u16s(&[2, 1, 5, 3, 1])).is_err());
     assert!(ClassDef::parse(&u16s(&[2, 2, 1, 5, 1, 5, 8, 2])).is_err());

@@ -168,7 +168,7 @@ fn apply_autohint(
     let n_edges = cluster_edges(&mut work.segments, &mut edges);
     let n_stems = pair_stems(&work.segments, &edges[..n_edges], ppem, &mut stems);
     align_edges_and_stems(metrics, &mut edges[..n_edges], &mut stems[..n_stems]);
-    let n_anchors = build_anchors(&edges[..n_edges], &stems[..n_stems], ppem, &mut anchors);
+    let n_anchors = build_anchors(&edges[..n_edges], &stems[..n_stems], &mut anchors);
     if n_anchors > 0 {
         for pt in points.iter_mut().filter(|p| p.1.is_finite()) {
             pt.1 = map_y(pt.1, &anchors[..n_anchors]);
@@ -474,12 +474,7 @@ fn interpolate_aligned(y: f32, edges: &[HEdge]) -> f32 {
     }
 }
 
-fn build_anchors(
-    edges: &[HEdge],
-    stems: &[HStem],
-    ppem: f32,
-    anchors: &mut [Anchor; MAX_EDGES],
-) -> usize {
+fn build_anchors(edges: &[HEdge], stems: &[HStem], anchors: &mut [Anchor; MAX_EDGES]) -> usize {
     let (mut order, mut n) = ([0u8; MAX_EDGES], 0usize);
     for (ei, e) in edges.iter().enumerate() {
         if e.aligned && e.orig_y.is_finite() && e.fitted_y.is_finite() {
@@ -526,7 +521,7 @@ fn build_anchors(
     }
     for i in 1..write {
         let mut y = anchors[i].fitted_y.max(anchors[i - 1].fitted_y);
-        if ppem >= 4.0 && stem_bot[i] != u8::MAX {
+        if stem_bot[i] != u8::MAX {
             y = y.max(anchors[usize::from(stem_bot[i])].fitted_y + 1.0);
         }
         anchors[i].fitted_y = y;

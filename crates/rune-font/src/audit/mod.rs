@@ -112,7 +112,8 @@ impl<'a> Gdef<'a> {
                 let offs = slice_at(mgs, 4, len).ok_or(err)?;
                 for i in 0..count {
                     let cov_off = u32_at(offs, i * 4).ok_or(err)?;
-                    req_subtable_u32(mgs, cov_off, tags::GDEF)?;
+                    Coverage::parse(req_subtable_u32(mgs, cov_off, tags::GDEF)?)
+                        .map_err(|_| err)?;
                 }
             }
         }

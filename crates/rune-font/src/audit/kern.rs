@@ -385,10 +385,7 @@ impl<'a> KernFormat2<'a> {
         let right_class_table = KernClassTable::parse(tail_at(subtable, right_off).ok_or(err)?)?;
         for i in 0..left_class_table.count {
             let row = usize::from(u16_at(left_class_table.offsets, i * 2).ok_or(err)?);
-            if row != 0
-                && (row < array_offset
-                    || row.checked_add(rw).is_none_or(|end| end > subtable.len()))
-            {
+            if row < array_offset || row.checked_add(rw).is_none_or(|end| end > subtable.len()) {
                 return Err(err);
             }
         }
