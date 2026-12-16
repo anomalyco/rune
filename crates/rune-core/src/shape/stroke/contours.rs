@@ -201,7 +201,9 @@ fn positive_tris_are_disjoint(verts: &[[f32; 2]], tris: &[([usize; 3], u32)]) ->
         }
         boxes.push(([min_x, max_x, min_y, max_y], ti));
     }
-    boxes.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.1.cmp(&b.1)));
+    crate::sort::small_sort_unstable_by(&mut boxes, |a, b| {
+        a.0[0].total_cmp(&b.0[0]).then(a.1.cmp(&b.1)).is_lt()
+    });
 
     let max_checks = tris.len().saturating_mul(128).saturating_add(1024);
     let mut checks = 0usize;

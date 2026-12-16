@@ -146,7 +146,7 @@ fn parse_trim(
         .map(|k| k.time)
         .chain(raw_e.iter_keys().map(|k| k.time))
         .collect();
-    times.sort_unstable_by(f32::total_cmp);
+    crate::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
     times.truncate(ctx.limits.max_keyframes);
     let extra_keys =
@@ -491,7 +491,7 @@ fn build_rect_origin_track(
         .map(|k| k.time)
         .chain(size.iter_keys().map(|k| k.time))
         .collect();
-    times.sort_unstable_by(f32::total_cmp);
+    crate::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
     times.truncate(max_keyframes);
     let keys: Vec<TrackKey<[f32; 2]>> =
@@ -659,7 +659,7 @@ fn emit_painted_geoms(
                     if times.is_empty() {
                         times.push(0.0);
                     }
-                    times.sort_unstable_by(f32::total_cmp);
+                    crate::sort::small_sort_unstable_by(&mut times, |a, b| a.total_cmp(b).is_lt());
                     times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
                     times.truncate(ctx.limits.max_keyframes);
                     let keys: Vec<TrackKey<Transform2D>> = times

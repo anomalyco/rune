@@ -400,12 +400,20 @@ fn sweep_1d_is_simple(
     order.clear();
     order.extend(0..segs.len() as u32);
     if use_y {
-        order.sort_unstable_by(|&a, &b| {
-            segs[a as usize].min_y.total_cmp(&segs[b as usize].min_y).then(a.cmp(&b))
+        crate::sort::small_sort_unstable_by(order, |&a, &b| {
+            segs[a as usize]
+                .min_y
+                .total_cmp(&segs[b as usize].min_y)
+                .then(a.cmp(&b))
+                .is_lt()
         });
     } else {
-        order.sort_unstable_by(|&a, &b| {
-            segs[a as usize].min_x.total_cmp(&segs[b as usize].min_x).then(a.cmp(&b))
+        crate::sort::small_sort_unstable_by(order, |&a, &b| {
+            segs[a as usize]
+                .min_x
+                .total_cmp(&segs[b as usize].min_x)
+                .then(a.cmp(&b))
+                .is_lt()
         });
     }
     let mut checks = 0usize;

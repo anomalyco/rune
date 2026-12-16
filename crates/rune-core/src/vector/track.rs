@@ -190,7 +190,7 @@ impl VectorLerp for ShapeGradient {
             for &(p, _) in s1 {
                 positions.push(p);
             }
-            positions.sort_unstable_by(f32::total_cmp);
+            crate::sort::small_sort_unstable_by(&mut positions, |a, b| a.total_cmp(b).is_lt());
             let mut unique: Vec<f32> = Vec::with_capacity(positions.len().min(MAX_GRADIENT_STOPS));
             for p in positions {
                 if unique.last().is_none_or(|&prev| (p - prev).abs() > STOP_DEDUP_EPS) {
@@ -383,7 +383,9 @@ impl<T> Track<T> {
         if list.is_empty() {
             return None;
         }
-        list.sort_by(|a, b| a.time.total_cmp(&b.time));
+        crate::sort::sort_by_u64_key_stable(&mut list, |k| {
+            u64::from(crate::sort::f32_sort_key(k.time))
+        });
         let mut iter = list.into_iter();
         let head = iter.next()?;
         Some(Self {

@@ -472,7 +472,7 @@ fn pop_frame() -> ReadFrame {
         .ok()
         .flatten()
         .unwrap_or_default();
-    frame.keys.sort_unstable();
+    crate::sort::small_sort_unstable_by(&mut frame.keys, |a, b| a < b);
     frame.keys.dedup();
     dedup_deps(&mut frame.deps);
     frame

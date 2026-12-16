@@ -370,7 +370,7 @@ pub fn order_fallbacks(
             )
         })
         .collect();
-    keyed.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut keyed, |a, b| a < b);
     keyed.into_iter().map(|key| key.6).collect()
 }
 

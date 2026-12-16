@@ -323,7 +323,7 @@ pub(super) fn read_zip_archive(
     }
 
     // Reject Fifield-style overlapping-entry ZIP bombs before inflating any entry payload.
-    intervals.sort_unstable();
+    crate::sort::small_sort_unstable_by(&mut intervals, |a, b| a < b);
     for pair in intervals.windows(2) {
         let prev_end = pair[0].1;
         let start = pair[1].0;

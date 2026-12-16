@@ -262,8 +262,8 @@ impl Dx12SyncState {
                 if cbs[i].submission <= completed { maps.push(cbs.swap_remove(i)); } else { i += 1; }
             }
         }
-        maps.sort_by_key(|c| c.submission);
-        work.sort_by_key(|c| c.submission);
+        rune_core::sort::sort_by_u64_key_stable(&mut maps, |c| c.submission);
+        rune_core::sort::sort_by_u64_key_stable(&mut work, |c| c.submission);
         let min_serial = maps.first().map(|c| c.submission).into_iter().chain(work.first().map(|c| c.submission)).min();
         let guard = min_serial.map(|s| self.callback_retires.begin(s));
         ReapedCallbacks { work, maps, guard }

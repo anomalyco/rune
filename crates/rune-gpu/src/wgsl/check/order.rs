@@ -134,9 +134,12 @@ pub(super) fn resolve_module_declarations(
     ordered_roots.extend((0..ast.consts.len()).map(DeclNode::Const));
     ordered_roots.extend((0..ast.aliases.len()).map(DeclNode::Alias));
     ordered_roots.extend((0..ast.structs.len()).map(DeclNode::Struct));
-    ordered_roots.sort_by_key(|&n| {
-        let (kind, _, span) = n.meta(ast);
-        (span.start, span.end, kind.tie_rank(), n.index())
+    // `(kind.tie_rank(), index)` is unique across every declaration, so ordering is strictly total
+    // and `small_sort_unstable_by` matches `sort_by_key` without monomorphizing `driftsort`.
+    rune_core::sort::small_sort_unstable_by(&mut ordered_roots, |&a, &b| {
+        let (ka, _, sa) = a.meta(ast);
+        let (kb, _, sb) = b.meta(ast);
+        (sa.start, sa.end, ka.tie_rank(), a.index()) < (sb.start, sb.end, kb.tie_rank(), b.index())
     });
 
     let mut nodes: HashMap<&str, usize> = HashMap::with_capacity(total);

@@ -206,7 +206,7 @@ impl Theme {
     fn missing_color(&self, name: &str) -> ! {
         let tail = name.rsplit_once('-').map_or(name, |(_, t)| t);
         let mut near: Vec<&String> = self.colors.keys().filter(|k| k.contains(tail)).collect();
-        near.sort_unstable();
+        crate::sort::small_sort_unstable_by(&mut near, |a, b| a < b);
         near.truncate(6);
         panic!("theme {:?} has no colour {name:?}; similar: {near:?}", self.name)
     }
