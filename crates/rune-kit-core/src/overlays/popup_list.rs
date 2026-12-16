@@ -18,8 +18,8 @@ mod row;
 pub(super) use self::handlers::PopupHandlers;
 use self::handlers::{OutsidePressFn, PopupBind, RowBuild, RowKey, outside_press_observer};
 pub use self::row::PopupItem;
-pub(super) use self::row::PopupRows;
-use self::row::{IndexedRows, PopupItemKind, build_row, default_item_height, resolve_row_height};
+pub(super) use self::row::{PopupItemKind, PopupRowRef, PopupRows, SlotEl};
+use self::row::{IndexedRows, PopupRowTokens, build_row, default_item_height, resolve_row_height};
 use super::combobox::{builder_setters, popup_surface_setters};
 use super::overlay::{Placement, anchor_origin, content_key, scrim_key};
 use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
@@ -149,42 +149,45 @@ impl PopupListCore {
         let multiselectable = self.multiselectable;
         let auto_row_height = self.auto_row_height;
         let selected = active.map(|i| key(i));
+        let row_tokens = PopupRowTokens::from_kit(k);
         let build: RowBuild = {
-            let (items, k, list_key, is_composite) =
-                (items.clone(), Rc::new(k.clone()), list_key.clone(), row_is_composite.clone());
+            let (items, list_key, is_composite) =
+                (items.clone(), list_key.clone(), row_is_composite.clone());
             Rc::new(move |i, callback_h, bind| {
-                let option = items.item(i);
-                let default_h = default_item_height(option.kind, row_h);
-                let override_h = match option.resolved_height() {
-                    Some(h) => Some(Some(h)),
-                    None => match callback_h() {
-                        Some(Some(h)) => Some(Some(h)),
-                        Some(None) if option.is_option() => Some(None),
-                        Some(None) | None => None,
-                    },
-                };
-                let row_height = resolve_row_height(override_h, auto_row_height, default_h);
+                let mut callback_h = Some(callback_h);
+                let row_id = items.id(i);
+                let outer_is_row =
+                    items.has_trailing_actions(i) || is_composite.as_ref().is_some_and(|f| f(i));
                 let option_pos = match &option_map {
                     Some((map, total)) => map[i].map(|pos| (pos, *total)),
                     None => Some((i, count)),
                 };
-                let row_id = items.id(i);
-                let outer_is_row =
-                    items.has_trailing_actions(i) || is_composite.as_ref().is_some_and(|f| f(i));
-                build_row(
-                    &k,
-                    &list_key,
-                    &row_id,
-                    outer_is_row,
-                    &option,
-                    i,
-                    option_pos,
-                    active == Some(i),
-                    multiselectable,
-                    row_height,
-                    row_r,
-                    bind,
-                )
+                items.with_row(i, &mut |option| {
+                    let default_h = default_item_height(option.kind, row_h);
+                    let override_h = match option.height {
+                        Some(h) => Some(Some(h)),
+                        None => match callback_h.take().and_then(|f| f()) {
+                            Some(Some(h)) => Some(Some(h)),
+                            Some(None) if option.is_option() => Some(None),
+                            Some(None) | None => None,
+                        },
+                    };
+                    let row_height = resolve_row_height(override_h, auto_row_height, default_h);
+                    build_row(
+                        row_tokens,
+                        &list_key,
+                        &row_id,
+                        outer_is_row,
+                        option,
+                        i,
+                        option_pos,
+                        active == Some(i),
+                        multiselectable,
+                        row_height,
+                        row_r,
+                        bind,
+                    )
+                })
             })
         };
         let mut rows = bind

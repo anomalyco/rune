@@ -260,11 +260,14 @@ impl MarkdownStyle {
     /// inset 2 points in a `layer_01` frame that also holds the faint, medium-weight header;
     /// 13-point cells at weight 440 with tabular figures, padded 12 by 10 (the header 12 by 8),
     /// filling the text's width, 16 points above and below.
-    pub fn table_card(self, k: &Kit) -> Self {
+    pub fn table_card(mut self, k: &Kit) -> Self {
         let c = &k.c;
-        let raised: Vec<rune::Shadow> = k.shadow_layers(&k.elevation.raised).collect();
+        self.table_body = Some(TableBody {
+            fill: c.bg_base,
+            radius: 4.0,
+            shadows: k.shadow_layers(&k.elevation.raised).collect(),
+        });
         self.table_frame(c.layer_01, c.border_muted, 2.0)
-            .table_body(c.bg_base, 4.0, &raised)
             .table_rules(c.border_muted)
             .table_header_text(c.text_faint)
             .table_header_weight(500.0)

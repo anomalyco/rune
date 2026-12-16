@@ -4,7 +4,30 @@
 use std::borrow::Cow;
 use std::panic::Location;
 
-use rune::{Direction, El, col, rich, text};
+use rune::{Direction, El, TextStr, col, text};
+
+enum CodeSource<'a> {
+    Borrowed(&'a str),
+    Shared(TextStr),
+}
+
+impl CodeSource<'_> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(ts) => ts.as_str(),
+        }
+    }
+
+    #[inline]
+    fn into_text_el(self) -> El {
+        match self {
+            Self::Borrowed(s) => text(s),
+            Self::Shared(ts) => text(ts),
+        }
+    }
+}
 
 use super::anchor::{CodeLayoutOptions, CodeLayoutSnapshot};
 use super::fold::{FoldMap, resolve_line_starts};
@@ -46,7 +69,7 @@ use crate::Kit;
 /// );
 /// ```
 pub struct CodeView<'a> {
-    source: &'a str,
+    source: CodeSource<'a>,
     surface: CodeSurfaceOpts,
     language: Option<String>,
     highlighter: Option<HighlightSource>,
@@ -60,14 +83,38 @@ pub struct CodeView<'a> {
     by_line: bool,
 }
 
+impl CodeView<'static> {
+    /// Creates a read-only source view backed by an already-owned or reference-counted
+    /// [`TextStr`] (`Rc<str>`, `Box<str>`, `String`, or [`TextStr::from_static`]), avoiding a
+    /// per-frame copy of large source buffers when constructing the text element.
+    ///
+    /// For a `&'static str`, prefer [`CodeView::from_static`] (or pass `TextStr::from_static(s)`),
+    /// since `From<&str> for TextStr` copies slices longer than inline capacity.
+    #[track_caller]
+    pub fn shared(source: impl Into<TextStr>) -> CodeView<'static> {
+        CodeView::from_source(CodeSource::Shared(source.into()), Location::caller())
+    }
+
+    /// Creates a read-only source view backed by a `'static` string slice via
+    /// [`TextStr::from_static`], avoiding a per-frame copy even for large static buffers.
+    #[track_caller]
+    pub fn from_static(source: &'static str) -> CodeView<'static> {
+        CodeView::from_source(CodeSource::Shared(TextStr::from_static(source)), Location::caller())
+    }
+}
+
 impl<'a> CodeView<'a> {
     /// Creates a read-only source view borrowing `source` without allocating a
     /// [`TextEdit`](rune::TextEdit).
     #[track_caller]
     pub fn new(source: &'a str) -> Self {
+        Self::from_source(CodeSource::Borrowed(source), Location::caller())
+    }
+
+    fn from_source(source: CodeSource<'a>, caller: &'static Location<'static>) -> Self {
         Self {
             source,
-            surface: CodeSurfaceOpts::new(Location::caller(), None),
+            surface: CodeSurfaceOpts::new(caller, None),
             language: None,
             highlighter: None,
             highlight_key: None,
@@ -129,8 +176,9 @@ impl<'a> CodeView<'a> {
         let has_plan = self.surface.line_numbers || self.active_line.is_some() || project_line_fills_on;
         let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
         let need_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some() || project_line_fills_on;
+        let src = self.source.as_str();
         let line_count = if has_plan || need_meta {
-            line_starts.map_or_else(|| self.source.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len)
+            line_starts.map_or_else(|| src.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len)
         } else {
             0
         };
@@ -141,10 +189,10 @@ impl<'a> CodeView<'a> {
         };
         let has_folds = fold_map.has_folds();
         let resolved_starts = (fold_map.has_collapsed() || self.surface.layout_handle.is_some() || project_line_fills_on)
-            .then(|| resolve_line_starts(self.source, line_starts));
+            .then(|| resolve_line_starts(src, line_starts));
         let byte_map = fold_map
             .has_collapsed()
-            .then(|| fold_map.byte_map_with_starts(self.source, resolved_starts.as_deref().unwrap_or(&[])));
+            .then(|| fold_map.byte_map_with_starts(src, resolved_starts.as_deref().unwrap_or(&[])));
 
         let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
         let site_key = gutter_slot
@@ -168,10 +216,9 @@ impl<'a> CodeView<'a> {
         let wrap_pending = self.wrap && resolved_wrap_width.is_none();
 
         let plan = if has_plan {
-            let display_text =
-                byte_map.as_ref().map_or(Cow::Borrowed(self.source), |bm| bm.display_text(self.source));
+            let display_text = byte_map.as_ref().map_or(Cow::Borrowed(src), |bm| bm.display_text(src));
             GutterPlan::build_with_folds(
-                self.source,
+                src,
                 &display_text,
                 line_count,
                 style,
@@ -194,7 +241,7 @@ impl<'a> CodeView<'a> {
         };
 
         let row_fills = if project_line_fills_on {
-            project_line_fills(&line_fills, resolved_starts.as_deref().unwrap_or(&[]), self.source.len(), &plan)
+            project_line_fills(&line_fills, resolved_starts.as_deref().unwrap_or(&[]), src.len(), &plan)
         } else {
             Vec::new()
         };
@@ -204,11 +251,34 @@ impl<'a> CodeView<'a> {
             self.highlighter.as_ref(),
             self.highlight_key,
             self.language.as_deref(),
-            self.source,
+            src,
         );
         let min_inner = self.surface.min_inner(line_px, pad_y);
+        let mut byte_map = byte_map;
+        let snapshot_publish = self.surface.layout_handle.as_ref().map(|handle| {
+            let starts = resolved_starts.unwrap_or_else(|| resolve_line_starts(src, line_starts));
+            let snapshot = CodeLayoutSnapshot::build_with_folds_inner(
+                src,
+                starts,
+                fold_map,
+                byte_map.take(),
+                CodeLayoutOptions {
+                    style,
+                    first_line: self.surface.first_line,
+                    pad_y,
+                    wrap_width: resolved_wrap_width,
+                    wrap_anywhere: self.wrap_anywhere,
+                    line_starts,
+                },
+                !wrap_pending,
+            );
+            let settled = wrap_confirmed
+                || (explicit_wrap_width.is_some()
+                    && handle.text_rect().is_some_and(|r| r[2].is_finite() && r[2] > 0.0));
+            (snapshot, settled)
+        });
 
-        let mut code = spans.apply_to_el(text(self.source));
+        let mut code = spans.apply_to_el(self.source.into_text_el());
         code = code.key("code").dir(Direction::Ltr).font(style).color(c.text_base).w_full().min_h(min_inner);
 
         if self.selectable {
@@ -250,36 +320,21 @@ impl<'a> CodeView<'a> {
         if !text_decorations.is_empty() {
             code = code.text_decorations(text_decorations);
         }
-        if let Some(bm) = &byte_map
-            && !bm.is_empty()
+        if let Some(bm) = snapshot_publish
+            .as_ref()
+            .map(|(snap, _)| snap.byte_map())
+            .or(byte_map.as_ref())
+            .filter(|bm| !bm.is_empty())
         {
             code = code.conceal(bm.concealed_ranges());
         }
+        if let Some((snapshot, settled)) = snapshot_publish
+            && let Some(handle) = &self.surface.layout_handle
+        {
+            handle.publish_snapshot(snapshot, settled);
+        }
         if let Some(handler) = self.surface.on_hover_offset.take() {
             code = code.on_hover_offset_handler(handler);
-        }
-
-        if let Some(handle) = &self.surface.layout_handle {
-            let starts = resolved_starts.unwrap_or_else(|| resolve_line_starts(self.source, line_starts));
-            let snapshot = CodeLayoutSnapshot::build_with_folds_inner(
-                self.source,
-                starts,
-                fold_map,
-                byte_map,
-                CodeLayoutOptions {
-                    style,
-                    first_line: self.surface.first_line,
-                    pad_y,
-                    wrap_width: resolved_wrap_width,
-                    wrap_anywhere: self.wrap_anywhere,
-                    line_starts,
-                },
-                !wrap_pending,
-            );
-            let settled = wrap_confirmed
-                || (explicit_wrap_width.is_some()
-                    && handle.text_rect().is_some_and(|r| r[2].is_finite() && r[2] > 0.0));
-            handle.publish_snapshot(snapshot, settled);
         }
 
         let gutter_line_fills = std::mem::take(&mut self.surface.gutter_line_fills);

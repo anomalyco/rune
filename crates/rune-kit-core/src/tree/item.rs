@@ -82,19 +82,24 @@ impl TreeItem {
     /// The row as [`super::Tree`] draws it, without handlers: indent guides, chevron, icon, label
     /// and trailing content, `style.row_height` tall. A sidebar can draw its rows with this.
     pub fn build(self, k: &Kit, r: &TreeRow, style: &TreeStyle) -> El {
-        self.build_inner(k, r, style, None)
+        self.build_inner(TreeRowTokens::from_kit(k), r, style, None)
+    }
+
+    /// Like [`Self::build`], reading pre-extracted `Copy` tokens so virtual row builders never
+    /// clone [`Kit`].
+    pub(super) fn build_with_tokens(self, t: TreeRowTokens, r: &TreeRow, style: &TreeStyle) -> El {
+        self.build_inner(t, r, style, None)
     }
 
     /// Builds the row with `editor` in the label lane while keeping indent guides, chevron,
     /// leading, and icon lanes identical to [`Self::build`].
-    pub(super) fn build_editing(self, k: &Kit, r: &TreeRow, style: &TreeStyle, editor: El) -> El {
-        self.build_inner(k, r, style, Some(editor))
+    pub(super) fn build_editing_with_tokens(self, t: TreeRowTokens, r: &TreeRow, style: &TreeStyle, editor: El) -> El {
+        self.build_inner(t, r, style, Some(editor))
     }
 
-    fn build_inner(self, k: &Kit, r: &TreeRow, style: &TreeStyle, editor: Option<El>) -> El {
-        let c = &k.c;
+    fn build_inner(self, t: TreeRowTokens, r: &TreeRow, style: &TreeStyle, editor: Option<El>) -> El {
         let pad = style.padding;
-        let chevron_w = k.text_size(16.0);
+        let chevron_w = t.icon_size;
         let mut e = rune_headless::tree::TreeItemAria::from_row(r)
             .label(&self.label)
             .apply(row())
@@ -105,7 +110,7 @@ impl TreeItem {
             .gap(style.gap)
             .center_y()
             .radius(style.radius)
-            .motion(k.motion.control);
+            .motion(t.motion_control);
         if editor.is_none() {
             // What the trailing counts and badge show, said in words; the glyphs and dot stay out.
             let mut said = String::new();
@@ -133,15 +138,21 @@ impl TreeItem {
         } else if editor.is_some() {
             e
         } else {
-            k.apply_hover_motion(e.hover(style.hover))
+            let h = e.hover(style.hover);
+            match t.hover_motion {
+                Some((enter, exit)) => h.token_hover_motion(enter, exit),
+                None => h,
+            }
         };
         if r.cursor && r.is_multi() && editor.is_none() {
-            e = e.outline(1.0, -1.0, c.border_focus);
+            e = e.outline(1.0, -1.0, t.border_focus);
         }
         if style.guides {
+            let mut key_buf = [0u8; 32];
             for level in 0..r.depth {
                 let x = pad + level as f32 * style.indent + chevron_w * 0.5 - 0.5;
-                let mut guide = el().key(format!("guide{level}")).pin(Some(x), Some(0.0), None, Some(0.0)).w(1.0).fill(style.guide).a11y_hidden();
+                let key = fmt_guide_key(&mut key_buf, level);
+                let mut guide = el().key(key).pin(Some(x), Some(0.0), None, Some(0.0)).w(1.0).fill(style.guide).a11y_hidden();
                 if let Some(o) = style.guides_hover {
                     guide = guide.group_opacity(0.0, o);
                 }
@@ -156,13 +167,13 @@ impl TreeItem {
         if let Some(open) = r.expanded {
             e = e.child(
                 chevron.child(
-                    icon(style.chevron.unwrap_or(k.glyph.chevron_down), chevron_w)
+                    icon(style.chevron.unwrap_or(t.chevron_down), chevron_w)
                         .key("glyph")
                         .color(if r.selected { style.chevron_selected } else { style.chevron_rest })
                         .icon_rotation(if open { 0.0 } else { -FRAC_PI_2 })
                         // A closed folder's chevron points along the line: left, right to left.
                         .mirror_in_rtl()
-                        .motion(k.motion.control)
+                        .motion(t.motion_control)
                         .offset(0.0, style.chevron_nudge),
                 ),
             );
@@ -173,7 +184,7 @@ impl TreeItem {
             e = e.child(leading_slot(leading));
         }
         if let Some(i) = self.icon.filter(|_| !(style.chevron_only && folder)) {
-            e = e.child(icon(i, k.text_size(16.0)).key("icon").color(self.icon_color.unwrap_or(c.icon_muted)).a11y_hidden());
+            e = e.child(icon(i, t.icon_size).key("icon").color(self.icon_color.unwrap_or(t.icon_muted)).a11y_hidden());
         }
         if let Some(editor_el) = editor {
             return e.child(editor_el);
@@ -184,35 +195,87 @@ impl TreeItem {
             .highlight
             .as_deref()
             .and_then(|q| find_ci(&self.label, q))
-            .map(|(a, b)| vec![Span { color: Some(c.text_base), weight: Some(650.0), bg: Some(k.alpha(c.text_accent, 0.22)), bg_pad: 1.0, ..Span::new(a, b) }])
+            .map(|(a, b)| vec![Span { color: Some(t.text_base), weight: Some(650.0), bg: Some(t.highlight_bg), bg_pad: 1.0, ..Span::new(a, b) }])
             .unwrap_or_default();
-        let full = self.label.clone();
-        let label = if spans.is_empty() { text(self.label) } else { rich(self.label, spans) };
+        let label = if spans.is_empty() { text(self.label.as_str()) } else { rich(self.label.as_str(), spans) };
         let label = label.key("label").font(font).color(color).grow(1.0).shrink().min_w(0.0);
         let label = match style.label_fade {
             Some(w) => label.truncate_fade_width(w / font.size.max(1.0)),
             None => label.truncate(),
         };
-        e = e.child(label.help_when_truncated(full).a11y_hidden());
+        e = e.child(label.help_when_truncated(self.label).a11y_hidden());
         if let Some((add, del)) = self.changes {
             let mut counts = row().key("changes").gap(4.0).center_y().a11y_hidden();
-            let f = k.ty.text_xsmall.features("'tnum' 1");
             if add > 0 {
-                counts = counts.child(text(format!("+{add}")).key("added").font(f).color(c.success.icon));
+                counts = counts.child(text(format_args!("+{add}")).key("added").font(t.changes_font).color(t.success_icon));
             }
             if del > 0 {
-                counts = counts.child(text(format!("\u{2212}{del}")).key("removed").font(f).color(c.danger.icon));
+                counts = counts.child(text(format_args!("\u{2212}{del}")).key("removed").font(t.changes_font).color(t.danger_icon));
             }
             e = e.child(counts);
         }
         if let Some(b) = self.badge {
-            e = e.child(text(b).key("badge").font(k.ty.text_xsmall_medium).color(c.text_muted).a11y_hidden());
+            e = e.child(text(b).key("badge").font(t.badge_font).color(t.text_muted).a11y_hidden());
         }
         if let Some(d) = self.dot {
             e = e.child(el().key("dot").size(6.0, 6.0).radius(3.0).fill(d).ml(5.0).mr(5.0).a11y_hidden());
         }
         e.children(self.trailing)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TreeRowTokens {
+    border_focus: Color,
+    icon_muted: Color,
+    text_base: Color,
+    text_muted: Color,
+    highlight_bg: Color,
+    success_icon: Color,
+    danger_icon: Color,
+    chevron_down: &'static Icon,
+    icon_size: f32,
+    motion_control: rune::Spring,
+    hover_motion: Option<(rune::Anim, rune::Anim)>,
+    changes_font: TextStyle,
+    badge_font: TextStyle,
+}
+
+impl TreeRowTokens {
+    pub(super) fn from_kit(k: &Kit) -> Self {
+        let c = &k.c;
+        Self {
+            border_focus: c.border_focus,
+            icon_muted: c.icon_muted,
+            text_base: c.text_base,
+            text_muted: c.text_muted,
+            highlight_bg: k.alpha(c.text_accent, 0.22),
+            success_icon: c.success.icon,
+            danger_icon: c.danger.icon,
+            chevron_down: k.glyph.chevron_down,
+            icon_size: k.text_size(16.0),
+            motion_control: k.motion.control,
+            hover_motion: k.motion.hover,
+            changes_font: k.ty.text_xsmall.features("'tnum' 1"),
+            badge_font: k.ty.text_xsmall_medium,
+        }
+    }
+}
+
+fn fmt_guide_key(buf: &mut [u8; 32], mut level: u32) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (level % 10) as u8;
+        level /= 10;
+        if level == 0 {
+            break;
+        }
+    }
+    const PREFIX: &[u8] = b"guide";
+    i -= PREFIX.len();
+    buf[i..i + PREFIX.len()].copy_from_slice(PREFIX);
+    std::str::from_utf8(&buf[i..]).expect("ASCII guide key")
 }
 
 /// Wraps a row's leading element so presses anywhere inside it go to that element only (never

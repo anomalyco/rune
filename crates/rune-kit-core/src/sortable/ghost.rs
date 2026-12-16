@@ -92,6 +92,7 @@ pub(crate) fn extract_ghost_payload(
 
 /// Applies optional horizontal axis locking and viewport/list bounds clamping to a window-space
 /// ghost top-left `[x, y]` coordinate.
+#[cfg(test)]
 pub(crate) fn clamp_ghost_window_pos(
     raw: [f32; 2],
     locked_x: Option<f32>,
@@ -102,7 +103,7 @@ pub(crate) fn clamp_ghost_window_pos(
     clamp_ghost_window_pos_with_grab(raw, None, None, locked_x, clamp_bounds, ghost_size, opts)
 }
 
-/// Variant of [`clamp_ghost_window_pos`] that caps ghost height to `bh` and clamps
+/// Applies optional horizontal axis locking and viewport/list bounds clamping while capping ghost height to `bh` and clamping
 /// `grab_offset[1]` into `0.0..=capped_h` so tall items or compact custom ghosts never freeze
 /// `gy` at `by`.
 pub(crate) fn clamp_ghost_window_pos_with_grab(
@@ -241,7 +242,40 @@ pub(crate) fn build_ghost_el(
     if flat_surface { ghost } else { k.elevate(ghost, &k.elevation.raised) }
 }
 
-pub(crate) fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
+/// Copy-only visual tokens extracted from [`Kit`] for virtualized sortable rows so `'static`
+/// row builder closures never clone [`Kit`] (and its elevation `Vec<Shadow>`s).
+#[derive(Clone, Copy)]
+pub(crate) struct SortableRowTokens {
+    pub(crate) radius_sm: f32,
+    pub(crate) radius_xs: f32,
+    pub(crate) border_focus: rune::Color,
+    pub(crate) lifted_fill: rune::Color,
+    pub(crate) bg_accent: rune::Color,
+    pub(crate) text_contrast: rune::Color,
+    pub(crate) badge_font: rune::TextStyle,
+}
+
+impl SortableRowTokens {
+    pub(crate) fn from_kit(k: &Kit) -> Self {
+        Self {
+            radius_sm: k.radius.sm,
+            radius_xs: k.radius_xs(),
+            border_focus: k.c.border_focus,
+            lifted_fill: crate::over(k.c.layer_02, k.c.bg_base),
+            bg_accent: k.c.bg_accent,
+            text_contrast: k.c.text_contrast,
+            badge_font: k.ty.small_medium,
+        }
+    }
+}
+
+pub(crate) fn drag_count_badge_with(
+    list_key: &str,
+    count: usize,
+    bg_accent: rune::Color,
+    font: rune::TextStyle,
+    text_contrast: rune::Color,
+) -> El {
     el().key(drag_count_badge_key(list_key))
         .pin(None, Some(4.0), Some(6.0), None)
         .h(18.0)
@@ -249,12 +283,16 @@ pub(crate) fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
         .px(5.0)
         .radius(9.0)
         .center()
-        .fill(k.c.bg_accent)
+        .fill(bg_accent)
         .a11y_hidden()
         .focusable(false)
         .hover_passes_below()
         .wheel_passes_below()
-        .child(text(count.to_string()).font(k.ty.small_medium).color(k.c.text_contrast))
+        .child(text(format_args!("{count}")).font(font).color(text_contrast))
+}
+
+pub(crate) fn drag_count_badge(list_key: &str, count: usize, k: &Kit) -> El {
+    drag_count_badge_with(list_key, count, k.c.bg_accent, k.ty.small_medium, k.c.text_contrast)
 }
 
 pub(crate) fn finalize_eager_ghost(

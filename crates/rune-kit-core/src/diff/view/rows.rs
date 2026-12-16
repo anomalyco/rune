@@ -199,7 +199,7 @@ impl View {
         }
         if let Some(n) = n {
             let color = if selected { l.text } else { l.tints(kind).map_or(l.faint, |t| t.number) };
-            c = c.child(text(n.to_string()).font(l.font).color(color));
+            c = c.child(text(format_args!("{n}")).font(l.font).color(color));
         }
         let at = n.map(|n| LineRef::new(side, n)).or_else(|| {
             let other = if side == Side::Old { Side::New } else { Side::Old };
@@ -290,7 +290,10 @@ impl View {
         let (mut shown, mut spans, mut highlights, mut pads) = tabbed(display_raw, spans, highlights, st.wraps());
         if shown.len() > MAX_SHAPED_LINE_BYTES {
             let cut = shown.floor_char_boundary(MAX_SHAPED_LINE_BYTES);
-            shown.truncate(cut);
+            match &mut shown {
+                Cow::Borrowed(s) => *s = &s[..cut],
+                Cow::Owned(s) => s.truncate(cut),
+            }
             truncated = true;
             let cut_u32 = cut as u32;
             spans.retain_mut(|sp| {
@@ -321,7 +324,7 @@ impl View {
         }
         if truncated {
             let ellipsis_start = shown.len();
-            shown.push('…');
+            shown.to_mut().push('…');
             let mut sp = rune::Span::new(ellipsis_start, shown.len());
             sp.color = Some(l.muted);
             spans.push(sp);

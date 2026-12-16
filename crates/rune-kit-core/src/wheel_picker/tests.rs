@@ -641,3 +641,38 @@ fn time_wheel_12h_24h_minute_step_and_rollover() {
     send_key(&mut rt, Key::Down);
     assert_eq!(rt.state.time.value(), TimeValue::hm(4, 0).unwrap());
 }
+
+#[test]
+fn wheel_picker_shared_reuses_rc_options_and_steps_selection() {
+    struct App {
+        wheel: WheelPickerState,
+        items: std::rc::Rc<[WheelOption<u32>]>,
+        selected: u32,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        WheelPicker::shared(&s.wheel, std::rc::Rc::clone(&s.items))
+            .key("shared-wheel")
+            .value(Some(s.selected))
+            .on_edit(|a: &mut App| &mut a.wheel)
+            .on_change(|a: &mut App, v| a.selected = v)
+            .build(&k)
+    }
+
+    let items: std::rc::Rc<[WheelOption<u32>]> = std::rc::Rc::from([
+        WheelOption::new(10, "Ten"),
+        WheelOption::new(20, "Twenty"),
+        WheelOption::new(30, "Thirty"),
+    ]);
+    let mut rt = Runtime::new(
+        App { wheel: WheelPickerState::at(0), items, selected: 10 },
+        view,
+        (200.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "shared-wheel");
+    send_key(&mut rt, Key::Down);
+    assert_eq!(rt.state.selected, 20);
+}

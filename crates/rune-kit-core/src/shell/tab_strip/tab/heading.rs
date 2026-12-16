@@ -57,7 +57,7 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
     // Keep the title container in the strip's own direction so its end fade always lands on the
     // trailing close/status edge (left in RTL, right in LTR) rather than colliding with the
     // leading avatar, while isolating the title text so mixed LTR/RTL runs keep their own order.
-    let label = text(title.to_owned())
+    let label = text(title)
         .key("label")
         .font(font)
         .color(ink)
@@ -75,7 +75,7 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
         let margin = if has_slot { room } else { PLAIN_END };
         if title_hides_on_hover(at, has_slot, room, k) {
             if emphasized {
-                let label = text(title.to_owned())
+                let label = text(title)
                     .key("label")
                     .font(font)
                     .color(c.text_faint)
@@ -94,7 +94,7 @@ pub(super) fn title(title: &str, editor: Option<El>, at: &Place, look: TitleLook
     // A compact tab hides its title while the status or close slot would cover it.
     if compact && emphasized {
         // Hidden in place and in the rest colour, so nothing about it animates unseen.
-        let label = text(title.to_owned())
+        let label = text(title)
             .key("label")
             .font(font)
             .color(c.text_faint)

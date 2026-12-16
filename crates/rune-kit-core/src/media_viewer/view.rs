@@ -636,7 +636,7 @@ fn build_corner_badge(key: String, label: &str, x: f32, y: f32, k: &Kit) -> El {
         .border(1.0, k.c.border_base)
         .paint_order(150)
         .a11y_hidden()
-        .child(text(label.to_string()).font(k.ty.small_medium).color(k.c.text_strong))
+        .child(text(label).font(k.ty.small_medium).color(k.c.text_strong))
 }
 
 fn resolve_cursor(state: &MediaViewerState, read_only: bool) -> Cursor {

@@ -9,7 +9,7 @@ use crate::overlays::combobox::builder_setters;
 use crate::{Checkbox, Kit};
 
 use super::editing::{EditHooks, build_inline_editor};
-use super::item::{TreeItem, TreeStyle};
+use super::item::{TreeItem, TreeRowTokens, TreeStyle};
 use super::{TreeKey, TreeModel, TreeRow};
 
 /// How a tree selection change was triggered.
@@ -38,7 +38,17 @@ type CheckGetFn<S> = Rc<dyn Fn(&S, &str) -> Option<bool>>;
 type CheckSetFn<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
 
 trait TreeBind {
-    fn bind_virtual_rows(&self, tree_key: &str, rows: El, count: usize, style: TreeStyle, kit: Rc<Kit>) -> El;
+    #[allow(clippy::too_many_arguments)]
+    fn bind_virtual_rows(
+        &self,
+        tree_key: &str,
+        rows: El,
+        count: usize,
+        style: TreeStyle,
+        row_tokens: TreeRowTokens,
+        checkbox_tokens: crate::controls::checkbox::CheckboxTokens,
+        edit_kit: Option<Rc<Kit>>,
+    ) -> El;
     fn bind_viewport_layout(&self, viewport: El, row_height: f32) -> El;
     fn bind_background_menu(&self, target: El) -> El;
     fn bind_root_key(&self, root: El, rtl: bool) -> El;
@@ -65,7 +75,16 @@ struct TreeHandlers<S, T> {
 }
 
 impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
-    fn bind_virtual_rows(&self, tree_key: &str, rows: El, count: usize, style: TreeStyle, kit: Rc<Kit>) -> El {
+    fn bind_virtual_rows(
+        &self,
+        tree_key: &str,
+        rows: El,
+        count: usize,
+        style: TreeStyle,
+        row_tokens: TreeRowTokens,
+        checkbox_tokens: crate::controls::checkbox::CheckboxTokens,
+        edit_kit: Option<Rc<Kit>>,
+    ) -> El {
         let (get_key, get, get_mut, label) = (self.get.clone(), self.get.clone(), self.get_mut.clone(), self.label.clone());
         let (row_fn, row_el, sel, sel_with, open, toggle, menu) = (
             self.row.clone(),
@@ -108,7 +127,7 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
                         let next = get_chk(s, &pick) != Some(true);
                         set_chk(s, &pick, next, tx);
                     })
-                    .build(&kit)
+                    .build_with_tokens(checkbox_tokens)
                     .key("checkbox")
                     .focusable(false)
                     .preserve_focus_on_press(true)
@@ -119,11 +138,11 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
                 None
             };
             let editing_editor = if r.is_editing() { m.editor() } else { None };
-            let mut e = if let Some(edit_snapshot) = editing_editor {
-                let editor_el = build_inline_editor(edit_snapshot, item.label_str(), &style, &kit, edit_hooks.clone());
-                item.build_editing(&kit, &r, &style, editor_el).key(r.id)
+            let mut e = if let (Some(edit_snapshot), Some(kit)) = (editing_editor, edit_kit.as_deref()) {
+                let editor_el = build_inline_editor(edit_snapshot, item.label_str(), &style, kit, edit_hooks.clone());
+                item.build_editing_with_tokens(row_tokens, &r, &style, editor_el).key(r.id)
             } else {
-                item.build(&kit, &r, &style).key(r.id)
+                item.build_with_tokens(row_tokens, &r, &style).key(r.id)
             };
             if let Some(state) = check_state {
                 e = match state {
@@ -281,15 +300,25 @@ struct TreeCore {
 }
 
 impl TreeCore {
-    fn build(self, tree_key: String, count: usize, cursor: Option<String>, k: &Kit, bind: &dyn TreeBind) -> El {
+    fn build(
+        self,
+        tree_key: String,
+        count: usize,
+        cursor: Option<String>,
+        is_editing: bool,
+        k: &Kit,
+        bind: &dyn TreeBind,
+    ) -> El {
         let style = self.style.unwrap_or_else(|| TreeStyle::from_kit(k));
-        let kit = Rc::new(k.clone());
+        let edit_kit = is_editing.then(|| Rc::new(k.clone()));
         let rows = bind.bind_virtual_rows(
             &tree_key,
             col().key("rows").w_full().growth(GrowthSpec::default()),
             count,
             style,
-            kit,
+            TreeRowTokens::from_kit(k),
+            crate::controls::checkbox::CheckboxTokens::from_kit(k),
+            edit_kit,
         );
         let mut viewport = bind
             .bind_viewport_layout(
@@ -476,7 +505,12 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     /// or [`crate::Sidebar::body`]).
     pub fn build(self, s: &S, k: &Kit) -> El {
         let model = (self.handlers.get)(s);
-        let (key, count, cursor) = (model.meta.key_str().to_owned(), model.visible_len(), model.cursor().map(str::to_owned));
-        self.core.build(key, count, cursor, k, &self.handlers)
+        let (key, count, cursor, is_editing) = (
+            model.meta.key_str().to_owned(),
+            model.visible_len(),
+            model.cursor().map(str::to_owned),
+            model.editor().is_some(),
+        );
+        self.core.build(key, count, cursor, is_editing, k, &self.handlers)
     }
 }

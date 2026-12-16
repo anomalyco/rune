@@ -3,7 +3,7 @@
 
 use rune::{El, TxHandler};
 
-use super::items::apply_slot_focus_ring;
+
 use crate::Kit;
 
 /// Controls the accessibility roles emitted by [`SortableList`](super::SortableList) on its
@@ -172,12 +172,12 @@ pub(crate) fn apply_host_content_a11y(mut content: El, meta: ItemA11yMeta) -> El
 /// Chains optional `SortableItem::on_press` / `on_double_press` directly onto a host-role row's
 /// content element without clobbering its existing press handler or role, and applies the kit
 /// focus ring when the row is focusable via `on_press` or handle-less keyboard reordering.
-pub(crate) fn attach_host_press_handlers(
+pub(crate) fn attach_host_press_handlers_color(
     mut content: El,
     on_press: Option<TxHandler>,
     on_double_press: Option<TxHandler>,
     kbd_focusable: bool,
-    k: &Kit,
+    border_focus: rune::Color,
 ) -> El {
     let has_press = on_press.is_some();
     if let Some(h) = on_press {
@@ -187,7 +187,17 @@ pub(crate) fn attach_host_press_handlers(
         content = content.on_double_press(h);
     }
     if has_press || kbd_focusable {
-        content = apply_slot_focus_ring(content, k);
+        content = super::items::apply_slot_focus_ring_color(content, border_focus);
     }
     content
+}
+
+pub(crate) fn attach_host_press_handlers(
+    content: El,
+    on_press: Option<TxHandler>,
+    on_double_press: Option<TxHandler>,
+    kbd_focusable: bool,
+    k: &Kit,
+) -> El {
+    attach_host_press_handlers_color(content, on_press, on_double_press, kbd_focusable, k.c.border_focus)
 }

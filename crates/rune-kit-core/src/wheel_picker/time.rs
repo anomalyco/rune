@@ -24,6 +24,54 @@ pub const fn normalize_minute_step(step: u8) -> u8 {
     }
 }
 
+struct TimeOptionCache {
+    hours_24: Option<Rc<[WheelOption<u8>]>>,
+    hours_12: Option<Rc<[WheelOption<u8>]>>,
+    minutes: Vec<(u8, Rc<[WheelOption<u8>]>)>,
+}
+
+impl TimeOptionCache {
+    const fn new() -> Self {
+        Self { hours_24: None, hours_12: None, minutes: Vec::new() }
+    }
+}
+
+thread_local! {
+    // Pure clock-label tables (2 hour tables + up to 16 minute step increments).
+    static TIME_OPTIONS: std::cell::RefCell<TimeOptionCache> = const { std::cell::RefCell::new(TimeOptionCache::new()) };
+}
+
+fn cached_hours_24() -> Rc<[WheelOption<u8>]> {
+    TIME_OPTIONS.with_borrow_mut(|cache| {
+        Rc::clone(cache.hours_24.get_or_insert_with(|| {
+            Rc::from((0u8..24).map(|h| WheelOption::new(h, super::format_two_digits(h))).collect::<Vec<_>>())
+        }))
+    })
+}
+
+fn cached_hours_12() -> Rc<[WheelOption<u8>]> {
+    TIME_OPTIONS.with_borrow_mut(|cache| {
+        Rc::clone(cache.hours_12.get_or_insert_with(|| {
+            Rc::from((1u8..=12).map(|h| WheelOption::new(h, super::format_two_digits(h))).collect::<Vec<_>>())
+        }))
+    })
+}
+
+fn cached_minutes(step: u8) -> Rc<[WheelOption<u8>]> {
+    let step = normalize_minute_step(step);
+    TIME_OPTIONS.with_borrow_mut(|cache| {
+        if let Some((_, rc)) = cache.minutes.iter().find(|(s, _)| *s == step) {
+            return Rc::clone(rc);
+        }
+        let built: Rc<[WheelOption<u8>]> = Rc::from(minute_options(step));
+        if cache.minutes.len() >= 16 {
+            cache.minutes.remove(0);
+        }
+        cache.minutes.push((step, Rc::clone(&built)));
+        built
+    })
+}
+
 /// Builds the minute wheel options for `step` (`0, step, 2*step, ... < 60`).
 pub fn minute_options(step: u8) -> Vec<WheelOption<u8>> {
     let step = usize::from(normalize_minute_step(step));
@@ -408,7 +456,7 @@ impl<'a> TimeWheel<'a> {
         &self,
         k: &Kit,
         col_state: &WheelPickerState,
-        items: &[WheelOption<T>],
+        items: Rc<[WheelOption<T>]>,
         key: String,
         value: T,
         label: String,
@@ -424,7 +472,7 @@ impl<'a> TimeWheel<'a> {
         let step = normalize_minute_step(self.minute_step);
         let mut w = self
             .chrome
-            .apply_to_picker(WheelPicker::new(col_state, items))
+            .apply_to_picker(WheelPicker::shared(col_state, items))
             .key(key)
             .value(Some(value))
             .label(label)
@@ -466,41 +514,67 @@ impl<'a> TimeWheel<'a> {
         let cols: &[&str] = if cycle == HourCycle::H12 { &["hour", "minute", "period"] } else { &["hour", "minute"] };
         let col_keys: Vec<String> = cols.iter().map(|c| format!("{}-{c}", self.key)).collect();
 
-        let hours: Vec<WheelOption<u8>> = match cycle {
-            HourCycle::H24 => (0u8..24)
-                .map(|h| {
-                    let disabled = span_out_of_range(TimeValue::new(h, 0, 0), TimeValue::new(h, 59, 59), min_t, max_t);
-                    WheelOption::new(h, super::format_two_digits(h)).disabled(disabled)
-                })
-                .collect(),
-            HourCycle::H12 => (1u8..=12)
-                .map(|h12| {
-                    let h24 = TimeValue::MIDNIGHT.with_hour12(h12, cur_pm).map_or(0, TimeValue::hour);
-                    let disabled =
-                        span_out_of_range(TimeValue::new(h24, 0, 0), TimeValue::new(h24, 59, 59), min_t, max_t);
-                    WheelOption::new(h12, super::format_two_digits(h12)).disabled(disabled)
-                })
-                .collect(),
+        let unbounded = min_t.is_none() && max_t.is_none();
+        let hours: Rc<[WheelOption<u8>]> = match cycle {
+            HourCycle::H24 if unbounded => cached_hours_24(),
+            HourCycle::H12 if unbounded => cached_hours_12(),
+            HourCycle::H24 => Rc::from(
+                (0u8..24)
+                    .map(|h| {
+                        let disabled =
+                            span_out_of_range(TimeValue::new(h, 0, 0), TimeValue::new(h, 59, 59), min_t, max_t);
+                        WheelOption::new(h, super::format_two_digits(h)).disabled(disabled)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            HourCycle::H12 => Rc::from(
+                (1u8..=12)
+                    .map(|h12| {
+                        let h24 = TimeValue::MIDNIGHT.with_hour12(h12, cur_pm).map_or(0, TimeValue::hour);
+                        let disabled =
+                            span_out_of_range(TimeValue::new(h24, 0, 0), TimeValue::new(h24, 59, 59), min_t, max_t);
+                        WheelOption::new(h12, super::format_two_digits(h12)).disabled(disabled)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
         };
 
-        let minutes: Vec<WheelOption<u8>> = minute_options(step)
-            .into_iter()
-            .map(|opt| {
-                let m = opt.value;
-                let disabled = span_out_of_range(
-                    TimeValue::new(cur.hour(), m, 0),
-                    TimeValue::new(cur.hour(), m, 59),
-                    min_t,
-                    max_t,
-                );
-                opt.disabled(disabled)
-            })
-            .collect();
+        let minutes: Rc<[WheelOption<u8>]> = if unbounded
+            || !span_out_of_range(
+                TimeValue::new(cur.hour(), 0, 0),
+                TimeValue::new(cur.hour(), 0, 59),
+                min_t,
+                max_t,
+            ) && !span_out_of_range(
+                TimeValue::new(cur.hour(), 59, 0),
+                TimeValue::new(cur.hour(), 59, 59),
+                min_t,
+                max_t,
+            )
+        {
+            cached_minutes(step)
+        } else {
+            Rc::from(
+                minute_options(step)
+                    .into_iter()
+                    .map(|opt| {
+                        let m = opt.value;
+                        let disabled = span_out_of_range(
+                            TimeValue::new(cur.hour(), m, 0),
+                            TimeValue::new(cur.hour(), m, 59),
+                            min_t,
+                            max_t,
+                        );
+                        opt.disabled(disabled)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
 
         let h_el = self.build_column(
             k,
             &self.state.hour,
-            &hours,
+            hours,
             col_keys[0].clone(),
             if cycle == HourCycle::H12 { cur_h12 } else { cur.hour() },
             self.hour_label.clone(),
@@ -521,7 +595,7 @@ impl<'a> TimeWheel<'a> {
         let m_el = self.build_column(
             k,
             &self.state.minute,
-            &minutes,
+            minutes,
             col_keys[1].clone(),
             cur_m_snapped,
             self.minute_label.clone(),
@@ -536,14 +610,14 @@ impl<'a> TimeWheel<'a> {
         let p_el = (cycle == HourCycle::H12).then(|| {
             let am_disabled = min_t.is_some_and(|lo| TimeValue::NOON <= lo);
             let pm_disabled = max_t.is_some_and(|hi| hi < TimeValue::NOON);
-            let periods = [
+            let periods: Rc<[WheelOption<bool>]> = Rc::from([
                 WheelOption::new(false, self.am_label.clone()).disabled(am_disabled),
                 WheelOption::new(true, self.pm_label.clone()).disabled(pm_disabled),
-            ];
+            ]);
             self.build_column(
                 k,
                 &self.state.period,
-                &periods,
+                periods,
                 col_keys[2].clone(),
                 cur_pm,
                 self.period_label.clone(),

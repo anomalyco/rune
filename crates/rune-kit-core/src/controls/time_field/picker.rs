@@ -19,17 +19,57 @@ pub(crate) fn bind_popover_for<S: 'static>() -> BindPopover {
     Box::new(|p, close| p.on_close_tx(move |s: &mut S, tx: &mut Tx| close(s, tx)))
 }
 
+/// Copy-only visual tokens for [`style_picker_button`] so segmented date/time fields never clone
+/// [`Kit`] (and its elevation `Vec<Shadow>`s) into the button-renderer closure.
+#[derive(Clone, Copy)]
+pub(crate) struct PickerButtonTokens {
+    btn_side: f32,
+    radius: f32,
+    icon_size: f32,
+    icon_muted: rune::Color,
+    icon_faint: rune::Color,
+    hover: rune::Color,
+    pressed: rune::Color,
+    hover_motion: Option<(rune::Anim, rune::Anim)>,
+    press_motion: Option<(rune::Anim, rune::Anim)>,
+}
+
+impl PickerButtonTokens {
+    pub(crate) fn from_kit(k: &Kit, height: f32) -> Self {
+        Self {
+            btn_side: k.touch_floor((height - 6.0).clamp(k.text_size(18.0), k.text_size(24.0))),
+            radius: k.radius.sm,
+            icon_size: k.text_size(14.0),
+            icon_muted: k.c.icon_muted,
+            icon_faint: k.c.icon_faint,
+            hover: k.c.hover,
+            pressed: k.c.pressed,
+            hover_motion: k.motion.hover,
+            press_motion: k.motion.press,
+        }
+    }
+}
+
 /// Renders the visual appearance of the trailing calendar popover trigger button (ARIA role,
 /// popup attributes, focusability, and press handler are applied by `rune_headless`).
-pub(crate) fn style_picker_button(k: &Kit, height: f32, disabled: bool) -> El {
-    let btn_side = k.touch_floor((height - 6.0).clamp(k.text_size(18.0), k.text_size(24.0)));
-    let icon_color = if disabled { k.c.icon_faint } else { k.c.icon_muted };
+pub(crate) fn style_picker_button(t: PickerButtonTokens, disabled: bool) -> El {
+    let icon_color = if disabled { t.icon_faint } else { t.icon_muted };
     let btn = row()
-        .size(btn_side, btn_side)
+        .size(t.btn_side, t.btn_side)
         .center()
-        .radius(k.radius.sm)
-        .child(icon(&glyphs::CALENDAR, k.text_size(14.0)).color(icon_color));
-    if disabled { btn } else { k.interactive(btn) }
+        .radius(t.radius)
+        .child(icon(&glyphs::CALENDAR, t.icon_size).color(icon_color));
+    if disabled {
+        return btn;
+    }
+    let mut btn = btn.hover(t.hover).press(crate::press_over(t.hover, t.pressed));
+    if let Some((enter, exit)) = t.hover_motion {
+        btn = btn.token_hover_motion(enter, exit);
+    }
+    if let Some((down, up)) = t.press_motion {
+        btn = btn.token_press_motion(down, up);
+    }
+    btn
 }
 
 /// Wraps a styled `field_el` in a styled [`Popover`] driven by `spec` from `rune_headless`.

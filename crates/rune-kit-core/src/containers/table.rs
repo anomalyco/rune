@@ -44,7 +44,7 @@ use crate::{Kit, ScrollBarStyle};
 
 mod fit;
 mod order;
-mod render;
+pub(crate) mod render;
 mod resize;
 mod state;
 mod tree;

@@ -61,11 +61,11 @@ fn deco_fills(snap: &FrameSnapshot) -> Vec<DecoFill> {
         .collect()
 }
 
-fn find_by_style_and_color<'a>(
-    fills: &'a [DecoFill],
+fn find_by_style_and_color(
+    fills: &[DecoFill],
     style: DecorationStyle,
     color: Color,
-) -> Vec<&'a DecoFill> {
+) -> Vec<&DecoFill> {
     fills
         .iter()
         .filter(|f| f.style == style && approx_color(f.color, color))

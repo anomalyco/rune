@@ -672,7 +672,8 @@ fn post(st: &WebSandbox, id: Attempt, attempt: Attempt, job: &Job) -> bool {
     let msg = Object::new();
     Reflect::set(&msg, &JsValue::from_str("kind"), &JsValue::from_str("eval")).ok();
     Reflect::set(&msg, &JsValue::from_str("id"), &JsValue::from_f64(f64::from(attempt.0))).ok();
-    let tex_buf = Uint8Array::from(job.key.src.as_bytes()).buffer();
+    let tex = job.key.ratex_tex();
+    let tex_buf = Uint8Array::from(tex.as_bytes()).buffer();
     Reflect::set(&msg, &JsValue::from_str("tex"), &tex_buf).ok();
     let transfer = Array::new();
     transfer.push(&tex_buf);

@@ -3,7 +3,7 @@
 
 use rune::{Anim, Color, El, IntoPressHandler, Live, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
 
-use super::ghost::{SortableGhostContent, drag_count_badge};
+use super::ghost::SortableGhostContent;
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::machine::{SortableState, SortableTarget};
 use super::types::SortableLiftStyle;
@@ -356,21 +356,15 @@ pub(crate) fn apply_slot_focus_ring_color(slot: El, border_focus: Color) -> El {
     slot.focus_ring(SLOT_FOCUS_RING_WIDTH, SLOT_FOCUS_RING_OFFSET, border_focus)
 }
 
-/// Applies the kit's inset focus ring (matching `ListRow`) to a focusable sortable slot or
-/// keyboard-lifted virtual container so keyboard focus stays visible inside clipped viewports.
-pub(crate) fn apply_slot_focus_ring(slot: El, k: &Kit) -> El {
-    apply_slot_focus_ring_color(slot, k.c.border_focus)
-}
-
 /// Attaches optional slot-level press and double-press handlers while keeping the slot's
 /// `"listitem"` or `"treeitem"` role intact, and applies the kit's inset focus ring when the
 /// slot is focusable via `on_press` or keyboard reordering.
-pub(crate) fn attach_item_press_handlers(
+pub(crate) fn attach_item_press_handlers_color(
     mut slot: El,
     on_press: Option<TxHandler>,
     on_double_press: Option<TxHandler>,
     kbd_focusable: bool,
-    k: &Kit,
+    border_focus: Color,
 ) -> El {
     let has_press = on_press.is_some();
     if let Some(h) = on_press {
@@ -380,9 +374,13 @@ pub(crate) fn attach_item_press_handlers(
         slot = slot.on_double_press(h);
     }
     if has_press || kbd_focusable {
-        slot = apply_slot_focus_ring(slot, k);
+        slot = apply_slot_focus_ring_color(slot, border_focus);
     }
     slot
+}
+
+pub(crate) fn attach_item_press_handlers(slot: El, on_press: Option<TxHandler>, on_double_press: Option<TxHandler>, kbd_focusable: bool, k: &Kit) -> El {
+    attach_item_press_handlers_color(slot, on_press, on_double_press, kbd_focusable, k.c.border_focus)
 }
 
 /// A named group inside a [`SortableList`](super::SortableList), supporting cross-group moves,
@@ -490,13 +488,23 @@ pub(crate) struct ItemStyleCtx<'a> {
     pub transparent_wrapper: bool,
 }
 
-/// Wraps an item's arbitrary content element with Lift / Ghost / Indicator styling.
-pub(crate) fn style_item_inner(content: El, ctx: ItemStyleCtx<'_>, k: &Kit) -> El {
+pub(crate) use super::ghost::SortableRowTokens;
+
+/// Wraps an item's arbitrary content element with Lift / Ghost / Indicator styling using compact
+/// [`SortableRowTokens`] and an optional pre-resolved shadow slice (populated only while actively
+/// pointer-dragging an inline lifted row).
+pub(crate) fn style_item_inner_with(
+    content: El,
+    ctx: ItemStyleCtx<'_>,
+    tok: SortableRowTokens,
+    raised_shadows: &[rune::Shadow],
+) -> El {
     let is_secondary_dragged = ctx.is_in_drag_group && !ctx.is_pointer_dragged;
-    let mut inner = el().key("inner").w_full().radius(k.radius.sm).child(content);
+    let mut inner = el().key("inner").w_full().radius(tok.radius_sm).child(content);
     if ctx.transparent_wrapper {
         inner = inner.role("none");
     }
+    let mut handled_drag = false;
     match ctx.presentation {
         SortableDragPresentation::Lift => {
             let raw_shift = if ctx.is_pointer_dragged && ctx.hide_inline_lift {
@@ -523,64 +531,74 @@ pub(crate) fn style_item_inner(content: El, ctx: ItemStyleCtx<'_>, k: &Kit) -> E
                 .matched_motion(ctx.list_spring)
                 .offset(0.0, shift);
             if ctx.is_pointer_dragged {
+                handled_drag = true;
                 if ctx.hide_inline_lift {
                     inner = inner.opacity(0.0).motion_intent(MotionIntent::CUT);
                 } else {
                     if ctx.drag_count > 1 {
-                        inner = inner.child(drag_count_badge(ctx.list_key, ctx.drag_count, k));
+                        inner = inner.child(super::ghost::drag_count_badge_with(
+                            ctx.list_key,
+                            ctx.drag_count,
+                            tok.bg_accent,
+                            tok.badge_font,
+                            tok.text_contrast,
+                        ));
                     }
                     inner = inner.raise().offset_motion(Anim::INSTANT);
                     match ctx.lift_style.flat_alpha() {
                         Some(alpha) => inner = inner.layer_opacity(alpha),
                         None => {
-                            inner = k.elevate(
-                                inner.fill(crate::over(k.c.layer_02, k.c.bg_base)),
-                                &k.elevation.raised,
-                            );
+                            inner = inner.fill(tok.lifted_fill);
+                            for &s in raised_shadows {
+                                inner = inner.box_shadow(s);
+                            }
                         }
                     }
                 }
             } else if is_secondary_dragged {
+                handled_drag = true;
                 inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);
-            } else if ctx.is_drop_onto_target {
-                inner = inner
-                    .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
-                    .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
-            } else if ctx.is_kbd_lifted {
-                inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
             }
         }
         SortableDragPresentation::Ghost { source_opacity, .. } => {
             inner = inner.opacity_motion(Anim::INSTANT);
             if ctx.is_in_drag_group {
+                handled_drag = true;
                 let alpha = if source_opacity.is_finite() {
                     source_opacity.clamp(0.0, 1.0)
                 } else {
                     DEFAULT_GHOST_SOURCE_OPACITY
                 };
                 inner = inner.opacity(alpha).motion_intent(MotionIntent::CUT);
-            } else if ctx.is_drop_onto_target {
-                inner = inner
-                    .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
-                    .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
-            } else if ctx.is_kbd_lifted {
-                inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
             }
         }
         SortableDragPresentation::Indicator => {
             inner = inner.opacity_motion(Anim::INSTANT);
             if ctx.is_in_drag_group {
+                handled_drag = true;
                 inner = inner.opacity(DIMMED_ROW_OPACITY).motion_intent(MotionIntent::CUT);
-            } else if ctx.is_drop_onto_target {
-                inner = inner
-                    .fill(k.c.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
-                    .border(DROP_TARGET_BORDER_WIDTH, k.c.border_focus);
-            } else if ctx.is_kbd_lifted {
-                inner = inner.fill(k.c.bg_accent.alpha(0.10)).border(1.5, k.c.border_focus);
             }
         }
     }
+    if !handled_drag {
+        if ctx.is_drop_onto_target {
+            inner = inner
+                .fill(tok.bg_accent.alpha(DROP_TARGET_FILL_ALPHA))
+                .border(DROP_TARGET_BORDER_WIDTH, tok.border_focus);
+        } else if ctx.is_kbd_lifted {
+            inner = inner.fill(tok.bg_accent.alpha(0.10)).border(1.5, tok.border_focus);
+        }
+    }
     inner
+}
+
+/// Wraps an item's arbitrary content element with Lift / Ghost / Indicator styling.
+pub(crate) fn style_item_inner(content: El, ctx: ItemStyleCtx<'_>, k: &Kit) -> El {
+    let tok = SortableRowTokens::from_kit(k);
+    let needs_shadows = matches!(ctx.presentation, SortableDragPresentation::Lift)
+        && ctx.is_pointer_dragged && !ctx.hide_inline_lift && ctx.lift_style.flat_alpha().is_none();
+    let shadows: Vec<rune::Shadow> = if needs_shadows { k.shadow_layers(&k.elevation.raised).collect() } else { Vec::new() };
+    style_item_inner_with(content, ctx, tok, &shadows)
 }
 
 /// Computes the vertical pin offset (`top` for `t.gap == index`, `bottom` for `t.gap == count`)
@@ -598,35 +616,41 @@ pub(crate) fn drop_indicator_pin_offset(gap: f32, is_list_edge: bool) -> f32 {
 
 /// Overlays the 2-point drop indicator bar with zero layout shift so measured midpoints never
 /// oscillate.
-pub(crate) fn attach_drop_indicator(
+pub(crate) fn attach_drop_indicator_with(
     mut slot: El,
     list_key: &str,
     gap: f32,
     index: usize,
     count: usize,
     active_target: Option<&SortableTarget>,
-    k: &Kit,
+    tok: SortableRowTokens,
 ) -> El {
     let Some(t) = active_target else {
         return slot;
     };
     if t.gap == index {
         let top = drop_indicator_pin_offset(gap, t.gap == 0);
-        let bar = drop_indicator_bar(list_key, k).pin(Some(0.0), Some(top), Some(0.0), None);
+        let bar = drop_indicator_bar_with(list_key, tok.radius_xs, tok.border_focus)
+            .pin(Some(0.0), Some(top), Some(0.0), None);
         slot = slot.child(bar);
     } else if t.gap == count && index + 1 == count {
         let bottom = drop_indicator_pin_offset(gap, true);
-        let bar = drop_indicator_bar(list_key, k).pin(Some(0.0), None, Some(0.0), Some(bottom));
+        let bar = drop_indicator_bar_with(list_key, tok.radius_xs, tok.border_focus)
+            .pin(Some(0.0), None, Some(0.0), Some(bottom));
         slot = slot.child(bar);
     }
     slot
 }
 
-pub(crate) fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
+pub(crate) fn attach_drop_indicator(slot: El, list_key: &str, gap: f32, index: usize, count: usize, active_target: Option<&SortableTarget>, k: &Kit) -> El {
+    attach_drop_indicator_with(slot, list_key, gap, index, count, active_target, SortableRowTokens::from_kit(k))
+}
+
+pub(crate) fn drop_indicator_bar_with(list_key: &str, radius_xs: f32, border_focus: Color) -> El {
     el().key(format!("{list_key}-drop-bar"))
         .h(DROP_INDICATOR_HEIGHT)
-        .radius(k.radius_xs().min(DROP_INDICATOR_HEIGHT * 0.5))
-        .fill(k.c.border_focus)
+        .radius(radius_xs.min(DROP_INDICATOR_HEIGHT * 0.5))
+        .fill(border_focus)
         .transition(Transition::none())
         .motion_intent(MotionIntent::CUT)
 }
