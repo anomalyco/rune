@@ -474,10 +474,14 @@ pub(super) fn plan(
         return None;
     }
 
-    if growth_bottom_changed && !contain::growth_bottom_shift_ok(
-        sr, old_entering_cold.growth_bottom, old_cold.growth_bottom, pcold.growth_bottom,
-        old_paint_fade_origin[3], pcold.paint_fade_origin[3], rt.paint.row_mask_at(i) < 0.0, ddy_px, shift_y,
-    ) { return None; }
+    if growth_bottom_changed {
+        if !contain::growth_bottom_shift_ok(
+            sr, old_entering_cold.growth_bottom, old_cold.growth_bottom, pcold.growth_bottom,
+            old_paint_fade_origin[3], pcold.paint_fade_origin[3], rt.paint.row_mask_at(i) < 0.0, ddy_px, shift_y,
+        ) { return None; }
+    } else if (old_entering_cold.growth_bottom.is_some() || pcold.growth_bottom.is_some())
+        && !contain::growth_bottom_bounds_ok(sr, old_entering_cold.growth_bottom, pcold.growth_bottom, ddy_px, shift_y)
+    { return None; }
     let contain_plan = contain::verify_shift(
         rt, sr, sr_origin, pinh, pcold, old_entering_cold, old_h.rigid[0],
         (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),

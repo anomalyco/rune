@@ -14,18 +14,21 @@ use crate::el::Flow;
 #[derive(Default)]
 pub(in crate::runtime) struct UnseenScratch {
     seen: Vec<bool>,
+    stamp: Vec<u32>,
+    gen: u32,
     olds: Vec<Option<usize>>,
     inner: Vec<([f32; 4], [f64; 2], [f64; 2])>,
     after: Vec<bool>,
     alpha: Vec<f32>,
     anc_seen_before: Vec<bool>,
     visited: Vec<usize>,
+    dirty_unseen: Vec<usize>,
     /// The answer's buffer, given back once the commit is done with it.
     pub(in crate::runtime) unseen: Vec<bool>,
     /// Number of full clip-sweep passes executed by `unseen_before_and_after`.
     #[cfg(test)]
     pub(in crate::runtime) sweep_runs: u64,
-    /// Cumulative non-skipped nodes visited by `unseen_before_and_after`.
+    /// Cumulative non-skipped nodes visited across all passes of `unseen_before_and_after`.
     #[cfg(test)]
     pub(in crate::runtime) visited_nodes: u64,
 }
@@ -35,12 +38,15 @@ impl UnseenScratch {
         use crate::runtime::rest::shrink_clear;
         let Self {
             seen,
+            stamp,
+            gen,
             olds,
             inner,
             after,
             alpha,
             anc_seen_before,
             visited,
+            dirty_unseen,
             unseen,
             #[cfg(test)]
             sweep_runs: _,
@@ -48,14 +54,32 @@ impl UnseenScratch {
             visited_nodes: _,
         } = self;
         shrink_clear(seen, 64);
+        shrink_clear(stamp, 64);
+        *gen = 0;
         shrink_clear(olds, 64);
         shrink_clear(inner, 64);
         shrink_clear(after, 64);
         shrink_clear(alpha, 64);
         shrink_clear(anc_seen_before, 64);
         shrink_clear(visited, 64);
+        shrink_clear(dirty_unseen, 64);
         shrink_clear(unseen, 64);
     }
+}
+
+/// True when `idx` lies strictly inside `anc`'s subtree in preorder (`idx > anc`).
+#[inline]
+fn is_descendant_of(nodes: &[Node], mut idx: usize, anc: usize) -> bool {
+    while let Some(p) = nodes[idx].parent() {
+        if p == anc {
+            return true;
+        }
+        if p < anc || p >= idx {
+            return false;
+        }
+        idx = p;
+    }
+    false
 }
 
 /// Whether `nodes[i]` or an ancestor hides the subtree at rest via `El::group_opacity(rest, _)`
@@ -351,6 +375,40 @@ impl RuntimeCore {
     /// build (out of sight or transparent), and none of its swept path lands in sight in this
     /// layout (in the window, inside its clips, not transparent). Empty when nothing non-skipped
     /// qualifies. Works in `scratch` and answers in its `unseen` buffer, taken.
+    /// True iff old node `o` or any descendant in `self.tree.nodes` drew last frame
+    /// (`paint.seen`) and `inh_scratch[o].opacity >= 1/512`, matching `!drew_nothing[o]`
+    /// without scanning the full tree.
+    #[inline]
+    fn old_node_seen_before(
+        &self,
+        o: usize,
+        #[cfg(test)] visited_nodes: &mut u64,
+    ) -> bool {
+        if self.paint.inh_scratch[o].opacity < 1.0 / 512.0 {
+            return false;
+        }
+        if self.paint.seen()[o] {
+            return true;
+        }
+        let old_nodes = &self.tree.nodes;
+        if old_nodes.get(o + 1).is_none_or(|c| c.parent() != Some(o)) {
+            return false;
+        }
+        let end = match self.paint.keep.subtree_end_for_gen(o, old_nodes.len(), self.tree.nodes_gen()) {
+            Some(e) => e,
+            None => {
+                let mut e = o + 1;
+                while e < old_nodes.len() && old_nodes[e].parent().is_some_and(|p| p >= o) {
+                    #[cfg(test)]
+                    { *visited_nodes += 1; }
+                    e += 1;
+                }
+                e
+            }
+        };
+        self.paint.seen().any_in_range(o, end)
+    }
+
     pub(in crate::runtime) fn unseen_before_and_after(
         &self,
         nodes: &[Node],
@@ -362,60 +420,127 @@ impl RuntimeCore {
     ) -> Vec<bool> {
         let UnseenScratch {
             seen,
+            stamp,
+            gen,
             olds,
             inner,
             after,
             alpha,
             anc_seen_before,
             visited,
+            dirty_unseen,
             unseen,
             #[cfg(test)]
             sweep_runs,
             #[cfg(test)]
             visited_nodes,
         } = scratch;
-        unseen.clear();
+        for &idx in dirty_unseen.iter() {
+            if let Some(slot) = unseen.get_mut(idx) {
+                *slot = false;
+            }
+        }
+        dirty_unseen.clear();
+        let old_len = self.tree.nodes.len();
         if !needed
             || nodes.is_empty()
+            || !self.tree.built
+            || self.paint.seen().len() != old_len
+            || self.paint.inh_scratch.len() != old_len
             || (skip.len() == 1 && skip[0].new_start == 0 && skip[0].len == nodes.len())
         {
             return std::mem::take(unseen);
         }
-        self.drew_nothing_into(seen);
-        for s in seen.iter_mut() { *s = !*s; }
         // New nodes may mount out of sight however much drew.
-        let mounts = nodes.len() > self.tree.nodes.len();
-        if seen.is_empty() || (!mounts && seen.iter().all(|&s| s)) {
-            return std::mem::take(unseen);
-        }
-        if !mounts {
-            let any_active_unseen = self.tree.nodes.iter().zip(seen.iter()).any(|(old, &s)| {
-                !s && self.tree.node_index.get(&old.id).is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
-            });
-            if !any_active_unseen { return std::mem::take(unseen); }
+        let mounts = nodes.len() > old_len;
+        let lazy_seen = !skip.is_empty() && !has_non_preorder && !self.tree.has_portal;
+        if lazy_seen {
+            if old_len == 0 {
+                return std::mem::take(unseen);
+            }
+            if !mounts {
+                let ordered = skip.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start);
+                let mut any_active_unseen = false;
+                if ordered {
+                    let mut os_idx = 0usize;
+                    let mut o = 0usize;
+                    while o < old_len {
+                        while os_idx < skip.len() && skip[os_idx].old_start + skip[os_idx].len <= o {
+                            os_idx += 1;
+                        }
+                        if let Some(span) = skip.get(os_idx) && span.old_start == o && span.len > 0 {
+                            o = (span.old_start + span.len).min(old_len);
+                            os_idx += 1;
+                            continue;
+                        }
+                        #[cfg(test)]
+                        { *visited_nodes += 1; }
+                        let seen_o = self.old_node_seen_before(o, #[cfg(test)] visited_nodes);
+                        if !seen_o
+                            && self.tree.node_index.get(&self.tree.nodes[o].id)
+                                .is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
+                        {
+                            any_active_unseen = true;
+                            break;
+                        }
+                        o += 1;
+                    }
+                } else {
+                    for o in 0..old_len {
+                        #[cfg(test)]
+                        { *visited_nodes += 1; }
+                        let seen_o = self.old_node_seen_before(o, #[cfg(test)] visited_nodes);
+                        if !seen_o
+                            && self.tree.node_index.get(&self.tree.nodes[o].id)
+                                .is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
+                        {
+                            any_active_unseen = true;
+                            break;
+                        }
+                    }
+                }
+                if !any_active_unseen {
+                    return std::mem::take(unseen);
+                }
+            }
+        } else {
+            self.drew_nothing_into(seen);
+            for s in seen.iter_mut() { *s = !*s; }
+            if seen.is_empty() || (!mounts && seen.iter().all(|&s| s)) {
+                return std::mem::take(unseen);
+            }
+            if !mounts {
+                let any_active_unseen = self.tree.nodes.iter().zip(seen.iter()).any(|(old, &s)| {
+                    #[cfg(test)]
+                    { *visited_nodes += 1; }
+                    !s && self.tree.node_index.get(&old.id).is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
+                });
+                if !any_active_unseen { return std::mem::take(unseen); }
+            }
         }
         #[cfg(test)]
         { *sweep_runs += 1; }
         last.rewind();
-        olds.clear();
-        olds.resize(nodes.len(), None);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
-        // Per node: the swept clip and scroll-offset range its children are under, in points.
-        inner.clear();
-        inner.resize(nodes.len(), (window, [0.0f64; 2], [0.0f64; 2]));
-        after.clear();
-        after.resize(nodes.len(), false);
-        // Per node: the highest opacity it can show without a new commit, its ancestors' included.
-        // A live opacity, a loop, or a hover-revealed `El::group_opacity` may show it mid-flight.
-        alpha.clear();
-        alpha.resize(nodes.len(), 1.0f32);
-        anc_seen_before.clear();
-        anc_seen_before.resize(nodes.len(), false);
+        *gen = gen.wrapping_add(1);
+        if *gen == 0 {
+            stamp.clear();
+            *gen = 1;
+        }
+        let cur_gen = *gen;
+        let n_len = nodes.len();
+        if stamp.len() < n_len { stamp.resize(n_len, 0); }
+        if olds.len() < n_len { olds.resize(n_len, None); }
+        if inner.len() < n_len { inner.resize(n_len, (window, [0.0f64; 2], [0.0f64; 2])); }
+        if after.len() < n_len { after.resize(n_len, false); }
+        if alpha.len() < n_len { alpha.resize(n_len, 1.0f32); }
+        if anc_seen_before.len() < n_len { anc_seen_before.resize(n_len, false); }
+        if unseen.len() < n_len { unseen.resize(n_len, false); }
+        else if unseen.len() > n_len { unseen.truncate(n_len); }
         visited.clear();
-        unseen.resize(nodes.len(), false);
         let mut skip_idx = 0usize;
         let mut i = 0usize;
-        while i < nodes.len() {
+        while i < n_len {
             while skip_idx < skip.len() && skip[skip_idx].new_start + skip[skip_idx].len <= i {
                 skip_idx += 1;
             }
@@ -425,12 +550,12 @@ impl RuntimeCore {
             {
                 let new_end = span.new_start + span.len;
                 let descendant_closed = !has_non_preorder
-                    && new_end <= nodes.len()
-                    && (new_end == nodes.len()
+                    && new_end <= n_len
+                    && (new_end == n_len
                         || nodes[new_end].parent().is_none_or(|p| p < span.new_start));
                 let parent_seen = nodes[i]
                     .parent()
-                    .filter(|&p| p < i)
+                    .filter(|&p| p < i && stamp[p] == cur_gen)
                     .is_some_and(|p| anc_seen_before[p]);
                 if descendant_closed && parent_seen {
                     last.seek(span.old_start + span.len);
@@ -441,14 +566,22 @@ impl RuntimeCore {
             }
             #[cfg(test)]
             { *visited_nodes += 1; }
+            stamp[i] = cur_gen;
+            after[i] = false;
             let n = &nodes[i];
             let old_i = last.find(&self.tree.nodes, n.id);
             olds[i] = old_i;
-            let self_seen = old_i.is_some_and(|o| seen[o]);
+            let self_seen = old_i.is_some_and(|o| {
+                if lazy_seen {
+                    self.old_node_seen_before(o, #[cfg(test)] visited_nodes)
+                } else {
+                    seen[o]
+                }
+            });
             anc_seen_before[i] = self_seen
                 && match n.parent() {
                     None => true,
-                    Some(p) if p < i => anc_seen_before[p],
+                    Some(p) if p < i && stamp[p] == cur_gen => anc_seen_before[p],
                     Some(_) => false,
                 };
             // A hover group's actions (`El::group_opacity`) show at their hovered level once the
@@ -510,33 +643,55 @@ impl RuntimeCore {
             };
             let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
                 (Some(st), Some(sp)) => {
-                    let children = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(i)).filter(|&j| nodes[j].parent() == Some(i));
                     let ins = self.tree.tables.node_inset(n);
-                    let max_x = match (n.scroll_axes.x(), st.x.flow) {
-                        (false, _) => 0.0_f64,
-                        (true, Flow::Ltr) => {
-                            let end_x = f64::from(ins[2].max(0.0));
-                            children().fold(0.0_f64, |m, c| m.max(f64::from(nodes[c].target[2] - n.target[2]) + end_x))
-                        }
-                        (true, Flow::Rtl) => {
-                            let end_x = f64::from(ins[0].max(0.0));
-                            children().fold(0.0_f64, |m, c| m.max(f64::from(n.target[0] - nodes[c].target[0]) + end_x))
-                        }
-                    };
                     let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
-                    let max_y = if n.scroll_axes.y() {
+                    let (want_x, want_y) = (n.scroll_axes.x(), n.scroll_axes.y());
+                    let mut max_x = 0.0_f64;
+                    let mut max_y = 0.0_f64;
+                    if want_x || want_y {
+                        let end_x = f64::from(if st.x.flow == Flow::Ltr { ins[2] } else { ins[0] }.max(0.0));
                         let end_y = f64::from(ins[3].max(0.0));
-                        children().fold(0.0_f64, |m, c| {
-                            let extra = if any_corr {
-                                virtual_omitted_under_in(nodes, &self.commit.virtuals, c, &n.path)
-                            } else {
-                                0.0
-                            };
-                            m.max(f64::from(nodes[c].target[3] - n.target[3]) + extra + end_y)
-                        })
-                    } else {
-                        0.0
-                    };
+                        let mut cur_child: Option<usize> = None;
+                        let mut c_skip = skip_idx;
+                        let mut j = i + 1;
+                        while j < n_len && nodes[j].parent() >= Some(i) {
+                            if !has_non_preorder && let Some(cc) = cur_child {
+                                while c_skip < skip.len() && skip[c_skip].new_start + skip[c_skip].len <= j {
+                                    c_skip += 1;
+                                }
+                                if let Some(sp) = skip.get(c_skip)
+                                    && sp.new_start == j
+                                    && sp.len > 0
+                                    && is_descendant_of(nodes, sp.new_start + sp.len - 1, cc)
+                                {
+                                    j = sp.new_start + sp.len;
+                                    c_skip += 1;
+                                    continue;
+                                }
+                            }
+                            #[cfg(test)]
+                            { *visited_nodes += 1; }
+                            if nodes[j].parent() == Some(i) {
+                                cur_child = Some(j);
+                                if want_x {
+                                    let span_x = match st.x.flow {
+                                        Flow::Ltr => f64::from(nodes[j].target[2] - n.target[2]) + end_x,
+                                        Flow::Rtl => f64::from(n.target[0] - nodes[j].target[0]) + end_x,
+                                    };
+                                    max_x = max_x.max(span_x);
+                                }
+                                if want_y {
+                                    let extra = if any_corr {
+                                        virtual_omitted_under_in(nodes, &self.commit.virtuals, j, &n.path)
+                                    } else {
+                                        0.0
+                                    };
+                                    max_y = max_y.max(f64::from(nodes[j].target[3] - n.target[3]) + extra + end_y);
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
                     let ox0 = st.x.shift();
                     let ox1 = match st.x.flow { Flow::Ltr => ox0.clamp(0.0, max_x), Flow::Rtl => ox0.clamp(-max_x, 0.0) };
                     let slack = f64::from(st.slack.height());
@@ -563,14 +718,17 @@ impl RuntimeCore {
             i += 1;
         }
         for &vi in visited.iter() {
+            #[cfg(test)]
+            { *visited_nodes += 1; }
             if !after[vi] {
                 continue;
             }
             let mut p = nodes[vi].parent();
             while let Some(j) = p {
-                if after[j] {
+                if stamp[j] == cur_gen && after[j] {
                     break;
                 }
+                stamp[j] = cur_gen;
                 after[j] = true;
                 p = nodes[j].parent();
             }
@@ -578,7 +736,21 @@ impl RuntimeCore {
         // A node new out of sight (a ticking digit in a row scrolled out of view, a row mounting
         // past its list's viewport) enters where nothing shows, so it lands at once too.
         for &vi in visited.iter() {
-            unseen[vi] = !after[vi] && olds[vi].is_none_or(|o| !seen[o]);
+            #[cfg(test)]
+            { *visited_nodes += 1; }
+            if !after[vi] {
+                let unseen_before = olds[vi].is_none_or(|o| {
+                    if lazy_seen {
+                        !self.old_node_seen_before(o, #[cfg(test)] visited_nodes)
+                    } else {
+                        !seen[o]
+                    }
+                });
+                if unseen_before {
+                    unseen[vi] = true;
+                    dirty_unseen.push(vi);
+                }
+            }
         }
         std::mem::take(unseen)
     }

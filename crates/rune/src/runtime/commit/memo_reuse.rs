@@ -582,3 +582,6 @@ mod live_text_tests;
 #[cfg(test)]
 #[path = "../memo_reuse_scaling_tests.rs"]
 mod scaling_tests;
+#[cfg(test)]
+#[path = "wrap_glide_reuse_tests.rs"]
+mod wrap_glide_reuse_tests;

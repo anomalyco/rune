@@ -7,7 +7,7 @@
 
 mod iter;
 pub use iter::{ClusterGlyphs, LineRuns, LineVisualClusters, PositionedRunGlyphs, RunGlyphs, VisualRunClusters};
-use iter::justify_shift_before_pos;
+use iter::{justify_shift_at_byte, justify_shift_before_pos};
 
 use std::ops::Range;
 
@@ -285,7 +285,11 @@ impl<'a> LineView<'a> {
             let item = broken.items[abs_idx];
             if item.is_inline_box() {
                 let sb = &broken.shaped.inline_boxes[item.index as usize];
-                let j_shift = justify_shift_before_pos(broken, line_index, rel_pos);
+                let j_shift = if sb.inline_box.is_transparent_overlay() {
+                    justify_shift_at_byte(broken, line_index, sb.inline_box.index)
+                } else {
+                    justify_shift_before_pos(broken, line_index, rel_pos)
+                };
                 PositionedItem::InlineBox(InlineBoxView {
                     x: x_origin + item.x + j_shift,
                     y: baseline - sb.baseline_offset - sb.ascent,

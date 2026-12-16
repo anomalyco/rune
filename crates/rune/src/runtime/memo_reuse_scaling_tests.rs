@@ -821,144 +821,153 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
     assert_eq!(badge1.local, local0);
     assert_eq!(badge1.target, target0);
 }
+
 #[test]
-fn wrap_glide_memo_keeps_moved_spans_clean_fast_path_and_width_promotion_parity() {
-    use crate::Spring;
+fn direct_root_text_input_memo_parity_editing_and_discard_measured_rollback() {
+    use crate::{Key, KeyEvent, Mods, TextEdit, TextStyle, text_input};
 
-    struct State {
-        w: f32,
-        tick: u32,
+    struct App { use_region: bool, badge: Tracked<u32>, header_h: Tracked<f32>, draft: Tracked<TextEdit> }
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        let h = cx.layout("hdr").map_or(20.0, |r| r[3]);
+        let build = || text_input(&s.draft, TextStyle::new(13.0, 400.0)).w(180.0).h(48.0).on_edit(|a: &mut App| &mut *a.draft);
+        let field = if s.use_region { region("direct-input", build) } else { build().key("direct-input") };
+        col().w_full().h_full().gap(4.0)
+            .child(col().key("hdr").w(120.0).h(*s.header_h))
+            .child(text(format!("b:{}:{h:.0}", *s.badge)).key("badge"))
+            .child(field)
     }
-
-    const SAMPLE: &str = "Streaming table cell text that wraps across multiple lines at narrow column widths and promotes cleanly when widened";
-    let spring = Spring::new(0.25, 0.0);
-
-    let memo_view = move |s: &State, _: &mut Cx<State>| {
-        col()
-            .key("root")
-            .w(600.0)
-            .h(300.0)
-            .child(
-                col()
-                    .key("col-box")
-                    .w(s.w)
-                    .reflow_motion(spring)
-                    .child(memo("glide-cell", 0u32, move || {
-                        col()
-                            .key("cell-wrap")
-                            .w_full()
-                            .reflow_motion(spring)
-                            .child(
-                                text(SAMPLE)
-                                    .key("cell-txt")
-                                    .w_full()
-                                    .wrap()
-                                    .reflow_motion(spring)
-                                    .glide_wrap(),
-                            )
-                    })),
-            )
-            .child(text(format!("tick {}", s.tick)).key("tick"))
+    let snap = |rt: &Runtime<App>| -> Vec<_> { rt.elements().into_iter().map(|e| (e.key, e.focused, e.text, e.caret, e.rect)).collect() };
+    let both = |a: &mut Runtime<App>, b: &mut Runtime<App>, f: fn(&mut Runtime<App>)| {
+        f(a); f(b); a.frame(1.0 / 60.0); b.frame(1.0 / 60.0);
+        assert_eq!(snap(a), snap(b));
     };
-    let fresh_view = move |s: &State, _: &mut Cx<State>| {
-        col()
-            .key("root")
-            .w(600.0)
-            .h(300.0)
-            .child(
-                col()
-                    .key("col-box")
-                    .w(s.w)
-                    .reflow_motion(spring)
-                    .child(
-                        col()
-                            .key("cell-wrap")
-                            .w_full()
-                            .reflow_motion(spring)
-                            .child(
-                                text(SAMPLE)
-                                    .key("cell-txt")
-                                    .w_full()
-                                    .wrap()
-                                    .reflow_motion(spring)
-                                    .glide_wrap(),
-                            ),
-                    ),
-            )
-            .child(text(format!("tick {}", s.tick)).key("tick"))
+    let make = |use_region| App {
+        use_region, badge: Tracked::new(0), header_h: Tracked::new(20.0), draft: Tracked::new(TextEdit::new("line 1\nline 2")),
     };
+    let mut rt_m = Runtime::new(make(true), view, (320.0, 220.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(make(false), view, (320.0, 220.0), Env::new(true, 1.0));
+    rt_m.frame(0.0); rt_f.frame(0.0);
+    assert_eq!(rt_m.core().commit.memo.flattened.len(), 1);
+    assert_eq!(snap(&rt_m), snap(&rt_f));
 
-    let dt = 1.0 / 60.0;
-    let mut rt = Runtime::new(State { w: 160.0, tick: 0 }, memo_view, (600.0, 300.0), Env::new(true, 1.0));
-    let mut ref_rt = Runtime::new(State { w: 160.0, tick: 0 }, fresh_view, (600.0, 300.0), Env::new(true, 1.0));
-    rt.set_paint_keep_strict(true);
-    ref_rt.set_paint_keep_strict(true);
-    rt.frame(0.0);
-    ref_rt.frame(0.0);
+    let builds0 = rt_m.commit.memo_builds();
+    for _ in 0..3 { both(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| *s.badge += 1)); }
+    assert_eq!(rt_m.commit.memo_builds(), builds0);
+    assert!(rt_m.core().commit.memo.last_reused_nodes >= 1);
 
-    // 1. Steady sibling commit keeps `ReusedSpan::moved == true` on the `WrapGlide` memo and skips
-    //    its text leaf in `solve_inner` via `clean_text_spans`.
-    rt.state.tick = 1;
-    let tx = rt.transaction();
-    let measured = rt.measure(&tx);
-    assert!(
-        measured.memo_reused.iter().any(|s| s.moved && s.len >= 2),
-        "WrapGlide memo must reuse with ReusedSpan::moved == true: {:?}",
-        measured.memo_reused.iter().map(|s| (s.len, s.moved)).collect::<Vec<_>>()
-    );
-    rt.apply(measured, &tx);
-    rt.frame(dt);
-    rt.update(|s, _| s.tick = 2);
-    rt.frame(dt);
-    ref_rt.update(|s, _| s.tick = 2);
-    ref_rt.frame(dt);
-    assert!(
-        rt.stats.layout_text_visited_nodes <= 1,
-        "moved WrapGlide memo must skip text layout via clean_text_spans, visited {}",
-        rt.stats.layout_text_visited_nodes
-    );
-    assert!(rt.core().commit.apply_scratch.departing_glides.is_empty());
-    assert_eq!(rt.paint_keep_mismatches(), 0);
-
-    // 2. Width promotion `160 -> 560 pt` lazily records the departing layout and produces identical
-    //    `WrapGlide` motion to an unmemoized reference tree.
-    rt.update(|s, _| s.w = 560.0);
-    ref_rt.update(|s, _| s.w = 560.0);
-    rt.frame(dt);
-    ref_rt.frame(dt);
-    assert!(rt.core().commit.apply_scratch.departing_glides.is_empty());
-    let cell_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell-txt")).unwrap().id;
-    let ref_id = ref_rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell-txt")).unwrap().id;
-    assert!(rt.core().motion.wrap_glides.contains_key(&cell_id), "moved memo cell must start WrapGlide");
-    assert!(ref_rt.core().motion.wrap_glides.contains_key(&ref_id), "reference cell must start WrapGlide");
-
-    for step in 0..10 {
-        rt.frame(dt);
-        ref_rt.frame(dt);
-        assert_eq!(rt.paint_keep_mismatches(), 0, "step={step}: strict PaintKeep");
-        let g1 = rt.core().motion.wrap_glides.get(&cell_id);
-        let g2 = ref_rt.core().motion.wrap_glides.get(&ref_id);
-        assert_eq!(g1.is_some(), g2.is_some(), "step={step}: glide presence mismatch");
-        if let (Some(a), Some(b)) = (g1, g2) {
-            assert_eq!(a.size(), b.size(), "step={step}: WrapGlide size diverged");
-            assert_eq!(a.ink_size(), b.ink_size(), "step={step}: WrapGlide ink_size diverged");
-            assert_eq!(a.offset(0), b.offset(0), "step={step}: WrapGlide offset(0) diverged");
+    let (px, py) = rt_m.find("direct-input").expect("direct-input");
+    for rt in [&mut rt_m, &mut rt_f] {
+        rt.pointer_down(px, py); rt.pointer_up(px, py); rt.frame(1.0 / 60.0);
+        for key in [Key::Text("!".into()), Key::Left, Key::Text("?".into())] {
+            rt.key(KeyEvent { key, mods: Mods::default() }); rt.frame(1.0 / 60.0);
         }
     }
+    assert!(rt_m.state.draft.focused && rt_m.state.draft.text.contains("?!"));
+    assert_eq!(snap(&rt_m), snap(&rt_f));
 
-    // 3. Multi-pass rollback (`restore_moved_nodes`) restores a recorded `departing_glides` layout
-    //    back onto `old_nodes` and clears the scratch map.
-    let mut old_nodes = rt.tree.nodes.clone();
-    let idx = old_nodes.iter().position(|n| n.key.as_deref() == Some("cell-txt")).unwrap();
-    let orig_layout = old_nodes[idx].glide_layout().expect("settled cell has glide_layout").clone();
-    let mut moved_node = Node::take_moved(&mut old_nodes[idx]);
-    let mut departing = crate::runtime::motion::tracks::DepartingGlides::default();
-    crate::runtime::motion::tracks::record_departing_glide(&mut departing, &moved_node);
-    moved_node.set_text_layout(None);
-    let mut new_nodes = vec![moved_node];
-    let spans = [ReusedSpan { new_start: 0, old_start: idx, len: 1, same_path: true, moved: true }];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &spans, &mut departing);
-    assert!(departing.is_empty(), "restore_moved_nodes must clear departing_glides");
-    let restored = old_nodes[idx].glide_layout().expect("restored node keeps original glide_layout");
-    assert!(std::rc::Rc::ptr_eq(restored, &orig_layout));
+    // Sibling commit while focused + `cx.layout("hdr")` change forcing `discard_measured` rollback.
+    let builds_after_edit = rt_m.commit.memo_builds();
+    both(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| *s.badge += 1));
+    assert_eq!(rt_m.commit.memo_builds(), builds_after_edit);
+    assert!(rt_m.core().commit.memo.last_reused_nodes >= 1);
+    both(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| *s.header_h = 48.0));
+    assert_eq!((rt_m.commit.memo_builds(), rt_m.core().commit.memo.flattened.len()), (builds_after_edit, 1));
+    assert!(rt_m.core().commit.memo.last_reused_nodes >= 1 && rt_m.tree.nodes.iter().all(|n| !n.is_moved_stub()));
+}
+
+#[test]
+fn direct_root_text_input_memo_invalidation_pool_and_security_matrix() {
+    use crate::el::InputSpec;
+    use crate::{Color, Direction, TextEdit, TextStyle, text_input};
+    type Step = fn(&mut Runtime<App>);
+
+    struct App {
+        use_memo: bool, doc: TextEdit, doc_ver: u64, tick: u32,
+        post_placeholder: bool, post_read_only: bool, post_width: bool,
+        fg: Option<Color>, rtl: bool, inert: bool, secure_parent: bool, zoom: f32, prefix: bool,
+    }
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        if let Some(c) = s.fg { cx.foreground(c); }
+        cx.zoom(s.zoom);
+        let build = || text_input(&s.doc, TextStyle::new(13.0, 400.0)).w(180.0).h(32.0);
+        let mut field = if s.use_memo { memo("field", s.doc_ver, build) } else { build().key("field") };
+        if s.post_placeholder { field = field.placeholder("hint", Color::WHITE); }
+        if s.post_read_only { field = field.read_only(true); }
+        if s.post_width { field = field.w(240.0); }
+        let mut host = col().child(field);
+        if s.rtl { host = host.dir(Direction::Rtl); }
+        if s.inert { host = host.inert(); }
+        if s.secure_parent { host = host.secure(); }
+        let mut root = col().w_full().child(text(format!("t{}", s.tick)).key("tick"));
+        if s.prefix { root = root.child(el().h(4.0)); }
+        root.child(host)
+    }
+    let snap = |rt: &Runtime<App>| -> Vec<_> { rt.elements().into_iter().map(|e| (e.key, e.focused, e.inert, e.text, e.caret, e.rect)).collect() };
+    let step = |a: &mut Runtime<App>, b: &mut Runtime<App>, f: Step| {
+        f(a); f(b); a.frame(1.0 / 60.0); b.frame(1.0 / 60.0);
+        assert_eq!(snap(a), snap(b));
+    };
+    let assert_reuses = |a: &mut Runtime<App>, b: &mut Runtime<App>| {
+        let builds = a.commit.memo_builds();
+        step(a, b, |rt| rt.update(|s, _| s.tick += 1));
+        assert_eq!(a.commit.memo_builds(), builds);
+        assert!(a.core().commit.memo.last_reused_nodes >= 1);
+    };
+    let make = |use_memo| App {
+        use_memo, doc: TextEdit::new("hello world"), doc_ver: 1, tick: 0,
+        post_placeholder: false, post_read_only: false, post_width: false,
+        fg: None, rtl: false, inert: false, secure_parent: false, zoom: 1.0, prefix: false,
+    };
+    let mut rt_m = Runtime::new(make(true), view, (320.0, 220.0), Env::new(true, 1.0));
+    let mut rt_f = Runtime::new(make(false), view, (320.0, 220.0), Env::new(true, 1.0));
+    rt_m.frame(0.0); rt_f.frame(0.0);
+    assert_eq!(rt_m.core().commit.memo.flattened.len(), 1);
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+
+    // External edit + `doc_ver += 1` recycles into `INPUT_SPEC_POOL`, then hits the pooled slot.
+    InputSpec::clear_pool(); InputSpec::reset_pool_stats();
+    rt_m.update(|s, _| { s.doc.insert("!"); s.doc_ver += 1; }); rt_m.frame(1.0 / 60.0);
+    assert_eq!((rt_m.core().commit.memo.last_reused_nodes, InputSpec::pool_len()), (0, 1));
+    rt_f.update(|s, _| { s.doc.insert("!"); s.doc_ver += 1; }); rt_f.frame(1.0 / 60.0);
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+    InputSpec::reset_pool_stats();
+    rt_m.update(|s, _| { s.doc.insert("?"); s.doc_ver += 1; }); rt_m.frame(1.0 / 60.0);
+    assert_eq!(InputSpec::pool_stats(), (1, 0));
+    rt_f.update(|s, _| { s.doc.insert("?"); s.doc_ver += 1; }); rt_f.frame(1.0 / 60.0);
+    assert_eq!(snap(&rt_m), snap(&rt_f));
+    assert_reuses(&mut rt_m, &mut rt_f);
+
+    // Post-`memo` modifiers reject reuse and resume once removed; inherited/security/path/env invalidate.
+    let toggles: [(Step, Step, bool, bool); 8] = [
+        (|rt| rt.update(|s, _| s.post_placeholder = true), |rt| rt.update(|s, _| s.post_placeholder = false), true, false),
+        (|rt| rt.update(|s, _| s.post_read_only = true), |rt| rt.update(|s, _| s.post_read_only = false), true, false),
+        (|rt| rt.update(|s, _| s.post_width = true), |rt| rt.update(|s, _| s.post_width = false), true, false),
+        (|rt| rt.update(|s, _| s.fg = Some(Color { r: 0.2, g: 0.8, b: 0.4, a: 1.0 })), |rt| rt.update(|s, _| s.fg = None), false, false),
+        (|rt| rt.update(|s, _| s.rtl = true), |rt| rt.update(|s, _| s.rtl = false), false, false),
+        (|rt| rt.update(|s, _| s.inert = true), |rt| rt.update(|s, _| s.inert = false), false, false),
+        (|rt| rt.update(|s, _| s.secure_parent = true), |rt| rt.update(|s, _| s.secure_parent = false), false, true),
+        (|rt| rt.update(|s, _| s.prefix = true), |rt| rt.update(|s, _| s.prefix = false), false, false),
+    ];
+    for (set_on, set_off, check_re_record, stay_blocked) in toggles {
+        step(&mut rt_m, &mut rt_f, set_on);
+        assert_eq!(rt_m.core().commit.memo.last_reused_nodes, 0);
+        if stay_blocked {
+            step(&mut rt_m, &mut rt_f, |rt| rt.update(|s, _| s.tick += 1));
+            assert_eq!(rt_m.core().commit.memo.last_reused_nodes, 0);
+        }
+        step(&mut rt_m, &mut rt_f, set_off);
+        if check_re_record { assert_eq!(rt_m.core().commit.memo.flattened.len(), 1); }
+        assert_reuses(&mut rt_m, &mut rt_f);
+    }
+    let env_steps: [Step; 3] = [
+        |rt| rt.set_system_dark(false),
+        |rt| rt.update(|s, _| s.zoom = 1.5),
+        |rt| rt.set_viewport((320.0, 220.0), 2.0),
+    ];
+    for apply_env in env_steps {
+        step(&mut rt_m, &mut rt_f, apply_env);
+        assert_eq!(rt_m.core().commit.memo.last_reused_nodes, 0);
+        assert_reuses(&mut rt_m, &mut rt_f);
+    }
+    InputSpec::clear_pool();
 }

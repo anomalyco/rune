@@ -147,9 +147,9 @@ pub(in crate::runtime::paint::keep) fn copy_shifted_or_siblings(
             || (r_next.end as usize - next_o) != (next_end - next)
             || r_next_inst[0] != inst_hi
             || (sr_next.inh_base ^ plan.growth_bottom_base_xor) != plan.inh_base
-            || (plan.growth_bottom_changed
-                && (rt.paint.row_mask_at(next) >= 0.0
-                    || !contain::growth_bottom_bounds_ok(sr_next, old_growth_bottom, plan.outer_growth_bottom, plan.ddy_px, plan.shift_y)))
+            || (plan.growth_bottom_changed && rt.paint.row_mask_at(next) >= 0.0)
+            || ((old_growth_bottom.is_some() || plan.outer_growth_bottom.is_some())
+                && !contain::growth_bottom_bounds_ok(sr_next, old_growth_bottom, plan.outer_growth_bottom, plan.ddy_px, plan.shift_y))
             || sr_next.contain != 0
             || (sr_next.flags & HAS_OUTLINE_GLYPH) != 0
             || k.prev_origin_of(sr_next).map(f32::to_bits) != first_origin_bits

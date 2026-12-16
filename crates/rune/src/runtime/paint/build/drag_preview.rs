@@ -319,7 +319,7 @@ impl RuntimeCore {
             text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
         for _ in 0..3 {
-            if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, &tables, &mut self.text, scale, &trailing) { break; }
+            if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, &tables, &mut self.text, scale, &trailing, None) { break; }
             text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
 

@@ -226,7 +226,7 @@ fn place_inline_children_inner(
         } else {
             super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
         }
-        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), child_idx, sub_end, room);
+        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), None, child_idx, sub_end, room);
     }
 
     // Write `local`, `target`, and `inset` for each child subtree (or zero if elided).
@@ -340,7 +340,7 @@ fn place_line_widgets(
         } else {
             super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
         }
-        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), child_idx, sub_end, room);
+        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), None, child_idx, sub_end, room);
     }
 
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {

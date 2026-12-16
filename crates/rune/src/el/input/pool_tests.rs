@@ -736,6 +736,12 @@ fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingSta
         )
 }
 
+fn drain_text_fill<S: 'static>(rt: &mut Runtime<S>) {
+    while (rt.core().anim_sources() & crate::runtime::AnimSource::TEXT_FILL) != 0 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
 #[test]
 fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_on_sibling_commit() {
     InputSpec::clear_pool();
@@ -756,13 +762,23 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     let memo_ptr = editor_node_text(&rt_memo, "big-memo-doc").as_ptr();
     assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
+    // Undrained mid-`fill_text` sibling commit: keep pointer stability and zero pool traffic
+    // without a CPU-speed-sensitive peak bound while background shaping runs.
+    InputSpec::reset_pool_stats();
+    rt_memo.update(|s, _| s.tick += 1);
+    rt_memo.frame(1.0 / 60.0);
+    assert_eq!(editor_node_text(&rt_memo, "big-memo-doc").as_ptr(), memo_ptr);
+    assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
+    assert_eq!(InputSpec::pool_stats(), (0, 0));
+
+    drain_text_fill(&mut rt_memo);
     InputSpec::reset_pool_stats();
     for step in 1..=3 {
         rt_memo.update(|s, _| s.tick += 1);
-        let (_, peak) = peak_delta(|| rt_memo.frame(step as f64 / 60.0));
+        let (_, peak) = peak_delta(|| rt_memo.frame(1.0 / 60.0));
         assert!(
-            peak < 256 * 1024,
-            "memo step {step}: unchanged memo sibling commit must not CoW-clone 1 MiB InputSpec (peak={peak})",
+            peak < 64 * 1024,
+            "memo step {step}: settled unchanged memo sibling commit must not CoW-clone 1 MiB InputSpec (peak={peak})",
         );
         assert_eq!(
             editor_node_text(&rt_memo, "big-memo-doc").as_ptr(),
@@ -796,6 +812,7 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     let ret_ptr = editor_node_text(&rt_ret, "retained-editor").as_ptr();
     assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
+    drain_text_fill(&mut rt_ret);
     InputSpec::reset_pool_stats();
     for step in 1u64..=3 {
         rt_ret.update_retained(|s, tx| {
@@ -803,10 +820,10 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
             tx.instant();
             s.sibling_region.invalidate();
         });
-        let (_, peak) = peak_delta(|| rt_ret.frame(step as f64 / 60.0));
+        let (_, peak) = peak_delta(|| rt_ret.frame(1.0 / 60.0));
         assert!(
-            peak < 256 * 1024,
-            "retained step {step}: sibling RetainedRegion splice must not CoW-clone 1 MiB InputSpec (peak={peak})",
+            peak < 64 * 1024,
+            "retained step {step}: settled sibling RetainedRegion splice must not CoW-clone 1 MiB InputSpec (peak={peak})",
         );
         let stats = rt_ret.retained_stats();
         assert_eq!(

@@ -73,6 +73,48 @@ pub const fn classify_adapter_device_type(is_fallback_adapter: bool) -> DeviceTy
     if is_fallback_adapter { DeviceType::Cpu } else { DeviceType::Other }
 }
 
+/// Classification of a synchronous JS exception thrown by `GPUCanvasContext.getCurrentTexture()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquireExceptionStatus {
+    /// Context was unconfigured or invalidated; callers should reconfigure and retry.
+    Outdated,
+    /// Swapchain or device acquisition failed for another reason.
+    Lost,
+}
+
+/// Classifies a synchronous JS exception thrown by `GPUCanvasContext.getCurrentTexture()`.
+///
+/// Browser WebGPU throws `DOMException("InvalidStateError")` when the canvas context is not
+/// configured or was invalidated; those map to [`AcquireExceptionStatus::Outdated`] while other
+/// exceptions map to [`AcquireExceptionStatus::Lost`].
+#[must_use]
+pub fn classify_acquire_exception(
+    name: Option<&str>,
+    message: Option<&str>,
+) -> AcquireExceptionStatus {
+    if name.is_some_and(|n| n.eq_ignore_ascii_case("InvalidStateError")) {
+        return AcquireExceptionStatus::Outdated;
+    }
+    if let Some(msg) = message {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("invalidstateerror")
+            || lower.contains("not configured")
+            || lower.contains("unconfigured")
+        {
+            return AcquireExceptionStatus::Outdated;
+        }
+    }
+    AcquireExceptionStatus::Lost
+}
+
+/// Whether a `GPUDevice.popErrorScope()` rejection name signals device loss or teardown
+/// (`OperationError` / `AbortError`) rather than a captured GPU error.
+#[inline]
+#[must_use]
+pub fn is_device_lost_scope_rejection(name: Option<&str>) -> bool {
+    matches!(name, Some("OperationError" | "AbortError"))
+}
+
 /// Validates a mapped subrange `[req_start..req_end]` against an active mapped region
 /// `[map_start..map_end]`, writability, and existing active view ranges.
 pub fn validate_mapped_subrange(

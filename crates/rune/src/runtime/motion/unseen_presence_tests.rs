@@ -859,4 +859,15 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
         Some(PresencePhase::Present),
         "newly mounted offscreen node must still land via Mount::Initial"
     );
+
+    // A subsequent in-place animated commit (!mounts) must also stay O(dirty_spine) across all
+    // passes without scanning the 4,000 resting CleanApplySpan nodes.
+    let visited_before_tick = rt.commit.unseen_visited_nodes();
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 120.0);
+    let tick_delta = rt.commit.unseen_visited_nodes() - visited_before_tick;
+    assert!(
+        tick_delta <= 64,
+        "in-place commit over 4,000 resting CleanApplySpan nodes must stay O(1), visited {tick_delta}"
+    );
 }

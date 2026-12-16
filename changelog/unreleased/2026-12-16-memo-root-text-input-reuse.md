@@ -1,0 +1,1 @@
+- **Memo (`rune`):** Allowed unchanged `memo` and `region` subtrees whose direct root is a `text_input` to reuse their flattened node slice via `ElColdSlot` pointer identity while keeping post-`memo` modifier and secure-input invalidation intact, avoiding per-commit full-document `InputSpec` copies on sibling updates (#8053).

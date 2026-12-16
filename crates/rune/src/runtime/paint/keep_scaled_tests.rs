@@ -928,3 +928,68 @@ fn growth_bottom_advancing_reuses_settled_cards_and_repaints_straddling_card_acr
         );
     }
 }
+#[test]
+fn vertical_shift_under_stationary_growth_bottom_repaints_newly_clamped_card() {
+    struct State { tail_h: f32 }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let gspec = GrowthSpec { spring: GROWTH, edge: StreamEdge { mask_max: 0.0, floor: 0.0, ..edge::FEATHER } };
+        col().key("outer").size(260.0, 260.0).growth(gspec).child(
+            col().key("grow-row").w_full().streaming(true)
+                .child(
+                    col().key("inner-vp").w_full().h(190.0).scroll(ScrollSpec { stick_bottom: false }).child(
+                        col().key("inner-list").w_full()
+                            .child(el().key("lead").w_full().h(120.0))
+                            .child(
+                                el().key("shift-card").w_full().h(70.0).radius(8.0)
+                                    .border(1.0, Color::WHITE).fill(oklch(0.32, 0.02, 210.0)).growth_card(30.0, 20.0),
+                            )
+                            .child(el().key("pad").w_full().h(120.0)),
+                    ),
+                )
+                .child(el().key("tail").w_full().h(s.tail_h)),
+        )
+    }
+
+    let dt = 1.0 / 60.0;
+    for scale in [1.0_f32, 1.5, 2.0] {
+        let make = |copies: bool| {
+            let mut rt = Runtime::new(State { tail_h: 0.0 }, view, (280.0, 260.0), Env::new(false, scale));
+            rt.set_wheel_glide(false);
+            rt.set_paint_keep_strict(true);
+            rt.set_paint_keep_copies(copies);
+            rt
+        };
+        let (mut strict, mut copy, mut fresh) = (make(false), make(true), make(true));
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.frame(0.0);
+            // Scroll inner-vp down so shift-card sits high (y=10..80, well above growth_bottom ~190).
+            rt.wheel(120.0, 80.0, -110.0);
+            rt.frame(0.0);
+            // Start outer row growth so growth_bottom is active at ~190 px.
+            rt.update(|s, _| s.tail_h = 60.0);
+            rt.frame(dt);
+        }
+        let row_idx = idx_of(&strict, "grow-row");
+        let card_idx = idx_of(&strict, "shift-card");
+        let gb_before = strict.core().paint.inh_cold_of(&strict.core().paint.inh_scratch[row_idx]).growth_bottom;
+        let h_before = strict.core().paint.drawn[card_idx][3];
+        assert!(gb_before.is_some(), "scale={scale}: growth_bottom must be active");
+
+        // Scroll inner-vp back up with dt = 0.0: growth_bottom stays bit-identical (stationary) while
+        // shift-card translates downward across growth_bottom and must newly clamp and repaint.
+        for rt in [&mut strict, &mut copy, &mut fresh] { rt.wheel(120.0, 80.0, 110.0); }
+        fresh.core_mut().paint.keep.off_once = true;
+        strict.frame(0.0);
+        copy.frame(0.0);
+        fresh.frame(0.0);
+
+        let gb_after = strict.core().paint.inh_cold_of(&strict.core().paint.inh_scratch[row_idx]).growth_bottom;
+        let h_after = strict.core().paint.drawn[card_idx][3];
+        assert_eq!(gb_before.map(f32::to_bits), gb_after.map(f32::to_bits), "scale={scale}: growth_bottom must stay stationary");
+        assert!(h_after < h_before - 1.0, "scale={scale}: shift-card must newly clamp ({h_before} -> {h_after})");
+        #[cfg(debug_assertions)]
+        assert!(strict.core().paint.keep.verify_shift[card_idx].is_none(), "scale={scale}: newly clamped card must not shift-reuse");
+        assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: stationary gb strict mismatch");
+        assert_parity(&copy, &fresh, &format!("stationary_gb scale={scale}"));
+    }
+}

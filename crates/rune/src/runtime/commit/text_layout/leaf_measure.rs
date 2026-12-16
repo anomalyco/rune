@@ -4,7 +4,7 @@ use super::*;
 /// Lays out the flattened tree in `room`, releasing preserved non-live, non-paragraph text layouts
 /// on leaves Taffy actually re-measures.
 pub(in crate::runtime) fn compute_layout_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32) {
-    compute_layout_with_trailing_mut(taffy, root, room, nodes, tables, text, scale, &[]);
+    compute_layout_with_trailing_mut(taffy, root, room, nodes, tables, text, scale, &[], None);
 }
 
 /// Shapes an uncached (`Keep::Secret`) constant-length bullet-mask Parley layout for an unmasked
@@ -53,8 +53,8 @@ pub(in crate::runtime) fn compute_layout_with_trailing_masked(taffy: &mut Layout
 /// Like [`compute_layout_with_trailing`], releasing preserved layouts on re-measured leaves so
 /// `TextSystem`'s cache holds the sole `Rc` reference and can re-break in place without cloning.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, None), tables, text, scale, trailing_sizes, false);
+pub(in crate::runtime) fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>) {
+    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides), tables, text, scale, trailing_sizes, false);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], also storing freshly measured `Alignment::Start`

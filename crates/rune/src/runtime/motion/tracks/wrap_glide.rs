@@ -13,7 +13,7 @@ enum Path {
 /// Pre-commit layout snapshot of a moved `WrapGlide`-eligible text node, recorded lazily right
 /// before measurement or text layout drops/overwrites it so `ReusedSpan::moved` stays `true`.
 pub(in crate::runtime) type DepartingGlide =
-    (Rc<crate::text::BrokenParagraph>, crate::text::TextStyle, crate::el::Align);
+    (Rc<BrokenParagraph>, crate::TextStyle, Align);
 pub(in crate::runtime) type DepartingGlides = rune_core::fx::FxHashMap<NodeId, DepartingGlide>;
 
 /// Records `n`'s current `glide_layout` before a commit pass drops or overwrites it. Keeps the

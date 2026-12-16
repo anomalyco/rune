@@ -380,7 +380,7 @@ impl Measurement<'_> {
             let mut trailing_sizes = if has_trailing == Some(false) {
                 Vec::new()
             } else {
-                let sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
+                let sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale, Some(self.departing_glides));
                 if has_trailing.is_none() {
                     has_trailing = Some(!sizes.is_empty());
                 }
@@ -398,7 +398,7 @@ impl Measurement<'_> {
                     text_epoch = now_epoch;
                     dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
                     if has_trailing != Some(false) {
-                        trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
+                        trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale, Some(self.departing_glides));
                     }
                     text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                 }
@@ -436,7 +436,7 @@ impl Measurement<'_> {
                 // the same frame.
                 if has_auto_line_widgets != Some(false) {
                     for _ in 0..3 {
-                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes, Some(self.departing_glides)) {
                             break;
                         }
                         text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
@@ -472,7 +472,7 @@ impl Measurement<'_> {
                 text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);
                 if has_auto_line_widgets != Some(false) {
                     for _ in 0..3 {
-                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                        if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes, Some(self.departing_glides)) {
                             break;
                         }
                         text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides);

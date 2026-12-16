@@ -572,8 +572,9 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
     let infos = analysis.char_info();
     let char_count = infos.len();
     if char_count == 0 { return Vec::new(); }
+    let has_splitting_box = inline_boxes.iter().any(|b| !b.is_transparent_overlay());
     if analysis.is_plain_ascii && analysis.bidi_levels().is_empty() && analysis.paragraph_level().is_ltr()
-        && !flattened.has_multiple_styles && inline_boxes.is_empty()
+        && !flattened.has_multiple_styles && !has_splitting_box
     {
         let style_index = flattened.runs.first().map_or(0, |r| r.style_index);
         return vec![ItemizedSegment {
@@ -591,9 +592,16 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
         let start_lvl = analysis.level_at(seg_start_c);
         let mut resolved_script = infos[seg_start_c].script;
         let _ = chars.next();
-        while box_idx < inline_boxes.len() && inline_boxes[box_idx].index <= seg_start_b { box_idx += 1; }
+        while box_idx < inline_boxes.len()
+            && (inline_boxes[box_idx].is_transparent_overlay() || inline_boxes[box_idx].index <= seg_start_b)
+        {
+            box_idx += 1;
+        }
         let (end_c, end_b) = loop {
             let Some(&(ci, (bi, _))) = chars.peek() else { break (char_count, text.len()) };
+            while box_idx < inline_boxes.len() && inline_boxes[box_idx].is_transparent_overlay() {
+                box_idx += 1;
+            }
             if box_idx < inline_boxes.len() && inline_boxes[box_idx].index == bi { break (ci, bi); }
             let si = flattened.char_style_index(ci);
             if si != start_si && !flattened.styles[si as usize].same_shaping_as(start_style) { break (ci, bi); }
