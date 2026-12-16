@@ -11,19 +11,25 @@
 //!    `Transition::opacity()`, with no explicit opacity/blur/effect modifiers) independently
 //!    registers `LAYER_EFFECTS_HOOK` and emits balanced `Kind::Layer` / `Kind::LayerEnd` pairs
 //!    mid-fade on both enter and exit.
-//! 4. Direct mutable pointer, hover, long-press, secondary-press, keyboard, and custom native menu
-//!    entry points each independently register `LAYER_EFFECTS_HOOK` from an unregistered process.
+//! 4. Focusing a `text_input` inside a plain `scroll` viewport (with zero `effect*` or
+//!    `on_press` modifiers) mounts a focus-gated two-child row mid-fade via click and `Tx::focus`
+//!    and runs `Renderer::prepare_ui` without panicking.
+//! 5. Direct mutable pointer, hover, long-press, secondary-press, keyboard, text-input, focus,
+//!    paste, selectable-text, virtual-rows, and custom native menu entry points each independently
+//!    register `LAYER_EFFECTS_HOOK` from an unregistered process.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::process::Command;
 
+use rune::render::{Gpu, OFFSCREEN_FORMAT};
 use rune::{
     App, AppSpec, BackGestureHandler, Color, Cx, El, Env, ErasedMenuItem, MenuActionHandler,
-    MenuItem, PointerLockHandler, SecretEditLens, SecretInput, Tx, col, el, text,
+    MenuItem, PasteHandler, PointerLockHandler, Runtime, ScrollSpec, SecretEditLens, SecretInput,
+    TextEdit, TextStyle, Tx, col, el, row, text, text_input,
 };
-use rune_render::Kind;
 use rune_render::layers::layer_effects_registered;
+use rune_render::{Kind, Renderer};
 
 const CHILD_ENV: &str = "RUNE_LAYER_HOOK_CASE";
 
@@ -87,6 +93,45 @@ fn toggle_view(state: &ToggleApp, _: &mut Cx<ToggleApp>) -> El {
         );
     }
     root
+}
+
+#[derive(Default)]
+struct FieldScrollApp {
+    edit: TextEdit,
+}
+
+fn field_scroll_view(state: &FieldScrollApp, _: &mut Cx<FieldScrollApp>) -> El {
+    let mut list = col()
+        .size(240.0, 160.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(
+            text_input(&state.edit, TextStyle::new(14.0, 400.0))
+                .key("field")
+                .size(200.0, 32.0)
+                .on_edit(|s: &mut FieldScrollApp| &mut s.edit),
+        );
+    if state.edit.focused {
+        list = list.child(
+            row()
+                .key("focus-actions")
+                .size(200.0, 32.0)
+                .child(el().key("badge-a").size(60.0, 24.0).fill(Color::WHITE))
+                .child(el().key("badge-b").size(60.0, 24.0).fill(Color::BLACK)),
+        );
+    }
+    list
+}
+
+fn prepare_ui_if_gpu<S: 'static>(
+    gpu: Option<&Gpu>,
+    renderer: Option<&mut Renderer>,
+    rt: &mut Runtime<S>,
+    size: (u32, u32),
+) {
+    if let (Some(gpu), Some(renderer)) = (gpu, renderer) {
+        let paint = rt.paint_buffers_mut();
+        renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
+    }
 }
 
 fn run_flat_case() {
@@ -183,6 +228,80 @@ fn run_press_toggle_fade_case() {
     );
 }
 
+fn run_focus_text_input_in_scroll_case() {
+    let mut rt = App::new(AppSpec::new(
+        "FieldScroll",
+        (240.0, 160.0),
+        FieldScrollApp::default,
+        field_scroll_view,
+    ))
+    .headless_runtime((240.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(
+        layer_effects_registered(),
+        "text_input inside plain scroll must register LAYER_EFFECTS_HOOK"
+    );
+    assert!(!rt.state.edit.focused);
+
+    let gpu = Gpu::test_headless();
+    let mut renderer = gpu.as_ref().map(|g| Renderer::new(&g.device, OFFSCREEN_FORMAT));
+    prepare_ui_if_gpu(gpu.as_ref(), renderer.as_mut(), &mut rt, (240, 160));
+
+    // Focus via pointer click and step mid-fade while preparing UI on the GPU renderer.
+    rt.pointer_down(20.0, 16.0);
+    rt.pointer_up(20.0, 16.0);
+    let mut saw_click_layer = false;
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+        let (opens, closes) = layer_counts(rt.instances());
+        if opens > 0 && opens == closes {
+            prepare_ui_if_gpu(gpu.as_ref(), renderer.as_mut(), &mut rt, (240, 160));
+            saw_click_layer = true;
+            break;
+        }
+    }
+    assert!(rt.state.edit.focused, "clicking text_input must focus field");
+    assert!(
+        saw_click_layer,
+        "click-focused text_input mounting two-child row mid-fade must emit balanced Kind::Layer"
+    );
+
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    // Blur and settle, then refocus via Tx::focus + animated commit and prepare mid-fade.
+    rt.update(|_, tx| tx.blur());
+    for _ in 0..120 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!(!rt.state.edit.focused, "tx.blur must unfocus field");
+
+    rt.update(|_, tx| {
+        tx.focus("field", false);
+        tx.animated();
+    });
+    let mut saw_tx_focus_layer = false;
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+        let (opens, closes) = layer_counts(rt.instances());
+        if opens > 0 && opens == closes {
+            prepare_ui_if_gpu(gpu.as_ref(), renderer.as_mut(), &mut rt, (240, 160));
+            saw_tx_focus_layer = true;
+            break;
+        }
+    }
+    assert!(rt.state.edit.focused, "tx.focus must focus field");
+    assert!(
+        saw_tx_focus_layer,
+        "tx.focus mounting two-child row mid-fade must emit balanced Kind::Layer"
+    );
+}
+
 fn run_child_case(case: &str) {
     assert!(
         !layer_effects_registered(),
@@ -204,6 +323,57 @@ fn run_child_case(case: &str) {
             run_effect_case(case, |e| e.effect_fallback_border(1.0, Color::BLACK))
         }
         "press_toggle_fade" => run_press_toggle_fade_case(),
+        "focus_text_input_in_scroll" => run_focus_text_input_in_scroll_case(),
+        "text_input" => {
+            let edit = TextEdit::new("");
+            let _ = text_input(&edit, TextStyle::new(14.0, 400.0));
+            assert!(
+                layer_effects_registered(),
+                "unbound text_input must register LAYER_EFFECTS_HOOK"
+            );
+        }
+        "tx_focus" => {
+            let mut tx = Tx::default();
+            tx.focus("field", false);
+            assert!(layer_effects_registered(), "Tx::focus must register LAYER_EFFECTS_HOOK");
+        }
+        "on_submit" => {
+            let _ = el().on_submit(|_: &mut (), _: &mut Tx| {});
+            assert!(layer_effects_registered(), "El::on_submit must register LAYER_EFFECTS_HOOK");
+        }
+        "chain_on_focus_change" => {
+            let _ = el().chain_on_focus_change(|_: &mut (), _, _: &mut Tx| {});
+            assert!(
+                layer_effects_registered(),
+                "El::chain_on_focus_change must register LAYER_EFFECTS_HOOK"
+            );
+        }
+        "paste_handler" => {
+            let _ = PasteHandler::new(|_: &mut (), _, _: &mut Tx| {});
+            assert!(
+                layer_effects_registered(),
+                "PasteHandler::new must register LAYER_EFFECTS_HOOK"
+            );
+        }
+        "selectable" => {
+            let _ = text("copyable").selectable(true);
+            assert!(
+                layer_effects_registered(),
+                "El::selectable(true) must register LAYER_EFFECTS_HOOK"
+            );
+        }
+        "virtual_rows" => {
+            let _ = col().virtual_rows(
+                1,
+                24.0,
+                |_: &(), _| "r0".into(),
+                |_: &(), _| el(),
+            );
+            assert!(
+                layer_effects_registered(),
+                "El::virtual_rows must register LAYER_EFFECTS_HOOK"
+            );
+        }
         "on_hover" => {
             let _ = el().on_hover(|_: &mut ()| {});
             assert!(layer_effects_registered(), "El::on_hover must register LAYER_EFFECTS_HOOK");
@@ -305,6 +475,14 @@ fn layer_effects_hook_isolation_matrix() {
         "effect_fallback",
         "effect_fallback_border",
         "press_toggle_fade",
+        "focus_text_input_in_scroll",
+        "text_input",
+        "tx_focus",
+        "on_submit",
+        "chain_on_focus_change",
+        "paste_handler",
+        "selectable",
+        "virtual_rows",
         "on_hover",
         "on_hover_change",
         "on_pointer_move",

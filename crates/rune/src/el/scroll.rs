@@ -262,13 +262,13 @@ impl El {
 
     #[inline(never)]
     fn set_on_at_bottom_inner(mut self, f: AtBottomFn) -> Self {
-        self.handlers.on_at_bottom = Some(f);
+        rune_render::layers::register_layer_effects(); self.handlers.on_at_bottom = Some(f);
         self
     }
 
     #[inline(never)]
     fn set_on_growth_settled_inner(mut self, f: crate::el::PressFn) -> Self {
-        self.handlers.on_growth_settled = Some(f);
+        rune_render::layers::register_layer_effects(); self.handlers.on_growth_settled = Some(f);
         self
     }
 
@@ -279,7 +279,7 @@ impl El {
         frame: Option<&str>,
         f: AtBottomFn,
     ) -> Self {
-        let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| {
+        rune_render::layers::register_layer_effects(); let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| {
             FarFromBottomBasis::Frame(Rc::from(k))
         });
         self.handlers.on_far_from_bottom = Some((min, basis, f));
@@ -288,13 +288,13 @@ impl El {
 
     #[inline(never)]
     fn set_on_scroll_tail_gap_inner(mut self, margin: f32, f: AtBottomFn) -> Self {
-        self.handlers.on_far_from_bottom = Some((margin.max(0.0), FarFromBottomBasis::Fixed, f));
+        rune_render::layers::register_layer_effects(); self.handlers.on_far_from_bottom = Some((margin.max(0.0), FarFromBottomBasis::Fixed, f));
         self
     }
 
     #[inline(never)]
     fn set_on_near_top_inner(mut self, threshold: f32, f: AtBottomFn) -> Self {
-        self.handlers.on_near_top = Some((threshold.max(0.0), f));
+        rune_render::layers::register_layer_effects(); self.handlers.on_near_top = Some((threshold.max(0.0), f));
         self
     }
 
