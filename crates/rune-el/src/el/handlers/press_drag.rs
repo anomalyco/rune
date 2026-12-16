@@ -167,7 +167,7 @@ impl El {
 
     #[inline(never)]
     fn on_secondary_press_inner(mut self, handler: PointerFn) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_secondary_press = Some(handler);
         self
     }
@@ -199,14 +199,14 @@ impl El {
     /// Move commits are instant unless the handler calls [`Tx::animated`].
     #[inline]
     pub fn on_drag<S: 'static>(self, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.on_drag_handler(DragHandler::new(f))
     }
     /// [`El::on_drag`] for a component that doesn't read the app's state (a scroll bar that
     /// only scrolls through its `Tx`), so it works in any app.
     #[inline]
     pub fn on_drag_any(self, f: impl Fn(&mut Drag, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.on_drag_handler(DragHandler::any(f))
     }
     /// Drag this element out of the window into another app, as a file, image or text. Once
@@ -257,7 +257,7 @@ impl El {
     #[inline(never)]
     fn drag_out_inner(mut self, handler: DragOutFn) -> Self {
         crate::el::used::mark_drag_out();
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.drag_out = Some(handler);
         self
     }
