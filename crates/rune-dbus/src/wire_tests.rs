@@ -511,3 +511,100 @@ fn value_signature_and_encode_reject_invalid_containers_and_mismatched_elements(
     assert_eq!(valid_var_dict.value_signature().unwrap().as_str(), "a{sv}");
     assert!(valid_var_dict.encode(&mut Encoder::new()).is_ok());
 }
+
+#[test]
+fn bytes_and_nested_dict_match_max_depth_across_encoder_and_signature() {
+    fn wrap_structs(mut val: Value, count: usize) -> Value {
+        for _ in 0..count {
+            val = Value::Struct(vec![val]);
+        }
+        val
+    }
+    fn nest_byte_vec(enc: &mut Encoder, count: usize) -> crate::Result<()> {
+        if count == 0 {
+            Vec::from([7u8]).encode(enc)
+        } else {
+            enc.write_struct(|e| nest_byte_vec(e, count - 1))
+        }
+    }
+    fn nest_typed_dicts(mut val: Value, count: usize) -> Value {
+        for _ in 0..count {
+            let v_sig = val.value_signature().unwrap();
+            val = Value::Dict(
+                Signature::from_static("s"),
+                v_sig,
+                vec![(Value::Str("k".into()), val)],
+            );
+        }
+        val
+    }
+    fn nest_var_dicts(mut val: Value, count: usize) -> Value {
+        for _ in 0..count {
+            val = Value::Dict(
+                Signature::from_static("s"),
+                Signature::from_static("v"),
+                vec![(Value::Str("k".into()), val)],
+            );
+        }
+        val
+    }
+
+    // `Value::Bytes`, `Vec<u8>`, and `Array("ay", [Bytes])` count 1 container per array.
+    let bytes_64 = wrap_structs(Value::Bytes(vec![7]), 63);
+    let bytes_65 = wrap_structs(Value::Bytes(vec![7]), 64);
+    assert!(bytes_64.value_signature().is_ok());
+    assert!(Encoder::new().write_value_raw(&bytes_64).is_ok());
+    assert!(matches!(bytes_65.value_signature(), Err(Error::Protocol(_))));
+    assert!(matches!(Encoder::new().write_value_raw(&bytes_65), Err(Error::Protocol(_))));
+    assert!(nest_byte_vec(&mut Encoder::new(), 63).is_ok());
+    assert!(matches!(nest_byte_vec(&mut Encoder::new(), 64), Err(Error::Protocol(_))));
+
+    let bytes_arr = Value::Array(Signature::from_static("ay"), vec![Value::Bytes(vec![7])]);
+    let bytes_arr_64 = wrap_structs(bytes_arr.clone(), 62);
+    let bytes_arr_65 = wrap_structs(bytes_arr, 63);
+    assert!(bytes_arr_64.value_signature().is_ok());
+    assert!(Encoder::new().write_value_raw(&bytes_arr_64).is_ok());
+    assert!(matches!(bytes_arr_65.value_signature(), Err(Error::Protocol(_))));
+    assert!(matches!(Encoder::new().write_value_raw(&bytes_arr_65), Err(Error::Protocol(_))));
+
+    // Typed `Value::Dict` counts +2 (array + dict entry struct): 32 * 2 = 64.
+    let dict_64 = nest_typed_dicts(Value::U8(1), 32);
+    let dict_65 = Value::Struct(vec![dict_64.clone()]);
+    let dict_sig = dict_64.value_signature().unwrap();
+    let mut raw = Encoder::new();
+    assert!(raw.write_value_raw(&dict_64).is_ok());
+    assert!(new_decoder(raw.as_bytes(), false).decode_value_with_sig(dict_sig.as_str()).is_ok());
+    assert!(matches!(dict_65.value_signature(), Err(Error::Protocol(_))));
+    assert!(matches!(Encoder::new().write_value_raw(&dict_65), Err(Error::Protocol(_))));
+    assert!(matches!(dict_64.encode(&mut Encoder::new()), Err(Error::Protocol(_))));
+
+    // `a{sv}` counts +3 per entry (array + dict entry struct + implicit variant): 21 * 3 = 63.
+    let empty_dict =
+        Value::Dict(Signature::from_static("s"), Signature::from_static("y"), Vec::new());
+    let one_dict = Value::Dict(
+        Signature::from_static("s"),
+        Signature::from_static("y"),
+        vec![(Value::Str("k".into()), Value::U8(1))],
+    );
+    let empty_var_arr = Value::Array(Signature::from_static("v"), Vec::new());
+    let one_var_arr = Value::Array(Signature::from_static("v"), vec![Value::U8(1)]);
+    let empty_byte_arr = Value::Array(Signature::from_static("y"), Vec::new());
+
+    for leaf in [Value::U8(1), empty_dict.clone(), empty_var_arr] {
+        let ok = nest_var_dicts(leaf, 21);
+        assert!(ok.value_signature().is_ok());
+        assert!(Encoder::new().write_value_raw(&ok).is_ok());
+    }
+    assert!(nest_var_dicts(Value::U8(1), 21).encode(&mut Encoder::new()).is_ok());
+    for leaf in [
+        one_dict,
+        one_var_arr,
+        Value::Struct(vec![empty_dict]),
+        Value::Struct(vec![empty_byte_arr]),
+        Value::Struct(vec![Value::Bytes(Vec::new())]),
+    ] {
+        let err = nest_var_dicts(leaf, 21);
+        assert!(matches!(err.value_signature(), Err(Error::Protocol(_))));
+        assert!(matches!(Encoder::new().write_value_raw(&err), Err(Error::Protocol(_))));
+    }
+}

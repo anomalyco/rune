@@ -201,12 +201,14 @@ impl Encoder {
 
     /// Writes a raw byte slice as a D-Bus `"ay"` byte array in O(1) without per-byte overhead.
     pub fn write_byte_array(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > MAX_ARRAY_LEN {
-            return Err(Error::Protocol("D-Bus byte array exceeds 64 MiB limit".into()));
-        }
-        self.write_u32(bytes.len() as u32);
-        self.buf.extend_from_slice(bytes);
-        Ok(())
+        self.enter_depth(|enc| {
+            if bytes.len() > MAX_ARRAY_LEN {
+                return Err(Error::Protocol("D-Bus byte array exceeds 64 MiB limit".into()));
+            }
+            enc.write_u32(bytes.len() as u32);
+            enc.buf.extend_from_slice(bytes);
+            Ok(())
+        })
     }
 
     /// Enters a nested container (struct, array, dict entry, variant) enforcing [`MAX_DEPTH`].
