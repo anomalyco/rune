@@ -8,9 +8,10 @@ use std::fmt::Write as _;
 
 use super::helpers::{entry_stage, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
 use super::matrix::emit_cbuffer_global;
+use super::texture::hlsl_storage_tex_elem;
 use super::{HlslOptions, HlslWriter};
 use crate::wgsl::WgslError;
-use crate::wgsl::ast::{AccessMode, AddressSpace, Expr, FnDecl, Stmt, TemplateArg};
+use crate::wgsl::ast::{AccessMode, AddressSpace, Expr, FnDecl, Stmt, TemplateArg, TypeExpr};
 use crate::wgsl::check::{GlobalBindingInfo, Type, ValidatedModule};
 
 /// First free sampler register in `space0` past DX12's reserved `s0..s4095` sampler heap ranges.
@@ -408,7 +409,19 @@ impl<'a> HlslWriter<'a> {
 
         let use_heap = !self.opts.sampler_index_buffers.is_empty();
         if use_heap {
+            let has_heap_cmp = globals.iter().any(|g| {
+                self.reachable.includes_global(&g.name)
+                    && g.ty == Type::SamplerComparison
+                    && self.opts.sampler_index_buffers.contains_key(&g.group.unwrap_or(0))
+            });
             self.out.push_str("SamplerState _SamplerHeap[2048] : register(s0, space0);\n");
+            if has_heap_cmp {
+                // Aliases the same 2048-slot DX12 sampler heap at `s2048..s4095, space0`
+                // (`Dx12PipelineLayout` binds both ranges at descriptor offset 0).
+                self.out.push_str(
+                    "SamplerComparisonState _SamplerCmpHeap[2048] : register(s2048, space0);\n",
+                );
+            }
             for (&group, &(sp, reg)) in &self.opts.sampler_index_buffers {
                 writeln!(
                     self.out,
@@ -454,12 +467,13 @@ impl<'a> HlslWriter<'a> {
                 Type::Sampler | Type::SamplerComparison => {
                     if self.opts.sampler_index_buffers.contains_key(&key.0) {
                         let ord = sampler_ordinals.get(g.name.as_str()).copied().unwrap_or(0);
-                        writeln!(
-                            self.out,
-                            "#define {} _SamplerHeap[_SamplerIdx_{}[{ord}]]",
-                            g.name, key.0
-                        )
-                        .ok();
+                        let heap = if g.ty == Type::SamplerComparison {
+                            "_SamplerCmpHeap"
+                        } else {
+                            "_SamplerHeap"
+                        };
+                        writeln!(self.out, "#define {} {heap}[_SamplerIdx_{}[{ord}]]", g.name, key.0)
+                            .ok();
                     } else {
                         let (sp, reg) = match explicit {
                             Some((sp, reg)) => {
@@ -495,42 +509,63 @@ impl<'a> HlslWriter<'a> {
                     }
                     emitted_any = true;
                 }
-                Type::Texture2d(s) => {
+                Type::Texture2d(s)
+                | Type::Texture3d(s)
+                | Type::Texture2dArray(s)
+                | Type::TextureCube(s) => {
                     let (sp, reg) = match explicit {
                         Some(sr) => sr,
                         None => alloc_reg(&mut srv, &mut occupied.srv, 't')?,
                     };
+                    let kind = match &g.ty {
+                        Type::Texture2d(_) => {
+                            let is_ms = matches!(
+                                self.global_ast_type(&g.name),
+                                Some(TypeExpr::Template { name, .. }) if name == "texture_multisampled_2d"
+                            );
+                            if is_ms { "Texture2DMS" } else { "Texture2D" }
+                        }
+                        Type::Texture3d(_) => "Texture3D",
+                        Type::Texture2dArray(_) => "Texture2DArray",
+                        Type::TextureCube(_) => {
+                            let is_arr = matches!(
+                                self.global_ast_type(&g.name),
+                                Some(TypeExpr::Template { name, .. }) if name == "texture_cube_array"
+                            );
+                            if is_arr { "TextureCubeArray" } else { "TextureCube" }
+                        }
+                        _ => unreachable!(),
+                    };
                     writeln!(
                         self.out,
-                        "Texture2D<{}4> {} : register(t{reg}, space{sp});",
+                        "{kind}<{}4> {} : register(t{reg}, space{sp});",
                         hlsl_scalar(*s),
                         g.name
                     )
                     .ok();
                     emitted_any = true;
                 }
-                Type::Texture3d(s) => {
+                Type::TextureDepth2d => {
                     let (sp, reg) = match explicit {
                         Some(sr) => sr,
                         None => alloc_reg(&mut srv, &mut occupied.srv, 't')?,
                     };
-                    writeln!(
-                        self.out,
-                        "Texture3D<{}4> {} : register(t{reg}, space{sp});",
-                        hlsl_scalar(*s),
-                        g.name
-                    )
-                    .ok();
+                    let ty = self
+                        .global_ast_type(&g.name)
+                        .map(|te| self.hlsl_type_expr(te))
+                        .unwrap_or_else(|| "Texture2D<float>".to_owned());
+                    writeln!(self.out, "{ty} {} : register(t{reg}, space{sp});", g.name).ok();
                     emitted_any = true;
                 }
-                Type::TextureStorage2d { .. } => {
+                Type::TextureStorage2d { format, .. } => {
                     let (sp, reg) = match explicit {
                         Some(sr) => sr,
                         None => alloc_reg(&mut uav, &mut occupied.uav, 'u')?,
                     };
+                    let elem = hlsl_storage_tex_elem(format);
                     writeln!(
                         self.out,
-                        "RWTexture2D<float4> {} : register(u{reg}, space{sp});",
+                        "RWTexture2D<{elem}> {} : register(u{reg}, space{sp});",
                         g.name
                     )
                     .ok();

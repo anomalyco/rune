@@ -14,6 +14,12 @@ use crate::wgsl::ast::*;
 use crate::wgsl::lexer::Span;
 use crate::wgsl::{WgslError, WgslStage};
 
+#[path = "tex_builtins.rs"]
+mod tex_builtins;
+#[cfg(test)]
+#[path = "texture_type_tests.rs"]
+mod texture_type_tests;
+
 #[derive(Clone, Debug)]
 pub(super) struct Binding {
     ty: Type,
@@ -715,13 +721,9 @@ impl<'a> BodyChecker<'a> {
                     _ => Type::Vec(2, Scalar::U32),
                 }
             }
-            "textureSample" | "textureSampleBias" | "textureSampleCompare"
-            | "textureSampleCompareLevel" | "textureSampleGrad" | "textureSampleLevel"
-            | "textureSampleBaseClampToEdge" | "textureLoad" | "textureGather"
-            | "textureGatherCompare" => Type::Vec(4, Scalar::F32),
             "textureStore" | "workgroupBarrier" | "storageBarrier" | "textureBarrier"
             | "atomicStore" => Type::Void,
-            _ => return Ok(None),
+            _ => return Ok(tex_builtins::resolve_texture_builtin_return(callee, arg_tys)),
         };
         Ok(Some(ty))
     }

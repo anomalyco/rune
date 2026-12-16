@@ -13,6 +13,7 @@ mod bindings;
 mod helpers;
 mod io;
 mod matrix;
+mod texture;
 #[cfg(test)]
 mod binding_tests;
 use bindings::{Reachability, collect_reachability, collect_stmt_local_names};
@@ -612,7 +613,7 @@ impl<'a> HlslWriter<'a> {
 
     fn emit_call(&self, callee: &str, template_args: &[TemplateArg], args: &[Expr]) -> String {
         let a: Vec<String> = args.iter().map(|e| self.emit_expr(e)).collect();
-        if let Some(builtin) = emit_hlsl_builtin_call(callee, &a) {
+        if let Some(builtin) = self.emit_hlsl_builtin_call(callee, args, &a) {
             return builtin;
         }
         match callee {

@@ -16,6 +16,8 @@ mod calls;
 mod fn_emit;
 mod layout;
 mod matrix;
+mod texture;
+pub(crate) use texture::{is_ast_ms_2d, spv_sampled_scalar};
 #[cfg(test)]
 pub(crate) use matrix::{
     DEC_COL_MAJOR, DEC_MATRIX_STRIDE, GLSL_DETERMINANT, OP_MATRIX_TIMES_MATRIX,
@@ -223,10 +225,10 @@ pub(crate) enum SpvType {
     Struct { name: String, mode: StructLayoutMode },
     /// Wrapper block struct for a buffer global whose WGSL type is a non-struct (e.g. `array<u32>`).
     WrapBlock { elem: Box<SpvType>, non_writable: bool, uniform: bool },
-    Image2dSampled,
+    Image2dSampled(Scalar, bool),
     Image2dStorageRgba8,
     Sampler,
-    SampledImage2d,
+    SampledImage2d(Scalar),
     Ptr(u32, Box<SpvType>),
     Fn(Box<SpvType>, Vec<SpvType>),
 }
@@ -244,6 +246,7 @@ pub(crate) struct GlobalHandle {
     pub(crate) ty: Type,
     /// True when the backing SPIR-V variable is a single-member wrapper block struct.
     pub(crate) wrapped_block: bool,
+    pub(crate) ms: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -367,7 +370,7 @@ impl<'a> SpvBuilder<'a> {
                 stride: if in_block { Some(*stride) } else { None },
             },
             Type::Struct(name) => SpvType::Struct { name: name.clone(), mode },
-            Type::Texture2d(_) => SpvType::Image2dSampled,
+            Type::Texture2d(s) => SpvType::Image2dSampled(spv_sampled_scalar(*s), false),
             Type::TextureStorage2d { .. } => SpvType::Image2dStorageRgba8,
             Type::Sampler | Type::SamplerComparison => SpvType::Sampler,
             other => {
@@ -445,11 +448,12 @@ impl<'a> SpvBuilder<'a> {
             SpvType::WrapBlock { elem, non_writable, uniform } => {
                 self.intern_wrap_block(elem, *non_writable, *uniform)?
             }
-            SpvType::Image2dSampled => {
-                let f32_id = self.intern_type(SpvType::F32)?;
+            SpvType::Image2dSampled(s, ms) => {
+                let st = match s { Scalar::I32 => SpvType::I32, Scalar::U32 => SpvType::U32, _ => SpvType::F32 };
+                let elem = self.intern_type(st)?;
                 let id = self.alloc_id();
-                // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
-                push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, f32_id, 1, 0, 0, 0, 1, 0]);
+                // Dim=2D(1), Depth=0, Arrayed=0, MS=0|1, Sampled=1, Format=Unknown(0)
+                push_inst(&mut self.types_consts, OP_TYPE_IMAGE, &[id, elem, 1, 0, 0, u32::from(*ms), 1, 0]);
                 id
             }
             SpvType::Image2dStorageRgba8 => {
@@ -464,8 +468,8 @@ impl<'a> SpvBuilder<'a> {
                 push_inst(&mut self.types_consts, OP_TYPE_SAMPLER, &[id]);
                 id
             }
-            SpvType::SampledImage2d => {
-                let img = self.intern_type(SpvType::Image2dSampled)?;
+            SpvType::SampledImage2d(s) => {
+                let img = self.intern_type(SpvType::Image2dSampled(*s, false))?;
                 let id = self.alloc_id();
                 push_inst(&mut self.types_consts, OP_TYPE_SAMPLED_IMAGE, &[id, img]);
                 id
@@ -583,7 +587,7 @@ impl<'a> SpvBuilder<'a> {
                     )
                 }
                 AddressSpace::Handle => {
-                    let inner = self.spv_type_for(&g.ty, false)?;
+                    let inner = self.handle_spv_type(&g.ty, self.global_is_ms_2d(&g.name))?;
                     (SC_UNIFORM_CONSTANT, inner, false)
                 }
                 AddressSpace::Private => {
@@ -604,9 +608,10 @@ impl<'a> SpvBuilder<'a> {
             if matches!(g.ty, Type::TextureStorage2d { access: AccessMode::Write, .. }) {
                 // Storage texture write-only needs no extra decoration for Vulkan 1.1.
             }
+            let ms = sc == SC_UNIFORM_CONSTANT && self.global_is_ms_2d(&g.name);
             self.globals.insert(
                 g.name.clone(),
-                GlobalHandle { var_id, storage_class: sc, ty: g.ty.clone(), wrapped_block: wrapped },
+                GlobalHandle { var_id, storage_class: sc, ty: g.ty.clone(), wrapped_block: wrapped, ms },
             );
         }
 
@@ -742,7 +747,7 @@ pub(crate) fn resolve_ast_type(module: &ValidatedModule, expr: &TypeExpr) -> Res
                 let len = matrix::resolve_array_len(module, args.get(1))?;
                 Ok(Type::Array { elem: Box::new(elem), len, stride: 0 })
             }
-            "texture_2d" => {
+            "texture_2d" | "texture_multisampled_2d" => {
                 let s = match args.first() {
                     Some(TemplateArg::Type(t)) => match resolve_ast_type(module, t)? {
                         Type::Scalar(s) => s,
