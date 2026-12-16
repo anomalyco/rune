@@ -515,44 +515,67 @@ pub fn step_keyboard_in_groups(
         return None;
     }
 
-    let mut slots = Vec::new();
+    let slot_span = |g: &SortableGroupBounds| -> (bool, u128) {
+        let is_origin = origin_group == Some(g.id.as_str());
+        if g.collapsed && !is_origin {
+            (true, 1)
+        } else if is_origin {
+            (false, g.item_count as u128)
+        } else {
+            (false, g.item_count as u128 + 1)
+        }
+    };
+
+    let mut total_slots: u128 = 0;
+    let mut current_pos: Option<u128> = None;
     for g in groups {
         if g.locked {
             continue;
         }
-        let is_origin = origin_group == Some(g.id.as_str());
-        if g.collapsed && !is_origin {
-            slots.push(SortableTarget::header(g.id.clone(), g.item_count));
+        let (is_header, count) = slot_span(g);
+        if current_pos.is_none() && current_group == Some(g.id.as_str()) {
+            let local = if is_header {
+                (current_index == g.item_count).then_some(0)
+            } else {
+                let idx = current_index as u128;
+                (idx < count).then_some(idx)
+            };
+            if let Some(local) = local {
+                current_pos = Some(total_slots.saturating_add(local));
+            }
+        }
+        total_slots = total_slots.saturating_add(count);
+    }
+
+    let pos = current_pos?;
+    let last_slot = total_slots.checked_sub(1)?;
+    let next_pos = if delta == isize::MIN {
+        0
+    } else if delta == isize::MAX {
+        last_slot
+    } else if delta < 0 {
+        pos.saturating_sub(delta.unsigned_abs() as u128)
+    } else {
+        pos.saturating_add(delta.unsigned_abs() as u128).min(last_slot)
+    };
+
+    let mut cursor: u128 = 0;
+    for g in groups {
+        if g.locked {
             continue;
         }
-        if is_origin {
-            if g.item_count == 0 {
-                continue;
-            }
-            for idx in 0..g.item_count {
-                slots.push(SortableTarget::gap(Some(g.id.clone()), idx));
-            }
-        } else {
-            for idx in 0..=g.item_count {
-                slots.push(SortableTarget::gap(Some(g.id.clone()), idx));
-            }
+        let (is_header, count) = slot_span(g);
+        let end = cursor.saturating_add(count);
+        if next_pos < end {
+            return Some(if is_header {
+                SortableTarget::header(g.id.clone(), g.item_count)
+            } else {
+                SortableTarget::gap(Some(g.id.clone()), (next_pos - cursor) as usize)
+            });
         }
+        cursor = end;
     }
-
-    if slots.is_empty() {
-        return None;
-    }
-
-    let pos = slots
-        .iter()
-        .position(|s| s.group.as_deref() == current_group && s.index == current_index)?;
-
-    let next_pos = if delta < 0 {
-        pos.saturating_sub(delta.unsigned_abs())
-    } else {
-        pos.saturating_add(delta as usize).min(slots.len() - 1)
-    };
-    slots.into_iter().nth(next_pos)
+    None
 }
 
 /// Applies a single-item move from `from` to post-removal index `to`.

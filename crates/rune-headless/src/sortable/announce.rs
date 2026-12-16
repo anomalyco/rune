@@ -168,7 +168,7 @@ fn target_group_total(
 ) -> usize {
     match target_group.and_then(|id| groups.iter().find(|g| g.id == id)) {
         Some(g) if target_group == origin_group => g.item_count.max(1),
-        Some(g) => g.item_count + 1,
+        Some(g) => g.item_count.saturating_add(1),
         None => 1,
     }
 }
@@ -284,7 +284,11 @@ impl SortableState {
                     *len = target_group_total(gs, origin_group.as_deref(), cur_group.as_deref());
                 } else {
                     let max_idx = (*len).saturating_sub(1);
-                    let next_idx = if delta < 0 {
+                    let next_idx = if delta == isize::MIN {
+                        0
+                    } else if delta == isize::MAX {
+                        max_idx
+                    } else if delta < 0 {
                         current_index.saturating_sub(delta.unsigned_abs())
                     } else {
                         current_index.saturating_add(delta as usize).min(max_idx)
@@ -294,7 +298,7 @@ impl SortableState {
                     }
                     *current_index = next_idx;
                 }
-                Some((label.clone(), cur_group.clone(), *current_index + 1, *len))
+                Some((label.clone(), cur_group.clone(), current_index.saturating_add(1), *len))
             } else {
                 None
             };
@@ -344,7 +348,7 @@ impl SortableState {
                     let dst = if kf.is_prev {
                         index.saturating_sub(1)
                     } else {
-                        (index + 1).min(src_len - 1)
+                        index.saturating_add(1).min(src_len - 1)
                     };
                     if dst == index {
                         return (true, Effects::none());
@@ -358,7 +362,7 @@ impl SortableState {
             let msg = self.format_announcement(SortableAnnouncement::Moved {
                 label,
                 group: grp_lbl,
-                position: to_index + 1,
+                position: to_index.saturating_add(1),
                 total,
             });
             self.set_announcement(&msg);
@@ -378,7 +382,7 @@ impl SortableState {
             let msg = self.format_announcement(SortableAnnouncement::Lifted {
                 label,
                 group: src_label,
-                position: index + 1,
+                position: index.saturating_add(1),
                 total: src_len,
             });
             self.set_announcement(&msg);
@@ -438,7 +442,7 @@ impl SortableState {
         let msg = self.format_announcement(SortableAnnouncement::Dropped {
             label: &label,
             group: group_lbl,
-            position: current_index + 1,
+            position: current_index.saturating_add(1),
             total: len,
         });
         self.set_announcement(&msg);
@@ -487,7 +491,7 @@ pub fn aria_sortable_item(
         .role("listitem")
         .label(label)
         .focusable(true)
-        .position_in_set(index + 1, count)
+        .position_in_set(index.saturating_add(1), count)
         .focus_selected(grabbed);
     if grabbed {
         e = e.role_description_static("reorderable item, grabbed");
