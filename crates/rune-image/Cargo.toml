@@ -131,7 +131,7 @@ rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "
 rune-avif-parse = { workspace = true, optional = true }
 yuv = { version = "0.8", optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
 rune-objc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

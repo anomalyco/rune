@@ -85,7 +85,7 @@ impl ImageCache {
     }
 
     /// Like [`ImageCache::load`], but enforces caller-supplied per-load [`ImageLimits`] (clamped
-    /// to Rune's global ceiling) during preflight, inside the native AVIF `rav1d` decoder
+    /// to Rune's global ceiling) during preflight, inside the native AVIF decoder
     /// (`frame_size_limit`), and before raster buffer allocation.
     ///
     /// Use this for preview surfaces, thumbnails, or untrusted feeds that should reject oversized

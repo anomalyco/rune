@@ -1,0 +1,410 @@
+//! Apple `ImageIO` (`CGImageSource`) + `CoreGraphics` (`CGBitmapContext`) AVIF still decoder.
+//!
+//! Supported natively on macOS 13+ and iOS 16+ with zero external dependencies (reusing
+//! `rune-objc`'s `CoreFoundation` wrappers and `CG*` geometry types). On older Apple OS versions
+//! lacking `"public.avif"` in `CGImageSourceCopyTypeIdentifiers`, decoding returns a graceful
+//! codec-unavailable [`ImageError`].
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::OnceLock;
+
+use super::super::limits::too_large;
+use super::super::{checked_rgba_bytes_with, unpremultiply_row};
+use super::{DecodedAvif, codec_unavailable, invalid};
+use crate::{ImageError, ImageLimits};
+use rune_objc::cf::{CFEqual, CFGetTypeID, CFNumberGetTypeID, CFRelease};
+use rune_objc::{
+    CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFString, CGFloat, CGPoint, CGRect, CGSize,
+    CfRef,
+};
+
+/// `kCGImageAlphaPremultipliedLast` (`1`) | `kCGBitmapByteOrder32Big` (`4 << 12`) -> `[R, G, B, A]`.
+const BITMAP_INFO_RGBA8_PREMUL: u32 = 1 | (4 << 12);
+/// `kCGBlendModeCopy` from `CoreGraphics/CGContext.h`.
+const K_CG_BLEND_MODE_COPY: i32 = 17;
+/// `CGImageAlphaInfo` opaque variants from `CoreGraphics/CGImage.h`.
+const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
+const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
+const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    static kCGImagePropertyPixelWidth: *const CFString;
+    static kCGImagePropertyPixelHeight: *const CFString;
+    static kCGImageSourceShouldCache: *const CFString;
+    static kCGImageSourceShouldCacheImmediately: *const CFString;
+
+    fn CGImageSourceCopyTypeIdentifiers() -> *const CFArray;
+    fn CGImageSourceCreateWithData(
+        data: *const CFData,
+        options: *const CFDictionary,
+    ) -> *const c_void;
+    fn CGImageSourceGetCount(isrc: *const c_void) -> usize;
+    fn CGImageSourceGetPrimaryImageIndex(isrc: *const c_void) -> usize;
+    fn CGImageSourceCopyPropertiesAtIndex(
+        isrc: *const c_void,
+        index: usize,
+        options: *const CFDictionary,
+    ) -> *const CFDictionary;
+    fn CGImageSourceCreateImageAtIndex(
+        isrc: *const c_void,
+        index: usize,
+        options: *const CFDictionary,
+    ) -> *const c_void;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceSRGB: *const c_void;
+
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *const c_void;
+    fn CGColorSpaceCreateDeviceRGB() -> *const c_void;
+    fn CGColorSpaceGetNumberOfComponents(space: *const c_void) -> usize;
+    fn CGColorSpaceRelease(space: *const c_void);
+
+    fn CGImageGetWidth(image: *const c_void) -> usize;
+    fn CGImageGetHeight(image: *const c_void) -> usize;
+    fn CGImageGetColorSpace(image: *const c_void) -> *const c_void;
+    fn CGImageGetAlphaInfo(image: *const c_void) -> u32;
+    fn CGImageCreateCopyWithColorSpace(image: *const c_void, space: *const c_void)
+    -> *const c_void;
+    fn CGImageRelease(image: *const c_void);
+
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *const c_void,
+        bitmap_info: u32,
+    ) -> *const c_void;
+    fn CGContextSetBlendMode(c: *const c_void, mode: i32);
+    fn CGContextDrawImage(c: *const c_void, rect: CGRect, image: *const c_void);
+    fn CGContextRelease(c: *const c_void);
+}
+
+struct CfOwned(NonNull<c_void>);
+
+impl CfOwned {
+    fn from_raw(ptr: *const c_void) -> Option<Self> {
+        NonNull::new(ptr.cast_mut()).map(Self)
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        self.0.as_ptr().cast_const()
+    }
+}
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a `+1` retained CoreFoundation / ImageIO handle released once here.
+        unsafe { CFRelease(self.as_ptr()) };
+    }
+}
+
+struct CgImage(NonNull<c_void>);
+
+impl CgImage {
+    fn from_raw(ptr: *const c_void) -> Option<Self> {
+        NonNull::new(ptr.cast_mut()).map(Self)
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        self.0.as_ptr().cast_const()
+    }
+}
+
+impl Drop for CgImage {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a `+1` retained `CGImageRef` released once here.
+        unsafe { CGImageRelease(self.as_ptr()) };
+    }
+}
+
+struct CgColorSpace(NonNull<c_void>);
+
+impl CgColorSpace {
+    fn srgb() -> Option<Self> {
+        // SAFETY: `kCGColorSpaceSRGB` is an immutable process-lifetime CoreGraphics `CFStringRef`;
+        // both creators return NULL or a `+1` retained `CGColorSpaceRef`.
+        let raw = unsafe {
+            let named = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if named.is_null() {
+                CGColorSpaceCreateDeviceRGB()
+            } else {
+                named
+            }
+        };
+        NonNull::new(raw.cast_mut()).map(Self)
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        self.0.as_ptr().cast_const()
+    }
+}
+
+impl Drop for CgColorSpace {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a `+1` retained `CGColorSpaceRef` released once here.
+        unsafe { CGColorSpaceRelease(self.as_ptr()) };
+    }
+}
+
+struct CgContext(NonNull<c_void>);
+
+impl CgContext {
+    /// # Safety
+    /// `data` must point to at least `height * bytes_per_row` writable, unaliased bytes for the
+    /// entire lifetime of the returned `CgContext`.
+    unsafe fn bitmap_rgba8(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bytes_per_row: usize,
+        space: &CgColorSpace,
+    ) -> Option<Self> {
+        // SAFETY: Caller guarantees `data` backs `height * bytes_per_row` writable bytes for the
+        // context's lifetime, and `space` is a live `CGColorSpaceRef`.
+        let raw = unsafe {
+            CGBitmapContextCreate(
+                data,
+                width,
+                height,
+                8,
+                bytes_per_row,
+                space.as_ptr(),
+                BITMAP_INFO_RGBA8_PREMUL,
+            )
+        };
+        NonNull::new(raw.cast_mut()).map(Self)
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        self.0.as_ptr().cast_const()
+    }
+}
+
+impl Drop for CgContext {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a `+1` retained `CGContextRef` released once here.
+        unsafe { CGContextRelease(self.as_ptr()) };
+    }
+}
+
+fn is_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // SAFETY: `CGImageSourceCopyTypeIdentifiers` returns a `+1` retained `CFArrayRef` or NULL.
+        let Some(types) = (unsafe { CfRef::from_create_rule(CGImageSourceCopyTypeIdentifiers()) })
+        else {
+            return false;
+        };
+        let target = CFString::from_str("public.avif");
+        for i in 0..types.len() {
+            if let Some(entry) = types.get_raw(i)
+                && !entry.is_null()
+            {
+                // SAFETY: Both `entry` (from `types`) and `target` are live non-null CF objects.
+                if unsafe { CFEqual(entry, target.as_type_ref()) != 0 } {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn cf_u32(dict: &CFDictionary, key: *const CFString) -> Option<u32> {
+    if key.is_null() {
+        return None;
+    }
+    // SAFETY: `dict` is an ImageIO properties dictionary and `key` is a non-null `CFStringRef`.
+    let val = unsafe { dict.get_raw(key.cast::<c_void>()) }?;
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is a non-null CoreFoundation object retained inside `dict`.
+    if unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+        return None;
+    }
+    // SAFETY: `val` matched `CFNumber`'s runtime type ID above and stays alive with `dict`.
+    let num = unsafe { &*val.cast::<CFNumber>() };
+    u32::try_from(num.to_i64()?).ok()
+}
+
+/// Decodes an AVIF still via `ImageIO` into straight-alpha RGBA8 under `limits`.
+///
+/// `CGImageSourceCreateImageAtIndex` returns raw un-oriented coded pixels, so
+/// `orientation_applied` is always `false` and the caller applies `irot`/`imir` in `ipma` order.
+pub(super) fn decode_avif(
+    bytes: &[u8],
+    limits: ImageLimits,
+    has_icc: bool,
+) -> Result<DecodedAvif, ImageError> {
+    if bytes.is_empty() {
+        return Err(invalid("empty AVIF input"));
+    }
+    if isize::try_from(bytes.len()).is_err() {
+        return Err(too_large());
+    }
+    if !is_available() {
+        return Err(codec_unavailable(
+            "ImageIO does not support AVIF on this OS version",
+        ));
+    }
+
+    let data = CFData::from_bytes(bytes);
+    // SAFETY: `data` is a live `CFData`; `CGImageSourceCreateWithData` retains it internally and
+    // returns NULL or a `+1` retained `CGImageSourceRef`.
+    let source =
+        CfOwned::from_raw(unsafe { CGImageSourceCreateWithData(data.as_ptr(), ptr::null()) })
+            .ok_or_else(|| invalid("ImageIO failed to open AVIF image"))?;
+    // SAFETY: `source` is a live `CGImageSourceRef`.
+    let count = unsafe { CGImageSourceGetCount(source.as_ptr()) };
+    if count == 0 {
+        return Err(invalid("AVIF contains no images"));
+    }
+    // SAFETY: `source` is live with `count > 0`.
+    let primary = unsafe { CGImageSourceGetPrimaryImageIndex(source.as_ptr()) };
+    let index = if primary < count { primary } else { 0 };
+
+    // Validate primary header dimensions before decoding pixels so direct `decode_avif` calls stay
+    // bounded even when preflight is bypassed.
+    // SAFETY: `source` is live and `index < count`; returns NULL or a `+1` retained `CFDictionary`.
+    let props = unsafe {
+        CfRef::from_create_rule(CGImageSourceCopyPropertiesAtIndex(
+            source.as_ptr(),
+            index,
+            ptr::null(),
+        ))
+    }
+    .ok_or_else(|| invalid("ImageIO did not report AVIF dimensions"))?;
+    // SAFETY: `kCGImagePropertyPixelWidth` and `kCGImagePropertyPixelHeight` are immutable statics.
+    let (prop_w, prop_h) = unsafe {
+        (
+            cf_u32(&props, kCGImagePropertyPixelWidth),
+            cf_u32(&props, kCGImagePropertyPixelHeight),
+        )
+    };
+    let (Some(prop_w), Some(prop_h)) = (prop_w, prop_h) else {
+        return Err(invalid("ImageIO did not report AVIF dimensions"));
+    };
+    checked_rgba_bytes_with(prop_w as usize, prop_h as usize, limits)?;
+
+    // SAFETY: Both `kCGImageSourceShouldCache*` statics are immutable ImageIO `CFStringRef`s.
+    let (k_cache, k_cache_now) = unsafe {
+        (
+            kCGImageSourceShouldCache,
+            kCGImageSourceShouldCacheImmediately,
+        )
+    };
+    let decode_opts = if !k_cache.is_null() && !k_cache_now.is_null() {
+        let cf_false = CFBoolean::from_bool(false);
+        let cf_true = CFBoolean::from_bool(true);
+        // SAFETY: Both keys are non-null `CFStringRef` statics and both values are live `CFBoolean`s.
+        Some(unsafe {
+            CFDictionary::from_pairs(
+                &[k_cache.cast(), k_cache_now.cast()],
+                &[cf_false.as_type_ref(), cf_true.as_type_ref()],
+            )
+        })
+    } else {
+        None
+    };
+    let opts_ptr = decode_opts.as_ref().map_or(ptr::null(), CfRef::as_ptr);
+    // SAFETY: `source` is live, `index < count`, and `opts_ptr` is NULL or a valid `CFDictionary`.
+    let cg_image = CgImage::from_raw(unsafe {
+        CGImageSourceCreateImageAtIndex(source.as_ptr(), index, opts_ptr)
+    })
+    .ok_or_else(|| invalid("ImageIO failed to decode AVIF image"))?;
+
+    // SAFETY: `cg_image` is a live `CGImageRef`.
+    let (w, h) = unsafe {
+        (
+            CGImageGetWidth(cg_image.as_ptr()),
+            CGImageGetHeight(cg_image.as_ptr()),
+        )
+    };
+    let (width, height, byte_len) = checked_rgba_bytes_with(w, h, limits)?;
+    let bytes_per_row = (width as usize).checked_mul(4).ok_or_else(too_large)?;
+
+    let color_space =
+        CgColorSpace::srgb().ok_or_else(|| invalid("CoreGraphics sRGB color space unavailable"))?;
+    let (draw_image, icc_applied) = if has_icc {
+        // SAFETY: `cg_image` is live; returns a borrowed (`+0`) `CGColorSpaceRef` or NULL.
+        let src_space = unsafe { CGImageGetColorSpace(cg_image.as_ptr()) };
+        let is_rgb = if src_space.is_null() {
+            false
+        } else {
+            // SAFETY: `src_space` is a non-null borrowed `CGColorSpaceRef`.
+            unsafe { CGColorSpaceGetNumberOfComponents(src_space) == 3 }
+        };
+        if is_rgb {
+            // Re-tag as sRGB without altering pixel samples so `avif::rgba_with_limits` runs
+            // `rune-image`'s ICC engine once with no ColorSync double conversion.
+            // SAFETY: `cg_image` is live and `color_space` is a live 3-component `CGColorSpaceRef`.
+            match CgImage::from_raw(unsafe {
+                CGImageCreateCopyWithColorSpace(cg_image.as_ptr(), color_space.as_ptr())
+            }) {
+                Some(retagged) => (retagged, false),
+                None => (cg_image, true),
+            }
+        } else {
+            (cg_image, true)
+        }
+    } else {
+        (cg_image, true)
+    };
+
+    // SAFETY: `draw_image` is a live `CGImageRef`.
+    let alpha_info = unsafe { CGImageGetAlphaInfo(draw_image.as_ptr()) };
+    let has_alpha = !matches!(
+        alpha_info,
+        K_CG_IMAGE_ALPHA_NONE | K_CG_IMAGE_ALPHA_NONE_SKIP_LAST | K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST
+    );
+
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(byte_len)
+        .map_err(|_| too_large())?;
+    pixels.resize(byte_len, 0);
+    {
+        // SAFETY: `pixels` has exact length `height * bytes_per_row`, stays exclusively owned and
+        // unaccessed while `ctx` lives, and `ctx` drops at the end of this block.
+        let ctx = unsafe {
+            CgContext::bitmap_rgba8(
+                pixels.as_mut_ptr().cast::<c_void>(),
+                width as usize,
+                height as usize,
+                bytes_per_row,
+                &color_space,
+            )
+        }
+        .ok_or_else(|| invalid("CoreGraphics failed to create RGBA8 bitmap context"))?;
+        let rect = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width as CGFloat, height as CGFloat),
+        );
+        // SAFETY: `ctx` is a live `CGBitmapContext` and `draw_image` is a live `CGImageRef`.
+        unsafe {
+            CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
+            CGContextDrawImage(ctx.as_ptr(), rect, draw_image.as_ptr());
+        }
+    }
+
+    if has_alpha {
+        for row in pixels.chunks_exact_mut(bytes_per_row) {
+            unpremultiply_row(row);
+        }
+    }
+    Ok(DecodedAvif {
+        width,
+        height,
+        pixels,
+        icc_applied,
+        orientation_applied: false,
+    })
+}

@@ -504,7 +504,11 @@ fn avif_rgba_and_probe_apply_irot_and_imir_in_ipma_order_on_real_avif() {
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../www/public/img/hello-320.avif");
     let orig = std::fs::read(&path).unwrap();
-    let (w, h, base_pixels) = super::rgba(&orig).unwrap();
+    let (w, h, base_pixels) = match super::rgba(&orig) {
+        Ok(decoded) => decoded,
+        Err(err) if super::is_codec_unavailable(&err) => return,
+        Err(err) => panic!("unexpected AVIF decode error: {err}"),
+    };
     assert_ne!(w, h, "hello-320.avif must be non-square to verify axis swapping");
     assert_eq!(
         probe_raster(&orig, ImageLimits::new()),

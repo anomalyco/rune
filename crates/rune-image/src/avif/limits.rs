@@ -1,5 +1,5 @@
 //! Pre-decode ISO-BMFF and AV1 header validation so oversized or malformed AVIF inputs fail
-//! before `rav1d` or the browser allocates raster buffers.
+//! before the native decoder or the browser allocates raster buffers.
 
 mod av1;
 

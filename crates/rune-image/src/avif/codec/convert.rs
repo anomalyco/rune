@@ -2,8 +2,7 @@
 
 use std::ffi::c_int;
 
-use rav1d::include::dav1d::headers::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dMatrixCoefficients};
-use rav1d::include::dav1d::picture::Dav1dPicture;
+use super::dav1d::{DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN, Dav1dMatrixCoefficients, Dav1dPicture};
 
 use super::super::checked_rgba_bytes_with;
 use super::super::limits::too_large;

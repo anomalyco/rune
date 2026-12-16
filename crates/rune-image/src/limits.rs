@@ -27,7 +27,7 @@ use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 /// limits (`max_side`, `max_pixels`, `max_alloc`).
 ///
 /// For native AVIF decoding (`avif` feature), the effective pixel budget is enforced inside
-/// `rav1d` (`Dav1dSettings::frame_size_limit`), in pre-decode ISO-BMFF/AV1 header preflight, and
+/// the native AVIF decoder (`Dav1dSettings::frame_size_limit` / OS bounds), in pre-decode ISO-BMFF/AV1 header preflight, and
 /// again before allocating the RGBA8 conversion buffer. For native JPEG XL decoding (`jxl`
 /// feature), dimensions and decoded RGBA8 size are enforced in header preflight, after
 /// `ImageHeader` parsing, and before RGBA8 allocation, while `jxl-oxide`'s working-plane tracker
@@ -329,12 +329,12 @@ impl ImageLimits {
         if a < alloc_px { a } else { alloc_px }
     }
 
-    /// Pixel count limit for `rav1d`'s `Dav1dSettings::frame_size_limit`.
+    /// Pixel count limit for `libdav1d`'s `Dav1dSettings::frame_size_limit` and native AVIF decoders.
     ///
     /// Returns `None` when the effective pixel budget is zero, because `0` disables the limit in
-    /// `rav1d`; callers must reject the decode before opening `rav1d`.
+    /// `libdav1d`; callers must reject the decode before invoking the decoder.
     #[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
-    pub(crate) const fn rav1d_frame_size_limit(self) -> Option<u32> {
+    pub(crate) const fn avif_frame_size_limit(self) -> Option<u32> {
         let px = self.effective_max_pixels();
         if px == 0 {
             None
