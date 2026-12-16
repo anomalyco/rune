@@ -1,5 +1,13 @@
-use crate::be::{Fixed, GlyphId, i16_at, i32_at, tags, u16_at, u32_at};
+use crate::be::{
+    F2Dot14, Fixed, GlyphId, i16_at, i32_at, slice_at, tags, tail_at, u8_at, u16_at, u32_at,
+};
 use crate::error::FontError;
+use crate::outline::Rect;
+use crate::sfnt::{FontRef, round_half_up_i32};
+use crate::var::has_non_zero_coords;
+
+const POST_V1: u32 = 0x0001_0000;
+const POST_V2: u32 = 0x0002_0000;
 
 /// Parsed `head` (font header) table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +168,7 @@ pub struct Os2 {
     pub strikeout_size: i16,
     pub strikeout_position: i16,
     pub family_class: i16,
+    unicode_ranges: [u32; 4],
     pub fs_selection: u16,
     pub first_char_index: u16,
     pub last_char_index: u16,
@@ -216,6 +225,12 @@ impl Os2 {
             strikeout_size: i16_at(data, 26).ok_or(err)?,
             strikeout_position: i16_at(data, 28).ok_or(err)?,
             family_class: i16_at(data, 30).ok_or(err)?,
+            unicode_ranges: [
+                u32_at(data, 42).ok_or(err)?,
+                u32_at(data, 46).ok_or(err)?,
+                u32_at(data, 50).ok_or(err)?,
+                u32_at(data, 54).ok_or(err)?,
+            ],
             fs_selection: u16_at(data, 62).ok_or(err)?,
             first_char_index: u16_at(data, 64).ok_or(err)?,
             last_char_index: u16_at(data, 66).ok_or(err)?,
@@ -264,21 +279,28 @@ impl Os2 {
     pub const fn use_typo_metrics(&self) -> bool {
         (self.fs_selection & Self::FS_USE_TYPO_METRICS) != 0
     }
+
+    /// Returns `[ulUnicodeRange1, ulUnicodeRange2, ulUnicodeRange3, ulUnicodeRange4]`.
+    #[inline]
+    pub const fn unicode_ranges(&self) -> [u32; 4] {
+        self.unicode_ranges
+    }
 }
 
-/// Parsed `post` (PostScript) table header.
+/// Parsed `post` (PostScript) table supporting format 1.0 and 2.0 glyph-name lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Post {
+pub struct Post<'a> {
     pub version: u32,
     pub italic_angle: Fixed,
     pub underline_position: i16,
     pub underline_thickness: i16,
     pub is_fixed_pitch: bool,
+    data: &'a [u8],
 }
 
-impl Post {
-    /// Parses a `post` table header (32 bytes minimum).
-    pub fn parse(data: &[u8]) -> Result<Self, FontError> {
+impl<'a> Post<'a> {
+    /// Parses a `post` table (32 bytes minimum).
+    pub fn parse(data: &'a [u8]) -> Result<Self, FontError> {
         let err = FontError::InvalidTable(tags::POST);
         if data.len() < 32 {
             return Err(err);
@@ -289,7 +311,24 @@ impl Post {
             underline_position: i16_at(data, 8).ok_or(err)?,
             underline_thickness: i16_at(data, 10).ok_or(err)?,
             is_fixed_pitch: u32_at(data, 12).ok_or(err)? != 0,
+            data,
         })
+    }
+
+    /// Returns the lowest glyph ID carrying PostScript `name` in `post` formats 1.0 and 2.0.
+    pub fn glyph_id_by_name(&self, name: &str) -> Option<u16> {
+        if !name.is_ascii() {
+            return None;
+        }
+        let std_idx = DEFAULT_GLYPH_NAMES
+            .iter()
+            .position(|&n| n == name)
+            .map(|i| i as u16);
+        match self.version {
+            POST_V1 => std_idx,
+            POST_V2 => post_v2_glyph_id(self.data, std_idx, name.as_bytes()),
+            _ => None,
+        }
     }
 }
 
@@ -513,3 +552,217 @@ impl<'a> Vmtx<'a> {
         Some((self.advance(gid)?, self.tsb(gid)?))
     }
 }
+
+/// Offset and thickness for an underline or strikeout decoration.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Decoration {
+    pub offset: f32,
+    pub thickness: f32,
+}
+
+/// Global font metrics scaled for optional `ppem` and normalized variation coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScaledMetrics {
+    pub units_per_em: u16,
+    pub glyph_count: u16,
+    pub is_monospace: bool,
+    pub italic_angle: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub leading: f32,
+    pub cap_height: Option<f32>,
+    pub x_height: Option<f32>,
+    pub average_width: Option<f32>,
+    pub max_width: Option<f32>,
+    pub underline: Option<Decoration>,
+    pub strikeout: Option<Decoration>,
+    pub bounds: Option<Rect>,
+}
+
+pub(crate) fn scaled_metrics(
+    font: &FontRef<'_>,
+    ppem: Option<f32>,
+    coords: &[F2Dot14],
+) -> ScaledMetrics {
+    let head = font.head().ok();
+    let units_per_em = head.map_or(0, |h| h.units_per_em);
+    let mut metrics = ScaledMetrics {
+        units_per_em,
+        ..Default::default()
+    };
+    let scale = match ppem {
+        Some(p) if units_per_em != 0 => p / units_per_em as f32,
+        _ => 1.0,
+    };
+    if let Some(h) = head {
+        metrics.bounds = Some(Rect {
+            x_min: h.x_min as f32 * scale,
+            y_min: h.y_min as f32 * scale,
+            x_max: h.x_max as f32 * scale,
+            y_max: h.y_max as f32 * scale,
+        });
+    }
+    if let Ok(maxp) = font.maxp() {
+        metrics.glyph_count = maxp.num_glyphs;
+    }
+    if let Ok(post) = font.post() {
+        metrics.is_monospace = post.is_fixed_pitch;
+        metrics.italic_angle = (post.italic_angle.to_raw() as f64 / 65536.0) as f32;
+        metrics.underline = Some(Decoration {
+            offset: post.underline_position as f32 * scale,
+            thickness: post.underline_thickness as f32 * scale,
+        });
+    }
+    let hhea = font.hhea().ok();
+    if let Some(h) = hhea {
+        metrics.max_width = Some(h.advance_width_max as f32 * scale);
+    }
+    let os2 = font.os2().ok();
+    let mut used_typo = false;
+    if let Some(o) = os2 {
+        if o.use_typo_metrics() {
+            metrics.ascent = o.s_typo_ascender as f32 * scale;
+            metrics.descent = o.s_typo_descender as f32 * scale;
+            metrics.leading = o.s_typo_line_gap as f32 * scale;
+            used_typo = true;
+        }
+        metrics.average_width = Some(o.x_avg_char_width as f32 * scale);
+        metrics.cap_height = o.s_cap_height.map(|v| v as f32 * scale);
+        metrics.x_height = o.sx_height.map(|v| v as f32 * scale);
+        metrics.strikeout = Some(Decoration {
+            offset: o.strikeout_position as f32 * scale,
+            thickness: o.strikeout_size as f32 * scale,
+        });
+    }
+    if !used_typo {
+        if let Some(h) = hhea {
+            metrics.ascent = h.ascender as f32 * scale;
+            metrics.descent = h.descender as f32 * scale;
+            metrics.leading = h.line_gap as f32 * scale;
+        }
+        if metrics.ascent == 0.0
+            && metrics.descent == 0.0
+            && let Some(o) = os2
+        {
+            if o.s_typo_ascender != 0 || o.s_typo_descender != 0 {
+                metrics.ascent = o.s_typo_ascender as f32 * scale;
+                metrics.descent = o.s_typo_descender as f32 * scale;
+                metrics.leading = o.s_typo_line_gap as f32 * scale;
+            } else {
+                metrics.ascent = o.us_win_ascent as f32 * scale;
+                metrics.descent = -(o.us_win_descent as f32 * scale);
+            }
+        }
+    }
+    if has_non_zero_coords(coords)
+        && let Ok(Some(mvar)) = font.mvar()
+    {
+        let delta = |tag| round_half_up_i32(mvar.delta(tag, coords).unwrap_or(0.0)) as f32 * scale;
+        metrics.ascent += delta(tags::HASC);
+        metrics.descent += delta(tags::HDSC);
+        metrics.leading += delta(tags::HLGP);
+        if let Some(v) = &mut metrics.cap_height {
+            *v += delta(tags::CPHT);
+        }
+        if let Some(v) = &mut metrics.x_height {
+            *v += delta(tags::XHGT);
+        }
+        if let Some(u) = &mut metrics.underline {
+            u.offset += delta(tags::UNDO);
+            u.thickness += delta(tags::UNDS);
+        }
+        if let Some(s) = &mut metrics.strikeout {
+            s.offset += delta(tags::STRO);
+            s.thickness += delta(tags::STRS);
+        }
+    }
+    metrics
+}
+
+fn post_v2_glyph_id(data: &[u8], std_idx: Option<u16>, needle: &[u8]) -> Option<u16> {
+    let num_glyphs = u16_at(data, 32)? as usize;
+    let indices_len = num_glyphs.checked_mul(2)?;
+    let indices = slice_at(data, 34, indices_len)?;
+    let strings = tail_at(data, 34 + indices_len)?;
+    let (mut first_extra, mut has_dup_extra) = (None, false);
+    let (mut pos, mut extra) = (0usize, 0usize);
+    while let Some(len) = u8_at(strings, pos).map(usize::from) {
+        let Some(raw) = slice_at(strings, pos + 1, len) else {
+            break;
+        };
+        let Ok(name_idx) = u16::try_from(DEFAULT_GLYPH_NAMES.len() + extra) else {
+            break;
+        };
+        if raw == needle {
+            if first_extra.is_none() {
+                first_extra = Some(name_idx);
+            } else {
+                has_dup_extra = true;
+            }
+        }
+        pos += 1 + len;
+        extra += 1;
+    }
+    if std_idx.is_none() && first_extra.is_none() {
+        return None;
+    }
+    for gid in 0..num_glyphs {
+        let idx = u16_at(indices, gid * 2)?;
+        if std_idx == Some(idx) || first_extra == Some(idx) {
+            return Some(gid as u16);
+        }
+        if has_dup_extra
+            && idx as usize >= DEFAULT_GLYPH_NAMES.len()
+            && post_extra_bytes(strings, idx as usize - DEFAULT_GLYPH_NAMES.len()) == Some(needle)
+        {
+            return Some(gid as u16);
+        }
+    }
+    None
+}
+
+fn post_extra_bytes(strings: &[u8], target: usize) -> Option<&[u8]> {
+    let mut pos = 0usize;
+    for i in 0..=target {
+        let len = usize::from(u8_at(strings, pos)?);
+        let raw = slice_at(strings, pos + 1, len)?;
+        if i == target {
+            return Some(raw);
+        }
+        pos += 1 + len;
+    }
+    None
+}
+
+#[rustfmt::skip]
+const DEFAULT_GLYPH_NAMES: [&str; 258] = [
+    ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar",
+    "percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma",
+    "hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six", "seven",
+    "eight", "nine", "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B",
+    "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U",
+    "V", "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum",
+    "underscore", "grave", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n",
+    "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar", "braceright",
+    "asciitilde", "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis", "Udieresis",
+    "aacute", "agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla", "eacute",
+    "egrave", "ecircumflex", "edieresis", "iacute", "igrave", "icircumflex", "idieresis", "ntilde",
+    "oacute", "ograve", "ocircumflex", "odieresis", "otilde", "uacute", "ugrave", "ucircumflex",
+    "udieresis", "dagger", "degree", "cent", "sterling", "section", "bullet", "paragraph",
+    "germandbls", "registered", "copyright", "trademark", "acute", "dieresis", "notequal", "AE",
+    "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu", "partialdiff",
+    "summation", "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega", "ae",
+    "oslash", "questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal",
+    "Delta", "guillemotleft", "guillemotright", "ellipsis", "nonbreakingspace", "Agrave", "Atilde",
+    "Otilde", "OE", "oe", "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft",
+    "quoteright", "divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency",
+    "guilsinglleft", "guilsinglright", "fi", "fl", "daggerdbl", "periodcentered", "quotesinglbase",
+    "quotedblbase", "perthousand", "Acircumflex", "Ecircumflex", "Aacute", "Edieresis", "Egrave",
+    "Iacute", "Icircumflex", "Idieresis", "Igrave", "Oacute", "Ocircumflex", "apple", "Ograve",
+    "Uacute", "Ucircumflex", "Ugrave", "dotlessi", "circumflex", "tilde", "macron", "breve",
+    "dotaccent", "ring", "cedilla", "hungarumlaut", "ogonek", "caron", "Lslash", "lslash",
+    "Scaron", "scaron", "Zcaron", "zcaron", "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn",
+    "thorn", "minus", "multiply", "onesuperior", "twosuperior", "threesuperior", "onehalf",
+    "onequarter", "threequarters", "franc", "Gbreve", "gbreve", "Idotaccent", "Scedilla",
+    "scedilla", "Cacute", "cacute", "Ccaron", "ccaron", "dcroat",
+];

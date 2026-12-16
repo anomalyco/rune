@@ -1,7 +1,8 @@
 use alloc::vec::Vec;
 
 use crate::be::{
-    F2Dot14, Fixed, Tag, f2dot14_at, i32_at, slice_at, tags, tail_at, try_reserve, u16_at, u32_at,
+    F2Dot14, Fixed, Tag, f2dot14_at, i32_at, slice_at, tags, tail_at, try_resize_fill, u16_at,
+    u32_at,
 };
 use crate::error::FontError;
 
@@ -17,6 +18,15 @@ pub struct AxisRecord {
 }
 
 impl AxisRecord {
+    /// OpenType `HIDDEN_AXIS` flag indicating the axis should stay hidden in UI.
+    pub const FLAG_HIDDEN: u16 = 0x0001;
+
+    /// Returns `true` when the axis carries `flags & 0x0001 != 0`.
+    #[inline]
+    pub const fn is_hidden(&self) -> bool {
+        (self.flags & Self::FLAG_HIDDEN) != 0
+    }
+
     /// Normalizes a user-space axis value to `[-1.0, 1.0]` before `avar` mapping.
     pub fn normalize(&self, value: f32) -> f32 {
         let min = self.min_value.to_f32();
@@ -184,6 +194,18 @@ impl<'a> Fvar<'a> {
     pub fn instances(&self) -> impl Iterator<Item = NamedInstanceRef<'a>> + '_ {
         (0..self.instance_count).filter_map(|i| self.instance(i))
     }
+
+    /// Normalizes user-space axis settings into `out` without allocating, applying optional
+    /// `avar` mapping and returning the number of axes written.
+    #[inline]
+    pub fn normalize_coords_into_slice(
+        &self,
+        avar: Option<&Avar<'_>>,
+        settings: &[(Tag, f32)],
+        out: &mut [F2Dot14],
+    ) -> usize {
+        normalize_coords_into_slice(self, avar, settings, out)
+    }
 }
 
 /// Zero-copy `avar` (axis variations) segment-map reader.
@@ -293,13 +315,32 @@ pub fn normalize_coords(
     settings: &[(Tag, f32)],
     out: &mut Vec<F2Dot14>,
 ) -> Result<(), FontError> {
-    out.clear();
     let count = fvar.axis_count() as usize;
-    try_reserve(out, count)?;
+    try_resize_fill(out, count, F2Dot14::ZERO)?;
+    let written = normalize_coords_into_slice(fvar, avar, settings, out);
+    if written != count {
+        return Err(FontError::InvalidTable(tags::FVAR));
+    }
+    Ok(())
+}
+
+/// Normalizes user-space axis settings into caller-supplied `out` without allocating.
+///
+/// Writes `min(fvar.axis_count(), out.len())` coordinates (applying `avar` when its axis count
+/// matches `fvar`), fills trailing slots with [`F2Dot14::ZERO`], and returns the count written.
+/// Repeated tags apply last-wins; unknown tags are ignored; omitted axes default to `0.0`.
+pub fn normalize_coords_into_slice(
+    fvar: &Fvar<'_>,
+    avar: Option<&Avar<'_>>,
+    settings: &[(Tag, f32)],
+    out: &mut [F2Dot14],
+) -> usize {
+    out.fill(F2Dot14::ZERO);
+    let limit = (fvar.axis_count() as usize).min(out.len());
     let use_avar = avar.filter(|a| a.axis_count() == fvar.axis_count());
-    for i in 0..fvar.axis_count() {
-        let Some(axis) = fvar.axis(i) else {
-            return Err(FontError::InvalidTable(tags::FVAR));
+    for (i, slot) in out[..limit].iter_mut().enumerate() {
+        let Some(axis) = fvar.axis(i as u16) else {
+            return i;
         };
         let mut user = axis.default_value.to_f32();
         for &(tag, val) in settings {
@@ -309,11 +350,11 @@ pub fn normalize_coords(
         }
         let mut norm = axis.normalize(user);
         if let Some(av) = use_avar {
-            norm = av.map_axis(i, norm);
+            norm = av.map_axis(i as u16, norm);
         }
-        out.push(F2Dot14::from_f32(norm.clamp(-1.0, 1.0)));
+        *slot = F2Dot14::from_f32(norm.clamp(-1.0, 1.0));
     }
-    Ok(())
+    limit
 }
 
 /// Returns `true` when `coords` contains at least one non-zero normalized coordinate.
