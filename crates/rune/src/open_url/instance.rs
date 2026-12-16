@@ -609,6 +609,10 @@ pub(crate) fn ensure_window_shell_hooks() {
         instance_handed_token: handed_token,
         incoming_prepare: super::incoming::prepare,
         incoming_settle: super::incoming::settle,
+        session_lock_connect: |wake| crate::session_lock::hub().connect(wake),
+        session_lock_set_supported: |supported| crate::session_lock::hub().set_supported(supported),
+        session_lock_drain: || crate::session_lock::hub().drain(),
+        session_lock_disconnect: || crate::session_lock::hub().disconnect(),
         #[cfg(all(
             feature = "desktop-shell",
             any(target_os = "windows", target_os = "macos", target_os = "linux")
@@ -623,6 +627,8 @@ pub(crate) fn ensure_window_shell_hooks() {
         taskbar_register_window_app_id: crate::taskbar::linux::register_window_app_id,
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         system_material_set_policy_waker: crate::system_material::windows::set_policy_waker,
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        system_material_windows_current_policy: crate::system_material::windows::current_policy,
         #[cfg(target_os = "macos")]
         system_material_present_draws: crate::system_material::present_draws,
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

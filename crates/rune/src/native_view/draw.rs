@@ -1,4 +1,4 @@
-//! Per-frame native view draw list entries, resting-frame stamps, deduplication, and point-space
+//! Per-frame native view draw list entries, deduplication, and point-space
 //! layout helpers shared across platform hosts.
 
 use std::fmt;
@@ -96,26 +96,6 @@ impl NativeViewDraw {
             .collect()
     }
 
-    /// Compact fingerprint for idle-frame comparison (`window::surface::Presented`) without
-    /// retaining any reference to the [`NativeView`](super::NativeView) allocation.
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn stamp(&self) -> NativeViewStamp {
-        NativeViewStamp {
-            id: self.id,
-            view_id: self.view_id,
-            rect: self.rect,
-            clip: self.clip,
-            radius: self.radius,
-            continuous: self.continuous,
-            opacity: self.opacity,
-            placement: self.placement,
-            inert: self.inert,
-            ignores_invert_colors: self.ignores_invert_colors,
-            occluders: self.occluders.clone(),
-        }
-    }
-
     /// Upgrades the slot if at least one strong [`NativeView`](super::NativeView) clone is still
     /// alive.
     #[allow(dead_code)]
@@ -157,24 +137,6 @@ impl fmt::Debug for NativeViewDraw {
             .field("occluders", &self.occluders)
             .finish()
     }
-}
-
-/// Snapshot of a [`NativeViewDraw`] stored by `window::surface::Presented` so resting frames
-/// never pin `NativeView` allocations and still detect every geometry, occlusion, or state change.
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct NativeViewStamp {
-    pub(crate) id: NodeId,
-    pub(crate) view_id: NativeViewId,
-    pub(crate) rect: [f32; 4],
-    pub(crate) clip: Option<[f32; 4]>,
-    pub(crate) radius: f32,
-    pub(crate) continuous: bool,
-    pub(crate) opacity: f32,
-    pub(crate) placement: NativeViewPlacement,
-    pub(crate) inert: bool,
-    pub(crate) ignores_invert_colors: bool,
-    pub(crate) occluders: Vec<Occluder>,
 }
 
 /// The native view draws and window backing scale to hand to the platform host.
