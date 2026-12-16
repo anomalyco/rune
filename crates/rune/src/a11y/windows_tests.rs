@@ -4,7 +4,6 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use rune_a11y::{Action as Ak, ActionRequest, TreeId};
-use rune_a11y::windows::{LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     OBJID_CLIENT, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS,
     WM_SETFOCUS,
@@ -73,7 +72,7 @@ fn activate_tree(shared: &SharedState, hwnd: isize, link: &mut AccessibilityLink
     let result = {
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
-        s.adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+        s.adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(result.is_some(), "OBJID_CLIENT must activate the adapter");
     drop(result);
@@ -449,7 +448,7 @@ fn rune_table_with_spanning_headers_emits_windows_table_metadata() {
     let activated = {
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
-        s.adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+        s.adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(activated.is_some());
     drop(activated);
@@ -533,7 +532,7 @@ fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
         s.adapter
-            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+            .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(activated.is_some());
     drop(activated);
@@ -751,8 +750,8 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
                         let mut s = shared_ref.state.borrow_mut();
                         let s = &mut *s;
                         let r = s.adapter.handle_wm_getobject(
-                            WPARAM(0),
-                            LPARAM(OBJID_CLIENT as isize),
+                            0,
+                            OBJID_CLIENT as isize,
                             &mut s.activation,
                         );
                         if r.is_some() {
@@ -908,7 +907,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
         s.adapter
-            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+            .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(res.is_some());
     drop(res);

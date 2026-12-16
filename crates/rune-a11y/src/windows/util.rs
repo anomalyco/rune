@@ -4,24 +4,35 @@
 use std::{
     cell::RefCell,
     fmt::{self, Write},
-    mem::ManuallyDrop,
     ops::{Deref, DerefMut},
+    ptr,
     sync::{Arc, Weak},
 };
 
-use windows::{
-    Win32::{
-        Foundation::*,
-        Graphics::Gdi::*,
-        System::{Com::*, Ole::*, Variant::*},
-        UI::{Accessibility::*, WindowsAndMessaging::*},
+use rune_core::com::{
+    BStr, ComPtr, ComResult, HResult, IUnknown, SafeArray, Variant as ComVariant,
+};
+use windows_sys::Win32::{
+    Foundation::POINT,
+    Graphics::Gdi::ClientToScreen,
+    System::{
+        Com::SAFEARRAY,
+        Variant::{VARIANT, VT_EMPTY, VT_I4, VT_UNKNOWN},
     },
-    core::*,
+    UI::{
+        Accessibility::{
+            NotificationKind, NotificationProcessing, UIA_E_ELEMENTNOTAVAILABLE,
+            UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EVENT_ID,
+            UIA_PROPERTY_ID, UiaGetReservedMixedAttributeValue, UiaGetReservedNotSupportedValue,
+        },
+        WindowsAndMessaging::{DefWindowProcW, WM_GETTEXT, WM_GETTEXTLENGTH},
+    },
 };
 
 use crate::text::TextRangePropertyValue;
 use crate::{A11yTree, Point};
 
+use super::com::IRawElementProviderSimple;
 use super::context::WindowHandle;
 
 thread_local! {
@@ -80,6 +91,10 @@ impl<'a> WideString<'a> {
     pub(crate) fn as_slice(&self) -> &[u16] {
         self.0.as_slice()
     }
+
+    pub(crate) fn to_bstr(&self) -> ComResult<BStr> {
+        BStr::from_wide(self.0)
+    }
 }
 
 /// Strips leading/trailing whitespace and zero-width space (`U+200B`, used by Rune's
@@ -116,39 +131,45 @@ impl PartialEq for WideString<'_> {
     }
 }
 
-impl From<WideString<'_>> for BSTR {
-    fn from(value: WideString<'_>) -> Self {
-        Self::from_wide(value.0)
-    }
-}
+pub(crate) struct Variant(pub(crate) ComVariant);
 
-pub(crate) struct Variant(VARIANT);
-
-impl From<Variant> for VARIANT {
+impl From<Variant> for ComVariant {
+    #[inline]
     fn from(variant: Variant) -> Self {
         variant.0
     }
 }
 
 impl Variant {
+    #[inline]
     pub(crate) fn empty() -> Self {
-        Self(VARIANT::default())
+        Self(ComVariant::empty())
     }
 
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.vt() == VT_EMPTY
+    }
+
+    #[inline]
+    pub(crate) fn into_raw(self) -> VARIANT {
+        self.0.into_raw()
     }
 }
 
-impl From<BSTR> for Variant {
-    fn from(value: BSTR) -> Self {
-        Self(value.into())
+impl From<BStr> for Variant {
+    #[inline]
+    fn from(value: BStr) -> Self {
+        Self(ComVariant::from_bstr(value))
     }
 }
 
 impl From<WideString<'_>> for Variant {
     fn from(value: WideString<'_>) -> Self {
-        BSTR::from(value).into()
+        match value.to_bstr() {
+            Ok(bstr) => Self(ComVariant::from_bstr(bstr)),
+            Err(_) => Self::empty(),
+        }
     }
 }
 
@@ -178,69 +199,31 @@ impl From<StrWrapper<'_>> for Variant {
     }
 }
 
-impl From<IUnknown> for Variant {
-    fn from(value: IUnknown) -> Self {
-        Self(value.into())
+impl From<ComPtr<IUnknown>> for Variant {
+    #[inline]
+    fn from(value: ComPtr<IUnknown>) -> Self {
+        Self(ComVariant::from_unknown(value))
     }
 }
 
 impl From<i32> for Variant {
+    #[inline]
     fn from(value: i32) -> Self {
-        Self(value.into())
+        Self(ComVariant::from_i32(value))
     }
 }
 
 impl From<f64> for Variant {
+    #[inline]
     fn from(value: f64) -> Self {
-        Self(value.into())
-    }
-}
-
-impl From<ToggleState> for Variant {
-    fn from(value: ToggleState) -> Self {
-        Self(value.0.into())
-    }
-}
-
-impl From<ExpandCollapseState> for Variant {
-    fn from(value: ExpandCollapseState) -> Self {
-        Self(value.0.into())
-    }
-}
-
-impl From<LiveSetting> for Variant {
-    fn from(value: LiveSetting) -> Self {
-        Self(value.0.into())
-    }
-}
-
-impl From<CaretPosition> for Variant {
-    fn from(value: CaretPosition) -> Self {
-        Self(value.0.into())
-    }
-}
-
-impl From<UIA_CONTROLTYPE_ID> for Variant {
-    fn from(value: UIA_CONTROLTYPE_ID) -> Self {
-        Self(value.0.into())
-    }
-}
-
-impl From<OrientationType> for Variant {
-    fn from(value: OrientationType) -> Self {
-        Self(value.0.into())
-    }
-}
-
-impl From<RowOrColumnMajor> for Variant {
-    fn from(value: RowOrColumnMajor) -> Self {
-        Self::from(value.0)
+        Self(ComVariant::from_f64(value))
     }
 }
 
 impl From<bool> for Variant {
+    #[inline]
     fn from(value: bool) -> Self {
-        Self(value.into())
+        Self(ComVariant::from_bool(value))
     }
 }
 
@@ -250,14 +233,29 @@ impl<T: Into<Variant>> From<Option<T>> for Variant {
     }
 }
 
+pub(crate) fn reserved_mixed_attribute_value() -> ComResult<ComPtr<IUnknown>> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: returns UIA's process-global sentinel `IUnknown` for mixed text attributes.
+    HResult(unsafe { UiaGetReservedMixedAttributeValue(&mut raw) }).ok()?;
+    // SAFETY: `UiaGetReservedMixedAttributeValue` succeeded and returned an owned `IUnknown`.
+    unsafe { ComPtr::from_raw(raw) }.ok_or(HResult::E_FAIL)
+}
+
+pub(crate) fn reserved_not_supported_value() -> ComResult<ComPtr<IUnknown>> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: returns UIA's process-global sentinel `IUnknown` for unsupported text attributes.
+    HResult(unsafe { UiaGetReservedNotSupportedValue(&mut raw) }).ok()?;
+    // SAFETY: `UiaGetReservedNotSupportedValue` succeeded and returned an owned `IUnknown`.
+    unsafe { ComPtr::from_raw(raw) }.ok_or(HResult::E_FAIL)
+}
+
 impl<T: Into<Variant> + fmt::Debug + PartialEq> From<TextRangePropertyValue<T>> for Variant {
     fn from(value: TextRangePropertyValue<T>) -> Self {
         match value {
             TextRangePropertyValue::Single(value) => value.into(),
-            // SAFETY: returns UIA's process-global sentinel `IUnknown` for mixed text attributes.
-            TextRangePropertyValue::Mixed => unsafe { UiaGetReservedMixedAttributeValue() }
-                .unwrap()
-                .into(),
+            TextRangePropertyValue::Mixed => reserved_mixed_attribute_value()
+                .map(Self::from)
+                .unwrap_or_else(|_| Self::empty()),
         }
     }
 }
@@ -269,180 +267,108 @@ pub(crate) struct AnnotationTypes(pub(crate) i32);
 
 impl From<AnnotationTypes> for Variant {
     fn from(value: AnnotationTypes) -> Self {
-        let Ok(parray) = safe_array_from_i32_slice(&[value.0]) else {
-            return Variant::empty();
+        let Ok(arr) = SafeArray::from_i32_slice(&[value.0]) else {
+            return Self::empty();
         };
-        Self(VARIANT {
-            Anonymous: VARIANT_0 {
-                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
-                    vt: VT_ARRAY | VT_I4,
-                    wReserved1: 0,
-                    wReserved2: 0,
-                    wReserved3: 0,
-                    Anonymous: VARIANT_0_0_0 { parray },
-                }),
-            },
-        })
+        ComVariant::from_safe_array(arr, VT_I4)
+            .map(Self)
+            .unwrap_or_else(|_| Self::empty())
     }
 }
 
-impl From<Vec<IUnknown>> for Variant {
-    fn from(value: Vec<IUnknown>) -> Self {
+impl From<Vec<ComPtr<IUnknown>>> for Variant {
+    fn from(value: Vec<ComPtr<IUnknown>>) -> Self {
         if value.is_empty() {
-            return Variant::empty();
+            return Self::empty();
         }
-        let Ok(parray) = safe_array_from_com_slice(&value) else {
-            return Variant::empty();
+        let Ok(arr) = SafeArray::from_unknown_slice(&value) else {
+            return Self::empty();
         };
-        Self(VARIANT {
-            Anonymous: VARIANT_0 {
-                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
-                    vt: VT_ARRAY | VT_UNKNOWN,
-                    wReserved1: 0,
-                    wReserved2: 0,
-                    wReserved3: 0,
-                    Anonymous: VARIANT_0_0_0 { parray },
-                }),
-            },
-        })
+        ComVariant::from_safe_array(arr, VT_UNKNOWN)
+            .map(Self)
+            .unwrap_or_else(|_| Self::empty())
     }
 }
 
-/// RAII owner for a Win32 `SAFEARRAY` under construction; calls `SafeArrayDestroy` on drop so
-/// partial insertions (including AddRef'd COM `IUnknown` pointers) never leak on error or panic.
-pub(crate) struct OwnedSafeArray(*mut SAFEARRAY);
-
-impl OwnedSafeArray {
-    pub(crate) fn create_vector(vt: VARENUM, len: usize) -> Result<Self> {
-        let count: u32 = len.try_into().map_err(|_| invalid_arg())?;
-        // SAFETY: allocates a 1-D COM SAFEARRAY of element type `vt` with `count` slots.
-        let sa = unsafe { SafeArrayCreateVector(vt, 0, count) };
-        if sa.is_null() {
-            return Err(E_OUTOFMEMORY.into());
-        }
-        Ok(Self(sa))
-    }
-
-    #[inline]
-    pub(crate) fn as_ptr(&self) -> *mut SAFEARRAY {
-        self.0
-    }
-
-    #[inline]
-    pub(crate) fn into_raw(mut self) -> *mut SAFEARRAY {
-        let ptr = self.0;
-        self.0 = std::ptr::null_mut();
-        ptr
-    }
+pub(crate) fn safe_array_from_i32_slice(slice: &[i32]) -> ComResult<*mut SAFEARRAY> {
+    SafeArray::from_i32_slice(slice).map(SafeArray::into_raw)
 }
 
-impl Drop for OwnedSafeArray {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` is an owned non-null `SAFEARRAY` not transferred via `into_raw`;
-            // `SafeArrayDestroy` releases all inserted COM references and frees the array.
-            unsafe {
-                SafeArrayDestroy(self.0).ok();
-            }
-            self.0 = std::ptr::null_mut();
-        }
-    }
+pub(crate) fn safe_array_from_f64_slice(slice: &[f64]) -> ComResult<*mut SAFEARRAY> {
+    SafeArray::from_f64_slice(slice).map(SafeArray::into_raw)
 }
 
-fn safe_array_from_primitive_slice<T>(vt: VARENUM, slice: &[T]) -> Result<*mut SAFEARRAY> {
-    let sa = OwnedSafeArray::create_vector(VARENUM(vt.0), slice.len())?;
-    for (i, item) in slice.iter().enumerate() {
-        let i: i32 = i.try_into().map_err(|_| invalid_arg())?;
-        // SAFETY: `sa.as_ptr()` is non-null, `i` is in `0..slice.len()`, and `item` points to `T`
-        // matching `vt`. Any error drops `sa` and frees the partially populated array.
-        unsafe { SafeArrayPutElement(sa.as_ptr(), &i, std::ptr::from_ref(item).cast()) }?;
-    }
-    Ok(sa.into_raw())
-}
-
-pub(crate) fn safe_array_from_i32_slice(slice: &[i32]) -> Result<*mut SAFEARRAY> {
-    safe_array_from_primitive_slice(VT_I4, slice)
-}
-
-pub(crate) fn safe_array_from_f64_slice(slice: &[f64]) -> Result<*mut SAFEARRAY> {
-    safe_array_from_primitive_slice(VT_R8, slice)
-}
-
-pub(crate) fn safe_array_from_com_slice(slice: &[IUnknown]) -> Result<*mut SAFEARRAY> {
-    let sa = OwnedSafeArray::create_vector(VT_UNKNOWN, slice.len())?;
-    for (i, item) in slice.iter().enumerate() {
-        let i: i32 = i.try_into().map_err(|_| invalid_arg())?;
-        // SAFETY: `sa.as_ptr()` is non-null, `i` is in bounds, and `SafeArrayPutElement` AddRefs
-        // the `IUnknown` interface pointer; any error drops `sa` which releases prior elements.
-        unsafe { SafeArrayPutElement(sa.as_ptr(), &i, item.as_raw()) }?;
-    }
-    Ok(sa.into_raw())
+pub(crate) fn safe_array_from_com_slice(slice: &[ComPtr<IUnknown>]) -> ComResult<*mut SAFEARRAY> {
+    SafeArray::from_unknown_slice(slice).map(SafeArray::into_raw)
 }
 
 pub(crate) enum QueuedEvent {
     Simple {
-        element: IRawElementProviderSimple,
+        element: ComPtr<IRawElementProviderSimple>,
         event_id: UIA_EVENT_ID,
     },
     PropertyChanged {
-        element: IRawElementProviderSimple,
+        element: ComPtr<IRawElementProviderSimple>,
         property_id: UIA_PROPERTY_ID,
-        old_value: VARIANT,
-        new_value: VARIANT,
+        old_value: ComVariant,
+        new_value: ComVariant,
     },
     Notification {
-        element: IRawElementProviderSimple,
+        element: ComPtr<IRawElementProviderSimple>,
         kind: NotificationKind,
         processing: NotificationProcessing,
-        display_string: BSTR,
-        activity_id: BSTR,
+        display_string: BStr,
+        activity_id: BStr,
     },
 }
 
-pub(crate) fn not_implemented() -> Error {
-    E_NOTIMPL.into()
+#[inline]
+pub(crate) const fn not_implemented() -> HResult {
+    HResult::E_NOTIMPL
 }
 
-pub(crate) fn invalid_arg() -> Error {
-    E_INVALIDARG.into()
+#[inline]
+pub(crate) const fn invalid_arg() -> HResult {
+    HResult::E_INVALIDARG
 }
 
-pub(crate) fn required_param<'a, T: Interface>(param: &'a Ref<'_, T>) -> Result<&'a T> {
-    param.ok().map_err(|_| invalid_arg())
+#[inline]
+pub(crate) const fn element_not_available() -> HResult {
+    HResult(UIA_E_ELEMENTNOTAVAILABLE as i32)
 }
 
-pub(crate) fn element_not_available() -> Error {
-    HRESULT(UIA_E_ELEMENTNOTAVAILABLE as _).into()
+#[inline]
+pub(crate) const fn element_not_enabled() -> HResult {
+    HResult(UIA_E_ELEMENTNOTENABLED as i32)
 }
 
-pub(crate) fn element_not_enabled() -> Error {
-    HRESULT(UIA_E_ELEMENTNOTENABLED as _).into()
+#[inline]
+pub(crate) const fn invalid_operation() -> HResult {
+    HResult(UIA_E_INVALIDOPERATION as i32)
 }
 
-pub(crate) fn invalid_operation() -> Error {
-    HRESULT(UIA_E_INVALIDOPERATION as _).into()
-}
-
-pub(crate) fn not_supported() -> Error {
-    HRESULT(UIA_E_NOTSUPPORTED as _).into()
+#[inline]
+pub(crate) const fn not_supported() -> HResult {
+    HResult(UIA_E_NOTSUPPORTED as i32)
 }
 
 pub(crate) fn client_top_left(hwnd: WindowHandle) -> Point {
     let mut result = POINT::default();
     // SAFETY: converts client origin `(0, 0)` of a live `HWND` to screen coordinates.
-    unsafe { ClientToScreen(hwnd.0, &mut result) }.unwrap();
+    let ok = unsafe { ClientToScreen(hwnd.0, &mut result) };
+    assert!(ok != 0, "ClientToScreen failed");
     Point::new(result.x.into(), result.y.into())
 }
 
-pub(crate) fn window_title(hwnd: WindowHandle, buffer: &mut Vec<u16>) -> Option<BSTR> {
+pub(crate) fn window_title(hwnd: WindowHandle, buffer: &mut Vec<u16>) -> Option<BStr> {
     // Query the caption through `DefWindowProcW` directly rather than `SendMessageW` so cross-
     // thread UIA queries never deadlock on the window's message queue.
     // SAFETY: `DefWindowProcW(WM_GETTEXTLENGTH)` reads the window's kernel caption length.
-    let result = unsafe { DefWindowProcW(hwnd.0, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0)) };
-    if result.0 <= 0 {
+    let result = unsafe { DefWindowProcW(hwnd.0, WM_GETTEXTLENGTH, 0, 0) };
+    if result <= 0 {
         return None;
     }
-    let capacity = (result.0 as usize) + 1;
+    let capacity = (result as usize) + 1;
     buffer.clear();
     buffer.reserve(capacity);
     // SAFETY: `buffer` has capacity for `capacity` UTF-16 code units; `DefWindowProcW(WM_GETTEXT)`
@@ -451,17 +377,17 @@ pub(crate) fn window_title(hwnd: WindowHandle, buffer: &mut Vec<u16>) -> Option<
         DefWindowProcW(
             hwnd.0,
             WM_GETTEXT,
-            WPARAM(capacity),
-            LPARAM(buffer.as_mut_ptr().expose_provenance() as isize),
+            capacity,
+            buffer.as_mut_ptr().expose_provenance() as isize,
         )
     };
-    if result.0 <= 0 {
+    if result <= 0 {
         return None;
     }
-    let len = (result.0 as usize).min(capacity - 1);
+    let len = (result as usize).min(capacity - 1);
     // SAFETY: `DefWindowProcW` initialized `len` UTF-16 code units in `buffer`.
     unsafe { buffer.set_len(len) };
-    Some(BSTR::from_wide(buffer))
+    BStr::from_wide(buffer).ok()
 }
 
 pub(crate) fn toolkit_description<'a>(
@@ -480,7 +406,7 @@ pub(crate) fn toolkit_description<'a>(
     result
 }
 
-pub(crate) fn upgrade<T>(weak: &Weak<T>) -> Result<Arc<T>> {
+pub(crate) fn upgrade<T>(weak: &Weak<T>) -> ComResult<Arc<T>> {
     match weak.upgrade() {
         Some(strong) => Ok(strong),
         None => Err(element_not_available()),

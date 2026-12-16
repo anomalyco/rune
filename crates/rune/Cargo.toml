@@ -436,9 +436,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 png = { workspace = true }
 
 
-# A UI Automation client for `tests/gui_harness/accessibility_windows.rs`.
+# COM initialization for the UI Automation client in `tests/gui_harness/accessibility_windows.rs`.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"] }
+windows-sys = { workspace = true, features = ["Win32_System_Com"] }
 
 [[example]]
 name = "coretext_compare"

@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune_a11y::windows::{HWND, LPARAM, LRESULT, WPARAM};
+use rune_a11y::windows::{HWND, LRESULT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, IsIconic, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_GETOBJECT,
@@ -227,7 +227,7 @@ impl SharedState {
         let scroll_shared = std::sync::Arc::clone(&actions.0);
         let batch_shared = std::sync::Arc::clone(&actions.0);
         let adapter = rune_a11y::windows::Adapter::new(
-            HWND(hwnd as *mut _),
+            hwnd as HWND,
             focus.is_focused(),
             actions,
         )
@@ -475,7 +475,7 @@ fn handle_wm_getobject_with<F: FnOnce() -> bool>(
         if !s.adapter.is_active() && is_iconic() {
             return None;
         }
-        let res = s.adapter.handle_wm_getobject(WPARAM(wparam), LPARAM(lparam), &mut s.activation);
+        let res = s.adapter.handle_wm_getobject(wparam, lparam, &mut s.activation);
         if res.is_some() {
             let traversed = s.adapter.has_tree_traversed();
             let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now, traversed });
@@ -506,7 +506,7 @@ impl Win32A11yHook for A11yHook {
                 if let Some(result) = result {
                     let result: LRESULT = result.into();
                     flush_pending_focus(shared, hwnd, &sample_focus, &mut raise_events);
-                    return Win32HookOutcome::Handled(result.0);
+                    return Win32HookOutcome::Handled(result);
                 }
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {

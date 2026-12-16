@@ -15,7 +15,7 @@ linux = ["dep:rune-dbus"]
 # Native macOS NSAccessibility bridge (`rune_a11y::macos`), compiled only on macOS.
 macos = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 # Native Windows UI Automation bridge (`rune_a11y::windows`), compiled only on Windows.
-windows = ["dep:windows", "dep:windows-core"]
+windows = ["dep:windows-sys"]
 
 [dependencies]
 rune-core = { workspace = true }
@@ -57,7 +57,7 @@ objc2-foundation = { workspace = true, optional = true, features = [
 rune-dbus = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, optional = true, features = [
+windows-sys = { workspace = true, optional = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
@@ -68,7 +68,6 @@ windows = { workspace = true, optional = true, features = [
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -1,47 +1,96 @@
-//! COM [`PlatformRange`] implementing UI Automation's `ITextRangeProvider` over both
-//! `Role::TextRun` trees (`crate::text`) and shared long-text fields (`crate::long_text`).
+//! COM [`PlatformRangeCom`] implementing UI Automation's `ITextRangeProvider` over both
+//! `Role::TextRun` trees (`crate::text`) and shared long-text fields (`crate::long_text`), with
+//! 1-instruction static-vtable-pointer downcast rejecting foreign `ITextRangeProvider`s cleanly.
 
 #![allow(non_upper_case_globals)]
 
+use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::AtomicU32;
 use std::sync::{Arc, RwLock, Weak};
 
-use windows::{
-    Win32::{
-        System::{Com::*, Variant::*},
-        UI::Accessibility::*,
-    },
-    core::*,
+use rune_core::com::{
+    BStr, ComInterface, ComPtr, ComResult, ComServer, Guid, HResult, base_from_slot, ffi_guard_or,
+    iunknown_vtbl_for_slot,
 };
+use windows_sys::Win32::{
+    System::{Com::SAFEARRAY, Variant::VARIANT},
+    UI::Accessibility::*,
+};
+use windows_sys::core::{BOOL, BSTR};
 
 use crate::long_text::{
-    Text, Unit, bounding_boxes, drawn_lines, drawn_state, is_visual_line_end, long_text,
-    spelling_in_range,
+    Text, Unit, bounding_boxes, drawn_state, is_visual_line_end, long_text, spelling_in_range,
 };
 use crate::text::{TextRange as Range, TextRangePropertyValue, WeakPosition};
 use crate::{
     A11yTree, Action, ActionData, ActionRequest, NodeId, NodeRef, ScrollHint, TextSelection,
 };
 
+use super::com::{IRawElementProviderSimple, ITextRangeProvider, ITextRangeProviderVtbl};
 use super::context::Context;
+use super::node::com_out_ptr;
 use super::text_move::{
-    State, back_to_unit_start, long_unit, move_forward_to_end, move_position,
-    position_from_endpoint, runs, set_endpoint_position, set_long_endpoint, uia_catch,
+    State, position_from_endpoint, runs, set_endpoint_position, set_long_endpoint, uia_catch,
     upgrade_range, upgrade_range_node, weak_comparable_position_from_endpoint,
 };
 use super::util::{
     AnnotationTypes, StringBuffer, Variant, WideString, element_not_available, invalid_arg,
-    invalid_operation, required_param, safe_array_from_com_slice, safe_array_from_f64_slice,
+    invalid_operation, reserved_not_supported_value, safe_array_from_com_slice,
+    safe_array_from_f64_slice,
 };
 
-#[implement(ITextRangeProvider)]
 pub(crate) struct PlatformRange {
-    context: Weak<Context>,
-    state: RwLock<State>,
+    pub(super) context: Weak<Context>,
+    pub(super) state: RwLock<State>,
 }
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<PlatformRange>();
+};
+
+/// Single-interface COM server for `ITextRangeProvider` backed by [`PlatformRange`].
+#[repr(C)]
+pub(crate) struct PlatformRangeCom {
+    vtbl: *const ITextRangeProviderVtbl,
+    refs: AtomicU32,
+    inner: PlatformRange,
+}
+
+// SAFETY: `PlatformRangeCom` is `#[repr(C)]` with its single `ITextRangeProviderVtbl` pointer at
+// slot 0 and is heap-allocated via `Box::into_raw` with initial refcount 1.
+unsafe impl ComServer for PlatformRangeCom {
+    #[inline]
+    fn ref_count(&self) -> &AtomicU32 {
+        &self.refs
+    }
+
+    unsafe fn query_interface(this: *mut Self, iid: &Guid) -> Option<*mut c_void> {
+        if *iid == ITextRangeProvider::IID { Some(this.cast()) } else { None }
+    }
+}
+
+static PLATFORM_RANGE_VTBL: ITextRangeProviderVtbl = ITextRangeProviderVtbl {
+    base: iunknown_vtbl_for_slot::<PlatformRangeCom, 0>(),
+    Clone: range_clone,
+    Compare: range_compare,
+    CompareEndpoints: range_compare_endpoints,
+    ExpandToEnclosingUnit: range_expand_to_enclosing_unit,
+    FindAttribute: range_find_attribute,
+    FindText: range_find_text,
+    GetAttributeValue: range_get_attribute_value,
+    GetBoundingRectangles: range_get_bounding_rectangles,
+    GetEnclosingElement: range_get_enclosing_element,
+    GetText: range_get_text,
+    Move: range_move,
+    MoveEndpointByUnit: range_move_endpoint_by_unit,
+    MoveEndpointByRange: range_move_endpoint_by_range,
+    Select: range_select,
+    AddToSelection: range_add_to_selection,
+    RemoveFromSelection: range_remove_from_selection,
+    ScrollIntoView: range_scroll_into_view,
+    GetChildren: range_get_children,
 };
 
 impl PlatformRange {
@@ -65,23 +114,35 @@ impl PlatformRange {
         }
     }
 
-    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, State> {
+    pub(crate) fn into_com(self) -> ComPtr<ITextRangeProvider> {
+        let raw = Box::into_raw(Box::new(PlatformRangeCom {
+            vtbl: &PLATFORM_RANGE_VTBL,
+            refs: AtomicU32::new(1),
+            inner: self,
+        }))
+        .cast::<c_void>();
+        // SAFETY: `raw` is a non-null `PlatformRangeCom` starting with `ITextRangeProviderVtbl`
+        // and initial refcount 1.
+        unsafe { ComPtr::from_raw(raw).unwrap_unchecked() }
+    }
+
+    pub(super) fn read_state(&self) -> std::sync::RwLockReadGuard<'_, State> {
         self.state.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, State> {
+    pub(super) fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, State> {
         self.state.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn is_long(&self) -> bool {
+    pub(super) fn is_long(&self) -> bool {
         matches!(*self.read_state(), State::Long { .. })
     }
 
     /// Read-only snapshot of a long-text range: never writes back endpoints, so concurrent
     /// queries (`GetText`, `GetBoundingRectangles`, `GetAttributeValue`) cannot overwrite a `Move`.
-    fn long_read<F, T>(&self, f: F) -> Result<T>
+    pub(super) fn long_read<F, T>(&self, f: F) -> ComResult<T>
     where
-        F: FnOnce(Text<'_>, NodeRef<'_>, &Arc<Context>, usize, usize) -> Result<T>,
+        F: FnOnce(Text<'_>, NodeRef<'_>, &Arc<Context>, usize, usize) -> ComResult<T>,
     {
         uia_catch(|| {
             let context = self.upgrade_context()?;
@@ -100,9 +161,9 @@ impl PlatformRange {
 
     /// Serialized mutable operation on a long-text range, holding `read_tree()` then
     /// `write_state()` (matching `Self::write`) so concurrent endpoint moves never race.
-    fn long_write<F, T>(&self, f: F) -> Result<T>
+    pub(super) fn long_write<F, T>(&self, f: F) -> ComResult<T>
     where
-        F: FnOnce(Text<'_>, NodeRef<'_>, &Arc<Context>, &mut usize, &mut usize) -> Result<T>,
+        F: FnOnce(Text<'_>, NodeRef<'_>, &Arc<Context>, &mut usize, &mut usize) -> ComResult<T>,
     {
         uia_catch(|| {
             let context = self.upgrade_context()?;
@@ -130,7 +191,7 @@ impl PlatformRange {
         &self,
         action: Action,
         data: impl FnOnce(NodeRef<'_>, usize, usize) -> Option<ActionData>,
-    ) -> Result<()> {
+    ) -> ComResult<()> {
         uia_catch(|| {
             let context = self.upgrade_context()?;
             let tree = context.read_tree();
@@ -139,23 +200,18 @@ impl PlatformRange {
             let (target_node, target_tree) = node.locate();
             let data = data(node, start, end);
             drop(tree);
-            context.do_action(ActionRequest {
-                action,
-                target_tree,
-                target_node,
-                data,
-            });
+            context.do_action(ActionRequest { action, target_tree, target_node, data });
             Ok(())
         })
     }
 
-    fn upgrade_context(&self) -> Result<Arc<Context>> {
+    fn upgrade_context(&self) -> ComResult<Arc<Context>> {
         Context::upgrade(&self.context)
     }
 
-    fn with_tree_and_context<F, T>(&self, f: F) -> Result<T>
+    fn with_tree_and_context<F, T>(&self, f: F) -> ComResult<T>
     where
-        F: FnOnce(&A11yTree, &Context) -> Result<T>,
+        F: FnOnce(&A11yTree, &Context) -> ComResult<T>,
     {
         uia_catch(|| {
             let context = self.upgrade_context()?;
@@ -164,43 +220,40 @@ impl PlatformRange {
         })
     }
 
-    fn with_tree<F, T>(&self, f: F) -> Result<T>
+    pub(super) fn with_tree<F, T>(&self, f: F) -> ComResult<T>
     where
-        F: FnOnce(&A11yTree) -> Result<T>,
+        F: FnOnce(&A11yTree) -> ComResult<T>,
     {
         self.with_tree_and_context(|tree, _| f(tree))
     }
 
-    fn upgrade_node<'a>(&self, tree: &'a A11yTree) -> Result<NodeRef<'a>> {
+    fn upgrade_node<'a>(&self, tree: &'a A11yTree) -> ComResult<NodeRef<'a>> {
         let state = self.read_state();
         upgrade_range_node(runs(&state)?, tree)
     }
 
-    fn upgrade_for_read<'a>(&self, tree: &'a A11yTree) -> Result<Range<'a>> {
+    fn upgrade_for_read<'a>(&self, tree: &'a A11yTree) -> ComResult<Range<'a>> {
         let state = self.read_state();
         upgrade_range(runs(&state)?, tree)
     }
 
-    fn read_with_context<F, T>(&self, f: F) -> Result<T>
+    fn read_with_context<F, T>(&self, f: F) -> ComResult<T>
     where
-        F: FnOnce(Range<'_>, &Context) -> Result<T>,
+        F: FnOnce(Range<'_>, &Context) -> ComResult<T>,
     {
-        self.with_tree_and_context(|tree, context| {
-            let range = self.upgrade_for_read(tree)?;
-            f(range, context)
-        })
+        self.with_tree_and_context(|tree, context| f(self.upgrade_for_read(tree)?, context))
     }
 
-    fn read<F, T>(&self, f: F) -> Result<T>
+    fn read<F, T>(&self, f: F) -> ComResult<T>
     where
-        F: FnOnce(Range<'_>) -> Result<T>,
+        F: FnOnce(Range<'_>) -> ComResult<T>,
     {
         self.read_with_context(|range, _| f(range))
     }
 
-    fn write<F, T>(&self, f: F) -> Result<T>
+    pub(super) fn write<F, T>(&self, f: F) -> ComResult<T>
     where
-        F: FnOnce(&mut Range<'_>) -> Result<T>,
+        F: FnOnce(&mut Range<'_>) -> ComResult<T>,
     {
         self.with_tree(|tree| {
             let mut state = self.write_state();
@@ -211,7 +264,7 @@ impl PlatformRange {
         })
     }
 
-    fn do_action<F>(&self, f: F) -> Result<()>
+    fn do_action<F>(&self, f: F) -> ComResult<()>
     where
         for<'a> F: FnOnce(Range<'a>, &A11yTree) -> ActionRequest,
     {
@@ -226,170 +279,63 @@ impl PlatformRange {
         })
     }
 
-    fn require_same_context(&self, other: &PlatformRange) -> Result<()> {
-        if self.context.ptr_eq(&other.context) {
-            Ok(())
-        } else {
-            Err(invalid_arg())
-        }
-    }
-}
-
-impl Clone for PlatformRange {
-    fn clone(&self) -> Self {
-        PlatformRange {
-            context: self.context.clone(),
-            state: RwLock::new(self.read_state().clone()),
-        }
-    }
-}
-
-fn downcast_range<'a>(other: &'a Ref<'_, ITextRangeProvider>) -> Result<&'a PlatformRange> {
-    let provider = required_param(other)?;
-    let outer = provider
-        .cast_object_ref::<PlatformRange>()
-        .map_err(|_| invalid_arg())?;
-    Ok(&outer.this)
-}
-
-#[allow(non_snake_case)]
-impl ITextRangeProvider_Impl for PlatformRange_Impl {
-    fn Clone(&self) -> Result<ITextRangeProvider> {
-        uia_catch(|| Ok(self.this.clone().into()))
+    fn require_same_context(&self, other: &PlatformRange) -> ComResult<()> {
+        if self.context.ptr_eq(&other.context) { Ok(()) } else { Err(invalid_arg()) }
     }
 
-    fn Compare(&self, other: Ref<ITextRangeProvider>) -> Result<BOOL> {
-        uia_catch(|| {
-            let other = downcast_range(&other)?;
-            Ok((self.context.ptr_eq(&other.context) && *self.read_state() == *other.read_state())
-                .into())
-        })
-    }
-
-    fn CompareEndpoints(
+    fn compare_endpoints(
         &self,
         endpoint: TextPatternRangeEndpoint,
-        other: Ref<ITextRangeProvider>,
+        other: &PlatformRange,
         other_endpoint: TextPatternRangeEndpoint,
-    ) -> Result<i32> {
-        uia_catch(|| {
-            let other = downcast_range(&other)?;
-            if self.is_long() || other.is_long() {
-                let mine_ctx = self.upgrade_context()?;
-                let their_ctx = other.upgrade_context()?;
-                if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
+    ) -> ComResult<i32> {
+        if self.is_long() || other.is_long() {
+            let mine_ctx = self.upgrade_context()?;
+            let their_ctx = other.upgrade_context()?;
+            if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
+                return Err(invalid_arg());
+            }
+            let (Some(mine), Some(theirs)) = (self.long_endpoints(), other.long_endpoints()) else {
+                return Err(invalid_arg());
+            };
+            let at = |e: TextPatternRangeEndpoint, (node, start, end): (NodeId, usize, usize)| {
+                if node != mine.0 {
                     return Err(invalid_arg());
                 }
-                let (Some(mine), Some(theirs)) = (self.long_endpoints(), other.long_endpoints())
-                else {
-                    return Err(invalid_arg());
-                };
-                let at = |e: TextPatternRangeEndpoint, (node, start, end): (NodeId, usize, usize)| {
-                    if node != mine.0 {
-                        return Err(invalid_arg());
-                    }
-                    match e {
-                        TextPatternRangeEndpoint_Start => Ok(start),
-                        TextPatternRangeEndpoint_End => Ok(end),
-                        _ => Err(invalid_arg()),
-                    }
-                };
-                return Ok(at(endpoint, mine)?.cmp(&at(other_endpoint, theirs)?) as i32);
-            }
-            if std::ptr::eq(std::ptr::from_ref(other), std::ptr::from_ref(&self.this)) {
-                let state = self.read_state();
-                let other_state = other.read_state();
-                let pos = weak_comparable_position_from_endpoint(runs(&state)?, endpoint)?;
-                let other_pos =
-                    weak_comparable_position_from_endpoint(runs(&other_state)?, other_endpoint)?;
-                return Ok(pos.cmp(other_pos) as i32);
-            }
-            self.require_same_context(other)?;
-            self.with_tree(|tree| {
-                let range = self.upgrade_for_read(tree)?;
-                let other_range = other.upgrade_for_read(tree)?;
-                if range.node().id() != other_range.node().id() {
-                    return Err(invalid_arg());
+                match e {
+                    TextPatternRangeEndpoint_Start => Ok(start),
+                    TextPatternRangeEndpoint_End => Ok(end),
+                    _ => Err(invalid_arg()),
                 }
-                let pos = position_from_endpoint(&range, endpoint)?;
-                let other_pos = position_from_endpoint(&other_range, other_endpoint)?;
-                let result = pos.partial_cmp(&other_pos).ok_or_else(invalid_arg)?;
-                Ok(result as i32)
-            })
+            };
+            return Ok(at(endpoint, mine)?.cmp(&at(other_endpoint, theirs)?) as i32);
+        }
+        if ptr::eq(ptr::from_ref(other), ptr::from_ref(self)) {
+            let state = self.read_state();
+            let other_state = other.read_state();
+            let pos = weak_comparable_position_from_endpoint(runs(&state)?, endpoint)?;
+            let other_pos =
+                weak_comparable_position_from_endpoint(runs(&other_state)?, other_endpoint)?;
+            return Ok(pos.cmp(other_pos) as i32);
+        }
+        self.require_same_context(other)?;
+        self.with_tree(|tree| {
+            let range = self.upgrade_for_read(tree)?;
+            let other_range = other.upgrade_for_read(tree)?;
+            if range.node().id() != other_range.node().id() {
+                return Err(invalid_arg());
+            }
+            let pos = position_from_endpoint(&range, endpoint)?;
+            let other_pos = position_from_endpoint(&other_range, other_endpoint)?;
+            let result = pos.partial_cmp(&other_pos).ok_or_else(invalid_arg)?;
+            Ok(result as i32)
         })
     }
 
-    fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> Result<()> {
-        if self.is_long() {
-            return self.long_write(|text, node, _, start, end| {
-                let unit = long_unit(unit)?;
-                if unit == Unit::Character && *start == text.len() {
-                    return Ok(());
-                }
-                if unit == Unit::Line {
-                    let state = drawn_state(&node, text);
-                    *start = text.start_of_in(*start, unit, &state);
-                    *end = if *start == text.len() {
-                        *start
-                    } else {
-                        text.next_in(*start, unit, &state.lines)
-                    };
-                } else {
-                    *start = text.start_of(*start, unit);
-                    *end = if *start == text.len() {
-                        *start
-                    } else {
-                        text.next(*start, unit)
-                    };
-                }
-                Ok(())
-            });
-        }
-        if unit == TextUnit_Document {
-            return self.with_tree(|tree| {
-                let mut state = self.write_state();
-                let node = upgrade_range_node(runs(&state)?, tree)?;
-                *state = State::Runs(node.document_range().downgrade());
-                Ok(())
-            });
-        }
-        self.write(|range| {
-            let start = range.start();
-            if unit == TextUnit_Character && start.is_document_end() {
-                return Ok(());
-            }
-            let start = back_to_unit_start(start, unit)?;
-            range.set_start(start);
-            if !start.is_document_end() {
-                let end = move_forward_to_end(start, unit)?;
-                range.set_end(end);
-            }
-            Ok(())
-        })
-    }
-
-    fn FindAttribute(
-        &self,
-        _id: UIA_TEXTATTRIBUTE_ID,
-        _value: &VARIANT,
-        _backward: BOOL,
-    ) -> Result<ITextRangeProvider> {
-        Err(Error::empty())
-    }
-
-    fn FindText(
-        &self,
-        _text: &BSTR,
-        _backward: BOOL,
-        _ignore_case: BOOL,
-    ) -> Result<ITextRangeProvider> {
-        Err(Error::empty())
-    }
-
-    fn GetAttributeValue(&self, id: UIA_TEXTATTRIBUTE_ID) -> Result<VARIANT> {
+    fn get_attribute_value(&self, id: UIA_TEXTATTRIBUTE_ID) -> ComResult<VARIANT> {
         if self.is_long() {
             return self.long_read(|text, node, _, start, end| {
-                Ok(match id {
+                let val: Variant = match id {
                     UIA_IsReadOnlyAttributeId => node.is_read_only().into(),
                     UIA_CaretPositionAttributeId => {
                         let at = start;
@@ -406,81 +352,82 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                         } else {
                             CaretPosition_Unknown
                         };
-                        value.0.into()
+                        value.into()
                     }
                     UIA_AnnotationTypesAttributeId => {
                         let state = drawn_state(&node, text);
                         let value = match spelling_in_range(&state.lines, text.len(), start, end) {
                             None => TextRangePropertyValue::Mixed,
                             Some(is_err) => TextRangePropertyValue::Single(
-                                is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
+                                is_err.then_some(AnnotationTypes(AnnotationType_SpellingError)),
                             ),
                         };
-                        Variant::from(value).into()
+                        Variant::from(value)
                     }
-                    // SAFETY: returns UIA's process-global sentinel for unsupported text attributes.
-                    _ => unsafe { UiaGetReservedNotSupportedValue() }.unwrap().into(),
-                })
+                    _ => reserved_not_supported_value()?.into(),
+                };
+                Ok(val.into_raw())
             });
         }
-        self.read(|range| match id {
-            UIA_IsReadOnlyAttributeId => Ok(range.node().is_read_only().into()),
-            UIA_CaretPositionAttributeId => {
-                let mut value = CaretPosition_Unknown;
-                if range.is_degenerate() {
-                    let pos = range.start();
-                    if pos.is_line_start() {
-                        value = CaretPosition_BeginningOfLine;
-                    } else if pos.is_line_end() {
-                        value = CaretPosition_EndOfLine;
-                    }
-                }
-                Ok(value.0.into())
-            }
-            UIA_AnnotationTypesAttributeId => {
-                let mut found: Option<bool> = None;
-                let mixed = range
-                    .traverse_text(|node, _| {
-                        let cur = node.data().is_spelling_error();
-                        match found {
-                            Some(prev) if prev != cur => Some(()),
-                            None => {
-                                found = Some(cur);
-                                None
-                            }
-                            _ => None,
+        self.read(|range| {
+            let val: Variant = match id {
+                UIA_IsReadOnlyAttributeId => range.node().is_read_only().into(),
+                UIA_CaretPositionAttributeId => {
+                    let mut value = CaretPosition_Unknown;
+                    if range.is_degenerate() {
+                        let pos = range.start();
+                        if pos.is_line_start() {
+                            value = CaretPosition_BeginningOfLine;
+                        } else if pos.is_line_end() {
+                            value = CaretPosition_EndOfLine;
                         }
-                    })
-                    .is_some();
-                let value = if mixed {
-                    TextRangePropertyValue::Mixed
-                } else {
-                    let is_err = found.unwrap_or_else(|| {
-                        range.start().inner_node().data().is_spelling_error()
-                    });
-                    TextRangePropertyValue::Single(
-                        is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
-                    )
-                };
-                Ok(Variant::from(value).into())
-            }
-            _ => {
-                // SAFETY: returns UIA's process-global sentinel for unsupported text attributes.
-                let value = unsafe { UiaGetReservedNotSupportedValue() }.unwrap();
-                Ok(value.into())
-            }
+                    }
+                    value.into()
+                }
+                UIA_AnnotationTypesAttributeId => {
+                    let mut found: Option<bool> = None;
+                    let mixed = range
+                        .traverse_text(|node, _| {
+                            let cur = node.data().is_spelling_error();
+                            match found {
+                                Some(prev) if prev != cur => Some(()),
+                                None => { found = Some(cur); None }
+                                _ => None,
+                            }
+                        })
+                        .is_some();
+                    let value = if mixed {
+                        TextRangePropertyValue::Mixed
+                    } else {
+                        let is_err = found.unwrap_or_else(|| {
+                            range.start().inner_node().data().is_spelling_error()
+                        });
+                        TextRangePropertyValue::Single(
+                            is_err.then_some(AnnotationTypes(AnnotationType_SpellingError)),
+                        )
+                    };
+                    Variant::from(value)
+                }
+                _ => reserved_not_supported_value()?.into(),
+            };
+            Ok(val.into_raw())
         })
     }
 
-    fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
-        let pack = |rects: Vec<crate::Rect>, context: &Context| -> Result<*mut SAFEARRAY> {
+    fn get_bounding_rectangles(&self) -> ComResult<*mut SAFEARRAY> {
+        let pack = |rects: Vec<crate::Rect>, context: &Context| -> ComResult<*mut SAFEARRAY> {
             if rects.is_empty() {
-                return Ok(std::ptr::null_mut());
+                return Ok(ptr::null_mut());
             }
             let origin = context.client_top_left();
             let mut out = Vec::<f64>::with_capacity(rects.len() * 4);
             for rect in rects {
-                out.extend_from_slice(&[rect.x0 + origin.x, rect.y0 + origin.y, rect.width(), rect.height()]);
+                out.extend_from_slice(&[
+                    rect.x0 + origin.x,
+                    rect.y0 + origin.y,
+                    rect.width(),
+                    rect.height(),
+                ]);
             }
             safe_array_from_f64_slice(&out)
         };
@@ -492,21 +439,21 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
         self.read_with_context(|range, context| pack(range.bounding_boxes(), context))
     }
 
-    fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
+    fn get_enclosing_element(&self) -> ComResult<ComPtr<IRawElementProviderSimple>> {
         if self.is_long() {
             return self.long_read(|_, node, context, _, _| {
-                Ok(context.get_or_create_platform_node(node.id())?.into_interface())
+                Ok(context.get_or_create_platform_node(node.id())?.into_simple())
             });
         }
         uia_catch(|| {
             let context = self.upgrade_context()?;
             let tree = context.read_tree();
             let id = self.upgrade_node(&tree)?.id();
-            Ok(context.get_or_create_platform_node(id)?.into_interface())
+            Ok(context.get_or_create_platform_node(id)?.into_simple())
         })
     }
 
-    fn GetText(&self, max_length: i32) -> Result<BSTR> {
+    fn get_text(&self, max_length: i32) -> ComResult<BStr> {
         if self.is_long() {
             return self.long_read(|text, _, _, start, end| {
                 let s = text.slice(start, end);
@@ -514,153 +461,66 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                     Ok(n) => s.char_indices().nth(n).map_or(s, |(k, _)| &s[..k]),
                     Err(_) => s,
                 };
-                Ok(BSTR::from(s))
+                BStr::new(s)
             });
         }
         self.read(|range| {
             let mut buffer = StringBuffer::acquire();
             let mut result = WideString::new(&mut buffer);
             range.write_text(&mut result).unwrap();
-            Ok(result.into())
+            result.to_bstr()
         })
     }
 
-    fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
-        if self.is_long() {
-            return self.long_write(|text, node, _, start, end| {
-                let unit = long_unit(unit)?;
-                let state = (unit == Unit::Line).then(|| drawn_state(&node, text));
-                let drawn = state.as_ref().map_or(&[][..], |s| s.lines.as_slice());
-                let degenerate = start == end;
-                let from = if degenerate {
-                    *start
-                } else if let Some(st) = &state {
-                    text.start_of_in(*start, unit, st)
-                } else {
-                    text.start_of(*start, unit)
-                };
-                let (at, moved) = text.step_in(from, unit, count, drawn);
-                if moved != 0 {
-                    *start = at;
-                    *end = if degenerate || at == text.len() {
-                        at
-                    } else {
-                        text.next_in(at, unit, drawn)
-                    };
-                }
-                Ok(moved)
-            });
-        }
-        self.write(|range| {
-            let degenerate = range.is_degenerate();
-            let start = range.start();
-            let start = if degenerate {
-                start
-            } else {
-                back_to_unit_start(start, unit)?
-            };
-            let (start, moved) = move_position(start, unit, false, count)?;
-            if moved != 0 {
-                range.set_start(start);
-                let end = if degenerate || start.is_document_end() {
-                    start
-                } else {
-                    move_forward_to_end(start, unit)?
-                };
-                range.set_end(end);
-            }
-            Ok(moved)
-        })
-    }
-
-    fn MoveEndpointByUnit(
+    fn move_endpoint_by_range(
         &self,
         endpoint: TextPatternRangeEndpoint,
-        unit: TextUnit,
-        count: i32,
-    ) -> Result<i32> {
-        if self.is_long() {
-            return self.long_write(|text, node, _, start, end| {
-                let unit = long_unit(unit)?;
-                let drawn = if unit == Unit::Line {
-                    drawn_lines(&node, text)
-                } else {
-                    Vec::new()
-                };
-                let at = match endpoint {
-                    TextPatternRangeEndpoint_Start => *start,
-                    TextPatternRangeEndpoint_End => *end,
-                    _ => return Err(invalid_arg()),
-                };
-                let (at, moved) = text.step_in(at, unit, count, &drawn);
-                set_long_endpoint(start, end, endpoint, at);
-                Ok(moved)
-            });
-        }
-        self.write(|range| {
-            let pos = position_from_endpoint(range, endpoint)?;
-            let (pos, moved) =
-                move_position(pos, unit, endpoint == TextPatternRangeEndpoint_End, count)?;
-            set_endpoint_position(range, endpoint, pos)?;
-            Ok(moved)
-        })
-    }
-
-    fn MoveEndpointByRange(
-        &self,
-        endpoint: TextPatternRangeEndpoint,
-        other: Ref<ITextRangeProvider>,
+        other: &PlatformRange,
         other_endpoint: TextPatternRangeEndpoint,
-    ) -> Result<()> {
-        uia_catch(|| {
-            let other = downcast_range(&other)?;
-            self.require_same_context(other)?;
-            if self.is_long() || other.is_long() {
-                let mine_ctx = self.upgrade_context()?;
-                let their_ctx = other.upgrade_context()?;
-                if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
-                    return Err(invalid_arg());
-                }
-                let (mine, theirs) = (self.long_endpoints(), other.long_endpoints());
-                let (Some(mine), Some((node, a, b))) = (mine, theirs) else {
-                    return Err(invalid_arg());
-                };
-                if node != mine.0 {
-                    return Err(invalid_arg());
-                }
-                let at = match other_endpoint {
-                    TextPatternRangeEndpoint_Start => a,
-                    TextPatternRangeEndpoint_End => b,
-                    _ => return Err(invalid_arg()),
-                };
-                return self.long_write(|text, _, _, start, end| {
-                    set_long_endpoint(start, end, endpoint, text.clamp(at));
-                    Ok(())
-                });
+    ) -> ComResult<()> {
+        self.require_same_context(other)?;
+        if self.is_long() || other.is_long() {
+            let mine_ctx = self.upgrade_context()?;
+            let their_ctx = other.upgrade_context()?;
+            if !Arc::ptr_eq(&mine_ctx, &their_ctx) {
+                return Err(invalid_arg());
             }
-            self.with_tree(|tree| {
-                let other_range = other.upgrade_for_read(tree)?;
-                let mut state = self.write_state();
-                let mut range = upgrade_range(runs(&state)?, tree)?;
-                if range.node().id() != other_range.node().id() {
-                    return Err(invalid_arg());
-                }
-                let pos = position_from_endpoint(&other_range, other_endpoint)?;
-                set_endpoint_position(&mut range, endpoint, pos)?;
-                *state = State::Runs(range.downgrade());
+            let (Some(mine), Some((node, a, b))) = (self.long_endpoints(), other.long_endpoints())
+            else {
+                return Err(invalid_arg());
+            };
+            if node != mine.0 {
+                return Err(invalid_arg());
+            }
+            let at = match other_endpoint {
+                TextPatternRangeEndpoint_Start => a,
+                TextPatternRangeEndpoint_End => b,
+                _ => return Err(invalid_arg()),
+            };
+            return self.long_write(|text, _, _, start, end| {
+                set_long_endpoint(start, end, endpoint, text.clamp(at));
                 Ok(())
-            })
+            });
+        }
+        self.with_tree(|tree| {
+            let other_range = other.upgrade_for_read(tree)?;
+            let mut state = self.write_state();
+            let mut range = upgrade_range(runs(&state)?, tree)?;
+            if range.node().id() != other_range.node().id() {
+                return Err(invalid_arg());
+            }
+            let pos = position_from_endpoint(&other_range, other_endpoint)?;
+            set_endpoint_position(&mut range, endpoint, pos)?;
+            *state = State::Runs(range.downgrade());
+            Ok(())
         })
     }
 
-    fn Select(&self) -> Result<()> {
+    fn select(&self) -> ComResult<()> {
         if self.is_long() {
             return self.long_action(Action::SetTextSelection, |node, start, end| {
                 let (id, _) = node.locate();
-                let at = |character_index| WeakPosition {
-                    node: id,
-                    character_index,
-                };
+                let at = |character_index| WeakPosition { node: id, character_index };
                 Some(ActionData::SetTextSelection(TextSelection {
                     anchor: at(start),
                     focus: at(end),
@@ -678,32 +538,19 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
         })
     }
 
-    fn AddToSelection(&self) -> Result<()> {
-        Err(invalid_operation())
-    }
-
-    fn RemoveFromSelection(&self) -> Result<()> {
-        Err(invalid_operation())
-    }
-
-    fn ScrollIntoView(&self, align_to_top: BOOL) -> Result<()> {
+    fn scroll_into_view(&self, align_to_top: bool) -> ComResult<()> {
         if self.is_long() {
             return self.long_action(Action::ScrollIntoView, |_, _, _| None);
         }
         self.do_action(|range, tree| {
-            let position = if align_to_top.into() {
-                range.start()
-            } else {
-                range.end()
-            };
-            let (target_node, target_tree) = tree
-                .locate_node(position.inner_node().id())
-                .unwrap();
+            let position = if align_to_top { range.start() } else { range.end() };
+            let (target_node, target_tree) =
+                tree.locate_node(position.inner_node().id()).unwrap();
             ActionRequest {
                 action: Action::ScrollIntoView,
                 target_tree,
                 target_node,
-                data: Some(ActionData::ScrollHint(if align_to_top.into() {
+                data: Some(ActionData::ScrollHint(if align_to_top {
                     ScrollHint::TopEdge
                 } else {
                     ScrollHint::BottomEdge
@@ -711,8 +558,181 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
             }
         })
     }
+}
 
-    fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
-        safe_array_from_com_slice(&[])
+impl Clone for PlatformRange {
+    fn clone(&self) -> Self {
+        PlatformRange {
+            context: self.context.clone(),
+            state: RwLock::new(self.read_state().clone()),
+        }
     }
+}
+
+#[inline]
+unsafe fn range_self<'a>(this: *mut c_void) -> &'a PlatformRange {
+    // SAFETY: Caller verified `this` is a non-null slot-0 `PlatformRangeCom` pointer.
+    unsafe { &(*base_from_slot::<PlatformRangeCom, 0>(this)).inner }
+}
+
+/// Checked 1-instruction static-vtable-pointer downcast rejecting any foreign
+/// `ITextRangeProvider` implementation with `E_INVALIDARG`.
+fn downcast_range<'a>(other: *mut c_void) -> ComResult<&'a PlatformRange> {
+    if other.is_null() {
+        return Err(invalid_arg());
+    }
+    // SAFETY: `other` is a non-null COM interface pointer whose first word is its vtable pointer.
+    let vtbl = unsafe { *other.cast::<*const ITextRangeProviderVtbl>() };
+    if !ptr::eq(vtbl, &raw const PLATFORM_RANGE_VTBL) {
+        return Err(invalid_arg());
+    }
+    // SAFETY: Matching `PLATFORM_RANGE_VTBL` proves `other` points to a live `PlatformRangeCom`.
+    Ok(unsafe { &(*other.cast::<PlatformRangeCom>()).inner })
+}
+
+// ---------------------------------------------------------------------------
+// ITextRangeProvider COM thunks (all unwind-guarded)
+// ---------------------------------------------------------------------------
+
+#[inline]
+unsafe fn range_out<T>(
+    this: *mut c_void,
+    ret_val: *mut T,
+    init: T,
+    f: impl FnOnce(&PlatformRange) -> ComResult<T>,
+) -> HResult {
+    com_out_ptr(this, ret_val, init, || {
+        // SAFETY: `com_out_ptr` verified `this` is non-null; caller guarantees it is a live `PlatformRangeCom`.
+        f(unsafe { range_self(this) })
+    })
+}
+
+#[inline]
+unsafe fn range_void(this: *mut c_void, f: impl FnOnce(&PlatformRange) -> ComResult<()>) -> HResult {
+    if this.is_null() {
+        return HResult::E_POINTER;
+    }
+    ffi_guard_or(element_not_available(), || {
+        // SAFETY: `this` was checked non-null; caller guarantees it is a live `PlatformRangeCom`.
+        f(unsafe { range_self(this) })
+    })
+}
+
+unsafe extern "system" fn range_clone(this: *mut c_void, ret_val: *mut *mut c_void) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_out(this, ret_val, ptr::null_mut(), |me| Ok(me.clone().into_com().into_raw())) }
+}
+
+unsafe extern "system" fn range_compare(this: *mut c_void, other: *mut c_void, ret_val: *mut BOOL) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe {
+        range_out(this, ret_val, 0, |me| {
+            let other = downcast_range(other)?;
+            Ok(i32::from(me.context.ptr_eq(&other.context) && *me.read_state() == *other.read_state()))
+        })
+    }
+}
+
+unsafe extern "system" fn range_compare_endpoints(
+    this: *mut c_void,
+    endpoint: TextPatternRangeEndpoint,
+    other: *mut c_void,
+    other_endpoint: TextPatternRangeEndpoint,
+    ret_val: *mut i32,
+) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe {
+        range_out(this, ret_val, 0, |me| {
+            me.compare_endpoints(endpoint, downcast_range(other)?, other_endpoint)
+        })
+    }
+}
+
+unsafe extern "system" fn range_expand_to_enclosing_unit(this: *mut c_void, unit: TextUnit) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_void(this, |me| me.expand_to_enclosing_unit(unit)) }
+}
+
+unsafe extern "system" fn range_find_attribute(
+    this: *mut c_void, _id: UIA_TEXTATTRIBUTE_ID, _value: VARIANT, _backward: BOOL, ret_val: *mut *mut c_void,
+) -> HResult {
+    com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut()))
+}
+
+unsafe extern "system" fn range_find_text(
+    this: *mut c_void, _text: BSTR, _backward: BOOL, _ignore_case: BOOL, ret_val: *mut *mut c_void,
+) -> HResult {
+    com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut()))
+}
+
+unsafe extern "system" fn range_get_attribute_value(
+    this: *mut c_void, id: UIA_TEXTATTRIBUTE_ID, ret_val: *mut VARIANT,
+) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_out(this, ret_val, VARIANT::default(), |me| me.get_attribute_value(id)) }
+}
+
+unsafe extern "system" fn range_get_bounding_rectangles(
+    this: *mut c_void, ret_val: *mut *mut SAFEARRAY,
+) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_out(this, ret_val, ptr::null_mut(), |me| me.get_bounding_rectangles()) }
+}
+
+unsafe extern "system" fn range_get_enclosing_element(
+    this: *mut c_void, ret_val: *mut *mut c_void,
+) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_out(this, ret_val, ptr::null_mut(), |me| Ok(me.get_enclosing_element()?.into_raw())) }
+}
+
+unsafe extern "system" fn range_get_text(this: *mut c_void, max_length: i32, ret_val: *mut BSTR) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_out(this, ret_val, ptr::null(), |me| Ok(me.get_text(max_length)?.into_raw())) }
+}
+
+unsafe extern "system" fn range_move(
+    this: *mut c_void, unit: TextUnit, count: i32, ret_val: *mut i32,
+) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_out(this, ret_val, 0, |me| me.move_unit(unit, count)) }
+}
+
+unsafe extern "system" fn range_move_endpoint_by_unit(
+    this: *mut c_void, endpoint: TextPatternRangeEndpoint, unit: TextUnit, count: i32, ret_val: *mut i32,
+) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_out(this, ret_val, 0, |me| me.move_endpoint_by_unit(endpoint, unit, count)) }
+}
+
+unsafe extern "system" fn range_move_endpoint_by_range(
+    this: *mut c_void, endpoint: TextPatternRangeEndpoint, other: *mut c_void, other_endpoint: TextPatternRangeEndpoint,
+) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_void(this, |me| me.move_endpoint_by_range(endpoint, downcast_range(other)?, other_endpoint)) }
+}
+
+unsafe extern "system" fn range_select(this: *mut c_void) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_void(this, PlatformRange::select) }
+}
+
+unsafe extern "system" fn range_add_to_selection(this: *mut c_void) -> HResult {
+    if this.is_null() { HResult::E_POINTER } else { invalid_operation() }
+}
+
+unsafe extern "system" fn range_remove_from_selection(this: *mut c_void) -> HResult {
+    if this.is_null() { HResult::E_POINTER } else { invalid_operation() }
+}
+
+unsafe extern "system" fn range_scroll_into_view(this: *mut c_void, align_to_top: BOOL) -> HResult {
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
+    unsafe { range_void(this, |me| me.scroll_into_view(align_to_top != 0)) }
+}
+
+unsafe extern "system" fn range_get_children(
+    this: *mut c_void,
+    ret_val: *mut *mut SAFEARRAY,
+) -> HResult {
+    com_out_ptr(this, ret_val, ptr::null_mut(), || safe_array_from_com_slice(&[]))
 }

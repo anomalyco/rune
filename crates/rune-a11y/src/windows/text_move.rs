@@ -2,12 +2,15 @@
 
 #![allow(non_upper_case_globals)]
 
-use windows::{Win32::UI::Accessibility::*, core::Result};
+use rune_core::com::{ComPtr, ComResult, IUnknown};
+use windows_sys::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
+use windows_sys::core::BOOL;
 
 use crate::long_text::Unit;
 use crate::text::{TextPosition as Position, TextRange as Range, WeakRange};
 use crate::{A11yTree, NodeId, NodeRef};
 
+use super::com::ITextRangeProvider;
 use super::util::{element_not_available, invalid_arg};
 
 /// Range backing either published `Role::TextRun` nodes or a long text field's value.
@@ -21,7 +24,7 @@ pub(crate) enum State {
     },
 }
 
-pub(crate) fn runs(state: &State) -> Result<&WeakRange> {
+pub(crate) fn runs(state: &State) -> ComResult<&WeakRange> {
     match state {
         State::Runs(range) => Ok(range),
         State::Long { .. } => Err(invalid_arg()),
@@ -44,7 +47,7 @@ pub(crate) fn set_long_endpoint(
     }
 }
 
-pub(crate) fn long_unit(unit: TextUnit) -> Result<Unit> {
+pub(crate) fn long_unit(unit: TextUnit) -> ComResult<Unit> {
     match unit {
         TextUnit_Character => Ok(Unit::Character),
         TextUnit_Word => Ok(Unit::Word),
@@ -55,18 +58,21 @@ pub(crate) fn long_unit(unit: TextUnit) -> Result<Unit> {
     }
 }
 
-pub(crate) fn upgrade_range<'a>(weak: &WeakRange, tree: &'a A11yTree) -> Result<Range<'a>> {
+pub(crate) fn upgrade_range<'a>(weak: &WeakRange, tree: &'a A11yTree) -> ComResult<Range<'a>> {
     weak.upgrade(tree).ok_or_else(element_not_available)
 }
 
-pub(crate) fn upgrade_range_node<'a>(weak: &WeakRange, tree: &'a A11yTree) -> Result<NodeRef<'a>> {
+pub(crate) fn upgrade_range_node<'a>(
+    weak: &WeakRange,
+    tree: &'a A11yTree,
+) -> ComResult<NodeRef<'a>> {
     weak.upgrade_node(tree).ok_or_else(element_not_available)
 }
 
 pub(crate) fn weak_comparable_position_from_endpoint(
     range: &WeakRange,
     endpoint: TextPatternRangeEndpoint,
-) -> Result<&(Vec<usize>, usize)> {
+) -> ComResult<&(Vec<usize>, usize)> {
     match endpoint {
         TextPatternRangeEndpoint_Start => Ok(range.start_comparable()),
         TextPatternRangeEndpoint_End => Ok(range.end_comparable()),
@@ -77,7 +83,7 @@ pub(crate) fn weak_comparable_position_from_endpoint(
 pub(crate) fn position_from_endpoint<'a>(
     range: &Range<'a>,
     endpoint: TextPatternRangeEndpoint,
-) -> Result<Position<'a>> {
+) -> ComResult<Position<'a>> {
     match endpoint {
         TextPatternRangeEndpoint_Start => Ok(range.start()),
         TextPatternRangeEndpoint_End => Ok(range.end()),
@@ -89,7 +95,7 @@ pub(crate) fn set_endpoint_position<'a>(
     range: &mut Range<'a>,
     endpoint: TextPatternRangeEndpoint,
     pos: Position<'a>,
-) -> Result<()> {
+) -> ComResult<()> {
     match endpoint {
         TextPatternRangeEndpoint_Start => range.set_start(pos),
         TextPatternRangeEndpoint_End => range.set_end(pos),
@@ -98,7 +104,7 @@ pub(crate) fn set_endpoint_position<'a>(
     Ok(())
 }
 
-pub(crate) fn back_to_unit_start(start: Position<'_>, unit: TextUnit) -> Result<Position<'_>> {
+pub(crate) fn back_to_unit_start(start: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => {
             debug_assert!(!start.is_document_end());
@@ -138,7 +144,7 @@ pub(crate) fn back_to_unit_start(start: Position<'_>, unit: TextUnit) -> Result<
     }
 }
 
-fn move_forward_to_start(pos: Position<'_>, unit: TextUnit) -> Result<Position<'_>> {
+fn move_forward_to_start(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => Ok(pos.forward_to_character_start()),
         TextUnit_Format => Ok(pos.forward_to_format_start()),
@@ -151,7 +157,7 @@ fn move_forward_to_start(pos: Position<'_>, unit: TextUnit) -> Result<Position<'
     }
 }
 
-pub(crate) fn move_forward_to_end(pos: Position<'_>, unit: TextUnit) -> Result<Position<'_>> {
+pub(crate) fn move_forward_to_end(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => Ok(pos.forward_to_character_end()),
         TextUnit_Format => Ok(pos.forward_to_format_end()),
@@ -164,7 +170,7 @@ pub(crate) fn move_forward_to_end(pos: Position<'_>, unit: TextUnit) -> Result<P
     }
 }
 
-fn move_backward(pos: Position<'_>, unit: TextUnit) -> Result<Position<'_>> {
+fn move_backward(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => Ok(pos.backward_to_character_start()),
         TextUnit_Format => Ok(pos.backward_to_format_start()),
@@ -182,7 +188,7 @@ pub(crate) fn move_position(
     unit: TextUnit,
     to_end: bool,
     count: i32,
-) -> Result<(Position<'_>, i32)> {
+) -> ComResult<(Position<'_>, i32)> {
     let forward = count > 0;
     let count = count.unsigned_abs();
     let mut moved = 0i32;
@@ -212,14 +218,15 @@ pub(crate) fn move_position(
     Ok((pos, moved))
 }
 
-pub(crate) fn uia_catch<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn uia_catch<T>(f: impl FnOnce() -> ComResult<T>) -> ComResult<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .unwrap_or_else(|_| Err(element_not_available()))
 }
+
 impl super::node::PlatformNode {
-    fn resolve_with_context_for_text_pattern<F, T>(&self, f: F) -> Result<T>
+    fn resolve_with_context_for_text_pattern<F, T>(&self, f: F) -> ComResult<T>
     where
-        for<'a> F: FnOnce(NodeRef<'a>, &std::sync::Arc<super::context::Context>) -> Result<T>,
+        for<'a> F: FnOnce(NodeRef<'a>, &std::sync::Arc<super::context::Context>) -> ComResult<T>,
     {
         self.with_tree_and_context(|tree, context| {
             context.mark_tree_traversed();
@@ -232,9 +239,9 @@ impl super::node::PlatformNode {
         })
     }
 
-    fn resolve_for_text_pattern<F, T>(&self, f: F) -> Result<T>
+    fn resolve_for_text_pattern<F, T>(&self, f: F) -> ComResult<T>
     where
-        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+        for<'a> F: FnOnce(NodeRef<'a>) -> ComResult<T>,
     {
         self.resolve_with_context_for_text_pattern(|node, _| f(node))
     }
@@ -242,29 +249,30 @@ impl super::node::PlatformNode {
     fn long_range(
         &self,
         f: impl FnOnce(crate::long_text::Text<'_>, &crate::TextSelection) -> (usize, usize),
-    ) -> Result<Option<ITextRangeProvider>> {
+    ) -> ComResult<Option<ComPtr<ITextRangeProvider>>> {
         self.resolve_with_context(|node, context| {
             context.mark_tree_traversed();
             Ok(crate::long_text::long_text(&node).map(|(text, selection)| {
                 let (a, b) = f(text, selection);
                 let (a, b) = (text.clamp(a.min(b)), text.clamp(a.max(b)));
-                super::text::PlatformRange::new_long(&self.context, node.id(), a, b).into()
+                super::text::PlatformRange::new_long(&self.context, node.id(), a, b).into_com()
             }))
         })
     }
 
-    pub(crate) fn text_get_selection(&self) -> Result<*mut windows::Win32::System::Com::SAFEARRAY> {
-        use windows::core::{IUnknown, Interface};
+    pub(crate) fn text_get_selection(&self) -> ComResult<*mut SAFEARRAY> {
         if let Some(range) =
             self.long_range(|_, s| (s.anchor.character_index, s.focus.character_index))?
         {
-            return super::util::safe_array_from_com_slice(&[range.cast::<IUnknown>()?]);
+            // SAFETY: `ITextRangeProviderVtbl` embeds `IUnknownVtbl` at offset 0.
+            let unk: ComPtr<IUnknown> = unsafe { range.upcast() };
+            return super::util::safe_array_from_com_slice(&[unk]);
         }
         self.resolve_for_text_pattern(|node| {
             if let Some(range) = node.text_selection() {
-                let platform_range: ITextRangeProvider =
-                    super::text::PlatformRange::new(&self.context, range).into();
-                let iunknown: IUnknown = platform_range.cast()?;
+                let platform_range = super::text::PlatformRange::new(&self.context, range).into_com();
+                // SAFETY: `ITextRangeProviderVtbl` embeds `IUnknownVtbl` at offset 0.
+                let iunknown: ComPtr<IUnknown> = unsafe { platform_range.upcast() };
                 super::util::safe_array_from_com_slice(&[iunknown])
             } else {
                 Ok(std::ptr::null_mut())
@@ -272,17 +280,21 @@ impl super::node::PlatformNode {
         })
     }
 
-    pub(crate) fn text_range_from_point(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
+    pub(crate) fn text_range_from_point(
+        &self,
+        point: &UiaPoint,
+    ) -> ComResult<ComPtr<ITextRangeProvider>> {
         let hit = uia_catch(|| {
             self.resolve_with_context(|node, context| {
                 context.mark_tree_traversed();
                 Ok(crate::long_text::long_text(&node).map(|(text, s)| {
                     let client_top_left = context.client_top_left();
-                    let pt = crate::Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
+                    let pt =
+                        crate::Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
                     let pt = node.transform().inverse() * pt;
                     let at = crate::long_text::byte_at_point(&node, text, pt, false)
                         .unwrap_or_else(|| text.clamp(s.focus.character_index));
-                    super::text::PlatformRange::new_long(&self.context, node.id(), at, at).into()
+                    super::text::PlatformRange::new_long(&self.context, node.id(), at, at).into_com()
                 }))
             })
         })?;
@@ -294,20 +306,20 @@ impl super::node::PlatformNode {
             let point = crate::Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
             let point = node.transform().inverse() * point;
             let pos = node.text_position_at_point(point);
-            Ok(super::text::PlatformRange::new(&self.context, pos.to_degenerate_range()).into())
+            Ok(super::text::PlatformRange::new(&self.context, pos.to_degenerate_range()).into_com())
         })
     }
 
-    pub(crate) fn text_document_range(&self) -> Result<ITextRangeProvider> {
+    pub(crate) fn text_document_range(&self) -> ComResult<ComPtr<ITextRangeProvider>> {
         if let Some(range) = self.long_range(|text, _| (0, text.len()))? {
             return Ok(range);
         }
         self.resolve_for_text_pattern(|node| {
-            Ok(super::text::PlatformRange::new(&self.context, node.document_range()).into())
+            Ok(super::text::PlatformRange::new(&self.context, node.document_range()).into_com())
         })
     }
 
-    pub(crate) fn text_supported_selection(&self) -> Result<SupportedTextSelection> {
+    pub(crate) fn text_supported_selection(&self) -> ComResult<SupportedTextSelection> {
         if self.long_range(|_, _| (0, 0))?.is_some() {
             return Ok(SupportedTextSelection_Single);
         }
@@ -322,18 +334,18 @@ impl super::node::PlatformNode {
 
     pub(crate) fn text_get_caret_range(
         &self,
-        is_active: *mut windows::core::BOOL,
-    ) -> Result<ITextRangeProvider> {
+        is_active: *mut BOOL,
+    ) -> ComResult<ComPtr<ITextRangeProvider>> {
         uia_catch(|| {
             let long_caret = self.resolve_with_context(|node, context| {
                 context.mark_tree_traversed();
                 Ok(crate::long_text::long_text(&node).map(|(text, s)| {
                     if !is_active.is_null() {
                         // SAFETY: COM caller provides a valid writable `BOOL` out-pointer.
-                        unsafe { *is_active = node.is_focused().into() };
+                        unsafe { *is_active = i32::from(node.is_focused()) };
                     }
                     let at = text.clamp(s.focus.character_index);
-                    super::text::PlatformRange::new_long(&self.context, node.id(), at, at).into()
+                    super::text::PlatformRange::new_long(&self.context, node.id(), at, at).into_com()
                 }))
             })?;
             if let Some(range) = long_caret {
@@ -342,13 +354,147 @@ impl super::node::PlatformNode {
             self.resolve_for_text_pattern(|node| {
                 if !is_active.is_null() {
                     // SAFETY: COM caller provides a valid writable `BOOL` out-pointer.
-                    unsafe { *is_active = node.is_focused().into() };
+                    unsafe { *is_active = i32::from(node.is_focused()) };
                 }
                 let pos = node
                     .text_selection_focus()
                     .unwrap_or_else(|| node.document_start());
-                Ok(super::text::PlatformRange::new(&self.context, pos.to_degenerate_range()).into())
+                Ok(
+                    super::text::PlatformRange::new(&self.context, pos.to_degenerate_range())
+                        .into_com(),
+                )
             })
+        })
+    }
+}
+impl super::text::PlatformRange {
+    pub(super) fn expand_to_enclosing_unit(&self, unit: TextUnit) -> ComResult<()> {
+        if self.is_long() {
+            return self.long_write(|text, node, _, start, end| {
+                let unit = long_unit(unit)?;
+                if unit == Unit::Character && *start == text.len() {
+                    return Ok(());
+                }
+                if unit == Unit::Line {
+                    let state = crate::long_text::drawn_state(&node, text);
+                    *start = text.start_of_in(*start, unit, &state);
+                    *end = if *start == text.len() {
+                        *start
+                    } else {
+                        text.next_in(*start, unit, &state.lines)
+                    };
+                } else {
+                    *start = text.start_of(*start, unit);
+                    *end = if *start == text.len() {
+                        *start
+                    } else {
+                        text.next(*start, unit)
+                    };
+                }
+                Ok(())
+            });
+        }
+        if unit == TextUnit_Document {
+            return self.with_tree(|tree| {
+                let mut state = self.write_state();
+                let node = upgrade_range_node(runs(&state)?, tree)?;
+                *state = State::Runs(node.document_range().downgrade());
+                Ok(())
+            });
+        }
+        self.write(|range| {
+            let start = range.start();
+            if unit == TextUnit_Character && start.is_document_end() {
+                return Ok(());
+            }
+            let start = back_to_unit_start(start, unit)?;
+            range.set_start(start);
+            if !start.is_document_end() {
+                let end = move_forward_to_end(start, unit)?;
+                range.set_end(end);
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn move_unit(&self, unit: TextUnit, count: i32) -> ComResult<i32> {
+        if self.is_long() {
+            return self.long_write(|text, node, _, start, end| {
+                let unit = long_unit(unit)?;
+                let state = (unit == Unit::Line).then(|| crate::long_text::drawn_state(&node, text));
+                let drawn = state.as_ref().map_or(&[][..], |s| s.lines.as_slice());
+                let degenerate = start == end;
+                let from = if degenerate {
+                    *start
+                } else if let Some(st) = &state {
+                    text.start_of_in(*start, unit, st)
+                } else {
+                    text.start_of(*start, unit)
+                };
+                let (at, moved) = text.step_in(from, unit, count, drawn);
+                if moved != 0 {
+                    *start = at;
+                    *end = if degenerate || at == text.len() {
+                        at
+                    } else {
+                        text.next_in(at, unit, drawn)
+                    };
+                }
+                Ok(moved)
+            });
+        }
+        self.write(|range| {
+            let degenerate = range.is_degenerate();
+            let start = range.start();
+            let start = if degenerate {
+                start
+            } else {
+                back_to_unit_start(start, unit)?
+            };
+            let (start, moved) = move_position(start, unit, false, count)?;
+            if moved != 0 {
+                range.set_start(start);
+                let end = if degenerate || start.is_document_end() {
+                    start
+                } else {
+                    move_forward_to_end(start, unit)?
+                };
+                range.set_end(end);
+            }
+            Ok(moved)
+        })
+    }
+
+    pub(super) fn move_endpoint_by_unit(
+        &self,
+        endpoint: TextPatternRangeEndpoint,
+        unit: TextUnit,
+        count: i32,
+    ) -> ComResult<i32> {
+        if self.is_long() {
+            return self.long_write(|text, node, _, start, end| {
+                let unit = long_unit(unit)?;
+                let drawn = if unit == Unit::Line {
+                    crate::long_text::drawn_lines(&node, text)
+                } else {
+                    Vec::new()
+                };
+                let at = match endpoint {
+                    TextPatternRangeEndpoint_Start => *start,
+                    TextPatternRangeEndpoint_End => *end,
+                    _ => return Err(invalid_arg()),
+                };
+                let (at, moved) = text.step_in(at, unit, count, &drawn);
+                set_long_endpoint(start, end, endpoint, at);
+                Ok(moved)
+            });
+        }
+        self.write(|range| {
+            let pos = position_from_endpoint(range, endpoint)?;
+            let (pos, moved) =
+                move_position(pos, unit, endpoint == TextPatternRangeEndpoint_End, count)?;
+            set_endpoint_position(range, endpoint, pos)?;
+            Ok(moved)
         })
     }
 }

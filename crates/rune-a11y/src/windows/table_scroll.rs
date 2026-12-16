@@ -5,10 +5,8 @@
 
 use std::sync::Arc;
 
-use windows::{
-    Win32::{System::Com::SAFEARRAY, UI::Accessibility::*},
-    core::{IUnknown, Interface, Result},
-};
+use rune_core::com::{ComPtr, ComResult, IUnknown};
+use windows_sys::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
 
 use crate::{Action, NodeId, NodeRef, Role, ScrollUnit, common_filter as filter};
 
@@ -199,14 +197,10 @@ pub(crate) fn cell_row_headers<'a>(cell: &NodeRef<'a>) -> Vec<NodeRef<'a>> {
 pub(crate) fn providers_safe_array(
     context: &Arc<Context>,
     ids: impl IntoIterator<Item = NodeId>,
-) -> Result<*mut SAFEARRAY> {
-    let mut items = Vec::new();
+) -> ComResult<*mut SAFEARRAY> {
+    let mut items: Vec<ComPtr<IUnknown>> = Vec::new();
     for id in ids {
-        let provider: IRawElementProviderSimple =
-            context.get_or_create_platform_node(id)?.into_interface();
-        if let Ok(unk) = provider.cast::<IUnknown>() {
-            items.push(unk);
-        }
+        items.push(context.get_or_create_platform_node(id)?.into_unknown());
     }
     safe_array_from_com_slice(&items)
 }
@@ -417,7 +411,7 @@ pub(crate) fn scroll_amount_action(
     amount: ScrollAmount,
     dec: Action,
     inc: Action,
-) -> Result<Option<(Action, ScrollUnit)>> {
+) -> ComResult<Option<(Action, ScrollUnit)>> {
     match amount {
         ScrollAmount_NoAmount => Ok(None),
         ScrollAmount_SmallDecrement => Ok(Some((dec, ScrollUnit::Item))),
@@ -428,7 +422,7 @@ pub(crate) fn scroll_amount_action(
     }
 }
 
-pub(crate) fn validate_scroll_percent(percent: f64) -> Result<Option<f64>> {
+pub(crate) fn validate_scroll_percent(percent: f64) -> ComResult<Option<f64>> {
     if percent == UIA_ScrollPatternNoScroll {
         return Ok(None);
     }
@@ -437,12 +431,13 @@ pub(crate) fn validate_scroll_percent(percent: f64) -> Result<Option<f64>> {
     }
     Ok(Some(percent))
 }
+
 impl super::node::PlatformNode {
     pub(crate) fn scroll(
         &self,
         horizontal_amount: ScrollAmount,
         vertical_amount: ScrollAmount,
-    ) -> Result<()> {
+    ) -> ComResult<()> {
         let horiz =
             scroll_amount_action(horizontal_amount, Action::ScrollLeft, Action::ScrollRight)?;
         let vert = scroll_amount_action(vertical_amount, Action::ScrollUp, Action::ScrollDown)?;
@@ -499,7 +494,7 @@ impl super::node::PlatformNode {
         &self,
         horizontal_percent: f64,
         vertical_percent: f64,
-    ) -> Result<()> {
+    ) -> ComResult<()> {
         let horiz = validate_scroll_percent(horizontal_percent)?;
         let vert = validate_scroll_percent(vertical_percent)?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
