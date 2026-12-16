@@ -62,7 +62,7 @@ pub(super) fn gnome_overlay_scrolling() -> Option<bool> {
             |gio, settings, key| {
                 let get = gio
                     .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(
-                        b"g_settings_get_boolean\0",
+                        c"g_settings_get_boolean",
                     )
                     .ok()?;
                 Some(get(settings, key) != 0)

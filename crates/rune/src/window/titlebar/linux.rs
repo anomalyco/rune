@@ -437,10 +437,10 @@ fn gnome_wm_button_layout() -> Option<String> {
             |gio, settings, key_ptr| {
                 let get = gio
                     .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>(
-                        b"g_settings_get_string\0",
+                        c"g_settings_get_string",
                     )
                     .ok()?;
-                let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(b"g_free\0").ok()?;
+                let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(c"g_free").ok()?;
                 let raw = get(settings, key_ptr);
                 if raw.is_null() {
                     return None;
