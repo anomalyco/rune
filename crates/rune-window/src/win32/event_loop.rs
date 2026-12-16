@@ -550,7 +550,9 @@ fn wait_for_messages_impl(high_res_timer: &mut Option<OwnedHandle>, control_flow
         MsgWaitForMultipleObjectsEx(Some(slice), wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
     };
     if res == WAIT_FAILED {
-        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
-        log::warn!("MsgWaitForMultipleObjectsEx failed: {:?}", unsafe { GetLastError() });
+        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code before
+        // `diag_log!` can touch environment lookup or stderr I/O.
+        let err = unsafe { GetLastError() };
+        crate::diag_log!(warn, "MsgWaitForMultipleObjectsEx failed: {err:?}");
     }
 }

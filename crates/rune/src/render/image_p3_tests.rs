@@ -111,10 +111,10 @@ fn display_p3_image_renders_unclamped_on_rgba16float_matching_color_p3() {
     let sample = |x: u32, y: u32| -> [f32; 4] {
         let at = ((y * w + x) * 8) as usize;
         [
-            half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 2], bytes[at + 3]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 4], bytes[at + 5]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 6], bytes[at + 7]]).to_f32(),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 4], bytes[at + 5]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 6], bytes[at + 7]])),
         ]
     };
 
@@ -400,10 +400,10 @@ fn display_p3_pixels_set_shared_and_set_gamut_render_matching_color_p3_and_png()
     let sample = |x: u32, y: u32| -> [f32; 4] {
         let at = ((y * w + x) * 8) as usize;
         [
-            half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 2], bytes[at + 3]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 4], bytes[at + 5]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 6], bytes[at + 7]]).to_f32(),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 4], bytes[at + 5]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 6], bytes[at + 7]])),
         ]
     };
 

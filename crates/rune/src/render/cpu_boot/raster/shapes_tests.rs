@@ -137,8 +137,8 @@ fn prepared_segments_match_reference_bit_for_bit() {
     let rounded_clip = [30.0, 15.0, 110.0, 65.0];
     let rounded_fade = [0, 0, 0, pack_clip_radii(rounded_clip, [8.0, 4.0, 10.0, 6.0])];
     let soft_fade = [
-        u32::from(half::f16::from_f32(6.0).to_bits())
-            | (u32::from(half::f16::from_f32(4.0).to_bits()) << 16),
+        u32::from(rune_paint::f32_to_f16_bits(6.0))
+            | (u32::from(rune_paint::f32_to_f16_bits(4.0)) << 16),
         0,
         0,
         0,

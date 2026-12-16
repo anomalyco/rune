@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 mod library;
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 mod slot;
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+mod ws;
 
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 pub use library::{
@@ -215,36 +217,44 @@ fn hub() -> &'static Hub {
 
 #[allow(unsafe_code)]
 fn connect(hub: &'static Hub) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = hub;
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    if library::connect_cdylib_listener(hub) {
-        return;
-    }
-    // dioxus-devtools reads the same variables and connects silently, or not at all.
-    let var = rune_core::env::var;
-    let Some(addr) = var("DIOXUS_DEVSERVER_IP").zip(var("DIOXUS_DEVSERVER_PORT"))
-        .and_then(|(ip, port)| Some(std::net::SocketAddr::new(ip.parse().ok()?, port.parse().ok()?)))
-    else {
-        eprintln!("rune-hot: DIOXUS_DEVSERVER_IP/PORT are unset; edits will not patch (use scripts/rune-dev)");
-        return;
-    };
-    if let Err(error) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-        eprintln!("rune-hot: no devserver at {addr} ({error}); edits will not patch");
-        return;
-    }
-    let pid = std::process::id();
-    dioxus_devtools::connect(move |msg| {
-        if let dioxus_devtools::DevserverMsg::HotReload(msg) = msg
-            && let Some(table) = msg.jump_table
-            && msg.for_pid == Some(pid)
-        {
+    {
+        if library::connect_cdylib_listener(hub) {
+            return;
+        }
+        let var = rune_core::env::var;
+        let Some(addr) = var("DIOXUS_DEVSERVER_IP").zip(var("DIOXUS_DEVSERVER_PORT"))
+            .and_then(|(ip, port)| Some(std::net::SocketAddr::new(ip.parse().ok()?, port.parse().ok()?)))
+        else {
+            eprintln!("rune-hot: DIOXUS_DEVSERVER_IP/PORT are unset; edits will not patch (use scripts/rune-dev)");
+            return;
+        };
+        if !addr.ip().is_loopback() {
+            eprintln!("rune-hot: refusing non-loopback devserver address {addr}; edits will not patch");
+            return;
+        }
+        let stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("rune-hot: no devserver at {addr} ({error}); edits will not patch");
+                return;
+            }
+        };
+        let build_id = var("DIOXUS_BUILD_ID").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let pid = std::process::id();
+        ws::spawn_devserver_listener(stream, addr, subsecond::aslr_reference(), build_id, pid, move |table| {
             let lib = table.lib.clone();
             // SAFETY: rune-dev's guard admits only edits that keep every type, static and
             // signature; the patch was linked against this binary's ASLR reference.
             if let Err(error) = unsafe { subsecond::apply_patch(table) } {
                 eprintln!("rune-hot: patch {} did not load: {error}", lib.display());
             }
-        }
-    });
+        });
+    }
 }
 
 pub(crate) struct Session {

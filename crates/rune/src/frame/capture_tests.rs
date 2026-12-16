@@ -80,7 +80,7 @@ fn decode_region_handles_all_supported_formats_and_row_padding() {
     // Rgba16Float: linear premultiplied (0.5, 0.0, 0.25, 0.5) -> straight linear (1.0, 0.0, 0.5, 0.5).
     let mut f16_bytes = Vec::new();
     for v in [0.5_f32, 0.0, 0.25, 0.5] {
-        f16_bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+        f16_bytes.extend_from_slice(&rune_paint::f32_to_f16_bits(v).to_le_bytes());
     }
     let f16_out = decode_region_to_straight_rgba(&f16_bytes, 8, [0, 0, 1, 1], rune_gpu::TextureFormat::Rgba16Float).unwrap();
     assert_eq!(f16_out[0], 255);
@@ -463,13 +463,13 @@ fn linear_frame_pixels_accessors_preserve_unclamped_wide_gamut_and_bounds() {
 
 #[test]
 fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_negatives() {
-    let push_f16 = |buf: &mut Vec<u8>, vals: [half::f16; 4]| {
+    let push_f16 = |buf: &mut Vec<u8>, vals: [u16; 4]| {
         for v in vals {
             buf.extend_from_slice(&v.to_le_bytes());
         }
     };
     let push_f32 = |buf: &mut Vec<u8>, vals: [f32; 4]| {
-        push_f16(buf, vals.map(half::f16::from_f32));
+        push_f16(buf, vals.map(rune_paint::f32_to_f16_bits));
     };
 
     // Pure Display P3 red opaque and 50%-alpha premultiplied.
@@ -486,9 +486,9 @@ fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_ne
     assert_eq!(
         decoded[0],
         [
-            half::f16::from_f32(p3_red.r).to_f32(),
-            half::f16::from_f32(p3_red.g).to_f32(),
-            half::f16::from_f32(p3_red.b).to_f32(),
+            rune_paint::f16_bits_to_f32(rune_paint::f32_to_f16_bits(p3_red.r)),
+            rune_paint::f16_bits_to_f32(rune_paint::f32_to_f16_bits(p3_red.g)),
+            rune_paint::f16_bits_to_f32(rune_paint::f32_to_f16_bits(p3_red.b)),
             1.0,
         ]
     );
@@ -505,12 +505,12 @@ fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_ne
     assert_eq!(srgb8, vec![255, 0, 0, 255]);
 
     // Subnormal RGB (positive & negative) and subnormal positive alpha.
-    let pos_sub = half::f16::from_bits(0x0001); // +2^-24
-    let neg_sub = half::f16::from_bits(0x8001); // -2^-24
-    let max_sub = half::f16::from_bits(0x03ff); // 1023 * 2^-24
-    let neg_two_sub = half::f16::from_bits(0x8002); // -2 * 2^-24
-    let one = half::f16::from_f32(1.0);
-    let zero = half::f16::from_f32(0.0);
+    let pos_sub = 0x0001_u16; // +2^-24
+    let neg_sub = 0x8001_u16; // -2^-24
+    let max_sub = 0x03ff_u16; // 1023 * 2^-24
+    let neg_two_sub = 0x8002_u16; // -2 * 2^-24
+    let one = rune_paint::f32_to_f16_bits(1.0);
+    let zero = rune_paint::f32_to_f16_bits(0.0);
 
     let mut edge = Vec::new();
     push_f16(&mut edge, [pos_sub, neg_sub, max_sub, one]);
@@ -518,18 +518,29 @@ fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_ne
     // Zero, -0.0, negative normal, negative subnormal, NaN, +inf, -inf alphas -> [0.0; 4].
     for bad_alpha in [
         zero,
-        half::f16::from_bits(0x8000),
-        half::f16::from_f32(-0.5),
+        0x8000_u16,
+        rune_paint::f32_to_f16_bits(-0.5),
         neg_sub,
-        half::f16::NAN,
-        half::f16::INFINITY,
-        half::f16::NEG_INFINITY,
+        0x7e00_u16, // NaN
+        0x7c00_u16, // +inf
+        0xfc00_u16, // -inf
     ] {
-        push_f16(&mut edge, [one, half::f16::from_f32(-0.25), half::f16::from_f32(8.0), bad_alpha]);
+        push_f16(
+            &mut edge,
+            [one, rune_paint::f32_to_f16_bits(-0.25), rune_paint::f32_to_f16_bits(8.0), bad_alpha],
+        );
     }
     let edge_out = decode_region_to_straight_linear(&edge, edge.len(), [0, 0, 9, 1], rune_gpu::TextureFormat::Rgba16Float).unwrap();
-    assert_eq!(edge_out[0], [pos_sub.to_f32(), neg_sub.to_f32(), max_sub.to_f32(), 1.0]);
-    assert_eq!(edge_out[1], [1.0, -2.0, 0.0, pos_sub.to_f32()]);
+    assert_eq!(
+        edge_out[0],
+        [
+            rune_paint::f16_bits_to_f32(pos_sub),
+            rune_paint::f16_bits_to_f32(neg_sub),
+            rune_paint::f16_bits_to_f32(max_sub),
+            1.0,
+        ]
+    );
+    assert_eq!(edge_out[1], [1.0, -2.0, 0.0, rune_paint::f16_bits_to_f32(pos_sub)]);
     for (i, px) in edge_out[2..].iter().enumerate() {
         assert_eq!(*px, [0.0; 4], "invalid alpha entry {i} must decode to zero");
     }
@@ -538,7 +549,7 @@ fn decode_region_linear_preserves_unclamped_f16_wide_gamut_hdr_subnormals_and_ne
     let mut padded = vec![0xaa_u8; 64];
     let write_at = |buf: &mut [u8], off: usize, vals: [f32; 4]| {
         for (i, v) in vals.into_iter().enumerate() {
-            buf[off + i * 2..off + i * 2 + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            buf[off + i * 2..off + i * 2 + 2].copy_from_slice(&rune_paint::f32_to_f16_bits(v).to_le_bytes());
         }
     };
     write_at(&mut padded, 32 + 8, [1.5, -0.25, 0.0, 1.0]);
@@ -782,10 +793,10 @@ fn headless_gpu_rgba16float_linear_capture_preserves_p3_quad_and_p3_png() {
     let sample_raw = |x: u32, y: u32| -> [f32; 4] {
         let at = ((y * w + x) * 8) as usize;
         [
-            half::f16::from_le_bytes([raw[at], raw[at + 1]]).to_f32(),
-            half::f16::from_le_bytes([raw[at + 2], raw[at + 3]]).to_f32(),
-            half::f16::from_le_bytes([raw[at + 4], raw[at + 5]]).to_f32(),
-            half::f16::from_le_bytes([raw[at + 6], raw[at + 7]]).to_f32(),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([raw[at], raw[at + 1]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([raw[at + 2], raw[at + 3]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([raw[at + 4], raw[at + 5]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([raw[at + 6], raw[at + 7]])),
         ]
     };
 
@@ -858,7 +869,7 @@ fn decode_rgba16float_srgb_blend_avoids_double_gamma_and_decodes_extended_p3() {
     let pack = |px: [f32; 4]| -> [u8; 8] {
         let mut out = [0u8; 8];
         for (i, v) in px.into_iter().enumerate() {
-            out[i * 2..i * 2 + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            out[i * 2..i * 2 + 2].copy_from_slice(&rune_paint::f32_to_f16_bits(v).to_le_bytes());
         }
         out
     };

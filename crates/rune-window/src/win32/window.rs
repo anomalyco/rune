@@ -527,7 +527,7 @@ impl WindowBackend for Win32Window {
                         let _ = unsafe { SetCursor(Some(raii.as_raw_handle())) };
                     });
                 }
-                Err(err) => log::warn!("failed to create Win32 custom cursor: {err}"),
+                Err(err) => crate::diag_log!(warn, "failed to create Win32 custom cursor: {err}"),
             },
         }
     }
@@ -722,7 +722,7 @@ impl InitData<'_> {
                     hRgnBlur: region, fTransitionOnMaximized: BOOL(0),
                 };
                 if let Err(err) = DwmEnableBlurBehindWindow(win.hwnd(), &bb) {
-                    log::warn!("DwmEnableBlurBehindWindow failed: {err}");
+                    crate::diag_log!(warn, "DwmEnableBlurBehindWindow failed: {err}");
                 }
                 crate::win32::ignore(DeleteObject(region.into()));
             }

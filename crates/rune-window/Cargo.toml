@@ -16,7 +16,6 @@ web = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 
 [dependencies]
 bitflags = "2"
-log = "0.4"
 raw-window-handle = "0.6"
 rune-core = { workspace = true }
 

@@ -82,8 +82,8 @@ fn f16_rounds_toward_zero_and_matches_f16x4() {
         let got = f16(v);
         assert!(got.abs() <= v.abs(), "f16({v}) = {got} must round toward zero");
         // Verify bit-exact match with IEEE f16 truncation toward zero for normals/subnormals.
-        let h = half::f16::from_f32(got);
-        assert_eq!(h.to_f32(), got, "f16({v}) = {got} must be exactly representable as f16");
+        let h = rune_paint::f32_to_f16_bits(got);
+        assert_eq!(rune_paint::f16_bits_to_f32(h), got, "f16({v}) = {got} must be exactly representable as f16");
     }
     // Specifically verify a value halfway between two f16s truncates toward zero (not nearest-even).
     // Between 1.0 (0x3c00) and 1.0 + 2^-10 (0x3c01), 1.0 + 0.75 * 2^-10 must truncate to 1.0.

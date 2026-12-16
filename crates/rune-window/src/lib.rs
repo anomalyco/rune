@@ -56,6 +56,28 @@ pub mod window;
 
 pub use raw_window_handle;
 
+/// Returns whether diagnostic logging is enabled via `RUNE_WINDOW_LOG`.
+#[inline]
+pub(crate) fn diag_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        rune_core::env::var("RUNE_WINDOW_LOG")
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Env-gated diagnostic logger (`RUNE_WINDOW_LOG`) replacing the external `log` crate.
+#[allow(unused_macros)]
+macro_rules! diag_log {
+    ($level:ident, $($arg:tt)+) => {{
+        if $crate::diag_log_enabled() {
+            eprintln!("[rune-window {}] {}", stringify!($level), format_args!($($arg)+));
+        }
+    }};
+}
+#[allow(unused_imports)]
+pub(crate) use diag_log;
+
 /// Compatibility module re-exporting [`ApplicationHandler`](crate::event_loop::ApplicationHandler).
 pub mod application {
     pub use crate::event_loop::ApplicationHandler;
