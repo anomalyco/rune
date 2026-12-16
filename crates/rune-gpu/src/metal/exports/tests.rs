@@ -809,9 +809,18 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     expect_validation(&d1, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() }, "D1 as D2");
     expect_validation(&d1, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "D1 as Cube");
     expect_validation(&tex3d, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() }, "D3 as D2");
-    expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() }, "2-layer D2 without count=1");
+    let d2_default = no_alias.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), ..Default::default() });
+    assert!(d2_default.raw.raw.raw.is_some());
+    assert_eq!(d2_default.raw.raw.range.layers, 1);
+    expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), array_layer_count: Some(2), ..Default::default() }, "2-layer D2 count=2");
     expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "2-layer Cube");
     expect_validation(&no_alias, &TextureViewDescriptor { dimension: Some(TextureViewDimension::CubeArray), ..Default::default() }, "2-layer CubeArray");
+    let sq_4 = device.create_texture(&exports::TextureDescriptor {
+        label: Some("sq_4"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    });
+    expect_validation(&sq_4, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }, "4-layer Cube default=6");
     let rect_cube = device.create_texture(&exports::TextureDescriptor {
         label: Some("rect_cube"), size: Extent3d { width: 8, height: 4, depth_or_array_layers: 6 },
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
@@ -825,6 +834,7 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
         format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
     });
     assert!(sq_cube.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }).raw.raw.raw.is_some());
+    expect_validation(&sq_cube, &TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), array_layer_count: Some(4), ..Default::default() }, "6-layer Cube count=4");
     assert!(sq_cube.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::CubeArray), ..Default::default() }).raw.raw.raw.is_some());
     let msaa = device.create_texture(&exports::TextureDescriptor {
         label: Some("msaa"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
@@ -877,6 +887,31 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     }, Arc::new(()));
     assert!(imported_3d.create_view(&TextureViewDescriptor::default()).raw.raw.raw.is_some());
     expect_validation(&imported_3d, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "imported 3D base_array_layer");
+    // Imported textures clamp overstated mip/layer counts to the real MTLTexture (and scale TypeCube arrayLength by 6 faces).
+    let raw_1x1 = device.raw_metal_device().newTextureWithDescriptor(&raw_2d_desc).expect("raw 1x1");
+    let clamped = device.texture_from_metal(raw_1x1, &exports::TextureDescriptor {
+        label: Some("imp_clamped"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+        mip_level_count: 4, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8UnormSrgb, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    }, Arc::new(()));
+    assert_eq!((clamped.mip_level_count(), clamped.depth_or_array_layers()), (1, 1));
+    expect_validation(&clamped, &TextureViewDescriptor { base_mip_level: 1, ..Default::default() }, "clamped imported mip");
+    expect_validation(&clamped, &TextureViewDescriptor { base_array_layer: 1, ..Default::default() }, "clamped imported layer");
+    let raw_cube_desc = MTLTextureDescriptor::new();
+    raw_cube_desc.setTextureType(MTLTextureType::TypeCube);
+    raw_cube_desc.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+    raw_cube_desc.setUsage(MTLTextureUsage::ShaderRead);
+    raw_cube_desc.setStorageMode(MTLStorageMode::Private);
+    // SAFETY: nonzero square cube dimensions within Metal limits.
+    unsafe { raw_cube_desc.setWidth(4); raw_cube_desc.setHeight(4); }
+    let raw_cube = device.raw_metal_device().newTextureWithDescriptor(&raw_cube_desc).expect("raw cube");
+    let imported_cube = device.texture_from_metal(raw_cube, &exports::TextureDescriptor {
+        label: Some("imp_cube"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 6 },
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
+    }, Arc::new(()));
+    assert!(imported_cube.create_view(&TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..Default::default() }).raw.raw.raw.is_some());
+    expect_validation(&imported_cube, &TextureViewDescriptor { dimension: Some(TextureViewDimension::D2), base_array_layer: 6, ..Default::default() }, "imported Cube face 6 oob");
 
     // Invalid parent silently produces an invalid view without emitting errors.
     let bad_scope = device.push_error_scope(ErrorFilter::Validation);

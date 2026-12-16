@@ -264,6 +264,17 @@ pub(super) fn copy_view_formats(formats: &[crate::types::TextureFormat]) -> Opti
     (!formats.is_empty()).then(|| Arc::from(formats))
 }
 
+/// Actual `(mipmap_level_count, slice_count)` of a Metal texture; `TypeCube*` reports whole cubes
+/// in `arrayLength`, whereas `newTextureViewWithPixelFormat` slices index individual faces.
+fn mtl_texture_bounds(raw: &Obj<dyn MTLTexture>) -> (usize, usize) {
+    let slices = match raw.textureType() {
+        MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray => raw.arrayLength().saturating_mul(6),
+        MTLTextureType::Type3D => 1,
+        _ => raw.arrayLength(),
+    };
+    (raw.mipmapLevelCount(), slices)
+}
+
 fn try_texture_type(dimension: crate::types::TextureViewDimension, sample_count: u32) -> Option<MTLTextureType> {
     use crate::types::TextureViewDimension as D;
     if sample_count > 1 {
@@ -470,13 +481,16 @@ impl MetalTexture {
     /// Over `raw`, a texture made elsewhere that matches `desc`, kept valid by `owner`.
     pub(crate) fn from_raw(raw: Obj<dyn MTLTexture>, desc: &crate::TextureDescriptor<'_>, owner: Owner, shared: Option<Arc<Shared>>) -> Self {
         let sample_count = desc.sample_count.max(1);
-        let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1) };
+        let (raw_mips, raw_slices) = mtl_texture_bounds(&raw);
+        let max_mips = u32::try_from(raw_mips).unwrap_or(u32::MAX);
+        let max_slices = u32::try_from(raw_slices).unwrap_or(u32::MAX);
+        let layers = if desc.dimension == crate::types::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers.max(1).min(max_slices) };
+        let mips = desc.mip_level_count.max(1).min(max_mips);
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
         let size = texture_extent(&raw, desc.dimension, layers);
         let mtl_format = raw.pixelFormat();
-        // At least one of each, as Metal's textures have: views count down from these.
         let raw = TextureRaw { raw: Some(raw), size, format: desc.format, mtl_format, view_formats: copy_view_formats(desc.view_formats),
-            dimension: desc.dimension, raw_type, sample_count, layers, mips: desc.mip_level_count.max(1), usage: desc.usage,
+            dimension: desc.dimension, raw_type, sample_count, layers, mips, usage: desc.usage,
             drawable: false, shared_storage: false, uses: None, lazy_init: None, zero_count: AtomicU64::new(0), owner: Some(owner), live: None };
         MetalTexture { raw: Arc::new(raw), shared }
     }
@@ -507,7 +521,11 @@ impl MetalTexture {
             }
         };
         let raw_mips = desc.mip_level_count.unwrap_or_else(|| t.mips.saturating_sub(desc.base_mip_level));
-        let raw_layers = desc.array_layer_count.unwrap_or_else(|| t.layers.saturating_sub(desc.base_array_layer));
+        let raw_layers = desc.array_layer_count.unwrap_or_else(|| match dimension {
+            crate::types::TextureViewDimension::D1 | crate::types::TextureViewDimension::D2 | crate::types::TextureViewDimension::D3 => 1,
+            crate::types::TextureViewDimension::Cube => 6,
+            crate::types::TextureViewDimension::D2Array | crate::types::TextureViewDimension::CubeArray => t.layers.saturating_sub(desc.base_array_layer),
+        });
         let (safe_mips, safe_layers) = (raw_mips.max(1), raw_layers.max(1));
         let Some(tex) = &t.raw else {
             return make(None, t.mtl_format, safe_mips, safe_layers);
@@ -587,30 +605,41 @@ impl MetalTexture {
             report(ErrorFilter::Validation, format!("cannot create {format:?} texture view without PixelFormatView usage"));
             None
         } else {
-            #[cfg(test)]
-            let injected = self.shared.as_ref().is_some_and(|s| s.take_fault(super::device::fault::TEXTURE_VIEW));
-            #[cfg(not(test))]
-            let injected = false;
-            let levels = NSRange::new(desc.base_mip_level as usize, mips as usize);
-            let slices = NSRange::new(desc.base_array_layer as usize, layers as usize);
-            // SAFETY: `in_bounds` verified `levels` and `slices` lie within `tex`, and
-            // `PixelFormatView` is verified whenever `view_mtl_format != t.mtl_format`.
-            let view = (!injected)
-                .then(|| unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(view_mtl_format, raw_type, levels, slices) })
-                .flatten();
-            match view {
-                Some(view) => {
-                    #[cfg(debug_assertions)]
-                    if let Some(label) = desc.label {
-                        view.setLabel(Some(&NSString::from_str(label)));
-                    } else if let Some(label) = tex.label() {
-                        view.setLabel(Some(&label));
+            let (raw_mips, raw_slices) = mtl_texture_bounds(tex);
+            let (base_mip, mip_len) = (desc.base_mip_level as usize, mips as usize);
+            let (base_slice, slice_len) = (desc.base_array_layer as usize, layers as usize);
+            if base_mip.checked_add(mip_len).is_none_or(|e| e > raw_mips)
+                || base_slice.checked_add(slice_len).is_none_or(|e| e > raw_slices)
+            {
+                report(ErrorFilter::Validation, format!(
+                    "texture view range (mips {base_mip}..+{mip_len}, layers {base_slice}..+{slice_len}) exceeds backing MTLTexture ({raw_mips} mips, {raw_slices} slices)",
+                ));
+                None
+            } else {
+                #[cfg(test)]
+                let injected = self.shared.as_ref().is_some_and(|s| s.take_fault(super::device::fault::TEXTURE_VIEW));
+                #[cfg(not(test))]
+                let injected = false;
+                let (levels, slices) = (NSRange::new(base_mip, mip_len), NSRange::new(base_slice, slice_len));
+                // SAFETY: `in_bounds` and `mtl_texture_bounds(tex)` verified `levels` and `slices`
+                // lie within `tex`, and `PixelFormatView` is verified whenever `view_mtl_format != t.mtl_format`.
+                let view = (!injected)
+                    .then(|| unsafe { tex.newTextureViewWithPixelFormat_textureType_levels_slices(view_mtl_format, raw_type, levels, slices) })
+                    .flatten();
+                match view {
+                    Some(view) => {
+                        #[cfg(debug_assertions)]
+                        if let Some(label) = desc.label {
+                            view.setLabel(Some(&NSString::from_str(label)));
+                        } else if let Some(label) = tex.label() {
+                            view.setLabel(Some(&label));
+                        }
+                        Some(view)
                     }
-                    Some(view)
-                }
-                None => {
-                    report(ErrorFilter::OutOfMemory, format!("Metal could not create {format:?} texture view"));
-                    None
+                    None => {
+                        report(ErrorFilter::OutOfMemory, format!("Metal could not create {format:?} texture view"));
+                        None
+                    }
                 }
             }
         };
