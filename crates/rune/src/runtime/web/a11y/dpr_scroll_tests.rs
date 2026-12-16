@@ -31,7 +31,9 @@ impl MirrorModel {
         let mut fresh = PatchState::default();
         let mut model = Self { dir: Some(dir.to_owned()), ..Self::default() };
         if let Some(patch) = fresh.diff(items) {
-            model.apply_patch(&patch);
+            let raw = serde_json::to_string(&patch).expect("serialize full patch");
+            let round: Value = serde_json::from_str(&raw).expect("parse full patch");
+            model.apply_patch(&round);
         }
         model
     }
