@@ -62,7 +62,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
         pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, clipboard, script_prefs: Default::default(),
     };
     let members = &desk.members;
-    desk.z.sort_by_key(|&i| members[i].z_rank());
+    rune_core::sort::sort_by_u64_key_stable(&mut desk.z, |&i| u64::from(members[i].z_rank()));
     let initial = if args.window.is_some() && let Some(sel) = selected && desk.can_key(sel) {
         desk.front(sel);
         Some(sel)

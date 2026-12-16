@@ -546,7 +546,16 @@ pub(crate) fn try_parse_script_bounded(
         }
     }
     eased_input::check_event_budget(out.len(), 0, max_events)?;
-    out.sort_by(|a, b| a.t.total_cmp(&b.t));
+    // IEEE-754 total-order key matching `f64::total_cmp` (same mapping as `f32_sort_key`).
+    rune_core::sort::sort_by_u64_key_stable(&mut out, |ev| {
+        let bits = ev.t.to_bits();
+        let mask = if bits & (1u64 << 63) != 0 {
+            u64::MAX
+        } else {
+            1u64 << 63
+        };
+        bits ^ mask
+    });
     Ok(out)
 }
 

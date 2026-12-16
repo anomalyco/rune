@@ -46,7 +46,7 @@ pub(super) fn write(
     let Some(path) = &args.clip_out else { return Ok(()) };
     let mut cpu = state.cpu_ms.clone();
     // `total_cmp` ties are bit-identical, so the unstable sort yields the same order.
-    cpu.sort_unstable_by(f64::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut cpu, |a, b| a.total_cmp(b).is_lt());
     let q = |p: f64| if cpu.is_empty() { 0.0 } else { cpu[((cpu.len() - 1) as f64 * p).round() as usize] };
     let marks: Vec<Value> = script.iter().filter_map(|ev| match &ev.kind {
         Kind::Mark(name) => Some(json!({ "name": name, "timeSec": ev.t, "frame": (ev.t * args.fps).round() as usize })),

@@ -193,7 +193,16 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
                 let path = parse_out_path(idx, p).map_err(|e| format!("{e} (out[{j}])"))?;
                 pairs.push((secs, path));
             }
-            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // IEEE-754 total-order key matching `f64::total_cmp` (same mapping as `f32_sort_key`).
+            rune_core::sort::sort_by_u64_key_stable(&mut pairs, |pair| {
+                let bits = pair.0.to_bits();
+                let mask = if bits & (1u64 << 63) != 0 {
+                    u64::MAX
+                } else {
+                    1u64 << 63
+                };
+                bits ^ mask
+            });
             out.reserve(pairs.len());
             for (secs, path) in pairs {
                 out.push(make(Some(secs), path));
