@@ -166,6 +166,7 @@ pub(crate) const DEC_OFFSET: u32 = 35;
 
 // Capabilities
 pub(crate) const CAP_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 49;
+pub(crate) const CAP_DERIVATIVE_CONTROL: u32 = 51;
 pub(crate) const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 pub(crate) const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 
@@ -279,6 +280,7 @@ pub(crate) struct SpvBuilder<'a> {
     next_id: u32,
     pub(crate) glsl_ext_id: u32,
     pub(crate) need_image_query: bool,
+    pub(crate) need_derivative_control: bool,
     pub(crate) need_storage_ext_formats: bool,
     pub(crate) need_storage_read_without_fmt: bool,
     pub(crate) need_storage_write_without_fmt: bool,
@@ -320,6 +322,7 @@ impl<'a> SpvBuilder<'a> {
             next_id: 2, // id 1 reserved for GLSL.std.450 OpExtInstImport
             glsl_ext_id: 1,
             need_image_query: false,
+            need_derivative_control: false,
             need_storage_ext_formats: false,
             need_storage_read_without_fmt: false,
             need_storage_write_without_fmt: false,
@@ -731,6 +734,9 @@ impl<'a> SpvBuilder<'a> {
         }
         if self.need_image_query {
             push_inst(&mut out, OP_CAPABILITY, &[50]); // ImageQuery
+        }
+        if self.need_derivative_control {
+            push_inst(&mut out, OP_CAPABILITY, &[CAP_DERIVATIVE_CONTROL]);
         }
         if self.need_storage_read_without_fmt {
             push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT]);

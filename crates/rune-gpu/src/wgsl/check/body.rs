@@ -26,6 +26,7 @@ pub(super) struct Binding {
     ty: Type,
     view: Option<(AddressSpace, AccessMode)>,
     const_val: Option<Option<ConstValue>>,
+    abs_vec: (bool, bool),
 }
 
 #[derive(Clone)]
@@ -62,12 +63,14 @@ pub(super) fn validate_all_bodies(
             AddressSpace::Uniform => Some((g.space, AccessMode::Read)),
             AddressSpace::Function | AddressSpace::Immediate | AddressSpace::Handle => None,
         };
-        global_bindings.insert(&g.name, (idx, Binding { ty: g.ty.clone(), view, const_val: None }));
+        global_bindings.insert(&g.name, (idx, Binding { ty: g.ty.clone(), view, const_val: None, abs_vec: (false, false) }));
     }
-    let const_types = resolve_const_types(ast, ctx)?;
+    let (abs_vecs, const_types) = tex_builtins::with_probe_abs_vecs(ast, ctx, || resolve_const_types(ast, ctx));
+    let const_types = const_types?;
     validate_call_graph(&ast.functions)?;
     let mut fn_usage: HashMap<&str, (Vec<usize>, Vec<&str>)> =
         HashMap::with_capacity(ast.functions.len());
+    let mut deriv_fns: HashMap<&str, (String, Span)> = HashMap::new();
 
     for f in &ast.functions {
         let stage = f.attrs.iter().find_map(|a| match a.name.as_str() {
@@ -80,13 +83,14 @@ pub(super) fn validate_all_bodies(
         let mut scope = HashMap::new();
         for p in &f.params {
             let pt = ctx.resolve_type(&p.ty, p.span)?;
-            scope.insert(p.name.clone(), Binding { ty: pt, view: None, const_val: None });
+            scope.insert(p.name.clone(), Binding { ty: pt, view: None, const_val: None, abs_vec: (false, false) });
         }
         let mut bc = BodyChecker {
             ctx,
             fn_sigs: &fn_sigs,
             globals: &global_bindings,
             const_types: &const_types,
+            abs_vecs: Some(&abs_vecs),
             scopes: vec![scope],
             ret_ty,
             stage,
@@ -96,6 +100,7 @@ pub(super) fn validate_all_bodies(
             depth: 0,
             used_globals: Vec::new(),
             called_fns: Vec::new(),
+            first_deriv: None,
         };
         bc.check_block(&f.body)?;
         if bc.ret_ty != Type::Void && !ops::block_always_returns(&f.body) {
@@ -104,8 +109,12 @@ pub(super) fn validate_all_bodies(
                 format!("function '{}' does not return a value on all control paths", f.name),
             ));
         }
+        if let Some(deriv) = bc.first_deriv {
+            deriv_fns.insert(f.name.as_str(), deriv);
+        }
         fn_usage.insert(f.name.as_str(), (bc.used_globals, bc.called_fns));
     }
+    super::io::validate_entry_point_derivatives(ast, &fn_usage, &deriv_fns)?;
     super::io::validate_entry_point_bindings(ast, globals, &fn_usage)
 }
 
@@ -114,6 +123,7 @@ pub(super) struct BodyChecker<'a> {
     fn_sigs: &'a HashMap<&'a str, FnSig>,
     globals: &'a HashMap<&'a str, (usize, Binding)>,
     const_types: &'a HashMap<&'a str, Type>,
+    abs_vecs: Option<&'a HashMap<String, (bool, bool)>>,
     scopes: Vec<HashMap<String, Binding>>,
     ret_ty: Type,
     stage: Option<WgslStage>,
@@ -123,6 +133,7 @@ pub(super) struct BodyChecker<'a> {
     depth: u32,
     used_globals: Vec<usize>,
     called_fns: Vec<&'a str>,
+    first_deriv: Option<(String, Span)>,
 }
 
 impl<'a> BodyChecker<'a> {
@@ -137,6 +148,7 @@ impl<'a> BodyChecker<'a> {
             fn_sigs,
             globals,
             const_types,
+            abs_vecs: None,
             scopes: Vec::new(),
             ret_ty: Type::Void,
             stage: None,
@@ -146,6 +158,7 @@ impl<'a> BodyChecker<'a> {
             depth: 0,
             used_globals: Vec::new(),
             called_fns: Vec::new(),
+            first_deriv: None,
         }
     }
 
@@ -159,6 +172,12 @@ impl<'a> BodyChecker<'a> {
             return None;
         }
         self.ctx.consts.get(name).copied()
+    }
+
+    fn lookup_abs_vec(&self, name: &str) -> (bool, bool) {
+        if let Some(b) = self.scopes.iter().rev().find_map(|s| s.get(name)) { return b.abs_vec; }
+        if self.globals.contains_key(name) { return (false, false); }
+        self.abs_vecs.map_or_else(|| tex_builtins::lookup_probe_abs_vec(name), |m| m.get(name).copied().unwrap_or((false, false)))
     }
 
     fn local_const_env(&self) -> (BTreeMap<String, ConstValue>, HashSet<String>) {
@@ -203,7 +222,7 @@ impl<'a> BodyChecker<'a> {
                 .copied()
                 .map(Some)
                 .or_else(|| self.ctx.composite_consts.contains(name).then_some(None));
-            return Some(Binding { ty: ty.clone(), view: None, const_val });
+            return Some(Binding { ty: ty.clone(), view: None, const_val, abs_vec: (false, false) });
         }
         None
     }
@@ -264,7 +283,7 @@ impl<'a> BodyChecker<'a> {
                     None => init_ty,
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
-                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: None });
+                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: None, abs_vec: (false, false) });
                 Ok(())
             }
             Stmt::Const { name, ty, init, span } => {
@@ -292,7 +311,8 @@ impl<'a> BodyChecker<'a> {
                     init_ty
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
-                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: Some(const_val) });
+                let abs_vec = if ty.is_none() { ops::vec_abstractness(&|n| consts.get(n).copied(), &|n| self.lookup_abs_vec(n), init) } else { (false, false) };
+                self.insert_local(name.clone(), Binding { ty: final_ty, view: None, const_val: Some(const_val), abs_vec });
                 Ok(())
             }
             Stmt::Var { name, ty, init, span } => {
@@ -327,7 +347,7 @@ impl<'a> BodyChecker<'a> {
                     Binding {
                         ty: final_ty,
                         view: Some((AddressSpace::Function, AccessMode::ReadWrite)),
-                        const_val: None,
+                        const_val: None, abs_vec: (false, false),
                     },
                 );
                 Ok(())
@@ -738,20 +758,37 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn resolve_builtin_or_ctor(
-        &self,
+        &mut self,
         callee: &str,
         template_args: &[TemplateArg],
         args: &[Expr],
         arg_tys: &[Type],
         span: Span,
     ) -> Result<Option<Type>, WgslError> {
-        let lookup = |n: &str| self.lookup_scalar_const(n);
-        if let Some(ty) = ops::resolve_type_ctor(
-            self.ctx, callee, template_args, args, arg_tys, &lookup, span,
-        )? {
-            return Ok(Some(ty));
-        }
-        if let Some(ty) = ops::resolve_std_builtin_return(callee, args, arg_tys, &lookup, span)? {
+        let resolved = {
+            let lookup = |n: &str| self.lookup_scalar_const(n);
+            if let Some(ty) = ops::resolve_type_ctor(
+                self.ctx, callee, template_args, args, arg_tys, &lookup, span,
+            )? {
+                return Ok(Some(ty));
+            }
+            if let Some(ty) = ops::resolve_std_builtin_return(callee, args, arg_tys, &lookup, span)? {
+                return Ok(Some(ty));
+            }
+            tex_builtins::resolve_math_or_derivative_builtin(callee, args, arg_tys, &lookup, &|n| self.lookup_abs_vec(n), span)?
+        };
+        if let Some(ty) = resolved {
+            if tex_builtins::is_derivative_builtin(callee) {
+                if matches!(self.stage, Some(WgslStage::Vertex | WgslStage::Compute)) {
+                    return Err(WgslError::at(
+                        span,
+                        format!("`{callee}` is only valid in fragment shaders"),
+                    ));
+                }
+                if self.stage.is_none() {
+                    self.first_deriv.get_or_insert_with(|| (callee.to_owned(), span));
+                }
+            }
             return Ok(Some(ty));
         }
         Ok(tex_builtins::resolve_texture_builtin_return(callee, arg_tys))

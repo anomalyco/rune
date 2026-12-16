@@ -356,3 +356,51 @@ pub(super) fn validate_entry_point_bindings<'a>(
     }
     Ok(())
 }
+
+/// Validates that no `@vertex` or `@compute` entry point statically reaches a helper function
+/// calling a fragment-only derivative builtin.
+pub(super) fn validate_entry_point_derivatives<'a>(
+    ast: &'a Module,
+    fn_usage: &HashMap<&'a str, (Vec<usize>, Vec<&'a str>)>,
+    deriv_fns: &HashMap<&'a str, (String, Span)>,
+) -> Result<(), WgslError> {
+    if deriv_fns.is_empty() {
+        return Ok(());
+    }
+    let mut visited: HashSet<&'a str> = HashSet::new();
+    let mut stack: Vec<&'a str> = Vec::new();
+    for ep in &ast.functions {
+        let Some(stage) = ep.attrs.iter().find_map(|a| match a.name.as_str() {
+            "vertex" => Some("vertex"),
+            "compute" => Some("compute"),
+            _ => None,
+        }) else {
+            continue;
+        };
+        visited.clear();
+        stack.clear();
+        let ep_name = ep.name.as_str();
+        visited.insert(ep_name);
+        stack.push(ep_name);
+        while let Some(fn_name) = stack.pop() {
+            if let Some((builtin, span)) = deriv_fns.get(fn_name) {
+                return Err(WgslError::at(
+                    *span,
+                    format!(
+                        "`{builtin}` in helper '{fn_name}' is only valid in fragment shaders (called from @{stage} entry point '{}')",
+                        ep.name
+                    ),
+                ));
+            }
+            let Some((_, callees)) = fn_usage.get(fn_name) else {
+                continue;
+            };
+            for &callee in callees {
+                if visited.insert(callee) {
+                    stack.push(callee);
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -4,8 +4,8 @@
 
 use super::fn_emit::{FnCtx, LocalSlot};
 use super::*;
-use crate::wgsl::WgslError;
-use crate::wgsl::ast::{Expr, TemplateArg, UnOp};
+use crate::wgsl::{WgslError, WgslStage};
+use crate::wgsl::ast::{Expr, Literal, TemplateArg, UnOp};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
 #[path = "ops.rs"]
@@ -21,6 +21,15 @@ use ops::{
 };
 
 const OP_ARRAY_LENGTH: u16 = 68;
+pub(super) const OP_DPDX: u16 = 207;
+pub(super) const OP_DPDY: u16 = 208;
+pub(super) const OP_FWIDTH: u16 = 209;
+pub(super) const OP_DPDX_FINE: u16 = 210;
+pub(super) const OP_DPDY_FINE: u16 = 211;
+pub(super) const OP_FWIDTH_FINE: u16 = 212;
+pub(super) const OP_DPDX_COARSE: u16 = 213;
+pub(super) const OP_DPDY_COARSE: u16 = 214;
+pub(super) const OP_FWIDTH_COARSE: u16 = 215;
 
 // GLSL.std.450 instruction numbers
 pub(super) const GLSL_ROUND_EVEN: u32 = 2;
@@ -33,6 +42,8 @@ const GLSL_CEIL: u32 = 9;
 const GLSL_FRACT: u32 = 10;
 const GLSL_SIN: u32 = 13;
 const GLSL_COS: u32 = 14;
+pub(super) const GLSL_ATAN: u32 = 18;
+pub(super) const GLSL_SINH: u32 = 19;
 pub(super) const GLSL_ATAN2: u32 = 25;
 const GLSL_POW: u32 = 26;
 const GLSL_EXP: u32 = 27;
@@ -61,6 +72,7 @@ const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_UNPACK_SNORM_4X8: u32 = 63;
 const GLSL_UNPACK_UNORM_4X8: u32 = 64;
 const GLSL_LENGTH: u32 = 66;
+pub(super) const GLSL_CROSS: u32 = 68;
 const GLSL_NORMALIZE: u32 = 69;
 
 impl<'a, 'b> FnCtx<'a, 'b> {
@@ -135,22 +147,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return self.emit_bitcast(template_args, &args[0]);
         }
 
-        // Builtin texture & math functions
-        if let Some(val) = self.emit_texture_call(callee, args)? {
-            return Ok(val);
-        }
-        if let Some(val) = self.emit_builtin_call(callee, args)? {
-            return Ok(val);
-        }
-
-        // User-defined helper function call
+        // User-defined helper function call (checked before builtins to match `check/body.rs`)
         if let Some((fn_id, ret_ty, param_tys)) = self.b.helper_fns.get(callee).cloned() {
             let mut arg_ids = Vec::with_capacity(args.len());
             for (a, pt) in args.iter().zip(&param_tys) {
                 if is_handle_type(pt) {
                     arg_ids.push(self.emit_handle_ptr(a)?);
                 } else {
-                    let v = self.emit_expr(a, Some(pt))?;
+                    let hint = (!is_float(pt) || accepts_f32_hint(a)).then_some(pt);
+                    let v = self.emit_expr(a, hint)?;
                     arg_ids.push(self.coerce(v, pt)?.id);
                 }
             }
@@ -161,6 +166,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             w.extend_from_slice(&arg_ids);
             push_inst(&mut self.body, OP_FUNCTION_CALL, &w);
             return Ok(Val { id, ty: ret_ty });
+        }
+
+        // Builtin texture & math functions
+        if let Some(val) = self.emit_texture_call(callee, args)? {
+            return Ok(val);
+        }
+        if let Some(val) = self.emit_builtin_call(callee, args)? {
+            return Ok(val);
         }
 
         Err(WgslError::msg(format!("SPIR-V: unsupported call '{callee}'")))
@@ -461,6 +474,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
             "arrayLength" if args.len() == 1 => self.emit_array_length(&args[0])?,
             "dot" if args.len() == 2 => self.emit_dot(&args[0], &args[1])?,
+            "cross" if args.len() == 2 => {
+                let v3f = Type::Vec(3, Scalar::F32);
+                let a = self.emit_expr(&args[0], None)?;
+                let b = self.emit_expr(&args[1], None)?;
+                if !matches!(a.ty, Type::Vec(3, s) if s != Scalar::Bool)
+                    || !matches!(b.ty, Type::Vec(3, s) if s != Scalar::Bool)
+                {
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: cross() expects numeric vec3 operands, got {:?} and {:?}",
+                        a.ty, b.ty
+                    )));
+                }
+                let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty)]);
+                let (a, b) = (self.coerce(a, &v3f)?, self.coerce(b, &v3f)?);
+                let tid = self.b.intern_type(SpvType::Vec(3, Scalar::F32))?;
+                Val { id: self.emit_ext(tid, GLSL_CROSS, &[a.id, b.id]), ty: maybe_half_ty(v3f, is_half) }
+            }
             "transpose" if args.len() == 1 => self.emit_transpose(&args[0])?,
             "determinant" if args.len() == 1 => self.emit_determinant(&args[0])?,
             "length" if args.len() == 1 => {
@@ -471,12 +501,24 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let f32_tid = self.b.intern_type(SpvType::F32)?;
                 Val { id: self.emit_ext(f32_tid, GLSL_LENGTH, &[a.id]), ty: maybe_half_ty(f32_ty, is_half) }
             }
-            "round" | "floor" | "ceil" | "fract" | "sin" | "cos" | "exp" | "log" | "sqrt"
-            | "inverseSqrt" | "normalize"
+            "round" | "floor" | "ceil" | "fract" | "sin" | "cos" | "atan" | "sinh" | "exp"
+            | "log" | "sqrt" | "inverseSqrt" | "normalize"
                 if args.len() == 1 =>
             {
-                let a = self.emit_expr(&args[0], Some(&f32_ty))?;
+                let a = self.emit_expr(&args[0], accepts_f32_hint(&args[0]).then_some(&f32_ty))?;
                 let is_half = self.is_logical_half_expr(&args[0], &a.ty);
+                let ok_shape = if callee == "normalize" {
+                    matches!(a.ty, Type::Vec(_, s) if s != Scalar::Bool)
+                } else {
+                    matches!(a.ty, Type::Scalar(s) | Type::Vec(_, s) if s != Scalar::Bool)
+                };
+                if !ok_shape {
+                    let kind = if callee == "normalize" { "vector" } else { "scalar or vector" };
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: {callee}() requires a numeric {kind}, got {:?}",
+                        a.ty
+                    )));
+                }
                 let target_ty = wide_ty(&[&a.ty], Scalar::F32);
                 let a = self.splat_or_coerce(a, &target_ty)?;
                 let inst = match callee {
@@ -486,6 +528,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     "fract" => GLSL_FRACT,
                     "sin" => GLSL_SIN,
                     "cos" => GLSL_COS,
+                    "atan" => GLSL_ATAN,
+                    "sinh" => GLSL_SINH,
                     "exp" => GLSL_EXP,
                     "log" => GLSL_LOG,
                     "sqrt" => GLSL_SQRT,
@@ -494,6 +538,42 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 };
                 let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
                 Val { id: self.emit_ext(tid, inst, &[a.id]), ty: maybe_half_ty(target_ty, is_half) }
+            }
+            "dpdx" | "dpdy" | "fwidth" | "dpdxFine" | "dpdyFine" | "fwidthFine" | "dpdxCoarse"
+            | "dpdyCoarse" | "fwidthCoarse"
+                if args.len() == 1 =>
+            {
+                if matches!(entry_stage(&self.cur_fn.attrs), Some(WgslStage::Vertex | WgslStage::Compute)) {
+                    return Err(WgslError::msg(format!("SPIR-V: {callee}() is only valid in fragment shaders")));
+                }
+                let a = self.emit_expr(&args[0], accepts_f32_hint(&args[0]).then_some(&f32_ty))?;
+                if self.is_logical_half_expr(&args[0], &a.ty) {
+                    return Err(WgslError::msg(format!("SPIR-V: {callee}() does not support f16 operands")));
+                }
+                if !matches!(a.ty, Type::Scalar(s) | Type::Vec(_, s) if s != Scalar::Bool) {
+                    return Err(WgslError::msg(format!(
+                        "SPIR-V: {callee}() requires an f32 scalar or vector, got {:?}",
+                        a.ty
+                    )));
+                }
+                let target_ty = wide_ty(&[&a.ty], Scalar::F32);
+                let a = self.coerce(a, &target_ty)?;
+                let (op, need_ctrl) = match callee {
+                    "dpdx" => (OP_DPDX, false),
+                    "dpdy" => (OP_DPDY, false),
+                    "fwidth" => (OP_FWIDTH, false),
+                    "dpdxFine" => (OP_DPDX_FINE, true),
+                    "dpdyFine" => (OP_DPDY_FINE, true),
+                    "fwidthFine" => (OP_FWIDTH_FINE, true),
+                    "dpdxCoarse" => (OP_DPDX_COARSE, true),
+                    "dpdyCoarse" => (OP_DPDY_COARSE, true),
+                    _ => (OP_FWIDTH_COARSE, true),
+                };
+                self.b.need_derivative_control |= need_ctrl;
+                let tid = self.b.intern_type(self.b.spv_type_for(&target_ty, false)?)?;
+                let id = self.b.alloc_id();
+                push_inst(&mut self.body, op, &[tid, id, a.id]);
+                Val { id, ty: target_ty }
             }
             "abs" | "sign" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], None)?;
@@ -642,6 +722,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "SPIR-V: texture/sampler argument must be a resource variable or parameter",
         ))
     }
+}
+
+fn accepts_f32_hint(mut expr: &Expr) -> bool {
+    while let Expr::Unary { op: UnOp::Neg, expr: inner } = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Lit(Literal::Int(_, None)))
 }
 
 fn maybe_half_ty(ty: Type, is_half: bool) -> Type {
