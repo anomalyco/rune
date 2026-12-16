@@ -657,25 +657,26 @@ fn runtime_off_plane_ended_delivers_terminal_events_for_wheel_pinch_and_rotate()
     let mut tp = TrackpadState::default();
     let mut dp = TrackpadDispatchState::default();
 
-    // Begin all three phased gestures on-plane so each handler locks ownership.
-    apply_raw(&mut rt, &mut tp, &mut dp, cont(UI_GESTURE_STATE_BEGAN, 80.0, 60.0, 0.0, -10.0), Mods::default());
+    // Begin all three phased gestures on-plane at distinct coordinates so concurrent gestures
+    // must preserve independent fallback coordinates when ending off-plane.
+    apply_raw(&mut rt, &mut tp, &mut dp, cont(UI_GESTURE_STATE_BEGAN, 40.0, 50.0, 0.0, -10.0), Mods::default());
     apply_raw(&mut rt, &mut tp, &mut dp, pinch(UI_GESTURE_STATE_BEGAN, 80.0, 60.0, 1.2), Mods::default());
-    apply_raw(&mut rt, &mut tp, &mut dp, rot(UI_GESTURE_STATE_BEGAN, 80.0, 60.0, FRAC_PI_4), Mods::default());
+    apply_raw(&mut rt, &mut tp, &mut dp, rot(UI_GESTURE_STATE_BEGAN, 120.0, 70.0, FRAC_PI_4), Mods::default());
     rt.frame(DT);
 
     // Clear hover (as if pointer left the tilted plane) and deliver Ended off-plane (wx = 260 -> None).
     rt.core_mut().observe_pointer_leave();
     assert_eq!(rt.pointer(), None);
-    apply_raw(&mut rt, &mut tp, &mut dp, cont(UI_GESTURE_STATE_ENDED, 260.0, 60.0, 0.0, -25.0), Mods::default());
+    apply_raw(&mut rt, &mut tp, &mut dp, cont(UI_GESTURE_STATE_ENDED, 260.0, 50.0, 0.0, -25.0), Mods::default());
     apply_raw(&mut rt, &mut tp, &mut dp, pinch(UI_GESTURE_STATE_ENDED, 260.0, 60.0, 1.4), Mods::default());
-    apply_raw(&mut rt, &mut tp, &mut dp, rot(UI_GESTURE_STATE_ENDED, 260.0, 60.0, FRAC_PI_2), Mods::default());
+    apply_raw(&mut rt, &mut tp, &mut dp, rot(UI_GESTURE_STATE_ENDED, 260.0, 70.0, FRAC_PI_2), Mods::default());
     rt.frame(DT);
 
     assert_eq!(rt.pointer(), None, "off-plane fallback Ended must not recreate hover");
     let end_w = rt.state.wheels.last().expect("wheel Ended delivered");
     assert_eq!(end_w.phase, GesturePhase::Ended);
     assert!(!end_w.cancelled);
-    assert_eq!((end_w.x, end_w.y), (80.0, 60.0));
+    assert_eq!((end_w.x, end_w.y), (40.0, 50.0));
     assert_eq!((end_w.dx, end_w.dy), (0.0, 0.0));
 
     let end_m = rt.state.magnifies.last().expect("pinch Ended delivered");
@@ -687,7 +688,7 @@ fn runtime_off_plane_ended_delivers_terminal_events_for_wheel_pinch_and_rotate()
     let end_r = rt.state.rotates.last().expect("rotate Ended delivered");
     assert_eq!(end_r.phase, GesturePhase::Ended);
     assert!(!end_r.cancelled);
-    assert_eq!((end_r.x, end_r.y), (80.0, 60.0));
+    assert_eq!((end_r.x, end_r.y), (120.0, 70.0));
     assert_eq!(end_r.degrees, 0.0);
 }
 
@@ -819,20 +820,32 @@ fn explicit_zero_modifier_flags_override_stale_fallback_mods() {
     assert_eq!(ev0.unrouted_dy, None);
 
     // Same for continuous scroll with explicit Some(0).
-    let cont_zero = RawTrackpadEvent::ContinuousScroll {
-        raw_state: UI_GESTURE_STATE_BEGAN,
-        x: 150.0,
-        y: 60.0,
-        translation_x: 0.0,
-        translation_y: -12.0,
-        modifier_flags: Some(0),
-    };
-    apply_raw(&mut rt, &mut tp, &mut dp, cont_zero, stale_shift);
     apply_raw(
         &mut rt,
         &mut tp,
         &mut dp,
-        RawTrackpadEvent::ContinuousScroll { raw_state: UI_GESTURE_STATE_ENDED, ..cont_zero },
+        RawTrackpadEvent::ContinuousScroll {
+            raw_state: UI_GESTURE_STATE_BEGAN,
+            x: 150.0,
+            y: 60.0,
+            translation_x: 0.0,
+            translation_y: -12.0,
+            modifier_flags: Some(0),
+        },
+        stale_shift,
+    );
+    apply_raw(
+        &mut rt,
+        &mut tp,
+        &mut dp,
+        RawTrackpadEvent::ContinuousScroll {
+            raw_state: UI_GESTURE_STATE_ENDED,
+            x: 150.0,
+            y: 60.0,
+            translation_x: 0.0,
+            translation_y: -12.0,
+            modifier_flags: Some(0),
+        },
         stale_shift,
     );
     rt.frame(DT);
