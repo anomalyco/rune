@@ -187,7 +187,7 @@ impl El {
     /// overlay input region. [`El::on_pointer_move_local`] gives the element's own points.
     #[track_caller]
     pub fn on_pointer_move<S: 'static>(mut self, f: impl Fn(&mut S, PointerPress) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_pointer_move = Some(Rc::new(move |s, p, _| f(downcast::<S>(s), p.window())));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
@@ -210,7 +210,7 @@ impl El {
     /// ```
     #[track_caller]
     pub fn on_pointer_move_local<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_pointer_move = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
@@ -220,7 +220,7 @@ impl El {
     /// bar that widens under the pointer), so it works in any app.
     #[track_caller]
     pub fn on_pointer_move_any(mut self, f: impl Fn(PointerEvent, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_pointer_move = Some(Rc::new(move |_, p, tx| f(p, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_move = Some(std::panic::Location::caller()); }
@@ -236,7 +236,7 @@ impl El {
     /// across segments (such as a chart scrubber), drive motion via [`El::on_drag`].
     #[track_caller]
     pub fn on_hover<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_hover = Some(Rc::new(move |s, _| f(downcast::<S>(s))));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover = Some(std::panic::Location::caller()); }
@@ -249,7 +249,7 @@ impl El {
     /// pointer inside until it releases.
     #[track_caller]
     pub fn on_hover_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_hover_change = Some(Rc::new(move |s, inside, tx| f(downcast::<S>(s), inside, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
@@ -258,7 +258,7 @@ impl El {
     /// [`El::on_hover_change`] for a component that doesn't read the app's state.
     #[track_caller]
     pub fn on_hover_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_hover_change = Some(Rc::new(move |_, inside, tx| f(inside, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.hover_change = Some(std::panic::Location::caller()); }
@@ -273,13 +273,13 @@ impl El {
     /// tap/scroll arbitration or when [`El::on_press`] fires. Disabled controls never begin a
     /// press.
     pub fn on_pressing_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_pressing_change = Some(Rc::new(move |s, pressing, tx| f(downcast::<S>(s), pressing, tx)));
         self
     }
     /// [`El::on_pressing_change`] for a component that doesn't read the app's state.
     pub fn on_pressing_change_any(mut self, f: impl Fn(bool, &mut Tx) + 'static) -> Self {
-        rune_core::render_used::mark_layer_effects();
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_pressing_change = Some(Rc::new(move |_, pressing, tx| f(pressing, tx)));
         self
     }
