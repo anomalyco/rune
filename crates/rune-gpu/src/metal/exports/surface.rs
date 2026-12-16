@@ -84,21 +84,24 @@ impl Queue {
         };
         let Some(second) = iter.next() else {
             if first.used_buffers.iter().any(Buffer::is_mapped_or_pending) {
-                self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
-                // Drop `work_done` callbacks without invoking them: the rejected batch never executed.
+                // Drop `work_done` (rejected batch never executed) and fail deferred maps BEFORE
+                // `report()`, because an uncaptured validation error panics.
+                drop(first.work_done);
                 for (_, _, _, map_cb) in first.deferred_maps {
                     map_cb(Err(BufferAsyncError));
                 }
+                self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
                 return SubmissionIndex::new(0);
             }
-            let last = self.0.submit_direct(first.raw);
-            for done in first.work_done {
-                self.0.0.after(Callback::Done(done));
-            }
+            let last = self.0.submit_direct_no_drain(first.raw);
             for (buf, mode, range, map_cb) in first.deferred_maps {
                 buf.slice(range).map_async(mode, map_cb);
             }
-            return SubmissionIndex::new(last);
+            for done in first.work_done {
+                self.0.0.after(Callback::Done(done));
+            }
+            self.0.drain_callbacks();
+            return last;
         };
 
         let mut batch = Vec::with_capacity(iter.size_hint().0.saturating_add(2));
@@ -109,31 +112,36 @@ impl Queue {
             .iter()
             .any(|cb| cb.used_buffers.iter().any(Buffer::is_mapped_or_pending))
         {
-            self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
-            // Drop `work_done` callbacks without invoking them: the rejected batch never executed.
+            // Drop `work_done` (rejected batch never executed) and fail all deferred maps BEFORE
+            // `report()`, because an uncaptured validation error panics.
             for cb in batch {
+                drop(cb.work_done);
                 for (_, _, _, map_cb) in cb.deferred_maps {
                     map_cb(Err(BufferAsyncError));
                 }
             }
+            self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
             return SubmissionIndex::new(0);
         }
 
-        let mut last = 0u64;
+        let mut last = SubmissionIndex::new(0);
         let mut deferred_maps = Vec::new();
+        let mut work_done = Vec::new();
         for cb in batch {
-            last = self.0.submit_direct(cb.raw);
-            for done in cb.work_done {
-                self.0.0.after(Callback::Done(done));
-            }
+            last = self.0.submit_direct_no_drain(cb.raw);
             deferred_maps.extend(cb.deferred_maps);
+            work_done.extend(cb.work_done);
         }
-        // Start deferred maps only after every CB in the batch commits so an earlier CB's
-        // `map_buffer_on_submit` cannot mark a shared buffer pending before a later CB runs.
+        // Schedule deferred maps strictly before `work_done` after every CB commits, then drain
+        // once so no callback can re-enter mid-batch and map callbacks finish ahead of `work_done`.
         for (buf, mode, range, map_cb) in deferred_maps {
             buf.slice(range).map_async(mode, map_cb);
         }
-        SubmissionIndex::new(last)
+        for done in work_done {
+            self.0.0.after(Callback::Done(done));
+        }
+        self.0.drain_callbacks();
+        last
     }
 
     pub fn present(&self, texture: SurfaceTexture) {

@@ -1,5 +1,5 @@
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::metal::exports::{self, util::DeviceExt as _};
 use crate::types::{
@@ -440,4 +440,120 @@ fn write_in_place_returns_false_while_buffer_mapped_or_pending() {
     assert!(!direct(&rb, 0, &[0x55; 4]));
     rb.unmap();
     device.poll(PollType::wait_indefinitely()).ok();
+}
+
+#[test]
+fn deferred_maps_precede_work_done_and_run_before_uncaptured_reject_panic() {
+    let Some((device, queue)) = open_metal() else { return };
+    let src = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("order_src"),
+        contents: &[0x7Au8; 16],
+        usage: BufferUsages::COPY_SRC,
+    });
+    let dst = device.create_buffer(&BufferDescriptor {
+        label: Some("order_dst"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    // 1-CB fast path: `map_buffer_on_submit` must fire before `on_submitted_work_done` even when
+    // `on_submitted_work_done` was registered earlier on the encoder.
+    let single_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (se_done, se_map) = (Arc::clone(&single_events), Arc::clone(&single_events));
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(16));
+    enc.on_submitted_work_done(move || se_done.lock().unwrap().push("work_done"));
+    enc.map_buffer_on_submit(&dst, MapMode::Read, .., move |r| {
+        assert!(r.is_ok());
+        se_map.lock().unwrap().push("map");
+    });
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll single ordering");
+    assert_eq!(*single_events.lock().unwrap(), vec!["map", "work_done"]);
+    dst.unmap();
+
+    // Multi-CB batch path: every deferred map in the batch fires strictly before any `work_done`.
+    let dst2 = device.create_buffer(&BufferDescriptor {
+        label: Some("order_dst2"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let batch_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (bd1, bm1) = (Arc::clone(&batch_events), Arc::clone(&batch_events));
+    let (bd2, bm2) = (Arc::clone(&batch_events), Arc::clone(&batch_events));
+    let mut enc1 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc1.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(16));
+    enc1.on_submitted_work_done(move || bd1.lock().unwrap().push("work_done_1"));
+    enc1.map_buffer_on_submit(&dst, MapMode::Read, .., move |r| {
+        assert!(r.is_ok());
+        bm1.lock().unwrap().push("map_1");
+    });
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc2.copy_buffer_to_buffer(&src, 0, &dst2, 0, Some(16));
+    enc2.on_submitted_work_done(move || bd2.lock().unwrap().push("work_done_2"));
+    enc2.map_buffer_on_submit(&dst2, MapMode::Read, .., move |r| {
+        assert!(r.is_ok());
+        bm2.lock().unwrap().push("map_2");
+    });
+    queue.submit([enc1.finish(), enc2.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll batch ordering");
+    assert_eq!(
+        *batch_events.lock().unwrap(),
+        vec!["map_1", "map_2", "work_done_1", "work_done_2"]
+    );
+    dst.unmap();
+    dst2.unmap();
+
+    // Uncaptured rejected submits panic in `report()`, yet deferred maps must still receive `Err`
+    // and `work_done` must be dropped without running on both 1-CB and multi-CB paths.
+    let mapped = mapped_buf(&device, "uncaptured_mapped", 16, BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC);
+    let single_err = Arc::new(AtomicBool::new(false));
+    let single_done = Arc::new(AtomicBool::new(false));
+    let (sem, sed) = (Arc::clone(&single_err), Arc::clone(&single_done));
+    let mut enc_s = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc_s.copy_buffer_to_buffer(&mapped, 0, &dst, 0, Some(16));
+    enc_s.map_buffer_on_submit(&dst, MapMode::Read, .., move |r| {
+        sem.store(r.is_err(), Ordering::SeqCst);
+    });
+    enc_s.on_submitted_work_done(move || sed.store(true, Ordering::SeqCst));
+    let cb_s = enc_s.finish();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            queue.submit([cb_s]);
+        }))
+        .is_err(),
+        "uncaptured 1-CB mapped submit must panic"
+    );
+    assert!(single_err.load(Ordering::SeqCst));
+    assert!(!single_done.load(Ordering::SeqCst));
+
+    let b1_err = Arc::new(AtomicBool::new(false));
+    let b2_err = Arc::new(AtomicBool::new(false));
+    let b_done = Arc::new(AtomicBool::new(false));
+    let (be1, be2, bdf) = (Arc::clone(&b1_err), Arc::clone(&b2_err), Arc::clone(&b_done));
+    let mut enc_b1 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc_b1.copy_buffer_to_buffer(&src, 0, &dst, 0, Some(16));
+    enc_b1.map_buffer_on_submit(&dst, MapMode::Read, .., move |r| {
+        be1.store(r.is_err(), Ordering::SeqCst);
+    });
+    enc_b1.on_submitted_work_done(move || bdf.store(true, Ordering::SeqCst));
+    let mut enc_b2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc_b2.copy_buffer_to_buffer(&mapped, 0, &dst2, 0, Some(16));
+    enc_b2.map_buffer_on_submit(&dst2, MapMode::Read, .., move |r| {
+        be2.store(r.is_err(), Ordering::SeqCst);
+    });
+    let (cb_b1, cb_b2) = (enc_b1.finish(), enc_b2.finish());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            queue.submit([cb_b1, cb_b2]);
+        }))
+        .is_err(),
+        "uncaptured multi-CB mapped submit must panic"
+    );
+    assert!(b1_err.load(Ordering::SeqCst));
+    assert!(b2_err.load(Ordering::SeqCst));
+    assert!(!b_done.load(Ordering::SeqCst));
+    mapped.unmap();
 }
