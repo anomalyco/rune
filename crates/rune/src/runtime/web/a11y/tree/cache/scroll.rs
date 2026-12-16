@@ -265,11 +265,11 @@ pub(super) fn try_sync_scroll_only(
     }
 
     if dirty_items.len() > 1 {
-        dirty_items.sort_unstable_by_key(|&(idx, _)| idx);
+        rune_core::sort::small_sort_unstable_by(&mut dirty_items, |a, b| a.0 < b.0);
         if !dirty_items.windows(2).all(|w| w[0].0 < w[1].0) { return false; }
     }
     if moved_parent_children.len() > 1 {
-        moved_parent_children.sort_unstable();
+        rune_core::sort::sort_usize(&mut moved_parent_children);
     }
 
     let items_len = cache.cur.items.len();

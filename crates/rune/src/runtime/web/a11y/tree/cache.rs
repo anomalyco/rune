@@ -169,7 +169,7 @@ impl RuntimeCore {
             );
         }
         if cache.spatial_dirty.len() > 1 {
-            cache.spatial_dirty.sort_unstable();
+            rune_core::sort::sort_usize(&mut cache.spatial_dirty);
             cache.spatial_dirty.dedup();
         }
         if !strict_preorder {

@@ -579,7 +579,7 @@ impl PatchState {
                 false
             }
         });
-        removed.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut removed, |a, b| a < b);
 
         let s = &self.scratch;
         let mut upserts: Vec<Value> = Vec::new();

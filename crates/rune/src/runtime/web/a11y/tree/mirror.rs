@@ -308,7 +308,7 @@ impl IdKeyCounts {
         }
         if kept == 0 { return false; }
         if self.old_spans.len() > 1 {
-            self.old_spans.sort_unstable_by_key(|&(os, _)| os);
+            rune_core::sort::small_sort_unstable_by(&mut self.old_spans, |a, b| a.0 < b.0);
             if !self.old_spans.windows(2).all(|w| w[0].1 <= w[1].0) { return false; }
         }
         // Bail out before mutating `by_key` if a pruned (or previously pruned) gap node overlaps a
