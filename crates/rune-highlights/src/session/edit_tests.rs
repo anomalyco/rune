@@ -227,7 +227,7 @@ fn plain_streaming_byte_edits_preserve_crlf_utf8_bounds_and_logarithmic_lookup()
         session.apply_byte_edit(0..total + 1, "x"),
         Err(EditError::ByteOutOfBounds { offset: total + 1, len: total })
     );
-    assert_eq!(session.apply_byte_edit(3..2, "x"), Err(EditError::InvertedRange));
+    assert_eq!(session.apply_byte_edit(Range { start: 3, end: 2 }, "x"), Err(EditError::InvertedRange));
     assert_eq!(
         session.apply_byte_edit(1..2, "x"),
         Err(EditError::InvalidCharBoundary { offset: 1 })
