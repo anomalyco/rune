@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::ast::*;
-use super::check::{Type, ValidatedModule};
+use super::check::{Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
 mod helpers;
 use helpers::*;
 use super::{WgslError, WgslStage};
@@ -618,8 +618,11 @@ impl<'a> MslWriter<'a> {
                 if self.struct_names.contains(callee) {
                     return format!("{callee}{{{}}}", a.join(", "));
                 }
-                // Vector/scalar type constructor
+                // Vector/matrix/scalar type constructor (including aliases)
                 if let Some(msl_ty) = self.msl_ctor_name(callee, template_args) {
+                    if self.struct_names.contains(&msl_ty) {
+                        return format!("{msl_ty}{{{}}}", a.join(", "));
+                    }
                     return format!("{msl_ty}({})", a.join(", "));
                 }
                 // Helper function call: append module globals
@@ -651,6 +654,9 @@ impl<'a> MslWriter<'a> {
             "vec2i" => Some("int2".to_owned()),
             "vec3i" => Some("int3".to_owned()),
             "vec4i" => Some("int4".to_owned()),
+            "vec2h" => Some("half2".to_owned()),
+            "vec3h" => Some("half3".to_owned()),
+            "vec4h" => Some("half4".to_owned()),
             "vec2" | "vec3" | "vec4" => {
                 let n = &callee[3..4];
                 let scalar = match template_args.first() {
@@ -659,34 +665,52 @@ impl<'a> MslWriter<'a> {
                 };
                 Some(format!("{scalar}{n}"))
             }
-            _ => None,
+            other => {
+                if let Some((c, r, s)) = parse_mat_alias(other) {
+                    Some(format!("{}{c}x{r}", msl_scalar(s)))
+                } else if let Some((c, r)) = parse_mat_dims(other) {
+                    let scalar = match template_args.first() {
+                        Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    Some(format!("{scalar}{c}x{r}"))
+                } else {
+                    self.module.aliases.get(other).map(msl_type_from_resolved)
+                }
+            }
         }
     }
 
     fn msl_type_expr(&self, ty: &TypeExpr) -> String {
         match ty {
-            TypeExpr::Named(n) => match n.as_str() {
-                "f32" => "float".to_owned(),
-                "f16" => "half".to_owned(),
-                "u32" => "uint".to_owned(),
-                "i32" => "int".to_owned(),
-                "bool" => "bool".to_owned(),
-                "vec2f" => "float2".to_owned(),
-                "vec3f" => "float3".to_owned(),
-                "vec4f" => "float4".to_owned(),
-                "vec2u" => "uint2".to_owned(),
-                "vec3u" => "uint3".to_owned(),
-                "vec4u" => "uint4".to_owned(),
-                "vec2i" => "int2".to_owned(),
-                "vec3i" => "int3".to_owned(),
-                "vec4i" => "int4".to_owned(),
-                "mat2x2f" => "float2x2".to_owned(),
-                "mat3x3f" => "float3x3".to_owned(),
-                "mat4x4f" => "float4x4".to_owned(),
-                "sampler" | "sampler_comparison" => "sampler".to_owned(),
-                "texture_depth_2d" => "depth2d<float>".to_owned(),
-                other => other.to_owned(),
-            },
+            TypeExpr::Named(n) => {
+                if let Some(aliased) = self.module.aliases.get(n) {
+                    return msl_type_from_resolved(aliased);
+                }
+                match n.as_str() {
+                    "f32" => "float".to_owned(),
+                    "f16" => "half".to_owned(),
+                    "u32" => "uint".to_owned(),
+                    "i32" => "int".to_owned(),
+                    "bool" => "bool".to_owned(),
+                    "vec2f" => "float2".to_owned(),
+                    "vec3f" => "float3".to_owned(),
+                    "vec4f" => "float4".to_owned(),
+                    "vec2u" => "uint2".to_owned(),
+                    "vec3u" => "uint3".to_owned(),
+                    "vec4u" => "uint4".to_owned(),
+                    "vec2i" => "int2".to_owned(),
+                    "vec3i" => "int3".to_owned(),
+                    "vec4i" => "int4".to_owned(),
+                    "vec2h" => "half2".to_owned(),
+                    "vec3h" => "half3".to_owned(),
+                    "vec4h" => "half4".to_owned(),
+                    "sampler" | "sampler_comparison" => "sampler".to_owned(),
+                    "texture_depth_2d" => "depth2d<float>".to_owned(),
+                    other => parse_mat_alias(other)
+                        .map_or_else(|| other.to_owned(), |(c, r, s)| format!("{}{c}x{r}", msl_scalar(s))),
+                }
+            }
             TypeExpr::Template { name, args } => match name.as_str() {
                 "vec2" | "vec3" | "vec4" => {
                     let s = match args.first() {
@@ -695,7 +719,7 @@ impl<'a> MslWriter<'a> {
                     };
                     format!("{s}{}", &name[3..4])
                 }
-                "mat2x2" | "mat3x3" | "mat4x4" | "mat3x2" | "mat4x3" => {
+                _ if parse_mat_dims(name).is_some() => {
                     let s = match args.first() {
                         Some(TemplateArg::Type(t)) => self.msl_type_expr(t),
                         _ => "float".to_owned(),

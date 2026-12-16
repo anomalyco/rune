@@ -115,6 +115,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             return Ok(Val { id, ty: target });
         }
 
+        // Matrix constructors (including aliases): matCxR / matCxRf / matCxRh
+        if let Some(mat_val) = self.try_emit_mat_ctor(callee, args)? {
+            return Ok(mat_val);
+        }
+
         // Fixed array constructor: array(a, b, c) / array<T, N>(...)
         if callee == "array" {
             let elem_hint = match template_args.first() {
@@ -253,6 +258,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_DOT, &[f32_ty, id, a.id, b.id]);
                 return Ok(Val { id, ty: Type::Scalar(Scalar::F32) });
             }
+            "transpose" if args.len() == 1 => return self.emit_transpose(&args[0]),
+            "determinant" if args.len() == 1 => return self.emit_determinant(&args[0]),
             "length" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], None)?;
                 let f32_ty = self.b.intern_type(SpvType::F32)?;
@@ -373,6 +380,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
 
     pub(super) fn emit_binary_vals(&mut self, op: BinOp, l: Val, r: Val) -> Result<Val, WgslError> {
+        if matches!(l.ty, Type::Mat(..)) || matches!(r.ty, Type::Mat(..)) {
+            return self.emit_matrix_binary(op, l, r);
+        }
         let (l, r) = self.match_vec_pair(l, r)?;
         let s = scalar_of(&l.ty);
         let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
@@ -504,6 +514,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
                 Ok(Val { id, ty: ty.clone() })
             }
+            Type::Mat(c, r, _) => {
+                let col = self.zero_value(&Type::Vec(*r, Scalar::F32))?;
+                let tid = self.b.intern_type(SpvType::Mat(*c, *r, Scalar::F32))?;
+                let id = self.b.alloc_id();
+                let mut w = vec![tid, id];
+                for _ in 0..*c { w.push(col.id); }
+                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
+                Ok(Val { id, ty: Type::Mat(*c, *r, Scalar::F32) })
+            }
             _ => Err(WgslError::msg(format!("SPIR-V: cannot zero-init {ty:?}"))),
         }
     }
@@ -582,9 +601,9 @@ pub(super) fn parse_vec_ctor(
     module: &ValidatedModule,
 ) -> Option<(u8, Option<Scalar>)> {
     match callee {
-        "vec2f" => Some((2, Some(Scalar::F32))),
-        "vec3f" => Some((3, Some(Scalar::F32))),
-        "vec4f" => Some((4, Some(Scalar::F32))),
+        "vec2f" | "vec2h" => Some((2, Some(Scalar::F32))),
+        "vec3f" | "vec3h" => Some((3, Some(Scalar::F32))),
+        "vec4f" | "vec4h" => Some((4, Some(Scalar::F32))),
         "vec2u" => Some((2, Some(Scalar::U32))),
         "vec3u" => Some((3, Some(Scalar::U32))),
         "vec4u" => Some((4, Some(Scalar::U32))),
@@ -653,6 +672,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let elem_ty = match &base_ty {
                     Type::Array { elem, .. } => (**elem).clone(),
                     Type::Vec(_, s) => Type::Scalar(*s),
+                    Type::Mat(_, r, s) => Type::Vec(*r, *s),
                     other => return Err(WgslError::msg(format!("SPIR-V: cannot index {other:?}"))),
                 };
                 let is_block = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER | SC_PUSH_CONSTANT);

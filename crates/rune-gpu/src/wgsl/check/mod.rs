@@ -309,7 +309,10 @@ pub fn validate_module(
     for o in &ast.overrides {
         let ty = match &o.ty {
             Some(t) => ctx.resolve_type(t, o.span)?,
-            None => Type::Scalar(Scalar::F32),
+            None => o
+                .init
+                .as_ref()
+                .map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
         };
         let default = match &o.init {
             Some(expr) => Some(ctx.eval_const(expr, o.ty.as_ref())?),
@@ -453,10 +456,10 @@ pub fn validate_module(
 }
 
 pub(super) struct CheckCtx {
-    aliases: HashMap<String, Type>,
+    pub(super) aliases: HashMap<String, Type>,
     pub(super) structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
-    overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
+    pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     dual_enabled: bool,
 }
 
@@ -595,22 +598,19 @@ impl CheckCtx {
                     "vec2h" => Ok(Type::Vec(2, Scalar::F16)),
                     "vec3h" => Ok(Type::Vec(3, Scalar::F16)),
                     "vec4h" => Ok(Type::Vec(4, Scalar::F16)),
-                    "mat2x2f" => Ok(Type::Mat(2, 2, Scalar::F32)),
-                    "mat2x3f" => Ok(Type::Mat(2, 3, Scalar::F32)),
-                    "mat2x4f" => Ok(Type::Mat(2, 4, Scalar::F32)),
-                    "mat3x2f" => Ok(Type::Mat(3, 2, Scalar::F32)),
-                    "mat3x3f" => Ok(Type::Mat(3, 3, Scalar::F32)),
-                    "mat3x4f" => Ok(Type::Mat(3, 4, Scalar::F32)),
-                    "mat4x2f" => Ok(Type::Mat(4, 2, Scalar::F32)),
-                    "mat4x3f" => Ok(Type::Mat(4, 3, Scalar::F32)),
-                    "mat4x4f" => Ok(Type::Mat(4, 4, Scalar::F32)),
                     "sampler" => Ok(Type::Sampler),
                     "sampler_comparison" => Ok(Type::SamplerComparison),
                     "texture_depth_2d" | "texture_depth_2d_array" | "texture_depth_cube" => {
                         Ok(Type::TextureDepth2d)
                     }
                     "texture_external" => Ok(Type::TextureExternal),
-                    _ => Err(WgslError::at(span, format!("unknown WGSL type '{name}'"))),
+                    other => {
+                        if let Some((c, r, s)) = parse_mat_alias(other) {
+                            Ok(Type::Mat(c, r, s))
+                        } else {
+                            Err(WgslError::at(span, format!("unknown WGSL type '{other}'")))
+                        }
+                    }
                 }
             }
             TypeExpr::Template { name, args } => match name.as_str() {
@@ -619,11 +619,10 @@ impl CheckCtx {
                     let s = self.resolve_scalar_arg(args.first(), span)?;
                     Ok(Type::Vec(n, s))
                 }
-                "mat2x2" | "mat2x3" | "mat2x4" | "mat3x2" | "mat3x3" | "mat3x4" | "mat4x2"
-                | "mat4x3" | "mat4x4" => {
-                    let b = name.as_bytes();
+                _ if parse_mat_dims(name).is_some() => {
+                    let (c, r) = parse_mat_dims(name).unwrap();
                     let s = self.resolve_scalar_arg(args.first(), span)?;
-                    Ok(Type::Mat(b[3] - b'0', b[5] - b'0', s))
+                    Ok(Type::Mat(c, r, s))
                 }
                 "atomic" => Ok(Type::Atomic(self.resolve_scalar_arg(args.first(), span)?)),
                 "array" => {
@@ -700,5 +699,30 @@ impl CheckCtx {
             other => Err(WgslError::at(span, format!("expected scalar type, found {other:?}"))),
         }
     }
+}
 
+pub(crate) fn parse_mat_dims(name: &str) -> Option<(u8, u8)> {
+    let b = name.as_bytes();
+    if b.len() == 6
+        && &b[..3] == b"mat"
+        && b[4] == b'x'
+        && matches!(b[3], b'2'..=b'4')
+        && matches!(b[5], b'2'..=b'4')
+    {
+        Some((b[3] - b'0', b[5] - b'0'))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_mat_alias(name: &str) -> Option<(u8, u8, Scalar)> {
+    let (base, scalar) = if let Some(s) = name.strip_suffix('f') {
+        (s, Scalar::F32)
+    } else if let Some(s) = name.strip_suffix('h') {
+        (s, Scalar::F16)
+    } else {
+        return None;
+    };
+    let (c, r) = parse_mat_dims(base)?;
+    Some((c, r, scalar))
 }

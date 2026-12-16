@@ -2,11 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+use super::matrix::{HlslShape, infer_hlsl_binary_type, is_hlsl_matrix, parse_hlsl_shape};
 use super::{HlslWriter, IoKind};
-use crate::wgsl::ast::*;
-use std::collections::HashSet;
-use crate::wgsl::check::{FieldBinding, Scalar, Type, ValidatedModule};
 use crate::wgsl::WgslStage;
+use crate::wgsl::ast::*;
+use crate::wgsl::check::{
+    FieldBinding, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims,
+};
+use std::collections::HashSet;
 
 /// Overloaded `sign` helpers for HLSL SM 5.1: intrinsic `sign(floatN)` returns `intN`, so
 /// explicit float overloads preserve WGSL's float return type while signed-int overloads keep `intN`.
@@ -48,7 +51,13 @@ pub(super) fn hlsl_emitted_type_size(ty: &Type, module: &ValidatedModule) -> u32
     match ty {
         Type::Scalar(s) | Type::Atomic(s) => s.size(),
         Type::Vec(n, s) => s.size() * u32::from(*n),
-        Type::Mat(c, r, s) => s.size() * u32::from(*c) * u32::from(*r),
+        Type::Mat(c, r, s) => {
+            if *r >= 3 {
+                (u32::from(*c) - 1) * 16 + u32::from(*r) * s.size()
+            } else {
+                u32::from(*c) * u32::from(*r) * s.size()
+            }
+        }
         Type::Array { len: Some(n), stride, .. } => stride.saturating_mul(*n),
         Type::Struct(name) => module.struct_layout(name).map_or(0, |s| s.size),
         _ => 0,
@@ -63,6 +72,18 @@ pub(super) fn raw_load_expr(buf_expr: &str, off_expr: &str, ty: &Type, is_rw: bo
         Type::Vec(n, Scalar::U32) => format!("{buf_expr}.Load{n}({off_expr})"),
         Type::Vec(n, Scalar::I32) => format!("asint({buf_expr}.Load{n}({off_expr}))"),
         Type::Vec(n, Scalar::F32) => format!("asfloat({buf_expr}.Load{n}({off_expr}))"),
+        Type::Mat(c, r, Scalar::F32) => {
+            let col_stride = if *r == 2 { 8u32 } else { 16u32 };
+            let cols: Vec<String> = (0..*c)
+                .map(|i| {
+                    format!(
+                        "asfloat({buf_expr}.Load{r}(({off_expr}) + {}u))",
+                        u32::from(i) * col_stride
+                    )
+                })
+                .collect();
+            format!("float{c}x{r}({})", cols.join(", "))
+        }
         Type::Struct(sn) => {
             let tag = if is_rw { "rw" } else { "ro" };
             format!("_rune_load_{tag}_{sn}({buf_expr}, {off_expr})")
@@ -77,6 +98,7 @@ pub(super) fn raw_store_stmt(buf_expr: &str, off_expr: &str, ty: &Type, val: &st
         Type::Scalar(Scalar::I32 | Scalar::F32) => format!("{buf_expr}.Store({off_expr}, asuint({val}))"),
         Type::Vec(n, Scalar::U32) => format!("{buf_expr}.Store{n}({off_expr}, {val})"),
         Type::Vec(n, Scalar::I32 | Scalar::F32) => format!("{buf_expr}.Store{n}({off_expr}, asuint({val}))"),
+        Type::Mat(c, r, Scalar::F32) => format!("_rune_store_mat{c}x{r}({buf_expr}, {off_expr}, {val})"),
         Type::Struct(sn) => format!("_rune_store_{sn}({buf_expr}, {off_expr}, {val})"),
         _ => format!("{buf_expr}.Store({off_expr}, asuint({val}))"),
     }
@@ -201,14 +223,19 @@ pub(super) fn hlsl_return_semantic(attrs: &[Attribute], stage: WgslStage) -> Str
     String::new()
 }
 
-pub(super) fn infer_hlsl_elem_type(first: Option<&Expr>) -> String {
-    match first {
-        Some(Expr::Call { callee, .. }) if callee.starts_with("vec2") => "float2".to_owned(),
-        Some(Expr::Call { callee, .. }) if callee.starts_with("vec3") => "float3".to_owned(),
-        Some(Expr::Call { callee, .. }) if callee.starts_with("vec4") => "float4".to_owned(),
-        Some(Expr::Lit(Literal::Int(_, Some('u')))) => "uint".to_owned(),
-        Some(Expr::Lit(Literal::Int(_, _))) => "int".to_owned(),
-        _ => "float".to_owned(),
+pub(super) fn assign_bin_op_str(op: AssignOp) -> &'static str {
+    match op {
+        AssignOp::Add => "+",
+        AssignOp::Sub => "-",
+        AssignOp::Mul => "*",
+        AssignOp::Div => "/",
+        AssignOp::Mod => "%",
+        AssignOp::BitAnd => "&",
+        AssignOp::BitOr => "|",
+        AssignOp::BitXor => "^",
+        AssignOp::Shl => "<<",
+        AssignOp::Shr => ">>",
+        AssignOp::Assign => unreachable!(),
     }
 }
 
@@ -276,6 +303,9 @@ impl<'a> HlslWriter<'a> {
             "vec2i" => Some("int2".to_owned()),
             "vec3i" => Some("int3".to_owned()),
             "vec4i" => Some("int4".to_owned()),
+            "vec2h" => Some("half2".to_owned()),
+            "vec3h" => Some("half3".to_owned()),
+            "vec4h" => Some("half4".to_owned()),
             "vec2" | "vec3" | "vec4" => {
                 let n = &callee[3..4];
                 let scalar = match template_args.first() {
@@ -284,34 +314,52 @@ impl<'a> HlslWriter<'a> {
                 };
                 Some(format!("{scalar}{n}"))
             }
-            _ => None,
+            other => {
+                if let Some((c, r, s)) = parse_mat_alias(other) {
+                    Some(format!("{}{c}x{r}", hlsl_scalar(s)))
+                } else if let Some((c, r)) = parse_mat_dims(other) {
+                    let scalar = match template_args.first() {
+                        Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
+                        _ => "float".to_owned(),
+                    };
+                    Some(format!("{scalar}{c}x{r}"))
+                } else {
+                    self.module.aliases.get(other).map(hlsl_type_from_resolved)
+                }
+            }
         }
     }
 
     pub(super) fn hlsl_type_expr(&self, ty: &TypeExpr) -> String {
         match ty {
-            TypeExpr::Named(n) => match n.as_str() {
-                "f32" => "float".to_owned(),
-                "f16" => "half".to_owned(),
-                "u32" => "uint".to_owned(),
-                "i32" => "int".to_owned(),
-                "bool" => "bool".to_owned(),
-                "vec2f" => "float2".to_owned(),
-                "vec3f" => "float3".to_owned(),
-                "vec4f" => "float4".to_owned(),
-                "vec2u" => "uint2".to_owned(),
-                "vec3u" => "uint3".to_owned(),
-                "vec4u" => "uint4".to_owned(),
-                "vec2i" => "int2".to_owned(),
-                "vec3i" => "int3".to_owned(),
-                "vec4i" => "int4".to_owned(),
-                "mat2x2f" => "float2x2".to_owned(),
-                "mat3x3f" => "float3x3".to_owned(),
-                "mat4x4f" => "float4x4".to_owned(),
-                "sampler" => "SamplerState".to_owned(),
-                "sampler_comparison" => "SamplerComparisonState".to_owned(),
-                other => other.to_owned(),
-            },
+            TypeExpr::Named(n) => {
+                if let Some(aliased) = self.module.aliases.get(n) {
+                    return hlsl_type_from_resolved(aliased);
+                }
+                match n.as_str() {
+                    "f32" => "float".to_owned(),
+                    "f16" => "half".to_owned(),
+                    "u32" => "uint".to_owned(),
+                    "i32" => "int".to_owned(),
+                    "bool" => "bool".to_owned(),
+                    "vec2f" => "float2".to_owned(),
+                    "vec3f" => "float3".to_owned(),
+                    "vec4f" => "float4".to_owned(),
+                    "vec2u" => "uint2".to_owned(),
+                    "vec3u" => "uint3".to_owned(),
+                    "vec4u" => "uint4".to_owned(),
+                    "vec2i" => "int2".to_owned(),
+                    "vec3i" => "int3".to_owned(),
+                    "vec4i" => "int4".to_owned(),
+                    "vec2h" => "half2".to_owned(),
+                    "vec3h" => "half3".to_owned(),
+                    "vec4h" => "half4".to_owned(),
+                    "sampler" => "SamplerState".to_owned(),
+                    "sampler_comparison" => "SamplerComparisonState".to_owned(),
+                    other => parse_mat_alias(other)
+                        .map_or_else(|| other.to_owned(), |(c, r, s)| format!("{}{c}x{r}", hlsl_scalar(s))),
+                }
+            }
             TypeExpr::Template { name, args } => match name.as_str() {
                 "vec2" | "vec3" | "vec4" => {
                     let s = match args.first() {
@@ -320,7 +368,7 @@ impl<'a> HlslWriter<'a> {
                     };
                     format!("{s}{}", &name[3..4])
                 }
-                "mat2x2" | "mat3x3" | "mat4x4" | "mat3x2" | "mat4x3" => {
+                _ if parse_mat_dims(name).is_some() => {
                     let s = match args.first() {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
                         _ => "float".to_owned(),
@@ -360,22 +408,37 @@ impl<'a> HlslWriter<'a> {
                 continue;
             }
             let Some(sl) = self.module.struct_layout(&s.name) else { continue };
+            let is_buf = self.buffer_structs.contains(&s.name);
             for (tag, buf_ty, is_rw) in [("ro", "ByteAddressBuffer", false), ("rw", "RWByteAddressBuffer", true)] {
                 writeln!(self.out, "{} _rune_load_{tag}_{}({buf_ty} _b, uint _off) {{", s.name, s.name).ok();
                 writeln!(self.out, "    {} _r = ({})0;", s.name, s.name).ok();
                 for fl in &sl.fields {
-                    let foff = format!("(_off + {}u)", fl.offset);
-                    let load = raw_load_expr("_b", &foff, &fl.ty, is_rw);
-                    writeln!(self.out, "    _r.{} = {load};", hlsl_ident(&fl.name)).ok();
+                    let fid = hlsl_ident(&fl.name);
+                    if is_buf && let Type::Mat(c, 2, Scalar::F32) = fl.ty {
+                        for i in 0..c {
+                            writeln!(self.out, "    _r.{fid}_col{i} = asfloat(_b.Load2(_off + {}u));", fl.offset + u32::from(i) * 8).ok();
+                        }
+                    } else {
+                        let foff = format!("(_off + {}u)", fl.offset);
+                        let load = raw_load_expr("_b", &foff, &fl.ty, is_rw);
+                        writeln!(self.out, "    _r.{fid} = {load};").ok();
+                    }
                 }
                 self.out.push_str("    return _r;\n}\n");
             }
             writeln!(self.out, "void _rune_store_{}(RWByteAddressBuffer _b, uint _off, {} _v) {{", s.name, s.name).ok();
             for fl in &sl.fields {
-                let foff = format!("(_off + {}u)", fl.offset);
-                let fval = format!("_v.{}", hlsl_ident(&fl.name));
-                let st = raw_store_stmt("_b", &foff, &fl.ty, &fval);
-                writeln!(self.out, "    {st};").ok();
+                let fid = hlsl_ident(&fl.name);
+                if is_buf && let Type::Mat(c, 2, Scalar::F32) = fl.ty {
+                    for i in 0..c {
+                        writeln!(self.out, "    _b.Store2(_off + {}u, asuint(_v.{fid}_col{i}));", fl.offset + u32::from(i) * 8).ok();
+                    }
+                } else {
+                    let foff = format!("(_off + {}u)", fl.offset);
+                    let fval = format!("_v.{fid}");
+                    let st = raw_store_stmt("_b", &foff, &fl.ty, &fval);
+                    writeln!(self.out, "    {st};").ok();
+                }
             }
             self.out.push_str("}\n\n");
         }
@@ -444,21 +507,10 @@ impl<'a> HlslWriter<'a> {
         let rhs_s = self.emit_expr(rhs);
         let val = if op == AssignOp::Assign {
             rhs_s
+        } else if op == AssignOp::Mul && is_hlsl_matrix(&self.infer_hlsl_expr_type(rhs)) {
+            format!("mul({rhs_s}, {cur_load})")
         } else {
-            let bin = match op {
-                AssignOp::Add => "+",
-                AssignOp::Sub => "-",
-                AssignOp::Mul => "*",
-                AssignOp::Div => "/",
-                AssignOp::Mod => "%",
-                AssignOp::BitAnd => "&",
-                AssignOp::BitOr => "|",
-                AssignOp::BitXor => "^",
-                AssignOp::Shl => "<<",
-                AssignOp::Shr => ">>",
-                AssignOp::Assign => unreachable!(),
-            };
-            format!("({cur_load} {bin} {rhs_s})")
+            format!("({cur_load} {} {rhs_s})", assign_bin_op_str(op))
         };
         Some(raw_store_stmt(&hlsl_ident(name), &off, &elem_ty, &val))
     }
@@ -475,6 +527,16 @@ impl<'a> HlslWriter<'a> {
                 }
                 if let Some(g) = self.module.globals().iter().find(|g| g.name == *n) {
                     return hlsl_type_from_resolved(&g.ty);
+                }
+                if let Some(c) = self.module.ast.consts.iter().find(|c| c.name == *n) {
+                    return c
+                        .ty
+                        .as_ref()
+                        .map(|t| self.hlsl_type_expr(t))
+                        .unwrap_or_else(|| self.infer_hlsl_expr_type(&c.init));
+                }
+                if let Some((ty, _)) = self.module.overrides.get(n) {
+                    return hlsl_type_from_resolved(ty);
                 }
                 "float".to_owned()
             }
@@ -497,15 +559,9 @@ impl<'a> HlslWriter<'a> {
             }
             Expr::Unary { expr, .. } => self.infer_hlsl_expr_type(expr),
             Expr::Binary { op, left, right } => {
-                if matches!(
-                    op,
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::LogAnd | BinOp::LogOr
-                ) {
-                    return "bool".to_owned();
-                }
                 let lt = self.infer_hlsl_expr_type(left);
                 let rt = self.infer_hlsl_expr_type(right);
-                if lt.ends_with(['2', '3', '4']) { lt } else if rt.ends_with(['2', '3', '4']) { rt } else { lt }
+                infer_hlsl_binary_type(*op, &lt, &rt)
             }
             Expr::Call { callee, template_args, args } => {
                 if self.struct_names.contains(callee) {
@@ -518,22 +574,32 @@ impl<'a> HlslWriter<'a> {
                     "textureSample" | "textureSampleLevel" | "textureLoad" => "float4".to_owned(),
                     "textureDimensions" => "uint2".to_owned(),
                     "length" | "dot" | "distance" => "float".to_owned(),
+                    "determinant" => args
+                        .first()
+                        .and_then(|e| match parse_hlsl_shape(&self.infer_hlsl_expr_type(e)) {
+                            HlslShape::Mat(s, ..) => Some(s.to_owned()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "float".to_owned()),
+                    "transpose" => args
+                        .first()
+                        .and_then(|e| match parse_hlsl_shape(&self.infer_hlsl_expr_type(e)) {
+                            HlslShape::Mat(s, c, r) => Some(format!("{s}{r}x{c}")),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "float".to_owned()),
                     "any" | "all" => "bool".to_owned(),
                     "bitcast" => match template_args.first() {
                         Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
                         _ => "float".to_owned(),
                     },
                     "atan2" => {
-                        let mut width = None;
-                        for arg in args {
-                            let t = self.infer_hlsl_expr_type(arg);
-                            if let Some(last) = t.bytes().last()
-                                && matches!(last, b'2' | b'3' | b'4')
-                            {
-                                width = Some(last as char);
-                                break;
+                        let width = args.iter().find_map(|arg| {
+                            match parse_hlsl_shape(&self.infer_hlsl_expr_type(arg)) {
+                                HlslShape::Vec(_, n) => Some(n),
+                                _ => None,
                             }
-                        }
+                        });
                         match width {
                             Some(n) => format!("float{n}"),
                             None => "float".to_owned(),
@@ -559,6 +625,9 @@ impl<'a> HlslWriter<'a> {
             }
             Expr::Index { base, .. } => {
                 if let Expr::Ident(name) = base.as_ref() {
+                    if let Some(elem) = self.local_array_elems.get(name) {
+                        return elem.clone();
+                    }
                     if let Some(Type::Array { elem, .. }) = self.raw_storage.get(name) {
                         return hlsl_type_from_resolved(elem);
                     }
@@ -577,11 +646,10 @@ impl<'a> HlslWriter<'a> {
                         return hlsl_type_from_resolved(elem);
                     }
                 }
-                let bt = self.infer_hlsl_expr_type(base);
-                if bt.ends_with(['2', '3', '4']) {
-                    bt.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned()
-                } else {
-                    "float".to_owned()
+                match parse_hlsl_shape(&self.infer_hlsl_expr_type(base)) {
+                    HlslShape::Mat(s, _, r) => format!("{s}{r}"),
+                    HlslShape::Vec(s, _) => s.to_owned(),
+                    _ => "float".to_owned(),
                 }
             }
         }

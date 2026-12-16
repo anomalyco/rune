@@ -7,11 +7,19 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::ast::*;
-use super::check::{FieldBinding, Scalar, Type, ValidatedModule, round_up};
+use super::check::{
+    FieldBinding, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims, round_up,
+};
 use super::{WgslError, WgslStage};
 
 mod calls;
 mod fn_emit;
+mod matrix;
+#[cfg(test)]
+pub(crate) use matrix::{
+    DEC_COL_MAJOR, DEC_MATRIX_STRIDE, GLSL_DETERMINANT, OP_MATRIX_TIMES_MATRIX,
+    OP_MATRIX_TIMES_SCALAR, OP_MATRIX_TIMES_VECTOR, OP_TRANSPOSE, OP_VECTOR_TIMES_MATRIX,
+};
 #[cfg(test)]
 mod builtins_tests;
 use fn_emit as expr;
@@ -31,6 +39,7 @@ pub(crate) const OP_TYPE_BOOL: u16 = 20;
 pub(crate) const OP_TYPE_INT: u16 = 21;
 pub(crate) const OP_TYPE_FLOAT: u16 = 22;
 pub(crate) const OP_TYPE_VECTOR: u16 = 23;
+pub(crate) const OP_TYPE_MATRIX: u16 = 24;
 pub(crate) const OP_TYPE_IMAGE: u16 = 25;
 pub(crate) const OP_TYPE_SAMPLER: u16 = 26;
 pub(crate) const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
@@ -187,6 +196,7 @@ pub(crate) enum SpvType {
     U32,
     F32,
     Vec(u8, Scalar),
+    Mat(u8, u8, Scalar),
     Array { elem: Box<SpvType>, len: Option<u32>, stride: Option<u32> },
     Struct { name: String, mode: StructLayoutMode },
     /// Wrapper block struct for a buffer global whose WGSL type is a non-struct (e.g. `array<u32>`).
@@ -304,6 +314,7 @@ impl<'a> SpvBuilder<'a> {
             Type::Scalar(Scalar::U32) | Type::Atomic(Scalar::U32) => SpvType::U32,
             Type::Scalar(Scalar::F32) | Type::Scalar(Scalar::F16) => SpvType::F32,
             Type::Vec(n, s) => SpvType::Vec(*n, if *s == Scalar::F16 { Scalar::F32 } else { *s }),
+            Type::Mat(c, r, s) => SpvType::Mat(*c, *r, if *s == Scalar::F16 { Scalar::F32 } else { *s }),
             Type::Array { elem, len, stride } => SpvType::Array {
                 elem: Box::new(self.spv_type_with_mode(elem, child_mode)?),
                 len: *len,
@@ -360,6 +371,12 @@ impl<'a> SpvBuilder<'a> {
                 push_inst(&mut self.types_consts, OP_TYPE_VECTOR, &[id, elem, u32::from(*n)]);
                 id
             }
+            SpvType::Mat(c, r, s) => {
+                let col_id = self.intern_type(SpvType::Vec(*r, *s))?;
+                let id = self.alloc_id();
+                push_inst(&mut self.types_consts, OP_TYPE_MATRIX, &[id, col_id, u32::from(*c)]);
+                id
+            }
             SpvType::Array { elem, len, stride } => {
                 let elem_id = self.intern_type((**elem).clone())?;
                 let id = if let Some(n) = len {
@@ -385,9 +402,11 @@ impl<'a> SpvBuilder<'a> {
                     .clone();
                 let in_block = *mode != StructLayoutMode::Plain;
                 let mut member_ids = Vec::with_capacity(sl.fields.len());
+                let mut member_tys = Vec::with_capacity(sl.fields.len());
                 for f in &sl.fields {
                     let mt = self.spv_type_for(&f.ty, in_block)?;
-                    member_ids.push(self.intern_type(mt)?);
+                    member_ids.push(self.intern_type(mt.clone())?);
+                    member_tys.push(mt);
                 }
                 let id = self.alloc_id();
                 let mut words = Vec::with_capacity(1 + member_ids.len());
@@ -398,12 +417,9 @@ impl<'a> SpvBuilder<'a> {
                     push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
                 }
                 if in_block {
-                    for (idx, f) in sl.fields.iter().enumerate() {
-                        push_inst(
-                            &mut self.decorations,
-                            OP_MEMBER_DECORATE,
-                            &[id, idx as u32, DEC_OFFSET, f.offset],
-                        );
+                    for (idx, (f, mt)) in sl.fields.iter().zip(&member_tys).enumerate() {
+                        push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, idx as u32, DEC_OFFSET, f.offset]);
+                        matrix::emit_matrix_member_decorations(&mut self.decorations, id, idx as u32, mt);
                     }
                 }
                 id
@@ -414,6 +430,7 @@ impl<'a> SpvBuilder<'a> {
                 push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &[id, elem_id]);
                 push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
                 push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, 0, DEC_OFFSET, 0]);
+                matrix::emit_matrix_member_decorations(&mut self.decorations, id, 0, elem);
                 if *non_writable {
                     push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, 0, DEC_NON_WRITABLE]);
                 }
@@ -674,7 +691,13 @@ pub(crate) fn resolve_ast_type(module: &ValidatedModule, expr: &TypeExpr) -> Res
                 "vec4i" => Type::Vec(4, Scalar::I32),
                 "sampler" => Type::Sampler,
                 "sampler_comparison" => Type::SamplerComparison,
-                other => return Err(WgslError::msg(format!("SPIR-V: unknown type '{other}'"))),
+                other => {
+                    if let Some((c, r, _)) = parse_mat_alias(other) {
+                        Type::Mat(c, r, Scalar::F32)
+                    } else {
+                        return Err(WgslError::msg(format!("SPIR-V: unknown type '{other}'")));
+                    }
+                }
             })
         }
         TypeExpr::Template { name, args } => match name.as_str() {
@@ -688,6 +711,10 @@ pub(crate) fn resolve_ast_type(module: &ValidatedModule, expr: &TypeExpr) -> Res
                     _ => Scalar::F32,
                 };
                 Ok(Type::Vec(n, s))
+            }
+            _ if parse_mat_dims(name).is_some() => {
+                let (c, r) = parse_mat_dims(name).unwrap();
+                Ok(Type::Mat(c, r, Scalar::F32))
             }
             "array" => {
                 let elem = match args.first() {
