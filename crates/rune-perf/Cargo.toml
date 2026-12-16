@@ -8,7 +8,7 @@ autotests = false
 
 [dependencies]
 procwatch = { workspace = true }
-serde_json = { workspace = true }
+rune-json = { workspace = true }
 
 [[test]]
 name = "no_allocator"

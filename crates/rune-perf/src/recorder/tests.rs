@@ -81,7 +81,7 @@ fn instrumentation_overhead() {
         if round > 0 { deltas.push(measured[3] - measured[2]); }
     }
     for (name, v) in ["system_alloc_free_ns", "counting_alloc_free_ns", "baseline_frame_ns", "report_roundtrip_ns"].into_iter().zip(values) {
-        println!("METRIC {name} {}", percentiles(v));
+        println!("METRIC {name} {}", rune_json::to_string(&percentiles(v)).unwrap());
     }
-    println!("METRIC paired_report_delta_ns {}", percentiles(deltas));
+    println!("METRIC paired_report_delta_ns {}", rune_json::to_string(&percentiles(deltas)).unwrap());
 }
