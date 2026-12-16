@@ -622,3 +622,173 @@ fn surface_serializes_concurrent_creation_and_avoids_reentrant_acquire_deadlock(
     drop(surf);
     device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
 }
+
+#[test]
+fn exports_surface_releases_raw_lock_during_acquire_and_rejects_stale_finish() {
+    let Some((device, _queue)) = try_open_device() else { return };
+    let shared = &device.0.shared;
+    let cfg = make_test_surface_config();
+    let surface_handle = Arc::new(VulkanSurfaceHandle::new_for_test(
+        vk::SurfaceKHR::from_raw(0x5A20),
+        |_| {},
+    ));
+    let raw = VulkanSurface::new_for_test(Arc::clone(&shared.instance), surface_handle);
+    let g_re = make_test_generation(shared, vk::Image::from_raw(0x7070));
+    raw.configure_with(shared, &cfg, |_, _, _| Ok(Some(make_test_swapchain(Arc::clone(&g_re)))))
+        .expect("active configure");
+    let exp_surf: Arc<exports::Surface<'static>> = Arc::new(exports::Surface::new(raw, None));
+    *lock_unpoison(&exp_surf.inner.bound_device) =
+        Some((device.0.clone(), cfg.usage, Arc::from(cfg.view_formats.as_slice())));
+
+    // Callback fired while polling `acquire_semaphores[0]` must re-enter `exports::Surface`
+    // (`presents_rects` and `unconfigure`) without deadlocking on `inner.raw`.
+    let s1 = submit_binary_semaphore_op(shared, None, None);
+    assert!(s1 > 0);
+    lock_unpoison(&g_re.acquire_semaphores[0]).previously_used_serial = s1;
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let surf_cb = Arc::clone(&exp_surf);
+    shared.sync.retire_at(
+        shared,
+        s1,
+        RetainedObject::Callback(Box::new(move || {
+            assert!(!surf_cb.presents_rects());
+            surf_cb.set_present_rects(&[]);
+            surf_cb.unconfigure();
+            fired_cb.store(true, Ordering::Release);
+        })),
+    );
+    let outcome = exp_surf.get_current_texture();
+    assert!(fired.load(Ordering::Acquire), "callback must run during get_current_texture");
+    assert!(matches!(outcome, exports::CurrentSurfaceTexture::Outdated));
+
+    // If `unconfigure` ran after acquire returned a texture, `finish_acquired_texture` drains it,
+    // skips registration, and reports `Outdated`.
+    *lock_unpoison(&exp_surf.inner.bound_device) =
+        Some((device.0.clone(), cfg.usage, Arc::from(cfg.view_formats.as_slice())));
+    let stale_gen = exp_surf.inner.swapchain_gen.load(Ordering::Acquire);
+    exp_surf.unconfigure();
+    let stale_img = vk::Image::from_raw(0x7071);
+    let stale_st = make_test_surface_texture(shared, stale_img);
+    let stale_sc_gen = Arc::clone(&stale_st.generation);
+    assert!(submit_binary_semaphore_op(shared, None, Some(stale_st.acquire_semaphore())) > 0);
+    let finished = exp_surf.finish_acquired_texture(
+        stale_gen,
+        device.0.clone(),
+        cfg.usage,
+        Arc::from(cfg.view_formats.as_slice()),
+        stale_st,
+    );
+    assert!(matches!(finished, exports::CurrentSurfaceTexture::Outdated));
+    assert!(lock_unpoison(&stale_sc_gen.acquire_semaphores[0]).previously_used_serial > 0);
+    assert!(stale_sc_gen.needs_recreate.load(Ordering::Acquire));
+    assert!(lock_unpoison(&exp_surf.inner.live_frame).is_none());
+    assert!(!lock_unpoison(&shared.active_surfaces).contains_key(&stale_img));
+
+    // If `inner.raw` was already taken (surface dropped), `finish_acquired_texture` reports `Lost`.
+    let drop_gen = exp_surf.inner.swapchain_gen.load(Ordering::Acquire);
+    *lock_unpoison(&exp_surf.inner.bound_device) =
+        Some((device.0.clone(), cfg.usage, Arc::from(cfg.view_formats.as_slice())));
+    let taken_raw = lock_unpoison(&exp_surf.inner.raw).take();
+    let lost_img = vk::Image::from_raw(0x7072);
+    let lost_st = make_test_surface_texture(shared, lost_img);
+    let lost_sc_gen = Arc::clone(&lost_st.generation);
+    assert!(submit_binary_semaphore_op(shared, None, Some(lost_st.acquire_semaphore())) > 0);
+    let finished_lost = exp_surf.finish_acquired_texture(
+        drop_gen,
+        device.0.clone(),
+        cfg.usage,
+        Arc::from(cfg.view_formats.as_slice()),
+        lost_st,
+    );
+    assert!(matches!(finished_lost, exports::CurrentSurfaceTexture::Lost));
+    assert!(lock_unpoison(&lost_sc_gen.acquire_semaphores[0]).previously_used_serial > 0);
+    assert!(!lock_unpoison(&shared.active_surfaces).contains_key(&lost_img));
+
+    drop(taken_raw);
+    drop(exp_surf);
+    device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
+}
+
+#[test]
+fn failed_present_respects_vk_queue_present_semaphore_semantics() {
+    let Some((device, queue)) = try_open_device() else { return };
+    let shared = &device.0.shared;
+
+    let make_ready = |shared: &Arc<VulkanDeviceShared>, tag: u64, signal_pres: bool| {
+        let mut st = make_test_surface_texture(shared, vk::Image::from_raw(tag));
+        st.acquire_consumed = true;
+        st.present_signaled = true;
+        if signal_pres {
+            assert!(submit_binary_semaphore_op(shared, None, Some(st.present_semaphore())) > 0);
+        }
+        let generation = Arc::clone(&st.generation);
+        let sc = make_test_swapchain(Arc::clone(&generation));
+        (st, generation, sc)
+    };
+
+    // `Ok(false)` (`VK_SUCCESS`) sets `has_presented` and keeps `needs_recreate` / `poisoned` clear.
+    let (st_ok, gen_ok, sc_ok) = make_ready(shared, 0x8080, false);
+    assert!(matches!(sc_ok.present_with(&queue.0, st_ok, |_| Ok(false)), Ok(SurfaceStatus::Good)));
+    assert!(gen_ok.has_presented.load(Ordering::Acquire));
+    assert!(!gen_ok.needs_recreate.load(Ordering::Acquire));
+    {
+        let slot = lock_unpoison(&gen_ok.present_semaphores[0]);
+        assert!(!slot.poisoned && slot.previously_used_serial == 0);
+    }
+
+    // `OUT_OF_HOST_MEMORY` and `OUT_OF_DEVICE_MEMORY`: present not enqueued, semaphore NOT consumed
+    // -> `has_presented` stays false, semaphore is drained cleanly, and `needs_recreate` is set.
+    for (idx, code) in [vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY]
+        .into_iter()
+        .enumerate()
+    {
+        let (st_oom, gen_oom, sc_oom) = make_ready(shared, 0x8081 + idx as u64, true);
+        let res = sc_oom.present_with(&queue.0, st_oom, |_| Err(code));
+        assert!(matches!(res, Err(VulkanError::OutOfMemory)));
+        assert!(!gen_oom.has_presented.load(Ordering::Acquire));
+        assert!(gen_oom.needs_recreate.load(Ordering::Acquire));
+        assert!(!gen_oom.defer_retire.load(Ordering::Acquire));
+        {
+            let slot = lock_unpoison(&gen_oom.present_semaphores[0]);
+            assert!(!slot.poisoned && slot.previously_used_serial > 0);
+        }
+        assert!(matches!(sc_oom.acquire(Some(Duration::ZERO)), Ok(AcquireOutcome::Status(SurfaceStatus::Outdated))));
+    }
+
+    // `OUT_OF_DATE_KHR` and `SURFACE_LOST_KHR`: indeterminate semaphore consumption -> poison slot,
+    // do NOT submit a double-wait drain, set `needs_recreate` and `defer_retire`, keep `has_presented` false.
+    for (idx, (code, want)) in [
+        (vk::Result::ERROR_OUT_OF_DATE_KHR, SurfaceStatus::Outdated),
+        (vk::Result::ERROR_SURFACE_LOST_KHR, SurfaceStatus::Lost),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (st_err, gen_err, sc_err) = make_ready(shared, 0x8084 + idx as u64, false);
+        let serial_before = shared.sync.last_submitted_serial();
+        assert_eq!(sc_err.present_with(&queue.0, st_err, |_| Err(code)).expect("mapped status"), want);
+        assert_eq!(shared.sync.last_submitted_serial(), serial_before, "must not double-wait indeterminate sem");
+        assert!(!gen_err.has_presented.load(Ordering::Acquire));
+        assert!(gen_err.needs_recreate.load(Ordering::Acquire));
+        assert!(gen_err.defer_retire.load(Ordering::Acquire));
+        assert!(lock_unpoison(&gen_err.present_semaphores[0]).poisoned);
+    }
+
+    // `ERROR_DEVICE_LOST`: use an isolated device; poisons slot without draining or deferring retire.
+    if let Some((lost_dev, lost_queue)) = try_open_device() {
+        let lost_shared = &lost_dev.0.shared;
+        let (st_lost, gen_lost, sc_lost) = make_ready(lost_shared, 0x8086, false);
+        let serial_before = lost_shared.sync.last_submitted_serial();
+        let res = sc_lost.present_with(&lost_queue.0, st_lost, |_| Err(vk::Result::ERROR_DEVICE_LOST));
+        assert_eq!(res.expect("device lost status"), SurfaceStatus::Lost);
+        assert!(lost_shared.is_hardware_lost());
+        assert_eq!(lost_shared.sync.last_submitted_serial(), serial_before);
+        assert!(!gen_lost.has_presented.load(Ordering::Acquire));
+        assert!(gen_lost.needs_recreate.load(Ordering::Acquire));
+        assert!(!gen_lost.defer_retire.load(Ordering::Acquire));
+        assert!(lock_unpoison(&gen_lost.present_semaphores[0]).poisoned);
+    }
+
+    device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
+}

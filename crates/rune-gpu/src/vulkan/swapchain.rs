@@ -652,7 +652,20 @@ impl VulkanSwapchain {
         }
     }
 
-    pub fn present(&self, queue: &VulkanQueue, mut texture: VulkanSurfaceTexture) -> Result<SurfaceStatus, VulkanError> {
+    pub fn present(&self, queue: &VulkanQueue, texture: VulkanSurfaceTexture) -> Result<SurfaceStatus, VulkanError> {
+        self.present_with(queue, texture, |info| {
+            let _lock = lock_unpoison(&queue.shared.queue_lock);
+            // SAFETY: serialized by `op_lock` and `queue_lock`; `info` and any chained present regions outlive the call.
+            unsafe { self.generation.device.raw.queue_present(queue.shared.graphics_queue, info) }
+        })
+    }
+
+    fn present_with(
+        &self,
+        queue: &VulkanQueue,
+        mut texture: VulkanSurfaceTexture,
+        submit_present: impl FnOnce(&vk::PresentInfoKHR) -> Result<bool, vk::Result>,
+    ) -> Result<SurfaceStatus, VulkanError> {
         if let Err(err) = check_same_device(&self.generation.device, &queue.shared) {
             texture.consume_pending_semaphores();
             return Err(err);
@@ -665,10 +678,14 @@ impl VulkanSwapchain {
             texture.consume_pending_semaphores();
             return Err(VulkanError::InvalidArgument("surface texture was not submitted via submit_for_surface before present"));
         }
+        let abort_lost = |tex: &mut VulkanSurfaceTexture| {
+            tex.poison_pending_semaphores(false, true, !self.generation.device.is_hardware_lost());
+            tex.present_signaled = false;
+            tex.consume_pending_semaphores();
+            Ok(SurfaceStatus::Lost)
+        };
         if self.generation.device.is_lost() {
-            texture.presented = true;
-            texture.consume_pending_semaphores();
-            return Ok(SurfaceStatus::Lost);
+            return abort_lost(&mut texture);
         }
         let wait_sems = [texture.present_semaphore()];
         let swapchains = [self.generation.raw];
@@ -682,9 +699,7 @@ impl VulkanSwapchain {
             }
             if self.generation.device.is_lost() {
                 drop(_op);
-                texture.presented = true;
-                texture.consume_pending_semaphores();
-                return Ok(SurfaceStatus::Lost);
+                return abort_lost(&mut texture);
             }
             let mut info = vk::PresentInfoKHR {
                 wait_semaphore_count: wait_sems.len() as u32,
@@ -710,31 +725,60 @@ impl VulkanSwapchain {
                 // SAFETY: `info` and `regions` have Vulkan headers and outlive `vkQueuePresentKHR`.
                 unsafe { vk::push_next(&mut info, &mut regions) };
             }
-            let res = {
-                let _lock = lock_unpoison(&queue.shared.queue_lock);
-                // SAFETY: serialized by `op_lock` and `queue_lock`; `info`, `regions`, `region`, and `rects` outlive the call.
-                unsafe { self.generation.device.raw.queue_present(queue.shared.graphics_queue, &info) }
-            };
-            self.generation.has_presented.store(true, Ordering::Release);
-            texture.presented = true;
+            let res = submit_present(&info);
             lock_unpoison(&self.state).present_rects.on_present_result(res.is_ok());
-            let lost = matches!(res, Err(vk::Result::ERROR_DEVICE_LOST));
-            if lost {
-                self.generation.device.mark_hardware_lost_locked();
+            let mut lost = false;
+            match res {
+                Ok(_) => {
+                    // Only `VK_SUCCESS` and `VK_SUBOPTIMAL_KHR` enqueue the present on the queue.
+                    self.generation.has_presented.store(true, Ordering::Release);
+                    texture.presented = true;
+                }
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.generation.device.mark_hardware_lost_locked();
+                    lost = true;
+                }
+                Err(_) => {}
             }
             (res, lost)
         };
         if device_lost {
             self.generation.device.notify_hardware_lost();
-            return Ok(SurfaceStatus::Lost);
         }
         match present_result {
             Ok(raw_suboptimal) => {
                 if normalize_suboptimal(raw_suboptimal) { Ok(SurfaceStatus::Suboptimal) } else { Ok(SurfaceStatus::Good) }
             }
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(SurfaceStatus::Outdated),
-            Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Ok(SurfaceStatus::Lost),
-            Err(err) => Err(VulkanError::from_vk("vkQueuePresentKHR", err)),
+            Err(err) => {
+                self.generation.needs_recreate.store(true, Ordering::Release);
+                // Per Vulkan `vkQueuePresentKHR` return-code semantics:
+                // - `OUT_OF_HOST_MEMORY` / `OUT_OF_DEVICE_MEMORY`: the present was not enqueued and
+                //   the wait semaphore was NOT consumed, so keep `present_signaled = true` and
+                //   drain via `consume_pending_semaphores` (which poisons the slot if drain fails;
+                //   `VK_EXT_full_screen_exclusive` is not enabled in this backend).
+                // - `OUT_OF_DATE_KHR` / `SURFACE_LOST_KHR` / `DEVICE_LOST` (and any other error):
+                //   wait-semaphore consumption is implementation-defined, so poison the slot, clear
+                //   `present_signaled` to avoid double-wait or reuse, and defer retirement unless
+                //   the device is hardware-lost.
+                match err {
+                    vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
+                        texture.consume_pending_semaphores();
+                        Err(VulkanError::from_vk("vkQueuePresentKHR", err))
+                    }
+                    other => {
+                        let is_lost = other == vk::Result::ERROR_DEVICE_LOST
+                            || self.generation.device.is_hardware_lost();
+                        texture.poison_pending_semaphores(false, true, !is_lost);
+                        texture.present_signaled = false;
+                        texture.consume_pending_semaphores();
+                        match other {
+                            vk::Result::ERROR_OUT_OF_DATE_KHR => Ok(SurfaceStatus::Outdated),
+                            vk::Result::ERROR_SURFACE_LOST_KHR | vk::Result::ERROR_DEVICE_LOST => Ok(SurfaceStatus::Lost),
+                            code => Err(VulkanError::from_vk("vkQueuePresentKHR", code)),
+                        }
+                    }
+                }
+            }
         }
     }
 }
