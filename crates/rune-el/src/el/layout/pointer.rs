@@ -99,27 +99,28 @@ impl El {
         self.flags.set(ElFlags::IME_CURSOR, true);
         self
     }
-    /// With [`Self::ime_cursor`]: on macOS, while this caret has the input method, Option is the
-    /// Alt key. A key pressed with it arrives as the key it's on with `mods.alt` (`Tx::key_base`
-    /// its character) instead of the character the layout makes with Option, and the input method
-    /// composes nothing for it (winit's `OptionAsAlt::Both`): a terminal's Option-as-Meta. It
-    /// changes nothing elsewhere, nor while `on` is false.
+    /// With [`Self::ime_cursor`]: on macOS and iOS (with a hardware keyboard), while this caret has
+    /// the input method, Option is the Alt key. A key pressed with it arrives as the key it's on
+    /// with `mods.alt` (`Tx::key_base` its character) instead of the character the layout makes
+    /// with Option, and the input method composes nothing for it (winit's `OptionAsAlt::Both`): a
+    /// terminal's Option-as-Meta. It changes nothing elsewhere, nor while `on` is false.
     ///
     /// To treat only the left or only the right Option key as Alt while leaving the other free for
     /// layout characters, use [`Self::ime_option_as_alt_mode`].
     pub fn ime_option_as_alt(self, on: bool) -> Self {
         self.ime_option_as_alt_mode(crate::OptionAsAlt::from(on))
     }
-    /// With [`Self::ime_cursor`]: on macOS, choose which Option key acts as Alt while this caret
-    /// has the input method (winit's `OptionAsAlt`: `None`, `OnlyLeft`, `OnlyRight`, `Both`).
+    /// With [`Self::ime_cursor`]: on macOS and iOS (with a hardware keyboard), choose which Option
+    /// key acts as Alt while this caret has the input method (winit's `OptionAsAlt`: `None`,
+    /// `OnlyLeft`, `OnlyRight`, `Both`).
     ///
     /// Any key pressed with a selected Option key arrives as the key it is on with `mods.alt`
     /// (`Tx::key_base` its character) instead of the character the keyboard layout composes, and
     /// the input method composes nothing for it. An unselected Option key keeps composing the
     /// layout's characters (for example, right Option on a German layout still types `[` and `@`
-    /// while [`OptionAsAlt::Left`] is active). Ignored off macOS,
-    /// ignored while `mode` is [`OptionAsAlt::None`], and reset to
-    /// `None` whenever a text field or another caret takes the input method.
+    /// while [`OptionAsAlt::Left`] is active). Ignored off macOS and iOS, ignored while `mode` is
+    /// [`OptionAsAlt::None`], and reset to `None` whenever a text field or another caret takes the
+    /// input method.
     ///
     /// ```
     /// use rune::{OptionAsAlt, el};

@@ -230,11 +230,13 @@ unsafe fn step_view_inner(
     let mut pending_system_chrome: Option<crate::SystemChrome> = None;
     let mut pending_large_content_teardown = false;
     let mut pending = PendingModal::default();
+    let mut suppress_option_ime: Option<bool> = None;
     cell.pump.dispatch_handled(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
             return false;
         };
         let Some(inner) = guard.as_mut() else {
+            suppress_option_ime = Some(false);
             return true;
         };
         // SAFETY: `view` is live on the main thread (either strongly retained or inside `dealloc`).
@@ -286,6 +288,7 @@ unsafe fn step_view_inner(
         {
             pending.look_up = Some(lu);
         }
+        suppress_option_ime = Some(inner.state.is_option_as_alt_held());
         true
     });
     let teardown_context_menu = pending_pointer.teardown;
@@ -358,6 +361,11 @@ unsafe fn step_view_inner(
                 cell.slot.is_alive(),
             );
         }
+    }
+    if let Some(suppress) = suppress_option_ime
+        && let Ok(host) = cell.text_host.try_borrow()
+    {
+        host.set_suppress_option_ime(suppress);
     }
     #[cfg(feature = "accessibility")]
     if !pending_notifications.is_empty() && cell.slot.is_alive() {
@@ -629,6 +637,7 @@ unsafe fn run_event(
                         let _ = inner.app.apply_native_view_focus_events(nv_events);
                     }
                     if let Some(frame) = inner.app.frame_at(paced.target) {
+                        inner.state.option_as_alt = frame.ime_option_as_alt;
                         let frame_done_at = crate::time::now();
                         wake_deadline = frame
                             .wake_after_secs

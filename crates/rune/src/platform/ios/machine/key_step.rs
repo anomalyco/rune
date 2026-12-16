@@ -11,7 +11,14 @@ pub(super) fn step_key(state: &mut State, event: Event, effects: &mut Effects<Ef
             if !state.can_draw() {
                 return;
             }
-            let Some(mapped) = keys::map_ui_key(&raw, true) else {
+            let mods = keys::map_mods(raw.modifier_flags);
+            let ignore_alt = keys::option_as_alt_applies(
+                state.option_as_alt,
+                mods,
+                raw.modifier_flags,
+                state.held_keys.held_alt(),
+            );
+            let Some(mapped) = keys::map_ui_key_with_option_as_alt(&raw, true, ignore_alt) else {
                 return;
             };
             state.held_keys.press(raw.hid_usage, mapped.mods);
@@ -57,7 +64,14 @@ pub(super) fn step_key(state: &mut State, event: Event, effects: &mut Effects<Ef
             }
         }
         Event::KeyUp(raw) => {
-            let Some(mapped) = keys::map_ui_key(&raw, false) else {
+            let mods = keys::map_mods(raw.modifier_flags);
+            let ignore_alt = keys::option_as_alt_applies(
+                state.option_as_alt,
+                mods,
+                raw.modifier_flags,
+                state.held_keys.held_alt(),
+            );
+            let Some(mapped) = keys::map_ui_key_with_option_as_alt(&raw, false, ignore_alt) else {
                 return;
             };
             state.held_keys.release(raw.hid_usage, mapped.mods);

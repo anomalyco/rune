@@ -1,5 +1,5 @@
 use crate::machine::{Attempt, Seq};
-use crate::{Cx, El, Env, Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode, Runtime, TextEdit, TextStyle, col, text_input};
+use crate::{Cx, El, Env, Key, KeyEvent, KeyModifierState, Mods, OptionAsAlt, PhysicalKeyCode, Runtime, TextEdit, TextStyle, col, text_input};
 
 use super::keys::*;
 use super::machine::{self, Effect, Event, LinkState, State};
@@ -615,4 +615,272 @@ fn uipress_type_fallback_maps_directional_select_menu_and_skips_media() {
     }
     assert_eq!(raw_ui_key_from_press_type(UI_PRESS_TYPE_PLAY_PAUSE), None);
     assert_eq!(raw_ui_key_from_press_type(999), None);
+}
+
+#[test]
+fn option_as_alt_applies_covers_modes_sides_flags_and_exclusions() {
+    let none = Mods::default();
+    let alt = Mods { alt: true, ..none };
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..none };
+    let cmd_alt = Mods { cmd: true, logo: true, alt: true, ..none };
+
+    let mut held = HeldKeys::default();
+    assert!(!held.held_alt().has_left());
+    assert!(!held.held_alt().has_right());
+
+    // Without Alt, or whenever Ctrl or Cmd is also held, no mode applies.
+    for mode in [OptionAsAlt::None, OptionAsAlt::Left, OptionAsAlt::Right, OptionAsAlt::Both] {
+        for mods in [none, ctrl_alt, cmd_alt] {
+            assert!(!option_as_alt_applies(mode, mods, NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK, held.held_alt()));
+        }
+    }
+
+    // Track left, right, and both Option keys via HID usage.
+    held.press(HID_KEYBOARD_LEFT_ALT, alt);
+    let left_only = held.held_alt();
+    assert!(left_only.has_left() && !left_only.has_right());
+    assert!(!option_as_alt_applies(OptionAsAlt::None, alt, 0, left_only));
+    assert!(option_as_alt_applies(OptionAsAlt::Left, alt, 0, left_only));
+    assert!(!option_as_alt_applies(OptionAsAlt::Right, alt, 0, left_only));
+    assert!(option_as_alt_applies(OptionAsAlt::Both, alt, 0, left_only));
+
+    held.press(HID_KEYBOARD_RIGHT_ALT, alt);
+    let both = held.held_alt();
+    assert!(both.has_left() && both.has_right());
+    assert!(option_as_alt_applies(OptionAsAlt::Left, alt, 0, both));
+    assert!(option_as_alt_applies(OptionAsAlt::Right, alt, 0, both));
+
+    // Releasing left while right remains held preserves only right.
+    held.release(HID_KEYBOARD_LEFT_ALT, alt);
+    let right_only = held.held_alt();
+    assert!(!right_only.has_left() && right_only.has_right());
+    assert!(!option_as_alt_applies(OptionAsAlt::Left, alt, 0, right_only));
+    assert!(option_as_alt_applies(OptionAsAlt::Right, alt, 0, right_only));
+
+    // Device-dependent modifier flag bits act as fallback when HeldAlt is empty.
+    held.note_mods(none);
+    assert_eq!(held.held_alt(), HeldAlt::default());
+    assert!(option_as_alt_applies(OptionAsAlt::Left, alt, NX_DEVICELALTKEYMASK, HeldAlt::default()));
+    assert!(!option_as_alt_applies(OptionAsAlt::Left, alt, NX_DEVICERALTKEYMASK, HeldAlt::default()));
+    assert!(option_as_alt_applies(OptionAsAlt::Right, alt, NX_DEVICERALTKEYMASK, HeldAlt::default()));
+    assert!(!option_as_alt_applies(OptionAsAlt::Right, alt, NX_DEVICELALTKEYMASK, HeldAlt::default()));
+    assert!(option_as_alt_applies(OptionAsAlt::Both, alt, 0, HeldAlt::default()));
+
+    // `clear_any` drops tracked Option bits and reports prior state.
+    held.press(HID_KEYBOARD_LEFT_ALT, alt);
+    assert!(held.clear_any());
+    assert_eq!(held.held_alt(), HeldAlt::default());
+    assert!(!held.clear_any());
+}
+
+#[test]
+fn option_as_alt_maps_letters_shifted_caps_space_and_us_dead_keys() {
+    let alt_mods = Mods { alt: true, ..Mods::default() };
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+
+    // ⌥A -> "å" when off, "a" with alt unconsumed when on (and text=None on release).
+    let raw_a = raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a");
+    let off_a = map_ui_key_with_option_as_alt(&raw_a, true, false).unwrap();
+    assert_eq!(off_a.logical.as_ref().map(|e| &e.key), Some(&Key::Text("å".into())));
+    assert_eq!(off_a.consumed_mods, alt_mods);
+
+    let on_a = map_ui_key_with_option_as_alt(&raw_a, true, true).unwrap();
+    assert_eq!(on_a.logical, Some(KeyEvent { key: Key::Text("a".into()), mods: alt_mods }));
+    assert_eq!(on_a.text.as_deref(), Some("a"));
+    assert_eq!(on_a.base, Some('a'));
+    assert_eq!(on_a.consumed_mods, Mods::default());
+    assert!(on_a.repeats);
+
+    let up_a = map_ui_key_with_option_as_alt(&raw_a, false, true).unwrap();
+    assert_eq!(up_a.logical, Some(KeyEvent { key: Key::Text("a".into()), mods: alt_mods }));
+    assert_eq!(up_a.text, None);
+
+    // ⌥⇧A and CapsLock+⌥A uppercase alphabetic base keys without consuming alt.
+    let raw_shift_a = raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_SHIFT, "Å", "a");
+    let on_shift_a = map_ui_key_with_option_as_alt(&raw_shift_a, true, true).unwrap();
+    assert_eq!(on_shift_a.logical, Some(KeyEvent { key: Key::Text("A".into()), mods: alt_shift }));
+    assert_eq!(on_shift_a.text.as_deref(), Some("A"));
+    assert_eq!(on_shift_a.base, Some('a'));
+    assert_eq!(on_shift_a.consumed_mods, Mods { shift: true, ..Mods::default() });
+    assert!(on_shift_a.repeats);
+
+    let raw_caps_a = raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_ALPHA_SHIFT, "å", "a");
+    let on_caps_a = map_ui_key_with_option_as_alt(&raw_caps_a, true, true).unwrap();
+    assert_eq!(on_caps_a.logical, Some(KeyEvent { key: Key::Text("A".into()), mods: alt_mods }));
+
+    // Empty `characters_ignoring_modifiers` falls back to US physical key (and uppercases with Shift).
+    let fb_a = map_ui_key_with_option_as_alt(&raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", ""), true, true).unwrap();
+    assert_eq!(fb_a.logical, Some(KeyEvent { key: Key::Text("a".into()), mods: alt_mods }));
+    let fb_shift_a = map_ui_key_with_option_as_alt(&raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_SHIFT, "Å", ""), true, true).unwrap();
+    assert_eq!(fb_shift_a.logical, Some(KeyEvent { key: Key::Text("A".into()), mods: alt_shift }));
+
+    // Non-alphabetic keys stay unmodified when Shift is held.
+    let raw_shift_1 = raw(HID_KEYBOARD_1, UI_KEY_MODIFIER_ALTERNATE | UI_KEY_MODIFIER_SHIFT, "⁄", "1");
+    let on_shift_1 = map_ui_key_with_option_as_alt(&raw_shift_1, true, true).unwrap();
+    assert_eq!(on_shift_1.logical, Some(KeyEvent { key: Key::Text("1".into()), mods: alt_shift }));
+    assert_eq!(on_shift_1.consumed_mods, Mods::default());
+
+    // All 5 US Option dead keys (⌥E, ⌥U, ⌥I, ⌥N, ⌥`) become repeatable base keys when active.
+    let dead_keys = [
+        (HID_KEYBOARD_A + 4, PhysicalKeyCode::KeyE, "e"),
+        (HID_KEYBOARD_A + 20, PhysicalKeyCode::KeyU, "u"),
+        (HID_KEYBOARD_A + 8, PhysicalKeyCode::KeyI, "i"),
+        (HID_KEYBOARD_A + 13, PhysicalKeyCode::KeyN, "n"),
+        (HID_KEYBOARD_GRAVE_ACCENT, PhysicalKeyCode::Backquote, "`"),
+    ];
+    for (hid, phys, expected) in dead_keys {
+        let r = raw(hid, UI_KEY_MODIFIER_ALTERNATE, "", expected);
+        let off = map_ui_key_with_option_as_alt(&r, true, false).unwrap();
+        assert_eq!(off.physical, Some(phys));
+        assert_eq!(off.logical, None);
+        assert_eq!(off.text, None);
+        assert!(!off.repeats);
+
+        let on = map_ui_key_with_option_as_alt(&r, true, true).unwrap();
+        assert_eq!(on.physical, Some(phys));
+        assert_eq!(on.logical, Some(KeyEvent { key: Key::Text(expected.into()), mods: alt_mods }));
+        assert_eq!(on.text.as_deref(), Some(expected));
+        assert_eq!(on.consumed_mods, Mods::default());
+        assert!(on.repeats);
+    }
+
+    // ⌥Space emits " " without consuming alt instead of NBSP.
+    let raw_space = raw(HID_KEYBOARD_SPACEBAR, UI_KEY_MODIFIER_ALTERNATE, "\u{00a0}", " ");
+    let on_space = map_ui_key_with_option_as_alt(&raw_space, true, true).unwrap();
+    assert_eq!(on_space.logical, Some(KeyEvent { key: Key::Text(" ".into()), mods: alt_mods }));
+    assert_eq!(on_space.text.as_deref(), Some(" "));
+    assert_eq!(on_space.consumed_mods, Mods::default());
+    assert!(on_space.repeats);
+}
+
+#[test]
+fn machine_option_as_alt_left_right_isolation_exclusions_and_held_state() {
+    let key_from = |fx: Vec<Effect>| -> MappedKey {
+        fx.into_iter()
+            .find_map(|e| match e {
+                Effect::Key { key, .. } => Some(key),
+                _ => None,
+            })
+            .expect("expected Effect::Key")
+    };
+    let mut s = attached_state();
+    assert_eq!(s.option_as_alt, OptionAsAlt::None);
+    assert!(!s.is_option_as_alt_held());
+
+    // Mode `None`: Option keeps composing and `is_option_as_alt_held` stays false.
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_LEFT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(!s.is_option_as_alt_held());
+    let k = key_from(collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a"))));
+    assert_eq!(k.logical.unwrap().key, Key::Text("å".into()));
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a")));
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_LEFT_ALT, 0, "", "")));
+
+    // Mode `Left`: left Option acts as Alt, right Option keeps composing.
+    s.option_as_alt = OptionAsAlt::Left;
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_LEFT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(s.is_option_as_alt_held());
+    let kd = key_from(collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a"))));
+    assert_eq!(kd.logical.unwrap().key, Key::Text("a".into()));
+    let ku = key_from(collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a"))));
+    assert_eq!(ku.logical.unwrap().key, Key::Text("a".into()));
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_LEFT_ALT, 0, "", "")));
+    assert!(!s.is_option_as_alt_held());
+
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_RIGHT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(!s.is_option_as_alt_held());
+    let rk = key_from(collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a"))));
+    assert_eq!(rk.logical.unwrap().key, Key::Text("å".into()));
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a")));
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_RIGHT_ALT, 0, "", "")));
+
+    // Mode `Right`: right Option acts as Alt, left Option keeps composing.
+    s.option_as_alt = OptionAsAlt::Right;
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_LEFT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(!s.is_option_as_alt_held());
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_LEFT_ALT, 0, "", "")));
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_RIGHT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(s.is_option_as_alt_held());
+    let rk2 = key_from(collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a"))));
+    assert_eq!(rk2.logical.unwrap().key, Key::Text("a".into()));
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_ALTERNATE, "å", "a")));
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_RIGHT_ALT, 0, "", "")));
+    assert!(!s.is_option_as_alt_held());
+
+    // Mode `Both`: Ctrl+Option and Cmd+Option stay excluded; Backgrounded resets on KeysLost.
+    s.option_as_alt = OptionAsAlt::Both;
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_LEFT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(s.is_option_as_alt_held());
+    let ctrl_k = key_from(collect(
+        &mut s,
+        Event::KeyDown(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_CONTROL | UI_KEY_MODIFIER_ALTERNATE, "\x01", "a")),
+    ));
+    assert!(!s.is_option_as_alt_held());
+    assert!(ctrl_k.mods.ctrl && ctrl_k.mods.alt);
+    let cmd_k = key_from(collect(
+        &mut s,
+        Event::KeyDown(raw(HID_KEYBOARD_A, UI_KEY_MODIFIER_COMMAND | UI_KEY_MODIFIER_ALTERNATE, "å", "a")),
+    ));
+    assert!(!s.is_option_as_alt_held());
+    assert_eq!(cmd_k.logical.unwrap().key, Key::Command('a'));
+
+    let _ = collect(&mut s, Event::KeyChanged(raw(HID_KEYBOARD_LEFT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(s.is_option_as_alt_held());
+    let bg = collect(&mut s, Event::Backgrounded);
+    assert!(bg.contains(&Effect::KeysLost));
+    assert!(!s.is_option_as_alt_held());
+    assert_eq!(s.option_as_alt, OptionAsAlt::None);
+
+    // Holding both Option keys in `Left` mode drops `is_option_as_alt_held` when left releases,
+    // and `WindowDetached` resets both held state and `option_as_alt`.
+    let _ = collect(&mut s, Event::Foregrounded);
+    s.option_as_alt = OptionAsAlt::Left;
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_LEFT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    let _ = collect(&mut s, Event::KeyDown(raw(HID_KEYBOARD_RIGHT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(s.is_option_as_alt_held());
+    let _ = collect(&mut s, Event::KeyUp(raw(HID_KEYBOARD_LEFT_ALT, UI_KEY_MODIFIER_ALTERNATE, "", "")));
+    assert!(!s.is_option_as_alt_held());
+    let _ = collect(&mut s, Event::WindowDetached);
+    assert_eq!(s.option_as_alt, OptionAsAlt::None);
+    assert!(!s.is_option_as_alt_held());
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn frame_summary_forwards_ime_option_as_alt_only_when_ime_active() {
+    use crate::platform::embed_frame::{FrameSummary, missed_after_step};
+
+    #[derive(Default)]
+    struct Terminal {
+        caret: bool,
+        mode: OptionAsAlt,
+    }
+    fn view(s: &Terminal, _: &mut Cx<Terminal>) -> El {
+        col().size(200.0, 100.0).children(s.caret.then(|| {
+            crate::el()
+                .key("caret")
+                .absolute(40.0, 20.0)
+                .size(2.0, 18.0)
+                .ime_cursor()
+                .ime_option_as_alt_mode(s.mode)
+        }))
+    }
+
+    assert_eq!(FrameSummary::default().ime_option_as_alt, OptionAsAlt::None);
+    let mut rt = Runtime::new(
+        Terminal { caret: true, mode: OptionAsAlt::Left },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        missed_after_step(rt.core(), crate::time::now(), false, false).ime_option_as_alt,
+        OptionAsAlt::Left
+    );
+    rt.update(|s, _| { s.caret = false; });
+    rt.frame(0.0);
+    assert_eq!(
+        missed_after_step(rt.core(), crate::time::now(), false, false).ime_option_as_alt,
+        OptionAsAlt::None
+    );
 }

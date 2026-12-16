@@ -3,7 +3,7 @@
 use crate::Mods;
 use crate::machine::{Attempt, Effects, Seq};
 
-use super::MappedKey;
+use super::{HID_KEYBOARD_LEFT_ALT, HID_KEYBOARD_RIGHT_ALT, MappedKey};
 
 /// Standard iPadOS/macOS initial delay before a held hardware key begins repeating (400 ms).
 pub(crate) const KEY_REPEAT_DELAY_SECS: f64 = 0.4;
@@ -114,12 +114,41 @@ pub(crate) fn step_repeat(
     }
 }
 
+/// Bitmask of held left/right Option (Alt) keys observed via USB HID usage codes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldAlt(u8);
+
+impl HeldAlt {
+    const LEFT: u8 = 0b01;
+    const RIGHT: u8 = 0b10;
+
+    #[inline]
+    const fn bit_for_hid(hid_usage: isize) -> u8 {
+        match hid_usage {
+            HID_KEYBOARD_LEFT_ALT => Self::LEFT,
+            HID_KEYBOARD_RIGHT_ALT => Self::RIGHT,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn has_left(self) -> bool {
+        (self.0 & Self::LEFT) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_right(self) -> bool {
+        (self.0 & Self::RIGHT) != 0
+    }
+}
+
 /// Tracks active pressed hardware keys (by HID usage) so backgrounding, detaching, or destroying
 /// a `RuneView` emits `KeysLost` only when hardware keys or modifiers are actually held.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HeldKeys {
     usages: Vec<isize>,
     had_mods: bool,
+    alt: HeldAlt,
 }
 
 impl HeldKeys {
@@ -127,6 +156,10 @@ impl HeldKeys {
         if mods != Mods::default() {
             self.had_mods = true;
         }
+        if !mods.alt {
+            self.alt = HeldAlt(0);
+        }
+        self.alt.0 |= HeldAlt::bit_for_hid(hid_usage);
         if hid_usage != 0 && !self.usages.contains(&hid_usage) && self.usages.len() < MAX_HELD_KEYS {
             self.usages.push(hid_usage);
         }
@@ -137,17 +170,31 @@ impl HeldKeys {
             self.usages.swap_remove(pos);
         }
         self.had_mods = mods != Mods::default();
+        self.alt.0 &= !HeldAlt::bit_for_hid(hid_usage);
+        if !mods.alt {
+            self.alt = HeldAlt(0);
+        }
     }
 
     pub(crate) fn note_mods(&mut self, mods: Mods) {
         self.had_mods = mods != Mods::default();
+        if !mods.alt {
+            self.alt = HeldAlt(0);
+        }
+    }
+
+    /// Returns which Option (Alt) key sides are currently tracked as held.
+    #[inline]
+    pub(crate) const fn held_alt(&self) -> HeldAlt {
+        self.alt
     }
 
     /// Clears all tracked keys and returns `true` if any key or modifier was held.
     pub(crate) fn clear_any(&mut self) -> bool {
-        let had = !self.usages.is_empty() || self.had_mods;
+        let had = !self.usages.is_empty() || self.had_mods || self.alt.0 != 0;
         self.usages.clear();
         self.had_mods = false;
+        self.alt = HeldAlt(0);
         had
     }
 }

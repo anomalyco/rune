@@ -83,6 +83,7 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
     clear_hover(state, effects);
     cancel_trackpad_gestures(state, effects);
     cancel_hardware_keys(state, effects);
+    state.option_as_alt = crate::OptionAsAlt::None;
     if !matches!(why, Detach::Destroy) && (state.link == LinkState::Running || state.wake_timer.is_some()) {
         state.pending_wake = true;
     }
