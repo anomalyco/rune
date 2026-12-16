@@ -234,7 +234,7 @@ fn sticky_vertical_axis(
 
 /// Total sticky shift `[dx, dy]` on node `j` and its ancestors from `nodes`'s laid-out rects and
 /// `scrolls`.
-fn target_shift(
+pub(in crate::runtime) fn target_shift(
     nodes: &[Node],
     tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,

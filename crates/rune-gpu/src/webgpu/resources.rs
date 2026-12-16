@@ -17,24 +17,24 @@ use crate::types::{
     BufferAddress, BufferAsyncError, BufferDescriptor, BufferSize, BufferUsages,
     CopyExternalImageDestInfo, Extent3d, ExternalTextureDescriptor, Label, MapMode, MapRangeError,
     Origin2d, Origin3d, QuerySetDescriptor, SamplerDescriptor, SubmissionIndex,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureUsages, TextureViewDescriptor,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use super::bindings::{
     GpuBuffer, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
-    build_extent_3d, build_origin_2d, build_origin_3d, build_texel_copy_layout, js_error_message,
-    js_obj, set_bool, set_f64, set_label, set_prop, set_str, set_u32,
-    wasm_memory_buffer,
+    build_extent_3d, build_origin_2d, build_origin_3d, hot, js_error_message, js_obj, set_atom,
+    set_bool, set_cached_str, set_f64, set_label, set_prop, set_u32, wasm_memory_buffer,
 };
+use super::cache::{Atom, texture_aspect_atom, with_atom, with_cached_str};
 use super::command::WebGpuCommandBuffer;
 use super::device::WebGpuDevice;
 use super::pipeline::{BindingResource, BufferBinding};
 use super::{
     WriteOnly, address_mode_to_webgpu, compare_function_to_webgpu, filter_mode_to_webgpu,
     mipmap_filter_mode_to_webgpu, predefined_color_space_to_webgpu, query_type_to_webgpu,
-    texture_aspect_to_webgpu, texture_dimension_to_webgpu, texture_format_to_webgpu,
-    texture_view_dimension_to_webgpu, validate_mapped_subrange, webgpu_to_texture_format,
+    texture_dimension_to_webgpu, texture_format_to_webgpu, texture_view_dimension_to_webgpu,
+    validate_mapped_subrange,
 };
 
 const MAP_READ_BIT: u32 = 1;
@@ -407,24 +407,17 @@ impl WebGpuTexture {
         let size = Extent3d {
             width: raw.width(),
             height: raw.height(),
-            depth_or_array_layers: raw.depth_or_array_layers(),
+            depth_or_array_layers: 1,
         };
-        let dimension = match raw.dimension().as_str() {
-            "1d" => TextureDimension::D1,
-            "3d" => TextureDimension::D3,
-            _ => TextureDimension::D2,
-        };
-        let format = webgpu_to_texture_format(&raw.format()).unwrap_or(fallback_format);
-        let usage = TextureUsages::from_bits_truncate(raw.usage()) | fallback_usage;
         Self {
             inner: Rc::new(TextureInner {
-                mip_level_count: raw.mip_level_count(),
-                sample_count: raw.sample_count(),
                 raw,
                 size,
-                dimension,
-                format,
-                usage,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: fallback_format,
+                usage: fallback_usage,
             }),
         }
     }
@@ -432,17 +425,51 @@ impl WebGpuTexture {
     #[inline] pub(crate) fn raw(&self) -> &GpuTexture { &self.inner.raw }
 
     #[must_use] pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> WebGpuTextureView {
-        let obj = js_obj();
-        set_label(&obj, desc.label);
-        if let Some(fmt) = desc.format.and_then(texture_format_to_webgpu) { set_str(&obj, "format", fmt); }
-        if let Some(dim) = desc.dimension { set_str(&obj, "dimension", texture_view_dimension_to_webgpu(dim)); }
-        if let Some(usage) = desc.usage { set_u32(&obj, "usage", usage.bits()); }
-        set_str(&obj, "aspect", texture_aspect_to_webgpu(desc.aspect));
-        set_u32(&obj, "baseMipLevel", desc.base_mip_level);
-        if let Some(mips) = desc.mip_level_count { set_u32(&obj, "mipLevelCount", mips); }
-        set_u32(&obj, "baseArrayLayer", desc.base_array_layer);
-        if let Some(layers) = desc.array_layer_count { set_u32(&obj, "arrayLayerCount", layers); }
-        WebGpuTextureView { raw: Rc::new(self.inner.raw.create_view_with_descriptor(&obj)), texture: self.clone() }
+        let aspect_atom = texture_aspect_atom(desc.aspect);
+        let all_extra_default = desc.label.is_none()
+            && desc.dimension.is_none()
+            && desc.usage.is_none()
+            && aspect_atom == Atom::All
+            && desc.base_mip_level == 0
+            && desc.mip_level_count.is_none()
+            && desc.base_array_layer == 0
+            && desc.array_layer_count.is_none();
+
+        let raw = if all_extra_default {
+            match desc.format.and_then(texture_format_to_webgpu) {
+                None => self.inner.raw.create_view_empty(),
+                Some(fmt) => with_cached_str(fmt, |v| hot::create_view_format(&self.inner.raw, v)),
+            }
+        } else {
+            let obj = js_obj();
+            set_label(&obj, desc.label);
+            if let Some(fmt) = desc.format.and_then(texture_format_to_webgpu) {
+                set_cached_str(&obj, Atom::Format, fmt);
+            }
+            if let Some(dim) = desc.dimension {
+                set_cached_str(&obj, Atom::Dimension, texture_view_dimension_to_webgpu(dim));
+            }
+            if let Some(usage) = desc.usage {
+                set_u32(&obj, Atom::Usage, usage.bits());
+            }
+            if aspect_atom != Atom::All {
+                set_atom(&obj, Atom::Aspect, aspect_atom);
+            }
+            if desc.base_mip_level != 0 {
+                set_u32(&obj, Atom::BaseMipLevel, desc.base_mip_level);
+            }
+            if let Some(mips) = desc.mip_level_count {
+                set_u32(&obj, Atom::MipLevelCount, mips);
+            }
+            if desc.base_array_layer != 0 {
+                set_u32(&obj, Atom::BaseArrayLayer, desc.base_array_layer);
+            }
+            if let Some(layers) = desc.array_layer_count {
+                set_u32(&obj, Atom::ArrayLayerCount, layers);
+            }
+            self.inner.raw.create_view_with_descriptor(&obj)
+        };
+        WebGpuTextureView { raw: Rc::new(raw), texture: self.clone() }
     }
 
     #[inline] pub fn destroy(&self) { self.inner.raw.destroy(); }
@@ -455,7 +482,7 @@ impl WebGpuTexture {
     #[inline] #[must_use] pub fn dimension(&self) -> TextureDimension { self.inner.dimension }
     #[inline] #[must_use] pub fn format(&self) -> TextureFormat { self.inner.format }
     #[inline] #[must_use] pub fn usage(&self) -> TextureUsages { self.inner.usage }
-    #[must_use] pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> { TexelCopyTextureInfo { texture: self, mip_level: 0, origin: Origin3d::ZERO, aspect: crate::types::TextureAspect::All } }
+    #[must_use] pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> { TexelCopyTextureInfo { texture: self, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::All } }
 }
 
 #[derive(Clone, Debug)]
@@ -540,27 +567,34 @@ impl WebGpuQueue {
     /// `data_layout.offset`, so a short slice can never read unrelated adjacent WASM memory.
     #[allow(unsafe_code)]
     pub fn write_texture(&self, texture: TexelCopyTextureInfo<&WebGpuTexture>, data: &[u8], data_layout: TexelCopyBufferLayout, size: Extent3d) {
-        let dst = build_texel_copy_texture(&texture);
-        let layout = build_texel_copy_layout(&data_layout);
-        let extent = build_extent_3d(size);
-        // SAFETY: `Uint8Array::view(data)` borrows `data` in WASM linear memory strictly bounded
-        // to `data.len()` bytes; no Rust allocations happen before `write_texture` finishes copying
-        // synchronously inside the browser WebGPU implementation, and `view` is dropped right after.
-        let view = unsafe { Uint8Array::view(data) };
-        self.inner.raw.write_texture(&dst, view.as_ref(), &layout, &extent);
+        with_atom(texture_aspect_atom(texture.aspect), |aspect| {
+            // SAFETY: `Uint8Array::view(data)` borrows `data` in WASM linear memory strictly
+            // bounded to `data.len()` bytes; `aspect` is already initialized and no Rust
+            // allocations happen before `queue_write_texture` finishes copying synchronously inside
+            // the browser WebGPU implementation, and `view` is dropped right after.
+            let view = unsafe { Uint8Array::view(data) };
+            hot::queue_write_texture(
+                &self.inner.raw, texture.texture.raw(), texture.mip_level,
+                texture.origin.x, texture.origin.y, texture.origin.z, aspect, view.as_ref(),
+                data_layout.offset as f64,
+                data_layout.bytes_per_row.is_some(), data_layout.bytes_per_row.unwrap_or(0),
+                data_layout.rows_per_image.is_some(), data_layout.rows_per_image.unwrap_or(0),
+                size.width, size.height, size.depth_or_array_layers,
+            );
+        });
     }
 
     /// Uploads a `VideoFrame`, `ImageBitmap`, `HtmlCanvasElement`, `OffscreenCanvas`, or
     /// `HtmlVideoElement` directly into `destination` with zero CPU pixel copy.
     pub fn copy_external_image_to_texture(&self, source: &CopyExternalImageSourceInfo, destination: CopyExternalImageDestInfo<&WebGpuTexture>, copy_size: Extent3d) {
         let src_obj = js_obj();
-        set_prop(&src_obj, "source", source.source.as_js_value());
-        set_prop(&src_obj, "origin", build_origin_2d(source.origin).as_ref());
-        set_bool(&src_obj, "flipY", source.flip_y);
+        set_prop(&src_obj, Atom::Source, source.source.as_js_value());
+        set_prop(&src_obj, Atom::Origin, build_origin_2d(source.origin).as_ref());
+        set_bool(&src_obj, Atom::FlipY, source.flip_y);
 
         let dst_obj = build_texel_copy_texture(&destination.to_untagged());
-        set_str(&dst_obj, "colorSpace", predefined_color_space_to_webgpu(destination.color_space));
-        set_bool(&dst_obj, "premultipliedAlpha", destination.premultiplied_alpha);
+        set_cached_str(&dst_obj, Atom::ColorSpace, predefined_color_space_to_webgpu(destination.color_space));
+        set_bool(&dst_obj, Atom::PremultipliedAlpha, destination.premultiplied_alpha);
 
         self.inner
             .raw
@@ -640,9 +674,9 @@ impl WebGpuDevice {
     #[must_use] pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> WebGpuBuffer {
         let obj = js_obj();
         set_label(&obj, desc.label);
-        set_f64(&obj, "size", desc.size as f64);
-        set_u32(&obj, "usage", desc.usage.bits());
-        set_bool(&obj, "mappedAtCreation", desc.mapped_at_creation);
+        set_f64(&obj, Atom::Size, desc.size as f64);
+        set_u32(&obj, Atom::Usage, desc.usage.bits());
+        set_bool(&obj, Atom::MappedAtCreation, desc.mapped_at_creation);
         let initial_map = if desc.mapped_at_creation {
             Some(MappedSession { offset: 0, size: desc.size, writable: true, backing: None })
         } else {
@@ -671,18 +705,22 @@ impl WebGpuDevice {
     ) -> WebGpuTexture {
         let obj = js_obj();
         set_label(&obj, desc.label);
-        set_prop(&obj, "size", build_extent_3d(desc.size).as_ref());
-        set_u32(&obj, "mipLevelCount", desc.mip_level_count);
-        set_u32(&obj, "sampleCount", desc.sample_count);
-        set_str(&obj, "dimension", texture_dimension_to_webgpu(desc.dimension));
-        if let Some(fmt) = texture_format_to_webgpu(desc.format) { set_str(&obj, "format", fmt); }
-        set_u32(&obj, "usage", desc.usage.bits());
+        set_prop(&obj, Atom::Size, build_extent_3d(desc.size).as_ref());
+        set_u32(&obj, Atom::MipLevelCount, desc.mip_level_count);
+        set_u32(&obj, Atom::SampleCount, desc.sample_count);
+        set_cached_str(&obj, Atom::Dimension, texture_dimension_to_webgpu(desc.dimension));
+        if let Some(fmt) = texture_format_to_webgpu(desc.format) {
+            set_cached_str(&obj, Atom::Format, fmt);
+        }
+        set_u32(&obj, Atom::Usage, desc.usage.bits());
         if !desc.view_formats.is_empty() {
             let arr = Array::new();
             for &vf in desc.view_formats {
-                if let Some(name) = texture_format_to_webgpu(vf) { arr.push(&JsValue::from_str(name)); }
+                if let Some(name) = texture_format_to_webgpu(vf) {
+                    with_cached_str(name, |v| { arr.push(v); });
+                }
             }
-            set_prop(&obj, "viewFormats", arr.as_ref());
+            set_prop(&obj, Atom::ViewFormats, arr.as_ref());
         }
         WebGpuTexture {
             inner: Rc::new(TextureInner {
@@ -700,32 +738,34 @@ impl WebGpuDevice {
     #[must_use] pub fn create_sampler(&self, desc: &SamplerDescriptor<Label<'_>>) -> WebGpuSampler {
         let obj = js_obj();
         set_label(&obj, desc.label);
-        set_str(&obj, "addressModeU", address_mode_to_webgpu(desc.address_mode_u));
-        set_str(&obj, "addressModeV", address_mode_to_webgpu(desc.address_mode_v));
-        set_str(&obj, "addressModeW", address_mode_to_webgpu(desc.address_mode_w));
-        set_str(&obj, "magFilter", filter_mode_to_webgpu(desc.mag_filter));
-        set_str(&obj, "minFilter", filter_mode_to_webgpu(desc.min_filter));
-        set_str(&obj, "mipmapFilter", mipmap_filter_mode_to_webgpu(desc.mipmap_filter));
-        set_f64(&obj, "lodMinClamp", f64::from(desc.lod_min_clamp));
-        set_f64(&obj, "lodMaxClamp", f64::from(desc.lod_max_clamp));
-        if let Some(cmp) = desc.compare { set_str(&obj, "compare", compare_function_to_webgpu(cmp)); }
-        set_u32(&obj, "maxAnisotropy", u32::from(desc.anisotropy_clamp.max(1)));
+        set_cached_str(&obj, Atom::AddressModeU, address_mode_to_webgpu(desc.address_mode_u));
+        set_cached_str(&obj, Atom::AddressModeV, address_mode_to_webgpu(desc.address_mode_v));
+        set_cached_str(&obj, Atom::AddressModeW, address_mode_to_webgpu(desc.address_mode_w));
+        set_cached_str(&obj, Atom::MagFilter, filter_mode_to_webgpu(desc.mag_filter));
+        set_cached_str(&obj, Atom::MinFilter, filter_mode_to_webgpu(desc.min_filter));
+        set_cached_str(&obj, Atom::MipmapFilter, mipmap_filter_mode_to_webgpu(desc.mipmap_filter));
+        set_f64(&obj, Atom::LodMinClamp, f64::from(desc.lod_min_clamp));
+        set_f64(&obj, Atom::LodMaxClamp, f64::from(desc.lod_max_clamp));
+        if let Some(cmp) = desc.compare {
+            set_cached_str(&obj, Atom::Compare, compare_function_to_webgpu(cmp));
+        }
+        set_u32(&obj, Atom::MaxAnisotropy, u32::from(desc.anisotropy_clamp.max(1)));
         WebGpuSampler { raw: Rc::new(self.raw().create_sampler(&obj)) }
     }
 
     #[must_use] pub fn create_query_set(&self, desc: &QuerySetDescriptor<Label<'_>>) -> WebGpuQuerySet {
         let obj = js_obj();
         set_label(&obj, desc.label);
-        set_str(&obj, "type", query_type_to_webgpu(desc.ty).unwrap_or("timestamp"));
-        set_u32(&obj, "count", desc.count);
+        set_cached_str(&obj, Atom::Type, query_type_to_webgpu(desc.ty).unwrap_or("timestamp"));
+        set_u32(&obj, Atom::Count, desc.count);
         WebGpuQuerySet { raw: Rc::new(self.raw().create_query_set(&obj)) }
     }
 
     #[must_use] pub fn import_external_texture_js(&self, source: &JsValue, color_space: crate::types::PredefinedColorSpace, label: Label<'_>) -> WebGpuExternalTexture {
         let obj = js_obj();
         set_label(&obj, label);
-        set_prop(&obj, "source", source);
-        set_str(&obj, "colorSpace", predefined_color_space_to_webgpu(color_space));
+        set_prop(&obj, Atom::Source, source);
+        set_cached_str(&obj, Atom::ColorSpace, predefined_color_space_to_webgpu(color_space));
         WebGpuExternalTexture { raw: Rc::new(self.raw().import_external_texture(&obj)) }
     }
 
@@ -734,9 +774,9 @@ impl WebGpuDevice {
 
 pub(crate) fn build_texel_copy_texture(info: &TexelCopyTextureInfo<&WebGpuTexture>) -> Object {
     let obj = js_obj();
-    set_prop(&obj, "texture", info.texture.raw().as_ref());
-    set_u32(&obj, "mipLevel", info.mip_level);
-    set_prop(&obj, "origin", build_origin_3d(info.origin).as_ref());
-    set_str(&obj, "aspect", texture_aspect_to_webgpu(info.aspect));
+    set_prop(&obj, Atom::Texture, info.texture.raw().as_ref());
+    set_u32(&obj, Atom::MipLevel, info.mip_level);
+    set_prop(&obj, Atom::Origin, build_origin_3d(info.origin).as_ref());
+    set_atom(&obj, Atom::Aspect, texture_aspect_atom(info.aspect));
     obj
 }

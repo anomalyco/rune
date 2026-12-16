@@ -113,6 +113,7 @@ impl RuntimeCore {
 
     /// A frame starts.
     pub(super) fn interaction_frame_begins(&mut self) {
+        self.edit.reflow_caret = None;
         if !interaction::on() { return; }
         let queued = !self.frame.queue.is_empty();
         if let Some(finished) = self.commit.watch.interaction.frame_begins(queued) { self.interaction_finished(finished); }

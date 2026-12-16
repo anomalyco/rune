@@ -317,7 +317,7 @@ fn translate_reports_a_missing_entry_point_instead_of_panicking() {
 
 #[test]
 fn error_scope_captures_invalid_wgsl_shader_and_pipeline_without_panicking() {
-    let instance = super::instance();
+    let instance = super::custom_test::instance();
     let adapter = rune_core::task::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .expect("a Metal adapter");
     let (device, _queue) = rune_core::task::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))

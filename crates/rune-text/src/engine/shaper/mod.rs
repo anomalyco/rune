@@ -16,7 +16,9 @@ use super::analyze::Analysis;
 use super::ascii_table::{AsciiShapeTable, scan_plain_ascii};
 use super::shaped::ShapedParagraphBuilder;
 use super::spans::{FlattenedSpans, SpanInput};
-use super::unicode::{is_neutral_script, script_to_harfrust, script_to_iso15924};
+use super::unicode::{
+    is_cjk_common_char, is_cjk_script, is_neutral_script, script_to_harfrust, script_to_iso15924,
+};
 use super::{BidiLevel, FontMetrics, InlineBox, Variation};
 
 mod cache;
@@ -591,14 +593,15 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
         let start_style = &flattened.styles[start_si as usize];
         let start_lvl = analysis.level_at(seg_start_c);
         let mut resolved_script = infos[seg_start_c].script;
-        let _ = chars.next();
+        let start_ch = chars.next().map(|(_, (_, ch))| ch);
+        let mut cjk_common_seen = start_ch.is_some_and(|ch| is_cjk_common_char(ch, resolved_script));
         while box_idx < inline_boxes.len()
             && (inline_boxes[box_idx].is_transparent_overlay() || inline_boxes[box_idx].index <= seg_start_b)
         {
             box_idx += 1;
         }
         let (end_c, end_b) = loop {
-            let Some(&(ci, (bi, _))) = chars.peek() else { break (char_count, text.len()) };
+            let Some(&(ci, (bi, ch))) = chars.peek() else { break (char_count, text.len()) };
             while box_idx < inline_boxes.len() && inline_boxes[box_idx].is_transparent_overlay() {
                 box_idx += 1;
             }
@@ -607,11 +610,28 @@ fn itemize_segments(text: &str, analysis: &Analysis, flattened: &FlattenedSpans<
             if si != start_si && !flattened.styles[si as usize].same_shaping_as(start_style) { break (ci, bi); }
             if analysis.level_at(ci) != start_lvl { break (ci, bi); }
             let sc = infos[ci].script;
-            if is_neutral_script(resolved_script) && !is_neutral_script(sc) { resolved_script = sc; }
-            else if !is_neutral_script(sc) && sc != resolved_script { break (ci, bi); }
+            if is_cjk_common_char(ch, sc) {
+                if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) {
+                    break (ci, bi);
+                }
+                cjk_common_seen = true;
+            } else if !is_neutral_script(sc) {
+                if cjk_common_seen && !is_cjk_script(sc) {
+                    break (ci, bi);
+                }
+                if is_neutral_script(resolved_script) {
+                    resolved_script = sc;
+                } else if sc != resolved_script {
+                    break (ci, bi);
+                }
+            }
             chars.next();
         };
-        let iso = if is_neutral_script(resolved_script) { Script::from_bytes(*b"Latn") } else { script_to_iso15924(resolved_script) };
+        let iso = if is_neutral_script(resolved_script) {
+            if cjk_common_seen { Script::from_bytes(*b"Hani") } else { Script::from_bytes(*b"Latn") }
+        } else {
+            script_to_iso15924(resolved_script)
+        };
         out.push(ItemizedSegment { byte_range: seg_start_b..end_b, char_range: seg_start_c..end_c, style_index: start_si, script: iso, bidi_level: start_lvl });
         seg_start_c = end_c;
         seg_start_b = end_b;

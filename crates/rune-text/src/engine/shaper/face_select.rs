@@ -83,6 +83,11 @@ fn probe_face_coverage(
     ControlFlow::Continue(())
 }
 
+#[inline]
+fn has_usable_coverage(best: &Option<(SelectedFace, Coverage)>) -> bool {
+    best.as_ref().is_some_and(|(_, cov)| cov.covered > 0 || cov.total == 0)
+}
+
 /// Selects the best face from `collection` for `cluster` across `families`, script fallbacks,
 /// emoji generic fallback (when `cluster.is_emoji()`), and last-resort generic families under a
 /// single collection read lock.
@@ -106,7 +111,7 @@ pub fn select_face_for_cluster(
         language,
         family_buf,
         |fid, face| probe_face_coverage(fid, face, attrs, is_emoji, cluster, *best_cell.borrow_mut()),
-        || best_cell.borrow().is_some(),
+        || has_usable_coverage(&best_cell.borrow()),
     );
     best.map(|(f, _)| f)
 }
@@ -154,7 +159,7 @@ pub(super) fn select_face_for_cluster_cached(
             }
         }
     }
-    if best.is_some() {
+    if has_usable_coverage(&best) {
         return best.map(|(f, _)| f);
     }
     // Cold fallback: probe last-resort generics and remaining families under one lock.

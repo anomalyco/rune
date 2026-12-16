@@ -101,6 +101,9 @@ mod tint_tests;
 pub(crate) mod touch;
 #[cfg(test)]
 mod touch_tests;
+pub(crate) mod trackpad;
+#[cfg(test)]
+mod trackpad_tests;
 #[cfg(target_os = "ios")]
 mod view;
 #[cfg(all(test, not(target_os = "ios")))]

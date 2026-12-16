@@ -5,6 +5,7 @@ use crate::{KeyModifierState, Mods, SystemAccent, TouchPhase};
 use super::super::hover;
 use super::super::keys::{MappedKey, RawUiKey};
 use super::super::touch;
+use super::super::trackpad::{RawTrackpadEvent, TrackpadOutput};
 
 /// Input events delivered by `RuneView`, `CADisplayLink`, `NSNotificationCenter`, timers,
 /// background wakers, and Swift/ObjC host hooks.
@@ -122,6 +123,8 @@ pub(crate) enum Event {
     },
     /// `UIHoverGestureRecognizer` ended or was cancelled (hovering pointer left the view).
     HoverLeave,
+    /// Indirect trackpad scroll, pinch, or rotation event (iPhone Mirroring or iPadOS trackpad).
+    Trackpad(RawTrackpadEvent),
     /// Hardware keyboard press began (`pressesBegan:withEvent:`).
     KeyDown(RawUiKey),
     /// Hardware keyboard press changed (`pressesChanged:withEvent:`).
@@ -207,6 +210,7 @@ pub(crate) enum Effect {
         telemetry: crate::el::PointerTelemetry,
     },
     PointerLeave,
+    Trackpad(TrackpadOutput),
     StartDisplayLink,
     StopDisplayLink,
     ScheduleWakeAfter {

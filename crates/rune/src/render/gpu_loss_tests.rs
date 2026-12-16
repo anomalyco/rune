@@ -290,7 +290,9 @@ mod macos {
         .expect("surface setup adopting prewarmed wgpu device");
         assert!(took_prewarm, "expected window setup to adopt the prewarmed device");
         #[cfg(feature = "metal-backend")]
-        assert!(crate::gpu::metal::raw_device(&adopted_gpu.device).is_none(), "expected wgpu Metal device");
+        if !crate::gpu::metal::owns_instance(&adopted_gpu.instance) {
+            assert!(crate::gpu::metal::raw_device(&adopted_gpu.device).is_none(), "expected wgpu Metal device");
+        }
         assert!(
             trigger_validation_error(&adopted_gpu.device).is_ok(),
             "adopted prewarmed wgpu surface device must log uncaptured validation errors instead of panicking",

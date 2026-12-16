@@ -48,6 +48,7 @@ mod api;
 mod drag;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 mod inspect;
+mod trackpad;
 mod turn;
 
 pub(super) use api::IosApp;
@@ -108,6 +109,7 @@ pub(super) struct BoxedApp<S: 'static> {
     incoming: Listeners,
     pub(super) remote_notifications: RemoteNotificationHost<S>,
     pub(super) menus: Option<crate::native_menu::MenuGuard>,
+    pub(super) trackpad_dispatch: super::trackpad::TrackpadDispatchState,
 }
 
 impl<S: 'static> BoxedApp<S> {
@@ -131,7 +133,8 @@ impl<S: 'static> BoxedApp<S> {
         let inspect_socket = app.inspect_socket.take();
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_deny_input = app.window_options.is_inspect_input_denied();
-        let (spec, state, shared, runtime_config) = app.into_parts(None);
+        let (spec, state, shared, mut runtime_config) = app.into_parts(None);
+        runtime_config.trackpad_momentum.get_or_insert(true);
         let menus = Some(crate::native_menu::MenuGuard::attach(&shared, false));
         #[cfg(feature = "accessibility")]
         let root_name = spec.title.to_owned();
@@ -189,6 +192,7 @@ impl<S: 'static> BoxedApp<S> {
             incoming,
             remote_notifications,
             menus,
+            trackpad_dispatch: super::trackpad::TrackpadDispatchState::default(),
         })
     }
 
@@ -335,6 +339,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn detach_layer(&mut self) {
+        self.trackpad_dispatch = super::trackpad::TrackpadDispatchState::default();
         self.shared.set_visible(false);
         self.handle.set_non_winit_scale(None);
         if let Some(host) = &mut self.host {
@@ -457,6 +462,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool { self.host.as_mut().is_some_and(|h| h.runtime_mut().dispatch_window_hover(x, y, telemetry)) }
     fn pointer_leave(&mut self) -> bool { self.host.as_mut().is_some_and(|h| h.runtime_mut().core_mut().observe_pointer_leave()) }
+    fn trackpad(&mut self, output: super::trackpad::TrackpadOutput, mods: Mods) { self.trackpad_impl(output, mods); }
     fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget { self.host.as_ref().map_or_else(Default::default, |h| h.runtime().pointer_target_at_window(x, y)) }
     fn current_pointer_target(&self) -> crate::runtime::PointerTarget { self.host.as_ref().map_or_else(Default::default, |h| h.runtime().core().current_pointer_target()) }
     fn system_context_menu_at(&self, x: f32, y: f32) -> Option<crate::SystemContextMenuTarget> {

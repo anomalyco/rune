@@ -247,3 +247,360 @@ fn crlf_combining_empty_total_fit_and_char_cap_invariants() {
     });
     assert!(capped.len() >= 5);
 }
+
+fn with_uniform_advance(mut font: Vec<u8>, advance: u16) -> Vec<u8> {
+    let num_tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if &font[rec..rec + 4] == b"hmtx" {
+            let off = u32::from_be_bytes(font[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(font[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            let bytes = advance.to_be_bytes();
+            for chunk in font[off..off + len].chunks_exact_mut(4) {
+                chunk[0] = bytes[0];
+                chunk[1] = bytes[1];
+            }
+            break;
+        }
+    }
+    font
+}
+
+fn font_family_name(face: &crate::engine::ShapedFace) -> String {
+    use skrifa::{FontRef, MetadataProvider, string::StringId};
+    FontRef::from_index(face.blob.as_ref(), face.index)
+        .ok()
+        .and_then(|f| {
+            f.localized_strings(StringId::FAMILY_NAME)
+                .english_or_first()
+                .map(|v| v.to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn glyphs_in_byte_range(
+    layout: &BrokenParagraph,
+    range: std::ops::Range<usize>,
+) -> Vec<(String, u32, f32)> {
+    let mut out = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedItem::GlyphRun(gr) = item else { continue };
+            let run = gr.run();
+            let r = run.text_range();
+            if r.start < range.end && range.start < r.end {
+                let fam = font_family_name(run.font());
+                for cluster in run.visual_clusters() {
+                    let cr = cluster.text_range();
+                    if cr.start >= range.start && cr.end <= range.end {
+                        for g in cluster.glyphs() {
+                            out.push((fam.clone(), g.id, g.advance));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn shape_and_break_with_locale(
+    fonts: &FontCollection,
+    scratch: &mut EngineScratch,
+    stack: &FamilyStack,
+    text: &str,
+    locale: Option<crate::fonts::locale::Language>,
+) -> (Arc<crate::engine::ShapedParagraph>, std::rc::Rc<BrokenParagraph>) {
+    let mut default = SpanInput::plain(stack.clone(), 16.0);
+    default.weight = FontWeight::NORMAL;
+    default.font_style = FontStyle::Normal;
+    default.line_height = LineHeight::Absolute(22.4);
+    default.locale = locale;
+    let shaped = scratch.shape_paragraph(
+        text,
+        &default,
+        &[],
+        &[],
+        &[],
+        BaseDirection::Ltr,
+        AnalysisMode::default(),
+        LineBreakConfig::default(),
+        true,
+        fonts,
+    );
+    let broken = scratch.break_paragraph(Arc::clone(&shaped), &BreakParams::default());
+    (shaped, broken)
+}
+
+#[test]
+fn cjk_common_punctuation_falls_back_to_cjk_script_while_latin_stays_in_inter() {
+    use crate::engine::unicode::{is_cjk_common_char, is_cjk_script};
+    use crate::fonts::locale::{FallbackKey, Script};
+    use crate::fonts::system_fonts::tests::make_test_font;
+    use icu_properties::props::Script as IcuScript;
+
+    assert!(is_cjk_script(IcuScript::Han));
+    assert!(is_cjk_script(IcuScript::Hiragana));
+    assert!(is_cjk_script(IcuScript::Katakana));
+    assert!(is_cjk_script(IcuScript::Hangul));
+    assert!(is_cjk_script(IcuScript::Bopomofo));
+    assert!(!is_cjk_script(IcuScript::Latin));
+
+    assert!(is_cjk_common_char('、', IcuScript::Common));
+    assert!(is_cjk_common_char('「', IcuScript::Common));
+    assert!(is_cjk_common_char('ー', IcuScript::Common));
+    assert!(!is_cjk_common_char('\u{3099}', IcuScript::Inherited));
+    assert!(!is_cjk_common_char('\u{302A}', IcuScript::Inherited));
+    assert!(!is_cjk_common_char(',', IcuScript::Common));
+
+    let mut fonts = FontCollection::new();
+    fonts.register_fonts(FontBlob::from_static(INTER), None);
+    let inter_id = fonts.family_id("Inter").unwrap();
+    fonts.set_generic_families(GenericFamily::SansSerif, [inter_id]);
+
+    let cjk_bytes = make_test_font("Test CJK Fallback", &['、', '「', '」', '。', '工', '单'], false);
+    fonts.register_fonts(FontBlob::from_vec(cjk_bytes), None);
+    let cjk_id = fonts.family_id("Test CJK Fallback").unwrap();
+    for tag in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
+        assert!(fonts.set_fallbacks(FallbackKey::new(Script::from_bytes(*tag), None), [cjk_id]));
+    }
+
+    let mut sans = FamilyStack::new();
+    sans.push(inter_id);
+    let mut scratch = EngineScratch::new();
+
+    // 1. Mixed Latin + U+3001 + Han.
+    let mixed = "ITMS、RMS、DHMP 工单";
+    let (_, broken) = shape_and_break_with_locale(&fonts, &mut scratch, &sans, mixed, None);
+    for latin in ["ITMS", "RMS", "DHMP"] {
+        let start = mixed.find(latin).unwrap();
+        let glyphs = glyphs_in_byte_range(&broken, start..start + latin.len());
+        assert!(!glyphs.is_empty());
+        assert!(
+            glyphs.iter().all(|(fam, gid, _)| fam == "Inter" && *gid != 0),
+            "Latin token `{latin}` must stay in Inter: {glyphs:?}"
+        );
+    }
+    for (idx, _) in mixed.match_indices('、') {
+        let glyphs = glyphs_in_byte_range(&broken, idx..idx + '、'.len_utf8());
+        assert_eq!(glyphs.len(), 1);
+        assert!(
+            glyphs[0].0 == "Test CJK Fallback" && glyphs[0].1 != 0,
+            "U+3001 in `{mixed}` must resolve from CJK fallback: {glyphs:?}"
+        );
+    }
+    let han_start = mixed.find("工单").unwrap();
+    let han_glyphs = glyphs_in_byte_range(&broken, han_start..mixed.len());
+    assert_eq!(han_glyphs.len(), 2);
+    assert!(
+        han_glyphs.iter().all(|(fam, gid, _)| fam == "Test CJK Fallback" && *gid != 0),
+        "Han chars must resolve from CJK fallback: {han_glyphs:?}"
+    );
+
+    // 2. Han-less Latin + U+3001 + Latin.
+    let hanless = "ITMS、RMS";
+    let (_, broken) = shape_and_break_with_locale(&fonts, &mut scratch, &sans, hanless, None);
+    let comma = hanless.find('、').unwrap();
+    let comma_glyphs = glyphs_in_byte_range(&broken, comma..comma + '、'.len_utf8());
+    assert_eq!(comma_glyphs.len(), 1);
+    assert!(comma_glyphs[0].0 == "Test CJK Fallback" && comma_glyphs[0].1 != 0);
+    for latin in ["ITMS", "RMS"] {
+        let start = hanless.find(latin).unwrap();
+        let glyphs = glyphs_in_byte_range(&broken, start..start + latin.len());
+        assert!(glyphs.iter().all(|(fam, gid, _)| fam == "Inter" && *gid != 0));
+    }
+
+    // 3. Leading and trailing CJK brackets around Latin.
+    let bracketed = "「ITMS」";
+    let (_, broken) = shape_and_break_with_locale(&fonts, &mut scratch, &sans, bracketed, None);
+    for ch in ['「', '」'] {
+        let idx = bracketed.find(ch).unwrap();
+        let glyphs = glyphs_in_byte_range(&broken, idx..idx + ch.len_utf8());
+        assert_eq!(glyphs.len(), 1);
+        assert!(glyphs[0].0 == "Test CJK Fallback" && glyphs[0].1 != 0);
+    }
+    let inner_start = bracketed.find("ITMS").unwrap();
+    let inner_glyphs = glyphs_in_byte_range(&broken, inner_start..inner_start + 4);
+    assert!(inner_glyphs.iter().all(|(fam, gid, _)| fam == "Inter" && *gid != 0));
+
+    // 4. Standalone U+3001.
+    let (_, broken) = shape_and_break_with_locale(&fonts, &mut scratch, &sans, "、", None);
+    let solo = glyphs_in_byte_range(&broken, 0..'、'.len_utf8());
+    assert_eq!(solo.len(), 1);
+    assert!(solo[0].0 == "Test CJK Fallback" && solo[0].1 != 0);
+}
+
+#[test]
+fn cjk_common_punctuation_respects_locale_and_preserves_single_run_kana_hira() {
+    use crate::fonts::locale::{FallbackKey, Language, Script};
+    use crate::fonts::system_fonts::tests::make_test_font;
+
+    let mut fonts = FontCollection::new();
+    fonts.register_fonts(FontBlob::from_static(INTER), None);
+    let inter_id = fonts.family_id("Inter").unwrap();
+    fonts.set_generic_families(GenericFamily::SansSerif, [inter_id]);
+
+    let zh_bytes = with_uniform_advance(
+        make_test_font("Test Microsoft YaHei", &['、', '「', '」', 'コ', 'ヒ', 'ー', 'あ', 'い'], false),
+        1000,
+    );
+    let ja_bytes = with_uniform_advance(
+        make_test_font("Test Yu Gothic", &['、', '「', '」', 'コ', 'ヒ', 'ー', 'あ', 'い'], false),
+        750,
+    );
+    let kana_bytes = with_uniform_advance(
+        make_test_font("Test Kana", &['コ', 'ヒ', 'ー', 'あ', 'い', '「', '」', '、'], false),
+        900,
+    );
+    let hira_bytes = with_uniform_advance(
+        make_test_font("Test Hira", &['コ', 'ヒ', 'ー', 'あ', 'い', '「', '」', '、'], false),
+        850,
+    );
+    fonts.register_fonts(FontBlob::from_vec(zh_bytes), None);
+    fonts.register_fonts(FontBlob::from_vec(ja_bytes), None);
+    fonts.register_fonts(FontBlob::from_vec(kana_bytes), None);
+    fonts.register_fonts(FontBlob::from_vec(hira_bytes), None);
+
+    let yahei_id = fonts.family_id("Test Microsoft YaHei").unwrap();
+    let yugothic_id = fonts.family_id("Test Yu Gothic").unwrap();
+    let kana_id = fonts.family_id("Test Kana").unwrap();
+    let hira_id = fonts.family_id("Test Hira").unwrap();
+
+    let zh = Language::parse("zh").unwrap();
+    let ja = Language::parse("ja").unwrap();
+    let hani = Script::from_bytes(*b"Hani");
+    assert!(fonts.set_fallbacks(FallbackKey::new(hani, Some(&zh)), [yahei_id]));
+    assert!(fonts.set_fallbacks(FallbackKey::new(hani, Some(&ja)), [yugothic_id]));
+    assert!(fonts.set_fallbacks(FallbackKey::new(Script::from_bytes(*b"Kana"), None), [kana_id]));
+    assert!(fonts.set_fallbacks(FallbackKey::new(Script::from_bytes(*b"Hira"), None), [hira_id]));
+
+    let mut sans = FamilyStack::new();
+    sans.push(inter_id);
+    let mut scratch = EngineScratch::new();
+
+    let text = "ITMS、RMS";
+    let comma = text.find('、').unwrap();
+    let comma_range = comma..comma + '、'.len_utf8();
+
+    let (_, zh_broken) = shape_and_break_with_locale(&fonts, &mut scratch, &sans, text, Some(zh));
+    let zh_comma = glyphs_in_byte_range(&zh_broken, comma_range.clone());
+    assert_eq!(zh_comma.len(), 1);
+    assert_eq!(zh_comma[0].0, "Test Microsoft YaHei");
+    assert_ne!(zh_comma[0].1, 0);
+    assert!((zh_comma[0].2 - 16.0).abs() < 0.01, "expected zh advance 16.0, got {}", zh_comma[0].2);
+
+    let (_, ja_broken) = shape_and_break_with_locale(&fonts, &mut scratch, &sans, text, Some(ja));
+    let ja_comma = glyphs_in_byte_range(&ja_broken, comma_range);
+    assert_eq!(ja_comma.len(), 1);
+    assert_eq!(ja_comma[0].0, "Test Yu Gothic");
+    assert_ne!(ja_comma[0].1, 0);
+    assert!((ja_comma[0].2 - 12.0).abs() < 0.01, "expected ja advance 12.0, got {}", ja_comma[0].2);
+    assert_ne!(zh_comma[0].2.to_bits(), ja_comma[0].2.to_bits());
+
+    // Prolonged sound mark (U+30FC) in Katakana stays a single Kana run without splitting.
+    let (kana_shaped, kana_broken) =
+        shape_and_break_with_locale(&fonts, &mut scratch, &sans, "コーヒー", None);
+    assert_eq!(kana_shaped.runs.len(), 1, "Katakana + U+30FC must stay single-run");
+    let kana_glyphs = glyphs_in_byte_range(&kana_broken, 0.."コーヒー".len());
+    assert_eq!(kana_glyphs.len(), 4);
+    assert!(kana_glyphs.iter().all(|(fam, gid, _)| fam == "Test Kana" && *gid != 0));
+
+    // Leading/medial/trailing CJK punctuation in Hiragana stays a single Hira run without splitting.
+    let (hira_shaped, hira_broken) =
+        shape_and_break_with_locale(&fonts, &mut scratch, &sans, "「あ、い」", None);
+    assert_eq!(hira_shaped.runs.len(), 1, "Hiragana + CJK punctuation must stay single-run");
+    let hira_glyphs = glyphs_in_byte_range(&hira_broken, 0.."「あ、い」".len());
+    assert_eq!(hira_glyphs.len(), 5);
+    assert!(hira_glyphs.iter().all(|(fam, gid, _)| fam == "Test Hira" && *gid != 0));
+}
+
+#[test]
+fn face_select_zero_coverage_falls_through_and_keeps_primary_when_uncovered() {
+    use crate::engine::shaper::cluster_map::{GraphemeCluster, select_face_for_cluster};
+    use crate::fonts::locale::{Attributes, Script};
+    use crate::fonts::system_fonts::tests::make_test_font;
+
+    let mut cluster = GraphemeCluster::default();
+    cluster.chars.push(('、', false, true));
+    let latn = Script::from_bytes(*b"Latn");
+    let mut family_buf = Vec::new();
+
+    // 1. No covering family anywhere: must still return the primary face (Inter).
+    let mut uncovered = FontCollection::new();
+    uncovered.register_fonts(FontBlob::from_static(INTER), None);
+    let inter_only = uncovered.family_id("Inter").unwrap();
+    uncovered.set_generic_families(GenericFamily::SansSerif, [inter_only]);
+
+    let selected = select_face_for_cluster(
+        &uncovered,
+        &[inter_only],
+        Attributes::default(),
+        latn,
+        None,
+        &cluster,
+        &mut family_buf,
+    )
+    .expect("uncovered cluster must still return primary face");
+    assert_eq!(selected.family, Some(inter_only));
+
+    let mut sans_only = FamilyStack::new();
+    sans_only.push(inter_only);
+    let mut scratch = EngineScratch::new();
+    let (shaped_uncovered, _) =
+        shape_and_break_with_locale(&uncovered, &mut scratch, &sans_only, "、", None);
+    assert_eq!(shaped_uncovered.runs.len(), 1);
+    assert_eq!(font_family_name(&shaped_uncovered.faces[0]), "Inter");
+
+    // 2. 0/1 primary miss must fall through to a covering generic family (Serif).
+    let mut generic_fonts = FontCollection::new();
+    generic_fonts.register_fonts(FontBlob::from_static(INTER), None);
+    let inter_id = generic_fonts.family_id("Inter").unwrap();
+    generic_fonts.set_generic_families(GenericFamily::SansSerif, [inter_id]);
+    let serif_bytes = make_test_font("Generic Serif CJK", &['、'], false);
+    generic_fonts.register_fonts(FontBlob::from_vec(serif_bytes), None);
+    let serif_id = generic_fonts.family_id("Generic Serif CJK").unwrap();
+    generic_fonts.set_generic_families(GenericFamily::Serif, [serif_id]);
+
+    let selected_generic = select_face_for_cluster(
+        &generic_fonts,
+        &[inter_id],
+        Attributes::default(),
+        latn,
+        None,
+        &cluster,
+        &mut family_buf,
+    )
+    .expect("generic covering face must be selected");
+    assert_eq!(selected_generic.family, Some(serif_id));
+
+    // 3. 0/1 primary miss must also fall through to a registered collection-only family on both
+    //    `select_face_for_cluster` and `select_face_for_cluster_cached` (via `shape_paragraph`).
+    let mut coll_fonts = FontCollection::new();
+    coll_fonts.register_fonts(FontBlob::from_static(INTER), None);
+    let inter_coll = coll_fonts.family_id("Inter").unwrap();
+    coll_fonts.set_generic_families(GenericFamily::SansSerif, [inter_coll]);
+    let coll_bytes = make_test_font("Collection Only CJK", &['、'], false);
+    coll_fonts.register_fonts(FontBlob::from_vec(coll_bytes), None);
+    let coll_cjk_id = coll_fonts.family_id("Collection Only CJK").unwrap();
+
+    let selected_coll = select_face_for_cluster(
+        &coll_fonts,
+        &[inter_coll],
+        Attributes::default(),
+        latn,
+        None,
+        &cluster,
+        &mut family_buf,
+    )
+    .expect("collection-only covering face must be selected");
+    assert_eq!(selected_coll.family, Some(coll_cjk_id));
+
+    let mut sans_coll = FamilyStack::new();
+    sans_coll.push(inter_coll);
+    let text = "ITMS、RMS";
+    let (_, broken) = shape_and_break_with_locale(&coll_fonts, &mut scratch, &sans_coll, text, None);
+    let comma = text.find('、').unwrap();
+    let comma_glyphs = glyphs_in_byte_range(&broken, comma..comma + '、'.len_utf8());
+    assert_eq!(comma_glyphs.len(), 1);
+    assert!(comma_glyphs[0].0 == "Collection Only CJK" && comma_glyphs[0].1 != 0);
+}

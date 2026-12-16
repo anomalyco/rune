@@ -4,7 +4,7 @@
 
 use wgpu::{BufferUsages as B, Extent3d, Origin3d, TexelCopyBufferLayout, TextureDimension, TextureFormat, TextureUsages as T};
 
-use super::bench::gpu;
+use super::custom_test::gpu;
 use super::compute_tests::timed;
 
 fn size(width: u32, height: u32, depth: u32) -> Extent3d { Extent3d { width, height, depth_or_array_layers: depth } }

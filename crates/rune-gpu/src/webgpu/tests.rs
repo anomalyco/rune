@@ -387,3 +387,211 @@ fn webgpu_surface_get_current_texture_pushes_zero_error_scopes() {
         );
     }
 }
+
+fn contains_js_ident(src: &str, ident: &str) -> bool {
+    let bytes = src.as_bytes();
+    let needle = ident.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut start = 0;
+    while let Some(pos) = src[start..].find(ident) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !is_ident(bytes[abs - 1]);
+        let after = abs + needle.len();
+        let after_ok = after == bytes.len() || !is_ident(bytes[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+#[test]
+fn webgpu_atom_table_is_unique_bijective_and_non_empty() {
+    use std::collections::HashSet;
+
+    use super::cache::Atom;
+
+    assert_eq!(Atom::ALL.len(), Atom::COUNT);
+    assert!(Atom::COUNT >= 140);
+
+    let mut seen = HashSet::with_capacity(Atom::COUNT);
+    for (idx, &atom) in Atom::ALL.iter().enumerate() {
+        assert_eq!(atom as usize, idx, "Atom discriminant must match ALL index for {atom:?}");
+        let idl = atom.as_str();
+        assert!(!idl.is_empty(), "Atom::{atom:?} must not map to an empty string");
+        assert!(idl.is_ascii(), "Atom::{atom:?} must be ASCII IDL text");
+        assert!(seen.insert(idl), "duplicate WebGPU IDL atom string `{idl}`");
+    }
+
+    assert_eq!(Atom::ColorAttachments.as_str(), "colorAttachments");
+    assert_eq!(Atom::MaxTextureDimension2D.as_str(), "maxTextureDimension2D");
+    assert_eq!(Atom::Code.as_str(), "code");
+    assert_eq!(Atom::Auto.as_str(), "auto");
+    assert_eq!(Atom::Extended.as_str(), "extended");
+}
+
+#[test]
+fn webgpu_enum_atoms_match_idl_string_converters() {
+    use super::cache::{error_filter_atom, index_format_atom, store_op_atom, texture_aspect_atom};
+
+    for op in [StoreOp::Store, StoreOp::Discard] {
+        assert_eq!(store_op_atom(op).as_str(), store_op_to_webgpu(op));
+    }
+    for fmt in [IndexFormat::Uint16, IndexFormat::Uint32] {
+        assert_eq!(index_format_atom(fmt).as_str(), index_format_to_webgpu(fmt));
+    }
+    for aspect in [
+        TextureAspect::All,
+        TextureAspect::StencilOnly,
+        TextureAspect::DepthOnly,
+        TextureAspect::Plane0,
+        TextureAspect::Plane1,
+        TextureAspect::Plane2,
+    ] {
+        assert_eq!(texture_aspect_atom(aspect).as_str(), texture_aspect_to_webgpu(aspect));
+    }
+    for filter in [ErrorFilter::Validation, ErrorFilter::OutOfMemory, ErrorFilter::Internal] {
+        assert_eq!(error_filter_atom(filter).as_str(), error_filter_to_webgpu(filter));
+    }
+}
+
+#[test]
+fn bounded_str_cache_caps_at_128_entries_64_bytes_and_bypasses_oversize_without_eviction() {
+    use super::cache::{BoundedStrCache, MAX_STR_CACHE_BYTES, MAX_STR_CACHE_ENTRIES};
+
+    assert_eq!(MAX_STR_CACHE_ENTRIES, 128);
+    assert_eq!(MAX_STR_CACHE_BYTES, 64);
+    assert_eq!(MAX_STR_CACHE_ENTRIES * MAX_STR_CACHE_BYTES, 8 * 1024);
+
+    let mut cache = BoundedStrCache::<usize>::new();
+    let mut made = 0usize;
+    let mut keys = Vec::with_capacity(MAX_STR_CACHE_ENTRIES);
+
+    for i in 0..MAX_STR_CACHE_ENTRIES {
+        let key = if i == MAX_STR_CACHE_ENTRIES - 1 {
+            "x".repeat(MAX_STR_CACHE_BYTES)
+        } else {
+            format!("k-{i}")
+        };
+        let got = cache.with_or_insert(
+            &key,
+            |_| {
+                let id = made;
+                made += 1;
+                id
+            },
+            |&v| v,
+        );
+        assert_eq!(got, i);
+        keys.push(key);
+    }
+    assert_eq!(made, MAX_STR_CACHE_ENTRIES);
+    assert_eq!(cache.len(), MAX_STR_CACHE_ENTRIES);
+    assert!(cache.total_key_bytes() <= MAX_STR_CACHE_ENTRIES * MAX_STR_CACHE_BYTES);
+
+    // Every resident entry hits without re-decoding.
+    for (i, key) in keys.iter().enumerate() {
+        let got = cache.with_or_insert(
+            key,
+            |_| {
+                made += 1;
+                usize::MAX
+            },
+            |&v| v,
+        );
+        assert_eq!(got, i);
+    }
+    assert_eq!(made, MAX_STR_CACHE_ENTRIES);
+
+    // Strings strictly longer than 64 bytes bypass the cache without evicting any resident entry.
+    let oversize = "w".repeat(MAX_STR_CACHE_BYTES + 1);
+    for expected in [MAX_STR_CACHE_ENTRIES, MAX_STR_CACHE_ENTRIES + 1] {
+        let got = cache.with_or_insert(
+            &oversize,
+            |_| {
+                let id = made;
+                made += 1;
+                id
+            },
+            |&v| v,
+        );
+        assert_eq!(got, expected);
+    }
+    assert!(!cache.contains(&oversize));
+    assert_eq!(cache.len(), MAX_STR_CACHE_ENTRIES);
+    for key in &keys {
+        assert!(cache.contains(key), "oversize bypass must not evict `{key}`");
+    }
+
+    // Inserting a 129th short string evicts the oldest entry (FIFO) while preserving the cap.
+    let evictor = "k-evictor";
+    let got = cache.with_or_insert(
+        evictor,
+        |_| {
+            let id = made;
+            made += 1;
+            id
+        },
+        |&v| v,
+    );
+    assert_eq!(got, MAX_STR_CACHE_ENTRIES + 2);
+    assert_eq!(cache.len(), MAX_STR_CACHE_ENTRIES);
+    assert!(cache.contains(evictor));
+    assert!(!cache.contains(&keys[0]));
+    assert!(cache.contains(&keys[1]));
+    assert!(cache.total_key_bytes() <= MAX_STR_CACHE_ENTRIES * MAX_STR_CACHE_BYTES);
+}
+
+#[test]
+fn webgpu_hot_paths_stay_zero_from_str_zero_inline_js_and_stateless_es_module() {
+    let rust_sources = [
+        ("bindings.rs", include_str!("bindings.rs")),
+        ("command.rs", include_str!("command.rs")),
+        ("resources.rs", include_str!("resources.rs")),
+        ("pipeline.rs", include_str!("pipeline.rs")),
+        ("device.rs", include_str!("device.rs")),
+        ("surface.rs", include_str!("surface.rs")),
+        ("mod.rs", include_str!("mod.rs")),
+    ];
+    for (name, src) in rust_sources {
+        let code = strip_rust_comments(src);
+        for forbidden in ["JsValue::from_str", "inline_js", "Function::new", "js_sys::eval"] {
+            assert!(
+                !code.contains(forbidden),
+                "{name} must not use `{forbidden}` in executable code"
+            );
+        }
+    }
+
+    let bindings_code = strip_rust_comments(include_str!("bindings.rs"));
+    assert!(bindings_code.contains("module = \"/src/webgpu/hot.js\""));
+    assert!(bindings_code.contains("wasm_bindgen::memory()"));
+    for dead_getter in [
+        "fn depth_or_array_layers",
+        "fn mip_level_count",
+        "fn sample_count",
+        "fn dimension",
+        "fn format",
+        "fn usage",
+    ] {
+        assert!(
+            !bindings_code.contains(dead_getter),
+            "bindings.rs must not keep dead GpuTexture getter `{dead_getter}`"
+        );
+    }
+
+    let pipeline_code = strip_rust_comments(include_str!("pipeline.rs"));
+    assert!(
+        pipeline_code.contains("set_fresh_str(&obj, Atom::Code, code)"),
+        "WGSL shader source must bypass the string cache via set_fresh_str"
+    );
+
+    let hot_js = strip_rust_comments(include_str!("hot.js"));
+    for forbidden_ident in ["let", "var", "Map", "Set", "eval", "Function"] {
+        assert!(
+            !contains_js_ident(&hot_js, forbidden_ident),
+            "hot.js must remain stateless and CSP-safe (found `{forbidden_ident}`)"
+        );
+    }
+}

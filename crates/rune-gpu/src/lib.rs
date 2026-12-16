@@ -104,9 +104,9 @@ pub type RequestAdapterOptions<'a, 'b> = types::RequestAdapterOptions<&'a Surfac
 #[cfg(all(target_vendor = "apple", feature = "metal-wgsl-compiler", not(wgpu_backend)))]
 #[doc(hidden)]
 pub use naga;
-#[cfg(all(target_vendor = "apple", feature = "metal-wgsl-compiler", not(wgpu_backend)))]
+#[cfg(target_vendor = "apple")]
 #[doc(hidden)]
-pub use wgpu::VertexFormat as NagaVertexFormat;
+pub use ::wgpu::VertexFormat as NagaVertexFormat;
 #[cfg(direct_metal)]
 pub use metal::exports::{CommandEncoderDescriptor, ExternalTextureDescriptor, TextureDescriptor};
 #[cfg(direct_metal)]
@@ -439,13 +439,13 @@ pub fn metal_device_blit_encoders_created(device: &crate::Device) -> u64 {
 /// O(1) driver-reported total bytes currently allocated by the Apple Metal device backing
 /// `device` (`-[MTLDevice currentAllocatedSize]`), or `None` on non-Metal backends or OS
 /// versions without the selector.
-#[cfg_attr(not(target_vendor = "apple"), allow(unused_variables))]
+#[cfg_attr(not(all(target_vendor = "apple", not(wgpu_backend))), allow(unused_variables))]
 pub fn metal_current_allocated_size(device: &crate::Device) -> Option<u64> {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(all(target_vendor = "apple", not(wgpu_backend)))]
     {
         device.current_allocated_size()
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(not(all(target_vendor = "apple", not(wgpu_backend))))]
     {
         None
     }

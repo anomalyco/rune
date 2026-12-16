@@ -10,7 +10,7 @@ use objc2_foundation::NSString;
 
 #[cfg(feature = "metal-wgsl-compiler")]
 use super::cache::PipelineCache;
-use super::instance;
+use super::custom_test::instance;
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let adapter = rune_core::task::block_on(instance().request_adapter(&Default::default())).unwrap();

@@ -3,6 +3,8 @@
 //! is re-measured in the same commit when an edit moves it.
 use super::*;
 
+pub(in crate::runtime) mod reflow;
+
 /// Snapshot of a focused field's text fingerprint and caret before an `El::on_input_key` handler runs.
 pub(in crate::runtime) struct CaretFollowCheck {
     path: String,
@@ -81,6 +83,8 @@ pub(crate) struct TextInputState {
     /// against the committed tree so edits and caret moves follow the caret without calling
     /// `access` after a handler that may have removed the field.
     pub(in crate::runtime) caret_follow_check: Option<CaretFollowCheck>,
+    /// Pre-reflow snapshot of a visible focused `text_input` caret across width-changing relayouts.
+    pub(in crate::runtime) reflow_caret: Option<reflow::PreReflowCaret>,
     /// The composition `App::on_ime` currently has open.
     app_ime_comp: app_ime::AppComposition,
     /// Node path of the `El::ime_cursor` that opened `app_ime_comp` through a targeted keyboard
@@ -156,6 +160,7 @@ impl TextInputState {
         crate::el::InputSpec::clear_pool();
         crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
         self.single_caret_cache.set(None);
+        self.reflow_caret = None;
         self.sel_heard.rest();
     }
 
@@ -181,6 +186,7 @@ impl TextInputState {
             caret_watch: false,
             caret_follow: false,
             caret_follow_check: None,
+            reflow_caret: None,
             app_ime_comp: Default::default(),
             app_ime_owner: None,
             composition_gen: 0,
@@ -782,3 +788,7 @@ mod tests;
 #[cfg(test)]
 #[path = "focus_caret_tests.rs"]
 mod focus_tests;
+
+#[cfg(test)]
+#[path = "caret/reflow_tests.rs"]
+mod reflow_tests;

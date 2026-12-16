@@ -1,6 +1,6 @@
 use wgpu::{BufferUsages as B, Extent3d, Origin3d, TexelCopyBufferLayout, TextureAspect, TextureDimension, TextureFormat, TextureUsages as T};
 
-use super::bench::gpu;
+use super::custom_test::gpu;
 use super::write_check::{
     BufferSide, Direction, Place, Target, WriteError, check_buffer_copy, check_clear_buffer, check_resolve_query_set, check_texel_copy, check_texture_copy,
     check_write,

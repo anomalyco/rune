@@ -370,6 +370,9 @@ impl VulkanCommandEncoder {
                 &[region],
             );
         }
+        if let Some(layout) = src.post_write_shader_layout() {
+            self.transition_subresources(src, src_mip, 1, src_base_layer, src_layer_count, state_for_layout(layout));
+        }
         if let Some(layout) = dst.post_write_shader_layout() {
             self.transition_subresources(dst, dst_mip, 1, dst_base_layer, dst_layer_count, state_for_layout(layout));
         } else {
@@ -623,20 +626,18 @@ impl VulkanCommandEncoder {
 
 fn push_immediates_checked(
     encoder: &mut VulkanCommandEncoder,
-    layout: vk::PipelineLayout,
-    stages: vk::ShaderStageFlags,
-    declared_size: u32,
     offset: u32,
     data: &[u8],
 ) -> Result<(), VulkanError> {
-    if layout == vk::PipelineLayout::null() {
+    let Some(pl) = encoder.pass_binds.active_layout().cloned() else {
         return Err(VulkanError::InvalidArgument("pipeline must be bound before set_immediates"));
-    }
+    };
     let len = u32::try_from(data.len())
         .map_err(|_| VulkanError::InvalidArgument("set_immediates data length overflow"))?;
     if !offset.is_multiple_of(IMMEDIATE_DATA_ALIGNMENT) || !len.is_multiple_of(IMMEDIATE_DATA_ALIGNMENT) {
         return Err(VulkanError::InvalidArgument("set_immediates offset and size must be 4-byte aligned"));
     }
+    let (stages, declared_size) = (pl.push_constant_stages(), pl.push_constant_size());
     if declared_size == 0 || stages.is_empty() {
         return Err(VulkanError::InvalidArgument("bound pipeline layout declares no immediate/push-constant range"));
     }
@@ -649,8 +650,9 @@ fn push_immediates_checked(
     if data.is_empty() {
         return Ok(());
     }
-    // SAFETY: `layout` is live and `data` is bounds-checked against `declared_size` and device limits.
-    unsafe { encoder.shared.raw.cmd_push_constants(encoder.active, layout, stages, offset, data) };
+    // SAFETY: `pl.raw()` is live and `data` is bounds-checked against `declared_size` and device limits.
+    unsafe { encoder.shared.raw.cmd_push_constants(encoder.active, pl.raw(), stages, offset, data) };
+    encoder.pass_binds.note_push_constants(&pl);
     encoder.record_cmd(1);
     Ok(())
 }
@@ -658,19 +660,13 @@ fn push_immediates_checked(
 impl VulkanRenderPass<'_> {
     /// Updates push constants (`vkCmdPushConstants`) on the currently bound graphics pipeline.
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) -> Result<(), VulkanError> {
-        push_immediates_checked(
-            self.encoder,
-            self.current_layout,
-            self.push_constant_stages,
-            self.push_constant_size,
-            offset,
-            data,
-        )
+        push_immediates_checked(self.encoder, offset, data)
     }
 
     pub fn draw_indirect(&mut self, buffer: &VulkanBuffer, offset: u64) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
         validate_buffer_span(buffer.size(), offset, 16)?;
+        super::pass_state::flush_graphics(self.encoder)?;
         // SAFETY: `buffer` is bounds-checked and retained in `self.encoder.uses`.
         unsafe {
             self.encoder
@@ -690,6 +686,7 @@ impl VulkanRenderPass<'_> {
     ) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
         validate_buffer_span(buffer.size(), offset, 20)?;
+        super::pass_state::flush_graphics(self.encoder)?;
         // SAFETY: `buffer` is bounds-checked and retained in `self.encoder.uses`.
         unsafe {
             self.encoder.shared.raw.cmd_draw_indexed_indirect(
@@ -757,14 +754,7 @@ impl VulkanRenderPass<'_> {
 impl VulkanComputePass<'_> {
     /// Updates push constants (`vkCmdPushConstants`) on the currently bound compute pipeline.
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) -> Result<(), VulkanError> {
-        push_immediates_checked(
-            self.encoder,
-            self.current_layout,
-            self.push_constant_stages,
-            self.push_constant_size,
-            offset,
-            data,
-        )
+        push_immediates_checked(self.encoder, offset, data)
     }
 
     pub fn dispatch_workgroups_indirect(
@@ -774,6 +764,7 @@ impl VulkanComputePass<'_> {
     ) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
         validate_buffer_span(buffer.size(), offset, 12)?;
+        super::pass_state::flush_compute(self.encoder)?;
         // SAFETY: `buffer` is bounds-checked and retained.
         unsafe {
             self.encoder
