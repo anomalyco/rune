@@ -556,3 +556,177 @@ fn non_finite_constraints_margins_and_extreme_aspect_ratios_stay_finite() {
         );
     }
 }
+
+#[test]
+fn oof_aspect_transfer_floors_min_max_by_padding_border_before_transfer() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+
+    // 1. Border-box: max-width (40) < horizontal padding (80) floors to 80 before transferring
+    //    max-height through ratio 2 -> 80x40 (not 80x20).
+    let mut s_w = LayoutStyle::default();
+    s_w.set_box_sizing(BoxSizing::BorderBox);
+    s_w.set_absolute_inset(Rect { left: length(20.0), right: length(20.0), top: length(10.0), bottom: auto() });
+    s_w.set_pad_left(40.0);
+    s_w.set_pad_right(40.0);
+    s_w.set_max_width(length(40.0));
+    s_w.set_aspect_ratio(Some(2.0));
+    let c_w = add_leaf(&mut st, 2, 1, s_w);
+
+    // 2. Symmetric border-box height case: max-height (40) < vertical padding (80) floors to 80
+    //    before transferring max-width through ratio 2 -> 160x80 (not 80x80).
+    let mut s_h = LayoutStyle::default();
+    s_h.set_box_sizing(BoxSizing::BorderBox);
+    s_h.set_absolute_inset(Rect { left: length(10.0), right: auto(), top: length(20.0), bottom: length(20.0) });
+    s_h.set_pad_top(40.0);
+    s_h.set_pad_bottom(40.0);
+    s_h.set_max_height(length(40.0));
+    s_h.set_aspect_ratio(Some(2.0));
+    let c_h = add_leaf(&mut st, 3, 2, s_h);
+
+    // 3. Border-box min/max both below combined padding + border (60 + 20 = 80) -> 80x40.
+    let mut s_min = LayoutStyle::default();
+    s_min.set_box_sizing(BoxSizing::BorderBox);
+    s_min.set_absolute_inset(Rect { left: length(190.0), right: length(190.0), top: length(10.0), bottom: auto() });
+    s_min.set_pad_left(30.0);
+    s_min.set_pad_right(30.0);
+    s_min.set_border([0.0, 10.0, 0.0, 10.0]);
+    s_min.set_min_width(length(10.0));
+    s_min.set_max_width(length(40.0));
+    s_min.set_aspect_ratio(Some(2.0));
+    let c_min = add_leaf(&mut st, 4, 3, s_min);
+
+    // 4. Content-box: max-width (40) stays in content space (no border-box pb floor applied before
+    //    transfer), giving content 40x20 + pb (80, 14) = 120x34.
+    let mut s_cb = LayoutStyle::default();
+    s_cb.set_box_sizing(BoxSizing::ContentBox);
+    s_cb.set_absolute_inset(Rect { left: length(20.0), right: length(20.0), top: length(10.0), bottom: auto() });
+    s_cb.set_pad_left(40.0);
+    s_cb.set_pad_right(40.0);
+    s_cb.set_pad_top(7.0);
+    s_cb.set_pad_bottom(7.0);
+    s_cb.set_max_width(length(40.0));
+    s_cb.set_aspect_ratio(Some(2.0));
+    let c_cb = add_leaf(&mut st, 5, 4, s_cb);
+
+    // 5. Content-box: negative max-width floors to 0 in content space -> pb (80, 14).
+    let mut s_cb_neg = LayoutStyle::default();
+    s_cb_neg.set_box_sizing(BoxSizing::ContentBox);
+    s_cb_neg.set_absolute_inset(Rect { left: length(20.0), right: length(20.0), top: length(10.0), bottom: auto() });
+    s_cb_neg.set_pad_left(40.0);
+    s_cb_neg.set_pad_right(40.0);
+    s_cb_neg.set_pad_top(7.0);
+    s_cb_neg.set_pad_bottom(7.0);
+    s_cb_neg.set_max_width(length(-10.0));
+    s_cb_neg.set_aspect_ratio(Some(2.0));
+    let c_cb_neg = add_leaf(&mut st, 6, 5, s_cb_neg);
+
+    let mut root_s = LayoutStyle::default();
+    root_s.set_display(Display::FlowRoot);
+    root_s.set_position(Position::Relative);
+    root_s.set_size(Size::new(length(400.0), length(400.0)));
+    let root = add_node(&mut st, 1, 0, root_s, &[c_w, c_h, c_min, c_cb, c_cb_neg]);
+    st.finish_flatten();
+
+    st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+
+    let bw = st.box_layout(c_w);
+    approx(bw.w, 80.0);
+    approx(bw.h, 40.0);
+
+    let bh = st.box_layout(c_h);
+    approx(bh.w, 160.0);
+    approx(bh.h, 80.0);
+
+    let bmin = st.box_layout(c_min);
+    approx(bmin.w, 80.0);
+    approx(bmin.h, 40.0);
+
+    let bcb = st.box_layout(c_cb);
+    approx(bcb.w, 120.0);
+    approx(bcb.h, 34.0);
+
+    let bcb_neg = st.box_layout(c_cb_neg);
+    approx(bcb_neg.w, 80.0);
+    approx(bcb_neg.h, 14.0);
+}
+
+#[test]
+fn box_layout_insets_saturate_overflow_and_sanitize_non_finite_root_edges() {
+    // Two finite `f32::MAX` edges saturate to `f32::MAX` rather than overflowing to `Inf`.
+    let mut l_max = Layout::new();
+    l_max.padding = Rect { left: f32::MAX, right: f32::MAX, top: f32::MAX, bottom: f32::MAX };
+    l_max.border = Rect { left: f32::MAX, right: f32::MAX, top: f32::MAX, bottom: f32::MAX };
+    let bl_max = BoxLayout::from_layout(&l_max);
+    assert_box_finite(bl_max);
+    assert_eq!(bl_max.inset, [f32::MAX; 4]);
+
+    // Non-finite and negative edges sanitize to `0.0` per side before summing.
+    let mut l_bad = Layout::new();
+    l_bad.padding = Rect { left: f32::NAN, right: f32::NEG_INFINITY, top: f32::INFINITY, bottom: -5.0 };
+    l_bad.border = Rect { left: 2.0, right: f32::INFINITY, top: f32::NAN, bottom: 3.0 };
+    let bl_bad = BoxLayout::from_layout(&l_bad);
+    assert_box_finite(bl_bad);
+    assert_eq!(bl_bad.inset, [2.0, 0.0, 0.0, 3.0]);
+
+    // End-to-end root, block child, and OOF child with `f32::MAX` padding + border stay finite.
+    let mut st_max = LayoutStore::new();
+    st_max.begin_commit();
+    let mut blk_s = LayoutStyle::default();
+    blk_s.set_display(Display::Block);
+    blk_s.set_padding_all(f32::MAX);
+    blk_s.set_border([f32::MAX; 4]);
+    let blk = add_leaf(&mut st_max, 2, 1, blk_s);
+
+    let mut oof_s = LayoutStyle::default();
+    oof_s.set_position_absolute();
+    oof_s.set_padding_all(f32::MAX);
+    oof_s.set_border([f32::MAX; 4]);
+    let oof = add_leaf(&mut st_max, 3, 2, oof_s);
+
+    let mut root_max_s = LayoutStyle::default();
+    root_max_s.set_display(Display::FlowRoot);
+    root_max_s.set_position(Position::Relative);
+    root_max_s.set_padding_all(f32::MAX);
+    root_max_s.set_border([f32::MAX; 4]);
+    let root_max = add_node(&mut st_max, 1, 0, root_max_s, &[blk, oof]);
+    st_max.finish_flatten();
+
+    st_max.compute_layout(root_max, Size::MAX_CONTENT, def_leaf);
+    for slot in [root_max, blk, oof] {
+        let b = st_max.box_layout(slot);
+        assert_box_finite(b);
+        assert_eq!(b.inset, [f32::MAX; 4]);
+    }
+
+    // Root layout with `NaN` padding and border produces finite `BoxLayout.inset` under both
+    // definite and `MaxContent` viewport sizes.
+    for avail in [
+        Size::new(AvailableSpace::Definite(200.0), AvailableSpace::Definite(120.0)),
+        Size::MAX_CONTENT,
+    ] {
+        let mut st_nan = LayoutStore::new();
+        st_nan.begin_commit();
+        let mut root_s = LayoutStyle::default();
+        root_s.set_padding_all(f32::NAN);
+        root_s.set_border([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.0]);
+        let root = add_leaf(&mut st_nan, 1, 0, root_s);
+        st_nan.finish_flatten();
+        st_nan.compute_layout(root, avail, def_leaf);
+        let rb = st_nan.box_layout(root);
+        assert_box_finite(rb);
+        assert_eq!(rb.inset, [2.0, 0.0, 0.0, 0.0]);
+
+        let mut st_all_nan = LayoutStore::new();
+        st_all_nan.begin_commit();
+        let mut root_all_s = LayoutStyle::default();
+        root_all_s.set_padding_all(f32::NAN);
+        root_all_s.set_border([f32::NAN; 4]);
+        let root_all = add_leaf(&mut st_all_nan, 1, 0, root_all_s);
+        st_all_nan.finish_flatten();
+        st_all_nan.compute_layout(root_all, avail, def_leaf);
+        let rb_all = st_all_nan.box_layout(root_all);
+        assert_box_finite(rb_all);
+        assert_eq!(rb_all.inset, [0.0; 4]);
+    }
+}

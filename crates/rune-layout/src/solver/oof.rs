@@ -340,9 +340,14 @@ pub(crate) fn step_oof_pass(
                         || cs.aspect_ratio().filter(|&r| r.is_finite() && r > 0.0),
                         |o| o.aspect_ratio,
                     );
+                    let pb_floor = if is_content_box { Size::ZERO } else { pb };
+                    let (min_in, max_in) = sanitize_min_max(
+                        cs.min_size().maybe_resolve(cb_size).map(finite_opt).maybe_max(pb_floor),
+                        cs.max_size().maybe_resolve(cb_size).map(finite_opt).maybe_max(pb_floor),
+                    );
                     let (min_raw, max_raw) = sanitize_min_max(
-                        cs.min_size().maybe_resolve(cb_size).map(finite_opt).maybe_apply_aspect_ratio(ratio).maybe_add(adj),
-                        cs.max_size().maybe_resolve(cb_size).map(finite_opt).maybe_apply_aspect_ratio(ratio).maybe_add(adj),
+                        min_in.maybe_apply_aspect_ratio(ratio).maybe_add(adj),
+                        max_in.maybe_apply_aspect_ratio(ratio).maybe_add(adj),
                     );
                     let min_sz = min_raw.or(pb.map(Some)).maybe_max(pb);
                     let max_sz = min_sz.zip_map(max_raw, |lo, hi| match (lo, hi) {
