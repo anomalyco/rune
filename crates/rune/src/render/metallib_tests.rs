@@ -106,7 +106,7 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
 
     // Offscreen layer effects and backdrop blur live in lazy effects_table.rs, not core builtin_table.rs.
     let effects_table = include_str!("../../../rune-gpu/src/metal/effects_table.rs");
-    let effects_recorded = parse_sources(effects_table, "const SOURCES:");
+    let effects_recorded = parse_sources(effects_table, "static SOURCES:");
     assert!(!effects_recorded.is_empty(), "effects_table.rs SOURCES must not be empty");
     let effects_shaders: [(&str, String); 3] = [
         ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),

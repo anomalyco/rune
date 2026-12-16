@@ -44,13 +44,22 @@ include!("builtin_table.rs");
 mod effects_table;
 
 #[cfg(target_os = "macos")]
-const LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native.metallib");
+static LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native.metallib");
 #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-const LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios.metallib");
+static LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios.metallib");
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
-const LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios_sim.metallib");
+static LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios_sim.metallib");
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-const LIBRARY: &[u8] = &[];
+static LIBRARY: &[u8] = &[];
+
+#[cfg(target_os = "macos")]
+static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native.metallib");
+#[cfg(all(target_os = "ios", not(target_abi = "sim")))]
+static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios.metallib");
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios_sim.metallib");
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+static EFFECTS_LIBRARY: &[u8] = &[];
 
 #[derive(Clone, Copy)]
 struct RegisteredLibrary {
@@ -100,15 +109,6 @@ pub fn register_builtin_library(
 /// backdrop blur, or mipmaps never reference `effects_native*.metallib` or `effects_table` and
 /// Thin LTO dead-strips both completely from `__TEXT,__const`. Idempotent.
 pub fn register_effects_metallib() {
-    #[cfg(target_os = "macos")]
-    const EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native.metallib");
-    #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-    const EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios.metallib");
-    #[cfg(all(target_os = "ios", target_abi = "sim"))]
-    const EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios_sim.metallib");
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    const EFFECTS_LIBRARY: &[u8] = &[];
-
     static REGISTERED: OnceLock<()> = OnceLock::new();
     REGISTERED.get_or_init(|| {
         register_builtin_library(
@@ -219,22 +219,7 @@ pub(super) fn library_bytes() -> &'static [u8] {
 
 #[cfg(test)]
 pub(super) fn effects_library_bytes() -> &'static [u8] {
-    #[cfg(target_os = "macos")]
-    {
-        include_bytes!("../shaders/effects_native.metallib")
-    }
-    #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-    {
-        include_bytes!("../shaders/effects_native_ios.metallib")
-    }
-    #[cfg(all(target_os = "ios", target_abi = "sim"))]
-    {
-        include_bytes!("../shaders/effects_native_ios_sim.metallib")
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    {
-        &[]
-    }
+    EFFECTS_LIBRARY
 }
 
 #[cfg(test)]
