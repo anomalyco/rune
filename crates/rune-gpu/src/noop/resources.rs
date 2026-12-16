@@ -216,8 +216,16 @@ impl NoopBuffer {
     pub fn destroy(&self) {
         self.inner.destroyed.store(true, Ordering::Release);
         self.inner.map_gen.fetch_add(1, Ordering::AcqRel);
-        let mut st = self.inner.map_state.lock().unwrap_or_else(|e| e.into_inner());
-        *st = MapState::Unmapped;
+        {
+            let mut st = self.inner.map_state.lock().unwrap_or_else(|e| e.into_inner());
+            *st = MapState::Unmapped;
+        }
+        *self.inner.data.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_capacity(&self) -> usize {
+        self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).capacity()
     }
 
     pub(crate) fn write_bytes(&self, offset: u64, src: &[u8]) {
@@ -231,6 +239,9 @@ impl NoopBuffer {
             return;
         };
         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.destroyed.load(Ordering::Acquire) {
+            return;
+        }
         if end <= guard.len() {
             guard[start..end].copy_from_slice(src);
         }
@@ -250,6 +261,9 @@ impl NoopBuffer {
             return;
         };
         let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.destroyed.load(Ordering::Acquire) {
+            return;
+        }
         if end <= guard.len() {
             guard[start..end].fill(0);
         }
@@ -415,18 +429,18 @@ impl<'a> NoopBufferSlice<'a> {
             .map_state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match &*st {
+        let generation = match &*st {
             MapState::Mapped {
+                generation,
                 mode: MapMode::Write,
                 range,
-                ..
-            } if self.offset >= range.start && end <= range.end => {}
+            } if self.offset >= range.start && end <= range.end => *generation,
             _ => {
                 return Err(MapRangeError(
                     "buffer is not write-mapped for requested range".into(),
                 ));
             }
-        }
+        };
         drop(st);
         let data = self.buffer.inner.data.lock().unwrap_or_else(|e| e.into_inner());
         let start = usize::try_from(self.offset).map_err(|_| MapRangeError("offset overflow".into()))?;
@@ -436,6 +450,7 @@ impl<'a> NoopBufferSlice<'a> {
             .ok_or_else(|| MapRangeError("mapped range out of bounds".into()))?;
         Ok(NoopBufferViewMut {
             buffer: Arc::clone(&self.buffer.inner),
+            generation,
             offset: start,
             bytes: slice.to_vec(),
         })
@@ -457,9 +472,11 @@ impl Deref for NoopBufferView {
     }
 }
 
-/// Mutable mapped view into a [`NoopBuffer`]; commits modified bytes back on drop.
+/// Mutable mapped view into a [`NoopBuffer`]; commits modified bytes back on drop while the
+/// originating write mapping remains active.
 pub struct NoopBufferViewMut {
     buffer: Arc<BufferInner>,
+    generation: u64,
     offset: usize,
     bytes: Vec<u8>,
 }
@@ -501,12 +518,36 @@ impl DerefMut for NoopBufferViewMut {
 
 impl Drop for NoopBufferViewMut {
     fn drop(&mut self) {
-        if self.buffer.destroyed.load(Ordering::Acquire) {
+        // Hold `map_state` before `data` to keep lock ordering strict and prevent a concurrent
+        // `unmap()` or `destroy()` from invalidating the mapping mid-commit.
+        let st = self.buffer.map_state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.buffer.destroyed.load(Ordering::Acquire)
+            || self.buffer.map_gen.load(Ordering::Acquire) != self.generation
+        {
+            return;
+        }
+        let Some(end) = self.offset.checked_add(self.bytes.len()) else {
+            return;
+        };
+        let (Ok(start_u64), Ok(end_u64)) = (u64::try_from(self.offset), u64::try_from(end)) else {
+            return;
+        };
+        let active = matches!(
+            &*st,
+            MapState::Mapped {
+                generation,
+                mode: MapMode::Write,
+                range,
+            } if *generation == self.generation && start_u64 >= range.start && end_u64 <= range.end
+        );
+        if !active {
             return;
         }
         let mut guard = self.buffer.data.lock().unwrap_or_else(|e| e.into_inner());
-        let end = self.offset.saturating_add(self.bytes.len());
-        if end <= guard.len() {
+        if !self.buffer.destroyed.load(Ordering::Acquire)
+            && self.buffer.map_gen.load(Ordering::Acquire) == self.generation
+            && end <= guard.len()
+        {
             guard[self.offset..end].copy_from_slice(&self.bytes);
         }
     }

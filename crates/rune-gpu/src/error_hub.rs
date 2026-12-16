@@ -418,8 +418,9 @@ impl ErrorScopeGuard {
     /// Pops this error scope and returns a zero-allocation [`Ready`] future resolving to the first
     /// captured [`Error`], if any.
     pub fn pop(mut self) -> Ready<Option<Error>> {
+        let captured = self.hub.pop_scope_id(self.id, true);
         self.popped = true;
-        ready(self.hub.pop_scope_id(self.id, true))
+        ready(captured)
     }
 }
 
@@ -529,5 +530,32 @@ mod tests {
         let outer = hub.push_error_scope(ErrorFilter::Validation);
         let _inner = hub.push_error_scope(ErrorFilter::OutOfMemory);
         drop(outer);
+    }
+
+    #[test]
+    fn out_of_order_pop_unwind_cleans_up_both_scopes_without_zombie_leak() {
+        let hub = ErrorHub::new();
+        let uncaptured = Arc::new(AtomicUsize::new(0));
+        let u2 = Arc::clone(&uncaptured);
+        hub.on_uncaptured_error(Arc::new(move |_| {
+            u2.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let outer = hub.push_error_scope(ErrorFilter::Validation);
+            let _inner = hub.push_error_scope(ErrorFilter::OutOfMemory);
+            drop(outer.pop());
+        }));
+        assert!(panicked.is_err(), "out-of-order pop must panic");
+
+        assert!(
+            hub.scopes.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "both error scopes must be removed during unwind"
+        );
+        assert!(hub.pop_latest_for_current_thread().is_none());
+
+        hub.report_validation("validation after unwind");
+        hub.report_oom("oom after unwind");
+        assert_eq!(uncaptured.load(Ordering::Relaxed), 2);
     }
 }
