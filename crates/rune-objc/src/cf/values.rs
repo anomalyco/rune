@@ -8,8 +8,9 @@ use std::vec::Vec;
 
 use super::CfRef;
 use super::sys::{
-    CF_NUMBER_FLOAT64, CF_NUMBER_SINT32, CF_NUMBER_SINT64, CFArray, CFArrayCreate, CFArrayGetCount,
-    CFArrayGetValueAtIndex, CFBoolean, CFBooleanGetValue, CFData, CFDataCreate, CFDataGetBytePtr,
+    CF_NUMBER_CGFLOAT, CF_NUMBER_FLOAT32, CF_NUMBER_FLOAT64, CF_NUMBER_SINT32, CF_NUMBER_SINT64,
+    CFAllocator, CFArray, CFArrayCreate, CFArrayGetCount, CFArrayGetValueAtIndex, CFBoolean,
+    CFBooleanGetValue, CFData, CFDataCreate, CFDataCreateWithBytesNoCopy, CFDataGetBytePtr,
     CFDataGetBytes, CFDataGetLength, CFDictionary, CFDictionaryContainsKey, CFDictionaryCreate,
     CFDictionaryGetCount, CFDictionaryGetValue, CFIndex, CFNumber, CFNumberCreate, CFNumberGetType,
     CFNumberGetValue, CFNumberType, CFRange, CFRunLoop, CFRunLoopGetCurrent, CFRunLoopGetMain,
@@ -184,6 +185,20 @@ impl CFNumber {
         unsafe { CfRef::from_create_rule(raw) }.expect("CFNumberCreate returned NULL")
     }
 
+    /// Creates a `CFNumber` from an `f32`.
+    pub fn from_f32(value: f32) -> CfRef<Self> {
+        // SAFETY: `&raw const value` points to a valid `f32` matching `CF_NUMBER_FLOAT32`.
+        let raw = unsafe {
+            CFNumberCreate(
+                kCFAllocatorDefault,
+                CF_NUMBER_FLOAT32,
+                (&raw const value).cast::<c_void>(),
+            )
+        };
+        // SAFETY: `raw` is `+1` retained per the Create Rule.
+        unsafe { CfRef::from_create_rule(raw) }.expect("CFNumberCreate returned NULL")
+    }
+
     /// Creates a `CFNumber` from an `f64`.
     pub fn from_f64(value: f64) -> CfRef<Self> {
         // SAFETY: `&raw const value` points to a valid `f64` matching `CF_NUMBER_FLOAT64`.
@@ -191,6 +206,20 @@ impl CFNumber {
             CFNumberCreate(
                 kCFAllocatorDefault,
                 CF_NUMBER_FLOAT64,
+                (&raw const value).cast::<c_void>(),
+            )
+        };
+        // SAFETY: `raw` is `+1` retained per the Create Rule.
+        unsafe { CfRef::from_create_rule(raw) }.expect("CFNumberCreate returned NULL")
+    }
+
+    /// Creates a `CFNumber` from a [`CGFloat`](crate::CGFloat).
+    pub fn from_cgfloat(value: crate::CGFloat) -> CfRef<Self> {
+        // SAFETY: `&raw const value` points to a valid `CGFloat` matching `CF_NUMBER_CGFLOAT`.
+        let raw = unsafe {
+            CFNumberCreate(
+                kCFAllocatorDefault,
+                CF_NUMBER_CGFLOAT,
                 (&raw const value).cast::<c_void>(),
             )
         };
@@ -235,6 +264,21 @@ impl CFNumber {
         (ok != 0).then_some(out)
     }
 
+    /// Extracts the value as `f32`, returning `None` if conversion is lossy.
+    #[inline]
+    pub fn to_f32(&self) -> Option<f32> {
+        let mut out: f32 = 0.0;
+        // SAFETY: `self` is valid and `out` matches `CF_NUMBER_FLOAT32`.
+        let ok = unsafe {
+            CFNumberGetValue(
+                ptr::from_ref(self),
+                CF_NUMBER_FLOAT32,
+                (&raw mut out).cast::<c_void>(),
+            )
+        };
+        (ok != 0).then_some(out)
+    }
+
     /// Extracts the value as `f64`, returning `None` if conversion is lossy.
     #[inline]
     pub fn to_f64(&self) -> Option<f64> {
@@ -244,6 +288,22 @@ impl CFNumber {
             CFNumberGetValue(
                 ptr::from_ref(self),
                 CF_NUMBER_FLOAT64,
+                (&raw mut out).cast::<c_void>(),
+            )
+        };
+        (ok != 0).then_some(out)
+    }
+
+    /// Extracts the value as [`CGFloat`](crate::CGFloat), returning `None` if
+    /// conversion is lossy.
+    #[inline]
+    pub fn to_cgfloat(&self) -> Option<crate::CGFloat> {
+        let mut out: crate::CGFloat = 0.0;
+        // SAFETY: `self` is valid and `out` matches `CF_NUMBER_CGFLOAT`.
+        let ok = unsafe {
+            CFNumberGetValue(
+                ptr::from_ref(self),
+                CF_NUMBER_CGFLOAT,
                 (&raw mut out).cast::<c_void>(),
             )
         };
@@ -264,6 +324,30 @@ impl CFData {
         let raw = unsafe { CFDataCreate(kCFAllocatorDefault, data, len) };
         // SAFETY: `raw` is `+1` retained per the Create Rule.
         unsafe { CfRef::from_create_rule(raw) }.expect("CFDataCreate returned NULL")
+    }
+
+    /// Creates an immutable `CFData` referencing `bytes` without copying them
+    /// (`CFDataCreateWithBytesNoCopy`).
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must remain valid and immutable for `length` bytes until
+    /// `bytes_deallocator` (or the default allocator when `None`) releases the
+    /// buffer on whatever thread drops the last reference to the returned
+    /// `CFData`. Passing `kCFAllocatorNull` disables deallocation and requires
+    /// `bytes` to outlive all references to the returned `CFData`.
+    pub unsafe fn from_bytes_no_copy(
+        allocator: Option<&CFAllocator>,
+        bytes: *const u8,
+        length: CFIndex,
+        bytes_deallocator: Option<&CFAllocator>,
+    ) -> Option<CfRef<Self>> {
+        let alloc = allocator.map_or(ptr::null(), ptr::from_ref);
+        let dealloc = bytes_deallocator.map_or(ptr::null(), ptr::from_ref);
+        // SAFETY: Caller guarantees `bytes`, `length`, and allocator lifetimes.
+        let raw = unsafe { CFDataCreateWithBytesNoCopy(alloc, bytes, length, dealloc) };
+        // SAFETY: `raw` is `+1` retained per the Create Rule.
+        unsafe { CfRef::from_create_rule(raw) }
     }
 
     /// Returns the number of bytes stored in this `CFData`.
@@ -315,7 +399,13 @@ impl CFData {
         let mut out = vec![0u8; len];
         // SAFETY: `self` is a valid `CFData`, `0..cf_len` is within its
         // reported length, and `out` is valid for `len` writable bytes.
-        unsafe { CFDataGetBytes(ptr::from_ref(self), CFRange::new(0, cf_len), out.as_mut_ptr()) };
+        unsafe {
+            CFDataGetBytes(
+                ptr::from_ref(self),
+                CFRange::new(0, cf_len),
+                out.as_mut_ptr(),
+            )
+        };
         out
     }
 }

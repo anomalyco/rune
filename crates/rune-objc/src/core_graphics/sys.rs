@@ -39,6 +39,14 @@ define_cf_type! {
     /// Opaque `CGContext` CoreFoundation-bridged object.
     pub struct CGContext;
 }
+define_cf_type! {
+    /// Opaque `CGFont` CoreFoundation-bridged object.
+    pub struct CGFont;
+}
+define_cf_type! {
+    /// Opaque `CGPath` CoreFoundation-bridged object.
+    pub struct CGPath;
+}
 #[cfg(target_os = "macos")]
 define_cf_type! {
     /// Opaque `CGDisplayMode` CoreFoundation-bridged object (macOS only).
@@ -55,6 +63,10 @@ pub type CGDataProviderRef = *const CGDataProvider;
 pub type CGImageRef = *const CGImage;
 /// Raw `CGContextRef`.
 pub type CGContextRef = *const CGContext;
+/// Raw `CGFontRef`.
+pub type CGFontRef = *const CGFont;
+/// Raw `CGPathRef`.
+pub type CGPathRef = *const CGPath;
 /// Raw `CGDisplayModeRef` (macOS only).
 #[cfg(target_os = "macos")]
 pub type CGDisplayModeRef = *const CGDisplayMode;
@@ -132,6 +144,9 @@ unsafe extern "C-unwind" {
     pub fn CGImageGetColorSpace(image: CGImageRef) -> CGColorSpaceRef;
     pub fn CGImageGetAlphaInfo(image: CGImageRef) -> CGImageAlphaInfo;
     pub fn CGImageGetBitmapInfo(image: CGImageRef) -> CGBitmapInfo;
+
+    pub fn CGFontGetTypeID() -> CFTypeID;
+    pub fn CGPathGetTypeID() -> CFTypeID;
 
     pub fn CGContextGetTypeID() -> CFTypeID;
     pub fn CGBitmapContextCreate(

@@ -1,6 +1,7 @@
 //! Zero-dependency, minimal Objective-C runtime, Clang block ABI,
-//! CoreFoundation, and opt-in Apple graphics/GPU bindings (`CoreGraphics`,
-//! `IOSurface`, `QuartzCore`, `Metal`) for Apple targets.
+//! CoreFoundation, and opt-in Apple framework bindings (`Foundation`,
+//! `CoreGraphics`, `CoreText`, `CoreVideo`, `IOSurface`, `QuartzCore`, `Metal`)
+//! for Apple targets.
 //!
 //! On non-Apple targets and `wasm32`, this crate compiles to an empty
 //! `#![no_std]` crate. On 64-bit Apple targets (`aarch64` and `x86_64`), the
@@ -11,15 +12,15 @@
 //! Optional additive features link their corresponding Apple framework only
 //! when enabled:
 //!
+//! - `foundation`: links `Foundation` and exposes [`foundation`].
 //! - `core-graphics`: links `CoreGraphics` and exposes [`core_graphics`].
+//! - `core-text`: links `CoreText` and exposes [`core_text`].
+//! - `core-video`: links `CoreVideo` and exposes [`core_video`].
 //! - `io-surface`: links `IOSurface` and exposes [`io_surface`].
 //! - `quartz-core`: links `QuartzCore` and exposes [`quartz_core`].
 //! - `metal`: links `Metal` and exposes [`metal`].
 
-#![cfg_attr(
-    not(all(target_vendor = "apple", not(target_family = "wasm"))),
-    no_std
-)]
+#![cfg_attr(not(all(target_vendor = "apple", not(target_family = "wasm"))), no_std)]
 #![cfg_attr(
     not(all(target_vendor = "apple", not(target_family = "wasm"))),
     forbid(unsafe_code)
@@ -33,7 +34,10 @@
     target_vendor = "apple",
     not(target_family = "wasm"),
     any(
+        feature = "foundation",
         feature = "core-graphics",
+        feature = "core-text",
+        feature = "core-video",
         feature = "io-surface",
         feature = "quartz-core",
         feature = "metal",
@@ -54,6 +58,24 @@ pub mod class_builder;
     feature = "core-graphics"
 ))]
 pub mod core_graphics;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "core-text"
+))]
+pub mod core_text;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "core-video"
+))]
+pub mod core_video;
+#[cfg(all(
+    target_vendor = "apple",
+    not(target_family = "wasm"),
+    feature = "foundation"
+))]
+pub mod foundation;
 #[cfg(all(
     target_vendor = "apple",
     not(target_family = "wasm"),
@@ -96,13 +118,19 @@ pub use block::IntoBlock;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use block::RcBlock;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use cf::CFAllocatorContext;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFArray;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use cf::CFAttributedString;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFBoolean;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFData;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFDictionary;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use cf::CFError;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFHashCode;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
@@ -112,11 +140,15 @@ pub use cf::CFNumber;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFNumberType;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use cf::CFOptionFlags;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFRange;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFRunLoop;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFRunLoopRunResult;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use cf::CFSet;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFString;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
@@ -124,9 +156,15 @@ pub use cf::CFType;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CFTypeID;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use cf::CFURL;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use cf::CFURLPathStyle;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::CfRef;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use cf::NSString;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use cf::UniChar;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use class_builder::ClassBuilder;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
@@ -143,6 +181,8 @@ pub use retained::autoreleasepool;
 pub use runtime::AnyObject;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use runtime::BOOL;
+#[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+pub use runtime::CGAffineTransform;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
 pub use runtime::CGFloat;
 #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]

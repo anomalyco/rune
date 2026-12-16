@@ -8,7 +8,7 @@ mod sys;
 mod types;
 mod wrappers;
 
-pub use crate::runtime::{CGFloat, CGPoint, CGRect, CGSize};
+pub use crate::runtime::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 pub use sys::*;
 pub use types::*;
 pub use wrappers::*;
