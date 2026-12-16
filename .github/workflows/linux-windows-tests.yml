@@ -95,8 +95,8 @@ jobs:
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       # At opt-level=0 with 16 codegen units, compiling `rune` test targets OOMs standard runners;
-      # cap parallel jobs at 2 and pair with opt-level="s" and codegen-units=4 below (matching
-      # macos-tests.yml) to bound rustc/LLVM RSS.
+      # opt-level="s" below matches macos-tests.yml, while CARGO_BUILD_JOBS=2 and codegen-units=4
+      # are stricter than macOS's 4 jobs and default codegen-units to stay within runner RAM.
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -268,8 +268,8 @@ jobs:
     timeout-minutes: 120
     env:
       # At opt-level=0 with 16 codegen units, compiling `rune` test targets OOMs standard runners;
-      # cap parallel jobs at 2 and pair with opt-level="s" and codegen-units=4 below (matching
-      # macos-tests.yml) to bound rustc/LLVM RSS.
+      # opt-level="s" below matches macos-tests.yml, while CARGO_BUILD_JOBS=2 and codegen-units=4
+      # are stricter than macOS's 4 jobs and default codegen-units to stay within runner RAM.
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
