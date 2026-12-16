@@ -181,7 +181,7 @@ impl<'a> GposKern<'a> {
         let words = lookup_list.len().min(65_536).div_ceil(64);
         try_resize_fill(&mut seen_lookups, words, 0u64)?;
         let mut seen_subs = Vec::new();
-        // Caps ignored malformed or non-PairPos subtable entries across overlapping lookups.
+        // Caps ignored malformed, non-PairPos, or duplicate subtable entries across lookups.
         let mut skipped = 0usize;
 
         for &lookup_idx in &lookups {
@@ -228,7 +228,13 @@ impl<'a> GposKern<'a> {
                 };
                 let sub_addr = sub.as_ptr().addr();
                 match seen_subs.binary_search(&sub_addr) {
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        skipped += 1;
+                        if skipped >= MAX_GPOS_KERN_SKIPPED {
+                            break;
+                        }
+                        continue;
+                    }
                     Err(pos) => {
                         reserve_capped(&mut seen_subs, MAX_GPOS_KERN_SUBTABLES)?;
                         seen_subs.insert(pos, sub_addr);

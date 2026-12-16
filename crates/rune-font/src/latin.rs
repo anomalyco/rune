@@ -77,13 +77,17 @@ impl AsciiCache {
         let source = KernSource::for_font(font);
         let mut kern: Option<Box<[i16; ASCII_PAIRS]>> = None;
         if !source.is_none() {
+            let first_occ: [u8; ASCII_LEN] = core::array::from_fn(|i| {
+                gid[..i].iter().position(|&g| g == gid[i]).unwrap_or(i) as u8
+            });
             for l in 0..ASCII_LEN {
                 let lg = GlyphId(gid[l]);
                 if lg.0 == 0 {
                     continue;
                 }
                 let row = l << 7;
-                if let Some(prev_l) = gid[..l].iter().position(|&g| g == lg.0) {
+                let prev_l = first_occ[l] as usize;
+                if prev_l != l {
                     if let Some(ref mut table) = kern {
                         let prev_row = prev_l << 7;
                         table.copy_within(prev_row..prev_row + ASCII_LEN, row);
@@ -98,7 +102,8 @@ impl AsciiCache {
                     if rg.0 == 0 {
                         continue;
                     }
-                    let val = if let Some(prev_r) = gid[..r].iter().position(|&g| g == rg.0) {
+                    let prev_r = first_occ[r] as usize;
+                    let val = if prev_r != r {
                         kern.as_deref().map_or(0, |t| t[row | prev_r])
                     } else {
                         source.pair_value(lg, rg)
@@ -304,6 +309,9 @@ impl LatinKern {
         for (cp, slot) in gids.iter_mut().enumerate() {
             *slot = cmap.map_codepoint(cp as u32).map_or(0, GlyphId::to_u16);
         }
+        let first_occ: [u8; LATIN_LEN] = core::array::from_fn(|i| {
+            gids[..i].iter().position(|&g| g == gids[i]).unwrap_or(i) as u8
+        });
         let mut pairs = Vec::new();
         let mut row_ranges = [(0u32, 0u32); LATIN_LEN];
         let mut row_vals = [0i16; LATIN_LEN];
@@ -313,7 +321,8 @@ impl LatinKern {
                 continue;
             }
             let hi = (l as u16) << 8;
-            if let Some(prev_l) = gids[..l].iter().position(|&g| g == lg.0) {
+            let prev_l = first_occ[l] as usize;
+            if prev_l != l {
                 let (start, end) = row_ranges[prev_l];
                 let start = start as usize;
                 let end = end as usize;
@@ -338,7 +347,8 @@ impl LatinKern {
                 if rg.0 == 0 {
                     continue;
                 }
-                let val = if let Some(prev_r) = gids[..r].iter().position(|&g| g == rg.0) {
+                let prev_r = first_occ[r] as usize;
+                let val = if prev_r != r {
                     row_vals[prev_r]
                 } else {
                     source.pair_value(lg, rg)
