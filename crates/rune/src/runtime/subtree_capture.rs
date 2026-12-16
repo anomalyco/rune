@@ -121,19 +121,6 @@ impl RuntimeCore {
         any
     }
 
-    /// Compatibility forwarder for [`crate::render::runtime_hooks::submit_gpu_subtree_captures`].
-    #[doc(hidden)]
-    #[inline(always)]
-    pub(crate) fn submit_gpu_subtree_captures(
-        &mut self,
-        queue: &mut crate::render::subtree_readback::SubtreeReadbackQueue,
-        gpu: &crate::render::Gpu,
-        renderer: &mut crate::render::Renderer,
-        wake: impl Fn() + Send + Sync + Clone + 'static,
-    ) -> bool {
-        crate::render::runtime_hooks::submit_gpu_subtree_captures(self, queue, gpu, renderer, wake)
-    }
-
     /// Compatibility forwarder for [`crate::render::runtime_hooks::fail_gpu_subtree_captures`].
     #[doc(hidden)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

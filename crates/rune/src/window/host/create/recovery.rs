@@ -279,9 +279,11 @@ impl Host {
     /// window exhausts its bounded `SurfaceRetries` budget on repeated first-present DComp commit
     /// failures.
     pub(in crate::window) fn fail_terminal_rebind_commit(&mut self, reason: String) {
-        self.app
-            .rt_mut()
-            .fail_gpu_subtree_captures(&mut self.subtree_readbacks, &reason);
+        crate::render::runtime_hooks::fail_gpu_subtree_captures(
+            self.app.rt_mut(),
+            &mut self.subtree_readbacks,
+            &reason,
+        );
         self.latch_loss_latch(
             crate::render::loss_latch::GpuFailureKind::SurfaceFailed,
             reason,

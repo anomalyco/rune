@@ -91,7 +91,7 @@ pub(crate) type OverlayBuilder =
 pub(crate) fn make_pending_overlay<T: 'static>(
     build: impl FnOnce() -> (OverlaySpec<T>, T) + Send + 'static,
 ) -> (OverlayBuilder, OverlayHandle<T>) {
-    crate::runtime::hooks::register_overlay();
+    crate::overlay::runtime_hooks::register_overlay();
     let (shared, handle) = OverlayHandle::<T>::pending();
     let builder: OverlayBuilder = Box::new(move |defaults| {
         if shared.core.is_closed() {
@@ -327,7 +327,7 @@ impl OverlayHost {
         app: &AppSpec<S>,
         app_defaults: AppOverlayDefaults,
     ) -> (Self, OverlayHandle<T>) {
-        crate::runtime::hooks::register_overlay();
+        crate::overlay::runtime_hooks::register_overlay();
         let defaults = OverlayDefaults::bare_from_spec(app, app_defaults);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let host = Self::from_shared(spec, state, &defaults, shared);
@@ -340,7 +340,7 @@ impl OverlayHost {
         defaults: &OverlayDefaults,
         shared: Arc<Shared<T>>,
     ) -> Self {
-        crate::runtime::hooks::register_overlay();
+        crate::overlay::runtime_hooks::register_overlay();
         let (core, typed, inherited) = build_parts(spec, state, defaults, shared);
         OverlayHost {
             core,

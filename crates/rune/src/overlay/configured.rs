@@ -27,7 +27,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// non-interactive) and default runtime/platform options.
     pub fn new(name: &'static str, size: (f32, f32), view: fn(&T, &mut Cx<T>) -> El) -> Self {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        crate::runtime::hooks::register_overlay();
+        crate::overlay::runtime_hooks::register_overlay();
         Self {
             name, size, edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: false, view,
             options: OverlayOptions::default(), on_key: None, on_created: None, on_availability: None, poll: None, compositor: None,

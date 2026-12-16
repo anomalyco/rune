@@ -1,18 +1,9 @@
 //! Lazy `OnceLock` dispatch table for custom [`ElementShader`](crate::ElementShader) runtime layer
-//! emission, plus compatibility re-exports for the renderer-typed shader hooks hosted in
-//! [`crate::render::runtime_hooks`].
+//! emission.
 
 use super::HookSlot;
 use crate::render::Instance;
 use crate::runtime::{RuntimeCore, paint};
-
-#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
-pub(crate) use crate::render::runtime_hooks::set_element_shaders;
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use crate::render::runtime_hooks::{apply_prewarm_shaders, set_prewarm_shaders};
-pub(crate) use crate::render::runtime_hooks::{
-    flush_element_shader_statuses, set_sync_element_shaders, watch_element_shaders,
-};
 
 /// Dispatch table for custom [`ElementShader`](crate::ElementShader) runtime layer emission.
 pub(in crate::runtime) struct ShaderHooks {

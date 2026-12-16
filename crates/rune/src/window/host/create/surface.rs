@@ -87,7 +87,11 @@ impl Host {
         } else {
             "GPU device released"
         };
-        self.app.rt_mut().fail_gpu_subtree_captures(&mut self.subtree_readbacks, capture_reason);
+        crate::render::runtime_hooks::fail_gpu_subtree_captures(
+            self.app.rt_mut(),
+            &mut self.subtree_readbacks,
+            capture_reason,
+        );
         self.initial_gpu = None;
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {

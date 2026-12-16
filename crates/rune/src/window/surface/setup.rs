@@ -103,7 +103,7 @@ pub(crate) fn build_renderer(
         params.prewarm_effects,
         gpu.adapter.get_info().device_type,
     ));
-    crate::runtime::hooks::set_prewarm_shaders(&mut renderer, params.prewarm_shaders);
+    crate::render::runtime_hooks::set_prewarm_shaders(&mut renderer, params.prewarm_shaders);
     Ok(renderer)
 }
 

@@ -544,9 +544,16 @@ impl FrameHost for WebFrameHost<'_> {
                     }
                     if rt.has_pending_subtree_captures() {
                         let proxy = self.proxy.clone();
-                        let resolved_now = rt.submit_gpu_subtree_captures(
-                            &mut side.subtree_readbacks, &side.gpu, &mut side.renderer, move || { proxy.send_event(Wake::App).ok(); },
-                        );
+                        let resolved_now =
+                            crate::render::runtime_hooks::submit_gpu_subtree_captures(
+                                rt,
+                                &mut side.subtree_readbacks,
+                                &side.gpu,
+                                &mut side.renderer,
+                                move || {
+                                    proxy.send_event(Wake::App).ok();
+                                },
+                            );
                         if resolved_now || (web_math::needs_device_poll(side.backend) && !side.subtree_readbacks.is_empty()) {
                             self.r.frame_touch.mark_full();
                         }

@@ -294,15 +294,18 @@ pub(crate) fn prepare_gpu_resources_with(
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
     #[cfg(feature = "media")]
     if async_surfaces {
-        crate::runtime::hooks::build_gpu_surfaces(renderer, &gpu.device, rt);
+        crate::render::runtime_hooks::build_gpu_surfaces(renderer, &gpu.device, rt);
     }
     before_surfaces(renderer, rt);
     #[cfg(feature = "media")]
-    crate::runtime::hooks::prepare_gpu_surfaces(renderer, &gpu.device, &gpu.queue, rt, size);
+    crate::render::runtime_hooks::prepare_gpu_surfaces(renderer, &gpu.device, &gpu.queue, rt, size);
     #[cfg(not(feature = "media"))]
     let _ = size;
     sync_effect_slices(renderer, rt);
-    crate::runtime::hooks::set_sync_element_shaders(renderer, rt.has_pending_frame_captures());
+    crate::render::runtime_hooks::set_sync_element_shaders(
+        renderer,
+        rt.has_pending_frame_captures(),
+    );
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }
@@ -318,7 +321,7 @@ pub(crate) fn flush_element_shader_statuses(
     gpu: &Gpu,
     rt: &mut RuntimeCore,
 ) -> bool {
-    crate::runtime::hooks::flush_element_shader_statuses(renderer, gpu, rt)
+    crate::render::runtime_hooks::flush_element_shader_statuses(renderer, gpu, rt)
 }
 
 /// Registers `rt`'s watched shader hashes on `renderer` so queued or in-flight background
@@ -330,7 +333,7 @@ pub(crate) fn watch_element_shaders(
     gpu: &Gpu,
     rt: &mut RuntimeCore,
 ) {
-    crate::runtime::hooks::watch_element_shaders(renderer, gpu, rt);
+    crate::render::runtime_hooks::watch_element_shaders(renderer, gpu, rt);
 }
 
 /// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices from
