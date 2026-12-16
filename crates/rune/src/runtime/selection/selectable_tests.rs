@@ -369,3 +369,61 @@ fn copy_text_preserves_blank_lines_across_mounted_and_unmounted_paths() {
     assert_eq!(vrt.copy_text().as_deref(), Some(expected_virt));
     assert_eq!(finish_copy(&vrt), expected_virt);
 }
+
+#[test]
+fn trim_uncopied_in_and_with_trailing_space_if_stay_on_utf8_char_boundaries() {
+    let padded = "\u{202f}café\u{202f}";
+    assert_eq!(super::trim_uncopied_in(padded, &[(0, 2), (9, 11)], (0, padded.len())), (3, 8));
+    assert_eq!(super::trim_uncopied_in(padded, &[(1, 3), (8, 10)], (0, padded.len())), (3, 8));
+    assert_eq!(&padded[3..8], "café");
+
+    assert_eq!(super::trim_uncopied_in("éa", &[(0, 1)], (0, 3)), (2, 3));
+    assert_eq!(super::trim_uncopied_in("éa", &[(1, 2)], (0, 3)), (2, 3));
+    assert_eq!(super::trim_uncopied_in("café", &[(4, 5)], (0, 5)), (0, 3));
+    assert_eq!(super::trim_uncopied_in("café", &[(3, 4)], (0, 5)), (0, 3));
+    assert_eq!(super::trim_uncopied_in("é", &[(0, 1)], (0, 2)), (0, 2));
+    assert_eq!(super::trim_uncopied_in("é", &[(0, 1)], (0, 1)), (0, 0));
+    assert_eq!(super::trim_uncopied_in("éa", &[], (1, 3)), (0, 3));
+    assert_eq!(super::trim_uncopied_in("aé", &[], (0, 2)), (0, 1));
+    assert_eq!(super::trim_uncopied_in("aé", &[(0, 1)], (3, 1)), (3, 1));
+    assert_eq!(super::trim_uncopied_in("éa", &[(1, 1), (2, 1)], (0, 3)), (0, 3));
+    assert_eq!(super::trim_uncopied_in("abXcd", &[(1, 2), (0, 1), (3, 4), (4, 5)], (0, 5)), (2, 3));
+    assert_eq!(super::trim_uncopied_in("café", &[(4, u32::MAX)], (0, 99)), (0, 3));
+
+    let sample = "aé🦀";
+    let span_sets: [&[(u32, u32)]; 4] = [&[], &[(0, 1), (4, 5)], &[(1, 2), (2, 3)], &[(0, 100)]];
+    for spans in span_sets {
+        for raw_a in 0..=sample.len() + 2 {
+            for raw_b in 0..=sample.len() + 2 {
+                let (a, b) = super::trim_uncopied_in(sample, spans, (raw_a, raw_b));
+                assert!(
+                    sample.is_char_boundary(a) && sample.is_char_boundary(b),
+                    "spans={spans:?} raw=({raw_a}, {raw_b}) -> ({a}, {b})"
+                );
+                if raw_a <= raw_b {
+                    assert!(a <= b && sample.get(a..b).is_some());
+                }
+            }
+        }
+    }
+
+    let line = "café  —";
+    assert_eq!(super::units::with_trailing_space_if(line, (0, 5), true), (0, 7));
+    assert_eq!(super::units::with_trailing_space_if(line, (0, 5), false), (0, 5));
+    assert_eq!(super::units::with_trailing_space_if(line, (0, 4), true), (0, 4));
+    assert_eq!(super::units::with_trailing_space_if(line, (4, 5), true), (4, 5));
+    assert_eq!(super::units::with_trailing_space_if(line, (4, 8), true), (4, 8));
+    assert_eq!(super::units::with_trailing_space_if(line, (7, 8), true), (7, 8));
+    assert_eq!(super::units::with_trailing_space_if(line, (5, 2), true), (5, 2));
+    assert_eq!(super::units::with_trailing_space_if(line, (0, 99), true), (0, 99));
+    assert_eq!(super::units::with_trailing_space_if(line, (99, 100), true), (99, 100));
+
+    for a in 0..=line.len() + 2 {
+        for b in 0..=line.len() + 2 {
+            let got = super::units::with_trailing_space_if(line, (a, b), true);
+            if !line.is_char_boundary(a) || !line.is_char_boundary(b) || a > b {
+                assert_eq!(got, (a, b), "invalid range ({a}, {b}) must be returned unchanged");
+            }
+        }
+    }
+}

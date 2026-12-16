@@ -342,3 +342,142 @@ fn word_at_point_handles_out_of_bounds_non_finite_hidden_inert_and_occluded_text
         }
     }
 }
+
+#[test]
+fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight_boxes() {
+    use crate::{PositionedText, TextHighlight, positioned_text};
+
+    let raw = "éhelloé";
+    let rects: Vec<[f32; 4]> = raw
+        .chars()
+        .enumerate()
+        .map(|(k, _)| [10.0 + k as f32 * 10.0, 10.0, 10.0, 20.0])
+        .collect();
+    let page = PositionedText::new(raw, rects).view_box(200.0, 60.0);
+
+    let mut rt = Runtime::new(
+        page,
+        |page: &PositionedText, _| {
+            let style = TextStyle::new(15.0, 400.0);
+            col()
+                .size(320.0, 260.0)
+                .child(
+                    positioned_text(page)
+                        .key("pos")
+                        .size(200.0, 60.0)
+                        .uncopied(0..1)
+                        .uncopied(8..9),
+                )
+                .child(
+                    text("éhelloé")
+                        .key("plain_uncopied")
+                        .font(style)
+                        .uncopied(0..1)
+                        .uncopied(8..9),
+                )
+                .child(
+                    col().key("sec_wrap").secure().child(
+                        text("secret word")
+                            .key("sec_child")
+                            .font(style)
+                            .text_highlight(TextHighlight::new(0..6, Color::WHITE).key("sec-mark")),
+                    ),
+                )
+                .child(
+                    text("public word")
+                        .key("pub_text")
+                        .font(style)
+                        .text_highlight(TextHighlight::new(100..110, Color::WHITE).key("dup-mark"))
+                        .text_highlight(TextHighlight::new(0..6, Color::WHITE).key("dup-mark")),
+                )
+                .child(
+                    col().key("unmount_wrap").child(
+                        text("gone word")
+                            .key("gone_text")
+                            .font(style)
+                            .text_highlight(TextHighlight::new(0..4, Color::WHITE).key("gone-mark")),
+                    ),
+                )
+                .child(
+                    text("live word")
+                        .key("gone_live")
+                        .font(style)
+                        .text_highlight(TextHighlight::new(0..4, Color::WHITE).key("gone-mark")),
+                )
+        },
+        (320.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // PositionedText trims leading/trailing uncopied ranges (including mid-UTF-8 offsets).
+    let pos_rect = element_rect(&rt, "pos");
+    let pos_y = pos_rect[1] + 20.0;
+    assert_eq!(rt.core().word_at_point(pos_rect[0] + 15.0, pos_y), None);
+    assert_eq!(
+        rt.core().word_at_point(pos_rect[0] + 45.0, pos_y).map(|h| h.word),
+        Some("hello".to_owned()),
+    );
+    assert_eq!(rt.core().word_at_point(pos_rect[0] + 75.0, pos_y), None);
+
+    // Regular text also trims mid-UTF-8 uncopied ranges without panicking.
+    let plain_rect = element_rect(&rt, "plain_uncopied");
+    let plain_words: Vec<String> = scan_words_in_rect(&rt, plain_rect)
+        .into_iter()
+        .map(|h| h.word)
+        .collect();
+    assert_eq!(plain_words, vec!["hello"]);
+
+    let node_idx = |core: &RuntimeCore, key: &str| {
+        core.tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node {key:?}"))
+    };
+
+    let (gone_wrap_idx, gone_live_idx) = {
+        let core = rt.core();
+        let pos_idx = node_idx(core, "pos");
+        let plain_idx = node_idx(core, "plain_uncopied");
+        assert_eq!(core.unit_in(pos_idx, 3, Unit::Word), (2, 7));
+        assert_eq!(core.unit_in(plain_idx, 3, Unit::Word), (2, 7));
+
+        let sec_wrap_idx = node_idx(core, "sec_wrap");
+        let sec_idx = node_idx(core, "sec_child");
+        let pub_idx = node_idx(core, "pub_text");
+        let gone_wrap_idx = node_idx(core, "unmount_wrap");
+        let gone_idx = node_idx(core, "gone_text");
+        let gone_live_idx = node_idx(core, "gone_live");
+
+        // Descendant inherits security from `sec_wrap` without setting `is_secure()` itself.
+        assert!(!core.tree.nodes[sec_idx].is_secure());
+        let sec_target = core.tree.nodes[sec_idx].target;
+        let prefix = &core.tree.nodes[..=sec_idx];
+        assert!(!std::ptr::eq(prefix, core.tree.nodes.as_slice()));
+
+        assert!(core.highlight_boxes(sec_idx, sec_target).is_empty());
+        assert!(core.highlight_boxes_in(prefix, sec_idx, sec_target, 1.0).is_empty());
+        assert_eq!(core.highlight_inline_target_in(&core.tree.nodes, None, "sec-mark"), None);
+        assert_eq!(core.highlight_inline_target_in(prefix, None, "sec-mark"), None);
+        assert_eq!(core.highlight_target_in(&core.tree.nodes, None, "sec-mark"), None);
+        assert_eq!(core.highlight_target_in(prefix, None, "sec-mark"), None);
+        assert_eq!(core.highlight_target_in_subtree(sec_wrap_idx, "sec-mark"), None);
+        assert_eq!(core.find_highlight_box("sec-mark"), None);
+
+        // `find_highlight_box` skips an earlier empty/out-of-range highlight with the same key.
+        let (found_idx, dup_box) = core
+            .find_highlight_box("dup-mark")
+            .expect("second matching highlight with the same key must resolve");
+        assert_eq!(found_idx, pub_idx);
+        assert!(dup_box[2] > dup_box[0] && dup_box[3] > dup_box[1], "dup_box={dup_box:?}");
+
+        assert_eq!(core.find_highlight_box("gone-mark").map(|(i, _)| i), Some(gone_idx));
+        (gone_wrap_idx, gone_live_idx)
+    };
+
+    // Unmounting an ancestor hides its descendant highlight so `find_highlight_box` moves on.
+    let gone_wrap_id = rt.core().tree.nodes[gone_wrap_idx].id;
+    rt.core_mut().scene.unmount(gone_wrap_id);
+    assert_eq!(rt.core().find_highlight_box("gone-mark").map(|(i, _)| i), Some(gone_live_idx));
+}

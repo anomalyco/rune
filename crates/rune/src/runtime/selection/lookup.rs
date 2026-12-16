@@ -94,7 +94,7 @@ fn resolve_drawn_word(
         }
         let mut range = selectable::unit_at(text, content_byte, Unit::Word);
         if !spec.cold.uncopied.is_empty() {
-            range = selectable::trim_uncopied(&spec.cold.uncopied, range);
+            range = selectable::trim_uncopied_in(text, &spec.cold.uncopied, range);
         }
         let (a, b) = range;
         // If elision cut through this word, keep only the visible portion.
@@ -121,7 +121,7 @@ fn resolve_drawn_word(
         }
         let mut range = selectable::unit_at(text, drawn_byte, Unit::Word);
         if !spec.cold.uncopied.is_empty() {
-            range = selectable::trim_uncopied(&spec.cold.uncopied, range);
+            range = selectable::trim_uncopied_in(text, &spec.cold.uncopied, range);
         }
         let (a, b) = range;
         let slice = text.get(a..b)?;
@@ -326,7 +326,13 @@ impl RuntimeCore {
         if byte >= text.len() {
             return None;
         }
-        let (a, b) = selectable::unit_at(text, byte, Unit::Word);
+        let mut range = selectable::unit_at(text, byte, Unit::Word);
+        if let Some(t) = n.text()
+            && !t.cold.uncopied.is_empty()
+        {
+            range = selectable::trim_uncopied_in(text, &t.cold.uncopied, range);
+        }
+        let (a, b) = range;
         let slice = text.get(a..b)?;
         if !is_lookup_word(slice) {
             return None;

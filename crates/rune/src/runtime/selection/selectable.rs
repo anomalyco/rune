@@ -69,6 +69,43 @@ pub(in crate::runtime) fn trim_uncopied(uncopied: &[(u32, u32)], (mut a, mut b):
     if a < b { (a, b) } else { r0 }
 }
 
+/// Like [`trim_uncopied`], aligning endpoints with `floor_char_boundary` and each [`El::uncopied`]
+/// span with `floor_char_boundary` start and `ceil_char_boundary` end inside `text`.
+pub(in crate::runtime) fn trim_uncopied_in(
+    text: &str,
+    uncopied: &[(u32, u32)],
+    (raw_a, raw_b): (usize, usize),
+) -> (usize, usize) {
+    let len = text.len();
+    let mut a = text.floor_char_boundary(raw_a.min(len));
+    let mut b = text.floor_char_boundary(raw_b.min(len));
+    let r0 = (a, b);
+    if a >= b || uncopied.is_empty() {
+        return r0;
+    }
+    let span = |&(raw_s, raw_e): &(u32, u32)| {
+        (raw_s < raw_e).then(|| {
+            (
+                text.floor_char_boundary((raw_s as usize).min(len)),
+                text.ceil_char_boundary((raw_e as usize).min(len)),
+            )
+        })
+    };
+    while let Some(e) = uncopied.iter().find_map(|r| {
+        let (s, e) = span(r)?;
+        (s <= a && a < e && a < b).then_some(e)
+    }) {
+        a = e.min(b);
+    }
+    while let Some(s) = uncopied.iter().find_map(|r| {
+        let (s, e) = span(r)?;
+        (s < b && b <= e && a < b).then_some(s)
+    }) {
+        b = s.max(a);
+    }
+    if a < b { (a, b) } else { r0 }
+}
+
 /// Node `i`'s selected bytes among `ranges` (from `selection_ranges`).
 pub(in crate::runtime) fn range_in(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
     ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2))
@@ -129,9 +166,10 @@ impl RuntimeCore {
 
     /// The range of `unit` at byte `at` of node `i`'s text, a word without uncopied ends.
     pub(in crate::runtime) fn unit_in(&self, i: usize, at: usize, unit: Unit) -> (usize, usize) {
-        let r = unit_at(self.content_of(i), at, unit);
-        match (unit, &self.tree.nodes[i].text()) {
-            (Unit::Word, Some(t)) if !t.cold.uncopied.is_empty() => trim_uncopied(&t.cold.uncopied, r),
+        let content = self.content_of(i);
+        let r = unit_at(content, at, unit);
+        match (unit, self.tree.nodes[i].text()) {
+            (Unit::Word, Some(t)) if !t.cold.uncopied.is_empty() => trim_uncopied_in(content, &t.cold.uncopied, r),
             _ => r,
         }
     }
@@ -264,12 +302,13 @@ impl RuntimeCore {
             Some(b) => n.path.strip_prefix(self.tree.nodes[b].path.as_str()).and_then(|p| p.strip_prefix('/')).unwrap_or(&n.path).to_owned(),
             None => n.path.to_string(),
         };
-        let len = self.content_of(i).len();
+        let raw = self.content_of(i);
+        let len = raw.len();
         let (full_a, full_b) = n.text().filter(|t| !t.cold.uncopied.is_empty())
-            .map_or((0, len), |t| trim_uncopied(&t.cold.uncopied, (0, len)));
+            .map_or((0, len), |t| trim_uncopied_in(raw, &t.cold.uncopied, (0, len)));
         let whole = !range.is_empty() && len > 0 && range.start <= full_a && range.end >= full_b;
         let text = n.text().and_then(|t| t.copy_slice(range.start as u32, range.end as u32)).unwrap_or_default();
-        let content = self.content_of(i).get(range.clone()).unwrap_or_default().to_owned();
+        let content = raw.get(range.clone()).unwrap_or_default().to_owned();
         SelectedText { path, key: n.key.as_deref().map(str::to_owned), range, len, whole, text, content }
     }
 
