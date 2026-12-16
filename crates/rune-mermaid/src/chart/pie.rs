@@ -74,7 +74,14 @@ const SWATCH: f32 = 12.0;
 pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
     let small = small(paint);
     let pct_font = bold(small);
-    let total: f64 = p.slices.iter().map(|s| s.1).sum();
+    let max_v = p.slices.iter().map(|s| s.1).fold(0.0_f64, f64::max);
+    if !max_v.is_finite() || max_v <= 0.0 {
+        return None;
+    }
+    let norm_total: f64 = p.slices.iter().map(|s| s.1 / max_v).sum();
+    if !norm_total.is_finite() || norm_total <= 0.0 {
+        return None;
+    }
     let names: Vec<Measured> = p.slices.iter().map(|s| measure(&s.0, paint.font)).collect();
     let values: Vec<Option<Measured>> = p.slices.iter().map(|s| p.show_data.then(|| measure(&number(s.1), paint.font))).collect();
     let row_h = paint.font.line_height.max(SWATCH) + 6.0;
@@ -96,7 +103,8 @@ pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
     let mut a = -90.0f32;
     let mut edges = Vec::with_capacity(p.slices.len());
     for (i, s) in p.slices.iter().enumerate() {
-        let sweep = (s.1 / total) as f32 * 360.0;
+        let frac = (s.1 / max_v) / norm_total;
+        let sweep = frac as f32 * 360.0;
         let steps = ((sweep / 4.0).ceil() as usize).max(2);
         let mut pts = arc(centre, R, R, a, a + sweep, steps);
         if p.slices.len() > 1 {
@@ -114,7 +122,7 @@ pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
     }
     let mut a = -90.0f32;
     for (i, s) in p.slices.iter().enumerate() {
-        let frac = s.1 / total;
+        let frac = (s.1 / max_v) / norm_total;
         let sweep = frac as f32 * 360.0;
         let m = measure(&format!("{:.0}%", frac * 100.0), pct_font);
         // Only where the slice is wide enough at that radius to hold it.

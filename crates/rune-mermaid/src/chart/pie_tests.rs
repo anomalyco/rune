@@ -40,3 +40,14 @@ fn draws_percentages_and_a_legend() {
     let budget = format!("pie\n{}", (0..=MAX_ITEMS).map(|i| format!("\"s{i}\" : 1")).collect::<Vec<_>>().join("\n"));
     assert!(crate::parse(&budget).is_none());
 }
+
+#[test]
+fn draws_huge_equal_slices_as_fifty_percent() {
+    let paint = DiagramStyle::neutral(false);
+    let s = crate::scene("pie\n\"A\" : 1e308\n\"B\" : 1e308", &paint, None).unwrap();
+    assert!(s.size.iter().all(|v| v.is_finite() && *v > 0.0));
+    let fifties = s.labels.iter().filter(|l| l.text == "50%").count();
+    assert_eq!(fifties, 2, "{:?}", s.labels.iter().map(|l| &l.text).collect::<Vec<_>>());
+    let zero = Pie { title: None, show_data: false, slices: vec![("Z".into(), 0.0)] };
+    assert!(draw(&zero, &paint).is_none());
+}

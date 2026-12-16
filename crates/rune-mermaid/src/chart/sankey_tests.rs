@@ -38,3 +38,22 @@ fn flows_run_left_to_right() {
     assert!(at("Solar")[0] < at("Grid")[0] && at("Grid")[0] < at("Homes")[0]);
     assert!(s.labels.iter().any(|l| l.text == "Grid 30"), "a node shows its flow");
 }
+
+#[test]
+fn scales_tall_columns_and_large_flows_without_overflow() {
+    let paint = DiagramStyle::neutral(true);
+    let tall_src = format!(
+        "sankey-beta\n{}",
+        (0..28).map(|i| format!("Src,T{i},1")).collect::<Vec<_>>().join("\n"),
+    );
+    let tall = crate::scene(&tall_src, &paint, None).unwrap();
+    assert!(tall.size.iter().all(|v| v.is_finite() && *v > 0.0));
+    assert!(tall.size[1] > 450.0, "tall column height={}", tall.size[1]);
+
+    let inf = DiagramStyle { max_width: f32::INFINITY, ..paint };
+    let huge = crate::scene("sankey-beta\nA,C,2e38\nB,C,2e38\nC,D,2e38\nC,E,2e38", &inf, None).unwrap();
+    assert!(huge.size.iter().all(|v| v.is_finite() && *v > 0.0));
+    assert!(huge.labels.iter().all(|l| l.at[0].is_finite() && l.at[1].is_finite()));
+    let y_of = |prefix: &str| huge.labels.iter().find(|l| l.text.starts_with(prefix)).unwrap().at[1];
+    assert!((y_of("A ") - y_of("B ")).abs() > 100.0, "flows should stay proportional");
+}

@@ -279,11 +279,12 @@ const PITCH: f32 = 28.0;
 pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
     let small = small(paint);
     let bold = bold(small);
-    let w = room(paint);
+    let raw_w = room(paint);
+    let w = if raw_w.is_finite() { raw_w.max(120.0) } else { 646.0 };
     // One pass splits vertical markers from bar rows, keeping each side in source order.
     let (marks, rows): (Vec<&Task>, Vec<&Task>) = g.tasks.iter().partition(|t| t.tags.vert);
     let side = (w * 0.28).floor();
-    let titles: Vec<Measured> = g.sections.iter().map(|s| measure_wrap(s, bold, side - 16.0)).collect();
+    let titles: Vec<Measured> = g.sections.iter().map(|s| measure_wrap(s, bold, (side - 16.0).max(24.0))).collect();
     let left = rows.iter().filter_map(|t| t.section)
         .map(|s| titles[s].size[0] + 16.0)
         .fold(0.0, f32::max)

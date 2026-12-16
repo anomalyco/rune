@@ -45,3 +45,26 @@ fn runs_across_until_it_would_not_fit() {
     assert!(y("2001") > y("2000") && y("2011") > y("2010"), "top to bottom");
     assert!(down.size[0] <= crate::canvas::room(&paint) + 2.01);
 }
+
+#[test]
+fn caps_trailing_sections_and_handles_infinite_width() {
+    let sections = format!(
+        "timeline\n2024 : Launch\n{}",
+        (0..MAX_ITEMS).map(|i| format!("section S{i}")).collect::<Vec<_>>().join("\n"),
+    );
+    assert_eq!(
+        crate::try_parse_with(&sections, MAX_ITEMS).err(),
+        Some(crate::MermaidError::ItemLimitExceeded { diagram: "timeline".into(), limit: MAX_ITEMS, kind: "items" }),
+    );
+    assert!(crate::try_parse_with("timeline\n2024 : Launch\nsection S0", 3).is_ok());
+    assert_eq!(
+        crate::try_parse_with("timeline\n2024 : Launch\nsection S0\nsection S1", 3).err(),
+        Some(crate::MermaidError::ItemLimitExceeded { diagram: "timeline".into(), limit: 3, kind: "items" }),
+    );
+    let inf = DiagramStyle { max_width: f32::INFINITY, ..DiagramStyle::neutral(false) };
+    for src in ["timeline\n2020 : A\n2021 : B", "timeline TD\nsection S\n2020 : A long event description"] {
+        let s = crate::scene(src, &inf, None).unwrap();
+        assert!(s.size.iter().all(|v| v.is_finite() && *v > 0.0), "{src:?}: {:?}", s.size);
+        assert!(s.labels.iter().all(|l| l.at[0].is_finite() && l.at[1].is_finite()));
+    }
+}
