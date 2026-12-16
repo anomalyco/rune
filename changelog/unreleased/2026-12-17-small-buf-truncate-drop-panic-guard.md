@@ -1,0 +1,1 @@
+- **Guard inline `SmallBuf::clear` and `SmallBuf::truncate` against `Drop` panics (`rune-alloc`):** Route `clear` through `truncate(0)` and drain remaining inline trailing slots via a `TruncateGuard` unwind guard so a panicking element destructor never strands `Some(T)` values outside `0..len`.
