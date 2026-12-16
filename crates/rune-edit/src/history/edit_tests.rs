@@ -225,6 +225,77 @@ mod disjoint_hunk_tests {
     }
 
     #[test]
+    fn shift_cancelling_disjoint_amend_leaves_no_phantom_undo_step() {
+        // Delete first `'a'` and amend back to `"aaaa"` produces disjoint hunks that restore the
+        // original document and must cancel without leaving a phantom undo step.
+        let mut e = TextEdit::new("aaaa");
+        e.set_selection(0, 1);
+        e.insert("");
+        assert_eq!(e.text, "aaa");
+        e.amend_text("aaaa");
+        assert_eq!(e.text, "aaaa");
+        assert_eq!(e.history_len(), (0, 0));
+        assert_history_bytes_consistent(&e);
+
+        // Reverse direction (insert at start, remove at end via amend) cancels the same way.
+        let mut ins = TextEdit::new("aaaa");
+        ins.set_caret(0);
+        ins.insert("a");
+        ins.amend_text("aaaa");
+        assert_eq!(ins.text, "aaaa");
+        assert_eq!(ins.history_len(), (0, 0));
+        assert_history_bytes_consistent(&ins);
+
+        // Periodic multi-byte UTF-8 and non-empty outer prefix/suffix also cancel cleanly.
+        let mut utf8 = TextEdit::new("ZéxéxZ");
+        utf8.set_selection(1, 4);
+        utf8.insert("");
+        utf8.amend_text("ZéxéxZ");
+        assert_eq!(utf8.text, "ZéxéxZ");
+        assert_eq!(utf8.history_len(), (0, 0));
+        assert_history_bytes_consistent(&utf8);
+
+        // A late distinct byte still keeps the disjoint step rather than falsely cancelling.
+        let late_orig = format!("{}ba", "a".repeat(256));
+        let mut late = TextEdit::new(late_orig.clone());
+        late.set_selection(0, 1);
+        late.insert("");
+        let mut late_next = late.text.clone();
+        late_next.push('a');
+        late.amend_text(late_next);
+        assert_eq!(late.history_len(), (1, 0));
+        assert_eq!(late.history.undo.back().expect("step").extra.len(), 1);
+        late.undo();
+        assert_eq!(late.text, late_orig);
+
+        // 10 MiB `'a'` buffer with a distinct byte keeps tiny disjoint hunks and stops on the
+        // first mismatch without touching the rest of the gap.
+        let n = 10 * 1024 * 1024;
+        let mut bytes = vec![b'a'; n];
+        bytes[16] = b'b';
+        let orig = String::from_utf8(bytes).expect("ascii");
+        let mut big = TextEdit::new(orig.clone());
+        big.set_selection(0, 1);
+        big.insert("");
+        let mut next = big.text.clone();
+        next.push('a');
+        big.amend_text(next);
+        let edited = big.text.clone();
+        assert_eq!(big.history_len(), (1, 0));
+        assert_eq!(big.history.undo.back().expect("step").extra.len(), 1);
+        assert!(
+            big.history.unique_bytes() < 1024,
+            "expected disjoint hunks to stay tiny, got {} bytes",
+            big.history.unique_bytes()
+        );
+        assert_history_bytes_consistent(&big);
+        big.undo();
+        assert!(big.text == orig, "undo must restore original 10 MiB text");
+        big.redo();
+        assert!(big.text == edited, "redo must restore amended 10 MiB text");
+    }
+
+    #[test]
     fn disjoint_hunks_multibyte_utf8_round_trip() {
         let mut e = TextEdit::new("éa中b😀");
         e.set_selection(7, 11);

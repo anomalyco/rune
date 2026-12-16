@@ -64,6 +64,79 @@ impl Change {
         out
     }
 
+    /// Whether applying this step's hunks in reverse to `after` yields the exact same bytes as
+    /// `after` (for example, shift-cancelling disjoint edits such as deleting the first `'a'` of
+    /// `"aaaa"` and appending `'a'` at the end). Callers must ensure `self.leads_to(after, true)`.
+    /// Allocates nothing; exits in O(k) when the net byte delta is non-zero and on the first
+    /// differing byte otherwise.
+    pub(crate) fn is_identity_against_after(&self, after: &str) -> bool {
+        if self.extra.is_empty() {
+            return self.removed.as_str() == self.inserted.as_str();
+        }
+        let bytes = after.as_bytes();
+        if self.lens[0] != self.lens[1] || self.lens[1] != bytes.len() {
+            return false;
+        }
+        let (mut total_rem, mut total_ins) = (0usize, 0usize);
+        for h in self.hunks() {
+            let Some(rem) = total_rem.checked_add(h.removed.len()) else {
+                return false;
+            };
+            let Some(ins) = total_ins.checked_add(h.inserted.len()) else {
+                return false;
+            };
+            total_rem = rem;
+            total_ins = ins;
+        }
+        if total_rem != total_ins {
+            return false;
+        }
+        let mut delta = 0isize;
+        let mut gap_start = self.at;
+        let mut after_pos = self.at;
+        for h in self.hunks() {
+            let Some(ins_start) = shift_offset(h.at, delta) else {
+                return false;
+            };
+            let Some(ins_end) = ins_start.checked_add(h.inserted.len()) else {
+                return false;
+            };
+            if bytes.get(ins_start..ins_end) != Some(h.inserted.as_bytes()) {
+                return false;
+            }
+            let Some(gap) = bytes.get(gap_start..ins_start) else {
+                return false;
+            };
+            let Some(after_gap_end) = after_pos.checked_add(gap.len()) else {
+                return false;
+            };
+            if gap_start != after_pos && bytes.get(after_pos..after_gap_end) != Some(gap) {
+                return false;
+            }
+            after_pos = after_gap_end;
+            let rem = h.removed.as_bytes();
+            let Some(after_rem_end) = after_pos.checked_add(rem.len()) else {
+                return false;
+            };
+            if !rem.is_empty() && bytes.get(after_pos..after_rem_end) != Some(rem) {
+                return false;
+            }
+            after_pos = after_rem_end;
+            gap_start = ins_end;
+            let Some(next_delta) = update_delta(delta, h.inserted.len(), h.removed.len()) else {
+                return false;
+            };
+            delta = next_delta;
+        }
+        delta == 0 && after_pos == gap_start
+    }
+
+    /// Replaces all stored text hunks with a single empty hunk while leaving shifts and metadata
+    /// untouched.
+    pub(crate) fn clear_hunks(&mut self) {
+        self.store_hunks(Vec::new());
+    }
+
     /// Whether `self` changes text and `next_at..next_at + next_rem_len` (in after-document
     /// coordinates) is separated by at least one untouched byte from every hunk of `self`.
     pub(crate) fn is_disjoint_from(&self, next_at: usize, next_rem_len: usize) -> bool {
@@ -368,7 +441,8 @@ fn merge_cluster(
     let sum_old_ins: usize = old_cluster.iter().map(|(h, _, _)| h.inserted.len()).sum();
     let mut removed = Wiped(String::with_capacity(span - sum_old_ins + sum_old_rem));
     let mut cursor = win_s;
-    for (h, &hs, &he) in old_cluster {
+    for (h, hs, he) in old_cluster {
+        let (hs, he) = (*hs, *he);
         removed.push_str(&mid[cursor - win_s..hs - win_s]);
         removed.push_str(h.removed.as_str());
         cursor = he;

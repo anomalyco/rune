@@ -399,6 +399,9 @@ impl TextEdit {
                         }
                     }
                     last.join_with(amend, |s, e| &old[s..e]);
+                    if !last.extra.is_empty() && last.is_identity_against_after(&self.text) {
+                        last.clear_hunks();
+                    }
                     let unchanged = last.removed.is_empty()
                         && last.inserted.is_empty()
                         && last.extra.is_empty()
