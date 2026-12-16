@@ -13,7 +13,7 @@ mod x86;
 #[cfg(test)]
 mod lanes_tests;
 
-use super::raster::LCD_MEAN_ENTRIES;
+use super::raster::{LCD_MEAN_ENTRIES, unit_opacity};
 
 /// Adding 1.5 × 2²³ to a float in [0, 255] rounds it to an integer, ties to even, in the default
 /// rounding mode, and leaves that integer in the low mantissa bits.
@@ -162,6 +162,8 @@ pub(super) fn over_lcd_row(
 /// `col[3] == 1.0`, without leaking sharp destination pixels when `col[3] < 1.0`.
 #[inline]
 pub(super) fn lerp_rgba(p: &mut [u8], col: [f32; 4], cov: f32) {
+    let cov = unit_opacity(cov);
+    if cov <= 0.0 { return; }
     let s = [steps(col[2] * cov), steps(col[1] * cov), steps(col[0] * cov), steps(col[3] * cov)];
     let keep = 1.0 - steps(cov) / 255.0;
     for ch in 0..4 { p[ch] = q(s[ch] + p[ch] as f32 * keep); }
@@ -256,7 +258,11 @@ pub(super) fn composite_row_mode(
     opacity: f32,
     mode: crate::render::BlendMode,
 ) {
+    let opacity = unit_opacity(opacity);
     if mode.is_normal() {
+        if opacity <= 0.0 {
+            return;
+        }
         if opacity == 1.0 {
             composite_row(row, src);
         } else {
@@ -265,11 +271,23 @@ pub(super) fn composite_row_mode(
         return;
     }
     let skip_zero = mode.preserves_transparent_source();
+    if opacity <= 0.0 && skip_zero {
+        return;
+    }
     for (p, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
         if skip_zero && *s == [0.0; 4] {
             continue;
         }
-        let c = if opacity == 1.0 { *s } else { s.map(|v| v * opacity) };
+        let c = if opacity <= 0.0 {
+            [0.0; 4]
+        } else if opacity == 1.0 {
+            *s
+        } else {
+            s.map(|v| {
+                let scaled = v * opacity;
+                if scaled.is_nan() { 0.0 } else { scaled }
+            })
+        };
         if skip_zero && c == [0.0; 4] {
             continue;
         }

@@ -663,7 +663,7 @@ fn write_opaque_and_lerp_row_simd_match_scalar_across_tails_and_edge_alphas() {
 
 #[test]
 fn nan_and_inf_inputs_preserve_destination_and_match_across_simd_and_scalar_tails() {
-    use super::over_rgba;
+    use super::{composite_row_mode, over_rgba};
     use crate::render::cpu_boot::raster::{F16_MAX, f16, f16x4, sanitize_layer_rgba, unit_opacity};
 
     let payload_nan = f32::from_bits(0x7fc0_00ff);
@@ -711,6 +711,10 @@ fn nan_and_inf_inputs_preserve_destination_and_match_across_simd_and_scalar_tail
     assert_eq!(px, seed_px);
     lerp_rgba(&mut px, [payload_nan; 4], payload_nan);
     assert_eq!(px, seed_px);
+    for cov in [f32::NEG_INFINITY, -1.0, -0.0, 0.0] {
+        lerp_rgba(&mut px, [f32::NEG_INFINITY; 4], cov);
+        assert_eq!(px, seed_px);
+    }
 
     let good_lut = channel_lut(1.0);
     let mut bad_lut = good_lut;
@@ -747,13 +751,20 @@ fn nan_and_inf_inputs_preserve_destination_and_match_across_simd_and_scalar_tail
         lanes::over_row(&mut got, &Src::new([payload_nan; 4]));
         assert_eq!(got, seed, "over_row NaN w={w}");
 
-        for opacity in [payload_nan, f32::NEG_INFINITY, 0.0, 0.5, f32::INFINITY] {
+        for opacity in [payload_nan, f32::NEG_INFINITY, -1.0, -0.0, 0.0, 0.5, 1.5, f32::INFINITY] {
             let (mut want_c, mut got_c) = (seed.clone(), seed.clone());
             scalar::composite_row_by(&mut want_c, &src_f32, opacity);
             lanes::composite_row_by(&mut got_c, &src_f32, opacity);
             assert_eq!(got_c, want_c, "composite_row_by w={w} opacity={opacity:?}");
             if opacity.is_nan() || opacity <= 0.0 {
                 assert_eq!(got_c, seed, "composite_row_by must preserve dst w={w} opacity={opacity:?}");
+                let mut got_cm = seed.clone();
+                composite_row_mode(&mut got_cm, &src_f32, opacity, crate::render::BlendMode::PlusLighter);
+                assert_eq!(got_cm, seed, "composite_row_mode must preserve dst w={w} opacity={opacity:?}");
+            } else if opacity > 1.0 {
+                let mut one_c = seed.clone();
+                scalar::composite_row_by(&mut one_c, &src_f32, 1.0);
+                assert_eq!(got_c, one_c, "composite_row_by must clamp opacity>1 w={w} opacity={opacity:?}");
             }
 
             let (mut want_b, mut got_b) = (seed.clone(), seed.clone());
@@ -762,20 +773,30 @@ fn nan_and_inf_inputs_preserve_destination_and_match_across_simd_and_scalar_tail
             assert_eq!(got_b, want_b, "over_bgra8_row_by w={w} opacity={opacity:?}");
             if opacity.is_nan() || opacity <= 0.0 {
                 assert_eq!(got_b, seed, "over_bgra8_row_by must preserve dst w={w} opacity={opacity:?}");
+            } else if opacity > 1.0 {
+                let mut one_b = seed.clone();
+                scalar::over_bgra8_row_by(&mut one_b, &src_u8, 1.0);
+                assert_eq!(got_b, one_b, "over_bgra8_row_by must clamp opacity>1 w={w} opacity={opacity:?}");
             }
         }
+        let (mut want_dk, mut got_dk) = (seed.clone(), seed.clone());
+        composite_row_mode(&mut want_dk, &src_f32, 0.0, crate::render::BlendMode::Darken);
+        composite_row_mode(&mut got_dk, &src_f32, f32::NEG_INFINITY, crate::render::BlendMode::Darken);
+        assert_eq!(got_dk, want_dk, "composite_row_mode Darken -Inf matches 0 w={w}");
 
         let (mut want_op, mut got_op) = (seed.clone(), seed.clone());
         scalar::write_opaque_row(&mut want_op, |i| src_f32[i]);
         write_opaque_row(&mut got_op, |i| src_f32[i]);
         assert_eq!(got_op, want_op, "write_opaque_row w={w}");
 
-        let keep_nan = 1.0 - steps(payload_nan) / 255.0;
-        let (mut want_l, mut got_l) = (seed.clone(), seed.clone());
-        scalar::lerp_row_const_cov(&mut want_l, payload_nan, keep_nan, |i| src_f32[i]);
-        lerp_row_const_cov(&mut got_l, payload_nan, keep_nan, |i| src_f32[i]);
-        assert_eq!(got_l, want_l, "lerp_row_const_cov w={w}");
-        assert_eq!(got_l, seed, "lerp_row_const_cov NaN must preserve dst w={w}");
+        for cov in [payload_nan, f32::NEG_INFINITY, -1.0, 0.0] {
+            let keep = 1.0 - steps(cov) / 255.0;
+            let (mut want_l, mut got_l) = (seed.clone(), seed.clone());
+            scalar::lerp_row_const_cov(&mut want_l, cov, keep, |i| src_f32[i]);
+            lerp_row_const_cov(&mut got_l, cov, keep, |i| src_f32[i]);
+            assert_eq!(got_l, want_l, "lerp_row_const_cov w={w} cov={cov:?}");
+            assert_eq!(got_l, seed, "lerp_row_const_cov must preserve dst w={w} cov={cov:?}");
+        }
 
         let mask: Vec<u8> = (0..w).map(|i| mask_vals[i % mask_vals.len()]).collect();
         let nz_mask = mask.iter().filter(|&&v| v != 0).count() as u64;

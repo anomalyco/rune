@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::render::variant::LCD_MEAN_EPSILON;
 
-use super::super::raster::{LCD_MEAN_ENTRIES, f16x4, sanitize_layer_rgba};
+use super::super::raster::{LCD_MEAN_ENTRIES, f16x4, sanitize_layer_rgba, unit_opacity};
 use super::{Src, opaque, q, steps};
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
@@ -120,7 +120,7 @@ pub(super) fn gather_lcd<const N: usize>(
 /// Bit-exact scalar reference implementations used as tails, fallbacks on non-SIMD targets, and
 /// the pixel-for-pixel oracle verified by `lanes_tests`.
 pub(super) mod scalar {
-    use super::{LCD_MEAN_ENTRIES, LCD_MEAN_EPSILON, Src, f16x4, opaque, q, sanitize_layer_rgba, steps};
+    use super::{LCD_MEAN_ENTRIES, LCD_MEAN_EPSILON, Src, f16x4, opaque, q, sanitize_layer_rgba, steps, unit_opacity};
 
     #[inline]
     pub(in super::super) fn over_px(p: &mut [u8], s: &Src) {
@@ -179,6 +179,10 @@ pub(super) mod scalar {
 
     #[inline]
     pub(in super::super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
+        let opacity = unit_opacity(opacity);
+        if opacity <= 0.0 {
+            return;
+        }
         let k = opacity / 255.0;
         for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
             if u32::from_ne_bytes(*s) == 0 {
@@ -190,6 +194,10 @@ pub(super) mod scalar {
 
     #[inline]
     pub(in super::super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
+        let opacity = unit_opacity(opacity);
+        if opacity <= 0.0 {
+            return;
+        }
         for (p, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
             over_rgba_px(p, [s[0] * opacity, s[1] * opacity, s[2] * opacity, s[3] * opacity]);
         }
@@ -209,6 +217,7 @@ pub(super) mod scalar {
         keep: f32,
         mut sample: impl FnMut(usize) -> [f32; 4],
     ) {
+        let cov = unit_opacity(cov);
         for (idx, p) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let col = sample(idx);
             let s = [steps(col[2] * cov), steps(col[1] * cov), steps(col[0] * cov), steps(col[3] * cov)];
@@ -374,6 +383,10 @@ pub(super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
 /// Blends tightly packed premultiplied BGRA8 texels `src` scaled by `opacity` over `dst`.
 #[inline]
 pub(super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
+    let opacity = unit_opacity(opacity);
+    if opacity <= 0.0 {
+        return;
+    }
     let n = (dst.len() / 4).min(src.len() / 4);
     #[cfg(target_arch = "x86_64")]
     let done = {
@@ -414,6 +427,10 @@ pub(super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
 /// Composites premultiplied RGBA `f32` layer texels `src` scaled by `opacity` over BGRA8 `row`.
 #[inline]
 pub(super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
+    let opacity = unit_opacity(opacity);
+    if opacity <= 0.0 {
+        return;
+    }
     let n = (row.len() / 4).min(src.len());
     #[cfg(target_arch = "x86_64")]
     let done = {
@@ -617,6 +634,7 @@ pub(super) fn write_opaque_slice(dst: &mut [u8], src: &[[f32; 4]]) {
 /// precomputed destination weight `keep`, dispatching 4-pixel SIMD batches with exact tails.
 #[inline]
 pub(super) fn lerp_slice_const_cov(dst: &mut [u8], src: &[[f32; 4]], cov: f32, keep: f32) {
+    let cov = unit_opacity(cov);
     let n = (dst.len() / 4).min(src.len());
     #[cfg(target_arch = "x86_64")]
     let done = if n >= 4 {
@@ -695,6 +713,7 @@ pub(super) fn lerp_row_const_cov(
     keep: f32,
     mut sample: impl FnMut(usize) -> [f32; 4],
 ) {
+    let cov = unit_opacity(cov);
     let n = dst.len() / 4;
     #[cfg(any(
         target_arch = "x86_64",
