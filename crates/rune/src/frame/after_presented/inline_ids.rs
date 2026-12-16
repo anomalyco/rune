@@ -127,7 +127,7 @@ impl InlineU64s {
         }
     }
 
-    #[cfg(any(test, target_os = "windows"))]
+    #[cfg(any(test, target_os = "windows", target_os = "macos"))]
     #[inline]
     pub(crate) fn for_each(&self, mut f: impl FnMut(u64)) {
         if let Some(ov) = &self.overflow {
