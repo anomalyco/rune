@@ -18,15 +18,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use objc2::encode::{Encode, Encoding};
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, Sel};
-use objc2::{msg_send, sel};
-use objc2_core_foundation::{CGFloat, CGPoint};
-use objc2_foundation::{NSData, NSString};
+use rune_objc::foundation::{NSData, NSString};
+use rune_objc::{
+    AnyObject, BOOL, CGFloat, CGPoint, Class, Retained, Sel, YES, class, from_objc_bool,
+    ivar_ptr_mut, lookup_class, msg_send, msg_send_super, sel,
+};
 
 use crate::platform::ios::display_link::WakeSlot;
-use crate::platform::ios::host::objc::rune_subclass;
+use crate::platform::ios::host::objc::{add_method, lookup_protocol, responds_to, rune_subclass};
 use crate::platform::ios::large_content::{self, LargeContentCacheKey};
 use crate::runtime::LargeContentItem;
 use crate::text::IconSource;
@@ -46,30 +45,21 @@ struct UiEdgeInsets {
     right: CGFloat,
 }
 
-// SAFETY: matches UIKit's `UIEdgeInsets` struct encoding (`{UIEdgeInsets=dddd}` on 64-bit,
-// `{UIEdgeInsets=ffff}` on 32-bit).
-unsafe impl Encode for UiEdgeInsets {
-    const ENCODING: Encoding = Encoding::Struct(
-        "UIEdgeInsets",
-        &[CGFloat::ENCODING, CGFloat::ENCODING, CGFloat::ENCODING, CGFloat::ENCODING],
-    );
-}
-
 /// Reads `UILargeContentViewerInteraction.isEnabled` (iOS 13+), returning `false` when the
 /// runtime does not expose the class or selector.
 pub(super) fn read_large_content_viewer_enabled() -> bool {
-    let Some(cls) = AnyClass::get(c"UILargeContentViewerInteraction") else {
+    let Some(cls) = lookup_class(c"UILargeContentViewerInteraction") else {
         return false;
     };
     // SAFETY: `UILargeContentViewerInteraction` is a live UIKit class; checking
     // `respondsToSelector:` guards older runtimes before calling `+isEnabled`.
     unsafe {
-        let has_enabled: bool = msg_send![cls, respondsToSelector: sel!(isEnabled)];
-        if !has_enabled {
+        let has_enabled: BOOL = msg_send![cls, respondsToSelector: sel!(isEnabled)];
+        if !from_objc_bool(has_enabled) {
             return false;
         }
-        let enabled: Bool = msg_send![cls, isEnabled];
-        enabled.as_bool()
+        let enabled: BOOL = msg_send![cls, isEnabled];
+        from_objc_bool(enabled)
     }
 }
 
@@ -77,78 +67,63 @@ pub(super) fn read_large_content_viewer_enabled() -> bool {
 
 struct LargeContentItemState {
     node_id: u64,
-    title: Option<Retained<NSString>>,
+    title: Option<NSString>,
     image: Option<Retained<AnyObject>>,
 }
 
-fn large_content_item_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+fn large_content_item_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     rune_subclass(&CLASS, c"RuneIosLargeContentItem", c"NSObject", |builder| {
-        builder.add_ivar::<*mut c_void>(ITEM_STATE_IVAR);
-        if let Some(proto) = AnyProtocol::get(c"UILargeContentViewerItem") {
-            if !builder.add_protocol(proto) {
-                // Protocol already conformed on this class.
-            }
+        if let Some(proto) = lookup_protocol(c"UILargeContentViewerItem") {
+            let _ = builder.add_protocol(proto);
         }
-        // SAFETY: method encodings and signatures match `UILargeContentViewerItem` ABI.
+        // SAFETY: ivar and method encodings match `UILargeContentViewerItem` ABI.
         unsafe {
-            builder.add_method(
-                sel!(showsLargeContentViewer),
-                item_shows_viewer as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(largeContentTitle),
-                item_title as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-            );
-            builder.add_method(
-                sel!(largeContentImage),
-                item_image as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-            );
-            builder.add_method(
-                sel!(scalesLargeContentImage),
-                item_scales_image as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(largeContentImageInsets),
-                item_image_insets as extern "C" fn(*mut AnyObject, Sel) -> UiEdgeInsets,
-            );
-            builder.add_method(
-                sel!(dealloc),
-                item_dealloc as extern "C" fn(*mut AnyObject, Sel),
-            );
+            builder.add_ivar::<*mut c_void>(ITEM_STATE_IVAR, c"^v");
+            add_method!(builder, sel!(showsLargeContentViewer), c"B@:", item_shows_viewer => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+            add_method!(builder, sel!(largeContentTitle), c"@@:", item_title => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+            add_method!(builder, sel!(largeContentImage), c"@@:", item_image => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+            add_method!(builder, sel!(scalesLargeContentImage), c"B@:", item_scales_image => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+            add_method!(builder, sel!(largeContentImageInsets), c"{UIEdgeInsets=dddd}@:", item_image_insets => extern "C-unwind" fn(*mut AnyObject, Sel) -> UiEdgeInsets);
+            add_method!(builder, sel!(dealloc), c"v@:", item_dealloc => extern "C-unwind" fn(*mut AnyObject, Sel));
         }
     })
 }
 
 unsafe fn item_state_ptr(obj: &AnyObject) -> *mut LargeContentItemState {
-    let Some(ivar) = obj.class().instance_variable(ITEM_STATE_IVAR) else {
+    // SAFETY: `_runeLargeContentItem` was registered as `*mut c_void` on `RuneIosLargeContentItem`.
+    let Some(slot) =
+        (unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), ITEM_STATE_IVAR) })
+    else {
         return ptr::null_mut();
     };
-    // SAFETY: `_runeLargeContentItem` was registered as `*mut c_void` on `RuneIosLargeContentItem`.
-    let raw: *mut c_void = unsafe { ivar.load_ptr::<*mut c_void>(obj).read() };
-    raw.cast::<LargeContentItemState>()
+    // SAFETY: `slot` points to the initialized `*mut c_void` ivar.
+    unsafe { slot.read() }.cast::<LargeContentItemState>()
 }
 
-unsafe fn set_item_state_ptr(obj: &AnyObject, ptr: *mut LargeContentItemState) {
-    if let Some(ivar) = obj.class().instance_variable(ITEM_STATE_IVAR) {
-        // SAFETY: `_runeLargeContentItem` was registered as `*mut c_void` on `RuneIosLargeContentItem`.
-        unsafe { ivar.load_ptr::<*mut c_void>(obj).write(ptr.cast::<c_void>()) };
+unsafe fn set_item_state_ptr(obj: &AnyObject, value: *mut LargeContentItemState) {
+    // SAFETY: `_runeLargeContentItem` was registered as `*mut c_void` on `RuneIosLargeContentItem`.
+    if let Some(slot) =
+        unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), ITEM_STATE_IVAR) }
+    {
+        // SAFETY: `slot` points to the `*mut c_void` ivar.
+        unsafe { slot.write(value.cast::<c_void>()) };
     }
 }
 
-extern "C" fn item_shows_viewer(_this: *mut AnyObject, _cmd: Sel) -> Bool {
-    Bool::YES
+extern "C-unwind" fn item_shows_viewer(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    YES
 }
 
-extern "C" fn item_scales_image(_this: *mut AnyObject, _cmd: Sel) -> Bool {
-    Bool::YES
+extern "C-unwind" fn item_scales_image(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    YES
 }
 
-extern "C" fn item_image_insets(_this: *mut AnyObject, _cmd: Sel) -> UiEdgeInsets {
+extern "C-unwind" fn item_image_insets(_this: *mut AnyObject, _cmd: Sel) -> UiEdgeInsets {
     UiEdgeInsets::default()
 }
 
-extern "C" fn item_title(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn item_title(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     catch_unwind(AssertUnwindSafe(|| {
         if this.is_null() {
             return ptr::null_mut();
@@ -162,14 +137,12 @@ extern "C" fn item_title(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
         state
             .title
             .as_ref()
-            .map_or(ptr::null_mut(), |s| {
-                Retained::autorelease_return(Retained::clone(s)).cast::<AnyObject>()
-            })
+            .map_or(ptr::null_mut(), |s| s.clone().into_retained().autorelease())
     }))
     .unwrap_or(ptr::null_mut())
 }
 
-extern "C" fn item_image(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn item_image(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     catch_unwind(AssertUnwindSafe(|| {
         if this.is_null() {
             return ptr::null_mut();
@@ -184,13 +157,13 @@ extern "C" fn item_image(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
             .image
             .as_ref()
             .map_or(ptr::null_mut(), |img| {
-                Retained::autorelease_return(Retained::clone(img))
+                Retained::autorelease(Retained::clone(img))
             })
     }))
     .unwrap_or(ptr::null_mut())
 }
 
-extern "C" fn item_dealloc(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn item_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -210,9 +183,7 @@ extern "C" fn item_dealloc(this: *mut AnyObject, _cmd: Sel) {
     let super_caught = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `dealloc` finishes with superclass teardown.
         unsafe {
-            if let Some(superclass) = AnyClass::get(c"NSObject") {
-                let () = msg_send![super(&*this, superclass), dealloc];
-            }
+            let () = msg_send_super![this, class!(NSObject), dealloc];
         }
     }));
     if super_caught.is_err() {
@@ -223,35 +194,41 @@ extern "C" fn item_dealloc(this: *mut AnyObject, _cmd: Sel) {
 /// Builds a template-tinted `UIImage` from `icon` rasterized at `scale` for the Large Content HUD.
 unsafe fn build_ui_image(icon: &IconSource, scale: f32) -> Option<Retained<AnyObject>> {
     let (png_bytes, _px, clean_scale) = large_content::encode_icon_png(icon, scale)?;
-    let ui_image_cls = AnyClass::get(c"UIImage")?;
-    let has_ctor: bool =
+    let ui_image_cls = lookup_class(c"UIImage")?;
+    // SAFETY: `ui_image_cls` is the loaded `UIImage` class.
+    let has_ctor: BOOL =
         unsafe { msg_send![ui_image_cls, respondsToSelector: sel!(imageWithData:scale:)] };
-    if !has_ctor {
+    if !from_objc_bool(has_ctor) {
         return None;
     }
     let data = NSData::with_bytes(&png_bytes);
-    let image: Option<Retained<AnyObject>> = unsafe {
-        msg_send![ui_image_cls, imageWithData: &*data, scale: clean_scale as CGFloat]
+    // SAFETY: selector verified above; `data` is a live `NSData` containing PNG bytes.
+    let image_raw: *mut AnyObject = unsafe {
+        msg_send![ui_image_cls, imageWithData: data.as_ptr(), scale: clean_scale as CGFloat]
     };
-    let image = image?;
-    let has_mode: bool =
-        unsafe { msg_send![&*image, respondsToSelector: sel!(imageWithRenderingMode:)] };
-    if !has_mode {
+    // SAFETY: retains the autoreleased `UIImage *` if non-null.
+    let image = unsafe { Retained::retain_raw(image_raw) }?;
+    // SAFETY: `image` is a live retained `UIImage`.
+    if !unsafe { responds_to(image.as_ptr(), sel!(imageWithRenderingMode:)) } {
         return Some(image);
     }
-    let templated: Option<Retained<AnyObject>> = unsafe {
+    // SAFETY: selector verified above; returns an autoreleased template `UIImage *`.
+    let templated_raw: *mut AnyObject = unsafe {
         msg_send![
             &*image,
             imageWithRenderingMode: large_content::UI_IMAGE_RENDERING_MODE_ALWAYS_TEMPLATE
         ]
     };
-    templated.or(Some(image))
+    // SAFETY: retains the autoreleased `UIImage *` if non-null.
+    unsafe { Retained::retain_raw(templated_raw) }.or(Some(image))
 }
 
 unsafe fn build_viewer_item(item: &LargeContentItem, scale: f32) -> Option<Retained<AnyObject>> {
     let cls = large_content_item_class();
+    // SAFETY: `RuneIosLargeContentItem` inherits `NSObject.new`, returning a +1 instance or nil.
     let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
-    let obj = unsafe { Retained::from_raw(raw) }?;
+    // SAFETY: `raw` is null or a +1 owned instance from `+new`.
+    let obj = unsafe { Retained::from_retained(raw) }?;
     let title = item.title().map(NSString::from_str);
     let image = item
         .icon()
@@ -278,48 +255,40 @@ struct DelegateState {
     cached: RefCell<Option<CachedItem>>,
 }
 
-fn delegate_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+fn delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     rune_subclass(&CLASS, c"RuneIosLargeContentDelegate", c"NSObject", |builder| {
-        builder.add_ivar::<*mut c_void>(DELEGATE_STATE_IVAR);
-        if let Some(proto) = AnyProtocol::get(c"UILargeContentViewerInteractionDelegate") {
-            if !builder.add_protocol(proto) {
-                // Protocol already conformed on this class.
-            }
+        if let Some(proto) = lookup_protocol(c"UILargeContentViewerInteractionDelegate") {
+            let _ = builder.add_protocol(proto);
         }
-        // SAFETY: method encodings and signatures match `UILargeContentViewerInteractionDelegate`.
+        // SAFETY: ivar and method encodings match `UILargeContentViewerInteractionDelegate`.
         unsafe {
-            builder.add_method(
-                sel!(largeContentViewerInteraction:itemAtPoint:),
-                lcv_item_at_point
-                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, CGPoint) -> *mut AnyObject,
-            );
-            builder.add_method(
-                sel!(largeContentViewerInteraction:didEndOnItem:atPoint:),
-                lcv_did_end_on_item
-                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, CGPoint),
-            );
-            builder.add_method(
-                sel!(dealloc),
-                delegate_dealloc as extern "C" fn(*mut AnyObject, Sel),
-            );
+            builder.add_ivar::<*mut c_void>(DELEGATE_STATE_IVAR, c"^v");
+            add_method!(builder, sel!(largeContentViewerInteraction:itemAtPoint:), c"@@:@{CGPoint=dd}", lcv_item_at_point => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, CGPoint) -> *mut AnyObject);
+            add_method!(builder, sel!(largeContentViewerInteraction:didEndOnItem:atPoint:), c"v@:@@{CGPoint=dd}", lcv_did_end_on_item => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, CGPoint));
+            add_method!(builder, sel!(dealloc), c"v@:", delegate_dealloc => extern "C-unwind" fn(*mut AnyObject, Sel));
         }
     })
 }
 
 unsafe fn delegate_state_ptr(obj: &AnyObject) -> *mut DelegateState {
-    let Some(ivar) = obj.class().instance_variable(DELEGATE_STATE_IVAR) else {
+    // SAFETY: `_runeLargeContentState` was registered as `*mut c_void` on the delegate class.
+    let Some(slot) =
+        (unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DELEGATE_STATE_IVAR) })
+    else {
         return ptr::null_mut();
     };
-    // SAFETY: `_runeLargeContentState` was registered as `*mut c_void` on the delegate class.
-    let raw: *mut c_void = unsafe { ivar.load_ptr::<*mut c_void>(obj).read() };
-    raw.cast::<DelegateState>()
+    // SAFETY: `slot` points to the initialized `*mut c_void` ivar.
+    unsafe { slot.read() }.cast::<DelegateState>()
 }
 
-unsafe fn set_delegate_state_ptr(obj: &AnyObject, ptr: *mut DelegateState) {
-    if let Some(ivar) = obj.class().instance_variable(DELEGATE_STATE_IVAR) {
-        // SAFETY: `_runeLargeContentState` was registered as `*mut c_void` on the delegate class.
-        unsafe { ivar.load_ptr::<*mut c_void>(obj).write(ptr.cast::<c_void>()) };
+unsafe fn set_delegate_state_ptr(obj: &AnyObject, value: *mut DelegateState) {
+    // SAFETY: `_runeLargeContentState` was registered as `*mut c_void` on the delegate class.
+    if let Some(slot) =
+        unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DELEGATE_STATE_IVAR) }
+    {
+        // SAFETY: `slot` points to the `*mut c_void` ivar.
+        unsafe { slot.write(value.cast::<c_void>()) };
     }
 }
 
@@ -329,7 +298,7 @@ fn clear_cached(state: &DelegateState) {
     }
 }
 
-extern "C" fn lcv_item_at_point(
+extern "C-unwind" fn lcv_item_at_point(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -351,7 +320,7 @@ unsafe fn lcv_item_at_point_inner(this: *mut AnyObject, point: CGPoint) -> *mut 
     // Retain `this` across `query_large_content_item` so a reentrant teardown cannot free
     // `DelegateState` before this callback returns.
     // SAFETY: UIKit invokes the delegate on the main thread with a live object.
-    let Some(_keep_delegate) = (unsafe { Retained::retain(this) }) else {
+    let Some(_keep_delegate) = (unsafe { Retained::retain_raw(this) }) else {
         return ptr::null_mut();
     };
     let ptr = unsafe { delegate_state_ptr(&*this) };
@@ -387,7 +356,7 @@ unsafe fn lcv_item_at_point_inner(this: *mut AnyObject, point: CGPoint) -> *mut 
         && let Some(entry) = cached.as_ref()
         && entry.key == key
     {
-        return Retained::autorelease_return(Retained::clone(&entry.obj));
+        return Retained::autorelease(Retained::clone(&entry.obj));
     }
     let Some(obj) = (unsafe { build_viewer_item(&item, scale) }) else {
         clear_cached(state);
@@ -399,10 +368,10 @@ unsafe fn lcv_item_at_point_inner(this: *mut AnyObject, point: CGPoint) -> *mut 
             obj: Retained::clone(&obj),
         });
     }
-    Retained::autorelease_return(obj)
+    Retained::autorelease(obj)
 }
 
-extern "C" fn lcv_did_end_on_item(
+extern "C-unwind" fn lcv_did_end_on_item(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -426,7 +395,7 @@ unsafe fn lcv_did_end_on_item_inner(
         return;
     }
     // SAFETY: UIKit invokes the delegate on the main thread with a live object.
-    let Some(_keep_delegate) = (unsafe { Retained::retain(this) }) else {
+    let Some(_keep_delegate) = (unsafe { Retained::retain_raw(this) }) else {
         return;
     };
     let ptr = unsafe { delegate_state_ptr(&*this) };
@@ -440,8 +409,8 @@ unsafe fn lcv_did_end_on_item_inner(
     }
     let item_cls = large_content_item_class();
     // SAFETY: `item` is a non-null `id<UILargeContentViewerItem>` passed by UIKit on main thread.
-    let is_rune_item: bool = unsafe { msg_send![item, isKindOfClass: item_cls] };
-    if !is_rune_item {
+    let is_rune_item: BOOL = unsafe { msg_send![item, isKindOfClass: ptr::from_ref(item_cls)] };
+    if !from_objc_bool(is_rune_item) {
         return;
     }
     let item_ptr = unsafe { item_state_ptr(&*item) };
@@ -463,7 +432,7 @@ unsafe fn lcv_did_end_on_item_inner(
     }
 }
 
-extern "C" fn delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -483,9 +452,7 @@ extern "C" fn delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
     let super_caught = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `dealloc` finishes with superclass teardown.
         unsafe {
-            if let Some(superclass) = AnyClass::get(c"NSObject") {
-                let () = msg_send![super(&*this, superclass), dealloc];
-            }
+            let () = msg_send_super![this, class!(NSObject), dealloc];
         }
     }));
     if super_caught.is_err() {
@@ -509,18 +476,22 @@ impl LargeContentHost {
     /// # Safety
     /// Must be called on UIKit's main thread with a live `RuneView`.
     pub(super) unsafe fn attach(view: &AnyObject, slot: Arc<WakeSlot>) -> Self {
-        let Some(cls) = AnyClass::get(c"UILargeContentViewerInteraction") else {
+        let Some(cls) = lookup_class(c"UILargeContentViewerInteraction") else {
             return Self::default();
         };
-        let has_add: bool = unsafe { msg_send![view, respondsToSelector: sel!(addInteraction:)] };
-        let has_init: bool =
+        // SAFETY: `view` is a live main-thread `RuneView`.
+        let has_add = unsafe { responds_to(ptr::from_ref(view), sel!(addInteraction:)) };
+        // SAFETY: `cls` is the loaded `UILargeContentViewerInteraction` class.
+        let has_init: BOOL =
             unsafe { msg_send![cls, instancesRespondToSelector: sel!(initWithDelegate:)] };
-        if !has_add || !has_init {
+        if !has_add || !from_objc_bool(has_init) {
             return Self::default();
         }
         let del_cls = delegate_class();
+        // SAFETY: `RuneIosLargeContentDelegate` inherits `NSObject.new`, returning a +1 instance or nil.
         let raw_del: *mut AnyObject = unsafe { msg_send![del_cls, new] };
-        let Some(delegate) = (unsafe { Retained::from_raw(raw_del) }) else {
+        // SAFETY: `raw_del` is null or a +1 owned instance from `+new`.
+        let Some(delegate) = (unsafe { Retained::from_retained(raw_del) }) else {
             return Self::default();
         };
         let state = Box::into_raw(Box::new(DelegateState {
@@ -535,15 +506,15 @@ impl LargeContentHost {
             if alloc.is_null() {
                 None
             } else {
-                let raw: *mut AnyObject = msg_send![alloc, initWithDelegate: &*delegate];
-                Retained::from_raw(raw)
+                let raw: *mut AnyObject = msg_send![alloc, initWithDelegate: delegate.as_ptr()];
+                Retained::from_retained(raw)
             }
         };
         let Some(interaction) = interaction else {
             return Self::default();
         };
         unsafe {
-            let () = msg_send![view, addInteraction: &*interaction];
+            let () = msg_send![view, addInteraction: interaction.as_ptr()];
         }
         Self {
             interaction: Some(interaction),
@@ -567,10 +538,8 @@ pub(super) unsafe fn teardown(host_cell: &RefCell<LargeContentHost>, view: &AnyO
     let (interaction, delegate) = detached;
     if let Some(interaction) = interaction {
         unsafe {
-            let has_remove: bool =
-                msg_send![view, respondsToSelector: sel!(removeInteraction:)];
-            if has_remove {
-                let () = msg_send![view, removeInteraction: &*interaction];
+            if responds_to(ptr::from_ref(view), sel!(removeInteraction:)) {
+                let () = msg_send![view, removeInteraction: interaction.as_ptr()];
             }
         }
     }

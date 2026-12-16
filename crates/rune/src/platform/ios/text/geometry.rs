@@ -431,14 +431,14 @@ mod uikit {
     use std::ffi::CStr;
     use std::sync::OnceLock;
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-    use objc2::{msg_send, sel};
-    use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-    use objc2_foundation::{NSArray, NSMutableArray};
+    use rune_objc::foundation::{NSArray, NSMutableArray};
+    use rune_objc::{
+        AnyObject, BOOL, CGFloat, CGPoint, CGRect, CGSize, Class, NO, Retained, Sel, ivar_ptr_mut,
+        msg_send, objc_bool, sel,
+    };
 
     use super::SelectionRect;
-    use crate::platform::ios::host::objc::rune_subclass;
+    use crate::platform::ios::host::objc::{add_method, rune_subclass};
 
     const RECT_IVAR: &CStr = c"_runeRect";
     const RTL_IVAR: &CStr = c"_runeRtl";
@@ -448,66 +448,32 @@ mod uikit {
     const NS_WRITING_DIRECTION_LEFT_TO_RIGHT: isize = 0;
     const NS_WRITING_DIRECTION_RIGHT_TO_LEFT: isize = 1;
 
-    fn selection_rect_class() -> &'static AnyClass {
-        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    fn selection_rect_class() -> &'static Class {
+        static CLASS: OnceLock<&'static Class> = OnceLock::new();
         rune_subclass(&CLASS, c"RuneTextSelectionRect", c"UITextSelectionRect", |builder| {
-            builder.add_ivar::<CGRect>(RECT_IVAR);
-            builder.add_ivar::<u8>(RTL_IVAR);
-            builder.add_ivar::<u8>(START_IVAR);
-            builder.add_ivar::<u8>(END_IVAR);
-            // SAFETY: method signatures match `UITextSelectionRect` Objective-C ABI contracts.
+            // SAFETY: ivar and method signatures match `UITextSelectionRect` ABI contracts.
             unsafe {
-                builder.add_method(
-                    sel!(rect),
-                    sr_rect as extern "C" fn(*mut AnyObject, Sel) -> CGRect,
-                );
-                builder.add_method(
-                    sel!(writingDirection),
-                    sr_writing_direction as extern "C" fn(*mut AnyObject, Sel) -> isize,
-                );
-                builder.add_method(
-                    sel!(containsStart),
-                    sr_contains_start as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-                );
-                builder.add_method(
-                    sel!(containsEnd),
-                    sr_contains_end as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-                );
-                builder.add_method(
-                    sel!(isVertical),
-                    sr_is_vertical as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-                );
+                builder.add_ivar::<CGRect>(RECT_IVAR, c"{CGRect={CGPoint=dd}{CGSize=dd}}");
+                builder.add_ivar::<u8>(RTL_IVAR, c"C");
+                builder.add_ivar::<u8>(START_IVAR, c"C");
+                builder.add_ivar::<u8>(END_IVAR, c"C");
+                add_method!(builder, sel!(rect), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:", sr_rect => extern "C-unwind" fn(*mut AnyObject, Sel) -> CGRect);
+                add_method!(builder, sel!(writingDirection), c"q@:", sr_writing_direction => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+                add_method!(builder, sel!(containsStart), c"B@:", sr_contains_start => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+                add_method!(builder, sel!(containsEnd), c"B@:", sr_contains_end => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+                add_method!(builder, sel!(isVertical), c"B@:", sr_is_vertical => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
             }
         })
     }
 
-    extern "C" fn sr_rect(this: *mut AnyObject, _cmd: Sel) -> CGRect {
-        if this.is_null() {
-            return CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize { width: 0.0, height: 0.0 },
-            };
-        }
-        let cls = selection_rect_class();
-        let Some(ivar) = cls.instance_variable(RECT_IVAR) else {
-            return CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize { width: 0.0, height: 0.0 },
-            };
-        };
-        // SAFETY: `this` is a live `RuneTextSelectionRect`.
-        unsafe { *ivar.load::<CGRect>(&*this) }
+    extern "C-unwind" fn sr_rect(this: *mut AnyObject, _cmd: Sel) -> CGRect {
+        // SAFETY: `this` is null or a live `RuneTextSelectionRect` with a `CGRect` ivar.
+        unsafe { ivar_ptr_mut::<CGRect>(this, RECT_IVAR).map_or_else(CGRect::default, |p| p.read()) }
     }
 
-    extern "C" fn sr_writing_direction(this: *mut AnyObject, _cmd: Sel) -> isize {
-        if this.is_null() {
-            return NS_WRITING_DIRECTION_LEFT_TO_RIGHT;
-        }
-        let cls = selection_rect_class();
-        let rtl = cls.instance_variable(RTL_IVAR).is_some_and(|ivar| {
-            // SAFETY: `this` is a live `RuneTextSelectionRect` with a `u8` `_runeRtl` ivar.
-            unsafe { *ivar.load::<u8>(&*this) != 0 }
-        });
+    extern "C-unwind" fn sr_writing_direction(this: *mut AnyObject, _cmd: Sel) -> isize {
+        // SAFETY: `this` is null or a live `RuneTextSelectionRect` with a `u8` `_runeRtl` ivar.
+        let rtl = unsafe { ivar_ptr_mut::<u8>(this, RTL_IVAR).is_some_and(|p| p.read() != 0) };
         if rtl {
             NS_WRITING_DIRECTION_RIGHT_TO_LEFT
         } else {
@@ -515,32 +481,20 @@ mod uikit {
         }
     }
 
-    extern "C" fn sr_contains_start(this: *mut AnyObject, _cmd: Sel) -> Bool {
-        if this.is_null() {
-            return Bool::NO;
-        }
-        let cls = selection_rect_class();
-        let flag = cls.instance_variable(START_IVAR).is_some_and(|ivar| {
-            // SAFETY: `this` is a live `RuneTextSelectionRect` with a `u8` `_runeContainsStart` ivar.
-            unsafe { *ivar.load::<u8>(&*this) != 0 }
-        });
-        Bool::new(flag)
+    extern "C-unwind" fn sr_contains_start(this: *mut AnyObject, _cmd: Sel) -> BOOL {
+        // SAFETY: `this` is null or a live `RuneTextSelectionRect` with a `u8` ivar.
+        let flag = unsafe { ivar_ptr_mut::<u8>(this, START_IVAR).is_some_and(|p| p.read() != 0) };
+        objc_bool(flag)
     }
 
-    extern "C" fn sr_contains_end(this: *mut AnyObject, _cmd: Sel) -> Bool {
-        if this.is_null() {
-            return Bool::NO;
-        }
-        let cls = selection_rect_class();
-        let flag = cls.instance_variable(END_IVAR).is_some_and(|ivar| {
-            // SAFETY: `this` is a live `RuneTextSelectionRect` with a `u8` `_runeContainsEnd` ivar.
-            unsafe { *ivar.load::<u8>(&*this) != 0 }
-        });
-        Bool::new(flag)
+    extern "C-unwind" fn sr_contains_end(this: *mut AnyObject, _cmd: Sel) -> BOOL {
+        // SAFETY: `this` is null or a live `RuneTextSelectionRect` with a `u8` ivar.
+        let flag = unsafe { ivar_ptr_mut::<u8>(this, END_IVAR).is_some_and(|p| p.read() != 0) };
+        objc_bool(flag)
     }
 
-    extern "C" fn sr_is_vertical(_this: *mut AnyObject, _cmd: Sel) -> Bool {
-        Bool::NO
+    extern "C-unwind" fn sr_is_vertical(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+        NO
     }
 
     /// Builds an autoreleased `NSArray<UITextSelectionRect *>` for UIKit.
@@ -551,19 +505,18 @@ mod uikit {
         rects: &[SelectionRect],
     ) -> *mut AnyObject {
         if rects.is_empty() {
-            let empty = NSArray::<AnyObject>::array();
-            return Retained::autorelease_return(Retained::into_super(Retained::into_super(empty)));
+            return NSArray::new().autorelease().cast::<AnyObject>();
         }
-        let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(rects.len());
+        let arr = NSMutableArray::with_capacity(rects.len());
         let cls = selection_rect_class();
         for sr in rects {
             // SAFETY: `RuneTextSelectionRect` inherits `NSObject`'s `+new` returning a +1 instance.
             let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
             // SAFETY: `+new` returns null or a freshly allocated +1 retained object.
-            let Some(obj) = (unsafe { Retained::from_raw(raw) }) else {
+            let Some(obj) = (unsafe { Retained::from_retained(raw) }) else {
                 continue;
             };
-            let ptr = Retained::as_ptr(&obj).cast_mut();
+            let ptr = obj.as_ptr();
             let cg = CGRect {
                 origin: CGPoint {
                     x: sr.rect[0] as CGFloat,
@@ -574,27 +527,24 @@ mod uikit {
                     height: sr.rect[3] as CGFloat,
                 },
             };
-            if let Some(ivar) = cls.instance_variable(RECT_IVAR) {
-                // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
-                unsafe { *ivar.load_mut::<CGRect>(&mut *ptr) = cg };
+            // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
+            unsafe {
+                if let Some(slot) = ivar_ptr_mut::<CGRect>(ptr, RECT_IVAR) {
+                    slot.write(cg);
+                }
+                if let Some(slot) = ivar_ptr_mut::<u8>(ptr, RTL_IVAR) {
+                    slot.write(u8::from(sr.rtl));
+                }
+                if let Some(slot) = ivar_ptr_mut::<u8>(ptr, START_IVAR) {
+                    slot.write(u8::from(sr.contains_start));
+                }
+                if let Some(slot) = ivar_ptr_mut::<u8>(ptr, END_IVAR) {
+                    slot.write(u8::from(sr.contains_end));
+                }
             }
-            if let Some(ivar) = cls.instance_variable(RTL_IVAR) {
-                // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
-                unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.rtl) };
-            }
-            if let Some(ivar) = cls.instance_variable(START_IVAR) {
-                // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
-                unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.contains_start) };
-            }
-            if let Some(ivar) = cls.instance_variable(END_IVAR) {
-                // SAFETY: `ptr` is the exclusively owned fresh `RuneTextSelectionRect` instance.
-                unsafe { *ivar.load_mut::<u8>(&mut *ptr) = u8::from(sr.contains_end) };
-            }
-            arr.addObject(&obj);
+            arr.add_object(&obj);
         }
-        Retained::autorelease_return(Retained::into_super(Retained::into_super(
-            Retained::into_super(arr),
-        )))
+        arr.autorelease().cast::<AnyObject>()
     }
 }
 

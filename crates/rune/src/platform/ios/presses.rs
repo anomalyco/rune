@@ -3,11 +3,13 @@
 
 #![allow(unsafe_code)]
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{msg_send, sel};
-use objc2_foundation::{NSMutableSet, NSSet, NSString};
+use rune_objc::foundation::{NSMutableSet, NSSet};
+use rune_objc::{
+    AnyObject, BOOL, ClassBuilder, Retained, Sel, YES, class, from_objc_bool, lookup_class,
+    msg_send, msg_send_super, sel,
+};
 
+use super::host::objc::{add_method, downcast_ref, read_nsstring_opt};
 use super::keys::RawUiKey;
 use super::machine::Event;
 use super::view::{retain_live_view, step_view_retained};
@@ -20,25 +22,35 @@ use super::view::{retain_live_view, step_view_retained};
 pub(super) unsafe fn register_methods(builder: &mut ClassBuilder) {
     // SAFETY: all method encodings and signatures match UIKit's `UIResponder` ABI contracts.
     unsafe {
-        builder.add_method(
+        add_method!(
+            builder,
             sel!(canBecomeFirstResponder),
-            can_become_first_responder as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+            c"B@:",
+            can_become_first_responder => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL
         );
-        builder.add_method(
+        add_method!(
+            builder,
             sel!(pressesBegan:withEvent:),
-            presses_began as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            c"v@:@@",
+            presses_began => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
         );
-        builder.add_method(
+        add_method!(
+            builder,
             sel!(pressesChanged:withEvent:),
-            presses_changed as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            c"v@:@@",
+            presses_changed => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
         );
-        builder.add_method(
+        add_method!(
+            builder,
             sel!(pressesEnded:withEvent:),
-            presses_ended as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            c"v@:@@",
+            presses_ended => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
         );
-        builder.add_method(
+        add_method!(
+            builder,
             sel!(pressesCancelled:withEvent:),
-            presses_cancelled as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            c"v@:@@",
+            presses_cancelled => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
         );
     }
 }
@@ -52,15 +64,15 @@ pub(super) unsafe fn ensure_first_responder(view: *mut AnyObject) {
         return;
     }
     // SAFETY: `isFirstResponder` is a standard main-thread `UIResponder` method on a live view.
-    let is_first: Bool = unsafe { msg_send![&*view, isFirstResponder] };
-    if !is_first.as_bool() {
+    let is_first: BOOL = unsafe { msg_send![view, isFirstResponder] };
+    if !from_objc_bool(is_first) {
         // SAFETY: `becomeFirstResponder` is a standard main-thread `UIResponder` method on a live view.
-        let _: Bool = unsafe { msg_send![&*view, becomeFirstResponder] };
+        let _: BOOL = unsafe { msg_send![view, becomeFirstResponder] };
     }
 }
 
-extern "C" fn can_become_first_responder(_this: *mut AnyObject, _cmd: Sel) -> Bool {
-    Bool::YES
+extern "C-unwind" fn can_become_first_responder(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    YES
 }
 
 #[derive(Clone, Copy)]
@@ -69,15 +81,6 @@ enum PressKind {
     Changed,
     Ended,
     Cancelled,
-}
-
-unsafe fn read_ns_string(raw: *mut NSString) -> String {
-    if raw.is_null() {
-        String::new()
-    } else {
-        // SAFETY: caller guarantees `raw` is a live `NSString *` on the main thread.
-        unsafe { (&*raw).to_string() }
-    }
 }
 
 unsafe fn forward_presses(
@@ -96,23 +99,28 @@ unsafe fn forward_presses(
         return;
     };
     // SAFETY: UIKit delivers a live `NSSet<UIPress *> *` for this main-thread callback.
-    let Some(presses_set) = (unsafe { presses.as_ref() }).and_then(|o| o.downcast_ref::<NSSet>())
-    else {
+    let Some(presses_set) = (unsafe {
+        presses
+            .as_ref()
+            .and_then(|o| downcast_ref::<NSSet>(o, class!(NSSet)))
+    }) else {
         return;
     };
-    let all = presses_set.allObjects();
+    let all = presses_set.all_objects();
     let count = all.count();
     let mut any_handled = false;
     let mut unhandled: Vec<Retained<AnyObject>> = Vec::new();
     for idx in 0..count {
-        let press = all.objectAtIndex(idx);
+        let Some(press) = all.object_at_index(idx) else {
+            continue;
+        };
         // `UIPress.key` (`UIKey *`) is non-nil for hardware keyboard presses on iOS 13.4+ and nil
         // for non-keyboard presses (remote D-pad/select/menu, game controller, hardware volume).
         // SAFETY: each element of UIKit's presses set is a live `UIPress` on the main thread.
-        let key_obj: *mut AnyObject = unsafe { msg_send![&*press, key] };
+        let key_obj: *mut AnyObject = unsafe { msg_send![press.as_ptr(), key] };
         let raw = if key_obj.is_null() {
             // SAFETY: `UIPress.type` is a standard main-thread `NSInteger` property.
-            let press_type: isize = unsafe { msg_send![&*press, type] };
+            let press_type: isize = unsafe { msg_send![press.as_ptr(), type] };
             let Some(fallback) = super::keys::raw_ui_key_from_press_type(press_type) else {
                 unhandled.push(press);
                 continue;
@@ -124,17 +132,18 @@ unsafe fn forward_presses(
             // SAFETY: `UIKey.modifierFlags` is a standard main-thread `NSInteger` property.
             let modifier_flags: isize = unsafe { msg_send![key_obj, modifierFlags] };
             // SAFETY: `UIKey.characters` returns a live `NSString *` on the main thread.
-            let chars_ptr: *mut NSString = unsafe { msg_send![key_obj, characters] };
+            let chars_ptr: *const AnyObject = unsafe { msg_send![key_obj, characters] };
             // SAFETY: `UIKey.charactersIgnoringModifiers` returns a live `NSString *`.
-            let chars_unmod_ptr: *mut NSString =
+            let chars_unmod_ptr: *const AnyObject =
                 unsafe { msg_send![key_obj, charactersIgnoringModifiers] };
             RawUiKey {
                 hid_usage,
                 modifier_flags,
                 // SAFETY: `chars_ptr` is null or a live `NSString *` valid during this callback.
-                characters: unsafe { read_ns_string(chars_ptr) },
+                characters: unsafe { read_nsstring_opt(chars_ptr) }.unwrap_or_default(),
                 // SAFETY: `chars_unmod_ptr` is null or a live `NSString *` valid during this callback.
-                characters_ignoring_modifiers: unsafe { read_ns_string(chars_unmod_ptr) },
+                characters_ignoring_modifiers: unsafe { read_nsstring_opt(chars_unmod_ptr) }
+                    .unwrap_or_default(),
             }
         };
         let ev = match kind {
@@ -149,13 +158,13 @@ unsafe fn forward_presses(
     if unhandled.is_empty() {
         return;
     }
-    let Some(superclass) = AnyClass::get(c"UIView") else {
+    let Some(superclass) = lookup_class(c"UIView") else {
         return;
     };
     let forward_retained: Option<Retained<NSMutableSet>> = if any_handled {
-        let set = NSMutableSet::<AnyObject>::setWithCapacity(unhandled.len());
+        let set = NSMutableSet::with_capacity(unhandled.len());
         for press in &unhandled {
-            set.addObject(&**press);
+            set.add_object(press);
         }
         Some(set)
     } else {
@@ -163,28 +172,28 @@ unsafe fn forward_presses(
     };
     let forward_set: *mut AnyObject = forward_retained
         .as_ref()
-        .map_or(presses, |s| Retained::as_ptr(s).cast::<AnyObject>().cast_mut());
+        .map_or(presses, |s| s.as_objc_ptr());
     // SAFETY: `view` is a strongly retained `RuneView` subclassing `UIView`, and `forward_set`
     // and `event` are live UIKit objects valid for this main-thread super forward.
     unsafe {
         match kind {
             PressKind::Began => {
-                let _: () = msg_send![super(&*view, superclass), pressesBegan: forward_set, withEvent: event];
+                let _: () = msg_send_super![&*view, superclass, pressesBegan: forward_set, withEvent: event];
             }
             PressKind::Changed => {
-                let _: () = msg_send![super(&*view, superclass), pressesChanged: forward_set, withEvent: event];
+                let _: () = msg_send_super![&*view, superclass, pressesChanged: forward_set, withEvent: event];
             }
             PressKind::Ended => {
-                let _: () = msg_send![super(&*view, superclass), pressesEnded: forward_set, withEvent: event];
+                let _: () = msg_send_super![&*view, superclass, pressesEnded: forward_set, withEvent: event];
             }
             PressKind::Cancelled => {
-                let _: () = msg_send![super(&*view, superclass), pressesCancelled: forward_set, withEvent: event];
+                let _: () = msg_send_super![&*view, superclass, pressesCancelled: forward_set, withEvent: event];
             }
         }
     }
 }
 
-extern "C" fn presses_began(
+extern "C-unwind" fn presses_began(
     this: *mut AnyObject,
     _cmd: Sel,
     presses: *mut AnyObject,
@@ -194,7 +203,7 @@ extern "C" fn presses_began(
     unsafe { forward_presses(this, presses, event, PressKind::Began) };
 }
 
-extern "C" fn presses_changed(
+extern "C-unwind" fn presses_changed(
     this: *mut AnyObject,
     _cmd: Sel,
     presses: *mut AnyObject,
@@ -204,7 +213,7 @@ extern "C" fn presses_changed(
     unsafe { forward_presses(this, presses, event, PressKind::Changed) };
 }
 
-extern "C" fn presses_ended(
+extern "C-unwind" fn presses_ended(
     this: *mut AnyObject,
     _cmd: Sel,
     presses: *mut AnyObject,
@@ -214,7 +223,7 @@ extern "C" fn presses_ended(
     unsafe { forward_presses(this, presses, event, PressKind::Ended) };
 }
 
-extern "C" fn presses_cancelled(
+extern "C-unwind" fn presses_cancelled(
     this: *mut AnyObject,
     _cmd: Sel,
     presses: *mut AnyObject,

@@ -2,18 +2,19 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use objc2::encode::{Encode, Encoding};
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject, NSObject};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
-use objc2_foundation::NSString;
+use rune_objc::quartz_core::CAFrameRateRange;
+use rune_objc::{AnyObject, Class, Retained, Sel, Weak, YES, lookup_class, msg_send, objc_bool, sel};
 
 use crate::machine::Attempt;
 use crate::platform::main_queue;
 
+use super::host::objc::{
+    add_boxed_ivars_slot, add_method, alloc_init_with_ivars, dealloc_boxed_ivars, read_boxed_ivars,
+    responds_to, rune_subclass,
+};
 use super::lifecycle::ViewGate;
 use super::machine::Event;
 use super::pacing::{
@@ -28,25 +29,7 @@ unsafe extern "C" {
     // by Foundation (iOS 2.0+, toll-free bridged to `kCFRunLoopCommonModes`). `CFRunLoop` checks
     // object identity rather than string value to recognize the common-modes pseudo-mode; a freshly
     // allocated `NSString` with the same text is treated as an ordinary mode name and never ticks.
-    static NSRunLoopCommonModes: &'static NSString;
-}
-
-#[link(name = "QuartzCore", kind = "framework")]
-unsafe extern "C" {}
-
-/// ABI-compatible layout for QuartzCore's `CAFrameRateRange` (iOS 15+).
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct CaFrameRateRange {
-    minimum: f32,
-    maximum: f32,
-    preferred: f32,
-}
-
-// SAFETY: matches QuartzCore's `CAFrameRateRange` struct encoding (`{CAFrameRateRange=fff}`).
-unsafe impl Encode for CaFrameRateRange {
-    const ENCODING: Encoding =
-        Encoding::Struct("CAFrameRateRange", &[f32::ENCODING, f32::ENCODING, f32::ENCODING]);
+    static NSRunLoopCommonModes: *const AnyObject;
 }
 
 /// Cross-thread wrapper around an Objective-C zeroing weak pointer to `RuneView`.
@@ -185,54 +168,70 @@ struct DisplayLinkIvars {
     pacer: Arc<Mutex<Pacer>>,
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "RuneIosDisplayLinkTarget"]
-    #[ivars = DisplayLinkIvars]
-    struct DisplayLinkTarget;
-
-    impl DisplayLinkTarget {
-        #[unsafe(method(onDisplayLink:))]
-        fn on_display_link(&self, link: *mut AnyObject) {
-            record_pacing_event(&self.ivars().pacer, PacingEvent::NativeTick);
-            if let Some(view) = self.ivars().slot.upgrade() {
-                let (target_timestamp, refresh_period_secs) = if link.is_null() {
-                    (None, None)
-                } else {
-                    // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on the main thread;
-                    // `targetTimestamp`, `timestamp`, and `duration` are standard `CFTimeInterval`
-                    // (`f64`) properties on iOS 10+.
-                    unsafe {
-                        let target: f64 = msg_send![&*link, targetTimestamp];
-                        let timestamp: f64 = msg_send![&*link, timestamp];
-                        let duration: f64 = msg_send![&*link, duration];
-                        (
-                            resolve_display_link_target(target, timestamp, duration),
-                            resolve_display_link_period(target, timestamp, duration),
-                        )
-                    }
-                };
-                // SAFETY: main-thread `CADisplayLink` callback with strongly retained live `RuneView`.
-                unsafe {
-                    step_view_retained(
-                        &view,
-                        Event::DisplayLinkTick {
-                            target_timestamp,
-                            refresh_period_secs,
-                        },
-                    )
-                };
+extern "C-unwind" fn on_display_link(this: *mut AnyObject, _cmd: Sel, link: *mut AnyObject) {
+    // SAFETY: `this` is a live `RuneIosDisplayLinkTarget` storing `DisplayLinkIvars`.
+    let Some(ivars) = (unsafe { read_boxed_ivars::<DisplayLinkIvars>(this) }) else {
+        return;
+    };
+    record_pacing_event(&ivars.pacer, PacingEvent::NativeTick);
+    if let Some(view) = ivars.slot.upgrade() {
+        let (target_timestamp, refresh_period_secs) = if link.is_null() {
+            (None, None)
+        } else {
+            // SAFETY: `CADisplayLink` passes a live `CADisplayLink *` on the main thread;
+            // `targetTimestamp`, `timestamp`, and `duration` are standard `CFTimeInterval`
+            // (`f64`) properties on iOS 10+.
+            unsafe {
+                let target: f64 = msg_send![link, targetTimestamp];
+                let timestamp: f64 = msg_send![link, timestamp];
+                let duration: f64 = msg_send![link, duration];
+                (
+                    resolve_display_link_target(target, timestamp, duration),
+                    resolve_display_link_period(target, timestamp, duration),
+                )
             }
-        }
+        };
+        // SAFETY: main-thread `CADisplayLink` callback with strongly retained live `RuneView`.
+        unsafe {
+            step_view_retained(
+                &view,
+                Event::DisplayLinkTick {
+                    target_timestamp,
+                    refresh_period_secs,
+                },
+            )
+        };
     }
-);
+}
 
-impl DisplayLinkTarget {
-    fn new(slot: Arc<WakeSlot>, pacer: Arc<Mutex<Pacer>>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(DisplayLinkIvars { slot, pacer });
-        // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
-        unsafe { msg_send![super(this), init] }
-    }
+fn display_link_target_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    rune_subclass(&CLASS, c"RuneIosDisplayLinkTarget", c"NSObject", |builder| {
+        add_boxed_ivars_slot(builder);
+        // SAFETY: method signatures match `CADisplayLink` target-action and `NSObject.dealloc`.
+        unsafe {
+            add_method!(
+                builder,
+                sel!(onDisplayLink:),
+                c"v@:@",
+                on_display_link => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+            );
+            add_method!(
+                builder,
+                sel!(dealloc),
+                c"v@:",
+                dealloc_boxed_ivars::<DisplayLinkIvars> => unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+            );
+        }
+    })
+}
+
+fn new_display_link_target(
+    slot: Arc<WakeSlot>,
+    pacer: Arc<Mutex<Pacer>>,
+) -> Option<Retained<AnyObject>> {
+    // SAFETY: `display_link_target_class` registers `IVARS_SLOT` and `dealloc_boxed_ivars`.
+    unsafe { alloc_init_with_ivars(display_link_target_class(), DisplayLinkIvars { slot, pacer }) }
 }
 
 /// Owns a lazy `CADisplayLink` attached to `NSRunLoop.mainRunLoop` in `NSRunLoopCommonModes`.
@@ -245,7 +244,7 @@ impl DisplayLinkTarget {
 #[derive(Default)]
 pub(super) struct DisplayLink {
     link: Option<Retained<AnyObject>>,
-    _target: Option<Retained<DisplayLinkTarget>>,
+    _target: Option<Retained<AnyObject>>,
     pacer: Arc<Mutex<Pacer>>,
 }
 
@@ -254,38 +253,38 @@ impl DisplayLink {
         if self.link.is_some() {
             return;
         }
-        let Some(link_cls) = AnyClass::get(c"CADisplayLink") else {
+        let Some(link_cls) = lookup_class(c"CADisplayLink") else {
             return;
         };
-        let target = DisplayLinkTarget::new(Arc::clone(slot), Arc::clone(&self.pacer));
-        // SAFETY: `CADisplayLink.displayLinkWithTarget:selector:` returns an autoreleased link.
-        let link: Option<Retained<AnyObject>> = unsafe {
-            msg_send![link_cls, displayLinkWithTarget: &*target, selector: sel!(onDisplayLink:)]
+        let Some(target) = new_display_link_target(Arc::clone(slot), Arc::clone(&self.pacer)) else {
+            return;
         };
-        let Some(link) = link else { return };
+        // SAFETY: `CADisplayLink.displayLinkWithTarget:selector:` returns an autoreleased link.
+        let link_raw: *mut AnyObject = unsafe {
+            msg_send![link_cls, displayLinkWithTarget: target.as_ptr(), selector: sel!(onDisplayLink:)]
+        };
+        // SAFETY: retains the returned autoreleased `CADisplayLink *` if non-null.
+        let Some(link) = (unsafe { Retained::retain_raw(link_raw) }) else {
+            return;
+        };
         // Ask ProMotion panels for 120 Hz while staying compatible with pre-iOS 15 APIs.
         // SAFETY: selector presence is checked before sending `setPreferredFrameRateRange:`.
         unsafe {
-            let has_range: bool =
-                msg_send![&*link, respondsToSelector: sel!(setPreferredFrameRateRange:)];
-            if has_range {
-                let range = CaFrameRateRange {
-                    minimum: 60.0,
-                    maximum: 120.0,
-                    preferred: 120.0,
-                };
+            if responds_to(link.as_ptr(), sel!(setPreferredFrameRateRange:)) {
+                let range = CAFrameRateRange::new(60.0, 120.0, 120.0);
                 let _: () = msg_send![&*link, setPreferredFrameRateRange: range];
             } else {
                 let _: () = msg_send![&*link, setPreferredFramesPerSecond: 120isize];
             }
-            let _: () = msg_send![&*link, setPaused: true];
-            if let Some(rl_cls) = AnyClass::get(c"NSRunLoop") {
+            let _: () = msg_send![&*link, setPaused: YES];
+            if let Some(rl_cls) = lookup_class(c"NSRunLoop") {
                 let run_loop: *mut AnyObject = msg_send![rl_cls, mainRunLoop];
                 if !run_loop.is_null() {
                     // SAFETY: `NSRunLoopCommonModes` is the linked Foundation constant whose
                     // pointer identity `CFRunLoop` requires for common-modes registration;
                     // `link` and `run_loop` are live main-thread Objective-C objects.
-                    let _: () = msg_send![&*link, addToRunLoop: run_loop, forMode: NSRunLoopCommonModes];
+                    let _: () =
+                        msg_send![&*link, addToRunLoop: run_loop, forMode: NSRunLoopCommonModes];
                 }
             }
         }
@@ -301,7 +300,7 @@ impl DisplayLink {
         if let Some(link) = &self.link {
             // SAFETY: `CADisplayLink.paused` is a standard main-thread property.
             unsafe {
-                let _: () = msg_send![&**link, setPaused: paused];
+                let _: () = msg_send![&**link, setPaused: objc_bool(paused)];
             }
         }
         let event = if paused {

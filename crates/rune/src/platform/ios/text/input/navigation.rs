@@ -5,10 +5,9 @@
 
 use std::ptr;
 
-use objc2::runtime::{AnyObject, ClassBuilder, Sel};
-use objc2::sel;
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use rune_objc::{AnyObject, CGFloat, CGPoint, CGRect, CGSize, ClassBuilder, Sel, sel};
 
+use crate::platform::ios::host::objc::add_method;
 use crate::platform::ios::text::geometry;
 use crate::platform::ios::view::{
     handle_floating_cursor_begin, handle_floating_cursor_end, handle_floating_cursor_update,
@@ -37,100 +36,30 @@ const NS_WRITING_DIRECTION_LEFT_TO_RIGHT: isize = 0;
 pub(super) unsafe fn register_methods(builder: &mut ClassBuilder) {
     // SAFETY: all method encodings and signatures match UIKit's `UITextInput` ABI contract.
     unsafe {
-        builder.add_method(
-            sel!(beginningOfDocument),
-            ti_beginning_of_document as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(endOfDocument),
-            ti_end_of_document as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(textRangeFromPosition:toPosition:),
-            ti_text_range_from_to
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(positionFromPosition:offset:),
-            ti_position_from_offset
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(positionFromPosition:inDirection:offset:),
-            ti_position_from_direction
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, isize, isize) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(comparePosition:toPosition:),
-            ti_compare_position
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> isize,
-        );
-        builder.add_method(
-            sel!(offsetFromPosition:toPosition:),
-            ti_offset_from_to
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> isize,
-        );
-        builder.add_method(
-            sel!(positionWithinRange:farthestInDirection:),
-            ti_position_within_range_farthest
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(characterRangeByExtendingPosition:inDirection:),
-            ti_character_range_by_extending
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(baseWritingDirectionForPosition:inDirection:),
-            ti_base_writing_direction
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> isize,
-        );
-        builder.add_method(
-            sel!(setBaseWritingDirection:forRange:),
-            ti_set_base_writing_direction as extern "C" fn(*mut AnyObject, Sel, isize, *mut AnyObject),
-        );
-        builder.add_method(
-            sel!(firstRectForRange:),
-            ti_first_rect_for_range as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> CGRect,
-        );
-        builder.add_method(
-            sel!(caretRectForPosition:),
-            ti_caret_rect_for_position as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> CGRect,
-        );
-        builder.add_method(
-            sel!(selectionRectsForRange:),
-            ti_selection_rects_for_range
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(closestPositionToPoint:),
-            ti_closest_position_to_point as extern "C" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(closestPositionToPoint:withinRange:),
-            ti_closest_position_to_point_in_range
-                as extern "C" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(characterRangeAtPoint:),
-            ti_character_range_at_point as extern "C" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(beginFloatingCursorAtPoint:),
-            ti_begin_floating_cursor as extern "C" fn(*mut AnyObject, Sel, CGPoint),
-        );
-        builder.add_method(
-            sel!(updateFloatingCursorAtPoint:),
-            ti_update_floating_cursor as extern "C" fn(*mut AnyObject, Sel, CGPoint),
-        );
-        builder.add_method(
-            sel!(endFloatingCursor),
-            ti_end_floating_cursor as extern "C" fn(*mut AnyObject, Sel),
-        );
+        add_method!(builder, sel!(beginningOfDocument), c"@@:", ti_beginning_of_document => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        add_method!(builder, sel!(endOfDocument), c"@@:", ti_end_of_document => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        add_method!(builder, sel!(textRangeFromPosition:toPosition:), c"@@:@@", ti_text_range_from_to => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> *mut AnyObject);
+        add_method!(builder, sel!(positionFromPosition:offset:), c"@@:@q", ti_position_from_offset => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> *mut AnyObject);
+        add_method!(builder, sel!(positionFromPosition:inDirection:offset:), c"@@:@qq", ti_position_from_direction => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, isize, isize) -> *mut AnyObject);
+        add_method!(builder, sel!(comparePosition:toPosition:), c"q@:@@", ti_compare_position => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> isize);
+        add_method!(builder, sel!(offsetFromPosition:toPosition:), c"q@:@@", ti_offset_from_to => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> isize);
+        add_method!(builder, sel!(positionWithinRange:farthestInDirection:), c"@@:@q", ti_position_within_range_farthest => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> *mut AnyObject);
+        add_method!(builder, sel!(characterRangeByExtendingPosition:inDirection:), c"@@:@q", ti_character_range_by_extending => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> *mut AnyObject);
+        add_method!(builder, sel!(baseWritingDirectionForPosition:inDirection:), c"q@:@q", ti_base_writing_direction => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, isize) -> isize);
+        add_method!(builder, sel!(setBaseWritingDirection:forRange:), c"v@:q@", ti_set_base_writing_direction => extern "C-unwind" fn(*mut AnyObject, Sel, isize, *mut AnyObject));
+        add_method!(builder, sel!(firstRectForRange:), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:@", ti_first_rect_for_range => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> CGRect);
+        add_method!(builder, sel!(caretRectForPosition:), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:@", ti_caret_rect_for_position => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> CGRect);
+        add_method!(builder, sel!(selectionRectsForRange:), c"@@:@", ti_selection_rects_for_range => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject);
+        add_method!(builder, sel!(closestPositionToPoint:), c"@@:{CGPoint=dd}", ti_closest_position_to_point => extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject);
+        add_method!(builder, sel!(closestPositionToPoint:withinRange:), c"@@:{CGPoint=dd}@", ti_closest_position_to_point_in_range => extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> *mut AnyObject);
+        add_method!(builder, sel!(characterRangeAtPoint:), c"@@:{CGPoint=dd}", ti_character_range_at_point => extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject);
+        add_method!(builder, sel!(beginFloatingCursorAtPoint:), c"v@:{CGPoint=dd}", ti_begin_floating_cursor => extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint));
+        add_method!(builder, sel!(updateFloatingCursorAtPoint:), c"v@:{CGPoint=dd}", ti_update_floating_cursor => extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint));
+        add_method!(builder, sel!(endFloatingCursor), c"v@:", ti_end_floating_cursor => extern "C-unwind" fn(*mut AnyObject, Sel));
     }
 }
 
-extern "C" fn ti_beginning_of_document(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn ti_beginning_of_document(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     let Some((_view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -139,7 +68,7 @@ extern "C" fn ti_beginning_of_document(this: *mut AnyObject, _cmd: Sel) -> *mut 
     unsafe { return_position(sid, 0) }
 }
 
-extern "C" fn ti_end_of_document(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn ti_end_of_document(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -149,7 +78,7 @@ extern "C" fn ti_end_of_document(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObj
     unsafe { return_position(sid, len) }
 }
 
-extern "C" fn ti_text_range_from_to(
+extern "C-unwind" fn ti_text_range_from_to(
     this: *mut AnyObject,
     _cmd: Sel,
     from: *mut AnyObject,
@@ -170,7 +99,7 @@ extern "C" fn ti_text_range_from_to(
     unsafe { return_range(sid, a.min(len), b.min(len)) }
 }
 
-extern "C" fn ti_position_from_offset(
+extern "C-unwind" fn ti_position_from_offset(
     this: *mut AnyObject,
     _cmd: Sel,
     position: *mut AnyObject,
@@ -192,7 +121,7 @@ extern "C" fn ti_position_from_offset(
     unsafe { return_position(sid, next) }
 }
 
-extern "C" fn ti_position_from_direction(
+extern "C-unwind" fn ti_position_from_direction(
     this: *mut AnyObject,
     cmd: Sel,
     position: *mut AnyObject,
@@ -207,7 +136,7 @@ extern "C" fn ti_position_from_direction(
     ti_position_from_offset(this, cmd, position, signed)
 }
 
-extern "C" fn ti_compare_position(
+extern "C-unwind" fn ti_compare_position(
     this: *mut AnyObject,
     _cmd: Sel,
     first: *mut AnyObject,
@@ -231,7 +160,7 @@ extern "C" fn ti_compare_position(
     }
 }
 
-extern "C" fn ti_offset_from_to(
+extern "C-unwind" fn ti_offset_from_to(
     this: *mut AnyObject,
     _cmd: Sel,
     from: *mut AnyObject,
@@ -251,7 +180,7 @@ extern "C" fn ti_offset_from_to(
     (b as isize).saturating_sub(a as isize)
 }
 
-extern "C" fn ti_position_within_range_farthest(
+extern "C-unwind" fn ti_position_within_range_farthest(
     this: *mut AnyObject,
     _cmd: Sel,
     range: *mut AnyObject,
@@ -272,7 +201,7 @@ extern "C" fn ti_position_within_range_farthest(
     unsafe { return_position(sid, pos) }
 }
 
-extern "C" fn ti_character_range_by_extending(
+extern "C-unwind" fn ti_character_range_by_extending(
     this: *mut AnyObject,
     _cmd: Sel,
     position: *mut AnyObject,
@@ -295,7 +224,7 @@ extern "C" fn ti_character_range_by_extending(
     unsafe { return_range(sid, start, end) }
 }
 
-extern "C" fn ti_base_writing_direction(
+extern "C-unwind" fn ti_base_writing_direction(
     _this: *mut AnyObject,
     _cmd: Sel,
     _position: *mut AnyObject,
@@ -304,7 +233,7 @@ extern "C" fn ti_base_writing_direction(
     NS_WRITING_DIRECTION_LEFT_TO_RIGHT
 }
 
-extern "C" fn ti_set_base_writing_direction(
+extern "C-unwind" fn ti_set_base_writing_direction(
     _this: *mut AnyObject,
     _cmd: Sel,
     _writing_direction: isize,
@@ -326,7 +255,7 @@ fn to_cg_rect(rect: [f32; 4]) -> CGRect {
     }
 }
 
-extern "C" fn ti_first_rect_for_range(
+extern "C-unwind" fn ti_first_rect_for_range(
     this: *mut AnyObject,
     _cmd: Sel,
     range: *mut AnyObject,
@@ -348,7 +277,7 @@ extern "C" fn ti_first_rect_for_range(
     to_cg_rect(rect)
 }
 
-extern "C" fn ti_caret_rect_for_position(
+extern "C-unwind" fn ti_caret_rect_for_position(
     this: *mut AnyObject,
     _cmd: Sel,
     position: *mut AnyObject,
@@ -370,7 +299,7 @@ extern "C" fn ti_caret_rect_for_position(
     to_cg_rect(rect)
 }
 
-extern "C" fn ti_selection_rects_for_range(
+extern "C-unwind" fn ti_selection_rects_for_range(
     this: *mut AnyObject,
     _cmd: Sel,
     range: *mut AnyObject,
@@ -390,7 +319,7 @@ extern "C" fn ti_selection_rects_for_range(
     unsafe { geometry::make_selection_rects_array(&rects) }
 }
 
-extern "C" fn ti_closest_position_to_point(
+extern "C-unwind" fn ti_closest_position_to_point(
     this: *mut AnyObject,
     _cmd: Sel,
     point: CGPoint,
@@ -414,7 +343,7 @@ extern "C" fn ti_closest_position_to_point(
     unsafe { return_position(sid, pos) }
 }
 
-extern "C" fn ti_closest_position_to_point_in_range(
+extern "C-unwind" fn ti_closest_position_to_point_in_range(
     this: *mut AnyObject,
     _cmd: Sel,
     point: CGPoint,
@@ -442,7 +371,7 @@ extern "C" fn ti_closest_position_to_point_in_range(
     unsafe { return_position(sid, pos) }
 }
 
-extern "C" fn ti_character_range_at_point(
+extern "C-unwind" fn ti_character_range_at_point(
     this: *mut AnyObject,
     _cmd: Sel,
     point: CGPoint,
@@ -463,7 +392,7 @@ extern "C" fn ti_character_range_at_point(
     unsafe { return_range(sid, start, end) }
 }
 
-extern "C" fn ti_begin_floating_cursor(this: *mut AnyObject, _cmd: Sel, point: CGPoint) {
+extern "C-unwind" fn ti_begin_floating_cursor(this: *mut AnyObject, _cmd: Sel, point: CGPoint) {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -472,7 +401,7 @@ extern "C" fn ti_begin_floating_cursor(this: *mut AnyObject, _cmd: Sel, point: C
     unsafe { handle_floating_cursor_begin(&view, sid, (point.x as f32, point.y as f32)) };
 }
 
-extern "C" fn ti_update_floating_cursor(this: *mut AnyObject, _cmd: Sel, point: CGPoint) {
+extern "C-unwind" fn ti_update_floating_cursor(this: *mut AnyObject, _cmd: Sel, point: CGPoint) {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -481,7 +410,7 @@ extern "C" fn ti_update_floating_cursor(this: *mut AnyObject, _cmd: Sel, point: 
     unsafe { handle_floating_cursor_update(&view, sid, (point.x as f32, point.y as f32)) };
 }
 
-extern "C" fn ti_end_floating_cursor(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn ti_end_floating_cursor(this: *mut AnyObject, _cmd: Sel) {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {

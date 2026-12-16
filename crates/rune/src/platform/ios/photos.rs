@@ -10,21 +10,26 @@
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use block2::{Block, RcBlock};
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool, NSObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send};
-use objc2_foundation::{NSArray, NSError, NSItemProvider, NSString, NSURL};
+use rune_objc::foundation::{NSArray, NSError, NSItemProvider, NSString, NSThread, NSURL};
+use rune_objc::{
+    AnyObject, Class, NO, RcBlock, Retained, Sel, YES, autoreleasepool, class, lookup_class,
+    msg_send, sel,
+};
 
 use crate::file_dialog::{DialogAnswer, DialogOutcome, FileDialogError, FileHandle, PhotoFilter};
 use crate::platform::main_queue;
 
 use super::display_link::WakeSlot;
 use super::files::presenting_view_controller;
+use super::host::objc::{
+    add_boxed_ivars_slot, add_method, alloc_init_with_ivars, dealloc_boxed_ivars, downcast_ref,
+    read_boxed_ivars, read_nsstring_if_kind, rune_subclass,
+};
 use super::picker::{
     IosPhotoPickRequest, copy_to_temp_photo_handle, error_outcome, phpicker_representation_mode,
     preferred_photo_type_identifier, resolve_photo_file_name,
@@ -32,7 +37,11 @@ use super::picker::{
 use super::view::deliver_file_dialog_answer;
 
 #[link(name = "PhotosUI", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    // Anchors a direct symbol reference so Apple's linker preserves `PhotosUI`'s load command.
+    #[link_name = "OBJC_CLASS_$_PHPickerConfiguration"]
+    static PHPICKER_CONFIGURATION_CLASS: Class;
+}
 
 #[link(name = "UniformTypeIdentifiers", kind = "framework")]
 unsafe extern "C" {}
@@ -162,7 +171,7 @@ impl Drop for ScopeStop<'_> {
         if self.active {
             // SAFETY: balanced 1:1 with `startAccessingSecurityScopedResource` returning `true`.
             unsafe {
-                self.url.stopAccessingSecurityScopedResource();
+                self.url.stop_accessing_security_scoped_resource();
             }
         }
     }
@@ -180,7 +189,7 @@ unsafe fn copy_provider_result(
 ) -> Result<FileHandle, String> {
     // SAFETY: `error` is null or a valid `NSError *` for this callback invocation.
     if let Some(err) = unsafe { error.as_ref() } {
-        let desc = err.localizedDescription().to_string();
+        let desc = err.localized_description().to_string_utf8();
         let msg = if desc.is_empty() {
             "iOS failed to load the selected photo".into()
         } else {
@@ -192,12 +201,12 @@ unsafe fn copy_provider_result(
     let Some(url_ref) = (unsafe { url.as_ref() }) else {
         return Err("iOS photo picker returned no file URL".into());
     };
-    if !url_ref.isFileURL() {
+    if !url_ref.is_file_url() {
         return Err("iOS photo picker returned a non-file URL".into());
     }
     // SAFETY: `startAccessingSecurityScopedResource` is safe on any file URL and returns `false`
     // when no security scope is required; balanced by `ScopeStop::drop`.
-    let active = unsafe { url_ref.startAccessingSecurityScopedResource() };
+    let active = unsafe { url_ref.start_accessing_security_scoped_resource() };
     let _scope = ScopeStop {
         url: url_ref,
         active,
@@ -205,7 +214,7 @@ unsafe fn copy_provider_result(
     let Some(path_ns) = url_ref.path() else {
         return Err("iOS photo picker returned a URL with no filesystem path".into());
     };
-    let path_str = path_ns.to_string();
+    let path_str = path_ns.to_string_utf8();
     if path_str.is_empty() {
         return Err("iOS photo picker returned an empty filesystem path".into());
     }
@@ -225,79 +234,116 @@ struct PhotoCallbackState {
     batch_slot: Rc<RefCell<Option<Arc<PhotoBatch>>>>,
 }
 
-#[derive(Default)]
 struct PhotoPickerDelegateIvars {
     state: RefCell<Option<PhotoCallbackState>>,
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RuneIosPhotoPickerDelegate"]
-    #[ivars = PhotoPickerDelegateIvars]
-    struct PhotoPickerDelegate;
-
-    impl PhotoPickerDelegate {
-        #[unsafe(method(picker:didFinishPicking:))]
-        fn did_finish_picking(&self, picker: *mut AnyObject, results: *mut AnyObject) {
-            // `PHPickerViewController` requires the delegate to dismiss it explicitly.
-            if !picker.is_null() {
-                // SAFETY: UIKit invokes `picker:didFinishPicking:` on the main thread with the
-                // presented `PHPickerViewController *`.
-                unsafe {
-                    let _: () = msg_send![
-                        picker,
-                        dismissViewControllerAnimated: Bool::YES,
-                        completion: None::<&Block<dyn Fn()>>
-                    ];
-                }
-            }
-            let Some(cb) = self.ivars().state.borrow_mut().take() else {
-                return;
-            };
-            // SAFETY: `results` is null or a live `NSArray<PHPickerResult *> *` on the main thread.
-            let results = unsafe { results.as_ref() }.and_then(|o| o.downcast_ref::<NSArray>());
-            let count = results.map_or(0, NSArray::count);
-            let Some(results) = results.filter(|_| count > 0) else {
-                deliver_now(&cb.slot, cb.id, Ok(DialogAnswer::Handles(None)));
-                return;
-            };
-            let batch = PhotoBatch::new(cb.id, Arc::clone(&cb.slot), count);
-            *cb.batch_slot.borrow_mut() = Some(Arc::clone(&batch));
-            // SAFETY: `results` is a live `NSArray<PHPickerResult *> *` of length `count` on the
-            // UIKit main thread.
-            unsafe { start_loading_results(results, count, cb.filter, &batch) };
-        }
-
-        #[unsafe(method(presentationControllerDidDismiss:))]
-        fn presentation_did_dismiss(&self, _controller: *mut AnyObject) {
-            self.finish_cancelled();
-        }
-    }
-);
-
-impl PhotoPickerDelegate {
-    fn new(mtm: MainThreadMarker, state: PhotoCallbackState) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(PhotoPickerDelegateIvars {
-            state: RefCell::new(Some(state)),
-        });
-        // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance on the main thread.
-        unsafe { msg_send![super(this), init] }
-    }
-
+impl PhotoPickerDelegateIvars {
     fn is_pending(&self) -> bool {
-        self.ivars().state.borrow().is_some()
+        self.state.borrow().is_some()
     }
 
     fn disarm(&self) {
-        drop(self.ivars().state.borrow_mut().take());
+        drop(self.state.borrow_mut().take());
     }
 
     fn finish_cancelled(&self) {
-        let Some(cb) = self.ivars().state.borrow_mut().take() else {
+        let Some(cb) = self.state.borrow_mut().take() else {
             return;
         };
         deliver_now(&cb.slot, cb.id, Ok(DialogAnswer::Handles(None)));
+    }
+}
+
+extern "C-unwind" fn photo_picker_did_finish_picking(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    picker: *mut AnyObject,
+    results: *mut AnyObject,
+) {
+    // `PHPickerViewController` requires the delegate to dismiss it explicitly.
+    if !picker.is_null() {
+        // SAFETY: UIKit invokes `picker:didFinishPicking:` on the main thread with the
+        // presented `PHPickerViewController *`.
+        unsafe {
+            let _: () = msg_send![
+                picker,
+                dismissViewControllerAnimated: YES,
+                completion: ptr::null::<AnyObject>()
+            ];
+        }
+    }
+    // SAFETY: `this` is a live `RuneIosPhotoPickerDelegate` on UIKit's main thread.
+    let Some(ivars) = (unsafe { read_boxed_ivars::<PhotoPickerDelegateIvars>(this) }) else {
+        return;
+    };
+    let Some(cb) = ivars.state.borrow_mut().take() else {
+        return;
+    };
+    // SAFETY: `results` is null or a live `NSArray<PHPickerResult *> *` on the main thread.
+    let results =
+        unsafe { results.as_ref().and_then(|o| downcast_ref::<NSArray>(o, class!(NSArray))) };
+    let count = results.map_or(0, NSArray::count);
+    let Some(results) = results.filter(|_| count > 0) else {
+        deliver_now(&cb.slot, cb.id, Ok(DialogAnswer::Handles(None)));
+        return;
+    };
+    let batch = PhotoBatch::new(cb.id, Arc::clone(&cb.slot), count);
+    *cb.batch_slot.borrow_mut() = Some(Arc::clone(&batch));
+    // SAFETY: `results` is a live `NSArray<PHPickerResult *> *` of length `count` on the
+    // UIKit main thread.
+    unsafe { start_loading_results(results, count, cb.filter, &batch) };
+}
+
+extern "C-unwind" fn photo_picker_did_dismiss(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _controller: *mut AnyObject,
+) {
+    // SAFETY: `this` is a live `RuneIosPhotoPickerDelegate` on UIKit's main thread.
+    if let Some(ivars) = unsafe { read_boxed_ivars::<PhotoPickerDelegateIvars>(this) } {
+        ivars.finish_cancelled();
+    }
+}
+
+fn photo_picker_delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    rune_subclass(&CLASS, c"RuneIosPhotoPickerDelegate", c"NSObject", |builder| {
+        add_boxed_ivars_slot(builder);
+        // SAFETY: method signatures match `PHPickerViewControllerDelegate`,
+        // `UIAdaptivePresentationControllerDelegate`, and `NSObject.dealloc`.
+        unsafe {
+            add_method!(
+                builder,
+                sel!(picker:didFinishPicking:),
+                c"v@:@@",
+                photo_picker_did_finish_picking => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject)
+            );
+            add_method!(
+                builder,
+                sel!(presentationControllerDidDismiss:),
+                c"v@:@",
+                photo_picker_did_dismiss => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+            );
+            add_method!(
+                builder,
+                sel!(dealloc),
+                c"v@:",
+                dealloc_boxed_ivars::<PhotoPickerDelegateIvars> => unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+            );
+        }
+    })
+}
+
+fn new_photo_picker_delegate(state: PhotoCallbackState) -> Option<Retained<AnyObject>> {
+    // SAFETY: `photo_picker_delegate_class` registers `IVARS_SLOT` and `dealloc_boxed_ivars`.
+    unsafe {
+        alloc_init_with_ivars(
+            photo_picker_delegate_class(),
+            PhotoPickerDelegateIvars {
+                state: RefCell::new(Some(state)),
+            },
+        )
     }
 }
 
@@ -321,26 +367,30 @@ unsafe fn start_loading_results(
 ) {
     let ns_image = NSString::from_str("public.image");
     let ns_movie = NSString::from_str("public.movie");
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         for idx in 0..count {
-            let result = results.objectAtIndex(idx);
-            // SAFETY: `PHPickerResult.itemProvider` returns the asset's `NSItemProvider *`.
-            let provider: Option<Retained<NSItemProvider>> =
-                unsafe { msg_send![&*result, itemProvider] };
-            let Some(provider) = provider else {
+            let Some(result) = results.object_at_index(idx) else {
+                continue;
+            };
+            // SAFETY: `PHPickerResult.itemProvider` returns the asset's autoreleased `NSItemProvider *`.
+            let provider_raw: *mut NSItemProvider =
+                unsafe { msg_send![result.as_ptr(), itemProvider] };
+            // SAFETY: retains the returned `NSItemProvider *` if non-null.
+            let Some(provider) = (unsafe { Retained::retain_raw(provider_raw) }) else {
                 batch.complete(
                     idx,
                     Err("iOS photo picker result had no item provider".into()),
                 );
                 continue;
             };
-            let suggested = provider.suggestedName().map(|s| s.to_string());
-            let has_image = provider.hasItemConformingToTypeIdentifier(&ns_image);
-            let has_movie = provider.hasItemConformingToTypeIdentifier(&ns_movie);
+            let suggested = provider.suggested_name().map(|s| s.to_string_utf8());
+            let has_image = provider.has_item_conforming_to_type_identifier(&ns_image);
+            let has_movie = provider.has_item_conforming_to_type_identifier(&ns_movie);
             let first_registered = provider
-                .registeredTypeIdentifiers()
-                .firstObject()
-                .map(|s| s.to_string());
+                .registered_type_identifiers()
+                .object_at_index(0)
+                // SAFETY: `registeredTypeIdentifiers` holds `NSString *` entries.
+                .and_then(|s| unsafe { read_nsstring_if_kind(&s) });
             let type_id = preferred_photo_type_identifier(
                 filter,
                 has_image,
@@ -353,7 +403,7 @@ unsafe fn start_loading_results(
                     return;
                 }
                 let loaded = catch_unwind(AssertUnwindSafe(|| {
-                    autoreleasepool(|_| {
+                    autoreleasepool(|| {
                         // SAFETY: Foundation guarantees `url` and `error` are null or valid
                         // Objective-C objects for the duration of this completion callback.
                         unsafe { copy_provider_result(idx, suggested.as_deref(), url, error) }
@@ -366,12 +416,7 @@ unsafe fn start_loading_results(
             // SAFETY: `completion` captures only `Send` state (`Arc<PhotoBatch>`, `usize`,
             // `Option<String>`); Foundation copies `completion` and invokes it on a background
             // queue with the temporary file representation (deleted once `completion` returns).
-            let _progress = unsafe {
-                provider.loadFileRepresentationForTypeIdentifier_completionHandler(
-                    &ns_type,
-                    &completion,
-                )
-            };
+            let _progress = unsafe { provider.load_file_representation(&ns_type, &completion) };
         }
     });
 }
@@ -380,7 +425,7 @@ unsafe fn start_loading_results(
 /// background copy batch until completion or `RuneView` teardown.
 pub(super) struct ActivePhotoPicker {
     pub(super) id: u64,
-    delegate: Retained<PhotoPickerDelegate>,
+    delegate: Retained<AnyObject>,
     picker: Retained<AnyObject>,
     batch_slot: Rc<RefCell<Option<Arc<PhotoBatch>>>>,
 }
@@ -388,7 +433,11 @@ pub(super) struct ActivePhotoPicker {
 impl ActivePhotoPicker {
     /// Whether the picker is still awaiting user selection or finishing background asset copies.
     pub(super) fn is_pending(&self) -> bool {
-        self.delegate.is_pending()
+        // SAFETY: `self.delegate` is a live `RuneIosPhotoPickerDelegate` on the main thread.
+        let delegate_pending =
+            unsafe { read_boxed_ivars::<PhotoPickerDelegateIvars>(self.delegate.as_ptr()) }
+                .is_some_and(PhotoPickerDelegateIvars::is_pending);
+        delegate_pending
             || self
                 .batch_slot
                 .borrow()
@@ -399,7 +448,12 @@ impl ActivePhotoPicker {
     /// Disarms delegate callbacks, cancels any in-flight background copies (removing partial temp
     /// files), and dismisses the sheet if still presented.
     pub(super) fn dismiss_and_cleanup(self) {
-        self.delegate.disarm();
+        // SAFETY: `self.delegate` is a live `RuneIosPhotoPickerDelegate` on the main thread.
+        if let Some(ivars) =
+            unsafe { read_boxed_ivars::<PhotoPickerDelegateIvars>(self.delegate.as_ptr()) }
+        {
+            ivars.disarm();
+        }
         let batch = self.batch_slot.borrow_mut().take();
         if let Some(batch) = batch {
             batch.cancel();
@@ -408,8 +462,8 @@ impl ActivePhotoPicker {
         unsafe {
             let _: () = msg_send![
                 &*self.picker,
-                dismissViewControllerAnimated: Bool::NO,
-                completion: None::<&Block<dyn Fn()>>
+                dismissViewControllerAnimated: NO,
+                completion: ptr::null::<AnyObject>()
             ];
         }
     }
@@ -425,12 +479,12 @@ pub(super) unsafe fn present_photo_picker(
     slot: Arc<WakeSlot>,
     req: IosPhotoPickRequest,
 ) -> Result<ActivePhotoPicker, DialogOutcome> {
-    let Some(mtm) = MainThreadMarker::new() else {
+    if !NSThread::is_main_thread() {
         return Err(error_outcome(
             "iOS photo picker must be presented on the main thread",
         ));
-    };
-    autoreleasepool(|_| {
+    }
+    autoreleasepool(|| {
         // SAFETY: verified main thread; `view` is a live `RuneView` (`UIView`).
         let Some(presenter) = (unsafe { presenting_view_controller(view) }) else {
             return Err(error_outcome(
@@ -438,64 +492,83 @@ pub(super) unsafe fn present_photo_picker(
             ));
         };
         // SAFETY: `PHPickerConfiguration`, `PHPickerFilter`, and `PHPickerViewController` are
-        // PhotosUI classes available since iOS 14.0 (Rune targets iOS 15.0+). Referencing them via
-        // `class!` ensures Apple's linker preserves the `PhotosUI` framework load command.
+        // PhotosUI classes available since iOS 14.0 (Rune targets iOS 15.0+). Referencing
+        // `PHPICKER_CONFIGURATION_CLASS` ensures Apple's linker keeps `PhotosUI` loaded.
         unsafe {
-            let cfg_alloc: *mut AnyObject = msg_send![class!(PHPickerConfiguration), alloc];
+            let _ = std::hint::black_box(&raw const PHPICKER_CONFIGURATION_CLASS);
+            let Some(cfg_cls) = lookup_class(c"PHPickerConfiguration") else {
+                return Err(error_outcome("PHPickerConfiguration unavailable"));
+            };
+            let cfg_alloc: *mut AnyObject = msg_send![cfg_cls, alloc];
             let cfg_raw: *mut AnyObject = msg_send![cfg_alloc, init];
-            let Some(config) = Retained::from_raw(cfg_raw) else {
+            let Some(config) = Retained::from_retained(cfg_raw) else {
                 return Err(error_outcome("PHPickerConfiguration initialization failed"));
             };
             let _: () = msg_send![&*config, setSelectionLimit: req.selection_limit];
             let mode = phpicker_representation_mode(req.representation);
             let _: () = msg_send![&*config, setPreferredAssetRepresentationMode: mode];
 
-            let filter_cls = class!(PHPickerFilter);
-            let filter: Option<Retained<AnyObject>> = match req.filter {
-                PhotoFilter::Images => msg_send![filter_cls, imagesFilter],
-                PhotoFilter::Videos => msg_send![filter_cls, videosFilter],
-                PhotoFilter::ImagesAndVideos => {
-                    let img: Option<Retained<AnyObject>> = msg_send![filter_cls, imagesFilter];
-                    let vid: Option<Retained<AnyObject>> = msg_send![filter_cls, videosFilter];
-                    if let (Some(img), Some(vid)) = (img, vid) {
-                        let arr = NSArray::from_retained_slice(&[img, vid]);
-                        msg_send![filter_cls, anyFilterMatchingSubfilters: &*arr]
-                    } else {
-                        None
+            let filter: Option<Retained<AnyObject>> =
+                lookup_class(c"PHPickerFilter").and_then(|filter_cls| match req.filter {
+                    PhotoFilter::Images => {
+                        let raw: *mut AnyObject = msg_send![filter_cls, imagesFilter];
+                        Retained::retain_raw(raw)
                     }
-                }
-            };
+                    PhotoFilter::Videos => {
+                        let raw: *mut AnyObject = msg_send![filter_cls, videosFilter];
+                        Retained::retain_raw(raw)
+                    }
+                    PhotoFilter::ImagesAndVideos => {
+                        let img_raw: *mut AnyObject = msg_send![filter_cls, imagesFilter];
+                        let vid_raw: *mut AnyObject = msg_send![filter_cls, videosFilter];
+                        let img = Retained::retain_raw(img_raw);
+                        let vid = Retained::retain_raw(vid_raw);
+                        if let (Some(img), Some(vid)) = (img, vid) {
+                            let arr = NSArray::from_ptrs(&[
+                                img.as_ptr().cast_const(),
+                                vid.as_ptr().cast_const(),
+                            ]);
+                            let raw: *mut AnyObject =
+                                msg_send![filter_cls, anyFilterMatchingSubfilters: arr.as_ptr()];
+                            Retained::retain_raw(raw)
+                        } else {
+                            None
+                        }
+                    }
+                });
             if let Some(filter) = filter {
-                let _: () = msg_send![&*config, setFilter: &*filter];
+                let _: () = msg_send![&*config, setFilter: filter.as_ptr()];
             }
 
-            let picker_alloc: *mut AnyObject = msg_send![class!(PHPickerViewController), alloc];
+            let Some(picker_cls) = lookup_class(c"PHPickerViewController") else {
+                return Err(error_outcome("PHPickerViewController unavailable"));
+            };
+            let picker_alloc: *mut AnyObject = msg_send![picker_cls, alloc];
             let picker_raw: *mut AnyObject =
-                msg_send![picker_alloc, initWithConfiguration: &*config];
-            let Some(picker) = Retained::from_raw(picker_raw) else {
+                msg_send![picker_alloc, initWithConfiguration: config.as_ptr()];
+            let Some(picker) = Retained::from_retained(picker_raw) else {
                 return Err(error_outcome("PHPickerViewController initialization failed"));
             };
 
             let batch_slot = Rc::new(RefCell::new(None));
-            let delegate = PhotoPickerDelegate::new(
-                mtm,
-                PhotoCallbackState {
-                    id: req.id,
-                    filter: req.filter,
-                    slot,
-                    batch_slot: Rc::clone(&batch_slot),
-                },
-            );
-            let _: () = msg_send![&*picker, setDelegate: &*delegate];
+            let Some(delegate) = new_photo_picker_delegate(PhotoCallbackState {
+                id: req.id,
+                filter: req.filter,
+                slot,
+                batch_slot: Rc::clone(&batch_slot),
+            }) else {
+                return Err(error_outcome("PHPickerViewController delegate init failed"));
+            };
+            let _: () = msg_send![&*picker, setDelegate: delegate.as_ptr()];
             let pres: *mut AnyObject = msg_send![&*picker, presentationController];
             if !pres.is_null() {
-                let _: () = msg_send![pres, setDelegate: &*delegate];
+                let _: () = msg_send![pres, setDelegate: delegate.as_ptr()];
             }
             let _: () = msg_send![
                 presenter,
-                presentViewController: &*picker,
-                animated: Bool::YES,
-                completion: None::<&Block<dyn Fn()>>
+                presentViewController: picker.as_ptr(),
+                animated: YES,
+                completion: ptr::null::<AnyObject>()
             ];
             Ok(ActivePhotoPicker {
                 id: req.id,

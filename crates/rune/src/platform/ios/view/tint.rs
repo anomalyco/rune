@@ -2,9 +2,9 @@
 
 #![allow(unsafe_code)]
 
-use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-use objc2::{msg_send, sel};
-use objc2_core_foundation::CGFloat;
+use rune_objc::{AnyObject, BOOL, CGFloat, Sel, from_objc_bool, lookup_class, msg_send, msg_send_super, sel};
+
+use crate::platform::ios::host::objc::responds_to;
 
 use crate::{Color, SystemAccent};
 
@@ -19,10 +19,8 @@ unsafe fn resolve_color_for_style(color: *mut AnyObject, style: isize) -> Option
     }
     // SAFETY: `UITraitCollection` and `UIColor` are standard UIKit classes queried on the main thread.
     let resolved: *mut AnyObject = unsafe {
-        let has_resolve: bool =
-            msg_send![color, respondsToSelector: sel!(resolvedColorWithTraitCollection:)];
-        if has_resolve
-            && let Some(tc_cls) = AnyClass::get(c"UITraitCollection")
+        if responds_to(color, sel!(resolvedColorWithTraitCollection:))
+            && let Some(tc_cls) = lookup_class(c"UITraitCollection")
         {
             let tc: *mut AnyObject = msg_send![tc_cls, traitCollectionWithUserInterfaceStyle: style];
             if !tc.is_null() {
@@ -41,7 +39,7 @@ unsafe fn resolve_color_for_style(color: *mut AnyObject, style: isize) -> Option
     let mut b: CGFloat = 0.0;
     let mut a: CGFloat = 0.0;
     // SAFETY: `getRed:green:blue:alpha:` writes four `CGFloat`s into valid stack locals.
-    let ok: Bool = unsafe {
+    let ok: BOOL = unsafe {
         msg_send![
             resolved,
             getRed: &mut r as *mut CGFloat,
@@ -50,21 +48,21 @@ unsafe fn resolve_color_for_style(color: *mut AnyObject, style: isize) -> Option
             alpha: &mut a as *mut CGFloat
         ]
     };
-    if ok.as_bool() {
+    if from_objc_bool(ok) {
         return tint::color_from_srgb_rgba(r as f64, g as f64, b as f64, a as f64);
     }
 
     let mut white: CGFloat = 0.0;
     let mut alpha: CGFloat = 0.0;
     // SAFETY: `getWhite:alpha:` writes two `CGFloat`s into valid stack locals for monochrome colors.
-    let ok_white: Bool = unsafe {
+    let ok_white: BOOL = unsafe {
         msg_send![
             resolved,
             getWhite: &mut white as *mut CGFloat,
             alpha: &mut alpha as *mut CGFloat
         ]
     };
-    if ok_white.as_bool() {
+    if from_objc_bool(ok_white) {
         return tint::color_from_white_alpha(white as f64, alpha as f64);
     }
     None
@@ -78,7 +76,7 @@ pub(super) unsafe fn read_view_accent(view: &AnyObject) -> SystemAccent {
         let view_tint: *mut AnyObject = msg_send![view, tintColor];
         if !view_tint.is_null() {
             view_tint
-        } else if let Some(color_cls) = AnyClass::get(c"UIColor") {
+        } else if let Some(color_cls) = lookup_class(c"UIColor") {
             msg_send![color_cls, systemBlueColor]
         } else {
             std::ptr::null_mut()
@@ -90,15 +88,15 @@ pub(super) unsafe fn read_view_accent(view: &AnyObject) -> SystemAccent {
 }
 
 /// `UIView -tintColorDidChange` override registered on `RuneView`.
-pub(super) extern "C" fn tint_color_did_change(this: *mut AnyObject, _cmd: Sel) {
+pub(super) extern "C-unwind" fn tint_color_did_change(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
     let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit delivers `tintColorDidChange` on the main thread with a live `RuneView *`.
     unsafe {
-        if let Some(superclass) = AnyClass::get(c"UIView") {
-            let _: () = msg_send![super(&*this, superclass), tintColorDidChange];
+        if let Some(superclass) = lookup_class(c"UIView") {
+            let _: () = msg_send_super![this, superclass, tintColorDidChange];
         }
         let Some(view) = keep_alive else {
             return;

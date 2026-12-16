@@ -138,19 +138,14 @@ pub(crate) fn objc_type_is_cgrect(objc_type: &str) -> bool {
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit {
-    use std::ffi::{CStr, c_void};
+    use std::ffi::c_void;
     use std::ptr::{self, NonNull};
     use std::sync::Arc;
 
-    use block2::RcBlock;
-    use objc2::encode::Encode;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, ProtocolObject};
-    use objc2::{MainThreadMarker, msg_send};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::{
-        NSNotification, NSNotificationCenter, NSNumber, NSObjectProtocol, NSString, NSValue,
+    use rune_objc::foundation::{
+        NSNotification, NSNotificationCenter, NSNumber, NSString, NSThread, NSValue,
     };
+    use rune_objc::{AnyObject, CGRect, RcBlock, Retained, class, msg_send};
 
     use super::{
         KEYBOARD_ANIMATION_CURVE_KEY, KEYBOARD_ANIMATION_DURATION_KEY, KEYBOARD_FRAME_BEGIN_KEY,
@@ -159,30 +154,28 @@ mod uikit {
     };
     use crate::KeyboardCurve;
     use crate::platform::ios::display_link::WakeSlot;
+    use crate::platform::ios::host::objc::downcast_ref;
     use crate::platform::ios::machine::Event;
     use crate::platform::ios::view::step_view_retained;
 
     fn read_cgrect_value(value: &AnyObject) -> Option<CGRect> {
-        let value = value.downcast_ref::<NSValue>()?;
-        let raw_type = value.objCType().as_ptr();
-        // SAFETY: `NSValue::objCType` returns a non-null, NUL-terminated C type-encoding string
-        // valid for the lifetime of `value`.
-        let type_str = unsafe { CStr::from_ptr(raw_type) }.to_str().ok()?;
-        if !CGRect::ENCODING.equivalent_to_str(type_str) {
+        // SAFETY: `value` is a live Objective-C object from UIKit's `userInfo` dictionary.
+        let value = unsafe { downcast_ref::<NSValue>(value, class!(NSValue)) }?;
+        if let Some(rect) = value.get_rect() {
+            return Some(rect);
+        }
+        #[cfg(target_pointer_width = "64")]
+        let anon_enc = "{?={?=dd}{?=dd}}";
+        #[cfg(target_pointer_width = "32")]
+        let anon_enc = "{?={?=ff}{?=ff}}";
+        if value.encoding() != Some(anon_enc) {
             return None;
         }
-        let mut rect = CGRect {
-            origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize {
-                width: 0.0,
-                height: 0.0,
-            },
-        };
-        // SAFETY: `objCType` matched `CGRect::ENCODING`, so `value` holds exactly one `CGRect`
-        // of size `size_of::<CGRect>()` written into aligned local storage `rect`.
+        let mut rect = CGRect::default();
+        // SAFETY: `objCType` matched the anonymous 4-`CGFloat` rect encoding matching `CGRect`.
         unsafe {
-            value.getValue_size(
-                NonNull::from(&mut rect).cast::<c_void>(),
+            value.get_value_size(
+                ptr::from_mut(&mut rect).cast::<c_void>(),
                 std::mem::size_of::<CGRect>(),
             );
         }
@@ -216,7 +209,7 @@ mod uikit {
         notification: &NSNotification,
         is_hide: bool,
     ) -> KeyboardNotification {
-        let Some(user_info) = notification.userInfo() else {
+        let Some(user_info) = notification.user_info() else {
             return KeyboardNotification {
                 begin_inset: 0.0,
                 end_inset: 0.0,
@@ -226,14 +219,17 @@ mod uikit {
         };
 
         let duration_key = NSString::from_str(KEYBOARD_ANIMATION_DURATION_KEY);
-        let duration_secs = user_info
-            .objectForKey(&duration_key)
-            .and_then(|v| v.downcast_ref::<NSNumber>().map(NSNumber::doubleValue));
+        let duration_secs = user_info.object_for_str_key(&duration_key).and_then(|v| {
+            // SAFETY: `v` is a live Objective-C object retained from `userInfo`.
+            unsafe { downcast_ref::<NSNumber>(&v, class!(NSNumber)) }.map(NSNumber::double_value)
+        });
 
         let curve_key = NSString::from_str(KEYBOARD_ANIMATION_CURVE_KEY);
-        let raw_curve = user_info
-            .objectForKey(&curve_key)
-            .and_then(|v| v.downcast_ref::<NSNumber>().map(|n| n.longLongValue() as isize));
+        let raw_curve = user_info.object_for_str_key(&curve_key).and_then(|v| {
+            // SAFETY: `v` is a live Objective-C object retained from `userInfo`.
+            unsafe { downcast_ref::<NSNumber>(&v, class!(NSNumber)) }
+                .map(|n| n.long_long_value() as isize)
+        });
 
         // SAFETY: `UIView.window` is a standard main-thread UIKit property on a live `UIView`.
         let window: *mut AnyObject = unsafe { msg_send![view, window] };
@@ -250,13 +246,13 @@ mod uikit {
 
         let begin_key = NSString::from_str(KEYBOARD_FRAME_BEGIN_KEY);
         let begin_in_view = user_info
-            .objectForKey(&begin_key)
+            .object_for_str_key(&begin_key)
             .and_then(|v| read_cgrect_value(&v))
             .map(|r| unsafe { convert_screen_rect_to_view(window, view, r) });
 
         let end_key = NSString::from_str(KEYBOARD_FRAME_END_KEY);
         let end_in_view = user_info
-            .objectForKey(&end_key)
+            .object_for_str_key(&end_key)
             .and_then(|v| read_cgrect_value(&v))
             .map(|r| unsafe { convert_screen_rect_to_view(window, view, r) });
 
@@ -284,17 +280,17 @@ mod uikit {
         slot: Arc<WakeSlot>,
         name: &str,
         is_hide: bool,
-    ) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    ) -> Retained<AnyObject> {
         let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
             // Main thread only: never touch `UIView` or `NSNotification` from a background thread.
-            if MainThreadMarker::new().is_none() {
+            if !NSThread::is_main_thread() {
                 return;
             }
             if let Some(view) = slot.upgrade() {
                 // SAFETY: verified main thread; Foundation passes a live `NSNotification` for
                 // the duration of this callback, and `view` is strongly retained.
                 let parsed =
-                    unsafe { notification_from_uikit(&*view, notification.as_ref(), is_hide) };
+                    unsafe { notification_from_uikit(&view, notification.as_ref(), is_hide) };
                 // SAFETY: verified main thread with a strongly retained live `RuneView`.
                 unsafe {
                     step_view_retained(
@@ -311,16 +307,9 @@ mod uikit {
         });
         let ns_name = NSString::from_str(name);
         // SAFETY: `block` captures only `Arc<WakeSlot>` (`Send + Sync`) and `bool`, checks
-        // `MainThreadMarker` before touching UIKit, delivers synchronously on the posting queue,
-        // and the returned token is removed on teardown.
-        unsafe {
-            center.addObserverForName_object_queue_usingBlock(
-                Some(&*ns_name),
-                None,
-                None,
-                &block,
-            )
-        }
+        // `NSThread::is_main_thread` before touching UIKit, delivers synchronously on the posting
+        // queue, and the returned token is removed on teardown.
+        unsafe { center.add_observer_for_name(Some(&ns_name), None, None, &block) }
     }
 
     /// Registers main-thread `NSNotificationCenter` observers for keyboard frame changes,
@@ -332,8 +321,8 @@ mod uikit {
     /// `NSNotificationCenter.removeObserver:` on teardown.
     pub(in crate::platform::ios) unsafe fn register_observers(
         slot: Arc<WakeSlot>,
-    ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
-        let center = NSNotificationCenter::defaultCenter();
+    ) -> Vec<Retained<AnyObject>> {
+        let center = NSNotificationCenter::default_center();
         // SAFETY: caller guarantees main-thread registration and teardown removal.
         unsafe {
             vec![

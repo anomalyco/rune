@@ -7,13 +7,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use block2::RcBlock;
-use objc2::msg_send;
-use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_foundation::{NSArray, NSBundle, NSString};
+use rune_objc::foundation::{NSArray, NSBundle, NSString};
+use rune_objc::{AnyObject, RcBlock, autoreleasepool, class, lookup_class, msg_send};
 
 use crate::platform::ios::display_link::WakeSlot;
+use crate::platform::ios::host::objc::{downcast_ref, read_nsstring_if_kind};
 use crate::platform::ios::machine::Event;
 use crate::platform::main_queue;
 
@@ -31,19 +29,19 @@ const TASK_EXPIRED_SENTINEL: usize = usize::MAX;
 pub(super) fn has_audio_background_mode() -> bool {
     static AUDIO_MODE: OnceLock<bool> = OnceLock::new();
     *AUDIO_MODE.get_or_init(|| {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             let key = NSString::from_str("UIBackgroundModes");
-            let Some(val) = NSBundle::mainBundle().objectForInfoDictionaryKey(&key) else {
+            let Some(val) = NSBundle::main_bundle().object_for_info_dictionary_key(&key) else {
                 return false;
             };
-            let Some(arr) = val.downcast_ref::<NSArray>() else {
+            // SAFETY: `val` is a live Foundation object from `Info.plist`.
+            let Some(arr) = (unsafe { downcast_ref::<NSArray>(&val, class!(NSArray)) }) else {
                 return false;
             };
-            let audio = NSString::from_str("audio");
             for idx in 0..arr.count() {
-                let item = arr.objectAtIndex(idx);
-                if let Some(mode) = item.downcast_ref::<NSString>()
-                    && mode.isEqualToString(&audio)
+                // SAFETY: `item` is a live retained element of `UIBackgroundModes`.
+                if let Some(item) = arr.object_at_index(idx)
+                    && unsafe { read_nsstring_if_kind(&item) }.as_deref() == Some("audio")
                 {
                     return true;
                 }
@@ -57,8 +55,8 @@ pub(super) fn has_audio_background_mode() -> bool {
 /// `id` must be a live `UIBackgroundTaskIdentifier` returned by
 /// `beginBackgroundTaskWithName:expirationHandler:` that has not already been ended.
 unsafe fn end_raw_background_task(id: usize) {
-    autoreleasepool(|_| {
-        let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+    autoreleasepool(|| {
+        let Some(app_cls) = lookup_class(c"UIApplication") else {
             return;
         };
         // SAFETY: `UIApplication.sharedApplication` is a process-lifetime singleton and
@@ -112,8 +110,8 @@ impl BackgroundTaskHolder {
         if !slot.is_alive() {
             return;
         }
-        autoreleasepool(|_| {
-            let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+        autoreleasepool(|| {
+            let Some(app_cls) = lookup_class(c"UIApplication") else {
                 return;
             };
             // SAFETY: `UIApplication.sharedApplication` is a process-lifetime singleton.
@@ -150,8 +148,8 @@ impl BackgroundTaskHolder {
             let id: usize = unsafe {
                 msg_send![
                     app,
-                    beginBackgroundTaskWithName: &*name,
-                    expirationHandler: &*handler
+                    beginBackgroundTaskWithName: name.as_objc_ptr(),
+                    expirationHandler: handler.as_ptr()
                 ]
             };
             if id == UI_BACKGROUND_TASK_INVALID || id == TASK_EXPIRED_SENTINEL {

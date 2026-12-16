@@ -4,12 +4,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use block2::RcBlock;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, ClassBuilder, Sel};
-use objc2::{msg_send, sel};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::NSString;
+use rune_objc::{
+    AnyObject, BOOL, CGFloat, CGPoint, CGRect, CGSize, Class, NSString, RcBlock, Retained, Sel,
+    YES, class, from_objc_bool, ivar_ptr_mut, lookup_class, msg_send, msg_send_super, sel,
+};
 
 use crate::Label;
 use crate::labels::label;
@@ -18,6 +16,9 @@ use crate::platform::ios::context_menu::{
 };
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::edit_actions::EditAction;
+use crate::platform::ios::host::objc::{
+    add_method, lookup_protocol, opt_obj_ptr, responds_to, rune_subclass,
+};
 use crate::platform::ios::view::{
     handle_edit_menu_dismissed, handle_edit_menu_pick, handle_edit_menu_popup_pick,
 };
@@ -33,93 +34,99 @@ struct DelegateState {
 }
 
 struct UiMenuClasses {
-    menu: &'static AnyClass,
-    action: &'static AnyClass,
-    array: &'static AnyClass,
+    menu: &'static Class,
+    action: &'static Class,
+    array: &'static Class,
 }
 
 impl UiMenuClasses {
     unsafe fn load() -> Option<Self> {
-        let menu = AnyClass::get(c"UIMenu")?;
-        let action = AnyClass::get(c"UIAction")?;
-        let array = AnyClass::get(c"NSMutableArray")?;
+        let menu = lookup_class(c"UIMenu")?;
+        let action = lookup_class(c"UIAction")?;
+        let array = lookup_class(c"NSMutableArray")?;
         // SAFETY: checking class selector availability on verified UIKit classes on main thread.
         let (has_menu, has_action) = unsafe {
-            let m: bool = msg_send![
+            let m: BOOL = msg_send![
                 menu,
                 respondsToSelector: sel!(menuWithTitle:image:identifier:options:children:)
             ];
-            let a: bool = msg_send![
+            let a: BOOL = msg_send![
                 action,
                 respondsToSelector: sel!(actionWithTitle:image:identifier:handler:)
             ];
-            (m, a)
+            (from_objc_bool(m), from_objc_bool(a))
         };
         (has_menu && has_action).then_some(Self { menu, action, array })
     }
 }
 
-fn edit_menu_delegate_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let Some(superclass) = AnyClass::get(c"NSObject") else {
-            panic!("rune: Foundation NSObject class unavailable on iOS");
-        };
-        let Some(mut builder) = ClassBuilder::new(c"RuneEditMenuDelegate", superclass) else {
-            return AnyClass::get(c"RuneEditMenuDelegate").unwrap_or(superclass);
-        };
-        builder.add_ivar::<*mut c_void>(DELEGATE_STATE_IVAR);
-        if let Some(proto) = AnyProtocol::get(c"UIEditMenuInteractionDelegate") {
+fn edit_menu_delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    rune_subclass(&CLASS, c"RuneEditMenuDelegate", c"NSObject", |builder| {
+        if let Some(proto) = lookup_protocol(c"UIEditMenuInteractionDelegate") {
             let _ = builder.add_protocol(proto);
         }
-        // SAFETY: method signatures match `UIEditMenuInteractionDelegate` ABI contracts.
+        // SAFETY: ivar and method signatures match `UIEditMenuInteractionDelegate` ABI contracts.
         unsafe {
-            builder.add_method(
+            builder.add_ivar::<*mut c_void>(DELEGATE_STATE_IVAR, c"^v");
+            add_method!(
+                builder,
                 sel!(editMenuInteraction:menuForConfiguration:suggestedActions:),
-                em_menu_for_config
-                    as extern "C" fn(
-                        *mut AnyObject,
-                        Sel,
-                        *mut AnyObject,
-                        *mut AnyObject,
-                        *mut AnyObject,
-                    ) -> *mut AnyObject,
+                c"@@:@@@",
+                em_menu_for_config => extern "C-unwind" fn(
+                    *mut AnyObject,
+                    Sel,
+                    *mut AnyObject,
+                    *mut AnyObject,
+                    *mut AnyObject,
+                ) -> *mut AnyObject
             );
-            builder.add_method(
+            add_method!(
+                builder,
                 sel!(editMenuInteraction:targetRectForConfiguration:),
-                em_target_rect_for_config
-                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> CGRect,
+                c"{CGRect={CGPoint=dd}{CGSize=dd}}@:@@",
+                em_target_rect_for_config => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> CGRect
             );
-            builder.add_method(
+            add_method!(
+                builder,
                 sel!(editMenuInteraction:willDismissMenuForConfiguration:animator:),
-                em_will_dismiss
-                    as extern "C" fn(
-                        *mut AnyObject,
-                        Sel,
-                        *mut AnyObject,
-                        *mut AnyObject,
-                        *mut AnyObject,
-                    ),
+                c"v@:@@@",
+                em_will_dismiss => extern "C-unwind" fn(
+                    *mut AnyObject,
+                    Sel,
+                    *mut AnyObject,
+                    *mut AnyObject,
+                    *mut AnyObject,
+                )
             );
-            builder.add_method(sel!(dealloc), em_dealloc as extern "C" fn(*mut AnyObject, Sel));
+            add_method!(
+                builder,
+                sel!(dealloc),
+                c"v@:",
+                em_dealloc => extern "C-unwind" fn(*mut AnyObject, Sel)
+            );
         }
-        builder.register()
     })
 }
 
 unsafe fn state_ptr(obj: &AnyObject) -> *mut DelegateState {
-    let Some(ivar) = obj.class().instance_variable(DELEGATE_STATE_IVAR) else {
+    // SAFETY: `_runeEditMenuState` was registered as `*mut c_void` on `RuneEditMenuDelegate`.
+    let Some(slot) =
+        (unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DELEGATE_STATE_IVAR) })
+    else {
         return ptr::null_mut();
     };
-    // SAFETY: `_runeEditMenuState` was registered as `*mut c_void` on `RuneEditMenuDelegate`.
-    let raw: *mut c_void = unsafe { ivar.load_ptr::<*mut c_void>(obj).read() };
-    raw.cast::<DelegateState>()
+    // SAFETY: `slot` points to the initialized `*mut c_void` ivar.
+    unsafe { slot.read() }.cast::<DelegateState>()
 }
 
-unsafe fn set_state_ptr(obj: &AnyObject, ptr: *mut DelegateState) {
-    if let Some(ivar) = obj.class().instance_variable(DELEGATE_STATE_IVAR) {
-        // SAFETY: `_runeEditMenuState` was registered as `*mut c_void` on `RuneEditMenuDelegate`.
-        unsafe { ivar.load_ptr::<*mut c_void>(obj).write(ptr.cast::<c_void>()) };
+unsafe fn set_state_ptr(obj: &AnyObject, value: *mut DelegateState) {
+    // SAFETY: `_runeEditMenuState` was registered as `*mut c_void` on `RuneEditMenuDelegate`.
+    if let Some(slot) =
+        unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DELEGATE_STATE_IVAR) }
+    {
+        // SAFETY: `slot` points to the `*mut c_void` ivar.
+        unsafe { slot.write(value.cast::<c_void>()) };
     }
 }
 
@@ -135,7 +142,7 @@ fn action_title(action: EditAction) -> String {
 }
 
 unsafe fn new_mutable_array(
-    array_cls: &'static AnyClass,
+    array_cls: &'static Class,
     capacity: usize,
 ) -> Option<Retained<AnyObject>> {
     // SAFETY: `NSMutableArray` `alloc`/`initWithCapacity:` returns a +1 owned instance or nil.
@@ -145,21 +152,24 @@ unsafe fn new_mutable_array(
             return None;
         }
         let raw: *mut AnyObject = msg_send![alloc, initWithCapacity: capacity];
-        Retained::from_raw(raw)
+        Retained::from_retained(raw)
     }
 }
 
 unsafe fn load_sf_symbol(name: &str) -> Option<Retained<AnyObject>> {
-    let img_cls = AnyClass::get(c"UIImage")?;
+    let img_cls = lookup_class(c"UIImage")?;
     // SAFETY: verifying selector availability on verified `UIImage` class on the main thread.
-    let has_symbol: bool =
+    let has_symbol: BOOL =
         unsafe { msg_send![img_cls, respondsToSelector: sel!(systemImageNamed:)] };
-    if !has_symbol {
+    if !from_objc_bool(has_symbol) {
         return None;
     }
     let ns_name = NSString::from_str(name);
     // SAFETY: `systemImageNamed:` returns an optional autoreleased `UIImage *`.
-    unsafe { msg_send![img_cls, systemImageNamed: &*ns_name] }
+    unsafe {
+        let raw: *mut AnyObject = msg_send![img_cls, systemImageNamed: ns_name.as_objc_ptr()];
+        Retained::retain_raw(raw)
+    }
 }
 
 unsafe fn make_ui_menu(
@@ -171,14 +181,15 @@ unsafe fn make_ui_menu(
     let ns_title = NSString::from_str(title);
     // SAFETY: `UIMenu` factory selector was verified in `UiMenuClasses::load`.
     unsafe {
-        msg_send![
+        let raw: *mut AnyObject = msg_send![
             classes.menu,
-            menuWithTitle: &*ns_title,
-            image: None::<&AnyObject>,
-            identifier: None::<&AnyObject>,
+            menuWithTitle: ns_title.as_objc_ptr(),
+            image: ptr::null::<AnyObject>(),
+            identifier: ptr::null::<AnyObject>(),
             options: options,
-            children: children
-        ]
+            children: ptr::from_ref(children)
+        ];
+        Retained::retain_raw(raw)
     }
 }
 
@@ -209,17 +220,18 @@ unsafe fn build_standard_menu(
         });
         // SAFETY: `UIAction` factory selector was verified in `UiMenuClasses::load`.
         let ui_act: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
+            let raw: *mut AnyObject = msg_send![
                 classes.action,
-                actionWithTitle: &*title,
-                image: None::<&AnyObject>,
-                identifier: None::<&AnyObject>,
-                handler: &*block
-            ]
+                actionWithTitle: title.as_objc_ptr(),
+                image: ptr::null::<AnyObject>(),
+                identifier: ptr::null::<AnyObject>(),
+                handler: block.as_ptr()
+            ];
+            Retained::retain_raw(raw)
         };
         if let Some(ui_act) = ui_act {
             // SAFETY: `arr` is a live `NSMutableArray` and `ui_act` is a live `UIAction`.
-            let _: () = unsafe { msg_send![&*arr, addObject: &*ui_act] };
+            let _: () = unsafe { msg_send![&*arr, addObject: ui_act.as_ptr()] };
         }
     }
     // SAFETY: `UIMenu` factory selector was verified in `UiMenuClasses::load`.
@@ -256,32 +268,25 @@ unsafe fn build_popup_node(
             });
             // SAFETY: `UIAction` factory selector was verified in `UiMenuClasses::load`.
             let action: Option<Retained<AnyObject>> = unsafe {
-                msg_send![
+                let raw: *mut AnyObject = msg_send![
                     classes.action,
-                    actionWithTitle: &*ns_title,
-                    image: image.as_deref(),
-                    identifier: None::<&AnyObject>,
-                    handler: &*handler
-                ]
+                    actionWithTitle: ns_title.as_objc_ptr(),
+                    image: opt_obj_ptr(image.as_deref()),
+                    identifier: ptr::null::<AnyObject>(),
+                    handler: handler.as_ptr()
+                ];
+                Retained::retain_raw(raw)
             };
             let action = action?;
             // SAFETY: freshly created `UIAction`; attribute/state setters are selector-guarded.
             unsafe {
                 let attrs = attributes.uikit_attributes();
-                if attrs != 0 {
-                    let has_attrs: bool =
-                        msg_send![&*action, respondsToSelector: sel!(setAttributes:)];
-                    if has_attrs {
-                        let () = msg_send![&*action, setAttributes: attrs];
-                    }
+                if attrs != 0 && responds_to(action.as_ptr(), sel!(setAttributes:)) {
+                    let () = msg_send![&*action, setAttributes: attrs];
                 }
                 let state = attributes.uikit_state();
-                if state != 0 {
-                    let has_state: bool =
-                        msg_send![&*action, respondsToSelector: sel!(setState:)];
-                    if has_state {
-                        let () = msg_send![&*action, setState: state];
-                    }
+                if state != 0 && responds_to(action.as_ptr(), sel!(setState:)) {
+                    let () = msg_send![&*action, setState: state];
                 }
             }
             Some(action)
@@ -298,9 +303,7 @@ unsafe fn build_popup_node(
             if !*enabled {
                 // SAFETY: selector-guarded `setAttributes:` on freshly created `UIMenu`.
                 unsafe {
-                    let has_attrs: bool =
-                        msg_send![&*menu, respondsToSelector: sel!(setAttributes:)];
-                    if has_attrs {
+                    if responds_to(menu.as_ptr(), sel!(setAttributes:)) {
                         let () = msg_send![
                             &*menu,
                             setAttributes: UI_MENU_ELEMENT_ATTRIBUTES_DISABLED
@@ -324,7 +327,7 @@ unsafe fn build_popup_nodes(
         // SAFETY: main thread with verified `UiMenuClasses`.
         if let Some(elem) = unsafe { build_popup_node(node, slot, classes) } {
             // SAFETY: `arr` is a live `NSMutableArray` and `elem` is a live `UIMenuElement`.
-            let () = unsafe { msg_send![&*arr, addObject: &*elem] };
+            let () = unsafe { msg_send![&*arr, addObject: elem.as_ptr()] };
         }
     }
     Some(arr)
@@ -352,13 +355,13 @@ unsafe fn build_popup_sections(
             unsafe { make_ui_menu(classes, "", UI_MENU_OPTIONS_DISPLAY_INLINE, &children) }
         {
             // SAFETY: `arr` is a live `NSMutableArray` and `inline` is a live `UIMenu`.
-            let () = unsafe { msg_send![&*arr, addObject: &*inline] };
+            let () = unsafe { msg_send![&*arr, addObject: inline.as_ptr()] };
         }
     }
     Some(arr)
 }
 
-extern "C" fn em_menu_for_config(
+extern "C-unwind" fn em_menu_for_config(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -399,7 +402,7 @@ extern "C" fn em_menu_for_config(
                 }
             }
         };
-        menu.map_or(ptr::null_mut(), Retained::autorelease_return)
+        menu.map_or(ptr::null_mut(), Retained::autorelease)
     }));
     match caught {
         Ok(menu) => menu,
@@ -419,19 +422,24 @@ fn to_cg_rect(rect: [f32; 4]) -> CGRect {
 }
 
 unsafe fn show_legacy_menu(view: &AnyObject, target_rect: [f32; 4]) {
-    if let Some(mc_cls) = AnyClass::get(c"UIMenuController") {
+    if let Some(mc_cls) = lookup_class(c"UIMenuController") {
         // SAFETY: `UIMenuController.sharedMenuController` and `showMenuFromView:rect:` are
         // main-thread UIKit methods.
         let shared: *mut AnyObject = unsafe { msg_send![mc_cls, sharedMenuController] };
         if !shared.is_null() {
             // SAFETY: `shared` is non-null `UIMenuController` and `view` is a live `UIView`.
-            let _: () =
-                unsafe { msg_send![shared, showMenuFromView: view, rect: to_cg_rect(target_rect)] };
+            let _: () = unsafe {
+                msg_send![
+                    shared,
+                    showMenuFromView: ptr::from_ref(view),
+                    rect: to_cg_rect(target_rect)
+                ]
+            };
         }
     }
 }
 
-extern "C" fn em_target_rect_for_config(
+extern "C-unwind" fn em_target_rect_for_config(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -458,7 +466,7 @@ extern "C" fn em_target_rect_for_config(
     })
 }
 
-extern "C" fn em_will_dismiss(
+extern "C-unwind" fn em_will_dismiss(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -486,7 +494,7 @@ extern "C" fn em_will_dismiss(
     }
 }
 
-extern "C" fn em_dealloc(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn em_dealloc(this: *mut AnyObject, _cmd: Sel) {
     let caught = catch_unwind(AssertUnwindSafe(|| {
         if this.is_null() {
             return;
@@ -498,9 +506,7 @@ extern "C" fn em_dealloc(this: *mut AnyObject, _cmd: Sel) {
                 set_state_ptr(&*this, ptr::null_mut());
                 let _ = Box::from_raw(ptr);
             }
-            if let Some(superclass) = AnyClass::get(c"NSObject") {
-                let _: () = msg_send![super(&*this, superclass), dealloc];
-            }
+            let _: () = msg_send_super![this, class!(NSObject), dealloc];
         }
     }));
     if caught.is_err() {
@@ -523,12 +529,12 @@ impl EditMenuHost {
         slot: &Arc<WakeSlot>,
     ) -> Option<(&Retained<AnyObject>, &Retained<AnyObject>)> {
         if self.interaction.is_none() {
-            let interaction_cls = AnyClass::get(c"UIEditMenuInteraction")?;
+            let interaction_cls = lookup_class(c"UIEditMenuInteraction")?;
             let del_cls = edit_menu_delegate_class();
             // SAFETY: `RuneEditMenuDelegate` inherits `NSObject.new`, returning +1 owned or nil.
             let raw_del: *mut AnyObject = unsafe { msg_send![del_cls, new] };
             // SAFETY: `raw_del` is a +1 owned instance from `new`.
-            let del = unsafe { Retained::from_raw(raw_del)? };
+            let del = unsafe { Retained::from_retained(raw_del)? };
             let state = Box::into_raw(Box::new(DelegateState {
                 slot: Arc::clone(slot),
                 content: RefCell::new(EditMenuContent::default()),
@@ -536,7 +542,7 @@ impl EditMenuHost {
             }));
             // SAFETY: `del` is a live `RuneEditMenuDelegate`; `state` is freed in `em_dealloc`.
             unsafe {
-                set_state_ptr(&*del, state);
+                set_state_ptr(&del, state);
             }
             // SAFETY: `UIEditMenuInteraction.alloc.initWithDelegate:` returns +1 owned or nil.
             let alloc: *mut AnyObject = unsafe { msg_send![interaction_cls, alloc] };
@@ -544,11 +550,12 @@ impl EditMenuHost {
                 return None;
             }
             // SAFETY: `alloc` is non-null and `del` conforms to `UIEditMenuInteractionDelegate`.
-            let raw_int: *mut AnyObject = unsafe { msg_send![alloc, initWithDelegate: &*del] };
+            let raw_int: *mut AnyObject =
+                unsafe { msg_send![alloc, initWithDelegate: del.as_ptr()] };
             // SAFETY: `raw_int` is a +1 owned instance from `initWithDelegate:`.
-            let interaction = unsafe { Retained::from_raw(raw_int)? };
+            let interaction = unsafe { Retained::from_retained(raw_int)? };
             // SAFETY: `view` is a live `UIView` and `interaction` is a live `UIEditMenuInteraction`.
-            let _: () = unsafe { msg_send![view, addInteraction: &*interaction] };
+            let _: () = unsafe { msg_send![view, addInteraction: interaction.as_ptr()] };
             self.delegate = Some(del);
             self.interaction = Some(interaction);
         }
@@ -580,23 +587,24 @@ impl EditMenuHost {
                     (*ptr).target_rect.set(target_rect);
                 }
             }
-            if let Some(cfg_cls) = AnyClass::get(c"UIEditMenuConfiguration") {
+            if let Some(cfg_cls) = lookup_class(c"UIEditMenuConfiguration") {
                 let pt = CGPoint {
                     x: source_point.0 as CGFloat,
                     y: source_point.1 as CGFloat,
                 };
                 // SAFETY: `UIEditMenuConfiguration` factory selector on verified class.
                 let cfg: Option<Retained<AnyObject>> = unsafe {
-                    msg_send![
+                    let raw: *mut AnyObject = msg_send![
                         cfg_cls,
-                        configurationWithIdentifier: None::<&AnyObject>,
+                        configurationWithIdentifier: ptr::null::<AnyObject>(),
                         sourcePoint: pt
-                    ]
+                    ];
+                    Retained::retain_raw(raw)
                 };
                 if let Some(cfg) = cfg {
                     // SAFETY: `interaction` is live and `cfg` is a live `UIEditMenuConfiguration`.
                     let _: () = unsafe {
-                        msg_send![&**interaction, presentEditMenuWithConfiguration: &*cfg]
+                        msg_send![&**interaction, presentEditMenuWithConfiguration: cfg.as_ptr()]
                     };
                 }
             }
@@ -634,7 +642,7 @@ impl EditMenuHost {
             }
             // SAFETY: `interaction` is a live `UIEditMenuInteraction` on the main thread.
             let _: () =
-                unsafe { msg_send![&**interaction, updateVisibleMenuPositionAnimated: true] };
+                unsafe { msg_send![&**interaction, updateVisibleMenuPositionAnimated: YES] };
             return;
         }
         // SAFETY: caller guarantees main thread and live `view`.
@@ -651,12 +659,12 @@ impl EditMenuHost {
             let _: () = unsafe { msg_send![&**interaction, dismissMenu] };
             return;
         }
-        if let Some(mc_cls) = AnyClass::get(c"UIMenuController") {
+        if let Some(mc_cls) = lookup_class(c"UIMenuController") {
             // SAFETY: `UIMenuController.sharedMenuController` on main thread.
             let shared: *mut AnyObject = unsafe { msg_send![mc_cls, sharedMenuController] };
             if !shared.is_null() {
                 // SAFETY: `shared` is non-null and `view` is a live `UIView`.
-                let _: () = unsafe { msg_send![shared, hideMenuFromView: view] };
+                let _: () = unsafe { msg_send![shared, hideMenuFromView: ptr::from_ref(view)] };
             }
         }
     }
@@ -670,7 +678,7 @@ impl EditMenuHost {
             // SAFETY: `interaction` and `view` are live on the main thread.
             let _: () = unsafe { msg_send![&*interaction, dismissMenu] };
             // SAFETY: `interaction` was added to `view` in `ensure_interaction`.
-            let _: () = unsafe { msg_send![view, removeInteraction: &*interaction] };
+            let _: () = unsafe { msg_send![view, removeInteraction: interaction.as_ptr()] };
         }
         self.delegate = None;
     }

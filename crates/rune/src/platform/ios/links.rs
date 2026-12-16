@@ -39,27 +39,30 @@ pub(crate) fn dispatch_incoming_url(inbox: &Inbox<String>, raw: &str) -> bool {
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod native {
-    use block2::RcBlock;
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::{MainThreadMarker, msg_send};
-    use objc2_foundation::{NSDictionary, NSSet, NSString, NSURL, NSURLComponents, NSUserActivity};
+    use rune_objc::foundation::{
+        NSDictionary, NSSet, NSString, NSThread, NSURL, NSURLComponents, NSUserActivity,
+    };
+    use rune_objc::{
+        AnyObject, BOOL, RcBlock, Retained, autoreleasepool, class, from_objc_bool, lookup_class,
+        msg_send,
+    };
 
     use super::{format_open_failure, prepare_outgoing_url, sanitize_incoming_url};
     use crate::open_url::OpenUrlError;
+    use crate::platform::ios::host::objc::{downcast_ref, read_nsstring_if_kind};
 
     const BROWSING_WEB_ACTIVITY: &str = "NSUserActivityTypeBrowsingWeb";
 
     fn build_ios_url(encoded: &str) -> Option<Retained<NSURL>> {
         let ns = NSString::from_str(encoded);
-        NSURL::URLWithString(&ns)
-            .or_else(|| NSURLComponents::componentsWithString(&ns).and_then(|c| c.URL()))
+        NSURL::with_string(&ns)
+            .or_else(|| NSURLComponents::with_string(&ns).and_then(|c| c.url()))
     }
 
     /// Opens `url` in the system handler via `UIApplication.sharedApplication.openURL:options:completionHandler:`.
     pub(crate) fn open_url(url: &str, redact_logs: bool) -> Result<(), OpenUrlError> {
         let encoded = prepare_outgoing_url(url)?;
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return Err(OpenUrlError::Failed(
                 "UIApplication.openURL must be called on the main thread".into(),
             ));
@@ -67,9 +70,9 @@ mod native {
         // SAFETY: UIKit's `UIApplication` and Foundation's `NSURL` / `NSDictionary` calls run on
         // the verified main thread inside an autorelease pool; the completion block matches
         // `void (^)(BOOL success)`.
-        autoreleasepool(|_| unsafe {
+        autoreleasepool(|| unsafe {
             let ns_url = build_ios_url(&encoded).ok_or(OpenUrlError::Invalid)?;
-            let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+            let Some(app_cls) = lookup_class(c"UIApplication") else {
                 return Err(OpenUrlError::Failed("UIApplication unavailable".into()));
             };
             let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
@@ -78,18 +81,18 @@ mod native {
                     "UIApplication.sharedApplication returned nil".into(),
                 ));
             }
-            let options: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
+            let options = NSDictionary::new();
             let failure_log = format_open_failure(url, redact_logs);
-            let completion = RcBlock::new(move |success: Bool| {
-                if !success.as_bool() {
+            let completion = RcBlock::new(move |success: BOOL| {
+                if !from_objc_bool(success) {
                     eprintln!("{failure_log}");
                 }
             });
             let _: () = msg_send![
                 app,
-                openURL: &*ns_url,
-                options: &*options,
-                completionHandler: &*completion
+                openURL: ns_url.as_ptr(),
+                options: options.as_ptr(),
+                completionHandler: completion.as_ptr()
             ];
             Ok(())
         })
@@ -108,16 +111,15 @@ mod native {
     }
 
     fn handle_nsurl_ref(url: &NSURL) -> bool {
-        url.absoluteString()
-            .is_some_and(|abs| handle_open_url(&abs.to_string()))
+        url.absolute_string()
+            .is_some_and(|abs| handle_open_url(&abs.to_string_utf8()))
     }
 
     /// Extracts `absoluteString` from an `NSURL *` and forwards it to [`handle_open_url`].
     pub(in crate::platform::ios) unsafe fn handle_nsurl(url: *mut AnyObject) -> bool {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // SAFETY: caller passes null or a valid `NSURL *` on the main thread.
-            unsafe { url.as_ref() }
-                .and_then(|obj| obj.downcast_ref::<NSURL>())
+            unsafe { url.as_ref().and_then(|obj| downcast_ref::<NSURL>(obj, class!(NSURL))) }
                 .is_some_and(handle_nsurl_ref)
         })
     }
@@ -125,33 +127,37 @@ mod native {
     /// Accepts either an `NSURL *` or an `NSString *` (for Objective-C callers of
     /// `[RuneView handleOpenURL:]`) and forwards it to [`handle_open_url`].
     pub(in crate::platform::ios) unsafe fn handle_nsurl_or_nsstring(obj: *mut AnyObject) -> bool {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // SAFETY: caller passes null or a valid Objective-C object on the main thread.
             let Some(obj) = (unsafe { obj.as_ref() }) else {
                 return false;
             };
-            if let Some(s) = obj.downcast_ref::<NSString>() {
-                return handle_open_url(&s.to_string());
+            // SAFETY: `obj` is a live Objective-C object.
+            if let Some(s) = unsafe { read_nsstring_if_kind(obj) } {
+                return handle_open_url(&s);
             }
-            obj.downcast_ref::<NSURL>().is_some_and(handle_nsurl_ref)
+            // SAFETY: `obj` is a live Objective-C object.
+            unsafe { downcast_ref::<NSURL>(obj, class!(NSURL)) }.is_some_and(handle_nsurl_ref)
         })
     }
 
     /// Handles a Universal Link `NSUserActivity *` (`NSUserActivityTypeBrowsingWeb`), forwarding
     /// `activity.webpageURL` to [`handle_open_url`].
     pub(in crate::platform::ios) unsafe fn handle_user_activity(activity: *mut AnyObject) -> bool {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // SAFETY: caller passes null or a valid `NSUserActivity *` on the main thread.
-            let Some(activity) =
-                (unsafe { activity.as_ref() }).and_then(|o| o.downcast_ref::<NSUserActivity>())
-            else {
+            let Some(activity) = (unsafe {
+                activity
+                    .as_ref()
+                    .and_then(|o| downcast_ref::<NSUserActivity>(o, class!(NSUserActivity)))
+            }) else {
                 return false;
             };
-            if activity.activityType().to_string() != BROWSING_WEB_ACTIVITY {
+            if activity.activity_type().to_string_utf8() != BROWSING_WEB_ACTIVITY {
                 return false;
             }
             activity
-                .webpageURL()
+                .webpage_url()
                 .is_some_and(|url| handle_nsurl_ref(&url))
         })
     }
@@ -160,20 +166,26 @@ mod native {
     /// or `UISceneConnectionOptions.URLContexts`), returning `true` if at least one URL was
     /// delivered or buffered.
     pub(in crate::platform::ios) unsafe fn handle_url_contexts(contexts: *mut AnyObject) -> bool {
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // SAFETY: caller passes null or a valid `NSSet<UIOpenURLContext *> *` on the main thread.
-            let Some(contexts) =
-                (unsafe { contexts.as_ref() }).and_then(|o| o.downcast_ref::<NSSet>())
-            else {
+            let Some(contexts) = (unsafe {
+                contexts
+                    .as_ref()
+                    .and_then(|o| downcast_ref::<NSSet>(o, class!(NSSet)))
+            }) else {
                 return false;
             };
-            let all = contexts.allObjects();
+            let all = contexts.all_objects();
             let mut handled = false;
             for idx in 0..all.count() {
-                let ctx = all.objectAtIndex(idx);
+                let Some(ctx) = all.object_at_index(idx) else {
+                    continue;
+                };
                 // SAFETY: each element of `UIScene`'s URL contexts set is a live
-                // `UIOpenURLContext` whose `URL` property returns `NSURL *`.
-                let url: Option<Retained<NSURL>> = unsafe { msg_send![&*ctx, URL] };
+                // `UIOpenURLContext` whose `URL` property returns an autoreleased `NSURL *`.
+                let raw_url: *mut NSURL = unsafe { msg_send![ctx.as_ptr(), URL] };
+                // SAFETY: retains the returned `NSURL *` if non-null.
+                let url = unsafe { Retained::retain_raw(raw_url) };
                 if url.is_some_and(|u| handle_nsurl_ref(&u)) {
                     handled = true;
                 }
