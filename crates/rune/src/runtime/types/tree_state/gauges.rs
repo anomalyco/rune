@@ -9,11 +9,6 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 }
 
 #[inline]
-fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
-    if opt.is_some() { size_of::<T>() } else { 0 }
-}
-
-#[inline]
 fn map_cap_bytes<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
     m.capacity()
         .saturating_mul(size_of::<(K, V)>().saturating_add(1))
@@ -36,50 +31,7 @@ fn handlers_retained_bytes(
     seen: &mut HashSet<usize>,
     skip_shared: bool,
 ) -> usize {
-    let rc_hdr = 2 * size_of::<usize>();
-    let mut bytes = rc_hdr
-        .saturating_add(size_of_val(h))
-        .saturating_add(h.inline_closure_heap_bytes_dedup(seen));
-    if let Some(r) = h.rare.get()
-        && (h.rare.strong_count() == 1
-            || (!skip_shared && seen.insert(std::ptr::from_ref(r).addr())))
-    {
-        bytes = bytes
-            .saturating_add(rc_hdr)
-            .saturating_add(size_of_val(r))
-            .saturating_add(r.closure_heap_bytes_dedup(seen))
-            .saturating_add(opt_box_bytes(&r.keymap))
-            .saturating_add(opt_box_bytes(&r.drop))
-            .saturating_add(opt_box_bytes(&r.app_drag))
-            .saturating_add(opt_box_bytes(&r.app_drop))
-            .saturating_add(r.app_drop.as_deref().map_or(0, |d| d.extra_heap_bytes()))
-            .saturating_add(opt_box_bytes(&r.edge_drags))
-            .saturating_add(opt_box_bytes(&r.long_press))
-            .saturating_add(opt_box_bytes(&r.system_context_menu))
-            .saturating_add(opt_box_bytes(&r.selection_menu))
-            .saturating_add(opt_box_bytes(&r.on_intersection));
-        if let Some(m) = &r.modal
-            && let Some(scope) = &m.scope
-        {
-            bytes = bytes.saturating_add(scope.capacity());
-        }
-        if let Some(g) = r.gestures.as_deref() {
-            bytes = bytes
-                .saturating_add(size_of_val(g))
-                .saturating_add(opt_box_bytes(&g.gesture_arena));
-        }
-        if let Some(acts) = r.custom_a11y_actions.as_deref() {
-            bytes = bytes
-                .saturating_add(size_of_val(acts))
-                .saturating_add(vec_cap_bytes(acts));
-            for a in acts {
-                bytes = bytes
-                    .saturating_add(a.id.capacity())
-                    .saturating_add(a.label.capacity());
-            }
-        }
-    }
-    bytes
+    h.retained_bytes_dedup(seen, skip_shared)
 }
 
 fn visual_cold_retained_bytes(

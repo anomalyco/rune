@@ -435,7 +435,7 @@ impl RuntimeCore {
         }
         let n = &self.tree.nodes[p];
         n.role() == "group"
-            && (n.a11y.explicit_group
+            && (n.explicit_group()
                 || n.a11y.expanded.is_some()
                 || n.label.as_deref().is_some_and(|l| !l.trim().is_empty())
                 || n.a11y

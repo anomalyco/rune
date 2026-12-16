@@ -56,7 +56,7 @@ impl El {
         if let Some(rare) = self
             .handlers
             .get_mut_if_some()
-            .and_then(|h| h.rare.get_mut_if_some())
+            .and_then(|h| h.rare_mut_if_some())
         {
             if let Some(spec) = rare.long_press.as_deref_mut() {
                 spec.delay = sanitized;
@@ -97,7 +97,7 @@ impl El {
         if let Some(rare) = self
             .handlers
             .get_mut_if_some()
-            .and_then(|h| h.rare.get_mut_if_some())
+            .and_then(|h| h.rare_mut_if_some())
         {
             if let Some(spec) = rare.long_press.as_deref_mut() {
                 spec.pointer_kinds = mask;

@@ -239,7 +239,7 @@ impl RuntimeCore {
                     // Use the keyed ancestor path so identical row keys in other lists do not
                     // intercept the reveal, including when this row is still virtual.
                     let scope = element_path::keyed_scope(path);
-                    let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
+                    let key = if scope.is_empty() { key.into_string() } else { format!("{scope}/{key}") };
                     tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
                 }
             }

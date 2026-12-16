@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 use crate::runtime::HashSet;
 
@@ -16,13 +17,14 @@ pub(crate) const INLINE_CAP: usize = 22;
 #[derive(Clone)]
 enum RowKeyRepr {
     Inline { len: u8, bytes: [u8; INLINE_CAP] },
-    Spilled(Box<str>),
+    Spilled(Rc<str>),
 }
 
 /// Compact row-key string for [`super::VirtualList`].
 ///
 /// Stores UTF-8 strings up to [`INLINE_CAP`] (22) bytes inline inside a 24-byte value with zero
-/// heap allocations, spilling cleanly to a tightly sized `Box<str>` only when `len > INLINE_CAP`.
+/// heap allocations, spilling cleanly to a shared `Rc<str>` only when `len > INLINE_CAP` so
+/// window snapshots, anchors, and focus/selection keys clone in O(1) without deep copies.
 #[derive(Clone)]
 pub(crate) struct RowKey(RowKeyRepr);
 
@@ -38,18 +40,18 @@ impl RowKey {
             bytes[..len].copy_from_slice(s.as_bytes());
             Self(RowKeyRepr::Inline { len: len as u8, bytes })
         } else {
-            Self(RowKeyRepr::Spilled(Box::from(s)))
+            Self(RowKeyRepr::Spilled(Rc::from(s)))
         }
     }
 
-    /// Creates a [`RowKey`] from an owned `String`, inlining short keys and shrinking long keys
-    /// into a tightly sized `Box<str>`.
+    /// Creates a [`RowKey`] from an owned `String`, inlining short keys and sharing long keys
+    /// behind `Rc<str>`.
     #[inline]
     pub(crate) fn from_string(s: String) -> Self {
         if s.len() <= INLINE_CAP {
             Self::new(&s)
         } else {
-            Self(RowKeyRepr::Spilled(s.into_boxed_str()))
+            Self(RowKeyRepr::Spilled(Rc::from(s)))
         }
     }
 
@@ -104,12 +106,32 @@ impl RowKey {
         }
     }
 
-    /// Heap bytes owned outside the inline 24-byte slot (`0` when inline, `len()` when spilled).
+    /// Heap bytes of this key's `RcBox<str>` outside the inline 24-byte slot (`0` when inline,
+    /// `2 * size_of::<usize>() + len()` when spilled).
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
         match &self.0 {
             RowKeyRepr::Inline { .. } => 0,
-            RowKeyRepr::Spilled(s) => s.len(),
+            RowKeyRepr::Spilled(s) => (2 * std::mem::size_of::<usize>()).saturating_add(s.len()),
+        }
+    }
+
+    /// True when both keys are spilled and share the exact same `Rc<str>` allocation.
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        matches!(
+            (&self.0, &other.0),
+            (RowKeyRepr::Spilled(a), RowKeyRepr::Spilled(b)) if Rc::ptr_eq(a, b)
+        )
+    }
+
+    /// Heap pointer identity for spilled `Rc<str>` keys (`None` when inline), for deduplicating
+    /// shared keys in retained-byte accounting.
+    #[inline]
+    pub(crate) fn spilled_addr(&self) -> Option<usize> {
+        match &self.0 {
+            RowKeyRepr::Inline { .. } => None,
+            RowKeyRepr::Spilled(s) => Some(Rc::as_ptr(s).cast::<u8>().addr()),
         }
     }
 
@@ -120,18 +142,10 @@ impl RowKey {
         matches!(self.0, RowKeyRepr::Inline { .. })
     }
 
-    /// Converts this key into an owned `String`, reusing the heap buffer when spilled.
+    /// Converts this key into an owned `String`.
     #[inline]
     pub(crate) fn into_string(self) -> String {
-        match self.0 {
-            RowKeyRepr::Inline { len, bytes } => {
-                match std::str::from_utf8(&bytes[..usize::from(len).min(INLINE_CAP)]) {
-                    Ok(s) => s.to_owned(),
-                    Err(_) => unreachable!("RowKey::Inline always stores valid UTF-8"),
-                }
-            }
-            RowKeyRepr::Spilled(s) => s.into_string(),
-        }
+        self.as_str().to_owned()
     }
 }
 
@@ -214,6 +228,11 @@ fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
 impl PartialEq for RowKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
+        if let (RowKeyRepr::Spilled(a), RowKeyRepr::Spilled(b)) = (&self.0, &other.0)
+            && Rc::ptr_eq(a, b)
+        {
+            return true;
+        }
         eq_bytes_fast(self.as_bytes(), other.as_bytes())
     }
 }
@@ -323,6 +342,17 @@ impl From<Box<str>> for RowKey {
         if s.len() <= INLINE_CAP {
             Self::new(&s)
         } else {
+            Self(RowKeyRepr::Spilled(Rc::from(s)))
+        }
+    }
+}
+
+impl From<Rc<str>> for RowKey {
+    #[inline]
+    fn from(s: Rc<str>) -> Self {
+        if s.len() <= INLINE_CAP {
+            Self::new(&s)
+        } else {
             Self(RowKeyRepr::Spilled(s))
         }
     }
@@ -365,13 +395,7 @@ impl RowKeySet {
         self.0.insert(key.into())
     }
 
-    #[inline]
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        self.0.iter().fold(
-            self.0.capacity().saturating_mul(size_of::<RowKey>() + 1),
-            |acc, k| acc.saturating_add(k.heap_bytes()),
-        )
-    }
+
 }
 
 impl Deref for RowKeySet {

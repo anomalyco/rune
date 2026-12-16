@@ -142,13 +142,13 @@ pub fn auto_grow(mut field: El, min_lines: usize, max_lines: usize) -> El {
     let on_scroll_offset = field
         .handlers
         .get()
-        .and_then(|h| h.rare.get())
+        .and_then(|h| h.rare_get())
         .is_some_and(|r| r.on_scroll_offset.is_some())
         .then(|| {
             field
                 .handlers
                 .get_mut_if_some()
-                .and_then(|h| h.rare.get_mut_if_some())
+                .and_then(|h| h.rare_mut_if_some())
                 .and_then(|r| r.on_scroll_offset.take())
         })
         .flatten();

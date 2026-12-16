@@ -263,9 +263,7 @@ impl RowSource {
 
     pub(crate) fn record_row<R>(&self, index: usize, build: impl FnOnce() -> R) -> R {
         let Some(deps) = &self.deps else { return build() };
-        let (out, reads) = crate::memo::recording_with(self.tracked, build);
-        deps.insert(index, reads);
-        out
+        deps.record(index, self.tracked, build)
     }
 
     pub(crate) fn build_row(&self, state: crate::states::StatesRef<'_>, index: usize) -> El {
@@ -455,12 +453,8 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
         return;
     };
     if reveals && selected.as_deref() != v.selected_row.as_deref() {
-        // Reuses both rows' existing `String` buffers (`clone_into` / `clone_from`) on reselection.
-        match (selected.as_deref(), &mut v.selected_row) {
-            (Some(key), Some(row)) => key.clone_into(row),
-            (key, row) => *row = key.map(str::to_owned),
-        }
-        v.reveal_selected.clone_from(&v.selected_row);
+        v.selected_row = selected.as_deref().map(crate::el::virtual_list::RowKey::from);
+        v.reveal_selected = v.selected_row.clone();
     }
 }
 

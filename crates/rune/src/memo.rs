@@ -70,6 +70,9 @@ mod deferred_tests;
 mod regression_tests;
 #[cfg(test)]
 mod derived_tests;
+#[cfg(test)]
+mod diet_tests;
+mod entry;
 mod key;
 #[cfg(test)]
 mod key_digest_tests;
@@ -101,10 +104,11 @@ pub(crate) use reads::{
     read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome,
     read_touch_selection, read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
+    reads_heap_bytes,
     recording,
-    recording_with,
 };
 use cached::{PrepStep, ScopeFrame, StepKey, finish_build, prepare_step};
+use entry::{ColdEvictItem, Entry, EntryCold};
 use key::{DigestKey, EntryKey, MemoKeySlot};
 use reads::Seen;
 #[cfg(test)]
@@ -154,47 +158,7 @@ pub use verify::{
     verify_mode,
 };
 
-struct Entry {
-    id: EntryKey,
-    /// Nearest enclosing named memo/region full path for `EntryKey::Digest` entries (`None` for
-    /// top-level `cached()` and for `EntryKey::Named`), so `evict_prefix` drops nested `cached()`
-    /// entries without allocating any string.
-    owner_path: Option<Rc<str>>,
-    version: u64,
-    /// Exact chain of active `Provided::id`s when built (no strong refs to values).
-    provided: Option<Rc<provided::IdNode>>,
-    built: BuiltRc,
-    key: Option<Rc<str>>,
-    /// The `Cx` and `Tracked` reads its build made, its nested memos' included.
-    reads: Reads,
-    /// Memos built inside this one's closure, kept while this one is reused.
-    nested: Vec<EntryKey>,
-    /// The view build that last used it.
-    pass: u64,
-    /// `0` while live; otherwise the `keep_epoch` when this entry first went unmounted.
-    cold_since: u64,
-    /// `NaN` while live; otherwise the clock seconds (`RuntimeCore::now_clock`) when this entry
-    /// first went unmounted, for native age expiry on `TrimUnused` (see `cold_age`).
-    cold_at_s: f64,
-    /// `0` when built in `view`, else [`virtual_row_tag`] of the `virtual_rows` row that built it.
-    virtual_row: u64,
-    /// `0` outside a [`RetainedRegion`], else the owning region's monotonic id.
-    retained_region: u64,
-    /// Nesting depth when built, used to evict enclosing parents before nested children on ties.
-    depth: u16,
-    /// `true` once reused in a later commit or re-inserted from the recently-evicted ghost ring.
-    promoted: bool,
-    /// Low 32 bits of `keep_epoch` when built/promoted (ignores same-commit retry passes).
-    commit: u32,
-}
 
-struct ColdEvictItem {
-    cold_since: u64,
-    pass: u64,
-    depth: u16,
-    sort_len: usize,
-    id: EntryKey,
-}
 
 /// Runtime-owned record of the scrollport whose interior subtree passed
 /// `validate_interior_subtree` on an accepted committing bounded remount.
@@ -384,7 +348,7 @@ impl MemoCache {
                 self.digest_entries.clear();
             } else {
                 self.digest_entries.retain(|_, e| {
-                    !e.owner_path.as_deref().is_some_and(|id| owner_matches_prefix(id, prefix))
+                    !e.cold.owner_path.as_deref().is_some_and(|id| owner_matches_prefix(id, prefix))
                 });
             }
         }
@@ -566,7 +530,11 @@ fn revive_matching(cache: &mut MemoCache, pass: u64, keep: impl Fn(&Entry) -> bo
         if e.pass >= live_since && keep(e) {
             e.pass = pass;
             retention::revive_entry(&mut cache.gauges, e);
-            nested.extend(e.nested.iter().map(|id| (id.clone(), e.virtual_row)));
+            if let Some(c) = e.cold.get()
+                && !c.nested.is_empty()
+            {
+                nested.extend(c.nested.iter().map(|id| (id.clone(), e.virtual_row)));
+            }
         }
     }
     if !nested.is_empty() {
@@ -621,7 +589,7 @@ pub(crate) fn enter_retained(
 ) -> Guard {
     let next = cache.pass + 1;
     revive_matching(&mut cache, next, |e| {
-        e.retained_region == 0 || !dirty_regions.contains(&e.retained_region)
+        e.cold.retained_region == 0 || !dirty_regions.contains(&e.cold.retained_region)
     });
     enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, viewport_metrics, window_focused, caret, layout)
 }
@@ -786,7 +754,11 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
             }
             retention::revive_entry(&mut cache.gauges, e);
             e.virtual_row = virtual_row;
-            ids.extend(e.nested.iter().map(|nested| (nested.clone(), virtual_row)));
+            if let Some(c) = e.cold.get()
+                && !c.nested.is_empty()
+            {
+                ids.extend(c.nested.iter().map(|nested| (nested.clone(), virtual_row)));
+            }
         }
     }
 }
@@ -802,23 +774,6 @@ pub(crate) fn flattened_list(id: u64) -> bool {
 
 pub(crate) fn parked_virtuals(key: crate::runtime::memo_reuse::ParkedKey) -> Option<std::sync::Arc<[crate::runtime::memo_reuse::ParkedVirtualMeta]>> {
     SCOPES.with_borrow(|scopes| scopes.last().and_then(|s| s.cache.parked.virtuals_for(key)))
-}
-
-pub(crate) fn reads_heap_bytes(r: &Reads) -> usize {
-    use reads::Read;
-    let mut b = r.cx.capacity().saturating_mul(std::mem::size_of::<Read>())
-        .saturating_add(r.states.capacity().saturating_mul(std::mem::size_of::<(u64, u64)>()))
-        .saturating_add(r.deps.capacity().saturating_mul(std::mem::size_of::<crate::tracked::RecordedDep>()))
-        .saturating_add(r.deferred.capacity().saturating_mul(std::mem::size_of::<deferred::Deferred>()));
-    for read in &r.cx {
-        b = b.saturating_add(match read {
-            Read::Caret(k, _) | Read::Layout(k, _) | Read::LayoutWith(k, _, _) | Read::AnchorPlacement(k, _) => k.capacity(),
-            Read::FieldSelection(k, s) => k.capacity().saturating_add(s.len().saturating_mul(std::mem::size_of::<[f32; 4]>())),
-            Read::Selection(s) => s.len().saturating_mul(std::mem::size_of::<[f32; 4]>()),
-            _ => 0,
-        });
-    }
-    b
 }
 
 /// Marks the memos `virtual_rows` rows tagged `tags` built as used this pass, with the memos

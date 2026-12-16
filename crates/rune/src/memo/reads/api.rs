@@ -97,12 +97,12 @@ pub(crate) fn read_shortcuts_inhibit_status(
 
 /// Records a `Cx::caret` read for the memo building, if any.
 pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
-    record(|| Read::Caret(key.to_owned(), rect));
+    record(|| Read::Caret(Rc::from(key), rect));
 }
 
 /// Records a `Cx::layout` read for the memo building, if any.
 pub(crate) fn read_layout(key: &str, rect: Option<[f32; 4]>) {
-    record(|| Read::Layout(key.to_owned(), rect));
+    record(|| Read::Layout(Rc::from(key), rect));
 }
 
 /// Records a `Cx::selection_rects` read for the memo building, if any.
@@ -112,7 +112,7 @@ pub(crate) fn read_selection(boxes: &Rc<[[f32; 4]]>) {
 
 /// Records a `Cx::field_selection_rects` read for the memo building, if any.
 pub(crate) fn read_field_selection(key: &str, boxes: &Rc<[[f32; 4]]>) {
-    record(|| Read::FieldSelection(key.to_owned(), boxes.clone()));
+    record(|| Read::FieldSelection(Rc::from(key), boxes.clone()));
 }
 
 /// Records a `Cx::touch_selection_snapshot` read for the memo building, if any.
@@ -122,18 +122,18 @@ pub(crate) fn read_touch_selection(snapshot: Option<crate::TouchSelectionSnapsho
 
 /// Records a `Cx::layout_with` read for the memo building, if any.
 pub(crate) fn read_layout_with(key: &str, same: &Same, rect: Option<[f32; 4]>) {
-    record(|| Read::LayoutWith(key.to_owned(), same.clone(), rect));
+    record(|| Read::LayoutWith(Rc::from(key), same.clone(), rect));
 }
 
 /// Records a `Cx::anchor_placement` read for the memo building, if any.
 pub(crate) fn read_anchor_placement(key: &str, placement: Option<(crate::Side, crate::Align)>) {
-    record(|| Read::AnchorPlacement(key.to_owned(), placement));
+    record(|| Read::AnchorPlacement(Rc::from(key), placement));
 }
 
 /// [`Cx::layout`](crate::Cx::layout) for a component that builds inside a view without taking
 /// [`Cx`](crate::Cx); `None` outside a view build.
 pub fn layout(key: &str) -> Option<[f32; 4]> {
-    read_outside_cx(key, |rect| Read::Layout(key.to_owned(), rect)).flatten()
+    read_outside_cx(key, |rect| Read::Layout(Rc::from(key), rect)).flatten()
 }
 
 /// [`Cx::layout_with`](crate::Cx::layout_with) for a component that builds inside a view
@@ -143,7 +143,7 @@ pub fn layout_with<T: PartialEq + 'static>(key: &str, f: impl Fn([f32; 4]) -> T 
     let found = read_outside_cx(key, |rect| {
         value = rect.map(&f);
         let same = Same::new(f);
-        Read::LayoutWith(key.to_owned(), same, rect)
+        Read::LayoutWith(Rc::from(key), same, rect)
     });
     found.and(value)
 }
@@ -210,7 +210,7 @@ pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
         if s.verifying { return placement; }
         note_read(&mut s.replayed.layout, &anchor_key(key), None);
         if !s.reads.is_empty() {
-            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[], &[], &[]);
+            note_reads(&mut s.reads, &[Read::AnchorPlacement(Rc::from(key), placement)], &[], &[], &[]);
         }
         placement
     })

@@ -29,17 +29,23 @@ pub(crate) const COLD_MAX_AGE_SECS: f64 = 15.0;
 /// The unset stamp of a live (or never-stamped) entry.
 pub(super) const UNSET: f64 = f64::NAN;
 
-/// Clears `e`'s cold stamp on a live, revive or insert path.
+/// Clears `e`'s cold stamp on a live, revive or insert path without allocating `EntryCold`.
 #[inline]
 pub(super) fn clear(e: &mut super::Entry) {
-    e.cold_at_s = UNSET;
+    if let Some(c) = e.cold.get_mut_if_some() {
+        c.cold_at_s = UNSET;
+    }
 }
 
 /// Stamps `e` on its first live -> cold transition. A non-finite reading leaves it unstamped,
 /// so the entry never age-expires (caps, the commit grace window and rest still bound it).
 #[inline]
 pub(super) fn stamp(e: &mut super::Entry, now_s: f64) {
-    e.cold_at_s = if now_s.is_finite() { now_s } else { UNSET };
+    if now_s.is_finite() {
+        e.cold.cold_at_s = now_s;
+    } else if let Some(c) = e.cold.get_mut_if_some() {
+        c.cold_at_s = UNSET;
+    }
 }
 
 /// Whether a stamp taken at `cold_at_s` is at least `max_age_s` old at `now_s`. Unset stamps,
@@ -56,7 +62,7 @@ pub(super) fn aged(cold_at_s: f64, now_s: f64, max_age_s: f64) -> bool {
 /// Unused by the last applied commit and already moved to the cold grace window.
 #[inline]
 fn proven_cold(e: &super::Entry, live_since: u64) -> bool {
-    e.cold_since != 0 && e.pass < live_since
+    e.cold.cold_since != 0 && e.pass < live_since
 }
 
 impl super::MemoCache {
@@ -89,9 +95,9 @@ impl super::MemoCache {
             self.entries
                 .values()
                 .chain(self.digest_entries.values())
-                .filter(|e| proven_cold(e, since) && aged(e.cold_at_s, now_s, max_age_s))
+                .filter(|e| proven_cold(e, since) && aged(e.cold.cold_at_s, now_s, max_age_s))
                 .map(|e| super::ColdEvictItem {
-                    cold_since: e.cold_since,
+                    cold_since: e.cold.cold_since,
                     pass: e.pass,
                     depth: e.depth,
                     sort_len: e.id.sort_len(),
@@ -122,10 +128,10 @@ impl super::MemoCache {
                     .filter(|e| {
                         proven_cold(e, since)
                             && !live.contains(&e.id)
-                            && e.nested.iter().any(|nid| dropped.contains(nid))
+                            && e.cold.nested.iter().any(|nid| dropped.contains(nid))
                     })
                     .map(|e| super::ColdEvictItem {
-                        cold_since: e.cold_since,
+                        cold_since: e.cold.cold_since,
                         pass: e.pass,
                         depth: e.depth,
                         sort_len: e.id.sort_len(),
@@ -163,7 +169,9 @@ impl super::MemoCache {
             .chain(self.digest_entries.values())
             .filter(|e| !proven_cold(e, since))
         {
-            stack.extend_from_slice(&e.nested);
+            if let Some(c) = e.cold.get() {
+                stack.extend_from_slice(&c.nested);
+            }
         }
         while let Some(id) = stack.pop() {
             let entry = match &id {
@@ -172,8 +180,9 @@ impl super::MemoCache {
             };
             if let Some(e) = entry
                 && reached.insert(id)
+                && let Some(c) = e.cold.get()
             {
-                stack.extend_from_slice(&e.nested);
+                stack.extend_from_slice(&c.nested);
             }
         }
         reached
@@ -194,15 +203,8 @@ impl super::MemoCache {
             if let Some(k) = el.key.shared_str() {
                 seen.insert(std::ptr::from_ref(k).cast::<u8>().addr());
             }
-            if let Some(h) = el.handlers.get()
-                && seen.insert(std::ptr::from_ref(h).addr())
-            {
-                let _ = h.inline_closure_heap_bytes_dedup(seen);
-                if let Some(r) = h.rare.get()
-                    && seen.insert(std::ptr::from_ref(r).addr())
-                {
-                    let _ = r.closure_heap_bytes_dedup(seen);
-                }
+            if let Some(h) = el.handlers.get() {
+                h.seed_rc_addrs(seen);
             }
             if let Some(ex) = el.vis.cold.extra_get()
                 && seen.insert(std::ptr::from_ref(ex).addr())

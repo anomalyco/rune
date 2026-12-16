@@ -91,126 +91,6 @@ fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
         .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
 }
 
-fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
-    let mut bytes = std::mem::size_of_val(h);
-    let mut closures = usize::from(h.on_press.is_some())
-        + usize::from(h.on_secondary_press.is_some())
-        + usize::from(h.on_hover.is_some())
-        + usize::from(h.on_hover_change.is_some());
-    let rc_hdr = 2 * std::mem::size_of::<usize>();
-    if !shared_rare && let Some(r) = h.rare.get() {
-        bytes = bytes
-            .saturating_add(rc_hdr)
-            .saturating_add(std::mem::size_of_val(r))
-            .saturating_add(opt_box_bytes(&r.keymap))
-            .saturating_add(opt_box_bytes(&r.drop))
-            .saturating_add(opt_box_bytes(&r.app_drag))
-            .saturating_add(opt_box_bytes(&r.app_drop))
-            .saturating_add(r.app_drop.as_deref().map_or(0, |d| d.extra_heap_bytes()));
-        closures += usize::from(r.on_a11y_action.is_some())
-            + usize::from(r.on_magic_tap.is_some())
-            + usize::from(r.on_paste.is_some())
-            + usize::from(r.on_window_focus.is_some())
-            + usize::from(r.on_spellcheck.is_some())
-            + usize::from(r.on_spellcheck_languages.is_some())
-            + usize::from(r.on_escape.is_some())
-            + usize::from(r.on_back_gesture.is_some())
-            + usize::from(r.key_layer.is_some())
-            + usize::from(r.key_layer_up.is_some())
-            + usize::from(r.menu_bar_key.is_some())
-            + usize::from(r.menu_shortcut.is_some())
-            + usize::from(r.menu_shortcut_fallback.is_some())
-            + usize::from(r.on_double_press.is_some())
-            + usize::from(r.on_middle_press.is_some())
-            + usize::from(r.on_any_press.is_some())
-            + usize::from(r.on_pressing_change.is_some())
-            + usize::from(r.on_focus_change.is_some())
-            + usize::from(r.on_focus_within_change.is_some())
-            + usize::from(r.on_pointer_move.is_some())
-            + usize::from(r.pointer_lock.is_some())
-            + usize::from(r.on_drag.is_some())
-            + usize::from(r.drag_out.is_some())
-            + usize::from(r.on_drag_start.is_some())
-            + usize::from(r.on_drag_end.is_some())
-            + usize::from(r.on_at_bottom.is_some())
-            + usize::from(r.on_scroll_snap.is_some())
-            + usize::from(r.on_growth_settled.is_some())
-            + usize::from(r.on_anim_complete.is_some())
-            + usize::from(r.on_far_from_bottom.is_some())
-            + usize::from(r.on_near_top.is_some())
-            + usize::from(r.on_visible_rows.is_some())
-            + usize::from(r.on_fully_visible_rows.is_some())
-            + usize::from(r.on_visible_rows_detail.is_some())
-            + usize::from(r.on_layout.is_some())
-            + usize::from(r.on_screen_layout.is_some())
-            + usize::from(r.on_drawn_layout.is_some())
-            + usize::from(r.on_visible.is_some())
-            + usize::from(r.on_mount.is_some())
-            + usize::from(r.on_unmount.is_some())
-            + usize::from(r.on_scroll_offset.is_some())
-            + usize::from(r.selection_copy.is_some())
-            + usize::from(r.selection_copy_html.is_some())
-            + usize::from(r.virtual_document_copy.is_some())
-            + usize::from(r.on_selection_change.is_some());
-        if let Some(m) = &r.modal {
-            closures += usize::from(m.dismiss.is_some());
-            if let Some(scope) = &m.scope {
-                bytes = bytes.saturating_add(scope.capacity());
-            }
-        }
-        if let Some(acts) = r.custom_a11y_actions.as_deref() {
-            bytes = bytes
-                .saturating_add(std::mem::size_of_val(acts))
-                .saturating_add(vec_cap_bytes(acts));
-            for a in acts {
-                bytes = bytes
-                    .saturating_add(a.id.capacity())
-                    .saturating_add(a.label.capacity());
-            }
-            closures += acts.len();
-        }
-        if let Some(mp) = r.modified_presses.as_deref() {
-            bytes = bytes
-                .saturating_add(std::mem::size_of_val(mp))
-                .saturating_add(vec_cap_bytes(mp));
-            closures += mp.len();
-        }
-        if let Some(g) = r.gestures.as_deref() {
-            bytes = bytes
-                .saturating_add(std::mem::size_of_val(g))
-                .saturating_add(opt_box_bytes(&g.gesture_arena));
-            closures += usize::from(g.wheel.is_some())
-                + usize::from(g.magnify.is_some())
-                + usize::from(g.rotate.is_some())
-                + usize::from(g.smart_magnify.is_some())
-                + usize::from(g.button.is_some())
-                + usize::from(g.touch.is_some())
-                + if g.gesture_arena.is_some() { 2 } else { 0 };
-        }
-        if let Some(ed) = r.edge_drags.as_deref() {
-            bytes = bytes.saturating_add(std::mem::size_of_val(ed));
-            closures += ed.0.iter().filter(|e| e.is_some()).count();
-        }
-        if let Some(lp) = r.long_press.as_deref() {
-            bytes = bytes.saturating_add(std::mem::size_of_val(lp));
-            closures += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
-        }
-        if let Some(scm) = r.system_context_menu.as_deref() {
-            bytes = bytes.saturating_add(std::mem::size_of_val(scm));
-            closures += 2;
-        }
-        if let Some(sm) = r.selection_menu.as_deref() {
-            bytes = bytes.saturating_add(std::mem::size_of_val(sm));
-            closures += 2;
-        }
-        if let Some(io) = r.on_intersection.as_deref() {
-            bytes = bytes.saturating_add(std::mem::size_of_val(io));
-            closures += 1;
-        }
-    }
-    bytes.saturating_add(closures.saturating_mul(CLOSURE_BOX_BYTES))
-}
-
 fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
     let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>();
     if let Some(f) = c.focus.get() {
@@ -510,23 +390,32 @@ pub(super) fn seal_memo_el(
         }
     }
     if let Some(h) = el.handlers.get() {
-        if h.rare.get().is_some_and(|r| r.modal.is_some()) {
+        if h.rare_get().is_some_and(|r| r.modal.is_some()) {
             flags.insert_if(SealFlags::NOT_REUSABLE, true);
         }
         if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.handlers, &r.handlers)) {
-            let shared_rare = shared.is_some_and(|r| {
+            let shared_mid = shared.is_some_and(|r| {
                 r.handlers
                     .get()
-                    .is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.rare, &sh.rare))
+                    .is_some_and(|sh| crate::cold::Cold::ptr_eq(&h.mid, &sh.mid))
             });
+            let shared_rare = shared_mid
+                || shared.is_some_and(|r| {
+                    r.handlers.get().is_some_and(|sh| {
+                        matches!(
+                            (h.mid.get(), sh.mid.get()),
+                            (Some(m), Some(sm)) if crate::cold::Cold::ptr_eq(&m.rare, &sm.rare)
+                        )
+                    })
+                });
             if let Some(sh) = shared.and_then(|r| r.handlers.get()) {
                 // Pre-seed shared closure pointers so CoW-cloned `Handlers` never double-count
                 // closures inherited from a wrapped inner memo.
-                let _ = sh.memo_closure_extra_bytes(false, closure_seen);
+                let _ = sh.seal_heap_bytes(false, false, closure_seen);
             }
-            bytes = bytes.saturating_add(handlers_heap_bytes(h, shared_rare));
-            closure_extra = closure_extra
-                .saturating_add(h.memo_closure_extra_bytes(shared_rare, closure_seen));
+            let (own, extra) = h.seal_heap_bytes(shared_mid, shared_rare, closure_seen);
+            bytes = bytes.saturating_add(own);
+            closure_extra = closure_extra.saturating_add(extra);
         }
     }
     if let Some(c) = el.cold.get() {

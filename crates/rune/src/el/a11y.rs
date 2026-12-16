@@ -345,9 +345,6 @@ pub(crate) struct A11y {
     /// `El::unselectable`: a web page's mirror leaves this subtree's text out of the selection.
     pub unselectable: bool,
     pub live: Option<LiveRegion>,
-    /// `El::role("group")` was called explicitly (distinguishes an explicit ARIA `group` role
-    /// from a plain layout container whose default `RoleTag` is `GROUP`).
-    pub explicit_group: bool,
     pub more: Option<Box<A11yMore>>,
 }
 
@@ -361,7 +358,6 @@ impl A11y {
         hidden: false,
         unselectable: false,
         live: None,
-        explicit_group: false,
         more: None,
     };
 

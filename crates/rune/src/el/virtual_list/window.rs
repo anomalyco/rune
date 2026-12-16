@@ -127,13 +127,13 @@ impl VirtualList {
         }
     }
 
-    pub(super) fn anchor_at(&self, offset: f64) -> Option<(String, f64)> {
+    pub(super) fn anchor_at(&self, offset: f64) -> Option<(RowKey, f64)> {
         if !self.anchors_at(offset) { return None; }
         let pad = self.pad_start_f64();
         let range = self.visible_range(offset, false);
         range.clone().find(|&i| !self.is_row_no_anchor(i) && self.measured[self.row_of_item(i)].is_some())
             .or_else(|| (!self.known.is_empty()).then(|| range.into_iter().find(|&i| !self.is_row_no_anchor(i) && self.known_height(self.row_of_item(i)).is_some())).flatten())
-            .map(|i| (self.keys[i].as_str().to_owned(), pad + self.prefix(self.row_of_item(i))))
+            .map(|i| (self.keys[i].clone(), pad + self.prefix(self.row_of_item(i))))
             .or_else(|| self.first_visible(offset, |_| true))
     }
 

@@ -50,9 +50,9 @@ impl MemoCache {
             .entries
             .values()
             .chain(self.digest_entries.values())
-            .filter(|e| e.cold_since != 0 && e.virtual_row != 0)
+            .filter(|e| e.cold.cold_since != 0 && e.virtual_row != 0)
             .map(|e| ColdEvictItem {
-                cold_since: e.cold_since,
+                cold_since: e.cold.cold_since,
                 pass: e.pass,
                 depth: e.depth,
                 sort_len: e.id.sort_len(),
@@ -72,7 +72,7 @@ impl MemoCache {
                 let Some(e) = self.entry_ref(&item.id) else {
                     continue;
                 };
-                if e.cold_since == 0 || e.virtual_row == 0 {
+                if e.cold.cold_since == 0 || e.virtual_row == 0 {
                     continue;
                 }
                 if self.entry_is_pinned(e) {
@@ -85,7 +85,9 @@ impl MemoCache {
                 progress = true;
                 *cold_count -= 1;
                 *cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
-                cascade.extend(removed.nested.iter().cloned());
+                if let Some(c) = removed.cold.get() {
+                    cascade.extend(c.nested.iter().cloned());
+                }
                 drop(removed);
                 while let Some(nid) = cascade.pop() {
                     if *cold_count <= max_entries && *cold_bytes <= max_bytes {
@@ -93,7 +95,7 @@ impl MemoCache {
                         break;
                     }
                     let unpinned_cold_vrow = self.entry_ref(&nid).is_some_and(|c| {
-                        c.cold_since != 0 && c.virtual_row != 0 && !self.entry_is_pinned(c)
+                        c.cold.cold_since != 0 && c.virtual_row != 0 && !self.entry_is_pinned(c)
                     });
                     if !unpinned_cold_vrow {
                         continue;
@@ -101,7 +103,9 @@ impl MemoCache {
                     if let Some(child) = self.remove_entry(&nid) {
                         *cold_count -= 1;
                         *cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&child));
-                        cascade.extend(child.nested.iter().cloned());
+                        if let Some(c) = child.cold.get() {
+                            cascade.extend(c.nested.iter().cloned());
+                        }
                         drop(child);
                     }
                 }
@@ -118,7 +122,7 @@ impl MemoCache {
         self.entries
             .values()
             .chain(self.digest_entries.values())
-            .filter(|e| e.cold_since != 0 && e.virtual_row != 0)
+            .filter(|e| e.cold.cold_since != 0 && e.virtual_row != 0)
             .count()
     }
 
@@ -127,7 +131,7 @@ impl MemoCache {
         self.entries
             .values()
             .chain(self.digest_entries.values())
-            .filter(|e| e.cold_since != 0 && e.virtual_row != 0)
+            .filter(|e| e.cold.cold_since != 0 && e.virtual_row != 0)
             .map(entry_cold_bytes)
             .sum()
     }
@@ -137,7 +141,7 @@ impl MemoCache {
         self.entries
             .values()
             .chain(self.digest_entries.values())
-            .filter(|e| e.cold_since != 0 && e.virtual_row == 0)
+            .filter(|e| e.cold.cold_since != 0 && e.virtual_row == 0)
             .count()
     }
 }

@@ -55,19 +55,36 @@ impl KnownHeightsStamp {
     }
 }
 
-/// Cached scan stamp for either `El::virtual_row_heights` or `El::virtual_row_estimates`.
+/// Cached scan stamp for either `El::virtual_row_heights` or `El::virtual_row_estimates`,
+/// boxed so lists without per-row height callbacks pay one pointer instead of ~152 inline bytes.
 #[derive(Clone, Debug, Default)]
 pub(in crate::el::virtual_list) struct StampSlot {
-    stamp: Option<KnownHeightsStamp>,
+    stamp: Option<Box<KnownHeightsStamp>>,
     /// `true` when the last checked sync received a callback (even if every row returned `None`,
     /// leaving the per-row vec empty, or if a subsequent cross-axis change cleared `stamp`).
     pub(in crate::el::virtual_list) has_callback: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<StampSlot>() <= 16);
+
 impl StampSlot {
     #[inline]
     pub(in crate::el::virtual_list) fn has_stamp(&self) -> bool {
         self.stamp.is_some()
+    }
+
+    /// Heap bytes owned by the boxed [`KnownHeightsStamp`] (including `suffix_reads` vec capacity).
+    #[inline]
+    pub(in crate::el::virtual_list) fn heap_bytes(&self) -> usize {
+        let Some(s) = self.stamp.as_deref() else {
+            return 0;
+        };
+        std::mem::size_of::<KnownHeightsStamp>().saturating_add(
+            s.suffix_reads
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::tracked::Reads>()),
+        )
     }
 
     #[inline]
@@ -214,16 +231,8 @@ impl StampSlot {
         start: usize,
         key: KnownHeightsKey,
         grid_cols: usize,
-    ) -> Option<KnownHeightsStamp> {
-        if grid_cols == 0
-            && key.version.is_some()
-            && self.stamp.as_ref().is_some_and(|s| {
-                s.version == key.version
-                    && s.item_count == start
-                    && s.suffix_reads.len() < MAX_SUFFIX_READS
-                    && s.env_and_shape_match(key, 0)
-            })
-        {
+    ) -> Option<Box<KnownHeightsStamp>> {
+        if self.would_suffix(start, key, grid_cols) {
             self.stamp.take()
         } else {
             None
@@ -233,7 +242,7 @@ impl StampSlot {
     #[inline]
     pub(in crate::el::virtual_list) fn finish_suffix(
         &mut self,
-        mut stamp: KnownHeightsStamp,
+        mut stamp: Box<KnownHeightsStamp>,
         heights_id: NonZeroU64,
         item_count: usize,
         committed_cross_bits: Option<u32>,
@@ -257,7 +266,7 @@ impl StampSlot {
         grid_cols: usize,
         reads: crate::tracked::Reads,
     ) {
-        self.stamp = Some(KnownHeightsStamp {
+        self.stamp = Some(Box::new(KnownHeightsStamp {
             heights_id,
             version: key.version,
             item_count,
@@ -273,6 +282,6 @@ impl StampSlot {
             committed_cross_bits: key.committed_cross_bits,
             reads,
             suffix_reads: Vec::new(),
-        });
+        }));
     }
 }

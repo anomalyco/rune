@@ -33,16 +33,16 @@ pub(super) use dep_scratch::{DepScratch, trim_dep_scratch_pool};
 /// A `Cx` read made while a memo built, with what it returned.
 #[derive(Clone)]
 pub(super) enum Read {
-    Caret(String, Option<[f32; 4]>),
-    Layout(String, Option<[f32; 4]>),
+    Caret(Rc<str>, Option<[f32; 4]>),
+    Layout(Rc<str>, Option<[f32; 4]>),
     /// A `Cx::layout_with` read: its function's check, and the rect it was given.
-    LayoutWith(String, Same, Option<[f32; 4]>),
+    LayoutWith(Rc<str>, Same, Option<[f32; 4]>),
     /// A `Cx::anchor_placement` read, and the resolved placement it returned.
-    AnchorPlacement(String, Option<(crate::Side, crate::Align)>),
+    AnchorPlacement(Rc<str>, Option<(crate::Side, crate::Align)>),
     /// A `Cx::selection_rects` read, and the boxes it returned.
     Selection(Rc<[[f32; 4]]>),
     /// A `Cx::field_selection_rects` read: the key, and the boxes it returned.
-    FieldSelection(String, Rc<[[f32; 4]]>),
+    FieldSelection(Rc<str>, Rc<[[f32; 4]]>),
     /// A `Cx::touch_selection_snapshot` read, and the snapshot it returned.
     TouchSelection(Option<crate::TouchSelectionSnapshot>),
     /// A `Cx::window_size` read, and the content size in view points it returned.
@@ -264,13 +264,192 @@ pub(crate) struct Reads {
     pub(super) deferred: Vec<super::deferred::Deferred>,
 }
 
+impl crate::cold::Empty for Reads {
+    const EMPTY: &'static Self = &Reads {
+        cx: Vec::new(),
+        states: Vec::new(),
+        deps: Vec::new(),
+        deferred: Vec::new(),
+    };
+}
+
 impl std::fmt::Debug for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Reads({})", self.cx.len() + self.states.len() + self.deps.len())
     }
 }
 
+const MAX_POOLED_READS: usize = 8;
+const MAX_POOLED_READ_CAP: usize = 64;
+
+static READS_POOL_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.reads_pool");
+
+struct ReadsPool {
+    bufs: Vec<Reads>,
+    lease: procwatch::Lease,
+}
+
+impl ReadsPool {
+    fn sync_gauge(&mut self) {
+        if !procwatch::gauges_enabled() {
+            return;
+        }
+        let mut bytes = self
+            .bufs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Reads>());
+        for r in &self.bufs {
+            bytes = bytes.saturating_add(reads_vec_bytes(r));
+        }
+        self.lease.set(bytes);
+    }
+}
+
+thread_local! {
+    static READS_POOL: std::cell::RefCell<ReadsPool> = std::cell::RefCell::new(ReadsPool {
+        bufs: Vec::new(),
+        lease: procwatch::Lease::empty(&READS_POOL_GAUGE),
+    });
+}
+
+#[inline]
+fn reads_vec_bytes(r: &Reads) -> usize {
+    r.cx.capacity()
+        .saturating_mul(std::mem::size_of::<Read>())
+        .saturating_add(
+            r.states
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(u64, u64)>()),
+        )
+        .saturating_add(
+            r.deps
+                .capacity()
+                .saturating_mul(std::mem::size_of::<crate::tracked::RecordedDep>()),
+        )
+        .saturating_add(
+            r.deferred
+                .capacity()
+                .saturating_mul(std::mem::size_of::<super::deferred::Deferred>()),
+        )
+}
+
+#[cfg(test)]
+pub(super) fn reads_pool_bytes() -> usize {
+    READS_POOL
+        .try_with(|pool| {
+            pool.try_borrow().map_or(0, |p| {
+                p.bufs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Reads>())
+                    .saturating_add(p.bufs.iter().map(reads_vec_bytes).sum::<usize>())
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// Drops pooled `Reads` scratch buffers when a window enters rest or active trim.
+pub(super) fn trim_reads_pool() {
+    READS_POOL
+        .try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                pool.bufs.clear();
+                pool.bufs.shrink_to_fit();
+                pool.lease.set(0);
+            }
+        })
+        .ok();
+}
+
+/// Pops a recycled `Reads` buffer from the thread-local pool, or returns an empty `Reads`.
+pub(super) fn take_pooled_reads() -> Reads {
+    READS_POOL
+        .try_with(|pool| {
+            pool.try_borrow_mut().ok().and_then(|mut p| {
+                let popped = p.bufs.pop();
+                if popped.is_some() {
+                    p.sync_gauge();
+                }
+                popped
+            })
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Clears and returns a `Reads` buffer to the bounded thread-local pool if it holds reusable
+/// capacity within `MAX_POOLED_READ_CAP`, avoiding per-memo / per-row vec allocations.
+pub(super) fn recycle_reads(mut reads: Reads) {
+    reads.clear();
+    let has_cap = reads.cx.capacity() > 0
+        || reads.states.capacity() > 0
+        || reads.deps.capacity() > 0
+        || reads.deferred.capacity() > 0;
+    if !has_cap
+        || reads.cx.capacity() > MAX_POOLED_READ_CAP
+        || reads.states.capacity() > MAX_POOLED_READ_CAP
+        || reads.deps.capacity() > MAX_POOLED_READ_CAP
+        || reads.deferred.capacity() > MAX_POOLED_READ_CAP
+    {
+        return;
+    }
+    READS_POOL
+        .try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut()
+                && pool.bufs.len() < MAX_POOLED_READS
+            {
+                pool.bufs.push(reads);
+                pool.sync_gauge();
+            }
+        })
+        .ok();
+}
+
+/// Approximate Rust-heap bytes owned by `r`'s vectors and recorded `Cx` read payloads.
+///
+/// Shared `Rc<str>` keys and `Rc<[[f32; 4]]>` slices divide their `RcBox` allocation across
+/// `Rc::strong_count` so reads propagated into ancestor memos are never double-charged.
+pub(crate) fn reads_heap_bytes(r: &Reads) -> usize {
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
+    let rc_str_share = |k: &Rc<str>| rc_hdr.saturating_add(k.len()) / Rc::strong_count(k).max(1);
+    let rc_boxes_share = |s: &Rc<[[f32; 4]]>| {
+        rc_hdr.saturating_add(s.len().saturating_mul(std::mem::size_of::<[f32; 4]>()))
+            / Rc::strong_count(s).max(1)
+    };
+    let mut b = reads_vec_bytes(r);
+    for read in &r.cx {
+        b = b.saturating_add(match read {
+            Read::Caret(k, _)
+            | Read::Layout(k, _)
+            | Read::LayoutWith(k, _, _)
+            | Read::AnchorPlacement(k, _) => rc_str_share(k),
+            Read::FieldSelection(k, s) => rc_str_share(k).saturating_add(rc_boxes_share(s)),
+            Read::Selection(s) => rc_boxes_share(s),
+            _ => 0,
+        });
+    }
+    b
+}
+
 impl Reads {
+    /// Whether no `Cx`, `Tracked`, `Selector`, or deferred reads are recorded.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cx.is_empty()
+            && self.states.is_empty()
+            && self.deps.is_empty()
+            && self.deferred.is_empty()
+    }
+
+    /// Clears all recorded reads while keeping vector capacities for reuse.
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.cx.clear();
+        self.states.clear();
+        self.deps.clear();
+        self.deferred.clear();
+    }
+
     /// Whether this read set recorded at least one `Tracked` cell, `Selector` dependency, or
     /// deferred virtual-row tracked read.
     #[inline]
@@ -350,9 +529,9 @@ impl Reads {
         for read in &self.deferred { read.replay_cx(replayed); }
     }
 
-    /// Releases doubling slack on sealed read vectors and owned key strings before storing them
-    /// in a cached memo or retained-region entry.
-    pub(super) fn shrink_to_fit(&mut self) {
+    /// Releases doubling slack on read vectors and any deferred virtual-row read maps.
+    /// Deferred to cold parking, `trim_unused()`, and `rest()` instead of hot memo builds.
+    pub(crate) fn shrink_to_fit(&mut self) {
         if self.cx.capacity() > self.cx.len() {
             self.cx.shrink_to_fit();
         }
@@ -365,36 +544,8 @@ impl Reads {
         if self.deferred.capacity() > self.deferred.len() {
             self.deferred.shrink_to_fit();
         }
-        for read in &mut self.cx {
-            match read {
-                Read::Caret(k, _)
-                | Read::Layout(k, _)
-                | Read::LayoutWith(k, _, _)
-                | Read::AnchorPlacement(k, _)
-                | Read::FieldSelection(k, _) => {
-                    if k.capacity() > k.len() {
-                        k.shrink_to_fit();
-                    }
-                }
-                Read::Selection(_)
-                | Read::TouchSelection(_)
-                | Read::WindowSize(_)
-                | Read::WindowWidth(_)
-                | Read::WindowHeight(_)
-                | Read::VisibleViewport(_)
-                | Read::UnoccludedViewportSize(_)
-                | Read::KeyboardResizesViewport(_)
-                | Read::WindowFocused(_)
-                | Read::PopupOpen(..)
-                | Read::EdrHeadroom(..)
-                | Read::ShaderStatus(..)
-                | Read::NetworkStatus(..)
-                | Read::ClockGeneration(..)
-                | Read::ExternalGeneration(..)
-                | Read::WallWake(..)
-                | Read::SystemChrome(..)
-                | Read::ShortcutsInhibitStatus(..) => {}
-            }
+        for deferred in &self.deferred {
+            deferred.shrink_to_fit();
         }
     }
 
@@ -409,26 +560,58 @@ impl Reads {
     }
 }
 
-fn begin_recording() -> bool {
-    SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|s| !s.verifying).map(|s| s.reads.push(Reads::default())).is_some())
+fn begin_recording(seed: Option<Reads>) -> (bool, Option<Reads>) {
+    let mut buf = seed.map_or_else(take_pooled_reads, |mut r| {
+        r.clear();
+        r
+    });
+    let pushed = SCOPES.with_borrow_mut(|scopes| {
+        if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) {
+            s.reads.push(std::mem::take(&mut buf));
+            true
+        } else {
+            false
+        }
+    });
+    (pushed, (!pushed).then_some(buf))
 }
 
 fn end_recording(
     framed: bool,
+    fallback: Option<Reads>,
     states: Vec<(u64, u64)>,
     deps: Vec<crate::tracked::RecordedDep>,
 ) -> Reads {
-    let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
+    let mut reads = if framed {
+        SCOPES
+            .with_borrow_mut(|scopes| scopes.last_mut().and_then(|s| s.reads.pop()))
+            .unwrap_or_default()
+    } else {
+        fallback.unwrap_or_default()
+    };
     if !states.is_empty() {
-        reads.states.extend(states);
+        if reads.states.capacity() == 0 {
+            reads.states = states;
+        } else {
+            reads.states.extend(states);
+        }
     }
     dedup_states(&mut reads.states);
     if !deps.is_empty() {
-        reads.deps.extend(deps);
+        if reads.deps.capacity() == 0 {
+            reads.deps = deps;
+        } else {
+            reads.deps.extend(deps);
+        }
     }
     dedup_deps(&mut reads.deps);
-    reads.shrink_to_fit();
-    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) { note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deps, &reads.deferred) });
+    if !reads.is_empty() {
+        SCOPES.with_borrow_mut(|scopes| {
+            if let Some(s) = scopes.last_mut().filter(|s| !s.verifying) {
+                note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deps, &reads.deferred);
+            }
+        });
+    }
     reads
 }
 
@@ -529,12 +712,18 @@ pub(crate) fn in_retained_region_reads<R>(
 /// Runs `f` recording what it reads, for a caller that reuses what `f` built while the reads hold.
 #[inline]
 pub(crate) fn recording<R>(f: impl FnOnce() -> R) -> (R, Reads) {
-    recording_with(true, f)
+    recording_into(true, None, f)
 }
 
-/// Plain memos pause raw state reads, but still collect Cx and nested-region dependencies.
-pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Reads) {
-    let scope = Recording(begin_recording());
+/// Runs `f` recording its reads into `seed` (or a pooled `Reads` buffer) without calling
+/// `shrink_to_fit()` on the hot path.
+pub(super) fn recording_into<R>(
+    tracked: bool,
+    seed: Option<Reads>,
+    f: impl FnOnce() -> R,
+) -> (R, Reads) {
+    let (framed, fallback) = begin_recording(seed);
+    let scope = Recording { framed, fallback };
     let tracked_scope = tracked.then(crate::tracked::ReadScope::new);
     let paused = (!tracked).then(crate::tracked::Paused::new);
     let out = f();
@@ -545,7 +734,10 @@ pub(crate) fn recording_with<R>(tracked: bool, f: impl FnOnce() -> R) -> (R, Rea
     (out, scope.finish(states, deps))
 }
 
-struct Recording(bool);
+struct Recording {
+    framed: bool,
+    fallback: Option<Reads>,
+}
 
 impl Recording {
     fn finish(
@@ -553,16 +745,21 @@ impl Recording {
         states: Vec<(u64, u64)>,
         deps: Vec<crate::tracked::RecordedDep>,
     ) -> Reads {
-        end_recording(std::mem::take(&mut self.0), states, deps)
+        let framed = std::mem::take(&mut self.framed);
+        let fallback = self.fallback.take();
+        end_recording(framed, fallback, states, deps)
     }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        if self.0 {
-            SCOPES.with_borrow_mut(|scopes| {
-                if let Some(s) = scopes.last_mut() { s.reads.pop(); }
-            });
+        if self.framed {
+            let popped = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().and_then(|s| s.reads.pop()));
+            if let Some(reads) = popped {
+                recycle_reads(reads);
+            }
+        } else if let Some(reads) = self.fallback.take() {
+            recycle_reads(reads);
         }
     }
 }

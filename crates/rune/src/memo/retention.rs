@@ -62,17 +62,6 @@ impl MemoGauges {
     }
 
     #[inline]
-    pub(super) fn revive_cold(&mut self, bytes: u64, extra: usize) {
-        let cold = (self.cold.bytes() as u64).saturating_sub(bytes);
-        let live = (self.live.bytes() as u64).saturating_add(bytes);
-        self.set(live, cold);
-        if extra > 0 {
-            self.cold_closures = self.cold_closures.saturating_sub(extra);
-            self.live_closures = self.live_closures.saturating_add(extra);
-        }
-    }
-
-    #[inline]
     pub(super) fn clear(&mut self) {
         self.live.set(0);
         self.cold.set(0);
@@ -187,37 +176,25 @@ impl GhostRing {
 /// `cold` to `live` when gauges are enabled and it was previously cold.
 #[inline]
 pub(super) fn revive_entry(gauges: &mut MemoGauges, e: &mut super::Entry) {
-    if e.cold_since != 0 {
-        e.cold_since = 0;
-        super::cold_age::clear(e);
+    if e.cold.cold_since != 0 {
+        let cold_before = if procwatch::gauges_enabled() {
+            entry_cold_bytes(e)
+        } else {
+            0
+        };
+        e.clear_cold_state();
         if procwatch::gauges_enabled() {
-            gauges.revive_cold(entry_cold_bytes(e), e.built.closure_extra_bytes);
+            let live_after = entry_cold_bytes(e);
+            let cold = (gauges.cold.bytes() as u64).saturating_sub(cold_before);
+            let live = (gauges.live.bytes() as u64).saturating_add(live_after);
+            gauges.set(live, cold);
+            let extra = e.built.closure_extra_bytes;
+            if extra > 0 {
+                gauges.cold_closures = gauges.cold_closures.saturating_sub(extra);
+                gauges.live_closures = gauges.live_closures.saturating_add(extra);
+            }
         }
     }
-}
-
-#[inline]
-fn reads_heap_bytes(r: &super::Reads) -> u64 {
-    let mut bytes = (r.cx.capacity() as u64)
-        .saturating_mul(std::mem::size_of::<super::reads::Read>() as u64)
-        .saturating_add((r.states.capacity() as u64).saturating_mul(std::mem::size_of::<(u64, u64)>() as u64))
-        .saturating_add((r.deps.capacity() as u64).saturating_mul(std::mem::size_of::<crate::tracked::RecordedDep>() as u64))
-        .saturating_add((r.deferred.capacity() as u64).saturating_mul(std::mem::size_of::<super::deferred::Deferred>() as u64));
-    use super::reads::Read;
-    for read in &r.cx {
-        let cap = match read {
-            Read::Caret(k, _) | Read::Layout(k, _) | Read::LayoutWith(k, _, _)
-            | Read::AnchorPlacement(k, _) | Read::FieldSelection(k, _) => k.capacity(),
-            Read::Selection(_) | Read::TouchSelection(_) | Read::WindowSize(_) | Read::WindowWidth(_)
-            | Read::WindowHeight(_) | Read::VisibleViewport(_) | Read::UnoccludedViewportSize(_)
-            | Read::KeyboardResizesViewport(_) | Read::WindowFocused(_) | Read::PopupOpen(..) | Read::EdrHeadroom(..)
-            | Read::ShaderStatus(..) | Read::NetworkStatus(..) | Read::ClockGeneration(..)
-            | Read::ExternalGeneration(..)
-            | Read::WallWake(..) | Read::SystemChrome(..) | Read::ShortcutsInhibitStatus(..) => 0,
-        };
-        bytes = bytes.saturating_add(cap as u64);
-    }
-    bytes
 }
 
 #[inline]
@@ -251,6 +228,7 @@ fn set_cap_bytes<T, S>(s: &std::collections::HashSet<T, S>) -> usize {
 
 #[inline]
 pub(super) fn entry_cold_bytes(e: &super::Entry) -> u64 {
+    let rc_hdr = (2 * std::mem::size_of::<usize>()) as u64;
     let (id_bytes, key_bytes) = match &e.id {
         super::EntryKey::Named(id) => {
             let kb = e.key.as_ref().map_or(0, |k| if std::rc::Rc::ptr_eq(id, k) { 0 } else { k.len() });
@@ -258,13 +236,26 @@ pub(super) fn entry_cold_bytes(e: &super::Entry) -> u64 {
         }
         super::EntryKey::Digest(_) => (0, e.key.as_deref().map_or(0, str::len)),
     };
+    let cold_box_bytes = e.cold.get().map_or(0u64, |c| {
+        rc_hdr
+            .saturating_add(std::mem::size_of::<super::EntryCold>() as u64)
+            .saturating_add(
+                (c.nested.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<super::EntryKey>() as u64),
+            )
+    });
+    let reads_box_bytes = e.reads.get().map_or(0u64, |r| {
+        rc_hdr
+            .saturating_add(std::mem::size_of::<super::Reads>() as u64)
+            .saturating_add(super::reads_heap_bytes(r) as u64)
+    });
     (e.built.own_bytes as u64)
         .saturating_add(e.built.closure_extra_bytes as u64)
         .saturating_add(std::mem::size_of::<super::Entry>() as u64)
         .saturating_add(id_bytes as u64)
         .saturating_add(key_bytes as u64)
-        .saturating_add((e.nested.capacity() as u64).saturating_mul(std::mem::size_of::<super::EntryKey>() as u64))
-        .saturating_add(reads_heap_bytes(&e.reads))
+        .saturating_add(cold_box_bytes)
+        .saturating_add(reads_box_bytes)
 }
 
 fn own_has_secure(el: &El) -> bool {
@@ -345,7 +336,7 @@ impl MemoCache {
         for e in self.entries.values().chain(self.digest_entries.values()) {
             let extra = e.built.closure_extra_bytes;
             if extra > 0 {
-                if e.cold_since != 0 {
+                if e.cold.cold_since != 0 {
                     cold_c = cold_c.saturating_add(extra);
                 } else {
                     live_c = live_c.saturating_add(extra);
@@ -365,7 +356,7 @@ impl MemoCache {
         let (mut live, mut cold) = (0u64, 0u64);
         for e in self.entries.values().chain(self.digest_entries.values()) {
             let b = entry_cold_bytes(e);
-            if e.cold_since != 0 {
+            if e.cold.cold_since != 0 {
                 cold = cold.saturating_add(b);
             } else {
                 live = live.saturating_add(b);
@@ -413,7 +404,7 @@ impl MemoCache {
         if let Some(old) = prev {
             let pb = entry_cold_bytes(&old);
             let old_extra = old.built.closure_extra_bytes;
-            if old.cold_since != 0 {
+            if old.cold.cold_since != 0 {
                 cold = cold.saturating_sub(pb);
                 cold_c = cold_c.saturating_sub(old_extra);
             } else {
@@ -511,8 +502,11 @@ impl MemoCache {
         let mut oversized_ids: Option<crate::runtime::HashSet<super::EntryKey>> = None;
         let mut retain_entry = |e: &mut super::Entry| -> bool {
             if e.pass >= since {
-                e.cold_since = 0;
-                super::cold_age::clear(e);
+                if e.cold.cold_since != 0 {
+                    e.clear_cold_state();
+                } else {
+                    super::cold_age::clear(e);
+                }
                 if procwatch::gauges_enabled() {
                     live_bytes = live_bytes.saturating_add(entry_cold_bytes(e));
                 }
@@ -526,20 +520,29 @@ impl MemoCache {
                 return false;
             }
             let cap_bytes = if is_vrow { vrow_max_bytes } else { max_cold_bytes };
+            if e.cold.cold_since == 0 {
+                if !e.built.reusable && built_has_secure(&e.built) {
+                    return false;
+                }
+                // Release Vec doubling slack once on cold parking instead of on every hot build.
+                if let Some(r) = e.reads.get_mut_if_some() {
+                    r.shrink_to_fit();
+                }
+                if let Some(c) = e.cold.get_mut_if_some()
+                    && c.nested.capacity() > c.nested.len()
+                {
+                    c.nested.shrink_to_fit();
+                }
+                e.cold.cold_since = epoch;
+                // First live -> cold transition only: a still-cold entry keeps its stamp.
+                super::cold_age::stamp(e, now_s);
+            }
             let bytes = entry_cold_bytes(e);
             if bytes > cap_bytes || (e.built.max_subtree_bytes as u64) > cap_bytes {
                 oversized_ids.get_or_insert_with(Default::default).insert(e.id.clone());
                 return false;
             }
-            if e.cold_since == 0 {
-                if !e.built.reusable && built_has_secure(&e.built) {
-                    return false;
-                }
-                e.cold_since = epoch;
-                // First live -> cold transition only: a still-cold entry keeps its stamp.
-                super::cold_age::stamp(e, now_s);
-            }
-            if epoch.saturating_sub(e.cold_since) >= grace {
+            if epoch.saturating_sub(e.cold.cold_since) >= grace {
                 return false;
             }
             if is_vrow {
@@ -569,9 +572,9 @@ impl MemoCache {
                     self.entries
                         .values()
                         .chain(self.digest_entries.values())
-                        .filter(|e| e.cold_since != 0 && e.nested.iter().any(|nid| dropped.contains(nid)))
+                        .filter(|e| e.cold.cold_since != 0 && e.cold.nested.iter().any(|nid| dropped.contains(nid)))
                         .map(|e| super::ColdEvictItem {
-                            cold_since: e.cold_since,
+                            cold_since: e.cold.cold_since,
                             pass: e.pass,
                             depth: e.depth,
                             sort_len: e.id.sort_len(),
@@ -649,6 +652,7 @@ impl MemoCache {
     pub(crate) fn trim_unused(&mut self, now_s: f64) {
         self.expire_aged_cold(now_s, super::cold_age::COLD_MAX_AGE_SECS);
         self.shrink_sparse();
+        super::reads::trim_reads_pool();
     }
 
     /// Immediately flushes cold (unmounted) memo entries and parked subtrees and shrinks
@@ -671,6 +675,7 @@ impl MemoCache {
         self.ghost.clear();
         self.shrink_sparse();
         super::reads::trim_dep_scratch_pool();
+        super::reads::trim_reads_pool();
     }
 
     fn shrink_sparse(&mut self) {
@@ -710,7 +715,17 @@ impl MemoCache {
         if self.live_ids_scratch.capacity() > 64 { self.live_ids_scratch.shrink_to(64); }
         self.dropped_virtual_rows.clear();
         if self.dropped_virtual_rows.capacity() > 64 { self.dropped_virtual_rows.shrink_to(64); }
-        self.sync_tables_gauge();
+        for e in self.entries.values_mut().chain(self.digest_entries.values_mut()) {
+            if let Some(r) = e.reads.get_mut_if_some() {
+                r.shrink_to_fit();
+            }
+            if let Some(c) = e.cold.get_mut_if_some()
+                && c.nested.capacity() > c.nested.len()
+            {
+                c.nested.shrink_to_fit();
+            }
+        }
+        self.sync_gauges();
     }
 
     #[cfg(test)]
@@ -721,7 +736,7 @@ impl MemoCache {
 
     #[cfg(test)]
     pub(crate) fn cold_bytes(&self) -> u64 {
-        self.entries.values().chain(self.digest_entries.values()).filter(|e| e.cold_since != 0).map(entry_cold_bytes).sum()
+        self.entries.values().chain(self.digest_entries.values()).filter(|e| e.cold.cold_since != 0).map(entry_cold_bytes).sum()
     }
 }
 

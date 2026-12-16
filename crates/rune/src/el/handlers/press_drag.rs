@@ -48,7 +48,7 @@ impl El {
     #[inline(never)]
     fn set_on_press_inner(&mut self, handler: PressFn) -> &mut Self {
         self.handlers.on_press = Some(handler);
-        if self.role == RoleTag::GROUP {
+        if self.role.is_group() {
             self.role = RoleTag::BUTTON;
         }
         self
@@ -64,7 +64,7 @@ impl El {
     /// and leaving the element's current role intact.
     pub fn chain_on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
         let promote = into_press::chain_press_into(&mut self.handlers.on_press, handler);
-        if promote && self.role == RoleTag::GROUP {
+        if promote && self.role.is_group() {
             self.role = RoleTag::BUTTON;
         }
         self

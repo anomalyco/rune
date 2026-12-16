@@ -69,7 +69,7 @@ fn control_target_mut(el: &mut El) -> &mut El {
             return cur;
         }
         let plain_wrapper = role == "group"
-            && !cur.cold.a11y.explicit_group
+            && !cur.explicit_group()
             && cur.cold.label.as_deref().is_none_or(|l| l.trim().is_empty())
             && !cur.cold.focus.enabled
             && cur.handlers.on_press.is_none()

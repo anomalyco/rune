@@ -14,11 +14,11 @@ impl El {
         /// window; buttons and other controls inside keep their own presses. With zero or more
         /// than one reachable editor inside, the container does nothing special.
         [fn(e)] role / set_role(role: &'static str) => {
-            e.set_role_name(role);
+            // Pack explicit "group" into RoleTag so .role("group") never allocates ElCold.
             if role == "group" {
-                e.cold_mut().a11y.explicit_group = true;
-            } else if e.cold.a11y.explicit_group {
-                e.cold_mut().a11y.explicit_group = false;
+                e.role = crate::el::RoleTag::EXPLICIT_GROUP;
+            } else {
+                e.set_role_name(role);
             }
         };
         [fn(e)] label / set_label(label: impl Into<String>) => {
