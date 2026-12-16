@@ -9,7 +9,8 @@ use rune_win32::Win32::Foundation::{HWND, LPARAM, RECT};
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, MSG,
-    NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, SendMessageW, TranslateMessage, WM_NCCALCSIZE,
+    NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, SendMessageW, TranslateMessage, WM_NCACTIVATE,
+    WM_NCCALCSIZE,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
     WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
@@ -26,6 +27,7 @@ use super::event_loop::{
 };
 use super::state::WindowFlags;
 use super::window::Win32Window;
+use super::wndproc::should_suppress_ncactivate_paint;
 
 fn rect_tuple(r: RECT) -> (i32, i32, i32, i32) {
     (r.left, r.top, r.right, r.bottom)
@@ -146,6 +148,8 @@ fn live_borderless_hwnd_matches_outer_size_on_create_and_nccalcsize() {
         assert_eq!(win.inner_size(), win.outer_size(), "resizable={resizable}");
 
         let hwnd = win.hwnd();
+        let flags = win.window_state_lock().window_flags;
+        assert_eq!(flags.adjust_size(hwnd, expected), expected, "resizable={resizable}");
         // SAFETY: reads style bits of a live HWND owned by this test thread.
         let (style, ex) = unsafe {
             (GetWindowLongW(hwnd, GWL_STYLE) as u32, GetWindowLongW(hwnd, GWL_EXSTYLE) as u32)
@@ -252,4 +256,80 @@ fn autohide_taskbar_insets_shrink_active_edges_without_inverting() {
     let docked_all = RECT { left: 40, top: 30, right: 1880, bottom: 1040 };
     assert_eq!(autohide_candidate_edges(base, docked_all), [false, false, false, false]);
     assert_eq!(autohide_candidate_edges(base, base), [true, true, true, true]);
+}
+
+#[test]
+fn nccalcsize_guards_null_lparam_and_fullscreen_before_decorations() {
+    let mut lp = NcCalcTestLoop::new();
+    let decorated = lp.create_window(
+        WindowAttributes::default()
+            .with_decorations(true)
+            .with_position(PhysicalPosition::new(40i32, 40i32))
+            .with_inner_size(PhysicalSize::new(400u32, 300u32)),
+    );
+    let hwnd = decorated.hwnd();
+
+    // SAFETY: null `lparam` returns `0` before the `MARKER_DECORATIONS` `DefWindowProcW` branch.
+    assert_eq!(unsafe { SendMessageW(hwnd, WM_NCCALCSIZE, 0, 0) }, 0);
+    // SAFETY: null `lparam` returns `0` before the `MARKER_DECORATIONS` `DefWindowProcW` branch.
+    assert_eq!(unsafe { SendMessageW(hwnd, WM_NCCALCSIZE, 1, 0) }, 0);
+
+    // Keep `WS_CAPTION` on the live HWND while setting fullscreen markers in place so any fallthrough
+    // to `DefWindowProcW` would visibly inset `proposed.top`.
+    let proposed = RECT { left: 40, top: 40, right: 440, bottom: 340 };
+    for marker in [
+        WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
+    ] {
+        decorated.window_state_lock().set_window_flags_in_place(|f| f.insert(marker));
+        let mut rect = proposed;
+        let lp0 = (&raw mut rect).expose_provenance() as LPARAM;
+        // SAFETY: `hwnd` is live on this thread and `lp0` points to a valid `RECT` (`wparam == 0`).
+        assert_eq!(unsafe { SendMessageW(hwnd, WM_NCCALCSIZE, 0, lp0) }, 0);
+        assert_eq!(rect_tuple(rect), rect_tuple(proposed), "marker={marker:?} wparam=0");
+
+        let mut params =
+            NCCALCSIZE_PARAMS { rgrc: [proposed, proposed, proposed], lppos: ptr::null_mut() };
+        let lp1 = (&raw mut params).expose_provenance() as LPARAM;
+        // SAFETY: `hwnd` is live on this thread and `lp1` points to `NCCALCSIZE_PARAMS` (`wparam == 1`).
+        assert_eq!(unsafe { SendMessageW(hwnd, WM_NCCALCSIZE, 1, lp1) }, 0);
+        assert_eq!(rect_tuple(params.rgrc[0]), rect_tuple(proposed), "marker={marker:?} wparam=1");
+
+        decorated.window_state_lock().set_window_flags_in_place(|f| f.remove(marker));
+    }
+
+    let mut restored = proposed;
+    let lp_restored = (&raw mut restored).expose_provenance() as LPARAM;
+    // SAFETY: `hwnd` is live on this thread and `lp_restored` points to a valid `RECT`.
+    let _ = unsafe { SendMessageW(hwnd, WM_NCCALCSIZE, 0, lp_restored) };
+    assert!(restored.top > proposed.top, "clearing fullscreen markers must restore DefWindowProcW forwarding");
+}
+
+#[test]
+fn borderless_top_level_suppresses_ncactivate_paint_and_keeps_activation_state() {
+    assert!(should_suppress_ncactivate_paint(WindowFlags::ON_TASKBAR | WindowFlags::RESIZABLE));
+    assert!(should_suppress_ncactivate_paint(WindowFlags::POPUP));
+    assert!(!should_suppress_ncactivate_paint(WindowFlags::MARKER_DECORATIONS));
+    assert!(!should_suppress_ncactivate_paint(
+        WindowFlags::MARKER_DECORATIONS | WindowFlags::ON_TASKBAR
+    ));
+    assert!(!should_suppress_ncactivate_paint(WindowFlags::CHILD));
+    assert!(!should_suppress_ncactivate_paint(
+        WindowFlags::CHILD | WindowFlags::MARKER_DECORATIONS
+    ));
+
+    let mut lp = NcCalcTestLoop::new();
+    let borderless = lp.create_window(
+        WindowAttributes::default()
+            .with_decorations(false)
+            .with_position(PhysicalPosition::new(40i32, 40i32))
+            .with_inner_size(PhysicalSize::new(400u32, 300u32)),
+    );
+    let hwnd = borderless.hwnd();
+    // SAFETY: `hwnd` is live on this thread; `WM_NCACTIVATE` forwards to `DefWindowProcW` with `-1`.
+    assert_eq!(unsafe { SendMessageW(hwnd, WM_NCACTIVATE, 1, 0) }, 1);
+    assert!(borderless.window_state_lock().is_active);
+    // SAFETY: `hwnd` is live on this thread; `WM_NCACTIVATE` forwards to `DefWindowProcW` with `-1`.
+    assert_eq!(unsafe { SendMessageW(hwnd, WM_NCACTIVATE, 0, 0) }, 1);
+    assert!(!borderless.window_state_lock().is_active);
 }

@@ -252,6 +252,98 @@ fn destroyed_and_null_hwnd_placement_rects_return_none_without_panicking() {
 }
 
 #[test]
+#[allow(unsafe_code)]
+fn borderless_with_ws_caption_keeps_exact_400x300_placement_and_restore_size() {
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_BORDER, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
+        WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SIZEBOX, WS_SYSMENU,
+    };
+
+    use super::super::frame::restored_borders;
+    use super::{apply_hwnd_frame, restore_hwnd_frame};
+
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let base_style = WS_CAPTION | WS_BORDER | WS_CLIPSIBLINGS | WS_SYSMENU;
+    let resizable_style = base_style | WS_SIZEBOX | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    let ex_style = WS_EX_WINDOWEDGE | WS_EX_APPWINDOW;
+
+    for style in [resizable_style, base_style] {
+        // SAFETY: hidden system `STATIC` HWND owned and destroyed by this test on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class.as_ptr(),
+                std::ptr::null(),
+                style,
+                60,
+                60,
+                400,
+                300,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW failed");
+
+        for dpi in [96u32, 144u32] {
+            let b = restored_borders(hwnd, dpi, false);
+            assert_eq!((b.left, b.top, b.right, b.bottom), (0, 0, 0, 0), "dpi={dpi} style={style:#x}");
+        }
+        let dec = restored_borders(hwnd, 96, true);
+        assert!(
+            dec.left + dec.right > 0 && dec.top + dec.bottom > 0,
+            "decorated policy must still report non-client borders for style={style:#x}",
+        );
+
+        // SAFETY: `hwnd` is a live top-level window owned by this thread.
+        let restored = unsafe { restore_hwnd_frame(hwnd, false) }
+            .expect("restore_hwnd_frame succeeded");
+        assert_eq!(restored.1, (400, 300), "style={style:#x}");
+
+        // SAFETY: `hwnd` is a live top-level window owned by this thread.
+        let (plan, was_zoomed) = unsafe {
+            apply_hwnd_frame(
+                hwnd,
+                1.0,
+                false,
+                Some((80.0, 80.0)),
+                Some((400.0, 300.0)),
+                (100.0, 100.0),
+                false,
+                ResizeAnchor::TopLeft,
+                None,
+            )
+        }
+        .expect("apply_hwnd_frame succeeded");
+        assert!(!was_zoomed);
+        assert_eq!((plan.cx, plan.cy), (400, 300), "style={style:#x}");
+        assert_eq!(plan.content_size, Some((400.0, 300.0)), "style={style:#x}");
+
+        // SAFETY: `hwnd` is a live top-level window owned by this thread.
+        let (dec_plan, _) = unsafe {
+            apply_hwnd_frame(
+                hwnd,
+                1.0,
+                true,
+                Some((80.0, 80.0)),
+                Some((400.0, 300.0)),
+                (100.0, 100.0),
+                false,
+                ResizeAnchor::TopLeft,
+                None,
+            )
+        }
+        .expect("decorated apply_hwnd_frame succeeded");
+        assert!(dec_plan.cx > 400 && dec_plan.cy > 300, "style={style:#x}");
+
+        // SAFETY: destroys the test HWND created above on this thread.
+        assert_ne!(unsafe { DestroyWindow(hwnd) }, 0, "DestroyWindow failed");
+    }
+}
+
+#[test]
 fn plan_window_pos_with_origin_moves_and_resizes_atomically_and_clamps_to_work_area() {
     use super::plan_window_pos_with_origin;
 
@@ -534,6 +626,7 @@ mod zoomed_hwnd_tests {
             apply_hwnd_frame(
                 win.hwnd,
                 1.0,
+                true,
                 Some((120.0, 100.0)),
                 Some((360.0, 240.0)),
                 (100.0, 100.0),
@@ -647,6 +740,7 @@ mod zoomed_hwnd_tests {
             apply_hwnd_frame(
                 win.hwnd,
                 1.0,
+                true,
                 Some((130.0, 110.0)),
                 Some((360.0, 240.0)),
                 (100.0, 100.0),
@@ -740,6 +834,7 @@ mod zoomed_hwnd_tests {
             apply_hwnd_frame(
                 framed.hwnd,
                 1.0,
+                true,
                 Some((140.0, 100.0)),
                 Some((360.0, 240.0)),
                 (100.0, 100.0),

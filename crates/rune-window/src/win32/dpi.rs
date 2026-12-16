@@ -481,15 +481,17 @@ pub(crate) unsafe fn handle_nccalcsize(
     lparam: LPARAM,
     userdata: &WindowData,
 ) -> ProcResult {
-    let flags = userdata.window_state_lock().window_flags;
-    if flags.contains(WindowFlags::MARKER_DECORATIONS) {
-        return ProcResult::DefWindowProc(wparam);
+    if lparam == 0 {
+        return ProcResult::Value(0);
     }
+    let flags = userdata.window_state_lock().window_flags;
     if flags.intersects(
         WindowFlags::MARKER_BORDERLESS_FULLSCREEN | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
-    ) || lparam == 0
-    {
+    ) {
         return ProcResult::Value(0);
+    }
+    if flags.contains(WindowFlags::MARKER_DECORATIONS) {
+        return ProcResult::DefWindowProc(wparam);
     }
 
     let mut r0 = if wparam != 0 {

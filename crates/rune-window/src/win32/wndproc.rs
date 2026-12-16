@@ -137,6 +137,12 @@ pub(crate) fn should_refit_maximized_on_dpi_change(
     window_flags.contains(WindowFlags::MAXIMIZED) || is_zoomed
 }
 
+/// Returns whether `WM_NCACTIVATE` should pass the documented `lparam = -1` sentinel to
+/// `DefWindowProcW` so Windows does not repaint a classic non-client border on focus change.
+pub(crate) fn should_suppress_ncactivate_paint(flags: WindowFlags) -> bool {
+    !flags.contains(WindowFlags::MARKER_DECORATIONS) && !flags.contains(WindowFlags::CHILD)
+}
+
 /// Primary `RuneWndProc` window procedure registered for every Rune Win32 window.
 pub(crate) unsafe extern "system" fn public_window_callback(
     window: HWND,
@@ -529,15 +535,25 @@ pub(crate) unsafe fn public_window_callback_inner(
             }
             WM_NCACTIVATE => {
                 let is_active = wparam != 0;
-                let changed = userdata.window_state_lock().set_active(is_active);
+                let (changed, mut flags) = {
+                    let mut state = userdata.window_state_lock();
+                    (state.set_active(is_active), state.window_flags)
+                };
                 if changed {
                     if is_active {
                         gain_active_focus(window, window_id, userdata);
                     } else {
                         lose_active_focus(window_id, userdata);
                     }
+                    flags = userdata.window_state_lock().window_flags;
                 }
-                result = ProcResult::DefWindowProc(wparam);
+                if should_suppress_ncactivate_paint(flags) {
+                    // SAFETY: forwards `WM_NCACTIVATE` with documented `lparam = -1` sentinel so
+                    // Windows skips painting a non-client border on borderless top-level windows.
+                    result = ProcResult::Value(unsafe { DefWindowProcW(window, msg, wparam, -1) });
+                } else {
+                    result = ProcResult::DefWindowProc(wparam);
+                }
             }
             WM_SETFOCUS => {
                 let changed = userdata.window_state_lock().set_focused(true);
