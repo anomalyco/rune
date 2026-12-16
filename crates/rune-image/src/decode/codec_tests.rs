@@ -238,3 +238,45 @@ fn direct_png_16bit_rounds_channels_accurately_instead_of_truncating() {
     let (w, h, rgba, _) = super::super::png::decode_png(&png16, ImageLimits::new(), None).unwrap();
     assert_eq!((w, h, rgba), (1, 1, vec![1, 128, 255, 255]));
 }
+
+#[test]
+fn rgba_image_get_pixel_reads_exact_coordinates_and_rejects_oob_and_wraparound() {
+    let mut data = Vec::with_capacity(3 * 2 * 4);
+    for y in 0u8..2 {
+        for x in 0u8..3 {
+            data.extend_from_slice(&[x, y, y * 3 + x, 255]);
+        }
+    }
+    let img = super::RgbaImage::new(3, 2, data);
+    for y in 0u32..2 {
+        for x in 0u32..3 {
+            let expected = super::RgbaPixel([x as u8, y as u8, (y * 3 + x) as u8, 255]);
+            assert_eq!(img.get_pixel(x, y), expected);
+            assert_eq!(super::checked_pixel_offset(3, 2, x, y), Some(((y * 3 + x) * 4) as usize));
+        }
+    }
+
+    // Horizontal row-wrap (`x == width`), vertical OOB, and extreme coordinates must fail.
+    for (x, y) in [(3, 0), (4, 0), (0, 2), (3, 2), (u32::MAX, 0), (0, u32::MAX), (u32::MAX, u32::MAX)] {
+        assert_eq!(super::checked_pixel_offset(3, 2, x, y), None, "({x}, {y})");
+        assert!(std::panic::catch_unwind(|| img.get_pixel(x, y)).is_err(), "({x}, {y}) should panic");
+    }
+
+    // Zero-sized images and truncated backing buffers must also be rejected.
+    for (w, h) in [(0, 0), (0, 2), (2, 0)] {
+        assert_eq!(super::checked_pixel_offset(w, h, 0, 0), None);
+        let empty = super::RgbaImage::new(w, h, vec![0; 16]);
+        assert!(std::panic::catch_unwind(|| empty.get_pixel(0, 0)).is_err());
+    }
+    let short = super::RgbaImage::new(2, 1, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(short.get_pixel(0, 0), super::RgbaPixel([1, 2, 3, 4]));
+    assert!(std::panic::catch_unwind(|| short.get_pixel(1, 0)).is_err());
+
+    // 32-bit `usize` wraparound (`65536 * 16384 * 4 == 2^32`) and `u64` byte overflow.
+    assert_eq!(super::checked_pixel_offset(65_536, 16_385, 0, 16_384), usize::try_from(1u64 << 32).ok());
+    assert_eq!(super::checked_pixel_offset(u32::MAX, u32::MAX, u32::MAX - 1, u32::MAX - 1), None);
+    let huge32 = super::RgbaImage::new(65_536, 16_385, vec![9, 9, 9, 9]);
+    assert!(std::panic::catch_unwind(|| huge32.get_pixel(0, 16_384)).is_err());
+    let huge64 = super::RgbaImage::new(u32::MAX, u32::MAX, vec![9, 9, 9, 9]);
+    assert!(std::panic::catch_unwind(|| huge64.get_pixel(u32::MAX - 1, u32::MAX - 1)).is_err());
+}

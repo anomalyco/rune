@@ -292,7 +292,7 @@ pub(super) fn apply_alpha(
                 px[3] = sample_to_u8(u16::from(a), 8, range);
             }
             if premultiplied {
-                unpremultiply_row(dst);
+                super::super::unpremultiply_row(dst);
             }
         }
     } else {
@@ -304,7 +304,7 @@ pub(super) fn apply_alpha(
                 px[3] = sample_to_u8(a, bpc, range);
             }
             if premultiplied {
-                unpremultiply_row(dst);
+                super::super::unpremultiply_row(dst);
             }
         }
     }
@@ -319,17 +319,4 @@ fn sample_to_u8(v: u16, bpc: u32, range: YuvRange) -> u8 {
     };
     let clamped = u32::from(v).saturating_sub(min).min(span);
     ((clamped * 255 + span / 2) / span) as u8
-}
-
-#[cold]
-fn unpremultiply_row(row: &mut [u8]) {
-    for px in row.as_chunks_mut::<4>().0 {
-        let a = px[3];
-        if a != 0 && a != 255 {
-            let a16 = u16::from(a);
-            px[0] = (u16::from(px[0]) * 255 / a16).min(255) as u8;
-            px[1] = (u16::from(px[1]) * 255 / a16).min(255) as u8;
-            px[2] = (u16::from(px[2]) * 255 / a16).min(255) as u8;
-        }
-    }
 }
