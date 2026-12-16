@@ -8,7 +8,11 @@ use super::ast::*;
 use super::lexer::Span;
 mod body;
 mod eval;
+mod io;
 mod matrix;
+
+pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
+pub(crate) use io::is_integer_io_type;
 use super::{WgslCapabilities, WgslError, WgslStage};
 
 /// Scalar element type.
@@ -126,6 +130,9 @@ pub struct FieldLayout {
     pub align: u32,
     pub ty: Type,
     pub binding: Option<FieldBinding>,
+    pub interpolation: Option<InterpolationType>,
+    pub sampling: Option<InterpolationSampling>,
+    pub invariant: bool,
 }
 
 /// Exact WGSL/std140/std430 memory layout for a struct declaration.
@@ -145,6 +152,8 @@ pub struct EntryPointInfo {
     pub workgroup_size: [u32; 3],
     pub input_locations: Vec<u32>,
     pub output_locations: Vec<u32>,
+    pub inputs: Vec<EntryPointIo>,
+    pub output: Option<EntryPointIo>,
 }
 
 /// Reflected `@group/@binding` or `var<immediate>` global variable.
@@ -429,46 +438,16 @@ pub fn validate_module(
                 _ => {}
             }
         }
+        let mut param_tys = Vec::with_capacity(f.params.len());
         for p in &f.params {
-            let _ = ctx.resolve_type(&p.ty, p.span)?;
+            param_tys.push(ctx.resolve_type(&p.ty, p.span)?);
         }
-        if let Some(rt) = &f.return_ty {
-            let _ = ctx.resolve_type(rt, f.span)?;
-        }
+        let return_ty = match &f.return_ty {
+            Some(rt) => Some(ctx.resolve_type(rt, f.span)?),
+            None => None,
+        };
         if let Some(stage) = stage {
-            let mut input_locations = Vec::new();
-            for p in &f.params {
-                if let Some(loc) = ctx.attr_u32(&p.attrs, "location")? {
-                    input_locations.push(loc);
-                } else if let TypeExpr::Named(sn) = &p.ty
-                    && let Some(sl) = ctx.structs.get(sn)
-                {
-                    for field in &sl.fields {
-                        if let Some(FieldBinding::Location { location, .. }) = field.binding {
-                            input_locations.push(location);
-                        }
-                    }
-                }
-            }
-            let mut output_locations = Vec::new();
-            if let Some(loc) = ctx.attr_u32(&f.return_attrs, "location")? {
-                output_locations.push(loc);
-            } else if let Some(TypeExpr::Named(sn)) = &f.return_ty
-                && let Some(sl) = ctx.structs.get(sn)
-            {
-                for field in &sl.fields {
-                    if let Some(FieldBinding::Location { location, .. }) = field.binding {
-                        output_locations.push(location);
-                    }
-                }
-            }
-            entry_points.push(EntryPointInfo {
-                name: f.name.clone(),
-                stage,
-                workgroup_size: wg_size,
-                input_locations,
-                output_locations,
-            });
+            entry_points.push(io::collect_entry_point(&ctx, f, stage, wg_size, param_tys, return_ty)?);
         }
     }
 
@@ -493,11 +472,11 @@ pub(super) struct CheckCtx {
     uniform_structs: BTreeMap<String, StructLayout>,
     pub(super) consts: BTreeMap<String, ConstValue>,
     pub(super) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
-    dual_enabled: bool,
+    pub(super) dual_enabled: bool,
 }
 
 impl CheckCtx {
-    fn attr_u32(&self, attrs: &[Attribute], name: &str) -> Result<Option<u32>, WgslError> {
+    pub(super) fn attr_u32(&self, attrs: &[Attribute], name: &str) -> Result<Option<u32>, WgslError> {
         for a in attrs {
             if a.name == name {
                 if let Some(AttrArg::Expr(e)) = a.args.first() {
@@ -511,7 +490,7 @@ impl CheckCtx {
         Ok(None)
     }
 
-    fn attr_ident(&self, attrs: &[Attribute], name: &str) -> Option<String> {
+    pub(super) fn attr_ident(&self, attrs: &[Attribute], name: &str) -> Option<String> {
         for a in attrs {
             if a.name == name {
                 match a.args.first() {
@@ -542,15 +521,7 @@ impl CheckCtx {
             offset = checked_round_up(offset, align)?;
             max_align = max_align.max(align);
 
-            let blend_src = self.attr_u32(&f.attrs, "blend_src")?;
-            if blend_src.is_some() && !self.dual_enabled {
-                return Err(WgslError::at(f.span, "@blend_src requires `enable dual_source_blending;`"));
-            }
-            let binding = if let Some(location) = self.attr_u32(&f.attrs, "location")? {
-                Some(FieldBinding::Location { location, blend_src })
-            } else {
-                self.attr_ident(&f.attrs, "builtin").map(FieldBinding::Builtin)
-            };
+            let (binding, io) = io::resolve_io_item(self, &f.attrs, &ty, f.span)?;
 
             fields.push(FieldLayout {
                 name: f.name.clone(),
@@ -559,6 +530,9 @@ impl CheckCtx {
                 align,
                 ty,
                 binding,
+                interpolation: io.interpolation,
+                sampling: io.sampling,
+                invariant: io.invariant,
             });
             offset = offset
                 .checked_add(size)

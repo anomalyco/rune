@@ -3,12 +3,10 @@
 #![forbid(unsafe_code)]
 
 use super::matrix::{HlslShape, infer_hlsl_binary_type, is_hlsl_matrix, parse_hlsl_shape};
-use super::{HlslWriter, IoKind};
+use super::HlslWriter;
 use crate::wgsl::WgslStage;
 use crate::wgsl::ast::*;
-use crate::wgsl::check::{
-    FieldBinding, Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims,
-};
+use crate::wgsl::check::{Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
 use std::collections::HashSet;
 
 /// Overloaded `sign` helpers for HLSL SM 5.1: intrinsic `sign(floatN)` returns `intN`, so
@@ -159,76 +157,6 @@ pub(super) fn hlsl_type_from_resolved(ty: &Type) -> String {
         Type::Array { elem, .. } => hlsl_type_from_resolved(elem),
         _ => "float4".to_owned(),
     }
-}
-
-pub(super) fn hlsl_field_semantic(binding: &FieldBinding, io_kind: Option<IoKind>) -> String {
-    match binding {
-        FieldBinding::Builtin(b) => match b.as_str() {
-            "position" => " : SV_Position".to_owned(),
-            "vertex_index" => " : SV_VertexID".to_owned(),
-            "instance_index" => " : SV_InstanceID".to_owned(),
-            "front_facing" => " : SV_IsFrontFace".to_owned(),
-            "global_invocation_id" => " : SV_DispatchThreadID".to_owned(),
-            "local_invocation_id" => " : SV_GroupThreadID".to_owned(),
-            "workgroup_id" => " : SV_GroupID".to_owned(),
-            "local_invocation_index" => " : SV_GroupIndex".to_owned(),
-            _ => String::new(),
-        },
-        FieldBinding::Location { location, blend_src } => match (io_kind, blend_src) {
-            (_, Some(src)) => format!(" : SV_Target{src}"),
-            (Some(IoKind::FragmentOutput), None) => format!(" : SV_Target{location}"),
-            (Some(IoKind::VertexInput), None) => format!(" : LOC{location}"),
-            _ => format!(" : TEXCOORD{location}"),
-        },
-    }
-}
-
-pub(super) fn hlsl_param_semantic(attrs: &[Attribute], stage: WgslStage) -> String {
-    for a in attrs {
-        if a.name == "builtin"
-            && let Some(AttrArg::Ident(b)) = a.args.first()
-        {
-            return hlsl_field_semantic(&FieldBinding::Builtin(b.clone()), None);
-        }
-        if a.name == "location"
-            && let Some(AttrArg::Expr(Expr::Lit(Literal::Int(loc, _)))) = a.args.first()
-        {
-            let kind = if stage == WgslStage::Vertex {
-                Some(IoKind::VertexInput)
-            } else {
-                Some(IoKind::InterStage)
-            };
-            return hlsl_field_semantic(
-                &FieldBinding::Location { location: *loc as u32, blend_src: None },
-                kind,
-            );
-        }
-    }
-    String::new()
-}
-
-pub(super) fn hlsl_return_semantic(attrs: &[Attribute], stage: WgslStage) -> String {
-    for a in attrs {
-        if a.name == "builtin"
-            && let Some(AttrArg::Ident(b)) = a.args.first()
-        {
-            return hlsl_field_semantic(&FieldBinding::Builtin(b.clone()), None);
-        }
-        if a.name == "location"
-            && let Some(AttrArg::Expr(Expr::Lit(Literal::Int(loc, _)))) = a.args.first()
-        {
-            let kind = if stage == WgslStage::Fragment {
-                Some(IoKind::FragmentOutput)
-            } else {
-                Some(IoKind::InterStage)
-            };
-            return hlsl_field_semantic(
-                &FieldBinding::Location { location: *loc as u32, blend_src: None },
-                kind,
-            );
-        }
-    }
-    String::new()
 }
 
 pub(super) fn assign_bin_op_str(op: AssignOp) -> &'static str {

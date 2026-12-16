@@ -8,9 +8,10 @@ use std::fmt::Write as _;
 
 use super::HlslWriter;
 use super::helpers::{
-    assign_bin_op_str, assign_op_str, bin_op_str, hlsl_emitted_type_size, hlsl_field_semantic,
-    hlsl_ident, hlsl_scalar, hlsl_type_from_resolved,
+    assign_bin_op_str, assign_op_str, bin_op_str, hlsl_emitted_type_size, hlsl_ident, hlsl_scalar,
+    hlsl_type_from_resolved,
 };
+use super::io::hlsl_field_io;
 use crate::wgsl::ast::{
     AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl, module_calls_builtin,
 };
@@ -414,11 +415,9 @@ impl<'a> HlslWriter<'a> {
                 writeln!(self.out, "    {ety} {}[{n}];", hlsl_ident(&f.name)).ok();
             } else {
                 let ty = self.hlsl_type_expr(&f.ty);
-                let sem = fl
-                    .and_then(|fl| fl.binding.as_ref())
-                    .map(|b| hlsl_field_semantic(b, io_kind))
-                    .unwrap_or_default();
-                writeln!(self.out, "    {ty} {}{sem};", hlsl_ident(&f.name)).ok();
+                let (mods, sem) =
+                    fl.map(|fl| hlsl_field_io(fl, io_kind)).unwrap_or(("", String::new()));
+                writeln!(self.out, "    {mods}{ty} {}{sem};", hlsl_ident(&f.name)).ok();
             }
         }
         if is_buf && let Some(sl) = layout {
