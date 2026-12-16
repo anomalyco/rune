@@ -475,6 +475,7 @@ impl Dx12CommandEncoder {
             return Err(Dx12Error::InvalidArgument(format!("{label} mip_level out of range")));
         }
         let ext = subsampled_mip_extent(
+            tex.format,
             tex.size.mip_level_size(mip, tex.dimension),
             subsampling,
             label,
@@ -566,21 +567,10 @@ impl Dx12CommandEncoder {
         let full_multi_planar =
             src.format.is_multi_planar_format() && src_aspect == types::TextureAspect::All;
         if full_multi_planar
-            && ((src_ext.width
-                | src_ext.height
-                | dst_ext.width
-                | dst_ext.height
-                | src_origin.x
-                | src_origin.y
-                | dst_origin.x
-                | dst_origin.y
-                | size.width
-                | size.height)
-                & 1)
-                != 0
+            && ((src_origin.x | src_origin.y | dst_origin.x | dst_origin.y | size.width | size.height) & 1) != 0
         {
             return Err(Dx12Error::InvalidArgument(
-                "copy_texture_to_texture multi-planar mip extent, origin, and size must align to 2x2".into(),
+                "copy_texture_to_texture multi-planar origin and size must align to 2x2".into(),
             ));
         }
         let requires_full = src_full || dst_full;
@@ -982,15 +972,11 @@ mod tests {
             DXGI_FORMAT_R16G16B16A16_TYPELESS,
             DXGI_FORMAT_R32G32_TYPELESS,
             DXGI_FORMAT_R32G8X24_TYPELESS,
-            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
             DXGI_FORMAT_R10G10B10A2_TYPELESS,
             DXGI_FORMAT_R8G8B8A8_TYPELESS,
             DXGI_FORMAT_R16G16_TYPELESS,
             DXGI_FORMAT_R32_TYPELESS,
             DXGI_FORMAT_R24G8_TYPELESS,
-            DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-            DXGI_FORMAT_X24_TYPELESS_G8_UINT,
             DXGI_FORMAT_R8G8_TYPELESS,
             DXGI_FORMAT_R16_TYPELESS,
             DXGI_FORMAT_R8_TYPELESS,
@@ -1008,6 +994,10 @@ mod tests {
             assert!(is_typeless_dxgi_format(fmt), "expected typeless for {fmt:?}");
         }
         for fmt in [
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            DXGI_FORMAT_X24_TYPELESS_G8_UINT,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             DXGI_FORMAT_R16G16_UNORM,
             DXGI_FORMAT_R8G8_UNORM,
@@ -1018,29 +1008,35 @@ mod tests {
             DXGI_FORMAT_P010,
             DXGI_FORMAT_UNKNOWN,
         ] {
-            assert!(!is_typeless_dxgi_format(fmt), "expected concrete for {fmt:?}");
+            assert!(!is_typeless_dxgi_format(fmt), "expected non-typeless-resource for {fmt:?}");
         }
     }
 
     #[test]
-    fn subsampled_mip_extent_rejects_odd_nv12_p010_plane1_dimensions() {
-        for (w, h) in [(3, 4), (4, 3), (1, 1), (5, 7)] {
-            let ext = Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-            assert!(matches!(
-                subsampled_mip_extent(ext, (2, 2), "t"),
-                Err(Dx12Error::InvalidArgument(_))
-            ));
+    fn subsampled_mip_extent_rejects_odd_nv12_p010_dimensions() {
+        for fmt in [Tf::NV12, Tf::P010] {
+            for sub in [(1, 1), (2, 2)] {
+                for (w, h) in [(5, 4), (4, 5), (3, 4), (1, 1), (5, 7)] {
+                    let ext = Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+                    assert!(
+                        matches!(subsampled_mip_extent(fmt, ext, sub, "t"), Err(Dx12Error::InvalidArgument(_))),
+                        "expected odd rejection for ({fmt:?}, {w}x{h}, sub={sub:?})"
+                    );
+                }
+            }
+            let even = Extent3d { width: 6, height: 4, depth_or_array_layers: 2 };
+            assert_eq!(subsampled_mip_extent(fmt, even, (1, 1), "t").unwrap(), even);
+            assert_eq!(
+                subsampled_mip_extent(fmt, even, (2, 2), "t").unwrap(),
+                Extent3d { width: 3, height: 2, depth_or_array_layers: 2 }
+            );
         }
         assert_eq!(
-            subsampled_mip_extent(Extent3d { width: 2, height: 2, depth_or_array_layers: 1 }, (2, 2), "t").unwrap(),
+            subsampled_mip_extent(Tf::NV12, Extent3d { width: 2, height: 2, depth_or_array_layers: 1 }, (2, 2), "t").unwrap(),
             Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }
         );
         assert_eq!(
-            subsampled_mip_extent(Extent3d { width: 6, height: 4, depth_or_array_layers: 2 }, (2, 2), "t").unwrap(),
-            Extent3d { width: 3, height: 2, depth_or_array_layers: 2 }
-        );
-        assert_eq!(
-            subsampled_mip_extent(Extent3d { width: 3, height: 5, depth_or_array_layers: 1 }, (1, 1), "t").unwrap(),
+            subsampled_mip_extent(Tf::Rgba8Unorm, Extent3d { width: 3, height: 5, depth_or_array_layers: 1 }, (1, 1), "t").unwrap(),
             Extent3d { width: 3, height: 5, depth_or_array_layers: 1 }
         );
     }

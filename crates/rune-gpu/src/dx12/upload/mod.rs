@@ -332,14 +332,24 @@ pub(crate) struct ResolvedTextureCopyPlane {
     pub requires_full_subresource: bool,
 }
 
-/// Scales a mip-level extent by `subsampling`, rejecting dimensions that are not evenly
-/// divisible (such as odd `NV12`/`P010` `Plane1` mip extents) instead of silently flooring.
+/// Validates and scales a mip-level extent for `format` and `subsampling`.
+///
+/// Multi-planar 4:2:0 formats (`NV12`/`P010`) require even underlying mip dimensions regardless
+/// of the selected plane (`Plane0`, `Plane1`, or `All`), and `subsampling` must divide the extent
+/// evenly instead of silently flooring.
 #[inline]
 pub(crate) fn subsampled_mip_extent(
+    format: types::TextureFormat,
     mut ext: types::Extent3d,
     subsampling: (u32, u32),
     label: &str,
 ) -> Result<types::Extent3d, Dx12Error> {
+    if format.is_multi_planar_format() && ((ext.width | ext.height) & 1) != 0 {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "{label} multi-planar {format:?} mip extent ({}x{}) must be divisible by 2x2",
+            ext.width, ext.height
+        )));
+    }
     if ext.width % subsampling.0 != 0 || ext.height % subsampling.1 != 0 {
         return Err(Dx12Error::InvalidArgument(format!(
             "{label} subsampled plane mip extent ({}x{}) must be divisible by {}x{}",
@@ -519,6 +529,7 @@ impl ResolvedTextureCopyPlane {
         mip_level: u32,
     ) -> Result<types::Extent3d, Dx12Error> {
         subsampled_mip_extent(
+            tex.format,
             tex.size.mip_level_size(mip_level, tex.dimension),
             self.subsampling,
             "texture copy",
@@ -542,8 +553,9 @@ pub(crate) fn is_full_subresource_slice(
     }
 }
 
-/// Returns `true` when `format` is a typeless (or partially typeless) `DXGI_FORMAT` that cannot be
-/// passed directly as a `D3D12_SUBRESOURCE_FOOTPRINT::Format`.
+/// Returns `true` when `format` is a typeless DXGI resource `DXGI_FORMAT` (excluding
+/// partially typed depth-stencil view-only formats) that cannot be passed directly as a
+/// `D3D12_SUBRESOURCE_FOOTPRINT::Format`.
 #[inline]
 pub(crate) const fn is_typeless_dxgi_format(format: DXGI_FORMAT) -> bool {
     matches!(
@@ -553,15 +565,11 @@ pub(crate) const fn is_typeless_dxgi_format(format: DXGI_FORMAT) -> bool {
             | DXGI_FORMAT_R16G16B16A16_TYPELESS
             | DXGI_FORMAT_R32G32_TYPELESS
             | DXGI_FORMAT_R32G8X24_TYPELESS
-            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
-            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
             | DXGI_FORMAT_R10G10B10A2_TYPELESS
             | DXGI_FORMAT_R8G8B8A8_TYPELESS
             | DXGI_FORMAT_R16G16_TYPELESS
             | DXGI_FORMAT_R32_TYPELESS
             | DXGI_FORMAT_R24G8_TYPELESS
-            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
-            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
             | DXGI_FORMAT_R8G8_TYPELESS
             | DXGI_FORMAT_R16_TYPELESS
             | DXGI_FORMAT_R8_TYPELESS
