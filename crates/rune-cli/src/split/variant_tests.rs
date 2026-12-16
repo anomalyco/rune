@@ -1,21 +1,26 @@
 //! Unit tests for per-variant `--chunk-tag` splitting, manifest serialization, and finalization.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wasmparser::Validator;
+use wasmparser::{DefinedDataSymbol, RelocationEntry, RelocationType, SymbolFlags, Validator};
 
 use crate::args::{Command, help_text, parse};
 use crate::split::abi::{SPLIT_POINTS_SECTION, is_valid_build_id};
 use crate::split::emit::{read_build_id, strip_build_id_section};
 use crate::split::manifest::{
     SplitManifest, chunk_filename_with_tag, finalize_manifest_dir, finalize_manifest_dir_with_tag,
-    validate_chunk_tag,
+    format_chunk_filename, validate_chunk_tag,
 };
 use crate::split::patch::{
-    encode_uleb128_u32_padded5, write_custom_section, write_section, write_sleb128_i64, write_str,
-    write_uleb128_u32,
+    DeferredFuncOffsetPatch, PatchMaps, apply_deferred_func_offsets, encode_uleb128_u32_padded5,
+    patch_code_relocs, patch_data_relocs, write_custom_section, write_section, write_sleb128_i64,
+    write_str, write_uleb128_u32,
+};
+use crate::split::reloc::{
+    BodyReloc, DataReloc, LinkingSymbol, ParsedData, ParsedDataKind, parse_wasm_module,
 };
 use crate::split::{
     SPLIT_HELP, SplitArgs, SplitMode, split_wasm_bytes, split_wasm_bytes_with_tag,
@@ -359,4 +364,276 @@ fn manifest_from_json_rejects_invalid_chunk_tag_values() {
 
     let num_json = valid_json.replace("\"webgl\"", "123");
     assert!(SplitManifest::from_json_str(&num_json).is_err());
+}
+
+#[test]
+fn patch_relocs_and_deferred_offsets_reject_overflow_and_oob() {
+    let mut module = parse_wasm_module(&build_dual_variant_fixture()).unwrap();
+    module.data_segments.push(ParsedData {
+        kind: ParsedDataKind::Active {
+            memory_index: 0,
+            offset_expr: vec![0x41, 0x04, 0x0B],
+            offset_const: Some(4),
+        },
+        data: vec![0u8; 8],
+        range: 0..8,
+        data_start_in_file: 0,
+        relocs: Vec::new(),
+    });
+    let data_sym_idx = module.linking.symbols.len() as u32;
+    module.linking.symbols.push(LinkingSymbol::Data {
+        flags: SymbolFlags::empty(),
+        name: "d0".to_string(),
+        symbol: Some(DefinedDataSymbol { index: 0, offset: 4, size: 8 }),
+    });
+
+    let empty = BTreeMap::new();
+    let maps = PatchMaps {
+        module_name: "main",
+        type_map: &empty,
+        func_map: &empty,
+        global_map: &empty,
+        table_slots: &empty,
+    };
+
+    let mut code_buf = [0u8; 6];
+    let code_wrap = [BodyReloc {
+        entry: RelocationEntry { ty: RelocationType::FunctionIndexLeb, offset: 0, index: 0, addend: 0 },
+        body_offset: usize::MAX,
+    }];
+    assert!(patch_code_relocs(&module, &code_wrap, &maps, &mut code_buf).is_err());
+
+    let code_oob = [BodyReloc {
+        entry: RelocationEntry { ty: RelocationType::FunctionOffsetI32, offset: 0, index: 0, addend: 0 },
+        body_offset: 3,
+    }];
+    assert!(patch_code_relocs(&module, &code_oob, &maps, &mut code_buf).is_err());
+
+    let mut func_offsets = BTreeMap::new();
+    func_offsets.insert(0u32, 10u32);
+    let mut data_buf = [0u8; 8];
+
+    let bad_data_relocs = [
+        DataReloc {
+            entry: RelocationEntry { ty: RelocationType::FunctionOffsetI32, offset: 0, index: 0, addend: 0 },
+            data_offset: usize::MAX,
+        },
+        DataReloc {
+            entry: RelocationEntry { ty: RelocationType::FunctionOffsetI64, offset: 0, index: 0, addend: 0 },
+            data_offset: 2,
+        },
+        DataReloc {
+            entry: RelocationEntry { ty: RelocationType::FunctionOffsetI32, offset: 0, index: 0, addend: -11 },
+            data_offset: 0,
+        },
+        DataReloc {
+            entry: RelocationEntry {
+                ty: RelocationType::FunctionOffsetI32,
+                offset: 0,
+                index: 0,
+                addend: i64::from(u32::MAX),
+            },
+            data_offset: 0,
+        },
+        DataReloc {
+            entry: RelocationEntry {
+                ty: RelocationType::FunctionOffsetI64,
+                offset: 0,
+                index: 0,
+                addend: i64::MAX,
+            },
+            data_offset: 0,
+        },
+        DataReloc {
+            entry: RelocationEntry {
+                ty: RelocationType::MemoryAddrI64,
+                offset: 0,
+                index: data_sym_idx,
+                addend: i64::MAX,
+            },
+            data_offset: 0,
+        },
+    ];
+    for reloc in bad_data_relocs {
+        assert!(patch_data_relocs(&module, &[reloc], &maps, &func_offsets, &mut data_buf).is_err());
+    }
+    assert_eq!(data_buf, [0u8; 8]);
+
+    let mut sec = [0u8; 8];
+    let bad_patches = [
+        (usize::MAX, DeferredFuncOffsetPatch { offset: 1, target_input_func: 0, addend: 0, is_64: false }),
+        (0, DeferredFuncOffsetPatch { offset: usize::MAX, target_input_func: 0, addend: 0, is_64: false }),
+        (4, DeferredFuncOffsetPatch { offset: 1, target_input_func: 0, addend: 0, is_64: false }),
+        (1, DeferredFuncOffsetPatch { offset: 0, target_input_func: 0, addend: 0, is_64: true }),
+        (0, DeferredFuncOffsetPatch { offset: 0, target_input_func: 0, addend: -11, is_64: true }),
+        (0, DeferredFuncOffsetPatch { offset: 0, target_input_func: 0, addend: i64::MAX, is_64: true }),
+        (
+            0,
+            DeferredFuncOffsetPatch {
+                offset: 0,
+                target_input_func: 0,
+                addend: i64::from(u32::MAX),
+                is_64: false,
+            },
+        ),
+    ];
+    for patch in bad_patches {
+        assert!(apply_deferred_func_offsets(&mut sec, &[patch], &func_offsets, "main").is_err());
+    }
+    assert_eq!(sec, [0u8; 8]);
+
+    let valid = (
+        2,
+        DeferredFuncOffsetPatch { offset: 2, target_input_func: 0, addend: -3, is_64: false },
+    );
+    apply_deferred_func_offsets(&mut sec, &[valid], &func_offsets, "main").unwrap();
+    assert_eq!(&sec[4..8], &7u32.to_le_bytes());
+}
+
+fn build_deferred_func_offset_wasm(reloc_off: usize) -> Vec<u8> {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    let mut section_ord = 0u32;
+
+    write_section(1, &[0x01, 0x60, 0x00, 0x01, 0x7F], &mut wasm);
+    section_ord += 1;
+    write_section(3, &[0x02, 0x00, 0x00], &mut wasm);
+    section_ord += 1;
+    write_section(4, &[0x01, 0x70, 0x00, 0x01], &mut wasm);
+    section_ord += 1;
+    write_section(5, &[0x01, 0x00, 0x01], &mut wasm);
+    section_ord += 1;
+
+    let mut sec_exp = Vec::new();
+    write_uleb128_u32(3, &mut sec_exp);
+    write_str("main_entry", &mut sec_exp);
+    sec_exp.extend_from_slice(&[0x00, 0x00]);
+    write_str("memory", &mut sec_exp);
+    sec_exp.extend_from_slice(&[0x02, 0x00]);
+    write_str("__indirect_function_table", &mut sec_exp);
+    sec_exp.extend_from_slice(&[0x01, 0x00]);
+    write_section(7, &sec_exp, &mut wasm);
+    section_ord += 1;
+
+    let code_ord = section_ord;
+    let mut sec_code = Vec::new();
+    let mut code_relocs = Vec::new();
+    write_uleb128_u32(2, &mut sec_code);
+    // 5-byte locals header followed by `nop; nop; nop; i32.const 0; end`.
+    let body = [0x02, 0x01, 0x7F, 0x01, 0x7E, 0x01, 0x01, 0x01, 0x41, 0x00, 0x0B];
+    push_body(&mut sec_code, &mut code_relocs, &body, &[(8, reloc_off, 0, Some(0))]);
+    push_body(&mut sec_code, &mut code_relocs, &[0x00, 0x41, 0x01, 0x0B], &[]);
+    write_section(10, &sec_code, &mut wasm);
+
+    let mut symtab = Vec::new();
+    write_uleb128_u32(2, &mut symtab);
+    for (idx, name) in [(0u32, "main_entry"), (1, "split_alpha")] {
+        symtab.push(0);
+        write_uleb128_u32(0, &mut symtab);
+        write_uleb128_u32(idx, &mut symtab);
+        write_str(name, &mut symtab);
+    }
+    let mut linking = Vec::new();
+    write_uleb128_u32(2, &mut linking);
+    linking.push(8);
+    write_uleb128_u32(symtab.len() as u32, &mut linking);
+    linking.extend_from_slice(&symtab);
+    write_custom_section("linking", &linking, &mut wasm);
+    write_custom_section("reloc.CODE", &encode_reloc_section(code_ord, &code_relocs), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+
+    Validator::new().validate_all(&wasm).expect("valid deferred offset fixture");
+    wasm
+}
+
+#[test]
+fn emit_rejects_func_offset_in_locals_header_or_straddling_ops() {
+    let locals_err = split_wasm_bytes(&build_deferred_func_offset_wasm(0), false).unwrap_err();
+    assert!(locals_err.message.contains("locals header"), "unexpected: {}", locals_err.message);
+
+    let straddle_err = split_wasm_bytes(&build_deferred_func_offset_wasm(5), false).unwrap_err();
+    assert!(
+        straddle_err.message.contains("single instruction"),
+        "unexpected: {}",
+        straddle_err.message
+    );
+}
+
+#[test]
+fn format_chunk_filename_handles_short_and_utf8_hashes() {
+    assert_eq!(format_chunk_filename("alpha", "", None), "alpha..wasm");
+    assert_eq!(format_chunk_filename("alpha", "abc", Some("webgl")), "alpha.webgl.abc.wasm");
+    assert_eq!(
+        format_chunk_filename("alpha", "0123456789abcdef", None),
+        "alpha.0123456789ab.wasm"
+    );
+    assert_eq!(
+        format_chunk_filename("alpha", "0123456789a\u{00e9}bc", None),
+        "alpha.0123456789a\u{00e9}.wasm"
+    );
+    assert_eq!(
+        format_chunk_filename("alpha", "\u{00e9}\u{00e9}\u{00e9}", Some("wgpu")),
+        "alpha.wgpu.\u{00e9}\u{00e9}\u{00e9}.wasm"
+    );
+    assert_eq!(format_chunk_filename("alpha", "🦀🦀🦀🦀", None), "alpha.🦀🦀🦀🦀.wasm");
+}
+
+#[test]
+fn attach_relocs_rejects_unmapped_code_and_data_relocs() {
+    fn build(
+        with_sections: bool,
+        code_relocs: Option<&[(u8, u32, u32, Option<i32>)]>,
+        data_relocs: Option<&[(u8, u32, u32, Option<i32>)]>,
+    ) -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        if with_sections {
+            write_section(1, &[0x01, 0x60, 0x00, 0x01, 0x7F], &mut wasm);
+            write_section(3, &[0x02, 0x00, 0x00], &mut wasm);
+            write_section(5, &[0x01, 0x00, 0x01], &mut wasm);
+            // count (0), body0 len (1), body0 (2..6), body1 len (6), body1 (7..11).
+            write_section(
+                10,
+                &[0x02, 0x04, 0x00, 0x41, 0x00, 0x0B, 0x04, 0x00, 0x41, 0x01, 0x0B],
+                &mut wasm,
+            );
+            // count (0), active mem0 i32.const 16 end len=4 (1..6), payload (6..10).
+            write_section(11, &[0x01, 0x00, 0x41, 0x10, 0x0B, 0x04, 0, 0, 0, 0], &mut wasm);
+        }
+        if let Some(entries) = code_relocs {
+            write_custom_section("reloc.CODE", &encode_reloc_section(3, entries), &mut wasm);
+        }
+        if let Some(entries) = data_relocs {
+            write_custom_section("reloc.DATA", &encode_reloc_section(4, entries), &mut wasm);
+        }
+        Validator::new().validate_all(&wasm).expect("valid reloc fixture");
+        wasm
+    }
+
+    parse_wasm_module(&build(true, Some(&[(8, 2, 0, Some(0))]), Some(&[(2, 6, 0, None)])))
+        .expect("in-bounds relocs");
+    parse_wasm_module(&build(false, Some(&[]), Some(&[]))).expect("empty relocs without sections");
+
+    for off in [0u32, 1, 6, 11, 100] {
+        let err = parse_wasm_module(&build(true, Some(&[(8, off, 0, Some(0))]), None)).unwrap_err();
+        assert!(
+            err.message.contains("outside any function body"),
+            "code off {off}: {}",
+            err.message
+        );
+    }
+    assert!(parse_wasm_module(&build(true, Some(&[(8, u32::MAX, 0, Some(0))]), None)).is_err());
+
+    for off in [0u32, 1, 3, 5, 10, 100] {
+        let err = parse_wasm_module(&build(true, None, Some(&[(2, off, 0, None)]))).unwrap_err();
+        assert!(
+            err.message.contains("outside any data segment payload"),
+            "data off {off}: {}",
+            err.message
+        );
+    }
+    assert!(parse_wasm_module(&build(true, None, Some(&[(2, u32::MAX, 0, None)]))).is_err());
+
+    let no_code = parse_wasm_module(&build(false, Some(&[(8, 0, 0, Some(0))]), None)).unwrap_err();
+    assert!(no_code.message.contains("outside any function body"), "{}", no_code.message);
+    let no_data = parse_wasm_module(&build(false, None, Some(&[(2, 0, 0, None)]))).unwrap_err();
+    assert!(no_data.message.contains("outside any data segment payload"), "{}", no_data.message);
 }
