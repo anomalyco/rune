@@ -178,10 +178,16 @@ pub use a11y::A11yAuditRule;
 pub use a11y::A11yIssue;
 pub use a11y::AccessibilityLink;
 pub use app::{
-    App, AppHandle, CloseResponse, FocusExit, GpuFallback, GpuFallbackStage, IslandHandle,
-    IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES, QuitResponse,
-    RemoteNotificationCompletion, RemoteNotificationFetchResult, RuntimeMemory, SavedState,
-    SavedStateRuntime, ServiceInput, SharedIslandMemory, SurfaceConfigSummary, WebIsland,
+    App, AppHandle, AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, CloseResponse,
+    FnFrameSink, FocusExit, FrameSink, GpuFallback, GpuFallbackStage, GpuFrameRequest,
+    GpuFrameSink, IslandHandle, IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES,
+    QuitResponse, RELAUNCH_DROPS, RemoteNotificationCompletion, RemoteNotificationFetchResult,
+    RuntimeMemory, SavedState, SavedStateRuntime, ServiceInput, SharedIslandMemory,
+    SurfaceConfigSummary, WebIsland, capture_color_info, extra_args, frame_sink_fn, is_headless,
+    run, run_windows, run_windows_with, run_windows_with_args, run_windows_with_cpu_first,
+    run_with, set_app_id, try_run_windows_with, try_run_windows_with_args,
+    try_run_windows_with_args_report, try_run_windows_with_cpu_first, try_run_windows_with_report,
+    without_relaunch_drops,
 };
 pub use app_drag::{
     ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,
@@ -660,14 +666,7 @@ pub use theme::Theme;
 pub use time::LocalTime;
 pub use titlebar::{ChromeInsets, Titlebar};
 pub use tok::{Family, OpticalSize, TextStyle};
-pub use tooling::{
-    AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, FnFrameSink, FrameSink,
-    GpuFrameRequest, GpuFrameSink, RELAUNCH_DROPS, capture_color_info, extra_args, frame_sink_fn,
-    is_headless, process_age, run, run_windows, run_windows_with, run_windows_with_args,
-    run_windows_with_cpu_first, run_with, set_app_id, try_run_windows_with,
-    try_run_windows_with_args, try_run_windows_with_args_report, try_run_windows_with_cpu_first,
-    try_run_windows_with_report, without_relaunch_drops,
-};
+pub use tooling::process_age;
 pub use tracked::{Reads, Tracked, TrackedToken, tracked_reads};
 #[cfg(feature = "desktop-shell")]
 pub use tray::{Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
@@ -769,7 +768,7 @@ fn init_rune_el_hooks_cold() {
         },
     });
     rune_el::hooks::register_perf_warn(rune_el::hooks::PerfWarnHooks {
-        live_text_ignored: |site, reason| { #[cfg(debug_assertions)] tooling::perf_warn::live_text_ignored(site, reason); #[cfg(not(debug_assertions))] let _ = (site, reason); },
+        live_text_ignored: |site, reason| { #[cfg(debug_assertions)] runtime::tooling_hooks::live_text_ignored(site, reason); #[cfg(not(debug_assertions))] let _ = (site, reason); },
         text_wrap_ignored: |method, site| { #[cfg(debug_assertions)] tooling::perf_warn::text_wrap_ignored(method, site); #[cfg(not(debug_assertions))] let _ = (method, site); },
         virtual_rows_append_broken: |path, site, index, expected, actual| { #[cfg(debug_assertions)] tooling::perf_warn::virtual_rows_append_broken(path, site, index, expected, actual); #[cfg(not(debug_assertions))] let _ = (path, site, index, expected, actual); },
         reveal_selected_on_virtual_rows: |path, site| { #[cfg(debug_assertions)] tooling::perf_warn::reveal_selected_on_virtual_rows(path, site); #[cfg(not(debug_assertions))] let _ = (path, site); },

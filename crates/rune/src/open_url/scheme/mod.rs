@@ -235,7 +235,7 @@ impl<S: 'static> crate::AppHandle<S> {
 
 /// Constructs a synthetic `UrlSchemeHandler` representing the running app for headless runs.
 pub(crate) fn headless_current_handler() -> UrlSchemeHandler {
-    let id = crate::tooling::app_id().map(str::to_owned);
+    let id = crate::app::app_id().map(str::to_owned);
     UrlSchemeHandler::from_parts(id.clone().or_else(|| Some("current-app".to_owned())), None, id, true)
 }
 

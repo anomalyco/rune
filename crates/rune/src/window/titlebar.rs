@@ -10,7 +10,7 @@
 //! that move the window with `.window_drag()`; hit targets inside them keep their presses.
 
 #[cfg(test)]
-use crate::Chrome;
+use crate::app::Chrome;
 
 mod caption;
 #[cfg_attr(

@@ -144,7 +144,7 @@ pub(crate) type OnDisplays = Box<dyn FnMut(&crate::DisplayEvent, &[crate::Displa
 /// like `rune::run`.
 pub struct App<S: 'static> {
     pub(crate) spec: AppSpec<S>,
-    pub(crate) chrome: crate::Chrome,
+    pub(crate) chrome: Chrome,
     pub(crate) titlebar: Option<crate::Titlebar>,
     init: run::AppInit<S>,
     argv: Option<Vec<String>>,
@@ -336,7 +336,7 @@ impl<S: 'static> App<S> {
         shared.shortcuts.named(spec.title);
         App {
             spec,
-            chrome: crate::Chrome::DEFAULT,
+            chrome: Chrome::DEFAULT,
             titlebar: None,
             init: run::AppInit::Spec,
             argv: None,

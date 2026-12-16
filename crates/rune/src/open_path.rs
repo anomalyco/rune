@@ -125,8 +125,8 @@ fn headless() -> bool {
     cfg!(test)
         || crate::credentials::headless_runtime_noted()
         || crate::credentials::any_scoped_headless_active()
-        || crate::tooling::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::headless_run().is_some()
+        || crate::app::is_headless()
         || crate::compose::offscreen_dialogs_suppressed()
 }
 
