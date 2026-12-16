@@ -2863,6 +2863,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-objc"
+version = "0.1.0"
+
+[[package]]
 name = "rune-paint"
 version = "0.0.1"
 dependencies = [
