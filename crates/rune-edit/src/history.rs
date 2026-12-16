@@ -9,9 +9,12 @@ use std::sync::OnceLock;
 use rune_core::wipe::wipe_bytes;
 
 use super::*;
-use crate::display_map::{TransformShift, join_transform_shifts, normalize_transform_shifts};
+use crate::display_map::{TransformShift, normalize_transform_shifts};
 
 mod edit;
+mod hunks;
+
+pub(super) use hunks::{shift_offset, update_delta};
 
 pub(super) const HISTORY_STEPS: usize = 128;
 pub(super) const HISTORY_BYTES: usize = 1024 * 1024;
@@ -229,14 +232,28 @@ impl Meta {
     }
 }
 
+/// One sorted, UTF-8-trimmed text replacement inside a [`Change`], positioned in the step's
+/// before-document byte coordinates. Consecutive hunks are strictly disjoint
+/// (`prev.at + prev.removed.len() < next.at`) and satisfy `removed != inserted`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Hunk {
+    pub(super) at: usize,
+    pub(super) removed: Arc<Wiped>,
+    pub(super) inserted: Arc<Wiped>,
+}
+
 /// One undo step: text bytes `at..at + removed.len()` of the document before it became
-/// `inserted`, and what the document held besides its text before and after. Its texts and
-/// attribute slices are shared: a field cloned for a view and edited after copies none of them.
+/// `inserted` (plus any strictly disjoint `extra` hunks in before-document coordinates), and what
+/// the document held besides its text before and after. Its texts and attribute slices are shared:
+/// a field cloned for a view and edited after copies none of them.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Change {
     pub(super) at: usize,
     pub(super) removed: Arc<Wiped>,
     pub(super) inserted: Arc<Wiped>,
+    /// Additional strictly disjoint hunks after the first, in ascending before-document order.
+    /// Empty for the common single-hunk step so it allocates nothing.
+    pub(super) extra: Vec<Hunk>,
     /// The text's length before and after, to tell a document the app replaced from this one.
     pub(super) lens: [usize; 2],
     pub(super) before: Meta,
@@ -247,8 +264,11 @@ pub(super) struct Change {
 
 impl Change {
     fn text_bytes(&self) -> usize {
+        let extra: usize = self.extra.iter().map(|h| h.removed.len() + h.inserted.len()).sum();
         self.removed.len()
             + self.inserted.len()
+            + extra
+            + self.extra.len() * std::mem::size_of::<Hunk>()
             + self.shifts.len() * std::mem::size_of::<TransformShift>()
     }
 
@@ -271,6 +291,7 @@ impl Change {
             at,
             removed: shared(&a[at..at + removed]),
             inserted: shared(&b[at..at + inserted]),
+            extra: Vec::new(),
             lens: [a.len(), b.len()],
             before: Meta::of(before),
             after,
@@ -279,62 +300,44 @@ impl Change {
     }
 
     /// Whether `text` is this step's document after it (`after`) or before it: its length, and
-    /// the bytes the step wrote there.
+    /// the bytes the step wrote across every hunk.
     pub(super) fn leads_to(&self, text: &str, after: bool) -> bool {
-        let (len, there) = if after { (self.lens[1], &self.inserted) } else { (self.lens[0], &self.removed) };
-        text.len() == len
-            && self.at.checked_add(there.len()).is_some_and(|end| text.get(self.at..end) == Some(there.as_str()))
-    }
-
-    fn window_span(&self, next_at: usize, next_removed_len: usize) -> (usize, usize) {
-        let end = |at: usize, len: usize| at.saturating_add(len);
-        (self.at.min(next_at), end(self.at, self.inserted.len()).max(end(next_at, next_removed_len)))
-    }
-
-    /// The bytes of the document between this step and `next` that joining them reads: those
-    /// either step touched, and any between.
-    pub(super) fn window(&self, next: &Change) -> (usize, usize) {
-        self.window_span(next.at, next.removed.len())
-    }
-
-    fn join_parts(
-        &mut self,
-        mid: &str,
-        next_at: usize,
-        next_rem: &str,
-        next_ins: &str,
-        next_len: usize,
-        next_shifts: &[TransformShift],
-    ) {
-        join_transform_shifts(
-            &mut self.shifts,
-            TransformShift { at: self.at, del: self.removed.len(), ins: self.inserted.len() },
-            next_shifts,
-            TransformShift { at: next_at, del: next_rem.len(), ins: next_ins.len() },
-        );
-        let (s, e) = self.window_span(next_at, next_rem.len());
-        let at = |i: usize| i - s;
-        let tail_ins = at(self.at + self.inserted.len());
-        let mut removed = String::with_capacity(at(self.at) + self.removed.len() + (mid.len() - tail_ins));
-        removed.push_str(&mid[..at(self.at)]);
-        removed.push_str(&self.removed);
-        removed.push_str(&mid[tail_ins..]);
-        let tail_rem = at((next_at + next_rem.len()).min(e));
-        let mut inserted = String::with_capacity(at(next_at) + next_ins.len() + (mid.len() - tail_rem));
-        inserted.push_str(&mid[..at(next_at)]);
-        inserted.push_str(next_ins);
-        inserted.push_str(&mid[tail_rem..]);
-        self.at = s;
-        self.removed = if removed.is_empty() { empty_wiped() } else { Arc::new(Wiped(removed)) };
-        self.inserted = if inserted.is_empty() { empty_wiped() } else { Arc::new(Wiped(inserted)) };
-        self.lens[1] = next_len;
-    }
-
-    /// `next`, from this step's document after, folded into this step: one step from this one's
-    /// before to `next`'s after. `mid` is that document's bytes in `self.window(&next)`.
-    pub(super) fn join(&mut self, mid: &str, next: Change) {
-        self.join_parts(mid, next.at, &next.removed, &next.inserted, next.lens[1], &next.shifts);
-        self.after = next.after;
+        if text.len() != self.lens[usize::from(after)] {
+            return false;
+        }
+        if self.extra.is_empty() {
+            let there = if after { self.inserted.as_str() } else { self.removed.as_str() };
+            return self
+                .at
+                .checked_add(there.len())
+                .is_some_and(|end| text.get(self.at..end) == Some(there));
+        }
+        let mut delta = 0isize;
+        let mut prev_a_end: Option<usize> = None;
+        for h in self.hunks() {
+            if let Some(prev) = prev_a_end && h.at <= prev {
+                return false;
+            }
+            let Some(a_end) = h.at.checked_add(h.removed.len()) else {
+                return false;
+            };
+            if a_end > self.lens[0] {
+                return false;
+            }
+            let Some(at) = (if after { shift_offset(h.at, delta) } else { Some(h.at) }) else {
+                return false;
+            };
+            let there = if after { h.inserted } else { h.removed };
+            if at.checked_add(there.len()).is_none_or(|end| text.get(at..end) != Some(there)) {
+                return false;
+            }
+            let Some(next_delta) = update_delta(delta, h.inserted.len(), h.removed.len()) else {
+                return false;
+            };
+            delta = next_delta;
+            prev_a_end = Some(a_end);
+        }
+        shift_offset(self.lens[0], delta) == Some(self.lens[1])
     }
 }
 
@@ -368,7 +371,7 @@ fn append_wiped(dst: &mut Arc<Wiped>, suffix: &str) {
 
 /// An edit's undo step into history: joined to the open step when typing may join it, else a
 /// step of its own; the oldest steps go to keep the history in its bounds, never the newest.
-pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Prior, kind: EditKind, mid: impl FnOnce(usize, usize) -> String) {
+pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Prior, kind: EditKind, mid: impl FnMut(usize, usize) -> String) {
     // A rich contenteditable creates its first text node here; a plain field just types.
     let into_empty = rich && prior.empty;
     let h = Arc::make_mut(history);
@@ -384,9 +387,8 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
         && prior.joins
         && let Some(last) = h.undo.back_mut().filter(|c| c.after == change.before)
     {
-        let (s, e) = last.window(&change);
         let old = last.bytes();
-        last.join(&mid(s, e), change);
+        last.join_with(change, mid);
         let new = last.bytes();
         h.sub_bytes(old);
         h.add_bytes(new);

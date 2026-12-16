@@ -56,20 +56,42 @@ impl TextEdit {
         self.recording().then(|| self.snapshot_now())
     }
 
-    /// Text bytes `at..at + len` become `with`, and the rest of the document `meta`.
-    fn restore(&mut self, (at, len, with): (usize, usize, &str), meta: &Meta, shifts: &[TransformShift], reverse: bool) {
+    /// Apply `change` (in reverse for undo, forward for redo) and restore its metadata.
+    fn restore(&mut self, change: &Change, reverse: bool) {
+        let meta = if reverse { &change.before } else { &change.after };
         self.clear_drag_anchor();
-        if &self.text[at..at + len] != with {
-            let (prev_hash, new_hash) = crate::replace::fx_hash_splice_pair(
-                self.text.as_bytes(),
-                at,
-                at + len,
-                with.as_bytes(),
-            );
-            self.text.replace_range(at..at + len, with);
-            self.content_rev.bump_splice(prev_hash, new_hash, at, len, with.len(), self.text.len());
+        if change.extra.is_empty() {
+            let (from, with) = if reverse {
+                (change.inserted.as_str(), change.removed.as_str())
+            } else {
+                (change.removed.as_str(), change.inserted.as_str())
+            };
+            let (at, len) = (change.at, from.len());
+            if &self.text[at..at + len] != with {
+                let (prev_hash, new_hash) = crate::replace::fx_hash_splice_pair(
+                    self.text.as_bytes(),
+                    at,
+                    at + len,
+                    with.as_bytes(),
+                );
+                self.text.replace_range(at..at + len, with);
+                self.content_rev.bump_splice(prev_hash, new_hash, at, len, with.len(), self.text.len());
+            }
+            self.shift_display_transforms_for_restore((at, len, with.len()), &change.shifts, reverse);
+        } else {
+            let new_text = change.apply_to(&self.text, reverse);
+            crate::wipe(&mut self.text);
+            self.text = new_text;
+            self.content_rev.bump();
+            if change.shifts.is_empty()
+                && (!self.concealed.is_empty() || !self.replacements.is_empty())
+            {
+                let shifts = change.hunk_shifts();
+                self.shift_display_transforms_for_restore((0, 0, 0), &shifts, reverse);
+            } else {
+                self.shift_display_transforms_for_restore((0, 0, 0), &change.shifts, reverse);
+            }
         }
-        self.shift_display_transforms_for_restore((at, len, with.len()), shifts, reverse);
         self.anchor = meta.anchor;
         self.focus = meta.focus;
         // Refill in place so undo/redo keeps the caret buffer's capacity.
@@ -171,21 +193,20 @@ impl TextEdit {
                 return;
             };
             let old = last.bytes();
-            let pure_delta = if shifts.is_empty() && last.shifts.is_empty() && rem.is_empty()
+            let pure_delta = if last.extra.is_empty() && shifts.is_empty() && last.shifts.is_empty() && rem.is_empty()
                 && next_at == last.at + last.inserted.len()
             {
                 append_wiped(&mut last.inserted, ins);
                 last.lens[1] = self.text.len();
                 Some(ins.len())
-            } else if shifts.is_empty() && last.shifts.is_empty() && ins.is_empty()
+            } else if last.extra.is_empty() && shifts.is_empty() && last.shifts.is_empty() && ins.is_empty()
                 && last.inserted.is_empty() && next_at == last.at
             {
                 append_wiped(&mut last.removed, rem);
                 last.lens[1] = self.text.len();
                 Some(rem.len())
             } else {
-                let (s, e) = last.window_span(next_at, rem.len());
-                last.join_parts(&mid(s, e), next_at, rem, ins, self.text.len(), &shifts);
+                last.join_parts(next_at, rem, ins, self.text.len(), &shifts, mid);
                 None
             };
             let attrs_changed = last.after.update_from(
@@ -205,6 +226,7 @@ impl TextEdit {
             at: next_at,
             removed: shared(rem),
             inserted: shared(ins),
+            extra: Vec::new(),
             lens: [r.len, self.text.len()],
             before: before_meta,
             after: self.meta_now(),
@@ -295,7 +317,7 @@ impl TextEdit {
         let Some(change) = h.undo.pop_back() else { return };
         // Public model text may have been replaced by the app. Never restore stale history.
         if !change.leads_to(&self.text, true) { *h = History::default(); return; }
-        self.restore((change.at, change.inserted.len(), &change.removed), &change.before, &change.shifts, true);
+        self.restore(&change, true);
         Arc::make_mut(&mut self.history).redo.push(change);
     }
 
@@ -306,7 +328,7 @@ impl TextEdit {
         let h = Arc::make_mut(&mut self.history);
         let Some(change) = h.redo.pop() else { return };
         if !change.leads_to(&self.text, false) { *h = History::default(); return; }
-        self.restore((change.at, change.removed.len(), &change.inserted), &change.after, &change.shifts, false);
+        self.restore(&change, false);
         Arc::make_mut(&mut self.history).undo.push_back(change);
     }
 
