@@ -175,7 +175,7 @@ pub(crate) fn decode_block(
             let block = &payload[..header.size];
             let lit_used = decode_literals(block, max_block_size, &mut state.huff, literals)?;
             let Some(seq_section) = block.get(lit_used..) else {
-                return Err(ZstdError::UnexpectedEof);
+                return Err(ZstdError::InvalidLiterals);
             };
             decode_sequences(
                 seq_section,
@@ -237,7 +237,7 @@ fn decode_literals(
 ) -> Result<usize, ZstdError> {
     literals.clear();
     let Some(&h0) = block.first() else {
-        return Err(ZstdError::UnexpectedEof);
+        return Err(ZstdError::InvalidLiterals);
     };
     let lit_type = h0 & 3;
     let size_fmt = (h0 >> 2) & 3;
@@ -245,11 +245,11 @@ fn decode_literals(
         let (regen, hdr_len): (usize, usize) = match size_fmt {
             0 | 2 => (usize::from(h0 >> 3), 1usize),
             1 => {
-                let b = block.get(..2).ok_or(ZstdError::UnexpectedEof)?;
+                let b = block.get(..2).ok_or(ZstdError::InvalidLiterals)?;
                 (usize::from((u16::from_le_bytes([b[0], b[1]]) >> 4) & 0x0FFF), 2usize)
             }
             _ => {
-                let b = block.get(..3).ok_or(ZstdError::UnexpectedEof)?;
+                let b = block.get(..3).ok_or(ZstdError::InvalidLiterals)?;
                 let v = u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16);
                 (((v >> 4) & 0x0F_FFFF) as usize, 3usize)
             }
@@ -262,12 +262,12 @@ fn decode_literals(
         }
         if lit_type == 0 {
             let end = hdr_len.checked_add(regen).ok_or(ZstdError::InvalidLiterals)?;
-            let src = block.get(hdr_len..end).ok_or(ZstdError::UnexpectedEof)?;
+            let src = block.get(hdr_len..end).ok_or(ZstdError::InvalidLiterals)?;
             try_reserve_exact_len(literals, regen)?;
             literals.extend_from_slice(src);
             return Ok(end);
         }
-        let &byte = block.get(hdr_len).ok_or(ZstdError::UnexpectedEof)?;
+        let &byte = block.get(hdr_len).ok_or(ZstdError::InvalidLiterals)?;
         try_reserve_exact_len(literals, regen)?;
         literals.resize(regen, byte);
         return Ok(hdr_len + 1);
@@ -275,17 +275,17 @@ fn decode_literals(
 
     let (single_stream, regen, comp, hdr_len): (bool, usize, usize, usize) = match size_fmt {
         0 | 1 => {
-            let b = block.get(..3).ok_or(ZstdError::UnexpectedEof)?;
+            let b = block.get(..3).ok_or(ZstdError::InvalidLiterals)?;
             let v = (u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16)) >> 4;
             (size_fmt == 0, (v & 0x3FF) as usize, ((v >> 10) & 0x3FF) as usize, 3usize)
         }
         2 => {
-            let b = block.get(..4).ok_or(ZstdError::UnexpectedEof)?;
+            let b = block.get(..4).ok_or(ZstdError::InvalidLiterals)?;
             let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> 4;
             (false, (v & 0x3FFF) as usize, ((v >> 14) & 0x3FFF) as usize, 4usize)
         }
         _ => {
-            let b = block.get(..5).ok_or(ZstdError::UnexpectedEof)?;
+            let b = block.get(..5).ok_or(ZstdError::InvalidLiterals)?;
             let v = (u64::from(b[0])
                 | (u64::from(b[1]) << 8)
                 | (u64::from(b[2]) << 16)
@@ -302,7 +302,7 @@ fn decode_literals(
         });
     }
     let end = hdr_len.checked_add(comp).ok_or(ZstdError::InvalidLiterals)?;
-    let payload = block.get(hdr_len..end).ok_or(ZstdError::UnexpectedEof)?;
+    let payload = block.get(hdr_len..end).ok_or(ZstdError::InvalidLiterals)?;
     let stream_start = if lit_type == 2 {
         let (table, used) = HuffTable::read(payload)?;
         *huff_slot = Some(table);
@@ -314,7 +314,9 @@ fn decode_literals(
         0
     };
     let table = huff_slot.as_ref().ok_or(ZstdError::MissingHuffmanTable)?;
-    let streams = payload.get(stream_start..).ok_or(ZstdError::UnexpectedEof)?;
+    let streams = payload
+        .get(stream_start..)
+        .ok_or(ZstdError::InvalidHuffmanTable)?;
     try_reserve_exact_len(literals, regen)?;
     if single_stream {
         table.decode_stream(streams, literals, regen)?;
@@ -337,7 +339,7 @@ fn load_seq_table(
             Ok(0)
         }
         1 => {
-            let &sym = input.first().ok_or(ZstdError::UnexpectedEof)?;
+            let &sym = input.first().ok_or(ZstdError::InvalidSequences)?;
             if usize::from(sym) > max_sym {
                 return Err(ZstdError::InvalidSequences);
             }
@@ -397,17 +399,17 @@ fn decode_sequences(
     out: &mut Vec<u8>,
 ) -> Result<usize, ZstdError> {
     let Some(&b0) = section.first() else {
-        return Err(ZstdError::UnexpectedEof);
+        return Err(ZstdError::InvalidSequences);
     };
     let (num_seq, mut pos) = if b0 == 0 {
         (0usize, 1)
     } else if b0 < 128 {
         (usize::from(b0), 1)
     } else if b0 < 255 {
-        let &b1 = section.get(1).ok_or(ZstdError::UnexpectedEof)?;
+        let &b1 = section.get(1).ok_or(ZstdError::InvalidSequences)?;
         (((usize::from(b0) - 128) << 8) + usize::from(b1), 2)
     } else {
-        let b = section.get(1..3).ok_or(ZstdError::UnexpectedEof)?;
+        let b = section.get(1..3).ok_or(ZstdError::InvalidSequences)?;
         (usize::from(b[0]) + (usize::from(b[1]) << 8) + 0x7F00, 3)
     };
     if num_seq == 0 {
@@ -426,7 +428,7 @@ fn decode_sequences(
         return Ok(emitted);
     }
 
-    let &modes = section.get(pos).ok_or(ZstdError::UnexpectedEof)?;
+    let &modes = section.get(pos).ok_or(ZstdError::InvalidSequences)?;
     pos += 1;
     if (modes & 3) != 0 {
         return Err(ZstdError::InvalidSequences);
@@ -447,7 +449,7 @@ fn decode_sequences(
     let of_tbl = TableView::from_slot(state.of.as_ref(), predef_ref.map(|t| &t.of))?;
     let ml_tbl = TableView::from_slot(state.ml.as_ref(), predef_ref.map(|t| &t.ml))?;
 
-    let bitstream = section.get(pos..).ok_or(ZstdError::UnexpectedEof)?;
+    let bitstream = section.get(pos..).ok_or(ZstdError::InvalidSequences)?;
     let mut br = RevBitReader::new(bitstream)?;
     let mut ll_s = br.read_bits(ll_tbl.accuracy_log())? as usize;
     let mut of_s = br.read_bits(of_tbl.accuracy_log())? as usize;

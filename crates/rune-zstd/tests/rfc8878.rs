@@ -680,3 +680,260 @@ fn streaming_wouldblock_and_try_finish_retry() {
     let inner = dec.finish();
     assert_eq!(&inner.data[inner.pos..], b"TAIL!");
 }
+
+#[test]
+fn intra_block_overruns_report_format_errors_not_unexpected_eof() {
+    let frame_with_compressed = |blk: &[u8]| -> Vec<u8> {
+        // Non-single-segment frame with window_size = 1024 and no FCS or checksum.
+        let mut s = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+        push_block_header(&mut s, true, 2, blk.len());
+        s.extend_from_slice(blk);
+        s
+    };
+
+    // Outer payload truncation (fewer bytes than the block header declares) remains UnexpectedEof.
+    let mut outer_trunc = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    push_block_header(&mut outer_trunc, true, 2, 4);
+    outer_trunc.extend_from_slice(&[0x00, 0x00]);
+    assert_eq!(decompress(&outer_trunc), Err(ZstdError::UnexpectedEof));
+
+    // Compressed block overruns inside the literals section.
+    for blk in [
+        &[][..],                        // empty compressed block (missing literals header)
+        &[0x04][..],                    // raw literals size_fmt=1 missing second header byte
+        &[0x0C, 0x00][..],              // raw literals size_fmt=3 missing third header byte
+        &[0x18, b'A'][..],              // raw literals regen=3 with only 1 byte
+        &[0x09][..],                    // RLE literals regen=1 missing repeated byte
+        &[0x02, 0x00][..],              // compressed literals 3-byte header truncated
+        &[0x0A, 0x00, 0x00][..],        // compressed literals 4-byte header truncated
+        &[0x0E, 0x00, 0x00, 0x00][..],  // compressed literals 5-byte header truncated
+        &[0x02, 0x00, 0x01, 0x00][..],  // compressed literals comp=4 with only 1 byte
+    ] {
+        assert_eq!(
+            decompress(&frame_with_compressed(blk)),
+            Err(ZstdError::InvalidLiterals),
+            "blk={blk:02x?}"
+        );
+    }
+
+    // Huffman tree header overruns and FSE-weight RevBitReader underflows (using the valid 3-byte
+    // FSE weight-table prefix [176, 216, 3], accuracy_log=5, from FSE_HUFF_FRAME).
+    for blk in [
+        &[0x02, 0x00, 0x00][..],                              // comp=0 (missing Huffman header)
+        &[0x02, 0x80, 0x00, 0x82, 0x10][..],                  // direct 3 weights need 2 bytes
+        &[0x02, 0x80, 0x00, 0x05, 0x00][..],                  // FSE comp_len=5 exceeds payload=1
+        &[0x02, 0x00, 0x01, 0x03, 176, 216, 3][..],           // empty FSE-weight bitstream
+        &[0x02, 0x40, 0x01, 0x04, 176, 216, 3, 0x01][..],     // FSE-weight s1 read_bits underflow
+        &[0x02, 0x40, 0x01, 0x04, 176, 216, 3, 0x20][..],     // FSE-weight s2 read_bits underflow
+    ] {
+        assert_eq!(
+            decompress(&frame_with_compressed(blk)),
+            Err(ZstdError::InvalidHuffmanTable),
+            "blk={blk:02x?}"
+        );
+    }
+
+    // FSE normalized-count table overruns (Huffman FSE weights and custom sequence FSE tables).
+    for blk in [
+        &[0x02, 0x80, 0x00, 0x01, 0x00][..], // truncated FSE table inside Huffman weights
+        &[0x00, 0x01, 0x80][..],             // empty custom LL FSE table
+        &[0x00, 0x01, 0x80, 0x00][..],       // truncated custom LL FSE count
+        &[0x00, 0x01, 0x80, 0x10, 0x7E][..], // truncated custom LL FSE zero-run repeat
+    ] {
+        assert_eq!(
+            decompress(&frame_with_compressed(blk)),
+            Err(ZstdError::InvalidFseTable),
+            "blk={blk:02x?}"
+        );
+    }
+
+    // 4-stream Huffman jump table rejects s1 == 0, s2 == 0, or s3 == 0 as InvalidLiterals.
+    // Block header 0x85 = (16 << 3) | (2 << 1) | 1 matches the exact 16-byte payload
+    // (3-byte literals header regen=6/comp=12, 2-byte Huffman table, 6-byte jump table, 4 stream
+    // bytes, 1-byte num_seq=0).
+    let base_zero_jump: [u8; 25] = [
+        0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x85, 0x00, 0x00, 0x66, 0x00, 0x03, 0x80, 0x10, 0x01,
+        0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01, 0x00,
+    ];
+    for zero_offset in [14usize, 16, 18] {
+        let mut zero_jump = base_zero_jump;
+        zero_jump[zero_offset] = 0x00;
+        assert_eq!(
+            decompress(&zero_jump),
+            Err(ZstdError::InvalidLiterals),
+            "zero_offset={zero_offset}"
+        );
+    }
+
+    // Sequences section header and RLE-symbol overruns.
+    for blk in [
+        &[0x00][..],             // missing num_seq byte
+        &[0x00, 0x80][..],       // 2-byte num_seq truncated
+        &[0x00, 0xFF, 0x00][..], // 3-byte num_seq truncated
+        &[0x00, 0x01][..],       // missing modes byte
+        &[0x00, 0x01, 0x40][..], // RLE LL mode missing symbol byte
+    ] {
+        assert_eq!(
+            decompress(&frame_with_compressed(blk)),
+            Err(ZstdError::InvalidSequences),
+            "blk={blk:02x?}"
+        );
+    }
+
+    // Empty or underflowing reverse bitstreams map to MalformedBitstream.
+    for blk in [
+        &[0x02, 0x80, 0x00, 0x80, 0x10][..],       // single-stream Huffman empty bitstream
+        &[0x00, 0x01, 0x00][..],                   // empty sequence bitstream
+        &[0x00, 0x01, 0x00, 0x01][..],             // sequence initial-state bit underflow
+        &[0x00, 0x01, 0x54, 16, 1, 0, 0x01][..],   // sequence extra-bits underflow
+    ] {
+        assert_eq!(
+            decompress(&frame_with_compressed(blk)),
+            Err(ZstdError::MalformedBitstream),
+            "blk={blk:02x?}"
+        );
+    }
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn streaming_decoder_latches_fatal_errors_and_guards_overreading_readers() {
+    use rune_zstd::Decoder;
+    use std::cell::Cell;
+    use std::io::{self, Cursor, ErrorKind, Read};
+    use std::rc::Rc;
+
+    fn zerr_of(err: &io::Error) -> Option<ZstdError> {
+        err.get_ref()
+            .and_then(|inner| inner.downcast_ref::<ZstdError>())
+            .copied()
+    }
+
+    struct CountingReader<'a> {
+        inner: Cursor<&'a [u8]>,
+        calls: Rc<Cell<usize>>,
+    }
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.read(buf)
+        }
+    }
+
+    // Fatal ZstdErrors (bad magic, empty-stream EOF, intra-block overrun, checksum mismatch with
+    // buffered window bytes) latch without polling the inner reader again or returning Ok(0).
+    let mut bad_cs =
+        compress_with_options(b"verify-checksum-latch", EncodeOptions::new(0).with_checksum(true));
+    *bad_cs.last_mut().unwrap() ^= 0x01;
+    let cases: [(&[u8], ErrorKind, fn(ZstdError) -> bool); 4] = [
+        (
+            &[0x01, 0x02, 0x03, 0x04],
+            ErrorKind::InvalidData,
+            |e| e == ZstdError::InvalidMagic(0x0403_0201),
+        ),
+        (
+            &[],
+            ErrorKind::UnexpectedEof,
+            |e| e == ZstdError::UnexpectedEof,
+        ),
+        (
+            &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x05, 0x00, 0x00],
+            ErrorKind::InvalidData,
+            |e| e == ZstdError::InvalidLiterals,
+        ),
+        (
+            &bad_cs,
+            ErrorKind::InvalidData,
+            |e| matches!(e, ZstdError::ChecksumMismatch { .. }),
+        ),
+    ];
+    let mut buf = [0u8; 64];
+    for (wire, expected_kind, matches_expected) in cases {
+        let calls = Rc::new(Cell::new(0));
+        let mut dec = Decoder::new(CountingReader {
+            inner: Cursor::new(wire),
+            calls: Rc::clone(&calls),
+        });
+        let first = dec.read(&mut buf).unwrap_err();
+        let calls_after_first = calls.get();
+        assert_eq!(first.kind(), expected_kind);
+        let first_zerr = zerr_of(&first).expect("expected wrapped ZstdError");
+        assert!(matches_expected(first_zerr), "unexpected error: {first_zerr:?}");
+        let second = dec.read(&mut buf).unwrap_err();
+        assert_eq!(second.kind(), expected_kind);
+        assert_eq!(zerr_of(&second), Some(first_zerr));
+        assert_eq!(calls.get(), calls_after_first);
+    }
+
+    // WouldBlock and Interrupted stay resumable, while a non-transient I/O error latches its kind.
+    struct TransientThenFail {
+        calls: Rc<Cell<usize>>,
+    }
+    impl Read for TransientThenFail {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            match n {
+                1 => Err(io::Error::new(ErrorKind::WouldBlock, "wait")),
+                2 => Err(io::Error::new(ErrorKind::Interrupted, "intr")),
+                3 => Err(io::Error::new(ErrorKind::BrokenPipe, "pipe broke")),
+                _ => Ok(0),
+            }
+        }
+    }
+    let io_calls = Rc::new(Cell::new(0));
+    let mut io_dec = Decoder::new(TransientThenFail {
+        calls: Rc::clone(&io_calls),
+    });
+    assert_eq!(io_dec.read(&mut buf).unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(io_calls.get(), 1);
+    let broken = io_dec.read(&mut buf).unwrap_err();
+    assert_eq!(broken.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(zerr_of(&broken), None);
+    assert_eq!(io_calls.get(), 3);
+    let latched = io_dec.read(&mut buf).unwrap_err();
+    assert_eq!(latched.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(zerr_of(&latched), None);
+    assert_eq!(io_calls.get(), 3);
+
+    // Over-reading Read implementations fail with ErrorKind::InvalidData and latch in fill_magic,
+    // fill_exact, and skip_some without overflowing or panicking.
+    struct OverreadReader<'a> {
+        prefix: &'a [u8],
+        pos: usize,
+        calls: Rc<Cell<usize>>,
+    }
+    impl Read for OverreadReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls.set(self.calls.get() + 1);
+            if self.pos < self.prefix.len() {
+                let take = buf.len().min(self.prefix.len() - self.pos);
+                buf[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            } else {
+                Ok(buf.len() + 1)
+            }
+        }
+    }
+    for prefix in [
+        &[0x28u8][..],                                                // fill_magic
+        &[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x01][..],             // fill_exact
+        &[0x50, 0x2A, 0x4D, 0x18, 0x05, 0x00, 0x00, 0x00, 0xAA][..], // skip_some
+    ] {
+        let calls = Rc::new(Cell::new(0));
+        let mut dec = Decoder::new(OverreadReader {
+            prefix,
+            pos: 0,
+            calls: Rc::clone(&calls),
+        });
+        let first = dec.read(&mut buf).unwrap_err();
+        let calls_after_first = calls.get();
+        assert_eq!(first.kind(), ErrorKind::InvalidData);
+        assert_eq!(zerr_of(&first), None);
+        let second = dec.read(&mut buf).unwrap_err();
+        assert_eq!(second.kind(), ErrorKind::InvalidData);
+        assert_eq!(zerr_of(&second), None);
+        assert_eq!(calls.get(), calls_after_first);
+    }
+}
