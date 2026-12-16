@@ -34,10 +34,7 @@ fn snap_app<S: 'static>(app: App<S>, name: &str) -> Vec<u8> {
     app.args(["--snap", png.to_str().unwrap(), "--scale", "1"].map(String::from))
         .try_run()
         .unwrap();
-    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png).unwrap()));
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    reader.next_frame(&mut buf).unwrap();
+    let buf = rune_codecs::png::decode_rgba8(&std::fs::read(&png).unwrap(), rune_codecs::DecodeLimits::default()).unwrap().pixels;
     std::fs::remove_dir_all(&dir).unwrap();
     buf
 }

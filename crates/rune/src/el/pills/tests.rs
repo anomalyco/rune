@@ -219,16 +219,7 @@ mod live {
     }
 
     fn animated_apng(first: [u8; 4], second: [u8; 4], delay_ms: u16) -> crate::Pixels {
-        let mut out = Vec::new();
-        let mut enc = png::Encoder::new(&mut out, 2, 2);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_animated(2, 0).unwrap();
-        enc.set_frame_delay(delay_ms, 1000).unwrap();
-        let mut w = enc.write_header().unwrap();
-        w.write_image_data(&first.repeat(4)).unwrap();
-        w.write_image_data(&second.repeat(4)).unwrap();
-        w.finish().unwrap();
+        let out = crate::tooling::test_png::encode_solid_apng(2, 2, &[(first, delay_ms, 1000), (second, delay_ms, 1000)]);
         let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
         let img = cache.load(out);
         img.wait().unwrap();

@@ -90,15 +90,13 @@ fn encode_icon_png_renders_static_and_dynamic_icons_and_skips_empty() {
     assert_eq!(scale, 2.0);
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "valid PNG header");
 
-    let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
-    let mut reader = decoder.read_info().expect("decode png info");
-    let mut buf = vec![0u8; reader.output_buffer_size().expect("buffer size")];
-    let info = reader.next_frame(&mut buf).expect("decode png frame");
-    assert_eq!(info.width, 144);
-    assert_eq!(info.height, 144);
-    assert_eq!(info.color_type, png::ColorType::Rgba);
+    let decoded = rune_codecs::png::decode_rgba8(&bytes, rune_codecs::DecodeLimits::default())
+        .expect("decode png frame");
+    assert_eq!(decoded.info.width, 144);
+    assert_eq!(decoded.info.height, 144);
+    assert_eq!(decoded.info.color_type, rune_codecs::png::ColorType::Rgba);
     assert!(
-        buf[..info.buffer_size()].chunks_exact(4).any(|px| px[3] > 0),
+        decoded.pixels.chunks_exact(4).any(|px| px[3] > 0),
         "rendered icon must contain non-transparent pixels"
     );
 

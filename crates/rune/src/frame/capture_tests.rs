@@ -15,12 +15,10 @@ fn frame_pixels_to_png_roundtrips_and_rejects_invalid_buffers() {
     let png_bytes = px.to_png().expect("valid 3x2 FramePixels encodes to PNG");
     assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
-    let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
-    let mut reader = decoder.read_info().expect("decode PNG header");
-    let mut out = vec![0u8; reader.output_buffer_size().expect("PNG buffer size")];
-    let info = reader.next_frame(&mut out).expect("decode PNG frame");
-    assert_eq!((info.width, info.height), (3, 2));
-    assert_eq!(&out[..info.buffer_size()], rgba.as_slice());
+    let decoded = rune_codecs::png::decode_rgba8(&png_bytes, rune_codecs::DecodeLimits::default())
+        .expect("decode PNG frame");
+    assert_eq!((decoded.info.width, decoded.info.height), (3, 2));
+    assert_eq!(decoded.pixels.as_slice(), rgba.as_slice());
 
     let empty = FramePixels { width: 0, height: 2, scale: 1.0, rgba: Arc::from([]) };
     assert!(empty.to_png().is_none());
@@ -713,11 +711,7 @@ fn runtime_cpu_capture_linear_mixed_with_srgb8_crops_and_cancels() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn encode_display_p3_png_for_capture(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    use image::ImageEncoder;
-    let mut plain = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut plain)
-        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
-        .unwrap();
+    let plain = rune_codecs::png::encode_rgba8(w, h, rgba).unwrap();
     let ihdr_len = u32::from_be_bytes(plain[8..12].try_into().unwrap()) as usize;
     let split = 8 + 12 + ihdr_len;
     let mut out = Vec::with_capacity(plain.len() + 16);

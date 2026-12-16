@@ -784,6 +784,8 @@ pub(crate) mod virtual_desktop {
 }
 #[cfg(test)]
 pub(crate) mod test_alloc;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_png;
 #[cfg(test)]
 #[path = "tooling/app_id_tests.rs"]
 mod app_id_tests;

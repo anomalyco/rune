@@ -3,10 +3,12 @@ use crate::{Cursor, Cx, El, Env, Runtime, el};
 
 /// A `w`×`h` px PNG, opaque red with a transparent left column.
 fn png(w: u32, h: u32) -> &'static [u8] {
-    let img = ::image::RgbaImage::from_fn(w, h, |x, _| if x == 0 { ::image::Rgba([0, 0, 255, 0]) } else { ::image::Rgba([255, 0, 0, 255]) });
-    let mut out = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut out, ::image::ImageFormat::Png).unwrap();
-    Box::leak(out.into_inner().into_boxed_slice())
+    let out = crate::tooling::test_png::RgbaImage::from_fn(w, h, |x, _| {
+        if x == 0 { [0, 0, 255, 0] } else { [255, 0, 0, 255] }
+    })
+    .to_png()
+    .unwrap();
+    Box::leak(out.into_boxed_slice())
 }
 
 #[test]
@@ -323,7 +325,8 @@ fn pure_rust_cursor_triangle_matches_image_crate_and_prevents_transparent_bleed(
         }
     }
 
-    // Parity against `image::imageops::resize(..., FilterType::Triangle)` on a synthetic cursor.
+    // Parity against a direct f64 2D triangle (tent) filter on a synthetic cursor (support
+    // radius `max(src / dst, 1.0)`, matching `FilterType::Triangle`).
     let (sw, sh) = (32u32, 20u32);
     let mut raw = Vec::with_capacity((sw * sh * 4) as usize);
     for y in 0..sh {
@@ -332,25 +335,67 @@ fn pure_rust_cursor_triangle_matches_image_crate_and_prevents_transparent_bleed(
             raw.extend_from_slice(&[(x * 8) as u8, (y * 12) as u8, ((x + y) * 5) as u8, a]);
         }
     }
-    let mut premul_ref = ::image::RgbaImage::from_raw(sw, sh, raw.clone()).unwrap();
-    for p in premul_ref.pixels_mut() {
-        let a = u32::from(p[3]);
-        for c in &mut p.0[..3] {
-            *c = ((u32::from(*c) * a + 127) / 255) as u8;
-        }
-    }
-    for (dw, dh) in [(16, 10), (24, 15), (48, 30)] {
-        let got = resample_triangle_premul(&raw, sw, sh, dw, dh);
-        let mut ref_img = ::image::imageops::resize(&premul_ref, dw, dh, ::image::imageops::FilterType::Triangle);
-        for p in ref_img.pixels_mut() {
+    let premul_ref: Vec<[u8; 4]> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
             let a = u32::from(p[3]);
-            for c in &mut p.0[..3] {
-                *c = ((u32::from(*c) * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8;
+            [
+                ((u32::from(p[0]) * a + 127) / 255) as u8,
+                ((u32::from(p[1]) * a + 127) / 255) as u8,
+                ((u32::from(p[2]) * a + 127) / 255) as u8,
+                p[3],
+            ]
+        })
+        .collect();
+    for (dw, dh) in [(16u32, 10u32), (24, 15), (48, 30)] {
+        let got = resample_triangle_premul(&raw, sw, sh, dw, dh);
+        let (rx, ry) = (f64::from(sw) / f64::from(dw), f64::from(sh) / f64::from(dh));
+        let (sx_r, sy_r) = (rx.max(1.0), ry.max(1.0));
+        let (mut worst_pm, mut worst_opaque) = (0u8, 0u8);
+        for dy in 0..dh {
+            let cy = (f64::from(dy) + 0.5) * ry - 0.5;
+            let y0 = (cy - sy_r).floor().max(0.0) as u32;
+            let y1 = (cy + sy_r).ceil().min(f64::from(sh - 1)) as u32;
+            for dx in 0..dw {
+                let cx = (f64::from(dx) + 0.5) * rx - 0.5;
+                let x0 = (cx - sx_r).floor().max(0.0) as u32;
+                let x1 = (cx + sx_r).ceil().min(f64::from(sw - 1)) as u32;
+                let (mut acc, mut wsum) = ([0.0f64; 4], 0.0f64);
+                for sy in y0..=y1 {
+                    let wy = (1.0 - (f64::from(sy) - cy).abs() / sy_r).max(0.0);
+                    if wy == 0.0 { continue; }
+                    for sx in x0..=x1 {
+                        let wx = (1.0 - (f64::from(sx) - cx).abs() / sx_r).max(0.0);
+                        let w = wx * wy;
+                        if w == 0.0 { continue; }
+                        let p = premul_ref[(sy * sw + sx) as usize];
+                        for c in 0..4 { acc[c] += f64::from(p[c]) * w; }
+                        wsum += w;
+                    }
+                }
+                let off = ((dy * dw + dx) * 4) as usize;
+                let gp = [got[off], got[off + 1], got[off + 2], got[off + 3]];
+                let ga = u32::from(gp[3]);
+                if ga == 0 {
+                    assert_eq!(gp, [0, 0, 0, 0], "{sw}x{sh}->{dw}x{dh} ({dx},{dy}): zero alpha must clear RGB");
+                }
+                let gpm = [
+                    ((u32::from(gp[0]) * ga + 127) / 255) as u8,
+                    ((u32::from(gp[1]) * ga + 127) / 255) as u8,
+                    ((u32::from(gp[2]) * ga + 127) / 255) as u8,
+                    gp[3],
+                ];
+                for c in 0..4 {
+                    let ri = (acc[c] / wsum).clamp(0.0, 255.0).round() as u8;
+                    worst_pm = worst_pm.max(gpm[c].abs_diff(ri));
+                    if ga == 255 && c < 3 { worst_opaque = worst_opaque.max(gp[c].abs_diff(ri)); }
+                }
             }
         }
-        let want = ref_img.into_raw();
-        let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        assert!(worst <= 2, "{sw}x{sh}->{dw}x{dh}: worst diff {worst} vs image::FilterType::Triangle");
+        assert!(worst_pm <= 1, "{sw}x{sh}->{dw}x{dh}: worst premultiplied diff {worst_pm} vs 2D triangle reference");
+        assert!(worst_opaque <= 1, "{sw}x{sh}->{dw}x{dh}: worst opaque diff {worst_opaque} vs 2D triangle reference");
     }
 }
 

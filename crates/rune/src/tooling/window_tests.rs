@@ -22,7 +22,7 @@ fn headless_snap_after_uncaptured_frames_paces_and_writes_pixels() {
         scale: Some(1.0),
         ..Default::default()
     });
-    let img = image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     std::fs::remove_file(&snap).unwrap();
     assert_eq!(img.dimensions(), (32, 20));
     assert!(img.pixels().all(|p| p[3] == 255 && p[2] > p[0]), "snap rendered the filled canvas");
@@ -114,7 +114,7 @@ fn headless_chrome_overlay_paints_nothing_over_borderless_window() {
             scale: Some(1.0),
             ..Default::default()
         });
-        let img = image::open(&snap).unwrap().into_rgba8();
+        let img = crate::tooling::test_png::open(&snap).unwrap();
         std::fs::remove_file(&snap).unwrap();
         img
     };
@@ -166,7 +166,7 @@ fn headless_chrome_overlay_follows_dynamic_titlebar_changes() {
         ..Default::default()
     });
 
-    let at = |img: &image::RgbaImage, x: u32, y: u32| -> [u8; 3] {
+    let at = |img: &crate::tooling::test_png::RgbaImage, x: u32, y: u32| -> [u8; 3] {
         let p = img.get_pixel(x, y);
         [p[0], p[1], p[2]]
     };
@@ -179,7 +179,7 @@ fn headless_chrome_overlay_follows_dynamic_titlebar_changes() {
         (3, 0, "frame 3 cleared back to App::titlebar(36)"),
     ];
     for (frame, want, label) in expected {
-        let img = image::open(dir.join(format!("frame_{frame:04}.png"))).unwrap().into_rgba8();
+        let img = crate::tooling::test_png::open(dir.join(format!("frame_{frame:04}.png"))).unwrap();
         for (i, &(x, y)) in centers.iter().enumerate() {
             let c = at(&img, x, y);
             if i == want {
@@ -203,7 +203,7 @@ fn headless_chrome_overlay_follows_dynamic_titlebar_changes() {
         scale: Some(1.0),
         ..Default::default()
     });
-    let img = image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     std::fs::remove_file(&snap).unwrap();
     assert!(is_red(at(&img, 37, 59)), "snap at phase 2 expected red close disc at (37, 59), got {:?}", at(&img, 37, 59));
     assert_eq!(at(&img, 23, 18), [0, 0, 0], "snap at phase 2 must not paint old close disc at (23, 18)");

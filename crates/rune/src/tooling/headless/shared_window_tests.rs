@@ -277,7 +277,7 @@ fn shared_window_startup_syncs_mutations_both_ways_in_headless() {
     assert_eq!(seen_main.load(Ordering::Relaxed), 11, "main rebuilt and saw inspector's mutation");
     assert_eq!(seen_insp.load(Ordering::Relaxed), 11, "inspector saw both mutations");
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (140, 90), "snap uses inspector's own viewport size");
     let px = img.get_pixel(70, 45).0;
     assert!(px[2] > 245 && px[0] < 10 && px[1] < 10, "inspector shows BLUE after mutations: {px:?}");
@@ -401,7 +401,7 @@ fn shared_window_runtime_open_via_tx_close_and_reopen_in_headless() {
         "inspector observed live updates across open, close, and reopen: {insp_counts:?}"
     );
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     let px = img.get_pixel(140, 100).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "main rendered GREEN for count 23: {px:?}");
 
@@ -452,7 +452,7 @@ fn shared_window_app_handle_open_and_update_syncs_peers() {
     ];
     app.args(args.map(String::from)).try_run().unwrap();
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (100, 60));
     let px = img.get_pixel(50, 30).0;
     assert!(px[0] > 245 && px[1] > 245 && px[2] < 10, "inspector shows YELLOW after handle.update: {px:?}");
@@ -479,7 +479,7 @@ fn shared_window_virtual_desktop_syncs_and_closes_cleanly() {
     let script = dir.join("script.json");
     let snap = dir.join("desktop.png");
 
-    let img = ::image::RgbaImage::from_pixel(400, 200, ::image::Rgba([0, 0, 0, 255]));
+    let img = crate::tooling::test_png::RgbaImage::from_pixel(400, 200, [0, 0, 0, 255]);
     img.save(&backdrop).unwrap();
 
     std::fs::write(&script, r#"[
@@ -537,7 +537,7 @@ fn shared_window_virtual_desktop_syncs_and_closes_cleanly() {
     ];
     app.args(args.map(String::from)).try_run().unwrap();
 
-    let out = ::image::open(&snap).unwrap().into_rgba8();
+    let out = crate::tooling::test_png::open(&snap).unwrap();
     let px_a = out.get_pixel(80, 90).0;
     let px_b = out.get_pixel(280, 90).0;
     assert!(px_a[2] > 240 && px_a[0] < 15 && px_a[1] < 15, "Window A reflects Window B's mutation: {px_a:?}");

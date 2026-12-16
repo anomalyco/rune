@@ -657,8 +657,8 @@ mod integration {
             .unwrap();
 
         assert_eq!(calls.load(Ordering::Relaxed), 2, "single compositor rendered both shots");
-        let img_a = image::open(&out_a).unwrap().to_rgba8();
-        let img_b = image::open(&out_b).unwrap().to_rgba8();
+        let img_a = crate::tooling::test_png::open(&out_a).unwrap();
+        let img_b = crate::tooling::test_png::open(&out_b).unwrap();
         assert_eq!(img_a.dimensions(), (120, 80));
         assert_eq!(img_b.dimensions(), (160, 90));
         let px = img_a.get_pixel(10, 10).0;

@@ -72,7 +72,7 @@ fn scene_open_window_is_hosted_and_captured_by_window_flag() {
     ];
     App::new(main_spec).args(args.map(String::from)).try_run().unwrap();
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (80, 60), "snap uses popout-1's own viewport size, not main's");
     let px = img.get_pixel(40, 30).0;
     assert!(px[2] > 245 && px[0] < 10 && px[1] < 10, "snap captured popout-1's blue fill: {px:?}");
@@ -106,7 +106,7 @@ fn scene_open_window_is_hosted_and_captured_by_window_flag() {
         "--snap", sized_snap.to_str().unwrap(),
     ];
     App::new(main_spec2).args(sized_args.map(String::from)).try_run().unwrap();
-    let sized_img = ::image::open(&sized_snap).unwrap().into_rgba8();
+    let sized_img = crate::tooling::test_png::open(&sized_snap).unwrap();
     assert_eq!(sized_img.dimensions(), (100, 50));
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -210,7 +210,7 @@ fn script_opens_window_drives_it_and_switches_windows() {
     assert_eq!(popout_clicks.load(Ordering::SeqCst), 1, "clicked popout-inc in dynamically opened popout-1");
     assert_eq!(popout_keys.load(Ordering::SeqCst), 1, "Enter key routed to popout-1 after window switch");
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (90, 70), "snap uses popout-1's dimensions even when opened mid-script");
     let px = img.get_pixel(45, 35).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "popout-1 turned green after click: {px:?}");
@@ -300,7 +300,7 @@ fn duplicate_key_ignored_until_closed_with_handle_then_reopen_replaces() {
     assert!(v1_closed.load(Ordering::SeqCst), "WindowHandle::close ran on_close on v1");
     assert!(!dup_initialized.load(Ordering::SeqCst), "duplicate key while open must not initialize");
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (70, 50), "reopened v3 replaced capture target size");
     let px = img.get_pixel(35, 25).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "reopened v3 is green: {px:?}");
@@ -396,7 +396,7 @@ fn run_windows_hosts_dynamic_open_window_selected_by_window_flag() {
     })
     .unwrap();
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (72, 48));
     let px = img.get_pixel(36, 24).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "expected green popout: {px:?}");
@@ -412,7 +412,7 @@ fn desktop_hosts_open_window_composites_selects_and_closes_it() {
     let _turn = crate::tooling::headless_run::test_turn();
     let dir = tmp_dir("desktop");
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
 
     // 1. Key 'o' opens popout-1 at right(); snap at 0.25 composites both windows, --tree targets popout-1.
     let script = dir.join("script.json");
@@ -478,7 +478,7 @@ fn desktop_hosts_open_window_composites_selects_and_closes_it() {
         })
         .unwrap()
         .expect("desktop run returns headless report");
-        let img = ::image::open(&snap_path).unwrap().into_rgba8();
+        let img = crate::tooling::test_png::open(&snap_path).unwrap();
         let tree_val: Value = serde_json::from_str(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
         (img, tree_val, run)
     };

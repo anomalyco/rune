@@ -106,11 +106,7 @@ mod macos_tests {
     use objc2_foundation::{NSAttributedString, NSString, ns_string};
 
     fn sample_png() -> Vec<u8> {
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 120, 220, 255]))
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
+        crate::tooling::test_png::encode_solid_rgba(16, 16, [40, 120, 220, 255])
     }
 
     #[test]

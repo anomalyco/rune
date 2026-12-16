@@ -75,7 +75,7 @@ fn virtual_desktop_compositor_receives_instance_and_adapter() {
     let dir = std::env::temp_dir().join(format!("rune-compose-vdesktop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(128, 96, ::image::Rgba([64, 64, 64, 255]))
+    crate::tooling::test_png::RgbaImage::from_pixel(128, 96, [64, 64, 64, 255])
         .save(&backdrop)
         .unwrap();
     let probe_main = Arc::new(Mutex::new(ProbeResult::default()));

@@ -420,7 +420,7 @@ fn shared_window_headless_and_desktop_report_on_frame_encoded_and_on_frame_stage
     // 2. Virtual desktop (`--desktop`) reports `on_frame_encoded` independently for both primary
     //    and shared secondary windows, each tagged with its own window key.
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(160, 120, ::image::Rgba([48, 48, 48, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(160, 120, [48, 48, 48, 255]).save(&backdrop).unwrap();
     let desktop_snap = dir.join("desktop.png");
 
     let main_enc = Arc::new(Mutex::new(Vec::new()));

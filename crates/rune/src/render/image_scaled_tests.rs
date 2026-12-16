@@ -3,22 +3,13 @@ use std::sync::Arc;
 use crate::{Cx, El, Env, ImageCache, ImageLimits, Runtime, el};
 
 fn encode_wide_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    enc.set_filter(png::Filter::NoFilter);
-    let mut writer = enc.write_header().expect("png header");
-    let mut stream = writer.stream_writer().expect("png stream");
-    let row = rgb.repeat(w as usize);
-    use std::io::Write;
-    for _ in 0..h {
-        stream.write_all(&row).expect("png row");
-    }
-    stream.finish().expect("png finish");
-    drop(writer);
-    out
+    let opts = rune_codecs::png::EncodeOptions {
+        compression: 1,
+        filter: rune_codecs::png::FilterStrategy::None,
+        ..rune_codecs::png::EncodeOptions::default()
+    };
+    rune_codecs::png::encode_rgb8_with_options(w, h, &rgb.repeat((w * h) as usize), &opts)
+        .expect("png encode")
 }
 
 #[test]

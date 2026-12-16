@@ -128,10 +128,10 @@ fn output_sink_locks_strip_and_allows_resized_snap_and_out() {
     assert_eq!(strip_tiles[0].len(), 2 * 2 * 4);
     assert_eq!(strip_tiles[1].len(), 2 * 2 * 4);
     crate::tooling::write_strip(&strip, &strip_tiles, strip_size.unwrap(), &crops_px, 4, 2).unwrap();
-    assert_eq!(::image::open(&strip).unwrap().into_rgba8().dimensions(), (8, 2));
-    assert_eq!(::image::open(&snap).unwrap().into_rgba8().dimensions(), (4, 3));
-    assert_eq!(::image::open(out.join("frame_0000.png")).unwrap().into_rgba8().dimensions(), (2, 2));
-    assert_eq!(::image::open(out.join("frame_0001.png")).unwrap().into_rgba8().dimensions(), (4, 3));
+    assert_eq!(crate::tooling::test_png::open(&strip).unwrap().dimensions(), (8, 2));
+    assert_eq!(crate::tooling::test_png::open(&snap).unwrap().dimensions(), (4, 3));
+    assert_eq!(crate::tooling::test_png::open(out.join("frame_0000.png")).unwrap().dimensions(), (2, 2));
+    assert_eq!(crate::tooling::test_png::open(out.join("frame_0001.png")).unwrap().dimensions(), (4, 3));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -158,7 +158,7 @@ fn script_resize_updates_snap_dimensions_for_explicit_at_and_until_idle() {
             "--clip-out", clip_at.to_str().unwrap(),
         ]),
     );
-    let img = ::image::open(&snap_at).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap_at).unwrap();
     assert_eq!(img.dimensions(), (160, 120));
     let corner = img.get_pixel(150, 110).0;
     assert!(corner[1] > 170 && corner[2] > 130 && corner[0] < 10 && corner[3] == 255, "expanded pixel should be painted teal: {corner:?}");
@@ -180,7 +180,7 @@ fn script_resize_updates_snap_dimensions_for_explicit_at_and_until_idle() {
             "--snap", snap_idle.to_str().unwrap(),
         ]),
     );
-    let idle_img = ::image::open(&snap_idle).unwrap().into_rgba8();
+    let idle_img = crate::tooling::test_png::open(&snap_idle).unwrap();
     assert_eq!(idle_img.dimensions(), (160, 120));
     let idle_corner = idle_img.get_pixel(150, 110).0;
     assert!(idle_corner[1] > 170 && idle_corner[2] > 130 && idle_corner[3] == 255, "finish_snapshot expanded pixel: {idle_corner:?}");
@@ -213,7 +213,7 @@ fn script_resize_handles_multi_resize_scale_factor_and_min_clamp() {
             "--snap", mid.to_str().unwrap(),
         ]),
     );
-    assert_eq!(::image::open(&mid).unwrap().into_rgba8().dimensions(), (320, 240));
+    assert_eq!(crate::tooling::test_png::open(&mid).unwrap().dimensions(), (320, 240));
 
     let end = dir.join("end.png");
     headless(
@@ -226,7 +226,7 @@ fn script_resize_handles_multi_resize_scale_factor_and_min_clamp() {
             "--snap", end.to_str().unwrap(),
         ]),
     );
-    assert_eq!(::image::open(&end).unwrap().into_rgba8().dimensions(), (160, 180));
+    assert_eq!(crate::tooling::test_png::open(&end).unwrap().dimensions(), (160, 180));
 
     // Fractional scale factor rounding: (100+21)*1.5 = 181.5 -> 182, (80-19)*1.5 = 91.5 -> 92.
     let frac_script = dir.join("frac.json");
@@ -242,7 +242,7 @@ fn script_resize_handles_multi_resize_scale_factor_and_min_clamp() {
             "--snap", frac.to_str().unwrap(),
         ]),
     );
-    assert_eq!(::image::open(&frac).unwrap().into_rgba8().dimensions(), (182, 92));
+    assert_eq!(crate::tooling::test_png::open(&frac).unwrap().dimensions(), (182, 92));
 
     // Oversized negative delta at sub-unit scale clamps cleanly to 1x1 physical pixel.
     let tiny_script = dir.join("tiny.json");
@@ -258,7 +258,7 @@ fn script_resize_handles_multi_resize_scale_factor_and_min_clamp() {
             "--snap", tiny.to_str().unwrap(),
         ]),
     );
-    assert_eq!(::image::open(&tiny).unwrap().into_rgba8().dimensions(), (1, 1));
+    assert_eq!(crate::tooling::test_png::open(&tiny).unwrap().dimensions(), (1, 1));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -282,7 +282,7 @@ fn script_resize_recreates_transparent_alpha_surface() {
         ]),
         true,
     );
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (110, 70));
     let px = img.get_pixel(100, 60).0;
     assert!(px[2] > 200 && px[3] > 100 && px[3] < 160, "expanded transparent pixel keeps semi-alpha blue: {px:?}");
@@ -320,12 +320,12 @@ fn script_resize_preserves_strip_and_resizes_out_and_snap_frames() {
         ]),
     );
     // Frames 0 (t=0.00), 2 (t=0.10), 4 (t=0.20) dumped; snap at end frame 5 (t=0.25).
-    assert_eq!(::image::open(out.join("frame_0000.png")).unwrap().into_rgba8().dimensions(), (80, 60));
-    assert_eq!(::image::open(out.join("frame_0002.png")).unwrap().into_rgba8().dimensions(), (120, 90));
-    assert_eq!(::image::open(out.join("frame_0004.png")).unwrap().into_rgba8().dimensions(), (70, 50));
-    assert_eq!(::image::open(&snap).unwrap().into_rgba8().dimensions(), (70, 50));
+    assert_eq!(crate::tooling::test_png::open(out.join("frame_0000.png")).unwrap().dimensions(), (80, 60));
+    assert_eq!(crate::tooling::test_png::open(out.join("frame_0002.png")).unwrap().dimensions(), (120, 90));
+    assert_eq!(crate::tooling::test_png::open(out.join("frame_0004.png")).unwrap().dimensions(), (70, 50));
+    assert_eq!(crate::tooling::test_png::open(&snap).unwrap().dimensions(), (70, 50));
     // Strip locked to first dumped frame (80x60), 3 columns with 4px gap at scale 1.
-    assert_eq!(::image::open(&strip).unwrap().into_rgba8().dimensions(), (80 * 3 + 4 * 2, 60));
+    assert_eq!(crate::tooling::test_png::open(&strip).unwrap().dimensions(), (80 * 3 + 4 * 2, 60));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

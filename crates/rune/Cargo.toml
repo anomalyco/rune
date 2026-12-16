@@ -375,8 +375,7 @@ skrifa = { workspace = true }
 
 # Test fixtures and snapshot assertions when running `--no-default-features --tests`.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
-png = { workspace = true }
+rune-codecs = { workspace = true, default-features = false }
 
 
 # COM initialization for the UI Automation client in `tests/gui_harness/accessibility_windows.rs`.

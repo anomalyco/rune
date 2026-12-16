@@ -497,7 +497,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
         headless_t2_log.keys.lock().unwrap().iter().all(|k| k.as_deref() == Some("term-2")),
         "headless secondary Frame::window_key must be Some(\"term-2\")",
     );
-    let px = ::image::open(&term2_snap).unwrap().into_rgba8().get_pixel(40, 30).0;
+    let px = crate::tooling::test_png::open(&term2_snap).unwrap().get_pixel(40, 30).0;
     assert!(
         px[1] > 240 && px[0] < 15 && px[2] < 15,
         "secondary effect slot must paint green, got {px:?}",
@@ -506,7 +506,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     // 2. Virtual desktop (`--desktop`): primary + startup secondary + dynamic open/close + keep_running.
     let backdrop = dir.join("backdrop.png");
     let desktop_snap = dir.join("desktop.png");
-    ::image::RgbaImage::from_pixel(400, 200, ::image::Rgba([0, 0, 0, 255]))
+    crate::tooling::test_png::RgbaImage::from_pixel(400, 200, [0, 0, 0, 255])
         .save(&backdrop)
         .unwrap();
 
@@ -601,7 +601,7 @@ fn shared_window_headless_and_desktop_paint_effect_slots_and_drop_on_close() {
     assert_eq!(term2_log.releases.load(Ordering::SeqCst), 0);
     assert_eq!(kept_log.releases.load(Ordering::SeqCst), 0);
 
-    let out = ::image::open(&desktop_snap).unwrap().into_rgba8();
+    let out = crate::tooling::test_png::open(&desktop_snap).unwrap();
     let px_main = out.get_pixel(80, 90).0;
     let px_term2 = out.get_pixel(280, 90).0;
     assert!(
