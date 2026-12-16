@@ -121,7 +121,6 @@ impl<Z: Zeroize> Zeroize for Zeroizing<Z> {
         self.0.zeroize();
     }
 }
-
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests {
@@ -144,11 +143,12 @@ mod tests {
         zs.into_iter().for_each(Zeroize::zeroize);
         s.clone_from(&Zeroizing::from(String::from("ok")));
         assert!(a == [0; 32] && b == [0; 8] && v.is_empty() && zst.is_empty() && *s == "ok");
-        // SAFETY: `v` and `s.0` spare bytes belong to live allocations just volatile-zeroed.
+        s.zeroize();
+        // SAFETY: `v` and `s.0` spare bytes were just volatile-zeroed; `s.0` stays empty UTF-8.
         unsafe {
             let is_z = |x: &mem::MaybeUninit<u8>| ptr::read_volatile(x.as_ptr()) == 0;
             assert!(v.spare_capacity_mut().iter().all(is_z));
-            assert!(s.0.as_mut_vec().spare_capacity_mut().iter().all(is_z));
+            assert!(s.is_empty() && s.0.as_mut_vec().spare_capacity_mut().iter().all(is_z));
         }
         let (h1, h2) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
         let mut d = Zeroizing::new(Spy(Rc::clone(&h1)));
