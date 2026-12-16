@@ -673,7 +673,7 @@ impl FrameHost for WebFrameHost<'_> {
         let urgent_redraw = self.urgent_frame || self.r.app.rt_mut().take_urgent_frame() || self.retry_handover || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented() || (!self.in_raf && self.r.idle_surface.is_pending_reclaim());
         if urgent_redraw {
             self.r.request_redraw_uncapped(self.window);
-        } else if wants_frame || rest_redraw || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_input() || !self.r.frame_touch.is_untouched() {
+        } else if wants_frame || rest_redraw || self.r.app.rt().text.has_retired_paragraphs() || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_input() || !self.r.frame_touch.is_untouched() {
             self.r.request_redraw_capped(self.window, submitted);
         } else {
             self.r.frame_cap.clear_deferred();

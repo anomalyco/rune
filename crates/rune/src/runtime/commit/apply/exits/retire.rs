@@ -172,7 +172,10 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
     let mut cut_unmounted: HashSet<NodeId> = HashSet::default();
     let has_hover_prune =
         !hover_within.is_empty() || !hover_delays.is_empty() || link_hover_id.is_some() || text_hover_id.is_some();
-    let mut drop_unmounted = |old: Node| {
+    let mut drop_unmounted = |mut old: Node, text: &mut TextSystem| {
+        if let Some(tl) = old.take_text_layout() {
+            text.retire_text_layout(tl);
+        }
         if !retreating_shadows.is_empty() {
             retreating_shadows.remove(&old.id);
         }
@@ -192,6 +195,9 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
             continue;
         }
         if node_index.contains_key(&old.id) {
+            if let Some(tl) = old.take_text_layout() {
+                text.retire_text_layout(tl);
+            }
             continue;
         }
         let old_parent_id = old.parent().and_then(|p| old_ids.get(p).copied());
@@ -200,7 +206,7 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
                 l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                 cut_unmounted.insert(old.id);
             }
-            drop_unmounted(old);
+            drop_unmounted(old, text);
             continue;
         }
         let parent_remained_present =
@@ -220,7 +226,7 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
                     cut_unmounted.insert(old.id);
                 }
                 scene.unmount(old.id);
-                drop_unmounted(old);
+                drop_unmounted(old, text);
                 continue;
             } else {
                 if let Some(vis) = old_parent_id.and_then(|pid| node_index.get(&pid)).map(|&p| &nodes[p].vis) {
@@ -272,7 +278,7 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
                         l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                         cut_unmounted.insert(old.id);
                     }
-                    drop_unmounted(old);
+                    drop_unmounted(old, text);
                     continue;
                 }
                 if let Some(plan) = collapses.get(&oi).copied() {
@@ -290,7 +296,7 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
                     l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                     cut_unmounted.insert(old.id);
                 }
-                drop_unmounted(old);
+                drop_unmounted(old, text);
                 continue;
             }
         }

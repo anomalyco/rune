@@ -580,6 +580,7 @@ impl RuntimeCore {
             paint_misses,
         );
         let filling = self.virtual_filling();
+        let retiring_text = self.text.has_retired_paragraphs();
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
@@ -587,11 +588,14 @@ impl RuntimeCore {
             self.motion.set_anim_sources(0);
             self.motion.set_non_text_fill_animating(false);
         }
+        if retiring_text {
+            self.motion.add_anim_sources(AnimSource::TEXT_FILL);
+        }
         if filling {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
             self.motion.or_non_text_fill_animating(true);
         }
-        self.animating = (animating && self.time_scale > 0.0) || filling;
+        self.animating = (animating && self.time_scale > 0.0) || filling || retiring_text;
         self.finish_keep_frame_telemetry(
             self.commit.commits != commits0,
             self.commit.retained.stats.splices != retained_splices0,

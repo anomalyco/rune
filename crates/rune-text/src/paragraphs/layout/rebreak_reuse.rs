@@ -289,13 +289,17 @@ impl<'a> RebreakSource<'a> {
         layouts: &mut Cache<Rc<BrokenParagraph>>,
     ) {
         if let Self::Owned { header, mut old_vec, empty } = self {
+            drop(empty);
+            drop(header);
+            if old_vec.len() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP {
+                layouts.enqueue_retired_vec(old_vec, true);
+                return;
+            }
             for p in old_vec.drain(..) {
                 if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
                     layouts.recycle_owned_layout(p.layout);
                 }
             }
-            drop(empty);
-            drop(header);
             recycle_paragraph_vec(old_vec);
         }
     }

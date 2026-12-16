@@ -178,6 +178,24 @@ impl RuntimeCore {
         self.tree.text_fill_due(&self.paint.text_rows)
     }
 
+    /// Steps incremental retirement of evicted or superseded large paragraph layouts within the
+    /// active (`500 µs`) or quiet-skip (`1,000 µs`) frame budget. Returns `true` while retired
+    /// batches remain queued.
+    #[inline]
+    pub(super) fn step_retired_text(&mut self, quiet_skip: bool) -> bool {
+        if !self.text.has_retired_paragraphs() {
+            return false;
+        }
+        let _text_stage =
+            crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Text);
+        let budget = if quiet_skip {
+            std::time::Duration::from_micros(1_000)
+        } else {
+            std::time::Duration::from_micros(500)
+        };
+        self.text.step_retired_paragraphs(budget)
+    }
+
     /// Before painting a `by_line` block or finite-clipped multiline input: shapes any waiting
     /// lines inside its visible clip with no time budget, so a jump, scrollbar drag, `End` or
     /// restored session never paints interior lines blank for a frame; `fill_text` keeps its
@@ -537,3 +555,6 @@ mod tests;
 #[cfg(test)]
 #[path = "text_fill_editor_jump_tests.rs"]
 mod editor_jump_tests;
+#[cfg(test)]
+#[path = "text_retire_tests.rs"]
+mod retire_tests;
