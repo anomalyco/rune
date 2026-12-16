@@ -16,14 +16,15 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::types::{
     BufferAddress, BufferAsyncError, BufferDescriptor, BufferSize, BufferUsages,
     CopyExternalImageDestInfo, Extent3d, ExternalTextureDescriptor, Label, MapMode, MapRangeError,
-    Origin2d, Origin3d, QuerySetDescriptor, SamplerDescriptor, SubmissionIndex,
+    Origin3d, QuerySetDescriptor, SamplerDescriptor, SubmissionIndex,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
     TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use super::bindings::{
     GpuBuffer, GpuExternalTexture, GpuQuerySet, GpuQueue, GpuSampler, GpuTexture, GpuTextureView,
-    build_extent_3d, build_origin_2d, build_origin_3d, hot, js_error_message, js_obj, set_atom,
+    build_extent_3d, build_origin_2d, build_origin_3d, console_warn, hot, js_error_message, js_obj,
+    set_atom,
     set_bool, set_cached_str, set_f64, set_label, set_prop, set_u32, wasm_memory_buffer,
 };
 use super::cache::{Atom, texture_aspect_atom, with_atom, with_cached_str};
@@ -40,27 +41,7 @@ use super::{
 const MAP_READ_BIT: u32 = 1;
 const MAP_WRITE_BIT: u32 = 2;
 
-/// Source object for [`WebGpuQueue::copy_external_image_to_texture`], matching `rune-media`.
-#[derive(Clone, Debug)]
-pub enum ExternalImageSource {
-    VideoFrame(web_sys::VideoFrame),
-    ImageBitmap(web_sys::ImageBitmap),
-    HTMLCanvasElement(web_sys::HtmlCanvasElement),
-    OffscreenCanvas(web_sys::OffscreenCanvas),
-    HTMLVideoElement(web_sys::HtmlVideoElement),
-}
-
-impl ExternalImageSource {
-    fn as_js_value(&self) -> &JsValue { match self { Self::VideoFrame(v) => v.as_ref(), Self::ImageBitmap(v) => v.as_ref(), Self::HTMLCanvasElement(v) => v.as_ref(), Self::OffscreenCanvas(v) => v.as_ref(), Self::HTMLVideoElement(v) => v.as_ref() } }
-}
-
-/// Source descriptor for [`WebGpuQueue::copy_external_image_to_texture`].
-#[derive(Clone, Debug)]
-pub struct CopyExternalImageSourceInfo {
-    pub source: ExternalImageSource,
-    pub origin: Origin2d,
-    pub flip_y: bool,
-}
+pub use super::external::{CopyExternalImageSourceInfo, ExternalImageSource};
 
 struct MappedSession {
     offset: BufferAddress,
@@ -587,6 +568,14 @@ impl WebGpuQueue {
     /// Uploads a `VideoFrame`, `ImageBitmap`, `HtmlCanvasElement`, `OffscreenCanvas`, or
     /// `HtmlVideoElement` directly into `destination` with zero CPU pixel copy.
     pub fn copy_external_image_to_texture(&self, source: &CopyExternalImageSourceInfo, destination: CopyExternalImageDestInfo<&WebGpuTexture>, copy_size: Extent3d) {
+        if let Err(err) = self.try_copy_external_image_to_texture(source, destination, copy_size) {
+            console_warn(&format!("rune-gpu: copyExternalImageToTexture failed: {err}"));
+        }
+    }
+
+    /// Like [`Self::copy_external_image_to_texture`], returning `Err` instead of trapping when the
+    /// browser throws synchronously (for example `InvalidStateError` on a detached `ImageBitmap`).
+    pub fn try_copy_external_image_to_texture(&self, source: &CopyExternalImageSourceInfo, destination: CopyExternalImageDestInfo<&WebGpuTexture>, copy_size: Extent3d) -> Result<(), String> {
         let src_obj = js_obj();
         set_prop(&src_obj, Atom::Source, source.source.as_js_value());
         set_prop(&src_obj, Atom::Origin, build_origin_2d(source.origin).as_ref());
@@ -598,7 +587,8 @@ impl WebGpuQueue {
 
         self.inner
             .raw
-            .copy_external_image_to_texture(&src_obj, &dst_obj, &build_extent_3d(copy_size));
+            .copy_external_image_to_texture(&src_obj, &dst_obj, &build_extent_3d(copy_size))
+            .map_err(|err| js_error_message(&err))
     }
 
     /// Submits command buffers, tracks in-flight queue completion accurately (including render-only

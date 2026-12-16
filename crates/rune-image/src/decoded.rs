@@ -27,6 +27,8 @@ pub(crate) struct MipChain {
     mip1: Option<Mip>,
     _base_lease: procwatch::Lease,
     sub: OnceLock<(Box<[Mip]>, procwatch::Lease)>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+    web: Option<Box<crate::from_url::bitmap::WebBitmap>>,
     single_level: bool,
 }
 
@@ -37,25 +39,51 @@ impl MipChain {
             mip1: None,
             _base_lease: procwatch::Lease::empty(&IMAGE_CACHES_GAUGE),
             sub: OnceLock::new(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+            web: None,
             single_level: true,
         }
     }
 
     pub(crate) fn from_mip0(mip0: Mip) -> Self {
         let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
-        Self { mip0, mip1: None, _base_lease: lease, sub: OnceLock::new(), single_level: false }
+        Self {
+            mip0,
+            mip1: None,
+            _base_lease: lease,
+            sub: OnceLock::new(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+            web: None,
+            single_level: false,
+        }
     }
 
     /// Mip level 0 only (`ImageLimits::with_mips(false)`): `len() == 1`, never generates sub-mips.
     pub(crate) fn from_mip0_only(mip0: Mip) -> Self {
         let lease = IMAGE_CACHES_GAUGE.track(mip0.pixels.len());
-        Self { mip0, mip1: None, _base_lease: lease, sub: OnceLock::new(), single_level: true }
+        Self {
+            mip0,
+            mip1: None,
+            _base_lease: lease,
+            sub: OnceLock::new(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+            web: None,
+            single_level: true,
+        }
     }
 
     pub(crate) fn from_mip0_and_mip1(mip0: Mip, mip1: Mip) -> Self {
         let base_bytes = mip0.pixels.len().saturating_add(mip1.pixels.len());
         let lease = IMAGE_CACHES_GAUGE.track(base_bytes);
-        Self { mip0, mip1: Some(mip1), _base_lease: lease, sub: OnceLock::new(), single_level: false }
+        Self {
+            mip0,
+            mip1: Some(mip1),
+            _base_lease: lease,
+            sub: OnceLock::new(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+            web: None,
+            single_level: false,
+        }
     }
 
     pub(crate) fn from_eager(mut mips: Vec<Mip>) -> Self {
@@ -67,7 +95,57 @@ impl MipChain {
             let sub_lease = IMAGE_CACHES_GAUGE.track(sub_bytes);
             sub.set((mips.into_boxed_slice(), sub_lease)).ok();
         }
-        Self { mip0, mip1: None, _base_lease: lease, sub, single_level: false }
+        Self {
+            mip0,
+            mip1: None,
+            _base_lease: lease,
+            sub,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+            web: None,
+            single_level: false,
+        }
+    }
+
+    /// Lazy browser `ImageBitmap`-backed mip chain with zero upfront CPU pixel allocation.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+    pub(crate) fn from_web_bitmap(bitmap: crate::from_url::bitmap::WebBitmap) -> Self {
+        let single_level = bitmap.is_single_level();
+        Self {
+            mip0: Mip { width: 0, height: 0, pixels: Box::new([]) },
+            mip1: None,
+            _base_lease: procwatch::Lease::empty(&IMAGE_CACHES_GAUGE),
+            sub: OnceLock::new(),
+            web: Some(Box::new(bitmap)),
+            single_level,
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+    #[inline]
+    pub(crate) fn web_bitmap(&self) -> Option<&crate::from_url::bitmap::WebBitmap> {
+        self.web.as_deref()
+    }
+
+    /// Base mip-0 dimensions without materializing lazy CPU pixels.
+    #[inline]
+    pub(crate) fn base_size(&self) -> Option<[u32; 2]> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+        if let Some(web) = &self.web {
+            let [w, h] = web.size();
+            return (w > 0 && h > 0).then_some([w, h]);
+        }
+        (self.mip0.width > 0 && self.mip0.height > 0).then_some([self.mip0.width, self.mip0.height])
+    }
+
+    /// Dimensions `(width, height)` of mip `level` without materializing CPU pixel buffers.
+    #[inline]
+    pub(crate) fn mip_dimensions(&self, level: usize) -> Option<(u32, u32)> {
+        if level >= self.len() {
+            return None;
+        }
+        let [w, h] = self.base_size()?;
+        let (mw, mh) = mips::mip_dimensions(w, h, level);
+        (mw > 0 && mh > 0).then_some((mw, mh))
     }
 
     #[inline]
@@ -77,23 +155,27 @@ impl MipChain {
 
     #[inline]
     pub(crate) fn first(&self) -> Option<&Mip> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+        if self.web.is_some() {
+            return self.get(0);
+        }
         (!self.is_empty()).then_some(&self.mip0)
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        if self.is_empty() {
+        let Some([w, h]) = self.base_size() else {
             return 0;
-        }
+        };
         if self.single_level {
             return 1;
         }
-        mips::mip_count_for(self.mip0.width, self.mip0.height)
+        mips::mip_count_for(w, h)
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.mip0.width == 0 || self.mip0.height == 0
+        self.base_size().is_none()
     }
 
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
@@ -105,6 +187,10 @@ impl MipChain {
     /// CPU pixel bytes currently allocated by this mip chain (eager levels plus materialized tail).
     #[inline]
     pub(crate) fn materialized_bytes(&self) -> usize {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+        if let Some(web) = &self.web {
+            return web.materialized_bytes();
+        }
         let m1_bytes = self.mip1.as_ref().map_or(0, |m| m.pixels.len());
         let sub_bytes: usize = self
             .sub
@@ -119,6 +205,10 @@ impl MipChain {
 
     /// Borrows mip `level` zero-copy, lazily generating deferred sub-mips on first access.
     pub(crate) fn get(&self, level: usize) -> Option<&Mip> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser", not(target_feature = "atomics")))]
+        if let Some(web) = &self.web {
+            return web.get_mip(level);
+        }
         if level == 0 {
             return Some(&self.mip0);
         }
@@ -148,13 +238,11 @@ impl MipChain {
 
     #[inline]
     pub(crate) fn select_level(&self, drawn: [f32; 2]) -> Option<usize> {
-        if self.is_empty() {
-            return None;
-        }
+        let [w, h] = self.base_size()?;
         if self.single_level {
             return Some(0);
         }
-        mips::select_mip_level_for_size(self.mip0.width, self.mip0.height, drawn)
+        mips::select_mip_level_for_size(w, h, drawn)
     }
 
     #[inline]
@@ -164,10 +252,11 @@ impl MipChain {
         filter: place::ImageFilter,
         limit: u32,
     ) -> (usize, u32, u32) {
+        let [w, h] = self.base_size().unwrap_or([0, 0]);
         if self.single_level {
-            return (0, self.mip0.width, self.mip0.height);
+            return (0, w, h);
         }
-        mips::pick_mip_level_for_size(self.mip0.width, self.mip0.height, drawn, filter, limit)
+        mips::pick_mip_level_for_size(w, h, drawn, filter, limit)
     }
 }
 
@@ -212,7 +301,7 @@ impl Decoded {
         if let Some(b) = self.blocks.as_deref() {
             Some(b.size)
         } else {
-            self.mips.first().map(|m| [m.width, m.height])
+            self.mips.base_size()
         }
     }
 

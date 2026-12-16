@@ -137,6 +137,36 @@ impl Renderer {
         })
     }
 
+    /// Dedicated per-image multi-mip `Rgba8UnormSrgb` texture for WebGPU
+    /// `copyExternalImageToTexture` uploads (and GPU mip generation when `mip_level_count > 1`).
+    ///
+    /// Always includes `RENDER_ATTACHMENT` — even when `mip_level_count == 1` — as required by
+    /// WebGPU §16.2, keeping native [`Self::standalone_image_texture`] free of `RENDER_ATTACHMENT`
+    /// so Apple Silicon Metal stays in `MTLStorageMode::Shared`.
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn external_standalone_image_texture(
+        device: &rune_gpu::Device,
+        width: u32,
+        height: u32,
+        mip_level_count: u32,
+    ) -> rune_gpu::Texture {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::upload::worker::note_texture_created();
+        let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
+        device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("image external standalone texture"),
+            size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: mip_level_count.max(1),
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING
+                | rune_gpu::TextureUsages::COPY_DST
+                | rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: plain_view_formats(device, format),
+        })
+    }
+
     /// Dedicated block-compressed image texture (`ASTC` or `BC7`) holding loaded mip levels.
     pub fn block_image_texture(
         device: &rune_gpu::Device,
