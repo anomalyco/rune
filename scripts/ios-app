@@ -420,6 +420,8 @@ else
     <string>${ESC_MIN_OS}</string>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
+    <key>UIApplicationSupportsIndirectInputEvents</key>
+    <true/>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>

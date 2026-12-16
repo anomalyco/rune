@@ -25,6 +25,7 @@ use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::keys::MappedKey;
 use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::session::SessionSnapshot;
+use crate::platform::ios::trackpad::TrackpadOutput;
 
 /// Type-erased interface held by `RuneView` so Objective-C callbacks drive any `App<S>` without
 /// knowing `S`.
@@ -92,6 +93,7 @@ pub(in crate::platform::ios) trait IosApp {
         telemetry: crate::el::PointerTelemetry,
     ) -> bool;
     fn pointer_leave(&mut self) -> bool;
+    fn trackpad(&mut self, output: TrackpadOutput, mods: Mods);
     fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget;
     fn current_pointer_target(&self) -> crate::runtime::PointerTarget;
     fn system_context_menu_at(&self, x: f32, y: f32) -> Option<crate::SystemContextMenuTarget>;

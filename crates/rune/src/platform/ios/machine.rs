@@ -16,6 +16,7 @@ use super::keys::{HeldKeys, RepeatState};
 use super::lifecycle;
 use super::pacing::{DEFAULT_REFRESH_PERIOD_SECS, MIN_REFRESH_PERIOD_SECS};
 use super::touch::{self, TouchTracker};
+use super::trackpad::TrackpadState;
 
 mod detach;
 mod event;
@@ -168,6 +169,7 @@ pub(crate) struct State {
     pub(crate) network_status: Option<crate::NetworkStatus>,
     pub(crate) touches: TouchTracker,
     pub(crate) hovering: bool,
+    pub(crate) trackpad: TrackpadState,
     pub(crate) key_repeat: RepeatState,
     repeat_seq: Seq,
     pub(crate) held_keys: HeldKeys,
@@ -201,6 +203,7 @@ impl Default for State {
             network_status: None,
             touches: TouchTracker::default(),
             hovering: false,
+            trackpad: TrackpadState::default(),
             key_repeat: RepeatState::default(),
             repeat_seq: Seq::default(),
             held_keys: HeldKeys::default(),
@@ -643,6 +646,19 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if matches!(state.surface, Surface::Attached { .. }) && state.hovering {
                 state.hovering = false;
                 effects.push(Effect::PointerLeave);
+            }
+        }
+        Event::Trackpad(raw) => {
+            if !matches!(state.surface, Surface::Attached { .. }) || !state.foreground {
+                return effects;
+            }
+            let mut emitted = false;
+            for output in state.trackpad.step(raw) {
+                effects.push(Effect::Trackpad(output));
+                emitted = true;
+            }
+            if emitted {
+                ensure_link_running(state, &mut effects);
             }
         }
         event @ (Event::KeyDown(_) | Event::KeyChanged(_) | Event::KeyUp(_) | Event::KeyRepeatTimer(_)) => {

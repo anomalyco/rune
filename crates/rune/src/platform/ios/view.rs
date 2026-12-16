@@ -53,6 +53,7 @@ mod share;
 mod step;
 mod tint;
 mod top;
+mod trackpad;
 mod uiview;
 
 #[cfg(feature = "accessibility")]
@@ -107,6 +108,7 @@ struct ViewCell {
     text_host: RefCell<TextInputHost>,
     selection_host: RefCell<selection::SelectionUiHost>,
     pointer_host: RefCell<pointer::PointerHost>,
+    trackpad_host: RefCell<trackpad::TrackpadHost>,
     context_menu_host: RefCell<context_menu::ContextMenuHost>,
     drag_drop_host: RefCell<drag_drop::DragDropHost>,
     large_content_host: RefCell<large_content::LargeContentHost>,
@@ -318,6 +320,9 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup attaching `UIHoverGestureRecognizer` and
     // `UIPointerInteraction` (iPadOS 13.4+) when available on the running OS.
     let pointer_host = unsafe { pointer::PointerHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching indirect-only trackpad scroll, pinch, and
+    // rotation recognizers (iPhone Mirroring / iPadOS) when supported on the running OS.
+    let trackpad_host = unsafe { trackpad::TrackpadHost::attach(&*view, Arc::clone(&slot)) };
     // SAFETY: main-thread UIKit setup attaching `UIContextMenuInteraction` (iOS 13+).
     let context_menu_host =
         unsafe { context_menu::ContextMenuHost::attach(&*view, Arc::clone(&slot)) };
@@ -367,6 +372,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         text_host: RefCell::new(TextInputHost::default()),
         selection_host: RefCell::new(selection::SelectionUiHost::default()),
         pointer_host: RefCell::new(pointer_host),
+        trackpad_host: RefCell::new(trackpad_host),
         context_menu_host: RefCell::new(context_menu_host),
         drag_drop_host: RefCell::new(drag_drop_host),
         large_content_host: RefCell::new(large_content_host),
