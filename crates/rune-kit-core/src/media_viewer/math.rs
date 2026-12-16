@@ -86,6 +86,9 @@ pub fn clamp_camera(camera: ViewerCamera, min_zoom: f32, max_zoom: f32) -> Viewe
 /// under `camera`.
 pub fn displayed_media_rect(stage: MediaRect, camera: ViewerCamera) -> MediaRect {
     let cam = clamp_camera(camera, 1.0, f32::MAX);
+    if stage.is_empty() {
+        return MediaRect::new(stage.x, stage.y, 0.0, 0.0);
+    }
     let z = f64::from(cam.zoom);
     let sw = f64::from(stage.width);
     let sh = f64::from(stage.height);
@@ -103,7 +106,8 @@ pub fn displayed_media_rect(stage: MediaRect, camera: ViewerCamera) -> MediaRect
 /// round-trips preserve sub-pixel precision across all aspect ratios, letterbox margins, and zoom
 /// levels.
 pub fn screen_to_media(screen_pt: [f32; 2], stage: MediaRect, camera: ViewerCamera) -> [f32; 2] {
-    if stage.width <= 0.0 || stage.height <= 0.0 || !camera.zoom.is_finite() || camera.zoom <= 0.0 {
+    let cam = clamp_camera(camera, 1.0, f32::MAX);
+    if stage.is_empty() {
         return [0.0, 0.0];
     }
     let sx = f64::from(screen_pt[0]);
@@ -112,13 +116,13 @@ pub fn screen_to_media(screen_pt: [f32; 2], stage: MediaRect, camera: ViewerCame
     let sty = f64::from(stage.y);
     let stw = f64::from(stage.width);
     let sth = f64::from(stage.height);
-    let z = f64::from(camera.zoom);
-    let px = f64::from(camera.pan[0]);
-    let py = f64::from(camera.pan[1]);
+    let z = f64::from(cam.zoom);
+    let px = f64::from(cam.pan[0]);
+    let py = f64::from(cam.pan[1]);
 
-    let u = (0.5 + px) + ((sx - stx) / stw - 0.5) / z;
-    let v = (0.5 + py) + ((sy - sty) / sth - 0.5) / z;
-    [u as f32, v as f32]
+    let u = ((0.5 + px) + ((sx - stx) / stw - 0.5) / z) as f32;
+    let v = ((0.5 + py) + ((sy - sty) / sth - 0.5) / z) as f32;
+    [if u.is_finite() { u } else { 0.0 }, if v.is_finite() { v } else { 0.0 }]
 }
 
 /// Maps a viewer-local screen point `[x, y]` into a clamped [`NormPoint`] inside `[0.0, 1.0]^2`.
@@ -135,8 +139,12 @@ pub fn screen_to_media_clamped(
 /// Maps a normalized source-media coordinate `[u, v]` back into viewer-local logical points for
 /// `stage` under `camera`.
 pub fn media_to_screen(media_pt: [f32; 2], stage: MediaRect, camera: ViewerCamera) -> [f32; 2] {
-    if stage.width <= 0.0 || stage.height <= 0.0 || !camera.zoom.is_finite() || camera.zoom <= 0.0 {
-        return [stage.x, stage.y];
+    let cam = clamp_camera(camera, 1.0, f32::MAX);
+    if stage.is_empty() {
+        return [
+            if stage.x.is_finite() { stage.x } else { 0.0 },
+            if stage.y.is_finite() { stage.y } else { 0.0 },
+        ];
     }
     let u = f64::from(media_pt[0]);
     let v = f64::from(media_pt[1]);
@@ -144,13 +152,13 @@ pub fn media_to_screen(media_pt: [f32; 2], stage: MediaRect, camera: ViewerCamer
     let sty = f64::from(stage.y);
     let stw = f64::from(stage.width);
     let sth = f64::from(stage.height);
-    let z = f64::from(camera.zoom);
-    let px = f64::from(camera.pan[0]);
-    let py = f64::from(camera.pan[1]);
+    let z = f64::from(cam.zoom);
+    let px = f64::from(cam.pan[0]);
+    let py = f64::from(cam.pan[1]);
 
-    let sx = stx + stw * (0.5 + (u - (0.5 + px)) * z);
-    let sy = sty + sth * (0.5 + (v - (0.5 + py)) * z);
-    [sx as f32, sy as f32]
+    let sx = (stx + stw * (0.5 + (u - (0.5 + px)) * z)) as f32;
+    let sy = (sty + sth * (0.5 + (v - (0.5 + py)) * z)) as f32;
+    [if sx.is_finite() { sx } else { stage.x }, if sy.is_finite() { sy } else { stage.y }]
 }
 
 /// Projects a normalized [`NormPoint`] onto pixel coordinates of an export frame of dimensions
@@ -187,15 +195,21 @@ pub fn zoom_camera_at(
 ) -> ViewerCamera {
     let min_z = if min_zoom.is_finite() && min_zoom >= 1.0 { min_zoom } else { DEFAULT_MIN_ZOOM };
     let max_z = if max_zoom.is_finite() && max_zoom >= min_z { max_zoom } else { DEFAULT_MAX_ZOOM.max(min_z) };
-    let clamped_zoom = if next_zoom.is_finite() { next_zoom.clamp(min_z, max_z) } else { camera.zoom.clamp(min_z, max_z) };
+    let cam = clamp_camera(camera, min_z, max_z);
+    let clamped_zoom = if next_zoom.is_finite() { next_zoom.clamp(min_z, max_z) } else { cam.zoom };
 
-    if stage.width <= 0.0 || stage.height <= 0.0 {
-        return clamp_camera(ViewerCamera { zoom: clamped_zoom, pan: camera.pan }, min_z, max_z);
+    if stage.is_empty() {
+        return clamp_camera(ViewerCamera { zoom: clamped_zoom, pan: cam.pan }, min_z, max_z);
     }
 
-    let [u, v] = screen_to_media(screen_anchor, stage, camera);
-    let nx = (f64::from(screen_anchor[0]) - f64::from(stage.x)) / f64::from(stage.width) - 0.5;
-    let ny = (f64::from(screen_anchor[1]) - f64::from(stage.y)) / f64::from(stage.height) - 0.5;
+    let center = stage.center();
+    let anchor = [
+        if screen_anchor[0].is_finite() { screen_anchor[0] } else { center[0] },
+        if screen_anchor[1].is_finite() { screen_anchor[1] } else { center[1] },
+    ];
+    let [u, v] = screen_to_media(anchor, stage, cam);
+    let nx = (f64::from(anchor[0]) - f64::from(stage.x)) / f64::from(stage.width) - 0.5;
+    let ny = (f64::from(anchor[1]) - f64::from(stage.y)) / f64::from(stage.height) - 0.5;
     let nz = f64::from(clamped_zoom);
     let next_pan_x = (f64::from(u) - 0.5 - nx / nz) as f32;
     let next_pan_y = (f64::from(v) - 0.5 - ny / nz) as f32;
@@ -213,11 +227,13 @@ pub fn pan_camera_by(
     max_zoom: f32,
 ) -> ViewerCamera {
     let cam = clamp_camera(camera, min_zoom, max_zoom);
-    if stage.width <= 0.0 || stage.height <= 0.0 || cam.zoom <= 1.0 {
+    if stage.is_empty() || cam.zoom <= 1.0 {
         return cam;
     }
-    let dx_norm = (f64::from(delta_px[0]) / (f64::from(stage.width) * f64::from(cam.zoom))) as f32;
-    let dy_norm = (f64::from(delta_px[1]) / (f64::from(stage.height) * f64::from(cam.zoom))) as f32;
+    let dx = if delta_px[0].is_finite() { delta_px[0] } else { 0.0 };
+    let dy = if delta_px[1].is_finite() { delta_px[1] } else { 0.0 };
+    let dx_norm = (f64::from(dx) / (f64::from(stage.width) * f64::from(cam.zoom))) as f32;
+    let dy_norm = (f64::from(dy) / (f64::from(stage.height) * f64::from(cam.zoom))) as f32;
     clamp_camera(
         ViewerCamera { zoom: cam.zoom, pan: [cam.pan[0] - dx_norm, cam.pan[1] - dy_norm] },
         min_zoom,
@@ -390,6 +406,13 @@ pub fn pane_at_point(pt: [f32; 2], layout: &ViewerLayout) -> Option<&PaneLayout>
             return Some(&layout.primary);
         }
         None
+    } else if layout.mode == ViewerMode::SplitWipe
+        && let Some(sec) = &layout.secondary
+        && !sec.clip.is_empty()
+        && sec.clip.contains(pt)
+        && (layout.primary.clip.is_empty() || !layout.primary.clip.contains(pt))
+    {
+        Some(sec)
     } else if layout.primary.stage.contains(pt) || layout.primary.outer.contains(pt) {
         Some(&layout.primary)
     } else {

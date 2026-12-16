@@ -368,10 +368,18 @@ impl MediaViewerState {
                     tx.live_only();
                     flags
                 }
-                MediaViewerPhase::Erasing { slot, .. } => {
-                    let stage = self.stage_for_slot(&layout, slot);
+                MediaViewerPhase::Erasing { slot: mut active_slot, .. } => {
+                    if self.mode == ViewerMode::SplitWipe
+                        && let Some(pane) = pane_at_point([d.x, d.y], &layout)
+                    {
+                        active_slot = pane.slot;
+                        if let MediaViewerPhase::Erasing { slot, .. } = &mut self.phase {
+                            *slot = active_slot;
+                        }
+                    }
+                    let stage = self.stage_for_slot(&layout, active_slot);
                     let pt = screen_to_media_clamped([d.x, d.y], stage, self.camera, 1.0);
-                    self.eraser_preview = Some((slot, pt));
+                    self.eraser_preview = Some((active_slot, pt));
                     self.run_phase_event(MediaViewerEvent::EraseMove { at: pt }, tx)
                 }
                 MediaViewerPhase::Idle => DragOutcomeFlags::default(),
@@ -493,15 +501,10 @@ impl MediaViewerState {
                         } else {
                             self.playhead
                         };
-                    let target_slot = if self.mode == ViewerMode::Single {
-                        MediaSlot::Shared
-                    } else {
-                        slot
-                    };
                     let hit = erase_annotations_along_segment(
                         &mut self.annotations,
                         target_frame,
-                        target_slot,
+                        slot,
                         from.xy(),
                         to.xy(),
                         self.eraser_radius,

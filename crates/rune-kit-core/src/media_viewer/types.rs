@@ -60,7 +60,14 @@ impl AspectRatio {
     /// Creates a validated aspect ratio. Falls back to [`Self::HD_16_9`] if either dimension is
     /// non-finite or non-positive.
     pub fn new(width: f32, height: f32) -> Self {
-        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+        let ratio = width / height;
+        if width.is_finite()
+            && height.is_finite()
+            && width > 0.0
+            && height > 0.0
+            && ratio.is_finite()
+            && ratio > 0.0
+        {
             Self { width, height }
         } else {
             Self::HD_16_9
@@ -75,8 +82,15 @@ impl AspectRatio {
     /// Numeric `width / height` ratio (always finite and strictly positive).
     #[inline]
     pub fn ratio(self) -> f32 {
-        if self.width.is_finite() && self.height.is_finite() && self.width > 0.0 && self.height > 0.0 {
-            self.width / self.height
+        let ratio = self.width / self.height;
+        if self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+            && ratio.is_finite()
+            && ratio > 0.0
+        {
+            ratio
         } else {
             16.0 / 9.0
         }
@@ -145,10 +159,15 @@ impl MediaRect {
             && pt[1] <= self.bottom()
     }
 
-    /// True if width or height is zero.
+    /// True if any coordinate is non-finite, or width or height is non-positive.
     #[inline]
     pub fn is_empty(self) -> bool {
-        self.width <= 0.0 || self.height <= 0.0
+        !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
     }
 
     /// Converts to `[x, y, width, height]`.

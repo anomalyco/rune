@@ -1,4 +1,4 @@
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Shape, col, el};
 
 use super::*;
 use crate::Kit;
@@ -588,4 +588,354 @@ fn headless_runtime_draw_erase_undo_and_keyboard_shortcuts() {
     rt.key(KeyEvent { key: Key::Text("g".into()), mods: Mods::default() });
     rt.frame(0.016);
     assert!(!rt.state.viewer.ghost_config().enabled);
+}
+
+#[test]
+fn ghost_visibility_survives_nan_opacities_and_extreme_i64_frames() {
+    use super::paint::{AnnotationPaintInput, OverlaySlotFilter, ViewerTheme, build_annotation_shape};
+
+    let wide_cfg = GhostConfig::symmetric(u32::MAX);
+    assert_eq!(evaluate_ghost_visibility(i64::MIN, 0, i64::MAX, &wide_cfg), None);
+    assert_eq!(evaluate_ghost_visibility(i64::MAX, 0, i64::MIN, &wide_cfg), None);
+    let max_held = evaluate_ghost_visibility(i64::MIN, u32::MAX, i64::MIN + i64::from(u32::MAX), &wide_cfg)
+        .expect("max held visible");
+    assert_eq!(max_held.kind, GhostKind::Held { age: u32::MAX });
+    assert!((max_held.opacity_scale - 1.0).abs() < 1e-6);
+    assert_eq!(
+        evaluate_ghost_visibility(i64::MAX, 10, i64::MAX, &wide_cfg).map(|v| v.kind),
+        Some(GhostKind::Active)
+    );
+    let cfg3 = GhostConfig::symmetric(3);
+    assert_eq!(
+        evaluate_ghost_visibility(i64::MAX, 10, i64::MAX - 2, &cfg3).map(|v| v.kind),
+        Some(GhostKind::After { distance: 2 })
+    );
+    assert_eq!(
+        evaluate_ghost_visibility(i64::MIN, 1, i64::MIN + 2, &cfg3).map(|v| v.kind),
+        Some(GhostKind::Before { distance: 1 })
+    );
+
+    let nan_cfg = GhostConfig {
+        enabled: true,
+        frames_before: 2,
+        frames_after: 2,
+        max_opacity: f32::NAN,
+        min_opacity: f32::INFINITY,
+        ..GhostConfig::default()
+    };
+    let near = evaluate_ghost_visibility(10, 0, 11, &nan_cfg).expect("near ghost");
+    let far = evaluate_ghost_visibility(10, 0, 12, &nan_cfg).expect("far ghost");
+    assert!((near.opacity_scale - DEFAULT_GHOST_MAX_OPACITY).abs() < 1e-6);
+    assert!((far.opacity_scale - DEFAULT_GHOST_MIN_OPACITY).abs() < 1e-6);
+
+    let low_max_cfg = GhostConfig {
+        enabled: true,
+        frames_before: 2,
+        max_opacity: 0.08,
+        min_opacity: f32::NAN,
+        ..GhostConfig::default()
+    };
+    let low_far = evaluate_ghost_visibility(10, 0, 12, &low_max_cfg).expect("low max far ghost");
+    assert!((low_far.opacity_scale - 0.08).abs() < 1e-6);
+
+    let mut state = MediaViewerState::new();
+    state.set_ghost_config(low_max_cfg);
+    assert!((state.ghost_config().max_opacity - 0.08).abs() < 1e-6);
+    assert!((state.ghost_config().min_opacity - 0.08).abs() < 1e-6);
+    state.set_ghost_config(GhostConfig {
+        max_opacity: f32::NEG_INFINITY,
+        min_opacity: f32::NAN,
+        ..GhostConfig::default()
+    });
+    assert!((state.ghost_config().max_opacity - DEFAULT_GHOST_MAX_OPACITY).abs() < 1e-6);
+    assert!((state.ghost_config().min_opacity - DEFAULT_GHOST_MIN_OPACITY).abs() < 1e-6);
+
+    let base = AnnotationStroke::new(
+        AnnotationId(1),
+        0,
+        AnnotationKind::Line { start: NormPoint::new(0.2, 0.5), end: NormPoint::new(0.4, 0.5) },
+        Color::WHITE,
+        DEFAULT_STROKE_WIDTH,
+    );
+    let far_line = AnnotationStroke::new(
+        AnnotationId(2),
+        0,
+        AnnotationKind::Line { start: NormPoint::new(0.2, 0.9), end: NormPoint::new(0.4, 0.9) },
+        Color::WHITE,
+        DEFAULT_STROKE_WIDTH,
+    );
+    let mut anns = vec![
+        AnnotationStroke { stroke_width: f32::NAN, ..base.clone() },
+        AnnotationStroke { stroke_width: f32::INFINITY, ..far_line },
+        AnnotationStroke { id: AnnotationId(3), stroke_width: -10.0, ..base.clone() },
+    ];
+    let mut next_id = 10;
+    assert!(erase_annotations_along_segment(
+        &mut anns,
+        0,
+        MediaSlot::Primary,
+        [0.3, 0.45],
+        [0.3, 0.55],
+        DEFAULT_ERASER_RADIUS,
+        AspectRatio::HD_16_9,
+        EraseMode::WholeStroke,
+        &mut next_id,
+    ));
+    assert_eq!(anns.iter().map(|s| s.id).collect::<Vec<_>>(), vec![AnnotationId(2)]);
+
+    let paint_one = |strokes: &[AnnotationStroke], active: Option<&AnnotationStroke>| {
+        build_annotation_shape(
+            Shape::new(),
+            &AnnotationPaintInput {
+                annotations: strokes,
+                active_stroke: active,
+                current_frame: 0,
+                ghost: &GhostConfig::default(),
+                stage_size: [400.0, 200.0],
+                camera: ViewerCamera::FIT,
+                filter: OverlaySlotFilter::PrimaryAndShared,
+                eraser_preview: None,
+                theme: ViewerTheme::default(),
+            },
+        )
+    };
+    let expected = paint_one(&[base.clone()], None);
+    assert!(!expected.is_empty());
+    let nan_alpha = AnnotationStroke { color: Color { a: f32::NAN, ..Color::WHITE }, ..base.clone() };
+    let inf_opacity = AnnotationStroke { opacity: f32::INFINITY, ..base.clone() };
+    let nan_width = AnnotationStroke { stroke_width: f32::NAN, ..base.clone() };
+    let inf_width = AnnotationStroke { stroke_width: f32::INFINITY, ..base };
+    assert!(paint_one(&[nan_alpha.clone()], None).is_empty());
+    assert!(paint_one(&[], Some(&nan_alpha)).is_empty());
+    assert!(paint_one(&[inf_opacity.clone()], None).is_empty());
+    assert!(paint_one(&[], Some(&inf_opacity)).is_empty());
+    assert_eq!(paint_one(&[nan_width.clone()], None), expected);
+    assert_eq!(paint_one(&[], Some(&nan_width)), expected);
+    assert_eq!(paint_one(&[inf_width], None), expected);
+}
+
+#[test]
+fn extreme_aspect_ratios_and_non_finite_camera_or_stage_inputs_stay_finite() {
+    assert_eq!(AspectRatio::new(f32::MAX, f32::MIN_POSITIVE), AspectRatio::HD_16_9);
+    assert_eq!(AspectRatio::new(f32::MIN_POSITIVE, f32::MAX), AspectRatio::HD_16_9);
+    assert_eq!(AspectRatio::new(f32::NAN, 9.0), AspectRatio::HD_16_9);
+    assert_eq!(AspectRatio::new(-16.0, -9.0), AspectRatio::HD_16_9);
+    assert!((AspectRatio { width: f32::MAX, height: f32::MIN_POSITIVE }.ratio() - 16.0 / 9.0).abs() < 1e-6);
+    assert!((AspectRatio { width: f32::MIN_POSITIVE, height: f32::MAX }.ratio() - 16.0 / 9.0).abs() < 1e-6);
+
+    assert!(MediaRect { x: f32::NAN, y: 0.0, width: 10.0, height: 10.0 }.is_empty());
+    assert!(MediaRect { x: 0.0, y: f32::INFINITY, width: 10.0, height: 10.0 }.is_empty());
+    assert!(MediaRect { x: 0.0, y: 0.0, width: f32::NAN, height: 10.0 }.is_empty());
+    assert!(MediaRect { x: 0.0, y: 0.0, width: 10.0, height: f32::NEG_INFINITY }.is_empty());
+    assert!(MediaRect { x: 0.0, y: 0.0, width: -1.0, height: 10.0 }.is_empty());
+    assert!(!MediaRect::new(0.0, 0.0, 10.0, 10.0).is_empty());
+
+    let bad_stage = MediaRect { x: f32::NAN, y: 12.0, width: 800.0, height: 450.0 };
+    let bad_cam = ViewerCamera { zoom: f32::NAN, pan: [f32::INFINITY, f32::NEG_INFINITY] };
+    let disp = displayed_media_rect(bad_stage, bad_cam);
+    assert!(disp.x == 0.0 && disp.y == 12.0 && disp.width == 0.0 && disp.height == 0.0);
+    assert_eq!(screen_to_media([100.0, 100.0], bad_stage, bad_cam), [0.0, 0.0]);
+    assert_eq!(media_to_screen([0.5, 0.5], bad_stage, bad_cam), [0.0, 12.0]);
+
+    let stage = MediaRect::new(0.0, 0.0, 800.0, 450.0);
+    let sm = screen_to_media(stage.center(), stage, bad_cam);
+    let ms = media_to_screen([0.5, 0.5], stage, bad_cam);
+    assert!((sm[0] - 0.5).abs() < 1e-6 && (sm[1] - 0.5).abs() < 1e-6);
+    assert!((ms[0] - 400.0).abs() < 1e-4 && (ms[1] - 225.0).abs() < 1e-4);
+
+    let zoomed = ViewerCamera { zoom: 4.0, pan: [0.2, -0.1] };
+    let z_nan = zoom_camera_at(zoomed, 4.0, [f32::NAN, f32::INFINITY], stage, 1.0, 16.0);
+    assert!((z_nan.pan[0] - 0.2).abs() < 1e-5 && (z_nan.pan[1] + 0.1).abs() < 1e-5);
+    assert_eq!(pan_camera_by(zoomed, [f32::NAN, f32::INFINITY], stage, 1.0, 16.0), zoomed);
+    assert_eq!(zoom_camera_at(bad_cam, f32::NAN, [f32::NAN, f32::NAN], bad_stage, 1.0, 16.0), ViewerCamera::FIT);
+    assert_eq!(pan_camera_by(zoomed, [50.0, 50.0], bad_stage, 1.0, 16.0), zoomed);
+
+    let wipe_at = |pos| {
+        compute_viewer_layout(
+            [1000.0, 700.0],
+            AspectRatio::HD_16_9,
+            ViewerMode::SplitWipe,
+            ViewerCamera::FIT,
+            pos,
+            WipeOrientation::Vertical,
+            8.0,
+        )
+    };
+    let wipe_half = wipe_at(0.5);
+    assert_eq!(pane_at_point([250.0, 350.0], &wipe_half).map(|p| p.slot), Some(MediaSlot::Primary));
+    assert_eq!(pane_at_point([500.0, 350.0], &wipe_half).map(|p| p.slot), Some(MediaSlot::Primary));
+    assert_eq!(pane_at_point([750.0, 350.0], &wipe_half).map(|p| p.slot), Some(MediaSlot::Secondary));
+    assert_eq!(pane_at_point([0.0, 350.0], &wipe_at(0.0)).map(|p| p.slot), Some(MediaSlot::Secondary));
+    assert_eq!(pane_at_point([1000.0, 350.0], &wipe_at(1.0)).map(|p| p.slot), Some(MediaSlot::Primary));
+}
+
+#[test]
+fn mid_gesture_mutations_slot_scoped_erasing_and_escape_wipe_callback_stay_consistent() {
+    struct App {
+        viewer: MediaViewerState,
+        ann_changes: usize,
+        wipe_events: Vec<f32>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col().size(1000.0, 700.0).child(
+            MediaViewer::new(|s: &mut App| &mut s.viewer, el())
+                .secondary(el())
+                .key("mv")
+                .on_wipe_change(|s: &mut App, pos, _| s.wipe_events.push(pos))
+                .on_annotation_change(|s: &mut App, _| s.ann_changes += 1)
+                .build(&s.viewer, [1000.0, 700.0], &k),
+        )
+    }
+
+    let line = |id: u64, frame: i64, slot: MediaSlot, x0: f32, x1: f32, y: f32| {
+        AnnotationStroke::new(
+            AnnotationId(id),
+            frame,
+            AnnotationKind::Line { start: NormPoint::new(x0, y), end: NormPoint::new(x1, y) },
+            Color::WHITE,
+            0.005,
+        )
+        .slot(slot)
+    };
+
+    let mut viewer = MediaViewerState::new().with_tool(AnnotationTool::Eraser);
+    viewer.set_erase_mode(EraseMode::WholeStroke);
+    viewer.add_annotation(line(1, 0, MediaSlot::Primary, 0.4, 0.6, 0.5));
+    viewer.add_annotation(line(2, 0, MediaSlot::Shared, 0.4, 0.6, 0.5));
+    viewer.add_annotation(line(3, 0, MediaSlot::Secondary, 0.4, 0.6, 0.5));
+    let mut rt = Runtime::new(
+        App { viewer, ann_changes: 0, wipe_events: Vec::new() },
+        view,
+        (1000.0, 700.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let ids = |rt: &Runtime<App>| rt.state.viewer.annotations().iter().map(|a| a.id.0).collect::<Vec<_>>();
+    let down = |rt: &mut Runtime<App>, x: f32, y: f32| { rt.pointer_down(x, y); rt.frame(0.016); };
+    let mv = |rt: &mut Runtime<App>, x: f32, y: f32| { rt.pointer_move(x, y); rt.frame(0.016); };
+    let up = |rt: &mut Runtime<App>, x: f32, y: f32| { rt.pointer_up(x, y); rt.frame(1.0); };
+    let key = |rt: &mut Runtime<App>, k: Key| { rt.key(KeyEvent { key: k, mods: Mods::default() }); rt.frame(0.016); };
+
+    // Single mode erases Primary and Shared while leaving hidden Secondary intact.
+    down(&mut rt, 500.0, 310.0);
+    mv(&mut rt, 500.0, 390.0);
+    up(&mut rt, 500.0, 390.0);
+    assert_eq!(ids(&rt), vec![3]);
+    assert_eq!(rt.state.ann_changes, 1);
+
+    // SplitWipe updates erasing slot across the divider during Phase::Move.
+    rt.state.viewer.clear_all_annotations();
+    rt.state.viewer.set_mode(ViewerMode::SplitWipe);
+    rt.state.viewer.set_wipe_position(0.5);
+    for (id, slot, x0, x1) in [
+        (10, MediaSlot::Primary, 0.2, 0.3),
+        (11, MediaSlot::Secondary, 0.2, 0.3),
+        (12, MediaSlot::Secondary, 0.7, 0.8),
+        (13, MediaSlot::Primary, 0.7, 0.8),
+    ] {
+        rt.state.viewer.add_annotation(line(id, 0, slot, x0, x1, 0.5));
+    }
+    rt.frame(1.0);
+    down(&mut rt, 250.0, 310.0);
+    for (x, y) in [(250.0, 390.0), (250.0, 560.0), (750.0, 560.0), (750.0, 310.0)] {
+        mv(&mut rt, x, y);
+    }
+    up(&mut rt, 750.0, 310.0);
+    assert_eq!(ids(&rt), vec![11, 13]);
+
+    // StepFrames and SetMode settle active erasing and emit on_annotation_change once.
+    rt.state.viewer.clear_all_annotations();
+    rt.state.viewer.set_mode(ViewerMode::Single);
+    rt.state.viewer.add_annotation(line(20, 0, MediaSlot::Primary, 0.2, 0.3, 0.5));
+    for (trigger, expected_mode) in [(Key::Right, ViewerMode::Single), (Key::Text("3".into()), ViewerMode::SplitWipe)] {
+        rt.state.viewer.set_playhead(0);
+        rt.frame(1.0);
+        let before = rt.state.ann_changes;
+        down(&mut rt, 250.0, 310.0);
+        mv(&mut rt, 250.0, 390.0);
+        key(&mut rt, trigger);
+        assert_eq!(rt.state.viewer.mode(), expected_mode);
+        assert!(matches!(rt.state.viewer.phase(), MediaViewerPhase::Idle));
+        assert_eq!(rt.state.ann_changes, before + 1);
+        up(&mut rt, 250.0, 390.0);
+        assert_eq!(rt.state.ann_changes, before + 1);
+        assert!(rt.state.viewer.undo() && ids(&rt) == vec![20]);
+    }
+
+    // Direct mutations settle Drawing/Erasing; set_mode resets incompatible wipe/pan phases.
+    let assert_drawing_settled = |rt: &mut Runtime<App>, mutate: &dyn Fn(&mut MediaViewerState)| {
+        rt.state.viewer.set_tool(AnnotationTool::Pen);
+        rt.frame(1.0);
+        down(rt, 200.0, 350.0);
+        assert!(rt.state.viewer.phase().is_drawing() && rt.state.viewer.active_stroke.is_some());
+        mutate(&mut rt.state.viewer);
+        assert!(matches!(rt.state.viewer.phase(), MediaViewerPhase::Idle));
+        assert!(rt.state.viewer.active_stroke.is_none());
+        up(rt, 200.0, 350.0);
+    };
+    rt.state.viewer.set_tool(AnnotationTool::Pen);
+    rt.frame(1.0);
+    down(&mut rt, 200.0, 350.0);
+    rt.state.viewer.set_secondary_frame_offset(0);
+    assert!(rt.state.viewer.phase().is_drawing());
+    rt.state.viewer.set_secondary_frame_offset(4);
+    assert!(matches!(rt.state.viewer.phase(), MediaViewerPhase::Idle));
+    up(&mut rt, 200.0, 350.0);
+    assert_drawing_settled(&mut rt, &|v| v.set_tool(AnnotationTool::Navigate));
+    assert_drawing_settled(&mut rt, &|v| v.add_annotation(line(30, 2, MediaSlot::Primary, 0.1, 0.2, 0.2)));
+    assert_drawing_settled(&mut rt, &|v| { v.clear_frame_annotations(2); });
+    assert_drawing_settled(&mut rt, &|v| { v.clear_all_annotations(); });
+    assert_drawing_settled(&mut rt, &|v| { v.undo(); });
+    assert_drawing_settled(&mut rt, &|v| { v.redo(); });
+
+    rt.state.viewer.clear_all_annotations();
+    rt.state.viewer.set_mode(ViewerMode::Single);
+    rt.state.viewer.set_playhead(0);
+    rt.state.viewer.add_annotation(line(40, 0, MediaSlot::Primary, 0.2, 0.3, 0.5));
+    rt.state.viewer.set_tool(AnnotationTool::Eraser);
+    rt.frame(1.0);
+    down(&mut rt, 250.0, 310.0);
+    mv(&mut rt, 250.0, 390.0);
+    assert!(rt.state.viewer.undo() && ids(&rt) == vec![40]);
+    assert!(matches!(rt.state.viewer.phase(), MediaViewerPhase::Idle) && rt.state.viewer.erase_snapshot.is_none());
+    up(&mut rt, 250.0, 390.0);
+
+    rt.state.viewer.set_mode(ViewerMode::SplitWipe);
+    rt.state.viewer.set_wipe_position(0.5);
+    rt.frame(1.0);
+    down(&mut rt, 500.0, 350.0);
+    assert!(rt.state.viewer.phase().is_dragging_wipe());
+    rt.state.viewer.set_mode(ViewerMode::TwoUp);
+    assert!(matches!(rt.state.viewer.phase(), MediaViewerPhase::Idle));
+    up(&mut rt, 500.0, 350.0);
+
+    rt.state.viewer.set_tool(AnnotationTool::Navigate);
+    rt.frame(1.0);
+    down(&mut rt, 750.0, 350.0);
+    assert!(matches!(rt.state.viewer.phase(), MediaViewerPhase::Panning { slot: MediaSlot::Secondary, .. }));
+    rt.state.viewer.set_mode(ViewerMode::Single);
+    assert!(matches!(rt.state.viewer.phase(), MediaViewerPhase::Idle));
+    up(&mut rt, 750.0, 350.0);
+
+    // Escape emits on_wipe_change only when cancelling DraggingWipe restores a changed position.
+    rt.state.viewer.set_mode(ViewerMode::SplitWipe);
+    rt.state.viewer.set_wipe_position(0.5);
+    rt.frame(1.0);
+    let wipe_before_noop = rt.state.wipe_events.len();
+    down(&mut rt, 500.0, 350.0);
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.wipe_events.len(), wipe_before_noop);
+    up(&mut rt, 500.0, 350.0);
+
+    down(&mut rt, 500.0, 350.0);
+    mv(&mut rt, 250.0, 350.0);
+    let wipe_before_esc = rt.state.wipe_events.len();
+    key(&mut rt, Key::Escape);
+    assert!((rt.state.viewer.wipe_position() - 0.5).abs() < 0.01);
+    assert_eq!(rt.state.wipe_events.len(), wipe_before_esc + 1);
+    assert!((*rt.state.wipe_events.last().expect("restored wipe event") - 0.5).abs() < 0.01);
+    up(&mut rt, 250.0, 350.0);
 }

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use rune::{Color, LiveShape, Shape};
 
-use super::annotation::visible_annotations_for_frame;
+use super::annotation::{sanitize_ghost_opacities, visible_annotations_for_frame};
 use super::machine::MediaViewerPhase;
 use super::math::{
     clamp_camera, compute_viewer_layout, media_to_screen, pan_camera_by, pane_at_point,
@@ -186,8 +186,18 @@ impl MediaViewerState {
     /// Switches the viewer presentation mode while preserving camera, playhead, and annotations.
     pub fn set_mode(&mut self, mode: ViewerMode) {
         if self.mode != mode {
+            self.settle_active_annotation_gesture();
             self.mode = mode;
             self.wipe_hovered = false;
+            if (mode != ViewerMode::SplitWipe && self.phase.is_dragging_wipe())
+                || (mode == ViewerMode::Single
+                    && matches!(
+                        self.phase,
+                        MediaViewerPhase::Panning { slot: MediaSlot::Secondary, .. }
+                    ))
+            {
+                self.phase = MediaViewerPhase::Idle;
+            }
             self.sync_live_shapes();
         }
     }
@@ -270,6 +280,7 @@ impl MediaViewerState {
     pub fn set_playhead(&mut self, frame: Frame) {
         let clamped = frame.max(0);
         if self.playhead != clamped {
+            self.settle_active_annotation_gesture();
             self.playhead = clamped;
             self.sync_live_shapes();
         }
@@ -292,7 +303,11 @@ impl MediaViewerState {
 
     /// Sets the signed frame offset for the secondary (B) pane.
     pub fn set_secondary_frame_offset(&mut self, offset: i64) {
-        self.secondary_frame_offset = offset;
+        if self.secondary_frame_offset != offset {
+            self.settle_active_annotation_gesture();
+            self.secondary_frame_offset = offset;
+            self.sync_live_shapes();
+        }
     }
 
     /// Resolved frame index displayed by the secondary (B) pane (`(playhead + offset).max(0)`).
@@ -415,6 +430,7 @@ impl MediaViewerState {
 
     /// Sets the active pointer tool (`Navigate`, `Pen`, `Eraser`, `Line`, `Arrow`, `Rect`, `Ellipse`).
     pub fn set_tool(&mut self, tool: AnnotationTool) {
+        self.settle_active_annotation_gesture();
         self.tool = tool;
         if tool != AnnotationTool::Eraser {
             self.eraser_preview = None;
@@ -494,7 +510,10 @@ impl MediaViewerState {
     }
 
     /// Replaces the frame-ghosting configuration.
-    pub fn set_ghost_config(&mut self, config: GhostConfig) {
+    pub fn set_ghost_config(&mut self, mut config: GhostConfig) {
+        let (max_o, min_o) = sanitize_ghost_opacities(config.max_opacity, config.min_opacity);
+        config.max_opacity = max_o;
+        config.min_opacity = min_o;
         self.ghost = config;
         self.sync_live_shapes();
     }
@@ -528,6 +547,7 @@ impl MediaViewerState {
 
     /// Commits a normalized [`AnnotationStroke`] onto the annotation stack (recording undo state).
     pub fn add_annotation(&mut self, stroke: AnnotationStroke) {
+        self.settle_active_annotation_gesture();
         self.push_undo_snapshot();
         if stroke.id.0 >= self.next_annotation_id {
             self.next_annotation_id = stroke.id.0.saturating_add(1);
@@ -549,7 +569,12 @@ impl MediaViewerState {
 
     /// Removes all annotations authored on `frame`. Returns `true` if any were removed.
     pub fn clear_frame_annotations(&mut self, frame: Frame) -> bool {
+        let had_gesture = self.phase.is_drawing() || self.phase.is_erasing();
+        self.settle_active_annotation_gesture();
         if !self.annotations.iter().any(|a| a.frame == frame) {
+            if had_gesture {
+                self.sync_live_shapes();
+            }
             return false;
         }
         self.push_undo_snapshot();
@@ -560,7 +585,12 @@ impl MediaViewerState {
 
     /// Removes all annotations across all frames. Returns `true` if any were removed.
     pub fn clear_all_annotations(&mut self) -> bool {
+        let had_gesture = self.phase.is_drawing() || self.phase.is_erasing();
+        self.settle_active_annotation_gesture();
         if self.annotations.is_empty() {
+            if had_gesture {
+                self.sync_live_shapes();
+            }
             return false;
         }
         self.push_undo_snapshot();
@@ -581,7 +611,12 @@ impl MediaViewerState {
 
     /// Undoes the previous annotation edit. Returns `true` if state changed.
     pub fn undo(&mut self) -> bool {
+        let had_gesture = self.phase.is_drawing() || self.phase.is_erasing();
+        self.settle_active_annotation_gesture();
         let Some(prev) = self.undo_stack.pop_back() else {
+            if had_gesture {
+                self.sync_live_shapes();
+            }
             return false;
         };
         self.redo_stack.push(std::mem::replace(&mut self.annotations, prev));
@@ -591,12 +626,45 @@ impl MediaViewerState {
 
     /// Redoes the most recently undone annotation edit. Returns `true` if state changed.
     pub fn redo(&mut self) -> bool {
+        let had_gesture = self.phase.is_drawing() || self.phase.is_erasing();
+        self.settle_active_annotation_gesture();
         let Some(next) = self.redo_stack.pop() else {
+            if had_gesture {
+                self.sync_live_shapes();
+            }
             return false;
         };
         self.undo_stack.push_back(std::mem::replace(&mut self.annotations, next));
         self.sync_live_shapes();
         true
+    }
+
+    /// Clears any active drawing or erasing gesture before a state mutation changes its context.
+    /// Returns `true` when an erasing gesture had removed ink and its undo snapshot was pushed.
+    pub(crate) fn settle_active_annotation_gesture(&mut self) -> bool {
+        match self.phase {
+            MediaViewerPhase::Drawing { .. } => {
+                self.phase = MediaViewerPhase::Idle;
+                self.active_draw_origin = None;
+                self.active_stroke = None;
+                false
+            }
+            MediaViewerPhase::Erasing { erased_any, .. } => {
+                self.phase = MediaViewerPhase::Idle;
+                self.eraser_preview = None;
+                if let Some(snap) = self.erase_snapshot.take()
+                    && erased_any
+                {
+                    self.push_undo_snapshot_value(snap);
+                    true
+                } else {
+                    false
+                }
+            }
+            MediaViewerPhase::Idle
+            | MediaViewerPhase::Panning { .. }
+            | MediaViewerPhase::DraggingWipe { .. } => false,
+        }
     }
 
     pub(super) fn push_undo_snapshot(&mut self) {

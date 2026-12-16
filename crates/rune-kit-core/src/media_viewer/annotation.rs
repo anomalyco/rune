@@ -2,10 +2,27 @@
 //! geometry.
 
 use super::types::{
-    AnnotationId, AnnotationKind, AnnotationStroke, AspectRatio, EraseMode, GhostConfig, GhostKind,
+    AnnotationId, AnnotationKind, AnnotationStroke, AspectRatio, DEFAULT_GHOST_MAX_OPACITY,
+    DEFAULT_GHOST_MIN_OPACITY, DEFAULT_STROKE_WIDTH, EraseMode, GhostConfig, GhostKind,
     GhostVisibility, MediaSlot, NormPoint,
 };
+
 use crate::timeline::Frame;
+
+#[inline]
+pub(super) fn sanitize_ghost_opacities(max_opacity: f32, min_opacity: f32) -> (f32, f32) {
+    let max_o = if max_opacity.is_finite() {
+        max_opacity.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_GHOST_MAX_OPACITY
+    };
+    let min_o = if min_opacity.is_finite() {
+        min_opacity.clamp(0.0, max_o)
+    } else {
+        DEFAULT_GHOST_MIN_OPACITY.min(max_o)
+    };
+    (max_o, min_o)
+}
 
 /// Evaluates whether an annotation authored at `ann_frame` (with per-stroke `ann_hold`) is
 /// visible at `current_frame` under `config`, returning its [`GhostVisibility`] classification
@@ -23,7 +40,8 @@ pub fn evaluate_ghost_visibility(
         let kind = if current_frame == ann_frame {
             GhostKind::Active
         } else {
-            GhostKind::Held { age: (current_frame - ann_frame) as u32 }
+            let age = u32::try_from(current_frame.abs_diff(ann_frame)).unwrap_or(u32::MAX);
+            GhostKind::Held { age }
         };
         return Some(GhostVisibility { kind, opacity_scale: 1.0, tint: None });
     }
@@ -32,32 +50,33 @@ pub fn evaluate_ghost_visibility(
         return None;
     }
 
-    let max_o = config.max_opacity.clamp(0.0, 1.0);
-    let min_o = config.min_opacity.clamp(0.0, max_o);
+    let (max_o, min_o) = sanitize_ghost_opacities(config.max_opacity, config.min_opacity);
 
     if current_frame > hold_end {
-        let dist = current_frame - hold_end;
-        let max_range = i64::from(config.frames_before);
-        if max_range <= 0 || dist > max_range {
+        let dist = current_frame.abs_diff(hold_end);
+        let max_range = u64::from(config.frames_before);
+        if max_range == 0 || dist > max_range {
             return None;
         }
-        let opacity_scale = ghost_falloff(dist as u32, config.frames_before, max_o, min_o);
+        let distance = dist as u32;
+        let opacity_scale = ghost_falloff(distance, config.frames_before, max_o, min_o);
         return Some(GhostVisibility {
-            kind: GhostKind::Before { distance: dist as u32 },
+            kind: GhostKind::Before { distance },
             opacity_scale,
             tint: config.tint_before,
         });
     }
 
     // current_frame < ann_frame (future frame)
-    let dist = ann_frame - current_frame;
-    let max_range = i64::from(config.frames_after);
-    if max_range <= 0 || dist > max_range {
+    let dist = ann_frame.abs_diff(current_frame);
+    let max_range = u64::from(config.frames_after);
+    if max_range == 0 || dist > max_range {
         return None;
     }
-    let opacity_scale = ghost_falloff(dist as u32, config.frames_after, max_o, min_o);
+    let distance = dist as u32;
+    let opacity_scale = ghost_falloff(distance, config.frames_after, max_o, min_o);
     Some(GhostVisibility {
-        kind: GhostKind::After { distance: dist as u32 },
+        kind: GhostKind::After { distance },
         opacity_scale,
         tint: config.tint_after,
     })
@@ -213,7 +232,12 @@ pub fn erase_annotations_along_segment(
             updated.push(stroke);
             continue;
         }
-        let hit_threshold = eff_radius + stroke.stroke_width * 0.5;
+        let stroke_width = if stroke.stroke_width.is_finite() {
+            stroke.stroke_width.max(0.0005)
+        } else {
+            DEFAULT_STROKE_WIDTH
+        };
+        let hit_threshold = eff_radius + stroke_width * 0.5;
         match &stroke.kind {
             AnnotationKind::Freehand(points) => {
                 if !freehand_hit(points, a, b, hit_threshold, aspect) {
@@ -239,7 +263,7 @@ pub fn erase_annotations_along_segment(
                         slot: stroke.slot,
                         kind: AnnotationKind::Freehand(run),
                         color: stroke.color,
-                        stroke_width: stroke.stroke_width,
+                        stroke_width,
                         opacity: stroke.opacity,
                         hold_frames: stroke.hold_frames,
                     });
