@@ -209,6 +209,172 @@ def _decode_legacy_unicode(m: re.Match[str]) -> str:
     return chr(cp) if cp <= 0x10FFFF else m.group(0)
 
 
+def _read_v0_base62(s: str, pos: int) -> tuple[int, int] | None:
+    n = len(s)
+    if pos >= n:
+        return None
+    if s[pos] == "_":
+        return (0, pos + 1)
+    val = 0
+    cur = pos
+    while cur < n and s[cur] != "_":
+        code = ord(s[cur])
+        if 48 <= code <= 57:
+            digit = code - 48
+        elif 97 <= code <= 122:
+            digit = 10 + (code - 97)
+        elif 65 <= code <= 90:
+            digit = 36 + (code - 65)
+        else:
+            return None
+        val = val * 62 + digit
+        cur += 1
+    return (val + 1, cur + 1) if cur < n and s[cur] == "_" else None
+
+
+def _read_v0_ident(s: str, pos: int) -> tuple[str, int] | None:
+    n = len(s)
+    cur = pos
+    if cur < n and s[cur] == "s":
+        dis = _read_v0_base62(s, cur + 1)
+        if dis is None:
+            return None
+        cur = dis[1]
+    if cur < n and s[cur] == "u":
+        cur += 1
+    len_start = cur
+    while cur < n and 48 <= ord(s[cur]) <= 57:
+        cur += 1
+    if cur == len_start:
+        return None
+    ln = int(s[len_start:cur])
+    if cur < n and s[cur] == "_":
+        cur += 1
+    if cur + ln > n:
+        return None
+    return (s[cur : cur + ln], cur + ln)
+
+
+def _demangle_v0_rust(raw: str) -> str | None:
+    if not raw.startswith("_R"):
+        return None
+    body = raw[2:]
+    if not body or body[0].isdigit():
+        return None
+
+    def parse_path(pos: int, depth: int) -> tuple[str, int] | None:
+        if depth > 32 or pos >= len(body):
+            return None
+        tag = body[pos]
+        pos += 1
+        if tag == "C":
+            ident = _read_v0_ident(body, pos)
+            return ident if ident is not None else None
+        if tag == "N":
+            if pos >= len(body):
+                return None
+            ns = body[pos]
+            pos += 1
+            parent = parse_path(pos, depth + 1)
+            if parent is None:
+                return None
+            ident = _read_v0_ident(body, parent[1])
+            if ident is None:
+                return None
+            if ns == "C":
+                leaf = "{closure}"
+            elif ns == "S":
+                leaf = f"{{shim:{ident[0]}}}"
+            else:
+                leaf = ident[0]
+            text = f"{parent[0]}::{leaf}" if leaf else parent[0]
+            return (text, ident[1])
+        if tag in ("I", "M"):
+            return parse_path(pos, depth + 1)
+        if tag == "B":
+            ref = _read_v0_base62(body, pos)
+            if ref is None or ref[0] >= pos - 1:
+                return None
+            target = parse_path(ref[0], depth + 1)
+            return (target[0], ref[1]) if target is not None else None
+        return None
+
+    parsed = parse_path(0, 0)
+    if parsed is not None and parsed[0]:
+        return parsed[0]
+
+    m = re.search(r"C(?:s[0-9a-zA-Z]*_)?(?:u)?([1-9]\d*)_?([A-Za-z_][A-Za-z0-9_]*)", body)
+    if m:
+        ln = int(m.group(1))
+        ident = m.group(2)[:ln]
+        if len(ident) == ln:
+            return f"{ident}::{raw}"
+    return None
+
+
+def _match_char_literal_end(s: str, i: int) -> int:
+    n = len(s)
+    if i + 2 >= n:
+        return -1
+    if s[i + 1] == "\\":
+        nxt = s[i + 2]
+        if nxt == "x":
+            if i + 5 < n and re.fullmatch(r"[0-9a-fA-F]{2}", s[i + 3 : i + 5]) and s[i + 5] == "'":
+                return i + 5
+            return -1
+        if nxt == "u" and i + 3 < n and s[i + 3] == "{":
+            close_brace = s.find("}", i + 4)
+            if close_brace > i + 4 and close_brace - (i + 4) <= 8 and close_brace + 1 < n and s[close_brace + 1] == "'":
+                return close_brace + 1
+            return -1
+        return i + 3 if i + 3 < n and s[i + 3] == "'" else -1
+    if s[i + 1] == "'":
+        return -1
+    return i + 2 if s[i + 2] == "'" else -1
+
+
+def _strip_v0_crate_disambiguators(s: str) -> str:
+    if "[" not in s:
+        return s
+    if '"' not in s and "'" not in s:
+        return _V0_CRATE_DISAMBIGUATOR_RE.sub(r"\1", s)
+    parts: list[str] = []
+    seg_start = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == '"':
+            if i > seg_start:
+                parts.append(_V0_CRATE_DISAMBIGUATOR_RE.sub(r"\1", s[seg_start:i]))
+            lit_start = i
+            i += 1
+            while i < n:
+                if s[i] == "\\":
+                    i += 2
+                    continue
+                if s[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            parts.append(s[lit_start:i])
+            seg_start = i
+            continue
+        if ch == "'":
+            end = _match_char_literal_end(s, i)
+            if end > i:
+                if i > seg_start:
+                    parts.append(_V0_CRATE_DISAMBIGUATOR_RE.sub(r"\1", s[seg_start:i]))
+                parts.append(s[i : end + 1])
+                i = end + 1
+                seg_start = i
+                continue
+        i += 1
+    if seg_start < n:
+        parts.append(_V0_CRATE_DISAMBIGUATOR_RE.sub(r"\1", s[seg_start:]))
+    return "".join(parts)
+
+
 def demangle(sym: str) -> str:
     if not sym:
         return "<unnamed>"
@@ -242,36 +408,11 @@ def demangle(sym: str) -> str:
                 s = _LEGACY_UNICODE_RE.sub(_decode_legacy_unicode, s)
                 decoded_parts.append(s.replace("..", "::"))
             out = "::".join(decoded_parts)
-    if out is None and sym.startswith("_R"):
-        body = sym[2:]
-        if body and not body[0].isdigit():
-            m = re.search(r"C(?:s[0-9a-zA-Z]*_)?(?:u)?([1-9]\d*)_?([A-Za-z_][A-Za-z0-9_]*)", body)
-            if m and len(m.group(2)) >= int(m.group(1)):
-                out = f"{m.group(2)[:int(m.group(1))]}::{sym}"
+    if out is None:
+        out = _demangle_v0_rust(sym)
     if out is None:
         out = re.sub(r"::h[0-9a-f]{16}$", "", sym)
-    return _V0_CRATE_DISAMBIGUATOR_RE.sub(r"\1", out)
-
-
-def _match_char_literal_end(s: str, i: int) -> int:
-    n = len(s)
-    if i + 2 >= n:
-        return -1
-    if s[i + 1] == "\\":
-        nxt = s[i + 2]
-        if nxt == "x":
-            if i + 5 < n and re.fullmatch(r"[0-9a-fA-F]{2}", s[i + 3 : i + 5]) and s[i + 5] == "'":
-                return i + 5
-            return -1
-        if nxt == "u" and i + 3 < n and s[i + 3] == "{":
-            close_brace = s.find("}", i + 4)
-            if close_brace > i + 4 and close_brace - (i + 4) <= 8 and close_brace + 1 < n and s[close_brace + 1] == "'":
-                return close_brace + 1
-            return -1
-        return i + 3 if i + 3 < n and s[i + 3] == "'" else -1
-    if s[i + 1] == "'":
-        return -1
-    return i + 2 if s[i + 2] == "'" else -1
+    return _strip_v0_crate_disambiguators(out)
 
 
 def _find_matching_angle(s: str) -> tuple[int, int] | None:

@@ -265,12 +265,6 @@ function demangleV0Rust(raw) {
 const V0_CRATE_DISAMBIGUATOR_RE = /([A-Za-z_][A-Za-z0-9_]*)\[[0-9a-f]{1,16}\](?=::)/g;
 const TYPE_PREFIX_RE = /^(?:#\[splat\]\s+|&(?:'[A-Za-z0-9_]+\s+)?(?:mut\s+)?|\*(?:const|mut)\s+|(?:dyn|impl)\s+|for<[^>]*>\s+|[\[(]\s*)+/;
 
-export function demangleRustSymbol(raw) {
-    if (!raw) return '<unnamed>';
-    const demangled = demangleLegacyRust(raw) ?? demangleV0Rust(raw) ?? raw.replace(/::h[0-9a-f]{16}$/, '');
-    return demangled.replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
-}
-
 function matchCharLiteralEnd(s, i) {
     if (i + 2 >= s.length) return -1;
     if (s[i + 1] === '\\') {
@@ -294,6 +288,59 @@ function matchCharLiteralEnd(s, i) {
     const cp = s.codePointAt(i + 1);
     const step = cp !== undefined && cp > 0xffff ? 2 : 1;
     return i + 1 + step < s.length && s[i + 1 + step] === "'" ? i + 1 + step : -1;
+}
+
+function stripV0CrateDisambiguators(s) {
+    if (!s.includes('[')) return s;
+    if (!s.includes('"') && !s.includes("'")) {
+        return s.replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
+    }
+    let out = '';
+    let segStart = 0;
+    let i = 0;
+    while (i < s.length) {
+        const ch = s[i];
+        if (ch === '"') {
+            if (i > segStart) out += s.slice(segStart, i).replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
+            const litStart = i;
+            i++;
+            while (i < s.length) {
+                if (s[i] === '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (s[i] === '"') {
+                    i++;
+                    break;
+                }
+                i++;
+            }
+            out += s.slice(litStart, i);
+            segStart = i;
+            continue;
+        }
+        if (ch === "'") {
+            const end = matchCharLiteralEnd(s, i);
+            if (end > i) {
+                if (i > segStart) out += s.slice(segStart, i).replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
+                out += s.slice(i, end + 1);
+                i = end + 1;
+                segStart = i;
+                continue;
+            }
+        }
+        i++;
+    }
+    if (segStart < s.length) {
+        out += s.slice(segStart).replace(V0_CRATE_DISAMBIGUATOR_RE, '$1');
+    }
+    return out;
+}
+
+export function demangleRustSymbol(raw) {
+    if (!raw) return '<unnamed>';
+    const demangled = demangleLegacyRust(raw) ?? demangleV0Rust(raw) ?? raw.replace(/::h[0-9a-f]{16}$/, '');
+    return stripV0CrateDisambiguators(demangled);
 }
 
 function findMatchingAngle(s) {

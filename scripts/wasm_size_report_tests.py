@@ -463,10 +463,57 @@ class WasmSizeReportPyTests(unittest.TestCase):
                 "c_sym[deadbeef]",
                 "<extern>",
             ),
-            # Legacy mangled (including generic $u...$ escape) and already-demangled legacy
+            # Quoted const-generic literals preserve crate[hex]:: contents verbatim
+            (
+                'rune[a1b2]::Tag<"crate[abc]::x">::run',
+                'rune::Tag<"crate[abc]::x">::run',
+                "rune",
+            ),
+            (
+                '<ConstStr<"crate[abc]::x"> as rune_svg[1234]::Parse>::parse',
+                '<ConstStr<"crate[abc]::x"> as rune_svg::Parse>::parse',
+                "rune_svg",
+            ),
+            (
+                """<Scanner<'"'> as rune_svg[1234]::Parse>::parse""",
+                """<Scanner<'"'> as rune_svg::Parse>::parse""",
+                "rune_svg",
+            ),
+            # Explicit type-prefix parity: #[splat], *const, *mut, impl, '_
+            (
+                "<#[splat] rune_math[abc123]::Vec4>::splat",
+                "<#[splat] rune_math::Vec4>::splat",
+                "rune_math",
+            ),
+            (
+                "<*const rune_gpu[deadbeef]::RawBuf>::addr",
+                "<*const rune_gpu::RawBuf>::addr",
+                "rune_gpu",
+            ),
+            (
+                "<*mut rune_gpu[deadbeef]::RawBuf>::write",
+                "<*mut rune_gpu::RawBuf>::write",
+                "rune_gpu",
+            ),
+            (
+                "<impl rune_kit[f]::Theme as core[1234]::clone::Clone>::clone",
+                "<impl rune_kit::Theme as core::clone::Clone>::clone",
+                "rune_kit",
+            ),
+            (
+                "<&'_ mut rune_text[1234]::Span<'_>>::len",
+                "<&'_ mut rune_text::Span<'_>>::len",
+                "rune_text",
+            ),
+            # Legacy mangled (including generic $u...$ and $SP$ escapes) and already-demangled legacy
             (
                 "_ZN4rune7runtime14foo$u7b$0$u7d$17h0123456789abcdefE",
                 "rune::runtime::foo{0}",
+                "rune",
+            ),
+            (
+                "_ZN4rune7runtime7at$SP$017h0123456789abcdefE",
+                "rune::runtime::at@0",
                 "rune",
             ),
             (
@@ -474,15 +521,28 @@ class WasmSizeReportPyTests(unittest.TestCase):
                 "rune::runtime::paint::draw",
                 "rune",
             ),
+            # Raw v0 mangled paths including closure namespace NC0... fallback
+            (
+                "_RNvC4rune3foo",
+                "rune::foo",
+                "rune",
+            ),
+            (
+                "_RNvCs1234_10read_fonts5table4head",
+                "read_fonts::table",
+                "read_fonts",
+            ),
+            (
+                "_RNC0_Cs1234_9rune_text",
+                "rune_text::_RNC0_Cs1234_9rune_text",
+                "rune_text",
+            ),
         ]
         for raw, expected_demangled, expected_crate in cases:
             with self.subTest(symbol=raw):
                 self.assertEqual(mod.demangle(raw), expected_demangled)
                 self.assertEqual(mod.crate_of(raw), expected_crate)
 
-        # Raw v0 mangled paths including closure namespace NC0... fallback
-        self.assertEqual(mod.crate_of("_RNvCs1234_10read_fonts5table4head"), "read_fonts")
-        self.assertEqual(mod.crate_of("_RNC0_Cs1234_9rune_text"), "rune_text")
         self.assertEqual(mod.crate_of(""), "<unnamed>")
 
         # Deeply nested angle brackets respect depth bound
