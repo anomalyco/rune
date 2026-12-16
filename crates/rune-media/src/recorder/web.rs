@@ -294,8 +294,8 @@ mod dom {
             if let Ok(promise) = query_fn.call1(&permissions, &desc)
                 && let Ok(promise) = promise.dyn_into::<js_sys::Promise>()
             {
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(status) = wasm_bindgen_futures::JsFuture::from(promise).await
+                rune_core::web_promise::spawn_local(async move {
+                    if let Ok(status) = rune_core::web_promise::JsFuture::from(promise).await
                         && let Ok(state) = js_sys::Reflect::get(&status, &JsValue::from_str("state"))
                         && let Some(state_str) = state.as_string()
                     {
@@ -325,8 +325,8 @@ mod dom {
             callback(MicPermission::Denied);
             return;
         };
-        wasm_bindgen_futures::spawn_local(async move {
-            match wasm_bindgen_futures::JsFuture::from(promise).await {
+        rune_core::web_promise::spawn_local(async move {
+            match rune_core::web_promise::JsFuture::from(promise).await {
                 Ok(stream) => {
                     stop_tracks(&stream);
                     store_permission(MicPermission::Granted);
@@ -387,8 +387,8 @@ mod dom {
         let weak = Arc::downgrade(shared);
         let chosen_mime_owned = chosen_mime.map(str::to_owned);
 
-        wasm_bindgen_futures::spawn_local(async move {
-            let stream = match wasm_bindgen_futures::JsFuture::from(promise).await {
+        rune_core::web_promise::spawn_local(async move {
+            let stream = match rune_core::web_promise::JsFuture::from(promise).await {
                 Ok(stream) => stream,
                 Err(err) => {
                     let (name, msg) = js_error_name_and_message(&err);

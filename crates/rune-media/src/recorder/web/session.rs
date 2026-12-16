@@ -148,7 +148,7 @@ impl RetiredClosures {
 }
 
 pub(super) fn retire_later(retired: RetiredClosures) {
-    wasm_bindgen_futures::spawn_local(async move {
+    rune_core::web_promise::spawn_local(async move {
         drop(retired);
     });
 }
