@@ -198,9 +198,10 @@ fn compute_swapchain_extent_rejects_zero_config_and_marks_minimized_surface_occl
     assert_eq!(compute_swapchain_extent(800, 600, &zero_cur).unwrap(), None);
     assert_eq!(compute_swapchain_extent(800, 600, &zero_cur_h).unwrap(), None);
 
+    let (width, height) = if cfg!(target_os = "android") { (1280, 720) } else { (800, 600) };
     assert_eq!(
         compute_swapchain_extent(1280, 720, &valid_caps).unwrap(),
-        Some(vk::Extent2D { width: 800, height: 600 }),
+        Some(vk::Extent2D { width, height }),
     );
 
     let wayland_caps = vk::SurfaceCapabilitiesKHR {

@@ -89,12 +89,19 @@ impl PresentRects {
 /// (`VUID-VkSwapchainCreateInfoKHR-imageExtent-01274`).
 ///
 /// Rejects zero requested dimensions with [`VulkanError::InvalidArgument`], returns `Ok(None)`
-/// while the surface is minimized or occluded (zero reported extent), honors a fixed
-/// `current_extent`, and otherwise clamps into `[min_image_extent.clamp(1, max), max]`.
-pub(crate) fn compute_swapchain_extent(
+/// while the surface is minimized or occluded (zero reported `max_image_extent` or
+/// `current_extent`), honors a fixed `current_extent` when `honor_requested_extent` is `false`,
+/// and otherwise clamps into `[min_image_extent.clamp(1, max), max]`.
+///
+/// Android sets `honor_requested_extent` to `true` because drivers can keep reporting the
+/// pre-rotation `current_extent` (for example `1200x2670` after rotating to `2670x1200`) during
+/// in-place configuration changes while `min_image_extent..=max_image_extent` permits the new
+/// dimensions.
+pub fn compute_swapchain_extent_for(
     config_width: u32,
     config_height: u32,
     caps: &vk::SurfaceCapabilitiesKHR,
+    honor_requested_extent: bool,
 ) -> Result<Option<vk::Extent2D>, VulkanError> {
     if config_width == 0 || config_height == 0 {
         return Err(VulkanError::InvalidArgument("swapchain extent must be non-zero"));
@@ -106,7 +113,10 @@ pub(crate) fn compute_swapchain_extent(
     {
         return Ok(None);
     }
-    if caps.current_extent.width != u32::MAX && caps.current_extent.height != u32::MAX {
+    if !honor_requested_extent
+        && caps.current_extent.width != u32::MAX
+        && caps.current_extent.height != u32::MAX
+    {
         return Ok(Some(caps.current_extent));
     }
     let lo_w = caps.min_image_extent.width.clamp(1, caps.max_image_extent.width);
@@ -115,6 +125,16 @@ pub(crate) fn compute_swapchain_extent(
         width: config_width.clamp(lo_w, caps.max_image_extent.width),
         height: config_height.clamp(lo_h, caps.max_image_extent.height),
     }))
+}
+
+/// Computes a valid non-zero swapchain extent for the active target platform, honoring requested
+/// dimensions on Android (clamped to reported bounds) and a fixed `current_extent` elsewhere.
+pub(crate) fn compute_swapchain_extent(
+    config_width: u32,
+    config_height: u32,
+    caps: &vk::SurfaceCapabilitiesKHR,
+) -> Result<Option<vk::Extent2D>, VulkanError> {
+    compute_swapchain_extent_for(config_width, config_height, caps, cfg!(target_os = "android"))
 }
 
 /// Validates swapchain `view_formats` and returns the deduplicated Vulkan format list (starting
