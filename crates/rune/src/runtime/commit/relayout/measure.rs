@@ -401,7 +401,7 @@ impl Measurement<'_> {
                 sizes
             };
             {
-                let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
+                let _layout_time = crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Layout);
                 text_layout::compute_layout_with_trailing_for_solve(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes, reused, self.departing_glides, &mut para_changed);
                 // If synchronous fallback registration (e.g. a prewarmed CJK/script cache hit)
                 // advanced `text_epoch` mid-pass, earlier text leaves and reused memos were
