@@ -487,6 +487,7 @@ impl VulkanCommandEncoder {
         let mut fb_views = Vec::with_capacity(desc.color_attachments.len() + 1);
         let mut clears = Vec::with_capacity(desc.color_attachments.len() + 1);
         let mut staged_transitions = Vec::new();
+        let mut staged_views = Vec::with_capacity(desc.color_attachments.len() + 1);
         let mut expected_extent: Option<(u32, u32)> = None;
         let mut check_extent = |ext: Extent3d| -> Result<(), VulkanError> {
             let pair = (ext.width, ext.height);
@@ -505,8 +506,7 @@ impl VulkanCommandEncoder {
             check_extent(att.view.extent())?;
             if let Some(tex) = att.view.texture() {
                 let (bm, mc, bl, lc) = (att.view.inner.base_mip_level, att.view.inner.mip_level_count, att.view.inner.base_array_layer, att.view.inner.array_layer_count);
-                self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
-                if tex.post_write_shader_layout().is_some() { staged_transitions.push((tex, bm, mc, bl, lc)); }
+                staged_transitions.push((tex, bm, mc, bl, lc, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
             }
             color_keys.push(ColorAttachmentKey {
                 format: att.view.format(), samples: att.view.sample_count(),
@@ -516,7 +516,7 @@ impl VulkanCommandEncoder {
                 final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             });
             fb_views.push(att.view.raw());
-            self.uses.views.push(att.view.clone());
+            staged_views.push(att.view);
             let c = match att.ops.load { LoadOp::Clear(color) => color, _ => Color::TRANSPARENT };
             clears.push(vk::ClearValue { color: vk::ClearColorValue { float32: [c.r as f32, c.g as f32, c.b as f32, c.a as f32] } });
             if let Some(res) = att.resolve_target {
@@ -524,11 +524,10 @@ impl VulkanCommandEncoder {
                 check_extent(res.extent())?;
                 if let Some(tex) = res.texture() {
                     let (bm, mc, bl, lc) = (res.inner.base_mip_level, res.inner.mip_level_count, res.inner.base_array_layer, res.inner.array_layer_count);
-                    self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
-                    if tex.post_write_shader_layout().is_some() { staged_transitions.push((tex, bm, mc, bl, lc)); }
+                    staged_transitions.push((tex, bm, mc, bl, lc, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
                 }
                 fb_views.push(res.raw());
-                self.uses.views.push(res.clone());
+                staged_views.push(res);
                 clears.push(vk::ClearValue::default());
             }
         }
@@ -538,11 +537,10 @@ impl VulkanCommandEncoder {
             check_extent(ds.view.extent())?;
             if let Some(tex) = ds.view.texture() {
                 let (bm, mc, bl, lc) = (ds.view.inner.base_mip_level, ds.view.inner.mip_level_count, ds.view.inner.base_array_layer, ds.view.inner.array_layer_count);
-                self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
-                if tex.post_write_shader_layout().is_some() { staged_transitions.push((tex, bm, mc, bl, lc)); }
+                staged_transitions.push((tex, bm, mc, bl, lc, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
             }
             fb_views.push(ds.view.raw());
-            self.uses.views.push(ds.view.clone());
+            staged_views.push(ds.view);
             let depth = match ds.depth_ops.as_ref().map(|o| o.load) { Some(LoadOp::Clear(v)) => v, _ => 1.0 };
             let stencil = match ds.stencil_ops.as_ref().map(|o| o.load) { Some(LoadOp::Clear(v)) => v, _ => 0 };
             clears.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } });
@@ -559,6 +557,8 @@ impl VulkanCommandEncoder {
 
         let (width, height) = expected_extent
             .ok_or(VulkanError::InvalidArgument("render pass requires at least one attachment"))?;
+        let vp = super::pass_state::flipped_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0)?;
+        let sc = validate::validate_scissor_rect(0, 0, width, height, (width, height))?;
         let render_pass = get_or_create_render_pass(&self.shared, &RenderPassKey { color_attachments: color_keys, depth_stencil: ds_key })?;
         let fb_info = vk::FramebufferCreateInfo { render_pass, attachment_count: fb_views.len() as u32, p_attachments: fb_views.as_ptr(), width, height, layers: 1, ..Default::default() };
         // SAFETY: `render_pass` and `fb_views` are verified on `self.shared.raw`.
@@ -566,17 +566,19 @@ impl VulkanCommandEncoder {
             .map_err(|e| VulkanError::from_vk("vkCreateFramebuffer", e))?;
         if let Some(pool) = self.pool.as_mut() { pool.framebuffers.push(framebuffer); }
 
-        let vp = super::pass_state::flipped_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0)?;
+        for (tex, bm, mc, bl, lc, layout) in staged_transitions {
+            self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(layout));
+            if tex.post_write_shader_layout().is_some() { self.pending_post_pass_transitions.push((tex, bm, mc, bl, lc)); }
+        }
+        self.uses.views.extend(staged_views.into_iter().cloned());
         self.pass_binds.reset();
-        let begin = vk::RenderPassBeginInfo { render_pass, framebuffer, render_area: vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } }, clear_value_count: clears.len() as u32, p_clear_values: clears.as_ptr(), ..Default::default() };
+        let begin = vk::RenderPassBeginInfo { render_pass, framebuffer, render_area: sc, clear_value_count: clears.len() as u32, p_clear_values: clears.as_ptr(), ..Default::default() };
         // SAFETY: `self.active` is recording outside a render pass; `framebuffer` outlives submit.
         unsafe {
             self.shared.raw.cmd_begin_render_pass(self.active, &begin, vk::SubpassContents::INLINE);
-            let sc = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } };
             self.shared.raw.cmd_set_viewport(self.active, 0, &[vp]);
             self.shared.raw.cmd_set_scissor(self.active, 0, &[sc]);
         }
-        self.pending_post_pass_transitions.append(&mut staged_transitions);
         self.active_render_extent = Some((width, height));
         self.record_cmd(3);
         Ok(VulkanRenderPass {
@@ -648,8 +650,8 @@ impl VulkanRenderPass<'_> {
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &VulkanBuffer, offset: u64) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
-        validate::validate_vertex_buffer(buffer.usage(), buffer.size(), offset)?;
-        // SAFETY: `buffer` is verified on the same device and retained.
+        validate::validate_vertex_buffer(slot, self.encoder.shared.limits.max_vertex_buffers, buffer.usage(), buffer.size(), offset)?;
+        // SAFETY: `buffer` is on the same device and retained, `slot` is in range, and `offset < buffer.size()`.
         unsafe { self.encoder.shared.raw.cmd_bind_vertex_buffers(self.encoder.active, slot, &[buffer.raw()], &[offset]) };
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(1);
@@ -659,7 +661,7 @@ impl VulkanRenderPass<'_> {
     pub fn set_index_buffer(&mut self, buffer: &VulkanBuffer, offset: u64, format: IndexFormat) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
         validate::validate_index_buffer(buffer.usage(), buffer.size(), offset, format)?;
-        // SAFETY: `buffer` is verified on the same device and retained.
+        // SAFETY: `buffer` is on the same device and retained, `offset` is aligned, and `offset < buffer.size()`.
         unsafe {
             self.encoder.shared.raw.cmd_bind_index_buffer(
                 self.encoder.active, buffer.raw(), offset, super::index_format_to_vk(format),

@@ -186,22 +186,30 @@ pub(crate) fn validate_clear_buffer_usage(usage: BufferUsages) -> Result<(), Vul
     Ok(())
 }
 
-/// Validates vertex buffer usage (`BufferUsages::VERTEX`) and binding offset bounds.
+/// Validates vertex buffer slot (`VUID-vkCmdBindVertexBuffers-firstBinding-00624`),
+/// usage (`BufferUsages::VERTEX`), and strict binding offset bounds
+/// (`VUID-vkCmdBindVertexBuffers-pOffsets-00626`: `offset < size`).
 pub(crate) fn validate_vertex_buffer(
+    slot: u32,
+    max_vertex_buffers: u32,
     usage: BufferUsages,
     size: u64,
     offset: u64,
 ) -> Result<(), VulkanError> {
+    if slot >= max_vertex_buffers {
+        return Err(VulkanError::InvalidArgument("vertex buffer slot out of bounds"));
+    }
     if !usage.contains(BufferUsages::VERTEX) {
         return Err(VulkanError::InvalidArgument("vertex buffer lacks VERTEX usage"));
     }
-    if offset > size {
+    if offset >= size {
         return Err(VulkanError::InvalidArgument("vertex buffer offset out of bounds"));
     }
     Ok(())
 }
 
-/// Validates index buffer usage (`BufferUsages::INDEX`), 2/4-byte format alignment, and bounds.
+/// Validates index buffer usage (`BufferUsages::INDEX`), 2/4-byte format alignment, and strict
+/// binding offset bounds (`VUID-vkCmdBindIndexBuffer-offset-08782`: `offset < size`).
 pub(crate) fn validate_index_buffer(
     usage: BufferUsages,
     size: u64,
@@ -217,7 +225,7 @@ pub(crate) fn validate_index_buffer(
             "index buffer offset is not aligned to index format size",
         ));
     }
-    if offset > size {
+    if offset >= size {
         return Err(VulkanError::InvalidArgument("index buffer offset out of bounds"));
     }
     Ok(())

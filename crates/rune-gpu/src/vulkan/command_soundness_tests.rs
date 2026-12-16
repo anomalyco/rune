@@ -655,6 +655,7 @@ fn main() {
 }
 
 #[test]
+#[allow(clippy::reversed_empty_ranges, reason = "intentionally tests inverted query ranges")]
 fn query_and_clear_texture_pure_validation_matrix() {
     let full = ImageSubresourceRange::default();
     let cd = TextureUsages::COPY_DST;
@@ -782,17 +783,25 @@ fn scissor_buffer_indirect_and_push_constant_pure_validation_matrix() {
     // clear_buffer, vertex, index (2/4-byte align), and indirect buffer validators.
     assert!(validate_clear_buffer_usage(cd).is_ok());
     assert!(inv(validate_clear_buffer_usage(cs)) && inv(validate_clear_buffer_usage(BufferUsages::empty())));
-    assert!(validate_vertex_buffer(BufferUsages::VERTEX, 16, 0).is_ok());
-    assert!(validate_vertex_buffer(BufferUsages::VERTEX, 16, 16).is_ok());
-    assert!(inv(validate_vertex_buffer(st, 16, 0)) && inv(validate_vertex_buffer(BufferUsages::VERTEX, 16, 17)));
-    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 2, IndexFormat::Uint16).is_ok());
-    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 4, IndexFormat::Uint32).is_ok());
-    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 16, IndexFormat::Uint32).is_ok());
-    for (u, off, fmt) in [
-        (BufferUsages::VERTEX, 0, IndexFormat::Uint16), (BufferUsages::INDEX, 1, IndexFormat::Uint16),
-        (BufferUsages::INDEX, 2, IndexFormat::Uint32), (BufferUsages::INDEX, 18, IndexFormat::Uint16),
+    assert!(validate_vertex_buffer(0, 8, BufferUsages::VERTEX, 16, 0).is_ok());
+    assert!(validate_vertex_buffer(7, 8, BufferUsages::VERTEX, 16, 15).is_ok());
+    for (slot, max, u, sz, off) in [
+        (8, 8, BufferUsages::VERTEX, 16, 0), (0, 8, st, 16, 0),
+        (0, 8, BufferUsages::VERTEX, 16, 16), (0, 8, BufferUsages::VERTEX, 16, 17),
+        (0, 8, BufferUsages::VERTEX, 0, 0),
     ] {
-        assert!(inv(validate_index_buffer(u, 16, off, fmt)));
+        assert!(inv(validate_vertex_buffer(slot, max, u, sz, off)));
+    }
+    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 2, IndexFormat::Uint16).is_ok());
+    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 14, IndexFormat::Uint16).is_ok());
+    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 4, IndexFormat::Uint32).is_ok());
+    assert!(validate_index_buffer(BufferUsages::INDEX, 16, 12, IndexFormat::Uint32).is_ok());
+    for (u, sz, off, fmt) in [
+        (BufferUsages::VERTEX, 16, 0, IndexFormat::Uint16), (BufferUsages::INDEX, 16, 1, IndexFormat::Uint16),
+        (BufferUsages::INDEX, 16, 2, IndexFormat::Uint32), (BufferUsages::INDEX, 16, 16, IndexFormat::Uint32),
+        (BufferUsages::INDEX, 16, 18, IndexFormat::Uint16), (BufferUsages::INDEX, 0, 0, IndexFormat::Uint16),
+    ] {
+        assert!(inv(validate_index_buffer(u, sz, off, fmt)));
     }
     let ind = BufferUsages::INDIRECT;
     assert!(validate_indirect_buffer(ind, 16, 0, 16).is_ok());
@@ -840,6 +849,7 @@ fn scissor_buffer_indirect_and_push_constant_pure_validation_matrix() {
 }
 
 #[test]
+#[allow(clippy::reversed_empty_ranges, reason = "intentionally tests inverted query ranges")]
 fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barrier() {
     let Some((device, queue)) = open_test_device() else { return };
     let mk_tex = |label, w, h, usage| {
@@ -867,6 +877,8 @@ fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barri
             ];
             assert!(bad_enc.begin_render_pass(&RenderPassDesc { color_attachments: &atts, depth_stencil_attachment: None }).is_err());
             assert!(bad_enc.pending_post_pass_transitions.is_empty());
+            assert!(bad_enc.local_images.is_empty());
+            assert!(bad_enc.uses.views.is_empty());
             assert_eq!(bad_enc.active_render_extent, None);
         }
     }
