@@ -83,7 +83,7 @@ pub(crate) fn runtime_for_configured<S: 'static>(
             rt.core_mut()
                 .host
                 .pending_shared_windows
-                .push(crate::el::SharedWindowRequest::new(spec, handle));
+                .push(crate::window::spec::new_shared_window_request(spec, handle));
         }
         #[cfg(target_arch = "wasm32")]
         drop(scene_windows);

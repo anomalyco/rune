@@ -305,7 +305,7 @@ impl<S: 'static> HostRuntime<S> {
         let from_tx = std::mem::take(&mut self.core_mut().host.pending_shared_windows);
         let mut specs: Vec<(SharedWindowSpec<S>, crate::WindowHandle)> = from_handle;
         for req in from_tx {
-            let Some((boxed, handle)) = req.take() else { continue };
+            let Some((boxed, handle)) = crate::window::spec::take_shared_window_request(&req) else { continue };
             match boxed.downcast::<SharedWindowSpec<S>>() {
                 Ok(spec) => specs.push((*spec, handle)),
                 Err(_) => {

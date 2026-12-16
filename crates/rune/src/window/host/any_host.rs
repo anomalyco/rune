@@ -62,6 +62,18 @@ fn register_app_drag_host_hooks_cold() {
         .ok();
 }
 
+#[inline(always)]
+fn app_drag_host_hooks() -> Option<&'static AppDragHostHooks> {
+    if let Some(h) = APP_DRAG_HOST_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::app_drag_used() {
+        register_app_drag_host_hooks_cold();
+        return APP_DRAG_HOST_HOOK.get();
+    }
+    None
+}
+
 mod turn;
 
 pub(in crate::window) use turn::Turn;
@@ -309,34 +321,34 @@ impl AnyHost for Host {
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
     fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> {
-        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_screen)(self, pos))
+        app_drag_host_hooks().and_then(|h| (h.app_drag_screen)(self, pos))
     }
     fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> {
-        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_last_screen)(self))
+        app_drag_host_hooks().and_then(|h| (h.app_drag_last_screen)(self))
     }
     fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> {
-        APP_DRAG_HOST_HOOK.get().and_then(|h| (h.app_drag_target_candidate)(self, slot, sx, sy))
+        app_drag_host_hooks().and_then(|h| (h.app_drag_target_candidate)(self, slot, sx, sy))
     }
     fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool {
-        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.deliver_cross_window_app_drag)(self, sx, sy, release))
+        app_drag_host_hooks().is_some_and(|h| (h.deliver_cross_window_app_drag)(self, sx, sy, release))
     }
     fn clear_cross_window_app_drag_hover(&mut self) {
-        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.clear_cross_window_app_drag_hover)(self); }
+        if let Some(h) = app_drag_host_hooks() { (h.clear_cross_window_app_drag_hover)(self); }
     }
     fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) {
-        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.track_covered_app_drag_move)(self, pos); }
+        if let Some(h) = app_drag_host_hooks() { (h.track_covered_app_drag_move)(self, pos); }
     }
     fn handoff_app_drag_to_os(&mut self, pos: winit::dpi::PhysicalPosition<f64>) -> bool {
-        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.handoff_app_drag_to_os)(self, pos))
+        app_drag_host_hooks().is_some_and(|h| (h.handoff_app_drag_to_os)(self, pos))
     }
     fn note_app_drag_in_app(&mut self) {
-        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.note_app_drag_in_app)(self); }
+        if let Some(h) = app_drag_host_hooks() { (h.note_app_drag_in_app)(self); }
     }
     fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool {
-        APP_DRAG_HOST_HOOK.get().is_some_and(|h| (h.finish_covered_app_drag_release)(self, outside, screen))
+        app_drag_host_hooks().is_some_and(|h| (h.finish_covered_app_drag_release)(self, outside, screen))
     }
     fn wake_if_app_drag_pending(&mut self) {
-        if let Some(h) = APP_DRAG_HOST_HOOK.get() { (h.wake_if_app_drag_pending)(self); }
+        if let Some(h) = app_drag_host_hooks() { (h.wake_if_app_drag_pending)(self); }
     }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn parked_gpu_info(&self) -> Option<crate::window::ParkedGpuInfo> {

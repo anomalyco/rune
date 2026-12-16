@@ -458,7 +458,7 @@ impl El {
         /// their height, and text it mounts shows whole. Motion already running keeps running, and
         /// streaming growth and loops keep moving. A handler that means the motion anyway calls
         /// [`Tx::animated`](crate::Tx::animated).
-        [cold(transition)] transition(t: Transition) => { rune_core::render_used::mark_layer_effects(); Some(Box::new(t)) };
+        [cold(transition)] transition(t: Transition) => { if t != Transition::none() { rune_core::render_used::mark_layer_effects(); } Some(Box::new(t)) };
         /// Override the enter and exit curves for this element's presence [`transition`](Self::transition),
         /// accepting any [`Anim`] (including timed [`Curve::tween`](crate::Curve::tween) curves and
         /// [`Anim::INSTANT`]) in place of `Transition::springs`.
@@ -628,7 +628,7 @@ impl El {
         /// motion holds it at its calm pose unless the spec is
         /// [`LoopSpec::essential`](rune_motion::LoopSpec::essential).
         [cold(looping)] looping(spec: rune_motion::LoopSpec) => {
-            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_layer_effects(); if matches!(spec.kind, rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. } | rune_motion::LoopKind::Sequence(_)) { crate::el::used::mark_vector(); }
             Some(Box::new(spec))
         };
         /// Play a slide ([`LoopSpec::slide`](rune_motion::LoopSpec::slide)), conic-angle

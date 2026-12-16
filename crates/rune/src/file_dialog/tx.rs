@@ -68,7 +68,7 @@ impl Tx {
         options: FileDialogOptions,
         on_answer: AnswerFn,
     ) {
-        register_file_dialog();
+        crate::el::used::mark_file_dialog();
         self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind,
             multiple,

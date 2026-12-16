@@ -101,7 +101,7 @@ pub(crate) use shell::{
 };
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use shell::user_presence_registered;
-pub(crate) use shell::{register_share, register_user_presence, share_registered};
+pub(crate) use shell::share_registered;
 #[cfg(test)]
 pub(in crate::runtime) use virtuals::virtuals;
 pub(in crate::runtime) use virtuals::virtual_frame_begins;
@@ -263,9 +263,7 @@ pub(in crate::runtime) fn push_shape(
 }
 
 /// Emits directly rotated plain-box geometry through [`VectorHooks`] once the vector subsystem is
-/// active, falling back to `paint::shape::push_rotated_box` while rotation-only `El` builders
-/// (`El::rotate`, `El::live_rotation`, `El::sequence`, and `El::looping` with rotation/sequence
-/// specs) do not yet call `crate::el::used::mark_vector()`.
+/// active.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::runtime) fn push_rotated_box(
@@ -280,22 +278,11 @@ pub(in crate::runtime) fn push_rotated_box(
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    if let Some(h) = vector() {
-        (h.push_rotated_box)(out, rect, radii, fill, border, bw, opacity, direct_turn, clip, fade);
+    let Some(h) = vector() else {
+        debug_assert!(false, "push_rotated_box dispatched without vector hook registered");
         return;
-    }
-    paint::shape::push_rotated_box(
-        out,
-        rect,
-        radii,
-        fill,
-        border,
-        bw,
-        opacity,
-        direct_turn,
-        clip,
-        fade,
-    );
+    };
+    (h.push_rotated_box)(out, rect, radii, fill, border, bw, opacity, direct_turn, clip, fade);
 }
 
 #[inline]

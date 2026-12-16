@@ -169,6 +169,24 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn resolve_native_view(view: &crate::el::HostedNativeView) -> Option<crate::NativeView> {
+    let Some(native) = view.downcast_ref::<crate::NativeView>() else {
+        debug_assert!(false, "HostedNativeView did not contain crate::NativeView");
+        return None;
+    };
+    let desired_under = view.is_under();
+    let current_under = matches!(native.placement(), crate::NativeViewPlacement::Under);
+    if desired_under == current_under {
+        Some(native.clone())
+    } else if desired_under && crate::NativeView::under_supported() {
+        Some(native.with_placement(crate::NativeViewPlacement::Under))
+    } else {
+        Some(native.with_placement(crate::NativeViewPlacement::Above))
+    }
+}
+
 macro_rules! take_field {
     (move, $e:expr) => { $e };
     (clone, $e:expr) => { $e.clone() };
@@ -245,7 +263,7 @@ macro_rules! node_cold_from {
                 pixel_aspect: $m.pixel_aspect,
                 aspect_fit: $m.aspect_fit,
                 material: r.material,
-                native_view: take_field!($mode, r.native_view),
+                native_view: r.native_view.as_ref().and_then(resolve_native_view),
                 help_icons: take_field!($mode, r.help_icons),
                 help_cut_target: take_field!($mode, r.help_cut_target),
                 help_cut_rest: r.help_cut_rest,
