@@ -397,6 +397,14 @@ impl Running {
         .any(|e| e == web_math::idle_surface::IdleSurfaceEffect::RequestRedraw)
     }
 
+    /// Whether the host browser document currently reports focus (`true` if unavailable).
+    #[inline]
+    pub(in crate::platform::web) fn document_has_focus() -> bool {
+        web_sys::window()
+            .and_then(|w| w.document())
+            .is_none_or(|d| d.has_focus().unwrap_or(true))
+    }
+
     /// Records a clean WebGPU frame presentation at `now` on `configure_gen`.
     #[inline]
     pub(in crate::platform::web) fn note_idle_surface_presented(
@@ -407,6 +415,7 @@ impl Running {
         let _ = self.step_idle_surface(web_math::idle_surface::IdleSurfaceEvent::Presented {
             now,
             configure_gen,
+            window_focused: Self::document_has_focus(),
         });
     }
 
@@ -438,12 +447,16 @@ impl Running {
         self.idle_surface.wake_deadline(paced, idle, now)
     }
 
-    /// Handles browser window blur on a WebGPU canvas: unconfigures directly if already covered,
-    /// or transitions an armed multi-buffer canvas to `PendingReclaim` (returning `true` to
-    /// schedule an uncapped `rAF`).
-    pub(in crate::platform::web) fn on_window_blurred(&mut self) -> bool {
+    /// Handles browser window focus/blur on a WebGPU canvas: unconfigures directly when blurring
+    /// an already-covered surface, or pauses/re-arms automatic idle reclaim when visible without
+    /// requesting an immediate redraw.
+    pub(in crate::platform::web) fn on_window_focus_changed(
+        &mut self,
+        focused: bool,
+        now: crate::time::Instant,
+    ) {
         if !self.idle_surface_config.allow_release || !self.live_webgpu_draw() {
-            return false;
+            return;
         }
         let covered = web_math::web_surface_covered(
             !self.shared.is_visible(),
@@ -451,13 +464,20 @@ impl Running {
             self.raf_wake.is_occluded(),
         );
         if covered {
-            if self.unconfigure_webgpu_surface() {
-                self.note_covered_dirty();
+            if !focused {
+                if self.unconfigure_webgpu_surface() {
+                    self.note_covered_dirty();
+                }
+                self.reset_idle_surface();
             }
-            self.reset_idle_surface();
-            return false;
+            return;
         }
-        self.step_idle_surface(web_math::idle_surface::IdleSurfaceEvent::WindowBlurred)
+        let event = if focused {
+            web_math::idle_surface::IdleSurfaceEvent::WindowFocused { now }
+        } else {
+            web_math::idle_surface::IdleSurfaceEvent::WindowBlurred
+        };
+        let _ = self.step_idle_surface(event);
     }
 
     /// Handles explicit `AppHandle::release_surface_buffers` /
@@ -486,8 +506,9 @@ impl Running {
 
     /// Runs at the top of browser `rAF` (`RedrawRequested`): if `PendingReclaim` is active for a
     /// live, visible, non-zero, drawable WebGPU surface whose `configure_gen` still matches,
-    /// synchronously unconfigures + reconfigures it, resets damage/pose, and forces a whole-frame
-    /// repaint in this exact `rAF`. Returns `(reclaimed, touch_was_untouched)`.
+    /// resets damage/pose, synchronously reconfigures it in place (without a preceding
+    /// `unconfigure()`), and forces a whole-frame repaint in this exact `rAF`. Returns
+    /// `(reclaimed, touch_was_untouched)`.
     pub(in crate::platform::web) fn prepare_idle_surface_reclaim_in_raf(&mut self) -> (bool, bool) {
         let touch_was_untouched = self.frame_touch.is_untouched();
         if !self.idle_surface.is_pending_reclaim() {
@@ -523,7 +544,10 @@ impl Running {
         };
         let reconfigure = web_math::idle_surface::step_idle_surface(
             &mut self.idle_surface,
-            web_math::idle_surface::IdleSurfaceEvent::BeginRafReclaim { current_gen },
+            web_math::idle_surface::IdleSurfaceEvent::BeginRafReclaim {
+                current_gen,
+                window_focused: Self::document_has_focus(),
+            },
             self.idle_surface_config,
         )
         .into_iter()
@@ -532,10 +556,9 @@ impl Running {
             return (false, false);
         }
         if let gpu::Draw::Gpu(side) = &mut self.draw {
-            let _ = gpu::unconfigure_surface(side);
-            gpu::configure_surface(side);
             side.damage.reset();
             side.renderer.disarm_pose();
+            gpu::configure_surface(side);
         }
         self.frame_touch.mark_full();
         self.last_presented = None;

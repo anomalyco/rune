@@ -378,11 +378,12 @@ impl<S: 'static> WebIsland<S> {
     /// Overrides the owning [`crate::App`]'s [`crate::App::web_idle_surface_reconfigure`] idle
     /// WebGPU swap-buffer reclaim delay for this island.
     ///
-    /// When unset (the default), inherits the owning app's setting. Pass `Some(duration)` to set a
-    /// custom idle delay, or `None` (or `Some(Duration::ZERO)`) to opt this island out of
-    /// automatic idle and window-blur reconfiguration while keeping
-    /// [`IslandHandle::release_surface_buffers`] available. Ignored on WebGL2, CPU 2D canvases,
-    /// and native targets.
+    /// When unset (the default), inherits the owning app's setting. Automatic idle reconfiguration
+    /// runs only while the window is focused and visible (never on `window.blur`), while hiding or
+    /// occluding the tab unconfigures immediately. Pass `Some(duration)` to set a custom idle
+    /// delay, or `None` (or `Some(Duration::ZERO)`) to opt this island out of automatic idle
+    /// reconfiguration while keeping [`IslandHandle::release_surface_buffers`] available. Ignored
+    /// on WebGL2, CPU 2D canvases, and native targets.
     pub fn web_idle_surface_reconfigure(mut self, after: Option<std::time::Duration>) -> Self {
         self.web_idle_surface_reconfigure = Some(after.filter(|d| !d.is_zero()));
         self

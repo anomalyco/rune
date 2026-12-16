@@ -342,7 +342,6 @@ impl Browser {
             Some(ready) => match gpu::gpu_side(
                 ready,
                 gpu::GpuSideConfig {
-                    canvas: window.html_canvas(),
                     size: physical,
                     start_covered,
                     transparent: self.transparent,

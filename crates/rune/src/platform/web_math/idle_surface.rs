@@ -3,9 +3,9 @@
 //!
 //! Chromium's `WebGPUSwapBufferProvider` grows a multi-buffer swap-chain pool once a visible
 //! `GPUCanvasContext` presents two or more frames and retains those spare buffers while the canvas
-//! sits idle. Synchronously calling `unconfigure()` + `configure()` and painting one full frame
-//! inside the same `requestAnimationFrame` callback drops the spare swap buffers back down to a
-//! single backing texture without flashing or blanking the canvas.
+//! sits idle. Synchronously calling `configure()` in place (without a preceding `unconfigure()`) and
+//! painting one full frame inside the same `requestAnimationFrame` callback while the window is
+//! focused swaps the provider back down to a single backing texture without blanking the canvas.
 //!
 //! Kept in `platform::web_math` so every transition, timer quantization rule, and override parsing
 //! case compiles and tests natively off `wasm32`.
@@ -31,8 +31,8 @@ const QUANTIZE_EXACT_THRESHOLD: Duration = Duration::from_secs(1);
 /// Resolved per-canvas idle WebGPU swap-buffer reclaim policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WebIdleSurfaceConfig {
-    /// Automatic idle-reconfigure delay (`Some(d)` enables both the idle timer and window-blur
-    /// reclaim; `None` keeps multi-buffer surfaces untimed so only explicit
+    /// Automatic idle-reconfigure delay (`Some(d)` enables the idle timer while the window is
+    /// focused and visible; `None` keeps multi-buffer surfaces untimed so only explicit
     /// `release_surface_buffers()` reclaims).
     pub(crate) auto_after: Option<Duration>,
     /// Whether explicit `AppHandle::release_surface_buffers()` /
@@ -49,7 +49,7 @@ impl WebIdleSurfaceConfig {
         allow_release: false,
     };
 
-    /// Whether automatic timed / blur reclaim is active.
+    /// Whether automatic focused-idle reclaim is active.
     #[inline]
     pub(crate) const fn auto_enabled(self) -> bool {
         self.allow_release && self.auto_after.is_some()
@@ -63,7 +63,7 @@ pub(crate) enum IdleReconfigureJsOverride {
     #[default]
     Unset,
     /// Hard kill-switch (`false`, `0`, `"0"`, `"false"`, `"off"`, `"no"`, `"none"`, `"0ms"`,
-    /// `"0s"`): disables both automatic idle/blur reclaim and explicit `release_surface_buffers()`.
+    /// `"0s"`): disables both automatic idle reclaim and explicit `release_surface_buffers()`.
     Disable,
     /// Explicit enable (`true`, `"1"`, `"true"`, `"on"`, `"auto"`, `"yes"`): enables automatic
     /// reclaim on Chromium WebGPU using the configured delay (or `DEFAULT_WEB_IDLE_SURFACE_RECONFIGURE`
@@ -215,6 +215,15 @@ pub(crate) fn resolve_web_idle_surface_reconfigure(
     }
 }
 
+/// Origin of a queued [`IdleSurfaceState::PendingReclaim`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReclaimKind {
+    /// Queued by the automatic idle timer while focused; deferred if focus is lost before `rAF`.
+    Automatic,
+    /// Queued explicitly via `release_surface_buffers()`; executes even while unfocused.
+    Explicit,
+}
+
 /// Explicit per-canvas idle WebGPU swap-buffer reclaim state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum IdleSurfaceState {
@@ -224,17 +233,21 @@ pub(crate) enum IdleSurfaceState {
     /// Exactly one frame has been presented on `configure_gen`: Chromium's swapchain holds at most
     /// one buffer. Zero timers are armed and blur/release are no-ops.
     SingleBuffer { configure_gen: u64 },
+    /// Two or more frames have been presented on `configure_gen` with automatic idle reclaim
+    /// enabled, paused because the browser window is unfocused. Zero timers are armed until focus
+    /// returns (`WindowFocused`) or an explicit `ReleaseRequested` runs.
+    MultiBufferUnfocused { configure_gen: u64 },
     /// Two or more frames have been presented on `configure_gen` while automatic timed reclaim is
     /// disabled. Zero timers are armed; only explicit `ReleaseRequested` transitions to
     /// `PendingReclaim`.
     MultiBufferUntimed { configure_gen: u64 },
     /// Two or more frames have been presented on `configure_gen` with automatic idle reclaim
-    /// enabled. `due` refreshes on each present while `anchor` pins 1-second upward quantization
-    /// under `FrameCap`.
+    /// enabled while focused. `due` refreshes on each present while `anchor` pins 1-second upward
+    /// quantization under `FrameCap`.
     Armed { configure_gen: u64, due: Instant, anchor: Instant },
     /// Reclaim is queued for `configure_gen` and waiting for the next `requestAnimationFrame`
-    /// (`BeginRafReclaim`) to execute synchronous `unconfigure` + `configure` + full redraw.
-    PendingReclaim { configure_gen: u64 },
+    /// (`BeginRafReclaim`) to execute synchronous in-place `configure` + full redraw.
+    PendingReclaim { configure_gen: u64, kind: ReclaimKind },
 }
 
 /// Inputs driving [`step_idle_surface`].
@@ -243,16 +256,18 @@ pub(crate) enum IdleSurfaceEvent {
     /// Surface resized, unconfigured, reconfigured externally, lost, or switched off WebGPU.
     Reset,
     /// A WebGPU frame presented cleanly on `configure_gen` at `now`.
-    Presented { now: Instant, configure_gen: u64 },
+    Presented { now: Instant, configure_gen: u64, window_focused: bool },
     /// Event loop woke at `now` (`about_to_wait` or `ResumeTimeReached`).
     Tick { now: Instant },
     /// Browser window lost focus (blur).
     WindowBlurred,
+    /// Browser window gained focus at `now`.
+    WindowFocused { now: Instant },
     /// Explicit `AppHandle::release_surface_buffers()` or `IslandHandle::release_surface_buffers()`.
     ReleaseRequested,
     /// Top of browser `requestAnimationFrame` (`RedrawRequested`) on a live, visible, drawable
     /// WebGPU surface at `current_gen`.
-    BeginRafReclaim { current_gen: u64 },
+    BeginRafReclaim { current_gen: u64, window_focused: bool },
 }
 
 /// Side effects requested by [`step_idle_surface`].
@@ -260,8 +275,8 @@ pub(crate) enum IdleSurfaceEvent {
 pub(crate) enum IdleSurfaceEffect {
     /// Schedule one uncapped browser `requestAnimationFrame` redraw so reclaim runs inside `rAF`.
     RequestRedraw,
-    /// Synchronously `unconfigure` + `configure` the WebGPU surface and force a full redraw in
-    /// this `rAF`.
+    /// Synchronously reconfigure the WebGPU surface in place and force a full redraw in this
+    /// `rAF`.
     ReconfigureNow,
 }
 
@@ -278,7 +293,8 @@ impl IdleSurfaceState {
     /// - Exact `Some(due)` when settled `idle == true` (or within `1 s` of `due`).
     /// - 1-second upward quantized anchored at `anchor` (`due <= result < due + 1s`) while unpaced
     ///   and actively drawing under `FrameCap` (`!paced && !idle`).
-    /// - `None` in `Cold`, `SingleBuffer`, `MultiBufferUntimed`, and `PendingReclaim`.
+    /// - `None` in `Cold`, `SingleBuffer`, `MultiBufferUnfocused`, `MultiBufferUntimed`, and
+    ///   `PendingReclaim`.
     #[inline]
     pub(crate) fn wake_deadline(self, paced: bool, idle: bool, now: Instant) -> Option<Instant> {
         if paced {
@@ -294,6 +310,7 @@ impl IdleSurfaceState {
             }
             Self::Cold
             | Self::SingleBuffer { .. }
+            | Self::MultiBufferUnfocused { .. }
             | Self::MultiBufferUntimed { .. }
             | Self::PendingReclaim { .. } => None,
         }
@@ -324,15 +341,25 @@ fn multi_buffer_state(
     configure_gen: u64,
     now: Instant,
     prev_anchor: Option<Instant>,
+    window_focused: bool,
     config: WebIdleSurfaceConfig,
 ) -> IdleSurfaceState {
     match config.auto_after {
-        Some(after) => IdleSurfaceState::Armed {
+        Some(after) if window_focused => IdleSurfaceState::Armed {
             configure_gen,
             due: compute_idle_deadline(now, after),
             anchor: prev_anchor.unwrap_or(now),
         },
+        Some(_) => IdleSurfaceState::MultiBufferUnfocused { configure_gen },
         None => IdleSurfaceState::MultiBufferUntimed { configure_gen },
+    }
+}
+
+fn paused_multi_buffer_state(configure_gen: u64, config: WebIdleSurfaceConfig) -> IdleSurfaceState {
+    if config.auto_enabled() {
+        IdleSurfaceState::MultiBufferUnfocused { configure_gen }
+    } else {
+        IdleSurfaceState::MultiBufferUntimed { configure_gen }
     }
 }
 
@@ -353,18 +380,19 @@ pub(crate) fn step_idle_surface(
         }
         (
             IdleSurfaceState::SingleBuffer { configure_gen: prev_gen }
+            | IdleSurfaceState::MultiBufferUnfocused { configure_gen: prev_gen }
             | IdleSurfaceState::MultiBufferUntimed { configure_gen: prev_gen },
-            IdleSurfaceEvent::Presented { now, configure_gen },
+            IdleSurfaceEvent::Presented { now, configure_gen, window_focused },
         ) => {
             *state = if prev_gen == configure_gen {
-                multi_buffer_state(configure_gen, now, None, config)
+                multi_buffer_state(configure_gen, now, None, window_focused, config)
             } else {
                 IdleSurfaceState::SingleBuffer { configure_gen }
             };
             Effects::none()
         }
         (
-            IdleSurfaceState::PendingReclaim { configure_gen: prev_gen },
+            IdleSurfaceState::PendingReclaim { configure_gen: prev_gen, .. },
             IdleSurfaceEvent::Presented { configure_gen, .. },
         ) => {
             if prev_gen != configure_gen {
@@ -374,10 +402,10 @@ pub(crate) fn step_idle_surface(
         }
         (
             IdleSurfaceState::Armed { configure_gen: prev_gen, anchor, .. },
-            IdleSurfaceEvent::Presented { now, configure_gen },
+            IdleSurfaceEvent::Presented { now, configure_gen, window_focused },
         ) => {
             *state = if prev_gen == configure_gen {
-                multi_buffer_state(configure_gen, now, Some(anchor), config)
+                multi_buffer_state(configure_gen, now, Some(anchor), window_focused, config)
             } else {
                 IdleSurfaceState::SingleBuffer { configure_gen }
             };
@@ -387,36 +415,58 @@ pub(crate) fn step_idle_surface(
             if now >= due =>
         {
             if config.auto_enabled() {
-                *state = IdleSurfaceState::PendingReclaim { configure_gen };
+                *state = IdleSurfaceState::PendingReclaim {
+                    configure_gen,
+                    kind: ReclaimKind::Automatic,
+                };
                 Effects::one(IdleSurfaceEffect::RequestRedraw)
             } else {
                 *state = IdleSurfaceState::MultiBufferUntimed { configure_gen };
                 Effects::none()
             }
         }
-        (IdleSurfaceState::Armed { configure_gen, .. }, IdleSurfaceEvent::WindowBlurred)
-            if config.auto_enabled() =>
-        {
-            *state = IdleSurfaceState::PendingReclaim { configure_gen };
-            Effects::one(IdleSurfaceEffect::RequestRedraw)
+        (
+            IdleSurfaceState::Armed { configure_gen, .. }
+            | IdleSurfaceState::PendingReclaim { configure_gen, kind: ReclaimKind::Automatic },
+            IdleSurfaceEvent::WindowBlurred,
+        ) => {
+            *state = paused_multi_buffer_state(configure_gen, config);
+            Effects::none()
+        }
+        (
+            IdleSurfaceState::MultiBufferUnfocused { configure_gen },
+            IdleSurfaceEvent::WindowFocused { now },
+        ) => {
+            *state = multi_buffer_state(configure_gen, now, None, true, config);
+            Effects::none()
         }
         (
             IdleSurfaceState::Armed { configure_gen, .. }
-            | IdleSurfaceState::MultiBufferUntimed { configure_gen },
+            | IdleSurfaceState::MultiBufferUnfocused { configure_gen }
+            | IdleSurfaceState::MultiBufferUntimed { configure_gen }
+            | IdleSurfaceState::PendingReclaim { configure_gen, kind: ReclaimKind::Automatic },
             IdleSurfaceEvent::ReleaseRequested,
         ) => {
-            *state = IdleSurfaceState::PendingReclaim { configure_gen };
+            *state = IdleSurfaceState::PendingReclaim {
+                configure_gen,
+                kind: ReclaimKind::Explicit,
+            };
             Effects::one(IdleSurfaceEffect::RequestRedraw)
         }
         (
-            IdleSurfaceState::PendingReclaim { configure_gen },
-            IdleSurfaceEvent::BeginRafReclaim { current_gen },
+            IdleSurfaceState::PendingReclaim { configure_gen, kind },
+            IdleSurfaceEvent::BeginRafReclaim { current_gen, window_focused },
         ) => {
-            *state = IdleSurfaceState::Cold;
-            if current_gen == configure_gen {
-                Effects::one(IdleSurfaceEffect::ReconfigureNow)
-            } else {
+            if current_gen == configure_gen && !window_focused && kind == ReclaimKind::Automatic {
+                *state = paused_multi_buffer_state(configure_gen, config);
                 Effects::none()
+            } else {
+                *state = IdleSurfaceState::Cold;
+                if current_gen == configure_gen {
+                    Effects::one(IdleSurfaceEffect::ReconfigureNow)
+                } else {
+                    Effects::none()
+                }
             }
         }
         _ => Effects::none(),

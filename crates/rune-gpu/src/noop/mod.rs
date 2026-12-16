@@ -607,6 +607,9 @@ impl NoopSurface<'_> {
             .report_validation("In Surface::configure: noop surface does not support presentation");
     }
 
+    /// No-op for facade parity with `WebGpuSurface::unconfigure`.
+    pub fn unconfigure(&self) {}
+
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
         CurrentSurfaceTexture::Validation

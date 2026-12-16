@@ -526,7 +526,6 @@ impl IslandManager {
                     let side = match gpu::gpu_side(
                         ready,
                         gpu::GpuSideConfig {
-                            canvas: Some(canvas.clone()),
                             size: physical,
                             start_covered,
                             transparent,
