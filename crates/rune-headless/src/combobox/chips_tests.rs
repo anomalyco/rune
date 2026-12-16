@@ -41,7 +41,7 @@ fn polite_announcements<S: 'static>(rt: &Runtime<S>) -> Vec<String> {
         .into_iter()
         .filter_map(|(_, n)| {
             (n.live() == Some(rune::a11y::Live::Polite))
-                .then(|| n.label().map(str::to_owned))
+                .then(|| n.label().map(|s| s.trim_end_matches('\u{200B}').to_owned()))
                 .flatten()
         })
         .collect()
