@@ -375,7 +375,7 @@ impl Gpu {
     }
 
     /// Chooses `wgpu::Limits` for a browser WebGL2 adapter, applying any `set_gpu_limits` modifier.
-    #[cfg_attr(not(any(all(target_arch = "wasm32", feature = "webgl"), test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn webgl2_required_limits_for(adapter_limits: &rune_gpu::Limits, required_features: rune_gpu::Features) -> rune_gpu::Limits {
         let base = rune_gpu::Limits {
             max_buffer_size: adapter_limits.max_buffer_size,

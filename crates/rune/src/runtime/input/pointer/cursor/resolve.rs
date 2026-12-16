@@ -27,6 +27,7 @@ impl RuntimeCore {
 
     /// The path of the element [`Self::cursor`] reads the shape from, for the tree dump. `None`
     /// while the pointer is outside the window, over no element, or panning an autoscroll.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn cursor_path(&self) -> Option<&str> {
         if self.pointer.cursor_override.is_some() {
             return None;

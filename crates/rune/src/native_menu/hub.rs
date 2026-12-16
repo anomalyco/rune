@@ -322,6 +322,7 @@ fn lookup(state: &CoreState, selector: &str) -> Result<(usize, String), MenuErro
 
 type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) fn enqueue_core(
     core: &HubCore,
     selector: &str,

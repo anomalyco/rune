@@ -139,6 +139,7 @@ impl RuntimeCore {
     }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn user_presence_json(&self) -> Option<serde_json::Value> {
         self.host
             .user_presence

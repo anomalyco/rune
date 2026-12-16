@@ -75,6 +75,7 @@ impl Share {
     }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let files: Vec<_> = self.files.iter().map(|f| f.display().to_string()).collect();
         serde_json::json!({ "title": self.title, "text": self.text, "url": self.url, "files": files })
@@ -402,6 +403,7 @@ impl Sharing {
     }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn to_json(&self) -> Option<serde_json::Value> {
         match &self.state {
             State::Idle => None,

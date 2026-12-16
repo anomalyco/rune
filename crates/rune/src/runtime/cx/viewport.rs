@@ -34,6 +34,7 @@ pub(crate) struct ViewportMetrics {
 
 impl ViewportMetrics {
     /// Default unoccluded metrics where the visible and pre-keyboard viewports match `size`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn from_window_size(size: (f32, f32)) -> Self {
         let (w, h) = sanitize_size(size);

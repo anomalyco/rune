@@ -15,7 +15,7 @@ const PLACEHOLDER_CLEARANCE: f32 = 4.0;
 const MAX_TRACE_EVENTS: usize = 64;
 
 /// A launch lifecycle event emitted to the motion trace (`ask`, `takeoff`, `land`, `miss`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct LaunchTraceEvent {
     pub ev: &'static str,
     pub target: String,
@@ -348,7 +348,7 @@ impl Launches {
         }
     }
 
-    pub(crate) fn take_trace_events(&mut self) -> Vec<LaunchTraceEvent> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn take_trace_events(&mut self) -> Vec<LaunchTraceEvent> {
         std::mem::take(&mut self.trace_events)
     }
 

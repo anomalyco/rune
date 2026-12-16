@@ -330,6 +330,7 @@ impl RuntimeCore {
     #[inline(always)]
     pub(super) fn latch_playground(&mut self, _: &mut dyn AppDriver, _: &mut Tx) {}
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn prepare_plan_shot(
         &mut self,

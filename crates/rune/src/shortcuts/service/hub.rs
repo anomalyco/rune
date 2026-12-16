@@ -118,10 +118,12 @@ impl HubCore {
         self.control.call(move |engine| Ok(engine.owner(&shortcut))).ok().flatten()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> {
         self.fire_phase(shortcut, ShortcutPhase::Pressed)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> {
         super::register_shortcuts();
         let shortcut = shortcut.clone();

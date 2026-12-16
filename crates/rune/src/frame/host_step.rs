@@ -281,6 +281,7 @@ pub(crate) fn run<H: FrameHost>(host: &mut H) -> Outcome {
 /// Uploads dirty images, optionally kicks off asynchronous native-surface pipeline compilation,
 /// runs `before_surfaces` (for example Windows DirectComposition video layers), prepares native
 /// surfaces, and registers the frame wake for off-thread pipeline builds.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn prepare_gpu_resources_with(
     renderer: &mut Renderer,
@@ -350,6 +351,7 @@ pub(crate) fn sync_effect_slices(renderer: &mut Renderer, rt: &RuntimeCore) {
 
 /// Uploads dirty images and prepares native surfaces (with async build and frame wake when
 /// `async_surfaces` is true).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn prepare_gpu_resources(
     renderer: &mut Renderer,

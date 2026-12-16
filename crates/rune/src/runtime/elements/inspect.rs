@@ -447,6 +447,7 @@ impl RuntimeCore {
 
 impl types::TreeState {
     /// Authored geometry goals, before scroll and spring sampling, in parent space.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
         self.nodes.iter().map(|n| {
             (
@@ -467,6 +468,7 @@ impl types::TreeState {
     /// Elements that draw nothing and hold nothing: no paint of their own, no text, no field,
     /// no focus, no children. Hit and hover zones, spacers. A trace flags them: nobody can see
     /// them come, go or move.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn blank_leaves(&self) -> HashSet<&str> {
         let mut parents = vec![false; self.nodes.len()];
         for n in &self.nodes {

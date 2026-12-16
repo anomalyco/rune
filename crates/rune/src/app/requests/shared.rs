@@ -64,6 +64,7 @@ impl<S: 'static> Shared<S> {
     /// Runs the queued updates with `run`, then takes the other requests, so a window an update
     /// opens (or shows, focuses, places, quits) applies in this turn. Updates the updates queue
     /// wait for the next turn, which their wake brings.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn drain(&self, mut run: impl FnMut(Update<S>)) -> WindowRequests {
         for f in self.take_updates() { run(f); }
         self.core.take_window()
@@ -344,6 +345,7 @@ impl<S: 'static> Shared<S> {
 
     /// Whether any typed updates, `App::on_open_args`, or `App::on_spotlight_open` payloads wait
     /// to be drained.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_updates(&self) -> bool {
         !self.updates.lock().unwrap().is_empty()
             || self.core.has_open_args()

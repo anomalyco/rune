@@ -235,6 +235,7 @@ impl FileDialogOptions {
 pub enum FileDialogKind { Open, Save, Folder }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl FileDialogKind {
     fn name(self) -> &'static str { match self { Self::Open => "open", Self::Save => "save", Self::Folder => "folder" } }
 }
@@ -676,6 +677,7 @@ impl DialogState {
 
 impl Pending {
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         if let Some(photos) = &self.photos { return photos.to_json(); }
         let o = &self.options;

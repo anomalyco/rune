@@ -16,6 +16,7 @@ impl<'a> States<'a> {
         States { app, extra: None }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn two(app: &'a mut dyn Any, extra: &'a mut dyn Any) -> Self {
         States { app, extra: Some(extra) }
     }
@@ -47,6 +48,7 @@ impl<'a> StatesRef<'a> {
         StatesRef { app, extra: None }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn two(app: &'a dyn Any, extra: &'a dyn Any) -> Self {
         StatesRef { app, extra: Some(extra) }
     }

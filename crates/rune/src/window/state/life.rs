@@ -8,6 +8,7 @@ use super::sight::Cover;
 use super::sight::Sight;
 
 /// A window's life.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Life {
     /// Not shown yet: created hidden, not created, or its creation failed.
@@ -21,6 +22,7 @@ pub(crate) enum Life {
     Finished,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl Life {
     pub(crate) fn shown(self) -> bool { matches!(self, Life::Shown { .. }) }
 

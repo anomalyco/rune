@@ -13,6 +13,7 @@ use rune_core::live::{Subscription, Wake};
 use rune_motion::{Anim, Curve, Easing, Spring};
 
 /// Settle threshold matching `PropClass::Opacity.eps()` (well below 1/255 and `± 0.005`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const OPACITY_EPSILON: f32 = 1.0 / 1024.0;
 /// Minimal non-zero alpha used on macOS to lift WindowServer's alpha-zero occlusion when fading up
 /// from exact `0.0`.
@@ -70,12 +71,14 @@ pub(crate) fn should_land_opacity_on_occlude(current: f32, target: f32, animatin
     animating && !(current <= OPACITY_WAKE_FLOOR && target > current)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum OpacityTrack {
     Spring { spring: Spring, start: f64, from: f32, velocity: f32, to: f32, end: f64 },
     Tween { duration: f32, easing: Easing, start: f64, from: f32, to: f32 },
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl OpacityTrack {
     fn from_spring(spring: Spring, now: f64, from: f32, velocity: f32, to: f32, eps: f32) -> Option<Self> {
         if spring == Spring::NONE { return None; }
@@ -124,12 +127,15 @@ impl OpacityTrack {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum OpacityMode { Idle, Animating(OpacityTrack) }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 struct PendingPulse { due: f64, rest: f32, leave: Option<Anim> }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct OpacityBinding {
     bound: Bound,
     clock: Arc<()>,
@@ -152,12 +158,14 @@ pub(crate) struct WindowOpacity {
     mode: OpacityMode,
     binding: Option<OpacityBinding>,
     dirty_native: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     live_dirty: bool,
     touched: bool,
 }
 
 impl Default for WindowOpacity { fn default() -> Self { Self::new() } }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl WindowOpacity {
     pub(crate) const fn new() -> Self {
         Self { current: 1.0, mode: OpacityMode::Idle, binding: None, dirty_native: false, live_dirty: false, touched: false }

@@ -111,6 +111,7 @@ impl Args {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn apply_accessibility_preferences(&self, rt: &mut RuntimeCore) {
         self.prefer.apply_to(rt);
         if let Some(scale) = self.text_scale {

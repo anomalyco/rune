@@ -501,6 +501,7 @@ impl MotionState {
         &mut self.flight_clips
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
         self.launches.take_trace_events()
     }

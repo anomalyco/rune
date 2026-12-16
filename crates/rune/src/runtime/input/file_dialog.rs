@@ -378,6 +378,7 @@ impl RuntimeCore {
     }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn file_dialog_json(&self) -> Option<serde_json::Value> {
         self.host.file_dialog.pending().map(Pending::to_json)
     }

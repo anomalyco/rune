@@ -27,7 +27,9 @@ mod wayland_session;
 pub use double_tap::{DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, ShortcutModifier};
 pub use hold::{GlobalShortcutEvent, ShortcutPhase};
 pub use parse::Shortcut;
-pub(crate) use service::{Guard, Hub, HubCore, register_shortcuts};
+pub(crate) use service::{Guard, Hub, register_shortcuts};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use service::HubCore;
 use service::ShortcutHandler;
 use std::sync::Arc;
 

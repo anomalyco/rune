@@ -188,6 +188,7 @@ impl FitWindow {
 
     /// Whether the last frame held its motion for the window, for the host starting the
     /// window's move. The hold ends with it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_held(&mut self) -> bool {
         std::mem::take(&mut self.hold) == FitHold::Held
     }

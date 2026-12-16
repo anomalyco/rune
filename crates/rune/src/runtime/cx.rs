@@ -265,12 +265,12 @@ impl CxCore {
         }
     }
 
-    pub(crate) fn set_env(&mut self, env: Env) { self.env = env; }
-    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn set_env(&mut self, env: Env) { self.env = env; }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
         self.window_size = size;
         self.viewport_metrics = viewport::ViewportMetrics::from_window_size(size);
     }
-    pub(crate) fn clear_chrome(&mut self) {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn clear_chrome(&mut self) {
         self.window_key = None;
         self.wm_state = crate::WindowManagerState::default();
         self.titlebar_inset = 0.0;
@@ -407,10 +407,10 @@ impl<S> Cx<S> {
     pub fn a11y_active(&self) -> bool { self.core.a11y_active() }
 
     cx_core_forwarders! { @mut
-        pub(crate) fn set_env(env: Env);
-        pub(crate) fn set_window_size(size: (f32, f32));
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn set_env(env: Env);
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn set_window_size(size: (f32, f32));
         /// A nested view on a stage, which no window controls cover.
-        pub(crate) fn clear_chrome();
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn clear_chrome();
         /// The theme's text colour, as CSS `color` on the page: text, icons and text fields that
         /// aren't given a colour (`El::color`, `El::placeholder`, `El::caret`) draw in it, the
         /// placeholder at 40% and the selection at 20%, so a field left uncoloured stays readable in

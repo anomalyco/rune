@@ -8,6 +8,8 @@
 //! event to the loop; `App::on_reopen` hooks and the default (`target`) run from it, like any
 //! other wake, never inside the AppKit callback.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One window as reopening sees it.

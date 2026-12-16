@@ -292,6 +292,7 @@ impl RuntimeCore {
     pub fn help_tooltip(&self) -> Option<(&str, [f32; 4])> { self.pointer.help_tooltip() }
 
     /// Whether the currently open tooltip belongs to a secure element or secure container.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn help_tooltip_is_secure(&self) -> bool {
         self.pointer

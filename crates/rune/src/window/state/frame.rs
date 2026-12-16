@@ -268,6 +268,7 @@ pub(crate) fn clamp_outer_to_visible(
 /// going below `min_outer`, scaling content proportionally when `aspect` is set. Centring
 /// follows AppKit's `center` (centred across, a quarter of the spare height above). A frame
 /// never moves further off the visible area than it already was.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn target(
     current: [f32; 4],
     outer: Option<(f32, f32)>,
@@ -284,6 +285,7 @@ pub(crate) fn target(
 /// coordinates (`Tx::set_window_frame`, `WindowHandle::set_frame`). When `origin` is `Some`
 /// and `center` is `false`, `ResizeAnchor` is bypassed and the requested frame is clamped inside
 /// `visible` (like `center`), without inheriting any previous off-screen margin.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn target_with_origin(
     current: [f32; 4],
@@ -414,8 +416,10 @@ pub(crate) struct FrameAnim {
 }
 
 /// Half a device pixel at 2x: the frame rounds to whole pixels, so closer is landed.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const EPSILON: f32 = 0.25;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl FrameAnim {
     pub fn new(spring: Option<Spring>, now: f64, from: [f32; 4], velocity: [f32; 4], to: [f32; 4]) -> FrameAnim {
         let end = spring.map_or(0.0, |s| (0..4).map(|i| s.settling_duration_from(from[i], velocity[i], to[i], EPSILON)).fold(0.0f32, f32::max));
@@ -502,6 +506,7 @@ pub(crate) fn clamp_size_with_aspect(
 }
 
 /// Rounds a frame to whole device pixels, so content and drawable sizes agree.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn snap(rect: [f32; 4], scale: f32) -> [f32; 4] {
     rect.map(|v| (v * scale).round() / scale)
 }
