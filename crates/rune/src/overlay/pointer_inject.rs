@@ -278,6 +278,15 @@ impl OverlayCore {
         }
     }
 
+    /// Resets host-side pointer ownership and control-click state after runtime pointer capture
+    /// ends outside a normal button-up, flushing any deferred `OverlayInput` change and cursor.
+    pub(super) fn on_pointer_capture_cancelled(&mut self, rt: &RuntimeCore) {
+        self.control_click = false;
+        let _ = self.pointer_owner.step(OwnershipEvent::Reset);
+        self.apply_input(rt);
+        self.apply_cursor(rt);
+    }
+
     /// Shared host-to-runtime pointer dispatch seam used by both native overlay input and
     /// app-injected `OverlayHandle::send_pointer` events. Coordinates in `event` are
     /// overlay-local logical points (divided by `rt.zoom()` here).
@@ -296,6 +305,7 @@ impl OverlayCore {
         for effect in effects {
             match effect {
                 OwnershipEffect::CancelCapture => {
+                    self.control_click = false;
                     app.rt_mut().cancel_pointer();
                     self.dirty = true;
                     let handled = if source == InputSource::Injected {
@@ -304,6 +314,9 @@ impl OverlayCore {
                         self.dispatch_immediate_pointer(app)
                     };
                     if !handled { self.release_frame_hold(); }
+                    let rt = app.rt();
+                    self.apply_input(rt);
+                    self.apply_cursor(rt);
                 }
                 OwnershipEffect::Dispatch => self.dispatch_pointer_inner(app, source, event),
             }
@@ -465,6 +478,7 @@ impl OverlayCore {
     pub(super) fn native_pointer_leave(&mut self, app: &mut dyn OverlayApp) {
         if self.pointer_owner.step(OwnershipEvent::Leave(InputSource::Native)).is_empty() { return; }
         app.rt_mut().pointer_leave();
+        self.apply_cursor(app.rt());
         self.dirty = true;
         self.release_frame_hold();
     }

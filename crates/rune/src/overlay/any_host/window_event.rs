@@ -3,6 +3,48 @@
 use super::*;
 
 impl OverlayCore {
+    /// Routes a native touch event, ignoring it while injected input owns the pointer, cancelling
+    /// the contact if it starts a native window drag, and flushing deferred input and cursor state
+    /// when a contact ends or cancels.
+    pub(in crate::overlay) fn handle_touch(&mut self, app: &mut dyn OverlayApp, touch: &winit::event::Touch) {
+        if self.pointer_owner.is_injected() {
+            return;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved)
+            && let Some(window) = self.live_window()
+        {
+            crate::platform::wayland::pointer::note_window_motion(window, touch.location.x, touch.location.y);
+        }
+        let is_end = matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled);
+        let is_edge = is_end || touch.phase == winit::event::TouchPhase::Started;
+        app.touch(touch);
+        if self.take_titlebar_action(app) {
+            if touch.phase != winit::event::TouchPhase::Cancelled {
+                let cancelled = winit::event::Touch { phase: winit::event::TouchPhase::Cancelled, ..*touch };
+                app.touch(&cancelled);
+            }
+            app.rt_mut().cancel_pointer();
+            let rt = app.rt();
+            self.apply_input(rt);
+            self.apply_cursor(rt);
+        } else {
+            self.begin_drag_out(app.rt_mut());
+        }
+        if is_end {
+            self.step_position_owner(input::PositionEvent::LeftReleased);
+        }
+        self.dirty = true;
+        if !(is_edge && self.dispatch_immediate_pointer(app)) {
+            self.release_frame_hold();
+        }
+        if is_end {
+            let rt = app.rt();
+            self.apply_input(rt);
+            self.apply_cursor(rt);
+        }
+    }
+
     /// Routes one window event `AnyHost::window_event` passed on after its focus, theme and
     /// geometry handling; `input_enabled` is whether the overlay takes pointer input now.
     pub(super) fn route_window_input(
@@ -156,28 +198,7 @@ impl OverlayCore {
                 }
             }
             WindowEvent::Touch(touch) if input_enabled => {
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved)
-                    && let Some(window) = core.live_window()
-                {
-                    crate::platform::wayland::pointer::note_window_motion(window, touch.location.x, touch.location.y);
-                }
-                let is_edge = matches!(
-                    touch.phase,
-                    winit::event::TouchPhase::Started
-                        | winit::event::TouchPhase::Ended
-                        | winit::event::TouchPhase::Cancelled
-                );
-                app.touch(&touch);
-                core.take_titlebar_action(app);
-                core.begin_drag_out(app.rt_mut());
-                if matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled) {
-                    core.step_position_owner(input::PositionEvent::LeftReleased);
-                }
-                core.dirty = true;
-                if !(is_edge && core.dispatch_immediate_pointer(app)) {
-                    core.release_frame_hold();
-                }
+                core.handle_touch(app, &touch);
             }
             WindowEvent::ModifiersChanged(m) => {
                 if app.modifiers(&mut core.mods, m.state()) {

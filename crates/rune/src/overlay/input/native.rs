@@ -211,6 +211,7 @@ impl OverlayCore {
         if self.test_window_backing && self.surface.live().is_none() {
             self.test_window_drags += 1;
             self.position_owner.step(PositionEvent::DragStarted);
+            self.release_pointer_for_window_drag(app);
             let rt = app.rt();
             self.apply_input(rt);
             self.apply_cursor(rt);
@@ -227,11 +228,21 @@ impl OverlayCore {
         if let Some(panel) = &self.panel { panel.pointer_released(); }
         #[cfg(target_os = "windows")]
         if let Some(native) = &self.native { native.pointer_released(); }
+        self.release_pointer_for_window_drag(app);
         let rt = app.rt();
         self.apply_input(rt);
         self.apply_cursor(rt);
         self.dirty = true;
         true
+    }
+
+    fn release_pointer_for_window_drag(&mut self, app: &mut dyn OverlayApp) {
+        if app.rt().has_active_pointer_interaction() {
+            app.rt_mut().cancel_pointer();
+        } else if app.rt().any_button_down() {
+            let _ = app.release_off_plane(crate::PointerButton::Primary);
+        }
+        let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Reset);
     }
 
     fn start_native_window_drag(&mut self, app: &mut dyn OverlayApp, window: &Arc<Window>) {

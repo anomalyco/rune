@@ -155,18 +155,22 @@ impl OverlayCore {
                 return;
             }
             Input::Focus(focused) => {
+                let was_focused = app.rt().window_has_focus();
                 app.window_focus(focused);
-                if !focused && self.options.keys.takes_keys() {
-                    self.ime.clear();
-                    if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut()
-                        && let Some(ime) = layer.sync_ime(crate::input::host_events::ImeStep {
-                            cancel: false,
-                            set_allowed: Some(false),
-                            set_purpose: None,
-                            cursor_area: None,
-                        })
-                    {
-                        crate::input::host_events::ime_core(app.rt_mut(), None, ime);
+                if !focused {
+                    self.finish_blur(app, was_focused);
+                    if self.options.keys.takes_keys() {
+                        self.ime.clear();
+                        if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut()
+                            && let Some(ime) = layer.sync_ime(crate::input::host_events::ImeStep {
+                                cancel: false,
+                                set_allowed: Some(false),
+                                set_purpose: None,
+                                cursor_area: None,
+                            })
+                        {
+                            crate::input::host_events::ime_core(app.rt_mut(), None, ime);
+                        }
                     }
                 }
                 app.rt_mut().ignore_minimize("an overlay");
@@ -252,7 +256,15 @@ impl OverlayCore {
     /// for the frame that commits what changed since the last.
     pub(in crate::overlay) fn open_popup(&mut self, app: &mut dyn OverlayApp) {
         let window = (self.presence.shown() && !self.presence.occluded()).then(|| self.live_window().cloned()).flatten();
-        if app.popup_open(&mut self.popup, window.as_ref(), true) { self.dirty = true; }
+        if app.popup_open(&mut self.popup, window.as_ref(), true) {
+            self.dirty = true;
+            if !app.rt().pointer_captured() && !app.rt().any_button_down() {
+                let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Reset);
+                let rt = app.rt();
+                self.apply_input(rt);
+                self.apply_cursor(rt);
+            }
+        }
     }
 
     /// Publishes whether keyboard focus is inside a secure field to a live or pending Wayland

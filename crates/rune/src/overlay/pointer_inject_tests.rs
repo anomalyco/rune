@@ -641,3 +641,324 @@ fn native_cancel_cancels_active_drag_without_press_and_respects_injected_ownersh
     assert_eq!(imm.rt.state.drag_ups, [true], "Immediate dispatch must run cancelled Phase::Up right away");
     assert_eq!(imm.rt.state.presses, 0);
 }
+
+#[test]
+fn blur_and_layer_focus_loss_reset_pointer_ownership_and_flush_deferred_input() {
+    use super::super::input::PositionOwner;
+    use crate::{KeyModifierState, PhysicalInput};
+    use winit::keyboard::ModifiersState;
+
+    #[derive(Default)]
+    struct S {
+        focus: Vec<bool>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 120.0).child(
+            el().key("drag")
+                .size(120.0, 60.0)
+                .hit()
+                .on_drag(|_: &mut S, _: &mut Drag, _| {}),
+        )
+    }
+    let app = AppSpec::new("blur-reset", (200.0, 120.0), S::default, view);
+    let spec = OverlaySpec::new("blur-reset", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::OnDemand, ..Default::default() })
+        .on_focus(|s: &mut S, focused, _| s.focus.push(focused));
+    let (mut overlay, _) = Overlay::new(spec, S::default(), &app);
+    overlay.rt.wall_start = None;
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+
+    // 1. CancelCapture clears control_click, resets ownership, and flushes deferred input.
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(20.0, 20.0));
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    assert!(overlay.rt.pointer_captured());
+    overlay.core.control_click = true;
+    overlay.core.pending_input = Some(OverlayInput::Regions);
+    overlay.apply_input();
+    assert_eq!(overlay.core.options.input, OverlayInput::All);
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::Cancel);
+    assert!(!overlay.core.control_click);
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+    assert!(!overlay.rt.pointer_captured());
+    assert_eq!(overlay.core.options.input, OverlayInput::Regions);
+    assert_eq!(overlay.core.pending_input, None);
+
+    // 2. Normal focused -> unfocused transition resets ownership/position and flushes pending_input.
+    overlay.core.options.input = OverlayInput::All;
+    overlay.apply_window_focus(true);
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(20.0, 20.0));
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    overlay.core.control_click = true;
+    overlay.core.position_owner = PositionOwner::Dragging;
+    overlay.core.mods = ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::CAPS_LOCK;
+    overlay.rt.set_key_modifier_state(
+        KeyModifierState::default()
+            .with_alt_graph(true)
+            .with_hyper(true)
+            .with_xkb_meta(true)
+            .with_caps_lock(true),
+    );
+    overlay.core.pending_input = Some(OverlayInput::None);
+    overlay.apply_input();
+    assert_eq!(overlay.core.options.input, OverlayInput::All);
+    overlay.apply_window_focus(false);
+    assert_eq!(overlay.rt.state.focus, [true, false]);
+    assert!(!overlay.core.control_click);
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+    assert_eq!(overlay.core.position_owner, PositionOwner::Managed);
+    assert!(!overlay.rt.pointer_captured());
+    assert!(!overlay.rt.core().any_button_down());
+    assert_eq!(overlay.core.options.input, OverlayInput::None);
+    assert_eq!(overlay.core.pending_input, None);
+    assert!(overlay.core.mods == ModifiersState::CAPS_LOCK);
+    assert_eq!(overlay.rt.key_modifier_state(), KeyModifierState::default().with_caps_lock(true));
+
+    // 3. Repeat blur while already unfocused clears stale capture, position, mods, and pending input.
+    overlay.core.options.input = OverlayInput::All;
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(20.0, 20.0));
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    assert!(overlay.rt.pointer_captured());
+    overlay.core.control_click = true;
+    overlay.core.position_owner = PositionOwner::Dragging;
+    overlay.core.pending_input = Some(OverlayInput::Regions);
+    overlay.rt.core_mut().physical_input(PhysicalInput::Modifiers(Mods { ctrl: true, ..Default::default() }));
+    overlay.apply_window_focus(false);
+    assert_eq!(overlay.rt.state.focus, [true, false]);
+    assert!(!overlay.core.control_click);
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+    assert_eq!(overlay.core.position_owner, PositionOwner::Managed);
+    assert!(!overlay.rt.pointer_captured());
+    assert!(!overlay.rt.core().any_button_down());
+    assert_eq!(overlay.rt.held_mods(), Mods::default());
+    assert_eq!(overlay.core.options.input, OverlayInput::Regions);
+    assert_eq!(overlay.core.pending_input, None);
+
+    // 4. Repeat blur with an uncaptured held button on empty space still releases button and input.
+    overlay.core.options.input = OverlayInput::All;
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(180.0, 100.0));
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::down(180.0, 100.0, PointerButton::Primary));
+    assert!(!overlay.rt.pointer_captured());
+    assert!(overlay.rt.core().any_button_down());
+    overlay.core.pending_input = Some(OverlayInput::Regions);
+    overlay.apply_window_focus(false);
+    assert!(!overlay.rt.core().any_button_down());
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+    assert_eq!(overlay.core.options.input, OverlayInput::Regions);
+    assert_eq!(overlay.core.pending_input, None);
+
+    // 5. Layer-shell Input::Focus(false) runs the same cleanup on focused and repeat-unfocused blurs.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    {
+        use crate::platform::layer_shell::Input;
+
+        for (focus_first, next_input) in [(true, OverlayInput::None), (false, OverlayInput::Regions)] {
+            overlay.core.options.input = OverlayInput::All;
+            if focus_first {
+                overlay.surface_input(Input::Focus(true));
+            }
+            overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(20.0, 20.0));
+            overlay.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 20.0, PointerButton::Primary));
+            overlay.core.control_click = true;
+            overlay.core.position_owner = PositionOwner::Dragging;
+            overlay.core.pending_input = Some(next_input);
+            overlay.surface_input(Input::Focus(false));
+            assert!(!overlay.core.control_click);
+            assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+            assert_eq!(overlay.core.position_owner, PositionOwner::Managed);
+            assert!(!overlay.rt.pointer_captured());
+            assert!(!overlay.rt.core().any_button_down());
+            assert_eq!(overlay.core.options.input, next_input);
+            assert_eq!(overlay.core.pending_input, None);
+        }
+        assert_eq!(overlay.rt.state.focus, [true, false, true, false]);
+    }
+}
+
+#[test]
+fn begin_window_drag_and_popup_release_clear_pointer_ownership_and_apply_pending_input() {
+    use super::super::input::PositionOwner;
+    use crate::{PopupItem, PopupMenu};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 120.0)
+            .child(el().key("bar").size(200.0, 30.0).hit().window_drag())
+            .child(el().key("drag").size(200.0, 90.0).hit().on_drag(|_: &mut (), _: &mut Drag, _| {}))
+    }
+    let app = AppSpec::new("drag-popup", (200.0, 120.0), || (), view);
+    let spec = OverlaySpec::new("drag-popup", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    let (mut overlay, _) = Overlay::new(spec, (), &app);
+    overlay.core.test_window_backing = true;
+    overlay.rt.wall_start = None;
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.resume_live();
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+
+    // 1. Immediate window drag clears held button, resets pointer ownership, and applies pending input.
+    overlay.rt.core_mut().set_defer_titlebar_drag(false);
+    overlay.core.pending_input = Some(OverlayInput::Regions);
+    overlay.left_button(true, Some((20.0, 15.0)));
+    assert_eq!(overlay.core.test_window_drags, 1);
+    assert_eq!(overlay.core.position_owner, PositionOwner::Dragging);
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+    assert!(!overlay.rt.pointer_captured());
+    assert!(!overlay.rt.core().any_button_down());
+    assert_eq!(overlay.core.options.input, OverlayInput::Regions);
+    assert_eq!(overlay.core.pending_input, None);
+
+    // 2. Deferred window drag holds capture until threshold, then releases ownership and pending input.
+    overlay.rt.core_mut().set_defer_titlebar_drag(true);
+    overlay.core.options.input = OverlayInput::All;
+    overlay.left_button(true, Some((120.0, 15.0)));
+    assert_eq!(overlay.core.test_window_drags, 1);
+    assert!(overlay.rt.core().any_button_down());
+    assert_eq!(
+        overlay.core.pointer_owner,
+        PointerOwnership::Captured { owner: InputSource::Native, buttons: button_mask(PointerButton::Primary) }
+    );
+    overlay.core.pending_input = Some(OverlayInput::None);
+    overlay.cursor_moved(140.0, 15.0);
+    assert_eq!(overlay.core.test_window_drags, 2);
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+    assert!(!overlay.rt.pointer_captured());
+    assert!(!overlay.rt.core().any_button_down());
+    assert_eq!(overlay.core.options.input, OverlayInput::None);
+    assert_eq!(overlay.core.pending_input, None);
+
+    // 3. Opening a popup that releases runtime capture also resets ownership and applies pending input.
+    overlay.core.options.input = OverlayInput::All;
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::move_to(20.0, 60.0));
+    overlay.dispatch_pointer(InputSource::Native, PointerInput::down(20.0, 60.0, PointerButton::Primary));
+    assert!(overlay.rt.pointer_captured());
+    overlay.core.pending_input = Some(OverlayInput::Regions);
+    overlay.apply_input();
+    assert_eq!(overlay.core.options.input, OverlayInput::All);
+    overlay.rt.update(|_, tx| {
+        tx.popup_menu(PopupMenu::new().item(PopupItem::new("a", "A")), (20.0, 60.0), |_: &mut (), _, _| {});
+    });
+    overlay.core.dirty = false;
+    overlay.open_popup();
+    assert!(overlay.core.dirty);
+    assert!(!overlay.rt.pointer_captured());
+    assert!(!overlay.rt.core().any_button_down());
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+    assert_eq!(overlay.core.options.input, OverlayInput::Regions);
+    assert_eq!(overlay.core.pending_input, None);
+}
+
+#[test]
+fn touch_respects_injected_ownership_flushes_pending_input_on_end_and_hide_clears_non_key_modifiers() {
+    use super::super::input::PositionOwner;
+    use crate::{KeyModifierState, PhysicalInput};
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, Touch, TouchPhase};
+    use winit::keyboard::ModifiersState;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 120.0)
+            .child(el().key("bar").size(200.0, 30.0).hit().window_drag())
+            .child(el().key("drag").size(200.0, 90.0).hit().on_drag(|_: &mut (), _: &mut Drag, _| {}))
+    }
+    let touch = |phase: TouchPhase, x: f64, y: f64, id: u64| Touch {
+        device_id: DeviceId::dummy(),
+        phase,
+        location: PhysicalPosition::new(x, y),
+        force: None,
+        id,
+    };
+
+    let app = AppSpec::new("touch-hide", (200.0, 120.0), || (), view);
+    let spec = OverlaySpec::new("touch-hide", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    let (mut overlay, handle) = Overlay::new(spec, (), &app);
+    overlay.core.test_window_backing = true;
+    overlay.rt.wall_start = None;
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+
+    // 1. Native touch is ignored while injected input owns the pointer (hovering or captured).
+    handle.send_pointer(PointerInput::move_to(20.0, 60.0));
+    overlay.drain_injected_pointers();
+    assert!(overlay.core.pointer_owner.is_injected());
+    overlay.touch_event(&touch(TouchPhase::Started, 20.0, 60.0, 1));
+    assert!(!overlay.rt.core().touching());
+    handle.send_pointer(PointerInput::down(20.0, 60.0, PointerButton::Primary));
+    overlay.drain_injected_pointers();
+    assert!(overlay.core.pointer_owner.captured_by_injected());
+    overlay.touch_event(&touch(TouchPhase::Started, 20.0, 60.0, 2));
+    assert!(!overlay.rt.core().touching());
+    handle.send_pointer(PointerInput::up(20.0, 60.0, PointerButton::Primary));
+    handle.send_pointer(PointerInput::Leave);
+    overlay.drain_injected_pointers();
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+
+    // 2. TouchPhase::Ended and TouchPhase::Cancelled flush deferred OverlayInput updates.
+    for (id, end_phase, start_input, next_input) in [
+        (3, TouchPhase::Ended, OverlayInput::All, OverlayInput::Regions),
+        (4, TouchPhase::Cancelled, OverlayInput::Regions, OverlayInput::None),
+    ] {
+        overlay.core.options.input = start_input;
+        overlay.touch_event(&touch(TouchPhase::Started, 20.0, 60.0, id));
+        assert!(overlay.rt.core().touching());
+        assert!(overlay.rt.pointer_captured());
+        overlay.core.pending_input = Some(next_input);
+        overlay.apply_input();
+        assert_eq!(overlay.core.options.input, start_input);
+        overlay.touch_event(&touch(end_phase, 20.0, 60.0, id));
+        assert!(!overlay.rt.core().touching());
+        assert!(!overlay.rt.pointer_captured());
+        assert_eq!(overlay.core.options.input, next_input);
+        assert_eq!(overlay.core.pending_input, None);
+    }
+
+    // 3. Touch drag past slop starting a native window drag cancels the touch contact and capture.
+    overlay.core.options.input = OverlayInput::All;
+    overlay.core.pending_input = Some(OverlayInput::Regions);
+    overlay.touch_event(&touch(TouchPhase::Started, 20.0, 15.0, 5));
+    assert_eq!(overlay.core.test_window_drags, 0);
+    assert!(overlay.rt.core().touching());
+    overlay.touch_event(&touch(TouchPhase::Moved, 40.0, 15.0, 5));
+    assert_eq!(overlay.core.test_window_drags, 1);
+    assert_eq!(overlay.core.position_owner, PositionOwner::Dragging);
+    assert!(!overlay.rt.core().touching());
+    assert!(!overlay.rt.pointer_captured());
+    assert!(!overlay.rt.core().any_button_down());
+    assert_eq!(overlay.core.pointer_owner, PointerOwnership::Idle);
+    assert_eq!(overlay.core.options.input, OverlayInput::Regions);
+    assert_eq!(overlay.core.pending_input, None);
+    overlay.touch_event(&touch(TouchPhase::Ended, 40.0, 15.0, 5));
+    assert_eq!(overlay.core.position_owner, PositionOwner::Managed);
+
+    // 4. Hiding a KeyPolicy::None overlay clears held and extended modifiers across repeated hides.
+    fn empty_view(_: &(), _: &mut Cx<()>) -> El { el().size(100.0, 40.0) }
+    let empty_app = AppSpec::new("non-key-hide", (100.0, 40.0), || (), empty_view);
+    let non_key_spec = OverlaySpec::new("non-key-hide", empty_app.size, empty_view)
+        .options(OverlayOptions { keys: KeyPolicy::None, ..Default::default() });
+    let (mut non_key, _) = Overlay::new(non_key_spec, (), &empty_app);
+    non_key.rt.frame(0.0);
+    for _ in 0..2 {
+        non_key.presence = Presence::Shown { occluded: false };
+        non_key.core.mods = ModifiersState::CONTROL | ModifiersState::CAPS_LOCK;
+        non_key.rt.core_mut().physical_input(PhysicalInput::Modifiers(Mods {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        }));
+        non_key.rt.set_key_modifier_state(
+            KeyModifierState::default()
+                .with_alt_graph(true)
+                .with_hyper(true)
+                .with_xkb_meta(true)
+                .with_caps_lock(true),
+        );
+        non_key.hide();
+        assert!(non_key.core.mods == ModifiersState::empty());
+        assert_eq!(non_key.rt.held_mods(), Mods::default());
+        assert_eq!(non_key.rt.key_modifier_state(), KeyModifierState::default());
+    }
+}

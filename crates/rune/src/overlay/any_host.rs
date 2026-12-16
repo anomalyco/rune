@@ -29,6 +29,55 @@ impl OverlayCore {
         }
         queued
     }
+
+    /// Releases host-side pointer and drag-position ownership on blur. When already unfocused,
+    /// cancels any stale pointer interaction or held button and calls `keys_lost` before flushing
+    /// deferred input and cursor state.
+    pub(in crate::overlay) fn finish_blur(&mut self, app: &mut dyn OverlayApp, was_focused: bool) {
+        if !was_focused {
+            if app.rt().has_active_pointer_interaction() || app.rt().any_button_down() {
+                app.rt_mut().cancel_pointer();
+            }
+            app.keys_lost();
+        }
+        self.step_position_owner(input::PositionEvent::LeftReleased);
+        self.on_pointer_capture_cancelled(app.rt());
+    }
+
+    /// Delivers a native `WindowEvent::Focused` change, resetting pointer ownership, modifiers,
+    /// and IME on blur or syncing IME on focus gain.
+    pub(in crate::overlay) fn apply_window_focus(&mut self, app: &mut dyn OverlayApp, focused: bool) {
+        let was_focused = app.rt().window_has_focus();
+        app.window_focus(focused);
+        if !focused {
+            self.finish_blur(app, was_focused);
+            self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
+                | winit::keyboard::ModifiersState::NUM_LOCK
+                | winit::keyboard::ModifiersState::SCROLL_LOCK;
+            let rt = app.rt_mut();
+            let next_ext = rt
+                .key_modifier_state()
+                .with_alt_graph(false)
+                .with_hyper(false)
+                .with_xkb_meta(false);
+            rt.set_key_modifier_state(next_ext);
+            if self.options.keys.takes_keys()
+                && let Some(window) = self.live_window().cloned()
+            {
+                crate::platform::ime::cancel(&window);
+                crate::platform::ime::sync_cursor_area(&window, None);
+                window.set_ime_allowed(false);
+                self.ime.clear();
+            }
+        } else if self.options.keys.takes_keys() {
+            self.ime.reset_dead_key();
+            if let Some(window) = self.live_window().cloned() {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                window.reset_dead_keys();
+                crate::input::host_events::sync_ime(&window, app.rt_mut(), &mut self.ime, true);
+            }
+        }
+    }
 }
 
 impl AnyHost for OverlayHost {
@@ -302,35 +351,7 @@ impl AnyHost for OverlayHost {
                     window, &event,
                 );
             }
-            app.window_focus(*focused);
-            if !*focused {
-                core.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
-                    | winit::keyboard::ModifiersState::NUM_LOCK
-                    | winit::keyboard::ModifiersState::SCROLL_LOCK;
-                core.control_click = false;
-                let rt = app.rt_mut();
-                let next_ext = rt
-                    .key_modifier_state()
-                    .with_alt_graph(false)
-                    .with_hyper(false)
-                    .with_xkb_meta(false);
-                rt.set_key_modifier_state(next_ext);
-                if core.options.keys.takes_keys()
-                    && let Some(window) = core.live_window().cloned()
-                {
-                    crate::platform::ime::cancel(&window);
-                    crate::platform::ime::sync_cursor_area(&window, None);
-                    window.set_ime_allowed(false);
-                    core.ime.clear();
-                }
-            } else if core.options.keys.takes_keys() {
-                core.ime.reset_dead_key();
-                if let Some(window) = core.live_window().cloned() {
-                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                    window.reset_dead_keys();
-                    host_events::sync_ime(&window, app.rt_mut(), &mut core.ime, true);
-                }
-            }
+            core.apply_window_focus(app, *focused);
             app.rt_mut().ignore_minimize("an overlay");
             match app.rt_mut().shell_request.take() {
                 Some(crate::el::Shell::Close) => core.hide(app),
