@@ -108,6 +108,9 @@ impl InputWarmup {
     pub(crate) fn step(&mut self, event: Event) -> Effects<Effect> {
         match event {
             Event::Presented { waiter, shared } => {
+                if matches!(self.state, State::Warmed) {
+                    return Effects::none();
+                }
                 self.prune_quitting();
                 if !shared.quitting.load(Ordering::Acquire) {
                     if let Some(entry) = self.waiters.iter_mut().find(|(id, _)| *id == waiter) {
@@ -158,14 +161,14 @@ impl InputWarmup {
                     effects.push(Effect::ScheduleIdle { attempt: next_attempt });
                 } else {
                     self.state = State::Warmed;
-                    self.waiters.clear();
+                    self.waiters = Vec::new();
                     effects.push(Effect::DropScratch);
                     effects.push(Effect::MarkWarmed);
                 }
                 effects
             }
             Event::Shutdown => {
-                self.waiters.clear();
+                self.waiters = Vec::new();
                 self.reset_if_scheduled()
             }
         }

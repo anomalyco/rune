@@ -27,6 +27,10 @@ impl RuntimeCore {
         let mut scene = Scene::new();
         scene.set_pixel_scale(env.scale);
         let host = window_requests::HostState::new(viewport, &env);
+        let mut edit = caret::TextInputState::new();
+        if scratch {
+            edit.set_preserve_shared_input_pool(true);
+        }
         RuntimeCore {
             env,
             viewport,
@@ -52,7 +56,7 @@ impl RuntimeCore {
             pointer: capture::PointerState::new(),
             kbd: focus_machine::KeyboardState::new(),
             commit: commit::CommitState::new(),
-            edit: caret::TextInputState::new(),
+            edit,
             frame: timer_wake::FrameState::new(),
             host,
             ime_area: None,

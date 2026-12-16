@@ -56,9 +56,12 @@ fn single_bridge_runs_three_stages_then_drops_scratch_and_marks_warmed() {
     assert_eq!(m.state(), State::Warmed);
     assert_eq!(m.waiter_count(), 0);
 
-    // Further presented bridges or unregisters after Warmed are no-ops.
+    // Further presented bridges or unregisters after Warmed are no-ops and retain zero waiters.
     let w2 = m.alloc_waiter();
-    assert!(collect(m.step(Event::Presented { waiter: w2, shared: fresh_shared() })).is_empty());
+    let post_warm = fresh_shared();
+    assert!(collect(m.step(Event::Presented { waiter: w2, shared: Arc::clone(&post_warm) })).is_empty());
+    assert_eq!(m.waiter_count(), 0, "State::Warmed must not retain new presented waiters");
+    assert_eq!(Arc::strong_count(&post_warm), 1, "State::Warmed must release Arc<SharedCore> immediately");
     assert!(collect(m.step(Event::Unregister { waiter: w2 })).is_empty());
     assert_eq!(m.state(), State::Warmed);
 }

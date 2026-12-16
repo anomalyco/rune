@@ -154,9 +154,13 @@ impl InputWarmupScratch {
                 WarmupStage::TouchDownAndHit => {
                     let (x, y) = black_box((120.0_f32, DRAG_HEIGHT + ROW_HEIGHT * 0.5));
                     rt.touch(1, TouchPhase::Started, x, y, 0.0);
-                    let rebuilds = rt.core().hit.hits_grid_rebuilds() as u64;
+                    let hits = rt.core().hit.hits_len() as u64;
+                    let hit_bytes = rt.core().hit.retained_bytes() as u64;
                     let held = u64::from(rt.pressing()) | (u64::from(rt.touching()) << 1);
-                    rebuilds.wrapping_mul(31).wrapping_add(held).wrapping_add(rt.state.digest)
+                    hits.wrapping_mul(31)
+                        .wrapping_add(hit_bytes)
+                        .wrapping_add(held)
+                        .wrapping_add(rt.state.digest)
                 }
                 WarmupStage::TouchReleaseAndSelection => {
                     let (x, y) = black_box((121.0_f32, DRAG_HEIGHT + ROW_HEIGHT * 0.5 + 1.0));

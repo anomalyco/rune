@@ -143,11 +143,15 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) key_cause_override: Option<crate::InputCause>,
     /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
     clipboard: Option<crate::clipboard::MemoryClipboard>,
+    /// Scratch runtimes leave the thread-local `InputSpec` pool untouched on drop.
+    preserve_shared_input_pool: bool,
 }
 
 impl Drop for TextInputState {
     fn drop(&mut self) {
-        crate::el::InputSpec::clear_pool();
+        if !self.preserve_shared_input_pool {
+            crate::el::InputSpec::clear_pool();
+        }
     }
 }
 
@@ -208,7 +212,13 @@ impl TextInputState {
             kill_buffer: zeroize::Zeroizing::new(String::new()),
             key_cause_override: None,
             clipboard: None,
+            preserve_shared_input_pool: false,
         }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_preserve_shared_input_pool(&mut self, preserve: bool) {
+        self.preserve_shared_input_pool = preserve;
     }
 
     #[inline]

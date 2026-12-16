@@ -55,9 +55,13 @@ pub(super) fn register_presented(shared: Arc<SharedCore>) -> Option<WaiterId> {
         return None;
     }
     let waiter = HOST.with(|cell| {
-        cell.try_borrow_mut()
-            .ok()
-            .map(|mut host| host.machine.alloc_waiter())
+        let Ok(mut host) = cell.try_borrow_mut() else {
+            return None;
+        };
+        if matches!(host.machine.state(), State::Warmed) {
+            return None;
+        }
+        Some(host.machine.alloc_waiter())
     })?;
     drive(Event::Presented { waiter, shared });
     Some(waiter)

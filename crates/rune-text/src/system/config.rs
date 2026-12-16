@@ -272,7 +272,9 @@ impl TextSystem {
         }
 
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-        crate::fonts::platform_face::register(&mut collection);
+        if include_bundled || config.system_fonts != Some(false) {
+            crate::fonts::platform_face::register(&mut collection);
+        }
 
         let is_default_fonts = config.fonts.is_empty() && include_bundled && config.sans == "Inter" && config.mono == "ui-monospace";
         let mut text = Self::finish_new_configured(

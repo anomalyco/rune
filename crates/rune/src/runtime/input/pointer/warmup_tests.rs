@@ -91,13 +91,17 @@ fn warmup_stages_exercise_hit_grid_press_release_scroll_and_desktop_pointer() {
 
 #[test]
 fn warmup_is_strictly_isolated_from_live_runtime_and_thread_state() {
+    crate::el::InputSpec::clear_pool();
     let mut live = Runtime::new(LiveState::default(), live_view, (300.0, 300.0), Env::new(true, 1.0));
     live.set_wheel_glide(false);
     live.frame(0.0);
 
-    // Establish non-trivial live state: focus, caret/IME area, selectable text selection, hover,
-    // scroll, and PrimaryPointer::Touch.
-    live.update(|_, tx| tx.focus("field"));
+    // Establish non-trivial live state: focus, caret/IME area, pooled InputSpec entry, selectable
+    // text selection, hover, scroll, and PrimaryPointer::Touch.
+    live.update(|s, tx| {
+        s.edit.insert("!");
+        tx.focus("field", true);
+    });
     live.frame(1.0 / 60.0);
     live.update(|_, tx| tx.select_text("sel", 0..10));
     let (bx, by) = live.find("btn").expect("live btn");
@@ -120,6 +124,7 @@ fn warmup_is_strictly_isolated_from_live_runtime_and_thread_state() {
     let scroll_before = live.scroll_offset_f64("live_list");
     let primary_before = live.core().host.primary_pointer;
     let commits_before = crate::runtime_commit_generation();
+    let input_pool_before = crate::el::InputSpec::pool_len();
     let gauges_before = (
         live.core().paint.paint_gauge.bytes(),
         live.core().paint.interaction_gauge.bytes(),
@@ -128,6 +133,7 @@ fn warmup_is_strictly_isolated_from_live_runtime_and_thread_state() {
     );
     assert!(focus_before.path().is_some(), "live field should be focused");
     assert!(ime_before.is_some(), "live field should report caret IME area");
+    assert_eq!(input_pool_before, 1, "live field edit should populate shared InputSpec pool");
     assert_eq!(sel_before.as_deref(), Some("selectable"));
     assert!(hovered_before.is_some(), "live button should be hovered");
     assert!(scroll_before.is_some_and(|(_, y)| y > 0.0), "live list should be scrolled");
@@ -169,6 +175,11 @@ fn warmup_is_strictly_isolated_from_live_runtime_and_thread_state() {
     assert_eq!(live.scroll_offset_f64("live_list"), scroll_before, "live scroll unchanged");
     assert_eq!(live.core().host.primary_pointer, primary_before, "live PrimaryPointer unchanged");
     assert_eq!(crate::runtime_commit_generation(), commits_before, "commit_generation() unchanged");
+    assert_eq!(
+        crate::el::InputSpec::pool_len(),
+        input_pool_before,
+        "dropping InputWarmupScratch must preserve the live thread's shared InputSpec pool",
+    );
     assert_eq!(
         (
             live.core().paint.paint_gauge.bytes(),

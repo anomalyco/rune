@@ -15,6 +15,8 @@ pub(in crate::runtime) use telemetry::TelemetryState;
 pub(in crate::runtime) mod velocity;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub(in crate::runtime) mod warmup;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) use warmup::{InputWarmupScratch, WarmupStage};
 mod wheel;
 
 /// How far (points, per axis) a mouse or pen press may travel and still count as a click
