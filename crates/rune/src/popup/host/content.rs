@@ -323,6 +323,10 @@ impl PopupContent {
         self.inner.pointer_leave();
     }
 
+    pub(super) fn cancel_pointer(&mut self) {
+        self.inner.core_mut().cancel_pointer();
+    }
+
     pub(super) fn pointer_button(
         &mut self,
         x: f32,

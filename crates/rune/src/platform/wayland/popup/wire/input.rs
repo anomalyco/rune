@@ -7,6 +7,8 @@
 
 mod keyboard;
 mod pointer;
+#[cfg(test)]
+mod tests;
 
 pub(super) use keyboard::{apply_keyboard_focus_event, handle_keyboard_event};
 pub(super) use pointer::{apply_pointer_focus_event, handle_pointer_event};
@@ -17,6 +19,9 @@ use super::keymap::SeatKeymap;
 use super::types::WirePopupKey;
 use crate::machine::Effects;
 use crate::platform::layer_shell_machine::pointer::State as PointerAxisState;
+use crate::{KeyModifierState, Mods};
+
+type ModSnapshot = (Mods, KeyModifierState);
 
 /// Explicit per-seat pointer focus state across popup and non-popup surfaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -126,9 +131,7 @@ pub(super) enum SeatKeyboardFocus {
     #[default]
     Outside,
     /// Compositor explicitly entered a popup `wl_surface`.
-    OnPopup {
-        key: WirePopupKey,
-    },
+    OnPopup { key: WirePopupKey },
     /// Compositor entered a non-popup surface (such as the parent toplevel). When `routed` is
     /// `Some(key)`, Hyprland-style grabbing fallback routes keys and modifiers to `key`.
     OnNonPopup {
@@ -138,10 +141,7 @@ pub(super) enum SeatKeyboardFocus {
     /// Non-popup surface received `wl_keyboard.leave` while `routed` was active; held briefly
     /// within the dispatch batch so a same-batch KWin `leave(parent) -> enter(popup)` avoids a
     /// spurious blur, then flushed to `Outside` + `Focus(routed, false)` if no popup enter follows.
-    PendingNonPopupLeave {
-        surface: u32,
-        routed: WirePopupKey,
-    },
+    PendingNonPopupLeave { surface: u32, routed: WirePopupKey },
 }
 
 impl SeatKeyboardFocus {
@@ -150,8 +150,7 @@ impl SeatKeyboardFocus {
         match self {
             Self::OnPopup { key }
             | Self::OnNonPopup {
-                routed: Some(key),
-                ..
+                routed: Some(key), ..
             } => Some(key),
             Self::Outside
             | Self::OnNonPopup { routed: None, .. }
@@ -175,8 +174,7 @@ impl SeatKeyboardFocus {
         match self {
             Self::OnPopup { key }
             | Self::OnNonPopup {
-                routed: Some(key),
-                ..
+                routed: Some(key), ..
             }
             | Self::PendingNonPopupLeave { routed: key, .. } => Some(key),
             Self::Outside | Self::OnNonPopup { routed: None, .. } => None,
@@ -519,6 +517,43 @@ impl SeatPressedButtons {
         Some(target)
     }
 
+    fn owner(&self) -> Option<(WirePopupKey, (f32, f32))> {
+        match *self {
+            Self::Held {
+                key, last_pos, len, ..
+            } if len > 0 => Some((key, last_pos)),
+            _ => None,
+        }
+    }
+
+    fn contains(&self, button: u32) -> bool {
+        match self {
+            Self::Held { buttons, len, .. } => buttons[..usize::from(*len)].contains(&button),
+            Self::None => false,
+        }
+    }
+
+    fn press_captured(&mut self, button: u32) -> Option<(WirePopupKey, (f32, f32))> {
+        let Self::Held {
+            key,
+            last_pos,
+            buttons,
+            len,
+        } = self
+        else {
+            return None;
+        };
+        if *len == 0 {
+            return None;
+        }
+        let count = usize::from(*len);
+        if !buttons[..count].contains(&button) && count < MAX_HELD_POINTER_BUTTONS {
+            buttons[count] = button;
+            *len += 1;
+        }
+        Some((*key, *last_pos))
+    }
+
     fn clear_popup(&mut self, dead: WirePopupKey) {
         if let Self::Held { key, .. } = *self
             && key == dead
@@ -527,13 +562,28 @@ impl SeatPressedButtons {
         }
     }
 
-    fn clear_all(&mut self) {
-        *self = Self::None;
+    fn take_all(
+        &mut self,
+    ) -> Option<(
+        WirePopupKey,
+        (f32, f32),
+        [u32; MAX_HELD_POINTER_BUTTONS],
+        u8,
+    )> {
+        match std::mem::take(self) {
+            Self::Held {
+                key,
+                last_pos,
+                buttons,
+                len,
+            } if len > 0 => Some((key, last_pos, buttons, len)),
+            _ => None,
+        }
     }
 }
 
-/// Per-seat pointer/keyboard focus, held-button capture, wheel axis accumulator, and lazy XKB
-/// translation state.
+/// Per-seat pointer/keyboard focus, held-button capture, wheel axis accumulator, deduplicated
+/// delivered modifier snapshots, and lazy XKB translation state.
 #[derive(Default)]
 pub(super) struct SeatInputState {
     pub(super) pointer_focus: SeatPointerFocus,
@@ -541,4 +591,70 @@ pub(super) struct SeatInputState {
     pub(super) pointer_axis: PointerAxisState,
     pub(super) keyboard_focus: SeatKeyboardFocus,
     pub(super) keymap: SeatKeymap,
+    /// Last `(Mods, KeyModifierState)` delivered to the currently focused keyboard popup.
+    last_keyboard_mods: Option<(WirePopupKey, ModSnapshot)>,
+    /// Last `(Mods, KeyModifierState)` synced to the currently hovered pointer popup when it may
+    /// not hold keyboard focus (cleared on leave, blur, destroy, or pointer reset).
+    last_pointer_mods: Option<(WirePopupKey, ModSnapshot)>,
+}
+
+impl SeatInputState {
+    /// Records `snap` for the active keyboard popup `key`, returning `true` when it changed and a
+    /// `WirePopupEvent::KeyboardModifiers` should be emitted.
+    fn note_keyboard_mods(&mut self, key: WirePopupKey, snap: ModSnapshot) -> bool {
+        let changed = self.last_keyboard_mods != Some((key, snap));
+        self.last_keyboard_mods = Some((key, snap));
+        if matches!(self.pointer_focus, SeatPointerFocus::OnPopup { key: pk, .. } if pk == key) {
+            self.last_pointer_mods = Some((key, snap));
+        }
+        changed
+    }
+
+    /// Records `snap` after an unconditional modifier sync on keyboard focus entry.
+    fn set_keyboard_mods(&mut self, key: WirePopupKey, snap: ModSnapshot) {
+        self.last_keyboard_mods = Some((key, snap));
+        if matches!(self.pointer_focus, SeatPointerFocus::OnPopup { key: pk, .. } if pk == key) {
+            self.last_pointer_mods = Some((key, snap));
+        }
+    }
+
+    fn clear_keyboard_mods(&mut self) {
+        self.last_keyboard_mods = None;
+    }
+
+    fn clear_keyboard_mods_for(&mut self, key: WirePopupKey) {
+        if matches!(self.last_keyboard_mods, Some((k, _)) if k == key) {
+            self.last_keyboard_mods = None;
+        }
+        // `KeyboardFocus(false)` clears held modifiers inside the popup's `RuntimeCore`, so drop
+        // any cached pointer modifier snapshot for `key` too.
+        self.clear_pointer_mods_for(key);
+    }
+
+    fn clear_pointer_mods(&mut self) {
+        self.last_pointer_mods = None;
+    }
+
+    fn clear_pointer_mods_for(&mut self, key: WirePopupKey) {
+        if matches!(self.last_pointer_mods, Some((k, _)) if k == key) {
+            self.last_pointer_mods = None;
+        }
+    }
+
+    fn clear_mods_for_popup(&mut self, key: WirePopupKey) {
+        self.clear_keyboard_mods_for(key);
+    }
+
+    fn pointer_needs_mod_sync(&self, key: WirePopupKey, snap: ModSnapshot) -> bool {
+        self.last_keyboard_mods != Some((key, snap)) && self.last_pointer_mods != Some((key, snap))
+    }
+
+    fn note_pointer_mods_sent(&mut self, key: WirePopupKey, snap: ModSnapshot) {
+        if self.keyboard_focus.active_popup() == Some(key) {
+            self.last_keyboard_mods = Some((key, snap));
+        }
+        if matches!(self.pointer_focus, SeatPointerFocus::OnPopup { key: pk, .. } if pk == key) {
+            self.last_pointer_mods = Some((key, snap));
+        }
+    }
 }

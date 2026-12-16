@@ -29,12 +29,14 @@ pub(super) enum HostPointerFocus {
 pub(super) enum HostPointerEvent {
     Move { id: PopupId, x: f32, y: f32 },
     Leave { id: PopupId },
+    Cancel { id: PopupId },
     PopupDestroyed { id: PopupId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum HostPointerEffect {
     Leave(PopupId),
+    Cancel(PopupId),
     Move { id: PopupId, x: f32, y: f32 },
 }
 
@@ -58,6 +60,11 @@ pub(super) fn step_host_pointer(
             *state = HostPointerFocus::Outside;
             Effects::one(HostPointerEffect::Leave(cur))
         }
+        (HostPointerFocus::OnPopup(cur), HostPointerEvent::Cancel { id }) if cur == id => {
+            *state = HostPointerFocus::Outside;
+            Effects::one(HostPointerEffect::Cancel(id))
+        }
+        (_, HostPointerEvent::Cancel { id }) => Effects::one(HostPointerEffect::Cancel(id)),
         (HostPointerFocus::OnPopup(cur), HostPointerEvent::PopupDestroyed { id }) if cur == id => {
             *state = HostPointerFocus::Outside;
             Effects::none()
@@ -310,6 +317,9 @@ impl PopupHost {
                 BackendEvent::PointerLeave { id } => {
                     self.route_pointer_leave(id, now);
                 }
+                BackendEvent::PointerCancel { id } => {
+                    self.route_pointer_cancel(id, now);
+                }
                 BackendEvent::PointerButton {
                     id,
                     seat,
@@ -459,6 +469,14 @@ impl PopupHost {
     #[cfg(test)]
     pub(crate) fn content_pointer(&self, id: PopupId) -> Option<(f32, f32)> {
         self.entries.get(&id)?.content.as_deref()?.core().pointer()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn content_pressing(&self, id: PopupId) -> bool {
+        self.entries
+            .get(&id)
+            .and_then(|e| e.content.as_deref())
+            .is_some_and(|c| c.core().pressing())
     }
 
     #[cfg(test)]
