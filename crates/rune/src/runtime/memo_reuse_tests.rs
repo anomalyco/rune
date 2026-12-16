@@ -24,6 +24,7 @@ fn maybe_memo(use_memo: bool, id: impl Into<String>, ver: impl std::hash::Hash, 
 }
 
 fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
+    let scale = fresh_rt.env().scale;
     assert_eq!(memo_rt.tree.nodes.len(), fresh_rt.tree.nodes.len(), "{step}: node count");
     for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
@@ -44,12 +45,14 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         assert_eq!(a.vis.fill, b.vis.fill, "{step}: node[{idx}] fill ({})", a.path);
         assert_eq!(a.vis.radii(), b.vis.radii(), "{step}: node[{idx}] radius ({})", a.path);
         assert_eq!(a.deferred_offscreen(), b.deferred_offscreen(), "{step}: node[{idx}] deferred ({})", a.path);
-        assert_eq!(
-            a.text().map(|t| (&t.content, t.color, if a.deferred_offscreen() { None } else { t.shape() })),
-            b.text().map(|t| (&t.content, t.color, if b.deferred_offscreen() { None } else { t.shape() })),
-            "{step}: node[{idx}] text ({})",
-            a.path,
-        );
+        assert_eq!(a.text_spec().map(|t| (&t.content, t.color)), b.text_spec().map(|t| (&t.content, t.color)), "{step}: node[{idx}] text ({})", a.path);
+        if let (Some(ta), Some(tb)) = (a.text_spec(), b.text_spec()) {
+            let expected = match (ta.shape(), tb.shape()) {
+                (Some(_), None) if a.deferred_offscreen() && !tb.redacted && b.input.is_none() => Some((scale.to_bits(), tb.fresh_shape_key_for(tb.content_str(), scale))),
+                (_, sb) => sb,
+            };
+            assert_eq!(ta.shape(), expected, "{step}: node[{idx}] text shape ({})", a.path);
+        }
     }
 
     assert_eq!(memo_rt.hit.hits, fresh_rt.hit.hits, "{step}: hit rects");
