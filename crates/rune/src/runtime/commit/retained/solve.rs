@@ -320,7 +320,7 @@ fn layout_spliced_node_text(
             relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, scale);
             nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
             if has_inline {
-                inline::place_inline_children(taffy, text, nodes, tables, i, scale);
+                inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);
                 if reflow_relaid {
                     inline::bump_inline_descendant_epochs(nodes, i);
                 }
@@ -340,7 +340,7 @@ fn layout_spliced_node_text(
         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
     }
     if has_inline {
-        inline::place_inline_children(taffy, text, nodes, tables, i, scale);
+        inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);
         if reflow_relaid {
             inline::bump_inline_descendant_epochs(nodes, i);
         }

@@ -67,7 +67,22 @@ pub(in crate::runtime) fn place_inline_children(
     parent_idx: usize,
     scale: f32,
 ) {
-    place_inline_children_inner(taffy, text, nodes, tables, parent_idx, scale, None);
+    place_inline_children_inner(taffy, text, nodes, tables, parent_idx, scale, None, None);
+}
+
+/// Like [`place_inline_children`], lazily recording departing `WrapGlide` layouts on re-measured
+/// detached inline/trailing/line-widget descendants during commit layout.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn place_inline_children_with_glides(
+    taffy: &mut LayoutEngine,
+    text: &mut TextSystem,
+    nodes: &mut [Node],
+    tables: &mut types::NodeTables,
+    parent_idx: usize,
+    scale: f32,
+    departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
+) {
+    place_inline_children_inner(taffy, text, nodes, tables, parent_idx, scale, None, Some(departing_glides));
 }
 
 /// Like [`place_inline_children`], preserving prior layout identity on released child leaves
@@ -82,7 +97,7 @@ pub(in crate::runtime) fn place_inline_children_recording(
     scale: f32,
     released: &mut super::text_layout::ReleasedTextMap,
 ) {
-    place_inline_children_inner(taffy, text, nodes, tables, parent_idx, scale, Some(released));
+    place_inline_children_inner(taffy, text, nodes, tables, parent_idx, scale, Some(released), None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -94,6 +109,7 @@ fn place_inline_children_inner(
     parent_idx: usize,
     scale: f32,
     mut released: Option<&mut super::text_layout::ReleasedTextMap>,
+    mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) {
     let Some(spec) = nodes[parent_idx].text_spec() else { return };
     let has_inline = !spec.cold.inline_boxes.is_empty();
@@ -103,7 +119,7 @@ fn place_inline_children_inner(
         return;
     }
     if has_widgets {
-        place_line_widgets(taffy, text, nodes, tables, parent_idx, scale, released);
+        place_line_widgets(taffy, text, nodes, tables, parent_idx, scale, released, departing_glides);
         return;
     }
     let Some(laid) = nodes[parent_idx].text_layout().cloned() else {
@@ -192,7 +208,7 @@ fn place_inline_children_inner(
             if let Some(released) = released.as_deref_mut() {
                 super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
             } else {
-                super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
+                super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale, departing_glides.as_deref_mut());
             }
             l = taffy.box_layout(child_taffy);
         }
@@ -224,9 +240,9 @@ fn place_inline_children_inner(
         if let Some(released) = released.as_deref_mut() {
             super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
         } else {
-            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
+            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale, departing_glides.as_deref_mut());
         }
-        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), None, child_idx, sub_end, room);
+        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), departing_glides.as_deref_mut(), child_idx, sub_end, room);
     }
 
     // Write `local`, `target`, and `inset` for each child subtree (or zero if elided).
@@ -278,6 +294,7 @@ fn place_line_widgets(
     parent_idx: usize,
     scale: f32,
     mut released: Option<&mut super::text_layout::ReleasedTextMap>,
+    mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) {
     let Some(spec) = nodes[parent_idx].text_spec() else { return };
     let Some(crate::text::TextLayout::Paragraphs(pl)) = nodes[parent_idx].text_layout() else {
@@ -338,9 +355,9 @@ fn place_line_widgets(
         if let Some(released) = released.as_deref_mut() {
             super::text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &[], released);
         } else {
-            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale);
+            super::text_layout::compute_layout_mut(taffy, child_taffy, room, nodes, tables, text, scale, departing_glides.as_deref_mut());
         }
-        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), None, child_idx, sub_end, room);
+        line_widgets::reconcile_detached_auto_widgets(taffy, nodes, tables, text, scale, &[], released.as_deref_mut(), departing_glides.as_deref_mut(), child_idx, sub_end, room);
     }
 
     for (&(child_idx, sub_end), rect) in direct.iter().zip(&placed) {

@@ -27,12 +27,6 @@ impl Finder {
         self.next = 0;
     }
 
-    /// Advances the sequential cursor past a skipped `CleanApplySpan` without forcing a map build.
-    #[inline]
-    pub(in crate::runtime) fn seek(&mut self, next: usize) {
-        self.next = next;
-    }
-
     /// Clears cached entries for a new commit's `old` slice, keeping bucket capacity warm.
     #[inline]
     pub(in crate::runtime) fn reset(&mut self) {

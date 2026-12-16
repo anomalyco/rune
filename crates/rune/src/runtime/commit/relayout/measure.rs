@@ -544,7 +544,7 @@ impl Measurement<'_> {
                     carried
                 };
                 if kept_valid {
-                    if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
+                    if has_inline { inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides); }
                     continue;
                 }
                 let reflow_relaid = reflow.is_some();
@@ -555,7 +555,7 @@ impl Measurement<'_> {
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                         if reused_old.is_some() { bumped_reused_epoch = true; }
                         if has_inline {
-                            inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                            inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides);
                             if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
                         }
                         continue;
@@ -575,7 +575,7 @@ impl Measurement<'_> {
                     if reused_old.is_some() { bumped_reused_epoch = true; }
                 }
                 if has_inline {
-                    inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                    inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides);
                     if reflow_relaid {
                         inline::bump_inline_descendant_epochs(&mut nodes, i);
                         if reused_old.is_some() { bumped_reused_epoch = true; }

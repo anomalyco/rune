@@ -3,8 +3,9 @@ use super::*;
 
 /// Lays out the flattened tree in `room`, releasing preserved non-live, non-paragraph text layouts
 /// on leaves Taffy actually re-measures.
-pub(in crate::runtime) fn compute_layout_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32) {
-    compute_layout_with_trailing_mut(taffy, root, room, nodes, tables, text, scale, &[], None);
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn compute_layout_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>) {
+    compute_layout_with_trailing_mut(taffy, root, room, nodes, tables, text, scale, &[], departing_glides);
 }
 
 /// Shapes an uncached (`Keep::Secret`) constant-length bullet-mask Parley layout for an unmasked
